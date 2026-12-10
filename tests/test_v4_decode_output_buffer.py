@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Caller-owned decode outputs, including sliced and padded-head destinations."""
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 from atom.model_ops.v4_kernels import paged_decode
 from atom.model_ops.v4_kernels.v4_quant import quantize_bf16_to_v4_2buff
 

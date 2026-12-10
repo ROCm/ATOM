@@ -3,9 +3,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tracing::debug;
 
-use super::policy_apply::apply_policy;
+use super::policy_apply::{apply_policy, PlacedWorker};
 use super::traits::{PdPlanner, PolicySource, WorkerSource};
-use super::types::{PlacementError, PlacementPlan, Protocol, RequestDescriptor};
+use super::types::{EncodePlan, PlacementError, PlacementPlan, Protocol, RequestDescriptor};
 use crate::core::{ConnectionMode, HashRing, Worker, WorkerType};
 use crate::observability::{
     metrics::{metrics_labels, MeshMetrics},
@@ -63,9 +63,12 @@ fn on_decode_rank(prefill: Vec<Arc<dyn Worker>>, decode: &dyn Worker) -> Vec<Arc
     }
 }
 
-/// Prompt tokens charged to the worker that prefills `req`.
-fn prompt_tokens(req: &RequestDescriptor<'_>) -> usize {
-    req.tokens.map_or(0, <[u32]>::len)
+/// Prompt tokens charged to `placed`, which prefills `req`: the policy's estimate, or
+/// the whole prompt.
+fn prefill_tokens(placed: &PlacedWorker, req: &RequestDescriptor<'_>) -> usize {
+    placed
+        .prefill_tokens
+        .unwrap_or_else(|| req.tokens.map_or(0, <[u32]>::len))
 }
 
 pub struct DefaultPlanner {
@@ -118,11 +121,15 @@ impl DefaultPlanner {
         let chosen = apply_policy(&candidates, policy.as_ref(), req, hash_ring).await?;
 
         Ok(PlacementPlan::Single {
-            worker: chosen,
             policy_name: policy.name(),
             // The router releases the charge at the response's first frame, which a
             // non-streaming response sends only after decoding.
-            prefill_tokens: if req.stream { prompt_tokens(req) } else { 0 },
+            prefill_tokens: if req.stream {
+                prefill_tokens(&chosen, req)
+            } else {
+                0
+            },
+            worker: chosen.worker,
         })
     }
 
@@ -155,7 +162,7 @@ impl DefaultPlanner {
             None
         };
         let prefill_candidates = match &decode_first {
-            Some(decode) => on_decode_rank(prefill_candidates, decode.as_ref()),
+            Some(decode) => on_decode_rank(prefill_candidates, decode.worker.as_ref()),
             None => prefill_candidates,
         };
         let prefill = apply_policy(
@@ -172,19 +179,19 @@ impl DefaultPlanner {
         debug!(
             stage = "placement.pair.selected",
             model_id = req.model_id.unwrap_or(""),
-            prefill_url = prefill.url(),
-            decode_url = decode.url(),
+            prefill_url = prefill.worker.url(),
+            decode_url = decode.worker.url(),
             prefill_policy = prefill_policy.name(),
             decode_policy = decode_policy.name(),
             "prefill and decode workers selected"
         );
 
         Ok(PlacementPlan::Pair {
-            prefill,
-            decode,
+            prefill_tokens: prefill_tokens(&prefill, req),
+            prefill: prefill.worker,
+            decode: decode.worker,
             prefill_policy: prefill_policy.name(),
             decode_policy: decode_policy.name(),
-            prefill_tokens: prompt_tokens(req),
         })
     }
 }
@@ -248,5 +255,33 @@ impl PdPlanner for DefaultPlanner {
         } else {
             Err(PlacementError::NoAvailableWorkers)
         }
+    }
+
+    async fn plan_encode(
+        &self,
+        req: &RequestDescriptor<'_>,
+    ) -> Result<Option<EncodePlan>, PlacementError> {
+        let pool = self.workers.workers_filtered(
+            req.model_id,
+            Some(WorkerType::Encode),
+            self.connection_mode(req),
+        );
+        // No encode worker at all (PD without --encode): no encode step to report.
+        if pool.is_empty() {
+            return Ok(None);
+        }
+        route_trace::record_media_count(req.media_count);
+        let policy = self.policies.encode_policy();
+        let candidates = health_filter(pool);
+        if candidates.is_empty() {
+            report_no_candidates(metrics_labels::WORKER_ENCODE, policy.as_ref());
+            return Err(PlacementError::NoEncodeWorkers);
+        }
+        let hash_ring = self.hash_ring_for(req.model_id);
+        let placed = apply_policy(&candidates, policy.as_ref(), req, hash_ring).await?;
+        Ok(Some(EncodePlan {
+            worker: placed.worker,
+            policy_name: policy.name(),
+        }))
     }
 }

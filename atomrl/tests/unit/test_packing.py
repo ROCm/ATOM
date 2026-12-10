@@ -4,6 +4,10 @@
 
 """Unit tests for sequence packing utilities."""
 
+import sys
+import types
+from types import SimpleNamespace
+
 import torch
 import torch.nn.functional as F
 from atomrl.engine.training.packing import (
@@ -227,6 +231,96 @@ class TestPackingContext:
         assert get_packing_context() is not None
         clear_packing_context()
         assert get_packing_context() is None
+
+    def test_varlen_attention_restores_bf16_after_rope_promotion(self, monkeypatch):
+        from atomrl.engine.training import packing
+
+        observed = {}
+        mha = types.ModuleType("aiter.ops.mha")
+
+        def flash_attn_varlen_func(query, key, value, **kwargs):
+            observed["dtypes"] = (query.dtype, key.dtype, value.dtype)
+            return query
+
+        mha.flash_attn_varlen_func = flash_attn_varlen_func
+        monkeypatch.setitem(sys.modules, "aiter.ops.mha", mha)
+        module = SimpleNamespace(
+            q_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            config=SimpleNamespace(torch_dtype=torch.bfloat16),
+        )
+        query = torch.randn(1, 2, 4, 8, dtype=torch.float32)
+        key = torch.randn(1, 1, 4, 8, dtype=torch.float32)
+        value = torch.randn(1, 1, 4, 8, dtype=torch.float32)
+        cu_seqlens = torch.tensor([0, 4], dtype=torch.int32)
+
+        with PackingContext(cu_seqlens, 4):
+            output, _ = packing._varlen_attention_forward(
+                module,
+                query,
+                key,
+                value,
+                attention_mask=None,
+                dropout=0.0,
+                scaling=None,
+                is_causal=True,
+            )
+
+        assert observed["dtypes"] == (
+            torch.bfloat16,
+            torch.bfloat16,
+            torch.bfloat16,
+        )
+        assert output.dtype == torch.bfloat16
+
+    def test_varlen_attention_keeps_true_fp32_models_on_torch_sdpa(self, monkeypatch):
+        from atomrl.engine.training import packing
+
+        mha = types.ModuleType("aiter.ops.mha")
+
+        def unexpected_aiter(*args, **kwargs):
+            raise AssertionError("FP32 packed attention must not call AITER MHA")
+
+        mha.flash_attn_varlen_func = unexpected_aiter
+        monkeypatch.setitem(sys.modules, "aiter.ops.mha", mha)
+        module = SimpleNamespace(
+            q_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.float32)),
+            config=SimpleNamespace(torch_dtype=torch.bfloat16),
+        )
+        query = torch.randn(1, 2, 4, 8, dtype=torch.float32)
+        key = torch.randn(1, 2, 4, 8, dtype=torch.float32)
+        value = torch.randn(1, 2, 4, 8, dtype=torch.float32)
+        cu_seqlens = torch.tensor([0, 2, 4], dtype=torch.int32)
+
+        with PackingContext(cu_seqlens, 2):
+            output, _ = packing._varlen_attention_forward(
+                module,
+                query,
+                key,
+                value,
+                attention_mask=None,
+                dropout=0.0,
+                scaling=None,
+                is_causal=True,
+            )
+
+        assert output.shape == (1, 4, 2, 8)
+        assert output.dtype == torch.float32
+
+    def test_many_fp32_packed_segments_warn_once(self, monkeypatch, caplog):
+        from atomrl.engine.training import packing
+
+        monkeypatch.setattr(packing, "_warned_many_fp32_segments", False)
+
+        packing._warn_if_many_fp32_packed_segments(64)
+        packing._warn_if_many_fp32_packed_segments(65)
+
+        messages = [
+            record.message
+            for record in caplog.records
+            if "FP32 packed attention" in record.message
+        ]
+        assert len(messages) == 1
+        assert "64 segments" in messages[0]
 
 
 class TestDynamicMiniBatchesPacking:

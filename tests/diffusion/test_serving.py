@@ -1,16 +1,26 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Serving-layer tests: the CLI's argument and path resolution, the
 checkpoint -> pipeline registry, the HTTP surface and the engine's job
 lifecycle.
 """
 
+import os
 import pickle
+import queue
+from types import SimpleNamespace
 
 import pytest
 
+from atom.diffusion.attention import (
+    ATTENTION_BACKEND_ENV,
+    AttentionBackend,
+    resolve_attention_backend,
+)
 from atom.diffusion.config import DiffusionConfig
+from atom.diffusion.engine import core_manager
 from atom.diffusion.engine.diffusion_engine import DiffusionEngine
 from atom.diffusion.engine.engine_core import (
     DiffusionEngineCore,
@@ -24,6 +34,7 @@ from atom.diffusion.engine.protocol import (
     RequestType,
 )
 from atom.diffusion.request import DiffusionJob, JobStatus
+from atom.process_env import setup_diffusion_worker_process
 
 # Tests about path and degree resolution name a pipeline explicitly, so they do
 # not depend on a checkpoint being present at the path they pass.
@@ -246,6 +257,89 @@ def make_engine(**config_kwargs):
     config = make_config(**config_kwargs)
     engine = DiffusionEngine(config, manager=FakeManager(config))
     return engine
+
+
+class SpawnRecorder:
+    """A spawn context whose processes record, as they start, the
+    environment a child would start with and the arguments it gets."""
+
+    def __init__(self):
+        self.started = []
+
+    def Process(self, target, args, name, daemon):
+        recorder = self
+
+        class Started:
+            def start(self):
+                recorder.started.append((os.environ.get("ATOM_LOG_LEVEL"), args))
+
+        return Started()
+
+
+def test_workers_start_with_the_log_level_and_get_their_rendezvous(monkeypatch):
+    """A worker configures its atom logger as it imports atom.utils: --log-level
+    is in its environment as it starts. The rendezvous is in its arguments, and
+    this process's environment is left as it was."""
+    monkeypatch.setenv("ATOM_LOG_LEVEL", "INFO")
+    monkeypatch.setenv("MASTER_ADDR", "192.0.2.1")
+    monkeypatch.setenv("MASTER_PORT", "29511")
+    spawn = SpawnRecorder()
+    monkeypatch.setattr(core_manager.mp, "get_context", lambda method: spawn)
+    config = make_config(num_gpus=2, ulysses_degree=2, log_level="DEBUG")
+    manager = core_manager.DiffusionCoreManager(config)
+    monkeypatch.setattr(manager, "_await_ready", lambda: None)
+    monkeypatch.setattr(manager._output_thread, "start", lambda: None)
+    try:
+        manager.start()
+    finally:
+        for socket in [*manager._input_sockets, manager._output_socket]:
+            socket.close(linger=0)
+        manager.ctx.term()
+    assert [level for level, _ in spawn.started] == ["DEBUG", "DEBUG"]
+    assert [args[-2:] for _, args in spawn.started] == [("192.0.2.1", "29511")] * 2
+    assert os.environ["ATOM_LOG_LEVEL"] == "INFO"
+
+
+def _manager_awaiting(outputs, ready_timeout_s):
+    """A DiffusionCoreManager with only what _await_ready reads, its workers
+    alive and *outputs* already on its queue."""
+    manager = object.__new__(core_manager.DiffusionCoreManager)
+    manager.config = SimpleNamespace(num_gpus=len(outputs) or 2)
+    manager.ready_timeout_s = ready_timeout_s
+    manager.outputs = queue.Queue()
+    for output in outputs:
+        manager.outputs.put(output)
+    manager._assert_workers_alive = lambda: None
+    return manager
+
+
+def test_a_ready_that_arrived_by_the_deadline_counts_after_it():
+    """Every rank reported READY in time; the manager reaching the queue only
+    after the deadline is not a rank that failed to start."""
+    ready = [EngineOutput(type=OutputType.READY, rank=r) for r in range(2)]
+    _manager_awaiting(ready, ready_timeout_s=0.0)._await_ready()
+
+
+def test_no_ready_by_the_deadline_is_a_timeout():
+    with pytest.raises(TimeoutError, match=r"ranks \[0, 1\]"):
+        _manager_awaiting([], ready_timeout_s=0.0)._await_ready()
+
+
+def test_a_worker_sets_its_rendezvous_and_attention_backend(monkeypatch):
+    for name in (
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        ATTENTION_BACKEND_ENV,
+        "AITER_LOG_LEVEL",
+    ):
+        monkeypatch.setenv(name, "")  # so what the setup writes is undone too
+        monkeypatch.delenv(name)
+    setup_diffusion_worker_process(
+        master_addr="192.0.2.1", master_port="29511", attention_backend="triton"
+    )
+    assert os.environ["MASTER_ADDR"] == "192.0.2.1"
+    assert os.environ["MASTER_PORT"] == "29511"
+    assert resolve_attention_backend() is AttentionBackend.TRITON
 
 
 def test_submit_returns_immediately_with_a_queued_job():

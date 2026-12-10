@@ -98,6 +98,22 @@ def test_direct_and_groups_share_epoch_including_later_phases():
         owner.begin()
 
 
+def test_a_capture_starts_only_on_a_sealed_epoch():
+    """A publish does not check capture on the epoch's own stream, so a
+    capture checks once, before it starts, that no epoch is open."""
+    owner, a, _, _, _, _ = setup()
+    owner.check_sealed()
+    owner.begin()
+    with pytest.raises(PublicationError, match="before graph capture"):
+        owner.check_sealed()
+    a.copy_to_gpu()
+    owner.finish()
+    owner.check_sealed()
+    owner.resume()
+    with pytest.raises(PublicationError, match="before graph capture"):
+        owner.check_sealed()
+
+
 def test_another_thread_cannot_publish_or_resume_the_owner():
     owner, a, _, _, _, _ = setup()
     owner.begin()
@@ -537,7 +553,13 @@ def test_real_runner_and_prefill_builder_share_reuse_and_publication(pp_size):
         )
         torch.cuda._sleep(2_000_000)
         group = builder.model_runner.h2d_groups["prefill_metadata"]
+        # what an earlier step left past this one's scheduled tokens
+        var["slot_mapping"].np[4:8] = var["positions"].np[4:8] = 7
         md, _ = builder.stage_prefill(batch, 4, 8, group)
+        # the rows past the scheduled tokens: no KV slot (a cache write skips
+        # the row) and position 0
+        assert (var["slot_mapping"].np[4:8] == -1).all()
+        assert not var["positions"].np[4:8].any()
         group.publish()
         assert (md.block_tables is not None) == cached
         assert md.context_lens.shape == (4,)

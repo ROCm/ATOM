@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The MiniMax-M3.1 draft's MXFP8 paths on real native 1x32 FP8 `qkv_proj`
+layers (loaded, then preshuffled by `process_weights_after_loading`, as
+served):
+
+- the one-GEMM context K/V (`MiniMaxM3DSpark.write_context_kv` through
+  `_context_kv_weight` / `make_row_view` / `concat_row_shards`) writes, layer
+  by layer, the K/V each layer's own projection gives on the same quantized
+  input, and the K/V the unfused path (`super().write_context_kv`: bf16
+  `hidden_norm`, then each `qkv_proj`) writes;
+- a draft layer whose norms write the MXFP8 input (`mxfp8_input_config`) gives
+  the output of the same layer with bf16 norms.
+
+The GEMM kernel is chosen per output width, so the fp32 accumulation order of
+the concatenated GEMM can differ from a layer's own: bf16 cancellation can drive
+an element to ~1e-5 in a row whose absmax is ~300, so the bound on the same
+input is one bf16 ulp of the ROW absmax, not of each element. Against the
+unfused path the input itself can differ where the norm's fp32 reduction order
+moves an E4M3 code one step (`test_gemma_rmsnorm_mxfp8.py`); measured on gfx950
+it stays within the same bound (worst 0.25 of a row-absmax ulp)."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+if not torch.cuda.is_available():
+    pytest.skip(
+        "atom.model_ops.linear imports aiter, which resolves the chip "
+        "architecture through rocminfo",
+        allow_module_level=True,
+    )
+
+from aiter import QuantType, dtypes
+from torch import nn
+
+from atom.config import QuantizationConfig
+from atom.model_ops import linear as linear_mod
+from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
+from atom.model_ops.layernorm import GemmaRMSNorm
+from atom.model_ops.linear import QKVParallelLinear
+from atom.models import dspark_draft
+from atom.models.minimax_m3 import dspark
+from atom.quant_spec import LayerQuantConfig
+from atom.utils import forward_context
+
+# q_size == hidden, so a q-width output stands in for a layer's hidden
+H, HEAD, NQ, LAYERS = 2048, 128, 16, 5
+KV = HEAD
+
+
+@pytest.fixture(scope="module", autouse=True)
+def tp1():
+    """One TP rank, and a real (not dummy) forward context, for the module:
+    the module-scoped layers below are built under it."""
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    ctx = SimpleNamespace(context=SimpleNamespace(is_dummy_run=False))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(linear_mod, "get_tp_group", lambda: group)
+        mp.setattr(dspark, "get_forward_context", lambda: ctx)
+        mp.setattr(forward_context, "get_forward_context", lambda: ctx)
+        yield
+
+
+def _qkv(layer):
+    qc = QuantizationConfig()
+    qc.global_spec = LayerQuantConfig(
+        quant_type=QuantType.per_1x32, quant_dtype=dtypes.fp8, weight_block_size=(1, 32)
+    )
+    lin = QKVParallelLinear(
+        H, HEAD, NQ, 1, bias=False, quant_config=qc,
+        prefix=f"layers.{layer}.self_attn.qkv_proj",
+    ).cuda()  # fmt: skip
+    g = torch.Generator(device="cuda").manual_seed(layer)
+    for shard, rows in (("q", NQ * HEAD), ("k", KV), ("v", KV)):
+        codes = torch.randint(
+            1, 112, (rows, H), dtype=torch.uint8, device="cuda", generator=g
+        )
+        sign = torch.randint(
+            0, 2, (rows, H), dtype=torch.uint8, device="cuda", generator=g
+        )
+        w = (codes | (sign << 7)).view(torch.float8_e4m3fn)
+        s = torch.randint(
+            122, 130, (rows, H // 32), dtype=torch.uint8, device="cuda", generator=g
+        ).view(torch.float8_e8m0fnu)
+        lin.weight_loader(lin.weight, w, shard)
+        lin.weight_loader(lin.weight_scale, s, shard)
+    lin.process_weights_after_loading()
+    return lin
+
+
+@pytest.fixture(scope="module")
+def projs(tp1):
+    return [_qkv(i) for i in range(LAYERS)]
+
+
+def _row_ulps(got, ref):
+    """``|got - ref|`` in bf16 ulps of each row's absmax."""
+    amax = ref.float().abs().amax(dim=1, keepdim=True).clamp_min(1e-30)
+    ulp = torch.exp2(torch.floor(torch.log2(amax)) - 7)  # bf16: 7 mantissa bits
+    return (got.float() - ref.float()).abs() / ulp
+
+
+def _model(projs, writes):
+    model = dspark.MiniMaxM3DSpark.__new__(dspark.MiniMaxM3DSpark)
+    nn.Module.__init__(model)
+    layers = []
+    for i, proj in enumerate(projs):
+        attn = dspark.M3DSparkAttention.__new__(dspark.M3DSparkAttention)
+        nn.Module.__init__(attn)
+        attn.qkv_proj, attn.q_size, attn.kv_size = proj, NQ * HEAD, KV
+        attn.kv = SimpleNamespace(bound=True)
+        attn._bound_cache = lambda: "cache"
+        attn._norm_rope_write = (
+            lambda q, k, v, nq, pos, slots, cache, i=i: writes.append(
+                (i, k.clone(), v.clone())
+            )
+        )
+        layer = dspark.M3DSparkDecoderLayer.__new__(dspark.M3DSparkDecoderLayer)
+        nn.Module.__init__(layer)
+        layer.self_attn = attn
+        layers.append(layer)
+    model.layers = nn.ModuleList(layers)
+    model.fc = nn.Identity()
+    model.hidden_norm = GemmaRMSNorm(H, eps=1e-6).cuda()
+    model.hidden_norm.weight.data = (torch.randn(H, device="cuda") * 0.3).to(
+        torch.bfloat16
+    )
+    model._ctx_kv = None
+    return model
+
+
+@pytest.mark.parametrize("rows", [8, 56, 448])
+def test_one_gemm_context_kv_writes_each_layers_kv(projs, rows):
+    torch.manual_seed(rows)
+    fused, unfused = [], []
+    model = _model(projs, fused)
+    taps = [(torch.randn(rows, H, device="cuda") * 3).to(torch.bfloat16)]
+    positions = torch.arange(rows, device="cuda")
+    slots = torch.arange(rows, device="cuda")
+    model.write_context_kv(taps, positions, slots)
+    assert model._ctx_kv, "the fused path did not serve these layers"
+    assert [i for i, *_ in fused] == list(range(LAYERS))
+
+    # same quantized input, each layer's own projection
+    norm = model.hidden_norm
+    xq, xs, _ = gemma_rmsnorm_mxfp8(taps[0], norm.weight, norm.variance_epsilon)
+    for i, k, v in fused:
+        own = dspark_draft.linear_out(projs[i](xq, x_scale=xs))
+        ref = own[:, NQ * HEAD :]
+        got = torch.cat([k, v], dim=1)
+        assert float(_row_ulps(got, ref).max()) <= 1.0, i
+        assert int((got != ref).sum()) <= 1e-3 * got.numel(), i
+
+    # the unfused path: bf16 hidden_norm, then each qkv_proj
+    model = _model(projs, unfused)
+    model.hidden_norm.weight.data = norm.weight.data
+    model._ctx_kv = ()  # `_context_kv_weight` declines: `super().write_context_kv`
+    model.write_context_kv(taps, positions, slots)
+    worst = 0.0
+    for (i, k, v), (j, rk, rv) in zip(fused, unfused):
+        assert i == j
+        ulps = _row_ulps(torch.cat([k, v], 1), torch.cat([rk, rv], 1))
+        worst = max(worst, float(ulps.max()))
+    assert worst <= 1.0, worst  # measured worst on gfx950: 0.25
+
+
+class _Proj(nn.Module):
+    """A stand-in attention / MLP: the q rows of a real `qkv_proj`, taking its
+    input bf16 or already MXFP8 (``x_scale``), as `M3DSparkAttention` and
+    `MiniMaxM3MLP` do."""
+
+    def __init__(self, proj, seen):
+        super().__init__()
+        self.proj, self.seen = proj, seen
+
+    def forward(self, *args, x_scale=None):
+        self.seen.append(x_scale is not None)
+        out = dspark_draft.linear_out(self.proj(args[-1], x_scale=x_scale))
+        return out[:, :H]
+
+
+@pytest.mark.parametrize("rows", [8, 448])
+@pytest.mark.parametrize("first", [True, False])
+def test_mxfp8_norm_layer_matches_the_bf16_norm_layer(projs, rows, first):
+    torch.manual_seed(rows + first)
+    weights = [(torch.randn(H, device="cuda") * 0.3).to(torch.bfloat16) for _ in "ab"]
+
+    def layer(mxfp8, seen):
+        out = dspark.M3DSparkDecoderLayer.__new__(dspark.M3DSparkDecoderLayer)
+        nn.Module.__init__(out)
+        out.self_attn, out.mlp = _Proj(projs[0], seen), _Proj(projs[1], seen)
+        norms = []
+        for lin, w in zip(projs[:2], weights):
+            qc = dspark_draft.mxfp8_input_config(lin) if mxfp8 else None
+            norm = GemmaRMSNorm(
+                H, eps=1e-6, quant_config=qc, mxfp8_out=qc is not None
+            ).cuda()
+            norm.weight.data = w
+            norms.append(norm)
+        out.input_layernorm, out.post_attention_layernorm = norms
+        return out
+
+    assert dspark_draft.mxfp8_input_config(projs[0]) is not None
+    x = (torch.randn(rows, H, device="cuda") * 3).to(torch.bfloat16)
+    residual = None if first else (torch.randn(rows, H, device="cuda")).to(x.dtype)
+    seen_fused, seen_bf16 = [], []
+    out, res = layer(True, seen_fused)(None, x, residual)
+    ref, ref_res = layer(False, seen_bf16)(None, x, residual)
+    assert seen_fused == [True, True] and seen_bf16 == [False, False]
+    # the residual is the norm's bf16 sum, written by both alike
+    assert float(_row_ulps(res, ref_res).max()) <= 1.0
+    worst = float(_row_ulps(out, ref).max())
+    assert worst <= 1.0, worst  # measured worst on gfx950: 0.25

@@ -770,7 +770,8 @@ def test_only_an_update_that_wrote_drops_the_prefix_cache(replies, drops):
     the log said serving was unchanged."""
     dropped = []
     scheduler = SimpleNamespace(
-        block_manager=SimpleNamespace(clear_cache=lambda: dropped.append(True))
+        admission_closed=False,
+        block_manager=SimpleNamespace(clear_cache=lambda: dropped.append(True)),
     )
     mgr, out = _RunnerMgr(replies=replies), queue.Queue()
     h = EngineUtilityHandler(mgr, out, label="test", scheduler=scheduler)

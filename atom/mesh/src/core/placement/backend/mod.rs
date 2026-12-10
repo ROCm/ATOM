@@ -41,4 +41,16 @@ pub trait BackendAdapter: Send + Sync {
     ) -> Result<(), AdapterError>;
 
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String>;
+
+    /// The body an encode worker receives for a request to `route` with
+    /// `media_count` media items, or `None` when this backend runs no encode
+    /// step for it and P encodes any media itself.
+    fn encode_request(&self, _body: &Value, _route: &str, _media_count: usize) -> Option<Value> {
+        None
+    }
+
+    /// Adds E's `ec_transfer_params` to the body P receives.
+    fn inject_encode_output(&self, _body: &mut Value, _params: Value) -> Result<(), AdapterError> {
+        Ok(())
+    }
 }

@@ -15,6 +15,7 @@ from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadata
 from atom.model_ops.attentions.qwen4_exp_attn import (
     Qwen4ExpPLEMetadata,
     Qwen4ExpQSAMetadata,
+    attach_ple_checkpoints,
 )
 from atom.model_ops.fla_ops.gdn_flydsl import (
     GDNFlyDSLPolicy,
@@ -797,8 +798,9 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
             metadata.ple_metadata = cls._ple_metadata(
                 runtime, model, metadata, resolved_layer_maps[0]
             )
-            if metadata.ple_metadata is not None and gdn_metadata is not None:
-                metadata.ple_metadata.rtp_checkpoint_targets = (
-                    gdn_metadata.ssm_checkpoints
+            if gdn_metadata is not None and gdn_metadata.ssm_checkpoints is not None:
+                attach_ple_checkpoints(
+                    metadata,
+                    has_ple=any(layer.ple is not None for layer in model.model.layers),
                 )
             yield

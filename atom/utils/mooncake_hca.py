@@ -10,9 +10,10 @@ Shared by every Mooncake user in ATOM: the KV connector
 
 from __future__ import annotations
 
-import os
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
+from atom.process_env import scoped_env
 from atom.utils.pci_topology import rail_rdma_device
 
 IB_SYSFS_ROOT = Path("/sys/class/infiniband")
@@ -107,12 +108,19 @@ def ib_device_filter(
     )
 
 
-def configure_transport(protocol: str) -> None:
-    """Make Mooncake honor ATOM's explicit transport selection.
+def transfer_engine_env(protocol: str) -> AbstractContextManager:
+    """Around the construction and ``initialize`` of one TransferEngine: make
+    it honor ATOM's explicit transport selection.
 
     Legacy TransferEngine builds auto-discover installed HCAs independently
     of the device filter. ``MC_FORCE_TCP`` is Mooncake's supported override
-    for preventing that implicit RDMA transport from being installed.
+    for preventing that implicit RDMA transport from being installed; Mooncake
+    reads it while the engine initializes (``TransferEngineImpl::init``, and
+    the TENT config it builds there). Scoped to the engine configured for
+    TCP, so every engine follows its own configured transport: a Mooncake
+    store or rail engine the same process initializes later is not forced to
+    TCP by an earlier TCP engine (it was while this variable stayed set).
     """
     if protocol.strip().lower() == "tcp":
-        os.environ["MC_FORCE_TCP"] = "true"
+        return scoped_env(MC_FORCE_TCP="true")
+    return nullcontext()

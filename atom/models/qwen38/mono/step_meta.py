@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A Mono step's host decisions and contracts, without a launch (CPU-testable).
 
 - ``verify_step``: whether a target forward is a served MTP verify step;
@@ -260,13 +261,22 @@ class QSAPools:
 
 
 def draft_attention_fused(
-    meta, is_prefill: bool, rows: int, rope_position_cache
+    meta, is_prefill: bool, is_draft: bool, rows: int, module
 ) -> bool:
-    """Whether the fallback draft's QSA attention takes its fused path (``draft_fallback.attention``): a decode step
-    of one or ``SPEC`` rows a request, with the three-axis RoPE position cache the fused index preparation reads.
-    Otherwise ATOM's module: a prefill, no QSA metadata, another row count, or a text-only pool (no position cache;
-    ATOM's module rebuilds text positions arithmetically)."""
-    if meta is None or is_prefill or rope_position_cache is None:
+    """Whether the fallback draft's QSA attention ``module`` takes its fused path (``draft_fallback.attention``): a
+    draft pass's decode step of one or ``SPEC`` rows a request, with the three-axis RoPE position cache the fused index
+    preparation reads, over the caches and indexer it is written for (BF16 draft caches: no key scales; an indexer of
+    ratio 4 over 128-dim heads). Otherwise ATOM's module: a prefill, not a draft pass, no QSA metadata, another row
+    count, a text-only pool (no position cache; ATOM's module rebuilds text positions arithmetically), an FP8 draft
+    cache or another indexer."""
+    if meta is None or is_prefill or not is_draft:
+        return False
+    if module.rope_position_cache is None:
+        return False
+    if module.compressed_key_scale is not None or module.k_scale_cache is not None:
+        return False
+    indexer = module.indexer
+    if (indexer.compress_ratio, indexer.index_head_dim) != (4, 128):
         return False
     requests = meta.block_tables.shape[0]
     return rows in (requests, SPEC * requests)

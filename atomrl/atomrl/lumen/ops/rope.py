@@ -43,20 +43,6 @@ def _get_aiter_rope_cached_bwd():
 
 
 @functools.lru_cache(maxsize=1)
-def _get_aiter_rope_cached_fwd_lowlevel():
-    from aiter.ops.triton.rope.rope import _rope_cached_fwd
-
-    return _rope_cached_fwd
-
-
-@functools.lru_cache(maxsize=1)
-def _get_aiter_rope_cached_bwd_lowlevel():
-    from aiter.ops.triton.rope.rope import _rope_cached_bwd
-
-    return _rope_cached_bwd
-
-
-@functools.lru_cache(maxsize=1)
 def _get_aiter_rope_fwd_2d():
     from aiter.ops.triton.rope.rope import rope_fwd_2d
 
@@ -175,34 +161,24 @@ def fused_rope(
 # fwd SNR ~56 dB, dX SNR ~53 dB (bf16). NEOX layout, full cos/sin [S,D].
 
 
-def _rope_cached_bhsd(x, cos4, sin4, low_level_fn):
-    """Apply cached RoPE to a [B,H,S,D] tensor with zero layout copies.
-
-    The AITER rope kernel works on [S,B,H,D] and is stride-aware (it reads x and
-    writes out via their .stride()). So instead of permute().contiguous() round
-    trips, we feed a strided [S,B,H,D] *view* of the BHSD input and have the
-    kernel write through a strided [S,B,H,D] view of a freshly-allocated, already
-    contiguous [B,H,S,D] output. No contiguous() on either side; the returned
-    tensor is contiguous BHSD as attention expects. Math is identical.
-    """
-    b, h, s, d = x.shape
-    out = torch.empty((b, h, s, d), dtype=x.dtype, device=x.device)
-    x_sbhd = x.permute(2, 0, 1, 3)  # [S,B,H,D] view, no copy
-    out_sbhd = out.permute(2, 0, 1, 3)  # [S,B,H,D] view of contiguous BHSD out
-    low_level_fn(
+def _rope_cached_bhsd(x, cos4, sin4, public_fn):
+    """Apply public AITER cached RoPE to a ``[B,H,S,D]`` tensor."""
+    # AITER's public wrapper preserves arbitrary tensor strides; keep both
+    # layout conversions as metadata-only views to avoid two full activation
+    # copies per layer.
+    x_sbhd = x.permute(2, 0, 1, 3)
+    out_sbhd = public_fn(
         x_sbhd,
-        out_sbhd,
         cos4,
         sin4,
-        None,
-        None,
         NEOX_STYLE,
         False,
         False,
-        False,
-        False,  # rotate_style, reuse, nope, inplace, transpose_output
     )
-    return out
+    # HF attention consumes contiguous BHSD. The public AITER wrapper owns a
+    # contiguous SBHD output, so one output-layout materialization remains;
+    # the former input copy is eliminated.
+    return out_sbhd.permute(1, 2, 0, 3).contiguous()
 
 
 class _RoPEAutograd(torch.autograd.Function):
@@ -210,7 +186,7 @@ class _RoPEAutograd(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, cos4, sin4):
-        out = _rope_cached_bhsd(x, cos4, sin4, _get_aiter_rope_cached_fwd_lowlevel())
+        out = _rope_cached_bhsd(x, cos4, sin4, _get_aiter_rope_cached_fwd())
         ctx.save_for_backward(cos4, sin4)
         return out
 
@@ -221,10 +197,27 @@ class _RoPEAutograd(torch.autograd.Function):
         # stride 0 and crashes the kernel.
         if not grad_out.is_contiguous():
             grad_out = grad_out.contiguous()
-        gx = _rope_cached_bhsd(
-            grad_out, cos4, sin4, _get_aiter_rope_cached_bwd_lowlevel()
-        )
+        gx = _rope_cached_bhsd(grad_out, cos4, sin4, _get_aiter_rope_cached_bwd())
         return gx, None, None
+
+
+def _apply_batch_specific_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Apply NeoX RoPE with one frequency table per batch element."""
+    half = x.shape[-1] // 2
+    x_first, x_second = x[..., :half], x[..., half:]
+    cos_half = cos[..., :half].to(dtype=x.dtype).unsqueeze(1)
+    sin_half = sin[..., :half].to(dtype=x.dtype).unsqueeze(1)
+    return torch.cat(
+        (
+            x_first * cos_half - x_second * sin_half,
+            x_second * cos_half + x_first * sin_half,
+        ),
+        dim=-1,
+    )
 
 
 def apply_rotary_qk_autograd(q, k, cos, sin):
@@ -233,14 +226,28 @@ def apply_rotary_qk_autograd(q, k, cos, sin):
     Args:
         q, k: [B, H, S, D] (BHSD).
         cos, sin: HF-style full cos/sin — [B, S, D] or [S, D] (NEOX, front half
-            duplicated). RoPE is batch-independent so batch dim (if present) is
-            dropped.
+            duplicated). Batch-specific frequencies are preserved.
 
     Returns:
         (q_rot, k_rot), same shapes as q, k, with gradients.
     """
-    if cos.dim() == 3:  # [B, S, D] -> [S, D]
-        cos, sin = cos[0], sin[0]
+    if cos.dim() == 3:
+        if cos.shape[0] == 1 and sin.shape[0] == 1:
+            cos4 = cos[0].unsqueeze(1).unsqueeze(1)
+            sin4 = sin[0].unsqueeze(1).unsqueeze(1)
+            return _RoPEAutograd.apply(q, cos4, sin4), _RoPEAutograd.apply(
+                k, cos4, sin4
+            )
+        if cos.shape[0] != q.shape[0] or sin.shape[0] != q.shape[0]:
+            raise ValueError(
+                "Batch-specific RoPE frequencies must match the Q/K batch size"
+            )
+        return (
+            _apply_batch_specific_rope(q, cos, sin),
+            _apply_batch_specific_rope(k, cos, sin),
+        )
+    if cos.dim() != 2 or sin.dim() != 2:
+        raise ValueError("RoPE cos/sin must have shape [S,D] or [B,S,D]")
     cos4 = cos.unsqueeze(1).unsqueeze(1)  # [S, 1, 1, D]
     sin4 = sin.unsqueeze(1).unsqueeze(1)
     return _RoPEAutograd.apply(q, cos4, sin4), _RoPEAutograd.apply(k, cos4, sin4)

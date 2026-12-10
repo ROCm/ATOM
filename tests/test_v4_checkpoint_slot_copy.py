@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Which bytes of a DeepSeek-V4 Active Slot a checkpoint carries, and that a
 store/restore round trip moves exactly those and nothing else.
@@ -26,6 +28,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
+
+require_gpu_stack(reason="the V4 builder's module imports aiter at load")
 
 # Every class below reads unbound methods off the builder, and that module
 # does `from aiter import dtypes` at load, which the non-GPU CI runner cannot

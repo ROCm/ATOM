@@ -207,7 +207,7 @@ def install_swiglu_fp8():
                         try_fused_swiglu_fp8,
                     )
 
-                    try_fused_swiglu_fp8(input, bf16_out)
+                    try_fused_swiglu_fp8(bf16_out)
                 except (AttributeError, RuntimeError):
                     pass
             return bf16_out

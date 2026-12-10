@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Spawns and talks to a replica's GPU workers.
 
@@ -32,6 +33,7 @@ from atom.diffusion.engine.protocol import (
     OutputType,
     RequestType,
 )
+from atom.process_env import gpu_worker_env, scoped_env
 from atom.utils import get_open_port, get_open_zmq_ipc_path, make_zmq_socket
 
 logger = logging.getLogger(__name__)
@@ -81,34 +83,40 @@ class DiffusionCoreManager:
 
     def start(self) -> None:
         """Spawn every rank and block until all report READY."""
-        # Workers inherit the environment as it is at spawn time, and a missing
-        # MASTER_PORT surfaces as every rank hanging in init_process_group.
-        env = {
-            "MASTER_ADDR": os.environ.get("MASTER_ADDR", "127.0.0.1"),
-            "MASTER_PORT": os.environ.get("MASTER_PORT") or str(get_open_port()),
-        }
-        os.environ.update(env)
-        logger.info(
-            "worker rendezvous at %s:%s", env["MASTER_ADDR"], env["MASTER_PORT"]
-        )
+        # Every rank's rendezvous: a missing MASTER_PORT surfaces as every rank
+        # hanging in init_process_group.
+        master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
+        master_port = os.environ.get("MASTER_PORT") or str(get_open_port())
+        logger.info("worker rendezvous at %s:%s", master_addr, master_port)
 
         # spawn, never fork: forking a process that has touched CUDA
         # re-initialises the runtime in the child and crashes.
         context = mp.get_context("spawn")
-        for rank in range(self.config.num_gpus):
-            process = context.Process(
-                target=DiffusionEngineCore.run_worker,
-                args=(
-                    self.config,
-                    rank,
-                    self._input_addresses[rank],
-                    self._output_address,
-                ),
-                name=f"diffusion-rank{rank}",
-                daemon=True,
-            )
-            process.start()
-            self.processes.append(process)
+        # A worker configures its atom logger as it imports atom.utils, before
+        # its entrypoint runs: the level is in its environment from the start.
+        # It also opens the GPU through AITER/HIP as it starts, so it gets the
+        # model runner workers' GPU environment.
+        worker_env = gpu_worker_env()
+        log_level = self.config.log_level
+        if log_level is not None:
+            worker_env["ATOM_LOG_LEVEL"] = log_level
+        with scoped_env(**worker_env):
+            for rank in range(self.config.num_gpus):
+                process = context.Process(
+                    target=DiffusionEngineCore.run_worker,
+                    args=(
+                        self.config,
+                        rank,
+                        self._input_addresses[rank],
+                        self._output_address,
+                        master_addr,
+                        master_port,
+                    ),
+                    name=f"diffusion-rank{rank}",
+                    daemon=True,
+                )
+                process.start()
+                self.processes.append(process)
 
         self._output_thread.start()
         self._await_ready()
@@ -118,15 +126,17 @@ class DiffusionCoreManager:
         deadline = time.monotonic() + self.ready_timeout_s
         while pending:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"ranks {sorted(pending)} did not become ready within "
-                    f"{self.ready_timeout_s:.0f}s"
-                )
+            # Past the deadline the get no longer waits, but an output already
+            # queued is still taken; only an empty queue is a timeout.
             try:
-                output = self.outputs.get(timeout=min(remaining, 5.0))
+                output = self.outputs.get(timeout=max(0.0, min(remaining, 5.0)))
             except queue.Empty:
                 self._assert_workers_alive()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"ranks {sorted(pending)} did not become ready within "
+                        f"{self.ready_timeout_s:.0f}s"
+                    ) from None
                 continue
             if output.type is OutputType.READY:
                 pending.discard(output.rank)

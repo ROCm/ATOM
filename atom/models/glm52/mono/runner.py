@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """The runner: owns the per-(layer, width) GLM-5.2 mono kernel builds and runs
 the forward pass over the layers mono owns.
@@ -51,7 +52,8 @@ from atom.models.glm52.mono.weights import (
     bf16_vector,
     layer_weights,
 )
-from atom.mono.runtime.compile import kernel_names
+from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.code_objects import compile_gated, kernel_names
 from atom.mono.runtime.consensus import MonoUnsupported, tp_uniform_local_validation
 from atom.mono.weights.layer import LayerWeights
 from atom.utils import envs
@@ -125,6 +127,7 @@ class _GlmLayerOp:
             # no ``rope_dtype`` argument, so only this site sets it.
             rope_dtype="bf16",
         )
+        _gate(self.op)
 
     def close(self) -> None:
         self.op.close()
@@ -228,9 +231,23 @@ class _GlmFusedLayerOp:
             native_fp4_mfma=True,
             indexer_cp=indexer_cp,
         )
+        _gate(self.op)
 
     def close(self) -> None:
         self.op.close()
+
+
+def _gate(op) -> None:
+    """``op``'s launcher compiled without a launch and held to the mono build
+    gate (``code_objects.compile_gated``: no scratch) before its first use; a
+    failure closes ``op`` and
+    raises: the width's build failing, refused TP-uniformly by
+    ``Glm52MonoRunner._build``."""
+    try:
+        compile_gated(op.launch, KernelAbi.of_launcher(op.launch))
+    except Exception:
+        op.close()
+        raise
 
 
 def _publish_selected_indices(

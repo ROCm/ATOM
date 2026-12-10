@@ -7,9 +7,9 @@ launch after the first traces nothing. With FlyDSL 0.5.0 a direct call of a
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("flydsl")
-pytest.importorskip("aiter")
+require_gpu_stack("flydsl")
 
 from flydsl.compiler.kernel_function import KernelFunction
 

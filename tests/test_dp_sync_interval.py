@@ -4,16 +4,25 @@
 The transport and model forward are faked; the loop, interval check, state
 reduction and sync gate are the repository's code. This covers control-flow
 agreement without importing the GPU engine or replacing the loop with a model.
+So are the rounds of an engine held for a utility command whose runners work
+with the other engines' (`EngineUtilityHandler._together_on_every_rank`).
 """
 
 import ast
+import queue
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.dp_sync_gate import MAX_DP_SYNC_INTERVAL, DPSyncGate
+from atom.model_engine.engine_utility import (
+    WEIGHTS_IN_USE_CMD,
+    WEIGHTS_STOPPED_CMD,
+    EngineUtilityHandler,
+)
 
 SOURCE = Path(__file__).resolve().parents[1] / "atom/model_engine/engine_core.py"
 
@@ -38,12 +47,14 @@ class _Tensor:
 
 
 class _Group:
-    def __init__(self, size):
+    def __init__(self, size, same_round=True):
         self.barrier = threading.Barrier(size, timeout=5)
         self.values = [None] * size
+        # False: an engine's held rounds pair with any round of its peers.
+        self.same_round = same_round
 
     def exchange(self, rank, kind, tick, values):
-        self.values[rank] = (kind, tick, list(values))
+        self.values[rank] = (kind, self.same_round and tick, list(values))
         self.barrier.wait()
         entries = list(self.values)
         self.barrier.wait()
@@ -51,13 +62,15 @@ class _Group:
         return [max(column) for column in zip(*(x[2] for x in entries))]
 
 
-def _loop_methods(scope):
+UTILITY_SOURCE = SOURCE.with_name("engine_utility.py")
+
+
+def _class_methods(scope, class_name, names, source=SOURCE):
     cls = next(
         node
-        for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.ClassDef) and node.name == "DPEngineCoreProc"
+        for node in ast.parse(source.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
     )
-    names = {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state"}
     methods = [
         node
         for node in cls.body
@@ -69,9 +82,48 @@ def _loop_methods(scope):
     return {name: scope[name] for name in names}
 
 
-def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
-    """A command enters on its specified round and is consumed on a sync round."""
-    group = _Group(len(intervals))
+def _loop_methods(scope):
+    return _class_methods(
+        scope,
+        "DPEngineCoreProc",
+        {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state", "hold_round"},
+    )
+
+
+class _Scheduler(SimpleNamespace):
+    """Records what the drain handler does to ``admission_closed`` (``admission_log``)."""
+
+    @property
+    def admission_closed(self):
+        return self.__dict__.get("_closed", False)
+
+    @admission_closed.setter
+    def admission_closed(self, closed):
+        self.__dict__["_closed"] = closed
+        self.admission_log.append("close" if closed else "open")
+
+
+def _drain_handler(scope):
+    """The repository's own handlers of ``pause_generation`` (``mode="drain"``) and ``resume_generation``."""
+    scope.update(
+        PAUSE_GENERATION_CMD="pause_generation",
+        RESUME_GENERATION_CMD="resume_generation",
+    )
+    return _class_methods(
+        scope,
+        "EngineUtilityHandler",
+        {"_handle_pause_generation", "_handle_resume_generation"},
+        UTILITY_SOURCE,
+    )
+
+
+def _run(
+    intervals, work, commands=None, shutdown_at=32, startup_error=None, same_round=True
+):
+    """A command enters on its specified round and is consumed on a sync round: ``(attr, value)`` sets an
+    attribute of the engine, a callable is run with the engine (a command that reaches the real handlers).
+    """
+    group = _Group(len(intervals), same_round)
     engines, failures = [], []
     commands = commands or {}
     for rank, interval in enumerate(intervals):
@@ -87,6 +139,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,
             _generation_paused=False,
+            admission=[],
             label=f"rank-{rank}",
             dp_group=group,
             utility_queue=None,
@@ -126,9 +179,27 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
                 info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
             ),
             "tracing": SimpleNamespace(shutdown=lambda: None),
+            # `EngineCore.hold_round` is a sleep: an event here.
+            "super": lambda e=engine: SimpleNamespace(
+                hold_round=lambda: e.events.append(("held", e.tick))
+            ),
         }
-        for name, method in _loop_methods(scope).items():
+        for name, method in {**_loop_methods(scope), **_drain_handler(scope)}.items():
             setattr(engine, name, method.__get__(engine))
+        # what the manager sends this rank: ``pause_generation(mode="drain")`` / ``resume_generation``
+        engine.resume_generation = lambda e=engine: setattr(
+            e, "_generation_paused", False
+        )
+        engine.drain = lambda action, e=engine: (
+            e._handle_pause_generation({"mode": "drain"})
+            if action == "close"
+            else e._handle_resume_generation({"mode": "drain"})
+        )
+        engine.output_queue = SimpleNamespace(put_nowait=lambda reply: None)
+        engine.engine = engine
+        engine._is_engine_held = lambda e=engine: bool(
+            e._is_rl_weights_offloaded or e._weight_sync_fenced or e._generation_paused
+        )
 
         def pull(e=engine):
             if (e.rank, e.tick) in commands:
@@ -136,8 +207,11 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             return e.tick >= shutdown_at
 
         def process_queue(_queue, _engine, e=engine):
-            for attr, value in e.pending:
-                setattr(e, attr, value)
+            for command in e.pending:
+                if callable(command):
+                    command(e)
+                else:
+                    setattr(e, *command)
                 e.events.append(("utility", e.tick + 1))
             e.pending.clear()
 
@@ -163,7 +237,8 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         engine.utility_handler = SimpleNamespace(
             process_queue=process_queue, push_metrics=lambda: None
         )
-        engine.scheduler = SimpleNamespace(
+        engine.scheduler = _Scheduler(
+            admission_log=engine.admission,
             heartbeat_throughput=lambda now, e=engine: setattr(e, "tick", e.tick + 1),
             is_finished=lambda e=engine: not work(e.rank, e.tick),
             has_running_decode=lambda: False,
@@ -247,6 +322,96 @@ def test_one_rank_hold_releases_and_rearms_on_a_sync_round(attribute):
         assert 13 in steps and 21 in syncs
 
 
+def _weights_command(cmd, args, runners, replies):
+    """`cmd` as its real handler runs it on an engine of the loop. What the
+    runners of every engine do together is one exchange of `runners`."""
+    working = []  # the threads of that exchange
+
+    def run(engine):
+        def utility_rpc(method, payload, timeout):
+            if method != "await_forwards":
+                working.append(threading.current_thread())
+                runners.exchange(engine.rank, method, 0, [1])
+            return [RpcResult(payload.request_id, 0)]
+
+        handler = EngineUtilityHandler(
+            SimpleNamespace(utility_rpc=utility_rpc), queue.Queue(), label=engine.label
+        )
+        handler.engine = engine
+        engine.pause_generation = lambda deadline: setattr(
+            engine, "_generation_paused", True
+        )
+        engine.resume_generation = lambda: setattr(engine, "_generation_paused", False)
+        replies.append(handler._execute_utility_command(cmd, args))
+        # Its peer holds rounds until its own thread has ended, however long
+        # that takes, and each is a round of this engine's: with the thread
+        # gone first, at most one, so the rounds the test names stay in order.
+        for thread in working:
+            thread.join()
+
+    return run
+
+
+def _step_runs(engine):
+    """How many paired steps ran between the state syncs after the last command."""
+    last = max(i for i, (kind, _) in enumerate(engine.events) if kind == "utility")
+    runs = [0]
+    for kind, _ in engine.events[last + 1 :]:
+        if kind == "state":
+            runs.append(0)
+        elif kind in ("forward", "dummy"):
+            runs[-1] += 1
+    return [n for n in runs if n]
+
+
+@pytest.mark.parametrize("interval", [1, 2, 8])
+@pytest.mark.parametrize(
+    "cmd, args",
+    [
+        (WEIGHTS_STOPPED_CMD, {"undo": True}),
+        (WEIGHTS_IN_USE_CMD, {"changed": True}),
+    ],
+)
+def test_one_engine_starts_what_the_runners_do_together_a_round_later(
+    interval, cmd, args
+):
+    # A weight cache daemon's restore (the runners undo what they did to the
+    # weights) and the resume after its load (they start again from them).
+    # The engine that reads the command first holds rounds, whose state syncs
+    # are what let its peer get to the command a round later.
+    runners, replies = _Group(2), []
+    together = _weights_command(cmd, args, runners, replies)
+    at = -(-5 // interval) * interval  # the first sync round after round 4
+    if cmd == WEIGHTS_STOPPED_CMD:
+        commands = {(0, 4): together, (1, at): together}
+        commands.update({(r, 20): ("_generation_paused", False) for r in (0, 1)})
+    else:
+        commands = {(r, 4): ("_generation_paused", True) for r in (0, 1)}
+        at += 4  # held from that sync round on, so every round syncs
+        commands.update({(0, at - 1): together, (1, at): together})
+
+    engines, failures = _run(
+        [interval] * 2,
+        lambda r, t: r == 0 and t < 40,
+        commands,
+        shutdown_at=60,
+        same_round=False,
+    )
+
+    assert not failures
+    # No collective waited for a peer that never came.
+    assert not any(e._shutting_down for e in engines)
+    assert len(replies) == 2 and not any("error" in reply for reply in replies)
+    first, later = engines
+    assert ("held", at - 1) in first.events
+    seen = later.events.index
+    assert seen(("state", at)) < seen(("utility", at + 1))
+    # Resumed, both skip the same rounds' syncs again.
+    runs = _step_runs(first)
+    assert runs == _step_runs(later)
+    assert len(runs) >= 2 and set(runs) == {interval}
+
+
 @pytest.mark.parametrize("intervals", [[1, 8], [2, 8, 16, 2]])
 def test_mismatched_intervals_fail_on_all_ranks_before_state_or_forward(intervals):
     engines, failures = _run(intervals, lambda r, t: True)
@@ -299,3 +464,54 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
     assert all(
         kind not in ("bounds", "forward") for e in engines for kind, _ in e.events
     )
+
+
+@pytest.mark.parametrize("interval", [1, 8])
+def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
+    interval,
+):
+    """A drain that reaches every rank through the loop's command gate (the repository's own drain handler and
+    drain reply run on each rank) closes the scheduler's admission and holds no engine, so the loop is the one it
+    always was: a rank that drained early (its ``is_finished`` is what the manager's poll reads) takes dummy steps
+    while a peer still finishes, every rank steps in lockstep until the last one is done, and the end of the scope
+    reopens admission."""
+    busy_until = (10, 3, 0, 0)
+    drained_at = {}
+    probes = {}
+
+    def work(rank, tick):
+        busy = tick < busy_until[rank]
+        if not busy:
+            drained_at.setdefault(rank, tick)
+        return busy
+
+    def close(e):
+        probes[e.rank] = (e.tick, e.drain("close")["drained"])
+
+    def reopen(e):
+        e.drain("open")
+
+    commands = {}
+    for rank in range(4):
+        commands[rank, 1] = close
+        commands[rank, 12] = reopen
+    engines, failures = _run([interval] * 4, work, commands)
+
+    assert not failures
+    assert all(
+        e.admission == ["close", "open"] for e in engines
+    ), "closed, then reopened"
+    assert all(
+        sum(kind == "utility" for kind, _ in e.events) == 2 for e in engines
+    ), "both commands went through the gate"
+    assert all(
+        drained == (tick >= busy_until[rank])
+        for rank, (tick, drained) in probes.items()
+    ), probes
+    assert [drained_at[r] for r in range(4)] == [10, 3, 0, 0]
+    steps = [
+        [t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines
+    ]
+    assert all(x == steps[0] for x in steps) and len(steps[0]) >= 10
+    assert any(kind == "dummy" for kind, _ in engines[1].events)
+    assert not any(e._generation_paused for e in engines), "no rank was held"

@@ -410,8 +410,8 @@ class MultiConnector(KVConnectorBase):
 
         `ModelRunner.exit()` resolves `getattr(connector, "close", None)` on the
         composite under `multi`; without this forwarder it returns None and no
-        sub is joined -- the offload sub's non-daemon `lmc-state-store` /
-        `lmc-state-load` / `offload-save` threads keep copying out of the KV pool
+        sub is joined -- the offload sub's non-daemon `state-store` /
+        `state-load` / `offload-save` threads keep copying out of the KV pool
         that `destroy_dist_env()` is about to release. Guard per sub (`getattr`):
         a producer sub such as moriio need not implement `close`.
         """
@@ -674,6 +674,9 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             and all(c.is_offload for c in self._connectors[1:])
         )
 
+    def supplies_state(self, seq) -> bool:
+        return any(c.supplies_state(seq) for c in self._connectors)
+
     def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
         winner = self._load_winner.get(seq.id)
         if winner is None:
@@ -707,6 +710,14 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def build_connector_meta(self) -> MultiConnectorMetadata:
         return MultiConnectorMetadata(
             metas=[c.build_connector_meta() for c in self._connectors]
+        )
+
+    def build_load_meta(self) -> MultiConnectorMetadata:
+        """The offload tier's queued loads alone (its `build_load_meta`); the
+        other subs build with the step's own metadata."""
+        tier = self._prefetch_tier()
+        return MultiConnectorMetadata(
+            metas=[c.build_load_meta() if c is tier else None for c in self._connectors]
         )
 
     def update_state_after_alloc(self, seq: Any) -> None:

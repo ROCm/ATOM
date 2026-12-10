@@ -9,6 +9,7 @@ import pytest
 # All ATOM_* env vars that could affect default-value tests
 _ATOM_ENV_VARS = [
     "ATOM_ENABLE_OTEL_TRACE",
+    "ATOM_PREFILL_INITIAL_RAMP",
     "ATOM_TRACE_VERSION",
     "ATOM_DP_RANK",
     "ATOM_DP_RANK_LOCAL",
@@ -97,6 +98,17 @@ def test_dp_sync_interval_env(monkeypatch, raw, expected):
 
 class TestEnvsDefaults:
     """Test default values when env vars are NOT set."""
+
+    def test_initial_ramp_default(self):
+        assert _get_envs().ATOM_PREFILL_INITIAL_RAMP is False
+
+    @pytest.mark.parametrize(
+        "value,expected",
+        [("1", True), ("true", True), ("TRUE", True), ("0", False), ("false", False)],
+    )
+    def test_initial_ramp_boolean(self, monkeypatch, value, expected):
+        monkeypatch.setenv("ATOM_PREFILL_INITIAL_RAMP", value)
+        assert _get_envs().ATOM_PREFILL_INITIAL_RAMP is expected
 
     def test_dp_rank_default(self):
         assert _get_envs().ATOM_DP_RANK == 0
@@ -392,6 +404,12 @@ class TestEnvsOverrides:
         monkeypatch.setenv("ATOM_OFFLOAD_LOAD_WAIT_HOLD", value)
         assert _get_envs().ATOM_OFFLOAD_LOAD_WAIT_HOLD is False
 
+    def test_offload_midforward_load_default_off(self, monkeypatch):
+        monkeypatch.delenv("ATOM_OFFLOAD_MIDFORWARD_LOAD", raising=False)
+        assert _get_envs().ATOM_OFFLOAD_MIDFORWARD_LOAD is False
+        monkeypatch.setenv("ATOM_OFFLOAD_MIDFORWARD_LOAD", "1")
+        assert _get_envs().ATOM_OFFLOAD_MIDFORWARD_LOAD is True
+
     def test_use_flydsl_gather_kv_b_proj_only_one_enables(self, monkeypatch):
         monkeypatch.setenv("ATOM_USE_FLYDSL_GATHER_KV_B_PROJ", "true")
         assert _get_envs().ATOM_USE_FLYDSL_GATHER_KV_B_PROJ is False
@@ -460,6 +478,7 @@ def test_offload_env_vars_are_documented():
         ("OFFLOAD_COPY_WORKERS", 1),
         ("OFFLOAD_LOAD_WORKERS", 1),
         ("OFFLOAD_MIN_SAVE_TOKENS", 8192),
+        ("OFFLOAD_MAX_FAILED_SAVE_RETRIES", 3),
     ],
 )
 def test_empty_offload_knob_reads_as_its_default(monkeypatch, name, default):

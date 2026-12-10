@@ -488,6 +488,11 @@ def quantize_input(
     if scaling_type == "none":
         return None
 
+    if is_weight and manager is not None and tensor_id is not None:
+        cached = manager.get_fp8_param_cached(tensor_id, x_2d)
+        if cached is not None:
+            return cached
+
     # Fast path: per-tensor quant without manager — skip try_backends overhead.
     # E5M2 stays on the AITER fallback: hipBLASLt's per-tensor GEMM rejects it.
     # E4M3 must not use AITER's dynamic quant: a zero tensor becomes NaN.

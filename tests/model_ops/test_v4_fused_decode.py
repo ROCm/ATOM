@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Single-pass V4 decode: ragged CSR, attention sinks and live graph inputs."""
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton")
-pytest.importorskip("aiter")
+require_gpu_stack("triton", "aiter")
 
 from atom.model_ops.v4_kernels import paged_decode
 from atom.model_ops.v4_kernels.paged_decode import (

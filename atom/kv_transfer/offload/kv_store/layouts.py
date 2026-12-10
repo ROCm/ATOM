@@ -27,6 +27,9 @@ DENSE_CODEC_ID = "dense-opaque-block-v1"
 # V4.1 stores PAGE regions only; request state is rebuilt by replay, so its
 # objects must not share a namespace with dense or M3 bytes.
 REPLAY_PAGE_CODEC_ID = "v41-replay-page-v1"
+# Kimi-K3: dense KV chunks (MLA rows, K3.1's DSA index) plus KDA checkpoint
+# images (`mooncake_store.state_tier`), so its KV is never read without its state.
+KIMI_K3_CODEC_ID = "kimi-k3-dense-state-v1"
 
 CodecBuilder = Callable[[Any, Any, int | None, bool], Any]
 
@@ -35,19 +38,23 @@ CodecBuilder = Callable[[Any, Any, int | None, bool], Any]
 class StoreLayout:
     """One layout a KV store offload moves."""
 
-    codec_id: Callable[[], str]
+    codec_id: Callable[[Any], str]
     build: CodecBuilder
 
 
-def _dense_codec_id() -> str:
+def _dense_codec_id(_config: Any) -> str:
     return DENSE_CODEC_ID
 
 
-def _m3_codec_id() -> str:
+def _m3_codec_id(config: Any) -> str:
+    from atom.model_engine.per_request_state import holds_per_request_state
+
+    if holds_per_request_state(config):
+        return m3_codec.M3_STATE_CODEC_ID
     return m3_codec.M3_CODEC_ID
 
 
-def _replay_codec_id() -> str:
+def _replay_codec_id(_config: Any) -> str:
     return REPLAY_PAGE_CODEC_ID
 
 
@@ -70,7 +77,10 @@ def _build_m3(
     num_blocks: int | None,
     _permit_per_request_state: bool,
 ) -> Any:
-    # Complete PAGE regions, the NSA index cache included.
+    # Complete PAGE regions, the NSA index cache included. A draft window kept
+    # as state rides the slots, which a state tier moves (`store_state_tier`).
+    if transfer_tensors is not None:
+        transfer_tensors = transfer_tensors.without_slots()
     return pure_page_codec(transfer_tensors, num_blocks)
 
 
@@ -88,8 +98,14 @@ def _build_replay_pages(
     return pure_page_codec(transfer_tensors.without_slots(), num_blocks)
 
 
+def _kimi_k3_codec_id(_config: Any) -> str:
+    return KIMI_K3_CODEC_ID
+
+
 STORE_LAYOUTS: dict[str, StoreLayout] = {
     "dense": StoreLayout(_dense_codec_id, _build_dense),
+    # The dense codec skips the KDA slots the K3 worker's state tier moves.
+    "kimi_k3": StoreLayout(_kimi_k3_codec_id, _build_dense),
     "m3": StoreLayout(_m3_codec_id, _build_m3),
     "dsv41": StoreLayout(_replay_codec_id, _build_replay_pages),
 }
@@ -115,7 +131,7 @@ class StoreLayouts:
 
     def codec_id(self, config: Any) -> str:
         """The codec version folded into this server's store namespace."""
-        return self.require(offcfg.select_offload_layout(config)).codec_id()
+        return self.require(offcfg.select_offload_layout(config)).codec_id(config)
 
     def build_codec(
         self,
@@ -138,6 +154,7 @@ class StoreLayouts:
 
 __all__ = [
     "DENSE_CODEC_ID",
+    "KIMI_K3_CODEC_ID",
     "REPLAY_PAGE_CODEC_ID",
     "STORE_LAYOUTS",
     "StoreLayout",

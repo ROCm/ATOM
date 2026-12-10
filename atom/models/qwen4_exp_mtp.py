@@ -3,8 +3,6 @@
 """Qwen3.8-Flash-Next's shared-projection, multi-stream MTP drafter."""
 
 import copy
-import json
-import os
 
 import torch
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
@@ -12,7 +10,7 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from torch import nn
 
 from atom.config import Config
-from atom.model_loader.weight_utils import local_model_dir
+from atom.model_loader.weight_utils import safetensors_weight_map
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
 from atom.model_ops.linear import ReplicatedLinear
 from atom.model_ops.qwen4_exp.hyperconnection import (
@@ -35,13 +33,15 @@ def _mtp_weights_quantized(model: str) -> bool:
     Quark exports list excluded modules one by one and can miss some: the
     Qwen3.8-Flash-Next Quark MXFP4 checkpoint stores the whole MTP head in BF16
     but leaves ``mtp.fc_embedding`` and ``mtp.layers.0.mlp.experts`` off its
-    exclude list. Without a readable index the configured policy is kept.
+    exclude list. The names are the shard index's, else the shard headers'
+    (`safetensors_weight_map`); when neither is readable the configured policy
+    is kept.
     """
-    index = os.path.join(local_model_dir(model), "model.safetensors.index.json")
     try:
-        with open(index) as f:
-            names = json.load(f)["weight_map"]
-    except (OSError, ValueError, KeyError):
+        names = safetensors_weight_map(model)
+    # No checkpoint or an unreadable file (`OSError`); a corrupt index or shard
+    # header (`ValueError`); an index without ``weight_map`` or not an object.
+    except (OSError, ValueError, KeyError, TypeError):
         return True
     mtp = [n for n in names if n.startswith("mtp.")]
     return not mtp or any("_scale" in n.rsplit(".", 1)[-1] for n in mtp)

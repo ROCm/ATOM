@@ -133,6 +133,18 @@ jobs:
       has_cells: ${{ steps.build.outputs.has_cells }}
       checkout_sha: ${{ steps.revision.outputs.sha }}
     steps:
+      - name: Authorize manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
+            --jq '.user.permissions.admin or .user.permissions.maintain')"
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
+            exit 1
+          fi
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.atom_commit || github.sha }}
@@ -191,9 +203,9 @@ jobs:
     concurrency:
       group: gh-pages-deploy
       cancel-in-progress: false
-    if: always()
+    if: always() && needs.build-matrix.result == 'success'
     name: Summarize benchmark result
-    needs: [benchmark]
+    needs: [build-matrix, benchmark]
     runs-on: ubuntu-latest
     env:
       # Per-step rather than a job-level `if`: the summary steps in this job
@@ -611,12 +623,13 @@ jobs:
   profiler-analysis:
     if: >-
       always()
+      && needs.build-matrix.result == 'success'
       && (needs.collect-regression-traces.result != 'cancelled'
           && needs.collect-regression-traces.result != 'skipped'
           || inputs.enable_profiler == true
           || needs.summarize-benchmark-result.outputs.has_regression == 'true')
     name: Profiler trace analysis
-    needs: [benchmark, summarize-benchmark-result, generate-regression-matrix, regression-rerun, collect-regression-traces]
+    needs: [build-matrix, benchmark, summarize-benchmark-result, generate-regression-matrix, regression-rerun, collect-regression-traces]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout ATOM repo

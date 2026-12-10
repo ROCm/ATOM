@@ -15,9 +15,9 @@ requests the hold would delay, not from a constant. All of it is an engine
 step hook: the engine and the scheduler carry none of its state.
 """
 
-import pickle
+import heapq
+import itertools
 import queue
-import socket
 import sys
 import threading
 import time
@@ -27,6 +27,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import zmq
 from test_mooncake_store_offload import (  # noqa: F401 (fixtures)
     aiter_arch,
     cluster,
@@ -36,6 +37,7 @@ from test_scheduler_early_load import _free, _make
 
 from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.offload import load_wait
+from atom.kv_transfer.offload._offload_common import LoadExecutor, OffloadWorkerMixin
 from atom.model_engine.sequence import SequenceStatus
 
 WAITING_LOAD = SequenceStatus.WAITING_FOR_REMOTE_KVS
@@ -60,6 +62,87 @@ def engine_core(monkeypatch):
     return module
 
 
+class _SimTime:
+    """Simulated time for the hook and the engine step.
+
+    The clock moves only when something waits: an event's timed wait, a
+    forward, a pause between steps. A timed action (a load landing, an answer
+    arriving) runs on the waiting thread when the clock reaches it, so a hold,
+    its bound and what lands within it are decided by the test, never by how
+    a loaded runner schedules threads.
+    """
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self._actions: list = []  # (at, order, fn, args)
+        self._order = itertools.count()
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def after(self, delay: float, fn, *args) -> None:
+        heapq.heappush(self._actions, (self.now + delay, next(self._order), fn, args))
+
+    def run_next(self, until: float) -> bool:
+        """Run the first action due by `until`; False when there is none."""
+        if not self._actions or self._actions[0][0] > until:
+            return False
+        at, _, fn, args = heapq.heappop(self._actions)
+        self.now = max(self.now, at)
+        fn(*args)
+        return True
+
+    def advance(self, seconds: float) -> None:
+        until = self.now + seconds
+        while self.run_next(until):
+            pass
+        self.now = until
+
+    def cancel_all(self) -> None:
+        self._actions.clear()
+
+    def event(self) -> "_SimEvent":
+        return _SimEvent(self)
+
+
+class _SimEvent:
+    """`threading.Event` on simulated time: a timed wait runs the actions due
+    before its timeout until one sets the event."""
+
+    def __init__(self, sim: _SimTime) -> None:
+        self._sim = sim
+        self._flag = False
+
+    def set(self) -> None:
+        self._flag = True
+
+    def clear(self) -> None:
+        self._flag = False
+
+    def is_set(self) -> bool:
+        return self._flag
+
+    def wait(self, timeout: float | None = None) -> bool:
+        assert timeout is not None, "an untimed wait never returns on simulated time"
+        until = self._sim.now + max(0.0, timeout)
+        while not self._flag:
+            if not self._sim.run_next(until):
+                self._sim.now = max(self._sim.now, until)
+                break
+        return self._flag
+
+
+@pytest.fixture
+def sim(monkeypatch, engine_core):
+    """The load wait's and the engine step's clock, simulated."""
+    clock = _SimTime()
+    sim_time = SimpleNamespace(monotonic=clock.monotonic)
+    monkeypatch.setattr(load_wait, "time", sim_time)
+    monkeypatch.setattr(engine_core, "time", sim_time)
+    yield clock
+    clock.cancel_all()
+
+
 def _fire(monkeypatch, seq_factory, n=1):
     """A scheduler that admits every tick (no prefill delayer)."""
     sched, delayer, seqs = _make(monkeypatch, seq_factory, n=n)
@@ -74,26 +157,30 @@ def _fire(monkeypatch, seq_factory, n=1):
 class _Mgr:
     """Runner-manager double.
 
-    A shipped load lands on a timer thread after its delay (None: only with a
+    A shipped load lands `delay` simulated seconds later (None: only with a
     forward) and rings the doorbell, as `LoadExecutor` does (the marker's
     arrival rings the engine's doorbell, which sets its KV progress event). A
     completion answer is a snapshot taken when it is requested, as a worker
     answers the query when it reaches it, and arrives at once (setting the
     engine's KV progress event); `collect` closes the outstanding one and
     requests the next (`AsyncIOProcManager.call_func_with_aggregation`'s
-    pipelining). A forward lands whatever is still in flight by its end.
+    pipelining). A forward takes `forward_s` and lands whatever is still in
+    flight by its end.
     """
 
-    def __init__(self, sched, progress_event, delay=0.0, fail=False, forward_s=0.0):
+    def __init__(
+        self, sched, progress_event, sim, delay=0.0, fail=False, forward_s=0.0
+    ):
         self.sched = sched
         self.progress_event = progress_event
+        self.sim = sim
         self.delay = delay  # seconds, None, or {seq id: seconds | None}
         self.fail = fail
         self.forward_s = forward_s
         self.lock = threading.Lock()
         self.shipped, self.inflight, self.landed = set(), set(), set()
         self.pending = None  # (requested at, snapshot)
-        self.calls, self.forwards, self.timers = [], [], []
+        self.calls, self.forwards = [], []
 
     def _delay(self, seq_id):
         return self.delay.get(seq_id) if isinstance(self.delay, dict) else self.delay
@@ -119,13 +206,10 @@ class _Mgr:
                 if delay == 0:
                     self.land(seq.id)
                 elif delay is not None:
-                    timer = threading.Timer(delay, self.land, (seq.id,))
-                    timer.start()
-                    self.timers.append(timer)
+                    self.sim.after(delay, self.land, seq.id)
             return None
         if name == "forward":
-            if self.forward_s:
-                time.sleep(self.forward_s)
+            self.sim.advance(self.forward_s)
             self.forwards.append(list(args[0].req_ids))
             for seq_id in list(self.inflight):
                 self.land(seq_id)
@@ -136,7 +220,7 @@ class _Mgr:
         with self.lock:
             snapshot = set(self.landed)
             self.landed -= snapshot
-        self.pending = (time.monotonic(), snapshot)
+        self.pending = (self.sim.now, snapshot)
         self.progress_event.set()  # the answer arrives
 
     def collect(self):
@@ -158,17 +242,13 @@ class _Mgr:
         self._request()
         return snapshot
 
-    def stop(self):
-        for timer in self.timers:
-            timer.cancel()
 
-
-def _engine(module, sched, *, on=True, hold=True, tick_s=1.0, dp=1, **mgr_kwargs):
+def _engine(module, sched, sim, *, on=True, hold=True, tick_s=1.0, dp=1, **mgr_kwargs):
     """An engine double running the real step (`_process_engine_step_inner`)
-    with the real hook (`OffloadLoadWait`) as its only step hook; `on=False`:
-    no hook, as with `ATOM_OFFLOAD_LOAD_EVENT_WAIT=0`."""
-    event = threading.Event()
-    mgr = _Mgr(sched, event, **mgr_kwargs)
+    with the real hook (`OffloadLoadWait`) as its only step hook, on simulated
+    time; `on=False`: no hook, as with `ATOM_OFFLOAD_LOAD_EVENT_WAIT=0`."""
+    event = sim.event()
+    mgr = _Mgr(sched, event, sim, **mgr_kwargs)
     engine = SimpleNamespace(
         scheduler=sched,
         kv_transfer_enabled=True,
@@ -214,14 +294,14 @@ def _steps_until_prefill(module, engine, mgr, seq, limit=6):
 
 
 def test_load_that_already_landed_prefills_in_this_step_without_waiting(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, delay=0)  # lands as it ships
+    engine, mgr = _engine(engine_core, sched, sim, delay=0)  # lands as it ships
 
-    t0 = time.monotonic()
+    t0 = sim.now
     assert _steps_until_prefill(engine_core, engine, mgr, seq) == 1
-    assert time.monotonic() - t0 < 0.5
+    assert sim.now == t0  # no wait
     stats = _stats(engine)
     assert (stats.steps, stats.loads, stats.waits, stats.landed) == (1, 1, 1, 1)
     assert stats.timed_out == 0 and stats.wakes == 1
@@ -230,18 +310,18 @@ def test_load_that_already_landed_prefills_in_this_step_without_waiting(
 
 
 def test_hold_ends_on_the_doorbell_not_at_its_bound(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
     # Bound 2 s (one tick, nothing else to delay); the load lands at 50 ms.
-    engine, mgr = _engine(engine_core, sched, tick_s=2.0, delay=0.05)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=2.0, delay=0.05)
 
-    t0 = time.monotonic()
+    t0 = sim.now
     _step(engine_core, engine)
-    elapsed = time.monotonic() - t0
+    elapsed = sim.now - t0
 
     assert mgr.forwards == [[seq.id]]  # this step's forward
-    assert 0.05 <= elapsed < 1.0
+    assert elapsed == pytest.approx(0.05)  # held until the load landed
     # Shipped first; no poll before the doorbell rang (no sleep-polling).
     assert mgr.calls[0] == "process_kvconnector_output"
     held = mgr.calls[: mgr.calls.index("forward")]
@@ -261,15 +341,13 @@ class _LateReplyMgr(_Mgr):
         self.ready_at = 0.0
 
     def _request(self):
-        self.pending = (time.monotonic(), set())
-        self.ready_at = time.monotonic() + self.reply_s
-        timer = threading.Timer(self.reply_s, self.progress_event.set)
-        timer.start()
-        self.timers.append(timer)
+        self.pending = (self.sim.now, set())
+        self.ready_at = self.sim.now + self.reply_s
+        self.sim.after(self.reply_s, self.progress_event.set)
 
     def collect(self):
         if self.pending is not None:
-            if time.monotonic() < self.ready_at:
+            if self.sim.now < self.ready_at:
                 self.calls.append("poll")
                 return None
             with self.lock:
@@ -280,48 +358,45 @@ class _LateReplyMgr(_Mgr):
 
 
 def test_an_older_answer_that_lands_every_load_ends_the_hold_at_once(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     """A query requested before the ring can already finish every started
     load. The hold re-checks the loads after applying it instead of waiting
     one more query round trip (here 0.5 s) for an answer requested after the
     ring."""
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, _ = _engine(engine_core, sched, tick_s=2.0, delay=0)
-    mgr = _LateReplyMgr(sched, engine._wake_event, delay=0, reply_s=0.5)
+    engine, _ = _engine(engine_core, sched, sim, tick_s=2.0, delay=0)
+    mgr = _LateReplyMgr(sched, engine._wake_event, sim, delay=0, reply_s=0.5)
     engine.runner_mgr = mgr
     engine._collect_kv_transfer_progress = mgr.collect
-    try:
-        # The query left with the last forward and its answer is in, but the
-        # worker reached it only after the load below landed.
-        mgr.pending = (time.monotonic(), set())
-        mgr.ready_at = 0.0
+    # The query left with the last forward and its answer is in, but the
+    # worker reached it only after the load below landed.
+    mgr.pending = (sim.now, set())
+    mgr.ready_at = 0.0
 
-        t0 = time.monotonic()
-        _step(engine_core, engine)
-        elapsed = time.monotonic() - t0
+    t0 = sim.now
+    _step(engine_core, engine)
+    elapsed = sim.now - t0
 
-        assert mgr.forwards == [[seq.id]]  # this step's forward
-        assert elapsed < 0.25  # not the next answer's 0.5 s round trip
-        stats = _stats(engine)
-        assert (stats.waits, stats.landed, stats.timed_out) == (1, 1, 0)
-        held = mgr.calls[: mgr.calls.index("forward")]
-        assert held.count("poll") == 1  # no poll for the next answer
-    finally:
-        mgr.stop()
+    assert mgr.forwards == [[seq.id]]  # this step's forward
+    assert elapsed < mgr.reply_s  # not the next answer's 0.5 s round trip
+    stats = _stats(engine)
+    assert (stats.waits, stats.landed, stats.timed_out) == (1, 1, 0)
+    held = mgr.calls[: mgr.calls.index("forward")]
+    assert held.count("poll") == 1  # no poll for the next answer
 
 
 def test_late_load_rides_the_forward_after_the_bound(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, tick_s=0.05, delay=None)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=0.05, delay=None)
 
-    t0 = time.monotonic()
+    t0 = sim.now
     _step(engine_core, engine)
-    elapsed = time.monotonic() - t0
+    elapsed = sim.now - t0
 
-    assert 0.05 <= elapsed < 1.0  # held for the bound, one tick
+    assert elapsed == pytest.approx(0.05)  # held for the bound, one tick
     assert seq.status == WAITING_LOAD
     stats = _stats(engine)
     assert (stats.waits, stats.landed, stats.timed_out, stats.wakes) == (1, 0, 1, 0)
@@ -333,25 +408,25 @@ def test_late_load_rides_the_forward_after_the_bound(
 
 
 def test_failed_load_wakes_the_hold_and_falls_back_to_prefill(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, tick_s=2.0, delay=0.02, fail=True)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=2.0, delay=0.02, fail=True)
 
-    t0 = time.monotonic()
+    t0 = sim.now
     assert _steps_until_prefill(engine_core, engine, mgr, seq) == 1  # recomputed
-    assert time.monotonic() - t0 < 1.0
+    assert sim.now - t0 == pytest.approx(0.02)  # woken by the failure
     assert _stats(engine).landed == 1
     assert sched._num_parked_remote_kv == 0
     assert seq.id not in sched._early_load.entries
 
 
 def test_without_the_hook_the_same_load_prefills_later(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     # Off: the load lands during step 1's forward and is read only after it.
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, on=False, delay=0)
+    engine, mgr = _engine(engine_core, sched, sim, on=False, delay=0)
     assert _steps_until_prefill(engine_core, engine, mgr, seq) >= 2
     assert engine.step_hooks == ()
 
@@ -360,20 +435,17 @@ def test_without_the_hook_the_same_load_prefills_later(
 
 
 def test_hold_off_does_not_hold_for_a_load_in_flight(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, hold=False, tick_s=2.0, delay=0.3)
-    try:
-        t0 = time.monotonic()
-        _step(engine_core, engine)
-        assert time.monotonic() - t0 < 0.2  # no hold for the 300 ms load
-        assert seq.status == WAITING_LOAD
-        stats = _stats(engine)
-        assert (stats.steps, stats.loads, stats.waits, stats.skipped) == (1, 1, 0, 0)
-        assert mgr.calls[0] == "process_kvconnector_output"  # still shipped early
-    finally:
-        mgr.stop()
+    engine, mgr = _engine(engine_core, sched, sim, hold=False, tick_s=2.0, delay=0.3)
+    t0 = sim.now
+    _step(engine_core, engine)
+    assert sim.now == t0  # no hold for the 300 ms load
+    assert seq.status == WAITING_LOAD
+    stats = _stats(engine)
+    assert (stats.steps, stats.loads, stats.waits, stats.skipped) == (1, 1, 0, 0)
+    assert mgr.calls[0] == "process_kvconnector_output"  # still shipped early
 
 
 def _steps_to_prefill_with_pauses(module, engine, mgr, seq, pause_s=0.1):
@@ -383,34 +455,34 @@ def _steps_to_prefill_with_pauses(module, engine, mgr, seq, pause_s=0.1):
         _step(module, engine)
         if mgr.forwards and seq.id in mgr.forwards[-1]:
             return step
-        time.sleep(pause_s)
+        mgr.sim.advance(pause_s)
     return None
 
 
 def test_hold_off_fresh_answer_admits_a_landed_load_before_schedule(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     """The load lands between steps. The doorbell makes the next step fetch an
     answer requested after the ring before it schedules, so it prefills on
     that step; without the hook it waits for the pipelined answers."""
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, hold=False, tick_s=2.0, delay=0.03)
+    engine, mgr = _engine(engine_core, sched, sim, hold=False, tick_s=2.0, delay=0.03)
     assert _steps_to_prefill_with_pauses(engine_core, engine, mgr, seq) == 2
     stats = _stats(engine)
     assert stats.fresh == 1 and stats.waits == 0
 
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, on=False, delay=0.03)
+    engine, mgr = _engine(engine_core, sched, sim, on=False, delay=0.03)
     assert _steps_to_prefill_with_pauses(engine_core, engine, mgr, seq) >= 3
 
 
 def test_hold_off_fresh_answer_runs_while_a_decode_is_running(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     # No pre-phase load while a decode runs (page reservation), but a load that
     # landed is still read before schedule().
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, hold=False, tick_s=2.0, delay=None)
+    engine, mgr = _engine(engine_core, sched, sim, hold=False, tick_s=2.0, delay=None)
     _step(engine_core, engine)  # parks and ships the load
     assert seq.status == WAITING_LOAD
     allocs = list(sched.kv_connector.allocs)
@@ -425,14 +497,14 @@ def test_hold_off_fresh_answer_runs_while_a_decode_is_running(
     assert sched.kv_connector.allocs == allocs  # nothing allocated ahead
 
 
-def _bare_hook(tick_s, collect):
+def _bare_hook(tick_s, collect, sim):
     engine = SimpleNamespace(
         scheduler=SimpleNamespace(
             waiting=[], kv_connector=SimpleNamespace(build_connector_meta=lambda: None)
         ),
         runner_mgr=SimpleNamespace(call_func=Mock()),
         _collect_kv_transfer_progress=collect,
-        _wake_event=threading.Event(),
+        _wake_event=sim.event(),
         label="test",
     )
     hook = load_wait.OffloadLoadWait(engine, 1, hold=False)
@@ -440,36 +512,46 @@ def _bare_hook(tick_s, collect):
     return hook
 
 
-def test_fresh_answer_is_bounded_by_one_tick():
+def test_fresh_answer_is_bounded_by_one_tick(sim):
     # A query that is never answered: the step goes on after one tick.
     collect = Mock(return_value=None)
-    hook = _bare_hook(0.05, collect)
+    hook = _bare_hook(0.05, collect, sim)
     progress_doorbell.ring()
-    t0 = time.monotonic()
+    t0 = sim.now
     hook.before_schedule()
-    assert 0.05 <= time.monotonic() - t0 < 0.5
+    assert sim.now - t0 == pytest.approx(0.05)
     assert hook.state.fresh == 1 and collect.called
 
 
-def test_no_fresh_answer_without_a_ring_or_before_the_first_forward():
+def test_no_fresh_answer_without_a_ring_or_before_the_first_forward(sim):
     collect = Mock(return_value=None)
-    hook = _bare_hook(0.05, collect)
+    hook = _bare_hook(0.05, collect, sim)
     hook.before_schedule()  # nothing rang
     assert not collect.called
-    cold = _bare_hook(0.0, collect)
+    cold = _bare_hook(0.0, collect, sim)
     progress_doorbell.ring()
     cold.before_schedule()  # no forward yet: left for the next step
     assert not collect.called and cold.state.fresh == 0
 
 
-def test_load_wait_hook_follows_its_envs(monkeypatch):
-    engine = SimpleNamespace(
-        _wake_event=threading.Event(),
-        scheduler=SimpleNamespace(
-            kv_connector=SimpleNamespace(supports_early_load=True)
-        ),
+STORE = {"kv_connector": "mooncake_store", "kv_role": "offload"}
+DENSE = {"kv_connector": "lmcache_offload", "kv_role": "offload"}
+MULTI_STORE = {
+    "kv_connector": "multi",
+    "connectors": [{"kv_connector": "moriio", "kv_role": "kv_producer"}, STORE],
+}
+
+
+def _hook_config(kv_transfer_config, dp_size=4):
+    return SimpleNamespace(
+        kv_transfer_config=kv_transfer_config,
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
     )
-    config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=4))
+
+
+def test_load_wait_hook_follows_its_envs(monkeypatch):
+    engine = SimpleNamespace(_wake_event=threading.Event())
+    config = _hook_config(STORE)
     monkeypatch.delenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", raising=False)
     monkeypatch.delenv("ATOM_OFFLOAD_LOAD_WAIT_HOLD", raising=False)
     hook = load_wait.load_wait_hook(engine, config)
@@ -483,62 +565,54 @@ def test_load_wait_hook_follows_its_envs(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "connector",
+    "kv_transfer_config, has_doorbell",
     [
-        SimpleNamespace(supports_early_load=False),  # dense / DSV4 offload, P/D only
-        None,  # no connector (or a disaggregated decode engine before its scheduler)
+        (STORE, True),
+        (MULTI_STORE, True),  # the store tier beside a P/D transport
+        (DENSE, False),  # dense / DSV4 offload cannot load early
+        ({"kv_connector": "moriio", "kv_role": "kv_producer"}, False),  # P/D only
+        ({}, False),  # no connector
     ],
-    ids=["dense", "none"],
+    ids=["store", "multi-store", "dense", "pd", "none"],
 )
-def test_no_hook_without_an_offload_tier_that_loads_early(monkeypatch, connector):
-    # `LoadExecutor` rings the doorbell on every offload tier: without the gate
-    # a dense tier's ring would make each step wait for a fresh answer.
+def test_one_decision_for_the_hook_the_channel_and_the_load_pool(
+    monkeypatch, kv_transfer_config, has_doorbell
+):
+    """The engine's hook, its channel and its workers' load pools all follow
+    `progress_doorbell.enabled`, read from the config before anything is built:
+    a doorbell nobody consumes is never served, connected or rung."""
     from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
 
     monkeypatch.delenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", raising=False)
     monkeypatch.delenv("ATOM_OFFLOAD_LOAD_WAIT_HOLD", raising=False)
-    engine = SimpleNamespace(
-        _wake_event=threading.Event(),
-        scheduler=SimpleNamespace(kv_connector=connector),
-    )
-    config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=4))
-    assert load_wait.load_wait_hook(engine, config) is None
-    assert kv_transfer_step_hooks(engine, config) == ()
-    # The doorbell stays uninstalled: a ring sets no engine event.
-    progress_doorbell.ring()
-    assert not engine._wake_event.is_set()
+    engine = SimpleNamespace(_wake_event=threading.Event())
+    config = _hook_config(kv_transfer_config)
+    assert progress_doorbell.enabled(config) is has_doorbell
+    assert (load_wait.load_wait_hook(engine, config) is not None) is has_doorbell
+    if not has_doorbell:
+        assert kv_transfer_step_hooks(engine, config) == ()
+        # The doorbell stays uninstalled: a ring sets no engine event.
+        progress_doorbell.ring()
+        assert not engine._wake_event.is_set()
 
 
-def test_dense_offload_connector_gets_no_hook(monkeypatch, seq_factory):
-    # A real scheduler whose connector cannot load early: the factory leaves
-    # the engine without a step hook, so its steps are main's.
-    sched, _, _ = _make(monkeypatch, seq_factory)
-    sched.kv_connector.supports_early_load = False
-    monkeypatch.delenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", raising=False)
-    engine = SimpleNamespace(_wake_event=threading.Event(), scheduler=sched)
-    config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
-    assert load_wait.load_wait_hook(engine, config) is None
-    sched.kv_connector.supports_early_load = True
-    assert load_wait.load_wait_hook(engine, config) is not None
-
-
-def test_cold_engine_never_holds(engine_core, monkeypatch, seq_factory):
+def test_cold_engine_never_holds(engine_core, sim, monkeypatch, seq_factory):
     sched, _, _ = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, tick_s=0.0, delay=None)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=0.0, delay=None)
 
-    t0 = time.monotonic()
+    t0 = sim.now
     _step(engine_core, engine)
 
-    assert time.monotonic() - t0 < 0.5
+    assert sim.now == t0  # no wait
     stats = _stats(engine)
     assert (stats.steps, stats.skipped, stats.waits) == (1, 1, 0)
     assert mgr.calls[0] == "process_kvconnector_output"  # still shipped early
 
 
-def test_abort_while_held_releases_blocks(engine_core, monkeypatch, seq_factory):
+def test_abort_while_held_releases_blocks(engine_core, sim, monkeypatch, seq_factory):
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
     free = _free(sched)
-    engine, mgr = _engine(engine_core, sched, tick_s=0.02, delay=None)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=0.02, delay=None)
     _step(engine_core, engine)
     assert seq.status == WAITING_LOAD
 
@@ -554,27 +628,27 @@ def test_abort_while_held_releases_blocks(engine_core, monkeypatch, seq_factory)
 # -- several requests ----------------------------------------------------------
 
 
-def test_hold_waits_for_every_started_load(engine_core, monkeypatch, seq_factory):
+def test_hold_waits_for_every_started_load(engine_core, sim, monkeypatch, seq_factory):
     sched, _, (a, b) = _fire(monkeypatch, seq_factory, n=2)
-    engine, mgr = _engine(engine_core, sched, tick_s=2.0, delay=None)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=2.0, delay=None)
     mgr.delay = {a.id: 0.03, b.id: 0.08}
 
-    t0 = time.monotonic()
+    t0 = sim.now
     _step(engine_core, engine)
-    elapsed = time.monotonic() - t0
+    elapsed = sim.now - t0
 
     assert mgr.forwards == [[a.id, b.id]]  # both, in arrival order
-    assert 0.08 <= elapsed < 1.0
+    assert elapsed == pytest.approx(0.08)  # until the later one landed
     assert _stats(engine).landed == 2
     assert _stats(engine).wakes >= 1
 
 
 def test_a_load_that_misses_the_bound_does_not_hold_back_one_that_landed(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     sched, _, (a, b) = _fire(monkeypatch, seq_factory, n=2)
     # Both admittable, nothing else to delay: bound = one tick.
-    engine, mgr = _engine(engine_core, sched, tick_s=0.1, delay=None)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=0.1, delay=None)
     mgr.delay = {a.id: None, b.id: 0.02}
 
     _step(engine_core, engine)
@@ -677,39 +751,40 @@ def test_no_pre_phase_load_while_a_decode_is_running(monkeypatch, seq_factory):
     assert load_wait.prestart_tier_loads(sched) == [seq]
 
 
-def test_no_decode_prefill_only_step_holds(engine_core, monkeypatch, seq_factory):
+def test_no_decode_prefill_only_step_holds(engine_core, sim, monkeypatch, seq_factory):
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, tick_s=2.0, delay=0.03)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=2.0, delay=0.03)
     assert not sched.has_running_decode()
     _step(engine_core, engine)
     assert mgr.forwards == [[seq.id]]
     assert _stats(engine).waits == 1
 
 
-def test_forward_time_is_the_tick(engine_core, monkeypatch, seq_factory):
+def test_forward_time_is_the_tick(engine_core, sim, monkeypatch, seq_factory):
     sched, _, _ = _fire(monkeypatch, seq_factory)
-    engine, _ = _engine(engine_core, sched, tick_s=2.0, delay=0, forward_s=0.03)
+    engine, _ = _engine(engine_core, sched, sim, tick_s=2.0, delay=0, forward_s=0.03)
     _step(engine_core, engine)
-    assert 0.03 <= _stats(engine).tick_s < 0.5
+    assert _stats(engine).tick_s == pytest.approx(0.03)
 
 
-def test_dp_dummy_forward_updates_the_tick(engine_core, monkeypatch, seq_factory):
+def test_dp_dummy_forward_updates_the_tick(engine_core, sim, monkeypatch, seq_factory):
     # An idle DP rank runs dummy forwards paired with its peers' real ones:
     # their wall time is the group's step, so the tick follows it instead of
     # keeping this rank's last real (long prefill) forward.
     sched, _, _ = _fire(monkeypatch, seq_factory)
-    engine, _ = _engine(engine_core, sched, tick_s=0.5, dp=8)  # a 500 ms prefill
+    # A 500 ms prefill was the last real forward.
+    engine, _ = _engine(engine_core, sched, sim, tick_s=0.5, dp=8)
 
     def dummy_execution(name, wait_out=False):
         assert name == "dummy_execution" and wait_out
-        time.sleep(0.03)
+        sim.advance(0.03)
         return "fwd"
 
     engine.runner_mgr = SimpleNamespace(call_func=dummy_execution)
     engine.scheduler = SimpleNamespace(running=())
     engine_core.DPEngineCoreProc._execute_dummy_batch(engine)
     state = _stats(engine)
-    assert 0.03 <= state.tick_s < 0.3
+    assert state.tick_s == pytest.approx(0.03)
     assert state.budget_s(1, 0) == pytest.approx(state.tick_s / 8)
 
 
@@ -724,19 +799,19 @@ def test_a_peer_decode_makes_the_hold_budget_zero(engine_core):
 
 
 def test_a_peer_decode_keeps_the_step_from_holding(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     # This rank has no decode, so its pre-phase still starts and ships the
     # load, but a peer's running decode (reduced on `_sync_dp_state`) leaves
     # nothing to hold for: the step goes on and the load rides the forward.
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, tick_s=2.0, dp=4, delay=None)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=2.0, dp=4, delay=None)
     engine.dp_group_decoding = True
 
-    t0 = time.monotonic()
+    t0 = sim.now
     _step(engine_core, engine)
 
-    assert time.monotonic() - t0 < 0.5
+    assert sim.now == t0  # no wait
     stats = _stats(engine)
     assert (stats.steps, stats.loads, stats.skipped, stats.waits) == (1, 1, 1, 0)
     assert mgr.calls[0] == "process_kvconnector_output"  # still shipped early
@@ -744,13 +819,13 @@ def test_a_peer_decode_keeps_the_step_from_holding(
 
 
 def test_prefill_only_group_keeps_the_hold_and_its_bound(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     # The measured case (a P/D prefill instance: no decode on any rank): the
     # group flag is clear, the bound is the same formula as before, and the
     # step holds for the load and prefills it in this step.
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
-    engine, mgr = _engine(engine_core, sched, tick_s=2.0, dp=4, delay=0.03)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=2.0, dp=4, delay=0.03)
     engine.dp_group_decoding = False
 
     _step(engine_core, engine)
@@ -832,7 +907,7 @@ def test_off_step_is_unchanged(engine_core, monkeypatch):
 
 @pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
 def test_one_lookup_prefetch_and_one_early_load_pass_per_step(
-    engine_core, monkeypatch, seq_factory, on
+    engine_core, sim, monkeypatch, seq_factory, on
 ):
     sched, _, seqs = _fire(monkeypatch, seq_factory, n=2)
     sched.kv_connector.not_ready_ids = {s.id for s in seqs}  # stay waiting
@@ -851,7 +926,7 @@ def test_one_lookup_prefetch_and_one_early_load_pass_per_step(
 
     conn.prefetch_lookups = counting_prefetch
     monkeypatch.setattr(sched, "_early_load_tier_prefixes", tracing_early_load)
-    engine, _ = _engine(engine_core, sched, on=on, delay=None)
+    engine, _ = _engine(engine_core, sched, sim, on=on, delay=None)
     for _ in range(3):
         events.clear()
         _step(engine_core, engine)
@@ -860,7 +935,7 @@ def test_one_lookup_prefetch_and_one_early_load_pass_per_step(
 
 
 def test_state_load_queued_by_the_pre_phase_ships_with_its_first_build(
-    engine_core, monkeypatch, seq_factory
+    engine_core, sim, monkeypatch, seq_factory
 ):
     sched, _, (seq,) = _fire(monkeypatch, seq_factory)
     conn = sched.kv_connector
@@ -891,7 +966,7 @@ def test_state_load_queued_by_the_pre_phase_ships_with_its_first_build(
     monkeypatch.setattr(
         sched.block_manager, "take_state_loads", take_state_loads, raising=False
     )
-    engine, mgr = _engine(engine_core, sched, tick_s=0.01, delay=None)
+    engine, mgr = _engine(engine_core, sched, sim, tick_s=0.01, delay=None)
     inner = mgr.call_func
 
     def call_func(name, *args, **kwargs):
@@ -932,14 +1007,15 @@ def test_a_failed_send_does_not_silence_the_doorbell():
             raise OSError("queue closed")
 
     progress_doorbell.install(send)
+    seen = progress_doorbell.rings()
     progress_doorbell.ring()
+    assert progress_doorbell.rings() == seen  # a failed send is not a ring
     progress_doorbell.ring()
     assert len(calls) == 2
+    assert progress_doorbell.rings() == seen + 1
 
 
 def test_load_executor_rings_after_the_job_recorded_its_result():
-    from atom.kv_transfer.offload._offload_common import LoadExecutor
-
     record, seen = [], []
     progress_doorbell.install(lambda: seen.append(list(record)))
     pool = LoadExecutor(max_workers=1)
@@ -948,54 +1024,185 @@ def test_load_executor_rings_after_the_job_recorded_its_result():
     assert seen == [["done"]]
 
 
-def test_manager_rings_the_engine_doorbell_and_keeps_the_marker_out_of_answers():
-    import zmq
-    from aiter_stub import stubbed_aiter
-
-    with stubbed_aiter():
-        from atom.kv_transfer.disaggregation import KVConnectorOutput
-        from atom.kv_transfer.progress_doorbell import KV_PROGRESS_DOORBELL
-        from atom.model_engine.async_proc import AsyncIOProcManager
-
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    addr = f"tcp://127.0.0.1:{port}"
-    mgr = AsyncIOProcManager.__new__(AsyncIOProcManager)
-    mgr.label = "test"
-    mgr.zmq_ctx = zmq.Context()
-    mgr.still_running = True
-    mgr.kv_outputs_queues = [queue.Queue()]
-    mgr.kv_progress_event = threading.Event()
-    # The engine's doorbell, as `OffloadLoadWait` installs it.
-    rung = threading.Event()
-    progress_doorbell.install(rung.set, coalesce=False)
-    rings = progress_doorbell.rings()
-    thread = threading.Thread(
-        target=mgr.process_kv_output_sockets, args=(addr, 0), daemon=True
+def _doorbell_config(monkeypatch, *, event_wait=True, kv_transfer_config=STORE):
+    monkeypatch.setattr(
+        progress_doorbell.envs, "ATOM_OFFLOAD_LOAD_EVENT_WAIT", event_wait
     )
-    thread.start()
-    push = mgr.zmq_ctx.socket(zmq.PUSH)
-    push.connect(addr)
+    return SimpleNamespace(
+        kv_transfer_config=kv_transfer_config,
+        is_multinode_tp=False,
+        parallel_config=SimpleNamespace(data_parallel_master_ip="127.0.0.1"),
+        kv_progress_doorbell_addr=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "event_wait, kv_transfer_config", [(False, STORE), (True, DENSE), (True, {})]
+)
+def test_the_engine_serves_no_doorbell_where_nobody_consumes_its_rings(
+    monkeypatch, event_wait, kv_transfer_config
+):
+    config = _doorbell_config(
+        monkeypatch, event_wait=event_wait, kv_transfer_config=kv_transfer_config
+    )
+    assert progress_doorbell.serve(config) is None
+    assert config.kv_progress_doorbell_addr is None
+
+
+def test_a_message_on_the_served_channel_rings_the_engines_doorbell(monkeypatch):
+    """The engine binds the channel before its workers start and hands them
+    its address; each message rings its doorbell, as `OffloadLoadWait`
+    installs it, until the engine closes the channel."""
+    config = _doorbell_config(monkeypatch)
+    channel = progress_doorbell.serve(config)
+    assert config.kv_progress_doorbell_addr == channel.addr
+    rung = threading.Semaphore(0)
+    progress_doorbell.install(rung.release, coalesce=False)
+    seen = progress_doorbell.rings()
+    ctx = zmq.Context()
+    push = ctx.socket(zmq.PUSH)
+    push.connect(channel.addr)
     try:
-        push.send(pickle.dumps(KV_PROGRESS_DOORBELL))
-        assert rung.wait(5)
-        assert progress_doorbell.rings() == rings + 1
-        assert mgr.kv_progress_event.wait(5)
-        assert mgr.kv_outputs_queues[0].empty()  # never joins an aggregation
-        push.send(pickle.dumps(KVConnectorOutput()))
-        assert isinstance(mgr.kv_outputs_queues[0].get(timeout=5), KVConnectorOutput)
-        assert progress_doorbell.rings() == rings + 1  # an answer is not a ring
+        push.send(b"")
+        push.send(b"")
+        assert rung.acquire(timeout=5) and rung.acquire(timeout=5)
+        assert progress_doorbell.rings() == seen + 2
     finally:
-        mgr.still_running = False
         push.close(linger=0)
-        thread.join(timeout=3)
-        mgr.zmq_ctx.term()
+        ctx.term()
+        channel.close()
+    channel._listener.join(timeout=5)
+    assert not channel._listener.is_alive()
+
+
+class _HeldPush:
+    """A worker's push whose sends stay out until released, and that records
+    whether two were ever out at once; counts its constructions."""
+
+    made = 0
+
+    def __init__(self, addr):
+        type(self).made += 1
+        self.inside = threading.Lock()
+        self.entered = threading.Semaphore(0)
+        self.release = threading.Event()
+        self.overlapped = threading.Event()
+        _HeldPush.last = self
+
+    def send_bytes(self, data):
+        if not self.inside.acquire(blocking=False):
+            self.overlapped.set()
+            return
+        self.entered.release()
+        self.release.wait(timeout=5)
+        self.inside.release()
+
+
+def test_a_workers_sends_go_out_one_at_a_time(monkeypatch):
+    """A ring after `rearm` may start while the previous send is still out:
+    the worker's push takes them one at a time (a ZMQ socket is not
+    thread-safe), outside `ring`'s own lock."""
+    monkeypatch.setattr(progress_doorbell, "PushSender", _HeldPush)
+    assert progress_doorbell.connect("ipc://engine-doorbell")
+    push = _HeldPush.last
+    seen = progress_doorbell.rings()
+    first = threading.Thread(target=progress_doorbell.ring)
+    first.start()
+    assert push.entered.acquire(timeout=5)
+    progress_doorbell.rearm()
+    assert progress_doorbell.rings() == seen + 1  # the state lock is free meanwhile
+    second = threading.Thread(target=progress_doorbell.ring)
+    second.start()
+    second.join(timeout=0.2)
+    assert second.is_alive()  # waits for the first send, not alongside it
+    push.release.set()
+    first.join()
+    second.join()
+    assert not push.overlapped.is_set()
+    assert progress_doorbell.rings() == seen + 2
+
+
+def test_a_worker_connects_once(monkeypatch):
+    monkeypatch.setattr(_HeldPush, "made", 0)
+    monkeypatch.setattr(progress_doorbell, "PushSender", _HeldPush)
+    assert progress_doorbell.connect("ipc://engine-doorbell")
+    assert progress_doorbell.connect("ipc://engine-doorbell")
+    assert _HeldPush.made == 1
+    assert not progress_doorbell.connect(None)
+
+
+def test_a_workers_load_threads_ring_through_its_own_socket(tmp_path):
+    """A burst of rings from the load pool's threads coalesces into one push
+    until the worker answers (`rearm`)."""
+    addr = f"ipc://{tmp_path}/doorbell"
+    ctx = zmq.Context()
+    engine = ctx.socket(zmq.PULL)
+    engine.bind(addr)
+    engine.setsockopt(zmq.RCVTIMEO, 5000)
+    try:
+        progress_doorbell.connect(addr)
+        rings = [threading.Thread(target=progress_doorbell.ring) for _ in range(8)]
+        for t in rings:
+            t.start()
+        for t in rings:
+            t.join()
+        progress_doorbell.rearm()
+        progress_doorbell.ring()
+        assert [engine.recv(), engine.recv()] == [b"", b""]
+        assert not engine.poll(100)  # the burst before `rearm` sent one
+    finally:
+        engine.close(linger=0)
+        ctx.term()
+
+
+@pytest.mark.parametrize("addr", ["ipc://engine-doorbell", None])
+def test_an_offload_worker_rings_exactly_where_its_engine_serves_a_doorbell(
+    monkeypatch, addr
+):
+    """The worker follows the engine's decision, the address it was handed:
+    it reads neither the env nor the connector for it."""
+    monkeypatch.setattr(progress_doorbell, "PushSender", _HeldPush)
+    monkeypatch.setenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", "0")
+    worker = OffloadWorkerMixin.__new__(OffloadWorkerMixin)
+    worker._init_worker_common(
+        SimpleNamespace(kv_transfer_config=STORE, kv_progress_doorbell_addr=addr)
+    )
+    try:
+        assert progress_doorbell.installed() is (addr is not None)
+        assert isinstance(worker._load_executor, LoadExecutor) is (addr is not None)
+    finally:
+        worker._load_executor.shutdown()
+        worker._save_executor.shutdown()
+
+
+def test_engine_exit_stops_the_doorbell_channel(engine_core, monkeypatch):
+    """`exit` only signals the listener, which closes the channel itself."""
+    channel = progress_doorbell.serve(_doorbell_config(monkeypatch))
+    engine = engine_core.EngineCore.__new__(engine_core.EngineCore)
+    engine.label = "test"
+    engine.still_running = True
+    engine.kv_progress_doorbell = channel
+    engine.output_queue = queue.Queue()
+    engine.output_thread = SimpleNamespace(join=lambda timeout: None)
+    engine.exit()
+    channel._listener.join(timeout=5)
+    assert not channel._listener.is_alive()
+
+
+def test_engines_whose_step_runs_no_hooks_serve_no_doorbell(engine_core):
+    from atom.model_engine.pp_engine_core import PPEngineCoreProc
+
+    assert engine_core.EngineCore.runs_step_hooks
+    assert engine_core.DPEngineCoreProc.runs_step_hooks
+    for cls in (
+        engine_core.PrefillEngineCore,
+        engine_core.DecodeEngineCore,
+        PPEngineCoreProc,
+    ):
+        assert not cls.runs_step_hooks, cls.__name__
 
 
 def test_offload_worker_rearms_the_doorbell_in_get_finished():
-    from atom.kv_transfer.offload._offload_common import OffloadWorkerMixin
-
     sent = []
     progress_doorbell.install(lambda: sent.append(1))
     worker = OffloadWorkerMixin.__new__(OffloadWorkerMixin)
@@ -1032,11 +1239,21 @@ def test_shared_engine_classes_carry_no_load_wait_state():
 # -- a load parked on its Store lease renewal -----------------------------------------
 
 
-def _hold_for_a_renewal(engine_core, clock, monkeypatch, *, stall):
+# The hold's bound while a real-clock thread must release the load: a broken
+# release waits it out, a loaded runner's thread delays never come near it.
+STALLED_RENEWAL_BOUND_S = 30.0
+
+
+def _hold_for_a_renewal(engine_core, clock, monkeypatch, *, sim):
     """Hold a step for one load parked on its async Store lease renewal
-    (`ATOM_STORE_ASYNC_RENEW`), bound 2 s. The renewal finishes at 30 ms, or
-    with `stall` never (its timeout is 0.1 s). Each shipped GET lands 20 ms
-    later. Returns (seconds held, GETs shipped, loads reported, wait stats)."""
+    (`ATOM_STORE_ASYNC_RENEW`). Each shipped GET lands 20 ms later.
+
+    On simulated time (`sim`) the renewal finishes at 30 ms, bound 2 s.
+    Without it the renewal stalls: only the Store client's own expiry alarm,
+    a thread on the real clock, can release the load at the renewal's 0.1 s
+    timeout, so the hold's bound is `STALLED_RENEWAL_BOUND_S`, far past any
+    thread's delay. Returns (seconds held, GETs shipped, loads reported, wait
+    stats)."""
     from concurrent.futures import Future
 
     from test_mooncake_store_offload import (
@@ -1057,7 +1274,7 @@ def _hold_for_a_renewal(engine_core, clock, monkeypatch, *, stall):
     _arm_load(connector, seq, hbm=16, lmc=40)
     clock.now += 2.0  # old enough to need a renewal
     future = Future()
-    if stall:
+    if sim is None:
         # Real clock: the renewal's timeout passes while the step is held.
         monkeypatch.setattr(async_lookup, "RENEW_TIMEOUT_S", 0.1)
         client = connector._lookup_client
@@ -1068,7 +1285,7 @@ def _hold_for_a_renewal(engine_core, clock, monkeypatch, *, stall):
     else:
         _install_future(connector, clock, monkeypatch, future, [])
 
-    event = threading.Event()
+    event = threading.Event() if sim is None else sim.event()
     shipped, worker_landed, reported = [], set(), set()
     pending = []
 
@@ -1079,7 +1296,10 @@ def _hold_for_a_renewal(engine_core, clock, monkeypatch, *, stall):
     def call_func(name, meta):
         assert name == "process_kvconnector_output"
         shipped.extend(r.load_operation for r in meta.requests)
-        threading.Timer(0.02, land).start()  # the GET lands 20 ms later
+        if sim is None:
+            threading.Timer(0.02, land).start()  # the GET lands 20 ms later
+        else:
+            sim.after(0.02, land)
 
     def collect():
         answer = None
@@ -1104,13 +1324,17 @@ def _hold_for_a_renewal(engine_core, clock, monkeypatch, *, stall):
         label="test",
     )
     hook = load_wait.OffloadLoadWait(engine, 1, hold=True)
-    hook.state.tick_s = 2.0
-    if not stall:
-        threading.Timer(0.03, future.set_result, (5,)).start()  # renewal finishes
+    if sim is None:
+        hook.state.tick_s = STALLED_RENEWAL_BOUND_S
+        now = time.monotonic
+    else:
+        hook.state.tick_s = 2.0
+        sim.after(0.03, future.set_result, 5)  # the renewal finishes
+        now = sim.monotonic
     try:
-        t0 = time.monotonic()
+        t0 = now()
         hook.before_schedule()
-        elapsed = time.monotonic() - t0
+        elapsed = now() - t0
         assert not connector._reqs_need_recv
         return elapsed, shipped, reported, seq, hook.state
     finally:
@@ -1119,6 +1343,7 @@ def _hold_for_a_renewal(engine_core, clock, monkeypatch, *, stall):
 
 def test_renewal_finishing_mid_hold_wakes_it_and_ships_the_load(
     engine_core,
+    sim,
     aiter_arch,  # noqa: F811 (fixture)
     cluster,  # noqa: F811 (fixture)
     scheduler_clock,  # noqa: F811 (fixture)
@@ -1128,11 +1353,12 @@ def test_renewal_finishing_mid_hold_wakes_it_and_ships_the_load(
     doorbell, the hold ships the GET it released, and the GET's own landing
     ends the hold -- long before its bound."""
     elapsed, shipped, reported, seq, stats = _hold_for_a_renewal(
-        engine_core, scheduler_clock, monkeypatch, stall=False
+        engine_core, scheduler_clock, monkeypatch, sim=sim
     )
     assert len(shipped) == 1  # the GET went out once, after the renewal
     assert reported == {seq.id}
-    assert elapsed < 1.0  # ended by events, not the 2 s bound
+    # Ended by events (renewal at 30 ms, its GET 20 ms later), not the 2 s bound.
+    assert elapsed == pytest.approx(0.05)
     assert (stats.waits, stats.landed, stats.timed_out) == (1, 1, 0)
     assert stats.wakes >= 2  # the renewal, then the GET
 
@@ -1146,12 +1372,12 @@ def test_renewal_stalled_past_its_timeout_wakes_the_hold_and_ships_the_load(
 ):
     """A renewal that never finishes rings nothing itself, but at its timeout
     the load may go out ("timeout"): the expiry rings the doorbell, the hold
-    ships the GET and ends on its landing, not at the 2 s bound."""
+    ships the GET and ends on its landing, not at its bound."""
     elapsed, shipped, reported, seq, stats = _hold_for_a_renewal(
-        engine_core, scheduler_clock, monkeypatch, stall=True
+        engine_core, scheduler_clock, monkeypatch, sim=None
     )
     assert len(shipped) == 1  # the GET went out at the renewal's timeout
     assert reported == {seq.id}
-    assert 0.1 <= elapsed < 1.0
+    assert 0.1 <= elapsed < STALLED_RENEWAL_BOUND_S
     assert (stats.waits, stats.landed, stats.timed_out) == (1, 1, 0)
     assert stats.wakes >= 2  # the renewal's expiry, then the GET

@@ -396,7 +396,9 @@ The `@support_torch_compile` decorator in `atom/utils/decorators.py` augments a 
 
 3. **Custom dispatch**: After the first compilation, if `use_custom_dispatcher` is True (levels >= 2), subsequent calls bypass Dynamo's guard mechanism and dispatch directly to the compiled bytecode via `dispatch_to_code(0)`.
 
-4. **Safety check**: The bytecode hook checks for `update` in the compiled code's `co_names`, raising an error if the model modifies `nn.Module` buffers during the forward pass (which would cause silent errors with CUDA graphs).
+4. **Eager steps a model asks for**: a model class may define `runs_eager(self, *args, **kwargs) -> bool`. `__call__` asks it once per call and runs the eager `forward` when it returns True. MiniMax-M3 uses it so that the CUDA-graph capture of a decode step its QKV front chain takes records the eager forward: the chain is never in the compiled code. Models without the method are unaffected.
+
+5. **Safety check**: The bytecode hook checks for `update` in the compiled code's `co_names`, raising an error if the model modifies `nn.Module` buffers during the forward pass (which would cause silent errors with CUDA graphs).
 
 ### Custom op registration
 

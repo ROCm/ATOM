@@ -713,7 +713,7 @@ impl Stream {
 async fn a_worker_server_error_releases_the_session_binding_and_a_client_error_does_not() {
     for (status, kept) in [("400", true), ("503", false)] {
         let fixture = Fixture::new(RouterConfig {
-            policy: mesh::config::PolicyConfig::DpSticky,
+            policy: mesh::config::PolicyConfig::dp_sticky(),
             ..Default::default()
         })
         .await;
@@ -1485,6 +1485,7 @@ async fn pd_execution_lease_pins_pair_rejects_replay_and_expires_on_disconnect()
         decode_urls: vec![],
         prefill_policy: None,
         decode_policy: None,
+        encode: Default::default(),
     };
     config.ext_proc.enabled = true;
     config.ext_proc.reservation_timeout_secs = 1;
@@ -1520,6 +1521,8 @@ async fn pd_execution_lease_pins_pair_rejects_replay_and_expires_on_disconnect()
                         assert_eq!(headers.get_all("authorization").iter().count(), 1);
                         assert!(!headers.contains_key("x-api-key"));
                         assert_eq!(headers["x-request-id"], "pd-credentials");
+                        // Only an encode worker's output may reach P or D.
+                        assert!(body.get("ec_transfer_params").is_none(), "{body}");
                         if body["slow"] == true {
                             tokio::time::sleep(Duration::from_millis(1200)).await;
                         }
@@ -1549,10 +1552,10 @@ async fn pd_execution_lease_pins_pair_rejects_replay_and_expires_on_disconnect()
         _prepare_runtime: prepare_runtime,
     };
     let client = reqwest::Client::new();
-    let body = br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
+    let body = br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"ec_transfer_params":{"remote_addr":"client-chosen"}}"#;
     for attempt in 0..5 {
         let slow_body =
-            br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"slow":true}"#;
+            br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"slow":true,"ec_transfer_params":{"remote_addr":"client-chosen"}}"#;
         let body: &[u8] = if attempt == 4 { slow_body } else { body };
         let mut stream = fixture.open().await;
         stream
@@ -2089,6 +2092,7 @@ fn listener_validation_ignores_inactive_executor_and_accepts_ephemeral_ports() {
         decode_urls: vec![],
         prefill_policy: None,
         decode_policy: None,
+        encode: Default::default(),
     };
     assert!(config
         .validate()

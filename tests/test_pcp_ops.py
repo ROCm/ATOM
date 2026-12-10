@@ -2,12 +2,13 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2026 ATOM Project Contributors
 
-"""CPU unit tests for the Prefill Context Parallel (PCP) pure helpers.
+"""Unit tests for the Prefill Context Parallel (PCP) pure helpers.
 
 PCP fails when two places disagree about which rows a rank owns, so these pin
 the conventions (pad first, then round-robin; dense pads with zeros, padding
 queries get empty segments) and assert paired helpers against each other.
-CPU-only: parallel-state reads are monkeypatched.
+Host tensors only: parallel-state reads are monkeypatched. The helpers'
+modules import only where the GPU stack does.
 
 Groups:
   * draft prefill split  --- `_pcp_split_draft_inputs`
@@ -25,9 +26,11 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import require_gpu_stack
 from import_guard import skip_if_dependency_missing
 
 torch = pytest.importorskip("torch")
+require_gpu_stack(reason="requires full atom import env")
 
 # atom.config first, so a circular import on the mainline path cannot be
 # mistaken for an absent dependency below.

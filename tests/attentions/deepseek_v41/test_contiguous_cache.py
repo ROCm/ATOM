@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Quantized KV planes: ownership, source construction, and exact state movement."""
 
 from itertools import pairwise
@@ -6,8 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton", reason="the V4.1 cache and CSR kernels need Triton")
+require_gpu_stack("triton", reason="the V4.1 cache and CSR kernels need Triton")
 
 from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
 from atom.model_ops.attentions.deepseek_v41.checkpoints import StateCopies

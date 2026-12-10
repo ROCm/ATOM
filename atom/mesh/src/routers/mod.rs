@@ -15,7 +15,21 @@ use crate::protocols::{
     responses::ResponsesRequest,
 };
 
+#[cfg(feature = "python")]
 pub mod atom_bridge;
+/// Built without the `python` feature there is no token bridge, and so never
+/// a runtime of one. The server still threads an `Option` of the runtime
+/// through (`ServerConfig`, `AppContext`): this is its type there, which
+/// nothing can construct.
+#[cfg(not(feature = "python"))]
+pub mod atom_bridge {
+    pub struct AtomBridgeRuntime {
+        pub served_model_name: String,
+        #[allow(dead_code)]
+        never: std::convert::Infallible,
+    }
+}
+pub mod atom_worker;
 pub mod comm;
 pub mod factory;
 pub mod grpc;

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Chat image input: what a client may send, and how the server loads it."""
 
@@ -551,11 +552,13 @@ def test_a_url_stops_at_32_mib_while_it_streams(server, names, monkeypatch):
 
     routes["/big.png"] = endless
     monkeypatch.setattr(images, "MAX_IMAGE_BYTES", 1 << 20)
-    monkeypatch.setattr(images, "DOWNLOAD_SECONDS", 2)
+    monkeypatch.setattr(images, "DOWNLOAD_SECONDS", 4)
     started = time.monotonic()
     with pytest.raises(ValueError, match="an image is at most"):
         _load(_image(f"http://public.test:{port}/big.png"))
-    assert time.monotonic() - started < 1.5
+    # Reading the body to its end before the size check takes at least the
+    # 4 s it drips for.
+    assert time.monotonic() - started < 3.9
 
 
 @pytest.mark.parametrize("phase", ["headers", "chunk size", "body"])
@@ -589,7 +592,8 @@ def test_one_deadline_holds_the_whole_download(server, names, monkeypatch, phase
     started = time.monotonic()
     with pytest.raises(ValueError, match="within 1 s"):
         _load(_image(f"http://public.test:{port}/slow.png"))
-    assert time.monotonic() - started < 3
+    # A timeout each byte resets holds the download for the 4 s of the drip.
+    assert time.monotonic() - started < 3.9
 
 
 def test_the_deadline_holds_over_tls(tls_server, names, monkeypatch):
@@ -615,7 +619,8 @@ def test_the_deadline_holds_over_tls(tls_server, names, monkeypatch):
     started = time.monotonic()
     with pytest.raises(ValueError, match="within 1 s"):
         _load(_image(f"https://public.test:{port}/slow.png"))
-    assert time.monotonic() - started < 3
+    # A timeout each byte resets holds the download for the 4 s of the drip.
+    assert time.monotonic() - started < 3.9
 
 
 def test_a_redirects_body_is_not_read(server, names, monkeypatch):
@@ -635,10 +640,11 @@ def test_a_redirects_body_is_not_read(server, names, monkeypatch):
             pass  # the client moved on, as it should
 
     routes["/endless"] = endless
-    monkeypatch.setattr(images, "DOWNLOAD_SECONDS", 2)
+    monkeypatch.setattr(images, "DOWNLOAD_SECONDS", 4)
     started = time.monotonic()
     [image] = _load(_image(f"http://public.test:{port}/endless"))
-    assert image.size == (4, 3) and time.monotonic() - started < 1.5
+    # Reading the redirect's body takes at least the 4 s it drips for.
+    assert image.size == (4, 3) and time.monotonic() - started < 3.9
 
 
 def test_a_slow_connect_leaves_the_tls_handshake_only_what_is_left(names, monkeypatch):
@@ -660,7 +666,8 @@ def test_a_slow_connect_leaves_the_tls_handshake_only_what_is_left(names, monkey
             _load(_image(f"https://public.test:{port}/a.png"))
     finally:
         silent.close()
-    assert time.monotonic() - started < 2.8
+    # The whole deadline again after the connect is at least 1.5 + 2 s.
+    assert time.monotonic() - started < 3.4
 
 
 def test_private_urls_by_default_and_when_allowed(server, monkeypatch):
@@ -727,7 +734,8 @@ def test_a_proxy_tunnel_leaves_the_handshake_only_what_is_left(server, monkeypat
             _load(_image("https://images.invalid/a.png"))
     finally:
         images._trusting_opener.cache_clear()
-    assert time.monotonic() - started < 2.8
+    # The whole deadline again after the CONNECT is at least 1.5 + 2 s.
+    assert time.monotonic() - started < 3.4
 
 
 def test_allowed_urls_go_through_the_system_proxy(server, monkeypatch):

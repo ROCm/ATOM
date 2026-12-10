@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import wraps
@@ -11,6 +13,13 @@ import torch
 from aiter.dist.parallel_state import get_tp_group
 
 from atom.config import get_current_atom_config
+from atom.model_ops.eplb_policy import (
+    PlacementPlan,
+    PlacementPolicy,
+    PlanContext,
+    physical_load_to_logical_load,
+)
+from atom.model_ops.eplb_swap import SwapPolicy
 from atom.utils import envs
 
 try:
@@ -374,6 +383,50 @@ def resolve_placement_policy(name: str | None):
             f"choices={sorted(_PLACEMENT_POLICIES)}"
         )
     return _PLACEMENT_POLICIES[key]
+
+
+class RebalancePolicy(PlacementPolicy):
+    """`naive` / `biased`: a rebalance re-places every layer from the load
+    window by `rebalance_experts`, with ``place_layer`` placing one layer, when
+    the balancedness gate lets it."""
+
+    def __init__(self, place_layer) -> None:
+        self.place_layer = place_layer
+
+    def plan(self, monitor: Any, ctx: PlanContext) -> PlacementPlan | None:
+        logical_load = monitor.dump_global_logical_load()
+        if logical_load is None:
+            return None
+        first_layer = ctx.moe_layers[min(ctx.moe_layers)]
+        num_groups = int(first_layer.num_expert_group or 1)
+        t0 = time.perf_counter()
+        p2l, l2p, logcnt = rebalance_experts(
+            logical_load,
+            num_physical=ctx.live.num_physical_experts,
+            num_groups=num_groups,
+            num_nodes=ctx.num_nodes,
+            num_gpus=ctx.live.ep_size,
+            enable_hierarchical=(num_groups > 1 and ctx.num_nodes > 1),
+            policy=self.place_layer,
+            # Current live placement -> enables the biased sticky/shortest-path
+            # fast-path: unchanged hot set => reuse old placement => zero migration.
+            old_p2l=ctx.live.physical_to_logical_map,
+        )
+        return PlacementPlan(
+            physical_to_logical=p2l,
+            logical_to_physical=l2p,
+            replica_count=logcnt,
+            layer_ids=sorted(ctx.moe_layers),
+            rearrange_ms=(time.perf_counter() - t0) * 1000.0,
+            logical_load=logical_load,
+        )
+
+
+def make_placement_policy(name: str | None) -> PlacementPolicy:
+    """The `PlacementPolicy` named by `EPLBConfig.placement_policy`."""
+    if name == "swap":
+        return SwapPolicy()
+    return RebalancePolicy(resolve_placement_policy(name))
 
 
 def _rebalance_single_layer_global(
@@ -823,28 +876,6 @@ class ExpertLocationMetadata:
             self.logical_to_rank_dispatch_physical_map[layer_id].copy_(
                 other.logical_to_rank_dispatch_physical_map[layer_id]
             )
-
-
-def physical_load_to_logical_load(
-    physical_load: torch.Tensor,
-    physical_to_logical_map: torch.Tensor,
-    num_logical_experts: int,
-) -> torch.Tensor:
-    """Fold [layers, physical] load into [layers, logical] by live placement."""
-    assert physical_load.dim() == 2
-    assert physical_to_logical_map.shape == physical_load.shape
-    out = torch.zeros(
-        (physical_load.shape[0], num_logical_experts),
-        dtype=physical_load.dtype,
-        device=physical_load.device,
-    )
-    idx = physical_to_logical_map.to(torch.int64)
-    valid = idx >= 0
-    safe_idx = torch.where(valid, idx, torch.zeros_like(idx))
-    out.scatter_add_(
-        1, safe_idx, torch.where(valid, physical_load, torch.zeros_like(physical_load))
-    )
-    return out
 
 
 def _assign_sender_for_receiver(
@@ -1385,9 +1416,21 @@ class ExpertLoadMonitor:
         self._logged_first_record: bool = False
         self._logged_logical_without_metadata: bool = False
         self._load_group: Any | None = None
+        # ATOM_EPLB_DECODE_STATS: commit every real pass that ran tokens,
+        # decode included, not only pure-prefill ones.
+        self.count_all_steps: bool = bool(envs.ATOM_EPLB_DECODE_STATS)
+        # Called with each real pass's counts (a placement policy's own
+        # statistics, `set_pass_observer`).
+        self._pass_observer = None
 
     def set_load_group(self, group: Any) -> None:
         self._load_group = group
+
+    def set_pass_observer(self, observer) -> None:
+        """``observer(counts, prefill_tokens=, decode_tokens=)`` sees each
+        non-dummy pass's [layers, physical] counts and the pass's scheduled
+        prefill and decode tokens; None removes it."""
+        self._pass_observer = observer
 
     def initialize(
         self, *, num_layers: int, num_physical: int, device: torch.device
@@ -1467,6 +1510,13 @@ class ExpertLoadMonitor:
             return
         self._cur_pass_count.zero_()
 
+    def reset(self) -> None:
+        """Forget the load seen so far (in place: graphs hold the addresses)."""
+        self._slot = self._filled = 0
+        if self._cur_pass_count is not None:
+            self._cur_pass_count.zero_()
+            self._expert_load_window.zero_()
+
     def pass_count_buffer(
         self, layer_id: int, num_physical: int
     ) -> torch.Tensor | None:
@@ -1505,20 +1555,41 @@ class ExpertLoadMonitor:
                 tuple(topk_physical.shape),
             )
 
-    def on_forward_end(self, is_dummy_run: bool, is_pure_prefill: bool = True) -> None:
+    def on_forward_end(
+        self,
+        is_dummy_run: bool,
+        is_pure_prefill: bool = True,
+        dp_group_tokens: int = 0,
+        prefill_tokens: int = 0,
+        decode_tokens: int = 0,
+    ) -> None:
+        if self._pass_observer is not None and not is_dummy_run:
+            self._pass_observer(
+                self._cur_pass_count,
+                prefill_tokens=prefill_tokens,
+                decode_tokens=decode_tokens,
+            )
         # Commit this pass's load to the sliding window ONLY on a real
-        # (non-dummy) pure-prefill forward -- EPLB balances on prefill load
-        # only, so decode / DP-mixed / dummy passes are dropped here. Committing
-        # is a purely local op, so gating it per-rank never desyncs the
-        # (step-driven, collective) rebalance -- lockstep is enforced separately
-        # by on_forward_pass_end, which advances on a group-uniform prefill flag.
+        # (non-dummy) pure-prefill forward -- the window (naive / biased)
+        # balances on prefill load only, so decode / DP-mixed / dummy passes
+        # are dropped here. Committing is a purely local op, so gating it
+        # per-rank never desyncs the (step-driven, collective) rebalance --
+        # lockstep is enforced separately by on_forward_pass_end, which
+        # advances on a group-uniform prefill flag.
+        # With count_all_steps (ATOM_EPLB_DECODE_STATS) every real pass in
+        # which the DP group ran tokens commits, decode included, on every
+        # rank: an idle rank commits its zero pass, so every rank's window
+        # slot moves on the same steps and the summed windows cover the same
+        # steps.
         if (
             not self.enabled
             or is_dummy_run
-            or not is_pure_prefill
             or self._cur_pass_count is None
             or self._expert_load_window is None
         ):
+            return
+        commit = dp_group_tokens > 0 if self.count_all_steps else is_pure_prefill
+        if not commit:
             return
         self._expert_load_window[self._slot].copy_(self._cur_pass_count)
         self._slot = (self._slot + 1) % self.window_size
@@ -1531,7 +1602,10 @@ class ExpertLoadMonitor:
             local = torch.zeros_like(self._cur_pass_count)
         else:
             local = self._expert_load_window[: self._filled].sum(dim=0)
+        return self.all_reduce_counts(local).to(torch.int32)
 
+    def all_reduce_counts(self, local: torch.Tensor) -> torch.Tensor:
+        """``local`` integer counts summed over the load group, as int64."""
         group = self._load_group if self._load_group is not None else get_tp_group()
         world_size = int(getattr(group, "world_size", 1))
         if world_size > 1:
@@ -1551,18 +1625,19 @@ class ExpertLoadMonitor:
                     op=torch.distributed.ReduceOp.SUM,
                     group=device_group,
                 )
-                return global_load.to(torch.int32)
+                return global_load
             # Fallback: no torch process group exposed -- keep the float path.
             global_load = group.all_reduce(local.to(torch.float32), ca_fp8_quant=False)
-            return global_load.round().to(torch.int32)
-        return local
+            return global_load.round().to(torch.int64)
+        return local.to(torch.int64)
 
     def dump_global_logical_load(self) -> torch.Tensor | None:
         """Fold the observed physical load into per-logical-expert load.
 
-        Single source of truth for the physical -> logical folding: both the
-        rebalance path (``EPLBManager._execute_runtime_rebalance``) and external
-        observers call this. Returns ``None`` when no load has been recorded
+        The window's load for the gated policies (``RebalancePolicy.plan``)
+        and external observers; the fold itself is
+        ``physical_load_to_logical_load``, which the swap policy also uses.
+        Returns ``None`` when no load has been recorded
         yet. Before runtime metadata exists it returns the raw physical load as
         a compatibility fallback (shape ``[layers, physical]``) with a one-time
         warning. The physical/live-placement shapes are fixed at startup and can
@@ -1611,6 +1686,11 @@ def get_live_expert_location_metadata() -> ExpertLocationMetadata | None:
     return _MANAGER.live_metadata if _MANAGER is not None else None
 
 
+def add_eplb_commit_listener(listener: Callable[[int], None]) -> None:
+    """``EPLBManager.add_commit_listener`` on the live manager."""
+    _MANAGER.add_commit_listener(listener)
+
+
 def _replica_spread(gathered: bool = False) -> tuple[int, int]:
     """`(dp_size, dp_rank)` the forced-remote spread mixes into a row's hash
     (see `EPLBManager.replica_spread`). `gathered` rows are the DP group's,
@@ -1628,11 +1708,13 @@ def _eplb_layer_end(model: Any) -> int | None:
     return None if end is None else int(end)
 
 
-def collect_ep_moe_layers(model: Any) -> dict[int, Any]:
+def collect_ep_moe_layers(model: Any, all_layers: bool = False) -> dict[int, Any]:
     """Map checkpoint layer id -> EP MoE module that owns expert weights, for
-    the layers before the model's `eplb_layer_end`. A layer past the placed
-    ones is never owned (`_eplb_owns_layer`): no remap, record or migration."""
-    end = _eplb_layer_end(model)
+    the layers before the model's `eplb_layer_end` (every layer with
+    ``all_layers``: the swap policy places on decode load too). A layer past
+    the placed ones is never owned (`_eplb_owns_layer`): no remap, record or
+    migration."""
+    end = None if all_layers else _eplb_layer_end(model)
     layers: dict[int, Any] = {}
     for module in model.modules():
         layer_id = getattr(module, "layer_id", None)
@@ -1651,6 +1733,10 @@ def collect_ep_moe_layers(model: Any) -> dict[int, Any]:
             )
         layers[layer_id] = module
     return layers
+
+
+# An arm threshold that is off: never reached.
+_NEVER_ARMS = 1 << 62
 
 
 class EPLBManager:
@@ -1678,6 +1764,7 @@ class EPLBManager:
         self.rebalance_min_balancedness = float(rebalance_min_balancedness)
         self.rebalance_balancedness_agg = str(rebalance_balancedness_agg).lower()
         self.placement_policy = str(placement_policy).lower().strip()
+        self.policy = make_placement_policy(self.placement_policy)
         assert self.rebalance_interval > 0, "eplb_rebalance_interval must be > 0"
         assert (
             self.rebalance_interval >= self.monitor.window_size
@@ -1688,6 +1775,22 @@ class EPLBManager:
         ), "eplb_rebalance_balancedness_agg must be one of {'min','mean'}"
         # 0 = rebalance for the life of the process.
         self.max_rebalances = max(0, envs.ATOM_EPLB_MAX_REBALANCES)
+        # ATOM_EPLB_DECODE_STATS: the schedule advances once per forward in
+        # which the DP group ran real tokens (decode included) instead of once
+        # per prefill step, so a P/D decode instance, which never prefills,
+        # rebalances too. The count comes from the step's DP all_gather, the
+        # same on every rank, so no collective is added. ARM_TOKENS /
+        # ARM_FORWARDS hold the schedule until that much real load has run
+        # (the first threshold reached arms), then drop the window and start:
+        # warm-up and the load ramp do not reach the learned placement.
+        self.decode_stats = bool(envs.ATOM_EPLB_DECODE_STATS)
+        arm_tokens = max(0, envs.ATOM_EPLB_DECODE_ARM_TOKENS)
+        arm_forwards = max(0, envs.ATOM_EPLB_DECODE_ARM_FORWARDS)
+        if not self.decode_stats:
+            arm_tokens = arm_forwards = 0
+        self.decode_arm_tokens = arm_tokens or _NEVER_ARMS
+        self.decode_arm_forwards = arm_forwards or _NEVER_ARMS
+        self._disarm()
         self._rebalancing_stopped = False
         self._gen = self._entrypoint()
         self._rebalance_count = 0
@@ -1697,6 +1800,8 @@ class EPLBManager:
         self._expert_weights_of_layer: dict[int, list[torch.Tensor]] = {}
         self._reusable_temp_buffers: list[torch.Tensor] | None = None
         self._expert_map_tails: dict[int, torch.Tensor] = {}
+        self._commit_listeners: list[Callable[[int], None]] = []
+        self._move_listeners: list[tuple[Callable, Callable]] = []
         self._ep_group: Any | None = None
         # Dedicated process group for EPLB weight-migration P2P, isolated from the
         # EP group that the forward pass (MoE all-to-all etc.) runs on. NCCL/RCCL
@@ -1722,6 +1827,11 @@ class EPLBManager:
         # (each routes its own rows) and a DP group's TP peers, which hold the
         # same rows, agree. Resolved in bind_runtime_owner.
         self.replica_spread: tuple[int, int] = (1, 0)
+        # What the placement a checkpoint load leaves is made of
+        # (`_initial_metadata`).
+        self._initial_placement: dict = {}
+        # Where the experts of some layers already are (`set_start_placement`).
+        self._start_placement: dict = {}
 
     def bind_runtime_owner(self, owner: Any) -> None:
         """Scan the owner's model for EP MoE layers and build runtime metadata.
@@ -1734,6 +1844,87 @@ class EPLBManager:
         """
         self._maybe_initialize_runtime(owner)
 
+    def _check_decode_stats_layers(self, layers: dict[int, Any]) -> None:
+        """ATOM_EPLB_DECODE_STATS needs every rank to record its own rows only.
+
+        Where the MoE gathers the DP group's routed rows to every rank
+        (``gathers_dp_rows``: all_gather + reduce_scatter, no all-to-all
+        kernel), each rank records the whole group's load instead of its own
+        rows. Decode statistics are built and tested for the all-to-all
+        backends only, so that path is refused at start-up; the prefill
+        schedule is unaffected.
+
+        Simulated DP (``dp_logical_size`` above the real DP size, under
+        ``--fake-eplb``) on more than one real DP rank takes the gather path
+        whatever ``--all2all-backend`` asks for, so it gets its own message:
+        switching backend does not help there."""
+        if not self.decode_stats:
+            return
+        gathering = sorted(
+            layer_id for layer_id, layer in layers.items() if layer.gathers_dp_rows
+        )
+        simulated = [
+            layer_id
+            for layer_id in gathering
+            if layers[layer_id].moe_parallel_config.dp_logical_ratio > 1
+        ]
+        if simulated:
+            raise RuntimeError(
+                "ATOM_EPLB_DECODE_STATS=1 is not supported under simulated DP "
+                "(dp_logical_size above the real DP size, --fake-eplb on fewer "
+                f"devices; {len(simulated)} EPLB layer(s), first {simulated[0]}). "
+                "With more than one real DP rank, simulated DP gathers the DP "
+                "group's routed rows to every rank (all_gather/reduce_scatter) "
+                "whatever --all2all-backend requests, so no all-to-all backend "
+                "is available: every rank would record the whole group's expert "
+                "load instead of its own rows. Unset ATOM_EPLB_DECODE_STATS, or "
+                "launch the full DP size."
+            )
+        if gathering:
+            raise RuntimeError(
+                "ATOM_EPLB_DECODE_STATS=1 is not supported when the MoE gathers "
+                "the DP group's routed rows to every rank (all_gather/"
+                "reduce_scatter with no all-to-all kernel: --all2all-backend "
+                "none, or auto with MoRI unavailable or ATOM_DISABLE_MORI_EP=1; "
+                f"{len(gathering)} EPLB layer(s), first {gathering[0]}). Every "
+                "rank would record the whole group's expert load instead of its "
+                "own rows. Use an all-to-all backend, where each rank "
+                "records only its own rows: MoRI (--all2all-backend "
+                "high-throughput / low-latency, or the default with MoRI "
+                "available) or --all2all-backend rccl; or unset "
+                "ATOM_EPLB_DECODE_STATS."
+            )
+
+    def _check_decode_stats_group(self, ep_size: int) -> None:
+        """ATOM_EPLB_DECODE_STATS advances the schedule on the step's DP
+        all_gather, which spans the migration group only when the DP group is
+        that group (DP attention + EP over the same ranks). Refused at EPLB
+        init otherwise, naming the layout."""
+        if not self.decode_stats or self._dp_is_migration_group:
+            return
+        dp_size = self.replica_spread[0]
+        tp_size = get_tp_group().world_size
+        if not get_current_atom_config().enable_dp_attention:
+            layout = "no DP attention: EP spans the TP group, not a DP group"
+        elif dp_size == 1:
+            layout = (
+                "one real DP rank (simulated DP, dp_logical_size above the real "
+                "DP size, on a single real DP rank): the DP all_gather spans "
+                "that rank only"
+            )
+        elif tp_size > 1:
+            layout = f"TP={tp_size} inside each DP rank: EP spans DP x TP ranks"
+        else:
+            layout = "the DP group's ranks differ from the EP group's"
+        raise RuntimeError(
+            "ATOM_EPLB_DECODE_STATS=1 needs the DP group to be the EPLB "
+            "migration (EP) group, whose DP all_gather the decode schedule "
+            f"counts tokens from: DP size {dp_size}, EP size {ep_size}, "
+            f"{layout}. Launch DP attention with TP=1 per DP rank and EP over "
+            "the same ranks (--enable-dp-attention), or unset "
+            "ATOM_EPLB_DECODE_STATS."
+        )
+
     def _maybe_initialize_runtime(self, owner: Any) -> None:
         if self.live_metadata is not None:
             return
@@ -1744,12 +1935,13 @@ class EPLBManager:
                 "cannot initialize manager-owned ExpertLocationMetadata"
             )
 
-        layers = collect_ep_moe_layers(model)
+        layers = collect_ep_moe_layers(model, all_layers=self.policy.places_all_layers)
         if not layers:
             raise RuntimeError(
                 "EPLB is enabled but no EP MoE layers with expert weights "
                 "were found; check enable_expert_parallel and model wiring"
             )
+        self._check_decode_stats_layers(layers)
 
         first_layer = layers[min(layers)]
         num_physical = int(getattr(first_layer, "global_num_experts", 0))
@@ -1783,14 +1975,15 @@ class EPLBManager:
                 )
         device = first_layer.w13_weight.device
         # Rows of leading dense layers stay zero-load and are never migrated.
-        self.live_metadata = ExpertLocationMetadata.from_trivial(
-            num_layers=max(layers) + 1,
-            num_logical_experts=num_logical,
-            num_physical_experts=num_physical,
-            ep_size=ep_size,
-            ep_rank=ep_rank,
-            device=device,
-        )
+        self._initial_placement = {
+            "num_layers": max(layers) + 1,
+            "num_logical_experts": num_logical,
+            "num_physical_experts": num_physical,
+            "ep_size": ep_size,
+            "ep_rank": ep_rank,
+            "device": device,
+        }
+        self.live_metadata = self._initial_metadata()
         self._moe_layers = layers
         self._expert_weights_of_layer = {
             layer_id: self._collect_expert_weight_tensors(layer)
@@ -1844,6 +2037,7 @@ class EPLBManager:
                 "EPLB is enabled but EP process group is unavailable; "
                 "manager-owned runtime metadata cannot safely rebalance"
             ) from exc
+        self._check_decode_stats_group(len(ep_global_ranks))
 
         try:
             cfg = get_current_atom_config().eplb_config
@@ -1866,16 +2060,98 @@ class EPLBManager:
             ep_size,
             ep_rank,
         )
+        self._check_policy_deployment(num_logical, num_physical, ep_size)
         self.monitor.initialize_for_metadata(self.live_metadata)
+        self.policy.start(self.monitor, self.live_metadata)
         # Initialize redundant physical slots the checkpoint loader left empty.
         # At init the weights are loaded, the EP group is up, and no forward has
-        # run yet -- an idle window for the one-time trivial copy.
+        # run yet -- an idle window for the trivial copy.
         # PyTorch requires all ranks to participate when batch_isend_irecv is
         # the first collective on an NCCL process group. Initialize the dedicated
         # migration group with an all-rank barrier because fill_redundant issues
         # asymmetric P2P operations involving only a subset of EP ranks.
         torch.distributed.barrier(group=self._migration_group)
-        self.fill_redundant()
+        # The layers whose experts are elsewhere already are taken as they are.
+        kept = self._adopt(self._start_placement) if self._start_placement else set()
+        self.fill_redundant([i for i in sorted(layers) if i not in kept])
+
+    def _adopt(self, placement: dict) -> set:
+        """Start from where the experts of these layers already are
+        ({layer id: physical -> logical}, the same on every rank). Returns the
+        layers. At init, before a commit listener exists."""
+        m = self.live_metadata
+        kept = set(placement) & set(self._moe_layers)
+        if not kept:
+            return kept
+        p2l = m.physical_to_logical_map.clone()
+        for layer_id in kept:
+            p2l[layer_id] = torch.tensor(placement[layer_id], dtype=p2l.dtype)
+        rows = [_rebuild_placement_from_p2l(row, m.num_logical_experts) for row in p2l]
+        phyrank, logcnt = (torch.stack(x) for x in list(zip(*rows))[1:])
+        if int(logcnt.min()) < 1:
+            raise RuntimeError(
+                "EPLB cannot start from the expert placement it was given: an "
+                "expert has no slot there"
+            )
+        there = ExpertLocationMetadata.from_rebalance_result(
+            physical_to_logical_map=p2l,
+            logical_to_physical_map=_build_logical_to_physical_map(
+                p2l, phyrank, logcnt
+            ),
+            logical_replica_count=logcnt,
+            ep_size=m.ep_size,
+            ep_rank=m.ep_rank,
+            max_num_replicas=m.max_num_replicas,
+        )
+        m.update(there, sorted(kept))
+        logger.info("EPLB starts from the placement given: %d layers", len(kept))
+        return kept
+
+    def _move(self, layer_ids: list[int], old_meta, new_meta, initial=False) -> None:
+        """Migrate and commit these layers' experts, a layer at a time, its
+        commit listeners after each; the move listeners before the first and
+        after the last (``initial``: see `add_move_listener`)."""
+        heard = self._move_listeners
+        if heard:
+            layers = {i: self._moe_layers[i] for i in layer_ids}
+            for before, _ in heard:
+                before(layers)
+        for layer_id in layer_ids:
+            migrate_and_commit_chunk(
+                layer_ids=[layer_id],
+                old_meta=old_meta,
+                new_meta=new_meta,
+                expert_weights_of_layer=self._expert_weights_of_layer,
+                temp_buffers=self._reusable_temp_buffers,
+                ep_group=self._migration_group,
+                nnodes=self._nnodes,
+                rank=self._ep_rank,
+                live_meta=self.live_metadata,
+                p2p_batch_chunk_size=self._p2p_batch_chunk_size,
+                cuda_stream=None,
+            )
+            self._committed(layer_id)
+        if heard:
+            p2l = self.live_metadata.physical_to_logical_map
+            rows = {i: p2l[i].tolist() for i in layer_ids}
+            for _, after in heard:
+                after(layers, rows, initial)
+
+    def _committed(self, layer_id: int) -> None:
+        for listener in self._commit_listeners:
+            listener(layer_id)
+
+    def _check_policy_deployment(
+        self, num_logical: int, num_physical: int, ep_size: int
+    ) -> None:
+        """Let the policy refuse the MoE layout or the parallel deployment at
+        start (once the EP and DP groups are known)."""
+        self.policy.check_deployment(
+            num_logical=num_logical,
+            num_physical=num_physical,
+            ep_size=ep_size,
+            dp_size=self.replica_spread[0],
+        )
 
     def _collect_expert_weight_tensors(self, layer: Any) -> list[torch.Tensor]:
         assert self.live_metadata is not None
@@ -2041,13 +2317,17 @@ class EPLBManager:
             max_num_replicas=1,
         )
 
-    def fill_redundant(self) -> None:
-        """One-time init copy of each logical expert into its redundant physical
-        replica slots.
+    def fill_redundant(self, layer_ids: list[int] | None = None) -> None:
+        """Copy each logical expert into its redundant physical replica slots,
+        at init and again once a load has rewritten the experts (``layer_ids``:
+        of those layers, which are at the trivial placement; None: of every
+        one).
 
         The checkpoint loader only fills base slots (physical id < num_logical);
         the redundant slots declared by `from_trivial` are uninitialized after
-        load, so dispatch to them before the first rebalance would read garbage.
+        a load from disk, and hold the earlier placement's experts after one
+        written in place, so dispatch to them before the first rebalance would
+        read garbage.
         This makes the loaded weights match the trivial placement by reusing the
         migrate+commit path (old = base-only, new = live) -- a plain P2P copy from
         the base holders. No-op when there are no redundant experts.
@@ -2058,20 +2338,11 @@ class EPLBManager:
         m = self.live_metadata
         if m.num_physical_experts <= m.num_logical_experts:
             return  # no redundant slots to fill
-        layer_ids = sorted(self._moe_layers)
-        migrate_and_commit_chunk(
-            layer_ids=layer_ids,
-            old_meta=self._base_only_metadata(),
-            new_meta=m,
-            expert_weights_of_layer=self._expert_weights_of_layer,
-            temp_buffers=self._reusable_temp_buffers,
-            ep_group=self._migration_group,
-            nnodes=self._nnodes,
-            rank=self._ep_rank,
-            live_meta=m,
-            p2p_batch_chunk_size=self._p2p_batch_chunk_size,
-            cuda_stream=None,
-        )
+        if layer_ids is None:
+            layer_ids = sorted(self._moe_layers)
+        if not layer_ids:
+            return
+        self._move(layer_ids, self._base_only_metadata(), m, initial=True)
         # fill_redundant's migration is highly asymmetric: only base-holder ranks
         # send and only redundant-holder ranks receive (trivial placement clusters
         # redundant slots on the last ranks), so ranks with no migration work return
@@ -2087,6 +2358,70 @@ class EPLBManager:
             len(layer_ids),
         )
 
+    def _initial_metadata(self) -> ExpertLocationMetadata:
+        """The placement a checkpoint load leaves the experts in."""
+        return ExpertLocationMetadata.from_trivial(**self._initial_placement)
+
+    def _disarm(self) -> None:
+        """Back before the decode arm point: the schedule holds until the
+        group has run that much real load again (armed at once without one)."""
+        self._armed = (
+            self.decode_arm_tokens == _NEVER_ARMS
+            and self.decode_arm_forwards == _NEVER_ARMS
+        )
+        self._real_forwards = 0
+        self._group_tokens_seen = 0
+
+    def _reset_load_statistics(self) -> None:
+        """Drop the load window and the policy's own statistics, which it
+        reads through the placement now live."""
+        self.monitor.reset()
+        self.policy.stop(self.monitor)
+        self.policy.start(self.monitor, self.live_metadata)
+
+    def _start_again(self) -> None:
+        """Forget the load seen so far and a rebalance under way."""
+        self._reset_load_statistics()
+        self._gen = self._entrypoint()
+        self._rebalance_count, self._rebalancing_stopped = 0, False
+        self._disarm()
+
+    def reset_placement(self) -> None:
+        """The expert weights are where a checkpoint load leaves them again
+        (one was written into them in place): back to the initial
+        placement, without the load seen so far or a migration under way.
+        Collective on the EP group, as `fill_redundant` is."""
+        m = self.live_metadata
+        assert m is not None
+        m.update(self._initial_metadata(), list(range(m.num_layers)))
+        # A commit as any other (add_commit_listener): nothing is moved here.
+        for layer_id in sorted(self._moe_layers):
+            self._committed(layer_id)
+        self._start_again()
+        self.fill_redundant()
+        logger.info("EPLB placement reset to the initial one: the weights were loaded")
+
+    def restore_placement(self) -> list[str]:
+        """Undo what EPLB did to the expert weights since their load: every
+        expert moves back where the initial placement has it, by the migration
+        a rebalance uses (collective on the EP group; no forward runs). The
+        chunks a rebalance under way had left are dropped. Returns what was
+        undone."""
+        m = self.live_metadata
+        assert m is not None
+        initial = self._initial_metadata()
+        was, now = m.physical_to_logical_map, initial.physical_to_logical_map
+        moved = [i for i in sorted(self._moe_layers) if not torch.equal(was[i], now[i])]
+        if moved:
+            self._move(moved, m, initial)
+            # As after fill_redundant: no rank goes on while one still copies.
+            torch.distributed.barrier(group=self._migration_group)
+        self._start_again()
+        logger.info("EPLB moved the experts of %d layers back", len(moved))
+        if not moved:
+            return []
+        return [f"EPLB: the experts of {len(moved)} layers are back where loaded"]
+
     @property
     def rebalance_count(self) -> int:
         return self._rebalance_count
@@ -2099,15 +2434,24 @@ class EPLBManager:
     def rebalancing_stopped(self) -> bool:
         return self._rebalancing_stopped
 
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
     def on_forward_pass_end(
         self,
         local_has_prefill: bool,
         dp_any_has_prefill: bool | None = None,
+        dp_group_tokens: int | None = None,
     ) -> None:
         # Once stopped there is nothing left to schedule, so skip the per-step
         # has-prefill reduction too. The stop latches on the same step on every
         # rank (rebalance counts move in lockstep), so all ranks skip it together.
         if not self.enabled or self._rebalancing_stopped:
+            return
+
+        if self.decode_stats:
+            self._decode_step(dp_group_tokens)
             return
 
         # Resolve a migration-group-uniform has-prefill flag.
@@ -2131,6 +2475,71 @@ class EPLBManager:
             return
         next(self._gen)
 
+    def _decode_step(self, dp_group_tokens: int | None) -> None:
+        """One forward of the decode-stats schedule (ATOM_EPLB_DECODE_STATS).
+
+        ``dp_group_tokens``: the step's real scheduled tokens summed over the
+        DP group, from the step's DP all_gather -- the same number on every
+        rank, so arming and every advance happen on the same step everywhere.
+        It spans the migration group only when the DP group is that group,
+        which EPLB init checks (`_check_decode_stats_group`)."""
+        if dp_group_tokens is None or not self._dp_is_migration_group:
+            raise RuntimeError(
+                "ATOM_EPLB_DECODE_STATS needs the DP group to be the EPLB "
+                "migration group and the step's DP sync "
+                f"(dp_is_migration_group={self._dp_is_migration_group}, "
+                f"dp_group_tokens={dp_group_tokens})"
+            )
+        tokens = int(dp_group_tokens)
+        if tokens <= 0:
+            # No real rows anywhere in the group (KV receive, idle DP dummies):
+            # not a step of the schedule.
+            return
+        self._real_forwards += 1
+        if self._armed:
+            next(self._gen)
+            return
+        self._group_tokens_seen += tokens
+        if (
+            self._group_tokens_seen < self.decode_arm_tokens
+            and self._real_forwards < self.decode_arm_forwards
+        ):
+            return
+        self._armed = True
+        self._reset_load_statistics()
+        logger.info(
+            "EPLB armed by real decode load: %d group tokens over %d real-token "
+            "forwards; load window reset, first rebalance after %d real-token "
+            "forwards",
+            self._group_tokens_seen,
+            self._real_forwards,
+            max(1, self.rebalance_interval // 4),
+        )
+
+    def add_commit_listener(self, listener: Callable[[int], None]) -> None:
+        """``listener(layer_id)`` after each layer's placement commits, on the
+        stream the migration ran on, before any later forward reads it."""
+        self._commit_listeners.append(listener)
+
+    def add_move_listener(
+        self,
+        before: Callable[[dict], None],
+        after: Callable[[dict, dict, bool], None],
+    ) -> None:
+        """``before(layers)`` ahead of the first byte a migration moves
+        (``layers``: {layer id: its module}), ``after(layers, rows, initial)``
+        once its last layer committed, its copies queued on the current
+        stream: ``rows`` is {layer id: physical -> logical}, ``initial``
+        whether they are where a load leaves them, replicas filled. Added
+        before the runtime is initialized, it hears the first fill too."""
+        self._move_listeners.append((before, after))
+
+    def set_start_placement(self, placement: dict) -> None:
+        """Where the experts of some layers already are ({layer id: physical
+        -> logical}, the same on every rank), not where a load leaves them:
+        said before the runtime is initialized, which takes them as they are."""
+        self._start_placement = placement
+
     def trigger_offline_rebalance(self, reason: str = "manual") -> None:
         if not self.enabled:
             return
@@ -2146,18 +2555,22 @@ class EPLBManager:
         # vllm-style warm start: the first LIVE rebalance fires after a quarter
         # of the interval (equivalent to vllm initializing its rearrangement
         # step counter to 3/4 of the interval), so balancing on real traffic
-        # kicks in early. Initial placement stays trivial (round-robin) until
-        # this first real-load rebalance
+        # kicks in early. The placement stays the one it started from (trivial
+        # round-robin, or the one `set_start_placement` gave) until this first
+        # real-load rebalance
         first_window = max(1, self.rebalance_interval // 4)
         for _ in range(first_window):
             yield
         while not self._max_rebalances_reached():
             yield from self._rebalance()
-            if self._max_rebalances_reached():
+            if self._rebalancing_stopped or self._max_rebalances_reached():
                 break
             for _ in range(self.rebalance_interval):
                 yield
-        self._stop_rebalancing()
+        if not self._rebalancing_stopped:
+            self._stop_rebalancing(
+                f"ATOM_EPLB_MAX_REBALANCES={self.max_rebalances} reached"
+            )
         # Never finish: a caller that still advances the generator idles here.
         while True:
             yield
@@ -2165,17 +2578,19 @@ class EPLBManager:
     def _max_rebalances_reached(self) -> bool:
         return 0 < self.max_rebalances <= self._rebalance_count
 
-    def _stop_rebalancing(self) -> None:
+    def _stop_rebalancing(self, reason: str) -> None:
         self._rebalancing_stopped = True
+        self.policy.stop(self.monitor)
         logger.info(
-            "EPLB stopped after %d rebalances (ATOM_EPLB_MAX_REBALANCES=%d); "
-            "the current expert placement is kept from now on",
+            "EPLB stopped after %d rebalances (%s); the current expert "
+            "placement is kept from now on",
             self._rebalance_count,
-            self.max_rebalances,
+            reason,
         )
 
     def _rebalance(self):
-        """Periodic rebalance generator (with balancedness gate).
+        """Periodic rebalance generator; the balancedness gate applies to
+        gated policies only.
 
         Yields 0 times in Phase 1 (C/D/E not yet implemented). When chunked
         migration is added, this will yield between chunks so a forward pass
@@ -2184,6 +2599,9 @@ class EPLBManager:
                 yield
                 migrate_and_commit(new_meta, layer_ids=chunk)
         """
+        if not self.policy.gated:
+            yield from self._execute_rebalance()
+            return
         physical_load = self.monitor.dump_global_physical_load()
         if physical_load is None:
             return
@@ -2211,44 +2629,53 @@ class EPLBManager:
         with the just-submitted (but not yet GPU-complete) forward pass on the
         default stream, overwriting expert weights mid-read → HSA hardware
         exception. Same-stream ordering makes migration naturally queue after
-        the last forward pass's kernels, no synchronize needed.
+        the last forward pass's kernels, no synchronize needed. A move listener
+        that needs a chunk written waits for the device itself.
         """
+        plan = self._plan()
+        if plan is None:
+            return
+        if not plan.layer_ids:
+            self._stop_rebalancing(plan.stop_reason)
+            return
         self._rebalance_count += 1
-        yield from self._execute_runtime_rebalance()
+        yield from self._execute_runtime_rebalance(plan)
 
-    def _execute_runtime_rebalance(self):
-        import time as _time
-
+    def _plan(self) -> PlacementPlan | None:
+        """The policy's next placement, or None (skipped, not counted)."""
         assert self.live_metadata is not None
         if self._ep_group is None:
             logger.warning("EPLB rebalance skipped: EP process group is unavailable")
-            return
-
-        logical_load = self.monitor.dump_global_logical_load()
-        if logical_load is None:
-            return
-
-        first_layer = self._moe_layers[min(self._moe_layers)]
-        num_groups = int(getattr(first_layer, "num_expert_group", None) or 1)
-        num_nodes = self._nnodes
-        ep_size = self.live_metadata.ep_size
-        _ep_rank = self.live_metadata.ep_rank
-        _rc = self._rebalance_count
-
-        _t0 = _time.perf_counter()
-        p2l, l2p, logcnt = rebalance_experts(
-            logical_load,
-            num_physical=self.live_metadata.num_physical_experts,
-            num_groups=num_groups,
-            num_nodes=num_nodes,
-            num_gpus=ep_size,
-            enable_hierarchical=(num_groups > 1 and num_nodes > 1),
-            policy=resolve_placement_policy(self.placement_policy),
-            # Current live placement -> enables the biased sticky/shortest-path
-            # fast-path: unchanged hot set => reuse old placement => zero migration.
-            old_p2l=self.live_metadata.physical_to_logical_map,
+            return None
+        return self.policy.plan(
+            self.monitor,
+            PlanContext(
+                live=self.live_metadata,
+                moe_layers=self._moe_layers,
+                num_nodes=self._nnodes,
+                dp_size=self.replica_spread[0],
+            ),
         )
-        new_meta = ExpertLocationMetadata.from_rebalance_result(
+
+    def _execute_runtime_rebalance(self, plan: PlacementPlan):
+        new_meta = self._new_metadata(
+            plan.physical_to_logical, plan.logical_to_physical, plan.replica_count
+        )
+        if plan.logical_load is not None:
+            self._log_rebalance_metrics(
+                rc=self._rebalance_count,
+                logical_load=plan.logical_load,
+                logcnt=plan.replica_count,
+            )
+        yield from self._migrate(
+            new_meta, plan.layer_ids, rearrange_ms=plan.rearrange_ms
+        )
+
+    def _new_metadata(
+        self, p2l: torch.Tensor, l2p: torch.Tensor, logcnt: torch.Tensor
+    ) -> ExpertLocationMetadata:
+        assert self.live_metadata is not None
+        return ExpertLocationMetadata.from_rebalance_result(
             physical_to_logical_map=p2l,
             logical_to_physical_map=l2p,
             logical_replica_count=logcnt,
@@ -2257,49 +2684,45 @@ class EPLBManager:
             max_num_replicas=self.live_metadata.max_num_replicas,
         )
 
-        chunk_size = max(1, int(self._rebalance_layers_per_chunk))
-        layer_ids = sorted(self._moe_layers)
-        num_chunks = (len(layer_ids) + chunk_size - 1) // chunk_size
-        _t_rearrange_ms = (_time.perf_counter() - _t0) * 1000.0
+    def _migrate(
+        self,
+        new_meta: ExpertLocationMetadata,
+        layer_ids: list[int],
+        *,
+        rearrange_ms: float,
+    ):
+        """Generator: migrate ``layer_ids`` to ``new_meta`` in chunks, yielding
+        between chunks so a forward pass can run in between."""
 
+        assert self.live_metadata is not None
+        _rc = self._rebalance_count
+        _ep_rank = self.live_metadata.ep_rank
+        chunk_size = max(1, int(self._rebalance_layers_per_chunk))
+        num_chunks = (len(layer_ids) + chunk_size - 1) // chunk_size
         logger.info(
             "EPLB rebalance #%d ep_rank=%d: rearrange=%.1fms; migrating %d layers "
             "in %d chunks (size=%d)",
             _rc,
             _ep_rank,
-            _t_rearrange_ms,
+            rearrange_ms,
             len(layer_ids),
             num_chunks,
             chunk_size,
         )
 
-        self._log_rebalance_metrics(rc=_rc, logical_load=logical_load, logcnt=logcnt)
-
         for start in range(0, len(layer_ids), chunk_size):
             chunk = layer_ids[start : start + chunk_size]
             yield
-            _tc = _time.perf_counter()
-            for layer_id in chunk:
-                # Reuse the pre-allocated single-layer temp buffers (allocated once
-                # at init) across every layer/rebalance — no serving-time alloc, no
-                # OOM spike. Each layer's migrate+commit finishes before the next
-                # reuses them. Same approach as vllm's shared weights_buffer.
-                temp_buffers = self._reusable_temp_buffers
-                migrate_and_commit_chunk(
-                    layer_ids=[layer_id],
-                    old_meta=self.live_metadata,
-                    new_meta=new_meta,
-                    expert_weights_of_layer=self._expert_weights_of_layer,
-                    temp_buffers=temp_buffers,
-                    ep_group=self._migration_group,
-                    nnodes=self._nnodes,
-                    rank=self._ep_rank,
-                    live_meta=self.live_metadata,
-                    p2p_batch_chunk_size=self._p2p_batch_chunk_size,
-                    cuda_stream=None,
-                )
-                # if needed, just refresh relayer expert_map/mask here
-            _chunk_ms = (_time.perf_counter() - _tc) * 1000.0
+            # The chunk's old placement is still live here; the commits below
+            # rewrite it in place.
+            self.policy.before_layers_commit(chunk)
+            _tc = time.perf_counter()
+            # Reuses the pre-allocated single-layer temp buffers (allocated once
+            # at init) across every layer/rebalance — no serving-time alloc, no
+            # OOM spike. Each layer's migrate+commit finishes before the next
+            # reuses them. Same approach as vllm's shared weights_buffer.
+            self._move(chunk, self.live_metadata, new_meta)
+            _chunk_ms = (time.perf_counter() - _tc) * 1000.0
             logger.info(
                 "EPLB rebalance #%d ep_rank=%d chunk %d/%d layers=%s migrate=%.1fms",
                 _rc,
@@ -2470,6 +2893,24 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
     )
 
 
+def add_eplb_move_listener(
+    before: Callable[[dict], None], after: Callable[[dict, dict, bool], None]
+) -> None:
+    """``EPLBManager.add_move_listener`` on this process's manager, if EPLB
+    runs: before `initialize_eplb_runtime`, to hear its first fill."""
+    manager = _get_configured_eplb_manager()
+    if manager is not None:
+        manager.add_move_listener(before, after)
+
+
+def set_eplb_start_placement(placement: dict) -> None:
+    """``EPLBManager.set_start_placement`` on this process's manager, if EPLB
+    runs: before `initialize_eplb_runtime`."""
+    manager = _get_configured_eplb_manager()
+    if manager is not None:
+        manager.set_start_placement(placement)
+
+
 def initialize_eplb_runtime(owner: Any) -> EPLBManager | None:
     """Initialize manager-owned EPLB runtime state before warmup/capture.
 
@@ -2482,6 +2923,19 @@ def initialize_eplb_runtime(owner: Any) -> EPLBManager | None:
         return None
     manager.bind_runtime_owner(owner)
     return manager
+
+
+def reset_eplb_placement() -> None:
+    """`EPLBManager.reset_placement` of this process's manager, if EPLB runs."""
+    if _MANAGER is not None and _MANAGER.enabled:
+        _MANAGER.reset_placement()
+
+
+def restore_eplb_placement() -> list[str]:
+    """`EPLBManager.restore_placement` of this process's manager ([]: no EPLB)."""
+    if _MANAGER is not None and _MANAGER.enabled:
+        return _MANAGER.restore_placement()
+    return []
 
 
 def trigger_eplb_profile_rearrange() -> None:
@@ -2517,26 +2971,56 @@ def with_eplb_forward_monitor(fn):
             return fn(self, batch, *args, **kwargs)
         monitor = manager.monitor
         monitor.on_forward_start()
-        try:
-            return fn(self, batch, *args, **kwargs)
-        finally:
-            is_dummy_run = getattr(batch, "is_dummy_run", False)
-            # Pure-prefill = has prefill tokens and no decode tokens (batches are
-            # not mixed today; the decode==0 check also future-proofs the TODO
-            # mixed batch). Local per-rank signal -- no DP sync needed, since only
-            # the (non-collective) window commit is gated; the step still advances.
-            is_pure_prefill = (
-                getattr(batch, "total_tokens_num_prefill", 0) > 0
-                and getattr(batch, "total_tokens_num_decode", 0) == 0
-            )
-            # Recording gate commits clean load on pure-prefill only (local op).
-            monitor.on_forward_end(is_dummy_run, is_pure_prefill)
-            # Step gate advances on prefill ACTIVITY (has-prefill), reduced to a
-            # group-uniform flag. Coincides with the pure-prefill commit above
-            # under the no-mixed-batch invariant (see on_forward_pass_end).
-            local_has_prefill = getattr(batch, "total_tokens_num_prefill", 0) > 0
-            dp_any_has_prefill = getattr(self, "_eplb_any_rank_has_prefill", None)
-            manager.on_forward_pass_end(local_has_prefill, dp_any_has_prefill)
+        # A forward that raises commits no load and advances no schedule, and
+        # its exception propagates as raised: it may have failed before
+        # publishing the step's DP sync (`step_dp_sync` then missing or the
+        # last step's) or before every rank reached the step's collectives.
+        output = fn(self, batch, *args, **kwargs)
+        is_dummy_run = batch.is_dummy_run
+        # Pure-prefill = has prefill tokens and no decode tokens (batches are
+        # not mixed today; the decode==0 check also future-proofs the TODO
+        # mixed batch). Local per-rank signal -- no DP sync needed, since only
+        # the (non-collective) window commit is gated; the step still advances.
+        prefill_tokens = batch.total_tokens_num_prefill
+        decode_tokens = batch.total_tokens_num_decode
+        is_pure_prefill = prefill_tokens > 0 and decode_tokens == 0
+        # The step's DP sync (`ModelRunner.prepare_model`), the same on
+        # every rank: its prefill OR gates the prefill schedule, its token
+        # row the decode-stats one.
+        sync = self.step_dp_sync
+        local_has_prefill = prefill_tokens > 0
+        dp_any_has_prefill = None if sync is None else sync.any_rank_has_prefill
+        # ATOM_EPLB_DECODE_STATS: the DP group's real scheduled tokens. A
+        # dummy forward (start-up warm-up, the chunk-size sweep) carries
+        # rows on every rank at once but no request: neither load nor a
+        # step. An idle DP rank's step is not a dummy forward (it schedules
+        # 0 tokens and reads the group's real ones), so every rank commits
+        # and advances on the same steps.
+        dp_group_tokens = None
+        if is_dummy_run:
+            dp_group_tokens = 0
+        elif manager.decode_stats and sync is not None:
+            dp_group_tokens = int(sync.scheduled_tokens_per_dp_rank.sum())
+        # Recording gate commits clean load on pure-prefill only (local op);
+        # with ATOM_EPLB_DECODE_STATS on every step the DP group ran tokens;
+        # a pass observer gets the pass's token counts.
+        monitor.on_forward_end(
+            is_dummy_run,
+            is_pure_prefill,
+            dp_group_tokens or 0,
+            prefill_tokens,
+            decode_tokens,
+        )
+        # Step gate advances on prefill ACTIVITY (has-prefill), reduced to a
+        # group-uniform flag. Coincides with the pure-prefill commit above
+        # under the no-mixed-batch invariant (see on_forward_pass_end).
+        # With ATOM_EPLB_DECODE_STATS on the DP group's real tokens instead.
+        manager.on_forward_pass_end(
+            local_has_prefill,
+            dp_any_has_prefill,
+            dp_group_tokens=dp_group_tokens,
+        )
+        return output
 
     return wrapper
 
@@ -2545,9 +3029,10 @@ def _eplb_owns_layer(meta: Any, layer_id: Any) -> bool:
     """True when ``layer_id`` is one of the MoE layers EPLB places.
 
     EPLB covers the target model's placed MoE layers only. Layers at or past
-    its ``eplb_layer_end``, and drafter/MTP MoE layers (e.g. the DSpark
-    drafter's layer 61 on DSV4-Pro), are never migrated, so
-    their logical ids already are physical ids and their load is not tracked.
+    its ``eplb_layer_end`` (placement_policy "swap" places every layer), and
+    drafter/MTP MoE layers (e.g. the DSpark drafter's layer 61 on DSV4-Pro),
+    are never migrated, so their logical ids already are physical ids and
+    their load is not tracked.
     Redundant slots do not change that: an EPLB-routed shared expert is a
     logical id and loads into physical slot e like the routed experts.
     """
@@ -2629,6 +3114,45 @@ def record_eplb_expert_load(layer: Any, topk_physical: torch.Tensor) -> None:
 if _EPLB_HAS_TRITON:
 
     @triton.jit
+    def _eplb_map_ids(
+        lid,  # int64 logical ids; < 0 (pad) kept, >= num_logical: tail
+        row,  # the ids' row, for the forced-remote spread
+        mask,  # lanes to load for
+        dispatch_ptr,
+        l2p_ptr,
+        cnt_ptr,
+        num_logical,
+        id_delta,
+        R,
+        dp_size,
+        dp_rank,
+    ):
+        """Logical -> physical ids, as `eplb_map_logical_to_physical`."""
+        valid = (lid >= 0) & (lid < num_logical)
+        is_tail = lid >= num_logical
+        safe_lid = tl.where(valid, lid, 0)
+        # dispatch: this rank's local physical slot, or -1 => forced remote.
+        mapped = tl.load(dispatch_ptr + safe_lid, mask=mask & valid, other=0).to(
+            tl.int64
+        )
+        # Forced-remote (mapped < 0): spread this rank's tokens across the
+        # expert's replicas at TOKEN granularity via a deterministic Knuth
+        # multiplicative hash of the row's index across the DP group --
+        # each DP rank routes its own rows, so its row r is r * dp_size +
+        # dp_rank (cudagraph-safe, no RNG/counter).
+        need_spread = valid & (mapped < 0)
+        cnt = tl.load(cnt_ptr + safe_lid, mask=mask & valid, other=1).to(tl.int64)
+        cnt = tl.maximum(cnt, 1)
+        token_idx = row.to(tl.int64) * dp_size + dp_rank
+        replica_idx = ((token_idx * 2654435769) & 0xFFFFFFFF) % cnt
+        remote = tl.load(
+            l2p_ptr + safe_lid * R + replica_idx, mask=mask & need_spread, other=0
+        ).to(tl.int64)
+        mapped = tl.where(need_spread, remote, mapped)
+        # valid -> mapped; tail -> lid + id_delta; invalid(<0) -> lid (keep)
+        return tl.where(valid, mapped, tl.where(is_tail, lid + id_delta, lid))
+
+    @triton.jit
     def _eplb_route_kernel(
         ids_ptr,  # [rows, TOP_K]    logical routed ids (in dtype)
         w_ptr,  # [rows, TOP_K]      routed weights (NUM_SHARED only)
@@ -2674,29 +3198,19 @@ if _EPLB_HAS_TRITON:
             tl.store(out_w_ptr + offs, w, mask=mask)
         phys = lid
         if MAP:
-            valid = (lid >= 0) & (lid < num_logical)
-            is_tail = lid >= num_logical
-            safe_lid = tl.where(valid, lid, 0)
-            # dispatch: this rank's local physical slot, or -1 => forced remote.
-            mapped = tl.load(dispatch_ptr + safe_lid, mask=mask & valid, other=0).to(
-                tl.int64
+            phys = _eplb_map_ids(
+                lid,
+                row,
+                mask,
+                dispatch_ptr,
+                l2p_ptr,
+                cnt_ptr,
+                num_logical,
+                id_delta,
+                R,
+                dp_size,
+                dp_rank,
             )
-            # Forced-remote (mapped < 0): spread this rank's tokens across the
-            # expert's replicas at TOKEN granularity via a deterministic Knuth
-            # multiplicative hash of the row's index across the DP group --
-            # each DP rank routes its own rows, so its row r is r * dp_size +
-            # dp_rank (cudagraph-safe, no RNG/counter).
-            need_spread = valid & (mapped < 0)
-            cnt = tl.load(cnt_ptr + safe_lid, mask=mask & valid, other=1).to(tl.int64)
-            cnt = tl.maximum(cnt, 1)
-            token_idx = row.to(tl.int64) * dp_size + dp_rank
-            replica_idx = ((token_idx * 2654435769) & 0xFFFFFFFF) % cnt
-            remote = tl.load(
-                l2p_ptr + safe_lid * R + replica_idx, mask=mask & need_spread, other=0
-            ).to(tl.int64)
-            mapped = tl.where(need_spread, remote, mapped)
-            # valid -> mapped; tail -> lid + id_delta; invalid(<0) -> lid (keep)
-            phys = tl.where(valid, mapped, tl.where(is_tail, lid + id_delta, lid))
         tl.store(out_ids_ptr + offs, phys, mask=mask)
         if RECORD:
             # Histogram-aggregated: one atomic per distinct slot a block saw.
@@ -2754,6 +3268,64 @@ def _append_shared_torch(topk_weights, topk_ids, num_shared, base, weight):
     )
 
 
+@dataclass(frozen=True)
+class EplbRouteTables:
+    """What the route kernels read for a layer EPLB places: fixed-address
+    views into the live metadata (a rebalance commits them in place), so
+    cudagraph-safe."""
+
+    dispatch: torch.Tensor  # [num_logical] this rank's local physical, or -1
+    l2p: torch.Tensor  # [num_logical, num_replicas] replicas (-1 padded)
+    cnt: torch.Tensor  # [num_logical] replica count
+    load: torch.Tensor | None  # [num_physical] pass load counts, None: no record
+    num_logical: int
+    id_delta: int
+    num_physical: int
+    num_replicas: int
+
+
+def eplb_route_tables(layer: Any, device: torch.device) -> EplbRouteTables | None:
+    """The tables `layer`'s routes are placed and recorded with, or None where
+    EPLB does not own the layer (no remap, no record)."""
+    meta = get_live_expert_location_metadata()
+    layer_id = getattr(layer, "layer_id", None)
+    if not _eplb_owns_layer(meta, layer_id):
+        return None
+    dispatch = meta.logical_to_rank_dispatch_physical_map[layer_id]
+    # Full replica table + counts feed the forced-remote token-spread path
+    # (dispatch[e] == -1 -> pick a replica per token).
+    l2p = meta.logical_to_physical_map[layer_id]
+    cnt = meta.logical_replica_count[layer_id]
+    if dispatch.device != device:
+        dispatch = dispatch.to(device)
+    if l2p.device != device:
+        l2p = l2p.to(device)
+    if cnt.device != device:
+        cnt = cnt.to(device)
+    num_logical = int(dispatch.numel())
+    num_physical = int(meta.num_physical_experts)
+    # Record buffer (== _cur_pass_count[layer_id]); None disables it.
+    # eplb_enable is static (server lifetime), so RECORD is a compile-time
+    # constexpr -> cudagraph capture fixes it, no per-step host branch.
+    load = None
+    atom_cfg = get_current_atom_config()
+    if bool(getattr(atom_cfg, "eplb_enable", False)):
+        monitor = get_expert_load_monitor(
+            enabled=True, window_size=atom_cfg.eplb_config.load_window_size
+        )
+        load = monitor.pass_count_buffer(layer_id, num_physical)
+    return EplbRouteTables(
+        dispatch=dispatch,
+        l2p=l2p,
+        cnt=cnt,
+        load=load,
+        num_logical=num_logical,
+        id_delta=num_physical - num_logical,
+        num_physical=num_physical,
+        num_replicas=int(l2p.shape[-1]),
+    )
+
+
 def _eplb_route(
     layer: Any,
     topk_weights: torch.Tensor | None,
@@ -2788,39 +3360,18 @@ def _eplb_route(
     if numel == 0:
         return out_w, out_ids
 
+    tables = eplb_route_tables(layer, topk_ids.device) if owned else None
     dispatch = l2p = cnt = load_buf = None
     num_logical = id_delta = num_physical = num_replicas = 0
-    if owned:
-        # Per-rank dispatch table (int32, [num_logical]); a fixed-address view
-        # into the meta tensor (rebalance writes it in place via copy_), so
-        # cudagraph-safe.
-        dispatch = meta.logical_to_rank_dispatch_physical_map[layer_id]
-        if dispatch.device != topk_ids.device:
-            dispatch = dispatch.to(topk_ids.device)
-        num_logical = int(dispatch.numel())
-        num_physical = int(meta.num_physical_experts)
-        id_delta = num_physical - num_logical
-        # Full replica table + counts feed the forced-remote token-spread path
-        # (dispatch[e] == -1 -> pick a replica per token). Fixed-address meta
-        # views committed in place by update() (like `dispatch`).
-        l2p = meta.logical_to_physical_map[layer_id]
-        cnt = meta.logical_replica_count[layer_id]
-        if l2p.device != topk_ids.device:
-            l2p = l2p.to(topk_ids.device)
-        if cnt.device != topk_ids.device:
-            cnt = cnt.to(topk_ids.device)
-        num_replicas = int(l2p.shape[-1])
-
-        # Resolve record buffer (== _cur_pass_count[layer_id]); None disables
-        # it. eplb_enable is static (server lifetime), so RECORD is a
-        # compile-time constexpr -> cudagraph capture fixes it, no per-step
-        # host branch.
-        atom_cfg = get_current_atom_config()
-        if bool(getattr(atom_cfg, "eplb_enable", False)):
-            monitor = get_expert_load_monitor(
-                enabled=True, window_size=atom_cfg.eplb_config.load_window_size
-            )
-            load_buf = monitor.pass_count_buffer(layer_id, num_physical)
+    if tables is not None:
+        dispatch, l2p, cnt, load_buf = (
+            tables.dispatch,
+            tables.l2p,
+            tables.cnt,
+            tables.load,
+        )
+        num_logical, id_delta = tables.num_logical, tables.id_delta
+        num_physical, num_replicas = tables.num_physical, tables.num_replicas
     record = load_buf is not None
 
     def grid(meta_kw):
