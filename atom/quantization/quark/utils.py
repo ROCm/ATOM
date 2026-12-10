@@ -736,6 +736,16 @@ def quantize_weight_to_fp8_128x128_blockscale(
 
 
 @triton.jit
+def _pow2_weight_scale(amax_row, TOP: tl.constexpr, FP8_MAX: tl.constexpr):
+    exp = (amax_row.to(tl.int32, bitcast=True) >> 23) & 0xFF
+    scale = (tl.maximum(exp - TOP, 1) << 23).to(tl.float32, bitcast=True)
+    # Never overflow (a mantissa above 1.875 is not MXFP4, but stay safe).
+    scale = tl.where(amax_row > scale * FP8_MAX, scale * 2, scale)
+    scale = tl.where(amax_row > 0, scale, 1.0)
+    return scale
+
+
+@triton.jit
 def _pow2_row_quant_kernel(  # type: ignore[no-untyped-def]
     x_ptr,
     q_ptr,
@@ -754,11 +764,7 @@ def _pow2_row_quant_kernel(  # type: ignore[no-untyped-def]
         x = tl.load(x_ptr + base + off + cols, mask=off + cols < n_cols, other=0.0)
         amax = tl.maximum(amax, tl.abs(x.to(tl.float32)))
     amax_row = tl.max(amax, axis=0)
-    exp = (amax_row.to(tl.int32, bitcast=True) >> 23) & 0xFF
-    scale = (tl.maximum(exp - TOP, 1) << 23).to(tl.float32, bitcast=True)
-    # Never overflow (a mantissa above 1.875 is not MXFP4, but stay safe).
-    scale = tl.where(amax_row > scale * FP8_MAX, scale * 2, scale)
-    scale = tl.where(amax_row > 0, scale, 1.0)
+    scale = _pow2_weight_scale(amax_row, TOP, FP8_MAX)
     inv = 1.0 / scale  # exact: a power of two
     for off in range(0, n_cols, BLOCK):
         mask = off + cols < n_cols
@@ -767,6 +773,94 @@ def _pow2_row_quant_kernel(  # type: ignore[no-untyped-def]
         q = (x * inv + 0.0).to(q_ptr.dtype.element_ty)
         tl.store(q_ptr + base + off + cols, q, mask=mask)
     tl.store(s_ptr + row, scale)
+
+
+@triton.jit
+def _packed_mxfp4_pow2_kernel(
+    w,
+    s,
+    lut,
+    q,
+    out_scale,
+    P: tl.constexpr,
+    SRC_HALF: tl.constexpr,
+    DST_HALF: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    j = tl.arange(0, TILE)
+    base = row.to(tl.int64)
+    source = (base // DST_HALF) * SRC_HALF + base % DST_HALF
+    bits = tl.load(w + source * P + j, j < P, 0).to(tl.int32)
+    e = tl.load(s + source * (P // 16) + j // 16, j < P, 127).to(tl.int32)
+    # E8M0 reserves 255 for NaN and encodes 2**-127 at zero.
+    sbits = tl.where(e == 255, 0x7FC00000, tl.where(e == 0, 0x00400000, e << 23))
+    multiplier = sbits.to(tl.float32, bitcast=True)
+    lo = bits & 15
+    hi = bits >> 4
+    a = tl.load(lut + tl.where(lo == 8, 0, lo))
+    b = tl.load(lut + tl.where(hi == 8, 0, hi))
+    a = (a * multiplier).to(tl.bfloat16).to(tl.float32)
+    b = (b * multiplier).to(tl.bfloat16).to(tl.float32)
+    am = tl.max(tl.maximum(tl.maximum(0.0, tl.abs(a)), tl.maximum(0.0, tl.abs(b))), 0)
+    scale = _pow2_weight_scale(am, 7, 240.0)
+    inv = 1.0 / scale
+    joined = tl.interleave(a * inv + 0.0, b * inv + 0.0)
+    out_j = tl.arange(0, 2 * TILE)
+    tl.store(q + base * (2 * P) + out_j, joined.to(q.dtype.element_ty), out_j < 2 * P)
+    tl.store(out_scale + row, scale)
+
+
+def try_write_mxfp4_gate_up_pow2(
+    packed: torch.Tensor,
+    scales: torch.Tensor | None,
+    output: torch.Tensor,
+    output_scales: torch.Tensor,
+) -> bool:
+    """Write the measured TP4 gate/up layout, skipping each source half's padding."""
+    if (
+        not packed.is_cuda
+        or torch.get_default_dtype() != torch.bfloat16
+        or packed.ndim != 3
+        or packed.shape[0] == 0
+        or packed.shape[1] < 1152
+        or packed.shape[1] % 2
+        or packed.shape[2] != 2560
+        or scales is None
+        or scales.shape != (*packed.shape[:2], 160)
+        or output.shape != (packed.shape[0], 1152, 5120)
+        or output_scales.shape != output.shape[:2]
+        or packed.element_size() != 1
+        or scales.element_size() != 1
+        or output.dtype != torch.float8_e4m3fnuz
+        or output_scales.dtype != torch.float32
+        or not all(
+            t.is_contiguous() and t.device == packed.device
+            for t in (packed, scales, output, output_scales)
+        )
+    ):
+        return False
+    props = torch.cuda.get_device_properties(packed.device)
+    if (
+        getattr(props, "gcnArchName", "").split(":")[0] != "gfx942"
+        or props.multi_processor_count != 80
+    ):
+        return False
+    width = packed.shape[-1]
+    rows = output_scales.numel()
+    _packed_mxfp4_pow2_kernel[(rows,)](
+        packed.view(torch.uint8),
+        scales.view(torch.uint8),
+        _fp4_e2m1_lut(packed.device),
+        output,
+        output_scales,
+        width,
+        packed.shape[1] // 2,
+        output.shape[1] // 2,
+        triton.next_power_of_2(width),
+        num_warps=4,
+    )
+    return True
 
 
 def quant_mxfp4_rows_to_fp8_pow2(

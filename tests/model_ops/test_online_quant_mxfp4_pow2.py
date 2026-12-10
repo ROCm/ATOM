@@ -125,6 +125,46 @@ def test_pow2_scale_never_overflows():
     assert torch.allclose(q.float() * scale, w, rtol=0.07)
 
 
+@pytest.mark.parametrize("padding", [0, 32])
+def test_packed_gate_up_matches_expertwise_conversion(padding):
+    from atom.quantization.quark.utils import try_write_mxfp4_gate_up_pow2
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (
+        getattr(props, "gcnArchName", "").split(":")[0] != "gfx942"
+        or props.multi_processor_count != 80
+    ):
+        pytest.skip("MI308X TP4 writer")
+    half = 576
+    packed, scales = _random_blocks(4 * (half + padding), 5120, spread=24, seed=41)
+    packed[0] = 0x88
+    scales[1] = torch.arange(160, dtype=torch.uint8)
+    packed = packed.cuda().view(2, 2 * (half + padding), -1)
+    scales = scales.cuda().view(2, 2 * (half + padding), -1)
+    codes = torch.full((2, 2 * half, 5120), 0x55, device="cuda", dtype=torch.uint8)
+    target = codes.view(FNUZ)
+    target_scales = torch.full(
+        target.shape[:2], -1.0, device="cuda", dtype=torch.float32
+    )
+    original = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        assert not try_write_mxfp4_gate_up_pow2(
+            packed, scales, target, target_scales[:, :-1]
+        )
+        assert (codes == 0x55).all() and (target_scales == -1).all()
+        assert try_write_mxfp4_gate_up_pow2(packed, scales, target, target_scales)
+        for expert in range(2):
+            for part in range(2):
+                src = slice(part * (half + padding), part * (half + padding) + half)
+                dst = slice(part * half, (part + 1) * half)
+                q, row_scale = _convert(packed[expert, src], scales[expert, src])
+                assert torch.equal(codes[expert, dst], q.view(torch.uint8))
+                assert torch.equal(target_scales[expert, dst], row_scale.flatten())
+    finally:
+        torch.set_default_dtype(original)
+
+
 @pytest.mark.skipif(not os.path.isdir(CKPT), reason="needs the V4.1 FP4 checkpoint")
 def test_checkpoint_experts_round_trip_exactly():
     from safetensors import safe_open
