@@ -22,6 +22,7 @@ m32k4 GEMM A-scale layout unless asked for `scale_row_major`, which ATOM
 always requests there (a plain `mega_mhc` parameter on aiter main).
 """
 
+import logging
 from functools import cache
 
 import torch
@@ -73,7 +74,23 @@ def token_quant_supported(hc_mult: int, hidden: int) -> bool:
 def _has_token_quant_seam(hc_mult: int, hidden: int) -> bool:
     # AITER queries the installed code objects and device at trace time.
     # Neither depends on a tensor value in the compiled forward.
-    return "fp8_per_token" in _mega_mhc_out_dtypes() and use_asm_seam(hc_mult, hidden)
+    if not use_asm_seam(hc_mult, hidden):
+        return False
+    supported = "fp8_per_token" in _mega_mhc_out_dtypes()
+    _log_token_quant_format(supported)
+    return supported
+
+
+@cache
+def _log_token_quant_format(supported: bool) -> None:
+    logging.getLogger("atom").info(
+        "DeepSeek-V4.1 gfx942 mHC attention seam: %s",
+        (
+            "using per-token FP8 for eligible layers"
+            if supported
+            else "using BF16 because this AITER mega_mhc lacks fp8_per_token"
+        ),
+    )
 
 
 def _mega_mhc_out_dtypes():
