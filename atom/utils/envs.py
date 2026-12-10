@@ -590,8 +590,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Set to 0 before model loading to retain FP32 fn and FP32 mHC computation.
     "ATOM_MHC_USE_BF16": lambda: os.getenv("ATOM_MHC_USE_BF16", "1") == "1",
     # Minimum BF16 wo_a rows for a K-major copy on MI308X. Zero disables it.
-    "ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS": lambda: int(
-        os.getenv("ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS", "4096")
+    "ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS": lambda: (
+        int(os.environ["ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS"])
+        if "ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS" in os.environ
+        else None
     ),
     # V4.1 delayed mHC: HIP Mega-MHC on supported gfx950/gfx1250 shapes, mega_mhc's gfx942
     # ASM seam for seams with a post where AITER supports it, else Triton.

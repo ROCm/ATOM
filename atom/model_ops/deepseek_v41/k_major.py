@@ -3,9 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """A batched matrix's K-major copy, `[B, N, K]` -> contiguous `[B, K, N]`.
 
-`w.transpose(1, 2).contiguous()` does the same through PyTorch's generic
-strided copy, which on MI308X takes 217 us for wo_a's `[2, 1024, 4096]` BF16
-weight (32 MiB moved); these 64x64 tiles take a few percent of that.
+Each 64x64 tile reads contiguous K elements and writes contiguous N elements.
 """
 
 import torch

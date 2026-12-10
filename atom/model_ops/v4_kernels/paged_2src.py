@@ -606,7 +606,7 @@ def _sparse_attn_v4_paged_2src_triton(
     softmax_scale: float,
     out: torch.Tensor | None = None,
     *,
-    v41_csa: bool = False,
+    use_mi308x_unsplit_tile: bool = False,
 ) -> torch.Tensor:
     if not q.is_cuda:
         raise RuntimeError("Triton sparse_attn_v4_paged_2src requires CUDA/HIP tensors")
@@ -721,7 +721,7 @@ def _sparse_attn_v4_paged_2src_triton(
         return out
     if use_csa_fast_kernel:
         if (
-            v41_csa
+            use_mi308x_unsplit_tile
             and H == block_h
             and get_gfx_runtime() == "gfx942"
             and _cu_count() == 80
@@ -871,7 +871,7 @@ def sparse_attn_v4_paged_2src(
     softmax_scale: float,
     out: torch.Tensor | None = None,
     *,
-    v41_csa: bool = False,
+    use_mi308x_unsplit_tile: bool = False,
     unified_kv_rope: torch.Tensor | None = None,
     q_packed: torch.Tensor | None = None,
     q_rope: torch.Tensor | None = None,
@@ -909,7 +909,7 @@ def sparse_attn_v4_paged_2src(
       softmax_scale:     float.
       out:               optional contiguous output buffer, including a token-row
         slice. Can alias q when it is no longer needed (bf16 path only).
-      v41_csa:           use the V4.1 target CSA tuning on MI308X.
+      use_mi308x_unsplit_tile:           enable the 16-key MI308X unsplit CSA tile.
       unified_kv_rope:   [total_pages, rd] bf16 RoPE prefix pool — presence
         selects the native fp8 2buff path.
       q_packed / q_rope: fp8 2buff Q ([T, H, 512] fp8 / [T, H, 64] bf16).
@@ -1009,5 +1009,5 @@ def sparse_attn_v4_paged_2src(
         attn_sink,
         softmax_scale,
         out=out,
-        v41_csa=v41_csa,
+        use_mi308x_unsplit_tile=use_mi308x_unsplit_tile,
     )

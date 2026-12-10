@@ -170,9 +170,13 @@ def test_csa_unsplit_warps_on_gfx942_80cu_keep_the_four_warp_output(monkeypatch)
     monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
     monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
     assert paged_2src._GFX942_80CU_CSA_NUM_WARPS == 2
-    two = paged_2src._sparse_attn_v4_paged_2src_triton(*args, v41_csa=True)
+    two = paged_2src._sparse_attn_v4_paged_2src_triton(
+        *args, use_mi308x_unsplit_tile=True
+    )
     monkeypatch.setattr(paged_2src, "_GFX942_80CU_CSA_NUM_WARPS", 4)
-    four = paged_2src._sparse_attn_v4_paged_2src_triton(*args, v41_csa=True)
+    four = paged_2src._sparse_attn_v4_paged_2src_triton(
+        *args, use_mi308x_unsplit_tile=True
+    )
     if get_gfx_runtime() == "gfx942":
         assert torch.equal(two, four)
     torch.testing.assert_close(two, four, rtol=1 / 64, atol=2**-10)
