@@ -170,7 +170,7 @@ python -m atom.entrypoints.openai_server \
   server's wait on the engine's producer fence can deadlock against the
   persistent mono decode kernel.
 
-The released drafter itself (ring KV) needs no switch; it lands with ROCm/ATOM#4102.
+The released drafter (`--draft-model /data/Kimi-K3.1-Pro-DSpark`, its KV in a window ring) needs no switch; it is on `main` since ROCm/ATOM#4102.
 
 *Pending* (generic switches, off by default; this recipe turns them on once
 merged):
