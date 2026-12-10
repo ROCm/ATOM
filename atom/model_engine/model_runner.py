@@ -1058,6 +1058,8 @@ class ModelRunner:
         self.async_execute_stream = torch.cuda.Stream(self.device)
         self.allocate_forward_vars()
         self._arm_lossless(config)
+        # Built after the drafter: the MLA builder keeps its first look at the
+        # drafter's layers (`AiterMLAMetadataBuilder._has_dense_prefill_layer`).
         self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
             model_runner=self
         )

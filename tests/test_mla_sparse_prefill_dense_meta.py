@@ -46,10 +46,9 @@ def _builder(runner, dcp_world_size=8, kv_shuffled=True):
     return builder
 
 
-def _runner(model, drafter=None, speculative=False):
+def _runner(model, drafter=None):
     runner = SimpleNamespace(
         model=model,
-        config=SimpleNamespace(speculative_config=object() if speculative else None),
         forward_vars={"block_tables": SimpleNamespace(gpu=torch.zeros(4, 4))},
     )
     if drafter is not None:
@@ -92,7 +91,7 @@ def test_a_sparse_cached_prefill_builds_no_dense_prefix_metadata(
 ):
     """K3.1: every MLA layer of the target is sparse, and DSpark's dense ones
     run as a decode."""
-    runner = _runner(_model(True, True), drafter=_dspark(), speculative=True)
+    runner = _runner(_model(True, True), drafter=_dspark())
     builder = _builder(runner, dcp_world_size)
     built, attn_metadata = _finish(monkeypatch, builder, run_sparse=True)
     assert built == []
@@ -101,7 +100,7 @@ def test_a_sparse_cached_prefill_builds_no_dense_prefix_metadata(
 
 @pytest.mark.parametrize("dcp_world_size", [1, 8])
 def test_a_dense_cached_prefill_still_builds_it(monkeypatch, dcp_world_size):
-    runner = _runner(_model(True, True), drafter=_dspark(), speculative=True)
+    runner = _runner(_model(True, True), drafter=_dspark())
     builder = _builder(runner, dcp_world_size)
     built, attn_metadata = _finish(monkeypatch, builder, run_sparse=False)
     assert built == (["dcp", "csr"] if dcp_world_size > 1 else ["chunk", "csr"])
@@ -116,7 +115,6 @@ def test_a_dense_cached_prefill_still_builds_it(monkeypatch, dcp_world_size):
             lambda: _runner(
                 _model(True),
                 drafter=SimpleNamespace(is_block_drafter=False, model=_model(False)),
-                speculative=True,
             ),
             id="dense drafter run as a prefill",
         ),
@@ -134,7 +132,7 @@ def test_a_dense_layer_keeps_it_on_a_sparse_step(monkeypatch, make):
 def test_the_first_answer_is_kept():
     """The runner attaches its drafter before it builds the metadata builder,
     so the first scan sees every layer and is not repeated each step."""
-    runner = _runner(_model(True), drafter=_dspark(), speculative=True)
+    runner = _runner(_model(True), drafter=_dspark())
     builder = _builder(runner)
     assert builder._has_dense_prefill_layer() is False
     runner.model = _model(False)
