@@ -137,7 +137,10 @@ def test_gathered_shared_ids_split_the_rows_between_ep_ranks(monkeypatch):
     shared expert. Re-marked by gathered position, the ranks split the rows."""
     ep, top_k, shared, fake, local = 2, 2, 8, 9, 2
     layer = SimpleNamespace(
-        expert_layout=SimpleNamespace(mode=SharedExpertMode.LEGACY_AITER),
+        expert_layout=SimpleNamespace(
+            mode=SharedExpertMode.LEGACY_AITER, num_routed=shared
+        ),
+        num_fused_shared_experts=1,
         top_k=top_k,
     )
 
@@ -169,7 +172,8 @@ def test_gather_does_not_restore_shared_experts_on_dummy_or_padded_rows(
     monkeypatch, rank, num_shared, rows, compiled
 ):
     layer = SimpleNamespace(
-        expert_layout=SimpleNamespace(mode=SharedExpertMode.LEGACY_AITER),
+        expert_layout=SimpleNamespace(mode=SharedExpertMode.LEGACY_AITER, num_routed=8),
+        num_fused_shared_experts=num_shared,
         top_k=2,
     )
     # Rank 0's dummy followed by rank 1's two real rows and one padded row.

@@ -110,7 +110,7 @@ from atom.model_ops.quant_v4 import act_quant_inplace
 from atom.model_ops.sparse_attn_v4 import (
     hc_split_sinkhorn,
 )
-from atom.model_ops.topK import topk_meta_rows
+from atom.model_ops.topK import topk_meta_layout, topk_meta_rows
 from atom.model_ops.triton_hash_topk import hash_topk_triton
 from atom.model_ops.triton_rmsnorm_nw import rmsnorm_nw
 from atom.model_ops.utils import atom_parameter, shuffle_weights
@@ -3240,7 +3240,10 @@ class MoE(nn.Module):
         # return the full [N, topk + n_shared] view.
         num_fused_shared = getattr(self.experts, "num_fused_shared_experts", 0)
         if num_fused_shared > 0:
-            total_topk_weights, total_topk_ids = topk_meta_rows(num_tokens)
+            total_topk_weights, total_topk_ids = topk_meta_rows(
+                num_tokens,
+                topk_meta_layout(gating_output.shape[1], num_fused_shared, topk),
+            )
             hash_topk_triton(
                 ids,
                 gating_output,

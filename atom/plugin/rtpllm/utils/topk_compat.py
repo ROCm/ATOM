@@ -59,7 +59,14 @@ def rtp_topk_softmax(
     del num_routing_experts
     token = gating_output.shape[0]
     if num_fused_shared_experts > 0:
-        total_weights, total_ids = topK.topk_meta_rows(token)
+        # Scored shared experts have gating columns after the routed ones.
+        scored = 0 if fused_shared_experts_scoring_func is None else 1
+        layout = topK.topk_meta_layout(
+            gating_output.shape[1] - scored * num_fused_shared_experts,
+            num_fused_shared_experts,
+            topk,
+        )
+        total_weights, total_ids = topK.topk_meta_rows(token, layout)
         weights, ids = total_weights, total_ids[:, :topk]
     else:
         ids = torch.empty((token, topk), dtype=torch.int32, device=gating_output.device)

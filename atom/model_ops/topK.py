@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
-from functools import lru_cache
+from functools import cache, lru_cache
 
 import torch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
@@ -142,10 +142,26 @@ def is_rocm_aiter_fuse_routed_scaling_factor():
     return True
 
 
+# The prefilled top-k buffers of fused shared experts, one per routing layout
+# (`topk_meta_layout`): every MoE layer of a layout reuses its layout's. One
+# process can build two layouts, a target and its speculative draft with fewer
+# routed experts and a smaller top-k. With a single buffer the draft's replaced
+# the target's, and the target then routed into the draft's columns and
+# shared-expert ids.
+_topk_meta_by_layout: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+# The buffer built last, for a reader that knows no layout. A test may set it
+# in place of `init_aiter_topK_meta_data`; it then serves every layout.
 aiter_topK_meta_data = None
 
 
-@lru_cache(maxsize=1)
+def topk_meta_layout(
+    n_routed_experts: int, n_shared_experts: int, top_k: int
+) -> tuple[int, int, int]:
+    """The key of a routing layout's prefilled buffer: the shared columns
+    follow `top_k` and hold the ids from `n_routed_experts` on."""
+    return (n_routed_experts, n_shared_experts, top_k)
+
+
 def init_aiter_topK_meta_data(
     n_routed_experts: int,
     n_shared_experts: int,
@@ -156,10 +172,47 @@ def init_aiter_topK_meta_data(
     max_num_tokens: int = 32768,
     is_EP: bool = False,
 ):
+    """Build (once per set of arguments) the prefilled buffer of a layout and
+    make it that layout's; a layout built before keeps its own."""
     global aiter_topK_meta_data
+    data = _build_topk_meta_data(
+        n_routed_experts,
+        n_shared_experts,
+        top_k,
+        tp_rank,
+        tp_size,
+        shared_experts_score,
+        max_num_tokens,
+        is_EP,
+    )
+    _topk_meta_by_layout[
+        topk_meta_layout(n_routed_experts, n_shared_experts, top_k)
+    ] = data
+    aiter_topK_meta_data = data
+
+
+def _clear_topk_meta_data() -> None:
+    _build_topk_meta_data.cache_clear()
+    _topk_meta_by_layout.clear()
+
+
+init_aiter_topK_meta_data.cache_clear = _clear_topk_meta_data
+
+
+@cache
+def _build_topk_meta_data(
+    n_routed_experts: int,
+    n_shared_experts: int,
+    top_k: int,
+    tp_rank: int,
+    tp_size: int,
+    shared_experts_score: float,
+    max_num_tokens: int,
+    is_EP: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
     fake_expertid = n_routed_experts + n_shared_experts
 
-    # all layers reuse same buffer
+    # all layers of this layout reuse the same buffer
     total_topk_ids = torch.empty(
         (max_num_tokens, top_k + n_shared_experts + is_EP),
         dtype=torch.int32,
@@ -188,21 +241,41 @@ def init_aiter_topK_meta_data(
         total_topk_weights, [top_k, n_shared_experts + is_EP], dim=1
     )
     s_topk_weights.fill_(shared_experts_score)
-    aiter_topK_meta_data = (total_topk_weights, total_topk_ids)
+    return total_topk_weights, total_topk_ids
 
 
-def topk_meta_rows(num_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """This pass's `num_rows` rows of the shared `aiter_topK_meta_data` buffer
-    (routed columns first, the prefilled shared ones after). A TBO micro-batch
-    takes the rows at its own offset in the whole forward, so two micro-batches
-    in flight never write the same rows."""
+def topk_meta_data(
+    layout: tuple[int, int, int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The prefilled buffer of `layout` (`topk_meta_layout`). Where several
+    layouts are built, one that is not is an error rather than another
+    layout's buffer. With no layout given, or at most one built (as before
+    layouts had a buffer each; a test may set the buffer itself),
+    `aiter_topK_meta_data`."""
+    if layout is not None and len(_topk_meta_by_layout) > 1:
+        data = _topk_meta_by_layout.get(layout)
+        assert data is not None, (
+            f"AITER topK meta data is not initialized for the routing layout "
+            f"{layout} (routed experts, fused shared experts, top-k)."
+        )
+        return data
     assert aiter_topK_meta_data is not None, (
         "AITER topK meta data is not initialized. "
         "Please ensure that init_aiter_topK_meta_data is called before this function."
     )
+    return aiter_topK_meta_data
+
+
+def topk_meta_rows(
+    num_rows: int, layout: tuple[int, int, int] | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This pass's `num_rows` rows of `layout`'s prefilled buffer
+    (`topk_meta_data`; routed columns first, the shared ones after). A TBO
+    micro-batch takes the rows at its own offset in the whole forward, so two
+    micro-batches in flight never write the same rows."""
+    total_topk_weights, total_topk_ids = topk_meta_data(layout)
     context = get_forward_context().context
     start = context.ubatch_token_offset if context is not None else 0
-    total_topk_weights, total_topk_ids = aiter_topK_meta_data
     assert total_topk_weights.shape[0] >= start + num_rows, (
         f"AITER topK meta data support {total_topk_weights.shape[0]} tokens which "
         f"is determined by max_num_batched_tokens, but got rows "
@@ -224,11 +297,13 @@ def reassign_gathered_shared_ids(layer, topk_ids: torch.Tensor) -> None:
     micro-batch may read rows from 0."""
     if layer.expert_layout.mode is not SharedExpertMode.LEGACY_AITER:
         return
-    assert aiter_topK_meta_data is not None, (
-        "AITER topK meta data is not initialized. "
-        "Please ensure that init_aiter_topK_meta_data is called before this function."
+    _, total_topk_ids = topk_meta_data(
+        topk_meta_layout(
+            layer.expert_layout.num_routed,
+            layer.num_fused_shared_experts,
+            layer.top_k,
+        )
     )
-    _, total_topk_ids = aiter_topK_meta_data
     rows = topk_ids.shape[0]
     assert total_topk_ids.shape[0] >= rows, (
         f"AITER topK meta data support {total_topk_ids.shape[0]} tokens, "
@@ -311,7 +386,14 @@ def rocm_aiter_topk_softmax_impl(
     token = gating_output.shape[0]
     device = gating_output.device
     if num_fused_shared_experts > 0:
-        total_topk_weights, total_topk_ids = topk_meta_rows(token)
+        # Scored shared experts have gating columns after the routed ones.
+        scored = 0 if fused_shared_experts_scoring_func is None else 1
+        layout = topk_meta_layout(
+            gating_output.shape[1] - scored * num_fused_shared_experts,
+            num_fused_shared_experts,
+            topk,
+        )
+        total_topk_weights, total_topk_ids = topk_meta_rows(token, layout)
         topk_weights = total_topk_weights
         topk_ids = total_topk_ids[:, :topk]
     else:
@@ -380,7 +462,10 @@ def rocm_aiter_biased_grouped_topk_impl(
     token = gating_output.shape[0]
     device = gating_output.device
     if num_fused_shared_experts > 0:
-        total_topk_weights, total_topk_ids = topk_meta_rows(token)
+        total_topk_weights, total_topk_ids = topk_meta_rows(
+            token,
+            topk_meta_layout(gating_output.shape[1], num_fused_shared_experts, topk),
+        )
         topk_weights = total_topk_weights[:, :topk]
         topk_ids = total_topk_ids[:, :topk]
     else:
@@ -416,11 +501,9 @@ def rocm_aiter_biased_grouped_topk_fake(
     token = gating_output.shape[0]
     device = gating_output.device
     if num_fused_shared_experts > 0:
-        assert aiter_topK_meta_data is not None, (
-            "AITER topK meta data is not initialized. "
-            "Please ensure that init_aiter_topK_meta_data is called before this function."
+        total_topk_weights, total_topk_ids = topk_meta_data(
+            topk_meta_layout(gating_output.shape[1], num_fused_shared_experts, topk)
         )
-        total_topk_weights, total_topk_ids = aiter_topK_meta_data
         total_topk_ids = torch.empty(
             total_topk_ids.shape,
             dtype=torch.int32,
@@ -468,7 +551,10 @@ def rocm_aiter_grouped_topk_impl(
     token = gating_output.shape[0]
     device = gating_output.device
     if num_fused_shared_experts > 0:
-        total_topk_weights, total_topk_ids = topk_meta_rows(token)
+        total_topk_weights, total_topk_ids = topk_meta_rows(
+            token,
+            topk_meta_layout(gating_output.shape[1], num_fused_shared_experts, topk),
+        )
         topk_weights = total_topk_weights[:, :topk]
         topk_ids = total_topk_ids[:, :topk]
     else:
@@ -504,11 +590,9 @@ def rocm_aiter_grouped_topk_fake(
     token = gating_output.shape[0]
     device = gating_output.device
     if num_fused_shared_experts > 0:
-        assert aiter_topK_meta_data is not None, (
-            "AITER topK meta data is not initialized. "
-            "Please ensure that init_aiter_topK_meta_data is called before this function."
+        total_topk_weights, total_topk_ids = topk_meta_data(
+            topk_meta_layout(gating_output.shape[1], num_fused_shared_experts, topk)
         )
-        total_topk_weights, total_topk_ids = aiter_topK_meta_data
         total_topk_ids = torch.empty(
             total_topk_ids.shape,
             dtype=torch.int32,

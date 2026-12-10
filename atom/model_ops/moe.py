@@ -84,6 +84,7 @@ from atom.model_ops.topK import (
     is_rocm_aiter_fuse_routed_scaling_factor,
     is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config,
     reassign_gathered_shared_ids,
+    topk_meta_layout,
     topk_meta_rows,
 )
 from atom.model_ops.topK import rocm_aiter_grouped_topk as grouped_topk
@@ -5835,7 +5836,12 @@ class FusedMoE(torch.nn.Module):
                 tokens_num = router_logits.shape[0]
                 fuse_shared = num_fused_shared_experts > 0
                 if fuse_shared:
-                    total_topk_weights, total_topk_ids = topk_meta_rows(tokens_num)
+                    total_topk_weights, total_topk_ids = topk_meta_rows(
+                        tokens_num,
+                        topk_meta_layout(
+                            router_logits.shape[1], num_fused_shared_experts, top_k
+                        ),
+                    )
                     topk_weights = total_topk_weights[:, :top_k]
                     topk_ids = total_topk_ids[:, :top_k]
                 else:

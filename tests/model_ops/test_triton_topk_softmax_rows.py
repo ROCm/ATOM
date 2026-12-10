@@ -137,7 +137,7 @@ def test_structural_dispatch_preserves_shared_storage_and_valid_rows(
         pytest.fail("dispatch must not inspect tensor strides before the launcher")
 
     monkeypatch.setattr(torch.Tensor, "stride", unexpected_stride)
-    monkeypatch.setattr(topK, "topk_meta_rows", lambda n: (weights, ids))
+    monkeypatch.setattr(topK, "topk_meta_rows", lambda n, layout: (weights, ids))
     monkeypatch.setattr(topK, "triton_topk_softmax", triton_call)
     monkeypatch.setattr(aiter, "topk_softmax", aiter_call, raising=False)
     result = topK.rocm_aiter_topk_softmax_impl(
