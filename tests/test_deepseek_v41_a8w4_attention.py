@@ -431,3 +431,68 @@ def test_mono_reference_gathers_before_packing_sources(row_ids, monkeypatch):
     monkeypatch.setattr(torch, "cat", selected_only)
     torch.testing.assert_close(gather(main, window, ids), expected)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("shape", (6143, 16, 512)),
+        ("shape", (8193, 16, 512)),
+        ("shape", (8192, 32, 512)),
+        ("shape", (8192, 16, 256)),
+        ("dtype", torch.float16),
+        ("is_cuda", False),
+        ("ratio", 1),
+        ("decode", True),
+        ("window_fp8", True),
+        ("packed", True),
+        ("num_requests", 2),
+        ("slot", -1),
+        ("slot", 2),
+        ("position", 0),
+        ("end", 32769),
+        ("table_width", 511),
+        ("gcnArchName", "gfx950"),
+        ("multi_processor_count", 304),
+        ("capturing", True),
+        ("shape", (6144, 16, 512)),
+        ("shape", (8192, 16, 512)),
+    ],
+)
+def test_compact_bf16_prefill_dispatch(field, value, monkeypatch):
+    gate = functions(
+        "atom/models/deepseek_v41/attention.py",
+        ["_compact_bf16_prefill"],
+        class_name="Attention",
+    )["_compact_bf16_prefill"]
+    q = SimpleNamespace(
+        shape=(8192, 16, 512), dtype=torch.bfloat16, is_cuda=True, device="cuda"
+    )
+    spec = SimpleNamespace(ratio=2)
+    cache = SimpleNamespace(
+        window_fp8=False,
+        packed=False,
+        num_slots=2,
+        geometry=SimpleNamespace(block_size=64),
+    )
+    span = SimpleNamespace(position=24576, end=32768, slot=1)
+    step = SimpleNamespace(
+        decode=False, requests=[span], block_tables=SimpleNamespace(shape=(1, 1024))
+    )
+    props = SimpleNamespace(gcnArchName="gfx942:sramecc+", multi_processor_count=80)
+    if field == "table_width":
+        step.block_tables.shape = (1, value)
+    elif field == "num_requests":
+        step.requests = [span] * value
+    elif field != "capturing":
+        target = next(
+            obj for obj in (q, spec, cache, span, step, props) if hasattr(obj, field)
+        )
+        setattr(target, field, value)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: field == "capturing"
+    )
+    assert gate(SimpleNamespace(spec=spec), q, cache, step) is (
+        field == "shape" and value in ((6144, 16, 512), (8192, 16, 512))
+    )

@@ -811,3 +811,56 @@ def test_compact_bf16_prefill_reads_the_same_pages_and_per_layer_ring():
         live = int(pp[-1])
         assert torch.equal(cache.pool[full[:live].long()], pool[idx[:live].long()])
         assert torch.equal(ext[: int(ep[-1])], cext[: int(ep[-1])])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_mi308x_compact_attend_matches_paged_prefill(monkeypatch):
+    from atom.model_ops.attentions.deepseek_v41.metadata import RequestSpan
+    from atom.models.deepseek_v41.attention import Attention
+    from atom.utils import forward_context
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (
+        getattr(props, "gcnArchName", "").split(":")[0] != "gfx942"
+        or props.multi_processor_count != 80
+    ):
+        pytest.skip("MI308X dispatch requires gfx942 with 80 CUs")
+    monkeypatch.setattr(
+        forward_context,
+        "_forward_context",
+        SimpleNamespace(main_stream=torch.cuda.current_stream()),
+    )
+    rows, start = 6144, 64
+    geo = geometry("bf16")
+    pages = (rows + start) // geo.block_size
+    cache = PagedAttentionCache(geo, pages, 2, "cuda", max_tokens=rows)
+    cache.pool.normal_()
+    step = cache.begin_step(
+        (RequestSpan(0, start, 0, rows, 1),),
+        block_tables=[list(reversed(range(pages)))],
+        is_prefill=True,
+    )
+    step.selected[0] = torch.tensor(
+        [1, 17, 3, 23], device="cuda", dtype=torch.int32
+    ).repeat(rows, 1)
+    owner = SimpleNamespace(
+        spec=SimpleNamespace(
+            layer_id=0,
+            kv_owner=0,
+            topk_owner=0,
+            ratio=2,
+            index_group_start=0,
+            index_group_size=1,
+        ),
+        attn_sink=torch.linspace(-1, 1, 16, device="cuda"),
+        softmax_scale=512**-0.5,
+    )
+    owner._compact_bf16_prefill = Attention._compact_bf16_prefill.__get__(owner)
+    query = torch.randn(1, rows, 16, 512, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(1, rows, 512, device="cuda", dtype=torch.bfloat16)
+    prepared = (False, None, kv, None)
+    actual = Attention._attend(owner, query.clone(), cache, step, None, prepared)
+    assert (0, "compact_bf16") in step.group_indices
+    monkeypatch.setattr(owner, "_compact_bf16_prefill", lambda *args: False)
+    expected = Attention._attend(owner, query.clone(), cache, step, None, prepared)
+    assert torch.equal(expected, actual)

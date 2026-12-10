@@ -149,7 +149,7 @@ def _indptr_scan_all(
             )
 
 
-@triton.jit(do_not_specialize=["WINDOW_ROWS"])
+@triton.jit(do_not_specialize=["WINDOW_ROWS", "compact_main_rows"])
 def _indices(
     selected,
     pptr,
@@ -164,6 +164,7 @@ def _indices(
     table_stride,
     global_offset,
     ring_start,
+    compact_main_rows,
     layer_stride,
     plane,
     replay_start,
@@ -229,7 +230,7 @@ def _indices(
         tl.store(prefix + pbegin + rank, row, valid)
     if HISTORY:
         if COMPACT:
-            row = ring_start + (first + i) % RING_SLOTS
+            row = compact_main_rows + (first + i) % RING_SLOTS
         else:
             slot = tl.load(slots + batch)
             row = window_row(
@@ -460,7 +461,8 @@ def build_indices(
             step.block_tables,
             step.block_tables.stride(0),
             geometry.main_offset(owner) if ratio else 0,
-            window.ring_start if compact_main_rows is None else compact_main_rows,
+            window.ring_start,
+            compact_main_rows or 0,
             stride,
             plane,
             _replay_start(step),
