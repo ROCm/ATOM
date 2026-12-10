@@ -117,6 +117,24 @@ def test_token_quant_off_by_env(monkeypatch):
     assert not seam.token_quant_supported(HC, H)
 
 
+def test_token_quant_post_schema_and_fake_outputs():
+    if not seam.token_quant_supported(HC, H):
+        pytest.skip("installed aiter lacks per-token FP8 output")
+    residual, pre, fn, scale, base, weight, sublayer, post, comb = _inputs(6, 13)
+    torch.library.opcheck(
+        torch.ops.aiter.v41_mhc_pre_delayed.default,
+        (residual, pre, fn, scale, base, weight),
+        dict(
+            OPTIONS,
+            sublayer_output=sublayer,
+            post_mix=post,
+            combination=comb,
+            token_quant=True,
+        ),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+
+
 def test_token_quant_compiled_seam_feeds_attention():
     from atom.models.deepseek_v41.model import Block
 
