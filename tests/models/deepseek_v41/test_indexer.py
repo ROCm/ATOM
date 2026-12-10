@@ -961,3 +961,68 @@ def test_indexer_project_fuses_only_the_natural_plane(
     else:
         assert branch == {"name": "quant", "layout": layout}
         assert got == ("quant", "standalone")
+
+
+@pytest.mark.parametrize(
+    "rows,width,rank,split_world",
+    [
+        (8192, 49024, 0, 4),
+        (8192, 49024, 3, 4),
+        (2048, 50048, 2, 4),
+        (2048, 50048, None, 1),
+        (128, 50048, 0, 1),
+        (2048, 1024, 0, 1),
+    ],
+)
+def test_prefill_tp_score_bands(rows, width, rank, split_world):
+    from atom.model_ops.deepseek_v41.paged_scoring import _index_rows
+    from atom.model_ops.indexer import IndexCache
+
+    cache = IndexCache(torch.empty(1, 8, 132, device="meta"), None, 8)
+    weights = torch.empty(rows, 32, device="meta")
+    ends = torch.empty(rows, dtype=torch.int32, device="meta")
+    table = torch.empty(rows, width // 8, dtype=torch.int32, device="meta")
+    plan = _index_rows(cache, weights, table, ends, width, None, None, None, rank)
+    stride = rows // split_world
+    start = (rank or 0) * stride if split_world > 1 else 0
+    assert plan.split.world == split_world
+    assert plan.out_rows == rows
+    assert (plan.bands[0][0], plan.bands[-1][1]) == (start, start + stride)
+    assert all(left[1] == right[0] for left, right in zip(plan.bands, plan.bands[1:]))
+
+
+@pytest.mark.parametrize(
+    "mode", ["tp4", "off", "dp", "pcp", "dcp", "sp", "tbo", "simulated"]
+)
+def test_prefill_tp_requires_replicated_queries(monkeypatch, mode):
+    from types import SimpleNamespace
+
+    from atom.models.deepseek_v41 import attention
+
+    monkeypatch.setenv("ATOM_DSV41_PREFILL_INDEXER_TP", "0" if mode == "off" else "1")
+    config = SimpleNamespace(
+        enable_dp_attention=mode == "dp",
+        enable_tbo=mode == "tbo",
+        sequence_parallel_size=2 if mode == "sp" else 1,
+        prefill_context_parallel_size=2 if mode == "pcp" else 1,
+        decode_context_parallel_size=2 if mode == "dcp" else 1,
+    )
+    tp = SimpleNamespace(world_size=4, rank_in_group=2, device_group=None)
+    monkeypatch.setattr(attention, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(attention, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda _: 1 if mode == "simulated" else 4
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(gcnArchName="gfx942", multi_processor_count=80),
+    )
+    indexer = SimpleNamespace(
+        spec=SimpleNamespace(ratio=2, candidate_owner=None),
+        heads=32,
+        head_dim=128,
+        topk=512,
+    )
+    assert attention.Indexer._prefill_tp_rank(indexer) == (2 if mode == "tp4" else None)

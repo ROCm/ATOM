@@ -214,15 +214,22 @@ def _plane_bands(first, end, width, workspace, group=1):
     return _uniform_bands(first, end, band)
 
 
-def fp8_rows(row_ends, width, workspace, row_tables, *, next_n=1) -> IndexRows:
+def fp8_rows(
+    row_ends, width, workspace, row_tables, *, next_n=1, split: RowSplit | None = None
+) -> IndexRows:
     """FP8 paged rows: row r's keys are listed by `row_tables[r]`, or with
     `next_n` > 1 request b's `next_n` rows' by `row_tables[b]`."""
     rows = row_ends.shape[0] * next_n
+    if split is not None and (split.stripe or next_n != 1):
+        raise ValueError(
+            "paged FP8 row partition requires contiguous single-query rows"
+        )
+    split = split or RowSplit.of(rows)
     return IndexRows(
         row_ends,
         width,
-        _plane_bands(0, rows, width, workspace, next_n),
-        RowSplit.of(rows),
+        _plane_bands(split.first, split.end, width, workspace, next_n),
+        split,
         row_tables=row_tables,
         next_n=next_n,
         workspace=workspace,

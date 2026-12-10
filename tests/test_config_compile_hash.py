@@ -103,6 +103,15 @@ def test_hash_ignores_settings_that_stay_out_of_the_graph():
     assert _hash(gpu_memory_utilization=0.8) == base
 
 
+def test_v41_prefill_indexer_tp_keys_compile_cache(monkeypatch):
+    model = SimpleNamespace(model_type="deepseek_v41_text")
+    monkeypatch.setenv("ATOM_DSV41_PREFILL_INDEXER_TP", "0")
+    original, other = _hash(hf_config=model), _hash()
+    monkeypatch.setenv("ATOM_DSV41_PREFILL_INDEXER_TP", "1")
+    assert _hash(hf_config=model) != original
+    assert _hash() == other
+
+
 def test_hash_changes_with_mixed_prefill_decode():
     assert _hash(enable_mixed_prefill_decode=True) != _hash()
 

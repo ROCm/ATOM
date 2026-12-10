@@ -27,6 +27,7 @@ import torch
 
 from atom.model_ops.indexer import (
     IndexCache,
+    RowSplit,
     fold_query_scale,
     fp4_rows,
     fp8_rows,
@@ -82,6 +83,7 @@ def score_topk_paged(
     block_size=8,
     candidate_count=0,
     workspace=None,
+    prefill_tp_rank=None,
 ):
     """`(selected, candidate blocks)` for a whole forward's FP8 query rows:
     `query` rotated, quantized here, its scale folded into the head weights.
@@ -105,6 +107,7 @@ def score_topk_paged(
         block_size=block_size,
         candidate_count=candidate_count,
         workspace=workspace,
+        prefill_tp_rank=prefill_tp_rank,
     )
 
 
@@ -123,6 +126,7 @@ def score_topk_quantized(
     weight_scale=1.0,
     ragged=None,
     packed=None,
+    prefill_tp_rank=None,
 ):
     """`score_topk_paged` past its query quantization, in `units`' format.
     FP8: `query` [rows, heads, dim] e4m3 and `scaled` [rows, heads] fp32, the
@@ -170,7 +174,13 @@ def score_topk_quantized(
     if packed is not None:
         assert ragged is not None and workspace is not None and workspace.packed
         bound = packed.visible
-    rows = _index_rows(cache, scaled, table, bound, width, ragged, packed, workspace)
+    # Each rank must fill every candidate list it publishes. Only unbounded
+    # FP8 layers can gather the final ids without also exchanging candidates.
+    if candidates is not None or candidate_count:
+        prefill_tp_rank = None
+    rows = _index_rows(
+        cache, scaled, table, bound, width, ragged, packed, workspace, prefill_tp_rank
+    )
     count = scaled.shape[0]
     chosen = (
         torch.empty(count, candidate_count, dtype=torch.int32, device=scaled.device)
@@ -206,10 +216,20 @@ def score_topk_quantized(
     return selected, chosen
 
 
-def _index_rows(cache, scaled, table, bound, width, ragged, packed, workspace):
+def _index_rows(
+    cache, scaled, table, bound, width, ragged, packed, workspace, prefill_tp_rank
+):
     """This layer's rows as the shared scorer reads them."""
     if not cache.fp4:
-        return fp8_rows(bound, width, workspace, table)
+        split = None
+        # Physical width includes the final page; row count includes graph padding.
+        rows = scaled.shape[0]
+        if prefill_tp_rank is not None and (rows, width) in (
+            (8192, 49024),
+            (2048, 50048),
+        ):
+            split = RowSplit.of(rows, prefill_tp_rank, 4, group="tp")
+        return fp8_rows(bound, width, workspace, table, split=split)
     count, heads = scaled.shape
     starts = (
         None

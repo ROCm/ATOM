@@ -737,6 +737,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS": lambda: int(
         os.getenv("ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS", str(1 << 26))
     ),
+    # Split long V4.1 FP8 indexer prefills over plain MI308X TP4.
+    "ATOM_DSV41_PREFILL_INDEXER_TP": lambda: _flag_env(
+        "ATOM_DSV41_PREFILL_INDEXER_TP", "0"
+    ),
     # gfx1250 FP4 indexer: fold the per-layer weights_proj GEMM into the query
     # RoPE/MXFP4-quant launch for a step of at most _MAX_FUSED_PROJECT_ROWS (128)
     # rows -- decode and short-prefill chunks alike. The kernel emits the head
