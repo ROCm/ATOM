@@ -852,7 +852,9 @@ def num_tokens(self, value):
 ## Mixed prefill and decode on DeepSeek V4.1
 
 DeepSeek V4.1 uses a [native eager mixed extend](deepseek_v41_runtime.md#native-mixed-prefill-and-decode)
-with ordinary decode and full decoder execution.
+with ordinary one-token decode. With decoder SWA bounded replay enabled, each
+finishing prefill runs its decoder tail and each decode reads its committed
+window. Encoder SWA bounded replay can also stay enabled.
 
 ## Mixed prefill and decode on DeepSeek V4
 

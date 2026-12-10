@@ -371,7 +371,7 @@ class EngineArgs:
             action="store_true",
             help="Pack prefill chunks and decode seqs into the same forward "
             "pass on DeepSeek-V4 or DeepSeek-V4.1. V4.1 requires ordinary "
-            "decode and --no-decoder-swa-bounded-replay. Profiles "
+            "one-token decode and supports decoder SWA bounded replay. Profiles "
             "mixed workspace before sizing the KV cache. Off by default.",
         )
         parser.add_argument(
