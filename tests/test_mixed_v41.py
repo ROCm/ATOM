@@ -52,6 +52,63 @@ def builder():
         yield b
 
 
+def test_sglang_pure_prefill_and_capture_publish_decoder(builder):
+    pytest.importorskip("sglang")
+    from atom.model_ops.attentions.deepseek_v41.backend import DECODER_ROWS
+    from atom.plugin.sglang.deepseek_v41_bridge import _make_builder_cls
+
+    cls = _make_builder_cls()
+    plugin = cls.__new__(cls)
+    plugin.__dict__.update(vars(builder))
+    plugin._decoder_replays, plugin.max_bs = True, 4
+    runner = plugin.model_runner
+    var = runner.forward_vars
+    tail = plugin._step_buffer_copies(DECODER_ROWS, plugin._step_buffer_names())
+    tail.update(plugin._decoder_layout_buffers())
+    var.update(tail)
+    owner = runner.h2d_owner = PublicationOwner("cpu")
+    members = {
+        "early": ("cu_seqlens_q", "batch_id_per_q_token"),
+        "step_metadata": plugin.h2d_group_members()["step_metadata"],
+        f"{DECODER_ROWS}v41_step": tail,
+    }
+    runner.h2d_groups = {
+        group: owner.group(group, [owner.bind(var[n], n) for n in names])
+        for group, names in members.items()
+    }
+    plugin.cache = plugin._allocate_cache(8, 4)
+    plugin.cache._sglang_h2d_owner = PublicationOwner("cpu")
+    batch = SimpleNamespace(
+        is_dummy_run=False,
+        req_ids=(10, 11),
+        num_scheduled_tokens=(6, 2),
+        context_lens=(6, 2),
+        state_slots_committed=(1, 2),
+        block_tables=((1,), (2,)),
+        total_seqs_num=2,
+        total_tokens_num=8,
+        is_final_chunk=(True, False),
+        replaying={},
+        decoder_replays=True,
+    )
+    metadata, _ = plugin.prepare_prefill(batch, 2, 8)
+    plan = metadata.step.decoder
+    assert plan.tail_rows[: plan.filled].tolist() == [2, 3, 4, 5]
+    assert plan.last_rows.tolist() == [5]
+    batch.decoder_replays = False
+    metadata, _ = plugin.prepare_prefill(batch, 2, 8)
+    assert metadata.step.decoder is None
+
+    plugin._sglang_capture_inputs = ((3, 0), torch.arange(16))
+    metadata, _ = plugin.build_for_token_graph_capture(8)
+    plan = metadata.step.decoder
+    assert plan.last_rows.tolist() == [3, 7]
+    assert plan.tail.slots.tolist() == [3, 0]
+    batch.decoder_replays, batch.is_final_chunk = True, (False, False)
+    metadata, _ = plugin.prepare_prefill(batch, 2, 8)
+    assert metadata.step.decoder.filled == 0
+
+
 @pytest.mark.parametrize(
     "bounded,finishing", [(False, True), (True, True), (True, False)]
 )
