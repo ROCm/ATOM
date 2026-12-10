@@ -350,8 +350,6 @@ class ScheduledBatch:
         num_spec_step: int = 0,
         scheduled_spec_decode_tokens: dict[int, np.ndarray] | None = None,
         cu_stream_fraction: float | None = None,
-        remote_kv_block_ids: list[int] | None = None,
-        remote_kv_seq_blocks: dict[int, list[int]] | None = None,
         num_cached_tokens: list[int] | None = None,
         is_final_chunk: list[bool] | None = None,
         next_token_ids: list[int] | None = None,
@@ -360,9 +358,6 @@ class ScheduledBatch:
     ):
         if scheduled_spec_decode_tokens is None:
             scheduled_spec_decode_tokens = {}
-        self.remote_kv_block_ids = remote_kv_block_ids or []
-        self.remote_kv_seq_blocks = remote_kv_seq_blocks or {}
-
         self.req_ids = list(seqs.keys())
         self.num_scheduled_tokens = np.asarray(num_scheduled_tokens, dtype=np.int32)
         self.temperatures = np.asarray(
@@ -721,7 +716,6 @@ class ScheduledBatch:
             "mrope_positions_by_req",
             "mrope_position_deltas",
             "multimodal_data",
-            "remote_kv_seq_blocks",
         )
     )
     _SHARED_FIELDS = frozenset(
@@ -756,7 +750,6 @@ class ScheduledBatch:
             "connector_meta_output",
             "state_maintenance_ops",
             "finished_recving_kv_req_ids",
-            "remote_kv_block_ids",
             "pp_completion_ack",
             "prefill_gpu_requests",
             "detailed_sqsq",
@@ -848,9 +841,6 @@ class ScheduledBatch:
         result.connector_meta_output = None
         result.state_maintenance_ops = StateMaintenanceOps()
         result.finished_recving_kv_req_ids = []
-        result.remote_kv_block_ids = sorted(
-            {b for blocks in result.remote_kv_seq_blocks.values() for b in blocks}
-        )
         result.pp_completion_ack = False
         result.prefill_gpu_requests = []
         result.detailed_sqsq = result.detailed_sqsk = result.detailed_sk = None
@@ -3673,8 +3663,6 @@ class Scheduler:
         spec_width = self.mtp_k
         tokens_per_decode_seq = spec_width + 1
         num_new_tokens = spec_width + 1
-        remote_kv_blocks: set[int] = set()
-        remote_kv_seq_blocks: dict[int, list[int]] = {}
         skipped_partial_prefills: list[Sequence] = []
         # Seqs whose sampled tokens are still in flight (PP, or a deferred
         # budget hold; `_inflight_token_block`) cannot be decoded yet. Re-queue
@@ -3718,9 +3706,6 @@ class Scheduler:
                 # needed for the new position N. Without T0 injection,
                 # blocks were already allocated during prefill.
                 is_first = getattr(seq, "is_first_decode", False)
-                if is_first and seq.block_table:
-                    remote_kv_blocks.update(seq.block_table)
-                    remote_kv_seq_blocks[seq.id] = list(seq.block_table)
                 has_injected_t0 = (
                     is_first
                     and (seq.kv_transfer_params or {}).get("first_token_id") is not None
@@ -3782,8 +3767,6 @@ class Scheduler:
                 total_tokens_num_prefill,
                 num_seqs_decode,
                 scheduled_spec_decode_tokens,
-                remote_kv_blocks,
-                remote_kv_seq_blocks,
             )
 
         connector_meta_output = None
@@ -3806,8 +3789,6 @@ class Scheduler:
             num_spec_step=self.mtp_k,
             is_deferred_out=self.is_deferred_out,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
-            remote_kv_block_ids=sorted(remote_kv_blocks) if remote_kv_blocks else [],
-            remote_kv_seq_blocks=remote_kv_seq_blocks,
             # An empty batch cannot execute queued maintenance.
             # For spills that is not merely wasted work: a drained spill is
             # released only once its copy reaches a forward, so draining into a
@@ -3829,8 +3810,6 @@ class Scheduler:
         total_tokens_num_prefill,
         num_seqs_decode=0,
         scheduled_spec_decode_tokens=None,
-        remote_kv_blocks=None,
-        remote_kv_seq_blocks=None,
     ) -> tuple[ScheduledBatch, dict[int, Sequence]]:
         """Publish transfers, settle chunks and snapshot a prefill-bearing step.
 
@@ -3898,8 +3877,6 @@ class Scheduler:
             num_cached_tokens=num_cached_tokens_list,
             is_final_chunk=is_final_chunk,
             next_token_ids=next_token_ids,
-            remote_kv_block_ids=sorted(remote_kv_blocks) if remote_kv_blocks else [],
-            remote_kv_seq_blocks=remote_kv_seq_blocks,
             state_maintenance_ops=self.block_manager.take_state_maintenance_ops(),
         )
         if (
