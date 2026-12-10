@@ -495,14 +495,18 @@ def test_capture_priming_does_not_replay_released_decode_buckets(
 
 
 @pytest.mark.parametrize("primed", [False, True])
+@pytest.mark.parametrize("diagnostics", [False, True])
 def test_capture_uses_priming_result_for_request_and_prefill_cache(
-    monkeypatch, runner_module, primed
+    monkeypatch, runner_module, primed, diagnostics
 ):
     from atom.distributed import indexer_cp
     from atom.utils import region_graph
 
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.device, runner.rank = "cpu", 0
+    runner.rank_name = "rank_0"
+    runner.state_checksum = Mock()
+    runner._maybe_calibrate_dspark_sps = Mock()
     runner.config = SimpleNamespace(
         capture_sizes=[1],
         max_num_seqs=1,
@@ -510,6 +514,8 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         enable_tbo_decode=False,
         disagg_is_decode=False,
         enable_mixed_prefill_decode=True,
+        dcp_config=SimpleNamespace(comm_backend="auto"),
+        gpu_memory_utilization=0.9,
     )
     runner.forward_vars = {
         name: SimpleNamespace(gpu=None)
@@ -526,12 +532,17 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         blank_cache_write_targets=lambda: None,
         build_for_cudagraph_capture=lambda bs: None,
         supports_token_graph=False,
+        reset_cache_after_capture=Mock(),
     )
     events = []
     runner._record_prefill_req_graphs = lambda: events.append("prefill")
     monkeypatch.setattr(indexer_cp, "warmup_exchange", lambda *args: None)
     monkeypatch.setattr(runner_module, "graph_capture", nullcontext)
     monkeypatch.setattr(runner_module, "reset_forward_context", lambda: None)
+    monkeypatch.setattr(
+        runner_module.envs, "ATOM_DIAG_DIR", "unused" if diagnostics else ""
+    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (64, 128))
     for name in ("memory_reserved", "memory_allocated"):
         monkeypatch.setattr(torch.cuda, name, lambda: 0)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
@@ -559,21 +570,16 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     monkeypatch.setattr(torch.cuda, "graph", default_capture)
     runner.capture_profiler = profiler()
 
-    class Recorded(Exception):
-        pass
-
-    def prefill(**kwargs):
-        runner_module.ModelRunner._record_prefill_graphs(runner, **kwargs)
-        raise Recorded
-
-    runner._record_prefill_graphs = prefill
-    with pytest.raises(Recorded):
-        runner.capture_cudagraph()
+    runner.capture_cudagraph()
     runner.warmup_kv_cache.assert_called_once_with()
     assert events == (
         ["begin", "request", "end", "prefill"]
         if primed
         else ["empty", "request", "prefill", "empty"]
+        + (["empty", "empty"] if diagnostics else [])
+    )
+    assert [call.args[0] for call in runner.state_checksum.call_args_list] == (
+        ["capture_prefill", "post_capture"] if diagnostics else []
     )
 
 

@@ -1435,7 +1435,9 @@ class ModelRunner:
             log(f"[{watch.rank_name}] state checksum: {summary}")
         return summary
 
-    def _diag_point(self, tag: str, write: bool = True) -> None:
+    def _diag_point(
+        self, tag: str, write: bool = True, *, keep_eager_cache: bool = False
+    ) -> None:
         """A startup checkpoint of `state_checksum`, when ATOM_DIAG_DIR is
         set; never blocks startup."""
         if not envs.ATOM_DIAG_DIR:
@@ -1444,9 +1446,11 @@ class ModelRunner:
             self.state_checksum(tag, write)
         except (OSError, RuntimeError) as e:
             logger.warning(f"[{self.rank_name}] {tag} checksum failed: {e}")
-        # Hand the reduction's temporaries back, so the KV budget and the
-        # capture pool see the memory a run without diagnostics would.
-        torch.cuda.empty_cache()
+        # Before priming, return diagnostic temporaries to the allocator.
+        # After priming, flushing would also discard the serving eager cache
+        # and subtract it from the measured graph-pool growth.
+        if not keep_eager_cache:
+            torch.cuda.empty_cache()
 
     def release_requests(self, constraint_ids, multimodal_ids, attention_ids):
         """Free what finished requests held on this worker, in the one call of
@@ -5381,7 +5385,11 @@ class ModelRunner:
                         prof.step()
                         self._capture_trace_tag = None
                     # Which capture wrote into the weights, if one did.
-                    self._diag_point(f"capture_bs{bs}_q{max_q_len}", write=False)
+                    self._diag_point(
+                        f"capture_bs{bs}_q{max_q_len}",
+                        write=False,
+                        keep_eager_cache=cache_primed,
+                    )
             # Inside the `with`: graph_capture() arms the custom all-reduce for
             # capture and pause_gc() keeps the collector from aborting one. The
             # drafter gets the capture builder already bound to this backend's
@@ -5403,9 +5411,13 @@ class ModelRunner:
                     ),
                     end_draft_trace if prof is not None else None,
                 )
-                self._diag_point("capture_draft", write=False)
+                self._diag_point(
+                    "capture_draft", write=False, keep_eager_cache=cache_primed
+                )
             self._record_prefill_graphs(keep_eager_cache=cache_primed)
-            self._diag_point("capture_prefill", write=False)
+            self._diag_point(
+                "capture_prefill", write=False, keep_eager_cache=cache_primed
+            )
         self.capture_sizes.sort()
         self.capture_sizes_np = np.asarray(self.capture_sizes, dtype=np.int32)
 
@@ -5431,7 +5443,7 @@ class ModelRunner:
         # The captures and the calibration ran the model for real; take back
         # what they wrote into the cache before the first request is admitted.
         self.attn_metadata_builder.reset_cache_after_capture()
-        self._diag_point("post_capture")
+        self._diag_point("post_capture", keep_eager_cache=cache_primed)
 
         if self.config.dcp_config.comm_backend == "mailbox":
             from atom.model_ops.dcp_ops import check_dcp_mailbox_launches
