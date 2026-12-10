@@ -584,7 +584,12 @@ _COMBINE_BLOCK_DC = 64  # D columns per combine program
 # 4K and 30K). A step fills about two programs a CU, then pays a partial wave
 # of long programs, so the generic policy, which stops splitting at 80
 # programs, leaves a 96- to 384-token verify unsplit at 1.3-1.8x the time.
-# Widths past the table keep the generic policy.
+# Widths past the table keep the generic policy. Triton specializes the split
+# kernel on (NUM_SPLITS, num_warps) and the combine kernel on NUM_SPLITS.
+# For a fixed layout at 640 keys the table reaches 13 split and 9 combine
+# variants across widths, versus 4 of each for the generic policy. Shorter
+# key lists can cap a bucket at any intermediate count from 2 to 19.
+# Each specialization is compiled on its first cache miss.
 #
 # On the 640-key workloads, the wide steps favor two warps per 16-key tile.
 # Changing the warp count keeps the tile and reduction order. Replayed calls (CUDA
