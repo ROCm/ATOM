@@ -212,6 +212,7 @@ def test_rejects_the_same_bad_inputs_on_both_devices(device):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_online_mxfp4_all_nibbles_and_block_scales(dtype, monkeypatch):
     from aiter import QuantType
+
     from atom.model_ops.quant_v4 import dequant_fp4_e2m1
     from atom.quantization.quark.utils import dequant_weight_online
 
