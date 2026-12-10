@@ -191,7 +191,9 @@ to a worker (URL and DP rank) in router memory:
   idx2idx`, a failed prefill also releases the decode pin, although the decode
   was never sent. HTTP, PD and ext_proc routing report failures. gRPC routing
   reports a worker no connection can be made to and an ATOM worker's failure up
-  to its first answer. With `--atom-grpc-session` an instance's Session that
+  to its first answer; an ATOM prefill that answered its handoff early and then
+  fails is reported until its decode's first answer, after which its failure
+  ends the stream. With `--atom-grpc-session` an instance's Session that
   ends fails every request open on it, and each it had not answered yet
   releases its session's pin: an engine that dies shows that way. gRPC routing
   reports no failure of a request sent to a vLLM or SGLang worker: a call that

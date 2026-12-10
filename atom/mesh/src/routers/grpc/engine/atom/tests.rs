@@ -58,6 +58,8 @@ struct FakeAtom {
     kv_transfer_info: Option<String>,
     /// GetServerInfo never answers.
     stall_server_info: bool,
+    /// How many more GetServerInfo calls fail.
+    failing_server_info: Mutex<usize>,
     chat_template: Option<String>,
 }
 
@@ -117,6 +119,13 @@ impl AtomEngine for FakeAtom {
     ) -> Result<Response<GetServerInfoResponse>, Status> {
         if self.stall_server_info {
             std::future::pending::<()>().await;
+        }
+        {
+            let mut failing = self.failing_server_info.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(Status::unavailable("not yet"));
+            }
         }
         Ok(Response::new(GetServerInfoResponse {
             protocol_version: 1,
@@ -1213,6 +1222,210 @@ mod pairs {
         assert_eq!(kv(&decode), enriched);
     }
 
+    /// A P instance's info that offers a v1 early handoff, and a D instance's that
+    /// accepts a chunked receive (or does not).
+    fn early_prefill_info() -> Option<Value> {
+        let mut info = prefill_info(2, None).unwrap();
+        info["early_handoff"] = json!({"version": 1});
+        Some(info)
+    }
+
+    fn decode_info(accepts: bool) -> Option<Value> {
+        Some(json!({
+            "kv_role": "kv_consumer",
+            "chunked_receive": {"version": 1, "accepts": accepts, "tp_size": 2},
+        }))
+    }
+
+    /// P's early answer: a chunk carrying its handoff, no ids.
+    fn handoff(kv: Value) -> GenerateResponse {
+        GenerateResponse {
+            response: Some(generate_response::Response::Chunk(GenerateStreamChunk {
+                kv_transfer_params_json: Some(kv.to_string()),
+                ..Default::default()
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn early_handoff_sends_decode_at_the_handoff_and_holds_prefill_until_its_end() {
+        let (p, p_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        let (d, d_url) = instance(vec![vec![]], true, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(router(&[pw.clone(), dw.clone()]).await, true);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        let asked = kv(&first(&p));
+        assert_eq!(asked["early_handoff"], json!(true));
+        let answer = json!({
+            "remote_host": "10.0.0.1", "chunked_transfer": true,
+            "transfer_id": "early-1", "dp_rank": 3,
+        });
+        prefill_call.send(Ok(handoff(answer))).await.unwrap();
+
+        // D is sent at the handoff, while P still prefills and stays loaded.
+        let decode_call = calls(&d, 1).await.unwrap();
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+        let relayed = kv(&first(&d));
+        assert_eq!(relayed["transfer_id"], json!("early-1"));
+        assert_eq!(relayed["remote_dp_rank"], json!(3));
+        assert_eq!(relayed["remote_tp_size"], json!(2));
+
+        // P's end releases P alone.
+        prefill_call
+            .send(Ok(prefill_done(json!({}))))
+            .await
+            .unwrap();
+        drop(prefill_call);
+        let released = async {
+            while pw.load() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(HANG, released).await.expect("P stayed loaded");
+        assert_eq!(dw.load(), 1);
+        for reply in [chunk(&[21]), complete(&[], "stop_21")] {
+            decode_call.send(Ok(reply)).await.unwrap();
+        }
+        drop(decode_call);
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_prefill_that_fails_after_its_handoff_ends_the_pair_and_hangs_up_on_decode() {
+        let (p, p_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        let (d, d_url) = instance(vec![vec![]], true, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(router(&[pw.clone(), dw.clone()]).await, false);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        prefill_call.send(Ok(handoff(answer))).await.unwrap();
+        let decode_call = calls(&d, 1).await.unwrap();
+        // A status no retry follows, which would plan the pair again.
+        prefill_call.send(Ok(error("refused", 400))).await.unwrap();
+        drop(prefill_call);
+
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let cancelled = timeout(HANG, decode_call.closed()).await;
+        cancelled.expect("D's call was not cancelled");
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_decode_that_fails_after_the_handoff_ends_the_pair_and_hangs_up_on_prefill() {
+        let (p, p_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        // A status no retry follows, which would plan the pair again.
+        let d_script = vec![vec![error("no room", 400)]];
+        let (_d, d_url) = instance(d_script, false, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(router(&[pw.clone(), dw.clone()]).await, false);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        prefill_call.send(Ok(handoff(answer))).await.unwrap();
+
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // P still prefilled: its call is dropped, which aborts it, and its load ends.
+        let cancelled = timeout(HANG, prefill_call.closed()).await;
+        cancelled.expect("P's call was not cancelled");
+        let released = async {
+            while (pw.load(), dw.load()) != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(HANG, released)
+            .await
+            .expect("a worker stayed loaded");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_after_the_handoff_hangs_up_on_prefill_and_decode() {
+        let (p, p_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        let (d, d_url) = instance(vec![vec![]], true, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(router(&[pw.clone(), dw.clone()]).await, true);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        prefill_call.send(Ok(handoff(answer))).await.unwrap();
+        let decode_call = calls(&d, 1).await.unwrap();
+        decode_call.send(Ok(chunk(&[21]))).await.unwrap();
+        // The client reads the answer's start and leaves while P still prefills.
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+        drop(response);
+
+        for (call, name) in [(&prefill_call, "P"), (&decode_call, "D")] {
+            let cancelled = timeout(HANG, call.closed()).await;
+            assert!(cancelled.is_ok(), "{name}'s call was not cancelled");
+        }
+        let released = async {
+            while (pw.load(), dw.load()) != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(HANG, released)
+            .await
+            .expect("a worker stayed loaded");
+    }
+
+    #[tokio::test]
+    async fn a_decode_whose_info_could_not_be_read_is_read_again_by_the_next_pair() {
+        // P's first call is a relay's; its second answers an early handoff, then ends.
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        let p_script = vec![
+            vec![prefill_done(json!({"remote_host": "10.0.0.1"}))],
+            vec![handoff(answer), prefill_done(json!({}))],
+        ];
+        let (p, p_url) = instance(p_script, false, early_prefill_info()).await;
+        let d_script = vec![vec![complete(&[21], "eos")], vec![complete(&[22], "eos")]];
+        let (d, d_url) = instance(d_script, false, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let router = Arc::new(router(&[pw, dw]).await);
+        *d.failing_server_info.lock().unwrap() = 1;
+        let generate = |router: Arc<GrpcPDRouter>| {
+            tokio::spawn(async move {
+                let body = generate_body(false, json!({"max_new_tokens": 8}));
+                router.route_generate(None, &body, Some("m")).await
+            })
+        };
+
+        // D could not be read: this pair keeps the relay, and completes.
+        let response = finish(generate(router.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*d.failing_server_info.lock().unwrap(), 0);
+        assert_eq!(kv(&first(&p)).get("early_handoff"), None);
+        // The next pair reads D again: its prefill is asked for an early handoff, and
+        // D is sent the handoff it answers.
+        let response = finish(generate(router)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let asked = p.requests.lock().unwrap()[1].clone();
+        assert_eq!(kv(&asked)["early_handoff"], json!(true));
+        let relayed = d.requests.lock().unwrap()[1].clone();
+        assert_eq!(kv(&relayed)["transfer_id"], json!("early-1"));
+    }
+
+    #[tokio::test]
+    async fn a_decode_that_accepts_no_chunked_receive_keeps_the_relay() {
+        let params = json!({"remote_host": "10.0.0.1"});
+        let p_script = vec![vec![prefill_done(params)]];
+        let (p, p_url) = instance(p_script, false, early_prefill_info()).await;
+        let d_script = vec![vec![complete(&[21], "eos")]];
+        let (d, d_url) = instance(d_script, false, decode_info(false)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let response = finish(start(router(&[pw, dw]).await, false)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(kv(&first(&p)).get("early_handoff"), None);
+        assert_eq!(kv(&first(&d))["remote_host"], json!("10.0.0.1"));
+    }
+
     #[tokio::test]
     async fn a_pair_counts_both_legs_and_reconciles_what_prefill_reports_cached() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -1285,6 +1498,55 @@ mod pairs {
             sample("prompt", 100),
             sample("estimated", 50),
             sample("actual", 40),
+        ];
+        assert_samples(&handle.render(), &lines);
+    }
+
+    #[tokio::test]
+    async fn an_early_handoff_prefill_is_counted_once_and_reconciled_when_it_ends() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        // P answers its handoff, then ends: its Complete reports 40 of 100 tokens reused.
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        let mut p_done = prefill_done(json!({}));
+        if let Some(generate_response::Response::Complete(complete)) = &mut p_done.response {
+            (complete.prompt_tokens, complete.cached_tokens) = (100, 40);
+        }
+        let p_script = vec![vec![handoff(answer), p_done]];
+        let (_, p_url) = instance(p_script, false, early_prefill_info()).await;
+        let d_script = vec![vec![complete(&[21], "eos")]];
+        let (_, d_url) = instance(d_script, false, decode_info(true)).await;
+        let workers = [worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode)];
+        // The prefill policy expects half the prompt cached where it places it.
+        let router = router_placing_prefill_by(Arc::new(EstimatingPolicy), &workers).await;
+        let response = finish(start(router, false)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        // The prefill's end is read by the task that follows it, after the handoff.
+        let reconciled = async {
+            while !handle.render().contains(r#"kind="actual""#) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(HANG, reconciled)
+            .await
+            .expect("the prefill's end was not reconciled with its estimate");
+        let estimate = |kind: &str, value: u64| {
+            let name = "mesh_route_cache_estimate_tokens_total";
+            format!(r#"{name}{{pool="prefill",kind="{kind}"}} {value}"#)
+        };
+        let rank = |pool: &str, url: &str| {
+            let labels = format!(r#"pool="{pool}",worker="{url}",dp_rank="none""#);
+            format!("mesh_selected_dp_rank_total{{{labels}}} 1")
+        };
+        let lines = [
+            rank("prefill", &p_url),
+            rank("decode", &d_url),
+            estimate("prompt", 100),
+            estimate("estimated", 50),
+            estimate("actual", 40),
         ];
         assert_samples(&handle.render(), &lines);
     }
@@ -1625,6 +1887,59 @@ mod pairs {
         let received = calls_received([&failing, &serving, &d, &other_d]);
         assert_eq!(received, [1, 1, 1, 0]);
         // P's policy heard of both sends, and D's of no failure.
+        let rendered = handle.render();
+        let moved = r#"mesh_session_worker_change_total{pool="prefill",reason="rebind"} 1"#;
+        assert!(rendered.contains(moved), "{rendered}");
+        assert!(!rendered.contains(&rebound("decode")), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn a_session_leaves_the_prefill_that_fails_after_its_early_handoff() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let answer = || json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        // The first prefill's call is held: it answers its handoff, and fails once its
+        // decode has been sent. The second answers its handoff and ends.
+        let (failing, failing_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        let serving_script = vec![vec![handoff(answer()), prefill_done(json!({}))]];
+        let (serving, serving_url) = instance(serving_script, false, early_prefill_info()).await;
+        // The session's decode holds each call open: it has not answered when the first
+        // prefill fails.
+        let (d, d_url) = instance(vec![vec![], vec![]], true, decode_info(true)).await;
+        let other_script = vec![vec![complete(&[21], "eos")]];
+        let (other_d, other_d_url) = instance(other_script, false, decode_info(true)).await;
+        let workers = [
+            worker(&failing_url, PREFILL),
+            worker(&serving_url, PREFILL),
+            worker(&d_url, WorkerType::Decode),
+            worker(&other_d_url, WorkerType::Decode),
+        ];
+        workers[1].increment_load();
+        workers[3].increment_load();
+        let router = sticky_pd_router(&workers, AtomPdRankMappingPolicy::None).await;
+        let request = tokio::spawn(async move { generate_in_session(&router, "s").await });
+
+        // The first attempt: the decode is sent at the handoff, then the prefill fails
+        // with its engine's 500, which hangs up on the decode.
+        let prefill_call = calls(&failing, 1).await.unwrap();
+        prefill_call.send(Ok(handoff(answer()))).await.unwrap();
+        let first_decode = calls(&d, 1).await.unwrap();
+        let failed = prefill_call.send(Ok(error("prefill broke", 500))).await;
+        failed.unwrap();
+        drop(prefill_call);
+        let cancelled = timeout(HANG, first_decode.closed()).await;
+        cancelled.expect("the first attempt's decode was not hung up on");
+        // The retry's prefill is placed again, away from the one that failed the session;
+        // its decode did not fail and is the session's still.
+        let second_decode = calls(&d, 2).await.unwrap();
+        let answered = second_decode.send(Ok(complete(&[21], "eos"))).await;
+        answered.unwrap();
+        drop(second_decode);
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = calls_received([&failing, &serving, &d, &other_d]);
+        assert_eq!(received, [1, 1, 2, 0]);
         let rendered = handle.render();
         let moved = r#"mesh_session_worker_change_total{pool="prefill",reason="rebind"} 1"#;
         assert!(rendered.contains(moved), "{rendered}");
