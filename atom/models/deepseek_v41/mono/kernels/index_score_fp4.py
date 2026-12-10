@@ -16,10 +16,10 @@ from the same logical 8-row page IDs. The query and arithmetic stay the same.
     iq  [S, HEADS, DIM / 2] E2M1, iqs [S, 4 (K chunk), 16 (head % 16), 4
         (head // 16, padded)] E8M0, iw [S, HEADS] f32
 
-A task is a piece -- up to WALK_ROWS adjacent tokens on one page table -- and
+A task is a piece -- up to NARROW_WALK_ROWS adjacent tokens on one page table -- and
 a run of chunks, a CTA's: a FULL layer's from the step's plan
 (``step_meta._walk_plan``, one descriptor a CTA in ``iplan``), a REINDEX
-layer's (a token a piece, ``index_plan.reindex_split``) from the CTA index
+layer's (a token a piece, ``plan.reindex_split``) from the CTA index
 alone.
 The CTA stages the piece's query rows in LDS and its waves walk the task's
 64-key steps side by side, DEPTH steps of keys in flight. A wave scores every
@@ -43,7 +43,6 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, T, as_ir_value
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels.index_query import (
     await_queries,
     step_queried,
@@ -67,6 +66,7 @@ from atom.mono.device.ops import (
 
 # the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer), shared with
 # the standalone indexer
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.dsa_indexer.score_fp4 import (
     DEPTH,
     FLT_MAX,
@@ -89,6 +89,7 @@ from atom.mono.dsa_indexer.score_fp4 import (
     _rows32,
     _swap_add,
     _vop,
+    load_query_rows,
 )
 from atom.mono.dsa_indexer.score_fp4 import _block_maxima as _block_maxima32
 from atom.mono.plan.arith import sel
@@ -97,8 +98,8 @@ from atom.mono.plan.trace import enter_stage
 
 # a row in LDS (words): its E2M1 query, its E8M0 scales (iqs), its weights;
 # the rows, then their bounds
-BOUNDS_AT = ip.WALK_ROWS * ROW_WORDS
-ROWS_LDS_WORDS = BOUNDS_AT + ip.WALK_ROWS
+BOUNDS_AT = ip.NARROW_WALK_ROWS * ROW_WORDS
+ROWS_LDS_WORDS = BOUNDS_AT + ip.NARROW_WALK_ROWS
 # a SIMD pair's waves' relative time a step, side by side (issue goes to the
 # older wave first), over a power of two (``key_walk.pair_split``: a shift,
 # no division)
@@ -195,44 +196,19 @@ def _stage_rows(c, lead, span, first_keys=None):
     sink the reads past the keys)."""
     a, tid = _stage_args(c), c["tid"]
     # the layer kernel: the rows' queries from this launch's K1
-    await_queries(c, lead, span, ip.WALK_ROWS)
+    await_queries(c, lead, span, ip.NARROW_WALK_ROWS)
     lds = c["sel_lds"]["keys"]
-    q_units, qs_units = ip.HEADS * ip.DIM // 32, ip.HEADS * 2 // 4
     # (the branches' result: a value of its type first)
     zero4 = fx.Vector.filled(4, 0, fx.Int32)
     init = ([zero4] * 4 + [fx.Int32(0)]) * DEPTH + [fx.Int32(0)] * DEPTH
     if tid < ROW_WAVES * 64:
         u = fx.min(tid, ROW_WORDS // 4 - 1)
-        got = []
-        for r in range_constexpr(ip.WALK_ROWS):
-            tok = lead + fx.min(fx.Int32(r), span - 1)
-            byte = (u < q_units).select(
-                a["iq"] + fx.Int64(tok * (q_units * 16) + u * 16),
-                (u < q_units + qs_units).select(
-                    a["iqs"] + fx.Int64(tok * (qs_units * 16) + (u - q_units) * 16),
-                    a["iw"]
-                    + fx.Int64(tok * (ip.HEADS * 4) + (u - q_units - qs_units) * 16),
-                ),
-            )
-            got.append(
-                fx.ptr_load(
-                    fx.inttoptr(
-                        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16), byte
-                    ),
-                    result_type=fx.Vector.make_type(4, fx.Int32),
-                )
-            )
-        bounds = [
-            (fx.Int32(r) < span).select(
-                ld_i32(a["ibound"], lead + fx.min(fx.Int32(r), span - 1)), fx.Int32(0)
-            )
-            for r in range(ip.WALK_ROWS)
-        ]
+        got, bounds = load_query_rows(a, u, lead, span, ip.NARROW_WALK_ROWS)
         if const_expr(first_keys is not None):
             init = first_keys()
-        for r in range_constexpr(ip.WALK_ROWS):
+        for r in range_constexpr(ip.NARROW_WALK_ROWS):
             fx.ptr_store(got[r], lds + (r * ROW_WORDS + u * 4))
-        for r in range_constexpr(ip.WALK_ROWS):
+        for r in range_constexpr(ip.NARROW_WALK_ROWS):
             fx.ptr_store(bounds[r], lds + (BOUNDS_AT + r))
     elif const_expr(first_keys is not None):
         init = first_keys()
@@ -378,7 +354,7 @@ def _logit_windows(c, lead, span, rows):
     dropped), a row's columns past its bound -- inside its piece's last
     scored step -- written too: no reader takes them (a row's lists rank
     its bound's columns; one within its candidates none past its bound,
-    ``index_plan.candidate_bound``)."""
+    ``plan.candidate_bound``)."""
     a = _stage_args(c)
     if const_expr(not c["index_prefilter"]):
         return [
@@ -502,7 +478,7 @@ def _swap_max_i(off, x, y):
 @traced
 def _block_keys(c, lead, rows, totals, key, st):
     """A prefiltering FULL row's block maxima of step st
-    (``index_plan.prefilters``): each 8-key block's best visible logit under
+    (``plan.prefilters``): each 8-key block's best visible logit under
     the selection's order (``_sortable``), nothing ignored, capped or pinned --
     what keeps the prefilter's selection the whole row's. The lanes and the
     reductions as ``_block_maxima``'s, on the keys."""
@@ -521,7 +497,7 @@ def _block_keys(c, lead, rows, totals, key, st):
                 cache_modifier=CM_DEV,
             )  # fmt: skip
         return
-    if const_expr(len(rows) == ip.WALK_ROWS):
+    if const_expr(len(rows) == ip.NARROW_WALK_ROWS):
         h01, h23, h45 = (_swap_max_i(32, vals[i], vals[i + 1]) for i in (0, 2, 4))
         packed = [_swap_max_i(16, h01, h23), _swap_max_i(16, h45, h45)]
         quarter_rows = ((0, 2, 1, 3), (4, 4, 5, 5))
@@ -601,7 +577,7 @@ def _block_maxima(c, lead, rows, totals, key, st):
                 cache_modifier=CM_DEV,
             )  # fmt: skip
         return
-    if const_expr(len(rows) == ip.WALK_ROWS):
+    if const_expr(len(rows) == ip.NARROW_WALK_ROWS):
         h01, h23, h45 = (_swap_max(32, vals[i], vals[i + 1]) for i in (0, 2, 4))
         # quarter q (lanes 16 q ..) of packed[k] holds row quarter_rows[k][q]
         packed = [_swap_max(16, h01, h23), _swap_max(16, h45, h45)]
@@ -779,12 +755,12 @@ def _walk(c, lead, span, trow, count, step_of, init, rows_n, keys):
 @traced
 def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows, keys=None):
     """Chunks [ch0, ch1) of the ``span`` tokens from ``lead`` (a piece), each
-    wave holding ``rows`` (a build constant: WALK_ROWS, or 1 for a REINDEX
-    token); then one drain and the (token, chunk) flags. ``keys``: whether
-    the step's prefiltering rows' block keys are written (``_block_keys``;
-    None: never).
+    wave holding ``rows`` (a build constant: NARROW_WALK_ROWS, or 1 for a
+    REINDEX token); then one drain and the (token, chunk) flags. ``keys``:
+    whether the step's prefiltering rows' block keys are written
+    (``_block_keys``; None: never).
 
-    A piece of WALK_ROWS issues its first keys after the rows' barrier (before
+    A piece of NARROW_WALK_ROWS issues its first keys after the rows' barrier (before
     it, the younger wave of each SIMD pair waited 1.8 us to issue its own
     behind the older one's); a REINDEX token's go out before it."""
     tid, wave = c["tid"], c["wave"]
@@ -816,11 +792,13 @@ def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows, keys=None):
         init = _stage_rows(c, lead, span, lambda: _first_keys(c, pages, nt))
         _lds_barrier()
     lds = c["sel_lds"]["keys"]
-    bounds = [fx.Int32(fx.ptr_load(lds + (BOUNDS_AT + r))) for r in range(ip.WALK_ROWS)]
+    bounds = [
+        fx.Int32(fx.ptr_load(lds + (BOUNDS_AT + r))) for r in range(ip.NARROW_WALK_ROWS)
+    ]
     # steps up to the rows' last scored chunk, from the bounds in LDS: the
     # first reads went out before them, on the chunks alone
     top = ip.score_chunks(bounds[0])
-    for r in range_constexpr(1, ip.WALK_ROWS):
+    for r in range_constexpr(1, ip.NARROW_WALK_ROWS):
         top = fx.max(top, ip.score_chunks(bounds[r]))
     rem = fx.min(ch1, top) * (ip.CHUNK // ip.STEP) - s_lo - pair
     steps = (rem > 0).select((rem + WAVES // 2 - 1) // (WAVES // 2), fx.Int32(0))
@@ -830,7 +808,7 @@ def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows, keys=None):
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     n = ch1 - ch0
-    for r in range_constexpr(ip.WALK_ROWS):
+    for r in range_constexpr(ip.NARROW_WALK_ROWS):
         for m in range(tid, n, THREADS):
             # (a row past the span has bound 0: nothing written)
             if ip.chunk_written(bounds[r], ch0 + m):
@@ -865,7 +843,7 @@ def new_keys_reached(c, lead, span, ch1):
         return fx.Int32(0) > 0
     bound = _stage_args(c)["ibound"]
     top = ld_i32(bound, lead)
-    for r in range_constexpr(1, ip.WALK_ROWS):
+    for r in range_constexpr(1, ip.NARROW_WALK_ROWS):
         top = fx.max(top, ld_i32(bound, lead + fx.min(fx.Int32(r), span - 1)))
     return ch1 * ip.CHUNK > top - (c["S"] // ratio + 2)
 
@@ -875,7 +853,7 @@ def run_scores4(c, t0, n, bid, max_chunks):
     """The FP4 score stage over rows t0 .. t0 + n: this CTA's task, if any. A
     FULL layer's comes from the step's plan (``iplan``: (lead, span, ch0, ch1)
     a CTA, span 0 for none; laid out over the same rows); a REINDEX layer's
-    from the CTA index alone (``index_plan.reindex_split``): the walk stops at
+    from the CTA index alone (``plan.reindex_split``): the walk stops at
     a token's bound, read with the first keys. Its arguments are read here,
     on a view of ``c`` (``kernargs.stage_args``): none held from the
     kernel's entry for it, none past it."""
@@ -903,15 +881,15 @@ def run_scores4(c, t0, n, bid, max_chunks):
             # this launch's new keys only where the piece's chunks reach them
             await_new_keys(c, new_keys_reached(c, task[0], task[1], task[3]))
             stage_iscore4(
-                c, task[0], task[1], task[2], task[3], max_chunks, ip.WALK_ROWS,
+                c, task[0], task[1], task[2], task[3], max_chunks, ip.NARROW_WALK_ROWS,
                 keys,
             )  # fmt: skip
 
 
 def step_prefilters(c):
     """Does a prefiltering build's FULL layer rank this step's rows
-    prefiltered (``index_plan.prefilter_step``: word ``PREFILTER_WORD`` of
-    the step plan's share row of step row 0, ``index_plan.prefilter_at``)? A
+    prefiltered (``plan.prefilter_step``: word ``PREFILTER_WORD`` of
+    the step plan's share row of step row 0, ``plan.prefilter_at``)? A
     scalar load."""
     share0 = sload4(c["args"]["iplan"] + fx.Int64(ip.share_row(BLOCKS, 0) * 16))
     return share0[ip.PREFILTER_WORD] != 0

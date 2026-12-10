@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The standalone V4.1 indexer's kernels, built in the background.
 
 Every decode width the graphs take needs its kernels before its first step.
@@ -21,12 +22,9 @@ under DP attention the ranks reach the indexer's creation at different steps.
 
 A key the preloader does not hold (another plan, a failed build, no verdict,
 a build past ``BUILD_TIMEOUT_S``) is built where the indexer is created, as
-without it.
-
-Needs aiter's FlyDSL AOT cache (``aiter.ops.flydsl.aot_cache``, aiter #8356)
-and its bound-launcher preload (``aot_launch``, aiter #8451), both in aiter
-since 2026-11-23: an aiter without them builds every key at the creation
-(``indexer_dispatch._start_preloader`` / ``_spawn_build`` log the miss).
+without it. An entry and its verdict are keyed on the build key and the
+indexer's sources (``build.SOURCES``: the poll spacing included), the cache
+on those sources and the variables they read.
 """
 
 from __future__ import annotations
@@ -43,16 +41,12 @@ from pathlib import Path
 
 import torch
 
+from atom.models.deepseek_v41.mono.indexer_plan import KeyPlan
+from atom.mono import polling_env
 from atom.mono.dsa_indexer import build
-from atom.mono.dsa_indexer import plan as ip
-from atom.mono.dsa_indexer import tp_plan as tp
-from atom.mono.runtime.step_begin import FENCE_BYTES
 
 logger = logging.getLogger("atom")
 
-# the kernel kinds a width needs: the producer and selecting build, the local
-# REINDEX build, the FULL build (the last two where the workspace holds them)
-KINDS = ("indexer", "reindex", "full")
 # the kinds slowest to build first (TP8: ~45 s, ~16 s, ~11 s a kernel)
 BUILD_ORDER = ("indexer", "full", "reindex")
 # how long a child waits for another's gate verdict of an entry it found
@@ -65,135 +59,40 @@ BUILD_TIMEOUT_S = 1800.0
 _LOAD_GRACE_S = 300.0
 
 
-@dataclasses.dataclass(frozen=True)
-class KeyPlan:
-    """What a width's indexer builds are keyed on, known at install time
-    (``MonoIndexer._width_keys`` makes the same keys from the indexer)."""
-
-    bound_max: int
-    fp4: bool
-    mfma: bool
-    world: int
-    full_ratio: int | None
-    local: bool
-    full: bool
-    bucketed: bool
-    hidden: int
-    query_rank: int
-
-    @property
-    def peer_plain(self) -> int:
-        if self.world <= 1:
-            return 0
-        return tp.layout_bytes(tp.peer_layout(build.MAX_ROWS, self.world)) + FENCE_BYTES
-
-    def width(self, rows: int) -> int:
-        return build.width_bucket(rows) if self.bucketed else rows
-
-    def key(self, rows: int) -> build.IndexerBuild:
-        world = tp.kernel_world(self.world, rows, self.bound_max)
-        return build.IndexerBuild(
-            rows,
-            self.bound_max,
-            self.fp4,
-            self.mfma,
-            world=world,
-            peer_plain=self.peer_plain if world > 1 else 0,
-            hidden_size=self.hidden,
-            query_rank=self.query_rank,
-        )
-
-    def kinds(self) -> tuple:
-        on = (True, self.local, self.full and self.full_ratio is not None)
-        return tuple(k for k, o in zip(KINDS, on) if o)
-
-    def kind_key(self, kind: str, rows: int) -> build.IndexerBuild:
-        key = self.key(rows)
-        if kind == "reindex":
-            return build.reindex_build(key)
-        if kind == "full":
-            return build.full_build(key, self.full_ratio)
-        return key
-
-
-def full_ratio_of(model):
-    """The smallest compression ratio of the non-producing FULL layers."""
-    return min(
-        (
-            block.attn.indexer.spec.ratio
-            for block in model.layers
-            if block.attn.indexer is not None
-            and block.attn.indexer.spec.candidate_source is None
-            and not block.attn.indexer.spec.produces_candidates
-        ),
-        default=None,
-    )
-
-
-def key_plan(model, max_model_len, mfma, world, workspace, pad_ratios_max) -> KeyPlan:
-    from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, Q_RANK
-
-    ratios = {b.attn.indexer.spec.ratio for b in model.layers if b.attn.indexer}
-    return KeyPlan(
-        bound_max=ip.cdiv(max_model_len, ip.CHUNK) * ip.CHUNK,
-        fp4=True,
-        mfma=mfma,
-        world=world,
-        full_ratio=full_ratio_of(model),
-        local=workspace.local_scratch is not None,
-        full=workspace.full_scratch is not None,
-        bucketed=len(ratios) <= pad_ratios_max,
-        hidden=HIDDEN,
-        query_rank=Q_RANK,
-    )
-
-
 _CACHE = None
 _CACHE_LOCK = threading.Lock()
 
 
 def _cache():
-    """The AOT cache of these kernels: its entries are filed under the
-    contents of every ``atom/mono`` source (the kernels and what they import),
-    so an edit there makes new ones."""
+    """The AOT cache of these kernels: filed under the sources
+    ``build.SOURCES`` hashes (``atom/mono`` and the FP4 cache addressing) and
+    the variables they read (``ATOM_MONO_POLL_SLEEP_UNITS``: ``polling.py``
+    bakes it into the kernels' ``s_sleep``)."""
     global _CACHE
     with _CACHE_LOCK:
         if _CACHE is None:
             from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
 
-            mono = Path(__file__).resolve().parents[3] / "mono"
+            atom = Path(__file__).resolve().parents[3]
             _CACHE = FlyDSLAotCache(
                 "atom_v41_mono_indexer",
-                sources=[str(mono)],
-                env=["ROCM_PATH"],
+                sources=[str(atom / "mono"), str(atom / "model_ops/indexer/layout.py")],
+                env=["ROCM_PATH", polling_env.ENV],
             )
         return _CACHE
 
 
-_SOURCES = None
-
-
-def _sources_digest() -> str:
-    """The contents of every ``atom/mono`` source (the cache's declared
-    sources, ``_cache``), hashed once a process: a verdict is kept under the
-    sources it was made from."""
-    global _SOURCES
-    with _CACHE_LOCK:
-        if _SOURCES is None:
-            mono = Path(__file__).resolve().parents[3] / "mono"
-            h = hashlib.sha256()
-            for p in sorted(mono.rglob("*.py")):
-                h.update(str(p.relative_to(mono)).encode())
-                h.update(p.read_bytes())
-            _SOURCES = h.hexdigest()
-        return _SOURCES
+def _entry_key(key) -> tuple:
+    """An AOT entry's key: the build key's values and the indexer's sources
+    (``build.SOURCES``, as the JIT key has them: ``build_key.key_tuple``)."""
+    return (dataclasses.astuple(key), build.SOURCES)
 
 
 def _verdict_path(key) -> Path:
     """Where ``key``'s gate verdict is kept: next to its entries, under the
-    sources' digest as they are."""
-    name = hashlib.sha256(repr(key).encode()).hexdigest()[:32]
-    return _cache().directory() / "gate" / f"{name}-{_sources_digest()[:16]}.pkl"
+    entry's key."""
+    name = hashlib.sha256(repr(_entry_key(key)).encode()).hexdigest()[:32]
+    return _cache().directory() / "gate" / f"{name}.pkl"
 
 
 def launcher_for(key: build.IndexerBuild, device: int):
@@ -206,7 +105,7 @@ def launcher_for(key: build.IndexerBuild, device: int):
 
     return lazy_launcher(
         _cache(),
-        dataclasses.astuple(key),
+        _entry_key(key),
         lambda: kernel.build_indexer(key),
         device=device,
     )
@@ -220,18 +119,19 @@ def _spawn_build(keys, device: int):
     import sys
     import tempfile
 
-    from aiter.ops.flydsl.aot_cache import _cu_num, _target_arch, fingerprint
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+    from aiter.ops.flydsl.aot_cache import fingerprint
 
     # the target named, not queried: the child needs no GPU (aiter's AOT
     # replay switch takes its FP8 dtype from GPU_ARCHS)
-    arch = _target_arch()
+    arch = get_gfx()
     env = dict(os.environ)
     env.update(
         COMPILE_ONLY="1",
         FLYDSL_GPU_ARCH=arch,
         GPU_ARCHS=arch,
         AITER_AOT_REPLAY="1",
-        CU_NUM=str(_cu_num()),
+        CU_NUM=str(get_cu_num()),
     )
     spec = {"keys": list(keys), "device": device, "fingerprint": fingerprint()}
     with tempfile.NamedTemporaryFile("wb", suffix=".pkl", delete=False) as f:
@@ -264,13 +164,15 @@ def _write_verdict(path: Path, verdict) -> None:
 
 
 def _compiled_here(exe) -> bool:
-    """Whether ``exe`` (a FlyDSL ``JitFunction``) compiled in this process:
-    its ``_last_compiled`` (FlyDSL ``compiler/jit_function.py``). A FlyDSL
-    without it fails the key (built at the indexer's creation) rather than
-    leaving every key to the verdict wait."""
-    if not hasattr(exe, "_last_compiled"):
-        raise RuntimeError("FlyDSL JitFunction has no _last_compiled")
-    return exe._last_compiled is not None
+    """Whether ``exe`` compiled in this process: it holds a compiled
+    artifact (``code_objects.compiled_artifact``)."""
+    from atom.mono.runtime import code_objects as co
+
+    try:
+        co.compiled_artifact(exe)
+    except co.CodeObjectError:
+        return False
+    return True
 
 
 def _build_one(key, device, args) -> None:
@@ -287,7 +189,7 @@ def _build_one(key, device, args) -> None:
         made.append(kernel.build_indexer(key))
         return made[-1]
 
-    _cache().launch((dataclasses.astuple(key), device), make, *args)
+    _cache().launch((_entry_key(key), device), make, *args)
     # compiled here: the gate reads this compile's code objects; else the
     # entry was another builder's, whose verdict follows it
     if made and _compiled_here(made[-1]):
@@ -345,7 +247,7 @@ class Preloader:
     def __init__(self, plan: KeyPlan, widths, what="V4.1 Mono indexer"):
         self.plan, self.what = plan, what
         self.widths = sorted(
-            {plan.width(w) for w in widths if 0 < w <= build.MAX_ROWS}, reverse=True
+            {plan.width(w) for w in widths if 0 < w <= plan.rows}, reverse=True
         )
         # the slowest builds first (the producer and selecting one ~3x the
         # others): the builders' first keys are the ones the wait is on
@@ -390,7 +292,7 @@ class Preloader:
             for keys in orders:
                 try:
                     children.append(_spawn_build(keys, self.device))
-                except Exception:
+                except OSError:  # no process to start: the keys build at creation
                     logger.exception("%s: no AOT build process", self.what)
             deadline = self._started + BUILD_TIMEOUT_S
             for child in children:

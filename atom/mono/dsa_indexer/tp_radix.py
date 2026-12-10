@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K3's distributed radix applied directly to V4.1's paged FP4 scores.
 
 All segments stay resident, combine their histograms and exchange four
@@ -20,7 +21,7 @@ from atom.mono.device.ops import (
     wave_incl_scan,
     wave_sum,
 )
-from atom.mono.device.select import u32_gt
+from atom.mono.device.select import order_key, u32_gt
 from atom.mono.device.sync import publish
 from atom.mono.dsa_indexer import plan as ip
 from atom.mono.dsa_indexer import select as k3
@@ -28,7 +29,6 @@ from atom.mono.dsa_indexer import tp_plan as tp
 from atom.mono.dsa_indexer.lanes import preg, wave_max
 from atom.mono.dsa_indexer.score import _wait_chunks
 from atom.mono.dsa_indexer.selection_plan import DEFAULT_RADIX
-from atom.mono.dsa_indexer.topk import order_key
 from atom.mono.dsa_indexer.tp_select import _publish_count
 from atom.mono.dsa_indexer.tp_work import row_work
 from atom.mono.plan.execution import BLOCKS, THREADS, first_task

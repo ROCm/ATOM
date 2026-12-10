@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K1's indexer projections (FULL / REINDEX layers): the index query and the
 head weights the scorer reads, bit for bit the original chain
 (``Indexer.project`` then ``quantize_query_rows`` and ``scale_indexer_weights``,
@@ -34,6 +35,8 @@ from atom.mono.device.ops import (
     bf_hi,
     bf_lo,
     butterfly,
+    lane_gather,
+    row_shr,
     traced,
 )
 from atom.mono.dsa_indexer import plan as ip
@@ -96,9 +99,6 @@ def _e2m1(x):
         code = fx.Int32(past.select(fx.Int32(value), code))
     sign = (x.bitcast(fx.Int32) >> 31) & 1
     return code | (sign << 3)
-
-
-from atom.mono.device.ops import lane_gather, row_shr
 
 
 @traced

@@ -3,8 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The deployments V4.1 mono serves, and why any other is refused."""
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.runtime.deployment import (
     _takes_weight_updates,
     common_refusals,
@@ -74,13 +74,19 @@ ATTENTION_KEYS_MAX = 640
 INDEXER_SHAPE = (ip.TOPK, ip.TOPK_BLOCKS, ip.BLOCK_ROWS, ip.HEADS, ip.DIM)
 
 
-def indexer_enabled(index_fp4, tp_size, *, dp_ranks=0):
+# DP attention ranks the standalone indexer serves (rank-local, world 1): the
+# layers' widths (``SUPPORTED_DPA``) and DP4, whose steps run the native layers
+STANDALONE_DPA = (2, 4, 8)
+
+
+def indexer_enabled(index_fp4, *, dp_ranks=0):
     """On by default for the FP4 index cache, without DP attention or over
-    2/4/8 attention ranks; ``ATOM_DSV41_MONO_INDEXER=0`` turns it off."""
+    ``STANDALONE_DPA`` ranks; ``ATOM_DSV41_MONO_INDEXER=0`` turns it off. The
+    TP sizes are ``config_refusal``'s (``SUPPORTED_TP``)."""
     return (
         index_fp4
         and envs.ATOM_DSV41_MONO_INDEXER
-        and (not dp_ranks or dp_ranks in (2, 4, 8))
+        and (not dp_ranks or dp_ranks in STANDALONE_DPA)
     )
 
 

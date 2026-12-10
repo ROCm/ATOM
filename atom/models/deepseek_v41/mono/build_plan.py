@@ -23,7 +23,6 @@ from atom.model_ops.sampler import SAMPLER_EPS
 from atom.model_ops.verify_ids import DRAW_SEED
 from atom.models.deepseek_v41.config import AttentionMode, build_attention_topology
 from atom.models.deepseek_v41.mono import attention_plan as aplan
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.compress_launch import (
     compress_norms,
     config_compress_norms,
@@ -57,6 +56,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
 )
 from atom.models.deepseek_v41.mono.numa_plan import numa_table
 from atom.models.deepseek_v41.pool_geometry import build_v41_pool_geometry
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.lm_head import kernel as lk
 from atom.mono.lm_head.serves import SERVED_TPS
 from atom.mono.plan.layout import NUMA_PAGE

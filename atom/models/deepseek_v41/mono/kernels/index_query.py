@@ -33,7 +33,6 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.mono.device.gemv import acc_sum
 from atom.mono.device.lane_max import lane_amax, lane_max
 from atom.mono.device.mx import FP8_MAX, clamp_fp8
@@ -53,17 +52,16 @@ from atom.mono.device.sync import Quad
 
 # the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer), shared with
 # the standalone indexer
-from atom.mono.dsa_indexer.query import (  # noqa: F401 - re-exported
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer.query import (
     AMAX_SEED,
     FP4_MIN_AMAX,
     IDX_ROPE,
-    IDX_ROWS,
     IDX_WEIGHTS_SCALE,
     IW_TASKS,
     _e2m1,
     _wv_reduce,
     poll_query,
-    scratch_pairs,
 )
 from atom.mono.plan.execution import THREADS, WAVES
 
@@ -198,7 +196,7 @@ def stage_iquant(c, task):
 
 @traced
 def step_queried(c):
-    """Whether this step scores a row (``index_plan.scored`` on its widest
+    """Whether this step scores a row (``plan.scored`` on its widest
     bound, ``ibound``: the bounds the scorer's tasks come from, written before
     the launch). The query, the head weights and their quantization feed the
     scorer alone: a step whose every row selects all it sees needs none of
@@ -304,19 +302,16 @@ def iq_group_fp4(c, group, t0, n, rope, iw, red, red_task):
             bo.buffer_store(
                 fx.Int8(code),
                 rsrc(a["iqs_out"]),
-                t * QS_BYTES + g * (16 * QS_M_TILES) + h % 16 * QS_M_TILES + h // 16,
+                t * ip.QS_BYTES
+                + g * (16 * ip.QS_M_TILES)
+                + h % 16 * ip.QS_M_TILES
+                + h // 16,
             )
         if (rp == 0) & (g == 0):
             bo.buffer_store(iw * fx.Float32(IDX_WEIGHTS_SCALE), rsrc(a["iw_out"]), row)
         rocdl.s_waitcnt(vmcnt=0)
         if rp == 0:
             c["put"](c["iqdone"], row * IQ_GROUPS + g, 1)
-
-
-# the FP4 query's E8M0 scales a token, as the mqa_rowgroup scorer packs them:
-# [32-dim chunk][head % 16][head // 16, the M tiles padded to a dword]
-QS_M_TILES = -(-(ip.HEADS // 16) // 4) * 4
-QS_BYTES = ip.DIM // 32 * 16 * QS_M_TILES
 
 
 @traced
@@ -348,9 +343,9 @@ def stage_iquant_fp4(c, task, live):
             bo.buffer_store(
                 fx.Int8(code),
                 rsrc(a["iqs_out"]),
-                t * QS_BYTES
-                + lane // 16 * (16 * QS_M_TILES)
-                + h % 16 * QS_M_TILES
+                t * ip.QS_BYTES
+                + lane // 16 * (16 * ip.QS_M_TILES)
+                + h % 16 * ip.QS_M_TILES
                 + h // 16,
             )
         if lane == 0:

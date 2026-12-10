@@ -222,7 +222,13 @@ Key entry points:
   through the selected KV slots; any model with the V3.2-style `Indexer`, keyed and
   named by the layer's `IndexerShape`, `plan.unsupported` the shapes it is not
   written for); the bf16 GEMV it shares with K1 / K2 is
-  `atom/mono/device/gemv.py`. GLM-5.2's single `kernels/kernel.py` covers the
+  `atom/mono/device/gemv.py`. The same package holds DeepSeek-V4.1's indexer
+  (q projection, FP4 MFMA scoring, Top-512; a long request's keys split over the
+  TP ranks): one standalone launch a selecting layer on the decode steps its
+  whole-layer kernels do not take (`ATOM_DSV41_MONO_INDEXER`, on by default for
+  the FP4 MFMA index cache: TP2/4/8 up to 384 rows, DP attention 2/4/8 up to 192
+  a rank; host side `deepseek_v41/mono/indexer*.py`), and the plan and query
+  pieces V4.1's whole-layer kernels score with. GLM-5.2's single `kernels/kernel.py` covers the
   whole layer, `kernels/op.py` is its host wrapper, and `kernels/geometry.py` /
   `kernels/geometry_config.py` hold its launch geometry and its own `LayerConfig`.
   What is NOT GLM-5.2's sits in `atom/mono/`: the storage vocabulary and host-side

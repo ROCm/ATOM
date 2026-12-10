@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Project one head part over a query tile of at most 16 rows."""
 
 import flydsl.expr as fx
@@ -23,14 +24,7 @@ from atom.mono.dsa_indexer.query import (
     head_weight_sum,
     quantize_fp4_pair,
 )
-
-# shared with the V4.1 fused indexer
-from atom.mono.dsa_indexer.tile import (  # noqa: F401 - re-exported
-    LDS_PAD,
-    TILE,
-    _fp8_step_load,
-    lds_row,
-)
+from atom.mono.dsa_indexer.tile import TILE, _fp8_step_load, lds_row
 from atom.mono.plan.execution import WAVES
 
 

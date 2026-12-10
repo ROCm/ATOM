@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The MXFP8 latent's 16-row tile in LDS, as both the V4.1 K1 projections
 (``kernels.attn_pre``) and the standalone indexer's (``projection``) load it.
 """

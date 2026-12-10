@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A wide step's Top512 of one row by one CTA, streaming the row's logits.
 
 Three radix passes over the row in global memory (the same 12 / 12 / 8-bit
@@ -20,7 +21,7 @@ from atom.mono.device.ops import (
     traced,
     wave_incl_scan,
 )
-from atom.mono.device.select import u32_lt
+from atom.mono.device.select import order_key, u32_lt
 from atom.mono.dsa_indexer import plan as ip
 from atom.mono.dsa_indexer.score import (
     _final,
@@ -29,7 +30,7 @@ from atom.mono.dsa_indexer.score import (
     _selected_rows,
     _wait_chunks,
 )
-from atom.mono.dsa_indexer.topk import lds_topk_fast, order_key
+from atom.mono.dsa_indexer.topk import lds_topk_fast
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 
 QUAD = 4
@@ -430,8 +431,9 @@ def _gather(c, kind, n, row_at, prefix, need):
                     )
                 gb = gb + gts[u][e].select(1, 0)
                 qb = qb + eqs[u][e].select(1, 0)
-        # (a loop-carried yield: FlyDSL's rewriter keys the loop state on it)
-        placed = yield [g_before + g_tile, q_before + q_tile]  # noqa: F841
+        # (a loop-carried yield: FlyDSL's rewriter keys the loop state on its
+        # target, which nothing reads after the loop)
+        _placed = yield [g_before + g_tile, q_before + q_tile]
     gpu.barrier()
 
 

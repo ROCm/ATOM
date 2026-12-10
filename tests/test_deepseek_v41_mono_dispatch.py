@@ -310,6 +310,8 @@ def _context(monkeypatch, *, prefill=False, ubatch=None, **step_fields):
         attn_metadata=SimpleNamespace(step=step, image_mask=None),
     )
     monkeypatch.setattr(dispatch, "get_forward_context", lambda: fwd)
+    # `dispatch.step_supported` judges the step in `decode_step`
+    monkeypatch.setattr(dispatch.decode_step, "get_forward_context", lambda: fwd)
     return fwd
 
 
@@ -819,7 +821,7 @@ def test_engram_gate_reads_q_and_k_in_place():
 
 def test_compressor_reads_its_norms_in_place():
     launch = gpu_stack_import("atom.models.deepseek_v41.mono.compress_launch")
-    ip = gpu_stack_import("atom.models.deepseek_v41.mono.index_plan")
+    ip = gpu_stack_import("atom.mono.dsa_indexer.plan")
     comp = SimpleNamespace(
         ratio=2,
         wkv_gate=SimpleNamespace(weight=torch.zeros(2 * KV_DIM, HIDDEN, dtype=BF16)),

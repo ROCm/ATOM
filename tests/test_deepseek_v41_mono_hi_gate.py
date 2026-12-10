@@ -575,7 +575,9 @@ def _install_world(hi_dispatch, monkeypatch, *, local=None, others=(None, None, 
         model_runner=SimpleNamespace(forward_vars=_STAGED),
         use_decode_round=lambda rnd: log.append("use round"),
     )
-    cfg = SimpleNamespace(max_model_len=4096, index_cache_dtype="fp4")
+    cfg = SimpleNamespace(
+        max_model_len=4096, index_cache_dtype="fp4", index_cache_layout=None
+    )
     return log, (object(), cfg, drafter, builder, "target_plan", "draft_plan"), draft
 
 

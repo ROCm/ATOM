@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU/device arithmetic for replicated-cache TP indexer work and mailboxes.
 
 Ranks own requests when there is enough independent work, split long requests
@@ -14,7 +15,6 @@ from atom.mono.dsa_indexer import plan as ip
 from atom.mono.dsa_indexer.selection_plan import (
     DEFAULT_RADIX,
     ROW_COPIES,
-    SHORT_VERIFY_CTX,
     SPLIT_MIN,
     split_request_keys,
 )
@@ -22,6 +22,11 @@ from atom.mono.plan.arith import sel
 from atom.mono.plan.layout import byte_layout, pair_layout
 
 LOCAL, OWNED, SPLIT = 0, 1, 2
+# a row's `ix_meta` words (`metadata.write_step_meta`, a selecting ratio's
+# table): request (-1 a pad), its first row, its last row, the step's requests
+# (bit 16: a short step); then the row's work on this rank (`reference_work`):
+# mode, first key column, key count; one spare
+IX_WORDS = 8
 KINDS = ("sel", "blk")
 
 
@@ -40,14 +45,10 @@ def kernel_world(world, rows, capacity):
 WIDE_SHORT_CTX = 32768
 
 
-def short_ctx(rows):
-    return WIDE_SHORT_CTX
-
-
-def work_kind(
-    request_bound, total, requests, world, local_step, short=SHORT_VERIFY_CTX
-):
-    """The same request-level decision on every rank, including idle ranks."""
+def work_kind(request_bound, total, requests, world, local_step, short):
+    """The same request-level decision on every rank, including idle ranks:
+    ``short`` the low-request split bound (``WIDE_SHORT_CTX`` on every TP
+    path)."""
     split = sel(
         requests < world,
         split_request_keys(
@@ -145,8 +146,8 @@ def reference_work(bounds, batch_ids, world, rank, *, force_local=False):
         row_request.append(request)
         previous = batch
     total = sum(last for _, last in requests)
-    # the device's bound (``tp_work.row_work``: ``short_ctx`` of the step's rows)
-    short = short_ctx(len(bounds))
+    # the device's bound (``tp_work.row_work``)
+    short = WIDE_SHORT_CTX
     local = force_local or all(first <= short for first, _ in requests)
     work = []
     for bound, request in zip(bounds, row_request):

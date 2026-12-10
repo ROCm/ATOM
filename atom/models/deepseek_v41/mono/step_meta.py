@@ -11,12 +11,10 @@ draft block's (``write_draft_step_meta``, with its rows' positions)."""
 import triton
 import triton.language as tl
 
-from atom.models.deepseek_v41.mono import index_plan as ip
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer.metadata import KMETA, running_max, token_meta
 from atom.mono.plan.execution import BLOCKS
 
-# a token's window key metadata words: first window position, window count,
-# block table offset, slot row base
-KMETA = 4
 # programs a ratio's walk plan is split over, each laying out BLOCKS / WALK_PARTS
 # CTAs' tasks: one program's [BLOCKS, rows] task table grew with the rows on a
 # single CU (the fastest of 1 / 4 / 8 / 16 parts measured at every width)
@@ -24,13 +22,8 @@ WALK_PARTS = 16
 
 
 @triton.jit
-def _running_max(a, b):
-    return tl.maximum(a, b)
-
-
-@triton.jit
 def _tree_depth(n, SEG: tl.constexpr, FAN: tl.constexpr):
-    """``index_plan.tree_depth``: up to three levels (FAN^3 segments)."""
+    """``plan.tree_depth``: up to three levels (FAN^3 segments)."""
     m = (n + SEG - 1) // SEG
     depth = tl.zeros_like(m)
     for _ in tl.static_range(3):
@@ -70,13 +63,13 @@ def _walk_plan(
     BLOCK_ROWS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """``index_plan.fill_walk_plan`` over ``index_plan.walk_pieces`` of rows lo
-    .. hi, each row's bound its visible columns at ``RATIO`` and its share on
-    ``rank`` (``index_plan.row_shares``; ``SPLIT``: ``index_plan.splits``):
+    """``plan.fill_walk_plan`` over ``plan.walk_pieces`` (``WALK_ROWS``:
+    ``plan.NARROW_WALK_ROWS``) of rows lo .. hi, each row's bound its visible columns at ``RATIO`` and its share on
+    ``rank`` (``plan.row_shares``; ``SPLIT``: ``plan.splits``):
     ``plan`` [CTAS + rows, 4] gets a (lead, span, ch0, ch1) a task, piece after
     piece, zeros past the last, then from row ``SHARE0`` a row's (first column,
     ``share_word``, 0, 0), and word ``PREFILTER_AT`` the step's
-    ``index_plan.prefilter_step`` (``index_plan.fill_shares``). Program
+    ``plan.prefilter_step`` (``plan.fill_shares``). Program
     ``part`` writes the tasks of CTAs part PART_CTAS .. (part + 1) PART_CTAS,
     part 0 the shares and the prefilter word too."""
     t = lo + tl.arange(0, BLOCK)
@@ -84,7 +77,7 @@ def _walk_plan(
     owner = tl.load(batch_ids + t, mask=m, other=0)
     prev = tl.load(batch_ids + t - 1, mask=m & (t > lo), other=0)
     run_start = m & ((t == lo) | (owner != prev))
-    run_first = tl.associative_scan(tl.where(run_start, t, 0), 0, _running_max)
+    run_first = tl.associative_scan(tl.where(run_start, t, 0), 0, running_max)
     lead = m & (run_start | ((t - run_first) % WALK_ROWS == 0))
     # a lead's piece runs to the next lead
     after = t[None, :] > t[:, None]
@@ -95,13 +88,13 @@ def _walk_plan(
     same = (owner[None, :] == owner[:, None]) & m[None, :]
     whole = tl.max(tl.where(same, bound[None, :], 0), 1)
     q = (whole + TP * SPLIT_UNIT - 1) // (TP * SPLIT_UNIT) * SPLIT_UNIT
-    # ``index_plan.split_gains``: a split keeps the levels, or the step is wide
+    # ``plan.split_gains``: a split keeps the levels, or the step is wide
     keeps = _tree_depth(q, SEG, FAN) + 1 <= _tree_depth(whole, SEG, FAN)
     gains = keeps | (hi - lo >= SPLIT_DEEP_ROWS)
     split = (whole > SPLIT_FROM) & gains & SPLIT
     col0 = tl.where(split, rank * q, 0)
     cols = tl.where(split, tl.minimum(tl.maximum(bound - col0, 0), q), bound)
-    # ``index_plan.prefilter_step``: the step's longest row
+    # ``plan.prefilter_step``: the step's longest row
     longest = tl.max(tl.where(m, bound, 0), 0)
     segs = (longest + SEG - 1) // SEG
     block_segs = ((longest + BLOCK_ROWS - 1) // BLOCK_ROWS + SEG - 1) // SEG
@@ -223,23 +216,20 @@ def _step_meta_kernel(
             )
     if tl.program_id(0) != 0:
         return
-    i = tl.arange(0, BLOCK)
-    m = i < n
-    batch = tl.load(batch_ids + i, mask=m, other=-1).to(tl.int64)
-    live = batch >= 0
-    row = tl.maximum(batch, 0)
-    slot = tl.load(slots + row, mask=m, other=0).to(tl.int64)
-    pos = tl.load(positions + i, mask=m, other=0).to(tl.int64)
-    # the bf16 pool's WindowParams: slot * slot_rows + pos % ring_slots; -1 a pad
-    rel = slot * slot_rows + pos % ring_slots
-    tl.store(ring_rel + i, tl.where(live, rel, -1).to(tl.int32), mask=m)
-    # the original index build's (indices._indices) integers for a decode
-    first = tl.maximum(pos - window_size + 1, 0)
-    count = tl.where(live, pos + 1 - first, 0)
-    tl.store(key_meta + i * WORDS, first.to(tl.int32), mask=m)
-    tl.store(key_meta + i * WORDS + 1, count.to(tl.int32), mask=m)
-    tl.store(key_meta + i * WORDS + 2, (row * table_stride).to(tl.int32), mask=m)
-    tl.store(key_meta + i * WORDS + 3, (slot * slot_rows).to(tl.int32), mask=m)
+    token_meta(
+        batch_ids,
+        slots,
+        positions,
+        ring_rel,
+        key_meta,
+        table_stride,
+        slot_rows,
+        ring_slots,
+        window_size,
+        n,
+        WORDS,
+        BLOCK,
+    )
 
 
 def write_step_meta(
@@ -249,8 +239,8 @@ def write_step_meta(
     start, -1 for a pad row. ``key_meta`` [S, KMETA] int32: its first window
     position, window count (0 for a pad), block table offset and slot row base.
     ``walk_plans``: ratio -> [BLOCKS + rows, 4] int32, the FP4 score stage's
-    FULL-layer tasks over this step's rows (``index_plan.fill_walk_plan``), then
-    each row's share on ``rank`` of ``tp`` (``index_plan.fill_shares``); none
+    FULL-layer tasks over this step's rows (``plan.fill_walk_plan``), then
+    each row's share on ``rank`` of ``tp`` (``plan.fill_shares``); none
     on the FP8 plane. ``walk_rows``: (first row, rows) the plans cover."""
     n = ring_rel.shape[0]
     walk_lo, walk_n = walk_rows
@@ -285,7 +275,7 @@ def write_step_meta(
         SPLITS=tuple(ip.splits(tp, r) for r in ratios),
         CTAS=BLOCKS,
         PARTS=WALK_PARTS,
-        WALK_ROWS=ip.WALK_ROWS,
+        WALK_ROWS=ip.NARROW_WALK_ROWS,
         TOPK=ip.TOPK,
         CHUNK=ip.CHUNK,
         SPLIT_FROM=ip.SPLIT_FROM,

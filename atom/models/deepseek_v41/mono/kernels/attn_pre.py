@@ -52,7 +52,6 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.config import MAX_ROWS
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
 from atom.models.deepseek_v41.mono.kernels.dims import (
@@ -65,10 +64,7 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     kvrow_scale0,
 )
 from atom.models.deepseek_v41.mono.kernels.index_query import (
-    IDX_ROPE,
-    IDX_ROWS,
     IQ_IN_PLACE_MAX,
-    IW_TASKS,
     iq_group_fp4,
     iq_group_weight,
     iq_in_place,
@@ -77,9 +73,6 @@ from atom.models.deepseek_v41.mono.kernels.index_query import (
     stage_iquant_fp4,
     stage_iw,
     step_queried,
-)
-from atom.models.deepseek_v41.mono.kernels.index_query import (
-    scratch_pairs as indexer_pairs,
 )
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     TAP_PLANES,
@@ -154,6 +147,9 @@ from atom.mono.device.sync import POLL_MAX, Mailbox, Quad, preg, publish, shift
 
 # the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer), shared with
 # the standalone indexer
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer.query import IDX_ROPE, IDX_ROWS, IW_TASKS
+from atom.mono.dsa_indexer.query import scratch_pairs as indexer_pairs
 from atom.mono.dsa_indexer.tile import (
     LDS_PAD,
     TILE,

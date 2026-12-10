@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Merge retained rank-local TopK roots with K3's consumed-slab lifetime.
 
 Split ranks retain every possible global winner, then select the exact TopK

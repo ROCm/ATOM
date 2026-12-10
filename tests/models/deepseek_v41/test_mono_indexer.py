@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Standalone Mono against the native MXFP8/FP4 indexer and graph replay."""
 
 from types import SimpleNamespace
@@ -92,15 +94,11 @@ def make_case(
         global_rope=rope,
         window_rope=rope,
     )
+    from atom.models.deepseek_v41.mono.indexer_plan import key_plan
     from atom.models.deepseek_v41.mono.indexer_workspace import IndexerWorkspace
 
-    runner = MonoIndexer(
-        model,
-        context + 128,
-        True,
-        layout,
-        workspace=IndexerWorkspace(model, context + 128, 1),
-    )
+    plan = key_plan(model, context + 128, 1, 0)
+    runner = MonoIndexer(model, plan, workspace=IndexerWorkspace(model, plan))
     geo = V41PoolGeometry(
         40,
         ((2, 2), (8, 2), (14, 2), (20, 1)),
@@ -309,7 +307,6 @@ def test_standalone_mono_matches_native_and_graph(
         case.step.positions.copy_((lengths.long() * ratio - 1).clamp_min(0))
     r = case.runner
     assert r.prepare(rows)
-    r.active = True
 
     def run():
         r.begin_step(rows, case.cache, case.step)
@@ -374,13 +371,17 @@ def test_mono_indexer_mixed_selection_depths(ratio, layout, candidate):
     )
 
 
-def test_preshuffle_index_layout_is_refused():
-    """The FP4 score walk reads the MFMA layout only: a preshuffle index cache
-    is refused at bind, and the native indexer serves it."""
-    from atom.mono.runtime.consensus import MonoUnsupported
-
-    with pytest.raises(MonoUnsupported, match="index layout"):
-        make_case(8, 8192, 1, "preshuffle", candidate=True)
+def test_preshuffle_index_cache_is_not_served():
+    """The FP4 score walk reads the MFMA layout only: no deployment of a
+    preshuffle index cache installs the indexer (``dispatch._standalone_indexer``),
+    and a step whose cache is one anyway runs the native indexer."""
+    case = make_case(8, 8192, 1, "preshuffle", candidate=True)
+    r = case.runner
+    assert r.prepare(8)
+    r.begin_step(8, case.cache, case.step)
+    assert not r.run(
+        case.indexer, case.hidden, case.qr, case.qrs, case.cache, case.step, case.rope
+    )
 
 
 @pytest.mark.parametrize("rows,context,ratio", [(1, 1024, 1), (8, 2048, 2)])

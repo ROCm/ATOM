@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2a's indexer (a layer that selects: FULL, and REINDEX within layer 20's
 candidates): the scores of every visible index row, the top-512 of them and, on
 the candidate-producing layer, the top-2048 blocks -- the answer of the
 original ``score_topk_paged`` (logits: gluon ``deepgemm_fp8_paged_mqa_logits``;
 selection: ``top_k_per_row_decode(stable=True)``; blocks: ``pick_candidate_blocks``)
 at any context length. Which cells each stage writes and polls is decided per
-step only in ``index_plan`` (DESIGN_v3 4.9); the CPU test there checks it.
+step only in ``plan`` (DESIGN_v3 4.9); the CPU test there checks it.
 
     iscore  (a task: a run of a request's tokens x up to TASK_CHUNKS chunks
-            of 128 columns, ``index_plan.score_tasks``; a wave a tile pair):
+            of 128 columns, ``plan.score_tasks``; a wave a tile pair):
             every key load first, then each token's scores (4 chained
             16x16x32 fp8 MFMAs, relu x k-scale, gluon's head sum;
             ``harness/p31_score.py``) -> global ``ilog``; a candidate
@@ -47,17 +48,13 @@ from atom.mono.device.ops import (
     st_dev,
     traced,
 )
+from atom.mono.device.select import key_bits
 from atom.mono.device.sync import publish
 from atom.mono.dsa_indexer import plan as ip
 from atom.mono.dsa_indexer import selection_plan as isp
 from atom.mono.dsa_indexer import tp_plan as tp
 from atom.mono.dsa_indexer.lanes import preg
-from atom.mono.dsa_indexer.topk import (
-    key_bits,
-    key_offset,
-    lds_topk,
-    lds_topk_fast_pair,
-)
+from atom.mono.dsa_indexer.topk import key_offset, lds_topk, lds_topk_fast_pair
 from atom.mono.dsa_indexer.tp_work import row_work
 from atom.mono.plan.execution import THREADS
 
@@ -212,7 +209,7 @@ def _wait_chunks(c, token, max_chunks, first, count, groups):
 @traced
 def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
     """List j of ``level`` for token t (``raw`` its column bound); see the
-    module. Only the lists ``index_plan.list_count`` gives a token run."""
+    module. Only the lists ``plan.list_count`` gives a token run."""
     tid = c["tid"]
     segment = c.get("select_seg", ip.SEG)
     if const_expr(kind == "blk"):

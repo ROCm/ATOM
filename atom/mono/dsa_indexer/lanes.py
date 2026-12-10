@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The standalone indexer's lane reductions and peer addressing.
 
 ``wave_max`` is the xor butterfly (any exec mask; ``device.lane_max`` needs

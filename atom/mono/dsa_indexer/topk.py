@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A CTA's exact top-k of up to ``LDS_KEYS`` fp32 values, the answer of aiter's
 ``top_k_per_row_decode(stable=True)``: ranked by the fp32 bits' u32 order key
 (-0 below +0, negative NaN below -inf, positive NaN above +inf), ties to the lowest index, emitted ascending by
@@ -27,15 +28,7 @@ from atom.mono.device.ops import (
 
 # the CTA top-k and its keys are the framework's; the fast selection below is
 # this indexer's
-from atom.mono.device.select import (  # noqa: F401 - re-exported
-    HIST_WORDS,
-    INT_MIN,
-    LDS_KEYS,
-    PER_THREAD,
-    key_bits,
-    order_key,
-    u32_lt,
-)
+from atom.mono.device.select import HIST_WORDS, PER_THREAD, key_bits, order_key, u32_lt
 from atom.mono.device.select import lds_topk as _cta_topk
 from atom.mono.dsa_indexer.lanes import wave_max
 from atom.mono.plan.execution import THREADS, WAVES

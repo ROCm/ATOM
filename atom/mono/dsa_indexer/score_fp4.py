@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2a's indexer scores on the FP4 index plane: 8-row pages in the row-group
 layout (aiter ``pa_mqa_logits_fp4_rowgroup``, page 8), E2M1 keys with an E8M0
 per 32 dims, E2M1 queries with theirs. The logits and block maxima land where
@@ -18,7 +19,7 @@ from the same logical 8-row page IDs. The query and arithmetic stay the same.
 A task is a piece -- up to WALK_ROWS adjacent tokens on one page table -- and
 a run of chunks, a CTA's: a FULL layer's from the step's plan
 (``step_meta._walk_plan``, one descriptor a CTA in ``iplan``), a REINDEX
-layer's (a token a piece, ``index_plan.reindex_split``) from the CTA index
+layer's (a token a piece, ``plan.reindex_split``) from the CTA index
 alone.
 The CTA stages the piece's query rows in LDS and its waves walk the task's
 64-key steps side by side, DEPTH steps of keys in flight. A wave scores every
@@ -159,6 +160,40 @@ def _sload4(addr):
     return [fx.Int32(v[k]) for k in range(4)]
 
 
+def load_query_rows(a, u, lead, span, rows_n):
+    """``_stage_rows``' reads: 16 B unit ``u`` of each of the piece's first
+    ``rows_n`` rows' query, scale and weight words (row r token lead + min(r,
+    span - 1)), and the rows' bounds (0 past the span). Shared with the V4.1
+    fused indexer, whose pieces are NARROW_WALK_ROWS."""
+    q_units, qs_units = ip.HEADS * ip.DIM // 32, ip.HEADS * 2 // 4
+    got = []
+    for r in range_constexpr(rows_n):
+        tok = lead + fx.min(fx.Int32(r), span - 1)
+        byte = (u < q_units).select(
+            a["iq"] + fx.Int64(tok * (q_units * 16) + u * 16),
+            (u < q_units + qs_units).select(
+                a["iqs"] + fx.Int64(tok * (qs_units * 16) + (u - q_units) * 16),
+                a["iw"]
+                + fx.Int64(tok * (ip.HEADS * 4) + (u - q_units - qs_units) * 16),
+            ),
+        )
+        got.append(
+            fx.ptr_load(
+                fx.inttoptr(
+                    fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16), byte
+                ),
+                result_type=fx.Vector.make_type(4, fx.Int32),
+            )
+        )
+    bounds = [
+        (fx.Int32(r) < span).select(
+            ld_i32(a["ibound"], lead + fx.min(fx.Int32(r), span - 1)), fx.Int32(0)
+        )
+        for r in range(rows_n)
+    ]
+    return got, bounds
+
+
 @traced
 def _stage_rows(c, lead, span, first_keys=None, rows_n=ip.WALK_ROWS):
     """The piece's rows into LDS, read once a CTA (every wave reading its own
@@ -182,7 +217,6 @@ def _stage_rows(c, lead, span, first_keys=None, rows_n=ip.WALK_ROWS):
         gpu.barrier()
     depth = _depth(c)
     lds = c["sel_lds"]["keys"]
-    q_units, qs_units = ip.HEADS * ip.DIM // 32, ip.HEADS * 2 // 4
     # (the branches' result: a value of its type first)
     zero4 = fx.Vector.filled(4, 0, fx.Int32)
     init = ([zero4] * 4 + [fx.Int32(0)]) * depth + [fx.Int32(0)] * depth
@@ -190,31 +224,7 @@ def _stage_rows(c, lead, span, first_keys=None, rows_n=ip.WALK_ROWS):
         init = ([zero4] * 4 + [fx.Int32(0)] * 5) * depth + [fx.Int32(0)] * depth
     if tid < ROW_WAVES * 64:
         u = fx.min(tid, ROW_WORDS // 4 - 1)
-        got = []
-        for r in range_constexpr(rows_n):
-            tok = lead + fx.min(fx.Int32(r), span - 1)
-            byte = (u < q_units).select(
-                a["iq"] + fx.Int64(tok * (q_units * 16) + u * 16),
-                (u < q_units + qs_units).select(
-                    a["iqs"] + fx.Int64(tok * (qs_units * 16) + (u - q_units) * 16),
-                    a["iw"]
-                    + fx.Int64(tok * (ip.HEADS * 4) + (u - q_units - qs_units) * 16),
-                ),
-            )
-            got.append(
-                fx.ptr_load(
-                    fx.inttoptr(
-                        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16), byte
-                    ),
-                    result_type=fx.Vector.make_type(4, fx.Int32),
-                )
-            )
-        bounds = [
-            (fx.Int32(r) < span).select(
-                ld_i32(a["ibound"], lead + fx.min(fx.Int32(r), span - 1)), fx.Int32(0)
-            )
-            for r in range(rows_n)
-        ]
+        got, bounds = load_query_rows(a, u, lead, span, rows_n)
         if const_expr(first_keys is not None):
             init = first_keys()
         for r in range_constexpr(rows_n):
@@ -857,7 +867,7 @@ def run_scores4(c, t0, n, bid, max_chunks):
     """The FP4 score stage over rows t0 .. t0 + n: this CTA's task, if any. A
     FULL layer's comes from the step's plan (``iplan``: (lead, span, ch0, ch1)
     a CTA, span 0 for none; laid out over the same rows); a REINDEX layer's
-    from the CTA index alone (``index_plan.reindex_split``): the walk stops at
+    from the CTA index alone (``plan.reindex_split``): the walk stops at
     a token's bound, read with the first keys."""
     a = _stage_args(c)
     one_row = {

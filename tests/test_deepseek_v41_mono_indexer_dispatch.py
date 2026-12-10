@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Native hook activation, layer ownership and prefill/width fallback."""
 
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,12 +15,41 @@ from torch import nn
 from atom.models.deepseek_v41.mono import decode_step
 from atom.models.deepseek_v41.mono import indexer_dispatch as module
 from atom.models.deepseek_v41.mono.config import indexer_enabled
+from atom.models.deepseek_v41.mono.indexer_plan import KeyPlan
+from atom.mono.dsa_indexer.build import DP_MAX_ROWS, MAX_ROWS
+
+
+def key_plan(dpa=False, world=4):
+    """A deployment's indexer plan (``indexer_plan.key_plan``'s fields)."""
+    return KeyPlan(
+        rows=DP_MAX_ROWS if dpa else MAX_ROWS,
+        world=1 if dpa else world,
+        dpa=dpa,
+        bound_max=8192,
+        full_ratio=None,
+        local=False,
+        bucketed=True,
+        hidden=5120,
+        query_rank=1280,
+    )
+
+
+def config(dp=False, layout="mfma"):
+    return SimpleNamespace(
+        max_model_len=8192,
+        index_cache_dtype="fp4",
+        index_cache_layout=layout,
+        enable_dp_attention=dp,
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
+        speculative_config=None,
+    )
 
 
 class Model(nn.Module):
-    def __init__(self):
+    def __init__(self, md=None):
         super().__init__()
         self.layers = [SimpleNamespace(attn=SimpleNamespace(indexer=SimpleNamespace()))]
+        self.md = md
         self.calls = []
         self.layer = False
         self.fail = False
@@ -24,43 +57,53 @@ class Model(nn.Module):
     def uses_layer_mono(self, *args):
         return self.layer
 
+    def layer_width(self, rows):
+        return False
+
     def forward(self, ids, positions, **kwargs):
-        self.calls.append(self.layers[0].attn.indexer._mono.runner.active)
+        # the indexer this forward's selecting layers read (``BatchStep.indexer``)
+        self.calls.append(self.md.step.indexer)
         if self.fail:
             raise RuntimeError("forward failed")
         return ids + 1
 
 
 def setup(monkeypatch):
-    model = Model()
-    runner = SimpleNamespace(active=False, begin_step=Mock())
+    md = SimpleNamespace(
+        cache=object(), step=SimpleNamespace(indexer=None), engram_embeddings="rows"
+    )
+    model = Model(md)
+    runner = SimpleNamespace(begin_step=Mock())
     lazy = SimpleNamespace(runner=runner, ready=Mock(return_value=True))
     monkeypatch.setattr(module, "LazyRunner", lambda *args: lazy)
-    md = SimpleNamespace(cache=object(), step=object(), engram_embeddings=None)
     monkeypatch.setattr(
         module, "get_forward_context", lambda: SimpleNamespace(attn_metadata=md)
     )
     monkeypatch.setattr(module, "step_supported", lambda *args, **kwargs: True)
-    config = SimpleNamespace(
-        max_model_len=8192,
-        index_cache_dtype="fp4",
-        index_cache_layout="mfma",
-        enable_dp_attention=False,
-    )
-    return model, module.MonoIndexerModel(model, model, config), lazy, md
+    wrapped = module.MonoIndexerModel(model, model, config(), key_plan(), object())
+    return model, wrapped, lazy, md
 
 
 def test_hook_is_active_only_for_the_supported_forward(monkeypatch):
     raw, wrapped, lazy, md = setup(monkeypatch)
     ids = torch.arange(8)
     assert torch.equal(wrapped(ids, ids), ids + 1)
-    assert raw.calls == [True]
-    lazy.runner.begin_step.assert_called_once_with(8, md.cache, md.step)
-    assert not lazy.runner.active
+    assert raw.calls == [lazy.runner]
+    lazy.runner.begin_step.assert_called_once_with(8, md.cache, md.step, "rows")
+    assert md.step.indexer is None
     raw.fail = True
     with pytest.raises(RuntimeError, match="forward failed"):
         wrapped(ids, ids)
-    assert not lazy.runner.active
+    assert md.step.indexer is None
+
+
+def test_unsupported_step_runs_the_native_indexer(monkeypatch):
+    raw, wrapped, lazy, _ = setup(monkeypatch)
+    lazy.ready.return_value = False
+    ids = torch.arange(8)
+    assert torch.equal(wrapped(ids, ids), ids + 1)
+    assert raw.calls == [None]
+    lazy.runner.begin_step.assert_not_called()
 
 
 def test_dp_attention_keeps_rank_local_indexer_work(monkeypatch, gpu_module):
@@ -72,24 +115,20 @@ def test_dp_attention_keeps_rank_local_indexer_work(monkeypatch, gpu_module):
     monkeypatch.setattr(gpu_module, "StepKernels", lambda *args: object())
     peers = Mock()
     monkeypatch.setattr(gpu_module, "owned_peer_buffer", peers)
-    r = gpu_module.MonoIndexer(
-        None, 163840, True, "mfma", object(), replicated=False, workspace=object()
-    )
+    r = gpu_module.MonoIndexer(None, key_plan(dpa=True), object(), workspace=object())
     assert r.world == 1 and r.rank == 0 and r._key(8).world == 1
+    assert r.max_rows == DP_MAX_ROWS
     peers.assert_not_called()
 
 
 def test_dp_attention_creates_the_indexer_without_a_collective(monkeypatch):
     # Under DP attention the ranks reach the indexer's first step apart (a
     # peer may sit in the MoE's EP collectives): its creation joins no group.
-    import sys
-    import types
-
     made = {}
 
     class Indexer:
-        def __init__(self, *args, **kwargs):
-            made.update(group=args[4], replicated=kwargs["replicated"])
+        def __init__(self, raw, plan, group, **kwargs):
+            made.update(group=group, dpa=plan.dpa)
 
     monkeypatch.setitem(
         sys.modules,
@@ -107,15 +146,9 @@ def test_dp_attention_creates_the_indexer_without_a_collective(monkeypatch):
     )
     for dp, group in ((True, None), (False, "tp")):
         created.clear()
-        config = SimpleNamespace(
-            max_model_len=8192,
-            index_cache_dtype="fp4",
-            index_cache_layout="mfma",
-            enable_dp_attention=dp,
-        )
-        module.MonoIndexerModel(Model(), Model(), config)
+        module.MonoIndexerModel(Model(), Model(), config(dp), key_plan(dp), object())
         created[0]()
-        assert made == {"group": group, "replicated": not dp}
+        assert made == {"group": group, "dpa": dp}
 
 
 @pytest.mark.parametrize("tp,rows", [(2, 40), (2, 48)])
@@ -129,23 +162,19 @@ def test_tp2_large_batch_keeps_native_layers_and_mono_indexer(
     monkeypatch.setattr(dispatch, "step_supported", lambda *args, **kwargs: True)
     plan = SimpleNamespace(tp=tp, dp=1, max_rows=48)
     layer = dispatch.MonoDecodeModel(
-        raw, None, plan, None, None, standalone_indexer=indexer_enabled(True, tp)
+        raw, None, plan, None, None, index_workspace=object()
     )
     layer._mono = SimpleNamespace(ready=Mock(), runner=SimpleNamespace(forward=Mock()))
-    cfg = SimpleNamespace(
-        max_model_len=8192,
-        index_cache_dtype="fp4",
-        index_cache_layout="mfma",
-        enable_dp_attention=False,
+    wrapped = module.MonoIndexerModel(
+        layer, raw, config(), key_plan(world=tp), object()
     )
-    wrapped = module.MonoIndexerModel(layer, raw, cfg)
     ids = torch.arange(rows)
     assert torch.equal(wrapped(ids, ids), ids + 1)
-    assert raw.calls == [True]
+    assert raw.calls == [lazy.runner]
     layer._mono.ready.assert_not_called()
     layer._mono.runner.forward.assert_not_called()
-    lazy.runner.begin_step.assert_called_once_with(rows, md.cache, md.step)
-    assert not lazy.runner.active
+    lazy.runner.begin_step.assert_called_once_with(rows, md.cache, md.step, "rows")
+    assert md.step.indexer is None
 
 
 @pytest.mark.parametrize(
@@ -168,19 +197,20 @@ def test_other_layer_routes_do_not_prepare_native_indexer(
     monkeypatch.setattr(dispatch, "step_supported", lambda *args, **kwargs: True)
     plan = SimpleNamespace(tp=tp, dp=1, max_rows=48)
     layer = dispatch.MonoDecodeModel(
-        raw, None, plan, None, None, standalone_indexer=indexer_enabled(fp4, tp)
+        raw,
+        None,
+        plan,
+        None,
+        None,
+        index_workspace=object() if indexer_enabled(fp4) else None,
     )
     layer_run = Mock(side_effect=lambda ids, positions: ids + 2)
     layer._mono = SimpleNamespace(
         ready=Mock(return_value=True), runner=SimpleNamespace(forward=layer_run)
     )
-    cfg = SimpleNamespace(
-        max_model_len=8192,
-        index_cache_dtype="fp4",
-        index_cache_layout="mfma",
-        enable_dp_attention=False,
+    wrapped = module.MonoIndexerModel(
+        layer, raw, config(), key_plan(world=tp), object()
     )
-    wrapped = module.MonoIndexerModel(layer, raw, cfg)
     ids = torch.arange(rows)
     assert torch.equal(wrapped(ids, ids), ids + 2)
     assert raw.calls == []
@@ -200,9 +230,6 @@ def gpu_module():
 
 @pytest.fixture
 def dispatch_module(monkeypatch):
-    import sys
-    import types
-
     from aiter_stub import atom_under_stubs
 
     with atom_under_stubs() as load:
@@ -232,12 +259,12 @@ def test_indexer_default_and_explicit_override(
     monkeypatch, tp, dp, default_on, eligible
 ):
     monkeypatch.delenv("ATOM_DSV41_MONO_INDEXER", raising=False)
-    assert indexer_enabled(True, tp, dp_ranks=dp) == default_on
+    assert indexer_enabled(True, dp_ranks=dp) == default_on
     monkeypatch.setenv("ATOM_DSV41_MONO_INDEXER", "1")
-    assert indexer_enabled(True, tp, dp_ranks=dp) == eligible
-    assert not indexer_enabled(False, tp, dp_ranks=dp)
+    assert indexer_enabled(True, dp_ranks=dp) == eligible
+    assert not indexer_enabled(False, dp_ranks=dp)
     monkeypatch.setenv("ATOM_DSV41_MONO_INDEXER", "0")
-    assert not indexer_enabled(True, tp, dp_ranks=dp)
+    assert not indexer_enabled(True, dp_ranks=dp)
 
 
 @pytest.mark.parametrize("rows,accepted", [(64, True), (65, False)])
@@ -248,23 +275,32 @@ def test_decode_row_limit(monkeypatch, rows, accepted):
         context=context, ubatch_slices=None, attn_metadata=SimpleNamespace(step=step)
     )
     monkeypatch.setattr(decode_step, "get_forward_context", lambda: forward)
-    assert decode_step.step_supported(torch.arange(rows), None, max_rows=64) is accepted
+    assert decode_step.step_supported(rows, 64) is accepted
+
+
+def _stub_index_deployment(monkeypatch):
+    """``indexer_plan.key_plan`` and ``IndexerWorkspace`` as mocks: (plan,
+    workspace, key_plan mock, workspace mock)."""
+    plan, workspace = object(), object()
+    plans = Mock(return_value=plan)
+    create = Mock(return_value=workspace)
+    for name, attr, value in (
+        ("indexer_plan", "key_plan", plans),
+        ("indexer_workspace", "IndexerWorkspace", create),
+    ):
+        stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{name}")
+        setattr(stub, attr, value)
+        monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    return plan, workspace, plans, create
 
 
 @pytest.mark.parametrize("tp,dp", [(4, 0), (1, 2)])
 def test_workspace_is_shared_at_install_before_any_decode(
     monkeypatch, dispatch_module, tp, dp
 ):
-    import sys
-    import types
-
     dispatch = dispatch_module
     raw = Model()
-    workspace = object()
-    create = Mock(return_value=workspace)
-    stub = types.ModuleType("atom.models.deepseek_v41.mono.indexer_workspace")
-    stub.IndexerWorkspace = create
-    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    plan, workspace, plans, create = _stub_index_deployment(monkeypatch)
     layer = Mock(return_value=SimpleNamespace(uses_layer_mono=Mock()))
     hook = Mock()
     monkeypatch.setenv("ATOM_DSV41_MONO_INDEXER", "1")
@@ -281,6 +317,7 @@ def test_workspace_is_shared_at_install_before_any_decode(
     cfg = SimpleNamespace(
         max_model_len=163840,
         index_cache_dtype="fp4",
+        index_cache_layout="mfma",
         tensor_parallel_size=tp,
         enable_dp_attention=bool(dp),
     )
@@ -295,14 +332,22 @@ def test_workspace_is_shared_at_install_before_any_decode(
         )
     )
     dispatch.install_mono_decode(raw, cfg, None, metadata_builder=builder)
-    # a DP attention rank's indexer is its own (world 1), DP_MAX_ROWS wide
-    from atom.mono.dsa_indexer.build import DP_MAX_ROWS, MAX_ROWS
+    # one plan, decided at install, and its workspace, which the layers share
+    plans.assert_called_once_with(raw, 163840, tp, dp)
+    create.assert_called_once_with(raw, plan)
+    assert layer.call_args.kwargs["index_workspace"] is workspace
+    assert hook.call_args.args[1:] == (raw, cfg, plan, workspace)
 
-    create.assert_called_once_with(
-        raw, 163840, 1 if dp else tp, DP_MAX_ROWS if dp else MAX_ROWS
-    )
-    assert layer.call_args.kwargs["standalone_indexer"] is True
-    assert hook.call_args.kwargs["workspace"] is workspace
+
+def test_preshuffle_index_cache_installs_no_indexer(monkeypatch, dispatch_module):
+    # The FP4 score walk reads the MFMA layout only: a preshuffle index cache
+    # keeps the native indexer (no plan, no workspace).
+    dispatch = dispatch_module
+    monkeypatch.setenv("ATOM_DSV41_MONO_INDEXER", "1")
+    cfg = SimpleNamespace(index_cache_dtype="fp4", index_cache_layout="preshuffle")
+    assert not dispatch._standalone_indexer(cfg, 0)
+    cfg.index_cache_layout = "mfma"
+    assert dispatch._standalone_indexer(cfg, 0)
 
 
 @pytest.mark.parametrize(
@@ -319,18 +364,11 @@ def test_workspace_is_shared_at_install_before_any_decode(
 def test_dp_native_install_is_local_and_default_on(
     monkeypatch, dispatch_module, flag, dp, refusal, hi, installed
 ):
-    import sys
-    import types
-
     import atom.models.deepseek_v41.mono.indexer_dispatch as fresh
 
     dispatch = dispatch_module
     raw = Model()
-    workspace = object()
-    create = Mock(return_value=workspace)
-    stub = types.ModuleType("atom.models.deepseek_v41.mono.indexer_workspace")
-    stub.IndexerWorkspace = create
-    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    plan, workspace, plans, create = _stub_index_deployment(monkeypatch)
     hook = Mock(return_value="local indexer")
     monkeypatch.setattr(fresh, "MonoIndexerModel", hook)
     monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: dp)
@@ -347,6 +385,7 @@ def test_dp_native_install_is_local_and_default_on(
     cfg = SimpleNamespace(
         max_model_len=163840,
         index_cache_dtype="fp4",
+        index_cache_layout="mfma",
         tensor_parallel_size=1,
         enable_dp_attention=True,
     )
@@ -359,14 +398,13 @@ def test_dp_native_install_is_local_and_default_on(
     got = dispatch.install_mono_decode(raw, cfg, None, metadata_builder=None)
     if installed:
         assert got == "local indexer"
-        from atom.mono.dsa_indexer.build import DP_MAX_ROWS
-
-        create.assert_called_once_with(raw, 163840, 1, DP_MAX_ROWS)
-        wrapped, actual_model, actual_config = hook.call_args.args
+        plans.assert_called_once_with(raw, 163840, 1, dp)
+        create.assert_called_once_with(raw, plan)
+        wrapped, actual_model, actual_config, actual_plan, ws = hook.call_args.args
         assert isinstance(wrapped, fresh.NativeDecodeModel)
         assert actual_model is raw and actual_config is cfg
+        assert actual_plan is plan and ws is workspace
         assert not wrapped.uses_layer_mono(None, None)
-        assert hook.call_args.kwargs["workspace"] is workspace
     else:
         # the layers' own refusal: the native model, no indexer
         assert got is raw
@@ -380,7 +418,8 @@ def test_rank_local_indexer_serves_up_to_dp_max_rows(gpu_module):
     from atom.mono.dsa_indexer import build
 
     r = object.__new__(gpu_module.MonoIndexer)
-    r.max_rows, r.bucketed, r._frozen = build.DP_MAX_ROWS, True, True
+    r.plan = key_plan(dpa=True)
+    r.max_rows, r._frozen = r.plan.rows, True
     r._held = {build.width_bucket(build.DP_MAX_ROWS)}
     assert r.prepare(build.DP_MAX_ROWS)
     assert not r.prepare(build.DP_MAX_ROWS + 6)
@@ -389,21 +428,23 @@ def test_rank_local_indexer_serves_up_to_dp_max_rows(gpu_module):
 
 def test_dp_precompile_stops_at_dp_max_rows(monkeypatch):
     # The DP widths past DP_MAX_ROWS are not built at all (nor preloaded).
-    from atom.mono.dsa_indexer.build import DP_MAX_ROWS, MAX_ROWS
-
     monkeypatch.setattr(module, "LazyRunner", lambda *args: Mock())
     monkeypatch.setattr(module, "graph_widths", lambda config: [6, 96, 192, 288, 384])
     seen = []
-    monkeypatch.setattr(
-        module, "_start_preloader", lambda raw, cfg, ws, widths: seen.append(widths)
+
+    class Preloader:
+        def __init__(self, plan, widths):
+            seen.append(widths)
+
+        def start(self):
+            return self
+
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.models.deepseek_v41.mono.indexer_aot",
+        types.SimpleNamespace(Preloader=Preloader),
     )
     for dp, widest in ((True, DP_MAX_ROWS), (False, MAX_ROWS)):
         seen.clear()
-        config = SimpleNamespace(
-            max_model_len=8192,
-            index_cache_dtype="fp4",
-            index_cache_layout="mfma",
-            enable_dp_attention=dp,
-        )
-        module.MonoIndexerModel(Model(), Model(), config)
+        module.MonoIndexerModel(Model(), Model(), config(dp), key_plan(dp), object())
         assert seen == [[w for w in (6, 96, 192, 288, 384) if w <= widest]]

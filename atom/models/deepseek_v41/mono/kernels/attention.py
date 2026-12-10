@@ -49,7 +49,6 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
 from atom.models.deepseek_v41.mono import attention_plan as aplan
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.config import ATTENTION_KEYS_MAX
 from atom.models.deepseek_v41.mono.kernels.dims import (
     HEAD_DIM,
@@ -84,6 +83,7 @@ from atom.mono.device.ops import (
     xshfl,
 )
 from atom.mono.device.sync import Quad
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.plan.execution import BLOCKS, THREADS
 from atom.mono.plan.shard import Tiles
 
@@ -574,7 +574,7 @@ def _tile_words(c, tile, code=None):
 
 def _keys(c, t):
     """Token t's key slots (``attention_plan``) and what ``_key_row`` needs:
-    its selected count (the selection's valid ids, ``index_plan.selected`` of
+    its selected count (the selection's valid ids, ``plan.selected`` of
     its scorer's bound), its first window position's ring slot and its slot's
     row base (word 2 of its metadata, the block table offset, is the
     indexer's: ``index_score._selected_rows``), its window count and, in the

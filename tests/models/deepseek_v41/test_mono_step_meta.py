@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """GPU metadata and selective resets against the host walk-plan reference."""
 
 from types import SimpleNamespace
@@ -127,9 +129,12 @@ def test_tp_rank_work_and_short_to_long_graph_switch(world, rank, parallel):
     )
     ring = torch.empty(rows, device="cuda", dtype=torch.int32)
     meta = torch.empty(rows, 4, device="cuda", dtype=torch.int32)
-    ix_meta = torch.empty_like(meta)
     plans = {
         ratio: torch.empty(256, 4, device="cuda", dtype=torch.int32) for ratio in (1, 2)
+    }
+    ix_meta = {
+        ratio: torch.empty(rows, tp.IX_WORDS, device="cuda", dtype=torch.int32)
+        for ratio in plans
     }
     backing = torch.empty(79, device="cuda", dtype=torch.int32)
     peer = backing[3:74]
@@ -170,13 +175,22 @@ def test_tp_rank_work_and_short_to_long_graph_switch(world, rank, parallel):
         step.positions.copy_(torch.from_numpy(positions).to("cuda"))
         backing.fill_(71)
         graph.replay()
-        actual_meta = ix_meta.cpu().numpy()
-        np.testing.assert_array_equal(actual_meta[:, 0], [0] * 6 + [1] * 2 + [-1, -1])
-        np.testing.assert_array_equal(actual_meta[:8, 1], [0] * 6 + [6] * 2)
-        np.testing.assert_array_equal(actual_meta[:8, 2], [5] * 6 + [7] * 2)
         short = max(first, second) + 1 <= tp.WIDE_SHORT_CTX
         expected_flags = 2 | (65536 if short else 0)
-        assert np.all(actual_meta[:, 3] == expected_flags)
+        for ratio, table in ix_meta.items():
+            actual_meta = table.cpu().numpy()
+            np.testing.assert_array_equal(
+                actual_meta[:, 0], [0] * 6 + [1] * 2 + [-1, -1]
+            )
+            np.testing.assert_array_equal(actual_meta[:8, 1], [0] * 6 + [6] * 2)
+            np.testing.assert_array_equal(actual_meta[:8, 2], [5] * 6 + [7] * 2)
+            assert np.all(actual_meta[:, 3] == expected_flags)
+            # each row's work on this rank, as ``tp_work.row_work`` reads it
+            bounds = np.where(owners >= 0, (positions + 1) // ratio, 0)
+            ref = tp.reference_work(bounds.tolist(), owners.tolist(), world, rank)
+            assert [tuple(r[4:7]) for r in actual_meta.tolist()] == [
+                (w.kind, w.first, w.count) for w in ref
+            ]
         assert torch.equal(
             peer, torch.full_like(peer, 71 if expected_flags & 65536 else 0)
         )

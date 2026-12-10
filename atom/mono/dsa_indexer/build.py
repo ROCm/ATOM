@@ -17,10 +17,16 @@ from atom.mono.dsa_indexer.plan import (
     local_len,
     unsupported,
 )
-from atom.mono.plan.build_key import kernel_symbol
+from atom.mono.plan.build_key import kernel_symbol, source_digest
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import pair_layout
 from atom.mono.runtime.abi import KernelAbi
+
+# the indexer's kernel sources, in every build's key (``build_key.key_tuple``)
+# and every AOT entry's (``indexer_aot``): the mono framework (``polling.py``
+# with the poll spacing its environment sets) and the FP4 cache addressing
+# (``fp4.py`` reads ``fp4_cache_byte`` / ``fp4_scale_byte`` from it)
+SOURCES = source_digest("mono", "model_ops/indexer/layout.py")
 
 MAX_LEGACY_TOKENS = 64
 MAX_TOKENS = BLOCKS

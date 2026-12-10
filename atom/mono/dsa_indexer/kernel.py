@@ -96,7 +96,6 @@ from atom.mono.dsa_indexer.plan import (
 )
 from atom.mono.dsa_indexer.projection import (
     head_weight,
-    lds_row,
     proj_weight_ops,
     project_group,
     tile_rows,
@@ -111,13 +110,13 @@ from atom.mono.dsa_indexer.rowstream import (
 )
 from atom.mono.dsa_indexer.score import PAIR_MAX, stage_ilist, stage_ilist_pair
 from atom.mono.dsa_indexer.score_fp4 import run_scores4
+from atom.mono.dsa_indexer.tile import lds_row
 from atom.mono.dsa_indexer.topk import lds_words
 from atom.mono.dsa_indexer.tp_radix import run_splits
 from atom.mono.dsa_indexer.tp_select import finish_row
-from atom.mono.dsa_indexer.tp_work import initialize as initialize_tp
 from atom.mono.dsa_indexer.tp_work import initialize_scores, row_work
 from atom.mono.plan.arith import pick
-from atom.mono.plan.build_key import key_tuple, source_digest
+from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import PeerLayout, Writers, byte_layout, pair_layout
 from atom.mono.runtime.abi import KernelAbi
@@ -140,7 +139,7 @@ DC1_PACKED_HIST = build_plan.DC1_PACKED_HIST
 dc1_names = build_plan.dc1_names
 PACKED_HIST_MIN_ROWS = build_plan.PACKED_HIST_MIN_ROWS
 
-SOURCES = source_digest("mono")
+SOURCES = build_plan.SOURCES
 Q_AMAX_SEED = 1e-10
 K_AMAX_SEED = 1e-4
 LN_EPS = 1e-6
@@ -1403,7 +1402,6 @@ def _run_fp4_tp(c, key, peers, rank, ix_meta, step_fence):
         "args": {**c["args"], "ix_meta": ix_meta},
         "load_bound": lambda row: ld_i32(c["args"]["ibound"], row),
     }
-    initialize_tp(co)
     # A split row has fewer leaves. An 8K leaf keeps its Top512 root in
     # two levels at the common TP2/TP4 160K sizes; owners keep 4K leaves
     # to distribute many independent rows across the whole CTA grid.

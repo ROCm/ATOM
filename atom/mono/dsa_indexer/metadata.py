@@ -1,23 +1,31 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The per-token integers of a decode step the mono kernels read, each in one
-launch: each token's window ring row (K1 writes its KV row there) and its window key
-metadata (K2a's attention, ``attention._keys``): a target verify step's
-(``write_step_meta``; as a torch chain these were ~19 elementwise kernels a
-step), with the FP4 score stage's FULL-layer task plan a ratio, and a DSpark
-draft block's (``write_draft_step_meta``, with its rows' positions)."""
+# Copyright (c) 2026 ATOM Project Contributors
+"""The standalone indexer's per-step metadata, in one launch
+(``write_step_meta``): each token's window ring row and window key metadata
+(``token_meta``, which the mono layers' ``deepseek_v41.mono.step_meta`` writes
+with the same helper), the FP4 score stage's FULL-layer tasks a ratio (a task
+a CTA, its rank's share of a split request: ``_rank_chunks``), each row's
+request group (``ix_meta``, under TP) and the step's flag resets."""
 
 import triton
 import triton.language as tl
 
 from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer import tp_plan as tp
 from atom.mono.dsa_indexer.selection_plan import SHORT_VERIFY_CTX, SPLIT_MIN
-from atom.mono.dsa_indexer.tp_plan import WIDE_SHORT_CTX
+from atom.mono.dsa_indexer.tp_plan import IX_WORDS, WIDE_SHORT_CTX
 from atom.mono.plan.execution import BLOCKS
 
 # a token's window key metadata words: first window position, window count,
 # block table offset, slot row base
 KMETA = 4
+# a row's work modes (``tp_plan``), as the Triton kernels name them
+_LOCAL = tl.constexpr(tp.LOCAL)
+_OWNED = tl.constexpr(tp.OWNED)
+_SPLIT = tl.constexpr(tp.SPLIT)
+# ``ix_meta``'s words a row, as the Triton kernels read it
+_IX = tl.constexpr(IX_WORDS)
 
 
 @triton.jit
@@ -28,7 +36,7 @@ def _request_groups(batch_ids, lo, hi, BLOCK: tl.constexpr):
     prev = tl.load(batch_ids + t - 1, mask=live & (t > lo), other=-1)
     boundary = live & ((t == lo) | (ids != prev))
     start = boundary & (ids >= 0)
-    first = tl.associative_scan(tl.where(start, t, lo), 0, _running_max)
+    first = tl.associative_scan(tl.where(start, t, lo), 0, running_max)
     ends = tl.associative_scan(tl.where(boundary, t, hi), 0, _running_min, reverse=True)
     next_row = tl.gather(ends, tl.minimum(tl.arange(0, BLOCK) + 1, BLOCK - 1), 0)
     next_row = tl.where(t + 1 < hi, next_row, hi)
@@ -43,6 +51,79 @@ def _request_groups(batch_ids, lo, hi, BLOCK: tl.constexpr):
         ordinal,
         tl.sum(start.to(tl.int32), 0),
     )
+
+
+@triton.jit
+def _request_work(
+    batch_ids,
+    positions,
+    lo,
+    hi,
+    RATIO: tl.constexpr,
+    CHUNK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WORLD: tl.constexpr,
+    SHORT_CTX: tl.constexpr,
+    SPLIT_CTX: tl.constexpr,
+):
+    """The step's TP work decision for the rows [lo, hi), made here once for
+    the walk plan (``_rank_chunks``) and each row's work (``_row_work``, which
+    the indexer kernel reads: ``tp_work.row_work``); ``tp_plan.reference_work``
+    on the host. A row's bound is ``(position + 1) // RATIO`` (the step's
+    ``visible``). ``local``: no request's first row past SHORT_CTX; ``split``:
+    a request's keys split over the WORLD ranks, else owned by one;
+    ``span``: a split request's chunks a rank."""
+    t, live, start, first, end, request, requests = _request_groups(
+        batch_ids, lo, hi, BLOCK
+    )
+    last_pos = tl.load(positions + end - 1, mask=live, other=-1)
+    request_bound = ((last_pos + 1) // RATIO).to(tl.int32)
+    first_pos = tl.load(positions + first, mask=start, other=-1)
+    first_bound = ((first_pos + 1) // RATIO).to(tl.int32)
+    local = tl.sum((start & (first_bound > SHORT_CTX)).to(tl.int32), 0) == 0
+    total = tl.sum(tl.where(start, request_bound, 0), 0)
+    split = ((requests < WORLD) & (request_bound > SHORT_CTX)) | (
+        (request_bound > SPLIT_CTX) & (2 * WORLD * request_bound > total)
+    )
+    span = ((request_bound + CHUNK - 1) // CHUNK + WORLD - 1) // WORLD
+    return t, live, request, local, split, span
+
+
+@triton.jit
+def _row_work(
+    meta,
+    batch_ids,
+    positions,
+    n,
+    RATIO: tl.constexpr,
+    CHUNK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    SHORT_CTX: tl.constexpr,
+    SPLIT_CTX: tl.constexpr,
+):
+    """Each row's work on this rank, ``IX_WORDS`` words 4 .. 6 of ``meta``:
+    its mode (``tp_plan.LOCAL`` / ``OWNED`` / ``SPLIT``), its first key column
+    and its key count (``tp_plan.work_kind`` / ``key_window``; 0 for a pad)."""
+    t, live, request, local, split, span = _request_work(
+        batch_ids, positions, 0, n, RATIO, CHUNK, BLOCK, WORLD, SHORT_CTX, SPLIT_CTX
+    )
+    pos = tl.load(positions + t, mask=live, other=-1)
+    bound = ((pos + 1) // RATIO).to(tl.int32)
+    mode = tl.where(local, _LOCAL, tl.where(split, _SPLIT, _OWNED))
+    mode = tl.where(live, mode, _LOCAL)
+    cols = span * CHUNK
+    first = tl.where(mode == _SPLIT, RANK * cols, 0)
+    count = tl.maximum(tl.minimum(bound - first, cols), 0)
+    owns = (mode == _LOCAL) | (request % WORLD == RANK)
+    count = tl.where(mode == _SPLIT, count, tl.where(owns, tl.maximum(bound, 0), 0))
+    count = tl.where(live, count, 0)
+    m = t < n
+    tl.store(meta + t * _IX + 4, mode, mask=m)
+    tl.store(meta + t * _IX + 5, first, mask=m)
+    tl.store(meta + t * _IX + 6, count, mask=m)
+    tl.store(meta + t * _IX + 7, tl.zeros_like(count), mask=m)
 
 
 @triton.jit
@@ -62,19 +143,9 @@ def _rank_chunks(
     SHORT_CTX: tl.constexpr,
     SPLIT_CTX: tl.constexpr,
 ):
-    _t, live, start, first, end, request, requests = _request_groups(
-        batch_ids, lo, hi, BLOCK
+    _t, live, request, local, split, span = _request_work(
+        batch_ids, positions, lo, hi, RATIO, CHUNK, BLOCK, WORLD, SHORT_CTX, SPLIT_CTX
     )
-    last_pos = tl.load(positions + end - 1, mask=live, other=-1)
-    request_bound = ((last_pos + 1) // RATIO).to(tl.int32)
-    first_pos = tl.load(positions + first, mask=start, other=-1)
-    first_bound = ((first_pos + 1) // RATIO).to(tl.int32)
-    local = tl.sum((start & (first_bound > SHORT_CTX)).to(tl.int32), 0) == 0
-    total = tl.sum(tl.where(start, request_bound, 0), 0)
-    split = ((requests < WORLD) & (request_bound > SHORT_CTX)) | (
-        (request_bound > SPLIT_CTX) & (2 * WORLD * request_bound > total)
-    )
-    span = ((request_bound + CHUNK - 1) // CHUNK + WORLD - 1) // WORLD
     offset = tl.where(~local & split, RANK * span, 0)
     need = tl.maximum(tl.minimum((top + CHUNK - 1) // CHUNK - offset, span), 0)
     owns = request % WORLD == RANK
@@ -88,8 +159,46 @@ def _rank_chunks(
 
 
 @triton.jit
-def _running_max(a, b):
+def running_max(a, b):
     return tl.maximum(a, b)
+
+
+@triton.jit
+def token_meta(
+    batch_ids,
+    slots,
+    positions,
+    ring_rel,
+    key_meta,
+    table_stride,
+    slot_rows,
+    ring_slots,
+    window_size,
+    n,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """A decode step's per-token integers, every launch's that reads them
+    (this one's, the mono layers' ``deepseek_v41.mono.step_meta``): each
+    token's window ring row (-1 a pad) and its window key metadata
+    (``KMETA`` words)."""
+    i = tl.arange(0, BLOCK)
+    m = i < n
+    batch = tl.load(batch_ids + i, mask=m, other=-1).to(tl.int64)
+    live = batch >= 0
+    row = tl.maximum(batch, 0)
+    slot = tl.load(slots + row, mask=m, other=0).to(tl.int64)
+    pos = tl.load(positions + i, mask=m, other=0).to(tl.int64)
+    # the bf16 pool's WindowParams: slot * slot_rows + pos % ring_slots; -1 a pad
+    rel = slot * slot_rows + pos % ring_slots
+    tl.store(ring_rel + i, tl.where(live, rel, -1).to(tl.int32), mask=m)
+    # the original index build's (indices._indices) integers for a decode
+    first = tl.maximum(pos - window_size + 1, 0)
+    count = tl.where(live, pos + 1 - first, 0)
+    tl.store(key_meta + i * WORDS, first.to(tl.int32), mask=m)
+    tl.store(key_meta + i * WORDS + 1, count.to(tl.int32), mask=m)
+    tl.store(key_meta + i * WORDS + 2, (row * table_stride).to(tl.int32), mask=m)
+    tl.store(key_meta + i * WORDS + 3, (slot * slot_rows).to(tl.int32), mask=m)
 
 
 @triton.jit
@@ -119,7 +228,7 @@ def _walk_tasks(
     owner = tl.load(batch_ids + t, mask=m, other=0)
     prev = tl.load(batch_ids + t - 1, mask=m & (t > lo), other=0)
     start = m & ((t == lo) | (owner != prev))
-    first_row = tl.associative_scan(tl.where(start, t, 0), 0, _running_max)
+    first_row = tl.associative_scan(tl.where(start, t, 0), 0, running_max)
     lead = m & (start | ((t - first_row) % WALK_ROWS == 0))
     next_lead = tl.associative_scan(
         tl.where(lead, t, hi), 0, _running_min, reverse=True
@@ -423,32 +532,50 @@ def _step_meta_kernel(
     if tl.program_id(0) != 0:
         return
     if WORLD > 1:
+        # each selecting ratio's rows (``IX_WORDS`` a row): the request group,
+        # then the row's work on this rank (``_row_work``)
         t, valid, start, first, end, request, requests = _request_groups(
             batch_ids, 0, n, BLOCK
         )
-        tl.store(ix_meta + t * 4, tl.where(valid, request, -1), mask=t < n)
-        tl.store(ix_meta + t * 4 + 1, first, mask=t < n)
-        tl.store(ix_meta + t * 4 + 2, end - 1, mask=t < n)
         first_pos = tl.load(positions + t, mask=start, other=-1)
         short = tl.sum((start & (first_pos + 1 > SHORT_CTX)).to(tl.int32), 0) == 0
-        tl.store(ix_meta + t * 4 + 3, requests | tl.where(short, 65536, 0), mask=t < n)
-    i = tl.arange(0, BLOCK)
-    m = i < n
-    batch = tl.load(batch_ids + i, mask=m, other=-1).to(tl.int64)
-    live = batch >= 0
-    row = tl.maximum(batch, 0)
-    slot = tl.load(slots + row, mask=m, other=0).to(tl.int64)
-    pos = tl.load(positions + i, mask=m, other=0).to(tl.int64)
-    # the bf16 pool's WindowParams: slot * slot_rows + pos % ring_slots; -1 a pad
-    rel = slot * slot_rows + pos % ring_slots
-    tl.store(ring_rel + i, tl.where(live, rel, -1).to(tl.int32), mask=m)
-    # the original index build's (indices._indices) integers for a decode
-    first = tl.maximum(pos - window_size + 1, 0)
-    count = tl.where(live, pos + 1 - first, 0)
-    tl.store(key_meta + i * WORDS, first.to(tl.int32), mask=m)
-    tl.store(key_meta + i * WORDS + 1, count.to(tl.int32), mask=m)
-    tl.store(key_meta + i * WORDS + 2, (row * table_stride).to(tl.int32), mask=m)
-    tl.store(key_meta + i * WORDS + 3, (slot * slot_rows).to(tl.int32), mask=m)
+        for r in tl.static_range(len(RATIOS)):
+            meta = ix_meta[r]
+            tl.store(meta + t * _IX, tl.where(valid, request, -1), mask=t < n)
+            tl.store(meta + t * _IX + 1, first, mask=t < n)
+            tl.store(meta + t * _IX + 2, end - 1, mask=t < n)
+            tl.store(
+                meta + t * _IX + 3,
+                requests | tl.where(short, 65536, 0),
+                mask=t < n,
+            )
+            _row_work(
+                meta,
+                batch_ids,
+                positions,
+                n,
+                RATIOS[r],
+                CHUNK,
+                BLOCK,
+                WORLD,
+                RANK,
+                SHORT_CTX,
+                SPLIT_CTX,
+            )
+    token_meta(
+        batch_ids,
+        slots,
+        positions,
+        ring_rel,
+        key_meta,
+        table_stride,
+        slot_rows,
+        ring_slots,
+        window_size,
+        n,
+        WORDS,
+        BLOCK,
+    )
 
 
 def write_step_meta(
@@ -472,8 +599,10 @@ def write_step_meta(
     start, -1 for a pad row. ``key_meta`` [S, KMETA] int32: its first window
     position, window count (0 for a pad), block table offset and slot row base.
     ``walk_plans``: ratio -> [3 * BLOCKS, 4] int32, the FP4 score stage's FULL-layer
-    tasks over this step's rows (``index_plan.fill_walk_plan``); none on the
-    FP8 plane. ``walk_rows``: (first row, rows) the plans cover."""
+    tasks over this step's rows (``plan.fill_walk_plan``); none on the
+    FP8 plane. ``walk_rows``: (first row, rows) the plans cover. ``ix_meta``
+    (TP, ``tp_world`` > 1): ratio -> [S, IX_WORDS] int32 a ``walk_plans``
+    ratio, each row's request group and work on this rank (``_row_work``)."""
     n = ring_rel.shape[0]
     walk_lo, walk_n = walk_rows
     assert key_meta.shape == (n, KMETA) and key_meta.is_contiguous()
@@ -486,6 +615,9 @@ def write_step_meta(
     # (``indexer_dispatch.pieces_fit``)
     assert n < BLOCKS * ip.WALK_ROWS or not walk_plans, n
     ratios = tuple(walk_plans)
+    if ix_meta is not None:
+        assert tuple(ix_meta) == ratios, (tuple(ix_meta), ratios)
+        assert all(m.shape == (n, IX_WORDS) for m in ix_meta.values())
     split_only = (False,) * len(reset_buffers) + (True,) * len(split_reset_buffers)
     resets = tuple(reset_buffers) + tuple(split_reset_buffers)
     reset_ctas = (32 if n <= 64 else 128) if resets or peer_reset is not None else 0
@@ -506,7 +638,7 @@ def write_step_meta(
         geometry.window_size,
         n,
         resets,
-        ix_meta if ix_meta is not None else ring_rel,
+        tuple(ix_meta.values()) if ix_meta is not None else (ring_rel,) * len(ratios),
         peer_reset if peer_reset is not None else ring_rel,
         tuple(t.numel() for t in resets),
         split_only,
