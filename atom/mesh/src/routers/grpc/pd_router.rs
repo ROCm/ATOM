@@ -81,15 +81,16 @@ impl GrpcPDRouter {
     /// read from its bootstrap `/query` here, once, as the HTTP PD router reads
     /// them (a gRPC worker has no HTTP server, but the bootstrap server is the
     /// KV connector's own). Other backends keep SGLang's bootstrap pairing;
-    /// their vLLM workers are refused.
+    /// their vLLM workers are refused, as are non-vLLM workers under
+    /// `--backend vllm`.
     async fn vllm_mooncake(ctx: &Arc<AppContext>) -> Result<Option<Arc<VllmAdapter>>, String> {
         let config = &ctx.router_config;
+        let workers = [
+            ctx.worker_registry.get_prefill_workers(),
+            ctx.worker_registry.get_decode_workers(),
+        ]
+        .concat();
         if config.backend != BackendType::Vllm {
-            let workers = [
-                ctx.worker_registry.get_prefill_workers(),
-                ctx.worker_registry.get_decode_workers(),
-            ]
-            .concat();
             if let Some(worker) = workers
                 .iter()
                 .find(|w| w.metadata().runtime_type == RuntimeType::Vllm)
@@ -101,6 +102,16 @@ impl GrpcPDRouter {
                 ));
             }
             return Ok(None);
+        }
+        if let Some(worker) = workers
+            .iter()
+            .find(|w| w.metadata().runtime_type != RuntimeType::Vllm)
+        {
+            return Err(format!(
+                "{} is a {} gRPC worker, but the router routes vLLM P/D (--backend vllm)",
+                worker.url(),
+                worker.metadata().runtime_type
+            ));
         }
         let info = fetch_vllm_prefill_info(
             &ctx.worker_registry.get_prefill_workers(),
