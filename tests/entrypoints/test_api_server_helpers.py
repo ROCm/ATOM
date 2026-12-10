@@ -1121,6 +1121,7 @@ def test_engine_routes_are_the_management_endpoints():
         "/metrics",
         "/debug/mtp_stats",
         "/debug/cache_stats",
+        "/debug/state_checksum",
         "/kv_transfer_info",
         "/kv_event_sources",
         "/server_info",
