@@ -320,6 +320,22 @@ fn python_digits(text: &str) -> Option<String> {
     Some(text.replace('_', ""))
 }
 
+/// Whether `args` (the call's arguments as read, before conversion) are a
+/// lone `arguments` / `input` key the tool does not declare: the converter
+/// unwraps them, but a later parameter undoes that.
+fn lone_wrapper(args: &str, name: &str, tools: &[Tool]) -> bool {
+    let Some(properties) = tool_properties(tools, name) else {
+        return false;
+    };
+    matches!(
+        serde_json::from_str::<Value>(args),
+        Ok(Value::Object(object)) if object.len() == 1
+            && object.keys().all(|k| {
+                matches!(k.as_str(), "arguments" | "input") && !properties.contains_key(k)
+            })
+    )
+}
+
 /// vLLM's `_safe_arg_prefix` for an open call's arguments: up to the last
 /// value, which later text may still change, except the text so far of a
 /// string the schema types only as a string (any string without the tool's
@@ -778,10 +794,12 @@ impl DsmlParser {
         // extender streams it; any other open value can still change as a whole
         // (`"Dune"` then `"Dune" by Herbert`), so it waits for its closer.
         let partial = !complete && self.open_parameter_is_string(body);
-        let args =
-            convert_args_as_vllm(&self.parse_parameters_from_dsml(body, partial), name, tools);
+        let raw = self.parse_parameters_from_dsml(body, partial);
+        let args = convert_args_as_vllm(&raw, name, tools);
         let stable = match complete {
             true => args.as_str(),
+            // Unwrapped so far, but a later parameter would undo the unwrap.
+            false if lone_wrapper(&raw, name, tools) => "",
             false => stable_args_prefix(&args, name, tools),
         };
         let streamed = &mut self.streamed_args_for_tool[tool_index];
@@ -1871,6 +1889,15 @@ mod tests {
             (
                 one(&[param("arguments", "{\"city\": \"Oslo\"}", f)]),
                 json!({"city": "Oslo"}),
+            ),
+            // A wrapper followed by another parameter is not unwrapped: nothing
+            // of the unwrapped reading may have streamed.
+            (
+                one(&[
+                    param("arguments", "{\"city\": \"Oslo\"}", t),
+                    param("days", "3", f),
+                ]),
+                json!({"arguments": "{\"city\": \"Oslo\"}", "days": 3}),
             ),
             (
                 one(&[param("arguments", "{\"city\": \"Oslo\"}", t)]),
