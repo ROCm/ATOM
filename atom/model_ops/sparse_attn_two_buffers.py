@@ -181,6 +181,23 @@ def _cu_count(device):
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
+@functools.lru_cache
+def _lds_bytes(device):
+    return torch.cuda.get_device_properties(device).shared_memory_per_block
+
+
+def _head_tile(rows, block_d, block_k, elem_bytes, lds_bytes):
+    """(heads a program, waves) for `rows` query rows.
+
+    `tl.dot` stages its operands, the program's query block and one key tile,
+    in LDS. Where the 64-head block and a key tile do not fit (64 KiB on
+    gfx942 at D 512), the launch keeps the 16-head tile at any row count."""
+    wide_operands = (_WIDE[0] + block_k) * block_d * elem_bytes
+    if rows >= _WIDE_ROWS and wide_operands < lds_bytes:
+        return _WIDE
+    return _NARROW
+
+
 def sparse_attn_two_buffers(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -196,10 +213,10 @@ def sparse_attn_two_buffers(
     q `[B, M, H, D]`, kv `[B, N1, D]`, kv2 `[B, N2, D]`, topk_idxs `[B, M, K]`
     indexing the `N1 + N2` rows of the virtual concatenation, -1 skipped.
     `first_only`: how many leading list positions the caller guarantees to
-    hold only rows of `kv` (or -1); 0 makes no assumption. Below
-    `_WIDE_ROWS` query rows the result is `_sparse_attn_triton`'s on the
-    concatenation, bit for bit; from there on the 64-head tile sums the same
-    terms in another order.
+    hold only rows of `kv` (or -1); 0 makes no assumption. With the 16-head
+    tile (below `_WIDE_ROWS` query rows, or where the 64-head tile does not fit
+    in LDS) the result is `_sparse_attn_triton`'s on the concatenation, bit for
+    bit; the 64-head tile sums the same terms in another order.
     """
     B, M, H, D = q.shape
     K = topk_idxs.shape[-1]
@@ -212,18 +229,18 @@ def sparse_attn_two_buffers(
     block_d = triton.next_power_of_2(D)
     block_k = 16 if D >= 256 else 32
     k_first = (first_only // block_k) * block_k
-    if B * M >= _WIDE_ROWS:
-        block_h, num_warps = _WIDE
-    else:
-        block_h, num_warps = _NARROW
-        # The one-buffer tiles are worth their second loop only while every
-        # program has a CU to itself. Past that the single-loop form (every
-        # tile selects) shares a CU better: MI355X, 65 rows = 260 programs,
-        # 21.8 us against 28.4 us; at 25-60 rows it is the slower one,
-        # 18.0-18.6 us against 15.2-15.9 us. Either way the bytes out are the
-        # same.
-        if B * M * triton.cdiv(H, block_h) > _cu_count(q.device):
-            k_first = 0
+    block_h, num_warps = _head_tile(
+        B * M, block_d, block_k, q.element_size(), _lds_bytes(q.device)
+    )
+    # 16-head tile: the one-buffer tiles are worth their second loop only while
+    # every program has a CU to itself. Past that the single-loop form (every
+    # tile selects) shares a CU better: MI355X, 65 rows = 260 programs,
+    # 21.8 us against 28.4 us; at 25-60 rows it is the slower one,
+    # 18.0-18.6 us against 15.2-15.9 us. Either way the bytes out are the
+    # same.
+    programs = B * M * triton.cdiv(H, block_h)
+    if block_h == _NARROW[0] and programs > _cu_count(q.device):
+        k_first = 0
     _sparse_attn_2buf_triton_kernel[(B * M, triton.cdiv(H, block_h))](
         q,
         kv,

@@ -7,7 +7,8 @@
 - the BF16 draft attention reads its window and block where they lie
   (`sparse_attn_two_buffers`): below the wide-tile row count it is the
   concatenating `sparse_attn` bit for bit, from there on the 64-head tile sums
-  the same terms in another order;
+  the same terms in another order, and where that tile does not fit in LDS
+  the 16-head tile stays, bit for bit;
 - the lean greedy head drafts the V4 head's ids and confidences.
 
 A module-level guard: an import that raises during collection takes the whole
@@ -168,6 +169,9 @@ def test_the_wide_tile_sums_the_same_terms(batch):
     the score and value products), and no further from the fp32 result."""
     inputs = _attention_inputs(batch, seed=100 + batch)
     assert batch * WIDTH >= two_buffers._WIDE_ROWS
+    lds = two_buffers._lds_bytes(inputs[0].device)
+    if two_buffers._head_tile(batch * WIDTH, DIM, 16, 2, lds) != two_buffers._WIDE:
+        pytest.skip("the 64-head tile does not fit in this device's LDS")
     got = draft_attention(*inputs[:4], inputs[4], SCALE).float()
     narrow = _concatenating(*inputs).float()
     exact = _oracle(*inputs)
@@ -176,6 +180,26 @@ def test_the_wide_tile_sums_the_same_terms(batch):
     assert err_wide <= 1.05 * err_narrow + 1e-6, (err_wide, err_narrow)
     # Every element within a couple of bf16 steps of the 16-head result.
     torch.testing.assert_close(got, narrow, atol=4e-3, rtol=1.6e-2)
+
+
+def test_the_head_tile_fits_in_lds():
+    # D 512 BF16: the 64-head block and a 16-key tile take 80 KiB.
+    narrow, wide = two_buffers._NARROW, two_buffers._WIDE
+    assert two_buffers._head_tile(95, 512, 16, 2, 160 * 1024) == narrow
+    assert two_buffers._head_tile(100, 512, 16, 2, 160 * 1024) == wide
+    assert two_buffers._head_tile(320, 512, 16, 2, 64 * 1024) == narrow
+    assert two_buffers._head_tile(320, 128, 32, 2, 64 * 1024) == wide
+
+
+# Rows 100, 320 where the 64-head tile does not fit (as on a 64 KiB part):
+# the 16-head tile, so the concatenating `sparse_attn` bit for bit.
+@pytest.mark.parametrize("batch", [20, 64])
+def test_past_the_wide_rows_without_lds_for_it_bit_for_bit(batch, monkeypatch):
+    inputs = _attention_inputs(batch, seed=200 + batch)
+    want = _concatenating(*inputs)
+    monkeypatch.setattr(two_buffers, "_lds_bytes", lambda device: 64 * 1024)
+    got = draft_attention(*inputs[:4], inputs[4], SCALE)
+    assert torch.equal(got, want)
 
 
 def test_the_draft_concatenates_off_the_triton_attention(monkeypatch):
