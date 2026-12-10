@@ -161,6 +161,39 @@ def test_the_draft_reads_window_and_block_in_place_bit_for_bit(batch, monkeypatc
     assert torch.equal(got, want)
 
 
+@pytest.mark.parametrize("batch", [1, 19, 20, 64])
+@pytest.mark.parametrize("slot_indices", [False, True])
+def test_mi308x_draft_uses_positions_only_for_slot_ordered_lists(
+    batch, slot_indices, monkeypatch
+):
+    if not two_buffers._gfx942_80cu(torch.device("cuda")):
+        pytest.skip("MI308X draft launch")
+    query, context, keys, sink, step = _attention_inputs(batch, seed=batch)
+    # Use the TP4 local head count. Each query has a distinct validity mask.
+    query, sink = query[:, :, :16].contiguous(), sink[:16]
+    indices = step.indices.clone()
+    for row in range(WIDTH):
+        indices[:, row, row::7] = -1
+    indices[0, 0] = -1
+    if not slot_indices:
+        indices[..., :RING] = indices[..., :RING].flip(-1)
+        indices[..., RING:] = indices[..., RING:].flip(-1)
+    step = DraftStep(step.positions, indices, slot_indices=slot_indices)
+    reference = _concatenating(query, context, keys, sink, step)
+    kernel = two_buffers._sparse_attn_2buf_triton_kernel
+    run = kernel.run
+    launches = []
+
+    def record(*args, **kwargs):
+        launches.append(kwargs["SLOT_INDICES"])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(kernel, "run", record)
+    got = draft_attention(query, context, keys, sink, step, SCALE)
+    assert launches == [slot_indices and batch >= 20]
+    assert torch.equal(got, reference)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("dim", [64, 128, 256, 512])
 @pytest.mark.parametrize("unaligned", [False, True])

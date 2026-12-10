@@ -70,6 +70,7 @@ def _sparse_attn_2buf_triton_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SLOT_INDICES: tl.constexpr = False,
 ):
     """`_sparse_attn_triton_kernel` over `cat((kv, kv2), 1)` without the copy:
     index `i < N1` is row `i` of `kv`, index `i >= N1` row `i - N1` of `kv2`.
@@ -107,6 +108,8 @@ def _sparse_attn_2buf_triton_kernel(
         in_range = k_pos < K
         idx = tl.load(idx_base + k_pos * topk_stride_k, mask=in_range, other=-1)
         valid = in_range & (idx >= 0)
+        if SLOT_INDICES:
+            idx = k_pos
         kv = tl.load(
             kv_ptr
             + b * kv_stride_b
@@ -123,6 +126,8 @@ def _sparse_attn_2buf_triton_kernel(
         in_range = k_pos < K
         idx = tl.load(idx_base + k_pos * topk_stride_k, mask=in_range, other=-1)
         valid = in_range & (idx >= 0)
+        if SLOT_INDICES:
+            idx = k_pos
         first = idx < N1
         kv_first = tl.load(
             kv_ptr
@@ -182,6 +187,13 @@ def _cu_count(device):
 
 
 @functools.lru_cache
+def _gfx942_80cu(device):
+    props = torch.cuda.get_device_properties(device)
+    arch = getattr(props, "gcnArchName", "").split(":", 1)[0]
+    return arch == "gfx942" and props.multi_processor_count == 80
+
+
+@functools.lru_cache
 def _max_shared_mem(device_index):
     """The device's shared memory (LDS) a program may use, in bytes."""
     props = triton.runtime.driver.active.utils.get_device_properties(device_index)
@@ -222,11 +234,13 @@ def sparse_attn_two_buffers(
     softmax_scale: float,
     *,
     first_only: int = 0,
+    slot_indices: bool = False,
 ) -> torch.Tensor:
     """`sparse_attn(q, cat((kv, kv2), 1), ...)` without the concatenated copy.
 
     q `[B, M, H, D]`, kv `[B, N1, D]`, kv2 `[B, N2, D]`, topk_idxs `[B, M, K]`
     indexing the `N1 + N2` rows of the virtual concatenation, -1 skipped.
+    With `slot_indices=True`, each nonnegative index equals its list position.
     `first_only`: how many leading list positions the caller guarantees to
     hold only rows of `kv` (or -1); 0 makes no assumption. Below
     `_WIDE_ROWS` query rows the result is `_sparse_attn_triton`'s on the
@@ -252,6 +266,14 @@ def sparse_attn_two_buffers(
     # has a CU to itself. Beyond that, a single selection loop is faster.
     if block_h != _WIDE[0] and B * M * triton.cdiv(H, block_h) > _cu_count(q.device):
         k_first = 0
+    use_slots = (
+        slot_indices
+        and B * M >= _WIDE_ROWS
+        and (M, H, D, K) == (5, 16, 512, 138)
+        and (kv.shape[1], kv2.shape[1]) == (133, 5)
+        and q.dtype == torch.bfloat16
+        and _gfx942_80cu(q.device)
+    )
     _sparse_attn_2buf_triton_kernel[(B * M, triton.cdiv(H, block_h))](
         q,
         kv,
@@ -286,6 +308,7 @@ def sparse_attn_two_buffers(
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         BLOCK_K=block_k,
+        SLOT_INDICES=use_slots,
         num_warps=num_warps,
     )
     return out

@@ -34,6 +34,8 @@ class DraftStep:
     # Built once per draft step and shared by every stage. The FP8 draft always
     # has them; on the BF16 draft, None keeps the concatenating path.
     src_indices: DraftSrcIndices | None = None
+    # Each nonnegative entry equals its position in the concatenated key list.
+    slot_indices: bool = False
 
 
 def draft_step(context_positions, anchors, width, window):
@@ -51,7 +53,9 @@ def draft_step(context_positions, anchors, width, window):
     draft = context_positions.shape[1] + torch.arange(width, device=anchors.device)
     indices = torch.cat((history, draft[None].expand(anchors.shape[0], -1)), dim=-1)
     return DraftStep(
-        positions, indices[:, None].expand(-1, width, -1).int().contiguous()
+        positions,
+        indices[:, None].expand(-1, width, -1).int().contiguous(),
+        slot_indices=True,
     )
 
 

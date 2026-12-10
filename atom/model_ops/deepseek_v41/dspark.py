@@ -52,6 +52,7 @@ def draft_attention(query, context_kv, draft_kv, sink, step, scale):
                 step.indices,
                 scale,
                 first_only=context_kv.shape[1],
+                slot_indices=getattr(step, "slot_indices", False),
             )
         keys = torch.cat((context_kv, draft_kv), dim=1)
         return sparse_attn(query, keys, sink, step.indices, scale)
