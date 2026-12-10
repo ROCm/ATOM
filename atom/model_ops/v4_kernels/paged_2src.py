@@ -88,7 +88,9 @@ _NUM_STAGES = 1
 _WAVES_PER_EU = 2
 
 # Unsplit CSA prefill on the 80-CU MI308X with one local head block.
+_GFX942_80CU_CSA_BLOCK_K = 16
 _GFX942_80CU_CSA_NUM_WARPS = 2
+_GFX942_80CU_CSA_WAVES_PER_EU = 0
 
 
 @triton.jit
@@ -603,6 +605,8 @@ def _sparse_attn_v4_paged_2src_triton(
     attn_sink: torch.Tensor,
     softmax_scale: float,
     out: torch.Tensor | None = None,
+    *,
+    v41_csa: bool = False,
 ) -> torch.Tensor:
     if not q.is_cuda:
         raise RuntimeError("Triton sparse_attn_v4_paged_2src requires CUDA/HIP tensors")
@@ -717,13 +721,14 @@ def _sparse_attn_v4_paged_2src_triton(
         return out
     if use_csa_fast_kernel:
         if (
-            triton.cdiv(H, block_h) == 1
+            v41_csa
+            and H == block_h
             and get_gfx_runtime() == "gfx942"
             and _cu_count() == 80
         ):
-            block_k = prefix_block_k = 16
+            block_k = prefix_block_k = _GFX942_80CU_CSA_BLOCK_K
             num_warps = _GFX942_80CU_CSA_NUM_WARPS
-            waves_per_eu = 0
+            waves_per_eu = _GFX942_80CU_CSA_WAVES_PER_EU
         _sparse_attn_v4_paged_2src_csa_kernel[(T, triton.cdiv(H, block_h))](
             q,
             unified_kv,
@@ -866,6 +871,7 @@ def sparse_attn_v4_paged_2src(
     softmax_scale: float,
     out: torch.Tensor | None = None,
     *,
+    v41_csa: bool = False,
     unified_kv_rope: torch.Tensor | None = None,
     q_packed: torch.Tensor | None = None,
     q_rope: torch.Tensor | None = None,
@@ -903,6 +909,7 @@ def sparse_attn_v4_paged_2src(
       softmax_scale:     float.
       out:               optional contiguous output buffer, including a token-row
         slice. Can alias q when it is no longer needed (bf16 path only).
+      v41_csa:           use the V4.1 target CSA tuning on MI308X.
       unified_kv_rope:   [total_pages, rd] bf16 RoPE prefix pool — presence
         selects the native fp8 2buff path.
       q_packed / q_rope: fp8 2buff Q ([T, H, 512] fp8 / [T, H, 64] bf16).
@@ -1002,4 +1009,5 @@ def sparse_attn_v4_paged_2src(
         attn_sink,
         softmax_scale,
         out=out,
+        v41_csa=v41_csa,
     )

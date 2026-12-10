@@ -7,6 +7,8 @@ not grow with the full KV history. V4 owns attention arithmetic and dispatch,
 including OPUS prefill rounding. This module owns cache-format adaptation.
 """
 
+from functools import partial
+
 import torch
 
 from atom.model_ops.v4_kernels import (
@@ -15,6 +17,9 @@ from atom.model_ops.v4_kernels import (
 )
 
 from .packed_rows import gather_prefix_rows
+
+
+bf16_paged_attention = partial(sparse_attn_v4_paged_2src, v41_csa=True)
 
 
 def packed_prefill(
@@ -52,7 +57,7 @@ def packed_prefill(
         end = min(begin + query_tile, tokens)
         gather_prefix_rows(pool, indices, indptr, scratch, begin, end)
         local_ptr = indptr[begin : end + 1] - indptr[begin]
-        result = sparse_attn_v4_paged_2src(
+        result = bf16_paged_attention(
             q[begin:end],
             scratch,
             local_indices,
