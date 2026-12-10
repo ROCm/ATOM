@@ -1103,6 +1103,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_CTX_KV_ONE_LAUNCH": lambda: _flag_env(
         "ATOM_DSPARK_CTX_KV_ONE_LAUNCH", "1"
     ),
+    # DSpark draft context K/V (`compute_draft_kv`, eager after the target
+    # forward) on a side stream beside the step's LM head, verify and sampling,
+    # joined before the draft reads it (`ModelRunner._compute_draft_kv`). The
+    # same kernels on the same inputs, so the same bytes; only where the
+    # drafter declares the write collective-free and no KV connector fences the
+    # forward's writes (`after_forward`). Default off for A/B.
+    "ATOM_DSPARK_CTX_KV_OVERLAP": lambda: _flag_env("ATOM_DSPARK_CTX_KV_OVERLAP"),
     # MiniMax-M3.1 DSpark draft: sample the block off each rank's vocab shard of
     # the LM head, exchanging (max, id) per position instead of all-gathering the
     # [B * T, V] logits, where `_sharded_markov_sample` allows it. Same ids.

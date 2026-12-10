@@ -896,6 +896,18 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     def project_context(self, taps) -> torch.Tensor:
         return self.hidden_norm(self._fc_rows(taps))
 
+    @property
+    def context_kv_collective_free(self) -> bool:
+        """`write_context_kv` issues no collective outside a PCP split (which
+        the proposer asks about itself): the one collective on its paths is
+        `_fc_rows`' all-gather of a column-parallel ``fc`` over a TP group of
+        more than one rank. The rest -- ``hidden_norm``, the context K/V GEMM
+        (or each layer's column-parallel K/V rows), the K norm / RoPE / cache
+        write -- is rank-local. `DSparkProposer.context_kv_overlappable`."""
+        return (
+            not self.fc_column_parallel or get_tensor_model_parallel_world_size() == 1
+        )
+
     def _alloc_block_rows(self, P: int, T: int, device) -> None:
         """The first call is the warmup, ahead of any capture: these addresses
         are the ones every recording bakes in."""

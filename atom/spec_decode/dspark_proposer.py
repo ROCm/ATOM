@@ -7,6 +7,7 @@ from torch import nn
 from torch.profiler import record_function
 
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
+from atom.distributed.pcp_utils import pcp_is_enabled
 from atom.spec_decode.draft_graph import DraftGraph, StagedInput
 from atom.spec_decode.drafter import (
     AuxCaptureSpec,
@@ -770,6 +771,20 @@ class DSparkProposer(Drafter):
 
         # Plain residual stream (no special bookkeeping).
         return output
+
+    def context_kv_overlappable(self) -> bool:
+        """Whether `compute_draft_kv` may run on a stream beside the step's LM
+        head (`ModelRunner._draft_kv_overlap_stream`): only if it issues no
+        collective, which could meet the head's DP collectives in another order
+        on another rank. Its own part gathers the taps under PCP (`aux_for`)
+        and takes them relayed under PP; the model's write answers for itself
+        (`context_kv_collective_free`), and a model that does not say stays on
+        the forward's stream."""
+        if pcp_is_enabled():
+            return False
+        if int(getattr(self.config, "pipeline_parallel_size", 1) or 1) > 1:
+            return False
+        return bool(getattr(self.model, "context_kv_collective_free", False))
 
     def compute_draft_kv(
         self,

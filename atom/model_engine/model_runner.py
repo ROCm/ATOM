@@ -4507,6 +4507,76 @@ class ModelRunner:
             ctx = get_forward_context().context
             ctx.target_pcp_split = bool(ctx.pcp_split) and pcp_is_enabled()
 
+    def _draft_kv_overlap_stream(self, drafter) -> torch.cuda.Stream | None:
+        """The stream this step's draft context K/V write runs on beside the
+        LM head, verify and sampling (ATOM_DSPARK_CTX_KV_OVERLAP), else None:
+        on the forward's stream, in order, as it always ran.
+
+        The write (`compute_draft_kv`: the DSpark FC over the taps, its norm,
+        the context K/V GEMM, the K norm / RoPE / cache write) depends on the
+        target forward alone, and nothing reads its output before the draft
+        pass (`_join_draft_kv`). The head's work is mostly waiting -- the
+        DP-sharded head's all-gather and all_to_all, the verify's small
+        launches -- so the write's bandwidth-bound GEMMs fit under it.
+
+        Not where the drafter cannot vouch the write issues no collective
+        (`context_kv_overlappable`): a collective on a second stream could meet
+        the head's DP collectives in a different order on another rank (the
+        12-09 DEP4 deadlock). Not where a KV connector fences the forward's KV
+        writes on the forward's stream (`after_forward`, e.g. an LMCache save):
+        that fence must cover the draft's pool too. Not under a stream capture.
+        """
+        if not envs.ATOM_DSPARK_CTX_KV_OVERLAP:
+            return None
+        overlappable = getattr(drafter, "context_kv_overlappable", None)
+        if overlappable is None or not overlappable():
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        if callable(getattr(get_kvconnector(), "after_forward", None)):
+            return None
+        stream = getattr(self, "_draft_kv_stream", None)
+        if stream is None:
+            stream = self._draft_kv_stream = torch.cuda.Stream(device=self.device)
+        return stream
+
+    def _compute_draft_kv(self, drafter, hidden_states, batch) -> None:
+        """`drafter.compute_draft_kv` after the target forward: on the forward's
+        stream, or forked onto `_draft_kv_overlap_stream`'s behind the forward
+        and left pending for `_join_draft_kv`. The same calls either way, so
+        the same kernels on the same inputs: the same bytes."""
+        positions = get_forward_context().context.positions
+        side = self._draft_kv_overlap_stream(drafter)
+        if side is None:
+            drafter.compute_draft_kv(positions, hidden_states, batch.next_token_ids)
+            return
+        main = torch.cuda.current_stream()
+        side.wait_stream(main)
+        # The inputs are the forward's (graph outputs, the drafter's capture
+        # buffers, the staged positions and slots): keep their blocks from
+        # going back to the forward stream's pool while the side stream reads.
+        for t in (positions, hidden_states):
+            if isinstance(t, torch.Tensor) and t.is_cuda:
+                t.record_stream(side)
+        with torch.cuda.stream(side):
+            drafter.compute_draft_kv(positions, hidden_states, batch.next_token_ids)
+        done = torch.cuda.Event()
+        done.record(side)
+        self._draft_kv_pending = (main, done)
+
+    def _join_draft_kv(self) -> None:
+        """The forward's stream waits for a forked draft context K/V write
+        (`_compute_draft_kv`); nothing when none is pending. Before the draft
+        reads its K/V (`propose_draft_token_ids`, `_commit_target_step`) and
+        before the step's staging slot is marked done
+        (`_record_forward_vars_event`: the write read its positions / slots)."""
+        pending = getattr(self, "_draft_kv_pending", None)
+        if pending is None:
+            return
+        self._draft_kv_pending = None
+        main, done = pending
+        main.wait_event(done)
+
     @_hands_back_dp_vote
     @_profile_runner_stage
     @torch.inference_mode()
@@ -4567,11 +4637,7 @@ class ModelRunner:
             and not (will_align_draft and drafter.draft_kv_duplicates_propose)
         )
         if run_compute_draft_kv:
-            drafter.compute_draft_kv(
-                get_forward_context().context.positions,
-                hidden_states,
-                batch.next_token_ids,
-            )
+            self._compute_draft_kv(drafter, hidden_states, batch)
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
         if pp_non_last or self._is_pure_middle_chunk(batch):
@@ -4592,6 +4658,8 @@ class ModelRunner:
                     align_only=True,
                 )
             reset_forward_context()
+            # The draft K/V write read this slot's positions and slots too.
+            self._join_draft_kv()
             # Mark this slot's GPU work (attention consumed its metadata) done.
             self._record_forward_vars_event()
             self._record_kv_cache_ready(batch)
@@ -4629,6 +4697,7 @@ class ModelRunner:
         )
 
         reset_forward_context()
+        self._join_draft_kv()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
         return fwd_output
@@ -4765,6 +4834,8 @@ class ModelRunner:
     def _commit_target_step(self, batch: ScheduledBatch, anchors):
         """Commit the target's tentative step at each request's anchor row and
         return those rows; a producer that skips propose still owes this."""
+        # Its context K/V is the draft's state the commit stands behind.
+        self._join_draft_kv()
         last_token_indices = (
             self.drafter.prepare_inputs(batch.total_seqs_num)
             if anchors is None
@@ -4795,6 +4866,8 @@ class ModelRunner:
         wholesale, so the zeros it passes are never read. The ids are dropped --
         the scheduler is not expecting a draft for a seq that produced no token.
         """
+        # The draft pass reads the context K/V `_compute_draft_kv` wrote.
+        self._join_draft_kv()
         forward_context = get_forward_context()
 
         # A sequence still mid-prompt samples nothing usable, so its anchor is
