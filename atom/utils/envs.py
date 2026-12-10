@@ -997,6 +997,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_REPLICATE_VOCAB_EMBED": lambda: (
         os.getenv("ATOM_REPLICATE_VOCAB_EMBED", "1") == "1"
     ),
+    # Set to 1 to run the GDN prefill conv, SiLU, q/k/v split and q/k L2 norm
+    # in one aiter FlyDSL launch (flydsl_gdn_prefill_front) on eager SGLang
+    # prefill batches, gfx942 BF16. Needs an aiter whose kernel takes separate
+    # source conv-state slots (`cache_indices_in`); without it, and for CUDA
+    # graph capture, an FP32 conv state or other shapes, the Triton conv runs as
+    # before.
+    "ATOM_ENABLE_GDN_PREFILL_FRONT": lambda: _flag_env(
+        "ATOM_ENABLE_GDN_PREFILL_FRONT", "0"
+    ),
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST": lambda: (
         os.getenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "0").lower() == "1"
     ),
