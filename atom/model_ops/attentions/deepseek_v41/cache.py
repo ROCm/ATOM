@@ -339,6 +339,8 @@ class PagedAttentionCache:
         # The requests of the last step whose state was prepared, in batch
         # order: what a device-round step must continue.
         self._prepared_requests = None
+        # PAGEs and STATE slots claimed by mixed startup's synthetic batches.
+        self.mixed_profile_extent = (0, 0)
         if self.window_fp8:
             # Device/allocation handle only. Quantized readers use main_view/ring_view.
             self.pool = self.backing
@@ -425,6 +427,25 @@ class PagedAttentionCache:
             )
             for ratio in self.geometry.layer_ratios
         }
+
+    def clear_mixed_profile(self):
+        """Restore the startup probe's PAGE/STATE prefix without replacing the pool."""
+        pages, slots = self.mixed_profile_extent
+        # The constructors zero both data and scale planes (including packed
+        # and external arenas). The cursor's history has a separate DEAD fill.
+        for _, view in self.page_regions:
+            view[:pages].zero_()
+        for planes in self.index_planes.values():
+            for plane in planes:
+                plane[:pages].zero_()
+        for _, view in self.state_regions:
+            view[:slots].zero_()
+        self.cursor[:slots, 1:].fill_(-1)
+        self.current_step = None
+        self.pending = None
+        self._probe_claim = None
+        self._prepared_requests = None
+        self.mixed_profile_extent = (0, 0)
 
     def require_committed(self):
         if self.pending is not None:

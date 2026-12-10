@@ -204,11 +204,14 @@ def _can_prime_mixed_cache(runner):
 
 def _run_synthetic_sequence(runner, shapes, on_step, *, long_context, pages):
     """Execute the same allocation history for budgeting and serving priming."""
+    seed_state = getattr(runner.attn_metadata_builder, "seed_mixed_profile_state", None)
     for i, shape in enumerate(shapes):
         batch, needed = _batch(runner, *shape, long_context=long_context)
         if needed > pages:
             raise RuntimeError(f"mixed profile needs {needed} pages, allocated {pages}")
         runner.tokenID_processor.clean()
+        if seed_state is not None:
+            seed_state(batch, needed)
         torch.cuda.reset_peak_memory_stats()
         runner.forward(batch)
         torch.cuda.synchronize()

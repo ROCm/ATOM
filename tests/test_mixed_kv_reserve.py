@@ -246,6 +246,7 @@ def test_budget_and_serving_prime_the_same_sequence(
     events = []
     memory = {"allocated": 100, "reserved": 100, "peak": 100}
     cleaned = False
+    seeded = []
 
     def clean():
         nonlocal cleaned
@@ -255,6 +256,8 @@ def test_budget_and_serving_prime_the_same_sequence(
     def forward(batch):
         nonlocal cleaned
         assert cleaned, "every synthetic forward must drain the previous token copies"
+        if width == 1:
+            assert seeded.pop() is batch
         cleaned = False
         events.append((batch.shape, batch.long_context))
         memory.update(
@@ -311,6 +314,13 @@ def test_budget_and_serving_prime_the_same_sequence(
         forward=forward,
     )
     runner._dynamic_chunking = DynamicChunkingWorker(runner)
+    if width == 1:
+
+        def seed(batch, pages):
+            assert cleaned and pages == 1
+            seeded.append(batch)
+
+        runner.attn_metadata_builder.seed_mixed_profile_state = seed
     monkeypatch.setattr(mixed_profile, "_batch", batch)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     cuda = mixed_profile.torch.cuda

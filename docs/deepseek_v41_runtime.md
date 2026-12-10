@@ -342,8 +342,11 @@ continue in a later step contribute no decoder rows. Layer 39 returns one
 output per finishing prefill or decode at its original row in the extend.
 
 A mixed step makes every DP-attention rank run eagerly for that step. Pure
-steps retain their configured graph policy. Startup measures the workspace of
-real mixed forwards before allocating serving KV. To compare greedy
+steps retain their configured graph policy. Startup measures workspace with a
+private pool, then primes the allocator on serving KV before graph capture.
+Both passes seed the committed cursor for each synthetic prefix. Priming
+restores the PAGE and STATE rows it used in place before admitting requests.
+To compare greedy
 generations against serial execution on four Instinct GPUs, run
 `torchrun --nproc_per_node=4 -m tests.attentions.deepseek_v41.validate_runtime --model /path/to/model --mixed --graph --output mixed.json`.
 
