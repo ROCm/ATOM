@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796905508850,
+  "lastUpdate": 1796910733173,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -6694,6 +6694,48 @@ window.BENCHMARK_DATA = {
             "value": 0.909,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48512182294 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1827 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "56632993+whx-sjtu@users.noreply.github.com",
+            "name": "Hexiang Wang",
+            "username": "whx-sjtu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0a313c5b7770d07eec91302d0eff091678b5ac3f",
+          "message": "fix(mesh): charge the first worker a pair selects while the second is selected (#4284)\n\n## Motivation\n\nThe PD planner (`DefaultPlanner::plan_pair`) selects a pair's two workers one after the other: prefill then decode, or decode then prefill under idx2idx (`prefill_on_decode_rank`). Every caller that reserves the pair (`reserve_pair` in the HTTP PD router, `PlanLoads::reserve` in the gRPC pipeline, the ext_proc executor) does so only after `plan()` returns.\n\nThe policy that selects the second worker can await. `dp_sticky` takes its session-table lock (`assign_lock`) for every new session. Under a burst of new sessions, every pair selects its first worker, then parks on that lock before anything is charged. The whole burst is therefore placed against the same stale loads, and a load-aware policy piles it onto the same few workers:\n- the prefills, e.g. #4089's in-flight prefill placement, when prefill is selected first;\n- the decodes, e.g. `power_of_two` / `cache_aware`, when decode is selected first.\n\n`dp_sticky` keeps those sessions there afterwards.\n\n**Evidence:** MI355X, DeepSeek-V4.1-Flash PD with vLLM workers, prefill 2 x DEP4 as 8 per-rank servers, AgentX at C2048. Per prefill rank, the number of requests waiting at the warmup burst of new sessions:\n\n| router | waiting per prefill rank | run |\n|---|---|---|\n| main (`fce1aa5f3`) | 60 / 119 / 925 / 65 / 330 / 76 / 380 / 56 | aborted: one rank kept a queue of over 600 for more than 15 minutes |\n| `3fb1f87` + the prefill charge of this change (prefill selected first; the decode-first order is covered by the unit test only) | 249 - 331 on every rank | balanced |\n\n## Change\n\n`plan_pair` holds a `WorkerLoadGuard` on the first worker it selects, until `plan()` returns.\n- The prefill is charged with its prompt tokens, computed once: the same charge the plan carries. Under idx2idx, the decode is charged instead.\n- Nothing awaits between that and the caller's own reservation.\n- The guard drops on every early return, so a pair whose second worker is not found leaves no charge behind.\n- Selection order is unchanged.\n\nThis covers every caller that reserves the pair: `reserve_pair` (HTTP PD router), `PlanLoads::reserve` (gRPC pipeline) and the ext_proc executor. `PDRouter::health_generate` calls `plan()` without reserving and is unaffected.\n\n## Test plan\n\n- [x] `a_burst_of_pairs_spreads_over_the_least_loaded_prefills`: prefill first, picked by in-flight prompt tokens, with a decode policy that yields once. 8 concurrent pairs over 4 prefills land 2/2/2/2 with 200 tokens each. They land 8/0/0/0 without the charge, and also with the charge but without its tokens.\n- [x] `a_decode_first_burst_spreads_over_the_least_loaded_decodes`: idx2idx, least-load decode, with a prefill policy that yields once. The pairs land 2/2/2/2 over 4 decodes (8/0/0/0 without the charge).\n- [x] `a_pair_without_a_decode_releases_its_prefill_charge`: when the decode policy returns `None`, `plan()` fails and every prefill is back to `load() == 0` and `prefill_tokens() == 0`.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+          "timestamp": "2026-12-10T21:14:54+08:00",
+          "tree_id": "a9e682439b809879d11e6922db4c8df82161266a",
+          "url": "https://github.com/ROCm/ATOM/commit/0a313c5b7770d07eec91302d0eff091678b5ac3f"
+        },
+        "date": 1796910732271,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.95,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48554157901 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9424 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8916,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48554157901 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1539 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8969,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48554157901 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.138 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
