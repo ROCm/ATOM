@@ -963,6 +963,19 @@ def test_indexer_project_fuses_only_the_natural_plane(
         assert got == ("quant", "standalone")
 
 
+@pytest.fixture(scope="module")
+def prefill_indexer_modules():
+    from aiter_stub import atom_without_aiter
+
+    # These host dispatch checks use CPU metadata. Load the real ATOM code
+    # with the repository's AITER/Triton stubs on the plain CPU CI runner.
+    with atom_without_aiter() as load:
+        yield (
+            load("atom.model_ops.deepseek_v41.paged_scoring"),
+            load("atom.models.deepseek_v41.attention"),
+        )
+
+
 @pytest.mark.parametrize(
     "rows,width,rank,split_world",
     [
@@ -974,15 +987,17 @@ def test_indexer_project_fuses_only_the_natural_plane(
         (2048, 1024, 0, 1),
     ],
 )
-def test_prefill_tp_score_bands(rows, width, rank, split_world):
-    from atom.model_ops.deepseek_v41.paged_scoring import _index_rows
-    from atom.model_ops.indexer import IndexCache
-
-    cache = IndexCache(torch.empty(1, 8, 132, device="meta"), None, 8)
+def test_prefill_tp_score_bands(
+    prefill_indexer_modules, rows, width, rank, split_world
+):
+    scoring, _ = prefill_indexer_modules
+    cache = scoring.IndexCache(torch.empty(1, 8, 132, device="meta"), None, 8)
     weights = torch.empty(rows, 32, device="meta")
     ends = torch.empty(rows, dtype=torch.int32, device="meta")
     table = torch.empty(rows, width // 8, dtype=torch.int32, device="meta")
-    plan = _index_rows(cache, weights, table, ends, width, None, None, None, rank)
+    plan = scoring._index_rows(
+        cache, weights, table, ends, width, None, None, None, rank
+    )
     stride = rows // split_world
     start = (rank or 0) * stride if split_world > 1 else 0
     assert plan.split.world == split_world
@@ -994,10 +1009,12 @@ def test_prefill_tp_score_bands(rows, width, rank, split_world):
 @pytest.mark.parametrize(
     "mode", ["tp4", "off", "dp", "pcp", "dcp", "sp", "tbo", "simulated"]
 )
-def test_prefill_tp_requires_replicated_queries(monkeypatch, mode):
+def test_prefill_tp_requires_replicated_queries(
+    prefill_indexer_modules, monkeypatch, mode
+):
     from types import SimpleNamespace
 
-    from atom.models.deepseek_v41 import attention
+    _, attention = prefill_indexer_modules
 
     monkeypatch.setenv("ATOM_DSV41_PREFILL_INDEXER_TP", "0" if mode == "off" else "1")
     config = SimpleNamespace(
