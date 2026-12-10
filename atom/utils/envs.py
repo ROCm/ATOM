@@ -929,6 +929,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
         for part in os.getenv("ATOM_KIMI_MONO_DP_PARTS", "k2,gate").split(",")
         if part
     ),
+    # Kimi-K3 decode fusion (atom/model_ops/kimi_k3/attention_residual.py): an
+    # AttnRes site whose out_norm feeds a per-1x128 FP8 GEMM with E8M0 scales
+    # (the KDA in_proj, the MLA fused_qkv_a_proj + g_proj, the dense MLP's
+    # gate_up) emits that GEMM's (fp8, E8M0 scale) from the AttnRes kernel, in
+    # place of a bf16 row and a standalone per-group quant kernel. Same bytes
+    # as the unfused pair. Default off.
+    "ATOM_KIMI_ATTN_RES_GROUP_QUANT": lambda: (
+        os.getenv("ATOM_KIMI_ATTN_RES_GROUP_QUANT", "0") == "1"
+    ),
+    # Kimi-K3 decode fusion (KimiKDAAttention._spec_conv_replayssm_onorm): a
+    # speculative verify on aiter's Gluon conv + ReplaySSM kernel applies the
+    # KDA output norm (rmsnorm * w * sigmoid(gate)) and o_proj's per-1x128 E8M0
+    # quant to its own output rows, in place of a bf16 output and the o_norm
+    # launch. Same bytes. Needs an aiter whose kda_replayssm_conv has
+    # `onorm_supported`; elsewhere the unfused path runs. Default off.
+    "ATOM_KIMI_KDA_ONORM_FUSION": lambda: (
+        os.getenv("ATOM_KIMI_KDA_ONORM_FUSION", "0") == "1"
+    ),
+    # Kimi-K3 MLA layers (KimiFullAttention): g_proj reads the same quantized
+    # input as fused_qkv_a_proj, so both run as one FP8 GEMM over their weights
+    # concatenated by rows at load time (memory unchanged), for steps of at
+    # most ATOM_KIMI_MLA_GPROJ_MERGE_MAX_TOKENS rows; the gate is a view of its
+    # output. Needs both in one per-1x128 FP8 scheme on preshuffled weights.
+    # Default off.
+    "ATOM_KIMI_MLA_GPROJ_MERGE": lambda: (
+        os.getenv("ATOM_KIMI_MLA_GPROJ_MERGE", "0") == "1"
+    ),
+    "ATOM_KIMI_MLA_GPROJ_MERGE_MAX_TOKENS": lambda: int(
+        os.getenv("ATOM_KIMI_MLA_GPROJ_MERGE_MAX_TOKENS", "1024")
+    ),
     # Kimi-K3 gfx1250 mono: all-reduce K2's routed and shared partials, and
     # o_proj's output, inside kernels over the TP group's torch.symm_mem
     # buffers (the transport aiter's custom all-reduce maps across trays)

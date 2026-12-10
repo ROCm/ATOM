@@ -1,6 +1,26 @@
 # Kimi-K3 1P1D on MI455X (gfx1250): P = PP8 × TP1, D = DP8 EP8
 
 > [!NOTE]
+> **12-10: c192 decode work on `k3-455-dev`** (this recipe's code + ROCm/aiter#9556). New c192 defaults in the script:
+> - **Decode fusions** (`K3_DECODE_FUSIONS`, default 1 at c192). AttnRes writes the attention input's FP8 + E8M0 scales
+>   itself; KDA's gated output norm and o_proj's quant run in the epilogue of the fused conv + ReplaySSM verify kernel;
+>   MLA's `fused_qkv_a_proj` and `g_proj` run as one FP8 GEMM; MegaMoE S1F takes its Kimi-K3 decode dispatch table.
+> - **K2-DP covers 81-128-row steps in one weight pass** (`D_MONO_DP`): one 96-, 112- or 128-row group instead of two
+>   64-row passes, with half-width TDM slabs where a group needs them to fit LDS.
+> - **aiter:** the MLA v1_2 planner cuts the packed qlen-5 verify into 4 + 1 rows with one reduce tile a row, and the
+>   reduce runs 20 workgroups a CU. FP8 rows for the decode step's M 96 / 112 buckets, BF16 rows for the DSpark draft's
+>   GEMMs and the LM head at M 65-128, and TDM HGEMM tiles that end past M store whole vectors.
+> - **After installing the aiter change, rebuild the MLA JIT modules:** the planner and reduce sources changed. See
+>   [Software](#software).
+>
+> Estimated from single-GPU kernel timings and the 12-06 D trace: -1.6..-2.4 ms on D's ~45 ms step, +3.6..+5.3%.
+>
+> Checked end to end on 16 MI455X of another rack (G13): a full 2x613 c192 window, 30,504 turns, 0 failed;
+> GSM8K 0.9697; DSpark acceptance 0.443 (64-way probe).
+> - Interactivity there was 62.99. That rack is slower than E17: its D GPUs sustain 116 vs 124 TFLOP/s on average at
+>   the power cap (BF16 GEMM, `gpu_sustain.py`; slowest 107 vs 116), and D's TPOT was 6.6% higher while TTFT was lower.
+> - A same-rack A/B against the 12-06 code is still to run.
+>
 > **12-06 (E17-05..08), c192: interactivity 66.77, 585 tok/s/GPU** (full 2x613 window, MLPerf Endpoints v1.0 method,
 > 30,626 turns, 0 failed; TPOT p50 / p90 13.1 / 16.3 ms, TTFT p50 / p90 0.70 / 1.03 s). It is compliant: the
 > approved RadixArk draft, with no draft window. These are now the script's c192 defaults:
@@ -167,8 +187,19 @@ GSM8K 5-shot through the router: 0.966–0.968.
   (#856). aiter `k3-455-dev` needs ROCm/aiter#9330 for P's graphs. Without it, the split-KV FP8 attention looks up a
   padded row's sequence past the end of `cu_seqlens` and faults on P's first long prompts.
   - ROCm/aiter#9192 (RoPE of a lone tensor) is optional: the RadixArk draft ropes its context keys without it.
-- **Install over the image's editable `/app/ATOM` and `/app/aiter`.** Only Python sources change, so aiter's prebuilt
-  JIT modules stay valid; clear `/root/.cache/atom` afterwards.
+- **12-10, c192:** ATOM `k3-455-dev` with this recipe's code; aiter `k3-455-dev` with ROCm/aiter#9556. The merged
+  router + latent down GEMM of ROCm/ATOM#4209 / ROCm/aiter#9236 serves the widths K2-DP leaves (over 160 rows a rank,
+  and points without `D_MONO_DP`); c192's decode steps stay on K2-DP.
+- **Install over the image's editable `/app/ATOM` and `/app/aiter`, then rebuild the MLA modules.** Most changes are
+  Python and keep aiter's prebuilt JIT modules valid. ROCm/aiter#9556 changes the MLA v1_2 planner and the reduce
+  (C++), and deleting the `.so` alone is not enough: the JIT relinks the stale objects under `build/`. Clear both,
+  then run the MLA op test once to rebuild them (or let the first server start do it, slowly):
+  ```bash
+  docker exec k3pd bash -c 'cd /app/aiter/aiter/jit && rm -f module_mla_asm.so module_mla_metadata.so module_mla_reduce.so &&
+    rm -rf build/module_mla_asm build/module_mla_metadata build/module_mla_reduce && cd /app/aiter &&
+    python3 op_tests/test_mla_flydsl.py --mode ps1-asm --num-heads 96 --q-seq-len 5 -b 16 -c 4097 --num-iters 2 --num-warmup 1'
+  ```
+  Clear `/root/.cache/atom` afterwards.
 - **Model.** `Kimi-K3` and the DSpark draft `Kimi-K3-DSpark` (Inferact), mounted at `/models/Kimi-K3` and
   `/models/Kimi-K3-DSpark` (on the e15 trays: `/mnt/data/k3/Kimi-K3`, `/mnt/data/gyu/Kimi-K3-DSpark`).
   c192 (and `DSPARK_DRAFT=radixark` at any point) takes `RadixArk/Kimi-K3-DSpark` at the approved revision instead,
@@ -302,9 +333,18 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #              queue / wait / write time (P) and each receive's gate / report / pickup time (D). Default off
 #   AITER_MEGA_S1F  1 (default; the 1126 image has aiter #8189 + #8483) | 0 (fallback)
 #   D_MONO_DP  1: D's partial mono (LLM-Booster #879): the MoE layers' router + latent projections as fused
-#              launches (K2-DP, at the step widths it beats production: c192's 129-160 rows among them) and
-#              the KDA verify's f_b_proj inside its fused conv kernel (default 1 at c192: +1.3%; else 0)
+#              launches (K2-DP, at the step widths it beats production: c192's 81-160 rows among them, one weight
+#              pass up to 128 rows) and the KDA verify's f_b_proj inside its fused conv kernel (default 1 at c192:
+#              +1.3%; else 0)
 #   D_MONO_DP_PARTS  which of them: k2,gate (default both)
+#   K3_DECODE_FUSIONS  1: the decode fusions, set on both ends (default 1 at c192, else 0). Needs aiter with
+#              ROCm/aiter#9556:
+#              - ATOM_KIMI_ATTN_RES_GROUP_QUANT: AttnRes writes the attention input's FP8 + E8M0 scales itself (one
+#                launch less per layer);
+#              - ATOM_KIMI_KDA_ONORM_FUSION: KDA's gated output norm + o_proj quant in the epilogue of the fused conv +
+#                ReplaySSM verify kernel;
+#              - ATOM_KIMI_MLA_GPROJ_MERGE: MLA's fused_qkv_a_proj and g_proj as one FP8 GEMM;
+#              - AITER_S1F_DECODE_DISPATCH: MegaMoE S1F's Kimi-K3 decode dispatch table
 #   P_MAILBOX  fabric (default: the in-tray mailbox plus the fabric hop, #813 F) | tray (the cross-tray hop on NCCL)
 #              | off (every hop on NCCL, as before #3948)
 #   P_SPLIT    PP layer split (default 12,13,13,13,12,11,11,8, #813)
@@ -364,6 +404,10 @@ case $DSPARK_DRAFT in
 esac
 SPEC=(--method dspark --draft-model "$DRAFT_DIR" --num-speculative-tokens "$DSPARK_K")
 [ -n "${DSPARK_CONFIG:-}" ] && SPEC+=(--dspark-config "$DSPARK_CONFIG")   # e.g. '{"confidence_schedule": true}'
+# 12-10: the decode fusions (K3_DECODE_FUSIONS above); opt-in flags in ATOM / aiter, the c192 default here
+if [ "${K3_DECODE_FUSIONS:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ]; then
+  export ATOM_KIMI_ATTN_RES_GROUP_QUANT=1 ATOM_KIMI_KDA_ONORM_FUSION=1 ATOM_KIMI_MLA_GPROJ_MERGE=1 AITER_S1F_DECODE_DISPATCH=1
+fi
 ONLINE_QUANT='{"global_quant_config": "per_block_fp8", "layer_quant_config": {"*self_attn.kv_b_proj": "ptpc_fp8"}, "exclude_layer": ["*self_attn.[qkv]_conv1d*", "*block_sparse_moe.experts*", "*block_sparse_moe.routed_expert_*"]}'
 COMMON=(--model /models/Kimi-K3 --served-model-name moonshotai/Kimi-K3 --trust-remote-code --server-port 8000
   --kv_cache_dtype fp8 --block-size 128

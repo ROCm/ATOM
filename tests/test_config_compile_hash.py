@@ -5,6 +5,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from atom.config import Config
 
 
@@ -70,3 +72,18 @@ def test_hash_ignores_settings_that_stay_out_of_the_graph():
 
 def test_hash_changes_with_mixed_prefill_decode():
     assert _hash(enable_mixed_prefill_decode=True) != _hash()
+
+
+@pytest.mark.parametrize(
+    "flag", ["ATOM_KIMI_ATTN_RES_GROUP_QUANT", "ATOM_KIMI_KDA_ONORM_FUSION"]
+)
+def test_hash_changes_with_kimi_decode_fusion(monkeypatch, flag):
+    # ATOM_KIMI_ATTN_RES_GROUP_QUANT hands the pieces an (FP8, E8M0) pair in
+    # place of a bf16 row: a run with it off that loaded the artifact of a run
+    # with it on failed assert_size_stride on its first forward.
+    monkeypatch.delenv(flag, raising=False)
+    base = _hash()
+    monkeypatch.setenv(flag, "0")
+    assert _hash() == base  # off, spelled out or not, is one artifact
+    monkeypatch.setenv(flag, "1")
+    assert _hash() != base

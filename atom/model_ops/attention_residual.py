@@ -23,34 +23,53 @@ from torch import nn
 
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import ReplicatedLinear
+from atom.utils import envs
 
 __all__ = ["AttnRes"]
+
+# The per-1x128 block quant's group width, the one block scheme folded here.
+_QUANT_GROUP = 128
 
 
 def _rms_eps(norm: RMSNorm) -> float:
     return getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
 
 
-def _fused_quant_dtype(norm: RMSNorm | None) -> torch.dtype | None:
-    """The activation dtype ``norm`` would have quantized to, or None.
+def _fused_quant(
+    norm: RMSNorm | None, group_quant: bool = False
+) -> tuple[torch.dtype | None, int, bool]:
+    """``(dtype, group, col_major)`` of the activation quant ``norm`` would
+    have applied, folded into the kernel's store; ``(None, 0, False)`` for a
+    bf16 row.
 
-    Per-token FP8 only. That is the one scheme this kernel emits: a per-token
-    scale is a single scalar per row, which the fused kernel already has in
-    registers when the row is formed. Block schemes (per_1x128 / per_1x32) need
-    a scale PER GROUP of channels plus a choice of scale layout, so they stay on
-    the standalone quant path -- unfused, exactly as before this fold existed.
+    Per-token FP8 (``group`` 0): a per-token scale is a single scalar per row,
+    which the fused kernel already has in registers when the row is formed.
+    With ``group_quant`` (``ATOM_KIMI_ATTN_RES_GROUP_QUANT``) also the per-1x128
+    FP8 one with E8M0 scales (``group`` 128) -- the scheme of K3's block-FP8
+    GEMMs -- whose scale is laid out as ``norm`` lays it out (``col_major``:
+    transposed, for the preshuffle GEMM). Other block schemes (per_1x32, FP32
+    1x128 scales) stay on the standalone quant path.
     """
+    unfused = None, 0, False
     if norm is None or not getattr(norm, "use_fused_quant", False):
-        return None
+        return unfused
     quant_type = getattr(norm, "quant_type", None)
     params_dtype = getattr(norm, "params_dtype", None)
     if quant_type is None or params_dtype not in (dtypes.fp8, torch.float8_e4m3fn):
-        return None
+        return unfused
     # QuantType is compared by .value throughout ATOM: the enum can be re-imported
     # under a different module identity, which breaks `is`/`==` on the members.
-    if getattr(quant_type, "value", None) != QuantType.per_Token.value:
-        return None
-    return params_dtype
+    quant_type_value = getattr(quant_type, "value", None)
+    if quant_type_value == QuantType.per_Token.value:
+        return params_dtype, 0, False
+    if (
+        group_quant
+        and quant_type_value == QuantType.per_1x128.value
+        and getattr(norm, "_aiter_e8m0_scale", False)
+    ):
+        col_major = bool(getattr(norm, "_aiter_transpose_scale", False))
+        return params_dtype, _QUANT_GROUP, col_major
+    return unfused
 
 
 class AttnRes(nn.Module):
@@ -74,7 +93,9 @@ class AttnRes(nn.Module):
       decides the fusion: it is folded into the kernel's store and the returned
       mix comes back already normed and scaled, so the caller must not norm it
       again. Given None, the mix is returned raw. If that out_norm was built to
-      fuse a per-token FP8 quant for its consumer, the quant is folded in too
+      fuse a per-token FP8 quant for its consumer (with
+      ``ATOM_KIMI_ATTN_RES_GROUP_QUANT``, also a per-1x128 FP8 quant with E8M0
+      scales), the quant is folded in too
       and ``mixed_output`` is a ``(quantized, scale)`` tuple -- which is exactly
       what the same out_norm returns when called directly, so a caller that
       already handles one handles both paths unchanged.
@@ -117,6 +138,15 @@ class AttnRes(nn.Module):
         self.block_size = block_size
         self.layer_idx = layer_idx
         self.num_blocks = None if block_size is None else -(-layer_idx // block_size)
+        # Resolved once: forward reads it as a constant (see out_quant_dtype).
+        self.group_quant = envs.ATOM_KIMI_ATTN_RES_GROUP_QUANT
+
+    @property
+    def out_quant(self) -> tuple[torch.dtype | None, int, bool]:
+        """``(dtype, group, col_major)`` of the consumer's quant this site
+        folds (``_fused_quant``); read off ``out_norm`` for the reasons
+        ``out_quant_dtype`` gives."""
+        return _fused_quant(self.out_norm, self.group_quant)
 
     @property
     def out_quant_dtype(self) -> torch.dtype | None:
@@ -136,8 +166,11 @@ class AttnRes(nn.Module):
         DISABLE that RMSNorm's own quant fusion -- the module is bypassed on this
         path, so its quant never runs and the consumer re-quantizes the whole
         [T, H] standalone.
+
+        Not None means the site returns a ``(quantized, scale)`` pair, per-token
+        or (``out_quant``'s group 128) per-1x128.
         """
-        return _fused_quant_dtype(self.out_norm)
+        return self.out_quant[0]
 
     def process_weights_after_loading(self) -> None:
         # Fold the static rmsnorm gain and the scoring projection into one [H]
@@ -167,8 +200,9 @@ class AttnRes(nn.Module):
         IS the prefix.
 
         ``mixed_output`` is a ``(quantized, scale)`` tuple when ``out_norm``
-        fuses a per-token quant, on BOTH branches below -- the kernel folds it,
-        and the fallback gets it from calling that same out_norm.
+        fuses a quant this site folds (``out_quant``), on BOTH branches below
+        -- the kernel folds it, and the fallback gets it from calling that same
+        out_norm.
 
         ``close_block`` banks the prefix at block boundaries and returns None
         for it, so the next site starts a fresh prefix.
@@ -198,6 +232,14 @@ class AttnRes(nn.Module):
                 score_weight = self.score_weight
             from atom.model_ops.kimi_k3 import apply_attn_res
 
+            quant_dtype, quant_group, scale_col_major = self.out_quant
+            # The per-1x128 fold's arguments only where it applies: with it off
+            # the call is the one it always was.
+            group = (
+                {"quant_group": quant_group, "scale_col_major": scale_col_major}
+                if quant_group
+                else {}
+            )
             return apply_attn_res(
                 prefix_sum,
                 block_residual,
@@ -207,9 +249,10 @@ class AttnRes(nn.Module):
                 None if self.out_norm is None else self.out_norm.weight,
                 self.out_eps,
                 add_hidden2,
-                self.out_quant_dtype,
+                quant_dtype,
                 self.num_blocks,
                 close_block=close_block,
+                **group,
             )
 
         # Nothing to mix (residuals off, or no candidates yet). Apply by hand

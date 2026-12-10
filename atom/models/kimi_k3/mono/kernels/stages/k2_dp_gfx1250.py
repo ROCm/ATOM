@@ -53,10 +53,13 @@ ROWS = 16
 # Token rows one TDM pipeline holds: four M16 tiles by default, the widest
 # ``gemv_tdm.project`` is measured for. 80 (five) still fits its LDS with both
 # token slabs and every weight stage, and walks a 160-row step in two groups,
-# reading the weights twice rather than three times. The host builds the sizes
-# its width policy uses (``mono.k2_dp.WIDTH_POLICY``).
+# reading the weights twice rather than three times. 96 (six) fits once the
+# pipeline keeps two weight slabs ahead instead of three; 112 (seven) and 128
+# (eight) once its slabs are half as wide (``_tdm_shape``): steps of c192's
+# ~16-25 requests x a k=4 verify then read the weights once. The host builds
+# the sizes its width policy uses (``mono.k2_dp.WIDTH_POLICY``).
 GROUP_ROWS = 64
-GROUP_ROWS_CHOICES = (64, 80)
+GROUP_ROWS_CHOICES = (64, 80, 96, 112, 128)
 # The widest step the buffers are sized for (a DP rank's rows: running requests
 # times the verify width). Wider steps take the production GEMMs.
 MAX_ROWS = 512
@@ -92,14 +95,55 @@ class DpProjectionKernel:
     launch_count: int = 1
 
 
+# ``(slab, depth)`` by group rows in place of ``_tdm_shape``'s choice: for
+# measuring other pipelines, never set in serving.
+_TDM_SHAPE_OVERRIDE: dict[int, tuple[int, int]] = {}
+# Half slabs' weight depth: 4 slabs of 256 columns hold the bytes 2 full slabs
+# do; 6 and 8 measured no faster.
+HALF_SLAB_DEPTH = 4
+
+
+def _tdm_shape(group_rows: int) -> tuple[int, int]:
+    """``(slab, depth)`` of a group's TDM pipeline: the K columns a slab, and the
+    weight slabs it keeps in flight ahead of the one it multiplies.
+    ``gemv_tdm``'s 512-column slabs at its default depth where the group's two
+    token slabs and every weight stage fit a CTA's LDS, else at depth 2 (a
+    96-row group: 2 x 96 token rows and 3 slabs of both tasks). Past that, half
+    slabs (256 columns) at depth ``HALF_SLAB_DEPTH``: a 112-row group at 512
+    fits depth 1 only, and a 128-row group none. Measured (front / up, 8 layers
+    cycled): 96 rows 12.2 / 8.5 us at 512 x 2 against 12.8 / 9.0 at 256 x 4
+    (twice the steps); 112 rows 13.9 / 9.4 at 256 x 4 against 16.0 / 9.7 at
+    512 x 1; 128 rows 15.3 at 256 x 4, deeper no faster."""
+
+    if group_rows in _TDM_SHAPE_OVERRIDE:
+        return _TDM_SHAPE_OVERRIDE[group_rows]
+    for slab, depth in (
+        (gemv_tdm.SLAB, gemv_tdm.DEPTH),
+        (gemv_tdm.SLAB, 2),
+        (gemv_tdm.SLAB // 2, HALF_SLAB_DEPTH),
+    ):
+        words = sum(tdm_lds_words(group_rows, TASKS, depth=depth, slab=slab))
+        if 4 * words <= GFX1250.max_workgroup_lds_bytes:
+            return slab, depth
+    raise ValueError(f"K2-DP group rows {group_rows}: no TDM pipeline fits the LDS")
+
+
 def _overlay_lds(group_rows: int):
     """The CTA's LDS: the GEMV's, with both tasks' accumulators of every tile
     of a group overlaying it (the two do not fit side by side): they are written
     once every wave is past its last read of it."""
 
+    slab, depth = _tdm_shape(group_rows)
+    words = sum(tdm_lds_words(group_rows, TASKS, depth=depth, slab=slab))
+    if 4 * words > GFX1250.max_workgroup_lds_bytes:
+        raise ValueError(
+            f"K2-DP group rows {group_rows}: slab {slab} at depth {depth} needs "
+            f"{4 * words} B of LDS"
+        )
+
     @fx.struct
     class GemvLds:
-        gemv: fx.Array[fx.Int32, sum(tdm_lds_words(group_rows, TASKS)), 16]
+        gemv: fx.Array[fx.Int32, words, 16]
 
     @fx.struct
     class RedLds:
@@ -151,7 +195,9 @@ def _project_groups(
             [row0, row0 + ROWS],
             lane,
             wave,
+            depth=_tdm_shape(group_rows)[1],
             valid=valid,
+            slab_cols=_tdm_shape(group_rows)[0],
             weight_cache_policy=_KEEP_WEIGHTS,
         )
         # Every wave past its last read of the GEMV's LDS, which ``red`` overlays.

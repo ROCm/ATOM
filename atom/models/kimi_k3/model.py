@@ -509,6 +509,93 @@ class MergedBF16Linears(nn.Module):
         return y.split([linear.weight.shape[0] for linear in self.linears()], dim=-1)
 
 
+class MergedFP8BlockscaleLinears(nn.Module):
+    """One per-1x128 FP8 GEMM for linears that read the same quantized input,
+    over their preshuffled weights and E8M0 128x128 scales concatenated by rows;
+    returns each linear's (unpadded) output as a view.
+
+    As `MergedBF16Linears`: `linears` is looked up on use, the post-load hook
+    builds the merged weight and scale and points each linear's at its rows (so
+    memory is unchanged and the linears still serve callers that run them
+    alone), and the owner registers this after those linears. Rows are joined
+    at multiples of 128 (each linear's N is padded to 128 at load), so every
+    weight block keeps its own scale and each output column is the GEMM the
+    linear alone computes. If any linear is not such a GEMM by then,
+    `merged_weight` stays None and the owner runs them apart.
+    """
+
+    def __init__(self, linears: Callable[[], tuple[nn.Module, ...]], prefix: str):
+        super().__init__()
+        self.linears = linears
+        self.prefix = prefix
+        self.merged_weight: torch.Tensor | None = None
+        self.merged_scale: torch.Tensor | None = None
+        self.rows: list[int] = []
+        self.sizes: list[int] = []
+
+    def process_weights_after_loading(self) -> None:
+        linears = self.linears()
+        if (
+            self.merged_weight is not None
+            or not envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+        ):
+            return
+        k = linears[0].weight.shape[1]
+        for linear in linears:
+            w, s = linear.weight, getattr(linear, "weight_scale", None)
+            if not (
+                linear.quant_type.value == QuantType.per_1x128.value
+                and linear.native_a8_group_rows is None
+                and linear.bias is None
+                and w.dtype == dtypes.fp8
+                and w.dim() == 2
+                and w.shape[1] == k
+                and w.shape[0] % 128 == 0
+                and s is not None
+                and s.dtype == dtypes.fp8_e8m0
+                and tuple(s.shape) == (w.shape[0] // 128, k // 128)
+            ):
+                return
+        weights = [linear.weight for linear in linears]
+        scales = [linear.weight_scale for linear in linears]
+        self.rows = [w.shape[0] for w in weights]
+        self.sizes = [
+            (
+                linear._output_size_before_padding
+                if getattr(linear, "is_output_padded", False)
+                else w.shape[0]
+            )
+            for linear, w in zip(linears, weights)
+        ]
+        self.merged_weight = torch.cat([w.data for w in weights])
+        self.merged_scale = torch.cat([s.data for s in scales])
+        for w, rows in zip(weights, self.merged_weight.split(self.rows)):
+            w.data = rows
+        scale_rows = [r // 128 for r in self.rows]
+        for s, rows in zip(scales, self.merged_scale.split(scale_rows)):
+            s.data = rows
+
+    def forward(
+        self, x: torch.Tensor, x_scale: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        from atom.model_ops.linear import gemm_a8w8_blockscale_preshuffle_impl
+
+        y = gemm_a8w8_blockscale_preshuffle_impl(
+            x,
+            self.merged_weight,
+            x_scale,
+            self.merged_scale,
+            dtype=dtypes.bf16,
+            prefix=self.prefix,
+        )
+        return tuple(
+            out[..., :size] if size != rows else out
+            for out, rows, size in zip(
+                y.split(self.rows, dim=-1), self.rows, self.sizes
+            )
+        )
+
+
 class KimiSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -1235,6 +1322,19 @@ class KimiFullAttention(nn.Module):
         self.o_proj_quant_type_value = (
             o_type.value if self.fuse_sigmoid_mul_quant else QuantType.No.value
         )
+        # ATOM_KIMI_MLA_GPROJ_MERGE: fused_qkv_a_proj and g_proj as one GEMM on
+        # their shared quantized input. Registered last, so its hook runs after
+        # the linears' (MergedFP8BlockscaleLinears).
+        self.qkv_a_g_proj = (
+            MergedFP8BlockscaleLinears(
+                lambda: (self.fused_qkv_a_proj, self.g_proj),
+                prefix=f"{prefix}.qkv_a_g_proj",
+            )
+            if envs.ATOM_KIMI_MLA_GPROJ_MERGE
+            and not has_indexer
+            and self.share_input_quant
+            else None
+        )
 
     def _gated_core(
         self,
@@ -1285,6 +1385,7 @@ class KimiFullAttention(nn.Module):
             )
 
         q_out = None
+        merged_gate = None
         if front is not None:
             if self.indexer is not None:
                 raise ValueError("a DSA layer's indexer reads its own projections")
@@ -1292,11 +1393,17 @@ class KimiFullAttention(nn.Module):
             if len(front) > 5:
                 q_out = front[5]
         else:
-            projected = torch.split(
-                self.fused_qkv_a_proj(proj_input, hidden_states_scale),
-                self.projection_split_sizes,
-                dim=-1,
-            )
+            if (
+                self.qkv_a_g_proj is not None
+                and self.qkv_a_g_proj.merged_weight is not None
+                and hidden_states_scale is not None
+                and proj_input.shape[0] <= envs.ATOM_KIMI_MLA_GPROJ_MERGE_MAX_TOKENS
+            ):
+                # One GEMM for q_a / kv_a and the gate (ATOM_KIMI_MLA_GPROJ_MERGE).
+                qkv_a, merged_gate = self.qkv_a_g_proj(proj_input, hidden_states_scale)
+            else:
+                qkv_a = self.fused_qkv_a_proj(proj_input, hidden_states_scale)
+            projected = torch.split(qkv_a, self.projection_split_sizes, dim=-1)
             q_c, kv_c, k_rope = projected[:3]
             q_shuffle = False
             q_scale_shuffle_padding = False
@@ -1349,7 +1456,11 @@ class KimiFullAttention(nn.Module):
         else:
             attn_out = self.attn.impl.forward_decode_q_out(q_out)
         if front is None:
-            gate = self.g_proj(proj_input, hidden_states_scale)
+            gate = (
+                merged_gate
+                if merged_gate is not None
+                else self.g_proj(proj_input, hidden_states_scale)
+            )
         # BF16 output gating uses the shared fused sigmoid/mul. When o_proj
         # runs FP8, the same helper also folds in its activation quantization.
         attn_out, attn_scale = fused_sigmoid_mul_maybe_quant(
@@ -1527,6 +1638,30 @@ def _flash_kda_serves(
     )
 
 
+def _x_scale_rows(x_scale: torch.Tensor, rows: int, linear: nn.Module) -> torch.Tensor:
+    """The first ``rows`` rows of ``linear``'s activation scale ``x_scale``.
+
+    A per-1x128 scale for the preshuffle GEMM is a transposed ``[groups, T]``
+    buffer viewed as ``[T, groups]`` (``per_1x128_e8m0_quant``, the fused
+    RMSNorm and AttnRes quants), so its rows are columns of that buffer: a
+    plain row slice would hand the GEMM the wrong bytes. Only a step padded
+    past its tokens (an eager DP-padded decode) slices at all."""
+    if x_scale.shape[0] == rows:
+        return x_scale
+    if (
+        x_scale.dim() == 2
+        and getattr(linear, "quant_type", None) is not None
+        and linear.quant_type.value == QuantType.per_1x128.value
+        and envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+    ):
+        tokens, groups = x_scale.shape
+        # E8M0 bytes moved as uint8 (a copy kernel for every scale dtype)
+        raw = x_scale.view(torch.uint8) if x_scale.element_size() == 1 else x_scale
+        rows_of = raw.view(groups, tokens)[:, :rows].contiguous().view(rows, groups)
+        return rows_of.view(x_scale.dtype)
+    return x_scale[:rows]
+
+
 class KimiKDAAttention(nn.Module):
     # K1-DP (``mono.k2_dp.install_k1_dp_gate``): f_b_proj's weight as plain
     # bf16 ``[heads * head_dim, head_dim]`` where a TP 1 decode rank runs the
@@ -1535,6 +1670,12 @@ class KimiKDAAttention(nn.Module):
     # custom op.
     k1_dp_f_b = None
     k1_dp_gate_stub = None
+    # ATOM_KIMI_KDA_ONORM_FUSION, read at construction: a speculative verify on
+    # aiter's Gluon conv + ReplaySSM kernel applies o_norm and o_proj's
+    # per-1x128 E8M0 quant to its output rows itself
+    # (`_spec_conv_replayssm_onorm`). A class default, as tests build modules
+    # with __new__.
+    onorm_fusion = False
 
     @property
     def mamba_type(self) -> str:
@@ -1679,6 +1820,9 @@ class KimiKDAAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        self.onorm_fusion = (
+            envs.ATOM_KIMI_KDA_ONORM_FUSION and o_norm_fuses_quant and o_e8m0
+        )
 
         # The decoder's input_layernorm can fuse its activation quant into the
         # single fused in_proj GEMM (q|k|v|g|b|f_a) that consumes the normed hidden
@@ -1793,11 +1937,13 @@ class KimiKDAAttention(nn.Module):
         cache,
         out,
         f_a=None,
+        onorm=None,
     ) -> bool:
         """Speculative verify under ReplaySSM with ATOM_REPLAYSSM_KDA_HIP=1: the
         short convolution and the recurrence as one aiter kernel, so q, k and v
         never go through memory.  False when that does not apply; the caller
         then runs causal_conv1d_update + replayssm_sigmoid_gating_delta_rule.
+        ``onorm``: ``replayssm_kda_conv_hip``'s (the output norm folded in).
         """
         if not getattr(kda_metadata, "replayssm", False):
             return False
@@ -1833,8 +1979,62 @@ class KimiKDAAttention(nn.Module):
             use_qk_l2norm_in_kernel=True,
             lower_bound=self._kda_gate_lower_bound,
             fork_slots=kda_metadata.replayssm_fork_slots,
+            onorm=onorm,
             **fused_gate,
         )
+
+    def _spec_conv_replayssm_onorm(
+        self,
+        kda_metadata,
+        mixed_qkv,
+        conv_state,
+        gate,
+        beta,
+        ssm_state,
+        cache,
+        out,
+        f_a,
+        out_gate,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """``_spec_conv_replayssm_hip`` with o_norm and o_proj's per-1x128 E8M0
+        quant applied by the kernel to its output rows
+        (``ATOM_KIMI_KDA_ONORM_FUSION``): ``o_norm``'s ``(fp8 [t, heads * 128],
+        E8M0 scale [t, heads])``, the same bytes, without ``out`` or the o_norm
+        launch. None where the kernel does not take the call (nothing ran)."""
+        if not self.onorm_fusion or not getattr(kda_metadata, "replayssm", False):
+            return None
+        t, heads, hd = out.shape
+        col_major = envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+        o_fp8 = torch.empty(
+            (t, heads * hd), dtype=self.o_norm.quant_dtype, device=out.device
+        )
+        o_scale = torch.empty(
+            (heads, t) if col_major else (t, heads),
+            dtype=torch.uint8,
+            device=out.device,
+        )
+        onorm = (
+            self.o_norm.weight,
+            out_gate,
+            self.o_norm.variance_epsilon,
+            o_fp8,
+            o_scale,
+            col_major,
+        )
+        if not self._spec_conv_replayssm_hip(
+            kda_metadata,
+            mixed_qkv,
+            conv_state,
+            gate,
+            beta,
+            ssm_state,
+            cache,
+            out,
+            f_a,
+            onorm=onorm,
+        ):
+            return None
+        return o_fp8, o_scale.view(t, heads).view(dtypes.fp8_e8m0)
 
     def _run_kda(
         self,
@@ -1994,7 +2194,9 @@ class KimiKDAAttention(nn.Module):
         num_actual_tokens = kda_metadata.num_actual_tokens
         hidden_states = hidden_states[:num_actual_tokens]
         if hidden_states_scale is not None:
-            hidden_states_scale = hidden_states_scale[:num_actual_tokens]
+            hidden_states_scale = _x_scale_rows(
+                hidden_states_scale, num_actual_tokens, self.in_proj
+            )
         # Single fused in-proj GEMM producing [q | k | v | g]; slice out each
         # part. `out_gate` is the KDA output gate consumed at o_norm below
         # (computed here so it rides the same GEMM instead of a separate one
@@ -2097,6 +2299,8 @@ class KimiKDAAttention(nn.Module):
             state_indices_in = state_indices
         query_start_loc = kda_metadata.non_spec_query_start_loc
 
+        # o_norm's (quantized, scale) where the verify kernel applied it
+        onormed = None
         if kda_metadata.num_prefills > 0:
             q, k, v = causal_conv1d_fn(
                 mixed_qkv.transpose(0, 1),
@@ -2255,6 +2459,23 @@ class KimiKDAAttention(nn.Module):
                     ssm_state_indices_in=decode_state_indices_in,
                     lower_bound=self._kda_gate_lower_bound,
                 )
+        elif kda_metadata.num_spec_decodes > 0 and (
+            onormed := self._spec_conv_replayssm_onorm(
+                kda_metadata,
+                mixed_qkv,
+                conv_state,
+                gate,
+                beta,
+                ssm_state,
+                cache,
+                out,
+                gate_f_a,
+                out_gate,
+            )
+        ):
+            # Speculative verify and o_norm done by one aiter kernel
+            # (ATOM_KIMI_KDA_ONORM_FUSION): `out` is not written.
+            pass
         elif kda_metadata.num_spec_decodes > 0 and self._spec_conv_replayssm_hip(
             kda_metadata,
             mixed_qkv,
@@ -2365,11 +2586,14 @@ class KimiKDAAttention(nn.Module):
         else:
             out.zero_()
 
-        normed = self.o_norm(
-            out,
-            rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
-            is_prefill=kda_metadata.num_prefills > 0,
-        )
+        if onormed is not None:
+            normed = onormed
+        else:
+            normed = self.o_norm(
+                out,
+                rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
+                is_prefill=kda_metadata.num_prefills > 0,
+            )
         # A fused per-token quant makes o_norm return (quantized, scale); feed it
         # straight to o_proj's x_scale path. Otherwise it is a bf16 tensor.
         if isinstance(normed, tuple):
