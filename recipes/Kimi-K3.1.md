@@ -179,5 +179,5 @@ merged):
 |---|---|
 | `ATOM_PREFILL_DECODE_INTERVAL_BUSY` (busy interval column above; busy = at least two requests waiting), `ATOM_SCHED_SHORTEST_FIRST_AGE_S=3`, `ATOM_SCHED_PARTIAL_RESERVE_TOKENS=12288` | TTFT scheduling under load (ROCm/ATOM#4335) |
 | `ATOM_SCHED_RETAIN_WAITING_PREFIX=1`, `ATOM_SCHED_ANCHOR_TIER_CHUNK=1`, `ATOM_SCHED_SAVE_PENDING_CKPT=1`, `ATOM_SCHED_DROP_SUPERSEDED_CKPT=1` | prefix and prompt-end checkpoint retention; without them the agentic warm-up gets ~1% prefix hits (ROCm/ATOM#4372) |
-| `ATOM_DCP_FP4_PREFILL_PLANE=1`, `ATOM_TORCH_CAP_HEADROOM_GIB=6` | DCP prefill index plane memory |
+| `ATOM_DCP_FP4_PREFILL_PLANE=1`, `ATOM_TORCH_CAP_HEADROOM_GIB=6` | memory plan for `--gpu-memory-utilization 0.92`: the DCP FP4 prefill indexer plane held for the server's life, torch's allocator capped 6 GiB short of the device (ROCm/ATOM#4375) |
 | `ATOM_OFFLOAD_ASYNC_PREFILL_SAVE=1` (C48 and C64 only) | LMCache save without interprocess event destroys on the step path (ROCm/ATOM#4366) |
