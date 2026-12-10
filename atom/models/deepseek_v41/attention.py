@@ -761,7 +761,7 @@ class Attention(nn.Module):
         # Long single-request chunks reuse the same compressed pages in thousands
         # of query rows. Limit the staging buffer to the measured MI308X range.
         if not (
-            6144 <= q.shape[0] <= 8192
+            (6144 <= q.shape[0] <= 8192 or q.shape[0] == 12288)
             and q.shape[1:] == (16, 512)
             and q.dtype == torch.bfloat16
             and q.is_cuda
