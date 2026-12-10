@@ -815,7 +815,8 @@ def test_compact_bf16_prefill_reads_the_same_pages_and_per_layer_ring():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
-def test_mi308x_compact_attend_matches_paged_prefill(monkeypatch):
+@pytest.mark.parametrize("rows,start", [(6144, 64), (12288, 12288)])
+def test_mi308x_compact_attend_matches_paged_prefill(monkeypatch, rows, start):
     from atom.model_ops.attentions.deepseek_v41.metadata import RequestSpan
     from atom.models.deepseek_v41.attention import Attention
     from atom.utils import forward_context
@@ -831,7 +832,6 @@ def test_mi308x_compact_attend_matches_paged_prefill(monkeypatch):
         "_forward_context",
         SimpleNamespace(main_stream=torch.cuda.current_stream()),
     )
-    rows, start = 6144, 64
     geo = geometry("bf16")
     pages = (rows + start) // geo.block_size
     cache = PagedAttentionCache(geo, pages, 2, "cuda", max_tokens=rows)

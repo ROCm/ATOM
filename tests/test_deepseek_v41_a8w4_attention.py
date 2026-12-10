@@ -438,6 +438,9 @@ def test_mono_reference_gathers_before_packing_sources(row_ids, monkeypatch):
     [
         ("shape", (6143, 16, 512)),
         ("shape", (8193, 16, 512)),
+        ("shape", (12287, 16, 512)),
+        ("shape", (12288, 16, 512)),
+        ("shape", (12289, 16, 512)),
         ("shape", (8192, 32, 512)),
         ("shape", (8192, 16, 256)),
         ("dtype", torch.float16),
@@ -494,5 +497,6 @@ def test_compact_bf16_prefill_dispatch(field, value, monkeypatch):
         torch.cuda, "is_current_stream_capturing", lambda: field == "capturing"
     )
     assert gate(SimpleNamespace(spec=spec), q, cache, step) is (
-        field == "shape" and value in ((6144, 16, 512), (8192, 16, 512))
+        field == "shape"
+        and value in ((6144, 16, 512), (8192, 16, 512), (12288, 16, 512))
     )
