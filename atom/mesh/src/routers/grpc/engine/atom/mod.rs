@@ -180,14 +180,14 @@ pub struct AtomClient {
 /// A stream's HTTP/2 receive window: the Session carries every request of an instance
 /// on one stream, in messages of any size.
 const STREAM_WINDOW: u32 = 16 * 1024 * 1024;
-/// A connection's. h2 (0.4.21; its budget follows this window from 0.4.19) ends a
+/// A connection's. h2 0.4.19 or later sizes its budget from this window: it ends a
 /// connection with GOAWAY too_many_data_frames once DATA frames under 256 bytes, which a
 /// token chunk is, have spent a budget of half this window, each the bytes it is short
 /// of 256: a frame held unread, until it is read; a frame that arrives on a stream the
 /// router has already reset (a cancelled request, a health check that timed out), for
 /// good. A frame of 256 bytes or more gives its excess back. That is about a million
-/// small frames here, against some 128 at the 65,535 bytes an adaptive window starts
-/// both windows at whatever is set, which is why none is used.
+/// small frames here, against about 128 at 65,535 bytes, where an adaptive window starts
+/// both windows whatever is set; that is why this client does not use one.
 ///
 /// The size is for a whole instance's token streams left unread for seconds, and for
 /// what cancelled requests leave behind over a connection's life: 1024 streams of up to
