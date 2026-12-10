@@ -3,16 +3,16 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Unit tests for MTP draft index_share_for_mtp_iteration helpers.
 
-Avoid importing ``atom.models.deepseek_mtp`` here: that module pulls in
-``atom.config`` (torch / aiter / transformers) and is brittle in lightweight
-test collection.  The helper below mirrors
-``DeepSeekMultiTokenPredictor.set_skip_topk`` -- keep it in sync when editing
-production code.
+The skip tests run the real ``DeepSeekMultiTokenPredictor.set_skip_topk`` and
+``DeepSeekMTP.runs_eager`` over stand-in layers; the module is skipped where
+the GPU stack is missing, so importing ``atom.models.deepseek_mtp`` costs the
+CPU job nothing.
 """
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import contextlib
+from types import MethodType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -24,6 +24,7 @@ require_gpu_stack(reason="the MLA builder and the drafter import AITER")
 try:
     from atom.model_ops.attentions import aiter_mla
     from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
+    from atom.models import deepseek_mtp
     from atom.spec_decode import eagle_proposer
 except ImportError as _e:  # pragma: no cover - environment, not the code
     from import_guard import skip_if_dependency_missing
@@ -53,17 +54,14 @@ class _FakeLayer:
         self.mtp_block = _FakeMtpBlock(self_attn)
 
 
-def _set_skip_topk(layers: dict[str, Any], skip: bool) -> None:
-    """Mirror of ``DeepSeekMultiTokenPredictor.set_skip_topk``."""
-    for layer in layers.values():
-        mtp_block = getattr(layer, "mtp_block", None)
-        if mtp_block is None:
-            continue
-        self_attn = getattr(mtp_block, "self_attn", None)
-        if self_attn is None or not hasattr(self_attn, "skip_topk"):
-            continue
-        if getattr(self_attn, "indexer", None) is not None:
-            self_attn.skip_topk = skip
+def _predictor(layers: dict[str, Any]) -> SimpleNamespace:
+    """A stand-in predictor running the real
+    ``DeepSeekMultiTokenPredictor.set_skip_topk`` over ``layers``."""
+    predictor = SimpleNamespace(layers=layers)
+    predictor.set_skip_topk = MethodType(
+        deepseek_mtp.DeepSeekMultiTokenPredictor.set_skip_topk, predictor
+    )
+    return predictor
 
 
 def test_set_skip_topk_only_layers_with_indexer():
@@ -74,10 +72,70 @@ def test_set_skip_topk_only_layers_with_indexer():
         "81": _FakeLayer(_FakeSelfAttn(has_indexer=False, buf=buf1)),
     }
 
-    _set_skip_topk(layers, True)
+    _predictor(layers).set_skip_topk(True)
 
     assert layers["80"].mtp_block.self_attn.skip_topk is True
     assert layers["81"].mtp_block.self_attn.skip_topk is False
+
+
+def _layer(kind: str) -> Any:
+    """``indexer``: a sparse MTP layer; ``dense``: no indexer; ``bare``: no
+    ``mtp_block`` at all."""
+    if kind == "bare":
+        return SimpleNamespace()
+    buf = torch.zeros(1, dtype=torch.int32)
+    return _FakeLayer(_FakeSelfAttn(has_indexer=kind == "indexer", buf=buf))
+
+
+def _compiled_draft(layers: dict[str, Any]) -> tuple[Any, list[str]]:
+    """A ``DeepSeekMTP`` behind its real ``support_torch_compile`` dispatcher,
+    with compiled code in place, recording which path each call took."""
+    ran: list[str] = []
+    mtp = object.__new__(deepseek_mtp.DeepSeekMTP)
+    torch.nn.Module.__init__(mtp)
+    mtp.model = _predictor(layers)
+    mtp.do_not_compile = False
+    mtp.compiled_codes = [object()]
+    mtp.use_custom_dispatcher = True
+    mtp.dispatch_to_code = lambda _: ran.append("compiled") or contextlib.nullcontext()
+    mtp.forward = lambda **_: ran.append("forward")
+    return mtp, ran
+
+
+@pytest.mark.parametrize(
+    "kinds",
+    [
+        ("indexer",),
+        ("dense",),
+        ("bare",),
+        ("indexer", "dense"),
+        ("dense", "indexer"),
+        ("bare", "indexer"),
+    ],
+)
+def test_the_draft_runs_eager_exactly_while_a_layer_skips_topk(kinds):
+    """The compiled draft was traced with ``skip_topk`` off and is replayed
+    without guards, so ``runs_eager`` must equal "some MTP layer skips": steps
+    1+ (skip on) take the eager forward, step 0 and ``compute_draft_kv`` (skip
+    off) the compiled code. A model with no indexer layer never goes eager."""
+    layers = {str(80 + i): _layer(kind) for i, kind in enumerate(kinds)}
+    attns = [
+        layer.mtp_block.self_attn
+        for layer in layers.values()
+        if hasattr(layer, "mtp_block")
+    ]
+    mtp, ran = _compiled_draft(layers)
+    assert mtp.runs_eager() is False  # before any toggle
+
+    for skip in (True, False, True, False):
+        mtp.set_skip_topk(skip)
+        skipping = any(attn.skip_topk for attn in attns)
+        assert skipping is (skip and "indexer" in kinds)
+        assert mtp.runs_eager() is skipping
+
+        ran.clear()
+        mtp(input_ids=None, positions=None, hidden_states=None)
+        assert ran == (["forward"] if skipping else ["compiled", "forward"])
 
 
 def test_compact_topk_indices_packs_the_rows_to_the_front(monkeypatch):
