@@ -101,9 +101,14 @@ def test_fused_attention_probes_raw_bf16_q(api):
     query = torch.empty((1, 2, 64, 512), dtype=torch.bfloat16)
     probe = api["get_mla_sparse_prefill_v41_backend"]
     probe.return_value = "asm"
-    assert api["supports_fused_a8w4_attention"](query, 512**-0.5, rope)
+    assert api["supports_fused_a8w4_attention"](
+        query.device, (2, 64, 512), 512**-0.5, rope
+    )
     assert probe.call_args.args == (query.device, (2, 64, 512))
     assert probe.call_args.kwargs["q_dtype"] == torch.bfloat16
+    assert probe.call_args.kwargs["rope_dim"] == 64
+    assert probe.call_args.kwargs["cos_dtype"] == torch.bfloat16
+    assert probe.call_args.kwargs["sin_dtype"] == torch.bfloat16
 
 
 @pytest.mark.parametrize("rows,splits", [(0, None), (5, 1), (5, 4)])
@@ -263,7 +268,6 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         "packed_prefill": attend,
         "packed_decode": lambda *args: attend(*args, out=args[0]),
         "join_stream": lambda *args: events.append("join"),
-        "supports_fused_a8w4_attention": Mock(return_value=False),
     }
     if plugin:
         scope = functions(
@@ -336,7 +340,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         wq_b=Mock(return_value=query.flatten(-2)),
         _use_a8w4_attention=Mock(return_value=a8w4),
         _use_fused_attention=Mock(return_value=False),
-        _use_norm_rope_a8w4=Mock(return_value=False),
+        _a8w4_fusions=Mock(return_value=(False, False)),
         _project_out=Mock(side_effect=lambda value, *args: value),
     )
     queries = (
@@ -384,6 +388,99 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
     index_call = queries.indices if bounded else cache.attention_indices
     assert index_call.call_args.kwargs == {"a8w4": a8w4}
     assert torch.all(result == 3)
+
+
+def test_native_fused_a8w4_consumes_norm_rope_kv_for_selected_queries():
+    fused_op, fp8_op = Mock(), Mock()
+    probe = Mock(return_value=True)
+    scope = functions(
+        "atom/models/deepseek_v41/attention.py",
+        [
+            "forward",
+            "_a8w4_fusions",
+            "_prepare_fused_attention",
+            "_prepare_fused_attention_live",
+            "_fused_output_buffers",
+            "_attend",
+        ],
+        {
+            "FP8_DTYPE": torch.float8_e4m3fn,
+            "join_stream": Mock(),
+            "fused_a8w4_attention": fused_op,
+            "fused_sparse_attn_v41_paged_2src": fp8_op,
+            "supports_fused_a8w4_attention": probe,
+        },
+        class_name="Attention",
+    )
+    hidden = torch.empty(1, 4, 32, dtype=torch.bfloat16)
+    kv = torch.empty(1, 4, 512, dtype=torch.bfloat16)
+    query = torch.empty(1, 2, 64 * 512, dtype=torch.bfloat16)
+    source, window = object(), object()
+    step = SimpleNamespace(requests=(object(),), decode=False)
+    cache = SimpleNamespace(
+        packed=True,
+        window_fp8=True,
+        kv_fp8=False,
+        norm_rope_quant_window=Mock(return_value=(None, None, source, window)),
+        main_view=Mock(),
+        write_window=Mock(),
+    )
+    queries = SimpleNamespace(
+        rows=torch.tensor([1, 3]),
+        positions=object(),
+        take=Mock(side_effect=lambda q, scale: (q[:, 1::2], scale[:, 1::2])),
+        indices=Mock(return_value=tuple(object() for _ in range(4))),
+    )
+    model = SimpleNamespace(
+        heads=64,
+        head_dim=512,
+        groups=8,
+        spec=SimpleNamespace(layer_id=0, kv_owner=0),
+        attn_sink=None,
+        softmax_scale=512**-0.5,
+        compress_stream=None,
+        index_stream=None,
+        _fused_a8w4=True,
+        _norm_rope_a8w4=True,
+        _use_fused_attention=Mock(return_value=False),
+        _fork_compress=Mock(return_value=False),
+        project_qkv=Mock(return_value=(hidden, kv)),
+        qk_norm=Mock(),
+        _fork_select=Mock(),
+        wq_b=Mock(return_value=query),
+        _project_quantized_out=Mock(),
+    )
+    for name in (
+        "_a8w4_fusions",
+        "_prepare_fused_attention_live",
+        "_fused_output_buffers",
+    ):
+        setattr(model, name, MethodType(scope[name], model))
+    model._prepare_fused_attention = Mock(
+        wraps=MethodType(scope["_prepare_fused_attention"], model)
+    )
+
+    def attend(*args, **kwargs):
+        assert step.attention_inputs == (True, None, source, window)
+        return scope["_attend"](model, *args, **kwargs)
+
+    model._attend = Mock(side_effect=attend)
+    rope = object()
+    scope["forward"](model, hidden, None, cache, step, rope, queries)
+
+    probe.assert_called_once_with(
+        hidden.device, (2, 64, 512), model.softmax_scale, rope
+    )
+    model._prepare_fused_attention.assert_called_once_with(
+        hidden, kv, cache, step, rope, a8w4=True
+    )
+    assert model._attend.call_args.kwargs["fused"] is True
+    queries.indices.assert_called_once_with(cache, model.spec, a8w4=True)
+    assert step.attention_inputs is None
+    fused_op.assert_called_once()
+    assert fused_op.call_args.args[4] is source
+    fp8_op.assert_not_called()
+    cache.write_window.assert_called_once_with(0, window, step)
 
 
 def test_bounded_queries_do_not_reuse_full_step_a8w4_indptrs():

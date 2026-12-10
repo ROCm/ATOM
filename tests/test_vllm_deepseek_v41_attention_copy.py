@@ -43,7 +43,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
-CORE_FORWARD_DIGEST = "be1329923befb30f"
+CORE_FORWARD_DIGEST = "9157acb10cde92af"
 
 
 @pytest.fixture
@@ -73,6 +73,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
 
     class Attention:
         _use_fused_attention = staticmethod(lambda *args: False)
+        _a8w4_fusions = staticmethod(lambda *args: (False, False))
         heads = 2
         head_dim = 16
 
@@ -152,6 +153,7 @@ def test_plugin_forward_carries_mx_scale_across_the_break_as_bytes(
 
     class Attention:
         _use_fused_attention = staticmethod(lambda *args: False)
+        _a8w4_fusions = staticmethod(lambda *args: (False, False))
         heads = 2
         head_dim = 16
 
@@ -266,7 +268,13 @@ def core_attention():
         for node in ast.parse(CORE.read_text()).body
         if isinstance(node, ast.ClassDef) and node.name == "Attention"
     )
-    names = {"forward", "_attend", "_fused_output_buffers", "_zero_mxfp8"}
+    names = {
+        "forward",
+        "_attend",
+        "_fused_output_buffers",
+        "_zero_mxfp8",
+        "_a8w4_fusions",
+    }
     functions = [
         node
         for node in cls.body
@@ -320,6 +328,7 @@ def test_core_fused_output_scale_crosses_break_without_copy(core_attention, stag
         _fork_compress=Mock(),
         project_qkv=Mock(return_value=(hidden, kv)),
         _use_fused_attention=Mock(return_value=True),
+        _a8w4_fusions=Mock(return_value=(False, False)),
         _prepare_fused_attention=Mock(return_value=(hidden, None)),
         _fork_select=Mock(),
         wq_b=Mock(return_value=hidden),
@@ -548,7 +557,8 @@ def test_plugin_fused_forward_owns_both_output_planes(
         heads, head_dim, groups = 16, 64, 2
         _use_fused_attention = staticmethod(lambda *args: not fused_a8w4)
         _fused_output_buffers = core_attention._fused_output_buffers
-        wo_a = SimpleNamespace(runs_bf16=False)
+        _a8w4_fusions = core_attention._a8w4_fusions
+        _fused_a8w4 = True
         softmax_scale = 0.5
         _norm_rope_a8w4 = norm_rope
 
@@ -569,7 +579,7 @@ def test_plugin_fused_forward_owns_both_output_planes(
     )
     probe = Mock(return_value=True)
     monkeypatch.setitem(
-        plugin_attention._forward.__globals__, "supports_fused_a8w4_attention", probe
+        core_attention._a8w4_fusions.__globals__, "supports_fused_a8w4_attention", probe
     )
     cache, step, rope = (
         SimpleNamespace(packed=fused_a8w4, window_fp8=True),
@@ -602,7 +612,7 @@ def test_plugin_fused_forward_owns_both_output_planes(
     assert result is model._project_quantized_out.return_value
     if fused_a8w4:
         probe.assert_called_once_with(
-            hidden, model.softmax_scale, rope, q_shape=(rows, 16, 64)
+            hidden.device, (rows, 16, 64), model.softmax_scale, rope
         )
     else:
         probe.assert_not_called()

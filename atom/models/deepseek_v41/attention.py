@@ -359,19 +359,13 @@ class Attention(nn.Module):
         # Fusion produces MXFP8 Q latents and eight-head output groups.
         # Per-token and BF16 projections need their original norm/output path.
         # AITER owns kernel support; the forward checks device/RoPE metadata.
-        self.fused_attn = (
-            self.groups * 8 == self.heads
-            and isinstance(self.qk_norm, DualRMSNormMXFP8)
-            and not self.wo_a.runs_bf16
-            and fused_attention_available(self.heads, self.head_dim)
+        self._fused_a8w4 = self.groups * 8 == self.heads and not self.wo_a.runs_bf16
+        fused_norm = self._fused_a8w4 and isinstance(self.qk_norm, DualRMSNormMXFP8)
+        self.fused_attn = fused_norm and fused_attention_available(
+            self.heads, self.head_dim
         )
         self._fused_attention_support = None
-        self._norm_rope_a8w4 = (
-            self.groups * 8 == self.heads
-            and isinstance(self.qk_norm, DualRMSNormMXFP8)
-            and not self.wo_a.runs_bf16
-            and envs.ATOM_DSV41_A8W4_NORM_ROPE
-        )
+        self._norm_rope_a8w4 = fused_norm and envs.ATOM_DSV41_A8W4_NORM_ROPE
         self.wo_b = RowParallelLinear(
             config.o_groups * self.o_rank,
             config.hidden_size,
@@ -544,18 +538,22 @@ class Attention(nn.Module):
             )
         return self._fused_attention_support
 
-    def _use_norm_rope_a8w4(self, q_lora, cache, rope):
-        """Whether the raw-Q A8W4 ASM attention can take its KV from
-        `norm_rope_quant_window`, as the FP8 fused path does, instead of a
-        separate `rope_quant_window` launch after the dual RMSNorm."""
-        if not (self._norm_rope_a8w4 and cache.packed and cache.window_fp8):
-            return False
-        return supports_fused_a8w4_attention(
-            q_lora,
+    def _a8w4_fusions(self, hidden, cache, rope, queries):
+        """Select the raw BF16-Q ASM path and its optional KV norm fusion."""
+        if not (self._fused_a8w4 and cache.packed):
+            return False, False
+        # wq_b returns BF16. Only the rows that reach it count toward the ASM
+        # limit, even though the dual RMSNorm still prepares KV for every row.
+        rows = int(
+            hidden.shape[:-1].numel() if queries is None else queries.rows.numel()
+        )
+        fused_a8w4 = supports_fused_a8w4_attention(
+            hidden.device,
+            (rows, self.heads, self.head_dim),
             self.softmax_scale,
             rope,
-            q_shape=(q_lora.shape[:-1].numel(), self.heads, self.head_dim),
         )
+        return fused_a8w4, fused_a8w4 and self._norm_rope_a8w4 and cache.window_fp8
 
     def _use_a8w4_attention(self, query, cache):
         """The choice precedes RoPE: Q8 production does not rotate BF16 Q."""
@@ -639,7 +637,7 @@ class Attention(nn.Module):
         # instead. A decode's window store moving ahead of the scorer is
         # safe: the scorer reads the index plane, the compressor its arena.
         fused = self._use_fused_attention(hidden, cache, rope)
-        norm_a8w4 = not fused and self._use_norm_rope_a8w4(q_lora, cache, rope)
+        fused_a8w4, norm_a8w4 = self._a8w4_fusions(hidden, cache, rope, queries)
         if fused or norm_a8w4:
             qr, qr_scale = self._prepare_fused_attention(
                 q_lora, kv_pre, cache, step, rope, a8w4=norm_a8w4
@@ -654,12 +652,6 @@ class Attention(nn.Module):
             qr, qr_scale = queries.take(qr, qr_scale)
         query = self.wq_b(qr, x_scale=qr_scale).unflatten(
             -1, (self.heads, self.head_dim)
-        )
-        fused_a8w4 = norm_a8w4 or (
-            cache.packed
-            and self.groups * 8 == self.heads
-            and not self.wo_a.runs_bf16
-            and supports_fused_a8w4_attention(query, self.softmax_scale, rope)
         )
         prepared = (
             None

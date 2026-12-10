@@ -235,7 +235,10 @@ def test_fused_a8w4_attention_matches_dequantized_attention(
     case = make_case(
         64, decode, legacy_only=False, tokens_per_request=tokens_per_request
     )
-    if not supports_fused_a8w4_attention(case.query, 512**-0.5, case.rope):
+    shape = (case.query.shape[:-2].numel(), 64, 512)
+    if not supports_fused_a8w4_attention(
+        case.query.device, shape, 512**-0.5, case.rope
+    ):
         pytest.skip("This AITER/device combination has no fused A8W4 attention")
     oracle = make_case(
         64, decode, legacy_only=False, tokens_per_request=tokens_per_request
@@ -258,6 +261,7 @@ def test_fused_a8w4_attention_matches_dequantized_attention(
         _fork_compress=lambda *args: False,
         project_qkv=lambda q, kv: (q_lora, kv),
         _use_fused_attention=lambda *args: False,
+        _fused_a8w4=True,
         _norm_rope_a8w4=norm_rope,
         qk_norm=qk_norm,
         _fork_select=lambda *args, **kwargs: None,
@@ -274,16 +278,16 @@ def test_fused_a8w4_attention_matches_dequantized_attention(
         "_fused_output_buffers",
         "_prepare_fused_attention",
         "_prepare_fused_attention_live",
-        "_use_norm_rope_a8w4",
+        "_a8w4_fusions",
     ):
         setattr(owner, name, getattr(Attention, name).__get__(owner))
-    assert owner._use_norm_rope_a8w4(q_lora, case.cache, case.rope) is norm_rope
+    assert owner._a8w4_fusions(q_lora, case.cache, case.rope, None) == (True, norm_rope)
 
     def forward():
         case.step.begin_forward()
         case.step.selected[0] = case.selected
         return Attention.forward(
-            owner, case.query, case.kv, case.cache, case.step, case.rope
+            owner, q_lora, case.kv, case.cache, case.step, case.rope
         )
 
     def check(actual):
@@ -551,7 +555,7 @@ def test_native_token_graph_replays_different_request_counts(
         index_stream=None,
         compress_stream=None,
         _use_fused_attention=lambda *a: False,
-        _use_norm_rope_a8w4=lambda *a: False,
+        _a8w4_fusions=lambda *a: (False, False),
         _fork_compress=lambda *a, **k: False,
         project_qkv=lambda q, kv: (q, kv),
         qk_norm=lambda q, kv: (q, None, kv),

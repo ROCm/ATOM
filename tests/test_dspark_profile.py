@@ -225,7 +225,11 @@ def test_fp4_calibration_distinguishes_actual_target_backend(
             tmp_path,
             monkeypatch,
             hf_config=SimpleNamespace(
-                model_type="deepseek_v41_text", num_attention_heads=64, head_dim=512
+                model_type="deepseek_v41_text",
+                num_attention_heads=64,
+                head_dim=512,
+                qk_rope_head_dim=64,
+                o_groups=8,
             ),
             enable_dp_attention=dp,
             kv_cache_dtype="fp4",

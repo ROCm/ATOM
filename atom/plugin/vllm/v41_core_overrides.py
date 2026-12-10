@@ -26,9 +26,6 @@ from functools import wraps
 import numpy as np
 import torch
 
-from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
-    supports_fused_a8w4_attention,
-)
 from atom.model_ops.attentions.deepseek_v41.backend import (
     DeepseekV41MetadataBuilder,
 )
@@ -734,28 +731,14 @@ def _forward(
 ):
     """`Attention.forward` with its attention half inside a capture break."""
     fused = self._use_fused_attention(hidden, cache, rope)
-    fused_a8w4 = (
-        not fused
-        and cache.packed
-        and self.groups * 8 == self.heads
-        and not self.wo_a.runs_bf16
-    )
+    fused_a8w4, norm_a8w4 = self._a8w4_fusions(hidden, cache, rope, queries)
+    scale_view_kwargs = {}
     if fused or fused_a8w4:
         leading_shape = (
             hidden.shape[:-1]
             if queries is None
             else torch.Size((*hidden.shape[:-2], queries.rows.numel()))
         )
-    if fused_a8w4:
-        fused_a8w4 = supports_fused_a8w4_attention(
-            hidden,
-            self.softmax_scale,
-            rope,
-            q_shape=(leading_shape.numel(), self.heads, self.head_dim),
-        )
-    norm_a8w4 = bool(fused_a8w4 and self._norm_rope_a8w4 and cache.window_fp8)
-    scale_view_kwargs = {}
-    if fused or fused_a8w4:
         attn_out, attn_out_scale = self._fused_output_buffers(
             leading_shape.numel(), hidden.device
         )

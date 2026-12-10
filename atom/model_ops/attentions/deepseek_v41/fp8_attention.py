@@ -12,8 +12,10 @@ from aiter.ops.fused_norm_rope_attn_rope_cast import (
     fused_norm_rope_attn_rope_cast,
     is_fused_norm_rope_attn_rope_cast_supported,
 )
-from aiter.ops.mla_sparse_prefill import mla_sparse_prefill_v41
-from aiter.ops.mla_sparse_prefill_v41_asm import _asm_sparse_prefill_v41
+from aiter.ops.mla_sparse_prefill import (
+    mla_sparse_prefill_v41,
+    mla_sparse_prefill_v41_fused,
+)
 
 from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src_reference
@@ -145,7 +147,7 @@ def fused_a8w4_attention(
 ):
     """Write inverse-rotated MXFP8 rows into the grouped projection buffers."""
     dim = query.shape[-1]
-    _asm_sparse_prefill_v41(
+    mla_sparse_prefill_v41_fused(
         query,
         rope.cos_cache,
         rope.sin_cache,
