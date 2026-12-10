@@ -660,7 +660,7 @@ class _Fp8FusedMoEDouble(_FusedMoEDouble):
     synced_experts_refusal = FusedMoE.synced_experts_refusal
     _holds_syncable_fp8_experts = FusedMoE._holds_syncable_fp8_experts
     _w2_scales_span_tp = FusedMoE._w2_scales_span_tp
-    _online_quant_gathers_w2 = FusedMoE._online_quant_gathers_w2
+    _requires_tp_wide_w2_scales = FusedMoE._requires_tp_wide_w2_scales
     requantize_expert_shard = FusedMoE.requantize_expert_shard
     _write_online_quant_shard = FusedMoE._write_online_quant_shard
     _load_quant_weight_scale = FusedMoE._load_quant_weight_scale
@@ -708,7 +708,7 @@ class _Fp8FusedMoEDouble(_FusedMoEDouble):
         self.tp_size = tp_size
         self.tp_rank = tp_rank
         self.use_ep = False
-        self._online_quant_gathered_w2 = gathered_w2
+        self._online_w2_scales_span_tp = gathered_w2
 
 
 def _fp8_trainer_tensors(seed):
@@ -901,7 +901,7 @@ def test_a_layer_whose_w2_scales_span_tp_is_refused_before_any_write():
     no rank-local w2 reproduces that, so the sync is refused up front rather
     than at w2, after the rest is written."""
     moe = _fp8_sync_target(QuantType.per_Token, tp_size=2, tp_rank=1)
-    moe._online_quant_gathered_w2 = True
+    moe._online_w2_scales_span_tp = True
     before = [t.clone() for t in _fp8_state(moe)]
 
     with pytest.raises(WeightReloadRefused, match="ATOM_ONLINE_QUANT_STREAMING=1"):

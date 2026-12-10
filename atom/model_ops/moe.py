@@ -126,6 +126,10 @@ from atom.utils.tbo.ubatching import tbo_enabled, tbo_on_comm
 
 logger = logging.getLogger("atom")
 
+# Eight BF16 elements fill a 16-byte vector. Appending one such vector
+# preserves the quantizer's aligned row stride and carries the global maximum.
+_W2_MAX_PAD_COLS = 8
+
 
 def _fp8_weight_block_shape(quant_type: QuantType) -> tuple[int, int]:
     """Weight (N, K) blocks, distinct from the activation quantization group."""
@@ -4160,7 +4164,7 @@ class FusedMoE(torch.nn.Module):
         self._load_device = torch.empty(0).device if self._stream_online_quant else None
         # Whether online quantization used TP-wide w2 scales (via a gather
         # or a row-max reduction). Offline checkpoints leave this unset.
-        self._online_quant_gathered_w2: bool | None = None
+        self._online_w2_scales_span_tp: bool | None = None
         self.quant_method.create_weights(layer=self, **self.moe_quant_params)
         self.shared_expert_staging = (
             SharedExpertStaging(
@@ -4330,7 +4334,7 @@ class FusedMoE(torch.nn.Module):
                 torch.distributed.all_reduce(
                     maxima, op=torch.distributed.ReduceOp.MAX, group=scale_group
                 )
-                bf16 = torch.cat((bf16, maxima.expand(-1, 8)), dim=1)
+                bf16 = torch.cat((bf16, maxima.expand(-1, _W2_MAX_PAD_COLS)), dim=1)
             quantized, quant_scale = quant_weight_online(
                 bf16,
                 online_quant_type=online_quant_type,
@@ -4473,11 +4477,10 @@ class FusedMoE(torch.nn.Module):
             "quant_dtype": str(online_quant_dtype),
         }
 
-    def _online_quant_gathers_w2(
+    def _requires_tp_wide_w2_scales(
         self, quant_type, *, streaming: bool, source_is_nvfp4: bool = False
     ) -> bool:
-        """Whether online quantization gathers w2 across TP ranks before
-        quantizing it, to match offline quantization.
+        """Whether online quantization needs cross-rank w2 values for its scales.
 
         w13 (column parallel): (E, (2*intermediate/tp, hidden)) — TP dim 0
         w2  (row parallel):    (E, (hidden, intermediate/tp)) — TP dim 1
@@ -4588,14 +4591,14 @@ class FusedMoE(torch.nn.Module):
                 online_quant_dtype=online_quant_dtype,
             )
 
-        need_gather_w2 = FusedMoE._online_quant_gathers_w2(
+        needs_tp_wide_w2_scales = FusedMoE._requires_tp_wide_w2_scales(
             self,
             online_quant_type,
             streaming=self._stream_online_quant,
             source_is_nvfp4=source_is_nvfp4,
         )
-        self._online_quant_gathered_w2 = need_gather_w2
-        tp_group = get_tp_group() if need_gather_w2 else None
+        self._online_w2_scales_span_tp = needs_tp_wide_w2_scales
+        tp_group = get_tp_group() if needs_tp_wide_w2_scales else None
 
         # Save references to old weights before create_weights overwrites them.
         # For per_1x128 source we also need the old scales for dequantization.
@@ -4684,12 +4687,12 @@ class FusedMoE(torch.nn.Module):
         )
         w2_scale_group = None
         if (
-            need_gather_w2
+            needs_tp_wide_w2_scales
             and source_quant_dtype == dtypes.fp4x2
             and online_quant_type == QuantType.per_Token
             and online_quant_dtype == torch.float8_e4m3fnuz
             and old_w2_data.is_cuda
-            and self.intermediate_size_per_partition % 8 == 0
+            and self.intermediate_size_per_partition % _W2_MAX_PAD_COLS == 0
         ):
             props = torch.cuda.get_device_properties(old_w2_data.device)
             if (
@@ -4702,7 +4705,7 @@ class FusedMoE(torch.nn.Module):
             and row_local_target
             and source_halves_are_batchable
             and target_rows_are_batchable
-            and (not need_gather_w2 or w2_scale_group is not None)
+            and (not needs_tp_wide_w2_scales or w2_scale_group is not None)
         ):
             self._online_quant_row_local_batched(
                 w2_scale_group=w2_scale_group,
@@ -4804,7 +4807,9 @@ class FusedMoE(torch.nn.Module):
             # And from w2, before the gather.
             w2_local = w2_local[:, :inter].contiguous()
             w2_source = (
-                tp_group.all_gather(w2_local, dim=1) if need_gather_w2 else w2_local
+                tp_group.all_gather(w2_local, dim=1)
+                if needs_tp_wide_w2_scales
+                else w2_local
             )
             if source_is_nvfp4:
                 w2_q, w2_s = _quant_weight(w2_source)
@@ -4827,7 +4832,7 @@ class FusedMoE(torch.nn.Module):
                     w2_source,
                     online_quant_type,
                     online_quant_dtype,
-                    w2_full_row=need_gather_w2,
+                    w2_full_row=needs_tp_wide_w2_scales,
                 )
             del w2_local, w2_source
 
@@ -5559,9 +5564,13 @@ class FusedMoE(torch.nn.Module):
         reduction of local row maxima. Offline checkpoints use the scale
         granularity of the full weight.
         """
-        if self._online_quant_gathered_w2 is not None:
-            return self._online_quant_gathered_w2
-        return self._online_quant_gathers_w2(
+        recorded = getattr(self, "_online_w2_scales_span_tp", None)
+        if recorded is None:
+            # Modules restored from an earlier load used the gather flag.
+            recorded = getattr(self, "_online_quant_gathered_w2", None)
+        if recorded is not None:
+            return recorded
+        return self._requires_tp_wide_w2_scales(
             self.quant_method.quant_type, streaming=False
         )
 

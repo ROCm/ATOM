@@ -453,7 +453,7 @@ def _loaded(real, monkeypatch, quant_type, streaming, weights):
         config, prefix, layer.layer_quant_config.quant_type, layer.params_dtype
     )
     assert layer._stream_online_quant is streaming
-    layer._online_quant_gathered_w2 = None
+    layer._online_w2_scales_span_tp = None
     layer.moe_quant_params = {
         "num_experts": EXPERTS,
         "hidden_size": REAL_HIDDEN,
@@ -566,8 +566,8 @@ def test_a_layer_whose_w2_scales_span_tp_is_refused_before_any_write(
     before the first write, so the sync is refused before it, instead of
     failing at w2 after attention and w13 are written."""
     layer = _loaded(real, monkeypatch, real.moe.QuantType.per_Token, False, _weights(3))
-    assert layer._online_quant_gathered_w2 is True
-    layer._online_quant_gathered_w2 = gathered
+    assert layer._online_w2_scales_span_tp is True
+    layer._online_w2_scales_span_tp = gathered
     before = _fp8_state(layer)
 
     assert not layer.requantizes_synced_experts()
