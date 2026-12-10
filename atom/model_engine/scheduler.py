@@ -1167,6 +1167,8 @@ class Scheduler:
         self.total_generation_tokens = 0
         self.total_finished_requests = 0
         self.total_preemptions = 0
+        # Set by `CoreManager.drained`: requests that have not started stay queued.
+        self.admission_closed = False
         self.profile_active = False
         # Cache the env flag once (env vars are fixed at process start) so the
         # per-iteration compute_detailed_aggregates never pays an os.getenv.
@@ -1442,7 +1444,7 @@ class Scheduler:
         (`_consume_failed_remote_kv` may free and reallocate its blocks, or
         park it again).
         """
-        if seq.status in (
+        if self._held_back(seq) or seq.status in (
             SequenceStatus.ABORTED,
             SequenceStatus.WAITING_FOR_REMOTE_KVS,
         ):
@@ -1777,6 +1779,8 @@ class Scheduler:
                 seq.status != SequenceStatus.WAITING_FOR_REMOTE_KVS
                 or str(seq.id) not in ready
                 or len(self.running) >= self.max_num_seqs
+                # a drain holds it: it starts after the drain
+                or self._held_back(seq)
             ):
                 self.waiting.append(seq)
                 continue
@@ -1955,6 +1959,8 @@ class Scheduler:
         for seq in self.waiting:
             if examined >= 4:
                 break
+            if self._held_back(seq):
+                continue
             if self._unschedulable_reason(seq) is not None:
                 examined += 1
                 continue
@@ -2234,10 +2240,26 @@ class Scheduler:
         # before EngineCore drains `_rejected` via take_rejected(), and
         # llm.generate() blocks forever.
         return (
-            not self.waiting
+            (
+                not self.waiting
+                or (self.admission_closed and all(map(self._held_back, self.waiting)))
+            )
             and not self.running
             and not self._rejected
             and not self.deferred_free_blocks
+        )
+
+    def _held_back(self, seq: Sequence) -> bool:
+        """Whether ``seq`` waits for the drain to end (``admission_closed``): it has
+        produced no token (an aborted one is reclaimed as always). A remote-KV receive in
+        flight is not held back: it is already admitted (its blocks are allocated and the
+        transfer writes into them), so the drain lets it land; once it has landed it is
+        held back like the rest and starts after the drain."""
+        return (
+            self.admission_closed
+            and seq.status != SequenceStatus.ABORTED
+            and seq.num_tokens == seq.num_prompt_tokens
+            and not self._still_loading(seq)
         )
 
     def has_running_decode(self) -> bool:
@@ -2277,7 +2299,9 @@ class Scheduler:
                 del blocked_since[sid]
         if self.running or self._rejected:
             return True
-        if not self.waiting:
+        if not self.waiting or (
+            self.admission_closed and all(map(self._held_back, self.waiting))
+        ):
             return False
         conn = self.kv_connector
         if conn is not None:
@@ -2292,6 +2316,8 @@ class Scheduler:
         # Phase 2's order: rejection first, then the load, the P/D admission
         # gate and the lookup.
         for seq in self.waiting:
+            if self._held_back(seq):
+                continue
             if seq.status == SequenceStatus.ABORTED:
                 return True  # reclaimed by a pass
             if self._unschedulable_reason(seq) is not None:
@@ -2930,7 +2956,12 @@ class Scheduler:
                 if self.cost_balance and prefillable
                 else 0.0
             )
-            waiting_requests = len(self.waiting) + self._partial_prefill_count
+            admittable_waiting = (
+                sum(not self._held_back(seq) for seq in self.waiting)
+                if self.admission_closed
+                else len(self.waiting)
+            )
+            waiting_requests = admittable_waiting + self._partial_prefill_count
             free_slots = max(0, self.max_num_seqs - len(self.running))
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
@@ -2959,7 +2990,7 @@ class Scheduler:
                 # prefill_admit_policy adaptive: what a FIRE could add to the
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
-                + min(len(self.waiting), free_slots),
+                + min(admittable_waiting, free_slots),
                 # the partials in waiting_requests: the backlog flag counts
                 # only the fresh requests beyond them
                 partial_requests=self._partial_prefill_count,
@@ -3069,6 +3100,11 @@ class Scheduler:
             # `deallocate` is a no-op for a seq that really held nothing.
             if seq.status == SequenceStatus.ABORTED:
                 self._finish_rejected_waiting(seq)
+                continue
+
+            if self._held_back(seq):
+                prefix_waiters.append(seq)  # keeps its place, bounds nothing
+                early_waiting += 1
                 continue
 
             # Drop seqs the static-capacity check at submit-time flagged as
@@ -5134,7 +5170,11 @@ class Scheduler:
         A request that fails one for good is remembered (`settled`) so the next
         ticks do not look at it again.
         """
-        if seq.status != SequenceStatus.WAITING or seq.id in state.settled:
+        if (
+            seq.status != SequenceStatus.WAITING
+            or seq.id in state.settled
+            or self._held_back(seq)
+        ):
             return False
         retry = state.retry_at.get(seq.id)
         if retry is not None and state.tick < retry:
@@ -5513,6 +5553,9 @@ class Scheduler:
                 or not seq.block_table
                 or seq.id in self._inflight_token_block
                 or not self._is_preemptable(seq)
+                # a drain holds a landed remote-KV receive: do not resolve or
+                # start it here (a settled offload owner only frees its blocks)
+                or (received and self._held_back(seq))
             ):
                 continue
             index = self.waiting.index(seq)
@@ -7109,6 +7152,9 @@ class PrefillScheduler:
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        # Drain is refused on P/D, so this stays False; defined here so
+        # `EngineUtilityHandler._drain_refusal` can read it on any scheduler.
+        self.admission_closed: bool = False
         # spec decode not used on prefill side
         self.use_spec = False
         self.mtp_k = 0
