@@ -20,6 +20,7 @@ from atomrl.mori_pull.derive.source_map import (
 )
 from mori.pull.plan.plan import plan_rounds
 from mori.pull.torch.apply import apply_plan
+from mori.pull.torch.views import apply_view
 
 D = GPTDims(
     num_layers=2, hidden=8, num_heads=4, num_kv_groups=2, head_dim=2, ffn=6, vocab=40
@@ -201,6 +202,56 @@ def test_group_members_are_checked_in_full(deviate):
     _, classes = capture(index, run, compare=("loader", "final"), log=lambda s: None)
     assert classes[names[0]] == "view"
     assert classes[names[1]] == ("changed" if deviate else "view")
+
+
+def _mla_split(w: torch.Tensor, heads: int = 2, nope: int = 2, v: int = 2):
+    """vLLM MLA's post-processing: ``W_UK_T [N,P,L]``, ``W_UV [N,L,V]`` as views of
+    ``kv_b_proj [N*(P+V), L]`` (here a down_proj stands in for it)."""
+    wt = w.T.view(w.shape[1], heads, nope + v)
+    uk, uv = wt.split([nope, v], dim=-1)
+    return uk.permute(1, 2, 0), uv.transpose(0, 1)
+
+
+@pytest.mark.parametrize("deviate", [False, True])
+def test_views_of_another_parameter(deviate):
+    """Parameters post-processing creates from another one (MLA's W_UK_T/W_UV) are
+    views of that parameter's loader stage, each layer of its own layer's source."""
+    index = _index(5000)
+    down = [f"model.layers.{i}.mlp.down_proj.weight" for i in range(D.num_layers)]
+    uk = [f"model.layers.{i}.self_attn.attn.W_UK_T" for i in range(D.num_layers)]
+    uv = [f"model.layers.{i}.self_attn.attn.W_UV" for i in range(D.num_layers)]
+    scaled = "model.layers.0.self_attn.attn.W_scaled"
+
+    def post(loader):
+        final = dict(loader)
+        for i in range(D.num_layers):
+            final[uk[i]], final[uv[i]] = _mla_split(loader[down[i]])
+        if deviate:  # swap two elements of layer 1's W_UV: still all valid ids
+            f = final[uv[1]].contiguous().view(-1)
+            f[-1], f[-2] = f[-2].clone(), f[-1].clone()
+            final[uv[1]] = f.view(final[uv[1]].shape)
+        final[scaled] = loader[down[0]] * 0.5
+        return final
+
+    def run(k):
+        loader = _rollout(index.id_state(k))
+        return {"loader": loader, "final": post(loader)}
+
+    maps, classes = capture(index, run, compare=("loader", "final"), log=lambda s: None)
+    views = maps["loader"].meta["views"]
+    assert classes[scaled] == "computed" and scaled not in views
+    for i in range(D.num_layers):
+        assert views[uk[i]]["src"] == down[i]
+        assert classes[uk[i]] == "view"
+    assert classes[uv[1]] == ("changed" if deviate else "view")
+
+    torch.manual_seed(0)
+    hf = {t.name: torch.randn(t.shape).to(torch.bfloat16) for t in index.tensors}
+    real = _rollout(hf)
+    want = post(real)
+    for n, view in views.items():
+        got = apply_view(view, real[view["src"]].reshape(-1))
+        assert torch.equal(got.view(want[n].shape), want[n]), n
 
 
 @pytest.mark.parametrize("tp_rank", [0, 1])

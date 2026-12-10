@@ -46,6 +46,7 @@ __all__ = [
     "capture",
     "checkpoint_map",
     "factor_view",
+    "gather_of",
     "merge_rectangles",
     "mori_source_tensors",
     "permutation_of",
@@ -561,6 +562,25 @@ def permutation_of(loader: torch.Tensor, final: torch.Tensor) -> torch.Tensor | 
     return order[pos]
 
 
+def gather_of(source: torch.Tensor, final: torch.Tensor) -> torch.Tensor | None:
+    """``idx`` with ``final[i] == source[idx[i]]``, or None if ``final`` is not a
+    selection of distinct ``source`` elements (unwritten or repeated ids, ids
+    ``source`` lacks, or ids ``source`` holds twice)."""
+    if final.numel() == 0 or bool((final < 0).any()):
+        return None
+    order = torch.argsort(source)
+    ss = source[order]
+    held = ss[ss >= 0]
+    if bool((held[1:] == held[:-1]).any()):
+        return None
+    pos = torch.searchsorted(ss, final).clamp_(max=ss.numel() - 1)
+    if not torch.equal(ss[pos], final):
+        return None
+    if torch.unique(pos).numel() != pos.numel():
+        return None
+    return order[pos]
+
+
 def factor_view(perm: torch.Tensor) -> dict | None:
     """``perm`` as one strided view of ``arange``: ``{"sizes", "strides", "offset"}`` with
     ``arange(n).as_strided(sizes, strides, offset).reshape(-1) == perm``, or None.
@@ -642,7 +662,11 @@ class _ParamDecoder:
                 view[k::8] = fill
         return ids, written
 
-    def finish(self, passes: list[int | None], bits: int) -> ParamMap:
+    def finish(
+        self, passes: list[int | None], bits: int, keep: bool = False
+    ) -> ParamMap:
+        """The map from the recorded passes; ``keep`` holds the passes for later checks
+        (``clear`` drops them)."""
         m = self.map
         if m.valid and self.obs:
             ids, written = self.assemble(passes)
@@ -656,8 +680,12 @@ class _ParamDecoder:
                 s = runs.ckpt_strides
                 runs.ckpt_strides = torch.where(s >= half, s - (1 << bits), s)
                 m.runs = merge_rectangles(runs)
-        self.obs.clear()
+        if not keep:
+            self.obs.clear()
         return m
+
+    def clear(self) -> None:
+        self.obs.clear()
 
 
 _ROUND_TRIP = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
@@ -780,6 +808,10 @@ class _Views:
     each group keeps its final bytes in full, so its permutation can be derived and
     factored into a view; the rest keep theirs run-length coded (``_pack``, never larger
     than raw), so every element is checked to move the same way, with no sampling.
+
+    A parameter post-processing creates (no loader stage of its own, e.g. vLLM MLA's
+    ``W_UK_T`` from ``kv_b_proj``) is a view of the loader parameter holding its ids,
+    which the view names as ``src`` (``resolve_from_others``).
     """
 
     def __init__(self) -> None:
@@ -837,6 +869,76 @@ class _Views:
                     log(f"{m}: does not move like {rep}")
         return views
 
+    def _orphans(self, decs: Mapping[str, _ParamDecoder]) -> list[list[str]]:
+        """Groups of parameters with no loader stage under their own name."""
+        return [g for g in self.groups.values() if g[0] not in decs]
+
+    def has_orphans(self, decs: Mapping[str, _ParamDecoder]) -> bool:
+        return bool(self._orphans(decs))
+
+    def resolve_from_others(
+        self,
+        decs: Mapping[str, _ParamDecoder],
+        maps: Mapping[str, ParamMap],
+        classes: Mapping[str, str],
+        passes: list[int | None],
+        log: Callable[[str], None],
+    ) -> dict[str, dict]:
+        """``{param: view}`` with ``view["src"]`` for every parameter without a loader
+        stage whose final stage is one strided view of another parameter's loader stage.
+
+        The source must be ``identity`` (its final stage is its loader stage), so the
+        view applies to the live tensor. ``decs`` must still hold their passes and
+        ``maps`` are their finished maps, for looking up which parameter holds an id.
+        """
+        orphans = self._orphans(decs)
+        if not orphans:
+            return {}
+        names = [
+            n
+            for n, p in maps.items()
+            if p.valid and classes.get(n, "identity") == "identity" and n in decs
+        ]
+        lo, hi, owner = [torch.zeros(0, dtype=torch.int64)] * 3
+        for j, n in enumerate(names):
+            a, b = _intervals(maps[n])
+            lo, hi = torch.cat([lo, a]), torch.cat([hi, b])
+            owner = torch.cat([owner, torch.full_like(a, j)])
+
+        def holders(i: int) -> list[str]:
+            hit = owner[(lo <= i) & (i < hi)].unique().tolist()
+            return sorted(names[j] for j in hit)
+
+        views: dict[str, dict] = {}
+        for group in orphans:
+            rep = group[0]
+            members = [m for m in group if classes.get(m) == "changed"]
+            if not members or members[0] != rep:
+                continue
+            fin = self.final.pop(rep)
+            ids = _final_ids(rep, fin, passes)
+            view = None
+            for src in holders(int(ids[0])) if ids is not None else ():
+                idx = gather_of(maps[src].ids(), ids)
+                view = factor_view(idx) if idx is not None else None
+                if view is not None:
+                    view["src"] = src
+                    break
+            if view is None:
+                log(f"{rep}: no loader parameter holds it as one strided view")
+                continue
+            views[rep] = view
+            for m in members[1:]:
+                fm = self.final.pop(m, {})
+                first = _first_id(fm, passes)
+                for src in holders(first) if first is not None else ():
+                    if self._check(decs[src], fm, view, passes):
+                        views[m] = {**view, "src": src}
+                        break
+                else:
+                    log(f"{m}: does not move like {rep}")
+        return views
+
     @staticmethod
     def _final_numel(final: dict) -> int | None:
         for v in final.values():
@@ -861,6 +963,33 @@ class _Views:
             if not torch.equal(apply_view(view, loader), want):
                 return False
         return True
+
+
+def _final_ids(
+    name: str, final: Mapping[int | None, torch.Tensor], passes: list[int | None]
+) -> torch.Tensor | None:
+    """Ids from one parameter's full final bytes on every pass, or None if a pass is
+    missing or an element is unwritten."""
+    if any(k not in final for k in passes):
+        return None
+    dec = _ParamDecoder(name, (final[None].numel(),), "uint8", 0)
+    for k in passes:
+        dec.record(k, final[k])
+    ids, written = dec.assemble(passes)
+    return ids if written is None else None
+
+
+def _first_id(
+    final: Mapping[int | None, _Packed], passes: list[int | None]
+) -> int | None:
+    """The id of a parameter's first element from its packed final bytes, or None if
+    a pass is missing or the element is unwritten."""
+    if any(k not in final for k in passes) or not final[None].n:
+        return None
+    at = torch.zeros(1, dtype=torch.int64)
+    if int(final[None].at(at)[0]) != 1:
+        return None
+    return sum(int(final[k].at(at)[0]) << (8 * k) for k in passes if k is not None)
 
 
 def capture(
@@ -890,7 +1019,8 @@ def capture(
     Returns:
         ``({stage: SourceMap}, {param: class})``, class one of ``identity``
         (b equals a), ``view`` (b is a moved by one strided view, stored
-        in ``maps[a].meta["views"][param]``; see ``apply_view``),
+        in ``maps[a].meta["views"][param]``; see ``apply_view``; a parameter
+        stage a lacks is a view of the one its ``src`` names),
         ``changed`` (b holds valid ids but differs some other way) or
         ``computed`` (b's values are not ids).
     """
@@ -945,18 +1075,21 @@ def capture(
         del readback
         log(f"pass {'ones' if k is None else k}: {time.time() - t0:.1f}s")
     views: dict[str, dict] = {}
-    if compare is not None and compare[0] in decoders:
+    resolving = compare is not None and compare[0] in decoders
+    if resolving:
         t0 = time.time()
         views = moved.resolve(decoders[compare[0]], classes, passes, log)
-        del moved
         for name in views:
             classes[name] = "view"
         log(f"views: {len(views)} in {time.time() - t0:.1f}s")
+    # Views from other parameters look ids up in finished maps and check against the
+    # recorded passes, so those stay until then.
+    keep = resolving and moved.has_orphans(decoders[compare[0]])
     bits = 8 * index.passes
     maps = {}
     for stage, decs in decoders.items():
         t0 = time.time()
-        params = {n: d.finish(passes, bits) for n, d in decs.items()}
+        params = {n: d.finish(passes, bits, keep=keep) for n, d in decs.items()}
         meta = {
             "checkpoint": index.fingerprint(),
             "elements": index.total,
@@ -967,4 +1100,17 @@ def capture(
             meta["views"] = views
         maps[stage] = SourceMap(params, meta)
         log(f"{stage} finish: {time.time() - t0:.1f}s")
+    if keep:
+        t0 = time.time()
+        a = compare[0]
+        derived = moved.resolve_from_others(
+            decoders[a], maps[a].params, classes, passes, log
+        )
+        for name in derived:
+            classes[name] = "view"
+        views.update(derived)
+        for decs in decoders.values():
+            for d in decs.values():
+                d.clear()
+        log(f"views from other parameters: {len(derived)} in {time.time() - t0:.1f}s")
     return maps, classes

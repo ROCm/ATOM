@@ -48,6 +48,21 @@ def verify_plan(plan, src: dict, ranks, single: dict | None, world: int) -> dict
                 res["mismatch"].append((d, n))
             if written.get(n, 0) != ref[n].numel() * ref[n].element_size():
                 res["coverage_short"].append((d, n, written.get(n, 0)))
+        derived = [
+            (n, v)
+            for n, v in plan.meta["views"].items()
+            if v.get("src") in got and n in ref
+        ]
+        for n, view in derived:
+            res["params"] += 1
+            res["views"] += 1
+            filled = apply_view(view, got[view["src"]].reshape(-1))
+            if torch.equal(filled.view(ref[n].shape), ref[n]):
+                res["views_equal"] += 1
+                res["equal"] += 1
+            else:
+                res["mismatch"].append((d, n))
+        mine += [n for n, _ in derived]
         res["not_planned"] = sorted(set(res["not_planned"]) | (set(ref) - set(mine)))
         del got, ref
     not_synced = set(plan.meta.get("not_synced") or ())

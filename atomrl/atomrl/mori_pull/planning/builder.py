@@ -230,10 +230,11 @@ def build_plan(
         else:
             classes = g["classes"]
             views = g["map"].meta.get("views", {})
+            params = g["map"].params
             synced = sorted(
                 n
                 for n, c in classes.items()
-                if c in ("identity", "view") and g["map"].params[n].valid
+                if c in ("identity", "view") and n in params and params[n].valid
             )
             copies = correspond(tmap, g["map"], synced)
         _require_full_coverage(copies.report, g["ranks"])
@@ -253,10 +254,18 @@ def build_plan(
         plan.meta["src_local_names"] = {
             n: tmeta["local_names"][n] for n in plan.src_names
         }
-        plan.meta["views"] = {
-            n: views[n] for n in synced if classes[n] == "view"
+        # Views of another parameter are not read: the engine fills them from their
+        # ``src`` once it is synced (often they alias it and need nothing).
+        derived = {
+            n: v
+            for n, v in views.items()
+            if "src" in v and v["src"] in synced and classes.get(v["src"]) == "identity"
         }
-        plan.meta["not_synced"] = sorted(set(classes) - set(synced))
+        plan.meta["views"] = {
+            **{n: views[n] for n in synced if classes[n] == "view"},
+            **derived,
+        }
+        plan.meta["not_synced"] = sorted(set(classes) - set(synced) - set(derived))
         plans.append((plan, copies))
         _log(f"plan group ranks {g['ranks']}: {copies.report['copies']} copies", t0)
 
