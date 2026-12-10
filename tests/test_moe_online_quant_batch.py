@@ -666,3 +666,47 @@ def test_batched_w2_global_scale_keeps_finite_peak_next_to_nan(monkeypatch):
         q[:, :inter].reshape_as(layer.w2_weight).view(torch.uint8),
     )
     assert torch.equal(layer.w2_weight_scale, s.reshape_as(layer.w2_weight_scale))
+
+
+@pytest.mark.parametrize("local_cus,peer_cus", [(80, 80), (80, 304), (304, 80)])
+def test_w2_scale_collective_agrees_with_peer(monkeypatch, local_cus, peer_cus):
+    class Group:
+        cpu_group = object()
+        device = torch.device("cuda:0")
+
+    group = Group()
+    props = SimpleNamespace(gcnArchName="gfx942", multi_processor_count=local_cus)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    votes = []
+
+    def reduce(tensor, op, group):
+        assert group is Group.cpu_group and op == torch.distributed.ReduceOp.MIN
+        votes.append(tensor.item())
+        tensor.fill_(min(votes[-1], int(peer_cus == 80)))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    for _ in range(2):
+        assert moe_mod._all_tp_ranks_mi308x(group) == (local_cus == peer_cus == 80)
+    assert votes == [int(local_cus == 80)]
+
+
+def test_bounded_mxfp4_decode_matches_eager_across_experts(monkeypatch):
+    generator = torch.Generator().manual_seed(4415)
+    packed = torch.randint(256, (2, 7, 64), dtype=torch.uint8, generator=generator)
+    scales = torch.randint(256, (2, 7, 4), dtype=torch.uint8, generator=generator)
+    scales[1, 2, 0] = 255
+    source = packed.view(dtypes.fp4x2)
+    reference = dequant_moe_weight_online(
+        source, scales, QuantType.per_1x32, dtypes.fp4x2
+    )
+    calls = []
+
+    def decode(weight, *args):
+        calls.append(weight.numel())
+        return dequant_weight_online(weight, *args)
+
+    monkeypatch.setattr(moe_mod, "_MXFP4_DECODE_CHUNK_BYTES", 3 * 64)
+    monkeypatch.setattr(moe_mod, "dequant_weight_online", decode)
+    actual = moe_mod._dequant_mxfp4_bounded(source, scales)
+    assert calls == [192, 192, 192, 192, 128]
+    assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))

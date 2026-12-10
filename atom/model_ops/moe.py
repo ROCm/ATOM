@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from functools import cache, lru_cache
+from weakref import WeakKeyDictionary
 
 import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
@@ -129,6 +130,47 @@ logger = logging.getLogger("atom")
 # Eight BF16 elements fill a 16-byte vector. Appending one such vector
 # preserves the quantizer's aligned row stride and carries the global maximum.
 _W2_MAX_PAD_COLS = 8
+
+
+# The eager MXFP4 decoder builds two int64 nibble indices per packed byte.
+_MXFP4_DECODE_CHUNK_BYTES = 1 << 20
+_TP_MI308X = WeakKeyDictionary()
+
+
+def _all_tp_ranks_mi308x(tp_group) -> bool:
+    if tp_group not in _TP_MI308X:
+        props = torch.cuda.get_device_properties(tp_group.device)
+        supported = (
+            getattr(props, "gcnArchName", "").split(":")[0] == "gfx942"
+            and props.multi_processor_count == 80
+        )
+        # Choose the collective once for the lifetime of this TP group.
+        vote = torch.tensor(int(supported), device="cpu", dtype=torch.int32)
+        torch.distributed.all_reduce(
+            vote, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
+        )
+        _TP_MI308X[tp_group] = bool(vote.item())
+    return _TP_MI308X[tp_group]
+
+
+def _dequant_mxfp4_bounded(source, scale):
+    cols = source.shape[-1]
+    rows_per_chunk = max(1, _MXFP4_DECODE_CHUNK_BYTES // cols)
+    source = source.reshape(-1, cols)
+    scale = scale.reshape(source.shape[0], -1)
+    decoded = torch.empty(
+        (source.shape[0], 2 * cols),
+        device=source.device,
+        dtype=torch.get_default_dtype(),
+    )
+    for start in range(0, source.shape[0], rows_per_chunk):
+        rows = slice(start, start + rows_per_chunk)
+        decoded[rows].copy_(
+            dequant_weight_online(
+                source[rows], scale[rows], QuantType.per_1x32, dtypes.fp4x2
+            )
+        )
+    return decoded
 
 
 def _fp8_weight_block_shape(quant_type: QuantType) -> tuple[int, int]:
@@ -4316,12 +4358,19 @@ class FusedMoE(torch.nn.Module):
         def _quantize(source, scale, trim, scale_group=None):
             count, rows = source.shape[:2]
             # Returned flattened over experts.
-            bf16 = dequant_moe_weight_online(
-                source,
-                scale,
-                source_quant_type,
-                source_quant_dtype,
-            )
+            if (
+                w2_scale_group is not None
+                and source_quant_type == QuantType.per_1x32
+                and source.numel() > _MXFP4_DECODE_CHUNK_BYTES
+            ):
+                bf16 = _dequant_mxfp4_bounded(source, scale)
+            else:
+                bf16 = dequant_moe_weight_online(
+                    source,
+                    scale,
+                    source_quant_type,
+                    source_quant_dtype,
+                )
             bf16 = trim(bf16.view(count, rows, -1))
             bf16 = bf16.reshape(-1, bf16.shape[-1]).contiguous()
             columns = bf16.shape[1]
@@ -4331,6 +4380,7 @@ class FusedMoE(torch.nn.Module):
                 magnitudes = bf16.abs()
                 magnitudes.nan_to_num_(nan=0.0, posinf=float("inf"))
                 maxima = magnitudes.amax(dim=1, keepdim=True)
+                del magnitudes
                 torch.distributed.all_reduce(
                     maxima, op=torch.distributed.ReduceOp.MAX, group=scale_group
                 )
@@ -4693,14 +4743,9 @@ class FusedMoE(torch.nn.Module):
             and online_quant_dtype == torch.float8_e4m3fnuz
             and old_w2_data.is_cuda
             and self.intermediate_size_per_partition % _W2_MAX_PAD_COLS == 0
+            and _all_tp_ranks_mi308x(tp_group)
         ):
-            # Only the 80-CU MI308X has been validated for this reduction.
-            props = torch.cuda.get_device_properties(old_w2_data.device)
-            if (
-                props.gcnArchName.split(":")[0] == "gfx942"
-                and props.multi_processor_count == 80
-            ):
-                w2_scale_group = tp_group.device_group
+            w2_scale_group = tp_group.device_group
         if (
             not source_is_nvfp4
             and row_local_target
