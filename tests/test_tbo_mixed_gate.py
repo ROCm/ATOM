@@ -118,11 +118,19 @@ def test_runner_sizes_supported_mixed_and_pcp_collectives(
         assert (ub0, ub1) == (0, 0)  # PCP cuts request groups after voting.
 
 
-@pytest.mark.parametrize("fixed_buffer", [False, True])
-def test_installed_aux_tap_uses_each_live_context(monkeypatch, fixed_buffer):
+@pytest.mark.parametrize(
+    "fixed_buffer,compiling", [(False, False), (True, False), (True, True)]
+)
+def test_installed_aux_tap_uses_each_live_context(monkeypatch, fixed_buffer, compiling):
     with atom_without_aiter() as load:
         drafter = load("atom.spec_decode.drafter")
         fc = load("atom.utils.forward_context")
+        aux = load("atom.spec_decode.aux_capture")
+        from unittest.mock import Mock
+
+        opaque = Mock(wraps=aux.capture_aux)
+        monkeypatch.setattr(aux, "capture_aux", opaque)
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
         target = torch.nn.Module()
         target.layers = torch.nn.ModuleList([torch.nn.Identity()])
         buffer = torch.full((6, 2), -1.0)
@@ -167,5 +175,6 @@ def test_installed_aux_tap_uses_each_live_context(monkeypatch, fixed_buffer):
         set_context(draft=True)
         target.layers[0](torch.full((2, 2), 99.0))
         assert buffer[:, 0].tolist() == [1, 1, 3, 2, 2, 3]
+        assert opaque.call_count == (4 if fixed_buffer and compiling else 0)
         if not fixed_buffer:
             assert len(calls) == 3 and calls[0] is first
