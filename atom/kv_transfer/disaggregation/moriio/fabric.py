@@ -162,8 +162,11 @@ def build_page_batch(
     request, read into local blocks or written into remote ones, with adjacent
     segments contiguous on both ends merged.
 
-    A ``slot`` region moves its one unit from ``local_slot`` to ``remote_slot``
-    (or back for a read); ``_Region.offset`` refuses ``-1``.
+    Block runs are coalesced once and broadcast across forward PAGE regions in
+    NumPy so per-request host work stays O(regions + blocks) rather than a
+    Python O(regions * blocks) loop. A ``slot`` region moves its one unit from
+    ``local_slot`` to ``remote_slot`` (or back for a read); ``_Region.offset``
+    refuses ``-1``.
     """
     written = remote_block_ids if into_remote else local_block_ids
     repeated = repeated_blocks(written)
@@ -173,24 +176,105 @@ def build_page_batch(
             f"appear more than once among the {len(written)} a fabric batch "
             "writes; its copies run concurrently, so they must not overlap"
         )
-    local_offs: list[int] = []
-    remote_offs: list[int] = []
-    sizes: list[int] = []
+    n = min(len(local_block_ids), len(remote_block_ids))
+    if n:
+        lb_arr = np.asarray(local_block_ids[:n], dtype=np.int64)
+        rb_arr = np.asarray(remote_block_ids[:n], dtype=np.int64)
+        lb_min, lb_max = int(lb_arr.min()), int(lb_arr.max())
+        rb_min, rb_max = int(rb_arr.min()), int(rb_arr.max())
+        run_lb, run_rb, run_len = coalesce_contiguous(
+            lb_arr, rb_arr, np.ones(n, dtype=np.int64)
+        )
+    else:
+        run_lb = run_rb = run_len = np.empty(0, dtype=np.int64)
+
+    l_parts: list[np.ndarray] = []
+    r_parts: list[np.ndarray] = []
+    s_parts: list[np.ndarray] = []
+    p_lbase: list[int] = []
+    p_rbase: list[int] = []
+    p_unit: list[int] = []
+    s_l: list[int] = []
+    s_r: list[int] = []
+    s_u: list[int] = []
+
+    def flush_pages() -> None:
+        if not p_unit:
+            return
+        if run_len.size:
+            units = np.asarray(p_unit, dtype=np.int64)[:, None]
+            l_parts.append(
+                (np.asarray(p_lbase, dtype=np.int64)[:, None] + units * run_lb).reshape(
+                    -1
+                )
+            )
+            r_parts.append(
+                (np.asarray(p_rbase, dtype=np.int64)[:, None] + units * run_rb).reshape(
+                    -1
+                )
+            )
+            s_parts.append((units * run_len).reshape(-1))
+        p_lbase.clear()
+        p_rbase.clear()
+        p_unit.clear()
+
+    def flush_slots() -> None:
+        if not s_u:
+            return
+        l_parts.append(np.asarray(s_l, dtype=np.int64))
+        r_parts.append(np.asarray(s_r, dtype=np.int64))
+        s_parts.append(np.asarray(s_u, dtype=np.int64))
+        s_l.clear()
+        s_r.clear()
+        s_u.clear()
+
     for local, peer, l_base, r_base in zip(
         local_regions, remote_regions, local_offsets, remote_offsets, strict=True
     ):
-        pairs = (
-            [(local_slot, remote_slot)]
-            if local.kind == "slot"
-            else zip(local_block_ids, remote_block_ids)
-        )
-        for lb, rb in pairs:
-            local_offs.append(l_base + local.offset(lb))
-            remote_offs.append(r_base + peer.offset(rb))
-            sizes.append(local.unit)
+        if local.kind == "slot":
+            flush_pages()
+            s_l.append(l_base + local.offset(local_slot))
+            s_r.append(r_base + peer.offset(remote_slot))
+            s_u.append(local.unit)
+            continue
+        flush_slots()
+        if local.reverse or peer.reverse:
+            flush_pages()
+            if n:
+                l_parts.append(
+                    np.asarray(
+                        [l_base + local.offset(b) for b in local_block_ids[:n]],
+                        dtype=np.int64,
+                    )
+                )
+                r_parts.append(
+                    np.asarray(
+                        [r_base + peer.offset(b) for b in remote_block_ids[:n]],
+                        dtype=np.int64,
+                    )
+                )
+                s_parts.append(np.full(n, local.unit, dtype=np.int64))
+            continue
+        if n:
+            local_limit = local.total // local.unit
+            if lb_min < 0 or lb_max >= local_limit:
+                bad = next(b for b in local_block_ids[:n] if not 0 <= b < local_limit)
+                local.offset(bad)
+            peer_limit = peer.total // peer.unit
+            if rb_min < 0 or rb_max >= peer_limit:
+                bad = next(b for b in remote_block_ids[:n] if not 0 <= b < peer_limit)
+                peer.offset(bad)
+        p_lbase.append(l_base)
+        p_rbase.append(r_base)
+        p_unit.append(local.unit)
+    flush_pages()
+    flush_slots()
+
+    if not l_parts:
+        return [], [], []
     merged = coalesce_contiguous(
-        np.asarray(local_offs, dtype=np.int64),
-        np.asarray(remote_offs, dtype=np.int64),
-        np.asarray(sizes, dtype=np.int64),
+        l_parts[0] if len(l_parts) == 1 else np.concatenate(l_parts),
+        r_parts[0] if len(r_parts) == 1 else np.concatenate(r_parts),
+        s_parts[0] if len(s_parts) == 1 else np.concatenate(s_parts),
     )
     return tuple(a.tolist() for a in merged)

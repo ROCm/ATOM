@@ -445,6 +445,61 @@ class FabricBatchAndSlotTest(unittest.TestCase):
                 remote_slot=3,
             )
 
+    def test_vectorized_page_batch_matches_scalar_reference(self):
+        """Multi-region PAGE + SLOT batch with contiguous runs, gaps, and empty
+        blocks matches an elementwise reference bit for bit."""
+        conn, remote_regions, remote_offsets = self.make_conn(
+            producer=True, with_slot=True
+        )
+        # Add an adjacent PAGE region whose boundary touches page.0.k on both
+        # ends when block 7 -> block 0 is copied, plus a second SLOT region.
+        conn._page_regions.append(
+            _Region("slot.1.cursor", "slot", 0, 128, 32, False, 128)
+        )
+        conn._page_offsets.append(2400)
+        remote_regions = list(conn._page_regions)
+        remote_offsets = remote_offsets + [9400]
+
+        for lb_ids, rb_ids in (
+            ([2, 3, 4, 7, 0, 1], [5, 6, 7, 0, 2, 3]),
+            ([], []),
+        ):
+            got = conn._page_batch(
+                lb_ids,
+                rb_ids,
+                remote_regions,
+                remote_offsets,
+                into_remote=True,
+                local_slot=2,
+                remote_slot=1,
+            )
+            # Scalar reference
+            raw_l, raw_r, raw_s = [], [], []
+            for local, peer, l_base, r_base in zip(
+                conn._page_regions,
+                remote_regions,
+                conn._page_offsets,
+                remote_offsets,
+                strict=True,
+            ):
+                pairs = (
+                    [(2, 1)] if local.kind == "slot" else list(zip(lb_ids, rb_ids))
+                )
+                for lb, rb in pairs:
+                    lo = l_base + local.offset(lb)
+                    ro = r_base + peer.offset(rb)
+                    if (
+                        raw_l
+                        and lo == raw_l[-1] + raw_s[-1]
+                        and ro == raw_r[-1] + raw_s[-1]
+                    ):
+                        raw_s[-1] += local.unit
+                    else:
+                        raw_l.append(lo)
+                        raw_r.append(ro)
+                        raw_s.append(local.unit)
+            self.assertEqual(got, (raw_l, raw_r, raw_s))
+
 
 class ConnectorWiringTest(unittest.TestCase):
     @classmethod
