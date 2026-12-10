@@ -1,7 +1,22 @@
-# Quick start
+# Quick Start
 
-This guide runs GRPO in BF16 and FP8 regimes, then shows SDDD draft
-distillation and multi-node SLURM launch.
+This guide starts with the one-command examples in the release image, then runs GRPO in BF16 and FP8 regimes from the repository configs, and shows SDDD draft distillation and multi-node SLURM launch.
+
+## Run a validated example
+
+The fastest way to a known-good run is the release image and `run.sh`, which prepares the model and data, runs the example, and judges it against its recorded reference:
+
+```bash
+cd ATOM/atomrl
+docker pull rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119
+export DATA_ROOT=/path/to/data
+bash examples/run.sh list                          # every example, its hardware and status
+bash examples/run.sh prepare quickstart-grpo-qwen3-0.6b
+bash examples/run.sh quickstart-grpo-qwen3-0.6b    # GRPO on Qwen3-0.6B, one GPU
+bash examples/run.sh 1                             # DAPO on Qwen3-8B, 8 GPUs
+```
+
+See {doc}`/examples/catalog` for the full list and the regression suite.
 
 ## Run GRPO (BF16 baseline)
 
@@ -88,7 +103,7 @@ Adapt `scripts/ray.sub` to your site’s partition, account, and module loads. R
 
 ## Where to go next
 
-- RL walkthroughs: {doc}`/examples/grpo_training`, {doc}`/examples/fp8_training`
+- RL walkthroughs: {doc}`/examples/grpo_training`, {doc}`/examples/dapo_training`, {doc}`/examples/fp8_training`, {doc}`/examples/flowgrpo_training`
 - SDDD walkthroughs: {doc}`/examples/sddd_training`, {doc}`/advance/sddd`
 - Systems topics: {doc}`/advance/distributed`, {doc}`/advance/algorithms`, {doc}`/architecture`
 - Python APIs: {doc}`/api/config`, {doc}`/api/protocol`, {doc}`/api/algorithms`

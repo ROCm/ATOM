@@ -1,6 +1,8 @@
 # Algorithms
 
-AtomRL supports two categories of post-training algorithms: **RL algorithms** (GRPO, DAPO, PPO) for reinforcement learning from human feedback and reward models, and **SDDD** (Speculative Decoding Draft Distillation) for training speculative decoding draft models.
+AtomRL supports two categories of post-training algorithms: **RL algorithms** (GRPO, DAPO, PPO, and FlowGRPO for diffusion models) that optimize a policy against rewards, and **SDDD** (Speculative Decoding Draft Distillation) for training speculative decoding draft models.
+
+FlowGRPO runs through verl-omni rather than AtomRL's own trainers; see {doc}`/examples/flowgrpo_training`.
 
 ## RL Algorithms
 
@@ -17,7 +19,7 @@ Configuration lives in `AlgorithmConfig.grpo` (see {doc}`/api/config`). Tensor r
 
 ## DAPO
 
-Decoupled Advantage Policy Optimization (DAPO-style) keeps group-relative advantages but adds training stabilizers:
+DAPO (Decoupled Clip and Dynamic sAmpling Policy Optimization) keeps group-relative advantages but adds training stabilizers:
 
 - **Asymmetric clip** — ratios clamp to `[clip_ratio_low, clip_ratio_high]` via `asymmetric_clip_loss`.
 - **Dynamic sampling** — when `dynamic_sampling=true`, entire groups with near-zero reward variance are masked out (`dapo_sample_mask`).
