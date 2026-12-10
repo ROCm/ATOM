@@ -304,6 +304,7 @@ Key entry points:
 | Serving & benchmarking | `docs/serving_benchmarking_guide.md` |
 | Configuration | `docs/configuration_guide.md` |
 | Distributed | `docs/distributed_guide.md` |
+| EPLB (expert placement policies) | `docs/eplb_guide.md` |
 | Dynamic chunked pipeline parallel | `docs/dynamic_chunking_guide.md` |
 | Metrics & observability | `docs/metrics_guide.md` |
 | Weight cache (`ATOM_PRELOAD`, `/model_weight/*`) | `docs/weight_cache.md` |

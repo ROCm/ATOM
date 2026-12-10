@@ -103,6 +103,9 @@ def _row_ulps(got, ref):
     return (got.float() - ref.float()).abs() / ulp
 
 
+_CACHE0 = object()  # layer 0's k_cache, the key of `_fused_ctx_rope`'s plan
+
+
 def _model(projs, writes):
     model = dspark.MiniMaxM3DSpark.__new__(dspark.MiniMaxM3DSpark)
     nn.Module.__init__(model)
@@ -111,7 +114,7 @@ def _model(projs, writes):
         attn = dspark.M3DSparkAttention.__new__(dspark.M3DSparkAttention)
         nn.Module.__init__(attn)
         attn.qkv_proj, attn.q_size, attn.kv_size = proj, NQ * HEAD, KV
-        attn.kv = SimpleNamespace(bound=True)
+        attn.kv = SimpleNamespace(bound=True, k_cache=_CACHE0)
         attn._bound_cache = lambda: "cache"
         attn._norm_rope_write = (
             lambda q, k, v, nq, pos, slots, cache, i=i: writes.append(
@@ -129,6 +132,8 @@ def _model(projs, writes):
         torch.bfloat16
     )
     model._ctx_kv = None
+    # the per-layer writes (`_fused_ctx_rope` declines)
+    model._ctx_rope = (_CACHE0, None)
     return model
 
 
@@ -214,3 +219,183 @@ def test_mxfp8_norm_layer_matches_the_bf16_norm_layer(projs, rows, first):
     assert float(_row_ulps(res, ref_res).max()) <= 1.0
     worst = float(_row_ulps(out, ref).max())
     assert worst <= 1.0, worst  # measured worst on gfx950: 0.25
+
+
+@pytest.mark.parametrize("heads", [1, 2, 4])  # KV heads per rank: TP>=4, TP2, TP1
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("rows", [8, 64, 448])
+def test_ctx_rope_cache_one_launch(rows, fp8, heads):
+    """`triton_multi_layer_kv_norm_rope_cache` (every layer in one launch)
+    writes the caches the per-layer `triton_fused_norm_rope_cache` calls
+    write, bit for bit."""
+    from atom.model_ops.triton_fused_qkv_norm_rope_cache import (
+        multi_layer_kv_write,
+        triton_fused_norm_rope_cache,
+        triton_multi_layer_kv_norm_rope_cache,
+    )
+
+    torch.manual_seed(rows + fp8 + 10 * heads)
+    L, H, D, R, P16, MAXPOS = 5, heads, 128, 64, 64, 8192
+    dt = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    X = 16 // torch.empty(0, dtype=dt).element_size()
+    kv = (torch.randn(rows, L * 2 * H * D, device="cuda") * 2).to(torch.bfloat16)
+    positions = torch.randint(0, MAXPOS, (rows,), device="cuda", dtype=torch.int64)
+    slots = torch.randperm(P16 * 16, device="cuda")[:rows].to(torch.int64)
+    slots[::7] = -1
+    inv = 1.0 / (10000 ** (torch.arange(0, R, 2, device="cuda").float() / R))
+    ang = torch.arange(MAXPOS, device="cuda").float()[:, None] * inv[None, :]
+    rot = SimpleNamespace(
+        rotary_dim=R,
+        cos_cache=ang.cos().to(torch.bfloat16)[:, None, None, :],
+        sin_cache=ang.sin().to(torch.bfloat16)[:, None, None, :],
+    )
+    norms = [
+        SimpleNamespace(
+            weight=(torch.randn(D, device="cuda") * 0.3).to(torch.bfloat16),
+            variance_epsilon=1e-6,
+        )
+        for _ in range(L)
+    ]
+
+    def pools():
+        k = torch.zeros(L, P16, H, D // X, 16, X, device="cuda", dtype=dt)
+        v = torch.zeros(L, P16, H, 16 // X, D, X, device="cuda", dtype=dt)
+        ks = torch.zeros(L, P16, H, 16, device="cuda") if fp8 else None
+        vs = torch.zeros(L, P16, H, 16, device="cuda") if fp8 else None
+        return k, v, ks, vs
+
+    def layer(p, i):
+        k, v, ks, vs = p
+        return k[i], v[i], None if ks is None else ks[i], None if vs is None else vs[i]
+
+    ref, got = pools(), pools()
+    for i in range(L):
+        kk = kv[:, 2 * i * H * D : (2 * i + 1) * H * D]
+        vv = kv[:, (2 * i + 1) * H * D : (2 * i + 2) * H * D]
+        triton_fused_norm_rope_cache(
+            kk, kk, vv, positions, q_norm=norms[i], k_norm=norms[i], rotary_emb=rot,
+            num_heads=0, num_kv_heads=H, head_dim=D, k_cache=ref[0][i], v_cache=ref[1][i],
+            k_scale=layer(ref, i)[2], v_scale=layer(ref, i)[3], slot_mapping=slots,
+            kv_cache_dtype="fp8" if fp8 else "auto",
+        )  # fmt: skip
+    kw = torch.stack([n.weight for n in norms])
+    cos2, sin2 = (c.squeeze(-2).squeeze(-2) for c in (rot.cos_cache, rot.sin_cache))
+    kvdt = "fp8" if fp8 else "auto"
+    plan = multi_layer_kv_write(
+        [layer(got, i) for i in range(L)], kw, cos2, sin2, R, 1e-6, kvdt
+    )
+    assert plan is not None
+    triton_multi_layer_kv_norm_rope_cache(kv, positions, slots, plan)
+
+    def bits(t):
+        return t.view(torch.uint8) if t.element_size() == 1 else t
+
+    for a, b in zip(ref, got):
+        if a is not None:
+            assert torch.equal(bits(a), bits(b))
+    # layers not evenly spaced (one pool, out of order): refused, nothing written
+    other = pools()
+    shuffled = [layer(other, i) for i in (0, 1, 3, 2, 4)]
+    assert multi_layer_kv_write(shuffled, kw, cos2, sin2, R, 1e-6, kvdt) is None
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_fused_ctx_rope_writes_the_per_layer_caches(fp8):
+    """`MiniMaxM3DSpark._fused_ctx_rope` (the layers-alike check, the stacked
+    k_norm weights, the cos/sin views and each layer's bound cache) writes
+    what each layer's own `_norm_rope_write` does, bit for bit; layers that
+    differ (the q_norm eps both writers normalise K with) take the per-layer
+    writes."""
+    torch.manual_seed(fp8)
+    L, Hk, D, R, P16, MAXPOS, rows = 5, 2, 128, 64, 64, 8192, 64
+    dt = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    X = 16 // torch.empty(0, dtype=dt).element_size()
+    kv = (torch.randn(rows, L * 2 * Hk * D, device="cuda") * 2).to(torch.bfloat16)
+    positions = torch.randint(0, MAXPOS, (rows,), device="cuda", dtype=torch.int64)
+    slots = torch.randperm(P16 * 16, device="cuda")[:rows].to(torch.int64)
+    slots[::7] = -1
+    inv = 1.0 / (10000 ** (torch.arange(0, R, 2, device="cuda").float() / R))
+    ang = torch.arange(MAXPOS, device="cuda").float()[:, None] * inv[None, :]
+    cos = ang.cos().to(torch.bfloat16)[:, None, None, :]
+    sin = ang.sin().to(torch.bfloat16)[:, None, None, :]
+
+    def pool():
+        k = torch.zeros(L, P16, Hk, D // X, 16, X, device="cuda", dtype=dt)
+        v = torch.zeros(L, P16, Hk, 16 // X, D, X, device="cuda", dtype=dt)
+        ks = torch.zeros(L, P16, Hk, 16, device="cuda") if fp8 else None
+        vs = torch.zeros(L, P16, Hk, 16, device="cuda") if fp8 else None
+        return k, v, ks, vs
+
+    def attns(p, q_eps=(1e-6,) * L):
+        out = []
+        for i in range(L):
+            a = SimpleNamespace(
+                num_kv_heads=Hk, head_dim=D, kv_size=Hk * D,
+                kv_cache_dtype="fp8" if fp8 else "auto",
+                q_norm=SimpleNamespace(
+                    weight=torch.ones(D, device="cuda", dtype=torch.bfloat16),
+                    variance_epsilon=q_eps[i],
+                ),
+                k_norm=SimpleNamespace(
+                    weight=(torch.randn(D, device="cuda") * 0.3).to(torch.bfloat16),
+                    variance_epsilon=1e-6,
+                ),
+                rotary_emb=SimpleNamespace(rotary_dim=R, cos_cache=cos, sin_cache=sin),
+            )  # fmt: skip
+            a.k_norm.weight = nn.Parameter(a.k_norm.weight, requires_grad=False)
+            a._bound_cache = lambda i=i: tuple(None if t is None else t[i] for t in p)
+            a.kv = SimpleNamespace(k_cache=p[0])
+            out.append(a)
+        return out
+
+    def model():
+        m = dspark.MiniMaxM3DSpark.__new__(dspark.MiniMaxM3DSpark)
+        nn.Module.__init__(m)
+        m._ctx_rope = None
+        return m
+
+    def per_layer(layers):
+        for i, a in enumerate(layers):
+            k = kv[:, 2 * i * a.kv_size : (2 * i + 1) * a.kv_size]
+            v = kv[:, (2 * i + 1) * a.kv_size : (2 * i + 2) * a.kv_size]
+            dspark.M3DSparkAttention._norm_rope_write(
+                a, k, k, v, 0, positions, slots, a._bound_cache()
+            )
+
+    def bits(t):
+        return t.view(torch.uint8) if t.element_size() == 1 else t
+
+    ref, got = pool(), pool()
+    ref_attns = attns(ref)
+    per_layer(ref_attns)
+    got_attns = attns(got)
+    for a, b in zip(got_attns, ref_attns):
+        a.k_norm.weight.data.copy_(b.k_norm.weight.data)
+    m = model()
+    assert m._fused_ctx_rope(kv, positions, slots, got_attns)
+    for a, b in zip(ref, got):
+        if a is not None:
+            assert torch.equal(bits(a), bits(b))
+
+    # the plan is kept for the pool and rebuilt when layer 0's cache changes
+    plan = m._ctx_rope
+    assert m._fused_ctx_rope(kv, positions, slots, got_attns)
+    assert m._ctx_rope is plan
+    again = pool()
+    again_attns = attns(again)
+    for a, b in zip(again_attns, ref_attns):
+        a.k_norm.weight.data.copy_(b.k_norm.weight.data)
+    assert m._fused_ctx_rope(kv, positions, slots, again_attns)
+    assert m._ctx_rope is not plan
+    for a, b in zip(ref, again):
+        if a is not None:
+            assert torch.equal(bits(a), bits(b))
+
+    # a layer with another q_norm eps: declined, nothing written
+    other = pool()
+    m = model()
+    assert not m._fused_ctx_rope(
+        kv, positions, slots, attns(other, q_eps=(1e-6,) * (L - 1) + (1e-5,))
+    )
+    assert m._ctx_rope[1] is None
+    assert not bits(other[0]).any()
