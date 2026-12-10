@@ -648,9 +648,12 @@ class KimiSparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         rows,
         prefix_rows: torch.Tensor,
+        resident: bool = False,
     ) -> torch.Tensor:
         """Scatter routed/shared partials, normalize and project local rows,
-        fold prefix/routed/shared in FP32, then cast once and gather."""
+        fold prefix/routed/shared in FP32, then cast once and gather.
+        `resident` skips the gather: only this rank's rows of the returned
+        `[T, H]` are set (`KimiDecoderLayer.holds_rows`)."""
         router_logits = self.gate(hidden_states)
         routed_input = self.routed_expert_down_proj(hidden_states)
         routed_output = self.experts(routed_input, router_logits)
@@ -660,7 +663,8 @@ class KimiSparseMoeBlock(nn.Module):
         output = prefix_rows.to(dtype=torch.float32, copy=True)
         output.add_(routed_output)
         output.add_(shared_output)
-        return rows.gather(output.to(routed_output.dtype))
+        output = output.to(routed_output.dtype)
+        return rows.place(output) if resident else rows.gather(output)
 
     @staticmethod
     def _assert_split(
@@ -2261,6 +2265,8 @@ class KimiDecoderLayer(nn.Module):
         self.post_attention_op = (
             hasattr(self, "block_sparse_moe") and self.block_sparse_moe.row_shardable
         )
+        # Set when the next residual mix is linked to this layer (`holds_rows`).
+        self.resident_ok = None
         if self.post_attention_op:
             self.self_attn.o_proj.reduce_results = False
             cc = get_current_atom_config().compilation_config
@@ -2400,6 +2406,9 @@ class KimiDecoderLayer(nn.Module):
         Sharded steps gather the normalized MoE input, then its tail gathers
         the whole residual. Both addends are real zeros so auxiliary readers
         and compiler-created clones can load them without pointer markers.
+        A step that `holds_rows` returns only this rank's rows of the residual
+        and unset addends: the linked next mix reads those rows alone and
+        nothing reads the addends.
         """
         moe = self.block_sparse_moe
         if not moe.takes_row_tail(attn_partial.shape[0]):
@@ -2414,8 +2423,88 @@ class KimiDecoderLayer(nn.Module):
             None if window is None else rows.shard(window),
             rows.scatter(attn_partial),
         )
-        residual = moe.row_sharded_moe(rows.gather(hidden_rows), rows, prefix_rows)
-        return residual, torch.zeros_like(residual), torch.zeros_like(residual)
+        resident = self.holds_rows(attn_partial.shape[0])
+        residual = moe.row_sharded_moe(
+            rows.gather(hidden_rows), rows, prefix_rows, resident=resident
+        )
+        addend = torch.empty_like if resident else torch.zeros_like
+        return residual, addend(residual), addend(residual)
+
+    def holds_rows(self, num_tokens: int) -> bool:
+        """Whether this step's row tail leaves the residual on each rank's
+        rows: the next residual mix is linked to this layer
+        (`KimiLinearModel._link_resident_rows`), takes no fused quant, nobody
+        hooks this layer's output or the next layer's input (draft taps), and
+        the row tail runs. Decided step-wide, as `takes_row_tail` is, and the
+        same on every rank (taps hook every rank). Forward hooks are taken to
+        read outputs only; a reader of a layer's input hooks it with a
+        forward pre-hook."""
+        return (
+            self.resident_ok is not None
+            and self.resident_ok()
+            and self.block_sparse_moe.takes_row_tail(num_tokens)
+        )
+
+    def resident_attn_res(
+        self,
+        prefix_sum: torch.Tensor,
+        block_residual: torch.Tensor,
+        score_weight: torch.Tensor,
+        eps: float,
+        add_hidden: torch.Tensor,
+        out_norm_weight: torch.Tensor | None,
+        out_eps: float,
+        add_hidden2: torch.Tensor | None,
+        num_blocks: int | None,
+        close_block: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The residual mix after this layer (`AttnRes.forward`'s contract).
+
+        On a `holds_rows` step the prefix is this rank's rows and the addends
+        are unset: mix those rows against the same bank rows and gather the
+        mix. The BF16 kernel runs one program per row with a launch
+        configuration that does not depend on T, so each row is the full
+        mix's row. A closed block is gathered into its bank slot, so every
+        bank reader (an unlinked mix, a draft tap) still sees all rows. Any
+        other step runs the mix `AttnRes` runs."""
+        from atom.model_ops.kimi_k3 import apply_attn_res
+
+        tokens = prefix_sum.shape[0]
+        if not self.holds_rows(tokens):
+            return apply_attn_res(
+                prefix_sum,
+                block_residual,
+                score_weight,
+                eps,
+                add_hidden,
+                out_norm_weight,
+                out_eps,
+                add_hidden2,
+                None,
+                num_blocks,
+                close_block=close_block,
+            )
+        rows = TpRowShard(
+            tokens, self.block_sparse_moe.tp_size, get_tensor_model_parallel_rank()
+        )
+        mixed, _ = apply_attn_res(
+            rows.own(prefix_sum),
+            rows.own(block_residual),
+            score_weight,
+            eps,
+            None,
+            out_norm_weight,
+            out_eps,
+            None,
+            None,
+            num_blocks,
+            close_block=close_block,
+        )
+        if close_block:
+            slot = block_residual.select(1, num_blocks)
+            slot.copy_(rows.gather(rows.own(slot)))
+            return rows.gather(mixed), None
+        return rows.gather(mixed), rows.place(rows.own(prefix_sum))
 
     def forward(
         self,
@@ -2601,6 +2690,44 @@ class KimiLinearModel(nn.Module):
             )
         else:
             self.norm = PPMissingLayer()
+        self._link_resident_rows()
+
+    def _link_resident_rows(self) -> None:
+        """Link each row-tail layer to the residual mix that reads its return
+        (the next layer's input mix, or the output mix), so a row-sharded
+        step keeps the residual on each rank's rows between layers
+        (`KimiDecoderLayer.holds_rows`): the mix runs on 1/tp of the rows and
+        gathers its output in place of the residual's gather, and the tail
+        writes no zero addends. The next layer must take the row tail too, as
+        its post-attention reads only its rows of the prefix. One PP stage
+        and native ATOM only: the stage hand-off and plugin hosts read the
+        whole residual."""
+        pp = get_pp_group()
+        if is_plugin_mode() or not (pp.is_last_rank and pp.is_first_rank):
+            return
+        layers = list(self.layers[self.start_layer : self.end_layer])
+        for layer, following in zip(layers, [*layers[1:], None]):
+            site = (
+                following.self_attention_attn_res
+                if following is not None
+                else self.output_attn_res
+            )
+            if not (
+                layer.post_attention_op
+                and site.enabled
+                and (following is None or following.post_attention_op)
+            ):
+                continue
+
+            def resident_ok(layer=layer, following=following, site=site) -> bool:
+                return (
+                    site.out_quant_dtype is None
+                    and not layer._forward_hooks
+                    and not (following is not None and following._forward_pre_hooks)
+                )
+
+            layer.resident_ok = resident_ok
+            site.resident_from = layer.layer_name
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device

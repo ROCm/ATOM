@@ -37,9 +37,23 @@ class TpRowShard:
         rows = x[self.start : self.start + self.chunk]
         return _pad_rows(rows, self.chunk - rows.shape[0])
 
+    def own(self, x: torch.Tensor) -> torch.Tensor:
+        """`[T, ...]` -> a view of this rank's real rows (fewer than `chunk`
+        on the last rank of a padded step)."""
+        return x[self.start : self.start + self.chunk]
+
+    def place(self, x: torch.Tensor) -> torch.Tensor:
+        """This rank's rows -> a `[T, ...]` tensor holding them at their
+        offset; its other rows are left unset."""
+        out = x.new_empty((self.num_tokens, *x.shape[1:]))
+        own = self.own(out)
+        own.copy_(x[: own.shape[0]])
+        return out
+
     def gather(self, x: torch.Tensor) -> torch.Tensor:
-        """This rank's rows -> all `[T, ...]` rows."""
-        out = self.group.all_gather(x.contiguous(), use_custom=False, dim=0)
+        """This rank's rows (padded or real only) -> all `[T, ...]` rows."""
+        x = _pad_rows(x.contiguous(), self.chunk - x.shape[0])
+        out = self.group.all_gather(x, use_custom=False, dim=0)
         return out[: self.num_tokens] if self.pad else out
 
     def scatter(self, x: torch.Tensor) -> torch.Tensor:
