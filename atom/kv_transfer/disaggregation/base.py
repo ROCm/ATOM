@@ -248,13 +248,15 @@ class KVConnectorSchedulerBase(ABC):
         """Retire an unsent abort; streaming senders must wait for reader drain."""
         self.send_finished(seq.id)
 
-    def abort_advertised_send(self, seq: Any) -> None:
+    def abort_advertised_send(self, seq: Any) -> bool:
         """An abort reached a finished request whose source a peer may read.
 
         Unlike `abort_send`, the addresses are already out, so a read may be
         running: a backend that can see its reads retires the claim through its
-        own completion report once none runs. The default keeps the claim.
+        own completion report once none runs. True only when this backend
+        queued that retirement. The default keeps the claim.
         """
+        return False
 
     @abstractmethod
     def request_finished(self, seq: Any) -> None:
