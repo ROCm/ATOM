@@ -225,7 +225,9 @@ def test_apply_v41_eager_break_installs_on_extension_swapped_attention(monkeypat
     from atom.plugin.vllm import v41_core_overrides as overrides
 
     fake_breakable = types.ModuleType("vllm.compilation.breakable_cudagraph")
-    fake_breakable.eager_break_during_capture = lambda fn: (lambda *a, **k: fn(*a, **k))
+    fake_breakable.eager_break_during_capture = lambda fn: (
+        lambda *a, **k: fn(*a, **k)
+    )
     fake_comp = types.ModuleType("vllm.compilation")
     fake_comp.breakable_cudagraph = fake_breakable
     fake_vllm = types.ModuleType("vllm")
