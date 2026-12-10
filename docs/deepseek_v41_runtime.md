@@ -423,7 +423,7 @@ prompt it finishes (`sync_dp_metadata`), and runs each stage under it
 (`bounded_replay.decoder_stages`, `run_decoder_stages`,
 `ForwardContext.use_dp_stage`). While any rank runs the decoder -- one finishing
 a prompt, or one still decoding -- a rank finishing none runs it on its tail of
-padding (a recording of its own under DP); when none does, every rank skips
+padding in the same recording as its peers; when none does, every rank skips
 it. After a replay only each finishing request's last row of the model output
 is defined; the LM head reads only those.
 
