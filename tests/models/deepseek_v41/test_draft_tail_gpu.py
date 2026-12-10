@@ -161,9 +161,18 @@ def test_the_draft_reads_window_and_block_in_place_bit_for_bit(batch, monkeypatc
     assert torch.equal(got, want)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dim", [64, 128, 256, 512])
 @pytest.mark.parametrize("unaligned", [False, True])
-def test_wide_tile_lds_budget_covers_the_compiled_kernel(monkeypatch, unaligned):
-    inputs = _attention_inputs(20, seed=20)
+def test_wide_tile_lds_budget_covers_the_compiled_kernel(
+    monkeypatch, dtype, dim, unaligned
+):
+    batch = 20
+    q = torch.empty((batch, WIDTH, HEADS, dim), dtype=dtype, device="cuda")
+    context = q.new_empty((batch, RING, dim))
+    keys = q.new_empty((batch, WIDTH, dim))
+    sink = q.new_empty((HEADS,), dtype=torch.float32)
+    indices = q.new_empty((batch, WIDTH, RING + WIDTH), dtype=torch.int32)
     kernel = two_buffers._sparse_attn_2buf_triton_kernel
     run = kernel.run
     resources = []
@@ -184,20 +193,28 @@ def test_wide_tile_lds_budget_covers_the_compiled_kernel(monkeypatch, unaligned)
             )
         kwargs["warmup"] = True
         compiled = run(*args, **kwargs)
-        resources.append((kwargs["BLOCK_H"], compiled.metadata.shared))
+        resources.append(
+            (
+                kwargs["BLOCK_H"],
+                kwargs["BLOCK_D"],
+                kwargs["BLOCK_K"],
+                compiled.metadata.shared,
+            )
+        )
         return compiled
 
     monkeypatch.setattr(kernel, "run", compile_only)
     monkeypatch.setattr(two_buffers, "_max_shared_mem", lambda _: 160 * 1024)
-    q, context, keys, sink, step = inputs
     two_buffers.sparse_attn_two_buffers(
-        q, context, keys, sink, step.indices, SCALE, first_only=context.shape[1]
+        q, context, keys, sink, indices, dim**-0.5, first_only=RING
     )
     assert len(resources) == 1
-    heads, shared = resources[0]
+    heads, block_d, block_k, shared = resources[0]
     assert heads == two_buffers._WIDE[0]
     assert (
-        0 < shared <= two_buffers._tile_shared_bytes(heads, DIM, 16, q.element_size())
+        0
+        < shared
+        <= two_buffers._tile_shared_bytes(heads, block_d, block_k, q.element_size())
     )
 
 
