@@ -6,6 +6,8 @@ global scale shows up only as degraded accuracy much later. The torch path it
 replaced (`_dequantize_nvfp4_torch`) is kept as the oracle here.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -214,7 +216,7 @@ def test_online_mxfp4_all_nibbles_and_block_scales(dtype, monkeypatch):
     from aiter import QuantType
 
     from atom.model_ops.quant_v4 import dequant_fp4_e2m1
-    from atom.quantization.quark.utils import dequant_weight_online
+    from atom.quantization.quark import utils
 
     # All 256 E8M0 scale codes occur with all 256 possible packed bytes.
     # Vary scale inside each row, including in the final partial launch tile.
@@ -226,13 +228,49 @@ def test_online_mxfp4_all_nibbles_and_block_scales(dtype, monkeypatch):
     scales = exponents.view(torch.float8_e8m0fnu)
     reference = dequant_fp4_e2m1(packed.view(torch.int8), scales, out_dtype=dtype)
     monkeypatch.setattr(torch, "get_default_dtype", lambda: dtype)
-    got = dequant_weight_online(
-        packed.view(torch.float4_e2m1fn_x2),
-        scales,
-        QuantType.per_1x32,
-        torch.float4_e2m1fn_x2,
-    )
+    with patch.object(
+        utils, "_dequantize_fp4_gpu", wraps=utils._dequantize_fp4_gpu
+    ) as tiled:
+        got = utils.dequant_weight_online(
+            packed.view(torch.float4_e2m1fn_x2),
+            scales,
+            QuantType.per_1x32,
+            torch.float4_e2m1fn_x2,
+        )
+    tiled.assert_called_once()
     assert got.dtype == dtype and got.shape == reference.shape
     nan = reference.isnan()
     assert torch.equal(got.isnan(), nan)
     assert torch.equal(_bits(got)[~nan], _bits(reference)[~nan])
+
+
+def test_online_mxfp4_batched_layout_uses_torch_decoder():
+    from aiter import QuantType
+
+    from atom.model_ops import quant_v4
+    from atom.quantization.quark import utils
+
+    packed = torch.arange(192, device="cuda", dtype=torch.uint8).view(2, 3, 32)
+    scale = torch.arange(120, 132, device="cuda", dtype=torch.uint8).view(2, 3, 2)
+    scales = scale.view(torch.float8_e8m0fnu)
+    expected = quant_v4.dequant_fp4_e2m1(
+        packed.view(torch.int8), scales, out_dtype=torch.get_default_dtype()
+    )
+    with (
+        patch.object(
+            utils, "_dequantize_fp4_gpu", wraps=utils._dequantize_fp4_gpu
+        ) as tiled,
+        patch.object(
+            quant_v4, "dequant_fp4_e2m1", wraps=quant_v4.dequant_fp4_e2m1
+        ) as fallback,
+    ):
+        got = utils.dequant_weight_online(
+            packed.view(torch.float4_e2m1fn_x2),
+            scales,
+            QuantType.per_1x32,
+            torch.float4_e2m1fn_x2,
+        )
+    tiled.assert_not_called()
+    fallback.assert_called_once()
+    assert got.shape == (2, 3, 64)
+    assert torch.equal(_bits(got), _bits(expected))
