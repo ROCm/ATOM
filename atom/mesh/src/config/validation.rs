@@ -750,6 +750,24 @@ impl ConfigValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vllm_over_grpc_is_accepted_with_dp_aware() {
+        let mut config = RouterConfig {
+            backend: BackendType::Vllm,
+            connection_mode: ConnectionMode::Grpc { port: None },
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: vec![("grpc://p:50051".into(), Some(8998))],
+                decode_urls: vec!["grpc://d:50051".into()],
+                prefill_policy: None,
+                decode_policy: None,
+                encode: Default::default(),
+            },
+            ..Default::default()
+        };
+        config.dp_aware = true;
+        assert!(ConfigValidator::validate_compatibility(&config).is_ok());
+    }
     use crate::core::ConnectionMode;
 
     #[test]

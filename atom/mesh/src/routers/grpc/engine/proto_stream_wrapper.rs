@@ -5,9 +5,9 @@ use futures_util::StreamExt;
 use mesh_grpc::{
     sglang_proto::{self as sglang, generate_complete::MatchedStop},
     sglang_scheduler::AbortOnDropStream as SglangStream,
-    vllm_engine::AbortOnDropStream as VllmStream,
-    vllm_proto as vllm,
 };
+
+use super::vllm_engine::{proto as vllm, AbortOnDropStream as VllmStream};
 
 #[derive(Clone)]
 pub enum ProtoRequest {
@@ -77,6 +77,10 @@ impl ProtoGenerateRequest {
     }
 }
 
+// vLLM's messages carry 1.17.0's optional media / tensor messages inline
+// (`proto/smg/vllm_engine.proto`), unset on the text path; the variants are
+// moved once per stream message, as before.
+#[allow(clippy::large_enum_variant)]
 pub enum ProtoGenerateResponse {
     Sglang(Box<sglang::GenerateResponse>),
     Vllm(vllm::GenerateResponse),
@@ -112,6 +116,10 @@ impl ProtoGenerateResponse {
     }
 }
 
+// vLLM's messages carry 1.17.0's optional media / tensor messages inline
+// (`proto/smg/vllm_engine.proto`), unset on the text path; the variants are
+// moved once per stream message, as before.
+#[allow(clippy::large_enum_variant)]
 pub enum ProtoResponseVariant {
     Chunk(ProtoGenerateStreamChunk),
     Complete(ProtoGenerateComplete),
@@ -193,6 +201,10 @@ impl ProtoGenerateStreamChunk {
     }
 }
 
+// vLLM's messages carry 1.17.0's optional media / tensor messages inline
+// (`proto/smg/vllm_engine.proto`), unset on the text path; the variants are
+// moved once per stream message, as before.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum ProtoGenerateComplete {
     Sglang(sglang::GenerateComplete),

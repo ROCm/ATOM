@@ -19,7 +19,10 @@ use crate::{
         worker_manager::get_text, UNKNOWN_MODEL_ID,
     },
     observability::metrics::prometheus_text::PrometheusText,
-    routers::grpc::engine::atom::{server_info_within, AtomClient},
+    routers::grpc::engine::{
+        atom::{server_info_within, AtomClient},
+        vllm_engine::VllmEngineClient,
+    },
 };
 
 static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
@@ -85,6 +88,31 @@ async fn get_atom_grpc_server_info(url: &str, timeout_secs: u64) -> Result<Serve
         .map_err(|e| format!("{grpc_url}: {e}"))?;
     serde_json::from_str(&response.server_info_json)
         .map_err(|e| format!("Failed to parse GetServerInfo from {}: {}", grpc_url, e))
+}
+
+/// A vLLM gRPC worker's DP size (GetServerInfo's `data_parallel_size`, 1
+/// when unset) and its served model name, within its health timeout.
+async fn get_vllm_grpc_dp_info(url: &str, timeout_secs: u64) -> Result<DpInfo, String> {
+    let grpc_url = format!("grpc://{}", super::strip_protocol(url));
+    let ask = async {
+        let client = VllmEngineClient::connect(&grpc_url).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+            client.get_server_info().await?,
+            client.get_model_info().await?,
+        ))
+    };
+    let (server, model) = tokio::time::timeout(Duration::from_secs(timeout_secs), ask)
+        .await
+        .map_err(|_| format!("{grpc_url}: GetServerInfo timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("{grpc_url}: {e}"))?;
+    let model_id = [model.served_model_name, model.model_path]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| UNKNOWN_MODEL_ID.to_string());
+    Ok(DpInfo {
+        dp_size: server.data_parallel_size.max(1) as usize,
+        model_id,
+    })
 }
 
 /// The model id `/server_info` names: its model id, served name or model path's last part.
@@ -212,11 +240,14 @@ impl StepExecutor<LocalWorkerWorkflowData> for DiscoverDPInfoStep {
             context.data.connection_mode.as_ref().ok_or_else(|| {
                 WorkflowError::ContextValueNotFound("connection_mode".to_string())
             })?;
-        let atom_grpc =
-            determine_runtime_type(connection_mode, &context.data, config) == RuntimeType::Atom;
-        let atom_grpc_timeout = atom_grpc.then_some(config.health_check_timeout_secs);
-        let dp_info = get_dp_info(&config.url, config.api_key.as_deref(), atom_grpc_timeout)
-            .await
+        let runtime = determine_runtime_type(connection_mode, &context.data, config);
+        let atom_grpc_timeout =
+            (runtime == RuntimeType::Atom).then_some(config.health_check_timeout_secs);
+        let dp_info = if runtime == RuntimeType::Vllm {
+            get_vllm_grpc_dp_info(&config.url, config.health_check_timeout_secs).await
+        } else {
+            get_dp_info(&config.url, config.api_key.as_deref(), atom_grpc_timeout).await
+        }
             .map_err(|e| WorkflowError::StepFailed {
                 step_id: StepId::new("discover_dp_info"),
                 message: format!("Failed to get DP info: {}", e),

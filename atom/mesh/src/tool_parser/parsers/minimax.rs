@@ -6,6 +6,11 @@
 //!
 //! Streaming/schema behavior is adapted from SMG `minimax_m2.rs` ideas only
 //! (coercion, tool-name checks, incremental args, reset/boundary handling).
+//!
+//! Parameters are elements named after the argument and may nest, as vLLM's
+//! `vllm/parser/minimax_m3.py` reads them: an element holding child elements is
+//! an object, or an array when its schema says so (the chat template renders
+//! list items as `<item>`); repeated names collect into a list.
 
 use std::{collections::HashMap, fmt::Write as FmtWrite};
 
@@ -28,7 +33,6 @@ pub struct MiniMaxParser {
     /// Complete invoke only (streaming); incomplete trailing invoke is ignored.
     invoke_complete: Regex,
     invoke_name_attr: Regex,
-    parameter: Regex,
     buffer: String,
     prev_tool_call_arr: Vec<Value>,
     current_tool_id: i32,
@@ -53,10 +57,6 @@ impl MiniMaxParser {
                 .expect("valid MiniMax complete invoke pattern"),
             invoke_name_attr: Regex::new(r#"name="([^"]+)""#)
                 .expect("valid MiniMax invoke name attribute pattern"),
-            // Rust's regex engine does not support backreferences. Capture
-            // both tag names and verify their equality while parsing.
-            parameter: Regex::new(r"(?s)<([\w-]+)>(.*?)</([\w-]+)>")
-                .expect("valid MiniMax parameter pattern"),
             buffer: String::new(),
             prev_tool_call_arr: Vec::new(),
             current_tool_id: -1,
@@ -111,33 +111,10 @@ impl MiniMaxParser {
         })
     }
 
-    fn parse_parameters(
-        &self,
-        params_text: &str,
-        param_types: &HashMap<String, String>,
-    ) -> Map<String, Value> {
-        let mut parameters = Map::new();
-        for parameter in self.parameter.captures_iter(params_text) {
-            let key = parameter.get(1).expect("parameter name").as_str().trim();
-            let value = parameter.get(2).expect("parameter body").as_str();
-            let closing_tag = parameter
-                .get(3)
-                .expect("parameter closing tag")
-                .as_str()
-                .trim();
-            if key.is_empty() || key != closing_tag {
-                continue;
-            }
-            // Skip structural tags that can appear if the body is still partial.
-            if key == "invoke" || key == "tool_call" {
-                continue;
-            }
-            parameters.insert(
-                key.to_string(),
-                Self::coerce_parameter(value, param_types.get(key).map(String::as_str)),
-            );
-        }
-        parameters
+    /// The complete parameter elements at the start of an `<invoke>` body (namespace
+    /// tokens removed), converted by the function's parameter schema.
+    fn parse_parameters(params_text: &str, schema: Option<&Value>) -> Map<String, Value> {
+        convert_object(&parse_elements(params_text), schema)
     }
 
     fn strip_complete_namespace_tokens(buffer: &mut String) {
@@ -171,8 +148,7 @@ impl MiniMaxParser {
                 .or_else(|| invoke.get(4))
                 .map(|capture| capture.as_str())
                 .unwrap_or_default();
-            let param_types = helpers::param_types_for_function(tools, name);
-            let args = self.parse_parameters(body, &param_types);
+            let args = Self::parse_parameters(body, function_schema(tools, name));
             calls.push(ToolCall {
                 function: FunctionCall {
                     name: name.to_string(),
@@ -187,25 +163,9 @@ impl MiniMaxParser {
     /// Stream newly completed `<tag>…</tag>` parameters as JSON fragments.
     fn parse_and_stream_parameters(&mut self, text: &str, tools: &[Tool]) -> Vec<ToolCallItem> {
         let mut calls = Vec::new();
-        let param_types = helpers::param_types_for_function(tools, &self.current_function_name);
-
-        let mut new_params = HashMap::new();
-        for parameter in self.parameter.captures_iter(text) {
-            let key = parameter.get(1).expect("parameter name").as_str().trim();
-            let value = parameter.get(2).expect("parameter body").as_str();
-            let closing_tag = parameter
-                .get(3)
-                .expect("parameter closing tag")
-                .as_str()
-                .trim();
-            if key.is_empty() || key != closing_tag || key == "invoke" || key == "tool_call" {
-                continue;
-            }
-            new_params.insert(
-                key.to_string(),
-                Self::coerce_parameter(value, param_types.get(key).map(String::as_str)),
-            );
-        }
+        let schema = function_schema(tools, &self.current_function_name);
+        let new_params: HashMap<String, Value> =
+            Self::parse_parameters(text, schema).into_iter().collect();
 
         if new_params.is_empty() || new_params == self.current_parameters {
             return calls;
@@ -290,6 +250,193 @@ impl MiniMaxParser {
             self.streamed_args_for_tool[tool_id].push('}');
         }
     }
+}
+
+/// The parameter schema of `name` among `tools`.
+fn function_schema<'a>(tools: &'a [Tool], name: &str) -> Option<&'a Value> {
+    tools
+        .iter()
+        .find(|tool| tool.function.name == name)
+        .map(|tool| &tool.function.parameters)
+}
+
+/// Deepest element nesting read; deeper input is taken as malformed.
+const MAX_ELEMENT_DEPTH: usize = 128;
+/// The field a mixed element's own text goes under, beside its children.
+const MIXED_TEXT_FIELD: &str = "$text";
+
+/// An element's value: its text, or its `(name, value)` children in order.
+#[derive(Debug, PartialEq)]
+enum Element {
+    Text(String),
+    Children(Vec<(String, Element)>),
+}
+
+/// The name of the `<name>` tag at `pos` and the index past its `>`.
+fn open_tag(text: &str, pos: usize) -> Option<(&str, usize)> {
+    let rest = text.get(pos..)?.strip_prefix('<')?;
+    let len = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .filter(|&len| len > 0 && rest[len..].starts_with('>'))?;
+    Some((&rest[..len], pos + 1 + len + 1))
+}
+
+/// The complete elements at the start of `text`, up to the first one that is not
+/// complete (still streaming, or not an element at all).
+fn parse_elements(text: &str) -> Vec<(String, Element)> {
+    let mut elements = Vec::new();
+    let mut pos = 0;
+    loop {
+        pos = text.len() - text[pos..].trim_start().len();
+        match parse_element(text, pos, 1) {
+            Some((name, value, end)) => {
+                elements.push((name, value));
+                pos = end;
+            }
+            None => return elements,
+        }
+    }
+}
+
+/// The element at `pos` and the index past its closing tag; None while unclosed.
+/// A `<` that does not open a complete child is the element's own text.
+fn parse_element(text: &str, pos: usize, depth: usize) -> Option<(String, Element, usize)> {
+    if depth > MAX_ELEMENT_DEPTH {
+        return None;
+    }
+    let (name, mut pos) = open_tag(text, pos)?;
+    let close = format!("</{name}>");
+    let mut own_text = String::new();
+    let mut children = Vec::new();
+    loop {
+        let next = pos + text[pos..].find('<')?;
+        own_text.push_str(&text[pos..next]);
+        if text[next..].starts_with(&close) {
+            pos = next + close.len();
+            break;
+        }
+        match parse_element(text, next, depth + 1) {
+            Some((child, value, end)) => {
+                children.push((child, value));
+                pos = end;
+            }
+            None => {
+                own_text.push('<');
+                pos = next + 1;
+            }
+        }
+    }
+    let value = if children.is_empty() {
+        Element::Text(own_text)
+    } else {
+        if !own_text.trim().is_empty() {
+            let mut field = MIXED_TEXT_FIELD.to_string();
+            while children.iter().any(|(child, _)| *child == field) {
+                field.insert(0, '$');
+            }
+            children.push((field, Element::Text(own_text)));
+        }
+        Element::Children(children)
+    };
+    Some((name.to_string(), value, pos))
+}
+
+/// The first `array` or `object` alternative of `schema`.
+fn container_schema(schema: &Value) -> Option<(&'static str, &Value)> {
+    let types = schema.get("type");
+    for kind in ["array", "object"] {
+        let declared = match types {
+            Some(Value::String(t)) => t == kind,
+            Some(Value::Array(ts)) => ts.iter().any(|t| t == kind),
+            _ => false,
+        };
+        if declared {
+            return Some((kind, schema));
+        }
+    }
+    if types.is_none() {
+        if schema.get("items").is_some() {
+            return Some(("array", schema));
+        }
+        if schema.get("properties").is_some() || schema.get("additionalProperties").is_some() {
+            return Some(("object", schema));
+        }
+    }
+    ["anyOf", "oneOf"]
+        .iter()
+        .filter_map(|field| schema.get(*field)?.as_array())
+        .flatten()
+        .find_map(container_schema)
+}
+
+/// The scalar type a leaf is coerced to: the schema's `type`, or the first
+/// non-null one of a type list.
+fn scalar_type(schema: &Value) -> Option<&str> {
+    match schema.get("type")? {
+        Value::String(t) => Some(t),
+        Value::Array(ts) => ts.iter().filter_map(Value::as_str).find(|t| *t != "null"),
+        _ => None,
+    }
+}
+
+fn admits_string(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(t)) => t == "string",
+        Some(Value::Array(ts)) => ts.iter().any(|t| t == "string"),
+        _ => false,
+    }
+}
+
+fn convert_element(value: &Element, schema: Option<&Value>) -> Value {
+    let container = schema.and_then(container_schema);
+    match value {
+        Element::Text(text) => {
+            if let (Some(schema), Some((kind, _))) = (schema, container) {
+                // The template renders an empty list or dict as an empty element.
+                if !admits_string(schema) && text.trim().is_empty() {
+                    return if kind == "array" {
+                        Value::Array(Vec::new())
+                    } else {
+                        Value::Object(Map::new())
+                    };
+                }
+            }
+            MiniMaxParser::coerce_parameter(text, schema.and_then(scalar_type))
+        }
+        Element::Children(children) => match container {
+            Some(("array", schema)) => Value::Array(
+                children
+                    .iter()
+                    .map(|(_, child)| convert_element(child, schema.get("items")))
+                    .collect(),
+            ),
+            _ => Value::Object(convert_object(children, container.map(|(_, s)| s))),
+        },
+    }
+}
+
+/// Named elements as an object by `schema`'s properties; repeated names collect
+/// into a list.
+fn convert_object(elements: &[(String, Element)], schema: Option<&Value>) -> Map<String, Value> {
+    let properties = schema.and_then(|s| s.get("properties"));
+    let additional = schema.and_then(|s| s.get("additionalProperties"));
+    let mut result = Map::new();
+    let mut repeated = std::collections::HashSet::new();
+    for (name, element) in elements {
+        let property = properties.and_then(|p| p.get(name)).or(additional);
+        let converted = convert_element(element, property);
+        match result.get_mut(name) {
+            None => {
+                result.insert(name.clone(), converted);
+            }
+            Some(Value::Array(items)) if repeated.contains(name) => items.push(converted),
+            Some(first) => {
+                *first = Value::Array(vec![first.take(), converted]);
+                repeated.insert(name.clone());
+            }
+        }
+    }
+    result
 }
 
 impl Default for MiniMaxParser {
@@ -695,6 +842,140 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert!(calls[0].function.arguments.contains("Paris"));
         assert!(calls[1].function.arguments.contains("London"));
+    }
+
+    fn order_tools() -> Vec<Tool> {
+        vec![Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "create_order".to_string(),
+                description: None,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "user_id": {"type": "integer"},
+                        "items": {"type": "array", "items": {
+                            "type": "object",
+                            "properties": {"sku": {"type": "string"}, "qty": {"type": "integer"}}
+                        }},
+                        "address": {"type": "object", "properties": {"zip": {"type": "string"}}},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "note": {"type": "string"}
+                    }
+                }),
+                strict: None,
+            },
+        }]
+    }
+
+    /// The example of vLLM's `vllm/parser/minimax_m3.py`, with an object, an empty
+    /// list and text holding `<`.
+    fn order_output() -> String {
+        m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="create_order">"#,
+            "<user_id>42",
+            "</user_id>",
+            "<items>",
+            "<item>",
+            "<sku>book-001",
+            "</sku>",
+            "<qty>2",
+            "</qty>",
+            "</item>",
+            "<item>",
+            "<sku>pen",
+            "</sku>",
+            "</item>",
+            "</items>",
+            "<address>",
+            "<zip>02139",
+            "</zip>",
+            "</address>",
+            "<tags>",
+            "</tags>",
+            "<note>use Vec<String> & a < b",
+            "</note>",
+            "</invoke>",
+            "</tool_call>",
+        ])
+    }
+
+    #[tokio::test]
+    async fn nested_parameters_follow_the_schema() {
+        let parser = MiniMaxParser::new();
+        let (_content, calls) = parser
+            .parse_complete_with_tools(&order_output(), &order_tools())
+            .await
+            .unwrap();
+        let args: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(
+            args,
+            json!({
+                "user_id": 42,
+                "items": [{"sku": "book-001", "qty": 2}, {"sku": "pen"}],
+                "address": {"zip": "02139"},
+                "tags": [],
+                "note": "use Vec<String> & a < b"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_elements_without_schema_collect_into_a_list() {
+        let parser = MiniMaxParser::new();
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="f">"#,
+            "<paths>",
+            "<path>a",
+            "</path>",
+            "<path>b",
+            "</path>",
+            "</paths>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        let (_content, calls) = parser.parse_complete(&output).await.unwrap();
+        let args: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, json!({"paths": {"path": ["a", "b"]}}));
+    }
+
+    #[tokio::test]
+    async fn streaming_emits_a_nested_parameter_once_it_closes() {
+        let mut parser = MiniMaxParser::new();
+        let tools = order_tools();
+        let output = order_output();
+        let mut args_json = String::new();
+        // Feed it a few bytes at a time, splitting tags and namespace tokens.
+        let bytes = output.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() {
+            let mut end = (start + 7).min(bytes.len());
+            while !output.is_char_boundary(end) {
+                end += 1;
+            }
+            let result = parser
+                .parse_incremental(&output[start..end], &tools)
+                .await
+                .unwrap();
+            for call in result.calls {
+                if call.name.is_none() {
+                    args_json.push_str(&call.parameters);
+                }
+            }
+            start = end;
+        }
+        let streamed: serde_json::Value = serde_json::from_str(&args_json).unwrap();
+        let (_content, calls) = MiniMaxParser::new()
+            .parse_complete_with_tools(&output, &tools)
+            .await
+            .unwrap();
+        let complete: serde_json::Value =
+            serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(streamed, complete);
     }
 
     #[test]
