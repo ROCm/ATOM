@@ -12,9 +12,10 @@ the engines do to the weights (fusing, permuting, sharding), and then cached.
 
 ## Requirements
 
-- A MORI build that ships `mori.pull`. Startup fails with a clear error if it is missing.
-  Until it is in a release, use the `sudhu/mori-pull` branch of
-  [sudhu2k/mori](https://github.com/sudhu2k/mori/tree/sudhu/mori-pull).
+- A MORI build that ships `mori.pull` and the engine's strided reads
+  (`IOEngine.batch_read_strided`). Startup fails with a clear error if `mori.pull` is
+  missing. Until both are in a MORI release, build MORI from the pull requests listed
+  in the atomrl pull request that introduced this backend.
 - The Ray controller with the vLLM rollout (`generation_backend: vllm`) and a
   Megatron-native DDP trainer. Startup refuses any other
   `policy.training_backend`; the backend is not wired into the other rollout paths.
@@ -86,26 +87,43 @@ launching the job. The results below used the defaults.
 
 ## Reproducing the numbers
 
-Measured on Qwen3-30B-A3B, BF16, with the trainer (Megatron, TP4 EP8) on one node and
-vLLM replicas on another, over RDMA (MI355X with Pollara NICs; also MI300X with Broadcom
-bnxt). `transfer_s` is the slowest rank's pull:
+Measured on Qwen3-30B-A3B (61.1 GB), BF16, with the trainer (Megatron, TP4 EP8) on one
+node and vLLM replicas on another, over RDMA (8 MI355X GPUs and 8 Pollara NICs per
+node), with the default tuning. `transfer_s` is the slowest rank's pull; four steps
+per layout, and the four steps agree to within 1.5%:
 
-| vLLM layout on the 8 rollout GPUs | `transfer_s` (MI355X) |
+| vLLM layout on the 8 rollout GPUs | `transfer_s` |
 | --- | --- |
 | TP8 with expert parallel (1 replica) | 0.165 s |
 | TP4 with expert parallel (2 replicas) | 0.176 to 0.179 s |
 | TP2 with expert parallel (4 replicas) | 0.205 s |
 | TP1 (8 replicas) | 0.215 s |
 
-To re-create them, use atomrl `sudhu/atomrl-weight-sync` ([sudhu2k/ATOM](https://github.com/sudhu2k/ATOM))
-and MORI `sudhu/mori-pull`, and start from `examples/DAPO/configs/dapo_qwen3moe_a3b_ray_megatron_smoke.yaml` with the
-`weight_sync` block above and the layouts you want.
+The 61.1 GB has to cross one node's NICs, so the floor is about 0.160 s: TP8 with
+expert parallel is within 3% of it.
 
-```{note}
-These numbers were measured before the refactor that moved the code into
-`atomrl.mori_pull` and rebased MORI on upstream. They have not yet been re-run on the
-current branches.
-```
+To re-create them:
+
+1. On both nodes, export the fabric settings (Ray workers inherit the raylet's
+   environment): `MORI_RDMA_DEVICES` (the RDMA NICs), `MORI_IB_GID_INDEX`,
+   `MORI_SOCKET_IFNAME`, and `MORI_IO_RAIL_AFFINITY=1` if NIC *i* of one node reaches
+   only NIC *i* of the other. Then start one Ray cluster over the two nodes, the head on
+   the rollout node.
+2. Run `examples/DAPO/run_dapo.sh` with `RAY_ROLE=driver`,
+   `CONFIG_OVERRIDE=examples/DAPO/configs/dapo_qwen3moe_a3b_ray_megatron_smoke.yaml`
+   and `STEPS=4`. Pass the `weight_sync` block above, the cluster layout
+   (`controller.ray.actor.topology_tags.node_ip` and
+   `controller.ray.rollout.topology_tags.node_ip` set to the two node addresses,
+   `process_on_nodes=[8]` for both), the trainer sizes
+   (`policy.training.megatron_cfg.tensor_model_parallel_size=4`,
+   `expert_model_parallel_size=8`, `expert_tensor_parallel_size=1`), the rollout layout
+   you want (`policy.generation.vllm_cfg.tensor_parallel_size`,
+   `enable_expert_parallel`) and `checkpointing.resume=false` as `EXTRA_OVERRIDE`.
+3. Read `timing/weight_sync_mori_pull_transfer_s` from the step lines in the log.
+
+The first run of a layout builds its plan (minutes, on a node with visible GPUs); later
+runs read it from `plan_cache_dir`. A healthy run logs `mori_pull weight sync ready`
+and `mori_pull startup check passed` before the first step.
 
 ## Using it from another framework
 
