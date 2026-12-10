@@ -323,6 +323,11 @@ class MemoryManagerMixin:
                 # needs a list to still be there.
                 if isinstance(getattr(module, "kv_cache", None), list):
                     module.kv_cache = [torch.tensor([])]
+                # State a module derived from the pool (a launch plan holding
+                # its views) that none of the names above covers.
+                release_refs = getattr(module, "release_kv_pool_refs", None)
+                if callable(release_refs):
+                    release_refs()
 
         set_kv_cache_data({})
 
