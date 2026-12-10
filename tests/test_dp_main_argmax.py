@@ -357,8 +357,8 @@ def test_head_threshold_verdict_is_dp_consistent(monkeypatch, running_tokens):
         (0, [1]),
         (1, [1]),
         (7, [1, 2, 4, 7]),
-        (64, [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]),
-        (63, [1, 2, 4, 8, 12, 16, 24, 32, 48, 63]),
+        (64, [1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64]),
+        (63, [1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 63]),
         (256, None),
         (896, None),
     ],
@@ -427,9 +427,9 @@ def test_calibration_bound_agrees_across_dp_ranks():
     assert all(r == results[0] for r in results)
     bound, table = results[0]
     # DP max: sharded 97 + 2m vs replicated 263 (rank 3) -> wins through
-    # m = 80, loses at 96; one more point (128) is timed for the log.
+    # m = 80, loses at 88; one more point (96) is timed for the log.
     assert bound == 80
-    assert [row[0] for row in table] == [m for m in ladder if m <= 128]
+    assert [row[0] for row in table] == [m for m in ladder if m <= 96]
 
 
 def test_calibration_stops_one_point_past_the_first_loss():
@@ -483,17 +483,27 @@ def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
 
     reduced = []
     monkeypatch.setattr(eh, "_time_us", fake_time)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(
         torch.distributed,
         "all_reduce",
-        lambda t, op=None, group=None: reduced.append(t.clone()),
+        lambda t, op=None, group=None: reduced.append((t.clone(), op)),
     )
-    bound, table = head.calibrate_dp_head([1, 4, 8, 12, 16])
+    ladder = [1, 4, 8, 12, 16, 24]
+    bound, table = head.calibrate_dp_head(ladder, warmup=2)
     assert bound == head.dp_head_max_tokens == 8
     assert not head.dp_head_calibrate
+    # Stops one point past the first loss (12).
     assert [row[0] for row in table] == [1, 4, 8, 12, 16]
-    assert len(reduced) == len(table)
+    # One MAX reduction of (sharded, replicated) per timed point.
+    maxes = [t for t, op in reduced if op is not None]
+    assert len(maxes) == len(table) and all(t.shape == (2,) for t in maxes)
     assert ("sharded", "all2all", 12, 12) in calls and ("replicated", 12) in calls
+    # The untimed warm pass covers the whole ladder, both paths, before timing.
+    warm = calls[: 2 * 2 * len(ladder)]
+    assert [c for c in warm if c[0] == "replicated"] == [
+        ("replicated", m) for m in ladder for _ in range(2)
+    ]
 
 
 @pytest.mark.parametrize(

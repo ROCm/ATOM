@@ -249,10 +249,12 @@ def dp_shards_vocab(tp_size: int, num_embeddings: int) -> bool:
 DP_LM_HEAD_BOUNDED_MODES = ("all2all", "allgather")
 
 # Tokens per rank the warmup calibration (`calibrate_dp_head`) times, cut at
-# the largest decode a rank can schedule. Dense where the crossovers were
-# measured on DeepSeek-V4.1 DEP8 MI355X (allgather 12-24, all2all 72-96).
+# the largest decode a rank can schedule. Dense (steps of 8) up to 96, where
+# the crossovers of DeepSeek-V4.1 DEP8 on MI355X lie (allgather 16-24; all2all
+# 48-96, depending on the GEMM build).
 DP_LM_HEAD_CALIBRATION_LADDER = (
-    1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256,
+    1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 128, 160, 192,
+    256,
 )  # fmt: skip
 
 
@@ -419,6 +421,15 @@ class ParallelLMHead(VocabParallelEmbedding):
             )
             return t.tolist()
 
+        # One untimed pass over the whole ladder first. Without it the first
+        # points timed right after model load ran up to 30% slow on MI355X
+        # (first call per shape, allocator growth, GPUs ramping from idle)
+        # and moved the bound by a ladder step.
+        for tokens in ladder:
+            for fn in (sharded, replicated):
+                for _ in range(warmup):
+                    fn(x_max[:tokens])
+        align()
         bound, table = calibrate_dp_head_bound(ladder, time_point, dp_max)
         self.dp_head_max_tokens = bound
         self.dp_head_calibrate = False
