@@ -107,10 +107,31 @@ def test_folded_inverse_rope_is_bit_exact(tokens, prefix, extend, which, ropes):
     assert not torch.equal(plain[..., -ROPE:], out[..., -ROPE:])
 
 
-def test_split_steps_take_one_launch_fewer(ropes):
+@pytest.mark.parametrize("strided_sin", [False, True])
+def test_inverse_rope_strided_tables(ropes, monkeypatch, strided_sin):
+    monkeypatch.setenv("ATOM_FORCE_ATTN_TRITON", "1")
+    args = _inputs(6, 640, 6, seed=1)
+    positions = torch.arange(6, device="cuda") + 4090
+    cos = ropes[0].cos_cache[:4096]
+    sin = ropes[0].sin_cache[:4096]
+    ref = paged_2src.sparse_attn_v4_paged_2src(*args)
+    inverse_rope_inplace(
+        ref, cos[:, None, None, :], sin[:, None, None, :], positions, ROPE
+    )
+    cos = cos.repeat_interleave(2, dim=-1)[:, ::2]
+    if strided_sin:
+        sin = sin.repeat_interleave(2, dim=-1)[:, ::2]
+    out = paged_2src.sparse_attn_v4_paged_2src(
+        *args, rope_cos=cos, rope_sin=sin, rope_positions=positions
+    )
+    assert torch.equal(out, ref)
+
+
+def test_split_steps_take_one_launch_fewer(ropes, monkeypatch):
     """Where the step splits, the fused call launches no inverse-RoPE kernel."""
     from torch.profiler import ProfilerActivity, profile
 
+    monkeypatch.setenv("ATOM_FORCE_ATTN_TRITON", "1")
     args = _inputs(6, 640, 6, seed=1)
     positions = torch.arange(6, device="cuda") + 4090
     rope = ropes[1]

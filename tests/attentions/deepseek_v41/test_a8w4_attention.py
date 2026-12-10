@@ -414,7 +414,8 @@ def test_native_token_graph_replays_different_request_counts(
         qk_norm=lambda q, kv: (q, None, kv),
         _fork_select=lambda *a, **k: None,
         wq_b=lambda q, **kw: q.clone().flatten(-2),
-        _project_out=lambda output, *args: output.clone(),
+        _folds_inverse_rope=lambda cache: False,
+        _project_out=lambda output, *args, rotated=False: output.clone(),
     )
     if side_stream:
         owner.index_stream = torch.cuda.Stream()

@@ -720,7 +720,11 @@ def _sparse_attn_v4_paged_2src_triton(
     if inverse_rope is not None and num_splits > 1:
         cos, _, _ = inverse_rope
         rope_dim = 2 * cos.shape[-1]
-        if rope_dim == _COMBINE_BLOCK_DC and D % _COMBINE_BLOCK_DC == 0:
+        if (
+            rope_dim == _COMBINE_BLOCK_DC
+            and D % _COMBINE_BLOCK_DC == 0
+            and cos.stride(-1) == 1
+        ):
             rope_block = D // _COMBINE_BLOCK_DC - 1
     if num_splits > 1:
         head_blocks = triton.cdiv(H, block_h)
@@ -1001,6 +1005,11 @@ def sparse_attn_v4_paged_2src(
         raise ValueError("prefill output must be contiguous")
     inverse_rope = None
     if rope_cos is not None:
+        if rope_sin.shape != rope_cos.shape:
+            raise ValueError("rope_sin and rope_cos must have the same shape")
+        if rope_sin.stride() != rope_cos.stride():
+            # Both inverse kernels share the cosine table's strides.
+            rope_cos, rope_sin = rope_cos.contiguous(), rope_sin.contiguous()
         positions = rope_positions.flatten()
         if positions.stride(0) != 1:
             positions = positions.contiguous()
