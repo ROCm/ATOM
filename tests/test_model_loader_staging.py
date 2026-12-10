@@ -807,7 +807,7 @@ class PinnedStagingReleaseTest(unittest.TestCase):
     def test_a_load_in_one_pass_releases_once(self):
         self.assertEqual(self._load(groups_of=False), ["release"])
 
-    def test_the_release_waits_for_the_device_then_empties_the_cache(self):
+    def _release_calls(self, **patch_kwargs) -> list[str]:
         calls: list[str] = []
         with (
             unittest.mock.patch.object(torch.cuda, "is_available", return_value=True),
@@ -818,11 +818,29 @@ class PinnedStagingReleaseTest(unittest.TestCase):
                 torch._C,
                 "_host_emptyCache",
                 side_effect=lambda: calls.append("empty"),
-                create=True,
+                **patch_kwargs,
             ),
         ):
             loading_core._release_pinned_staging()
-        self.assertEqual(calls, ["sync", "empty"])
+        return calls
+
+    @unittest.skipUnless(
+        hasattr(torch._C, "_host_emptyCache"),
+        "this torch build has no private host-cache call",
+    )
+    def test_the_release_waits_for_the_device_then_empties_the_cache(self):
+        # The real private symbol is patched, not created: the test fails if
+        # torch drops it while `_release_pinned_staging()` would raise.
+        self.assertEqual(self._release_calls(), ["sync", "empty"])
+
+    @unittest.skipIf(
+        hasattr(torch._C, "_host_emptyCache"),
+        "covered by the test above with the real symbol",
+    )
+    def test_the_release_order_on_a_torch_without_the_private_call(self):
+        # A CPU-only torch has no such symbol; stand one in so the order
+        # (synchronize, then empty) is still pinned there.
+        self.assertEqual(self._release_calls(create=True), ["sync", "empty"])
 
 
 class RealSafetensorsIteratorTest(unittest.TestCase):

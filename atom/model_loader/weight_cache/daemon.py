@@ -1014,9 +1014,6 @@ def _release_other_memory(views: dict, device, label: str) -> torch.cuda.MemPool
                     storage.resize_(0)
     torch.cuda.empty_cache()
     pool = _compact(views, label)
-    # Pinned staging buffers from loading stay cached in host memory.
-    with contextlib.suppress(Exception):
-        torch._C._host_emptyCache()
     free, total = torch.cuda.mem_get_info(device)
     gib, weights = 1 << 30, sum(v.numel() for v in views.values())
     reserved = torch.cuda.memory_reserved()

@@ -110,13 +110,19 @@ def _one_omp_thread() -> None:
 
 
 def _release_pinned_staging() -> None:
-    """Hand the cached pinned staging buffers back to the OS.
+    """Return torch's unused cached pinned host blocks to the OS.
 
     `ExpertStagingPool` stages the batched MoE load in pinned host memory,
     which torch's caching host allocator keeps once the pool drops it, for the
     life of the process. Pinned host memory is a KFD userptr range the kernel
     may still migrate or reclaim, and each such event evicts all of this
     process's GPU queues. Called once the whole load is written.
+
+    `torch._C._host_emptyCache()` frees every unused cached pinned block in the
+    process, not only the loader's (blocks still in use are untouched). It is
+    the private call because `torch.accelerator.empty_host_cache` is not in the
+    torch the release image pins. No `suppress`: a release that fails silently
+    would hide a leak of tens of GiB a rank.
     """
     if torch.cuda.is_available():
         torch.cuda.synchronize()
