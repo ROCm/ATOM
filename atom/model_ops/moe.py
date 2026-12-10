@@ -4293,6 +4293,7 @@ class FusedMoE(torch.nn.Module):
         source_quant_dtype: torch.dtype | None,
         online_quant_type: QuantType,
         online_quant_dtype: torch.dtype,
+        w2_scale_group=None,
     ) -> None:
         """Batch row-local experts to accelerate streaming online quantization."""
         batch_size = 8
@@ -4308,7 +4309,7 @@ class FusedMoE(torch.nn.Module):
         def _trim_w2(bf16):
             return bf16[..., :inter]
 
-        def _quantize(source, scale, trim):
+        def _quantize(source, scale, trim, scale_group=None):
             count, rows = source.shape[:2]
             # Returned flattened over experts.
             bf16 = dequant_moe_weight_online(
@@ -4319,11 +4320,24 @@ class FusedMoE(torch.nn.Module):
             )
             bf16 = trim(bf16.view(count, rows, -1))
             bf16 = bf16.reshape(-1, bf16.shape[-1]).contiguous()
+            columns = bf16.shape[1]
+            if scale_group is not None:
+                # PTPC uses one scale across the full logical w2 row. Include
+                # that row's TP-wide maximum in the local quantizer input.
+                magnitudes = bf16.abs()
+                magnitudes.nan_to_num_(nan=0.0, posinf=float("inf"))
+                maxima = magnitudes.amax(dim=1, keepdim=True)
+                torch.distributed.all_reduce(
+                    maxima, op=torch.distributed.ReduceOp.MAX, group=scale_group
+                )
+                bf16 = torch.cat((bf16, maxima.expand(-1, 8)), dim=1)
             quantized, quant_scale = quant_weight_online(
                 bf16,
                 online_quant_type=online_quant_type,
                 online_quant_dtype=online_quant_dtype,
             )
+            if scale_group is not None:
+                quantized = quantized[:, :columns]
             del bf16
             return quantized, quant_scale
 
@@ -4417,7 +4431,7 @@ class FusedMoE(torch.nn.Module):
             source_w2_scale = (
                 old_w2_scale[start:end] if old_w2_scale is not None else None
             )
-            w2_q, w2_s = _quantize(source_w2, source_w2_scale, _trim_w2)
+            w2_q, w2_s = _quantize(source_w2, source_w2_scale, _trim_w2, w2_scale_group)
             w2_q = w2_q.reshape(count, -1, w2_q.shape[1])
             w2_s = _reshape_scale(w2_s, count)
 
@@ -4668,14 +4682,30 @@ class FusedMoE(torch.nn.Module):
             self.intermediate_size_per_partition % 128 == 0
             and self.hidden_size % 128 == 0
         )
+        w2_scale_group = None
+        if (
+            need_gather_w2
+            and source_quant_dtype == dtypes.fp4x2
+            and online_quant_type == QuantType.per_Token
+            and online_quant_dtype == torch.float8_e4m3fnuz
+            and old_w2_data.is_cuda
+            and self.intermediate_size_per_partition % 8 == 0
+        ):
+            props = torch.cuda.get_device_properties(old_w2_data.device)
+            if (
+                props.gcnArchName.split(":")[0] == "gfx942"
+                and props.multi_processor_count == 80
+            ):
+                w2_scale_group = tp_group.device_group
         if (
             not source_is_nvfp4
             and row_local_target
             and source_halves_are_batchable
             and target_rows_are_batchable
-            and not need_gather_w2
+            and (not need_gather_w2 or w2_scale_group is not None)
         ):
             self._online_quant_row_local_batched(
+                w2_scale_group=w2_scale_group,
                 old_w13_data=old_w13_data,
                 old_w2_data=old_w2_data,
                 old_w13_scale=old_w13_scale,
