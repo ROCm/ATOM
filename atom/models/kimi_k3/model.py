@@ -27,7 +27,10 @@ from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.tp_rows import TpRowShard
-from atom.model_ops.attention_mla import MLAModules, qrep_tp_override
+from atom.model_ops.attention_mla import (
+    MLAModules,
+    qrep_tp_override,
+)
 from atom.model_ops.attention_residual import AttnRes
 from atom.model_ops.base_attention import Attention
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
@@ -970,15 +973,10 @@ class KimiFullAttention(nn.Module):
             o_type.value if self.fuse_sigmoid_mul_quant else QuantType.No.value
         )
 
-    def _gated_core(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        fuse_o_quant: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """sigmoid(g_proj) * attention output, i.e. ``o_proj``'s input, and its
-        activation scale when ``o_proj`` runs fp8 and ``fuse_o_quant`` (else
-        None, with the core in bf16)."""
+    def _mla_inputs(self, positions: torch.Tensor, hidden_states):
+        """``fused_qkv_a_proj``, the q_a / kv_a RMSNorms (+ q's activation quant)
+        and the indexer: ``(hidden_states, hidden_states_scale, q, q_scale, kv,
+        k_rope)``, the MLA module's inputs and g_proj's."""
         # deepseek_v2 pattern: one _fuse_rmsnorm_quant kernel does q_a norm +
         # kv_a norm (+ q-activation quant), then q's scale is forwarded into the
         # MLA module (q_proj consumes it).
@@ -1033,17 +1031,42 @@ class KimiFullAttention(nn.Module):
                 positions,
                 projected_k_weights=(projected[3], projected[4]),
             )
+        return hidden_states, hidden_states_scale, q, q_scale, kv, k_rope
+
+    def _gated_core(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        fuse_o_quant: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """sigmoid(g_proj) * attention output, i.e. ``o_proj``'s input, and its
+        activation scale when ``o_proj`` runs fp8 and ``fuse_o_quant`` (else
+        None, with the core in bf16)."""
+        hidden_states, hidden_states_scale, q, q_scale, kv, k_rope = self._mla_inputs(
+            positions, hidden_states
+        )
         attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
-        gate = self.g_proj(hidden_states, hidden_states_scale)
+        return self._gate(attn_out, hidden_states, hidden_states_scale, fuse_o_quant)
+
+    def _gate(
+        self,
+        attn_out: torch.Tensor,
+        x: torch.Tensor,
+        x_scale: torch.Tensor | None,
+        fuse_o_quant: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """sigmoid(g_proj(``x``)) * ``attn_out`` and its activation scale when
+        ``o_proj`` runs fp8 and ``fuse_o_quant`` (else None, with the core in
+        bf16)."""
+        gate = self.g_proj(x, x_scale)
         # BF16 output gating uses the shared fused sigmoid/mul. When o_proj
         # runs FP8, the same helper also folds in its activation quantization.
-        attn_out, attn_scale = fused_sigmoid_mul_maybe_quant(
+        return fused_sigmoid_mul_maybe_quant(
             attn_out,
             gate,
             quant=self.fuse_sigmoid_mul_quant and fuse_o_quant,
             quant_type_value=self.o_proj_quant_type_value,
         )
-        return attn_out, attn_scale
 
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
@@ -1059,6 +1082,66 @@ class KimiFullAttention(nn.Module):
         ``o_proj``'s bf16 or FP8 weight, so the core is never quantized here."""
         attn_out, _ = self._gated_core(positions, hidden_states, fuse_o_quant=False)
         return attn_out
+
+    def forward_latent(self, positions: torch.Tensor, hidden_states):
+        """K3 mono decode, ``ATOM_MONO_MLA_POST``: ``forward_pre_o`` up to the MLA
+        decode's latent output -- no v-up, g_proj or output gate, which the
+        layer's K2 launch runs. Returns ``(o [rows, heads, kv_lora_rank] bf16,
+        hidden_states, hidden_states_scale)``; the last two are g_proj's input."""
+        hidden_states, hidden_states_scale, q, q_scale, kv, k_rope = self._mla_inputs(
+            positions, hidden_states
+        )
+        fc = get_forward_context()
+        if fc.context.is_dummy_run:
+            return (
+                self._dummy_attn_out(q.shape[0], q.device, latent=True),
+                hidden_states,
+                hidden_states_scale,
+            )
+        impl = self.attn.impl
+        kv_cache = fc.kv_cache_data[f"layer_{impl.layer_num}"].k_cache
+        meta = fc.attn_metadata
+        q_out = impl.decode_q_out(q, q_scale, kv, k_rope, positions, kv_cache, meta)
+        o = impl.decode_latent(q_out, kv_cache, meta)
+        return o, hidden_states, hidden_states_scale
+
+    def forward_prepped(
+        self,
+        x: torch.Tensor,
+        x_scale: torch.Tensor,
+        q_out: torch.Tensor,
+        latent_out: bool = False,
+    ) -> torch.Tensor:
+        """K3 mono decode, ``ATOM_MONO_MLA_PREP``: ``forward_pre_o`` (or, with
+        ``latent_out``, ``forward_latent``'s latent) from where the preceding
+        layer's K2 launch stopped: the MLA decode's ``q_out`` and this step's
+        KV-cache rows written. ``x`` / ``x_scale``: the seam's per-token FP8
+        activation, g_proj's input."""
+        fc = get_forward_context()
+        impl = self.attn.impl
+        if fc.context.is_dummy_run:
+            attn_out = self._dummy_attn_out(q_out.shape[0], q_out.device, latent_out)
+        else:
+            kv_cache = fc.kv_cache_data[f"layer_{impl.layer_num}"].k_cache
+            meta = fc.attn_metadata
+            decode = impl.decode_latent if latent_out else impl.decode
+            attn_out = decode(q_out, kv_cache, meta)
+        if latent_out:
+            return attn_out
+        attn_out, _ = self._gate(attn_out, x, x_scale, fuse_o_quant=False)
+        return attn_out
+
+    def _dummy_attn_out(self, rows: int, device, latent: bool) -> torch.Tensor:
+        """What the attention returns on a dummy run (``forward_impl``'s
+        uninitialized output): the latent ``[rows, heads, kv_lora_rank]``, or
+        v-up's output."""
+        if latent:
+            shape = (rows, self.num_local_heads, self.kv_lora_rank)
+        else:
+            # the MLA module's o_proj is an identity: v-up's heads x v_head_dim
+            shape = (rows, self.num_local_heads * self.v_head_dim)
+        dtype = get_current_atom_config().torch_dtype
+        return torch.empty(shape, dtype=dtype, device=device)
 
 
 def _kda_attention_with_output_fake(

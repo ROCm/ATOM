@@ -912,10 +912,10 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
         run_sparse=True,
         index_rows=SimpleNamespace(out_rows=2),
         dcp_sparse_prefill_kv=object() if kv else None,
+        sparse_kv_indptr=torch.zeros(3, dtype=torch.int32),
         **{
             n: object()
             for n in (
-                "sparse_kv_indptr",
                 "batch_id_per_q_token",
                 "sparse_kv_indices",
                 "block_tables",
@@ -959,6 +959,7 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
         }
     else:
         assert name == "triton_filter_and_convert_dcp_index_prefill"
+        assert a[0] == 2  # the step's query tokens, from sparse_kv_indptr
         assert kw["out"] is md.sparse_kv_indices
 
 

@@ -76,6 +76,7 @@ def dcp_prefill(monkeypatch, modules):
         )
         md = AttentionMetaData()
         md.run_sparse = True
+        md.sparse_kv_indptr = torch.zeros(8, dtype=torch.int32)  # 7 query tokens
         from atom.model_ops.indexer.rows import IndexRows, RowSplit
 
         md.index_rows = IndexRows(
