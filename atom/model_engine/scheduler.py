@@ -39,6 +39,7 @@ from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_pro
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
+from atom.model_engine import kv_occupancy_diag as _kv_occ_diag
 from atom.model_engine.block_manager import (
     AdmissionProbe,
     BlockManager,
@@ -70,6 +71,7 @@ from atom.model_engine.state_runtime import (
     StateMaintenanceOps,
     StateRuntime,
 )
+from atom.model_engine.swa_window_pool import DECODE_SLACK_TOKENS
 from atom.observability import tracing
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import StructuredRequest, is_structured
@@ -501,6 +503,9 @@ class ScheduledBatch:
         )
 
         self.is_final_chunk = is_final_chunk
+        # SWA window pool: (block ids, pages) the runner scatters into its
+        # `swa_map` before this forward (`Scheduler._attach_swa_assign`).
+        self.swa_assign = None
         # Per seq, the token following this forward where the scheduler knows it
         # (a middle prefill chunk's successor prompt token), -1 where sampling
         # supplies it. A drafter runs one position ahead of the target, so this
@@ -731,6 +736,7 @@ class ScheduledBatch:
             "num_spec_step",
             "cu_stream_fraction",
             "flush_prev",
+            "swa_assign",
         )
     )
     _SEGMENT_FIELDS = frozenset(
@@ -1167,6 +1173,10 @@ class Scheduler:
         self.total_generation_tokens = 0
         self.total_finished_requests = 0
         self.total_preemptions = 0
+        # Diagnostics: decode steps that found no page and no preemptable
+        # victim (`blocked_by_pinned_save`), and why this step found none.
+        self.decode_blocked_steps = 0
+        self._decode_block_reason = ""
         self.profile_active = False
         # Cache the env flag once (env vars are fixed at process start) so the
         # per-iteration compute_detailed_aggregates never pays an os.getenv.
@@ -2065,11 +2075,16 @@ class Scheduler:
         if not stats.window_expired(time.monotonic()):
             return
         num_running_reqs, num_waiting_reqs = self.get_request_counts()
+        active = (
+            stats.num_prompt_tokens or stats.num_generation_tokens or num_running_reqs
+        )
         stats.maybe_log_throughput(
             num_running_reqs=num_running_reqs,
             num_waiting_reqs=num_waiting_reqs,
             kv_usage=self._kv_usage(),
         )
+        if active and self.block_manager.swa is not None:
+            logger.info(self.block_manager.swa.summary())
         if self._dynamic_chunking_counts:
             self._log_dynamic_chunking_counts()
 
@@ -2821,6 +2836,14 @@ class Scheduler:
         # blocks reaches the pool's backend once, whichever return was taken.
         self.block_manager.kv.flush()
         self._record_throughput(num_prompt_tokens=_prompt_tokens_of(result))
+        if not getattr(self, "_kv_occ_diag_off", False):
+            try:
+                _kv_occ_diag.on_schedule(self, result)
+            except Exception:  # diagnostics must never break scheduling
+                self._kv_occ_diag_off = True
+                logger.exception("[KV-OCC] diagnostics disabled after an error")
+        # The reason describes this step only; the next blocked step sets it again.
+        self._decode_block_reason = ""
         return result
 
     def _schedule(self) -> tuple[ScheduledBatch, dict[int, Sequence]] | None:
@@ -3673,6 +3696,8 @@ class Scheduler:
                     break
                 self.running.appendleft(seq)
                 blocked_by_pinned_save = True
+                self.decode_blocked_steps += 1
+                self._decode_block_reason = _kv_occ_diag.decode_block_reason(self)
                 break
             if blocked_by_pinned_save:
                 break
@@ -3785,6 +3810,7 @@ class Scheduler:
                 else None
             ),
         )
+        self._attach_swa_assign(decode_batch, scheduled_seqs, num_scheduled_tokens)
         self._consume_state_forks(scheduled_seqs)
         return (decode_batch, scheduled_seqs)
 
@@ -3880,6 +3906,9 @@ class Scheduler:
             # (`ModelRunner._take_prev_output`). A sampling step hands them
             # back anyway.
             batch.flush_prev = True
+        self._attach_swa_assign(
+            batch, scheduled_seqs, num_scheduled_tokens, num_cached_tokens_list
+        )
         self._consume_state_forks(scheduled_seqs)
         if self.advance_on_schedule:
             # Advance only after the batch snapshots the old token cursors.
@@ -3887,6 +3916,45 @@ class Scheduler:
                 prefill_seqs, prefill_tokens, is_final_chunk
             )
         return batch, scheduled_seqs
+
+    def _attach_swa_assign(
+        self,
+        batch: ScheduledBatch,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_cached_tokens: list[int] | None = None,
+    ) -> None:
+        """SWA window pool: give every scheduled sequence the pages its queries
+        read and write this step.
+
+        A prefill row covers `[chunk start, chunk start + chunk)`. A decode
+        row's context is `seq.num_tokens` (placeholders of a deferred step
+        included), so its range is widened by `DECODE_SLACK_TOKENS` on both
+        sides: an extra page is cheap and a missing one reads garbage. The
+        assignment is the whole set for the step, not a delta, so a dummy or
+        skipped batch cannot leave the runner's map out of step.
+        """
+        bm = self.block_manager
+        if bm.swa is None or batch.is_dummy_run:
+            return
+        slack = DECODE_SLACK_TOKENS
+        items = []
+        for i, seq in enumerate(scheduled_seqs.values()):
+            n = num_scheduled_tokens[i]
+            if seq.type == SequenceType.PREFILL:
+                start = (
+                    num_cached_tokens[i]
+                    if num_cached_tokens is not None
+                    else seq.num_cached_tokens
+                )
+                end = start + n
+                resume = end  # the next chunk starts where this one ends
+            else:
+                end = seq.num_tokens + slack
+                start = max(0, seq.num_tokens - n - slack)
+                resume = start
+            items.append((seq, start, end, resume))
+        batch.swa_assign = bm.swa_prepare(items)
 
     @staticmethod
     def _consume_state_forks(scheduled_seqs: dict[int, Sequence]) -> None:

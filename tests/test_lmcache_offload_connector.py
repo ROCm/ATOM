@@ -6283,6 +6283,8 @@ def test_bounded_saves_are_shared_round_robin_not_head_first():
     s._save_retry_blocked = {}
     s._save_nonce = 0
     s._save_rr_last = None
+    s._held_save_since = {}
+    s.save_pinned_peak = 0
 
     seqs = {}
     for i in range(3):
@@ -6849,6 +6851,16 @@ def test_every_member_the_scheduler_reads_is_reachable_through_the_shell():
         probed |= set(re.findall(rf"{r}\.([a-z_]+)\b", src))
     # `_connector_flag(name)` is the same read one indirection along.
     probed |= set(re.findall(r'_connector_flag\(\s*"([a-z_]+)"', src))
+    # The KV occupancy diagnostics read the connector from a second module,
+    # `getattr(getattr(sched, "kv_connector", None), "<name>", None)`.
+    import atom.model_engine.kv_occupancy_diag as diag_mod
+
+    probed |= set(
+        re.findall(
+            r'getattr\(\s*getattr\(\s*sched,\s*"kv_connector"[^)]*\)\s*,\s*"([a-z_]+)"',
+            inspect.getsource(diag_mod),
+        )
+    )
     # `_impl` and `_state_tier_sub` are internal delegation helpers, not members
     # of the forwarded face every shell must expose: `_impl` is the shell's own
     # wrapped connector, and `_state_tier_sub` is the `multi` composite's private
@@ -6887,6 +6899,8 @@ def test_every_member_the_scheduler_reads_is_reachable_through_the_shell():
         # Without this read the send's claim never clears and a producer's
         # blocks are parked forever.
         "send_finished",
+        # Read by `kv_occupancy_diag`, not by the scheduler module itself.
+        "save_pressure",
     }
     lost = sorted(must_be_seen - probed)
     assert not lost, (

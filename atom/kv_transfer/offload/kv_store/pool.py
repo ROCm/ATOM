@@ -10,9 +10,13 @@ nothing is cached here. Each slot exposes ``.tensor``, a contiguous uint8 view
 of exactly one chunk, so the block GPU connector copies to and from it as it
 would any staged object.
 
-The allocation sits on the worker's GPU: the store's transport (an RDMA NIC,
-a server's HIP IPC mapping) reads and writes the HBM directly, and the copies
-on either side of it are device-to-device. A backend subclasses
+By default the allocation sits on the worker's GPU: the store's transport (an
+RDMA NIC, a server's HIP IPC mapping) reads and writes the HBM directly, and the
+copies on either side of it are device-to-device. A subclass with
+``PINNED_HOST`` set allocates page-locked host memory instead, for a transport
+that reaches memory through sockets: ``device`` is then the host and
+``copy_device`` the GPU the copies and their fences run on, and the codec
+stages through the block GPU connector. A backend subclasses
 :class:`TransferSlotPool` to name itself in logs and errors.
 """
 
@@ -96,6 +100,9 @@ class TransferSlotPool:
     # How logs name the backend, and the prefix of its pool size settings.
     LABEL = "KV store offload"
     SETTING_PREFIX = ""
+    # Whether the allocation is page-locked host memory (slots are then reached
+    # by sockets and packed through the staging buffer) instead of HBM.
+    PINNED_HOST = False
 
     def __init__(
         self,
@@ -106,7 +113,11 @@ class TransferSlotPool:
         load_bytes: int,
         client: Any,
     ) -> None:
-        self.device = torch.device(device)
+        # `copy_device` is the GPU the copies into and out of the slots run on; it
+        # is what every fence after a failed or unsettled copy has to wait on.
+        # `device` is where the slots live: the same GPU, or the host.
+        self.copy_device = torch.device(device)
+        self.device = torch.device("cpu") if self.PINNED_HOST else self.copy_device
         self.chunk_bytes = int(chunk_bytes)
         if self.chunk_bytes <= 0:
             raise ValueError("transfer pool chunk size must be positive")
@@ -132,6 +143,9 @@ class TransferSlotPool:
             (pool_allocation_bytes(save_bytes, load_bytes),),
             dtype=torch.uint8,
             device=self.device,
+            # Pinned pages need a HIP runtime; a process without one (CPU-only
+            # unit tests) falls back to ordinary host memory.
+            pin_memory=self.PINNED_HOST and torch.cuda.is_available(),
         )
         offset = (-int(backing.data_ptr())) % _BASE_ALIGN
         self._backing = backing

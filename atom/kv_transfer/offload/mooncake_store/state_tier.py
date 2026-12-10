@@ -122,7 +122,13 @@ class StoreImageProbe:
 
 class StoreStateCodec:
     """`StateByteCodec`'s contract over the Store, which evicts on its own; a
-    lane that RDMA work may still reach is retired, as KV slots are quarantined."""
+    lane that RDMA work may still reach is retired, as KV slots are quarantined.
+
+    The lanes are HBM tensors whatever the transport: they are packed in place by
+    the state kernels, so unlike the KV transfer pool they do not move to host
+    memory under ``protocol=tcp``, and `kv_budget_reserve_bytes` does not hold
+    them back (two entries per codec).
+    """
 
     _max_entries = None
 

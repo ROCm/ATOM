@@ -12,8 +12,11 @@ chunk moves through:
   --``client.put``--> the store;
 * load: store --``client.get``--> a pool slot --copy, unpack--> KV blocks.
 
-The pool is in the worker GPU's HBM: the store's transport reads and writes
-GPU memory directly, and no byte passes through host memory.
+The pool is in the worker GPU's HBM when the store's transport reads and
+writes GPU memory directly (RDMA), and the copies on either side of it are
+device-to-device. A transport that reaches memory through sockets (Mooncake over
+TCP) gets a pool in page-locked host memory instead, and every pack and unpack
+goes through the block GPU connector's staging buffer and a fenced copy.
 
 Completion protocol, per worker and operation:
 
@@ -248,6 +251,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     # -- the backend ------------------------------------------------------
     @classmethod
+    def _pool_class_for(cls, cfg: Any) -> type[TransferSlotPool]:
+        return cls.POOL_CLASS
+
+    @classmethod
     def _parse_store_config(cls, kv_transfer_config: Any) -> Any:
         """The backend's parsed settings (``chunk_tokens``, pool sizes,
         ``save_abandon_timeout_s`` and its own)."""
@@ -374,18 +381,21 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     def kv_budget_reserve_bytes(cls, config: Any) -> int:
         """HBM this worker allocates once the KV cache is sized.
 
-        The transfer slot pool, which `register_kv_caches` allocates, and a
-        staging buffer per save and load thread (the widths
+        The transfer slot pool, which `register_kv_caches` allocates (none when
+        the pool class keeps its slots in host memory), and a staging buffer per
+        save and load thread (the widths
         `_init_worker_common` gives the executors), each at most
         `_staging_buffer_bound`.
         """
         kvc = getattr(config, "kv_transfer_config", {}) or {}
         cfg = cls._parse_store_config(kvc)
         threads = envs.OFFLOAD_COPY_WORKERS + envs.OFFLOAD_LOAD_WORKERS
-        return (
-            pool_allocation_bytes(cfg.save_pool_bytes, cfg.load_pool_bytes)
-            + threads * _staging_buffer_bound()
+        pool_hbm = (
+            0
+            if cls._pool_class_for(cfg).PINNED_HOST
+            else pool_allocation_bytes(cfg.save_pool_bytes, cfg.load_pool_bytes)
         )
+        return pool_hbm + threads * _staging_buffer_bound()
 
     def close(self) -> None:
         """Join the executors, then release the GPU connector, pool and client.
@@ -480,7 +490,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         client = pool = None
         try:
             client = self._open_client(endpoint)
-            pool = self.POOL_CLASS(
+            pool = self._pool_class_for(cfg)(
                 device=device,
                 chunk_bytes=gpu_connector.gpu_staging_chunk_bytes,
                 save_bytes=cfg.save_pool_bytes,
@@ -512,7 +522,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # DSV4/M3 PAGE codec) also restores a run of padded slots in place;
         # saves into padded slots still stage. The fused kernel exists only on
         # the GPU.
-        self._in_place = self._codec.has_fused_chunk_major_staging
+        self._in_place = (
+            not pool.PINNED_HOST and self._codec.has_fused_chunk_major_staging
+        )
         self._next_stats_log_at = time.monotonic() + _STATS_LOG_INTERVAL_S
         logger.info(
             "%s worker rank=%d world=%d: namespace=%s %s "
@@ -696,7 +708,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 exc_info=True,
             )
             try:
-                _synchronize(self._registered()[0].device)
+                _synchronize(self._registered()[0].copy_device)
             except Exception:  # noqa: BLE001  # a failed fence cannot free the source
                 self._record_save_failure(req, source_quiescent=False)
             else:
@@ -1186,7 +1198,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         leaves the slots quarantined.
         """
         try:
-            _synchronize(pool.device)
+            _synchronize(pool.copy_device)
         except Exception:
             logger.exception(
                 "%s: device synchronize failed after a "

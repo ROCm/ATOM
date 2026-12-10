@@ -816,11 +816,17 @@ class CoreManager:
         self._output_handler_task = None
         self._asyncio_mode = config.asyncio_mode
 
-    def _record_ready_payload(self, data) -> None:
+    def _record_ready_payload(self, data, engine_index: int | None = None) -> None:
         """Fold one rank's READY facts into the manager's view of capacity,
-        and of the weight syncs some engine cannot take."""
+        of the weight syncs some engine cannot take, and of the offload tier
+        the engine at `engine_index` reached its Store through."""
         if not data:
             return
+        offload = data.get("offload_report")
+        if offload is not None and engine_index is not None:
+            sources = list(self.kv_event_sources.values())
+            if engine_index < len(sources) and "offload" in sources[engine_index]:
+                sources[engine_index]["offload"] = offload
         for feature, reason in data.get("weight_syncs_unavailable", {}).items():
             self._weight_syncs_unavailable.setdefault(feature, reason)
         reported = data.get("max_pool_tokens")
@@ -859,7 +865,7 @@ class CoreManager:
                     logger.info(
                         f"{self.label}: DP rank {dp_rank} is fully initialized and ready"
                     )
-                    self._record_ready_payload(data)
+                    self._record_ready_payload(data, dp_rank)
                     ready_received[dp_rank] = True
                     remaining -= 1
                 elif request_type == EngineCoreRequestType.SHUTDOWN:

@@ -49,6 +49,12 @@ from atom.model_engine.state_runtime import (
     snap_midstep_position,
     snapped_checkpoint_interval,
 )
+from atom.model_engine.swa_window_pool import (
+    SwaWindowManager,
+    connector_window_geometry,
+    pack_assign,
+    swa_pool_pages,
+)
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -315,6 +321,32 @@ class BlockManager:
             reserve_null_block=state_runtime.checkpoint_spec is not None,
             kv_connector=kv_connector,
         )
+        # Window-only KV of the sliding layers: a small second pool the runner
+        # addresses through its `swa_map` (model_engine/swa_window_pool.py).
+        # None when the engine runs one pool; the runner sized it, so the
+        # entry count is what says it is on.
+        self.swa: SwaWindowManager | None = None
+        swa_pages = swa_pool_pages(config)
+        swa_window = int(getattr(config, "swa_window_tokens", 0) or 0)
+        if swa_pages and swa_window:
+            # A block-table entry spans `hash_block_size` tokens (`block_size` without DCP, which the pool is refused under).
+            tail_slack, hold_slots = connector_window_geometry(
+                config, self.hash_block_size
+            )
+            self.swa = SwaWindowManager(
+                swa_pages,
+                swa_window,
+                self.hash_block_size,
+                tail_slack=tail_slack,
+                hold_slots=hold_slots,
+            )
+            logger.info(
+                "SWA window pool: %d pages, a %d-token window is %d blocks "
+                "behind a boundary",
+                swa_pages,
+                swa_window,
+                self.swa.back_blocks,
+            )
         # Sequences whose prompt chain a content-sharing pool was already asked
         # for (`_fetch_shared_prefix`), by the seed it was asked under.
         self._shared_prefix_asked: WeakKeyDictionary[Sequence, int] = (
@@ -739,7 +771,25 @@ class BlockManager:
             raise AssertionError("No PAGE unit available for a fresh KV block")
         block_id = self.kv.pop()
         self.kv.allocate(block_id)
+        if self.swa is not None:
+            # New content: whatever window page the id had describes the old.
+            self.swa.invalidate(block_id)
         return block_id
+
+    @staticmethod
+    def _clamp_joint_to_claim(seq: Sequence, claimed_tokens: int) -> None:
+        """Drop what the joint boundary promised above the `claimed_tokens`
+        `allocate` actually claimed: a boundary above them, with its KV leg,
+        and a claim length beyond them.
+
+        Partial reset by design: the claim is clamped, not zeroed, so this
+        cannot go through `reset_joint`.
+        """
+        joint = seq.offload_joint
+        if int(joint.boundary_tokens or 0) > claimed_tokens:
+            joint.drop_boundary()
+            joint.kv_tokens = 0
+        joint.claim_tokens = min(int(joint.claim_tokens or 0), claimed_tokens)
 
     def disown_claimed_prefix(self, seq: Sequence, keep_blocks: int = 0) -> bool:
         """Make this seq's claimed canonical prefix private, in place.
@@ -1058,6 +1108,38 @@ class BlockManager:
             if settled:
                 break
         return boundary
+
+    def _swa_gated_hit(
+        self,
+        seq: Sequence,
+        ids: list[int],
+        hit: int,
+        block_hashes: list[int],
+        *,
+        state_gated: bool = True,
+    ) -> int:
+        """`hit` (already settled by `_gated_hit`) lowered to the rightmost
+        boundary whose trailing window of sliding-layer pages is resident.
+
+        The window pool is not one of `state_caches`: it answers from pages
+        that are still resident, for the block ids of this hit. For the dense
+        layout it is on for, no state class applies and one `gate` call is the
+        whole answer. If one ever does, the two cannot be applied in series for
+        the reason `_gated_hit` gives, so the pair runs to a fixpoint here too:
+        the state classes are asked again at the window's boundary, and the
+        window again at theirs, until neither lowers it. Every answer is <= its
+        input, so this terminates; 0 is absorbing.
+        """
+        swa = self.swa
+        while True:
+            gated = swa.gate(ids, hit)
+            if gated == hit or not (
+                state_gated and any(c.applies(seq) for c in self.state_caches)
+            ):
+                return gated
+            hit = self._gated_hit(seq, gated, block_hashes)
+            if hit == gated or hit == 0:
+                return hit
 
     def pool_occupancy(self) -> dict[str, int]:
         used = self.kv.num_used
@@ -1404,6 +1486,16 @@ class BlockManager:
             if self.receives_state_whole(seq)
             else self._gated_hit(seq, compressed_hit, block_hashes)
         )
+        if self.swa is not None:
+            # A reusable full-attention prefix is only resumable where the
+            # sliding layers' trailing window is resident too.
+            resumable = self._swa_gated_hit(
+                seq,
+                walk.ids,
+                resumable,
+                block_hashes,
+                state_gated=not self.receives_state_whole(seq),
+            )
         # A checkpoint far below the compressed hit loses to a bounded replay,
         # which keeps the whole hit and rebuilds the state at its end.
         num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
@@ -1885,6 +1977,15 @@ class BlockManager:
             return False
         if lowered and self._gated_hit(seq, lowered, chain) != lowered:
             return False
+        if lowered and self.swa is not None:
+            # `can_allocate` gated the unlowered hit; the lowered boundary needs
+            # its own trailing window of SWA pages, or the load that resumes
+            # there would read a window that is gone.
+            ids = [-1] * lowered
+            for i in range(max(0, lowered - self.swa.back_blocks), lowered):
+                ids[i] = self.kv.lookup(chain[i])
+            if not self.swa.window_complete(ids, lowered):
+                return False
         return self._lower_probe_hit(probe, lowered)
 
     def lower_hit_to_receive(self, probe: AdmissionProbe, keep_blocks: int) -> bool:
@@ -2096,15 +2197,7 @@ class BlockManager:
                 # sits above them so the KV leg cannot resume over a gap.
                 claimed_tokens = i * hbs
                 num_cached_blocks = min(num_cached_blocks, i)
-                # Partial reset by design: the claim is clamped, not zeroed,
-                # so this cannot go through `reset_joint`.
-                if int(seq.offload_joint.boundary_tokens or 0) > claimed_tokens:
-                    seq.offload_joint.drop_boundary()
-                    seq.offload_joint.kv_tokens = 0
-                seq.offload_joint.claim_tokens = min(
-                    int(seq.offload_joint.claim_tokens or 0),
-                    claimed_tokens,
-                )
+                self._clamp_joint_to_claim(seq, claimed_tokens)
                 break
             self.kv.claim(block_id)
             seq.block_table.append(block_id)
@@ -2118,6 +2211,29 @@ class BlockManager:
             # last one actually claimed, whichever way the loop exits.
             if i < num_cached_blocks:
                 hit_hash = h
+        if (
+            self.swa is not None
+            and num_cached_blocks
+            and not self.swa.attach_hit(seq.id, seq.block_table, num_cached_blocks)
+        ):
+            # The window pages were reclaimed between the probe and here
+            # (nothing in one scheduling pass should do that): give the claim
+            # back and prefill from scratch rather than read a window that is
+            # gone.
+            logger.warning(
+                "SWA window pool: the window of a claimed %d-block hit is "
+                "gone; recomputing request %s",
+                num_cached_blocks,
+                seq.id,
+            )
+            for block_id in reversed(seq.block_table):
+                self.kv.free(block_id)
+            del seq.block_table[:]
+            num_cached_blocks = 0
+            hit_hash = -1
+            # Nothing is claimed any more, so a joint boundary or claim the
+            # admission probe settled would resume over a prefix that is gone.
+            self._clamp_joint_to_claim(seq, 0)
         # A replay starts from a fresh state slot, never a checkpoint: it
         # rebuilds the state below whatever the claim above reached
         # (`_state_resume_hash` gives it none). A KV-only load past the hit
@@ -3968,7 +4084,44 @@ class BlockManager:
         for block_id in block_ids:
             self.kv.free(block_id)
 
+    def swa_published_blocks(self, seq: Sequence) -> int:
+        """Leading blocks of `seq` indexed under a content hash: what a later
+        prefix hit can reach."""
+        n = 0
+        block = self.kv.block
+        for block_id in seq.block_table:
+            if block(block_id).hash == -1:
+                break
+            n += 1
+        return n
+
+    def swa_prepare(self, items) -> tuple | None:
+        """`[(seq, start, end, resume_at)]` of one step (`resume_at` optional) ->
+        the runner's `swa_map` entries `(block ids, pages)`; None without the
+        window pool."""
+        if self.swa is None:
+            return None
+        self.swa.begin_batch()
+        pairs: list = []
+        for seq, start, end, *resume in items:
+            pairs += self.swa.prepare_step(
+                seq.id,
+                seq.block_table,
+                start,
+                end,
+                prompt_blocks=seq.num_prompt_tokens // self.hash_block_size,
+                resume_at=resume[0] if resume else None,
+            )
+        return pack_assign(pairs)
+
     def deallocate(self, seq: Sequence):
+        if self.swa is not None:
+            self.swa.finish(
+                seq.id,
+                seq.block_table,
+                self.swa_published_blocks(seq),
+                seq.num_prompt_tokens // self.hash_block_size,
+            )
         for block_id in reversed(seq.block_table):
             self.kv.free(block_id)
         seq.num_cached_tokens = 0
@@ -4151,6 +4304,8 @@ class BlockManager:
         future requests."""
         self.kv.clear_index()
         self._state_checkpoint_cache.clear_index()
+        if self.swa is not None:
+            self.swa.reset_retained()
         self._index_clears += 1
         if self._event_log is not None:
             self._event_log.append(_make_all_cleared())

@@ -172,6 +172,7 @@ class EngineArgs:
     state_checkpoint_interval_tokens: int = 8192
     state_checkpoint_demand: bool = True
     enable_decoder_swa_bounded_replay: bool = True
+    swa_window_kv_pool: bool = True
     enable_encoder_swa_bounded_replay: bool = True
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
@@ -653,6 +654,23 @@ class EngineArgs:
                 "rung costs the prompt that keeps it an extra prefill chunk, "
                 "and on measured traces the interval ladder is ~30x the writes "
                 "for reuse the other two placements already reach."
+            ),
+        )
+        parser.add_argument(
+            "--swa-window-kv-pool",
+            dest="swa_window_kv_pool",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Dense MHA models that mix sliding-window and full-attention "
+                "layers (gpt-oss, MiMo-V2, ...): keep only the window of the "
+                "sliding layers' KV in a small second pool, so the full-attention "
+                "layers' pool holds many times more history for the same HBM. "
+                "On by default where it applies (bf16 or fp8 KV, no KV connector "
+                "but the Mooncake Store offload, "
+                "no mixed prefill/decode batches, no TBO, DP attention, PP, DCP, PCP or SP); "
+                "--no-swa-window-kv-pool keeps one pool. No effect on other "
+                "models."
             ),
         )
         parser.add_argument(
