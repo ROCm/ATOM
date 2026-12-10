@@ -51,6 +51,7 @@ from atom.model_engine.dynamic_chunking import (
     chunk_alignment,
     has_sole_prefill,
 )
+from atom.model_engine.decode_admit_cap import DecodeAdmitCap
 from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
@@ -1214,6 +1215,9 @@ class Scheduler:
         self._schedule_tick: int = 0
 
         self._num_parked_remote_kv: int = 0
+        # ATOM_PD_DECODE_ADMIT_CAP: landed P/D receives stay parked while this
+        # rank already decodes `cap` rows (`_decode_admit_held`). Off by default.
+        self._decode_admit_cap = DecodeAdmitCap.from_env()
 
         # Under PP the head keeps several batches in flight, so schedule() must
         # advance chunked-prefill progress itself rather than defer it to
@@ -1781,6 +1785,7 @@ class Scheduler:
                 or len(self.running) >= self.max_num_seqs
                 # a drain holds it: it starts after the drain
                 or self._held_back(seq)
+                or self._decode_admit_held(seq)
             ):
                 self.waiting.append(seq)
                 continue
@@ -2261,6 +2266,25 @@ class Scheduler:
             and seq.num_tokens == seq.num_prompt_tokens
             and not self._still_loading(seq)
         )
+
+    def _decode_admit_held(self, seq: Sequence) -> bool:
+        """Whether the decode-row cap keeps a landed P/D receive parked this tick.
+
+        Only a receive that would start its first decode now is gated: status
+        `WAITING_FOR_REMOTE_KVS` with its id in `finished_recving_kv_req_ids`
+        (a failed receive prefills locally and is not a decode row yet). A held
+        receive keeps its pages, its parked slot and its completion id, so a
+        later tick admits it through the same path once a row frees.
+        """
+        gate = self._decode_admit_cap
+        if (
+            not gate.enabled
+            or seq.status != SequenceStatus.WAITING_FOR_REMOTE_KVS
+            or self._connector_flag("is_offload")
+            or not self._has_req_id(self.finished_recving_kv_req_ids, seq.id)
+        ):
+            return False
+        return not gate.allow(seq.id, len(self.running) - self._partial_prefill_count)
 
     def has_running_decode(self) -> bool:
         """Whether `running` holds anything besides partial prefills."""
@@ -2856,6 +2880,10 @@ class Scheduler:
         with decodes; otherwise a prefill batch returns before decode selection.
         """
         self._schedule_tick += 1
+        if self._decode_admit_cap.enabled:
+            self._decode_admit_cap.maybe_log(self._ENGINE_LABEL)
+            if self._decode_admit_cap.num_held > len(self.waiting):
+                self._decode_admit_cap.prune(seq.id for seq in self.waiting)
         # Sources borrowed by the previous batch: its forward has been issued,
         # so they can go back on the free list.
         self.block_manager.complete_previous_state_batch()
@@ -3149,6 +3177,10 @@ class Scheduler:
             if callable(admission_ready) and not admission_ready(seq):
                 # D may reserve a later request first. Unready P requests own no
                 # source blocks and must not block those that already have D space.
+                skipped_waiting_requests.append(seq)
+                continue
+
+            if self._decode_admit_held(seq):
                 skipped_waiting_requests.append(seq)
                 continue
 

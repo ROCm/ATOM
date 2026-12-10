@@ -397,6 +397,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS": lambda: _int_env(
         "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", 4096
     ),
+    # P/D consumer (D): a landed receive waits while this rank already decodes
+    # CAP rows, so DP-attention graphs stay at or below a capture size before a
+    # step-time cliff (model_engine/decode_admit_cap.py). 0 (default) = off.
+    # SOFT_WAIT_MS > 0 admits a held receive past the cap after that wait.
+    "ATOM_PD_DECODE_ADMIT_CAP": lambda: _int_env("ATOM_PD_DECODE_ADMIT_CAP", 0),
+    "ATOM_PD_DECODE_ADMIT_SOFT_WAIT_MS": lambda: float(
+        os.getenv("ATOM_PD_DECODE_ADMIT_SOFT_WAIT_MS", "") or 0
+    ),
     # Prefix for process titles set via set_process_title (shown in ps/top/rocm-smi)
     "ATOM_PROCESS_NAME_PREFIX": lambda: os.getenv("ATOM_PROCESS_NAME_PREFIX", "ATOM"),
     # SGLang's GLM-5.2 and DeepSeek V4 prefill CP paths still force
