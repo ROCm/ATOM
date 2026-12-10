@@ -114,7 +114,7 @@ from atom.model_loader.weight_cache.client import (
     load_drafter_from_cache,
     load_from_cache,
 )
-from atom.model_loader.weight_cache.export import has_post_load, run_post_load_hooks
+from atom.model_loader.weight_cache.export import run_post_load_hooks
 from atom.model_loader.weight_utils import params_on_meta
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
@@ -4022,8 +4022,8 @@ class ModelRunner:
         values (None: it could), the same on every rank of the launch: a
         write in place leaves what is kept of the checkpoint or made of the
         weights elsewhere (mono kernels' copies, an attention backend's own
-        tables, what a post-load hook made). Not asked of a drafter: the
-        daemon writes no other values for a launch that has one."""
+        tables). Not asked of a drafter: the daemon writes no other values
+        for a launch that has one."""
         if envs.ATOM_MONO_ENABLE:
             return (
                 "mono kernels may serve, and keep copies of the weights "
@@ -4034,18 +4034,16 @@ class ModelRunner:
                 "its attention backend keeps tables it read from the "
                 "checkpoint: a load leaves them"
             )
-        if any(has_post_load(mod) for mod in self.model.modules()):
-            return (
-                "a module keeps what its post_load hook made of the weights: "
-                "a load leaves it"
-            )
         return None
 
     def weights_changed(self) -> None:
         """A weight cache daemon wrote other values into the weights, the
         experts where a load leaves them: EPLB, if on, starts again from that
-        placement (collective on the EP group)."""
+        placement (collective on the EP group), then the modules' post-load
+        hooks make again what they made of the weights
+        (`run_post_load_hooks`)."""
         reset_eplb_placement()
+        run_post_load_hooks(self.model)
 
     def undo_weight_changes(self) -> list[str]:
         """A weight cache daemon's `restore`: undo what this rank's components

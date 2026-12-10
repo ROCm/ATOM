@@ -82,16 +82,16 @@ def _model(hooked: bool) -> torch.nn.Module:
         (None, "0", False, False),
         ("mono kernels may serve", "1", False, False),
         ("tables it read from the checkpoint", "0", True, False),
-        ("its post_load hook made of the weights", "0", False, True),
+        (None, "0", False, True),
     ],
 )
 def test_a_runner_takes_other_weights_unless_something_of_its_stays_as_it_was(
     module, monkeypatch, why, mono, tables, hook
 ):
-    # Asked of the configuration (mono kernels may serve), of the attention
-    # backend and of the model's post-load hooks (what they keep of the
-    # checkpoint, or make of the weights themselves). Not of a drafter: its
-    # launch gets no other values.
+    # Asked of the configuration (mono kernels may serve) and of the attention
+    # backend (what it keeps of the checkpoint). Not of the model's post-load
+    # hooks, which run again after the write (`weights_changed`), nor of a
+    # drafter: its launch gets no other values.
     monkeypatch.setenv("ATOM_MONO_ENABLE", mono)
     runner = SimpleNamespace(
         attn_metadata_builder=SimpleNamespace(keeps_checkpoint_state=tables),
@@ -119,10 +119,12 @@ def test_a_stop_waits_for_what_the_rank_sent_to_its_device(module, monkeypatch):
     assert waited == [0]
 
 
-def test_a_restore_and_a_load_reach_eplb(module, monkeypatch):
+def test_a_restore_and_a_load_reach_eplb_and_the_post_load_hooks(module, monkeypatch):
     did = []
     monkeypatch.setattr(module, "restore_eplb_placement", lambda: ["EPLB: back"])
     monkeypatch.setattr(module, "reset_eplb_placement", lambda: did.append("reset"))
+    monkeypatch.setattr(_Hooked, "post_load", lambda self: did.append("hook"))
     assert module.ModelRunner.undo_weight_changes(_runner()) == ["EPLB: back"]
-    module.ModelRunner.weights_changed(_runner())
-    assert did == ["reset"]
+    # The hooks after EPLB: one may keep a copy that follows its placement.
+    module.ModelRunner.weights_changed(SimpleNamespace(model=_model(True)))
+    assert did == ["reset", "hook"]

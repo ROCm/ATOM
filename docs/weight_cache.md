@@ -59,11 +59,14 @@ The daemon holds what a model's load leaves, and the servers map it:
 
 What a server reads from the checkpoint itself, or makes of the weights
 later, is its own as without the cache: DeepSeek-V4.1's Engram tables, which
-its attention backend reads when it is built, what a DSpark draft makes on
-first use (DeepSeek-V4.1's, MiniMax-M3.1's), and what a module's post-load
-hook makes once the weights are final (MiniMax-M3's QKV chain). Such a
-server restarts on the daemon's weights and takes no `load` (see
-[`load`](#load)).
+its attention backend reads when it is built, and what a DSpark draft makes
+on first use (DeepSeek-V4.1's, MiniMax-M3.1's). Such a server restarts on
+the daemon's weights and takes no `load` (see [`load`](#load)).
+
+What a module's post-load hook (`post_load`) makes once the weights are
+final is the server's own too, and follows a `load`: the hooks run again
+after the write. A hook therefore makes what it keeps again in the same
+memory, where the graphs captured since read it.
 
 A launch goes without the cache, with a warning, and loads from disk:
 
@@ -252,9 +255,6 @@ A `load` is refused:
 - for a server whose attention backend keeps tables it read from the
   checkpoint, which a `load` would leave as they are (DeepSeek-V4.1's Engram
   tables). So DeepSeek-V4.1 takes no `load` in this version;
-- for a server whose model has a post-load hook (`post_load`): what it makes
-  of the weights once they are final, in the serving process, a `load` would
-  leave as it is (MiniMax-M3's QKV chain keeps a scale of its weights so);
 - for a launch with a drafter (speculative decoding): a drafter's weights
   are not written in this version, whether the daemon holds them or a server
   loaded them from disk itself. Such a launch restarts on the daemon's
@@ -354,8 +354,6 @@ come by itself:
   draft makes of them on first use made again);
 - `load` for DeepSeek-V4.1 (its Engram tables held by the daemon and written
   by a `load`);
-- `load` for a model with a post-load hook (the hook run again, and its
-  graphs captured again, after the write);
 - `stop` and `load` with a KV connector;
 - the cache under pipeline parallelism and with streaming online
   quantization;
