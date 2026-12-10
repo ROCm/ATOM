@@ -682,42 +682,29 @@ M32_BUFFER = 5  # a step's carried words: 4 key vectors, their scale dword
 
 @traced
 def _walk32(c, lead, span, trow, count, step_of, init, rows_n):
-    """``_walk`` on 32x32x64 MFMAs (``key_walk.walk``'s loop, DEPTH steps of
-    keys in flight, ``_keys32`` buffers)."""
+    """``_walk`` on 32x32x64 MFMAs: ``key_walk.walk``'s loop (DEPTH steps of
+    keys in flight) over ``_keys32`` buffers, each step ``_step32`` (its
+    MFMAs interleaved with the previous item's epilogue, so not
+    ``walk_step``'s burst / combine / finish)."""
     rows = _rows32(c, rows_n, bounds_at=BOUNDS_AT)
     logits = _logit_windows(c, lead, span, rows)
-    depth, buffer = DEPTH, M32_BUFFER
-    # (names bound out here must not be rebound in the loop body, or the
-    # rewriter carries them as loop state)
-    trips = count // depth
-    for j, state in range(0, fx.Int64(trips), 1, init=init):
-        k0 = fx.Int32(j) * depth
-        pages_in = [state[depth * buffer + i] for i in range(depth)]
-        bufs, pages = [], []
-        for i in range_constexpr(depth):
-            k = k0 + i
+    model = WalkModel(
+        depth=DEPTH,
+        tiles=4,
+        buffer=M32_BUFFER,
+        prologue=None,
+        burst=None,
+        combine=None,
+        finish=None,
+        early=None,
+        load=lambda page, early: _keys32(c, page, rows_n > 1),
+        page=lambda k: _page32(c, trow, step_of(k)),
+    )
 
-            def refill(i=i, k=k, pages_in=pages_in, bufs=bufs, pages=pages):
-                page = (k + depth < count).select(pages_in[i], fx.Int32(0))
-                kv, kvs = _keys32(c, page, rows_n > 1)
-                bufs.append(kv + [kvs])
-                pages.append(_page32(c, trow, step_of(k + 2 * depth)))
+    def step(c, model, rows, kv, kvs, st, after_mfmas):
+        _step32(c, lead, logits, rows, kv, kvs, st, after_mfmas)
 
-            mine = [state[i * buffer + e] for e in range(buffer)]
-            _step32(c, lead, logits, rows, mine[:4], mine[4], step_of(k), refill)
-        out = []
-        for b in bufs:
-            out += b
-        carried = yield out + pages
-
-    tail = count - trips * depth
-    for i in range_constexpr(depth - 1):
-        if fx.Int32(i) < tail:
-            mine = [carried[i * buffer + e] for e in range(buffer)]
-            _step32(
-                c, lead, logits, rows, mine[:4], mine[4], step_of(trips * depth + i),
-                lambda: None,
-            )  # fmt: skip
+    walk(c, model, rows, count, step_of, init, step)
 
 
 @traced
