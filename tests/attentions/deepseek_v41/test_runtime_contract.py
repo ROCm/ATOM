@@ -306,6 +306,43 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
             validate_runtime_config(
                 runtime_config(kv_transfer_config={"kv_connector": connector})
             )
+    # MoRIIO is admitted standalone with `moriio_backend` fabric and an
+    # explicit `kv_role`; RDMA MoRIIO and `multi` with MoRIIO stay refused.
+    for role in ("kv_producer", "kv_consumer"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={
+                    "kv_connector": "moriio",
+                    "moriio_backend": "fabric",
+                    "kv_role": role,
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="without an explicit kv_role"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={
+                    "kv_connector": "moriio",
+                    "moriio_backend": "fabric",
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={
+                    "kv_connector": "multi",
+                    "connectors": [
+                        {
+                            "kv_connector": "moriio",
+                            "moriio_backend": "fabric",
+                            "kv_role": "kv_producer",
+                        },
+                        {"kv_connector": "lmcache_mp"},
+                    ],
+                }
+            )
+        )
     # `multi` is admitted only as mooncake plus one offload tier.
     with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
         validate_runtime_config(

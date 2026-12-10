@@ -1,58 +1,42 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """CPU tests for MoRIIO over the fabric (`moriio_backend` `fabric`).
 
-`atom.kv_transfer.disaggregation.moriio.fabric` imports only torch and msgpack,
-but its package imports the connector; the connector wiring is asserted
-against the source.
+The MoRIIO modules load against the AITER and Triton stand-ins of
+`tests/aiter_stub.py` where the GPU stack is absent, so every fabric and
+STATE-slot test runs on the CPU CI runner as well as on GPU hosts.
 """
 
 from __future__ import annotations
 
 import ast
+import collections
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from unittest import mock
 
 import msgpack
-import pytest
 import torch
-from aiter_stub import stubbed_aiter
+from aiter_stub import atom_without_aiter
 
-with stubbed_aiter():
-    # `importorskip`, as in `test_pd_source_claim.py`: the package reaches
-    # triton through `disaggregation.utils`, which a CPU-only runner lacks.
-    _SKIP = "P/D backend deps (triton) are absent on a CPU-only runner"
-    fabric = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.moriio.fabric", reason=_SKIP
-    )
-    MoRIIOAgentMetadata = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.moriio.moriio_common", reason=_SKIP
-    ).MoRIIOAgentMetadata
-
+from atom.kv_transfer.disaggregation.multi.multi_connector import MultiConnector
 from atom.model_engine.kv_block_pool import KVPoolMemory
+
+with atom_without_aiter() as load:
+    fabric = load("atom.kv_transfer.disaggregation.moriio.fabric")
+    moriio_common = load("atom.kv_transfer.disaggregation.moriio.moriio_common")
+    moriio_connector = load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
+
+MoRIIOAgentMetadata = moriio_common.MoRIIOAgentMetadata
+MoRIIOConnector = moriio_connector.MoRIIOConnector
+_Region = moriio_connector._Region
 
 ROOT = Path(__file__).resolve().parents[1]
 CONNECTOR = ROOT / "atom/kv_transfer/disaggregation/moriio/moriio_connector.py"
-
-
-def connector_method(name: str, namespace: dict):
-    """`MoRIIOConnector.<name>` from the source, which only imports on a GPU host."""
-    tree = ast.parse(CONNECTOR.read_text())
-    cls = next(
-        n
-        for n in tree.body
-        if isinstance(n, ast.ClassDef) and n.name == "MoRIIOConnector"
-    )
-    node = next(
-        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name
-    )
-    scope = dict(namespace)
-    exec(compile(ast.Module([node], []), str(CONNECTOR), "exec"), scope)  # noqa: S102
-    return scope[name]
 
 
 def packed_desc(handle: bytes, vpod: int = 16) -> bytes:
@@ -124,11 +108,6 @@ def msgspec_roundtrip(meta):
 
 
 class FabricPoolMemoryTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        namespace = {"Any": Any, "FabricPoolMemory": fabric.FabricPoolMemory}
-        cls.kv_pool_memory = staticmethod(connector_method("kv_pool_memory", namespace))
-
     def test_one_allocation_outside_torch_statistics(self):
         memory = fabric.FabricPoolMemory()
         self.assertIsInstance(memory, KVPoolMemory)
@@ -146,20 +125,18 @@ class FabricPoolMemoryTest(unittest.TestCase):
         alloc.assert_called_once_with(8, "cuda:1")
 
     def test_only_the_fabric_backend_provides_the_pool(self):
-        memory = self.kv_pool_memory(SimpleNamespace(use_fabric=True), None, 0)
+        memory = MoRIIOConnector.kv_pool_memory(
+            SimpleNamespace(use_fabric=True), None, 0
+        )
         self.assertIsInstance(memory, fabric.FabricPoolMemory)
         self.assertIsNone(
-            self.kv_pool_memory(SimpleNamespace(use_fabric=False), None, 0)
+            MoRIIOConnector.kv_pool_memory(SimpleNamespace(use_fabric=False), None, 0)
         )
 
     def multi_pool_memory(self, *others):
         """`multi.kv_pool_memory` over moriio fabric and `others` (pool memories)."""
-        from atom.kv_transfer.disaggregation.multi.multi_connector import (
-            MultiConnector,
-        )
-
         moriio = SimpleNamespace(
-            kv_pool_memory=lambda config, rank: self.kv_pool_memory(
+            kv_pool_memory=lambda config, rank: MoRIIOConnector.kv_pool_memory(
                 SimpleNamespace(use_fabric=True), config, rank
             )
         )
@@ -171,8 +148,6 @@ class FabricPoolMemoryTest(unittest.TestCase):
 
     @staticmethod
     def shared_pool():
-        from atom.model_engine.kv_block_pool import KVPoolMemory
-
         class Shared(KVPoolMemory):
             shares_blocks = True
 
@@ -192,6 +167,195 @@ class FabricPoolMemoryTest(unittest.TestCase):
     def test_two_pools_that_own_their_memory_are_refused(self):
         with self.assertRaisesRegex(ValueError, "at most one"):
             self.multi_pool_memory(self.shared_pool(), self.shared_pool())
+
+
+class FabricBatchAndSlotTest(unittest.TestCase):
+    """CPU coverage for `_page_batch`, `_Region.offset`, STATE slot transfers,
+    slotless refusal on both write and read paths, and bounded `_page_digests`."""
+
+    def make_conn(self, *, producer: bool, with_slot: bool = False):
+        conn = object.__new__(MoRIIOConnector)
+        conn.is_producer = producer
+        conn.use_fabric = True
+        conn.transfer_mode = "write"
+        conn.tp_rank = 1
+        conn.tp_size = 8
+        conn.dp_rank = 0
+        conn.local_ip = "10.0.0.2"
+        conn.base_handshake_port = 7400
+        conn._verify_kv = False
+        conn._regions = None
+        conn._state_tensors = {}
+        conn._write_timeout_s = 600.0
+        conn._awaiting_write = {}
+        conn._failed_before_read = set()
+        conn.request_id_to_transfer_id = {}
+        conn._page_reads = {}
+        conn._verify_page_dst = {}
+        conn._recving_transfers = collections.defaultdict(list)
+        conn._recving_transfers_callback_addr = {}
+        conn._page_regions = [
+            _Region("page.0.k", "page", 0, 128, 16, False, 128),
+            _Region("page.1.k_scale", "page", 0, 32, 4, False, 32),
+        ]
+        conn._page_offsets = [0, 1000]
+        remote_offsets = [64, 5000]
+        if with_slot:
+            conn._page_regions.append(
+                _Region("slot.0.state", "slot", 0, 400, 100, False, 400)
+            )
+            conn._page_offsets.append(2000)
+            remote_offsets.append(9000)
+
+        conn.sent = []
+        conn.writes = []
+        conn.reads = []
+        conn.notified = []
+
+        def write(szs, local_offsets, remote_offsets_arg, session):
+            conn.writes.append((session, local_offsets, remote_offsets_arg, szs))
+            return "write-status"
+
+        def read(szs, local_offsets, remote_offsets_arg, session):
+            conn.reads.append((session, local_offsets, remote_offsets_arg, szs))
+            return "read-status"
+
+        conn.moriio_wrapper = SimpleNamespace(
+            lock=threading.Lock(),
+            send_message=lambda frames, host, port: conn.sent.append(
+                (frames, host, port)
+            ),
+            send_notify=lambda transfer_id, host, port: conn.notified.append(
+                (transfer_id, host, port)
+            ),
+            write_remote_data_status=write,
+            read_remote_data=read,
+        )
+        conn._get_or_build_page_session = lambda engine_id: (
+            "pool",
+            list(conn._page_regions),
+            list(remote_offsets),
+        )
+        return conn, list(conn._page_regions), remote_offsets
+
+    @staticmethod
+    def recv_meta(local, remote, **extra):
+        return SimpleNamespace(
+            num_computed_blocks=0,
+            src_block_skip_factor=1,
+            local_block_ids=local,
+            remote_block_ids=remote,
+            remote_engine_id="10.0.0.1:7301",
+            remote_host="10.0.0.1",
+            remote_handshake_port=7301,
+            remote_dp_rank=0,
+            remote_dp_size=1,
+            tp_size=8,
+            transfer_id=0,
+            **extra,
+        )
+
+    def test_a_fabric_batch_never_writes_a_block_twice(self):
+        conn, remote, offsets = self.make_conn(producer=True)
+        l_offs, r_offs, sizes = conn._page_batch(
+            [2, 3, 7], [3, 4, 0], remote, offsets, into_remote=True
+        )
+        # Blocks 2 and 3 are contiguous on both ends and merge.
+        self.assertEqual(l_offs, [32, 112, 1008, 1028])
+        self.assertEqual(r_offs, [112, 64, 5012, 5000])
+        self.assertEqual(sizes, [32, 16, 8, 4])
+        with self.assertRaisesRegex(ValueError, r"remote blocks \[4\] appear more"):
+            conn._page_batch([2, 3, 7], [4, 5, 4], remote, offsets, into_remote=True)
+        # A read writes the local blocks; a source read twice is allowed.
+        conn._page_batch([2, 3, 7], [4, 5, 4], remote, offsets, into_remote=False)
+        with self.assertRaisesRegex(ValueError, r"local blocks \[2\] appear more"):
+            conn._page_batch([2, 3, 2], [4, 5, 6], remote, offsets, into_remote=False)
+
+    def test_a_fabric_batch_refuses_a_block_outside_the_pool(self):
+        conn, remote, offsets = self.make_conn(producer=True)
+        with self.assertRaisesRegex(ValueError, "page.0.k: unit 8 is out of range"):
+            conn._page_batch([2], [8], remote, offsets, into_remote=True)
+        with self.assertRaisesRegex(ValueError, "unit -1 is out of range"):
+            conn._page_batch([-1], [2], remote, offsets, into_remote=False)
+
+    def test_a_fabric_batch_moves_the_state_slot_and_refuses_slotless(self):
+        conn, remote, offsets = self.make_conn(producer=True, with_slot=True)
+        l_offs, r_offs, sizes = conn._page_batch(
+            [2],
+            [3],
+            remote,
+            offsets,
+            into_remote=True,
+            local_slot=1,
+            remote_slot=3,
+        )
+        self.assertEqual(l_offs, [32, 1008, 2100])
+        self.assertEqual(r_offs, [112, 5012, 9300])
+        self.assertEqual(sizes, [16, 4, 100])
+        with self.assertRaisesRegex(ValueError, "slot.0.state: unit -1"):
+            conn._page_batch([2], [3], remote, offsets, into_remote=True)
+
+    def test_a_fabric_push_moves_the_slots_the_consumer_named(self):
+        consumer, _, _ = self.make_conn(producer=False, with_slot=True)
+        meta = self.recv_meta([3], [2], local_slot_index=1, remote_slot_index=3)
+        consumer._request_write("d1", meta)
+        ((frames, _host, _port),) = consumer.sent
+        request = msgpack.loads(frames[1])
+        self.assertEqual((request["src_slot_index"], request["dst_slot_index"]), (3, 1))
+
+        producer, _, _ = self.make_conn(producer=True, with_slot=True)
+        producer._write_blocks(request, "engine")
+        ((session, l_offs, r_offs, sizes),) = producer.writes
+        self.assertEqual(session, "pool")
+        self.assertEqual(l_offs, [32, 1008, 2300])
+        self.assertEqual(r_offs, [112, 5012, 9100])
+        self.assertEqual(sizes, [16, 4, 100])
+
+    def test_a_fabric_read_moves_the_slots_it_names(self):
+        conn, _, _ = self.make_conn(producer=False, with_slot=True)
+        conn.transfer_mode = "read"
+        meta = self.recv_meta([2], [3], local_slot_index=1, remote_slot_index=3)
+        conn._issue_read_for_req("r", meta)
+        ((session, l_offs, r_offs, sizes),) = conn.reads
+        self.assertEqual(session, "pool")
+        self.assertEqual(l_offs, [32, 1008, 2100])
+        self.assertEqual(r_offs, [112, 5012, 9300])
+        self.assertEqual(sizes, [16, 4, 100])
+
+    def test_a_fabric_transfer_without_a_slot_is_refused_on_both_paths(self):
+        for mode in ("write", "read"):
+            conn, _, _ = self.make_conn(producer=False, with_slot=True)
+            conn.transfer_mode = mode
+            conn.moriio_wrapper.read_remote_data = None  # never reached
+            meta = self.recv_meta([3], [2], local_slot_index=1)
+            conn.request_id_to_transfer_id = {"r": 77}
+            issue = conn._request_write if mode == "write" else conn._issue_read_for_req
+            with self.assertLogs("atom", "ERROR") as logs:
+                issue("r", meta)
+            self.assertIn("refusing to move the KV without it", logs.output[0])
+            self.assertEqual(conn.sent, [])
+            self.assertEqual(conn._failed_before_read, {"r"})
+            self.assertEqual(conn.notified, [(77, "10.0.0.1", 7302)])
+
+    def test_page_digests_match_whole_block_reference(self):
+        conn, _, _ = self.make_conn(producer=True)
+        g = torch.Generator().manual_seed(7)
+        views = [
+            torch.randint(0, 256, (10, 32), dtype=torch.uint8, generator=g),
+            torch.randint(0, 256, (10, 16), dtype=torch.uint8, generator=g).view(
+                torch.bfloat16
+            ),
+        ]
+        conn._page_views = views
+        blocks = [4, 1, 7, 2]
+        got = conn._page_digests(blocks)
+        idx = torch.tensor(blocks, dtype=torch.int64)
+        want = []
+        for view in views:
+            flat = view.index_select(0, idx).reshape(-1).view(torch.uint8)
+            weights = torch.arange(flat.numel(), dtype=torch.int64) % 65521 + 1
+            want.append(int(torch.sum(flat.to(torch.int64) * weights)))
+        self.assertEqual(got, want)
 
 
 class ConnectorWiringTest(unittest.TestCase):
