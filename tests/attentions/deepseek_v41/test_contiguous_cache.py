@@ -387,18 +387,19 @@ def test_checkpoint_and_overlapping_relocation_preserve_segments(dtype):
 
 @pytest.mark.parametrize("dtype", ["fp4", "fp8"])
 def test_read_windows_uses_layer_and_slot_planes(dtype):
+    from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
+
     cache = PagedAttentionCache(geometry(dtype, 3), 7, 4, "cpu")
     for layer in range(3):
         data, scale = cache.ring_view(layer)
-        data.copy_(
-            torch.full(data.shape, layer + 1.0)
-            .to(torch.float8_e4m3fn)
-            .view(torch.uint8)
-        )
+        windows = data.view(4, 11, 512)
+        values = torch.arange(1, 5) + 4 * layer
+        windows.copy_(values.to(FP8_DTYPE).view(torch.uint8)[:, None, None])
         scale.fill_(127)
     actual = cache.read_windows(torch.tensor([2, 0]), torch.tensor([3, 1]))
     assert actual.shape == (2, 2, 11, 512)
-    assert (actual[0] == 3).all() and (actual[1] == 1).all()
+    expected = torch.tensor([[12, 10], [4, 2]], dtype=torch.bfloat16)
+    assert torch.equal(actual, expected[:, :, None, None].expand_as(actual))
 
 
 @pytest.mark.parametrize("dtype", ["fp4", "fp8"])
