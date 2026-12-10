@@ -537,7 +537,12 @@ impl ConfigValidator {
                 && config.addresses_dp_ranks(&WorkerType::Prefill {
                     bootstrap_port: None,
                 });
-            if config.prefill_on_decode_rank() && !pd_ranks {
+            // The planner of the router that runs: the gRPC one maps ranks whatever the backend.
+            let maps_ranks = match config.connection_mode {
+                ConnectionMode::Grpc { .. } => config.grpc_prefill_on_decode_rank(),
+                ConnectionMode::Http => config.prefill_on_decode_rank(),
+            };
+            if maps_ranks && !pd_ranks {
                 return Err(ConfigError::IncompatibleConfig {
                     reason: "--atom-pd-rank-mapping-policy idx2idx maps a prefill rank to a \
                              decode rank: --dp-aware-pools must name prefill and decode"
@@ -1042,6 +1047,24 @@ mod tests {
             let error = validate(true, pools, idx2idx).unwrap_err();
             assert!(error.contains("must name prefill and decode"), "{error}");
         }
+        // Each router's own planner decides whether ranks are mapped: over HTTP only the
+        // ATOM backend's, over gRPC every backend's, as gRPC detects the runtime.
+        let other_backend = |connection_mode, pools: &[&str]| {
+            let config = RouterConfig {
+                dp_aware: true,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                connection_mode,
+                atom_pd_rank_mapping_policy: idx2idx,
+                ..Default::default()
+            };
+            assert!(!matches!(config.backend, BackendType::Atom));
+            ConfigValidator::validate_compatibility(&config).map_err(|error| error.to_string())
+        };
+        let grpc = ConnectionMode::Grpc { port: None };
+        assert!(other_backend(ConnectionMode::Http, &["prefill"]).is_ok());
+        assert!(other_backend(grpc.clone(), &["decode", "prefill"]).is_ok());
+        let error = other_backend(grpc, &["prefill"]).unwrap_err();
+        assert!(error.contains("must name prefill and decode"), "{error}");
     }
 
     #[test]
