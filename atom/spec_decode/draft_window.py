@@ -17,8 +17,10 @@ import numpy as np
 from atom.model_engine.per_request_state import StateRebuild
 
 # Draft architectures whose block pass reads its window from a known page:
-# the MiniMax-M3.1 draft starts a row's keys on a 16-token ASM page.
-_WINDOW_READ_PAGES = {"DSparkMiniMaxDraftModel": 16}
+# the MiniMax-M3.1 draft starts a row's keys on a 16-token ASM page, the
+# Kimi-K3.1 draft on a 64-token `unified_attention` page of its ring
+# (`dspark_window_ring`, which a Kimi target keeps in its KDA state slot).
+_WINDOW_READ_PAGES = {"DSparkMiniMaxDraftModel": 16, "K3DSparkGQASWAModel": 64}
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,33 @@ class DraftWindow:
         slots = np.asarray(slots, dtype=np.int64)
         return np.where(slots >= 0, self.first_entry(slots), 0)
 
+    @staticmethod
+    def request_slots(batch, rows: int) -> np.ndarray:
+        """Each of the first `rows` batch rows' committed state slot, -1 for a
+        row holding none (`state_rows` maps the state-holding seqs to rows)."""
+        slots = np.full(rows, -1, dtype=np.int64)
+        held = np.asarray(batch.state_rows, dtype=np.int64)
+        keep = held < rows
+        slots[held[keep]] = np.asarray(batch.state_slots_committed)[keep]
+        return slots
+
+    def context_rows(
+        self,
+        positions: np.ndarray,
+        row_seq: np.ndarray,
+        seq_ends: np.ndarray,
+        slots: np.ndarray,
+    ) -> np.ndarray:
+        """Whether each target row's context K/V goes to its request's ring: a
+        request without a slot (-1) keeps none, and a row below its request's
+        last `ring_tokens` would share a slot with a later one. Every row names
+        a request: `slots[row_seq]` its state slot, `seq_ends[row_seq]` its end.
+        The ring's own layout places the kept rows (`context_slots`)."""
+        positions = np.asarray(positions, dtype=np.int64)
+        held = np.asarray(slots, dtype=np.int64)[row_seq] >= 0
+        ends = np.asarray(seq_ends, dtype=np.int64)[row_seq]
+        return held & (positions >= ends - self.ring_tokens)
+
     def context_slots(
         self,
         positions: np.ndarray,
@@ -67,14 +96,11 @@ class DraftWindow:
         seq_ends: np.ndarray,
         slots: np.ndarray,
     ) -> np.ndarray:
-        """The ring slot of each target row's context K/V, -1 for none: a request
-        without a slot (-1) keeps none, and a row below its request's last
-        `ring_tokens` would share a slot with a later one. Every row names a
-        request: `slots[row_seq]` its state slot, `seq_ends[row_seq]` its end."""
+        """The ring slot of each target row's context K/V, -1 for none
+        (`context_rows`), in this ring's entry layout."""
         positions = np.asarray(positions, dtype=np.int64)
         starts = self.ring_starts(slots)[row_seq]
-        ends = np.asarray(seq_ends, dtype=np.int64)[row_seq]
-        keep = (starts > 0) & (positions >= ends - self.ring_tokens)
+        keep = self.context_rows(positions, row_seq, seq_ends, slots)
         entries = starts + self.entry_offset(positions // self.block_size)
         slots = entries * self.block_size + positions % self.block_size
         return np.where(keep, slots, -1)
@@ -127,7 +153,17 @@ def state_rebuild(config: Any) -> StateRebuild:
 def draft_window_refusal(config: Any) -> str | None:
     """Why `config` cannot keep its draft's window as per-request state, or None."""
     if windowed_draft(config) is None:
-        return "needs a sliding-window DSpark draft (MiniMax-M3.1's)"
+        return "needs a sliding-window DSpark draft (`_WINDOW_READ_PAGES`)"
+    from atom.spec_decode.dspark_window_ring import RING_HOST_MODEL_TYPES
+    from atom.utils import get_hf_text_config
+
+    if get_hf_text_config(config.hf_config).model_type in RING_HOST_MODEL_TYPES:
+        # The runner holds one state owner, the target's KDA state here, and a
+        # resume cannot rebuild the window: it travels in the KDA state slot.
+        return (
+            "a Kimi target keeps the draft's window in its KDA state slot "
+            "(dspark_window_ring); leave draft_window_state off"
+        )
     if config.enable_rapidserve:
         return "RapidServe takes no copy checkpoint of per-request state"
     from atom.kv_transfer.disaggregation.factory import (

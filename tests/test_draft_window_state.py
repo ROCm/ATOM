@@ -790,6 +790,18 @@ def test_other_drafts_have_no_window_and_refuse_one(config):
     assert "sliding-window DSpark draft" in dw.draft_window_refusal(config)
 
 
+def test_a_kimi_target_keeps_the_released_k31_window_in_its_kda_slot():
+    """The one ring per deployment: a Kimi target hosts the K3.1 draft's window
+    in its KDA state slot (`dspark_window_ring`), so it refuses to keep it as
+    the draft's own state; the KDA-slot ring yields to a draft-owned one."""
+    from atom.spec_decode.dspark_window_ring import dspark_window_ring
+
+    config = _config(arch="K3DSparkGQASWAModel", window=2048, model_type="kimi_linear")
+    assert dw.windowed_draft(config) is not None
+    assert "KDA state slot" in dw.draft_window_refusal(config)
+    assert dspark_window_ring(config) is None  # draft_window_state on: it yields
+
+
 def test_rapidserve_is_refused():
     """RapidServe takes no copy checkpoint, which a ring is."""
     config = _config()
