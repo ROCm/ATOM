@@ -173,6 +173,18 @@ def _by_row(selected):
     return selected.sort(dim=1).values
 
 
+def _picked(bands, out, ends):
+    """Each row's selected logits, sorted, after checking every selected id
+    is a live column (`[0, end)`): what a top-k over equal live logits must
+    agree on, whichever of several equal values it takes."""
+    picked = []
+    for span, scores in bands:
+        ids = out[span].long()
+        assert bool(((ids >= 0) & (ids < ends[span, None].long())).all())
+        picked.append(scores.gather(1, ids).sort(dim=1).values)
+    return torch.cat(picked)
+
+
 @pytest.mark.skipif(gpu_stack_missing() is not None, reason="ROCm GPU required")
 @pytest.mark.parametrize("stable", [False, True], ids=["radix", "stable"])
 @pytest.mark.parametrize("rank", [0, 7])
@@ -251,10 +263,9 @@ def test_dcp_fp4_prefill_plane_scores_bit_identically(width, rank, stable):
             on_band=lambda scores, span: bands.append((span, scores.clone())),
         )
         torch.cuda.synchronize()
-        return rows.bands, bands, out[split.first : split.end]
+        return rows.bands, bands, out
 
     fresh_bands, fresh, fresh_out = run(None)
-    again_out = run(None)[2]
     assert len(fresh_bands) == (1 if width < 262_144 else 2)
     for stale in (float("nan"), 3.0e38):
         plane.logits(1, plane.capacity).fill_(stale)
@@ -263,10 +274,12 @@ def test_dcp_fp4_prefill_plane_scores_bit_identically(width, rank, stable):
         for (span, a), (held_span, b) in zip(fresh, held):
             assert span == held_span
             assert _same_live(a, b, ends[span])
-        # The logits agree bit for bit (above); a radix top-k may still break
-        # ties at the k-th value differently run to run, so the selections are
-        # compared only where two runs without the plane agree.
-        if torch.equal(_by_row(again_out), _by_row(fresh_out)):
-            assert torch.equal(_by_row(held_out), _by_row(fresh_out))
-        if torch.equal(again_out, fresh_out):  # the top-k is deterministic
+        # Bit-identical live logits give the same picked values. Which of
+        # several equal values a radix top-k takes need not follow the logits
+        # alone: on two gfx950 nodes a 300K-key band picked other ids with and
+        # without the plane while every live logit matched.
+        assert torch.equal(
+            _picked(held, held_out, ends), _picked(fresh, fresh_out, ends)
+        )
+        if stable:  # ties go to the lower id, wherever the logits live
             assert torch.equal(held_out, fresh_out)
