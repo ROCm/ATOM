@@ -1276,8 +1276,10 @@ class ModelRunner:
         model = build_model(config, model_class, device)
         load_start = time.perf_counter()
         loaded = load_weights(model, config)
-        # As read from the checkpoint, then as the hooks leave it: which of the
-        # two a weight that is wrong at post_load went wrong in.
+        # As load_weights leaves it (the checkpoint read, then the loader's
+        # own processing: process_weights_after_loading, online quantization),
+        # then as the hooks leave it: which of the two a weight that is wrong
+        # at post_load went wrong in.
         self._diag_load_point("load_weights", model)
         # Here, not in load_weights: the weight-cache daemon loads through that
         # too, and what a hook does there (GPU state, module globals) would be
@@ -1426,6 +1428,7 @@ class ModelRunner:
                 getattr(self, "drafter", None),
                 self._diag_name(),
                 envs.ATOM_DIAG_DIR,
+                self._diag_nonfinite_log(),
             )
         summary = watch.snapshot(tag, write)
         bad = summary["changed"] or summary["nonfinite_tensors"]
@@ -1442,18 +1445,34 @@ class ModelRunner:
             return f"pp{pp_rank}_{self.rank_name}"
         return self.rank_name
 
+    def _diag_nonfinite_log(self):
+        """This rank's one log of the weights NaN/Inf were located in, shared
+        by its loading points and its `StateWatch`: each is located and dumped
+        at the first point that finds it, within one dump budget."""
+        from atom.utils.debug_helper.state_checksum import NonfiniteLog
+
+        log = getattr(self, "_nonfinite_log", None)
+        if log is None:
+            log = self._nonfinite_log = NonfiniteLog()
+        return log
+
     def _diag_load_point(self, tag: str, model, drafter=None) -> None:
         """A loading-stage checkpoint, before `post_load`: the state as one
         step of loading left it, for diffing against a passing run at the
-        same step, with weights holding NaN/Inf located and dumped. Only when
-        ATOM_DIAG_DIR is set; never blocks startup."""
+        same step, with the weights first found holding NaN/Inf located and
+        dumped. Only when ATOM_DIAG_DIR is set; never blocks startup."""
         if not envs.ATOM_DIAG_DIR:
             return
         from atom.utils.debug_helper.state_checksum import write_state_checksum
 
         try:
             summary = write_state_checksum(
-                model, drafter, self._diag_name(), tag, envs.ATOM_DIAG_DIR
+                model,
+                drafter,
+                self._diag_name(),
+                tag,
+                envs.ATOM_DIAG_DIR,
+                self._diag_nonfinite_log(),
             )
             log = logger.warning if summary["nonfinite_tensors"] else logger.info
             log(f"[{self.rank_name}] state checksum: {summary}")

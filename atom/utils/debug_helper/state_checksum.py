@@ -216,15 +216,44 @@ def dump_nonfinite(found, rank_name: str, tag: str, out_dir: str, budget: int):
     return budget
 
 
+class NonfiniteLog:
+    """The weights a rank has located NaN/Inf in, by name, and the dump bytes
+    it has left (DUMP_BUDGET in all, the changed bytes a `StateWatch` dumps
+    included). One per runner, handed to every point it checksums: a weight
+    is located and dumped at the first point that finds it bad, and only
+    counted in the TSV of the later ones."""
+
+    def __init__(self):
+        self.seen: set[str] = set()
+        self.dump_left = DUMP_BUDGET
+
+    def locate(self, found, rank_name: str, tag: str, out_dir: str) -> int:
+        """`dump_nonfinite` for the (name, tensor, count) of *found* not
+        located before; returns how many those are."""
+        new = [f for f in found if f[0] not in self.seen]
+        if new:
+            self.seen.update(name for name, _, _ in new)
+            self.dump_left = dump_nonfinite(
+                new, rank_name, tag, out_dir, self.dump_left
+            )
+        return len(new)
+
+
 def write_state_checksum(
-    model: nn.Module | None, drafter, rank_name: str, tag: str, out_dir: str
+    model: nn.Module | None,
+    drafter,
+    rank_name: str,
+    tag: str,
+    out_dir: str,
+    nonfinite: NonfiniteLog | None = None,
 ) -> dict:
     """Write ``checksum_<tag>_<rank_name>.tsv`` under *out_dir*; return a
     summary whose ``digest`` covers every parameter (buffers may legitimately
     differ between runs). *rank_name* is the runner's (``rank_3``, or
     ``dp1_tp3`` under DP), so the engines of a DP deployment, which share
-    TP rank numbers, write distinct files. Weights holding NaN/Inf are
-    located and dumped (`dump_nonfinite`)."""
+    TP rank numbers, write distinct files. ``nonfinite_tensors`` counts the
+    weights holding NaN/Inf here; those *nonfinite* has not located yet
+    (None: none has been) are located and dumped (``nonfinite_located``)."""
     start = time.perf_counter()
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"checksum_{tag}_{rank_name}.tsv")
@@ -232,14 +261,16 @@ def write_state_checksum(
     rows = {n: _row(k, t, True) for n, k, t in live}
     summed, digest = _write_rows(path, rows)
     found = [(n, t, rows[n][6]) for n, _, t in live if _has_nonfinite(rows[n])]
-    if found:
-        dump_nonfinite(found, rank_name, tag, out_dir, DUMP_BUDGET)
+    if nonfinite is None:
+        nonfinite = NonfiniteLog()
+    located = nonfinite.locate(found, rank_name, tag, out_dir)
     return {
         "rank_name": rank_name,
         "tag": tag,
         "tensors": summed,
         "param_digest": digest,
         "nonfinite_tensors": len(found),
+        "nonfinite_located": located,
         "seconds": round(time.perf_counter() - start, 2),
         "path": path,
     }
@@ -257,21 +288,31 @@ class StateWatch:
     and device addresses), ``dump_<tag>_<rank>.pt`` (those bytes as they are
     now, DUMP_BUDGET per rank in all) and ``memmap_<tag>_<rank>.json`` (the
     caching allocator's segments and blocks), so what wrote them can be told
-    from what lies next to them. Reads the tensors only."""
+    from what lies next to them. Reads the tensors only. *nonfinite*: the
+    runner's log of the weights already located (its loading points'), whose
+    dump budget the changed bytes share; None: a new one."""
 
-    def __init__(self, model, drafter, rank_name: str, out_dir: str):
+    def __init__(
+        self,
+        model,
+        drafter,
+        rank_name: str,
+        out_dir: str,
+        nonfinite: NonfiniteLog | None = None,
+    ):
         self.model, self.drafter = model, drafter
         self.rank_name, self.out_dir = rank_name, out_dir
         self.prev: dict | None = None
         self.ref_blocks: dict[str, torch.Tensor] = {}
-        self.dump_left = DUMP_BUDGET
-        self.nonfinite_seen: set[str] = set()
+        self.nonfinite = NonfiniteLog() if nonfinite is None else nonfinite
         os.makedirs(out_dir, exist_ok=True)
 
     def snapshot(self, tag: str, write: bool = True) -> dict:
         """Checksum every tensor at *tag*. With ``write=False`` (a point
         passed many times, e.g. per captured batch size) the TSV is written
-        only if something changed, and NaN/Inf are not counted."""
+        only if something changed, and NaN/Inf are not counted. The summary's
+        ``nonfinite_tensors`` and ``nonfinite_located`` are
+        `write_state_checksum`'s."""
         start = time.perf_counter()
         live = {n: (k, t) for n, k, t in runner_tensors(self.model, self.drafter)}
         rows = {n: _row(k, t, write) for n, (k, t) in live.items()}
@@ -296,16 +337,8 @@ class StateWatch:
             self._report(tag, changed, live, rows)
         # Bad already at the reference (no change to report against it), or
         # NaN/Inf a later point brings: located once per tensor.
-        found = [
-            (n, live[n][1], r[6])
-            for n, r in rows.items()
-            if _has_nonfinite(r) and n not in self.nonfinite_seen
-        ]
-        if found:
-            self.nonfinite_seen.update(n for n, _, _ in found)
-            self.dump_left = dump_nonfinite(
-                found, self.rank_name, tag, self.out_dir, self.dump_left
-            )
+        found = [(n, live[n][1], r[6]) for n, r in rows.items() if _has_nonfinite(r)]
+        located = self.nonfinite.locate(found, self.rank_name, tag, self.out_dir)
         return {
             "rank_name": self.rank_name,
             "tag": tag,
@@ -313,6 +346,7 @@ class StateWatch:
             "param_digest": digest,
             "changed": len(changed),
             "nonfinite_tensors": len(found),
+            "nonfinite_located": located,
             "seconds": round(time.perf_counter() - start, 2),
             "path": path,
         }
@@ -341,11 +375,11 @@ class StateWatch:
                 for lo, hi in changed_ranges(ref, block_sums(t), nbytes):
                     span = [lo, hi, f"{base + lo:#x}", f"{base + hi:#x}"]
                     entry["ranges"].append(span)
-                    take = min(hi - lo, self.dump_left)
+                    take = min(hi - lo, self.nonfinite.dump_left)
                     if take > 0:
                         chunk = raw[lo : lo + take].cpu()
                         dump.setdefault(name, []).append((lo, chunk))
-                        self.dump_left -= take
+                        self.nonfinite.dump_left -= take
             entries.append(entry)
         with open(os.path.join(self.out_dir, f"changes_{stem}.json"), "w") as f:
             json.dump(entries, f, indent=1)

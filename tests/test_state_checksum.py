@@ -186,6 +186,44 @@ def test_watch_reports_nonfinite_already_at_the_reference_once(tmp_path):
     with torch.no_grad():
         model.proj.weight[0, 0] = float("inf")
     watch = sc.StateWatch(model, None, "rank_0", str(tmp_path))
-    assert watch.snapshot("post_load")["nonfinite_tensors"] == 1
+    first = watch.snapshot("post_load")
+    assert (first["nonfinite_tensors"], first["nonfinite_located"]) == (1, 1)
     assert (tmp_path / "nonfinite_post_load_rank_0.json").exists()
-    assert watch.snapshot("post_warmup")["nonfinite_tensors"] == 0
+    later = watch.snapshot("post_warmup")
+    assert (later["nonfinite_tensors"], later["nonfinite_located"]) == (1, 0)
+    assert not (tmp_path / "nonfinite_post_warmup_rank_0.json").exists()
+
+
+def test_a_runners_points_locate_a_bad_weight_once_within_one_budget(
+    tmp_path, monkeypatch
+):
+    """The loading points and the watch of one runner share a NonfiniteLog."""
+    monkeypatch.setattr(sc, "BLOCK_BYTES", 16)
+    monkeypatch.setattr(sc, "DUMP_BUDGET", 24)
+    model = _model(0)
+    with torch.no_grad():
+        model.proj.weight[2, 1] = float("nan")  # block 4
+    log = sc.NonfiniteLog()
+    out = str(tmp_path)
+    a = sc.write_state_checksum(model, None, "rank_0", "load_weights", out, log)
+    assert (a["nonfinite_tensors"], a["nonfinite_located"]) == (1, 1)
+    assert log.dump_left == 8
+    b = sc.write_state_checksum(model, None, "rank_0", "post_load_hooks", out, log)
+    assert (b["nonfinite_tensors"], b["nonfinite_located"]) == (1, 0)
+    watch = sc.StateWatch(model, None, "rank_0", out, log)
+    c = watch.snapshot("post_load")
+    assert (c["nonfinite_tensors"], c["nonfinite_located"]) == (1, 0)
+    assert [p.name for p in tmp_path.glob("nonfinite_*")] == [
+        "nonfinite_load_weights_rank_0.json"
+    ]
+    # A tensor that goes bad later is located then. Its changed bytes are
+    # dumped first and take what the budget has left: none for its blocks.
+    with torch.no_grad():
+        model.scale[1] = float("nan")
+    d = watch.snapshot("post_warmup")
+    assert (d["nonfinite_tensors"], d["nonfinite_located"]) == (2, 1)
+    assert (tmp_path / "nonfinite_post_warmup_rank_0.json").exists()
+    dump = torch.load(tmp_path / "dump_post_warmup_rank_0.pt")
+    assert [raw.numel() for _, raw in dump["model.scale"]] == [8]
+    assert log.dump_left == 0
+    assert not (tmp_path / "dump_nonfinite_post_warmup_rank_0.pt").exists()
