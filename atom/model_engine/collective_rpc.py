@@ -50,6 +50,9 @@ COLLECTIVE_RPC_METHODS = frozenset(
         # carries is the receive_weights_rdma utility command.
         INIT_RDMA_WEIGHT_GROUP_CMD,
         DESTROY_RDMA_WEIGHT_GROUP_CMD,
+        # Read-only checksums of the loaded state (POST /debug/state_checksum);
+        # no collectives, refused unless ATOM_DIAG_DIR is set.
+        "state_checksum",
     }
 )
 
@@ -66,6 +69,12 @@ UTILITY_MANAGED_RUNNER_METHODS = frozenset(
         "release_memory",
         "resume_memory",
         "clear_kv_cache",
+        # A weight cache daemon's stop / load / restore (weights_stopped,
+        # weights_in_use): run on an engine that is held.
+        "await_forwards",
+        "other_weights_refusal",
+        "weights_changed",
+        "undo_weight_changes",
     }
 )
 

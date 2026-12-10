@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Tests for relocating a GDN state slot's bytes.
 #
 # GDN checkpoints by forking, so this path is not about checkpoints: moving the
@@ -17,8 +19,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+require_gpu_stack(reason="needs the AITER GPU kernel library")
 
 from atom.kv_transfer.disaggregation.mooncake.mooncake_connector import (
     MooncakeConnector,

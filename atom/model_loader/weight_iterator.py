@@ -11,7 +11,6 @@ against real files.
 import atexit
 import concurrent.futures
 import itertools
-import json
 import logging
 import os
 import threading
@@ -28,6 +27,7 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from atom.model_loader.weight_utils import (
     download_weights_from_hf,
     filter_duplicate_safetensors_files,
+    safetensors_header,
 )
 from atom.utils import envs
 
@@ -43,34 +43,20 @@ if "F8_E8M0" not in safetensors.torch._TYPES and hasattr(torch, "float8_e8m0fnu"
     safetensors.torch._TYPES["F8_E8M0"] = torch.float8_e8m0fnu
 
 
-_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
-
-
 def _read_header(st_file: str) -> tuple[dict, int] | None:
     """A safetensors file's header and the file offset its data starts at.
 
     The header is a little-endian u64 byte count followed by that much JSON, so
-    this costs one small read and never touches the tensor data.
+    this costs one small read and never touches the tensor data
+    (`safetensors_header`).
 
     Returns None if the header cannot be read, so the caller falls back to the
     real reader and that produces the real diagnostic -- a truncated or corrupt
     file should not be reported as a JSON error from a fast path.
     """
     try:
-        with open(st_file, "rb") as f:
-            raw_len = f.read(8)
-            if len(raw_len) != 8:
-                return None
-            header_len = int.from_bytes(raw_len, "little")
-            if not 0 < header_len <= _MAX_SAFETENSORS_HEADER_BYTES:
-                return None
-            raw_header = f.read(header_len)
-            if len(raw_header) != header_len:
-                return None
-            header = json.loads(raw_header)
+        header_len, header = safetensors_header(st_file)
     except (OSError, ValueError):
-        return None
-    if not isinstance(header, dict):
         return None
     header.pop("__metadata__", None)
     return header, 8 + header_len
@@ -80,6 +66,21 @@ def _shard_tensor_names(st_file: str) -> list[str] | None:
     """Tensor names in a safetensors file, from its header alone."""
     parsed = _read_header(st_file)
     return None if parsed is None else list(parsed[0])
+
+
+def tensor_table(model_dir: str) -> dict[str, tuple]:
+    """{tensor name: (dtype, shape)} of the checkpoint in a directory, from
+    its shards' headers alone. Raises where that cannot be told."""
+    if not os.path.isdir(model_dir):
+        raise RuntimeError(f"{model_dir} is not a directory")
+    table = {}
+    for st_file in sorted(_weight_files(model_dir)):
+        parsed = _read_header(st_file)
+        if parsed is None:
+            raise RuntimeError(f"the header of {st_file} cannot be read")
+        for name, meta in parsed[0].items():
+            table[name] = (meta["dtype"], tuple(meta["shape"]))
+    return table
 
 
 def _read_shard(
@@ -185,8 +186,11 @@ def _read_whole_file(path: str, block_size: int) -> None:
             pass
 
 
-def _start_prefetch(files: list[str], num_threads: int, block_size: int) -> None:
-    """Warm the page cache for this rank's share of `files`, in the background.
+def _start_prefetch(
+    files: list[str], num_threads: int, block_size: int
+) -> threading.Thread | None:
+    """Warm the page cache for this rank's share of `files`, in the background
+    (the thread that does, None if it has none).
 
     A plain sequential ``read()`` rather than ``posix_fadvise(WILLNEED)``:
     WILLNEED is a hint the kernel may drop, and for a 350 GiB checkpoint it
@@ -202,7 +206,7 @@ def _start_prefetch(files: list[str], num_threads: int, block_size: int) -> None
     rank, local_world = _node_local_rank()
     mine = files[rank::local_world]
     if not mine:
-        return
+        return None
     # A thread count of zero is the obvious way to try to switch this off, and
     # `ThreadPoolExecutor` rejects it -- from inside the detached thread below,
     # where it would surface only as a bare traceback. `ATOM_LOADER_PREFETCH`
@@ -251,13 +255,18 @@ def _start_prefetch(files: list[str], num_threads: int, block_size: int) -> None
         num_threads,
         block_size // (1024 * 1024),
     )
-    threading.Thread(target=_run, name="ckpt-prefetch", daemon=True).start()
+    thread = threading.Thread(target=_run, name="ckpt-prefetch", daemon=True)
+    thread.start()
+    return thread
 
 
 def _shards_worth_reading(
-    files: list[str], wants: Callable[[str], bool] | None
+    files: list[str],
+    wants: Callable[[str], bool] | None,
+    names: dict[str, list[str] | None] | None = None,
 ) -> list[str]:
-    """Drop shards holding nothing the caller wants, by header alone.
+    """Drop shards holding nothing the caller wants, by header alone
+    (``names``: each shard's tensor names, where they are read already).
 
     A drafter load reads the target's checkpoint to pick out the MTP block --
     typically one shard out of dozens -- so this is what keeps both the loader
@@ -270,10 +279,24 @@ def _shards_worth_reading(
         return files
     kept = []
     for st_file in files:
-        names = _shard_tensor_names(st_file)
-        if names is None or any(map(wants, names)):
+        held = _shard_tensor_names(st_file) if names is None else names[st_file]
+        if held is None or any(map(wants, held)):
             kept.append(st_file)
     return kept
+
+
+def _weight_files(model_name_or_path: str) -> list[str]:
+    """The checkpoint's safetensors files (a hub id is downloaded first)."""
+    path = (
+        model_name_or_path
+        if os.path.isdir(model_name_or_path)
+        else download_weights_from_hf(
+            model_name_or_path, None, ["*.safetensors"], ignore_patterns=["original/*"]
+        )
+    )
+    return filter_duplicate_safetensors_files(
+        glob(os.path.join(path, "*.safetensors")), path, SAFE_WEIGHTS_INDEX_NAME
+    )
 
 
 def safetensors_weights_iterator(
@@ -289,17 +312,7 @@ def safetensors_weights_iterator(
     checkpoint to pick out the MTP block and discards the other ~98%.
     """
     logger.info(f"disable_mmap: {disable_mmap}")
-    path = (
-        model_name_or_path
-        if os.path.isdir(model_name_or_path)
-        else download_weights_from_hf(
-            model_name_or_path, None, ["*.safetensors"], ignore_patterns=["original/*"]
-        )
-    )
-    hf_weights_files = filter_duplicate_safetensors_files(
-        glob(os.path.join(path, "*.safetensors")), path, SAFE_WEIGHTS_INDEX_NAME
-    )
-    hf_weights_files = _shards_worth_reading(hf_weights_files, wants)
+    hf_weights_files = _shards_worth_reading(_weight_files(model_name_or_path), wants)
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -340,6 +353,38 @@ def safetensors_weights_iterator(
         # this a load that raises leaves the prefetcher streaming the rest of
         # the checkpoint and the process cannot exit until it finishes.
         _prefetch_stop.set()
+
+
+def read_ahead(model_name_or_path: str) -> None:
+    """Read this rank's share of the checkpoint's files once, before
+    returning (`ATOM_LOADER_PREFETCH`): the page cache has them for a load
+    whose reads must not wait for the disk."""
+    if not envs.ATOM_LOADER_PREFETCH:
+        return
+    reading = _start_prefetch(
+        sorted(_weight_files(model_name_or_path)),
+        envs.ATOM_LOADER_PREFETCH_THREADS,
+        envs.ATOM_LOADER_PREFETCH_BLOCK_MB * 1024 * 1024,
+    )
+    if reading is not None:
+        reading.join()
+
+
+def indexed_weights_iterator(model_name_or_path: str):
+    """A weights iterator for a load that reads one checkpoint in several
+    passes (`loader.load_model`'s ``units``): which shard holds which tensors
+    is read here, once, so a pass opens only the shards it reads. Raises
+    if the checkpoint has no weight file."""
+    files = sorted(_weight_files(model_name_or_path))
+    if not files:
+        raise RuntimeError(f"no weights (*.safetensors) are at {model_name_or_path}")
+    names = {f: _shard_tensor_names(f) for f in files}
+
+    def weights(_path, disable_mmap, wants):
+        kept = _shards_worth_reading(files, wants, names)
+        yield from _iter_shards(kept, disable_mmap, False, wants)
+
+    return weights
 
 
 def _iter_shards(
