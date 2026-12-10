@@ -302,13 +302,11 @@ class BlockManager:
         self._event_log: list[KVCacheEvent] | None = (
             [] if self._events_enabled else None
         )
-        # A split MiniMax-M3 index cache keeps block `p` on TP rank `p % P`,
-        # and indexer CP scores position `b` on rank `b % P`; the block for
-        # position `b` is therefore taken from the class `b % P` (`_fresh_block`),
-        # and admission asks each class for its share (`_classes_have_room`).
-        from atom.distributed.indexer_cp import index_cache_splits
-
-        self.index_cache_splits = index_cache_splits(config)
+        # Blocks placed by residue class (`Config.kv_block_residue_classes`):
+        # the block for table position `b` is taken from the class `b % P`
+        # (`_fresh_block`), and admission asks each class for its share
+        # (`_classes_have_room`). 1: one class, any block for any position.
+        self.residue_classes = config.kv_block_residue_classes
         # The compressed KV blocks. Same class the sliding window uses for its
         # own index space — hash eviction has to happen at the same moment in
         # both or a prefix hit could be honoured by one pool and not the other.
@@ -321,7 +319,7 @@ class BlockManager:
             on_remap=self._note_index_change,
             reserve_null_block=state_runtime.checkpoint_spec is not None,
             kv_connector=kv_connector,
-            residue_classes=self.index_cache_splits,
+            residue_classes=self.residue_classes,
         )
         # Sequences whose prompt chain a content-sharing pool was already asked
         # for (`_fetch_shared_prefix`), by the seed it was asked under.
@@ -724,8 +722,8 @@ class BlockManager:
     def _fresh_block(self, position: int | None = None) -> int:
         """Take a block for content this step is about to compute, at block
         `position` of its sequence's table. The position picks the block's
-        residue class under a split index cache (`index_cache_splits`), which
-        requires it; a whole cache takes any block.
+        residue class when blocks are placed by class (`residue_classes`), which
+        requires it; with one class any block will do.
 
         The raise is unreachable through `Scheduler` and the checkpoint cache
         cannot make it reachable: a READY unpinned checkpoint counts as
@@ -746,7 +744,7 @@ class BlockManager:
         frees). Under contention the reachable outcome is a refused admission
         or a skipped decode, not this.
         """
-        if self.index_cache_splits == 1:
+        if self.residue_classes == 1:
             position = None
         elif position is None:
             raise AssertionError("a split index cache places a block by position")
@@ -864,7 +862,7 @@ class BlockManager:
         is the `count` positions themselves. Without a span every class must
         hold `count`, the most any allocation of `count` blocks could ask of one.
         """
-        splits = self.index_cache_splits
+        splits = self.residue_classes
         if splits == 1 or count <= 0:
             return None
         if span is None:

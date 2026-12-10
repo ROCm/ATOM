@@ -524,6 +524,7 @@ def _budgeted_runner(
     runner.state_runtime = DEFAULT_STATE_RUNTIME
     runner.config = SimpleNamespace(
         hf_config=SimpleNamespace(head_dim=128),
+        kv_block_residue_classes=1,
         enable_mixed_prefill_decode=True,
         enforce_eager=False,
         max_num_seqs=4,

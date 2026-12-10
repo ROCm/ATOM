@@ -167,6 +167,34 @@ class TestResidueClasses:
         assert units == [0, 1, 2]
         assert _counts(pool) == [1, 1, 1, 2]
 
+    def test_pop_reads_only_its_own_class(self, monkeypatch):
+        # One class spent, the others full of vacant and cached blocks: taking
+        # from that class must not walk the others' free ids.
+        from atom.model_engine import block_pool
+
+        pool = BlockPool(4096, residue_classes=P)
+        taken = [pool.pop(0) for _ in range(1024)]
+        for block_id in taken:
+            pool.allocate(block_id)
+        others = [pool.pop(r) for r in (1, 2, 3) for _ in range(256)]
+        for i, block_id in enumerate(others):
+            pool.allocate(block_id)
+            pool.publish(block_id, 1000 + i, array.array("i", [i]))
+            pool.free(block_id)  # cached in its own class
+        pool.free(taken[-1])  # one vacant block of class 0
+        pops = []
+        real = block_pool.heappop
+        monkeypatch.setattr(
+            block_pool, "heappop", lambda heap: pops.append(1) or real(heap)
+        )
+        assert pool.pop(0) == taken[-1]
+        assert len(pops) == 1
+        pool.allocate(taken[-1])
+        with pytest.raises(AssertionError, match="No free blocks"):
+            pool.pop(0)
+        assert len(pops) == 1
+        assert _counts(pool) == [0, 1024, 1024, 1024]
+
     def test_retire_top_keeps_the_class_of_a_moved_block(self):
         pool = BlockPool(8, residue_classes=P)
         for position in range(8):
@@ -242,13 +270,13 @@ def test_split_index_is_no_part_of_a_checkpoint_unit():
 
 
 def _split_manager(monkeypatch, num_blocks, prefix_caching=False):
-    monkeypatch.setattr(indexer_cp, "index_cache_splits", lambda config: P)
     return BlockManager(
         MockConfig(
             num_kvcache_blocks=num_blocks,
             kv_cache_block_size=4,
             enable_prefix_caching=prefix_caching,
             max_model_len=256,
+            kv_block_residue_classes=P,
         )
     )
 
@@ -347,7 +375,7 @@ class TestManager:
 
 
 def _refusal(splits, kv_transfer_params):
-    host = SimpleNamespace(block_manager=SimpleNamespace(index_cache_splits=splits))
+    host = SimpleNamespace(can_recompute_prompts=splits == 1)
     seq = SimpleNamespace(kv_transfer_params=kv_transfer_params)
     return Scheduler._local_prefill_refusal(host, seq)
 
@@ -360,15 +388,27 @@ def test_split_decode_admits_only_remote_prefills():
     assert _refusal(P, {"do_remote_prefill": True}) is None
     # preempted or a failed transfer (the connector cleared the flag at
     # admission), or a request sent straight to the decode
-    assert "ATOM_M3_INDEX_CACHE_SPLIT" in _refusal(P, {"do_remote_prefill": False})
-    assert "ATOM_M3_INDEX_CACHE_SPLIT" in _refusal(P, None)
+    assert "can_recompute_prompts" in _refusal(P, {"do_remote_prefill": False})
+    assert "can_recompute_prompts" in _refusal(P, None)
+
+
+def test_a_split_decode_cannot_recompute_prompts():
+    # so a KV pool change is refused (`EngineCore.prepare_kv_change`) rather
+    # than preempting every running request into a server abort
+    split = Scheduler(MockConfig(num_kvcache_blocks=32, kv_block_residue_classes=P))
+    assert split.can_recompute_prompts is False
+    assert Scheduler(MockConfig(num_kvcache_blocks=32)).can_recompute_prompts
 
 
 def test_schedule_ends_a_local_prefill_on_a_split_decode(monkeypatch, seq_factory):
     # through `schedule`: a request with no remote KV is never prefilled here
-    monkeypatch.setattr(indexer_cp, "index_cache_splits", lambda config: P)
     sched = Scheduler(
-        MockConfig(num_kvcache_blocks=32, kv_cache_block_size=4, max_model_len=256)
+        MockConfig(
+            num_kvcache_blocks=32,
+            kv_cache_block_size=4,
+            max_model_len=256,
+            kv_block_residue_classes=P,
+        )
     )
     seq = seq_factory([1, 2, 3, 4, 5])
     sched.extend([seq])
@@ -382,7 +422,7 @@ def test_a_refused_request_is_a_server_abort():
     # answered an error it can retry, not a completion cut short
     reason = _refusal(P, None)
     assert server_abort(reason) is not None
-    with pytest.raises(ServerAborted, match="ATOM_M3_INDEX_CACHE_SPLIT"):
+    with pytest.raises(ServerAborted, match="can_recompute_prompts"):
         raise_for_server_abort(reason)
 
 
@@ -394,6 +434,23 @@ def test_index_slot_mapping():
     slots = torch.tensor([5 * 128 + 3, 9 * 128, 6 * 128 + 7, -1])
     assert split_index_slots(slots, P, 1).tolist() == [1 * 128 + 3, 2 * 128, -1, -1]
     assert split_index_slots(slots, P, 2).tolist() == [-1, -1, 1 * 128 + 7, -1]
+
+
+def test_attention_takes_the_built_split_slots():
+    # `_index_slot_mapping`: the KV slots with a whole cache; else the step's
+    # built split slots, or `split_index_slots` where none were built
+    with atom_without_aiter() as load:
+        attention_mha = load("atom.model_ops.attention_mha")
+    index_slots = attention_mha.SparseMHAPagedAttentionImpl._index_slot_mapping
+    slots = torch.tensor([5 * 128 + 3, 9 * 128, 6 * 128 + 7, -1])
+    whole = SimpleNamespace(index_cache_splits=1, indexer_cp_rank=0)
+    split = SimpleNamespace(index_cache_splits=P, indexer_cp_rank=1)
+    built = torch.tensor([7, 7, 7, 7])
+    assert index_slots(whole, SimpleNamespace(slot_mapping=slots)) is slots
+    md = SimpleNamespace(slot_mapping=slots, index_slot_mapping=built)
+    assert index_slots(split, md) is built
+    warmup = SimpleNamespace(slot_mapping=slots, index_slot_mapping=None)
+    assert index_slots(split, warmup).tolist() == [1 * 128 + 3, 2 * 128, -1, -1]
 
 
 def test_decode_metadata_builds_the_split_once(monkeypatch):
@@ -476,3 +533,47 @@ def test_split_pages_are_staged_to_their_rank_row():
         )
         is None
     )
+
+
+def test_staged_block_transfer_keeps_split_regions_off_the_page_plan():
+    # a staged `_execute_block_transfer` sends the split region (1) only in
+    # its own plan, to page `b // P` of its rank; the whole-page plan must not
+    # carry it too (`skip_regions`), or it would land at `b` on every rank
+    from atom.kv_transfer.disaggregation.gather import GatherLayout
+
+    host = object.__new__(mc.MooncakeConnector)
+    unit_plan = SimpleNamespace(
+        cmap=[0, 1],
+        cuts=[
+            (8, None, GatherLayout(8, 8, ((0, 8),))),
+            (16, None, GatherLayout(16, 16, ((0, 16),))),
+        ],
+    )
+    staged = []
+    host.__dict__.update(
+        kv_caches_base_addr=[0, 10_000],
+        dcp_size=1,
+        _kv_staging=object(),
+        _MAX_RDMA_ENTRIES_PER_BATCH=1024,
+        _block_plan=lambda request, n, req_id: unit_plan,
+        _check_staging_sources=lambda plan: plan,
+        _execute_staged_transfer=lambda request, target, plan, req_id, event, *, engine: staged.append(
+            (request, plan)
+        )
+        or True,
+    )
+    request = {
+        "consumer_base_addrs": [500_000, 900_000],
+        "consumer_region_splits": [None, (P, 3)],
+        "mla_landing": {"units": 4},
+    }
+    ok = host._execute_block_transfer(
+        request, "peer", [0, 1, 2, 3], [4, 7, 11, 15], "r", object()
+    )
+    assert ok and len(staged) == 2
+    (split_request, split_plan), (_, page_plan) = staged
+    assert "mla_landing" not in split_request
+    assert [r.source_region for r in split_plan.regions] == [1]
+    assert split_plan.destination_pages.tolist() == [1, 2, 3]
+    assert [r.source_region for r in page_plan.regions] == [0]
+    assert page_plan.destination_pages.tolist() == [4, 7, 11, 15]

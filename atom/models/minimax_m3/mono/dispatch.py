@@ -17,7 +17,6 @@ import logging
 
 import torch
 
-from atom.distributed.indexer_cp import index_cache_splits
 from atom.models.minimax_m3.mono.check import (
     forward_checked,
     forward_probed,
@@ -82,7 +81,7 @@ def _config_refusal(atom_config) -> str | None:
         # mono writes and scores the index cache by KV slot and page; a cache
         # ATOM_M3_INDEX_CACHE_SPLIT splits across the ranks is addressed otherwise
         (
-            index_cache_splits(atom_config) == 1,
+            atom_config.kv_block_residue_classes == 1,
             "index cache split across TP ranks (ATOM_M3_INDEX_CACHE_SPLIT)",
         ),
     ]

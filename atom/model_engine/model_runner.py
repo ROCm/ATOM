@@ -2599,13 +2599,12 @@ class ModelRunner:
             torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN)
             num_kvcache_blocks = int(t.item())
             plan = plan.with_paged_entries(num_kvcache_blocks)
-        # A split index cache is `blocks / P` whole pages a rank (see
-        # `index_cache_splits`), so the count is kept a multiple of P.
-        from atom.distributed.indexer_cp import index_cache_splits
-
-        index_splits = index_cache_splits(config)
-        if index_splits > 1 and num_kvcache_blocks % index_splits:
-            num_kvcache_blocks -= num_kvcache_blocks % index_splits
+        # Blocks placed by residue class (`Config.kv_block_residue_classes`)
+        # keep the count a multiple of the classes, so every class holds as
+        # many and a split index cache is `blocks / P` whole pages a rank.
+        residue_classes = config.kv_block_residue_classes
+        if num_kvcache_blocks % residue_classes:
+            num_kvcache_blocks -= num_kvcache_blocks % residue_classes
             plan = plan.with_paged_entries(num_kvcache_blocks)
 
         block_bytes = plan.entry_bytes[plan.paged_class]
@@ -2657,7 +2656,7 @@ class ModelRunner:
             f"available_for_kv={available_for_kv / (1 << 30):.2f}GB, "
             f"block_bytes={block_bytes}, "
             f"num_kvcache_blocks={num_kvcache_blocks}, "
-            f"index_cache_splits={index_splits}"
+            f"kv_block_residue_classes={residue_classes}"
         )
         # Concurrent-capacity table: at each context-length percentage of
         # max_model_len, how many requests can simultaneously hold their

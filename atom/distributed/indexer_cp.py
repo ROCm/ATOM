@@ -81,7 +81,7 @@ def index_cache_splits(config) -> int:
             "ATOM_M3_INDEX_CACHE_SPLIT is ATOM-native only; the plugin bridges "
             "keep the whole index cache on every rank"
         )
-    if not getattr(config.dcp_config, "indexer_dcp_only", False):
+    if not config.dcp_config.indexer_dcp_only:
         raise ValueError(
             "ATOM_M3_INDEX_CACHE_SPLIT splits the index cache along indexer CP's "
             "blocks and needs ATOM_M3_INDEXER_CP=1 in effect (it is off, or was "
@@ -93,7 +93,7 @@ def index_cache_splits(config) -> int:
             "a split MiniMax-M3 index cache is one 128-token sparse block a "
             f"KV block; got --block-size {config.kv_cache_block_size}"
         )
-    kvt = getattr(config, "kv_transfer_config", None) or {}
+    kvt = config.kv_transfer_config or {}
     if not (
         kvt.get("kv_connector") == "mooncake" and kvt.get("kv_role") == "kv_consumer"
     ):

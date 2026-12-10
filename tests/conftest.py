@@ -128,6 +128,8 @@ class MockConfig:
             "pipeline_parallel_size": 1,
             "kv_transfer_config": {},
             "state_transfer_slots": 0,
+            # What `Config.__post_init__` resolves without a split index cache.
+            "kv_block_residue_classes": 1,
             "max_model_len": 64,
             "bos_token_id": 1,
             "eos_token_id": 2,

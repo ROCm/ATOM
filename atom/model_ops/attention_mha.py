@@ -1380,12 +1380,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self.indexer_cp_group = get_indexer_cp_group()
             self.indexer_cp_rank = get_indexer_cp_rank()
             self.indexer_cp_world = get_indexer_cp_world_size()
-        # How many ways the index cache is split (`index_cache_splits`): this
-        # rank holds pages `p % P == indexer_cp_rank`, page `p` at row `p // P`.
-        from atom.distributed.indexer_cp import index_cache_splits
-
+        # How many ways the index cache is split (`Config.kv_block_residue_
+        # classes`): this rank holds pages `p % P == indexer_cp_rank`, page `p`
+        # at row `p // P`.
         self.index_cache_splits = (
-            index_cache_splits(get_current_atom_config())
+            get_current_atom_config().kv_block_residue_classes
             if self.indexer_cp_group is not None
             else 1
         )

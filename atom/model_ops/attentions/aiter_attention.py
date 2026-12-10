@@ -316,13 +316,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 **i32_kwargs,
             )
         # A split index cache's decode scorer reads `block_table // splits`
-        # (`index_cache_splits`); persistent for the same reason as the buffer
-        # above: `make_sparse_decode_metadata` fills it every step outside the
-        # graph, and a captured scorer reads the pointer baked in at capture.
-        from atom.distributed.indexer_cp import index_cache_splits
-
+        # (`Config.kv_block_residue_classes`); persistent for the same reason as
+        # the buffer above: `make_sparse_decode_metadata` fills it every step
+        # outside the graph, and a captured scorer reads the pointer baked in at
+        # capture.
         self._index_cache_splits = (
-            index_cache_splits(self.model_runner.config)
+            self.model_runner.config.kv_block_residue_classes
             if self._has_sparse_attention
             else 1
         )

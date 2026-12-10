@@ -2464,6 +2464,12 @@ class Config:
     num_kvcache_blocks: int = -1
     # A MoRIIO producer's state transfer slots, sized by the runner.
     state_transfer_slots: int = field(default=0, init=False)
+    # How many residue classes place the KV pool's blocks: a block for table
+    # position `b` has `id % classes == b % classes`. 1 for every deployment
+    # but a split MiniMax-M3 index cache (`indexer_cp.index_cache_splits`),
+    # decided once in `__post_init__`; the pool, the scheduler and the runner
+    # read only this.
+    kv_block_residue_classes: int = field(default=1, init=False)
     # The Mono mailbox retry spacing a model runner's entrypoint sets before
     # atom.mono.polling is imported (_resolve_mono_poll_sleep_units); None:
     # as the runner inherits it.
@@ -3487,6 +3493,12 @@ class Config:
                     getattr(text_cfg, "num_key_value_heads", 0),
                     self.tensor_parallel_size,
                 )
+        # Once indexer CP is settled: a split index cache (ATOM_M3_INDEX_CACHE_
+        # SPLIT) places KV blocks by residue class, and refuses here what it
+        # cannot serve.
+        from atom.distributed.indexer_cp import index_cache_splits
+
+        self.kv_block_residue_classes = index_cache_splits(self)
 
         # Keep ``None`` intact until the model architecture is known so an
         # omitted index-cache option remains distinguishable from an explicit

@@ -1054,6 +1054,12 @@ class Scheduler:
             kv_connector=self.kv_connector,
         )
         self.stages_state_on_finish = self.block_manager.num_state_transfer_slots > 0
+        if config.kv_block_residue_classes > 1:
+            # Blocks placed by residue class hold a split index cache, whose
+            # ranks cannot run the prefill indexer: a KV change is refused
+            # rather than preempting what runs, and no prompt is prefilled here
+            # (`_local_prefill_refusal`).
+            self.can_recompute_prompts = False
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.config = config
@@ -3962,10 +3968,9 @@ class Scheduler:
     def _local_prefill_refusal(self, seq: Sequence) -> str | None:
         """Why `seq` cannot be prefilled on this engine, or None.
 
-        A rank holding 1/P of a split MiniMax-M3 index cache
-        (`index_cache_splits`) cannot run the prefill indexer, so on such a P/D
-        decode only a request whose KV the producer sends is admitted. One that
-        would prefill here -- preempted, its transfer failed, or never routed
+        An engine that cannot recompute a prompt (`can_recompute_prompts`)
+        admits only a request whose KV a producer sends. One that would
+        prefill here -- preempted, its transfer failed, or never routed
         through a producer -- is finished with this reason instead of taking
         the engine down at its forward.
 
@@ -3974,16 +3979,14 @@ class Scheduler:
         hand the client a completion cut short with no error. The client is
         answered 503 (an error frame on a stream) and can retry it whole.
         """
-        bm = getattr(self, "block_manager", None)
-        if getattr(bm, "index_cache_splits", 1) == 1:
+        if self.can_recompute_prompts:
             return None
         if (seq.kv_transfer_params or {}).get("do_remote_prefill"):
             return None
         return (
-            f"{SERVER_ABORT_REASON}this decode rank holds 1/"
-            f"{bm.index_cache_splits} of the index cache "
-            "(ATOM_M3_INDEX_CACHE_SPLIT) and cannot prefill: a preempted "
-            "request or a failed KV transfer is not recomputed here; retry it"
+            f"{SERVER_ABORT_REASON}this engine cannot recompute a prompt "
+            "(can_recompute_prompts): a preempted request or a failed KV "
+            "transfer is not prefilled here; retry it"
         )
 
     def _resolve_waiting_remote_kv(

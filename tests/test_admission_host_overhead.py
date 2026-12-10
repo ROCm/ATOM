@@ -69,7 +69,11 @@ def pool_state(bm):
     kv = bm.kv
     blocks = [(b.ref_count, b.hash, list(b.token_ids)) for b in kv.blocks]
     sets = [sorted(kv._used), sorted(kv._free), sorted(kv._reused)]
-    order = [list(kv._cached), list(kv._protected), bm.total_evicted_blocks]
+    order = [
+        [list(c) for c in kv._cached_by_class],
+        [list(c) for c in kv._protected_by_class],
+        bm.total_evicted_blocks,
+    ]
     return [blocks, dict(kv._hash_to_block_id), sets, order]
 
 
