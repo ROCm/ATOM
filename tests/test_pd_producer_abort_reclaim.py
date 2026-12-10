@@ -332,6 +332,23 @@ def test_timeout_zero_keeps_the_old_rule(rig, monkeypatch):
     rig.assert_reclaimed(seq)
 
 
+@pytest.mark.parametrize("why", ["pp", "chunked"])
+def test_an_abort_the_connector_cannot_retire_is_not_found(rig, why):
+    """A PP stage or a chunked source keeps its own release rule: nothing is
+    queued, so the abort reports not found and the source stays held."""
+    seq = rig.finish_prefill()
+    params = seq.kv_transfer_params
+    if why == "pp":
+        rig.mc.pp_size = 2
+    else:
+        seq.kv_transfer_params = dict(params, chunked_transfer=True)
+    assert rig.sched.abort_request(seq.id) is False
+    rig.mc.pp_size, seq.kv_transfer_params = 1, params
+    rig.dispatch()
+    rig.poll()
+    rig.assert_held(seq)
+
+
 def test_abort_of_unknown_or_released_request_is_not_found(rig):
     seq = rig.finish_prefill()
     rig.sched.abort_request(seq.id)

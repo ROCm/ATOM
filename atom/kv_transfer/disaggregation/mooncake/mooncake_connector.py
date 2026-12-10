@@ -971,7 +971,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         ):
             self.send_finished(seq.id)
 
-    def abort_advertised_send(self, seq: Sequence) -> None:
+    def abort_advertised_send(self, seq: Sequence) -> bool:
         """An abort reached a finished request whose source D may still read.
 
         Its addresses are out (`request_finished`), so the claim cannot simply
@@ -988,8 +988,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             or params.get("chunked_transfer")
             or str(seq.id) not in self._awaiting_send
         ):
-            return
+            return False
         self.__dict__.setdefault("_aborted_sends", set()).add(seq.id)
+        return True
 
     def admission_ready(self, seq: Sequence) -> bool:
         params = seq.kv_transfer_params or {}
