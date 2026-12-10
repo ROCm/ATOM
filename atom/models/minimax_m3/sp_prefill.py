@@ -11,6 +11,9 @@ the whole o_proj to its rows) and a reduce-scatter of the FFN output, each
 followed by an all-gather of the next layer's input; norms and quants run on the
 shard. Under TBO every phase is one micro-batch hand-off on the comm stream.
 
+With ``--moe-backend mega`` (TP MegaMoE) an SP step's MoE layers run
+`SPPrefillMegaMoE` on this rank's rows (TBO steps: ``ATOM_M3_SP_MEGA_MOE_TBO``).
+
 Port of vLLM #63491 (``vllm/models/minimax_m3/amd/sp_prefill.py``).
 """
 
@@ -117,6 +120,11 @@ class SeqShard:
         if n:
             out[:n].copy_(x[start : start + n])
         return out
+
+    @property
+    def local_tokens(self) -> int:
+        """How many of this rank's ``rows`` are real tokens (the rest pad)."""
+        return min(self.rows, max(0, self.num_tokens - self.rank * self.rows))
 
     def pad(self, x: torch.Tensor) -> torch.Tensor:
         """``[num_tokens, ...]`` -> ``[padded, ...]``, the padding rows zero."""
@@ -228,6 +236,8 @@ class SpState:
 
     supported: bool
     chain: tuple[bool, ...] | None = None
+    # `SPPrefillMegaMoE`, where the MoE layers are TP MegaMoE layers.
+    mega: object | None = None
     chain_min_tokens: int = 0
     max_tokens: float = math.inf
 
@@ -314,6 +324,11 @@ def _set_up(model: nn.Module, state: SpState) -> None:
         x.is_moe_layer and _flydsl_moe_ok(x.block_sparse_moe) for x in layers
     )
     chains = [x.block_sparse_moe for x, c in zip(layers, state.chain) if c]
+    # TP MegaMoE's SP-prefill runtime takes every MoE layer, or none does.
+    megas = [x.block_sparse_moe for x in layers if _tp_mega(x)]
+    state.mega = getattr(megas[0].tp_mega_backend, "sp", None) if megas else None
+    if state.mega is not None:
+        state.max_tokens = state.mega.max_rows * _tp().world_size
     if chains:
         from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
             MIN_PREFILL_TOKENS,
@@ -322,8 +337,11 @@ def _set_up(model: nn.Module, state: SpState) -> None:
 
         state.chain_min_tokens = MIN_PREFILL_TOKENS
         state.max_tokens = min(
-            max_prefill_tokens(m.experts.w2_weight.shape[1], m.experts.top_k)
-            for m in chains
+            state.max_tokens,
+            *(
+                max_prefill_tokens(m.experts.w2_weight.shape[1], m.experts.top_k)
+                for m in chains
+            ),
         )
     logger.info(
         "MiniMax-M3 sequence-parallel prefill (from %d tokens, TBO micro-batches "
@@ -338,8 +356,9 @@ def _set_up(model: nn.Module, state: SpState) -> None:
 
 
 class GatheredLayerOutput(tuple):
-    """``(full, None)``: a layer's post-layer hidden state, gathered by SP, as its
-    forward hooks receive it -- the layer's ``(hidden_states, residual)`` with no
+    """``(full, None)``: a layer's post-layer hidden state, gathered by SP (or
+    summed by the norm paired with a TP MegaMoE block), as its forward hooks
+    receive it -- the layer's ``(hidden_states, residual)`` with no
     residual left to add (`MiniMaxM3DecoderLayer.aux_hidden_state`, TorchSpec's
     hidden-state export)."""
 
@@ -459,11 +478,25 @@ class FfnInput:
     rows: torch.Tensor | None = None
     fp4: tuple[torch.Tensor, torch.Tensor] | None = None
     routing: torch.Tensor | None = None
+    # SP-prefill MegaMoE: this rank's bf16 rows, not gathered.
+    local: torch.Tensor | None = None
 
 
-def _post_attention_phase(sp: SeqShard, layer, chain: bool, attn_output, residual):
+def _post_attention_phase(
+    sp: SeqShard, layer, chain: bool, attn_output, residual, mega: bool = False
+):
     """o_proj, post-attention norm and the FFN input (+ routing, where the MoE
-    runs the ``chain``) on this rank's rows -> the gathered `FfnInput`, residual."""
+    runs the ``chain``) on this rank's rows -> the gathered `FfnInput`, residual.
+    ``mega``: the input stays this rank's rows, ungathered."""
+    if mega:
+        norm = layer.post_attention_layernorm
+
+        def run_local(coll):
+            h = _o_proj_all_to_all(layer.self_attn, attn_output, sp, coll)
+            return norm.forward_cuda(h, residual)
+
+        x, residual = _run_phase(run_local)
+        return FfnInput(local=x), residual
     hidden = residual.shape[1]
     dev = residual.device
     moe = layer.block_sparse_moe if layer.is_moe_layer else None
@@ -577,19 +610,42 @@ def _moe_chain(sp: SeqShard, moe, inp: FfnInput) -> torch.Tensor:
 
 
 def _ffn(sp: SeqShard, layer, inp: FfnInput) -> torch.Tensor:
-    """The MoE / dense MLP of every token -> its TP partial ``[padded, H]``."""
+    """The MoE / dense MLP of every token -> its TP partial ``[padded, H]``; of
+    this rank's rows -> their reduced ``[rows, H]`` on SP-prefill MegaMoE."""
     t = sp.num_tokens
     if not layer.is_moe_layer:
         return sp.pad(layer.mlp(inp.codes[:t], x_scale=inp.scales[:t]))
+    moe = layer.block_sparse_moe
+    if inp.local is not None:
+        return moe.sp_mega_forward(inp.local, sp.local_tokens)
     if inp.fp4 is None:
-        return sp.pad(layer.block_sparse_moe(inp.rows[:t]))
-    return _moe_chain(sp, layer.block_sparse_moe, inp)
+        # A TP MegaMoE block's forward is all-reduced: its TP-partial one here.
+        rows = inp.rows[:t]
+        return sp.pad(moe._forward(rows) if moe.tp_mega else moe(rows))
+    return _moe_chain(sp, moe, inp)
 
 
-def _ffn_out_phase(sp: SeqShard, model, partial, residual, nxt, want_full):
+def _tp_mega(layer) -> bool:
+    return layer.is_moe_layer and layer.block_sparse_moe.tp_mega
+
+
+def _mega_step(state: "SpState") -> bool:
+    """Whether this SP step runs SP-prefill MegaMoE (TBO steps: if exclusive)."""
+    if state.mega is None:
+        return False
+    from atom.model_ops.fused_moe.sp_mega_moe import sp_mega_tbo_mode
+    from atom.utils.tbo.ubatching import tbo_active
+
+    return not tbo_active() or sp_mega_tbo_mode() == "exclusive"
+
+
+def _ffn_out_phase(
+    sp: SeqShard, model, partial, residual, nxt, want_full, reduced: bool = False
+):
     """Reduce-scatter of the FFN partial, then ``nxt``'s input norm + quant (the
     final norm after the last layer) on this rank's rows and the gather; with
-    ``want_full`` the post-layer hidden state is gathered too."""
+    ``want_full`` the post-layer hidden state is gathered too. ``reduced``:
+    ``partial`` is this rank's rows, already reduced."""
     hidden = partial.shape[1]
     dev = partial.device
     full = (
@@ -607,8 +663,11 @@ def _ffn_out_phase(sp: SeqShard, model, partial, residual, nxt, want_full):
         codes = torch.empty((sp.padded, hidden), dtype=residual.dtype, device=dev)
 
     def run(coll):
-        h = torch.empty((sp.rows, hidden), dtype=partial.dtype, device=dev)
-        coll.reduce_scatter(h, partial)
+        if reduced:
+            h = partial
+        else:
+            h = torch.empty((sp.rows, hidden), dtype=partial.dtype, device=dev)
+            coll.reduce_scatter(h, partial)
         if nxt is not None:
             x, r = nxt.input_layernorm.forward_cuda(h, residual)
             x_q, x_s = _quant(x)
@@ -642,19 +701,26 @@ def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: Seq
     if model.start_layer in aux_layers:
         aux_hidden_states.append(hidden_states.clone())
     codes, scales, residual = _input_phase(sp, layers[0], hidden_states)
+    state = model.sp_state
+    mega_step = _mega_step(state)
+    if mega_step:
+        state.mega.before_step(sp.rows)
     for idx, layer in enumerate(layers):
         lid = model.start_layer + idx
         attn = layer.self_attn
         qkv = attn.qkv_proj(codes[:t], x_scale=scales[:t])
         attn_output = attn.attend(positions, qkv).reshape(t, -1)
-        chain = model.sp_state.chain[idx]
-        inp, residual = _post_attention_phase(sp, layer, chain, attn_output, residual)
+        mega = mega_step and _tp_mega(layer)
+        chain = state.chain[idx] and not mega
+        inp, residual = _post_attention_phase(
+            sp, layer, chain, attn_output, residual, mega
+        )
         partial = _ffn(sp, layer, inp)
         nxt = layers[idx + 1] if idx + 1 < len(layers) else None
         tap = bool(layer._forward_hooks)
         eagle = nxt is not None and lid + 1 in aux_layers
         codes, scales, residual, full = _ffn_out_phase(
-            sp, model, partial, residual, nxt, tap or eagle
+            sp, model, partial, residual, nxt, tap or eagle, reduced=mega
         )
         if full is not None:
             full = full[:t]

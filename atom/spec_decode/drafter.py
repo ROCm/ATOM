@@ -238,6 +238,9 @@ def install_aux_taps(
 
             module.register_forward_pre_hook(pre_hook)
         else:
+            # Also reads ``(hidden + residual, None)``: a model may hand the
+            # layer's summed output to a hook marked so a second time.
+            hook.takes_summed_output = True
             module.register_forward_hook(hook)
 
 
@@ -588,6 +591,13 @@ class Drafter(abc.ABC):
         if spec is None:
             return
         self.aux_extract = spec.extract
+        # A target that runs some layers on a subset of rows (V4.1 bounded
+        # replay) refuses taps whose rows the draft could not read.
+        check_taps = _descend_wrappers(
+            target_model, lambda m: getattr(m, "check_aux_taps", None)
+        )
+        if check_taps is not None:
+            check_taps(tuple(spec.layer_ids))
         layers = _resolve_decoder_layers(target_model)
         # A tap on an earlier PP stage reaches `take_relayed_aux` instead, so it
         # gets no rows and no hook. install_aux_taps still rejects bad ids.
@@ -610,15 +620,6 @@ class Drafter(abc.ABC):
             ),
         )
         self._captures_aux = True
-        # A target that runs some layers on a subset of rows (V4.1 bounded
-        # replay) moves those layers' captures to their forward rows itself.
-        # The hooks above bind these buffers now, so the target gets the same
-        # tensors.
-        rows_hook = _descend_wrappers(
-            target_model, lambda m: getattr(m, "set_aux_hidden_state_rows", None)
-        )
-        if rows_hook is not None:
-            rows_hook(tuple(spec.layer_ids), tuple(self._aux_buffers))
         logger.info(
             f"{type(self).__name__} aux capture on target layers: {spec.layer_ids}"
         )

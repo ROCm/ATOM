@@ -24,6 +24,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -60,7 +61,8 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     producer_endpoint,
 )
 from atom.model_engine.arg_utils import EngineArgs
-from atom.model_engine.llm_engine import InputOutputProcessor, load_tokenizer
+from atom.model_engine.llm_engine import load_tokenizer
+from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
@@ -1164,8 +1166,7 @@ def _per_request_state_under_dcp(cfg) -> bool:
     # Not checkable at startup on P: P learns D's DCP only from a request.
     return (
         cfg.decode_context_parallel_size > 1
-        and cfg.hf_config.model_type
-        in InputOutputProcessor._per_req_cache_model_types()
+        and cfg.hf_config.model_type in STATE_MODEL_TYPES
     )
 
 
@@ -4310,6 +4311,52 @@ async def get_cache_stats():
         raise HTTPException(
             status_code=500, detail=f"Failed to get cache statistics: {e}"
         ) from e
+
+
+_STATE_CHECKSUM_TAG = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _reply_rank_name(value) -> str | None:
+    """The runner's rank_name (``dp1_tp3`` under DP) from its summary."""
+    return value.get("rank_name") if isinstance(value, dict) else None
+
+
+@_engine_route("/debug/state_checksum", methods=["POST"])
+async def post_state_checksum(tag: str = "manual", timeout: float = 300.0):
+    """Checksum every rank's model and drafter state into ATOM_DIAG_DIR.
+
+    Off (404) unless ATOM_DIAG_DIR is set. Each runner writes
+    ``checksum_<tag>_<rank_name>.tsv`` between steps and answers its summary;
+    a deployment collective_rpc cannot reach every runner of (pipeline
+    stages, a P/D pair) answers 501 with the reason.
+    """
+    if not envs.ATOM_DIAG_DIR:
+        raise HTTPException(status_code=404, detail="ATOM_DIAG_DIR is not set")
+    if not _STATE_CHECKSUM_TAG.fullmatch(tag):
+        raise HTTPException(
+            status_code=422, detail="tag must match [A-Za-z0-9_-]{1,64}"
+        )
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Engine is not initialized")
+    try:
+        results = await asyncio.to_thread(
+            engine.core_mgr.collective_rpc,
+            "state_checksum",
+            kwargs={"tag": tag},
+            timeout=timeout,
+        )
+    except NotImplementedError as e:
+        raise HTTPException(status_code=501, detail=str(e)) from e
+    return [
+        {
+            "rank_name": _reply_rank_name(r.value),
+            "tp_rank": r.tp_rank,
+            "ok": r.ok,
+            "value": r.value,
+            "error": r.error,
+        }
+        for r in results
+    ]
 
 
 @app.get("/debug/gc_census")

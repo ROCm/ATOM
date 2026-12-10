@@ -106,4 +106,6 @@ def register_backends(factory) -> None:
         moves_nvfp4_pages=True,
         # Its namespace builds on the PAGE namespace, which hashes the draft KV dtype.
         moves_own_dtype_draft=True,
+        # Its state tier moves a draft window kept as state (`store_state_tier`).
+        keeps_draft_window_state=True,
     )

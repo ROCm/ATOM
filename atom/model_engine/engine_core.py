@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import logging
 import pickle
@@ -14,12 +15,14 @@ import zmq
 
 from atom.config import Config
 from atom.distributed.group_agreement import group_max_each
+from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation import KVOutputAggregator
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
 from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.async_proc import AsyncIOProcManager
+from atom.model_engine.disagg_types import BlockAssignment, DisaggMsgType, PrefillDone
 from atom.model_engine.dp_sync_gate import MAX_DP_SYNC_INTERVAL, DPSyncGate
 from atom.model_engine.dynamic_chunking import (
     DYNAMIC_CHUNKING_POLL_STEPS,
@@ -91,7 +94,7 @@ def dp_idle_when_blocked(config: Config) -> bool:
 
 
 def yield_gil() -> None:
-    """Hand the GIL to this process's other threads now.
+    """Give this process's other threads a chance at the GIL now.
 
     A busy loop holds the GIL for as long as it does not block: an idle pass
     blocks nowhere, and neither does the stretch between queuing a step's
@@ -100,8 +103,10 @@ def yield_gil() -> None:
     reader with a new request -- then gets the GIL only when CPython forces a
     switch, after `sys.getswitchinterval()` (5 ms by default): the last chunk
     of every request sat that long in `output_queue` once the engine went
-    idle. `time.sleep(0)` drops and retakes the GIL around a zero-length
-    sleep, so such a thread runs at once; the loop pays microseconds.
+    idle. `time.sleep(0)` drops the GIL around a zero-length sleep and wakes
+    its waiters, so such a thread can take it before the forced switch -- not
+    a guaranteed handoff: the loop may retake it first. The loop pays
+    microseconds.
     """
     time.sleep(0)
 
@@ -129,6 +134,20 @@ def publish_idle_state_work(scheduler) -> None:
     scheduler._publish_state_stores()
 
 
+def flush_owed_output(core) -> bool:
+    """A step with nothing to forward while output is still owed
+    (`Scheduler.owes_output`: a request held for its in-flight tokens): take
+    the last step's deferred output from the runner and land it, so the held
+    requests finish (or, on a P/D producer, hand off) now. Local RPC, no
+    collective; under DP the dummy that follows finds nothing owed. Whether
+    it flushed."""
+    if not core.scheduler.owes_output():
+        return False
+    fwd_out = core.runner_mgr.call_func("flush_deferred_output", wait_out=True)
+    core._postprocess((), fwd_out, None)
+    return True
+
+
 class EngineCore:
     # This process's name, for the title and every GC log line. A class
     # attribute because it is per-process state and each engine is spawned into
@@ -141,6 +160,13 @@ class EngineCore:
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
     # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
     step_hooks: tuple = ()
+    # Whether this engine's step runs `step_hooks`: an engine whose own step
+    # loop does not (the P/D and PP cores) gets none, nor the KV progress
+    # doorbell only a hook consumes.
+    runs_step_hooks = True
+    # The KV progress doorbell's channel this engine serves its workers
+    # (`progress_doorbell.serve`), closed by `exit`; None: it serves none.
+    kv_progress_doorbell: progress_doorbell.DoorbellChannel | None = None
     # The reason every request ends with as soon as it comes, once the weights
     # the engine maps are gone for good (`abort_requests`); None: none does.
     _ends_new: str | None = None
@@ -205,6 +231,9 @@ class EngineCore:
         self.mark_trace = getattr(config, "mark_trace", False)
         init_exit_handler(self)
         self._init_data_parallel(config)
+        # Before the workers start: they read its address from their config.
+        if self.runs_step_hooks:
+            self.kv_progress_doorbell = progress_doorbell.serve(config)
 
         # Initialize model runner processes
         try:
@@ -227,16 +256,7 @@ class EngineCore:
             self._post_model_load_hook()
             block_info = self.runner_mgr.call_func("get_num_blocks", wait_out=True)
             num_blocks = block_info["num_kvcache_blocks"]
-            # Sizing happens in the runner subprocess, so nothing it wrote to
-            # its own `config` is visible here. Carry the per-class entry table
-            # across; BlockManager (built in Scheduler below) and the
-            # sliding-window pool each look up the class they declared, so
-            # adding an architecture never touches this line.
-            config.pool_entries = block_info.get("pool_entries", {})
-            config.pool_entry_bytes = block_info.get("pool_entry_bytes", {})
-            config.pool_entries_per_req = block_info.get("pool_entries_per_req", {})
-            config.state_transfer_slots = block_info.get("state_transfer_slots", 0)
-            self.state_runtime = StateRuntime.from_wire(block_info["state_runtime"])
+            self._take_block_info(config, block_info)
             ret = self.runner_mgr.call_func(
                 "allocate_kv_cache", num_blocks, wait_out=True
             )
@@ -319,7 +339,7 @@ class EngineCore:
 
         self.kv_transfer_enabled = bool(config.kv_transfer_config)
         self._next_idle_kv_drain = 0.0
-        if self.kv_transfer_enabled:
+        if self.kv_transfer_enabled and self.runs_step_hooks:
             self.step_hooks = kv_transfer_step_hooks(self, config)
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
@@ -438,6 +458,8 @@ class EngineCore:
         # Frozen weights and KV cache are unreachable *and* uncollectable, so
         # an engine destroyed in-process would read as a GPU memory leak.
         unfreeze_gc_heap()
+        if self.kv_progress_doorbell is not None:
+            self.kv_progress_doorbell.close()
         if not hasattr(self, "runner_mgr"):
             self._send_engine_dead()
             return
@@ -579,7 +601,15 @@ class EngineCore:
         instead (`Scheduler.preempt_running`). When the weights
         change, the KV connector must also drop what it keeps for later
         requests. Raises with the reason, changing nothing that was running.
+
+        Output still owed to a held request is landed first (a held request
+        is not preemptable; landed, it finishes): a request that lands its
+        last token can hand off and start a KV send, which the wait below then
+        covers like any other.
         """
+        scheduler = self.scheduler
+        if scheduler.can_recompute_prompts:
+            flush_owed_output(self)
         if self.has_pending_kv_work():
             logger.info(
                 f"{self.label}: waiting up to "
@@ -592,7 +622,6 @@ class EngineCore:
             self._next_idle_kv_drain = 0.0
             self._advance_idle_kv_transfer(dispatch_new=False)
             time.sleep(0.01)
-        scheduler = self.scheduler
         if not scheduler.can_recompute_prompts and not scheduler.is_finished():
             raise RuntimeError(
                 f"{type(scheduler).__name__} cannot recompute the requests it "
@@ -717,17 +746,36 @@ class EngineCore:
             except Exception:
                 logger.exception("KV event publish after engine step failed")
 
+    def _take_block_info(self, config, block_info) -> None:
+        """What the runners' sizing (`get_num_blocks`) tells this process.
+        Sizing happens in the runner subprocess, so nothing it wrote to its
+        own `config` is visible here. Carry the per-class entry table across;
+        BlockManager (built in Scheduler) and the sliding-window pool each
+        look up the class they declared, so adding an architecture never
+        touches this method."""
+        config.pool_entries = block_info.get("pool_entries", {})
+        config.pool_entry_bytes = block_info.get("pool_entry_bytes", {})
+        config.pool_entries_per_req = block_info.get("pool_entries_per_req", {})
+        config.state_transfer_slots = block_info.get("state_transfer_slots", 0)
+        self.state_runtime = StateRuntime.from_wire(block_info["state_runtime"])
+        self._release_attention_requests = bool(
+            block_info.get("keeps_request_state", False)
+        )
+
     def _release_request_resources(self, sequences):
         structured_ids = [seq.id for seq in sequences if is_structured(seq)]
-        if structured_ids:
-            self.runner_mgr.call_func("release_constraints", structured_ids)
-        request_ids = [
+        multimodal_ids = [
             seq.id for seq in sequences if getattr(seq, "cache_seed", -1) != -1
         ]
-        if request_ids:
+        attention_ids = (
+            [seq.id for seq in sequences] if self._release_attention_requests else []
+        )
+        if structured_ids or multimodal_ids or attention_ids:
             # Ordered after the completed forward on every worker, including
             # final/aborted requests when there will be no subsequent batch.
-            self.runner_mgr.call_func("release_multimodal_requests", request_ids)
+            self.runner_mgr.call_func(
+                "release_requests", structured_ids, multimodal_ids, attention_ids
+            )
 
     def _process_engine_step_inner(self):
         # Clear before scheduling/polling, never between checking progress and
@@ -748,12 +796,14 @@ class EngineCore:
             self.output_queue.put_nowait(rejected)
 
         if result is None:
+            flush_owed_output(self)
             self._advance_idle_kv_transfer()
             return False
         scheduled_batch, seqs = result
 
         if scheduled_batch is None:
             logger.debug("%s: No sequences to schedule, skipping forward", self.label)
+            flush_owed_output(self)
             self._advance_idle_kv_transfer()
             return False
 
@@ -794,6 +844,8 @@ class EngineCore:
 
         if not has_seqs:
             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
+            if flush_owed_output(self):
+                return False
             if self.kv_transfer_enabled and not kv_progress:
                 self._wait_for_kv_progress()
             return False
@@ -838,7 +890,7 @@ class EngineCore:
         if finished_seqs:
             self._release_request_resources(finished_seqs)
             self.output_queue.put_nowait(finished_seqs)
-        # The sender ships them now, not a switch interval later (`yield_gil`).
+        # A chance for the sender before a switch interval (`yield_gil`).
         yield_gil()
 
     def has_pending_kv_work(self) -> bool:
@@ -1637,6 +1689,9 @@ class PrefillEngineCore(EngineCore):
     - Does NOT sample tokens; completed sequences are discarded here.
     """
 
+    # Its own `_process_engine_step` runs no step hooks.
+    runs_step_hooks = False
+
     def __init__(self, config: Config, input_address: str, output_address: str):
 
         # Force eager mode — no CUDA graph capture on the prefill side.
@@ -1751,8 +1806,6 @@ class PrefillEngineCore(EngineCore):
 
     def _recv_block_assignments(self):
         """Background thread: pulls BlockAssignment messages from decode."""
-        from atom.model_engine.disagg_types import BlockAssignment, DisaggMsgType
-
         sock = self._assignment_sock
         while True:
             try:
@@ -1764,14 +1817,6 @@ class PrefillEngineCore(EngineCore):
                 assignment: BlockAssignment = payload
                 with self.scheduler._pending_lock:
                     self._pending_assignments[assignment.seq_id] = assignment
-            elif msg_type == DisaggMsgType.ABORT:
-                seq_id = payload
-                with self.scheduler._pending_lock:
-                    self._pending_assignments.pop(seq_id, None)
-                # Also remove from waiting queue if present.
-                self.scheduler.waiting = type(self.scheduler.waiting)(
-                    s for s in self.scheduler.waiting if s.id != seq_id
-                )
 
     def _apply_pending_assignments(self):
         """Copy block assignments received from decode into waiting sequences.
@@ -1788,8 +1833,6 @@ class PrefillEngineCore(EngineCore):
                     seq.num_cached_tokens = assignment.num_cached_tokens
 
     def _process_engine_step(self):
-        from atom.model_engine.disagg_types import DisaggMsgType, PrefillDone
-
         self._apply_pending_assignments()
         if not self.scheduler.has_requests():
             return False
@@ -1806,12 +1849,14 @@ class PrefillEngineCore(EngineCore):
         sampled_token_ids = self.runner_mgr.call_func(
             "prefill_forward", scheduled_batch, wait_out=True
         )
-        iter_ms = (time.perf_counter() - t0) * 1000
-        logger.info(
-            f"prefill iter {iter_ms:.2f}ms | "
-            f"reqs={scheduled_batch.total_seqs_num} | "
-            f"tokens={scheduled_batch.total_tokens_num}"
-        )
+        # DEBUG, as `DecodeEngineCore`'s step line.
+        if logger.isEnabledFor(logging.DEBUG):
+            iter_ms = (time.perf_counter() - t0) * 1000
+            logger.debug(
+                f"prefill iter {iter_ms:.2f}ms | "
+                f"reqs={scheduled_batch.total_seqs_num} | "
+                f"tokens={scheduled_batch.total_tokens_num}"
+            )
 
         # Notify decode that prefill is done, including the first generated token
         # so decode can append it before its first decode step.
@@ -1877,6 +1922,9 @@ class DecodeEngineCore(EngineCore):
     - Exports the kv_cache IPC handle to prefill at startup.
     - Runs normal CUDA-graph-accelerated decode.
     """
+
+    # Its own `_process_engine_step_inner` runs no step hooks.
+    runs_step_hooks = False
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self._disagg_d2p_addr = config.disagg_d2p_addr  # PUSH: send BlockAssignment
@@ -2011,8 +2059,6 @@ class DecodeEngineCore(EngineCore):
 
     def _recv_prefill_done(self):
         """Background thread: receives PrefillDone messages from prefill."""
-        from atom.model_engine.disagg_types import DisaggMsgType, PrefillDone
-
         sock = self._p2d_recv_sock
         while True:
             try:
@@ -2033,8 +2079,6 @@ class DecodeEngineCore(EngineCore):
 
     def _send_block_assignment(self, seq: Sequence):
         """Send BlockAssignment to prefill for a newly allocated sequence."""
-        from atom.model_engine.disagg_types import BlockAssignment, DisaggMsgType
-
         assignment = BlockAssignment(
             seq_id=seq.id,
             block_table=list(seq.block_table),
@@ -2078,16 +2122,19 @@ class DecodeEngineCore(EngineCore):
         self.scheduler.metrics.record_forward(scheduled_batch, seqs)
         t0 = time.perf_counter()
         fwd_out = self.runner_mgr.call_func("forward", scheduled_batch, wait_out=True)
-        iter_ms = (time.perf_counter() - t0) * 1000
-        logger.info(
-            f"iter {iter_ms:.2f}ms | "
-            f"reqs={scheduled_batch.total_seqs_num} "
-            f"(prefill={scheduled_batch.total_seqs_num_prefill} "
-            f"decode={scheduled_batch.total_seqs_num_decode}) | "
-            f"tokens={scheduled_batch.total_tokens_num} "
-            f"(prefill={scheduled_batch.total_tokens_num_prefill} "
-            f"decode={scheduled_batch.total_tokens_num_decode})"
-        )
+        # DEBUG: at INFO, a line a decode step was formatted and written on
+        # the scheduling thread every few ms.
+        if logger.isEnabledFor(logging.DEBUG):
+            iter_ms = (time.perf_counter() - t0) * 1000
+            logger.debug(
+                f"iter {iter_ms:.2f}ms | "
+                f"reqs={scheduled_batch.total_seqs_num} "
+                f"(prefill={scheduled_batch.total_seqs_num_prefill} "
+                f"decode={scheduled_batch.total_seqs_num_decode}) | "
+                f"tokens={scheduled_batch.total_tokens_num} "
+                f"(prefill={scheduled_batch.total_tokens_num_prefill} "
+                f"decode={scheduled_batch.total_tokens_num_decode})"
+            )
         finished_seqs = self.scheduler.postprocess(
             seqs.values(), fwd_out, stream_output_queue=self.stream_output_queue
         )
@@ -2099,7 +2146,7 @@ class DecodeEngineCore(EngineCore):
             pass
         if finished_seqs:
             self.output_queue.put_nowait(finished_seqs)
-        # The sender ships them now, not a switch interval later (`yield_gil`).
+        # A chance for the sender before a switch interval (`yield_gil`).
         yield_gil()
         return True
 

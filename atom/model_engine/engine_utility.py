@@ -51,6 +51,19 @@ RESUME_GENERATION_CMD = "resume_generation"
 # runners map its weights (weight_cache.session.serve_notices).
 WEIGHTS_STOPPED_CMD = "weights_stopped"
 WEIGHTS_IN_USE_CMD = "weights_in_use"
+# Commands refused while a drain is active (`scheduler.admission_closed` /
+# `CoreManager._drain_lock`). `pause_generation(mode="drain")` is exempted so
+# `CoreManager.drained()` can poll until every engine finishes.
+DRAIN_EXCLUSIVE_UTILITY_CMDS = frozenset(
+    {
+        PAUSE_GENERATION_CMD,
+        WEIGHTS_STOPPED_CMD,
+        "release_memory",
+        "resume_memory",
+        "clear_kv_cache",
+        *WEIGHT_UPDATE_UTILITY_CMDS,
+    }
+)
 
 
 def memory_tags(args) -> tuple[str, ...]:
@@ -308,8 +321,10 @@ class EngineUtilityHandler:
         group-synchronized commands once every DP rank agrees to run them.
         """
         change = kv_change(cmd, args)
-        refusal = self._sync_refusal(cmd, args) or self._prepare_engine(
-            engine, cmd, change, args
+        refusal = (
+            self._drain_refusal(cmd, args)
+            or self._sync_refusal(cmd, args)
+            or self._prepare_engine(engine, cmd, change, args)
         )
         if refusal is not None and not self._continues_weight_sync(cmd, args):
             # Nothing of it has been written: the engine stays as it was.
@@ -449,6 +464,24 @@ class EngineUtilityHandler:
             and self._weight_sync_in_progress
             and args.get("sync_id") == self._sync_id
         )
+
+    def _drain_refusal(self, cmd: str, args: object) -> str | None:
+        """Refuse conflicting control commands while a drain holds admission closed.
+
+        Checked once at dispatch so sync and async senders share one gate.
+        """
+        if (
+            self.scheduler is not None
+            and self.scheduler.admission_closed
+            and cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS
+            and not (
+                cmd == PAUSE_GENERATION_CMD
+                and isinstance(args, dict)
+                and args.get("mode") == "drain"
+            )
+        ):
+            return f"cannot run {cmd!r}: a drain is active"
+        return None
 
     def _sync_refusal(self, cmd: str, args) -> str | None:
         """Why the runners cannot take the sync *cmd* would start, if they
@@ -1037,12 +1070,35 @@ class EngineUtilityHandler:
         What is running waits. A weight update in between preempts it (see
         ``EngineCore.prepare_kv_change``), and once resumed it recomputes its
         context on the new weights, keeping the tokens and logprobs it has.
+
+        ``mode="drain"`` (``CoreManager.drained``): the scheduler stops starting
+        requests (they wait, held, until ``resume_generation``), the running ones
+        finish, and the reply says whether this engine has drained. Idempotent: the
+        manager asks again by sending it again.
         """
         args = args if isinstance(args, dict) else {}
         try:
             mode = args.get("mode", "keep")
+            if mode == "drain":
+                engine = self.engine
+                if engine._is_engine_held():
+                    # not an error reply: the manager learns which engines took it; nothing changed
+                    reply = {
+                        "cmd": PAUSE_GENERATION_CMD,
+                        "refused": "cannot drain: the engine is held (paused, weights "
+                        "offloaded, a weight sync)",
+                    }
+                else:
+                    engine.scheduler.admission_closed = True
+                    reply = {
+                        "cmd": PAUSE_GENERATION_CMD,
+                        "drained": engine.scheduler.is_finished()
+                        and not engine.has_pending_kv_work(),
+                    }
+                self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+                return reply
             if mode != "keep":
-                raise ValueError(f"unsupported pause mode {mode!r}; only 'keep'")
+                raise ValueError(f"unsupported pause mode {mode!r}; 'keep' or 'drain'")
             self.engine.pause_generation(
                 deadline=time.monotonic()
                 + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
@@ -1056,10 +1112,27 @@ class EngineUtilityHandler:
         return reply
 
     def _handle_resume_generation(self, args: dict) -> dict:
-        """Let scheduling go on after ``pause_generation``."""
-        self.engine.resume_generation()
-        reply = {"cmd": RESUME_GENERATION_CMD}
-        logger.info(f"{self.label}: generation resumed")
+        """Let scheduling go on after ``pause_generation``.
+
+        ``mode="keep"`` (the default): clears ``pause_generation(mode="keep")``
+        without touching a drain's ``admission_closed``.
+        ``mode="drain"`` (``CoreManager.drained``): reopens admission without
+        clearing a ``keep`` pause.
+        """
+        args = args if isinstance(args, dict) else {}
+        try:
+            mode = args.get("mode", "keep")
+            if mode == "drain":
+                self.engine.scheduler.admission_closed = False
+            elif mode == "keep":
+                self.engine.resume_generation()
+            else:
+                raise ValueError(f"unsupported resume mode {mode!r}; 'keep' or 'drain'")
+            reply = {"cmd": RESUME_GENERATION_CMD}
+            logger.info(f"{self.label}: generation resumed (mode={mode})")
+        except (ValueError, RuntimeError) as exc:
+            reply = self._error_reply(RESUME_GENERATION_CMD, exc)
+            logger.error(f"{self.label}: resume_generation failed: {reply['error']}")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 

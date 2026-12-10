@@ -341,6 +341,7 @@ def test_dp_sync_rejects_weight_updates_kv_changes_and_no_timeout():
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
     mgr._weight_sync_context = SimpleNamespace(active=False)
+    mgr._drain_lock = threading.Lock()
     mgr._dp_sync_lock = threading.Lock()
 
     with pytest.raises(ValueError, match="timeout above 0"):
@@ -367,6 +368,7 @@ def test_dp_sync_lock_wait_honors_caller_timeout():
     mgr.label = "mgr"
     mgr._weight_sync_context = SimpleNamespace(active=False)
     mgr._weight_sync_dispatch_token = object()
+    mgr._drain_lock = threading.Lock()
     mgr._dp_sync_lock = threading.Lock()
     with pytest.raises(ValueError, match="broadcast_utility_command_sync"):
         mgr.broadcast_utility_command(
@@ -409,6 +411,7 @@ def test_a_lock_wait_that_used_up_the_timeout_sends_nothing(monkeypatch):
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
     mgr._weight_sync_context = SimpleNamespace(active=False)
+    mgr._drain_lock = threading.Lock()
     mgr._dp_sync_lock = threading.Lock()
     sent = []
     mgr._broadcast_and_wait = lambda *a, **k: sent.append(a)

@@ -63,20 +63,15 @@ class _Group:
         return [max(column) for column in zip(*(x[2] for x in entries))]
 
 
-def _loop_methods(scope):
+UTILITY_SOURCE = SOURCE.with_name("engine_utility.py")
+
+
+def _class_methods(scope, class_name, names, source=SOURCE):
     cls = next(
         node
-        for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.ClassDef) and node.name == "DPEngineCoreProc"
+        for node in ast.parse(source.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
     )
-    names = {
-        "busy_loop",
-        "_validate_dp_sync_interval",
-        "_sync_dp_state",
-        "hold_round",
-        "hold_group_command",
-        "_answer_dp_expired",
-    }
     methods = [
         node
         for node in cls.body
@@ -88,6 +83,48 @@ def _loop_methods(scope):
     return {name: scope[name] for name in names}
 
 
+def _loop_methods(scope):
+    return _class_methods(
+        scope,
+        "DPEngineCoreProc",
+        {
+            "busy_loop",
+            "_validate_dp_sync_interval",
+            "_sync_dp_state",
+            "hold_round",
+            "hold_group_command",
+            "_answer_dp_expired",
+        },
+    )
+
+
+class _Scheduler(SimpleNamespace):
+    """Records what the drain handler does to ``admission_closed`` (``admission_log``)."""
+
+    @property
+    def admission_closed(self):
+        return self.__dict__.get("_closed", False)
+
+    @admission_closed.setter
+    def admission_closed(self, closed):
+        self.__dict__["_closed"] = closed
+        self.admission_log.append("close" if closed else "open")
+
+
+def _drain_handler(scope):
+    """The repository's own handlers of ``pause_generation`` (``mode="drain"``) and ``resume_generation``."""
+    scope.update(
+        PAUSE_GENERATION_CMD="pause_generation",
+        RESUME_GENERATION_CMD="resume_generation",
+    )
+    return _class_methods(
+        scope,
+        "EngineUtilityHandler",
+        {"_handle_pause_generation", "_handle_resume_generation"},
+        UTILITY_SOURCE,
+    )
+
+
 def _run(
     intervals,
     work,
@@ -97,8 +134,9 @@ def _run(
     skew=None,
     same_round=True,
 ):
-    """A command enters on its specified round and is consumed on a sync round:
-    an (attribute, value) to set, or what runs on the engine."""
+    """A command enters on its specified round and is consumed on a sync round: ``(attr, value)`` sets an
+    attribute of the engine, a callable is run with the engine (a command that reaches the real handlers).
+    """
     group = _Group(len(intervals), same_round)
     engines, failures = [], []
     commands = commands or {}
@@ -120,6 +158,7 @@ def _run(
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,
             _generation_paused=False,
+            admission=[],
             label=f"rank-{rank}",
             dp_group=group,
             utility_queue=None,
@@ -169,8 +208,22 @@ def _run(
                 hold_round=lambda: e.events.append(("held", e.tick))
             ),
         }
-        for name, method in _loop_methods(scope).items():
+        for name, method in {**_loop_methods(scope), **_drain_handler(scope)}.items():
             setattr(engine, name, method.__get__(engine))
+        # what the manager sends this rank: ``pause_generation(mode="drain")`` / ``resume_generation``
+        engine.resume_generation = lambda e=engine: setattr(
+            e, "_generation_paused", False
+        )
+        engine.drain = lambda action, e=engine: (
+            e._handle_pause_generation({"mode": "drain"})
+            if action == "close"
+            else e._handle_resume_generation({"mode": "drain"})
+        )
+        engine.output_queue = SimpleNamespace(put_nowait=lambda reply: None)
+        engine.engine = engine
+        engine._is_engine_held = lambda e=engine: bool(
+            e._is_rl_weights_offloaded or e._weight_sync_fenced or e._generation_paused
+        )
 
         def pull(e=engine):
             if (e.rank, e.tick) in commands:
@@ -223,7 +276,8 @@ def _run(
                 ("dp_call", e.tick, args["request_id"])
             ),
         )
-        engine.scheduler = SimpleNamespace(
+        engine.scheduler = _Scheduler(
+            admission_log=engine.admission,
             heartbeat_throughput=lambda now, e=engine: setattr(e, "tick", e.tick + 1),
             is_finished=lambda e=engine: not work(e.rank, e.tick),
             has_running_decode=lambda: False,
@@ -565,3 +619,54 @@ def test_a_rank_without_the_command_keeps_the_others_waiting_not_running():
     assert not failures
     assert all(_dp_runs(e) == [] and e.output_queue.empty() for e in engines)
     assert all((e._dp_slot is not None) == (e.rank < 3) for e in engines)
+
+
+@pytest.mark.parametrize("interval", [1, 8])
+def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
+    interval,
+):
+    """A drain that reaches every rank through the loop's command gate (the repository's own drain handler and
+    drain reply run on each rank) closes the scheduler's admission and holds no engine, so the loop is the one it
+    always was: a rank that drained early (its ``is_finished`` is what the manager's poll reads) takes dummy steps
+    while a peer still finishes, every rank steps in lockstep until the last one is done, and the end of the scope
+    reopens admission."""
+    busy_until = (10, 3, 0, 0)
+    drained_at = {}
+    probes = {}
+
+    def work(rank, tick):
+        busy = tick < busy_until[rank]
+        if not busy:
+            drained_at.setdefault(rank, tick)
+        return busy
+
+    def close(e):
+        probes[e.rank] = (e.tick, e.drain("close")["drained"])
+
+    def reopen(e):
+        e.drain("open")
+
+    commands = {}
+    for rank in range(4):
+        commands[rank, 1] = close
+        commands[rank, 12] = reopen
+    engines, failures = _run([interval] * 4, work, commands)
+
+    assert not failures
+    assert all(
+        e.admission == ["close", "open"] for e in engines
+    ), "closed, then reopened"
+    assert all(
+        sum(kind == "utility" for kind, _ in e.events) == 2 for e in engines
+    ), "both commands went through the gate"
+    assert all(
+        drained == (tick >= busy_until[rank])
+        for rank, (tick, drained) in probes.items()
+    ), probes
+    assert [drained_at[r] for r in range(4)] == [10, 3, 0, 0]
+    steps = [
+        [t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines
+    ]
+    assert all(x == steps[0] for x in steps) and len(steps[0]) >= 10
+    assert any(kind == "dummy" for kind, _ in engines[1].events)
+    assert not any(e._generation_paused for e in engines), "no rank was held"
