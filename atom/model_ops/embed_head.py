@@ -483,7 +483,9 @@ class ParallelLMHead(VocabParallelEmbedding):
 
         Every DP rank must reach the SAME verdict from globally-synced state, or
         the fixed-size collective in `_dp_sharded_logits` deadlocks. The exchange
-        (all-gather, all2all or greedy ids) is ATOM_DP_LM_HEAD_MODE's there.
+        (all-gather, all2all or greedy ids) is ATOM_DP_LM_HEAD_MODE's there;
+        above ATOM_DP_LM_HEAD_MAX_TOKENS DP-agreed tokens per rank a logits
+        mode runs the replicated GEMM instead (`_tokens_above_dp_head_bound`).
 
         `is_prefill` below is per-rank, which is safe only because
         `running_tokens_are_unified` is the DP-reduced form of the same
@@ -503,7 +505,25 @@ class ParallelLMHead(VocabParallelEmbedding):
             or not getattr(context, "running_tokens_are_unified", False)
         ):
             return False
-        return get_forward_context().dp_metadata is not None
+        if get_forward_context().dp_metadata is None:
+            return False
+        # `running_tokens` is DP-agreed here (unified + dp_metadata): it is the
+        # gather height `_dp_sharded_logits` pads to, so every rank reaches the
+        # same verdict and none is left waiting in the collective.
+        return not self._tokens_above_dp_head_bound(context)
+
+    @staticmethod
+    def _tokens_above_dp_head_bound(context) -> bool:
+        """Whether ATOM_DP_LM_HEAD_MAX_TOKENS sends this unified decode to the
+        replicated GEMM: set (> 0), a logits mode (not "argmax"), and the
+        step's DP-agreed ``running_tokens`` (tokens per rank) above it.
+
+        Only DP-agreed state is read -- never this rank's own row count
+        (``x.shape[0]`` / ``scheduled_bs``), which differs between ranks."""
+        bound = envs.ATOM_DP_LM_HEAD_MAX_TOKENS
+        if bound <= 0 or envs.ATOM_DP_LM_HEAD_MODE == "argmax":
+            return False
+        return int(context.running_tokens) > bound
 
     def _dp_sharded_logits(self, x: torch.Tensor, mode: str) -> torch.Tensor:
         """This rank's own rows out of a DP-vocab-sharded lm_head.

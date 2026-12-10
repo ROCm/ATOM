@@ -119,25 +119,39 @@ def test_dp_argmax_matches_lowest_id_of_full_row(monkeypatch, local_rows):
 
 # ----------------------------------------------------------- head choice ---
 @pytest.mark.parametrize(
-    "mode, ctx, dp_meta, expect",
+    "mode, ctx, dp_meta, expect, bound",
     [
-        ("argmax", {}, True, "argmax"),
-        ("all2all", {}, True, "all2all"),
-        ("allgather", {}, True, "allgather"),
-        ("default", {}, True, None),
-        ("argmax", {"is_draft": True}, True, None),
-        ("argmax", {"is_prefill": True}, True, None),
-        ("argmax", {"running_tokens_are_unified": False}, True, None),
-        ("argmax", {}, False, None),
+        ("argmax", {}, True, "argmax", 0),
+        ("all2all", {}, True, "all2all", 0),
+        ("allgather", {}, True, "allgather", 0),
+        ("default", {}, True, None, 0),
+        ("argmax", {"is_draft": True}, True, None, 0),
+        ("argmax", {"is_prefill": True}, True, None, 0),
+        ("argmax", {"running_tokens_are_unified": False}, True, None, 0),
+        ("argmax", {}, False, None, 0),
+        # ATOM_DP_LM_HEAD_MAX_TOKENS: running_tokens (8) above the threshold
+        # runs the replicated GEMM; at or below it, or under argmax, stays
+        # sharded.
+        ("all2all", {}, True, None, 7),
+        ("allgather", {}, True, None, 7),
+        ("all2all", {}, True, "all2all", 8),
+        ("all2all", {}, True, "all2all", 64),
+        ("argmax", {}, True, "argmax", 7),
+        ("default", {}, True, None, 7),
+        ("all2all", {"is_draft": True}, True, None, 64),
     ],
 )
-def test_forward_takes_the_modes_exchange(monkeypatch, mode, ctx, dp_meta, expect):
+def test_forward_takes_the_modes_exchange(
+    monkeypatch, mode, ctx, dp_meta, expect, bound
+):
     """A sharded decode exchanges what `ATOM_DP_LM_HEAD_MODE` names (greedy
-    ids under `argmax`); any other step runs the replicated GEMM."""
+    ids under `argmax`) up to `ATOM_DP_LM_HEAD_MAX_TOKENS` DP-agreed tokens;
+    any other step runs the replicated GEMM."""
     c = types.SimpleNamespace(
         is_prefill=False,
         is_draft=False,
         running_tokens_are_unified=True,
+        running_tokens=8,
         scheduled_bs=2,
     )
     for k, v in ctx.items():
@@ -145,7 +159,13 @@ def test_forward_takes_the_modes_exchange(monkeypatch, mode, ctx, dp_meta, expec
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(eh, "sp_is_enabled", lambda: False)
     monkeypatch.setattr(eh, "sp_gather_rows", lambda x, idx: x)
-    monkeypatch.setattr(eh, "envs", types.SimpleNamespace(ATOM_DP_LM_HEAD_MODE=mode))
+    monkeypatch.setattr(
+        eh,
+        "envs",
+        types.SimpleNamespace(
+            ATOM_DP_LM_HEAD_MODE=mode, ATOM_DP_LM_HEAD_MAX_TOKENS=bound
+        ),
+    )
     monkeypatch.setattr(
         eh, "get_dp_group", lambda: types.SimpleNamespace(world_size=DP)
     )
@@ -180,3 +200,96 @@ def test_forward_takes_the_modes_exchange(monkeypatch, mode, ctx, dp_meta, expec
         assert out is ids
     elif expect is None:
         assert out is replicated
+
+
+def _threshold_head(monkeypatch, mode, bound, running_tokens):
+    """A pure-DP head whose step is a unified decode at ``running_tokens``."""
+    c = types.SimpleNamespace(
+        is_prefill=False,
+        is_draft=False,
+        running_tokens_are_unified=True,
+        running_tokens=running_tokens,
+    )
+    monkeypatch.setattr(
+        eh,
+        "envs",
+        types.SimpleNamespace(
+            ATOM_DP_LM_HEAD_MODE=mode, ATOM_DP_LM_HEAD_MAX_TOKENS=bound
+        ),
+    )
+    monkeypatch.setattr(
+        eh,
+        "get_forward_context",
+        lambda: types.SimpleNamespace(context=c, dp_metadata=object()),
+    )
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    head.dp_shards_vocab = True
+    return head, c
+
+
+@pytest.mark.parametrize(
+    "mode, bound, running_tokens, sharded",
+    [
+        # Default threshold 64: at and below it stays sharded, above it runs
+        # the replicated GEMM.
+        ("all2all", 64, 1, True),
+        ("all2all", 64, 63, True),
+        ("all2all", 64, 64, True),
+        ("all2all", 64, 65, False),
+        ("all2all", 64, 630, False),
+        ("allgather", 64, 64, True),
+        ("allgather", 64, 65, False),
+        # 0 is the old always-sharded behaviour.
+        ("all2all", 0, 65, True),
+        ("all2all", 0, 4096, True),
+        # argmax's sampler needs the sharded head's ids: never bounded.
+        ("argmax", 64, 65, True),
+        ("argmax", 1, 4096, True),
+    ],
+)
+def test_head_token_threshold(monkeypatch, mode, bound, running_tokens, sharded):
+    """`ATOM_DP_LM_HEAD_MAX_TOKENS` splits unified decodes on either side of
+    the threshold by DP-agreed ``running_tokens``."""
+    head, c = _threshold_head(monkeypatch, mode, bound, running_tokens)
+    assert head._can_use_dp_sharded_head(c) is sharded
+
+
+@pytest.mark.parametrize("running_tokens", [63, 64, 65, 96, 630])
+def test_head_threshold_verdict_is_dp_consistent(monkeypatch, running_tokens):
+    """Every DP rank of one step reaches the same verdict, whatever its own row
+    count: ranks hold anywhere from 0 to ``running_tokens`` real rows, but the
+    threshold reads only the DP-agreed ``running_tokens``, the height the
+    sharded head's collective pads every rank to. A split verdict would leave
+    the sharded ranks waiting in that collective forever."""
+    verdicts = set()
+    for local_rows in sorted({0, 1, running_tokens // 2, running_tokens}):
+        head, c = _threshold_head(monkeypatch, "all2all", 64, running_tokens)
+        c.scheduled_bs = local_rows
+        c.scheduled_tokens = local_rows
+        verdicts.add(head._can_use_dp_sharded_head(c))
+    assert verdicts == {running_tokens <= 64}
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (None, 64),
+        ("", 64),
+        ("0", 0),
+        ("64", 64),
+        ("96", 96),
+        ("256", 256),
+        ("-3", 64),
+        ("abc", 64),
+    ],
+)
+def test_dp_lm_head_max_tokens_env(monkeypatch, raw, expected):
+    """Unset (or unparsable / negative) is the default 64 tokens a rank; 0
+    keeps every unified decode sharded."""
+    from atom.utils import envs
+
+    if raw is None:
+        monkeypatch.delenv("ATOM_DP_LM_HEAD_MAX_TOKENS", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_DP_LM_HEAD_MAX_TOKENS", raw)
+    assert envs.ATOM_DP_LM_HEAD_MAX_TOKENS == expected
