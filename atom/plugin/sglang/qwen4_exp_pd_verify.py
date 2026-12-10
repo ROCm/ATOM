@@ -40,9 +40,9 @@ def register_verify_views(pool, layers, is_draft):
             paged = tensor.view(-1, page_size, *tensor.shape[1:])
             views[tensor.data_ptr()] = (f"kv.{layer_id}.{kind}", paged)
     tensors, ids = pool._atom_pd_qsa
-    half = len(tensors) // 2
+    kinds = ("raw", "compressed", "k_scale", "v_scale")
     for i, (tensor, layer_id) in enumerate(zip(tensors, ids)):
-        kind = "raw" if i < half else "compressed"
+        kind = kinds[i // len(layers)]
         views[tensor.data_ptr()] = (f"qsa.{layer_id}.{kind}", tensor)
     pool._atom_pd_verify_views = views
 

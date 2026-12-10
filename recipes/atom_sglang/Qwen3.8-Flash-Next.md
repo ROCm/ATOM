@@ -229,6 +229,20 @@ handled separately from the expert intermediate padding. For correctness
 comparisons, keep the speculative horizon, sampling parameters, SSM dtype,
 cache settings and prompt template the same across runs.
 
+## FP8 KV cache
+
+On MI308X (gfx942, 80 CUs) with SGLang v0.5.22, use
+`--kv-cache-dtype fp8_e4m3` for the target's QSA K/V. With EAGLE, add
+`--speculative-draft-kv-cache-dtype bf16` to keep the draft cache in BF16.
+The FP8 QSA pool stores one FP32 scale per token and KV head for each of
+K and V. The ATOM indexer caches still use BF16.
+
+Use the regular NHD paged KV pool. `ATOM_QSA_FLYDSL_ATTN=1` runs
+eligible eager QSA prefill on AITER's FlyDSL FP8 kernel when AITER includes
+[ROCm/aiter#8149](https://github.com/ROCm/aiter/pull/8149). The kernel reads
+the paged K/V and their scales through a slot table for fresh prefill and
+extends with cached prefixes.
+
 ## Long-context high-throughput serving (no MTP)
 
 For throughput on a two-GPU host, trading the MTP draft for a much larger
@@ -413,7 +427,7 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
 
 ## Boundaries
 
-- Use BF16 KV and page size 64. Pure TP2/TP4 with BF16 MTP uses the gfx942
+- Use page size 64. Pure TP2/TP4 with BF16 MTP uses the gfx942
   configuration above. Other platforms, expert quantization formats and TP
   sizes are outside that configuration's validation scope.
 - Leave PLE embeddings in Native ATOM; do not enable PLE embedding offload.

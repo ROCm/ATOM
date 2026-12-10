@@ -1373,6 +1373,17 @@ def test_flydsl_prefill_layout_unprefixed_batch_has_no_context_slots():
     assert _flydsl_layout([3, 5], [3, 5], 2, 8) == (((3, 5), (3, 5)), None)
 
 
+def test_flydsl_fp8_fresh_prefill_reuses_the_cache_write_slots():
+    fb = SimpleNamespace(extend_seq_lens_cpu=[3, 5], seq_lens_cpu=[3, 5])
+    tables = torch.tensor([[5], [2]], dtype=torch.int32)
+    slots = torch.tensor([320, 321, 322, 128, 129, 130, 131, 132])
+    lengths, context_slots = _flydsl_prefill_layout(
+        fb, 2, 8, tables, 64, unprefixed_slots=slots
+    )
+    assert lengths == ((3, 5), (3, 5))
+    torch.testing.assert_close(context_slots, slots.to(torch.int32))
+
+
 @pytest.mark.parametrize(
     "extends,seqs,live_bs,num_tokens",
     [
@@ -1430,7 +1441,7 @@ _FLASH_CONFIG = SimpleNamespace(
         ("1", True, None, 4, 4096, 4, False),  # dtype unreadable: native
         ("0", True, torch.bfloat16, 4, 2048, 4, False),  # flag off
         ("1", False, torch.bfloat16, 4, 2048, 4, False),  # aiter: not this GPU
-        ("1", True, torch.float8_e4m3fn, 4, 2048, 4, False),  # FP8 KV pool
+        ("1", True, torch.float8_e5m2, 4, 2048, 4, False),
         ("1", True, torch.bfloat16, 8, 2048, 4, False),  # compression ratio
         ("1", True, torch.bfloat16, 4, 1536, 4, False),  # budget the kernel lacks
     ],
@@ -1469,14 +1480,14 @@ def test_flydsl_layout_logs_each_fallback_reason_once(monkeypatch, caplog):
             SimpleNamespace(
                 token_to_kv_pool=None,
                 full_attn_backend=SimpleNamespace(
-                    token_to_kv_pool=SimpleNamespace(dtype=torch.float8_e4m3fn)
+                    token_to_kv_pool=SimpleNamespace(dtype=torch.float8_e5m2)
                 ),
             ),
             False,
         ),
         (SimpleNamespace(), False),
     ],
-    ids=["backend-bf16", "full-attn-backend-fp8", "unresolved"],
+    ids=["backend-bf16", "full-attn-backend-unsupported-dtype", "unresolved"],
 )
 def test_flydsl_layout_reads_kv_dtype_from_the_bound_pool(monkeypatch, backend, needed):
     from atom.plugin.sglang import qwen4_exp_bridge as bridge
