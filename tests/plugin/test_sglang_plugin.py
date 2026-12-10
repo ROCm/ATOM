@@ -349,17 +349,27 @@ def test_sglang_config_dp_attention_disabled(monkeypatch):
     assert cfg.plugin_config.sglang_enable_dp_attention is False
 
 
-@pytest.mark.parametrize("flag", [True, False])
-def test_sglang_config_passes_ple_offload_embedding_through(monkeypatch, flag):
-    """--ple-offload-embedding reaches plugin_config unchanged."""
-    cfg = _run_sglang_config_test(monkeypatch, {"ple_offload_embedding": flag})
-    assert cfg.plugin_config.sglang_ple_offload_embedding is flag
+@pytest.mark.parametrize(
+    ("load_format", "flag", "expected"),
+    [
+        ("auto", True, True),
+        ("auto", False, False),
+        ("auto", None, False),
+        ("dummy", True, False),
+    ],
+)
+def test_sglang_config_sets_ple_host_table(monkeypatch, load_format, flag, expected):
+    """The host table is asked for by a real load with --ple-offload-embedding."""
+    cfg = _run_sglang_config_test(
+        monkeypatch, {"load_format": load_format, "ple_offload_embedding": flag}
+    )
+    assert cfg.plugin_config.ple_host_table is expected
 
 
 def test_sglang_config_ple_offload_embedding_unknown_to_server_args(monkeypatch):
-    """A SGLang without the flag leaves it unset, which keeps the table in HBM."""
-    cfg = _run_sglang_config_test(monkeypatch)
-    assert cfg.plugin_config.sglang_ple_offload_embedding is None
+    """A SGLang without the flag leaves the table in HBM."""
+    cfg = _run_sglang_config_test(monkeypatch, {"load_format": "auto"})
+    assert cfg.plugin_config.ple_host_table is False
 
 
 def test_sglang_config_derives_data_parallel_rank(monkeypatch):

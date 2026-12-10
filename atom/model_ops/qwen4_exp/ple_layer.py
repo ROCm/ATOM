@@ -50,6 +50,7 @@ from atom.model_ops.qwen4_exp.ple_host_table import (
 )
 from atom.model_ops.utils import atom_parameter
 from atom.plugin import is_plugin_mode
+from atom.process_env import HOST_MEMORY_ENV, host_memory_is_gtt
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -198,17 +199,6 @@ class _Qwen4ExpFP8Embedding(_ShardsIntoWeight, nn.Module):
 # elsewhere the table stays in HBM.
 VALIDATED_ARCHS = ("gfx950", "gfx942")
 
-# SGLang load formats served by its DefaultModelLoader (model_loader/loader.py),
-# which hands the weights to model.load_weights.
-SGLANG_ATOM_LOAD_FORMATS = (
-    "auto",
-    "pt",
-    "safetensors",
-    "npcache",
-    "fastsafetensors",
-    "instanttensor",
-)
-
 
 def _host_table_available() -> bool:
     """Whether the n-gram table goes to page-locked host memory instead of
@@ -217,26 +207,21 @@ def _host_table_available() -> bool:
     if torch.version.hip is None or torch.empty(0).device.type != "cuda":
         return False
     if is_plugin_mode():
-        # Only SGLang's default loader calls model.load_weights, which reaches
-        # ATOM's load_model and its process_weights_after_loading (shard_bases).
-        # The dummy, sharded_state, remote and remote_instance loaders bypass
-        # it, so shard_bases would stay zero; any other format, or a loader
-        # class, keeps the table in HBM.
+        # The framework side decides whether ATOM's loader runs and the
+        # operator asked for the host table (PluginConfig.ple_host_table).
         plugin_config = getattr(get_current_atom_config(), "plugin_config", None)
-        load_config = getattr(plugin_config, "sglang_load_config", None)
-        load_format = getattr(load_config, "load_format", None)
-        load_format = str(getattr(load_format, "value", load_format) or "").lower()
-        if load_format not in SGLANG_ATOM_LOAD_FORMATS:
-            logger.info(
-                "PLE n-gram table: in HBM (plugin mode, load format %s)",
-                load_format or "unknown",
-            )
+        if not getattr(plugin_config, "ple_host_table", False):
+            logger.info("PLE n-gram table: in HBM (plugin mode, host table not asked)")
             return False
-        # The raw --ple-offload-embedding: None when not passed (SGLang resolves
-        # that to off on ROCm), True only when the operator passes it.
-        if not getattr(plugin_config, "sglang_ple_offload_embedding", None):
+        # The host framework starts this process, so ATOM could not have set the
+        # variable ROCr reads as the process opens the GPU. Without it the
+        # ~95 GiB page-locked table is userptr memory that compaction migrates,
+        # each migration freezing decode.
+        if not host_memory_is_gtt():
             logger.info(
-                "PLE n-gram table: in HBM (plugin mode, --ple-offload-embedding off)"
+                "PLE n-gram table: in HBM (plugin mode: export %s=0 before "
+                "starting the server to keep it on the host)",
+                HOST_MEMORY_ENV,
             )
             return False
     if not envs.ATOM_ENGRAM_UVA:

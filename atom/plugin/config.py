@@ -35,6 +35,29 @@ def get_sglang_server_args():
     return get_server_args()
 
 
+# SGLang load formats served by its DefaultModelLoader (model_loader/loader.py),
+# which hands the weights to model.load_weights and so reaches ATOM's loader.
+# The dummy, sharded_state, remote and remote_instance loaders bypass it, and
+# so does a loader class.
+SGLANG_ATOM_LOAD_FORMATS = (
+    "auto",
+    "pt",
+    "safetensors",
+    "npcache",
+    "fastsafetensors",
+    "instanttensor",
+)
+
+
+def _sglang_ple_host_table(load_format: Any, ple_offload_embedding: Any) -> bool:
+    """Whether the Qwen3.8 PLE n-gram table may live on the host under SGLang:
+    the load format runs ATOM's loader (its process_weights_after_loading sets
+    the table's shard bases) and the operator passed --ple-offload-embedding
+    (None: not passed, which SGLang resolves to off on ROCm)."""
+    load_format = str(getattr(load_format, "value", load_format) or "").lower()
+    return load_format in SGLANG_ATOM_LOAD_FORMATS and bool(ple_offload_embedding)
+
+
 def _get_sglang_tbo_flags(enable_two_batch_overlap: bool) -> tuple[bool, bool]:
     """Translate SGLang's TBO switch and ATOM mode into ATOM config flags."""
     if not enable_two_batch_overlap:
@@ -69,8 +92,6 @@ class PluginConfig:
     # sglang specific
     sglang_model_opt_config: Any = None
     sglang_load_config: Any = None
-    # --ple-offload-embedding as passed: None = not passed
-    sglang_ple_offload_embedding: bool | None = None
     sglang_enable_torch_compile: bool = False
     sglang_disable_cuda_graph: bool = False
     sglang_enable_dp_attention: bool = False
@@ -83,6 +104,10 @@ class PluginConfig:
     # rtp-llm specific
     rtpllm_model_config: Any = None
     rtpllm_parallelism_config: Any = None
+
+    # The framework runs ATOM's own weight loader and the operator asked for
+    # the Qwen3.8 PLE n-gram table on the host. Only SGLang sets it.
+    ple_host_table: bool = False
 
 
 def _get_sglang_prefill_cp_config(server_args) -> tuple[bool, str]:
@@ -702,9 +727,6 @@ def _generate_atom_config_from_sglang_config(config: Any):
         # sglang specific
         sglang_model_opt_config=sgl_model_opt_config,
         sglang_load_config=sgl_load_config,
-        sglang_ple_offload_embedding=getattr(
-            server_args, "ple_offload_embedding", None
-        ),
         sglang_enable_torch_compile=server_args.enable_torch_compile,
         sglang_disable_cuda_graph=server_args.disable_cuda_graph,
         sglang_enable_dp_attention=server_args.enable_dp_attention,
@@ -713,6 +735,10 @@ def _generate_atom_config_from_sglang_config(config: Any):
         sglang_aiter_rank_id=sglang_aiter_rank_id,
         sglang_dist_init_addr=sglang_dist_init_addr,
         sglang_port_args=sglang_port_args,
+        ple_host_table=_sglang_ple_host_table(
+            server_args.load_format,
+            getattr(server_args, "ple_offload_embedding", None),
+        ),
     )
 
     # SGLang sets enable_dp_attention=True when enabling prefill context
