@@ -52,6 +52,7 @@ from atom.mono.device import gemv
 from atom.mono.device.lane_max import lane_max
 from atom.mono.device.ops import (
     CM_DEV,
+    CM_NT,
     bf_hi,
     bf_lo,
     butterflies,
@@ -286,6 +287,12 @@ class KdaPreBuild:
     # left its L2 / MALL latency exposed every unit
     x_ahead: int = field(default=1, metadata={"sym": "a"})
     kda0: int = field(default=0, metadata={"sym": "k0"})  # the first KDA task's CTA
+    # The one-slab, one-group GEMV's bf16 weight loads without the
+    # nontemporal hint (``w_cached_at``). A load (16 rows x 64 B) reads half
+    # of each 128 B line; nontemporal, the line's other half comes from memory
+    # again a load later, cached it comes from L2. The same operands into the
+    # same MFMAs
+    w_cached: bool = field(default=False, metadata={"sym": "wc"})
 
 
 ABI = KernelAbi(
@@ -626,7 +633,7 @@ def gemv_loads(c, rg, chunks, paired: bool = False):
     (indices into wave, wave + 8, ..), ``gemv.chunk_ops``' each. ``rg`` past
     the last group loads the last group. ``paired`` (whole 128 B lines a load)
     from ``gemv_groups`` only: the one-group path, at the VGPR edge, spills
-    with it."""
+    with it. Nontemporal unless ``KdaPreBuild.w_cached``."""
     lane, wave = c["lane"], c["wave"]
     if const_expr(c["w8"]):
         # the plane holds the last task's tile, past ``FUSED`` to ``NPROJ``:
@@ -637,9 +644,10 @@ def gemv_loads(c, rg, chunks, paired: bool = False):
         # and a buffer load past num_records returns zero
         r_w = rsrc(c["args"]["w_in"], FUSED * HIDDEN * 2)
     row0 = fx.min(rg, GEMV_TASKS - 1) * ROWS
+    cm = 0 if c["w_cached"] else CM_NT
     return [
         gemv.chunk_ops(
-            r_w, row0, HIDDEN, (wave + WAVES * i) * KCH, lane, paired, w8=c["w8"]
+            r_w, row0, HIDDEN, (wave + WAVES * i) * KCH, lane, paired, cm, w8=c["w8"]
         )
         for i in chunks
     ]
@@ -808,6 +816,15 @@ def gemv_staging(s: int) -> dict:
     ``x_ahead``): from three token groups on, a column group a unit with x
     four units ahead; else two groups a unit with x one ahead."""
     return {"gemv_unit": 1, "x_ahead": 4} if groups(s) >= 3 else {}
+
+
+def w_cached_at(s: int, w8: bool) -> dict:
+    """``KdaPreBuild.w_cached`` for an s-row step: a bf16 in_proj (no FP8
+    online quant) of one token group whose x stages in one slab (S <= 10).
+    Not an FP8 plane (``w8``), whose loads take whole lines already, nor two
+    slabs: bf16 cached at 16 rows was slower."""
+    one_slab = groups(s) == 1 and len(slab_plan(s)) == 1
+    return {"w_cached": True} if one_slab and not w8 else {}
 
 
 def xu_row(unit):
@@ -1711,6 +1728,7 @@ def build(key: KdaPreBuild):
     # (``gemv_groups``)
     xl_words = max(sg * xrow, 2 * TG * xu_row(key.gemv_unit) if G > 1 else 0) // 2
     assert xl_words * 4 + LDS_FIXED <= LDS_LIMIT, "x staging exceeds LDS"
+    assert not key.w_cached or w_cached_at(s, key.w8), "w_cached: bf16, 1 group, 1 slab"
 
     @fx.struct
     class GemvLds:
@@ -1833,6 +1851,7 @@ def build(key: KdaPreBuild):
             "rwin": key.replay_window,
             "unit": key.gemv_unit,
             "x_ahead": key.x_ahead,
+            "w_cached": key.w_cached,
             "vloc": kl.vloc.ptr,
             "ol": kl.ol.ptr,
             "onl": kl.onl.ptr,

@@ -188,3 +188,22 @@ def test_an_fp16_pool_is_the_fp32_build_rounded(
     assert torch.equal(_bits(fp16["rstate"]), _bits(fp32["rstate"].half()))
     moved = (fp16["rstate"] != case.pool).flatten(1).any(1)
     assert set(moved.nonzero().flatten().tolist()) == case.changed
+
+
+@pytest.mark.parametrize(
+    ("requests", "qlen"),
+    # every cached width is one x slab, 1 to 10 rows
+    [(1, 1), (4, 1), (1, 8), (2, 5)],
+    ids=["s1", "s4", "s8", "s10"],
+)
+def test_cached_weight_loads_change_no_bit(requests, qlen):
+    """``kda.w_cached_at`` (the GEMV's weight loads without the nontemporal
+    hint) loads the same operands into the same MFMAs: everything K1 writes is
+    bit-equal."""
+    case = _case(requests, qlen)
+    cached = k1.w_cached_at(case.key.tokens, case.key.w8)
+    assert cached
+    on = _launch(replace(case, key=replace(case.key, **cached)), state16=True)
+    off = _launch(case, state16=True)
+    for name in [*case.written, "rstate"]:
+        assert torch.equal(_bits(on[name]), _bits(off[name])), name
