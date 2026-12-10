@@ -32,7 +32,7 @@ from atomrl.core.protocol import DataProto
 # side effect; resolution order is defined there, not here.
 from atomrl.engine.training import model_specs  # noqa: F401
 from atomrl.engine.training.base_engine import EngineRegistry
-from atomrl.engine.training.bridges import dsv4
+from atomrl.engine.training.bridges import dsv3, dsv4
 from atomrl.engine.training.bridges.core import (
     expert_local_index,
     load_hf_safetensors,
@@ -901,16 +901,22 @@ class MegatronNativeEngine(MegatronBaseEngine):
         """Build this rank's MoE Megatron state dict from full HF weights.
 
         Non-expert params (embedding, attention, norms, router, output) are TP/PP
-        sharded exactly like the dense path (plain ShardedTensor ``global_slice``;
-        MoE has no dense-MLP fused ``fc1`` factory). Expert params are selected by
-        Expert-Parallel rank -- each EP rank owns ``E / ep`` consecutive global
-        experts -- and, when Expert-Tensor-Parallel (ETP) > 1, additionally sliced:
-        ``linear_fc1`` (fused gate;up) column-parallel, ``linear_fc2`` row-parallel.
-        Handles both grouped-GEMM (``experts.linear_fc{1,2}.weight{e}``) and
-        sequential (``experts.local_experts.{e}.linear_fc{1,2}.weight``) naming.
+        sharded like the dense path: plain ShardedTensor ``global_slice``, and the
+        ``ShardedTensorFactory`` of a fused SwiGLU ``fc1`` (DeepSeek-V3's dense
+        layers and shared experts) sliced as gate and up separately. Expert params
+        are selected by Expert-Parallel rank -- each EP rank owns ``E / ep``
+        consecutive global experts -- and, when Expert-Tensor-Parallel (ETP) > 1,
+        additionally sliced: ``linear_fc1`` (fused gate;up) column-parallel,
+        ``linear_fc2`` row-parallel. Handles both grouped-GEMM
+        (``experts.linear_fc{1,2}.weight{e}``) and sequential
+        (``experts.local_experts.{e}.linear_fc{1,2}.weight``) naming. The noaux_tc
+        router bias is a buffer, so it is loaded from the buffers, in fp32.
         """
         from megatron.core import parallel_state as mpu
-        from megatron.core.dist_checkpointing.mapping import ShardedTensor
+        from megatron.core.dist_checkpointing.mapping import (
+            ShardedTensor,
+            ShardedTensorFactory,
+        )
 
         d = self._dims
         ep = mpu.get_expert_model_parallel_world_size()
@@ -918,6 +924,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         etp = mpu.get_expert_tensor_parallel_world_size()
         etp_rank = mpu.get_expert_tensor_parallel_rank()
         tp = mpu.get_tensor_model_parallel_world_size()
+        tp_rank = mpu.get_tensor_model_parallel_rank()
         num_local = d.num_experts // ep
         if num_local * ep != d.num_experts:
             raise RuntimeError(
@@ -925,7 +932,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
             )
         moe_ffn = d.moe_ffn
 
-        non_expert_full = non_expert_hf_to_megatron(hf_state, d)
+        if isinstance(d, dsv3.DSV3Dims):
+            non_expert_full = dsv3.hf_to_megatron(hf_state, d, routed_experts=False)
+        else:
+            non_expert_full = non_expert_hf_to_megatron(hf_state, d)
         ssd = model.sharded_state_dict()
         offset = _pp_layer_offset(model)
 
@@ -971,10 +981,23 @@ class MegatronNativeEngine(MegatronBaseEngine):
             full = non_expert_full[gkey]
             if tp > 1:
                 st = ssd.get(name)
-                if isinstance(st, ShardedTensor):
+                if isinstance(st, ShardedTensorFactory):
+                    assert name.endswith(
+                        "linear_fc1.weight"
+                    ), f"unexpected factory: {name}"
+                    half = full.shape[0] // 2
+                    shard = half // tp
+                    lo, hi = tp_rank * shard, (tp_rank + 1) * shard
+                    full = torch.cat([full[:half][lo:hi], full[half:][lo:hi]], dim=0)
+                elif isinstance(st, ShardedTensor):
                     sl = st.global_slice()[st.prepend_axis_num :]
                     full = full[sl]
             local_sd[name] = full.contiguous().to(torch.bfloat16)
+        for name, buf in model.named_buffers():
+            if name.endswith("mlp.router.expert_bias"):
+                gkey = _to_global_key(name, offset)
+                if gkey in non_expert_full:
+                    local_sd[name] = non_expert_full[gkey].to(buf.dtype).contiguous()
         del non_expert_full
         return local_sd
 
