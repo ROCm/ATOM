@@ -3,17 +3,14 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="FlowGRPO on Qwen-Image" href="flowgrpo_training.html"><link rel="prev" title="PPO Training" href="ppo_training.html">
-        <link rel="prefetch" href="../_static/amd_logo_black.png" as="image">
-        <link rel="prefetch" href="../_static/amd_logo_white.png" as="image">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="SDDD Training" href="sddd_training.html"><link rel="prev" title="PPO Training" href="ppo_training.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>FP8 Training - AtomRL Documentation</title>
+        <title>FP8 training example - AtomRL Documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
-    <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=c61c65eb" />
     
     
 
@@ -161,37 +158,7 @@
 
 <a class="skip-to-content muted-link" href="#furo-main-content">Skip to content</a>
 
-<div class="announcement">
-  <aside class="announcement-content">
-    <nav class="topbar" aria-label="Site header">
-  <div class="topbar-left">
-    <a class="topbar-brand" href="../index.html">
-      <img class="topbar-logo only-light" src="../_static/amd_logo_black.png" alt="AMD">
-      <img class="topbar-logo only-dark" src="../_static/amd_logo_white.png" alt="AMD">
-      <span class="topbar-title">AtomRL</span>
-    </a>
-    <span class="topbar-version" title="Documentation for the main branch">main</span>
-  </div>
-  <div class="topbar-right">
-    <form class="topbar-search" method="get" action="../search.html" role="search">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14"/></svg>
-      <input name="q" placeholder="Search" aria-label="Search">
-    </form>
-    <div class="theme-toggle-container topbar-icon">
-      <button class="theme-toggle" aria-label="Toggle Light / Dark / Auto color theme">
-        <svg class="theme-icon-when-auto-light"><use href="#svg-sun-with-moon"></use></svg>
-        <svg class="theme-icon-when-auto-dark"><use href="#svg-moon-with-sun"></use></svg>
-        <svg class="theme-icon-when-dark"><use href="#svg-moon"></use></svg>
-        <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
-      </button>
-    </div>
-    <a class="topbar-icon" href="https://github.com/ROCm/ATOM/tree/main/atomrl" aria-label="GitHub" title="GitHub">
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8"/></svg>
-    </a>
-  </div>
-</nav>
-  </aside>
-</div>
+
 
 <div class="page">
   <header class="mobile-header">
@@ -221,10 +188,6 @@
     <div class="sidebar-container">
       
       <div class="sidebar-sticky"><a class="sidebar-brand" href="../index.html">
-  <div class="sidebar-logo-container">
-    <img class="sidebar-logo only-light" src="../_static/amd_logo_black.png" alt="Light Logo"/>
-    <img class="sidebar-logo only-dark" src="../_static/amd_logo_white.png" alt="Dark Logo"/>
-  </div>
   
   <span class="sidebar-brand-text">AtomRL Documentation</span>
   
@@ -234,64 +197,31 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">About</span></p>
+  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../index.html">Overview</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../about/performance.html">Performance</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../about/model_support.html">Model Support</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../about/features.html">Features and Roadmap</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../about/backends.html">Training and Generation Backends</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick Start</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation and Prerequisites</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick start</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../environment/local_workstation.html">Run on a Single Node</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../environment/clusters.html">Set Up Clusters</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
-<ul class="current">
-<li class="toctree-l1"><a class="reference internal" href="catalog.html">Example Catalog</a></li>
-<li class="toctree-l1"><a class="reference internal" href="grpo_training.html">GRPO Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="dapo_training.html">DAPO Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="ppo_training.html">PPO Training</a></li>
-<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">FP8 Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="flowgrpo_training.html">FlowGRPO on Qwen-Image</a></li>
-<li class="toctree-l1"><a class="reference internal" href="sddd_training.html">SDDD Training</a></li>
-<li class="toctree-l1 has-children"><a class="reference internal" href="sft/index.html">SFT</a><input aria-label="Toggle navigation of SFT" class="toctree-checkbox" id="toctree-checkbox-1" name="toctree-checkbox-1" role="switch" type="checkbox"/><label for="toctree-checkbox-1"><span class="icon"><svg><use href="#svg-arrow-right"></use></svg></span></label><ul>
-<li class="toctree-l2"><a class="reference internal" href="sft/runbook.html">Runbook</a></li>
-<li class="toctree-l2"><a class="reference internal" href="sft/llama2_sft.html">Llama 2 SFT</a></li>
-<li class="toctree-l2"><a class="reference internal" href="sft/llama31_pretrain.html">Llama 3.1 Pretraining</a></li>
-<li class="toctree-l2"><a class="reference internal" href="sft/qwen3.html">Qwen3</a></li>
-<li class="toctree-l2"><a class="reference internal" href="sft/dsv4.html">DeepSeek-V4</a></li>
-<li class="toctree-l2"><a class="reference internal" href="sft/veomni.html">Diffusion Models on VeOmni</a></li>
-</ul>
-</li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/weight_sync.html">Weight Sync</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/fp8_quantization.html">Quantization</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework Integrations</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../containers/docker.html">Build Docker Images</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Development</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../development/testing.html">Test AtomRL</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../development/documentation.html">Documentation Development</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="grpo_training.html">GRPO training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dapo_training.html">DAPO Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ppo_training.html">PPO Training</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">FP8 training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="sddd_training.html">SDDD Training</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../advance/fp8_quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
@@ -342,8 +272,8 @@
           </label>
         </div>
         <article role="main" id="furo-main-content">
-          <section id="fp8-training">
-<h1>FP8 Training<a class="headerlink" href="#fp8-training" title="Link to this heading">¶</a></h1>
+          <section id="fp8-training-example">
+<h1>FP8 training example<a class="headerlink" href="#fp8-training-example" title="Link to this heading">¶</a></h1>
 <p>This example mirrors <code class="docutils literal notranslate"><span class="pre">configs/grpo_dense_fp8.yaml</span></code>: FP8 W8A8 rollout in ATOM, hybrid FP8 training in Lumen, and token-level TIS correction so FP8 rollouts remain usable as a behavior policy.</p>
 <section id="fp8-rollout-configuration">
 <h2>FP8 rollout configuration<a class="headerlink" href="#fp8-rollout-configuration" title="Link to this heading">¶</a></h2>
@@ -438,12 +368,12 @@ python<span class="w"> </span>examples/run_grpo.py<span class="w"> </span>--conf
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="flowgrpo_training.html">
+          <a class="next-page" href="sddd_training.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">FlowGRPO on Qwen-Image</div>
+                <div class="title">SDDD Training</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
@@ -488,7 +418,7 @@ python<span class="w"> </span>examples/run_grpo.py<span class="w"> </span>--conf
         <div class="toc-tree-container">
           <div class="toc-tree">
             <ul>
-<li><a class="reference internal" href="#">FP8 Training</a><ul>
+<li><a class="reference internal" href="#">FP8 training example</a><ul>
 <li><a class="reference internal" href="#fp8-rollout-configuration">FP8 rollout configuration</a></li>
 <li><a class="reference internal" href="#fp8-training-configuration">FP8 training configuration</a></li>
 <li><a class="reference internal" href="#rollout-correction">Rollout correction</a></li>

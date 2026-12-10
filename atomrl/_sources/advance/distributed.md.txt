@@ -1,4 +1,4 @@
-# Distributed Training
+# Distributed training
 
 AtomRL scales along two axes: **training backend parallelism** (FSDP2 vs Megatron-Core) and **cluster orchestration** (Ray placement, multi-node SLURM). This page summarizes how the pieces fit together.
 
@@ -19,29 +19,21 @@ Strengths:
 Megatron-Core engine. Configure tensor, pipeline, and context parallel sizes via
 `policy.training.megatron_cfg` (`MegatronConfig` in {doc}`/api/config`).
 
-Megatron-Native supports TP / PP / CP / EP, the distributed optimizer and sequence parallelism. MoE dispatch can go through MORI (`ENABLE_MORI=true` in the DAPO launcher), and architectures resolve through a `ModelSpec` registry that includes the DeepSeek-V3 family. Two sibling engines share the Megatron-Core base: `megatron` (used by the two-node GRPO examples) and `megatron_lumen_dsv4` (DeepSeek-V4-Flash at TP4 / PP4 / EP4 on Lumen's DeepSeek-V4 layer spec); see {doc}`/about/backends`.
-
 ## Backend support matrix
 
 | Capability | FSDP2 | Megatron-Native |
 | --- | --- | --- |
 | Dense BF16 training | Yes | Yes |
-| Dense FP8 training | Yes | Yes |
-| MoE training | Limited | Yes (validated: Qwen3-30B-A3B EP=8; DeepSeek-V4-Flash TP4/PP4/EP4 is a long-run recipe with no recorded pass) |
+| Dense FP8 training | Yes | Not validated |
 | FP8 rollout (ATOM) | Yes | Yes |
-| R3 router replay | Yes | Yes |
-| FSDP parameter sharding | Yes | No (Megatron FSDP and FSDP2 for this engine are in review; see {doc}`/roadmap`) |
-| Tensor / pipeline / context / expert parallelism | No | Yes |
+| FSDP parameter sharding | Yes | No |
+| Tensor / pipeline / context parallelism | No | Yes |
 | Megatron dist-checkpoint | No | Yes |
-| Multi-node, training–inference separation | Yes | Yes |
 
 ```{note}
-The validated MoE recipes are Qwen3-30B-A3B (FSDP2 and Megatron EP=8). DeepSeek-V4-Flash (Megatron) ships as a three-node long-run recipe with no recorded pass yet. Other routed-MoE checkpoints go through the generic Megatron GPT bridge; validate each architecture before use.
+The repository currently ships validated dense recipes. Add new expert-parallel
+recipes only after validating them against `megatron_native`.
 ```
-
-## Training and rollout placement
-
-Rollout can be colocated with training (the same GPUs, with the rollout sleeping during the update), on separate GPUs of the same node, or on separate nodes. Weights move over CUDA IPC on one node and over RCCL with RDMA across nodes; see {doc}`/advance/weight_sync`. Two-node examples: {doc}`/examples/grpo_training` (synchronous, trainer and rollout on separate nodes) and {doc}`/examples/dapo_training` (fully async, one node each).
 
 ## Multi-node launch
 
