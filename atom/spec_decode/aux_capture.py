@@ -25,27 +25,34 @@ def _capture_current(get_tensor, write):
     write(tensor, tokens)
 
 
-@torch_compile_guard(mutates_args=["buffer"], gen_fake=lambda tensor, buffer: None)
-def capture_aux(tensor: torch.Tensor, buffer: torch.Tensor) -> None:
-    """Keep the live context read opaque to compiled fixed-buffer writes."""
-
+def _buffer_writer(buffer):
     def write(value, tokens):
         if isinstance(tokens, slice):
             buffer[tokens].copy_(value)
         else:
             buffer.index_copy_(0, tokens, value)
 
-    _capture_current(lambda: tensor, write)
+    return write
+
+
+@torch_compile_guard(mutates_args=["buffer"], gen_fake=lambda tensor, buffer: None)
+def capture_aux(tensor: torch.Tensor, buffer: torch.Tensor) -> None:
+    """Keep the live context read opaque to compiled fixed-buffer writes."""
+    _capture_current(lambda: tensor, _buffer_writer(buffer))
 
 
 def aux_hook(extract, destination):
     """Bind a fixed buffer or an eager callback once when installing a tap."""
     if isinstance(destination, torch.Tensor):
+        write = _buffer_writer(destination)
 
         def hook(module, _inputs, output):
-            tensor = extract(output, module)
-            if tensor is not None:
-                capture_aux(tensor, destination)
+            if torch.compiler.is_compiling():
+                tensor = extract(output, module)
+                if tensor is not None:
+                    capture_aux(tensor, destination)
+            else:
+                _capture_current(lambda: extract(output, module), write)
 
     else:
 
