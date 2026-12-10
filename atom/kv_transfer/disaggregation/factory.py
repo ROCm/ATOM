@@ -589,6 +589,25 @@ class KVConnectorFactory:
             total += klass.kv_budget_reserve_bytes(leaf_config)
         return total
 
+    @staticmethod
+    def connector_headroom(free: int, connector_bytes: int) -> int:
+        """Free GPU bytes left for the KV cache after the connector reserve.
+
+        Free HBM has to cover the buffers the connector allocates after the KV
+        cache is sized, or the cache is planned into memory that is not there.
+        Pass the group-agreed ``free`` so every rank raises or none does.
+        """
+        free_for_kv = free - connector_bytes
+        if connector_bytes and free_for_kv <= 0:
+            raise RuntimeError(
+                f"Only {free / (1 << 30):.2f}GB is free on the GPU, less than "
+                f"the {connector_bytes / (1 << 30):.2f}GB the KV connector "
+                "buffers need after the KV cache is sized; free GPU memory or "
+                "turn those buffers off (ATOM_PD_MLA_STAGING=0 / "
+                "ATOM_PD_MLA_LANDING=0)."
+            )
+        return free_for_kv
+
     @classmethod
     def _worker_class(cls, name: str, config: Any) -> type:
         """The worker connector class backend *name* builds for *config*."""

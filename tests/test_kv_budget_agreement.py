@@ -8,8 +8,11 @@ agreement twice, once for a rank with more free memory and once for the rank
 with less, and a stand-in ``group_min`` returns the smaller of the two.
 """
 
+import pytest
+
 from atom.distributed import group_agreement
 from atom.distributed.group_agreement import agree_kv_budget
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_pool, plan_pools
 
 _ENTRY_BYTES = 1024
@@ -71,12 +74,12 @@ def test_larger_rank_builds_the_smaller_block_count(monkeypatch):
     )
 
 
-def test_larger_rank_gets_the_peers_smaller_free_memory(monkeypatch):
-    """The caller checks the connector reserve against the agreed free memory.
-    A rank with more free memory must get the peer's smaller value, so its
-    check agrees with the rank that is short."""
+def test_connector_reserve_raises_on_the_larger_rank_too(monkeypatch):
+    """The connector check reads the agreed free memory. A rank whose own free
+    memory would cover the reserve still raises when a peer's does not."""
     low_free, low_budget = 1 << 30, 3 << 30
     high_free = high_budget = 4 << 30
+    connector_bytes = 2 << 30
     _install_peer_min(
         monkeypatch,
         # High rank first, then the low rank. Each rank is free, then budget.
@@ -84,8 +87,19 @@ def test_larger_rank_gets_the_peers_smaller_free_memory(monkeypatch):
     )
     groups = (_Group(4), _Group(1))
 
-    assert agree_kv_budget(high_free, high_budget, groups) == (low_free, low_budget)
-    assert agree_kv_budget(low_free, low_budget, groups) == (low_free, low_budget)
+    for free, budget in ((high_free, high_budget), (low_free, low_budget)):
+        agreed_free, _ = agree_kv_budget(free, budget, groups)
+        assert agreed_free == low_free
+        with pytest.raises(RuntimeError, match="KV connector"):
+            KVConnectorFactory.connector_headroom(agreed_free, connector_bytes)
+
+    # The same high rank, with no peer in the group, keeps its own free memory
+    # and does not raise.
+    agreed_free, _ = agree_kv_budget(high_free, high_budget, (_Group(1),))
+    assert (
+        KVConnectorFactory.connector_headroom(agreed_free, connector_bytes)
+        == high_free - connector_bytes
+    )
 
 
 def test_world_size_one_keeps_this_rank_budget(monkeypatch):
