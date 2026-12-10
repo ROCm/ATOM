@@ -289,15 +289,22 @@ class MultiConnector(KVConnectorBase):
         self._state_tier = None
 
     def kv_pool_memory(self, config: Any, rank: int) -> KVPoolMemory | None:
-        """The pool memory of whichever sub provides the pool (at most one)."""
+        """The pool memory of whichever sub provides the pool (at most one).
+
+        A `transport_only` memory gives way to the one sub that provides the
+        pool; its connector checks at registration that it can move that pool.
+        """
         provided = [
             memory
             for connector in self._connectors
             if (memory := connector.kv_pool_memory(config, rank)) is not None
         ]
-        if len(provided) > 1:
+        if len(provided) <= 1:
+            return provided[0] if provided else None
+        owners = [m for m in provided if not m.transport_only]
+        if len(owners) != 1:
             raise ValueError("at most one sub-connector may provide the KV pool")
-        return provided[0] if provided else None
+        return owners[0]
 
     def register_kv_caches(
         self,
