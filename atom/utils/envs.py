@@ -1558,6 +1558,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_PREFILL_DELAYER": lambda: (
         os.getenv("ATOM_ENABLE_PREFILL_DELAYER", "1").lower() in ("1", "true")
     ),
+    # DP prefill-sync alignment (default off, dp_size > 1). Hold a prefill wave
+    # until the ranks can prefill together (prefillable + blocked >= dp_size),
+    # then release it with one sequence per rank. This does not keep peers off
+    # an eager decode: with prefill token graphs a lone prefill already makes
+    # idle ranks run a dummy prefill. It stops every arrival from becoming a
+    # group prefill tick. A quorum (every unaligned rank unreachable) and the
+    # escapes (no decode anywhere, KV high, queue age, TTFT/partial bounds)
+    # release sooner without the one-sequence cap.
+    "ATOM_DP_PREFILL_SYNC": lambda: _flag_env("ATOM_DP_PREFILL_SYNC", "0"),
+    # DP phase lockstep (default off), dp_size > 1. With prefill token graphs
+    # off, a rank that would decode beside a peer's prefill idles instead: it
+    # schedules nothing, so the engine's dummy_execution joins the group's
+    # prefill phase. With token graphs recorded, the group prefill tick already
+    # idles those ranks and the flag has no effect. Idling instead of decoding
+    # is workload-dependent; measure before enabling.
+    "ATOM_DP_PHASE_LOCKSTEP": lambda: _flag_env("ATOM_DP_PHASE_LOCKSTEP", "0"),
     # Fill target: release prefill once accumulated pending tokens reach
     # target_fill * max_num_batched_tokens (averaged across prefillable ranks).
     # In (0, 1]; higher batches harder (fewer, larger prefills) at some TTFT
