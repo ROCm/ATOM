@@ -62,29 +62,20 @@ def mixed_profile_shapes(
     ]
 
 
-def dp_decode_profile_shapes(
-    decode_bs: int, width: int, head_max_tokens: int, *, reduced_widths: bool
-):
+def dp_decode_profile_shapes(decode_bs: int, width: int, head_max_tokens: int):
     """DP-unified pure-decode probes: the maximum schedulable decode and, when
     the DP-sharded head's token bound sends that one to the replicated head,
     also the largest decode the sharded head still runs (its exchange buffers
-    grow with the step's tokens, so that is the sharded head's peak).
+    grow with the tokens, so that is the sharded head's peak).
 
     ``head_max_tokens`` is `ParallelLMHead.dp_head_max_tokens` (0: unbounded or
-    no sharded head). Admission charges every request the full ``width``, so a
-    step holds at most ``decode_bs`` requests; with ``reduced_widths`` (a
-    confidence-scheduled block drafter) a request may verify any 1..width
-    tokens, so the at-bound probe may use a narrower query to reach more
-    tokens. Among equally large probes the widest query (fewest requests)."""
+    no sharded head)."""
     if not decode_bs:
         return []
     shapes = [(0, decode_bs, width)]
-    if not head_max_tokens or decode_bs * width <= head_max_tokens:
-        return shapes
-    widths = range(1, width + 1) if reduced_widths else (width,)
-    tokens, q = max((min(decode_bs, head_max_tokens // q) * q, q) for q in widths)
-    if tokens:
-        shapes.append((0, tokens // q, q))
+    at_bound = head_max_tokens // width
+    if 0 < at_bound < decode_bs:
+        shapes.append((0, at_bound, width))
     return shapes
 
 
@@ -228,13 +219,7 @@ def _dp_head_bound_shapes(runner, width):
     decode_bs = max_schedulable_decode_bs(
         runner.config.max_num_seqs, runner.config.max_num_batched_tokens, width
     )
-    spec = runner.config.speculative_config
-    return dp_decode_profile_shapes(
-        decode_bs,
-        width,
-        _dp_head_max_tokens(runner.model),
-        reduced_widths=spec is not None and spec.use_dspark(),
-    )
+    return dp_decode_profile_shapes(decode_bs, width, _dp_head_max_tokens(runner.model))
 
 
 def _profile_shapes(runner):
