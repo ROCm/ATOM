@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Start vLLM's own GPU-less render server (`vllm launch render`) on CPU.
 
 The image is a ROCm build; with no GPU the platform probe finds nothing, so

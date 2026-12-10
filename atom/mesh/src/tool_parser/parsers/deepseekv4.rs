@@ -600,6 +600,21 @@ impl DsmlParser {
         serde_json::to_string(&Value::Object(params)).unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// Whether the call body ends inside a parameter declared `string="true"`.
+    fn open_parameter_is_string(&self, invoke_content: &str) -> bool {
+        let last_match_end = self
+            .parameter_complete_regex
+            .find_iter(invoke_content)
+            .last()
+            .map_or(0, |m| m.end());
+        let cleaned =
+            strip_dsml_trailing(&invoke_content[last_match_end..], &self.parameter_end_tag);
+        self.partial_parameter_regex
+            .captures(&cleaned)
+            .and_then(|cap| cap.get(2))
+            .is_some_and(|attr| attr.as_str() == "true")
+    }
+
     /// Where vLLM's reading of `text` leaves its content for its calls: the
     /// first block opener or call opener (`TOOL_START`, `INVOKE_PREFIX`).
     fn find_tools_start(&self, text: &str) -> Option<usize> {
@@ -759,11 +774,12 @@ impl DsmlParser {
             });
             self.current_tool_name_sent = true;
         }
-        let args = convert_args_as_vllm(
-            &self.parse_parameters_from_dsml(body, !complete),
-            name,
-            tools,
-        );
+        // An open value streams only from a `string="true"` parameter, as vLLM's
+        // extender streams it; any other open value can still change as a whole
+        // (`"Dune"` then `"Dune" by Herbert`), so it waits for its closer.
+        let partial = !complete && self.open_parameter_is_string(body);
+        let args =
+            convert_args_as_vllm(&self.parse_parameters_from_dsml(body, partial), name, tools);
         let stable = match complete {
             true => args.as_str(),
             false => stable_args_prefix(&args, name, tools),
@@ -779,9 +795,19 @@ impl DsmlParser {
                 });
             }
         }
+        // What the call reads as so far, open value included, as the
+        // non-streamed reading has it: a reply that ends here (the length cap)
+        // gets the rest from `get_unstreamed_tool_args`. What was streamed
+        // stops before any held value, so it is a prefix of this.
+        let read = match complete || partial {
+            true => args,
+            false => {
+                convert_args_as_vllm(&self.parse_parameters_from_dsml(body, true), name, tools)
+            }
+        };
         self.prev_tool_call_arr[tool_index] = serde_json::json!({
             "name": name,
-            "arguments": args,
+            "arguments": read,
         });
     }
 
@@ -1835,6 +1861,12 @@ mod tests {
                     param("flag", "yes", t),
                 ]),
                 json!({"days": "three", "temp": "inf", "flag": "yes"}),
+            ),
+            // An open untyped value that parses as JSON so far (`"Dune"`) and
+            // then does not: streamed, it must not go out before its closer.
+            (
+                one(&[param("city", "\"Dune\" by Herbert", f)]),
+                json!({"city": "\"Dune\" by Herbert"}),
             ),
             (
                 one(&[param("arguments", "{\"city\": \"Oslo\"}", f)]),
