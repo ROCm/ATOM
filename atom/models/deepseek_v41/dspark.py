@@ -759,7 +759,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
             context,
             context_positions,
             num_draft=num_draft,
-            step=DraftStep(step_positions, indices, src_indices=src),
+            step=DraftStep(step_positions, indices, src_indices=src, slot_indices=True),
             block_state=block_state,
         )
 

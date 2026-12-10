@@ -70,6 +70,7 @@ def _sparse_attn_2buf_triton_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SLOT_INDICES: tl.constexpr = False,
 ):
     """`_sparse_attn_triton_kernel` over `cat((kv, kv2), 1)` without the copy:
     index `i < N1` is row `i` of `kv`, index `i >= N1` row `i - N1` of `kv2`.
@@ -107,6 +108,8 @@ def _sparse_attn_2buf_triton_kernel(
         in_range = k_pos < K
         idx = tl.load(idx_base + k_pos * topk_stride_k, mask=in_range, other=-1)
         valid = in_range & (idx >= 0)
+        if SLOT_INDICES:
+            idx = k_pos
         kv = tl.load(
             kv_ptr
             + b * kv_stride_b
@@ -123,6 +126,8 @@ def _sparse_attn_2buf_triton_kernel(
         in_range = k_pos < K
         idx = tl.load(idx_base + k_pos * topk_stride_k, mask=in_range, other=-1)
         valid = in_range & (idx >= 0)
+        if SLOT_INDICES:
+            idx = k_pos
         first = idx < N1
         kv_first = tl.load(
             kv_ptr
@@ -222,11 +227,13 @@ def sparse_attn_two_buffers(
     softmax_scale: float,
     *,
     first_only: int = 0,
+    slot_indices: bool = False,
 ) -> torch.Tensor:
     """`sparse_attn(q, cat((kv, kv2), 1), ...)` without the concatenated copy.
 
     q `[B, M, H, D]`, kv `[B, N1, D]`, kv2 `[B, N2, D]`, topk_idxs `[B, M, K]`
     indexing the `N1 + N2` rows of the virtual concatenation, -1 skipped.
+    With `slot_indices=True`, each nonnegative index equals its list position.
     `first_only`: how many leading list positions the caller guarantees to
     hold only rows of `kv` (or -1); 0 makes no assumption. Below
     `_WIDE_ROWS` query rows the result is `_sparse_attn_triton`'s on the
@@ -286,6 +293,7 @@ def sparse_attn_two_buffers(
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         BLOCK_K=block_k,
+        SLOT_INDICES=slot_indices,
         num_warps=num_warps,
     )
     return out
