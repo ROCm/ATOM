@@ -7,8 +7,10 @@
 //! The cost is the prompt tokens charged to that worker's decode plus one
 //! request-equivalent per in-flight request, the same 512-token weight the
 //! engine's `least_tokens` balancer uses. The PD routers charge both on the decode
-//! load guard they build right after placement, under every decode policy, so a
-//! request still in prefill or waiting on its KV transfer already counts. Generated
+//! load guard they build right after placement, whatever the decode policy, for
+//! every request the router tokenized; this policy uses tokens, so under it that is
+//! each request the router can tokenize. A request still in prefill or waiting on
+//! its KV transfer counts. Generated
 //! tokens are not counted: ATOM reports `usage` only on a stream's last frame.
 //! The policy itself holds no state.
 
