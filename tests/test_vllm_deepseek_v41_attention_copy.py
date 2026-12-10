@@ -43,7 +43,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
-CORE_FORWARD_DIGEST = "5e0b7a6b4b987668"
+CORE_FORWARD_DIGEST = "75d41a18d9130370"
 
 
 @pytest.fixture
@@ -132,7 +132,10 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
     assert call[7] is queries and call[8] is hidden_fp8
     assert call[9] is False
     attention._project_out.assert_called_once_with(
-        attn_out, rope, queries.positions if bounded_queries else positions
+        attn_out,
+        rope,
+        queries.positions if bounded_queries else positions,
+        None if bounded_queries else step,
     )
     assert output is attention._project_out.return_value
 

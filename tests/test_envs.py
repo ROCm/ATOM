@@ -443,6 +443,14 @@ def test_parallel_config_applies_explicit_dp_endpoint_env(monkeypatch):
     assert config.data_parallel_base_port == 29800
 
 
+def test_decode_woa_fp8_off_by_default(monkeypatch):
+    envs = _get_envs()
+    monkeypatch.delenv("ATOM_DSV41_DECODE_WOA_FP8", raising=False)
+    assert envs.ATOM_DSV41_DECODE_WOA_FP8 is False
+    monkeypatch.setenv("ATOM_DSV41_DECODE_WOA_FP8", "1")
+    assert envs.ATOM_DSV41_DECODE_WOA_FP8 is True
+
+
 def test_mla_fp8_prefill_flag(monkeypatch):
     name = "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN"
     assert getattr(_get_envs(), name) is False

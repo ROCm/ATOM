@@ -748,6 +748,7 @@ def _forward(
         attn_out,
         rope,
         cache.rope_positions(step) if queries is None else queries.positions,
+        step if queries is None else None,
     )
 
 

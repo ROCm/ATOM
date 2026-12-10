@@ -44,6 +44,7 @@ from atom.model_ops.deepseek_v41.paged_scoring import (
     score_topk_paged,
     score_topk_quantized,
 )
+from atom.model_ops.deepseek_v41.woa_m1 import woa_m1_fp8, woa_m1_supported_device
 from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
 from atom.model_ops.indexer.layout import _MAX_FUSED_PROJECT_ROWS, NATURAL
 from atom.model_ops.indexer.query import project_query_fp4
@@ -370,6 +371,11 @@ class Attention(nn.Module):
             quant_config=converted_linear_config(config),
             reduce_results=True,
         )
+        self._decode_woa_fp8 = (
+            envs.ATOM_DSV41_DECODE_WOA_FP8
+            and tp_size == 4
+            and woa_m1_supported_device()
+        )
         # Set in `process_weights_after_loading`, once wo_a's shape is known.
         # Unsupported shapes stay on the unfused bf16 GEMM + quantize_fp8 path.
         self._fuse_woa_quant = False
@@ -457,7 +463,7 @@ class Attention(nn.Module):
             "mxfp8 epilogue" if self._fuse_woa_quant else "shape unsupported",
         )
 
-    def _project_out(self, output, rope, positions):
+    def _project_out(self, output, rope, positions, step=None):
         """Inverse RoPE fused into the MXFP8 group quant, then the grouped FP8
         `wo_a` GEMM and `wo_b`. Where `wo_a.runs_bf16` (no group32 FP8 GEMM),
         the inverse RoPE runs in place in BF16 and `wo_a` is one bmm written
@@ -475,6 +481,27 @@ class Attention(nn.Module):
             # already wo_b's [rows, groups * o_rank] input: no transpose copy.
             w = self.wo_a.weight.view(self.groups, self.o_rank, -1)
             x = x.view(rows, self.groups, -1)
+            if (
+                self._decode_woa_fp8
+                and x.shape == (1, 2, 4096)
+                and w.shape == (2, 1024, 4096)
+                and step is not None
+                and not step.tentative
+                and step.decode
+                and x.dtype == w.dtype == torch.bfloat16
+                and x.is_cuda
+                and x.is_contiguous()
+                and w.is_contiguous()
+                and not self.wo_b.runs_bf16
+                and self.wo_b.quant_type.value == QuantType.per_Token.value
+                and self.wo_b.params_dtype == torch.float8_e4m3fnuz
+                and getattr(self.wo_b, "input_scale", None) is None
+            ):
+                y, scale = woa_m1_fp8(x, w)
+                return self.wo_b(
+                    y.view(*output.shape[:-2], -1),
+                    x_scale=scale.view(*output.shape[:-2], 1),
+                )
             y = torch.empty(
                 rows, self.groups, self.o_rank, dtype=output.dtype, device=output.device
             )
@@ -665,6 +692,7 @@ class Attention(nn.Module):
             output.view_as(query),
             rope,
             cache.rope_positions(step) if queries is None else queries.positions,
+            step if queries is None else None,
         )
 
     def _prepare_fused_attention(self, q, kv, cache, step, rope):
