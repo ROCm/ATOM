@@ -3,6 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Unit and GPU numerical tests for GemmaRMSNorm RDNA Triton fallback."""
 
+import logging
+
 import pytest
 import torch
 
@@ -29,30 +31,96 @@ import atom.model_ops.layernorm as ln
     ],
 )
 def test_gemma_rmsnorm_hip_supported_four_arch_matrix(
-    monkeypatch, arch, expected_hip_supported
+    monkeypatch, caplog, arch, expected_hip_supported
 ):
     from aiter.jit.utils import chip_info
 
-    ln._gemma_rmsnorm_hip_supported.cache_clear()
-    try:
-        monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)
+    monkeypatch.setattr(ln, "_GEMMA_RMSNORM_HIP_SUPPORTED", None)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)
+    with caplog.at_level(logging.WARNING, logger="atom"):
         assert ln._gemma_rmsnorm_hip_supported() is expected_hip_supported
-    finally:
-        ln._gemma_rmsnorm_hip_supported.cache_clear()
+        # Second call hits cached bool and must not re-emit any warning.
+        assert ln._gemma_rmsnorm_hip_supported() is expected_hip_supported
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    if not isinstance(arch, str) or not arch:
+        assert len(warnings) == 1
+        assert "falling back to Triton" in warnings[0].message
+    else:
+        assert warnings == []
 
 
-def test_gemma_rmsnorm_hip_supported_defaults_to_triton_on_probe_error(monkeypatch):
+def test_gemma_rmsnorm_hip_supported_defaults_to_triton_on_probe_error(
+    monkeypatch, caplog
+):
     from aiter.jit.utils import chip_info
 
     def _boom():
         raise OSError("rocminfo unavailable")
 
-    ln._gemma_rmsnorm_hip_supported.cache_clear()
-    try:
-        monkeypatch.setattr(chip_info, "get_gfx_runtime", _boom)
+    monkeypatch.setattr(ln, "_GEMMA_RMSNORM_HIP_SUPPORTED", None)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", _boom)
+    with caplog.at_level(logging.WARNING, logger="atom"):
         assert ln._gemma_rmsnorm_hip_supported() is False
-    finally:
-        ln._gemma_rmsnorm_hip_supported.cache_clear()
+        # Second call hits cached bool and warns only once.
+        assert ln._gemma_rmsnorm_hip_supported() is False
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "rocminfo unavailable" in warnings[0].message
+    assert "falling back to Triton" in warnings[0].message
+
+
+def test_gemma_rmsnorm_init_primes_arch_probe_for_torch_compile(monkeypatch):
+    """__init__ primes _gemma_rmsnorm_hip_supported so torch.compile never
+    invokes get_gfx_runtime() inside a traced forward frame (CDNA or RDNA)."""
+    from aiter.jit.utils import chip_info
+
+    # 1) RDNA path under real torch.compile(fullgraph=True)
+    probe_calls = []
+
+    def _probe_rdna():
+        probe_calls.append("rdna")
+        return "gfx1201"
+
+    monkeypatch.setattr(ln, "_GEMMA_RMSNORM_HIP_SUPPORTED", None)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", _probe_rdna)
+    norm = ln.GemmaRMSNorm(256, eps=1e-6).to(device="cuda", dtype=torch.bfloat16)
+    assert probe_calls == ["rdna"]
+
+    x = torch.randn((8, 256), device="cuda", dtype=torch.bfloat16)
+    compiled = torch.compile(norm, fullgraph=True)
+    got = compiled(x)
+    ref = ln.GemmaRMSNorm.forward_static(
+        norm.weight.data, norm.variance_epsilon, x, None
+    )
+    torch.testing.assert_close(got, ref, atol=2e-2, rtol=1e-2)
+    assert probe_calls == ["rdna"]
+
+    # 2) Simulated CDNA path under torch.compile(fullgraph=True): probe runs in
+    # __init__, and Dynamo traces the HIP dispatch branch with 0 graph breaks.
+    cdna_calls = []
+
+    def _probe_cdna():
+        cdna_calls.append("gfx950")
+        return "gfx950"
+
+    @torch.library.custom_op("atom_test::fake_gemma_hip", mutates_args=("q_out",))
+    def _fake_gemma_hip(q: torch.Tensor, q_out: torch.Tensor) -> None:
+        q_out.copy_(q)
+
+    def _fake_hip_wrapper(**kwargs):
+        _fake_gemma_hip(kwargs["q"], kwargs["q_out_unquantized"])
+
+    monkeypatch.setattr(ln, "_GEMMA_RMSNORM_HIP_SUPPORTED", None)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", _probe_cdna)
+    monkeypatch.setattr(ln, "fused_qk_rmsnorm_group_quant", _fake_hip_wrapper)
+    norm = ln.GemmaRMSNorm(256, eps=1e-6).to(device="cuda", dtype=torch.bfloat16)
+    assert cdna_calls == ["gfx950"]
+
+    x = torch.randn((8, 256), device="cuda", dtype=torch.bfloat16)
+    compiled = torch.compile(norm, fullgraph=True)
+    got = compiled(x)
+    torch.testing.assert_close(got, x)
+    assert cdna_calls == ["gfx950"]
 
 
 def test_gemma_rmsnorm_routes_to_triton_across_all_entry_points_on_rdna(monkeypatch):
@@ -129,6 +197,16 @@ def test_gemma_rmsnorm_per_group_fp8_fails_fast_on_rdna(monkeypatch):
             1e-6,
             group_size=128,
             transpose_scale=False,
+            emit_bf16=False,
+            gemma_norm=True,
+        )
+    r = torch.zeros_like(x)
+    with pytest.raises(NotImplementedError, match="v_pk_mul_f32"):
+        ln.add_rms_norm_per_token_fp8_quant(
+            x,
+            r,
+            norm.weight,
+            1e-6,
             emit_bf16=False,
             gemma_norm=True,
         )

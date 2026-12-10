@@ -3,6 +3,7 @@
 
 import functools
 import inspect
+import logging
 
 import aiter
 import torch
@@ -37,6 +38,8 @@ from atom.model_ops.utils import atom_parameter
 from atom.quant_spec import LayerQuantConfig, should_skip_online_quant
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
+
+logger = logging.getLogger("atom")
 
 
 def silu(input: Tensor, inplace: bool = False) -> Tensor:
@@ -807,27 +810,47 @@ def fused_ar_gemma_per_token_supported() -> bool:
     return True
 
 
-@functools.lru_cache(maxsize=1)
+_GEMMA_RMSNORM_HIP_SUPPORTED: bool | None = None
+
+
 def _gemma_rmsnorm_hip_supported() -> bool:
     """Whether aiter's HIP fused_qk_rmsnorm_group_quant supports the active GPU.
 
     That HIP kernel emits CDNA-only ``v_pk_mul_f32`` instructions, which fail
     hipcc JIT compilation on RDNA wave32 GPUs (``gfx11*`` / ``gfx120*``).
-    Evaluated lazily on first call and cached as a plain bool so importing this
-    module in a CPU parent process before GPU/HIP init does not permanently
-    latch the Triton fallback on CDNA workers, while remaining TorchDynamo-safe.
-    Defaults to ``False`` (safe Triton fallback) when the GPU arch cannot be
-    determined, matching the defensive pattern of ``_runs_on_gfx950``.
+    Evaluated lazily on first call (primed in ``GemmaRMSNorm.__init__``) and
+    cached in a plain module-level bool rather than ``functools.lru_cache``
+    because TorchDynamo ignores ``lru_cache`` wrappers and would otherwise
+    re-trace ``get_gfx_runtime()`` inside ``torch.compile`` frames.
+    Defaults to ``False`` (safe Triton fallback, with a one-time warning) when
+    the GPU arch cannot be determined, matching ``_runs_on_gfx950``.
     """
+    global _GEMMA_RMSNORM_HIP_SUPPORTED
+    if _GEMMA_RMSNORM_HIP_SUPPORTED is not None:
+        return _GEMMA_RMSNORM_HIP_SUPPORTED
     try:
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         arch = get_gfx_runtime()
         if not isinstance(arch, str) or not arch:
-            return False
-        return not arch.startswith(("gfx11", "gfx120"))
-    except Exception:  # noqa: BLE001
-        return False
+            logger.warning(
+                "GemmaRMSNorm: get_gfx_runtime() returned %r; falling back to "
+                "Triton GemmaRMSNorm instead of aiter HIP "
+                "fused_qk_rmsnorm_group_quant.",
+                arch,
+            )
+            _GEMMA_RMSNORM_HIP_SUPPORTED = False
+        else:
+            _GEMMA_RMSNORM_HIP_SUPPORTED = not arch.startswith(("gfx11", "gfx120"))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "GemmaRMSNorm: get_gfx_runtime() failed (%s); falling back to "
+            "Triton GemmaRMSNorm instead of aiter HIP "
+            "fused_qk_rmsnorm_group_quant.",
+            exc,
+        )
+        _GEMMA_RMSNORM_HIP_SUPPORTED = False
+    return _GEMMA_RMSNORM_HIP_SUPPORTED
 
 
 # Measured on AMD Radeon AI PRO R9700 (gfx1201, wave32) across
@@ -1051,6 +1074,10 @@ class GemmaRMSNorm(nn.Module):
                     f"{granularity} quant takes gemma_norm; this one would "
                     "silently normalize with x * w"
                 )
+        # Prime the cached GPU arch probe outside forward() so the first
+        # torch.compile trace never invokes get_gfx_runtime() (which can shell
+        # out) inside a Dynamo frame.
+        _gemma_rmsnorm_hip_supported()
 
     @staticmethod
     def forward_static(
@@ -1333,6 +1360,13 @@ def add_rms_norm_per_token_fp8_quant(
     in one kernel: ``(fp8, scale, bf16, residual_out)``. ``bf16`` is the normed
     activation if ``emit_bf16``, else None."""
     from aiter.utility.dtypes import fp8
+
+    if gemma_norm and not _gemma_rmsnorm_hip_supported():
+        raise NotImplementedError(
+            "GemmaRMSNorm per-token fused FP8 quant requires aiter's HIP "
+            "fused_qk_rmsnorm_per_token_quant kernel (CDNA v_pk_mul_f32), "
+            "which is unsupported on RDNA (gfx11*/gfx120*) architectures."
+        )
 
     out_fp8 = torch.empty(x.shape, dtype=fp8, device=x.device)
     out_scale = torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device)
