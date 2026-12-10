@@ -67,6 +67,22 @@ def _profile_spec_tokens(runner):
     return 0 if drafter is None else drafter.mtp_k
 
 
+def mixed_profile_intermediate_shapes(token_budget, max_seqs, width, max_model_len):
+    """Bounded intermediate splits near the token limit."""
+    if max_seqs < 2 or token_budget <= width or max_model_len < 1:
+        return []
+    # Sample at most sixteen decode token counts between the extrema. Segment
+    # workspaces can peak here; charge each request its full scheduled width.
+    stride = max(1, 16 // width)
+    max_decode = min(max_seqs - 1, (token_budget - 1) // width, 16 * stride)
+    prefill = min(
+        token_budget - max_decode * width,
+        (max_seqs - max_decode) * max_model_len,
+    )
+    counts = sorted({*range(stride, max_decode + 1, stride), max_decode})
+    return [(prefill, 0, width)] + [(prefill, n, width) for n in counts]
+
+
 def _profile_lookahead(runner):
     spec = runner.config.speculative_config
     return draft_kv_lookahead(
@@ -129,7 +145,7 @@ def _batch(runner, prefill_tokens, decode_seqs, width, *, long_context):
         total_seqs_num=len(lengths),
         total_seqs_num_prefill=len(prefill_lens),
         total_seqs_num_decode=decode_seqs,
-        num_spec_step=full_q - 1,
+        num_spec_step=full_q - 1 if decode_seqs else 0,
         scheduled_spec_decode_tokens={
             s.id: np.zeros(full_q - 1, dtype=np.int32)
             for s in seqs.values()
@@ -140,13 +156,8 @@ def _batch(runner, prefill_tokens, decode_seqs, width, *, long_context):
     return batch, next_page
 
 
-@torch.inference_mode()
-def profile_mixed_memory(runner) -> tuple[int, int]:
-    """Return (torch peak excluding scratch KV, non-torch peak) in bytes.
-
-    This runs before graph capture or request admission, on every TP/DP rank.
-    Unlike dummy warmup it executes attention, compressors, MoE and the draft.
-    """
+def _prime_shapes(runner):
+    """The mixed layouts and DP-unified decode used by profiling and priming."""
     width = _profile_spec_tokens(runner) + 1
     # q=1 can fit more requests than full-width verification. DSpark still
     # proposes K drafts per request, so that is a different workspace maximum.
@@ -169,8 +180,74 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
         )
         if decode_bs:
             shapes.append((0, decode_bs, width))
+    return shapes
+
+
+def _profile_shapes(runner):
+    """Unique workspace probes, including intermediate splits without DPA."""
+    width = _profile_spec_tokens(runner) + 1
+    intermediate = mixed_profile_intermediate_shapes(
+        runner.warmup_max_tokens(),
+        runner.config.max_num_seqs,
+        width,
+        runner.config.max_model_len - _profile_lookahead(runner),
+    )
+    # Each shape runs once. Repeating mixed shapes between decode steps only
+    # measures discarded allocation history; it adds no new workspace probe.
+    decode = [(0, n, q) for _, n, q in intermediate if n]
+    return list(dict.fromkeys([*_prime_shapes(runner), *intermediate, *decode]))
+
+
+def _can_prime_mixed_cache(runner):
+    return runner.config.enable_mixed_prefill_decode and runner.config.max_num_seqs >= 2
+
+
+def _run_synthetic_sequence(runner, shapes, on_step, *, long_context, pages):
+    """Execute the same allocation history for budgeting and serving priming."""
+    for i, shape in enumerate(shapes):
+        batch, needed = _batch(runner, *shape, long_context=long_context)
+        if needed > pages:
+            raise RuntimeError(f"mixed profile needs {needed} pages, allocated {pages}")
+        runner.tokenID_processor.clean()
+        torch.cuda.reset_peak_memory_stats()
+        runner.forward(batch)
+        torch.cuda.synchronize()
+        on_step(i, shape, batch)
+        del batch
+
+
+def _clear_synthetic_state(runner):
+    # Drain copies before dropping the generations the first real decode reads.
+    torch.cuda.synchronize()
+    runner.tokenID_processor.clean()
+    drafter = getattr(runner, "drafter", None)
+    if drafter is not None and drafter.verify_scheduler is not None:
+        drafter.verify_scheduler.ell_by_req = {}
+
+
+@torch.inference_mode()
+def profile_mixed_memory(runner) -> tuple[int, int]:
+    """Return (torch budget excluding scratch KV, non-torch peak) in bytes.
+
+    This runs before graph capture or request admission, on every TP/DP rank.
+    Unlike dummy warmup it executes attention, compressors, MoE and the draft.
+    """
+    width = _profile_spec_tokens(runner) + 1
+    shapes = _profile_shapes(runner)
     if not shapes:
         return torch.cuda.max_memory_allocated(), 0
+    # A single DP request still needs its long-context decode workspace probed,
+    # even though no mixed batch can run and no serving cache will be primed.
+    long_phase = "priming_cache" if _can_prime_mixed_cache(runner) else "context_probes"
+    prime_shapes = _prime_shapes(runner)
+    # Prefill paged-index metadata grows with context and remains live during
+    # the decode segment. Probe that combination at intermediate splits too.
+    long_probes = [shape for shape in shapes if shape[0] and shape not in prime_shapes]
+    sequences = [
+        ("workspace_probes", False, shapes),
+        ("workspace_probes", True, long_probes),
+        (long_phase, True, prime_shapes),
+    ]
     # The pure-decode bound can exceed the DP-divided prefill warmup budget.
     # Size private writes from the actual probes, including full-width drafts.
     write_tokens = max(prefill + n_decode * width for prefill, n_decode, _ in shapes)
@@ -187,6 +264,8 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
     torch.cuda.empty_cache()
     baseline = torch.cuda.memory_allocated()
     max_workspace = 0
+    retained_workspace = 0
+    max_reserved_workspace = 0
     max_non_torch = 0
     with runner.attn_metadata_builder.temporary_profile_cache(pages):
         torch.cuda.synchronize()
@@ -195,19 +274,19 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
         metrics = runner.gpu_forward_metrics
         runner.gpu_forward_metrics = None
         try:
-            for long_context in (False, True):
-                for prefill, n_decode, q in shapes:
-                    batch, needed = _batch(
-                        runner, prefill, n_decode, q, long_context=long_context
-                    )
-                    if needed > pages:
-                        raise RuntimeError(
-                            f"mixed profile needs {needed} pages, allocated {pages}"
-                        )
-                    runner.tokenID_processor.clean()
-                    torch.cuda.reset_peak_memory_stats()
-                    runner.forward(batch)
+            for phase, long_context, sequence in sequences:
+                if phase == "priming_cache":
+                    # Start each allocation history from an empty free cache,
+                    # then retain cached blocks throughout that sequence.
                     torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+                logger.info(
+                    "mixed allocation profile: phase=%s steps=%d", phase, len(sequence)
+                )
+
+                def measure_step(i, shape, batch, *, long_context=long_context):
+                    nonlocal max_workspace, max_reserved_workspace, max_non_torch
+                    prefill, n_decode, q = shape
                     allocated = torch.cuda.max_memory_allocated()
                     reserved = torch.cuda.max_memory_reserved()
                     free, total = torch.cuda.mem_get_info()
@@ -215,8 +294,12 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
                         max_non_torch,
                         total - free - torch.cuda.memory_reserved(),
                     )
-                    max_workspace = max(
-                        max_workspace, allocated - fixed, reserved - fixed
+                    # Budget live allocations, excluding the synthetic KV pool.
+                    # Track historical reservations separately; only the cache
+                    # left by the priming sequence is charged below.
+                    max_workspace = max(max_workspace, allocated - fixed)
+                    max_reserved_workspace = max(
+                        max_reserved_workspace, reserved - fixed
                     )
                     logger.info(
                         "mixed memory profile: prefill=%d decode=%dx%d "
@@ -232,24 +315,134 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
                         (allocated - fixed) / (1 << 30),
                         (reserved - fixed) / (1 << 30),
                     )
-                    del batch
+
+                _run_synthetic_sequence(
+                    runner,
+                    sequence,
+                    measure_step,
+                    long_context=long_context,
+                    pages=pages,
+                )
+                if phase == "priming_cache":
+                    # This is the same ordered pass that primes serving KV.
+                    # Its retained cache consumes physical memory too. Charge
+                    # it, but not the discarded workspace-probe history.
+                    retained_workspace = max(0, torch.cuda.memory_reserved() - fixed)
         finally:
             runner.gpu_forward_metrics = metrics
-            # Profiling uses synthetic request IDs. Drain their copies before
-            # dropping the confidence generations the first real decode reads.
-            torch.cuda.synchronize()
-            runner.tokenID_processor.clean()
-            drafter = getattr(runner, "drafter", None)
-            if drafter is not None and drafter.verify_scheduler is not None:
-                drafter.verify_scheduler.ell_by_req = {}
+            _clear_synthetic_state(runner)
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     logger.info(
         "mixed memory profile complete: temporary KV released; "
-        "resident_delta=%.2f GiB workspace_budget=%.2f GiB non_torch_peak=%.2f GiB",
+        "resident_delta=%.2f GiB workspace_budget=%.2f GiB non_torch_peak=%.2f GiB "
+        "live_workspace_peak=%.2f GiB retained_workspace=%.2f GiB "
+        "reserved_workspace_peak=%.2f GiB (diagnostic only)",
         (torch.cuda.memory_allocated() - baseline) / (1 << 30),
-        max_workspace / (1 << 30),
+        max(max_workspace, retained_workspace) / (1 << 30),
         max_non_torch / (1 << 30),
+        max_workspace / (1 << 30),
+        retained_workspace / (1 << 30),
+        max_reserved_workspace / (1 << 30),
     )
-    return max(baseline_peak, baseline + max_workspace), max_non_torch
+    return (
+        max(baseline_peak, baseline + max(max_workspace, retained_workspace)),
+        max_non_torch,
+    )
+
+
+@torch.inference_mode()
+def warmup_mixed_cache(runner) -> bool:
+    """Prime maximum eager shapes on serving KV, before graph capture.
+
+    Allocating KV first keeps long-lived KV tensors from splitting the large
+    blocks primed here. Capture retains these blocks for subsequent requests.
+    Synthetic writes are cleared in place; no temporary KV pool is allocated.
+    Return whether cache priming completed, so skipped runs use normal capture.
+    """
+    if not _can_prime_mixed_cache(runner):
+        return False
+    pages = runner.pool_plan.paged_entries
+    shapes = _prime_shapes(runner)
+    if not shapes:
+        return False
+    # All ranks either prime or skip: a rank-local pool limit must not leave
+    # its peers entering a forward collective alone. Check every layout:
+    # request counts as well as token counts determine private write pages.
+    needed = max(_batch(runner, *shape, long_context=True)[1] for shape in shapes)
+    available = pages
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        capacity = torch.tensor([pages], dtype=torch.int64, device=runner.device)
+        torch.distributed.all_reduce(capacity, op=torch.distributed.ReduceOp.MIN)
+        available = int(capacity.item())
+    if needed > available:
+        logger.warning(
+            "Skipping mixed cache warmup: maximum-token shape needs %d KV "
+            "pages, but the smallest serving pool has %d",
+            needed,
+            available,
+        )
+        return False
+    metrics = runner.gpu_forward_metrics
+    runner.gpu_forward_metrics = None
+    cuda = torch.cuda
+    cuda.synchronize()
+    # Match the cold-cache priming pass used for KV budgeting. KV initialization
+    # can leave unrelated free segments; do not retain those through capture.
+    cuda.empty_cache()
+    cuda.reset_peak_memory_stats()
+    before = cuda.memory_stats()
+    logger.info(
+        "Post-KV cache warmup start: blocks=%d allocated=%.4f GiB "
+        "reserved=%.4f GiB free=%.4f GiB retries=%d",
+        pages,
+        cuda.memory_allocated() / (1 << 30),
+        cuda.memory_reserved() / (1 << 30),
+        cuda.mem_get_info()[0] / (1 << 30),
+        before["num_alloc_retries"],
+    )
+    # Synthetic prefills must not consume serving-time calibration samples.
+    with runner._dynamic_chunking.pause_calibration():
+        try:
+            # Cover the largest mixed segments and the distinct pure-decode head.
+            # Priming these extrema avoids a startup sweep of growing allocations.
+            def log_step(i, shape, batch):
+                prefill, n_decode, q = shape
+                stats = cuda.memory_stats()
+                logger.info(
+                    "Post-KV cache warmup step: step=%d prefill=%d "
+                    "decode=%dx%d allocated=%.4f GiB reserved=%.4f GiB "
+                    "free=%.4f GiB retries=%d ooms=%d",
+                    i,
+                    prefill,
+                    n_decode,
+                    q,
+                    cuda.memory_allocated() / (1 << 30),
+                    cuda.memory_reserved() / (1 << 30),
+                    cuda.mem_get_info()[0] / (1 << 30),
+                    stats["num_alloc_retries"],
+                    stats["num_ooms"],
+                )
+
+            _run_synthetic_sequence(
+                runner, shapes, log_step, long_context=True, pages=available
+            )
+        finally:
+            _clear_synthetic_state(runner)
+            runner.attn_metadata_builder.reset_cache_after_capture()
+            cuda.synchronize()
+            runner.gpu_forward_metrics = metrics
+    after = cuda.memory_stats()
+    logger.info(
+        "Post-KV cache warmup complete: blocks=%d allocated=%.4f GiB "
+        "reserved=%.4f GiB free=%.4f GiB retries_delta=%d ooms_delta=%d; "
+        "allocator cache retained",
+        runner.pool_plan.paged_entries,
+        cuda.memory_allocated() / (1 << 30),
+        cuda.memory_reserved() / (1 << 30),
+        cuda.mem_get_info()[0] / (1 << 30),
+        after["num_alloc_retries"] - before["num_alloc_retries"],
+        after["num_ooms"] - before["num_ooms"],
+    )
+    return True

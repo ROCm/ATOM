@@ -78,7 +78,7 @@ class LumenAttention(torch.nn.Module):
             # its default ("aiter_csrc"), _is_fp8 becomes True but the backend
             # is still the non-FP8 variant.  Map to the corresponding FP8
             # backend so the dispatch succeeds transparently.
-            if _backend == "aiter_csrc":
+            if _backend in ("aiter_csrc", "aiter_opus"):
                 _backend = "aiter_triton"
             elif _backend == "aiter_asm":
                 _backend = "aiter_asm_fp8"

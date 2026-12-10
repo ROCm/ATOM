@@ -15,12 +15,18 @@ ATOM supports these DSpark drafts:
 | **DeepSeek-V4-Pro** | in-checkpoint (`mtp.*` namespace) | auto-detected via the `dspark_block_size` config field — no `--draft-model` | target's pool | — |
 | **Kimi-K3** | [Inferact/Kimi-K3-DSpark](https://huggingface.co/Inferact/Kimi-K3-DSpark) (MLA) | `--draft-model` | extra rows in the target's MLA pool | sharded with the target |
 | **Kimi-K3** | [RadixArk/Kimi-K3-DSpark](https://huggingface.co/RadixArk/Kimi-K3-DSpark) (SpecForge DFlash, GQA) | `--draft-model` | its own pool, `--kv_cache_dtype` | not sharded: every rank holds the whole context |
+| **Kimi-K3.1** | [Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) (speculators, GQA with a 2048-token sliding window) | `--draft-model` | a per-request ring of the last ~2K positions in the KDA state slot, `--kv_cache_dtype`; checkpointed and offloaded with the KDA state | not sharded: every rank holds the window |
 
 Everything downstream of loading — the parallel block draft, the verify paths,
 and `--dspark-config` knobs — is shared between them. The confidence-scheduled
-ragged verify needs a draft that returns confidence: the V4 draft does, the two
-Kimi-K3 drafts do not (neither loads its checkpoint's `confidence_head`), so
-with them `confidence_schedule` / `ragged` pick no per-request verify length.
+ragged verify needs a draft that returns confidence: the V4 draft does, the
+Kimi drafts do not (none loads its checkpoint's `confidence_head`), so with
+them `confidence_schedule` / `ragged` pick no per-request verify length.
+
+The Kimi-K3.1 draft attends in BF16 over its ring and needs a deployment the
+ring can follow: ReplaySSM (the default under speculative decoding), PAGE
+state checkpoints, PP=1, PCP=1 and no P/D disaggregation. Anything else is
+refused at startup.
 
 ## Preparing environment
 
