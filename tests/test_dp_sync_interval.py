@@ -219,7 +219,6 @@ def _run(
             if action == "close"
             else e._handle_resume_generation({"mode": "drain"})
         )
-        engine.output_queue = SimpleNamespace(put_nowait=lambda reply: None)
         engine.engine = engine
         engine._is_engine_held = lambda e=engine: bool(
             e._is_rl_weights_offloaded or e._weight_sync_fenced or e._generation_paused
