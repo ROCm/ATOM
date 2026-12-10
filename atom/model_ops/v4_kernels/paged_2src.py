@@ -591,15 +591,11 @@ _COMBINE_BLOCK_DC = 64  # D columns per combine program
 # key lists can cap a bucket at any intermediate count from 2 to 19.
 # Each specialization is compiled on its first cache miss.
 #
-# On the 640-key workloads, the wide steps favor two warps per 16-key tile.
-# Changing the warp count keeps the tile and reduction order. Replayed calls (CUDA
-# graphs, cache-cold, contexts 4K/16K/30K, ratio-1 and ratio-2 layers), split +
-# combine us, four -> two warps: verify 96 rows 139.4 -> 121.2, 192: 262.7 ->
-# 213.7, 288: 381.9 -> 309.2, 384: 479.6 -> 424.1; decode 56-64 rows -15%;
-# 102-160 rows -4..-6%; 512-1024 (prefill tails) -13..-20%. With fewer
-# programs two warps are slower (6 rows +17%, 24: +27%, 48: +33%; 72-80 rows,
-# two splits: +33%); one or eight warps, a waves-per-EU hint or a second stage
-# never help.
+# At 640 keys (624 scattered prefix + 16 extend), holding the splits fixed,
+# four -> two warps took 131.64 -> 99.24 us at 96 rows, 232.84 -> 165.60
+# at 192 and 406.04 -> 301.64 at 384. At 6 rows it took 38.16 -> 42.52 us.
+# These are split + combine medians on ROCm 7.2.4 / Triton 3.8.0, with
+# 25 alternating graph replays per variant and a 512 MiB flush before each.
 _GFX942_80CU_SPLITS = (
     (4, 20, 4),
     (6, 16, 4),
