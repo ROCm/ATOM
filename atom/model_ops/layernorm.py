@@ -1354,6 +1354,34 @@ def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:
     )
 
 
+def gemma_rms_norm_bf16_and_mxfp8_into(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out_fp8: torch.Tensor,
+    scale_out: torch.Tensor,
+    normed: torch.Tensor,
+    residual_out: torch.Tensor,
+) -> None:
+    """`gemma_rms_norm_bf16_and_mxfp8`'s launch on 2-D ``x`` / ``residual``
+    into the given outputs (E4M3, E8M0 [rows, H / 32], bf16 normalized row,
+    bf16 residual out): aiter's ``fused_qk_rmsnorm_group_quant`` with the
+    residual, group 32 and the Gemma weight."""
+    fused_qk_rmsnorm_group_quant(
+        out_fp8,
+        scale_out,
+        x,
+        weight,
+        eps,
+        q_out_unquantized=normed,
+        q_res_out=residual_out,
+        q_residual=residual,
+        group_size=32,
+        gemma_norm=True,
+    )
+
+
 def gemma_rms_norm_bf16_and_mxfp8(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
@@ -1372,17 +1400,15 @@ def gemma_rms_norm_bf16_and_mxfp8(
     )
     residual_out = torch.empty_like(x)
     normed = torch.empty_like(x)
-    fused_qk_rmsnorm_group_quant(
-        out_fp8,
-        scale_out,
+    gemma_rms_norm_bf16_and_mxfp8_into(
         x,
+        residual.view(-1, shape[-1]),
         norm.weight.data,
         norm.variance_epsilon,
-        q_out_unquantized=normed,
-        q_res_out=residual_out,
-        q_residual=residual.view(-1, shape[-1]),
-        group_size=32,
-        gemma_norm=True,
+        out_fp8,
+        scale_out,
+        normed,
+        residual_out,
     )
     return (
         out_fp8.view(shape),

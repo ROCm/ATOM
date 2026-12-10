@@ -1304,6 +1304,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same aiter fused_qk_rmsnorm_group_quant launch (the routed experts take
     # the bf16 row). Same bytes as the gate_up's own quant. Opt-in for A/B.
     "ATOM_M3_TP1_NORM_MXFP8": lambda: _flag_env("ATOM_M3_TP1_NORM_MXFP8"),
+    # MiniMax-M3 at TP 1 on gfx1250, with ATOM_M3_TP1_NORM_MXFP8, the fused router
+    # (ATOM_MINIMAX_M3_MOE_FRONT_FUSION), ATOM_MINIMAX_M3_MOE_ROUTED_FIRST, the glue
+    # epilogue and the dual stream: a MoE layer's post-attention residual add +
+    # Gemma RMSNorm runs in the router's launch (aiter flydsl_moe_norm_router_topk:
+    # a 16-row tile's cluster normalizes its rows, then routes them), one launch
+    # and one kernel boundary fewer on the main stream. The shared expert's MXFP8
+    # input stays the norm kernel's, launched on the shared expert's stream. Same
+    # bytes when aiter's AITER_MOE_NORM_ROUTER_ARITH names the norm kernel's
+    # arithmetic (its op test's --probe says which). Opt-in for A/B.
+    "ATOM_M3_NORM_ROUTER_FUSION": lambda: _flag_env("ATOM_M3_NORM_ROUTER_FUSION"),
     # MiniMax-M3 EP decode at TP 1 (DP attention) on gfx1250, with the one-launch
     # EP combine tail and an MXFP8 next input norm: a MoE layer's combine tail runs
     # in the next layer's input-norm launch (residual add + Gemma RMSNorm + MXFP8,

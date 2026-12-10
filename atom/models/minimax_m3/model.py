@@ -50,6 +50,7 @@ from atom.model_ops.layernorm import (
     fused_allreduce_gemma_rms_norm_mxfp8_supported,
     fused_allreduce_gemma_rms_norm_quant,
     gemma_rms_norm_bf16_and_mxfp8,
+    gemma_rms_norm_bf16_and_mxfp8_into,
     sp_allreduce_add_residual,
     sp_fused_allreduce_gemma_rms_norm,
     sp_fused_allreduce_gemma_rms_norm_mxfp8_quant,
@@ -77,7 +78,13 @@ from atom.model_ops.module_dispatch_ops import (
     tp_mega_next_norm_mxfp8_op,
     tp_mega_next_norm_op,
 )
-from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod, moe_after_router_hook
+from atom.model_ops.moe import (
+    FusedMoE,
+    Mxfp4MoEMethod,
+    RouterNorm,
+    moe_after_router_hook,
+    moe_router_norm,
+)
 from atom.model_ops.swiglu_oai import (
     swiglu_oai_mxfp8_fusable,
     swiglu_oai_mxfp8_supported,
@@ -840,6 +847,17 @@ class MiniMaxM3MoE(nn.Module):
             self._use_dual_stream = True
             context = get_current_atom_config().compilation_config
             context.static_forward_context[prefix] = self
+        # ATOM_M3_NORM_ROUTER_FUSION: the post-attention norm runs in the router's
+        # launch (`norm_moe_forward`); the routed-first dual stream with the glue
+        # epilogue and the fused router is the path it is written for.
+        self.norm_router_fusion = bool(
+            envs.ATOM_M3_NORM_ROUTER_FUSION
+            and envs.ATOM_M3_TP1_NORM_MXFP8
+            and self._use_dual_stream
+            and self._routed_first
+            and self._front_fusion
+            and self._glue_epilogue is not None
+        )
         # ATOM_M3_SP_MOE_FRONT (1 or 2): the MoE front on the rows this rank owns after the
         # post-attention reduce-scatter, see sp_front_forward. The layer takes it on its
         # sequence-parallel path only (_forward_sp_ar); whether a call is in the
@@ -1311,6 +1329,104 @@ class MiniMaxM3MoE(nn.Module):
         shared_output.record_stream(current_stream)
         return (routed_output + shared_output).view(orig_shape)
 
+    def norm_moe_forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(MoE output, residual out) of the post-attention norm (TP 1: residual
+        add + Gemma RMSNorm, ``weight`` / ``eps``) followed by this block, with
+        the norm in the router's launch (ATOM_M3_NORM_ROUTER_FUSION). The
+        decoder layer's ``gemma_rms_norm_bf16_and_mxfp8`` + ``forward(normed,
+        shared_x=...)``, same bytes:
+
+        * the shared expert's stream forks before the norm and runs the norm
+          kernel itself for the shared expert's MXFP8 input (its other outputs
+          discarded), then the shared MLP, as early as before;
+        * the main stream's router launch writes the normalized rows (the
+          routed MoE's input) and the residual out, then routes them (aiter
+          ``flydsl_moe_norm_router_topk``), or, where aiter does not take the
+          launch, runs the norm kernel first (`RouterNorm.run_plain`).
+
+        Steps the routed-first dual stream does not serve run the two-launch
+        path."""
+        shape = hidden_states.shape
+        x = hidden_states.view(-1, shape[-1])
+        res = residual.view(-1, shape[-1])
+        weight = weight.detach()  # the layer norm's Parameter (as its `.data`)
+        if not _module_dispatch_ops._dual_stream_is_active(self, x.shape[0]):
+            q8 = torch.empty(x.shape, dtype=dtypes.fp8, device=x.device)
+            s8 = torch.empty(
+                (x.shape[0], shape[-1] // 32),
+                dtype=torch.float8_e8m0fnu,
+                device=x.device,
+            )
+            normed, residual_out = torch.empty_like(x), torch.empty_like(x)
+            gemma_rms_norm_bf16_and_mxfp8_into(
+                x, res, weight, eps, q8, s8, normed, residual_out
+            )
+            out = self.single_stream_moe_forward(normed, (q8, s8))
+            return out.view(shape), residual_out.view(shape)
+        current_stream = torch.cuda.current_stream()
+        alt_stream = self.alt_stream
+        normed, residual_out = torch.empty_like(x), torch.empty_like(x)
+        fork = torch.cuda.Event()
+        fork.record(current_stream)
+        launched = []
+
+        def launch_shared() -> torch.Tensor:
+            alt_stream.wait_event(fork)
+            with torch.cuda.stream(alt_stream):
+                q8 = torch.empty(x.shape, dtype=dtypes.fp8, device=x.device)
+                s8 = torch.empty(
+                    (x.shape[0], shape[-1] // 32),
+                    dtype=torch.float8_e8m0fnu,
+                    device=x.device,
+                )
+                gemma_rms_norm_bf16_and_mxfp8_into(
+                    x,
+                    res,
+                    weight,
+                    eps,
+                    q8,
+                    s8,
+                    torch.empty_like(x),
+                    torch.empty_like(x),
+                )
+                launched.append(_shared_mlp(self.shared_experts, None, (q8, s8)))
+            # x and res are read on the side stream too
+            x.record_stream(alt_stream)
+            res.record_stream(alt_stream)
+            return launched[0]
+
+        router_norm = RouterNorm(x, res, weight, eps, normed, residual_out)
+        with moe_router_norm(router_norm):
+            output = self._routed_plus_shared(
+                normed,
+                None,
+                before_add=lambda: current_stream.wait_stream(alt_stream),
+                launch_shared=launch_shared,
+            )
+        if not router_norm.done:
+            raise RuntimeError(
+                f"{self.prefix}: the post-attention norm left to the router launch "
+                "was not run (no router launch took it)"
+            )
+        _log_once(
+            f"norm_router_{router_norm.fused}",
+            "MiniMax-M3 MoE: the post-attention norm runs "
+            + (
+                "in the router's launch (ATOM_M3_NORM_ROUTER_FUSION)"
+                if router_norm.fused
+                else "as its own launch before the router (ATOM_M3_NORM_ROUTER_FUSION: "
+                f"aiter does not take {x.shape[0]} rows)"
+            ),
+        )
+        launched[0].record_stream(current_stream)
+        return output.view(shape), residual_out.view(shape)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1573,6 +1689,41 @@ direct_register_custom_op(
     op_func=minimax_m3_moe_shared_in,
     mutates_args=(),
     fake_impl=_minimax_m3_moe_shared_in_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def minimax_m3_norm_moe(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The post-attention norm and the MoE `layer_name`, the norm in the
+    router's launch (`MiniMaxM3MoE.norm_moe_forward`, ATOM_M3_NORM_ROUTER_FUSION):
+    (MoE output, residual out)."""
+    moe = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    return moe.norm_moe_forward(hidden_states, residual, weight, eps)
+
+
+def _minimax_m3_norm_moe_fake(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(hidden_states), torch.empty_like(residual)
+
+
+direct_register_custom_op(
+    op_name="minimax_m3_norm_moe",
+    op_func=minimax_m3_norm_moe,
+    mutates_args=(),
+    fake_impl=_minimax_m3_norm_moe_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
@@ -2343,6 +2494,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 )
             )
             hidden_states = ffn(hidden_states, x_scale=hidden_states_scale)
+        elif post_attention_norm_shared_mxfp8 and ffn.norm_router_fusion:
+            # ATOM_M3_NORM_ROUTER_FUSION: the norm runs in the router's launch
+            hidden_states, residual = torch.ops.aiter.minimax_m3_norm_moe(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                ffn.prefix,
+            )
         elif post_attention_norm_shared_mxfp8:
             shared_x, shared_x_scale, hidden_states, residual = (
                 gemma_rms_norm_bf16_and_mxfp8(

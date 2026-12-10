@@ -263,6 +263,86 @@ def _run_after_router_hook() -> None:
 
 
 @dataclass
+class RouterNorm:
+    """A post-attention norm left to the routed MoE's router launch
+    (ATOM_M3_NORM_ROUTER_FUSION): ``normed`` (the MoE's input) and
+    ``residual_out`` are unwritten until the router launch, which runs the norm
+    itself (aiter ``flydsl_moe_norm_router_topk``) or, where it does not take
+    it, has `run_plain` write them first."""
+
+    x: torch.Tensor
+    residual: torch.Tensor
+    weight: torch.Tensor
+    eps: float
+    normed: torch.Tensor
+    residual_out: torch.Tensor
+    fused: bool = False
+    done: bool = False
+
+    def run_plain(self) -> None:
+        """The norm as its own launch (aiter ``fused_qk_rmsnorm_group_quant``,
+        the TP 1 norm's: same bytes), its MXFP8 copy discarded."""
+        from atom.model_ops.layernorm import gemma_rms_norm_bf16_and_mxfp8_into
+
+        x = self.x
+        gemma_rms_norm_bf16_and_mxfp8_into(
+            x,
+            self.residual,
+            self.weight,
+            self.eps,
+            torch.empty(x.shape, dtype=dtypes.fp8, device=x.device),
+            torch.empty(
+                (x.shape[0], x.shape[1] // 32),
+                dtype=torch.float8_e8m0fnu,
+                device=x.device,
+            ),
+            self.normed,
+            self.residual_out,
+        )
+        self.done = True
+
+
+_ROUTER_NORM_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def moe_router_norm(norm: RouterNorm):
+    """Hand ``norm`` to the routed MoE's router launch inside the block
+    (``forward_impl_fused_router``, eager callers only). The caller checks
+    ``norm.done`` afterwards: a block that never reached that launch left the
+    rows unwritten."""
+    prev = getattr(_ROUTER_NORM_TLS, "value", None)
+    _ROUTER_NORM_TLS.value = norm
+    try:
+        yield norm
+    finally:
+        _ROUTER_NORM_TLS.value = prev
+
+
+def _take_router_norm(hidden_states: torch.Tensor) -> RouterNorm | None:
+    """The pending norm whose output is ``hidden_states``, taken once."""
+    norm = getattr(_ROUTER_NORM_TLS, "value", None)
+    if norm is None or norm.done or norm.normed.data_ptr() != hidden_states.data_ptr():
+        return None
+    _ROUTER_NORM_TLS.value = None
+    return norm
+
+
+@cache
+def _norm_router_ops():
+    """aiter's fused norm + router (`flydsl_moe_norm_router_topk`,
+    `norm_router_supported`), or None on an aiter without it."""
+    try:
+        from aiter.ops.flydsl.moe_front_gfx1250 import (
+            flydsl_moe_norm_router_topk,
+            norm_router_supported,
+        )
+    except ImportError:
+        return None
+    return flydsl_moe_norm_router_topk, norm_router_supported
+
+
+@dataclass
 class FusedMoEParallelConfig:
     tp_size: int
     dp_size: int
@@ -5879,6 +5959,10 @@ class FusedMoE(torch.nn.Module):
         count (the tuned router GEMM is the FlyDSL kernel it reproduces), else
         with the GEMM and `select_experts` as `forward` would."""
         rows, k = hidden_states.shape
+        # ATOM_M3_NORM_ROUTER_FUSION: hidden_states is a post-attention norm's
+        # output that this launch writes (RouterNorm), or, where it cannot,
+        # the norm's own launch first.
+        router_norm = _take_router_norm(hidden_states)
         split_k = None
         if (
             rows > 0
@@ -5893,6 +5977,18 @@ class FusedMoE(torch.nn.Module):
             split_k = _router_split_k(
                 rows, gate_weight.shape[0], k, str(torch.bfloat16), str(torch.bfloat16)
             )
+        if router_norm is not None:
+            ops = _norm_router_ops()
+            if (
+                split_k is None
+                or ops is None
+                or not ops[1](rows, k, split_k)
+                # DP 1: the router may also write quant rows / group counts,
+                # which the fused launch does not
+                or get_dp_group().world_size == 1
+            ):
+                router_norm.run_plain()
+                router_norm = None
         if split_k is None:
             router_logits = tgemm.mm(
                 hidden_states, gate_weight, None, otype=dtypes.bf16
@@ -5927,25 +6023,46 @@ class FusedMoE(torch.nn.Module):
             and quant_rows is None
             else None
         )
-        routing = _flydsl_moe_router_topk(
-            hidden_states,
-            gate_weight,
-            self.e_score_correction_bias,
-            self.top_k,
-            split_k,
-            need_renorm=self.renormalize,
-            routed_scaling_factor=1.0,
-            num_valid_rows=pass_scheduled_tokens_gpu(rows),
-            group_counts=group_counts,
-            **(
-                {
-                    "quant_rows": quant_rows.quant_rows,
-                    "quant_rows8": quant_rows.quant_rows8,
-                }
-                if quant_rows is not None
-                else {}
-            ),
-        )
+        if router_norm is not None:
+            # The post-attention norm, then the router on its rows, one launch
+            # (hidden_states is router_norm.normed, written here).
+            routing = _norm_router_ops()[0](
+                router_norm.x,
+                router_norm.residual,
+                router_norm.weight,
+                router_norm.eps,
+                gate_weight,
+                self.e_score_correction_bias,
+                self.top_k,
+                split_k,
+                normed=hidden_states,
+                residual_out=router_norm.residual_out,
+                need_renorm=self.renormalize,
+                routed_scaling_factor=1.0,
+                num_valid_rows=pass_scheduled_tokens_gpu(rows),
+            )
+            router_norm.fused = True
+            router_norm.done = True
+        else:
+            routing = _flydsl_moe_router_topk(
+                hidden_states,
+                gate_weight,
+                self.e_score_correction_bias,
+                self.top_k,
+                split_k,
+                need_renorm=self.renormalize,
+                routed_scaling_factor=1.0,
+                num_valid_rows=pass_scheduled_tokens_gpu(rows),
+                group_counts=group_counts,
+                **(
+                    {
+                        "quant_rows": quant_rows.quant_rows,
+                        "quant_rows8": quant_rows.quant_rows8,
+                    }
+                    if quant_rows is not None
+                    else {}
+                ),
+            )
         if not _FUSED_ROUTER_LOGGED:
             _FUSED_ROUTER_LOGGED.add(True)
             logger.info(
