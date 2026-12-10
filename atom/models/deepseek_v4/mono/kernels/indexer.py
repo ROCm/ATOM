@@ -43,10 +43,10 @@ from atom.models.deepseek_v4.mono.kernels.primitives import (
     lds_ld,
     lds_st,
     mxfp4_to_bf16x8,
-    opaque_i32,
     rcp,
     rsq,
     rsrc,
+    uniform,
     wave_sum,
     xred,
     xshfl,
@@ -710,7 +710,7 @@ def index_select_stages(ctx):
                         # A loop over blocks of heads: unrolled over all IH heads, the
                         # scheduler hoisted every head's LDS reads together (over 70
                         # more live registers, a spill in the 1M-context build).
-                        for hb in range(0, opaque_i32(IH // NEW_HEADS)):
+                        for hb in range(0, IH // NEW_HEADS, 1, unroll=1):
                             for u in range_constexpr(NEW_HEADS):
                                 hh = hb * NEW_HEADS + u
                                 part = fx.Float32(0.0)
@@ -750,6 +750,13 @@ def index_select_stages(ctx):
             # <= N_INDEX live: take all; while they fit one part, part 0 selects alone
             n_parts = (n_live <= TK_TRIPS * THREADS * TK_PER).select(
                 fx.Int32(1), fx.Int32(TK_PARTS)
+            )
+            # trips that can hold a live candidate: a bound read from the context length,
+            # so the loops over the polled trips stay loops (a constant bound is
+            # unrolled, and the unrolled body keeps every trip's keys live at once)
+            tk_span = THREADS * TK_PER * n_parts
+            tk_trips = uniform(
+                fx.min(fx.max((n_live + tk_span - 1) // tk_span, TK_HOLD), TK_TRIPS)
             )
             if (n_live > N_INDEX) & (part < n_parts):
                 # the first TK_HOLD trips' keys stay in registers; the rest are polled
@@ -804,7 +811,7 @@ def index_select_stages(ctx):
                                         syncscope=fx.rocdl.SyncScope.Workgroup,
                                     )
                     if const_expr(TK_TRIPS > TK_HOLD):
-                        for j in range(TK_HOLD, TK_HOLD + opaque_i32(TK_TRIPS - TK_HOLD)):
+                        for j in range(TK_HOLD, tk_trips, 1, unroll=1):
                             if trip_live(j):
                                 cb, ks = polled_trip(j)
                                 for q in range_constexpr(TK_PER):
@@ -920,7 +927,7 @@ def index_select_stages(ctx):
                         above_done = above_done + above_total
                         ties_done = ties_done + tie_total
                 if const_expr(TK_TRIPS > TK_HOLD):
-                    for j in range(TK_HOLD, TK_HOLD + opaque_i32(TK_TRIPS - TK_HOLD)):
+                    for j in range(TK_HOLD, tk_trips, 1, unroll=1):
                         if trip_live(j):
                             cb, ks = polled_trip(j)
                             above_count, tie_count = fx.Int32(0), fx.Int32(0)
