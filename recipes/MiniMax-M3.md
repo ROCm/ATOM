@@ -309,9 +309,9 @@ which ships the routed experts as MXFP4.
 - **Image input.** With the checkpoint's `vision_config`, ATOM runs the vision tower natively
   and scatters the image embeddings over the image tokens; send images as `image_url` content
   parts to `/v1/chat/completions`. Text-only requests take the same path.
-- **Mono decode.** Decode steps of up to 8 rows (a DSpark verify is 8 rows a request, so one
-  request; wider steps take the regular path, measured faster at 16 rows on MI355X TP4 at ctx
-  240K: DSpark k=7 B=2 and plain decode B=16; k=3 verifies were not measured) run on the
+- **Mono decode.** Decode steps of up to 12 rows (a DSpark k=7 verify is 8 rows a request, so
+  one request; 13-16-row steps take the regular path, measured faster at 16 rows on MI355X TP4
+  at ctx 240K: DSpark k=7 B=2 and plain decode B=16; 12 rows measured on par) run on the
   MiniMax-M3 mono kernels from layer 3 on; layers 0–2, sparse
   attention in M3.1, run on the original modules. Both shared-expert layouts are served, each
   with its own MoE kernel, and they differ numerically:
