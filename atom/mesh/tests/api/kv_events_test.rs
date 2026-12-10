@@ -460,13 +460,18 @@ async fn served_by(app: &Router, uri: &str, body: &Value) -> String {
     response.headers()["x-worker-id"].to_str().unwrap().into()
 }
 
-/// Registers a worker and waits until it is listed among `listed` workers.
+/// Registers a worker and waits until it is listed among `listed` workers and every step
+/// of its registration ran.
 async fn register(app: &Router, url: &str, listed: usize) {
-    let (status, _) = call(app, "POST", "/workers", Some(json!({"url": url}))).await;
+    let (status, created) = call(app, "POST", "/workers", Some(json!({"url": url}))).await;
     assert!(status.is_success(), "{status}");
     for _ in 0..1500 {
         let (_, workers) = call(app, "GET", "/workers", None).await;
         if workers["workers"].as_array().map(Vec::len) == Some(listed) {
+            // Listed is not yet routed by its model's policy: the worker serves once
+            // activated, which does not wait for the step that makes the policy and its
+            // tree, and until then the default policy places its requests.
+            registered(app, &created).await;
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
