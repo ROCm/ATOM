@@ -138,7 +138,7 @@ export ATOM_USE_FLYDSL_FP8_PREFILL_ATTN=1 ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD=0
 export ATOM_STATE_CHECKPOINT_DEMAND=0 ATOM_PREFILL_DECODE_INTERVAL=24
 export ATOM_PREFILL_DELAYER_STALL_TICKS=3
 export AITER_FLYDSL_USE_HERD=1 AITER_FLYDSL_HERD_MIN_M=64
-export AITER_CUSTOM_AR_DISABLE_LAMPORT=1 AITER_REUSE_IDENTICAL_COMM_GROUPS=0
+export AITER_CUSTOM_AR_DISABLE_LAMPORT=1 AITER_REUSE_IDENTICAL_COMM_GROUPS=1
 export AITER_SITUV2_A4W4=1
 
 python -m atom.entrypoints.openai_server \
@@ -161,11 +161,15 @@ python -m atom.entrypoints.openai_server \
 
   | point | `--max-num-seqs` | `--num-speculative-tokens` | `ATOM_PREFILL_DECODE_INTERVAL` | busy interval | other |
   |---|---:|---:|---:|---:|---|
-  | C1 | 1 | 7 | 0 | - | |
-  | C12 | 7 | 5 | 32 | - | |
-  | C32 | 20 | 5 | 32 | 24 | |
+  | C1 | 1 | 7 | 0 | - | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
+  | C12 | 7 | 5 | 32 | - | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
+  | C32 | 20 | 5 | 32 | 24 | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
   | C48 | 42 | 5 | 24 | 16 | |
-  | C64 | 50 | 4 | 12 | 10 | `--gpu-memory-utilization 0.93` |
+  | C64 | 64 | 3 | 24 | 16 | `--gpu-memory-utilization 0.93` |
+
+  `AITER_REUSE_IDENTICAL_COMM_GROUPS=1` lets the DCP and EP groups reuse the TP
+  group's communicators (about 8.6 GiB a rank left for KV); C48 and C64 were
+  measured with it, the other points without.
 - KV offload: LMCache MP server with a 1600 GB L1 (`--chunk-size 1024`,
   `--supported-transfer-mode lmcache_driven`). On ROCm start the server with
   `LMCACHE_ROCM_HOST_EVENT_WAIT=1` (LMCache/LMCache#7063): without it the
