@@ -463,6 +463,38 @@ class Mailbox:
             return outs, extra
         return outs
 
+    def peek(self, specs):
+        """The tags of pairs ``specs`` = [(Addr, pair index, npairs)] (at most
+        POLL_MAX), loaded once at their region's scope and not waited for, for
+        ``stale`` where the wait would be: loaded ahead of loads a poll would
+        otherwise queue behind (vmcnt counts in order), they cost no round trip
+        once their producers have landed. Tags alone: a dead payload word's
+        register is reused at once, and its reuse waits for every load before
+        it."""
+        assert len(specs) <= POLL_MAX
+        tags = []
+        for a, i, n in specs:
+            base = self._noted(a, "poll")
+            for q in range_constexpr(n):
+                tags.append(
+                    bo.buffer_load(
+                        rsrc(base),
+                        _pair_word(a, fx.Int32(i) + q) + 1,
+                        vec_width=1,
+                        dtype=T.i32,
+                        cache_modifier=a.cache_modifier,
+                    )
+                )
+        return [fx.Int32(t) for t in tags]
+
+    def stale(self, tags):
+        """Whether any of ``peek``'s ``tags`` is not this launch's (``poll``
+        the pairs then)."""
+        bad = tags[0] != self.tag
+        for t in tags[1:]:
+            bad = bad | (t != self.tag)
+        return bad
+
     def put_raw(self, a, i, lo, hi):
         """Pair i as two raw words in one 8 B store, ``hi`` carrying its own tag
         bits (a packed pair: ``poll_raw``)."""
