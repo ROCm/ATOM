@@ -173,6 +173,26 @@ def _nonnegative_int_env(name: str, default: int) -> int:
     return value
 
 
+def _optional_nonnegative_int_env(name: str) -> int | None:
+    """Unset or empty reads as None (the caller's default); negative or
+    unparsable warns and also reads as None."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        logger.warning(
+            "Invalid %s=%r: expected a nonnegative integer; using the default",
+            name,
+            raw,
+        )
+        return None
+    return value
+
+
 def _optional_path_env(name: str) -> str | None:
     """Unset or empty reads as None: ``VAR=`` clears a path inline."""
     return os.getenv(name) or None
@@ -1313,7 +1333,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
     # case — TP>1, DP off, prefill, ragged/draft rows, or a unified decode above
-    # ATOM_DP_LM_HEAD_MAX_TOKENS under "all2all"/"allgather" — falls back to the
+    # the mode's token bound (ATOM_DP_LM_HEAD_MAX_TOKENS) under "all2all" /
+    # "allgather" — falls back to the
     # replicated path via `_can_use_dp_sharded_head`, except that "argmax" fails
     # at startup without pure DP):
     #   "all2all"   -> shard vocab across the DP group + gather hidden, then a
@@ -1339,14 +1360,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # GEMM on its own rows instead, with no collective. Sharding saves weight
     # reads, not FLOPs: every rank still multiplies sum(rows) x V/dp = rows x V,
     # so once that GEMM is no longer weight-read bound the hidden all-gather
-    # and the logits exchange are pure overhead. DSv4.1 DEP8 on MI355X, head
-    # path all2all vs replicated: 96 vs 203 us at 6 tokens a rank, 223 vs 231
-    # at 72, 268 vs 233 at 96, 1300 vs 677 at 630 (crossover 72-96); 64 keeps
-    # the sharded head only where it clearly wins. 0 keeps every unified
-    # decode sharded (the old behaviour). "argmax" ignores it: its sampler
-    # takes ids, which the replicated path does not produce.
-    "ATOM_DP_LM_HEAD_MAX_TOKENS": lambda: _nonnegative_int_env(
-        "ATOM_DP_LM_HEAD_MAX_TOKENS", 64
+    # and the logits exchange are pure overhead. Unset (None), each mode uses
+    # its own default (`embed_head.DP_LM_HEAD_DEFAULT_MAX_TOKENS`): 64 for
+    # "all2all", 12 for "allgather". Those are starting heuristics measured on
+    # DSv4.1 DEP8 on MI355X only, head path vs replicated, us: all2all 96 vs
+    # 203 at 6 tokens a rank, 223 vs 231 at 72, 268 vs 233 at 96, 1300 vs 677
+    # at 630 (crossover 72-96); allgather 174 vs 207 at 12, 270 vs 213 at 24
+    # (crossover 12-24). Other models, DP sizes and archs are not measured: set
+    # this to retune. A set value applies to both modes; 0 keeps every unified
+    # decode sharded (the old behaviour). Negative or unparsable warns and
+    # uses the mode defaults. "argmax" ignores it: its sampler takes ids,
+    # which the replicated path does not produce. Read once at head init.
+    "ATOM_DP_LM_HEAD_MAX_TOKENS": lambda: _optional_nonnegative_int_env(
+        "ATOM_DP_LM_HEAD_MAX_TOKENS"
     ),
     # Pure-DP draft greedy argmax: shard the draft lm_head vocab across the DP
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging

@@ -19,6 +19,8 @@ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_profile import (
     _batch,
+    _dp_head_max_tokens,
+    dp_decode_profile_shapes,
     mixed_profile_intermediate_shapes,
     mixed_profile_shapes,
 )
@@ -309,6 +311,7 @@ def test_budget_and_serving_prime_the_same_sequence(
         ),
         drafter=SimpleNamespace(mtp_k=width - 1, verify_scheduler=None),
         forward=forward,
+        model=torch.nn.Module(),
     )
     runner._dynamic_chunking = DynamicChunkingWorker(runner)
     monkeypatch.setattr(mixed_profile, "_batch", batch)
@@ -703,6 +706,76 @@ def test_intermediate_profile_has_bounded_schedulable_shapes(
     if budget == 16384 and width == 8 and max_seqs == 512:
         assert shapes[1] == (16128, 2, 8)
         assert shapes[-1] == (16128, 32, 8)
+
+
+@pytest.mark.parametrize(
+    "decode_bs, width, bound, expected",
+    [
+        (0, 7, 64, []),
+        # No sharded head, or unbounded: only the maximum.
+        (128, 7, 0, [(0, 128, 7)]),
+        # DEP8 MTP6 all2all: the maximum (896 tokens) runs the replicated head,
+        # so add the largest sharded decode, 9 x 7 = 63 <= 64 tokens.
+        (128, 7, 64, [(0, 128, 7), (0, 9, 7)]),
+        # allgather's 12: one 7-token request is its largest sharded decode.
+        (128, 7, 12, [(0, 128, 7), (0, 1, 7)]),
+        # The maximum itself is within the bound: it already runs sharded.
+        (9, 7, 64, [(0, 9, 7)]),
+        (64, 1, 64, [(0, 64, 1)]),
+        (65, 1, 64, [(0, 65, 1), (0, 64, 1)]),
+        # Even one request is above the bound: no decode runs sharded.
+        (128, 7, 6, [(0, 128, 7)]),
+    ],
+)
+def test_dp_decode_profile_covers_the_sharded_head_at_its_bound(
+    decode_bs, width, bound, expected
+):
+    """The mixed profile also runs the largest decode the DP-sharded head still
+    takes when the maximum decode is above its token bound, so its exchange
+    buffers are measured before KV sizing."""
+    shapes = dp_decode_profile_shapes(decode_bs, width, bound)
+    assert shapes == expected
+    for _, n_decode, q in shapes[1:]:
+        assert n_decode * q <= bound < decode_bs * width
+
+
+def test_dp_head_bound_comes_from_the_models_heads():
+    class _Head(torch.nn.Module):
+        def __init__(self, bound):
+            super().__init__()
+            self.dp_head_max_tokens = bound
+
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2), _Head(0), _Head(64))
+    assert _dp_head_max_tokens(model) == 64
+    assert _dp_head_max_tokens(torch.nn.Linear(2, 2)) == 0
+
+
+@pytest.mark.parametrize("dp_size", [1, 8])
+def test_sharded_head_bound_probe_is_profiled_not_primed(dp_size):
+    from atom.model_engine import mixed_profile
+
+    class _Head(torch.nn.Module):
+        dp_head_max_tokens = 64
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_num_seqs=512,
+            max_num_batched_tokens=16384,
+            max_model_len=8192,
+            parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+            speculative_config=None,
+        ),
+        warmup_max_tokens=lambda: 16384,
+        drafter=SimpleNamespace(mtp_k=6),
+        model=torch.nn.Sequential(_Head()),
+    )
+    prime = mixed_profile._prime_shapes(runner)
+    profile = mixed_profile._profile_shapes(runner)
+    assert len(profile) == len(set(profile))
+    assert set(prime) <= set(profile)
+    at_bound = (0, 64 // 7, 7)
+    assert at_bound not in prime
+    assert (at_bound in profile) == (dp_size > 1)
 
 
 def test_million_token_profile_does_not_materialize_history(monkeypatch):
@@ -1155,6 +1228,7 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         pool_plan=SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2}),
         attn_metadata_builder=SimpleNamespace(temporary_profile_cache=temporary_pool),
         tokenID_processor=SimpleNamespace(clean=lambda: None),
+        model=torch.nn.Module(),
     )
     if confidence:
         runner.drafter = SimpleNamespace(mtp_k=7, verify_scheduler=verify)

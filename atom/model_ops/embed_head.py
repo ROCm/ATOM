@@ -243,6 +243,27 @@ def dp_shards_vocab(tp_size: int, num_embeddings: int) -> bool:
     return world > 1 and num_embeddings % world == 0
 
 
+# Tokens per rank (DP-agreed `running_tokens`) up to which each logits mode
+# keeps the DP-sharded decode head; above it the replicated GEMM is cheaper.
+# Measured on DeepSeek-V4.1, DEP8, MI355X only (head path vs replicated GEMM):
+# all2all crosses over at 72-96 tokens, allgather at 12-24, so each default
+# sits just below its crossover. A starting heuristic for other models, DP
+# sizes and archs: ATOM_DP_LM_HEAD_MAX_TOKENS overrides both.
+DP_LM_HEAD_DEFAULT_MAX_TOKENS = {"all2all": 64, "allgather": 12}
+
+
+def dp_lm_head_max_tokens(mode: str) -> int:
+    """The token bound of ``mode``'s DP-sharded decode head; 0 is unbounded.
+
+    ATOM_DP_LM_HEAD_MAX_TOKENS when set, else the mode's measured default.
+    "argmax" is never bounded: its sampler takes the sharded head's ids, which
+    the replicated path does not produce."""
+    if mode not in DP_LM_HEAD_DEFAULT_MAX_TOKENS:
+        return 0
+    bound = envs.ATOM_DP_LM_HEAD_MAX_TOKENS
+    return DP_LM_HEAD_DEFAULT_MAX_TOKENS[mode] if bound is None else bound
+
+
 class ParallelLMHead(VocabParallelEmbedding):
     # the model's logits are this head of its final rows, so a decode verify
     # may take its argmax ids instead (``verify_head``); a head whose logits
@@ -264,9 +285,17 @@ class ParallelLMHead(VocabParallelEmbedding):
             self.bias.weight_loader = self.weight_loader
         else:
             self.register_parameter("bias", None)
-        # Static, read on every forward (`_can_use_dp_sharded_head`).
+        self._init_dp_head()
+
+    def _init_dp_head(self) -> None:
+        """Resolve the DP-sharded head's static choice once: every forward reads
+        it (`_can_use_dp_sharded_head`), so no env is parsed per step."""
         self.dp_shards_vocab = not is_plugin_mode() and dp_shards_vocab(
             self.tp_size, self.num_embeddings
+        )
+        self.dp_head_mode = envs.ATOM_DP_LM_HEAD_MODE
+        self.dp_head_max_tokens = (
+            dp_lm_head_max_tokens(self.dp_head_mode) if self.dp_shards_vocab else 0
         )
 
     def forward(self, x: torch.Tensor):
@@ -286,7 +315,7 @@ class ParallelLMHead(VocabParallelEmbedding):
                     # Under Ulysses SP, x is this rank's token shard.
                     x = sp_gather_rows(x, last_indices)
             if self._can_use_dp_sharded_head(context):
-                return self._dp_sharded_logits(x, envs.ATOM_DP_LM_HEAD_MODE)
+                return self._dp_sharded_logits(x, self.dp_head_mode)
             if sp_is_enabled() and not self.num_embeddings % get_pcp_group().world_size:
                 return self._sp_sharded_logits(x)
         return self.gather_logits(self.local_logits(x))
@@ -484,8 +513,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         Every DP rank must reach the SAME verdict from globally-synced state, or
         the fixed-size collective in `_dp_sharded_logits` deadlocks. The exchange
         (all-gather, all2all or greedy ids) is ATOM_DP_LM_HEAD_MODE's there;
-        above ATOM_DP_LM_HEAD_MAX_TOKENS DP-agreed tokens per rank a logits
-        mode runs the replicated GEMM instead (`_tokens_above_dp_head_bound`).
+        above `dp_head_max_tokens` DP-agreed tokens per rank a logits mode runs
+        the replicated GEMM instead (`dp_lm_head_max_tokens`).
 
         `is_prefill` below is per-rank, which is safe only because
         `running_tokens_are_unified` is the DP-reduced form of the same
@@ -509,21 +538,10 @@ class ParallelLMHead(VocabParallelEmbedding):
             return False
         # `running_tokens` is DP-agreed here (unified + dp_metadata): it is the
         # gather height `_dp_sharded_logits` pads to, so every rank reaches the
-        # same verdict and none is left waiting in the collective.
-        return not self._tokens_above_dp_head_bound(context)
-
-    @staticmethod
-    def _tokens_above_dp_head_bound(context) -> bool:
-        """Whether ATOM_DP_LM_HEAD_MAX_TOKENS sends this unified decode to the
-        replicated GEMM: set (> 0), a logits mode (not "argmax"), and the
-        step's DP-agreed ``running_tokens`` (tokens per rank) above it.
-
-        Only DP-agreed state is read -- never this rank's own row count
-        (``x.shape[0]`` / ``scheduled_bs``), which differs between ranks."""
-        bound = envs.ATOM_DP_LM_HEAD_MAX_TOKENS
-        if bound <= 0 or envs.ATOM_DP_LM_HEAD_MODE == "argmax":
-            return False
-        return int(context.running_tokens) > bound
+        # same verdict and none is left waiting in the collective. Never this
+        # rank's own row count (`x.shape[0]` / `scheduled_bs`), which differs.
+        bound = self.dp_head_max_tokens
+        return not bound or int(context.running_tokens) <= bound
 
     def _dp_sharded_logits(self, x: torch.Tensor, mode: str) -> torch.Tensor:
         """This rank's own rows out of a DP-vocab-sharded lm_head.

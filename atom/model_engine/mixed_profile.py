@@ -62,6 +62,30 @@ def mixed_profile_shapes(
     ]
 
 
+def dp_decode_profile_shapes(decode_bs: int, width: int, head_max_tokens: int):
+    """DP-unified pure-decode probes: the maximum schedulable decode and, when
+    the DP-sharded head's token bound sends that one to the replicated head,
+    also the largest decode the sharded head still runs (its exchange buffers
+    grow with the tokens, so that is the sharded head's peak).
+
+    ``head_max_tokens`` is `ParallelLMHead.dp_head_max_tokens` (0: unbounded or
+    no sharded head)."""
+    if not decode_bs:
+        return []
+    shapes = [(0, decode_bs, width)]
+    at_bound = head_max_tokens // width
+    if 0 < at_bound < decode_bs:
+        shapes.append((0, at_bound, width))
+    return shapes
+
+
+def _dp_head_max_tokens(model) -> int:
+    """The largest DP-sharded head token bound in ``model`` (0: none)."""
+    return max(
+        (getattr(m, "dp_head_max_tokens", 0) for m in model.modules()), default=0
+    )
+
+
 def _profile_spec_tokens(runner):
     drafter = getattr(runner, "drafter", None)
     return 0 if drafter is None else drafter.mtp_k
@@ -174,14 +198,28 @@ def _prime_shapes(runner):
     if runner.config.parallel_config.data_parallel_size > 1:
         # Cover DP-unified pure decode at its maximum schedulable row count,
         # charging each request its complete scheduled draft span. This also
-        # profiles the DP-sharded head when its own eligibility checks pass
-        # (ATOM_DP_LM_HEAD_MAX_TOKENS included: above it, the replicated head).
+        # profiles the DP-sharded head when its own eligibility checks pass.
         decode_bs = max_schedulable_decode_bs(
             runner.config.max_num_seqs, runner.config.max_num_batched_tokens, width
         )
         if decode_bs:
             shapes.append((0, decode_bs, width))
     return shapes
+
+
+def _dp_head_bound_shapes(runner, width):
+    """DP-unified decode probes including the sharded head at its token bound.
+
+    Memory profiling only: when the maximum decode is above the DP-sharded
+    head's bound it runs the replicated head, so the largest decode the
+    sharded head still takes is probed too and its exchange buffers are
+    measured before KV sizing. Serving-cache priming does not replay it."""
+    if runner.config.parallel_config.data_parallel_size <= 1:
+        return []
+    decode_bs = max_schedulable_decode_bs(
+        runner.config.max_num_seqs, runner.config.max_num_batched_tokens, width
+    )
+    return dp_decode_profile_shapes(decode_bs, width, _dp_head_max_tokens(runner.model))
 
 
 def _profile_shapes(runner):
@@ -196,7 +234,16 @@ def _profile_shapes(runner):
     # Each shape runs once. Repeating mixed shapes between decode steps only
     # measures discarded allocation history; it adds no new workspace probe.
     decode = [(0, n, q) for _, n, q in intermediate if n]
-    return list(dict.fromkeys([*_prime_shapes(runner), *intermediate, *decode]))
+    return list(
+        dict.fromkeys(
+            [
+                *_prime_shapes(runner),
+                *intermediate,
+                *decode,
+                *_dp_head_bound_shapes(runner, width),
+            ]
+        )
+    )
 
 
 def _can_prime_mixed_cache(runner):
