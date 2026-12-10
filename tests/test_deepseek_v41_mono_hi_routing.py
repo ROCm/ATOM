@@ -26,14 +26,16 @@ def D():
     imported stays: an imported ``mono.dispatch`` holds its classes.)"""
     before = set(sys.modules)
     with pytest.MonkeyPatch.context() as mp:
-        for mod, cls in (
-            ("runner", "V41MonoDecodeRunner"),
-            ("draft_runner", "DraftMonoRunner"),
+        for mod, cls, plan in (
+            ("runner", "V41MonoDecodeRunner", "target_plan"),
+            ("draft_runner", "DraftMonoRunner", "draft_plan"),
         ):
             if f"atom.models.deepseek_v41.mono.{mod}" in sys.modules:
                 continue
             stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{mod}")
             setattr(stub, cls, object)
+            # the deployment's plan, made at install: its name stands for it
+            setattr(stub, plan, lambda *a, name=plan: name)
             mp.setitem(sys.modules, stub.__name__, stub)
         with atom_without_aiter() as load:
             yield load("atom.models.deepseek_v41.mono.hi_dispatch")
@@ -71,7 +73,8 @@ def _model(D, monkeypatch, hook, served=()):
     m = D.HiDecodeModel.__new__(D.HiDecodeModel)
     torch.nn.Module.__init__(m)
     made = []
-    m.model, m._dp_ranks, m._hi = (lambda ids, pos, inputs_embeds=None: "atom"), 0, hook
+    m.model, m._hi = (lambda ids, pos, inputs_embeds=None: "atom"), hook
+    m._plan = SimpleNamespace(max_rows=48, dp=1)
     m._mono = LazyRunner(lambda: _K12(made), "V4.1 mono decode")
     m._hi_forward = lambda ids, pos: "hi"
     md = SimpleNamespace(step=SimpleNamespace(), served_by_round=RoundService.NONE)
@@ -89,7 +92,9 @@ def _model(D, monkeypatch, hook, served=()):
         return m(ids, None, inputs_embeds=emb)
 
     monkeypatch.setattr(
-        D, "step_supported", lambda rows, embeds, dp: not embeds and rows <= 48
+        D,
+        "step_supported",
+        lambda rows, plan, embeds: not embeds and rows <= plan.max_rows,
     )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     return routed, made

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Step 1b triage: derive which rule families apply, and collect their evidence.
 
 Replaces Step 3's self-applied prose checklist. Emits only the matching rules so
@@ -1227,6 +1230,28 @@ TEST_PATH = re.compile(r"(^|/)(tests?|op_tests)/|(^|/)test_|_test\.(py|cpp|cu)$"
 BIG_FILES, BIG_ADDED = 11, 500
 
 
+PROCESS_ENV_MODULE = "atom/process_env.py"
+# Out of J1's scope: plugin code runs inside a host engine's process (vLLM, SGLang), whose
+# environment ATOM does not own; tests/test_process_env_rule.py does not scan it either.
+PLUGIN_PREFIX = "atom/plugin/"
+# Every way of writing os.environ (or the C environment under it) by its `os.` spelling;
+# a write through an alias is left to the tree's own CPU test, tests/test_process_env_rule.py.
+# The subscript cannot span a `]` past one nested level, so `cache[os.environ["K"]] = v` and
+# `f(os.environ["A"], x[0]=1)` read os.environ rather than write it; any augmented operator.
+PROCESS_ENV_WRITE = re.compile(
+    r"\bos\.environ\s*\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]\s*[+\-*/%|&^]?=(?!=)"
+    r"|\bos\.environ\s*\|="
+    r"|\bos\.environ\.(?:setdefault|update|pop|popitem|clear)\("
+    r"|\bdel\s+os\.environ\b"
+    r"|\bos\.(?:putenv|unsetenv)\(")
+
+
+def process_env_writes(lines):
+    """The lines that write the process environment, comments excluded."""
+    return [l for l in lines
+            if not is_comment_line(l) and PROCESS_ENV_WRITE.search(strip_trailing_comment(l))]
+
+
 def coverage_line(files):
     """One line for the card: whether a single pass can cover this diff."""
     # Both counts exclude tests, for the same reason and so they cannot disagree: a diff
@@ -1442,6 +1467,18 @@ def derive(files, title="", raw_diff=""):
     if any(p in STATEFUL_CACHE_PATHS for p in paths):
         hit("stateful-prefix-cache", "I1")
 
+    # process-env-write -- J1, the iron rule (user, 2026-12-01): product code under atom/
+    # must not leave the process environment changed. Anchored on hi_contract.py's check(),
+    # whose unrestored os.environ.setdefault("FLYDSL_GPU_ARCH", ...) leaked into the M3 mono
+    # tests that ran after it in one process; 34 failed once pytest-xdist split them apart.
+    # atom/process_env.py is exempt: scoped_env(), the entrypoint setups and the one named
+    # exception, the forms the rule allows, are the only writes that belong there. atom/plugin/ is out of
+    # scope: it runs inside a host engine's process, which ATOM does not own.
+    if any(process_env_writes(f["add"]) for p, f in files.items()
+           if p.startswith("atom/") and p != PROCESS_ENV_MODULE
+           and not p.startswith(PLUGIN_PREFIX)):
+        hit("process-env-write", "J1")
+
     # P1-P5 -- ATOM's own directory contract (rules.md section P), not a correctness defect
     # family: a misplaced file doesn't compute a wrong answer, it violates how ATOM is meant
     # to be built. Each trigger below is scoped to the directory/path shape its own ATOM
@@ -1572,7 +1609,7 @@ UNREACHABLE_BY_DESIGN = {rid: _P1_FAMILY_AXIS for rid in (
 )}
 
 ALL_RULES = ("A1 A2 A3 A4 A5 B1 B2 B5 B6 B7 C1 C2 D1 D4 D10 D11 E1 E2 E3 E4 F2 G1 G1b G2 H1 H2 "
-             "I1 HK1 HK2 HK4 HK5 STEP4 T1 T3 T6 T8 N1 N2 N3 N4 N5 N6")
+             "I1 J1 HK1 HK2 HK4 HK5 STEP4 T1 T3 T6 T8 N1 N2 N3 N4 N5 N6")
 
 GUARD_NOISE = frozenset("""not is None True False and or in if else self len int float
 str bool tuple list dict set all any isinstance type return raise sizeof static_assert

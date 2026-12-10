@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Shared surface for the DSpark block drafters.
 
@@ -43,6 +44,7 @@ from atom.utils import envs
 
 if TYPE_CHECKING:
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+    from atom.quant_spec import LayerQuantConfig
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,66 @@ class VocabShard(NamedTuple):
     start: int
     group: Any
     use_custom: bool
+
+
+class ConcatRows(NamedTuple):
+    """Several linears' weights stacked along the output rows: one GEMM over
+    ``weight`` gives every linear's output, ``width`` columns each."""
+
+    weight: torch.Tensor  # carries the shards' `is_shuffled` layout flag
+    weight_scale: torch.Tensor
+    group_rows: int  # the native A8 weight's source block rows
+    width: int
+
+
+def concat_row_shards(shards) -> ConcatRows | None:
+    """``shards`` (linears, or row views of them: `LinearBase.make_row_view`,
+    `shard_view`) concatenated into one native A8 weight, or None where one
+    GEMM cannot stand in for them: their layouts differ (source block rows,
+    input or output width, preshuffled or not; a (16, 16)-preshuffled weight
+    permutes only within 16-row groups, so shards sharing that layout
+    concatenate in it), one is not native A8 or is dequantized to bf16, or one
+    has a bias. A DSpark draft's context K/V over several layers is one such
+    GEMM (DeepSeek-V4.1, MiniMax-M3.1)."""
+    layouts = {
+        (
+            s.native_a8_group_rows,
+            s.input_size,
+            s.output_size,
+            getattr(s.weight, "is_shuffled", False),
+        )
+        for s in shards
+    }
+    (group_rows, _, width, preshuffled), *others = layouts
+    if (
+        others
+        or group_rows is None
+        or any(s.runs_bf16 for s in shards)
+        or any(s.bias is not None for s in shards)
+    ):
+        return None
+    weight = torch.cat([s.weight for s in shards])
+    # the concatenation is a new tensor in the shards' layout: it carries their
+    # layout flag, as every loaded weight does
+    weight.is_shuffled = preshuffled
+    return ConcatRows(
+        weight, torch.cat([s.weight_scale for s in shards]), group_rows, width
+    )
+
+
+def mxfp8_input_config(lin) -> "LayerQuantConfig | None":
+    """``lin``'s quant config where it takes an MXFP8 input (a native 1x32 FP8
+    weight run as such, not dequantized to bf16): a draft builds the norm in
+    front of it with this, so the norm writes that input (`GemmaRMSNorm`'s
+    per_1x32 FP8 mode) instead of bf16 + a quantize pass. Else None. Fixed
+    when ``lin`` is built."""
+    if (
+        lin.native_a8_group_rows == 1
+        and not lin.runs_bf16
+        and lin.params_dtype == torch.float8_e4m3fn
+    ):
+        return lin.layer_quant_config
+    return None
 
 
 def linear_out(output):
@@ -435,16 +497,13 @@ class AllocationCap:
         # nothing to wait for.
         self._alloc_copied = torch.cuda.Event()
 
-    def apply(
+    def upload(
         self,
         allocated_pages,  # [>= scheduled_bs] host, pages each request holds
         scheduled_bs: int,
-        block_positions: torch.Tensor,  # [running_bs, T]
-        slots: torch.Tensor,  # [running_bs, T] the block's KV write slots
-        unit: int,  # tokens one allocated page id spans
+        running_bs: int,
     ) -> torch.Tensor:
-        """Mask ``slots`` past each row's allocation; return it in tokens."""
-        running_bs = block_positions.shape[0]
+        """Each row's allocation in pages, on the device (1 on pad rows)."""
         # The host can run a step ahead of the device: the previous copy must
         # have read the pinned buffer before it is rewritten.
         self._alloc_copied.synchronize()
@@ -458,15 +517,46 @@ class AllocationCap:
         alloc = self._alloc[:running_bs]
         alloc.copy_(self._alloc_host[:running_bs], non_blocking=True)
         self._alloc_copied.record()
+        return alloc
+
+    def apply(
+        self,
+        allocated_pages,  # [>= scheduled_bs] host, pages each request holds
+        scheduled_bs: int,
+        block_positions: torch.Tensor,  # [running_bs, T]
+        slots: torch.Tensor,  # [running_bs, T] the block's KV write slots
+        unit: int,  # tokens one allocated page id spans
+    ) -> torch.Tensor:
+        """Mask ``slots`` past each row's allocation; return it in tokens."""
+        running_bs = block_positions.shape[0]
+        alloc = self.upload(allocated_pages, scheduled_bs, running_bs)
         alloc.mul_(unit)
         slots.masked_fill_(block_positions >= alloc.view(running_bs, 1), -1)
         return alloc
 
 
+def _pre_norm(norm: nn.Module, x: torch.Tensor, residual: torch.Tensor | None):
+    """``norm(x [+ residual])`` as ``(the next linear's input, its scale or
+    None, the residual)``. A norm with ``use_fused_quant`` writes the next
+    linear's quantized input, ``(q, scale, bf16 or None[, residual])``
+    (`GemmaRMSNorm._forward_fused_fp8`)."""
+    if residual is None:
+        out, residual = norm(x), x
+    else:
+        out = norm(x, residual)
+        if not norm.use_fused_quant:
+            out, residual = out
+    if not norm.use_fused_quant:
+        return out, None, residual
+    return out[0], out[1], out[-1] if len(out) == 4 else residual
+
+
 class DSparkGQADecoderLayer(nn.Module):
     """The forward of a standalone GQA draft layer: pre-norm attention, then a
     pre-norm MLP. A subclass builds ``self_attn``, ``mlp``, ``input_layernorm``
-    and ``post_attention_layernorm``."""
+    and ``post_attention_layernorm``; a norm built with the next linear's quant
+    config (``use_fused_quant``) hands that linear its quantized input, which
+    ``self_attn`` and ``mlp`` then take with ``x_scale``."""
 
     def forward(
         self,
@@ -475,14 +565,17 @@ class DSparkGQADecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Residual add fused into the norm, as in Qwen3DecoderLayer.
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(positions, hidden_states)
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        return self.mlp(hidden_states), residual
+        x, x_scale, residual = _pre_norm(self.input_layernorm, hidden_states, residual)
+        hidden_states = (
+            self.self_attn(positions, x)
+            if x_scale is None
+            else self.self_attn(positions, x, x_scale=x_scale)
+        )
+        x, x_scale, residual = _pre_norm(
+            self.post_attention_layernorm, hidden_states, residual
+        )
+        out = self.mlp(x) if x_scale is None else self.mlp(x, x_scale=x_scale)
+        return out, residual
 
     def write_context_kv(
         self,
@@ -502,7 +595,9 @@ class DSparkDraftModel(nn.Module):
     supports_block_graph = True
     # Whether the block attends through MLA decode, whose persistent metadata
     # the proposer plans. A draft that attends its block another way (MiniMax-
-    # M3.1's per-row MHA decode) builds what it reads in `prepare_paged_block`.
+    # M3.1's per-row MHA decode) builds what it reads itself: in
+    # `build_block_metadata` where `fused_block_metadata_ok()`, else in
+    # `prepare_paged_block`.
     block_attention_is_mla = True
     # A pool of the draft's own, outside the target's DCP group. None is the
     # generic pool, inside the group.
@@ -586,9 +681,10 @@ class DSparkDraftModel(nn.Module):
 
         Where those rows land -- a private rolling window, a paged pool -- is
         the layer's business, not this method's. A paged layer writes at
-        ``slot_mapping`` (see :meth:`DSparkProposer.compute_draft_kv` for which
-        slots); a window layer ignores it and reads ``cu_seqlens_q`` off the
-        live forward context.
+        ``slot_mapping`` and ``positions`` (see
+        :meth:`DSparkProposer.compute_draft_kv` for which slots); a window
+        draft (DeepSeek-V4.1's) ignores both and addresses the rows by the
+        live forward context's step, positions included.
 
         That makes the call site load-bearing: this must run while
         ``attn_metadata`` still describes the TARGET forward that produced
@@ -700,16 +796,47 @@ class DSparkDraftModel(nn.Module):
         (dflash.py's standalone ``spec_generate`` demo slices
         ``[:, -block_size+1:]`` instead; no production implementation does.)
         """
-        bs = input_ids.shape[0]
-        draft_ids = input_ids.new_full((bs, num_draft), self.noise_token_id)
-        draft_ids[:, 0] = input_ids
-        hidden = self.embed_tokens(draft_ids.view(-1))
+        hidden = self.embed_block(input_ids, num_draft)
         positions = self.rope_positions(positions)
         residual = None
         for layer in self.layers:
             hidden, residual = layer(positions, hidden, residual)
         hidden, _ = self.final_norm(hidden, residual)
         return hidden
+
+    def fused_block_metadata_ok(self) -> bool:
+        """Whether ``build_block_metadata`` serves this draft's block. A draft
+        that returns True must provide it (see ``build_block_metadata``)."""
+        return False
+
+    def build_block_metadata(
+        self,
+        attn_metadata,
+        block_tables: torch.Tensor,  # [running_bs, W] page ids
+        anchor_positions: torch.Tensor,  # [running_bs] int64 out
+        block_positions: torch.Tensor,  # [running_bs, T] int64 out
+        slots: torch.Tensor,  # [running_bs, T] int64 out
+        ctx_lens: torch.Tensor,  # [running_bs] int32 out
+        allocated_pages,  # [>= scheduled_bs] host, or a device int32 tensor
+        scheduled_bs: int,
+        entry_tokens: int,
+        pad_ctx_len: int,
+        stage,  # (next_token_ids, positions, rows, ids_out): the anchors to stage
+    ) -> None:
+        """The block's whole paged metadata, anchors staged, in place of the
+        proposer's generic build and ``prepare_paged_block``; called by
+        `DSparkProposer._build_paged_block_metadata` only where
+        ``fused_block_metadata_ok()`` (MiniMax-M3.1:
+        `MiniMaxM3DSpark.build_block_metadata`)."""
+        raise NotImplementedError(type(self).__name__)
+
+    def embed_block(self, input_ids: torch.Tensor, num_draft: int) -> torch.Tensor:
+        """The default ``block_backbone``'s embedded block: ``[anchor, MASK,
+        ...]`` of width ``num_draft`` per request, ``[B*T, hidden]``."""
+        bs = input_ids.shape[0]
+        draft_ids = input_ids.new_full((bs, num_draft), self.noise_token_id)
+        draft_ids[:, 0] = input_ids
+        return self.embed_tokens(draft_ids.view(-1))
 
     def rope_positions(self, positions: torch.Tensor) -> torch.Tensor:
         """The positions the default ``block_backbone``'s layers rope at: the

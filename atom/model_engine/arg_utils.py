@@ -4,6 +4,7 @@
 import argparse
 import json
 import logging
+import os
 from dataclasses import dataclass, fields
 
 from atom import LLMEngine
@@ -44,6 +45,22 @@ _KV_OFFLOAD_MODES = {
 }
 
 
+def _expand_env_strings(value):
+    """Expand ``$VAR`` / ``${VAR}`` inside the string values of parsed JSON.
+
+    Expansion runs after parsing, so a variable's value is taken verbatim: quotes or
+    backslashes in it can neither break the JSON nor turn into escapes. Keys and
+    non-string values are left alone; unset variables stay literal.
+    """
+    if isinstance(value, str):
+        return os.path.expandvars(value)
+    if isinstance(value, dict):
+        return {k: _expand_env_strings(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_expand_env_strings(v) for v in value]
+    return value
+
+
 def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
     """The offload connector ATOM_KV_OFFLOAD selects, or None when it is off.
 
@@ -51,6 +68,12 @@ def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
     ``lmcache server`` one, and ``mooncake_store`` a Mooncake Store reached
     without LMCache. ATOM_KV_OFFLOAD_EXTRA_CONFIG, a JSON object, becomes the
     connector's ``kv_connector_extra_config``, which every backend reads.
+
+    ``$VAR`` / ``${VAR}`` references in its string values are expanded from
+    the environment after parsing (taken verbatim, so quotes or backslashes in a
+    value cannot break the JSON), so a multi-node launcher can point every worker at one
+    shared Mooncake master, e.g. ``"mooncake_store.master":
+    "${HEAD_NODE_IP}:26051"``. Unset variables are left as written.
     """
     mode = mode.strip().lower()
     if mode in ("", "0", "off", "none"):
@@ -65,7 +88,7 @@ def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
         )
     offload = {"kv_connector": _KV_OFFLOAD_MODES[mode], "kv_role": "offload"}
     if extra_config.strip():
-        extra = json.loads(extra_config)
+        extra = _expand_env_strings(json.loads(extra_config))
         if not isinstance(extra, dict):
             raise TypeError("ATOM_KV_OFFLOAD_EXTRA_CONFIG must be a JSON object")
         offload["kv_connector_extra_config"] = extra
@@ -175,6 +198,7 @@ class EngineArgs:
     torch_profiler_dir: str | None = None
     enable_dp_attention: bool = False
     dp_load_balance: str = DP_LB_DEFAULT
+    dp_share_cache_lockstep: bool = False
     enable_tbo: str | None = None
     all2all_backend: str | None = None
     moe_backend: str = "standard"
@@ -362,8 +386,9 @@ class EngineArgs:
             default="bf16",
             help="KV cache type. Default is 'bf16'. 'fp4' is MiniMax-M3.1's MXFP4 K/V "
             "or DeepSeek-V4.1's own FP4 KV; 'nvfp4' is MiniMax-M3.1's NVFP4 K/V "
-            "(needs --index-cache-dtype nvfp4); other models refuse them. M3's "
-            "conditions are in the configuration guide.",
+            "(needs --index-cache-dtype nvfp4) or DeepSeek-V3/R1's NVFP4 MLA "
+            "pages; other models refuse them. The conditions are in the "
+            "configuration guide.",
         )
         parser.add_argument(
             "--index-cache-dtype",
@@ -461,10 +486,14 @@ class EngineArgs:
             "the lowest combined in-flight token load (prompt tokens + "
             "per-request token-equivalent, tunable via ATOM_DP_LB_REQ_EQUIV). "
             "'share_cache': with an offload tier every rank shares "
-            "(mooncake_store, lmcache_mp), route to the rank with the least "
-            "prefill left as the ranks report it, charging a request only what "
-            "it will compute (prompt minus the prefix any rank already put in "
-            "the tier); needs --enable_prefix_caching and "
+            "(mooncake_store, lmcache_mp) or a pool the ranks share "
+            "(umbp_pool), route by what the request will compute on each rank "
+            "(prompt minus the prefix any rank already put in the tier): the "
+            "least reported prefill backlog plus that work plus "
+            "ATOM_DP_LB_REQ_EQUIV per in-flight request "
+            "(--dp-share-cache-lockstep switches a Mooncake Store deployment "
+            "to the lockstep rule). Needs "
+            "--enable_prefix_caching and "
             "ATOM_FRONTEND_PREFIX_HASH=1, excludes ATOM_DP_SESSION_AFFINITY. "
             "'prefix_spread': keep a request on the rank holding its prompt's "
             "prefix unless that rank has a prefill backlog and another is "
@@ -472,6 +501,20 @@ class EngineArgs:
             "loads its prefix from the offload tier. Needs prefix caching; "
             "excludes ATOM_DP_SESSION_AFFINITY. "
             "Has no effect when data_parallel_size == 1.",
+        )
+        parser.add_argument(
+            "--dp-share-cache-lockstep",
+            action="store_true",
+            help="With --dp-load-balance share_cache, when the ranks load from "
+            "a Mooncake Store (kv_role offload or kv_both, alone or inside "
+            "multi) on an aggregated (non-P/D) engine, pick the rank where the "
+            "request adds the least lockstep step time instead of the backlog "
+            "rule: the rise of the busiest rank's reported prefill backlog by "
+            "its work, the rise of the widest rank's in-flight requests, and "
+            "its own wait (tier load and the prefill queued on that rank). Its "
+            "costs were fitted on DeepSeek-V4.1-Flash DEP8 with a Mooncake "
+            "Store; other models and tiers are unvalidated, and other tiers "
+            "and P/D engines keep the backlog rule. Off by default.",
         )
         parser.add_argument(
             "--enable-tbo",
@@ -501,7 +544,7 @@ class EngineArgs:
             choices=["standard", "mega"],
             help="MoE implementation. 'standard' uses the existing "
             "prepare/GEMM/finalize path; 'mega' uses fused FlyDSL MegaMoE, "
-            "or AITER MegaMoeTP under --sequence-parallel-size.",
+            "or AITER MegaMoeTP under --sequence-parallel-size and on pure TP.",
         )
         parser.add_argument(
             "--method",
@@ -802,7 +845,11 @@ class EngineArgs:
             "'adaptive' fires once the held requests' accumulated cost reaches "
             "the fixed prefill cost times the decode batch, fitted from measured "
             "step times; on DP=1, PP=1 it enables the delayer as a positive "
-            "interval does.",
+            "interval does. With a positive interval or 'adaptive', "
+            "ATOM_PREFILL_INITIAL_RAMP=1 (off by default) releases prefill while "
+            "every rank fills a chunk with fresh requests into free seq slots, "
+            "until a rank cannot or KV reaches the high watermark, and re-arms "
+            "once the group has no decode.",
         )
         parser.add_argument(
             "--mark-trace",
@@ -953,9 +1000,13 @@ class EngineArgs:
                 "aggregation used by the EPLB balancedness gate.\n"
                 '  - "p2p_batch_chunk_size": int, P2P batch chunk size used '
                 "while migrating expert weights.\n"
-                '  - "placement_policy": "naive"|"biased", how to spend the '
-                "redundant budget: 'naive' (spread) or 'biased' (fully "
-                "replicate top-K hottest experts to all GPUs).\n"
+                '  - "placement_policy": "naive"|"biased"|"swap", how to '
+                "place experts: 'naive' (spread the redundant budget), "
+                "'biased' (fully replicate top-K hottest experts to all "
+                "GPUs) or 'swap' (no redundant experts, one node, "
+                "dp_size == ep_size; swaps experts across ranks on prefill and "
+                "decode load since the start, frozen for good once none "
+                "gains).\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""
