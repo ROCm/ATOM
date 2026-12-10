@@ -713,9 +713,13 @@ def test_dsv41_override_matches_stage2_callback_contract():
         node
         for node in ast.walk(method)
         if isinstance(node, ast.Call)
-        and getattr(node.func, "attr", None) == "forward_maybe_comm_fused"
+        and getattr(node.func, "attr", None) == "routed_expert_forward"
     )
-    assert [keyword.arg for keyword in call.keywords] == callbacks
+    assert [keyword.arg for keyword in call.keywords] == [
+        "shared_partial",
+        "router_logits",
+        *callbacks,
+    ]
 
 
 @pytest.mark.parametrize("join_shared", [False, True])
@@ -803,6 +807,41 @@ def test_dsv4_dual_stream_hands_the_shared_output_to_the_combine(
         routed, None, prefix="model.layers.3.mlp.combine_outputs"
     )
     routed_stream.wait_stream.assert_not_called()
+
+
+def test_dsv2_dual_stream_captures_the_routed_chain_before_the_shared_fork(
+    monkeypatch, atom_modules
+):
+    """V2 issues the routed chain on the launch stream, then forks the shared
+    expert to the side stream, so under graph replay the routed chain keeps the
+    launch stream."""
+    v2 = atom_modules.deepseek_v2
+    moe = object.__new__(v2.DeepseekV2MoE)
+    torch.nn.Module.__init__(moe)
+    hidden_states = torch.randn(4, 8)
+    routed, shared, combined = (torch.randn(4, 8) for _ in range(3))
+    current, alt = MagicMock(name="current"), MagicMock(name="alt")
+    monkeypatch.setattr(v2.torch.cuda, "current_stream", lambda *a: current)
+    monkeypatch.setattr(
+        v2.torch.cuda, "stream", lambda _s: contextmanager(lambda: (yield))()
+    )
+    order = []
+    moe.alt_stream = alt
+    moe.routed_expert_forward = MagicMock(
+        side_effect=lambda _x: order.append("routed") or routed
+    )
+    moe.shared_experts = MagicMock(
+        side_effect=lambda _x: order.append("shared") or shared
+    )
+    moe.combine_outputs = MagicMock(return_value=combined)
+
+    result = v2.DeepseekV2MoE.dual_stream_moe_forward(moe, hidden_states)
+
+    assert order == ["routed", "shared"]
+    alt.wait_stream.assert_called_once_with(current)
+    current.wait_stream.assert_called_once_with(alt)
+    moe.combine_outputs.assert_called_once_with(routed, shared, hidden_states)
+    assert result.shape == hidden_states.shape
 
 
 def test_dsv4_single_stream_hands_the_shared_output_to_the_combine(

@@ -1271,12 +1271,14 @@ class DeepseekV2MoE(nn.Module):
 
         alt_stream.wait_stream(current_stream)
 
-        with torch.cuda.stream(alt_stream):
-            # final_hidden_states = self.routed_expert_forward(hidden_states)
-            shared_output = self.shared_experts(hidden_states)
-
+        # The routed chain is issued on the current stream BEFORE the shared
+        # expert is forked to `alt_stream`: under graph replay the fork's
+        # first-captured branch keeps the launch stream, so routed-first keeps
+        # the critical chain there. Same kernels; only the capture order.
         final_hidden_states = self.routed_expert_forward(hidden_states)
-        # shared_output = self.shared_experts(hidden_states)
+
+        with torch.cuda.stream(alt_stream):
+            shared_output = self.shared_experts(hidden_states)
 
         current_stream.wait_stream(alt_stream)
 

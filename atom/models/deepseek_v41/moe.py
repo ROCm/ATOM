@@ -157,12 +157,10 @@ class MoE(V4MoE):
         stage2_stream: torch.cuda.Stream | None = None,
         shared_ready: torch.cuda.Event | None = None,
     ) -> tuple[torch.Tensor, bool]:
-        if router_logits is None:
-            router_logits = self.router_logits(x)
-        routed, is_complete = self.experts.forward_maybe_comm_fused(
+        routed, is_complete = super().routed_expert_forward(
             x,
-            router_logits,
-            shared_partial,
+            shared_partial=shared_partial,
+            router_logits=router_logits,
             before_stage2_for_rows=before_stage2_for_rows,
             before_shared_add=before_shared_add,
             stage2_stream=stage2_stream,

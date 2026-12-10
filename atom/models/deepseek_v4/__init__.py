@@ -3440,10 +3440,11 @@ class MoE(nn.Module):
         x: torch.Tensor,  # [num_tokens, dim]
     ) -> torch.Tensor:  # [num_tokens, dim]
         """Run shared_experts on `alt_stream` in parallel with routed_experts
-        on the current stream. Mirrors V2's pattern. Both reads of `x` are
-        independent; main stream waits on alt_stream's completion before
-        combining, unless the routed combine adds the shared output itself
-        (`FusedMoE.combine_accepts_shared`): then only the combine waits for it.
+        on the current stream, the routed chain captured first (as in V2 and
+        Kimi-K3). Both reads of `x` are independent; main stream waits on
+        alt_stream's completion before combining, unless the routed combine adds
+        the shared output itself (`FusedMoE.combine_accepts_shared`): then only
+        the combine waits for it.
         """
         routed_stream = torch.cuda.current_stream(x.device)
         self.alt_stream.wait_stream(routed_stream)
