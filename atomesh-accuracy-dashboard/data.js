@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796837731804,
+  "lastUpdate": 1796899295231,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -6610,6 +6610,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8961,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48352678771 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1622 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "wanzhenchn@gmail.com",
+            "name": "wanzhenchn",
+            "username": "wanzhenchn"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2a1a6035f0a96fd9af02efe44df076a0b193cca2",
+          "message": "feat(mesh): UMBP share groups 1/2 — ATOM reports each rank's shared pool and the blocks it copies in (#3946)\n\n## Motivation\n\n- With the `umbp_pool` connector, the DP ranks whose KV pools are in one\nshare group of a UMBP server copy a prefix they miss from each other's\nHBM before they compute it.\n- Nothing outside the engine can see that. `/kv_event_sources` says\nnothing about the pool a rank's blocks live in, so a consumer of the KV\nevents cannot tell which ranks can copy from which.\n- A block a rank copies in from its share group also produces no KV\nevent: only blocks it computes, or receives over a P/D transfer, are\nreported. A consumer therefore under-counts what the rank holds, and it\ncannot place the blocks the rank computes after a copied prefix, because\ntheir parent block was never reported stored.\n- The ATOMesh router routes by these events (`--kv-events`), so on a\n`umbp_pool` deployment its picture of each rank is wrong in exactly the\ncase the pool exists for.\n\n## Change\n\nATOM:\n- `/kv_event_sources` carries `kv_pool` for the ranks of a server on\n`umbp_pool`: `backend`, `address`, `group`, `transport`, `share_ratio`\nand `fetch`.\n- With the `ipc` transport, ranks on one node that report one `address`\nand `group` are a share group. With `fabric`, a share group spans the\ntrays whose L1 services peer: its ranks report one `group`, and each\ntray its own `address`.\n- A rank reports the blocks a background copy from its share group\nindexed as `BlockStored`, one event for each run of blocks, through the\nexisting `record_remote_store`. The scheduler polls\n`BlockManager.poll_shared_fetches` in place of the pool's\n`poll_fetches`, which is where those events are made.\n\nATOMesh:\n- `KvEventSource.kv_pool` (`KvPoolReport`) parses the report as ATOM\nsends it. Where the report leaves a field out, `transport` is `ipc`,\n`share_ratio` is 1 and `fetch` is on.\n- Nothing routes by it in this PR: #3620 follows the share groups and\ncounts what a rank will copy in.\n\n## Benefit\n\n- A consumer of the KV events sees every block a rank holds, whether the\nrank computed it, received it or copied it in, and can chain the blocks\ncomputed after a copied prefix.\n- It also learns which ranks share a pool, with what share of their\nblocks, and whether a rank copies in or only serves the others. This is\nwhat #3620 routes by.\n- No routing behaviour changes here, and an engine without `umbp_pool`\nreports as before. The report is built once per `/kv_event_sources`\ncall, and a copy adds one event per run of blocks it lands, so the\nserving path pays nothing per step.\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T17:07:12+08:00",
+          "tree_id": "345208cc6e2af5fa522518d490551eed4354ab6a",
+          "url": "https://github.com/ROCm/ATOM/commit/2a1a6035f0a96fd9af02efe44df076a0b193cca2"
+        },
+        "date": 1796899294418,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9477,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48511272631 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9454 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8901,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48511272631 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1547 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8969,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48511272631 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1433 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
