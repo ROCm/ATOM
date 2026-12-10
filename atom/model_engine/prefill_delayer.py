@@ -36,12 +36,13 @@ waiting work whose head cannot be admitted, which no wait changes; it runs a
 dummy prefill beside its peers and adds no pending tokens), except when a
 must-fire bound forces release regardless, the group's work stops changing
 (stall), or the cost gate measures that waiting longer no longer pays
-off. Pending-token probes are capped per rank, so a flat pending sum alone is
-not "no more work": the stall count also restarts when a rank becomes (or stops
-being) prefillable or a request arrives anywhere in the group. Nor does stall
-release an unaligned group while every rank without prefill will finish a
-decode, and so free a slot for its next request, within the TTFT bound: under a
-closed loop that rank aligns then, however quiet the group is meanwhile.
+off. The stall count restarts when queued prefill grows, the number of
+prefillable ranks changes, or a request arrives anywhere in the group.
+A decode completion can free capacity for already queued tokens and raise
+the fill estimate while queued work stays flat. The stall bound allows an
+unaligned group to keep waiting if every rank without prefill will finish a
+decode within the TTFT bound. Under a closed loop that completion frees a
+slot for the next request on the rank.
 
 Decision (evaluated every tick, on every rank, in lockstep)
 -----------------------------------------------------------
@@ -54,8 +55,11 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   n_unreachable   = #ranks with neither, whose next decode completion (the
                     slot a new request would fill) lies past the hold's TTFT
                     bound, or that run no decode
-  G_pending       = total pending prefill tokens across prefillable ranks
-                    (fresh + partial remaining, each capped at the budget)
+  G_pending       = sum of pending prefill estimates on prefillable ranks,
+                    each capped at this tick's prefill budget
+  G_queued_prefill = sum of fresh and remaining partial tokens on prefillable
+                    ranks, capped per rank at max_num_batched_tokens before
+                    decode reservations (defaults to pending_tokens per rank)
   G_running_dec   = total decode seqs across ranks
   G_arrived       = requests added across ranks since the previous tick
   any_kv_high     = any prefillable rank at/above the KV watermark
@@ -87,7 +91,8 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   if adaptive:                                    rent-or-buy FIRE / HOLD
   if any_partial and hold_ticks >= partial_max_ticks: FIRE  # partial holds KV — tight bound
   # -- adaptive give-up: the group's work stopped changing --
-  if G_pending > prev_G_pending or n_prefillable != prev_n_prefillable
+  if G_queued_prefill > prev_G_queued_prefill
+     or n_prefillable != prev_n_prefillable
      or G_arrived > 0:                            stall = 0
   else:                                           stall += 1
   # -- alignment gate: hold while some rank lacks prefill and could take
@@ -161,7 +166,7 @@ _DEBUG = os.environ.get("ATOM_PREFILL_DELAYER_DEBUG", "0").lower() in ("1", "tru
 _STEP_EMA_WEIGHT = 0.2
 # The reduce buffer: these fixed slots, each rank's prefill cost, then the cost
 # gate's `_Gate` (`PrefillDelayer.__init__`).
-_FIXED_SLOTS = 14
+_FIXED_SLOTS = 15
 # Waiting requests on the arming tick that pick the busy decode interval.
 _BUSY_QUEUE = 2
 
@@ -509,8 +514,8 @@ class PrefillDelayer:
         "_prefill_executed_since_last_decision",
         "_prefill_only_since_last_decision",
         "_prefill_ps_per_cost",
-        "_prev_pending",
         "_prev_prefillable",
+        "_prev_queued_prefill",
         "_prev_running_dec",
         "_queued_requests",
         # buffer / episode state
@@ -677,6 +682,8 @@ class PrefillDelayer:
         #                                when mixed batching reserves decode rows)
         #   slot 13 = full-chunk flag   (SUM → n_full; written only with
         #                                prefill_ramp: `_ramp_full_chunk`)
+        #   slot 14 = queued prefill tokens before decode reservation (SUM over
+        #             prefillable ranks; tracks work growth for the stall bound)
         # With exchange_prefill_costs (DP prefill cost balancing), dp_size more:
         #   slot `_FIXED_SLOTS` + r = rank r's prefill chunk cost (one-hot, SUM
         #                → every rank's cost), read back as rank_prefill_costs
@@ -752,7 +759,7 @@ class PrefillDelayer:
         # identically on every rank (deterministic).
         self._hold_ticks = 0
         self._stall_count = 0
-        self._prev_pending = -1
+        self._prev_queued_prefill = -1
         self._prev_prefillable = -1
         # First call fires immediately to seed the initial decode batch build-up
         # (mirrors SGL PR #19836's skip_first).
@@ -886,6 +893,7 @@ class PrefillDelayer:
         queued_requests: int = 0,
         *,
         prefill_budget: int,
+        queued_prefill_tokens: int | None = None,
     ) -> PrefillDecision:
         """Whether this rank may admit new prefills this tick (FIRE), and how
         many ranks have prefill to admit.
@@ -904,6 +912,10 @@ class PrefillDelayer:
                 partials — already capped at ``prefill_budget`` by the
                 caller. The local scheduler bounds its scan and uses chunk
                 limits, so this signal can omit work beyond that scan.
+            queued_prefill_tokens: outstanding prefill work before reserving
+                decode rows, capped at the configured per-rank batch limit.
+                Used to detect growth while waiting. Defaults to pending_tokens
+                for callers that supply only an admission estimate.
             running_decode_batch: decode seqs running on this rank (NOT counting
                 mid-chunked-prefill seqs). If no rank has decode, holding wastes
                 GPU → fire.
@@ -1005,6 +1017,9 @@ class PrefillDelayer:
                 prefillable, running_decode_batch, free_slots, probe, prefill_budget
             )
             self._reduce_np[13] = 1 if full else 0
+        if queued_prefill_tokens is None:
+            queued_prefill_tokens = pending_tokens
+        self._reduce_np[14] = int(queued_prefill_tokens) if prefillable else 0
         if self._cost_slots:
             self._reduce_np[_FIXED_SLOTS : self._gate_at] = 0
             self._reduce_np[_FIXED_SLOTS + self._rank] = int(prefill_cost)
@@ -1113,6 +1128,7 @@ class PrefillDelayer:
             prefill_only_n,
             g_prefill_budget,
             n_full,
+            g_queued_prefill,
         ) = reduced[:_FIXED_SLOTS]
         if self._cost_gate:
             self._time_step(step_s, prefill_ran_n > 0)
@@ -1175,7 +1191,7 @@ class PrefillDelayer:
             if n_prefillable > 0 and g_running_dec > 0:
                 # Not a coalescer tick, so the stall count does not advance,
                 # but work that arrives in the window still restarts it.
-                if self._work_changed(g_pending, n_prefillable, g_arrived):
+                if self._work_changed(g_queued_prefill, n_prefillable, g_arrived):
                     self._stall_count = 0
                 self._stat_hold += 1
                 self._stat_hold_decode_interval += 1
@@ -1205,13 +1221,13 @@ class PrefillDelayer:
         if any_partial and self._hold_ticks >= self.partial_max_ticks:
             return self._fire("partial", g_pending)
 
-        # Stall: the group's work stopped changing, so more waiting will not
-        # fill or align the forward. Pending tokens are capped per rank and can
-        # stay flat while a decoding peer finishes a request and receives its
-        # next one, so a rank turning (non-)prefillable or any arrival in the
-        # group restarts the count. This also restarts it when the group
-        # aligns, so ticks held unaligned never release an aligned forward.
-        if self._work_changed(g_pending, n_prefillable, g_arrived):
+        # Cross-DP counts fresh and remaining partial tokens per prefillable
+        # rank up to max_num_batched_tokens before reserving decode rows.
+        # Freeing decode capacity alone leaves that estimate unchanged. Local
+        # coalescing uses the admission probe, bounded by budget and free slots.
+        # These limits can hide new work, so arrivals also restart the count.
+        # A change in the number of prefillable ranks restarts it on alignment.
+        if self._work_changed(g_queued_prefill, n_prefillable, g_arrived):
             self._stall_count = 0
         else:
             self._stall_count += 1
@@ -1250,16 +1266,18 @@ class PrefillDelayer:
             return self._fire("stall", g_pending)
         return self._hold(g_pending)
 
-    def _work_changed(self, g_pending: int, n_prefillable: int, g_arrived: int) -> bool:
+    def _work_changed(
+        self, g_queued_prefill: int, n_prefillable: int, g_arrived: int
+    ) -> bool:
         """Whether the group's work moved since the previous coalescer tick
-        (pending grew, a rank turned (non-)prefillable, or a request arrived),
+        (queued prefill grew, a rank turned (non-)prefillable, or a request arrived),
         recording this tick's values for the next comparison."""
         changed = (
-            g_pending > self._prev_pending
+            g_queued_prefill > self._prev_queued_prefill
             or n_prefillable != self._prev_prefillable
             or g_arrived > 0
         )
-        self._prev_pending = g_pending
+        self._prev_queued_prefill = g_queued_prefill
         self._prev_prefillable = n_prefillable
         return changed
 
@@ -1525,7 +1543,7 @@ class PrefillDelayer:
     def _reset(self) -> None:
         self._hold_ticks = 0
         self._stall_count = 0
-        self._prev_pending = -1
+        self._prev_queued_prefill = -1
         self._prev_prefillable = -1
         self._hold_cost_us = 0.0
         self._adapt_regret = 0.0

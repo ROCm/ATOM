@@ -48,6 +48,7 @@ from atom.models.deepseek_v41.mono.kernels.index_query import (
     await_queries,
     step_queried,
 )
+from atom.mono.device.kernargs import stage_args
 from atom.mono.device.key_walk import WalkModel, pair_split, walk
 from atom.mono.device.mx import FP4, mfma_scaled
 from atom.mono.device.ops import (
@@ -63,6 +64,7 @@ from atom.mono.device.ops import (
     swizzle,
     traced,
 )
+from atom.mono.plan.arith import sel
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 
@@ -114,8 +116,9 @@ def sload4(addr):
 
 
 # the kernel arguments this stage reads (of K2a's many: reading them all at
-# once asks for more SGPRs than there are)
-STAGE_ARGS = (
+# once asks for more SGPRs than there are), read at its start
+# (``kernargs.stage_args``, ``run_scores4``)
+SCORE4_ARGS = (
     "iq", "iqs", "iw", "plane", "pscale", "iplan", "itab", "itab_stride",
     "itab_len", "ibatch", "ishift", "ibound", "ilog", "lstride", "ilift", "iprod",
     "ibmax", "bstride",
@@ -123,9 +126,9 @@ STAGE_ARGS = (
 
 
 def _stage_args(c):
-    """The kernel arguments this stage may read: ``STAGE_ARGS`` alone, so a
+    """The kernel arguments this stage may read: ``SCORE4_ARGS`` alone, so a
     read of any other fails while tracing rather than going unread up front."""
-    return {name: c["args"][name] for name in STAGE_ARGS}
+    return {name: c["args"][name] for name in SCORE4_ARGS}
 
 
 def _lane_lg(tid):
@@ -178,16 +181,6 @@ def _lane_block(c, l, g):
     if const_expr(c["index_mfma"]):
         return g * (MFMA_TILE_KEYS // PAGE) + l // PAGE
     return l // 2
-
-
-def _read_all(args):
-    """The stage's kernel arguments read here: LLVM loads one where it is first
-    used, so the walk's first reads would wait on a scalar-load trip."""
-    vals = [as_ir_value(v) for v in args if not isinstance(v, int)]
-    llvm.inline_asm(
-        T.i32, vals, "s_mov_b32 $0, 0", "=s" + ",s" * len(vals),
-        has_side_effects=True,
-    )  # fmt: skip
 
 
 def _swap_add(off, x, y):
@@ -498,7 +491,7 @@ def _block_mode(c, rows, keys):
     longest = rows[0][0]
     for r in range_constexpr(1, len(rows)):
         longest = fx.max(longest, rows[r][0])
-    mode = (_stage_args(c)["iprod"] != 0).select(Int32(BLOCK_MAXIMA), Int32(NO_BLOCKS))
+    mode = sel(_stage_args(c)["iprod"] != 0, Int32(BLOCK_MAXIMA), Int32(NO_BLOCKS))
     return (keys & ip.prefilters(longest)).select(Int32(BLOCK_KEYS), mode)
 
 
@@ -778,9 +771,12 @@ def run_scores4(c, t0, n, bid, max_chunks):
     FULL layer's comes from the step's plan (``iplan``: (lead, span, ch0, ch1)
     a CTA, span 0 for none; laid out over the same rows); a REINDEX layer's
     from the CTA index alone (``index_plan.reindex_split``): the walk stops at
-    a token's bound, read with the first keys."""
+    a token's bound, read with the first keys. Its arguments are read here,
+    on a view of ``c`` (``kernargs.stage_args``): none held from the
+    kernel's entry for it, none past it."""
+    c = c | {}
+    stage_args(c, SCORE4_ARGS)
     a = _stage_args(c)
-    _read_all(a.values())
     enter_stage("k2a.iscore")
     if a["ilift"] != 0:
         # a step that scores no row writes no chunk (``ip.chunk_written``), and

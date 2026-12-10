@@ -16,6 +16,7 @@ pytest.importorskip("flydsl")
 
 from atom.models.kimi_k3.mono.build_plan import K3Plan, k1_constants, k2_constants
 from atom.models.kimi_k3.mono.config import layer_block
+from atom.models.kimi_k3.mono.kda_plan import gemv_staging
 from atom.models.kimi_k3.mono.kernels import layer as k2
 from atom.models.kimi_k3.mono.kernels.attention import kda as k1
 from atom.mono.runtime.consensus import MonoUnsupported
@@ -88,6 +89,22 @@ def test_fp8_dense_planes_select_the_w8_builds(k1_w8, k2_w8):
     plan = _plan(w8=(k1_w8, k2_w8))
     assert {k.w8 for k in plan.k1_keys(8, 8).values()} == {k1_w8}
     assert {k.w8 for k in plan.k2_keys(8).values()} == {k2_w8}
+
+
+@pytest.mark.parametrize("w8", [False, True])
+def test_k1_keys_take_the_staging_of_their_shape(w8):
+    """The lean staging at K4 batch 5 on bf16 only (``kda_plan.LEAN_STAGING``):
+    the plan passes each step's rows, qlen and weights."""
+    plan = _plan(w8=(w8, False))
+    for rows, qlen in ((25, 5), (25, 1), (45, 5), (45, 9), (40, 5)):
+        want = gemv_staging(rows, qlen, w8)
+        for key in plan.k1_keys(rows, qlen).values():
+            assert {f: getattr(key, f) for f in ("gemv_unit", "x_ahead")} == {
+                "gemv_unit": want.get("gemv_unit", 2),
+                "x_ahead": want.get("x_ahead", 1),
+            }, (rows, qlen, w8)
+    lean = plan.k1_keys(25, 5).values()
+    assert {key.gemv_unit for key in lean} == ({2} if w8 else {1})
 
 
 def test_the_indexer_is_named_only_on_the_steps_it_serves():
