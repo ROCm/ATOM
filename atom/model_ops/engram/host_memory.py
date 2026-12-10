@@ -898,7 +898,9 @@ def _raw_bytes(addr: int, nbytes: int) -> torch.Tensor:
 
 def _fill_segment(sources, offsets, base: int, lo: int, hi: int) -> bool:
     """The part of `sources` (laid out at `offsets` from `base`) that falls in
-    `[lo, hi)`, copied there; True."""
+    `[lo, hi)`, copied there; True. A source that is a file mapping (the
+    checkpoint) is dropped from this process chunk by chunk as it is copied,
+    as `_copy` does: only the slice this rank reads is scanned and unmapped."""
     start = time.monotonic()
     threads = copy_threads(hi - lo)
     pool = ThreadPoolExecutor(threads) if threads > 1 else None
@@ -907,9 +909,13 @@ def _fill_segment(sources, offsets, base: int, lo: int, hi: int) -> bool:
             a = max(off, lo)
             b = min(off + src.numel() * src.element_size(), hi)
             if a < b:
-                _copy_into(
-                    _raw_bytes(base + a, b - a), _as_bytes(src)[a - off : b - off], pool
-                )
+                piece = _as_bytes(src)[a - off : b - off]
+                drop = _source_dropper(piece)
+                try:
+                    _copy_into(_raw_bytes(base + a, b - a), piece, pool, drop)
+                finally:
+                    if drop is not None:
+                        drop.close()
     finally:
         if pool is not None:
             pool.shutdown()
@@ -928,26 +934,6 @@ def _unshare(rt, run, stitched: _StitchedMapping, _ptr: int) -> None:
         torch.cuda.synchronize()
     _PAGE_RUNS.release(rt, run)
     stitched.close()
-
-
-def _drop_sources(sources) -> None:
-    """Unmap this process's checkpoint pages of `sources` (clean file pages
-    only, as `_copy` does chunk by chunk), leaving them to the page cache.
-
-    This takes the pages out of this process's page tables (its RSS and the
-    node's `Mapped`); it does not evict them from the page cache, so `Cached`
-    is unchanged. They stay there as clean, unmapped file pages, which
-    reclaim can free without touching any process's page tables when the
-    node needs the memory, and which a later read (or the next load of the
-    same checkpoint) still finds there."""
-    for src in sources:
-        drop = _source_dropper(src)
-        if drop is None:
-            continue
-        try:
-            drop(0, src.numel() * src.element_size())
-        finally:
-            drop.close()
 
 
 def _one_domain_a_node(domains: list) -> None:
@@ -1174,11 +1160,6 @@ def _stitched_copy(share: NodeShare, sources, offsets, total, members):
             raise SharedTablesError(
                 "engram: a DP rank could not fill the shared tables"
             )
-        # Every segment is filled, so no rank reads the checkpoint again; each
-        # rank still maps the pages it read. Unmap them (`_drop_sources`).
-        # Best effort: a failure here is logged, never raised past the
-        # agreement below that the other ranks wait in.
-        _attempt("unmapping the checkpoint pages", lambda: _drop_sources(sources))
         rt = _attempt("loading the CUDA runtime", torch.cuda.cudart)
         # the whole range in one call: one registration, one device range
         if rt is not None:

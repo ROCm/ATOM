@@ -2004,105 +2004,73 @@ def test_a_raising_step_votes_no_and_releases_what_it_took(
 
 
 def _file_mapped_sources(tmp_path):
-    """A table's values and block scales (whole pages each) over shared
-    read-only mappings of files, as the checkpoint reader maps the Engram
-    tables (`weights.shared_tensor`)."""
-    import warnings
+    """A table's values and block scales over shared read-only mappings of a
+    safetensors file, loaded through the checkpoint reader's own
+    `weights.shared_tensor`, as the Engram tables are."""
+    from safetensors.torch import save_file
 
-    tensors = [
-        torch.randn(16, 1024).to(torch.bfloat16),
-        torch.arange(16 * 256, dtype=torch.int32).view(16, 256),
-    ]
-    out = []
-    for i, t in enumerate(tensors):
-        assert t.nbytes % mmap.PAGESIZE == 0
-        path = tmp_path / f"source{i}.bin"
-        t.reshape(-1).view(torch.uint8).numpy().tofile(path)
-        raw = np.memmap(path, dtype=np.uint8, mode="r", shape=(t.nbytes,))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            flat = torch.frombuffer(raw, dtype=torch.uint8)
-        out.append(flat.view(t.dtype).view(t.shape))
-    return out, tensors
+    from atom.models.deepseek_v41.weights import shared_tensor
+
+    tensors = {
+        "values": torch.randn(64, 1024).to(torch.bfloat16),
+        "scales": (torch.arange(64 * 1024) % 251).to(torch.uint8).view(64, 1024),
+    }
+    path = tmp_path / "engram.safetensors"
+    save_file(tensors, str(path))
+    return [shared_tensor(path, name) for name in tensors], list(tensors.values())
 
 
-def test_a_shared_copy_unmaps_its_file_mapped_sources_once_filled(
-    monkeypatch, shared_cudart, tmp_path
-):
-    """Once every segment is filled (the second agreement) and before the
-    registration (the third), each checkpoint source is unmapped from this
-    process whole, its dropper closed; the copy holds the tables and the
-    source still reads back from the page cache."""
+def _mapped_whole_pages(tensor):
+    """Whole pages of `tensor` mapped in this process (`/proc/self/pagemap`);
+    its two edge pages, which a drop leaves, are not counted."""
+    page = mmap.PAGESIZE
+    lo = -(-tensor.data_ptr() // page)
+    hi = (tensor.data_ptr() + tensor.nbytes) // page
+    fd = os.open("/proc/self/pagemap", os.O_RDONLY)
+    try:
+        raw = os.pread(fd, 8 * (hi - lo), 8 * lo)
+    finally:
+        os.close(fd)
+    return int(np.count_nonzero(np.frombuffer(raw, dtype="<u8") >> np.uint64(63)))
+
+
+def _fill_from_file_mapped_sources(tmp_path, share):
     sources, expected = _file_mapped_sources(tmp_path)
-    share = FakeNodeShare()
-    dropped, closed = [], []
-    real = _host_memory._source_dropper
-
-    def recording(src):
-        drop = real(src)
-        assert drop is not None  # a file mapping: its pages can be dropped
-
-        def record(offset, nbytes):
-            registered = len(shared_cudart.registered)
-            dropped.append(
-                (src.data_ptr(), offset, nbytes, share.agreements, registered)
-            )
-            drop(offset, nbytes)
-
-        def close():
-            closed.append(src.data_ptr())
-            drop.close()
-
-        record.close = close
-        return record
-
-    monkeypatch.setattr(_host_memory, "_source_dropper", recording)
     assert all(torch.equal(s, t) for s, t in zip(sources, expected, strict=True))
-    assert all(_resident_pages(s) > 0 for s in sources)
+    assert all(_mapped_whole_pages(s) > 0 for s in sources)
     views = _host_memory.pin_rows(sources, share=share)
-    assert views is not None and share.agreements == 3
-    assert dropped == [(s.data_ptr(), 0, s.nbytes, 2, 0) for s in sources]
-    assert closed == [s.data_ptr() for s in sources]
-    assert [_resident_pages(s) for s in sources] == [0, 0]
+    assert views is not None
+    # No checkpoint page is still mapped by this process once it is filled ...
+    assert [_mapped_whole_pages(s) for s in sources] == [0, 0]
+    # ... the copy holds the tables, and the source reads back from the page cache.
     for view, src, want in zip(views, sources, expected, strict=True):
         assert torch.equal(view, want)
-        assert torch.equal(src, want)  # faulted back in from the page cache
-    del view, views
+        assert torch.equal(src, want)
+    return views
+
+
+def test_the_ipc_owner_drops_the_checkpoint_pages_it_fills_from(
+    monkeypatch, ipc, tmp_path
+):
+    """The node's first rank fills the whole layout itself on the default
+    route, and drops each source's pages as it copies them."""
+    share = FakeNodeShare(rank=0, peers={1: None})
+    views = _fill_from_file_mapped_sources(tmp_path, share)
+    assert ipc["attach"] == [] and len(ipc["allocator"].live) == 1
+    del views
+    gc.collect()
+
+
+def test_a_memfd_segment_fill_drops_the_checkpoint_pages_it_reads(
+    monkeypatch, shared_cudart, tmp_path
+):
+    """On the memfd route each rank fills its own segment and drops the
+    checkpoint pages of that slice."""
+    views = _fill_from_file_mapped_sources(tmp_path, FakeNodeShare())
+    assert shared_cudart.registered
+    del views
     gc.collect()
     assert shared_cudart.registered == []
-
-
-def test_a_raising_unmap_of_the_sources_still_reaches_the_agreement(
-    monkeypatch, shared_cudart, caplog
-):
-    """Unmapping the checkpoint is best effort: a raise there is logged, not
-    raised, this rank still votes at the registration's agreement the other
-    ranks wait in, and the shared copy stands, registered."""
-    import logging
-
-    closed = []
-
-    def raising(src):
-        def drop(offset, nbytes):
-            raise OSError("madvise")
-
-        drop.close = lambda: closed.append(True)
-        return drop
-
-    monkeypatch.setattr(_host_memory, "_source_dropper", raising)
-    sources = shared_sources()
-    share = FakeNodeShare()
-    with caplog.at_level(logging.WARNING):
-        views = _host_memory.pin_rows(sources, share=share)
-    assert views is not None and share.agreements == 3
-    assert closed == [True]  # the raising dropper is closed all the same
-    assert len(shared_cudart.registered) == 1
-    assert any(
-        "unmapping the checkpoint pages failed" in r.getMessage()
-        for r in caplog.records
-    )
-    for view, src in zip(views, sources, strict=True):
-        assert torch.equal(view, src)
 
 
 def test_a_peer_without_a_memfd_raises(monkeypatch, shared_cudart):
