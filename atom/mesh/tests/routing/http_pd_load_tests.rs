@@ -464,6 +464,7 @@ async fn pd_router_new_wires_each_vllm_kv_connector() {
                     prefill_policy: "random",
                     decode_policy: "random",
                     prefill_tokens: 0,
+                    decode_tokens: None,
                 },
                 None,
             )
@@ -563,6 +564,7 @@ fn dispatch_moriio_mode(
                 prefill_policy: "random",
                 decode_policy: "random",
                 prefill_tokens: 0,
+                decode_tokens: None,
             },
             None,
         )
@@ -721,6 +723,7 @@ async fn moriio_deployment_errors_are_5xx_and_request_errors_are_400() {
                 prefill_policy: "random",
                 decode_policy: "random",
                 prefill_tokens: 0,
+                decode_tokens: None,
             },
             None,
         )
