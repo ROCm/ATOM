@@ -136,6 +136,12 @@ def _select_sum(view: Any, ids: Any) -> Any:
 # ===================================================================
 
 
+# Producer write-thread poll intervals: wake immediately on WRITE_REQ, poll
+# in-flight pushes/handshakes every 0.5 ms, sleep up to 50 ms when idle.
+_WRITE_POLL_ACTIVE_S = 0.0005
+_WRITE_POLL_IDLE_S = 0.05
+
+
 class MoRIIOConnector(KVConnectorBase):
     """Worker-side KV cache connector for disaggregated P/D inference.
 
@@ -157,6 +163,9 @@ class MoRIIOConnector(KVConnectorBase):
 
     use_fabric = False
     _transfer_stats = False
+    _write_thread: threading.Thread | None = None
+    _write_thread_stop: threading.Event | None = None
+    _write_device_id: int | None = None
 
     @property
     def _backend_name(self) -> str:
@@ -310,12 +319,17 @@ class MoRIIOConnector(KVConnectorBase):
         self._failed_before_read: set[ReqId] = set()
 
         # Serial WRITE mode, producer side. The listener thread only queues
-        # requests; the worker thread, which owns every RDMA call, drains them,
-        # waits out each consumer's handshake, and tracks the writes in flight.
-        self._write_requests: queue.Queue[dict[str, Any]] = queue.Queue()
+        # requests; the dedicated producer write thread drains them, waits out
+        # each consumer's handshake, launches writes, polls completion, and
+        # sends WRITE_DONE off the worker main thread (keeping async_proc_aggregation
+        # and DP _sync_dp_state free of KV-transfer stalls).
+        self._write_requests: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._pending_writes: list[tuple[dict[str, Any], float]] = []
         self._write_handshakes: dict[EngineId, Future[set[str]]] = {}
         self._sending_writes: dict[int, tuple[list[Any], dict[str, Any]]] = {}
+        self._write_thread: threading.Thread | None = None
+        self._write_thread_stop = threading.Event()
+        self._write_device_id: int | None = None
         # Transfers asked for: None while queued or pushing, else when the push
         # was reported (monotonic). The source blocks go once it is, so a
         # second ask for the same transfer must not push again.
@@ -562,6 +576,7 @@ class MoRIIOConnector(KVConnectorBase):
             import torch
 
             device_id = torch.cuda.current_device()
+        self._write_device_id = device_id
         desc = self.moriio_wrapper.register_local_buffer(base, size, device_id)
         has_handle, vpod = desc_fabric_info(desc)
         if not has_handle:
@@ -625,6 +640,8 @@ class MoRIIOConnector(KVConnectorBase):
         self._start_handshake_listener(metadata)
 
     def _start_handshake_listener(self, metadata: MoRIIOAgentMetadata) -> None:
+        if self.is_producer:
+            self._start_write_thread()
         ready_event = threading.Event()
         self._handshake_listener_thread = threading.Thread(
             target=self._handshake_listener,
@@ -640,6 +657,76 @@ class MoRIIOConnector(KVConnectorBase):
             name="moriio-handshake-listener",
         )
         self._handshake_listener_thread.start()
+
+    def _start_write_thread(self) -> None:
+        """Start the dedicated producer write thread once KV caches are registered."""
+        if self._write_thread is not None and self._write_thread.is_alive():
+            return
+        device_id = self._write_device_id
+        if device_id is None:
+            import torch
+
+            if torch.cuda.is_available():
+                device_id = torch.cuda.current_device()
+        self._write_thread_stop = threading.Event()
+        self._write_thread = threading.Thread(
+            target=self._write_worker_loop,
+            args=(device_id,),
+            daemon=True,
+            name="moriio-write-worker",
+        )
+        self._write_thread.start()
+
+    def _write_worker_loop(self, device_id: int | None) -> None:
+        """Drain WRITE_REQ, issue pushes, and report completions off the worker
+        main thread so P steps and DP _sync_dp_state never stall on KV writes."""
+        if device_id is not None:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.set_device(device_id)
+            except Exception:
+                logger.exception(
+                    "MoRIIO write thread: failed to bind device %d", device_id
+                )
+        stop = self._write_thread_stop
+        while stop is None or not stop.is_set():
+            timeout = (
+                _WRITE_POLL_ACTIVE_S
+                if (self._pending_writes or self._sending_writes)
+                else _WRITE_POLL_IDLE_S
+            )
+            first: dict[str, Any] | None = None
+            try:
+                item = self._write_requests.get(timeout=timeout)
+                if item is None:
+                    break
+                first = item
+            except queue.Empty:
+                pass
+            if stop is not None and stop.is_set():
+                break
+            try:
+                self._service_write_requests(first)
+            except Exception:
+                logger.exception(
+                    "MoRIIO write thread: unhandled error servicing writes"
+                )
+
+    def close(self) -> None:
+        """Stop the producer write thread and shut down the handshake executor."""
+        stop = self._write_thread_stop
+        thread = self._write_thread
+        if stop is not None:
+            stop.set()
+        if thread is not None:
+            self._write_requests.put(None)
+            thread.join(timeout=2.0)
+            self._write_thread = None
+        executor = getattr(self, "_handshake_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False)
 
     def _register_regions(self, transfer_tensors: Any) -> MoRIIOAgentMetadata:
         """Register a backend's PAGE and full-SLOT regions for RDMA.
@@ -1965,17 +2052,25 @@ class MoRIIOConnector(KVConnectorBase):
             for session, slot_bytes in sessions
         ]
 
-    def _service_write_requests(self) -> None:
+    def _service_write_requests(
+        self, first_request: dict[str, Any] | None = None
+    ) -> None:
         """Start queued pushes and report the ones that have finished.
 
-        Runs on the worker thread from ``get_finished``, which the engine keeps
-        calling while finished prefills hold deferred blocks, so a request is
-        served even when no batch is running.
+        Normally driven by the dedicated producer write thread
+        (``_write_worker_loop``) so P steps and DP ``_sync_dp_state`` never
+        block on batch building, session import, or write submission. When no
+        write thread is running (e.g. unit tests that construct the connector
+        without registering caches), ``get_finished`` calls this inline.
         """
+        if first_request is not None and self._is_valid_write_request(first_request):
+            self._accept_write_request(first_request)
         while True:
             try:
                 request = self._write_requests.get_nowait()
             except queue.Empty:
+                break
+            if request is None:
                 break
             if self._is_valid_write_request(request):
                 self._accept_write_request(request)
@@ -2576,9 +2671,9 @@ class MoRIIOConnector(KVConnectorBase):
 
         Called by the worker each step via ``async_proc_aggregation``.
         """
-        if self.is_producer:
-            # Before done_sending is read below, so a push that finishes this
-            # step releases its blocks this step.
+        if self.is_producer and self._write_thread is None:
+            # Inline fallback when no write thread is running (e.g. unit tests
+            # that construct the connector without calling register_kv_caches).
             self._service_write_requests()
         else:
             self._issue_ready_reads()

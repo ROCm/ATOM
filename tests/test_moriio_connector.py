@@ -771,6 +771,7 @@ class WritePathTest(unittest.TestCase):
         advertised = []
         conn._handshake_listener = lambda metadata, *_rest: advertised.append(metadata)
         conn.register_kv_caches(kv_caches)
+        self.addCleanup(conn.close)
         conn._handshake_listener_thread.join(timeout=5)
         return advertised[0]
 
