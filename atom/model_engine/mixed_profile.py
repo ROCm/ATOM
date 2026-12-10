@@ -204,16 +204,31 @@ def _can_prime_mixed_cache(runner):
 
 def _run_synthetic_sequence(runner, shapes, on_step, *, long_context, pages):
     """Execute the same allocation history for budgeting and serving priming."""
-    for i, shape in enumerate(shapes):
-        batch, needed = _batch(runner, *shape, long_context=long_context)
-        if needed > pages:
-            raise RuntimeError(f"mixed profile needs {needed} pages, allocated {pages}")
-        runner.tokenID_processor.clean()
-        torch.cuda.reset_peak_memory_stats()
-        runner.forward(batch)
-        torch.cuda.synchronize()
-        on_step(i, shape, batch)
-        del batch
+    config = runner.config
+    original = (config.enable_tbo, config.enable_tbo_decode)
+    # A decode-only DP peer can veto splitting at the same token budget.
+    # Retain both modes' cache in one history, for profiling and serving alike.
+    modes = (original, (False, False)) if any(original) else (original,)
+    try:
+        for flags in modes:
+            config.enable_tbo, config.enable_tbo_decode = flags
+            logger.info(
+                "mixed allocation sequence: tbo=%s steps=%d", flags, len(shapes)
+            )
+            for i, shape in enumerate(shapes):
+                batch, needed = _batch(runner, *shape, long_context=long_context)
+                if needed > pages:
+                    raise RuntimeError(
+                        f"mixed profile needs {needed} pages, allocated {pages}"
+                    )
+                runner.tokenID_processor.clean()
+                torch.cuda.reset_peak_memory_stats()
+                runner.forward(batch)
+                torch.cuda.synchronize()
+                on_step(i, shape, batch)
+                del batch
+    finally:
+        config.enable_tbo, config.enable_tbo_decode = original
 
 
 def _clear_synthetic_state(runner):

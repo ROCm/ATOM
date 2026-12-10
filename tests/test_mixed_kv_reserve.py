@@ -70,8 +70,9 @@ def test_impossible_mixed_shape_is_not_profiled():
 @pytest.mark.parametrize("fail_forward", [False, True])
 @pytest.mark.parametrize("speculative", [False, True])
 @pytest.mark.parametrize("world_size", [None, 1, 2])
+@pytest.mark.parametrize("tbo", [False, True])
 def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
-    monkeypatch, fail_forward, speculative, world_size
+    monkeypatch, fail_forward, speculative, world_size, tbo
 ):
     from atom.model_engine import mixed_profile
 
@@ -112,6 +113,8 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     runner = SimpleNamespace(
         device="cpu",
         config=SimpleNamespace(
+            enable_tbo=tbo,
+            enable_tbo_decode=False,
             enable_mixed_prefill_decode=True,
             enable_dp_attention=True,
             parallel_config=SimpleNamespace(data_parallel_size=8),
@@ -134,6 +137,7 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     if speculative:
         runner.drafter = SimpleNamespace(mtp_k=7, verify_scheduler=verify)
     observed = []
+    modes = []
 
     def forward(batch):
         # Only KV-initialization leftovers are cleared, before the first step.
@@ -146,8 +150,9 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
         if speculative:
             verify.ell_by_req = {1: 1}
         observed.append(batch)
+        modes.append((runner.config.enable_tbo, runner.config.enable_tbo_decode))
         memory["reserved"] += 1
-        if fail_forward:
+        if fail_forward and not runner.config.enable_tbo:
             raise RuntimeError("synthetic forward failed")
 
     runner.forward = forward
@@ -161,7 +166,10 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
         expected = [(16383, 1, 1), (15873, 511, 1), (0, 512, 1)]
         if speculative:
             expected = [(16376, 1, 8), (12296, 511, 8), *expected[:-1], (0, 512, 8)]
-        assert observed == expected
+        assert observed == expected * (2 if tbo else 1)
+        assert modes == [(tbo, False)] * len(expected) + (
+            [(False, False)] * len(expected) if tbo else []
+        )
         assert all(p + d * q <= 16384 for p, d, q in observed)
     assert memory["reserved"] == 100 + len(observed)
     assert events[0] == "empty" and events.count("empty") == 1
@@ -171,6 +179,7 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     assert verify.ell_by_req == {}
     assert events[-2:] == ["clean", "reset"]
     assert collective.call_count == (1 if world_size == 2 else 0)
+    assert (runner.config.enable_tbo, runner.config.enable_tbo_decode) == (tbo, False)
 
 
 @pytest.mark.parametrize("enabled,max_seqs", [(False, 512), (True, 1)])
@@ -238,8 +247,9 @@ def test_cache_priming_pool_limit_is_agreed_before_forward(
 @pytest.mark.parametrize("width", [1, 8])
 @pytest.mark.parametrize("max_seqs", [1, 4])
 @pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("tbo", [False, True])
 def test_budget_and_serving_prime_the_same_sequence(
-    monkeypatch, width, max_seqs, enabled
+    monkeypatch, width, max_seqs, enabled, tbo
 ):
     from atom.model_engine import mixed_profile
 
@@ -256,7 +266,7 @@ def test_budget_and_serving_prime_the_same_sequence(
         nonlocal cleaned
         assert cleaned, "every synthetic forward must drain the previous token copies"
         cleaned = False
-        events.append((batch.shape, batch.long_context))
+        events.append((batch.shape, batch.long_context, runner.config.enable_tbo))
         memory.update(
             peak=memory["allocated"]
             + (
@@ -290,6 +300,8 @@ def test_budget_and_serving_prime_the_same_sequence(
 
     runner = SimpleNamespace(
         config=SimpleNamespace(
+            enable_tbo=tbo,
+            enable_tbo_decode=False,
             enable_mixed_prefill_decode=enabled,
             max_num_seqs=max_seqs,
             max_num_batched_tokens=64,
@@ -337,8 +349,8 @@ def test_budget_and_serving_prime_the_same_sequence(
         64, max_seqs, width, 16384 - width + 1
     )
     for shape in intermediate:
-        assert (shape, False) in events
-        assert (shape, True) in events
+        assert (shape, False, False) in events
+        assert (shape, True, False) in events
     # The final allocation history follows the last cold boundary and ends
     # before profiling releases its scratch pool/cache. Ignore workspace probes.
     boundaries = [i for i, event in enumerate(events) if event == "empty"]
@@ -349,8 +361,9 @@ def test_budget_and_serving_prime_the_same_sequence(
     expected = (
         [
             event
+            for mode in ([True, False] if tbo else [False])
             for shape in mixed_profile._prime_shapes(runner)
-            for event in ("clean", (shape, True))
+            for event in ("clean", (shape, True, mode))
         ]
         + ["clean"]
         if should_prime
@@ -358,6 +371,7 @@ def test_budget_and_serving_prime_the_same_sequence(
     )
     assert profiled == expected
     assert events == (["empty", *expected] if should_prime else [])
+    assert (runner.config.enable_tbo, runner.config.enable_tbo_decode) == (tbo, False)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1024,6 +1038,7 @@ def test_long_context_work_is_bounded_without_reducing_query_shapes(
 @pytest.mark.parametrize("dp_attention,dp_size", [(False, 1), (False, 2), (True, 2)])
 @pytest.mark.parametrize("token_budget", [17, 64])
 @pytest.mark.parametrize("cache_multiplier", [1, 3])
+@pytest.mark.parametrize("tbo", [False, True])
 def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
     monkeypatch,
     runner_module,
@@ -1034,6 +1049,7 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
     dp_size,
     token_budget,
     cache_multiplier,
+    tbo,
 ):
     from atom.model_engine import mixed_profile
     from atom.spec_decode.dspark_verify import VerifyScheduler
@@ -1044,6 +1060,8 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
     verify._ell_pending = []
 
     config = SimpleNamespace(
+        enable_tbo=tbo,
+        enable_tbo_decode=False,
         max_num_seqs=4,
         enable_mixed_prefill_decode=True,
         max_num_batched_tokens=token_budget * (1 if dp_attention else dp_size),
@@ -1056,6 +1074,7 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
     )
     memory = {"allocated": 80, "reserved": 80, "peak": 85, "reserved_peak": 85}
     observed = []
+    modes = []
     decode_contexts = []
     shapes = []
     cache_clears = []
@@ -1084,6 +1103,7 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         assert runner.gpu_forward_metrics is None
         assert max(page for table in batch.block_tables for page in table) < pool_pages
         observed.append(memory["reserved"])
+        modes.append((config.enable_tbo, config.enable_tbo_decode))
         pure_decode = not batch.has_prefill
         width = 8 if confidence else 1
         q = (
@@ -1135,9 +1155,11 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         if confidence:
             verify._ell_map = {42: 1}
             verify._ell_pending.append(object())
-        if fail_unsplit and (pure_decode or dp_size == 1):
+        if fail_unsplit and not config.enable_tbo and (pure_decode or dp_size == 1):
             raise RuntimeError("unsplit forward failed")
         allocated, reserved = (148, 170) if pure_decode else (128, 140)
+        if config.enable_tbo:
+            allocated, reserved = 120, 130
         # Only the cold priming pass is retained; discard the probes' history.
         reserved *= cache_multiplier if len(cache_clears) == 3 else 100
         memory.update(peak=allocated, reserved_peak=reserved, reserved=reserved)
@@ -1202,17 +1224,23 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         )
         assert set(intermediate) <= set(shapes)
         assert {(0, n, q) for _, n, q in intermediate if n} <= set(shapes)
-        prime_shapes = mixed_profile._prime_shapes(runner)
+        repeats = 2 if tbo else 1
+        prime_shapes = mixed_profile._prime_shapes(runner) * repeats
         assert shapes[-len(prime_shapes) :] == prime_shapes
         short_probes = mixed_profile._profile_shapes(runner)
         long_probes = [s for s in short_probes if s[0] and s not in prime_shapes]
-        assert shapes[: -len(prime_shapes)] == short_probes + long_probes
+        assert (
+            shapes[: -len(prime_shapes)]
+            == short_probes * repeats + long_probes * repeats
+        )
         assert observed[-len(prime_shapes)] == 100
     assert not pool_open
     assert runner.gpu_forward_metrics is original_metrics
     assert observed
     assert verify._ell_pending == []
     assert verify.ell_by_req == {}
+    assert (config.enable_tbo, config.enable_tbo_decode) == (tbo, False)
+    assert modes[0] == (tbo, False) and (False, False) in modes
 
 
 @pytest.fixture
