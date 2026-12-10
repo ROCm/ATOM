@@ -16,6 +16,7 @@ import queue
 import threading
 import time
 import uuid
+import warnings
 from collections import defaultdict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -374,8 +375,6 @@ class MoRIIOConnector(KVConnectorBase):
         self.moriio_wrapper.set_backend_type(BackendType.RDMA, rdma_cfg)
 
     def _create_fabric_backend(self, kv_transfer_config: dict) -> None:
-        import warnings
-
         num_streams = int(kv_transfer_config.get("fabric_num_streams", 64))
         num_events = int(kv_transfer_config.get("fabric_num_events", 64))
         # mori only warns when its fabric copy kernel fails to load, and without
@@ -874,6 +873,9 @@ class MoRIIOConnector(KVConnectorBase):
             return
 
         for req_id, meta in metadata.reqs_to_recv.items():
+            if self.use_fabric and self._rejects_fabric_tp_mismatch(req_id, meta):
+                self._fail_before_transfer(req_id, meta)
+                continue
             remote_engine_id = f"{meta.remote_host}:{meta.remote_handshake_port}"
             meta.remote_engine_id = remote_engine_id
             # _remote_agents is keyed by the dp-suffixed id.
@@ -977,6 +979,9 @@ class MoRIIOConnector(KVConnectorBase):
         if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
             return
+        if self.use_fabric and self._rejects_fabric_tp_mismatch(req_id, meta):
+            self._fail_before_transfer(req_id, meta)
+            return
         local_slot = int(getattr(meta, "local_slot_index", -1))
         remote_slot = int(getattr(meta, "remote_slot_index", -1))
         if (
@@ -1045,6 +1050,20 @@ class MoRIIOConnector(KVConnectorBase):
                 exc_info=True,
             )
 
+    def _rejects_fabric_tp_mismatch(self, req_id: ReqId, meta: ReqMeta) -> bool:
+        """Fabric pairs TP rank i to rank i, so producer and consumer TP must match."""
+        remote_tp_size = int(getattr(meta, "tp_size", 0) or 0) or self.tp_size
+        if remote_tp_size == self.tp_size:
+            return False
+        logger.error(
+            "req %s: moriio_backend fabric needs equal TP (producer %d, "
+            "consumer %d); refusing transfer",
+            req_id,
+            remote_tp_size,
+            self.tp_size,
+        )
+        return True
+
     @staticmethod
     def _rejects_transfer_subset(req_id: ReqId, meta: ReqMeta) -> bool:
         """Whether the request asks for a subset neither direction implements.
@@ -1107,22 +1126,24 @@ class MoRIIOConnector(KVConnectorBase):
                 )
                 self._fail_before_transfer(req_id, meta)
                 return
-        elif (
-            self.use_fabric
-            and any(r.kind == "slot" for r in self._page_regions)
-            and (src_slot < 0 or dst_slot < 0)
-        ):
-            # The PAGE units alone would land, and decode would resume from
-            # whatever the destination STATE slot last held.
-            logger.error(
-                "req %s: the fabric layout carries a STATE slot, but the transfer "
-                "names slot %d -> %d; refusing to move the KV without it",
-                req_id,
-                src_slot,
-                dst_slot,
-            )
-            self._fail_before_transfer(req_id, meta)
-            return
+        elif self.use_fabric:
+            if self._rejects_fabric_tp_mismatch(req_id, meta):
+                self._fail_before_transfer(req_id, meta)
+                return
+            if any(r.kind == "slot" for r in self._page_regions) and (
+                src_slot < 0 or dst_slot < 0
+            ):
+                # The PAGE units alone would land, and decode would resume from
+                # whatever the destination STATE slot last held.
+                logger.error(
+                    "req %s: the fabric layout carries a STATE slot, but the transfer "
+                    "names slot %d -> %d; refusing to move the KV without it",
+                    req_id,
+                    src_slot,
+                    dst_slot,
+                )
+                self._fail_before_transfer(req_id, meta)
+                return
         elif self._state_tensors and (src_slot < 0 or dst_slot < 0):
             # The KV alone would land, and decode would resume the recurrent
             # state from whatever its slot last held.
@@ -1401,6 +1422,11 @@ class MoRIIOConnector(KVConnectorBase):
                 "moriio_backend fabric"
             )
         regions = self._remote_regions(engine_id, self._page_regions)
+        if len(remote.page_offsets) != len(regions):
+            raise ValueError(
+                f"{engine_id} advertised {len(remote.page_offsets)} page_offsets "
+                f"for {len(regions)} regions"
+            )
         if engine_id not in self._built_sessions:
             if remote.page_desc == self._page_desc:
                 raise ValueError(
@@ -1454,7 +1480,11 @@ class MoRIIOConnector(KVConnectorBase):
         remote_offs: list[int] = []
         sizes: list[int] = []
         for local, peer, l_base, r_base in zip(
-            self._page_regions, remote_regions, self._page_offsets, remote_offsets
+            self._page_regions,
+            remote_regions,
+            self._page_offsets,
+            remote_offsets,
+            strict=True,
         ):
             pairs = (
                 [(local_slot, remote_slot)]
@@ -1477,6 +1507,12 @@ class MoRIIOConnector(KVConnectorBase):
     ) -> list[Any]:
         """Push every PAGE region's source blocks (and every SLOT region's
         source slot) into the consumer's, as one batch."""
+        decode_tp_size = int(request.get("decode_tp_size") or self.tp_size)
+        if decode_tp_size != self.tp_size:
+            raise ValueError(
+                f"transfer {request['transfer_id']}: moriio_backend fabric needs "
+                f"equal TP (producer {self.tp_size}, consumer {decode_tp_size})"
+            )
         session, regions, offsets = self._get_or_build_page_session(engine_id)
         l_offs, r_offs, sizes = self._page_batch(
             src,

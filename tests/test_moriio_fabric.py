@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import json
 import threading
 import unittest
 from pathlib import Path
@@ -356,6 +357,80 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             weights = torch.arange(flat.numel(), dtype=torch.int64) % 65521 + 1
             want.append(int(torch.sum(flat.to(torch.int64) * weights)))
         self.assertEqual(got, want)
+
+    def test_fabric_refuses_mismatched_tp_size(self):
+        # Consumer read path rejects before initiating a background handshake.
+        reader, _, _ = self.make_conn(producer=False, with_slot=True)
+        reader.transfer_mode = "read"
+        reader._handshake_lock = threading.RLock()
+        reader._remote_agents = {}
+        reader._awaiting_handshake = {}
+        handshakes = []
+        reader._initiate_background_handshake = lambda *args: handshakes.append(args)
+        meta = self.recv_meta(
+            [2], [3], tp_size=4, local_slot_index=1, remote_slot_index=3
+        )
+        metadata = SimpleNamespace(
+            reqs_to_recv={"r1": meta}, request_id_to_transfer_id={"r1": 11}
+        )
+        with self.assertLogs("atom", "ERROR") as logs:
+            reader.start_load_kv(metadata)
+        self.assertIn("equal TP", logs.output[0])
+        self.assertEqual(handshakes, [])
+        self.assertEqual(reader._failed_before_read, {"r1"})
+
+        # Consumer write path refuses before sending WRITE_REQ.
+        writer, _, _ = self.make_conn(producer=False, with_slot=True)
+        writer.request_id_to_transfer_id = {"r2": 12}
+        with self.assertLogs("atom", "ERROR") as logs:
+            writer._request_write("r2", meta)
+        self.assertIn("equal TP", logs.output[0])
+        self.assertEqual(writer.sent, [])
+        self.assertEqual(writer._failed_before_read, {"r2"})
+
+        # Producer refuses a push request from a consumer with different TP.
+        producer, _, _ = self.make_conn(producer=True, with_slot=True)
+        req = {
+            "transfer_id": 12,
+            "decode_tp_size": 4,
+            "dst_block_ids": [2],
+            "src_block_ids": [3],
+            "src_slot_index": 3,
+            "dst_slot_index": 1,
+        }
+        with self.assertRaisesRegex(ValueError, "equal TP"):
+            producer._write_blocks(req, "engine")
+        self.assertEqual(producer.writes, [])
+
+    def test_page_session_and_batch_refuse_mismatched_page_offsets(self):
+        conn, remote_regions, remote_offsets = self.make_conn(
+            producer=True, with_slot=True
+        )
+        del conn._get_or_build_page_session
+        conn._page_desc = packed_desc(b"\x01" * 64)
+        conn._built_sessions = {}
+        conn.remote_moriio_metadata = {
+            "peer": MoRIIOAgentMetadata(
+                engine_id="peer",
+                agent_metadata=b"a",
+                page_desc=packed_desc(b"\x02" * 64),
+                region_layout=json.dumps([r.layout() for r in remote_regions]),
+                # Missing the trailing slot region's offset.
+                page_offsets=remote_offsets[:-1],
+            )
+        }
+        with self.assertRaisesRegex(ValueError, "page_offsets"):
+            conn._get_or_build_page_session("peer")
+        with self.assertRaises(ValueError):
+            conn._page_batch(
+                [2],
+                [3],
+                remote_regions,
+                remote_offsets[:-1],
+                into_remote=True,
+                local_slot=1,
+                remote_slot=3,
+            )
 
 
 class ConnectorWiringTest(unittest.TestCase):
