@@ -48,6 +48,8 @@ Numerics: identical online-softmax + sink finalization to
 (then equivalent to a decode call with the same prefix indices).
 """
 
+from collections.abc import Callable
+
 import torch
 import triton
 import triton.language as tl
@@ -578,58 +580,9 @@ _SPLIT_MIN_KEYS = 32
 _SPLIT_BLOCK_K = 16
 _COMBINE_BLOCK_DC = 64  # D columns per combine program
 
-# gfx942 with 80 CUs (MI308X), 16 local heads at TP4:
-# `(max tokens, splits, warps)`, measured cache-cold on DeepSeek-V4.1 decode and
-# DSpark verify steps (512 top-k + 128 window keys a token, BF16 KV, contexts
-# 4K and 30K). A step fills about two programs a CU, then pays a partial wave
-# of long programs, so the generic policy, which stops splitting at 80
-# programs, leaves a 96- to 384-token verify unsplit at 1.3-1.8x the time.
-# Widths past the table keep the generic policy. Triton specializes the split
-# kernel on (NUM_SPLITS, num_warps) and the combine kernel on NUM_SPLITS.
-# For a fixed layout at 640 keys the table reaches 13 split and 9 combine
-# variants across widths, versus 4 of each for the generic policy. Shorter
-# key lists can cap a bucket at any intermediate count from 2 to 19.
-# Each specialization is compiled on its first cache miss.
-#
-# At 640 keys (624 scattered prefix + 16 extend), holding the splits fixed,
-# four -> two warps took 131.64 -> 99.24 us at 96 rows, 232.84 -> 165.60
-# at 192 and 406.04 -> 301.64 at 384. At 6 rows it took 38.16 -> 42.52 us.
-# These are split + combine medians on ROCm 7.2.4 / Triton 3.8.0, with
-# 25 alternating graph replays per variant and a 512 MiB flush before each.
-_GFX942_80CU_SPLITS = (
-    (4, 20, 4),
-    (6, 16, 4),
-    (8, 20, 4),
-    (16, 10, 4),
-    (20, 8, 4),
-    (24, 6, 4),
-    (32, 5, 4),
-    (40, 4, 4),
-    (53, 3, 4),
-    (64, 5, 2),
-    (80, 2, 4),
-    (96, 3, 2),
-    (120, 4, 2),
-    (192, 3, 2),
-    (1024, 2, 2),
-)
 
-
-def _gfx942_80cu_split_row(tokens: int, heads: int) -> tuple[int, int] | None:
-    """`(splits, warps)` of the MI308X table for a step of `tokens`, if any."""
-    if not tokens or heads != 16 or get_gfx_runtime() != "gfx942" or _cu_count() != 80:
-        return None
-    return next(
-        ((s, w) for width, s, w in _GFX942_80CU_SPLITS if tokens <= width), None
-    )
-
-
-def _csa_num_splits(
-    tokens: int, heads: int, avg_keys: float, row: tuple[int, int] | None = None
-) -> int:
+def _csa_num_splits(tokens: int, heads: int, avg_keys: float) -> int:
     cap = max(1, int(avg_keys // _SPLIT_MIN_KEYS))
-    if row is not None:
-        return min(row[0], cap)
     target = 2 * _cu_count()
     programs = tokens * triton.cdiv(heads, _BLOCK_H)
     if not programs or programs >= target // 2:
@@ -650,7 +603,9 @@ def _sparse_attn_v4_paged_2src_triton(
     softmax_scale: float,
     out: torch.Tensor | None = None,
     *,
-    v41_csa: bool = False,
+    split_config: (
+        Callable[[torch.Tensor, int, int], tuple[int, int] | None] | None
+    ) = None,
 ) -> torch.Tensor:
     if not q.is_cuda:
         raise RuntimeError("Triton sparse_attn_v4_paged_2src requires CUDA/HIP tensors")
@@ -702,27 +657,20 @@ def _sparse_attn_v4_paged_2src_triton(
     # Only long-prefix CSA with D=512 uses the CSA fast kernel. Other prefix
     # shapes, including HCA and non-512 V4 variants, use the generic kernel.
     use_csa_fast_kernel = has_prefix and avg_prefix_len > 16 and D == 512 and full_d
-    row = (
-        _gfx942_80cu_split_row(T, H)
-        if v41_csa and use_csa_fast_kernel and q.dtype == torch.bfloat16
-        else None
-    )
-    num_splits = (
-        _csa_num_splits(
-            T,
-            H,
-            avg_prefix_len + kv_indices_extend.numel() / max(T, 1),
-            row,
+    num_splits = 1
+    if use_csa_fast_kernel:
+        config = (
+            split_config(q, kv_indices_prefix.numel(), kv_indices_extend.numel())
+            if split_config is not None
+            else None
         )
-        if use_csa_fast_kernel
-        else 1
-    )
+        if config is None:
+            avg_keys = avg_prefix_len + kv_indices_extend.numel() / max(T, 1)
+            num_splits = _csa_num_splits(T, H, avg_keys)
+        else:
+            num_splits, num_warps = config
     if num_splits > 1:
         head_blocks = triton.cdiv(H, block_h)
-        if row is not None:
-            # For the 54–64-row bucket a short prefix can cap five splits
-            # to two. Four warps are faster there; three splits favor two.
-            num_warps = 4 if T <= 64 and num_splits == 2 else row[1]
         part_acc = torch.empty(
             (T * num_splits * H, block_d), device=q.device, dtype=torch.float32
         )
@@ -916,7 +864,9 @@ def sparse_attn_v4_paged_2src(
     softmax_scale: float,
     out: torch.Tensor | None = None,
     *,
-    v41_csa: bool = False,
+    split_config: (
+        Callable[[torch.Tensor, int, int], tuple[int, int] | None] | None
+    ) = None,
     unified_kv_rope: torch.Tensor | None = None,
     q_packed: torch.Tensor | None = None,
     q_rope: torch.Tensor | None = None,
@@ -954,7 +904,8 @@ def sparse_attn_v4_paged_2src(
       softmax_scale:     float.
       out:               optional contiguous output buffer, including a token-row
         slice. Can alias q when it is no longer needed (bf16 path only).
-      v41_csa:           use the V4.1 target CSA tuning on MI308X.
+      split_config:      optional Triton CSA policy taking q and the prefix/extend
+        index capacities. Return (splits, warps) or None for generic dispatch.
       unified_kv_rope:   [total_pages, rd] bf16 RoPE prefix pool — presence
         selects the native fp8 2buff path.
       q_packed / q_rope: fp8 2buff Q ([T, H, 512] fp8 / [T, H, 64] bf16).
@@ -1054,5 +1005,5 @@ def sparse_attn_v4_paged_2src(
         attn_sink,
         softmax_scale,
         out=out,
-        v41_csa=v41_csa,
+        split_config=split_config,
     )

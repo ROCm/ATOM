@@ -10,15 +10,72 @@ including OPUS prefill rounding. This module owns cache-format adaptation.
 from functools import partial
 
 import torch
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.model_ops.v4_kernels import (
     sparse_attn_v4_paged_2src,
     sparse_attn_v4_paged_decode,
 )
+from atom.model_ops.v4_kernels.paged_decode import _cu_count
 
 from .packed_rows import gather_prefix_rows
 
-bf16_paged_attention = partial(sparse_attn_v4_paged_2src, v41_csa=True)
+# gfx942 with 80 CUs (MI308X), 16 local heads at TP4:
+# `(max tokens, splits, warps)`, measured cache-cold on DeepSeek-V4.1 decode and
+# DSpark verify steps (512 top-k + 128 window keys a token, BF16 KV, contexts
+# 4K and 30K). A step fills about two programs a CU, then pays a partial wave
+# of long programs, so the generic policy, which stops splitting at 80
+# programs, leaves a 96- to 384-token verify unsplit at 1.3-1.8x the time.
+# Widths past the table keep the generic policy. Triton specializes the split
+# kernel on (NUM_SPLITS, num_warps) and the combine kernel on NUM_SPLITS.
+# For a fixed layout at 640 keys the table reaches 13 split and 9 combine
+# variants across widths, versus 4 of each for the generic policy.
+# Each specialization is compiled on its first cache miss.
+#
+# At 640 keys (624 scattered prefix + 16 extend), holding the splits fixed,
+# four -> two warps took 131.64 -> 99.24 us at 96 rows, 232.84 -> 165.60
+# at 192 and 406.04 -> 301.64 at 384. At 6 rows it took 38.16 -> 42.52 us.
+# These are split + combine medians on ROCm 7.2.4 / Triton 3.8.0, with
+# 25 alternating graph replays per variant and a 512 MiB flush before each.
+_GFX942_80CU_SPLITS = (
+    (4, 20, 4),
+    (6, 16, 4),
+    (8, 20, 4),
+    (16, 10, 4),
+    (20, 8, 4),
+    (24, 6, 4),
+    (32, 5, 4),
+    (40, 4, 4),
+    (53, 3, 4),
+    (64, 5, 2),
+    (80, 2, 4),
+    (96, 3, 2),
+    (120, 4, 2),
+    (192, 3, 2),
+    (1024, 2, 2),
+)
+
+
+def _csa_split_config(q, prefix_entries: int, extend_entries: int):
+    """Select a measured split for the 512 top-k + 128 window CSR capacities."""
+    tokens, heads, dim = q.shape
+    if (
+        not 0 < tokens <= _GFX942_80CU_SPLITS[-1][0]
+        or heads != 16
+        or dim != 512
+        or q.dtype != torch.bfloat16
+        or prefix_entries != tokens * 512
+        or extend_entries != tokens * 128
+        or get_gfx_runtime() != "gfx942"
+        or _cu_count() != 80
+    ):
+        return None
+    return next((s, w) for width, s, w in _GFX942_80CU_SPLITS if tokens <= width)
+
+
+bf16_paged_attention = partial(
+    sparse_attn_v4_paged_2src, split_config=_csa_split_config
+)
 
 
 def packed_prefill(

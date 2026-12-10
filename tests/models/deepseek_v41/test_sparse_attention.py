@@ -11,6 +11,7 @@ from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
 
 require_gpu_stack("aiter", reason="the V4 kernels import the AITER runtime")
 
+from atom.model_ops.attentions.deepseek_v41 import packed_attention
 from atom.model_ops.v4_kernels import (
     sparse_attn_v4_paged_2src,
     sparse_attn_v4_paged_decode,
@@ -182,12 +183,9 @@ def test_csa_split_kv_matches_the_unsplit_kernel(monkeypatch, count):
 
 
 def test_csa_split_table_is_gfx942_80cu_with_16_heads(monkeypatch):
-    """MI308X takes its measured split per step width; another arch, CU count
-    or head blocking keeps the generic policy, and short rows cap the split."""
-    from atom.model_ops.v4_kernels import paged_2src
-
-    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
-    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    """Only measured MI308X BF16 capacities use the split table."""
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
     # DSpark verify widths (6 rows a request) and plain decode widths:
     # (splits, warps of the split kernel).
     widths = {
@@ -206,35 +204,24 @@ def test_csa_split_table_is_gfx942_80cu_with_16_heads(monkeypatch):
         1024: (2, 2),
     }
 
-    def tuned_splits(tokens, heads, avg_keys):
-        row = paged_2src._gfx942_80cu_split_row(tokens, heads)
-        return paged_2src._csa_num_splits(tokens, heads, avg_keys, row)
+    def config(tokens, heads=16, prefix=512, extend=128, dtype=torch.bfloat16):
+        q = torch.empty(tokens, heads, 512, dtype=dtype, device="meta")
+        return packed_attention._csa_split_config(q, tokens * prefix, tokens * extend)
 
-    for tokens, (splits, warps) in widths.items():
-        assert tuned_splits(tokens, 16, 640.0) == splits
-        assert paged_2src._gfx942_80cu_split_row(tokens, 16) == (splits, warps)
-    assert tuned_splits(1025, 16, 640.0) == 1
-    assert paged_2src._gfx942_80cu_split_row(1025, 16) is None
-    assert paged_2src._gfx942_80cu_split_row(0, 16) is None
-    assert tuned_splits(6, 16, 100.0) == 3
-    assert tuned_splits(0, 16, 640.0) == 1
-
-    def generic():
-        return [tuned_splits(t, 16, 640.0) for t in (6, 96, 384)]
-
-    assert generic() == [16, 3, 2]
-    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx950")
-    assert generic() == [20, 1, 1]
-    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
-    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 304)
-    assert generic() == [20, 5, 1]
-    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
-    assert tuned_splits(96, 32, 640.0) == 1
-    assert paged_2src._gfx942_80cu_split_row(96, 32) is None
-    assert paged_2src._gfx942_80cu_split_row(96, 8) is None
-    assert tuned_splits(96, 8, 640.0) == 1
-    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx950")
-    assert paged_2src._gfx942_80cu_split_row(96, 16) is None
+    for tokens, expected in widths.items():
+        assert config(tokens) == expected
+    for tokens in (0, 1025):
+        assert config(tokens) is None
+    for heads in (8, 32):
+        assert config(96, heads=heads) is None
+    for prefix, extend in ((56, 16), (64, 16), (624, 16), (511, 128), (512, 127)):
+        assert config(96, prefix=prefix, extend=extend) is None
+    assert config(96, dtype=torch.float16) is None
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 304)
+    assert config(96) is None
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx950")
+    assert config(96) is None
 
 
 def _wide_verify_args(batch, seed, prefix_count=512, extend_count=128):
@@ -271,23 +258,37 @@ def _wide_verify_args(batch, seed, prefix_count=512, extend_count=128):
     )
 
 
-def test_csa_split_table_keeps_generic_fp16_dispatch(monkeypatch):
+@pytest.mark.parametrize(
+    "dtype,prefix,extend",
+    [
+        (torch.float16, 512, 128),
+        (torch.bfloat16, 56, 16),
+        (torch.bfloat16, 64, 16),
+        (torch.bfloat16, 624, 16),
+    ],
+)
+def test_csa_split_table_keeps_generic_dispatch(monkeypatch, dtype, prefix, extend):
     from atom.model_ops.v4_kernels import paged_2src
 
-    args = list(_wide_verify_args(batch=16, seed=19))
+    args = list(
+        _wide_verify_args(batch=16, seed=19, prefix_count=prefix, extend_count=extend)
+    )
     for i in (0, 1, 4):
-        args[i] = args[i].half()
-    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+        args[i] = args[i].to(dtype)
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
     monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
     run = paged_2src._sparse_attn_v4_paged_2src_triton
     generic = run(*args)
     split = paged_2src._sparse_attn_v4_paged_2src_csa_split_kernel
 
     def unexpected_split(*args, **kwargs):
-        pytest.fail("96 FP16 rows on 80 CUs use the generic unsplit kernel")
+        pytest.fail("96 rows outside the table use the generic unsplit kernel")
 
     monkeypatch.setattr(split, "run", unexpected_split)
-    assert torch.equal(run(*args, v41_csa=True), generic)
+    assert torch.equal(
+        run(*args, split_config=packed_attention._csa_split_config), generic
+    )
 
 
 @pytest.mark.parametrize("batch", [16, 64])
@@ -298,12 +299,17 @@ def test_csa_split_table_matches_the_unsplit_kernel_on_wide_verify(monkeypatch, 
 
     args = _wide_verify_args(batch, 11)
     tokens = args[0].shape[0]
-    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
     monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
-    row = paged_2src._gfx942_80cu_split_row(tokens, 16)
-    assert paged_2src._csa_num_splits(tokens, 16, 640.0, row) > 1
+    config = packed_attention._csa_split_config(
+        args[0], args[2].numel(), args[5].numel()
+    )
+    assert config[0] > 1
     assert paged_2src._csa_num_splits(tokens, 16, 640.0) == 1
-    split = paged_2src._sparse_attn_v4_paged_2src_triton(*args, v41_csa=True)
+    split = paged_2src._sparse_attn_v4_paged_2src_triton(
+        *args, split_config=packed_attention._csa_split_config
+    )
     whole = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
     torch.testing.assert_close(split, whole, rtol=1 / 64, atol=2**-10)
 
@@ -315,9 +321,7 @@ def test_csa_split_table_matches_the_unsplit_kernel_on_wide_verify(monkeypatch, 
         (8, 512, 128, 3, 4),
         (16, 512, 128, 3, 2),
         (64, 512, 128, 2, 2),
-        (10, 48, 16, 2, 4),
-        (10, 80, 16, 3, 2),
-        (16, 48, 16, 2, 2),
+        (10, 512, 128, 5, 2),
     ],
 )
 def test_csa_split_warps_on_gfx942_80cu_keep_the_four_warp_output(
@@ -337,7 +341,8 @@ def test_csa_split_warps_on_gfx942_80cu_keep_the_four_warp_output(
     monkeypatch.setattr(paged_2src, "get_gfx", lambda: "gfx942")
     monkeypatch.setattr(paged_2src.envs, "ATOM_FORCE_ATTN_TRITON", True)
     args = _wide_verify_args(batch, 19, prefix, extend)
-    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
     monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
     launches = []
     kernel = paged_2src._sparse_attn_v4_paged_2src_csa_split_kernel
@@ -350,9 +355,9 @@ def test_csa_split_warps_on_gfx942_80cu_keep_the_four_warp_output(
     monkeypatch.setattr(kernel, "run", record_launch)
     table = bf16_paged_attention(*args)
     monkeypatch.setattr(
-        paged_2src,
+        packed_attention,
         "_GFX942_80CU_SPLITS",
-        tuple((width, s, 4) for width, s, _ in paged_2src._GFX942_80CU_SPLITS),
+        tuple((width, s, 4) for width, s, _ in packed_attention._GFX942_80CU_SPLITS),
     )
     four = bf16_paged_attention(*args)
     assert launches == [(splits, warps), (splits, 4)]
