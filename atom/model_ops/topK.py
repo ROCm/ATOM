@@ -241,8 +241,12 @@ def reassign_gathered_shared_ids(layer, topk_ids: torch.Tensor) -> None:
 
 
 # Rows per CU up to which `triton_topk_softmax` is faster than AITER's
-# `topk_softmax`, measured per architecture; others run AITER.
+# `topk_softmax`, measured on gfx950.
 TRITON_TOPK_SOFTMAX_MAX_ROWS_PER_CU = {"gfx950": 20}
+# gfx942, 80 CUs, M <= 64; BF16/FP16/FP32 measured at E32/K4/S0,
+# E128/K8/S1, E512/K10/S1 and E512/K32/S8. Larger target-specific
+# cutoffs do not establish a general rows-per-CU scaling rule.
+TRITON_TOPK_SOFTMAX_MAX_ROWS = {"gfx942": {80: 64}}
 
 
 @lru_cache
@@ -257,6 +261,9 @@ def triton_topk_softmax_rows(
     `triton_topk_softmax` for; None: always AITER. The shapes are those of
     AITER's fused `topkGatingSoftmax` from top-4 up (at top-1 / top-2 Triton is
     slower near the cutoff) and from 32 experts, the fewest measured for speed.
+    On gfx942, renormalized routing uses a measured absolute row table keyed
+    by the effective CU count: up to 64 rows at 80 CUs. Other CU counts retain
+    AITER until measured; geometry-specific higher cutoffs are not generalized.
     Under RapidServe's CU masks it counts the smallest stream's CUs.
     `get_cu_num()` ignores an `HSA_CU_MASK` set outside ATOM; set `CU_NUM`
     then."""
@@ -270,8 +277,10 @@ def triton_topk_softmax_rows(
         and num_shared in (0, 1, 2, 4, 8)
     ):
         return None
-    per_cu = TRITON_TOPK_SOFTMAX_MAX_ROWS_PER_CU.get(get_gfx_runtime())
-    if per_cu is None:
+    arch = get_gfx_runtime()
+    per_cu = TRITON_TOPK_SOFTMAX_MAX_ROWS_PER_CU.get(arch)
+    absolute = TRITON_TOPK_SOFTMAX_MAX_ROWS.get(arch)
+    if per_cu is None and (absolute is None or not renormalize):
         return None
     cus = get_cu_num()
     config = get_current_atom_config()
@@ -283,7 +292,9 @@ def triton_topk_softmax_rows(
         # A prefill stream gets fraction f of the CUs, its decode stream the rest.
         fractions = RapidServeModelRunner._CU_POOL_FRACTIONS
         cus = round(cus * min(min(f, 1 - f) for f in fractions))
-    return per_cu * cus
+    if per_cu is not None:
+        return per_cu * cus
+    return absolute.get(cus)
 
 
 def rocm_aiter_topk_softmax_impl(
