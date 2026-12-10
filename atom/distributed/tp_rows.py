@@ -4,6 +4,8 @@
 
 """TP row sharding shared by residual and model-tail paths."""
 
+from collections.abc import Callable
+
 import torch
 from aiter.dist.parallel_state import get_tp_group
 from torch import nn
@@ -47,3 +49,34 @@ class TpRowShard:
         return self.group.reduce_scatter_tensor(
             _pad_rows(x.contiguous(), self.pad), use_custom=False, dim=0
         )
+
+    def scatter_on(
+        self, x: torch.Tensor, stream: torch.cuda.Stream | None
+    ) -> Callable[[], torch.Tensor]:
+        """`scatter(x)` queued on `stream` after the current stream's work so
+        far, so it can overlap what the current stream runs next. The returned
+        callable makes the current stream wait for it and returns the rows.
+
+        The same PyNccl reduce `scatter` issues; NCCL runs one communicator's
+        operations in issue order whatever their stream. Both buffers stay
+        current-stream blocks: the output is allocated here and `x` is held
+        until the wait. (`record_stream` would defer every free until the GPU
+        catches up, growing the cache while the host runs layers ahead.)
+        Without a stream or PyNccl it scatters right away."""
+        comm = self.group.device_communicator
+        nccl = None if comm is None else comm.pynccl_comm
+        if stream is None or nccl is None or nccl.disabled:
+            out = self.scatter(x)
+            return lambda: out
+        held = [_pad_rows(x.contiguous(), self.pad)]
+        out = held[0].new_empty((self.chunk, *x.shape[1:]))
+        stream.wait_stream(torch.cuda.current_stream())
+        nccl.reduce_scatter(out, held[0], stream=stream)
+        done = stream.record_event()
+
+        def rows() -> torch.Tensor:
+            torch.cuda.current_stream().wait_event(done)
+            held.clear()
+            return out
+
+        return rows
