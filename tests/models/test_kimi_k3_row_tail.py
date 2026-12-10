@@ -880,3 +880,17 @@ def test_links_skip_quantized_mixes_and_plugin_hosts(monkeypatch):
     assert layers[0].resident_ok()
     monkeypatch.setattr(kimi.AttnRes, "out_quant_dtype", torch.float8_e4m3fn)
     assert not layers[0].resident_ok()
+
+
+def test_gather_and_place_refuse_more_rows_than_their_chunk(monkeypatch):
+    gathered = []
+    group = SimpleNamespace(all_gather=lambda x, **kw: gathered.append(x) or x)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: group)
+    rows = tp_rows.TpRowShard(4101, WORLD, WORLD - 1)
+    assert rows.gather(torch.zeros(rows.chunk - 3, HIDDEN)).shape[0] == rows.chunk
+    with pytest.raises(AssertionError):
+        rows.gather(torch.zeros(rows.chunk + 1, HIDDEN))
+    assert len(gathered) == 1
+    assert rows.place(torch.ones(rows.chunk, HIDDEN))[rows.start :].all()
+    with pytest.raises(AssertionError):
+        rows.place(torch.zeros(rows.chunk + 1, HIDDEN))

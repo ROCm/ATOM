@@ -43,8 +43,9 @@ class TpRowShard:
         return x[self.start : self.start + self.chunk]
 
     def place(self, x: torch.Tensor) -> torch.Tensor:
-        """This rank's rows -> a `[T, ...]` tensor holding them at their
-        offset; its other rows are left unset."""
+        """This rank's rows (padded or real only) -> a `[T, ...]` tensor
+        holding the real ones at their offset; its other rows are left unset."""
+        assert x.shape[0] <= self.chunk, f"{x.shape[0]} rows, chunk {self.chunk}"
         out = x.new_empty((self.num_tokens, *x.shape[1:]))
         own = self.own(out)
         own.copy_(x[: own.shape[0]])
@@ -52,6 +53,7 @@ class TpRowShard:
 
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows (padded or real only) -> all `[T, ...]` rows."""
+        assert x.shape[0] <= self.chunk, f"{x.shape[0]} rows, chunk {self.chunk}"
         x = _pad_rows(x.contiguous(), self.chunk - x.shape[0])
         out = self.group.all_gather(x, use_custom=False, dim=0)
         return out[: self.num_tokens] if self.pad else out
