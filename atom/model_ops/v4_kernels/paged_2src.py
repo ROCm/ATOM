@@ -598,15 +598,17 @@ def _csa_num_splits(tokens: int, head_blocks: int, avg_keys: float) -> int:
 # their 128-row window): a key tile or more per split, at most two split
 # programs per five CUs. Unsplit, one program walks a row's whole window; past
 # that budget the partials and the combine cost more than the split saves
-# (80-CU MI308X).
+# (80-CU MI308X). Counted in window slots, not written keys: both kernels walk
+# every slot, -1 or not, so a window that is not full yet costs the same, and a
+# captured decode graph keeps one count for every step it replays.
 _WINDOW_SPLIT_COUNTS = (8, 5, 3, 2)
 
 
-def _window_num_splits(tokens: int, head_blocks: int, avg_keys: float) -> int:
+def _window_num_splits(tokens: int, head_blocks: int, slots: float) -> int:
     programs = tokens * head_blocks
     if not programs:
         return 1
-    cap = int(avg_keys // _SPLIT_BLOCK_K)
+    cap = int(slots // _SPLIT_BLOCK_K)
     budget = 2 * _cu_count() // 5
     return next(
         (s for s in _WINDOW_SPLIT_COUNTS if s <= cap and programs * s <= budget), 1

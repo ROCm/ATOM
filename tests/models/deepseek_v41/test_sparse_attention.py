@@ -182,10 +182,16 @@ def test_csa_split_kv_matches_the_unsplit_kernel(monkeypatch, count):
 
 
 @pytest.mark.parametrize("length", [1, 6])
-def test_window_split_kv_matches_the_unsplit_kernel(monkeypatch, length):
+@pytest.mark.parametrize(
+    "written, unwritten_first", [(88, False), (17, True), (1, False)]
+)
+def test_window_split_kv_matches_the_unsplit_kernel(
+    monkeypatch, length, written, unwritten_first
+):
     """A few-token window-only step (no prefix: V4.1's SWA layers) splits each
     row's window over programs, skips the window's unwritten (-1) slots as the
-    unsplit kernel does, and the combine gives the unsplit kernel's output."""
+    unsplit kernel does, and the combine gives the unsplit kernel's output --
+    also for a short window, most of whose splits hold no written slot."""
     from atom.model_ops.v4_kernels import paged_2src
 
     torch.manual_seed(11)
@@ -196,8 +202,11 @@ def test_window_split_kv_matches_the_unsplit_kernel(monkeypatch, length):
     extend = torch.stack(
         [torch.randperm(pool, device="cuda")[:window] for _ in range(length)]
     ).to(torch.int32)
-    # A window that is not full yet.
-    extend[0, -40:] = -1
+    # A window that is not full yet, its unwritten slots after or before the rest.
+    if unwritten_first:
+        extend[0, : window - written] = -1
+    else:
+        extend[0, written:] = -1
     no_prefix = torch.empty(0, device="cuda", dtype=torch.int32)
     ptr = torch.arange(length + 1, device="cuda", dtype=torch.int32)
     args = (
