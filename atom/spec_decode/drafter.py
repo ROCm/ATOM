@@ -238,6 +238,9 @@ def install_aux_taps(
 
             module.register_forward_pre_hook(pre_hook)
         else:
+            # Also reads ``(hidden + residual, None)``: a model may hand the
+            # layer's summed output to a hook marked so a second time.
+            hook.takes_summed_output = True
             module.register_forward_hook(hook)
 
 
@@ -260,6 +263,7 @@ support_draft_model_arch_dict = {
     "K3DSparkModel": "atom.models.kimi_k3_dspark.KimiK3DSpark",
     "DSparkMiniMaxDraftModel": "atom.models.minimax_m3.dspark.MiniMaxM3DSpark",
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
+    "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
 }
 
 

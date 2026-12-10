@@ -628,3 +628,274 @@ def test_a_draft_ignores_the_targets_quantization():
             draft_quant_config(fp8, draft="test")
         accepted = draft_quant_config(fp8, draft="test", accepted={_spec_of(fp8)})
         assert accepted.quant_method == "fp8"
+
+
+@pytest.mark.parametrize("custom", [True, False])
+def test_context_fc_out_gathers_each_ranks_columns(custom):
+    """With ``fc``'s output columns split over TP (`build_context_fc`),
+    `context_fc_out` gathers every rank's along the last dim -- the whole
+    projection -- through aiter's custom all-gather only where it takes the
+    size (``should_custom_ag``)."""
+    import torch
+    from torch import nn
+
+    from atom.models.dspark_draft import DSparkDraftModel
+
+    torch.manual_seed(0)
+    tp, rank, rows, hidden = 4, 1, 3, 16
+    taps = [torch.randn(rows, hidden) for _ in "ab"]
+    full = nn.Linear(2 * hidden, hidden, bias=False)
+    shards = full.weight.detach().chunk(tp, dim=0)
+    calls = []
+
+    class _Group:
+        device_communicator = types.SimpleNamespace(
+            ca_comm=types.SimpleNamespace(should_custom_ag=lambda out: custom)
+        )
+
+        def all_gather(self, out, use_custom, dim):
+            calls.append((use_custom, dim))
+            x = torch.cat(taps, dim=-1)
+            parts = [x @ w.t() for w in shards]
+            assert torch.equal(out, parts[rank])
+            return torch.cat(parts, dim=dim)
+
+    draft = DSparkDraftModel()
+    draft.fc = nn.Linear(2 * hidden, hidden // tp, bias=False)
+    draft.fc.weight.data = shards[rank].clone()
+    draft._fc_group, draft._fc_custom_ag = _Group(), True
+    torch.testing.assert_close(draft.context_fc_out(taps), full(torch.cat(taps, -1)))
+    assert calls == [(custom, -1)]
+    # the env opt-out keeps NCCL whatever the size
+    draft._fc_custom_ag = False
+    draft.context_fc_out(taps)
+    assert calls[-1] == (False, -1)
+    # a replicated fc (the class default) gathers nothing
+    del draft._fc_group
+    draft.fc = full
+    assert torch.equal(draft.context_fc_out(taps), full(torch.cat(taps, -1)))
+    assert len(calls) == 2
+
+
+def _ctx_pool(L=3, H=2, D=32, P16=4, fp8=True):
+    """One draft pool's per-layer page-16 SHUFFLE views, as `_bound_cache`
+    gives them; ``fp8`` adds the per-token scales."""
+    import torch
+
+    X = 16
+    k = torch.zeros(L, P16, H, D // X, 16, X, dtype=torch.float8_e4m3fn)
+    v = torch.zeros(L, P16, H, 1, D, X, dtype=torch.float8_e4m3fn)
+    ks = torch.zeros(L, P16, H, 16) if fp8 else None
+    vs = torch.zeros(L, P16, H, 16) if fp8 else None
+    return [
+        (k[i], v[i], None if ks is None else ks[i], None if vs is None else vs[i])
+        for i in range(L)
+    ]
+
+
+def test_multi_layer_kv_write_refuses_uneven_or_missing_views():
+    """The one-launch K/V write takes the layers of one pool, in order: views
+    out of order, of separate tensors, or missing (an fp8 cache with no scales)
+    give no launch."""
+    import torch
+
+    with atom_without_aiter() as load:
+        mod = load("atom.model_ops.triton_fused_qkv_norm_rope_cache")
+    kw, cs = torch.zeros(3, 32), torch.zeros(64, 8)
+
+    def plan(caches, dtype="fp8"):
+        return mod.multi_layer_kv_write(caches, kw, cs, cs, 16, 1e-6, dtype)
+
+    pool = _ctx_pool()
+    got = plan(pool)
+    assert got is not None and got.num_layers == 3 and got.num_kv_heads == 2
+    assert got.caches[4] == pool[0][0].numel()  # layer step of k, in elements
+    assert plan([pool[0], pool[2], pool[1]]) is None  # out of order
+    assert plan([pool[0], pool[1], _ctx_pool()[2]]) is None  # another tensor
+    # two layers, each its own allocation: one distance apart, but no pool
+    kw2 = kw[:2]
+    two = [_ctx_pool(L=1)[0], _ctx_pool(L=1)[0]]
+    assert mod.multi_layer_kv_write(two, kw2, cs, cs, 16, 1e-6, "fp8") is None
+    assert mod.multi_layer_kv_write(pool[:2], kw2, cs, cs, 16, 1e-6, "fp8")
+    no_scales = [(k, v, None, None) for k, v, _, _ in pool]
+    assert plan(no_scales) is None
+    assert plan(no_scales, "auto") is not None  # a bf16 cache has no scales
+
+
+def test_m3_fused_ctx_rope_launches_once_planned_or_declines(monkeypatch):
+    """`MiniMaxM3DSpark._fused_ctx_rope`: built alike over one pool, the
+    layers' K/V go out in one launch whose plan is built once per bound pool;
+    layers with another q_norm eps (the eps both writers normalise K with)
+    decline to the per-layer writes, launching nothing."""
+    import torch
+
+    with atom_without_aiter() as load:
+        m3 = load("atom.models.minimax_m3.dspark")
+    launches = []
+    monkeypatch.setattr(
+        m3,
+        "triton_multi_layer_kv_norm_rope_cache",
+        lambda kv, pos, slots, plan: launches.append(plan),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    cos = torch.zeros(64, 1, 1, 8)
+
+    def attns(pool, q_eps):
+        return [
+            types.SimpleNamespace(
+                num_kv_heads=2, head_dim=32, kv_cache_dtype="fp8",
+                q_norm=types.SimpleNamespace(variance_epsilon=e),
+                k_norm=types.SimpleNamespace(weight=torch.zeros(32)),
+                rotary_emb=types.SimpleNamespace(rotary_dim=16, cos_cache=cos, sin_cache=cos),
+                kv=types.SimpleNamespace(k_cache=pool[0][0]),
+                _bound_cache=lambda c=c: c,
+            )
+            for e, c in zip(q_eps, pool)
+        ]  # fmt: skip
+
+    m = m3.MiniMaxM3DSpark.__new__(m3.MiniMaxM3DSpark)
+    torch.nn.Module.__init__(m)
+    m._ctx_rope = None
+    alike = attns(_ctx_pool(), (1e-6,) * 3)
+    kv, pos, slots = torch.zeros(4, 3 * 2 * 2 * 32), torch.zeros(4), torch.zeros(4)
+    assert m._fused_ctx_rope(kv, pos, slots, alike)
+    assert m._fused_ctx_rope(kv, pos, slots, alike)
+    assert len(launches) == 2 and launches[0] is launches[1]
+    torch.testing.assert_close(launches[0].rope[0], torch.zeros(3, 32))
+
+    m._ctx_rope = None
+    differ = attns(_ctx_pool(), (1e-6, 1e-6, 1e-5))
+    assert not m._fused_ctx_rope(kv, pos, slots, differ)
+    assert m._ctx_rope[1] is None and len(launches) == 2
+
+
+def test_m3_sleep_frees_the_pool_the_ctx_rope_plan_holds(monkeypatch):
+    """A sleep (`MemoryManagerMixin._release_kv_cache`) drops the M3 draft's
+    one-launch plan, which holds views of the KV pool: else the old pool stays
+    allocated through sleep and wake allocates a second one. The first context
+    write after wake plans on the new pool."""
+    import gc
+    import weakref
+
+    import torch
+
+    from atom.rollout import memory_manager
+
+    with atom_without_aiter() as load:
+        m3 = load("atom.models.minimax_m3.dspark")
+    monkeypatch.setattr(
+        m3, "triton_multi_layer_kv_norm_rope_cache", lambda *a, **k: None
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(memory_manager, "set_kv_cache_data", lambda _value: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    cos = torch.zeros(64, 1, 1, 8)
+
+    def attns(pool):
+        return [
+            types.SimpleNamespace(
+                num_kv_heads=2, head_dim=32, kv_cache_dtype="fp8",
+                q_norm=types.SimpleNamespace(variance_epsilon=1e-6),
+                k_norm=types.SimpleNamespace(weight=torch.zeros(32)),
+                rotary_emb=types.SimpleNamespace(rotary_dim=16, cos_cache=cos, sin_cache=cos),
+                kv=types.SimpleNamespace(k_cache=pool[0][0]),
+                _bound_cache=lambda c=c: c,
+            )
+            for c in pool
+        ]  # fmt: skip
+
+    draft = m3.MiniMaxM3DSpark.__new__(m3.MiniMaxM3DSpark)
+    torch.nn.Module.__init__(draft)
+    draft._ctx_rope = None
+    kv, pos, slots = torch.zeros(4, 3 * 2 * 2 * 32), torch.zeros(4), torch.zeros(4)
+    pool = _ctx_pool()
+    alive = weakref.ref(pool[0][0]._base)
+    assert draft._fused_ctx_rope(kv, pos, slots, attns(pool))
+    del pool
+    gc.collect()
+    assert alive() is not None  # the plan holds the pool while awake
+
+    runner = types.SimpleNamespace(
+        kv_cache=torch.empty(1),
+        config=types.SimpleNamespace(num_kvcache_blocks=7),
+        model=torch.nn.Sequential(),
+        drafter=types.SimpleNamespace(model=draft),
+        label="test",
+    )
+    runner._get_models_with_kv = lambda: [runner.model, runner.drafter.model]
+    memory_manager.MemoryManagerMixin._release_kv_cache(runner)
+    gc.collect()
+    assert alive() is None  # sleep freed it
+    assert draft._ctx_rope is None
+
+    woken = _ctx_pool()
+    assert draft._fused_ctx_rope(kv, pos, slots, attns(woken))
+    assert draft._ctx_rope[0] is woken[0][0]
+
+
+@pytest.mark.parametrize("hidden, split", [(16, True), (18, False)])
+def test_build_context_fc_splits_over_linears_tp_group(monkeypatch, hidden, split):
+    """`build_context_fc` reads the TP group through `atom.model_ops.linear`,
+    the lookup `ColumnParallelLinear` splits over, so a stand-in group there
+    (the constructor fixtures' TP) drives both: column-parallel with a gather
+    group where ``hidden`` splits evenly, replicated and no gather else."""
+    from atom.models.dspark_draft import DSparkDraftModel
+
+    group = types.SimpleNamespace(rank_in_group=0, world_size=4)
+    with atom_without_aiter() as load:
+        linear = load("atom.model_ops.linear")
+        monkeypatch.setattr(linear, "get_tp_group", lambda: group)
+        draft = DSparkDraftModel()
+        fc = draft.build_context_fc(2 * hidden, hidden)
+        col = linear.ColumnParallelLinear
+    assert isinstance(fc, col) is split
+    assert draft._fc_group is (group if split else None)
+    assert fc.weight.shape[0] == (hidden // 4 if split else hidden)
+
+
+def test_m3_context_write_feeds_the_gathered_fc_output(monkeypatch):
+    """`MiniMaxM3DSpark.write_context_kv` hands `_write_context_tail` the fc
+    output gathered over TP (`context_fc_out`), the whole ``[N, hidden]``,
+    not this rank's ``[N, hidden / tp]`` columns."""
+    import torch
+    from torch import nn
+
+    with atom_without_aiter() as load:
+        m3 = load("atom.models.minimax_m3.dspark")
+    monkeypatch.setattr(
+        m3,
+        "get_forward_context",
+        lambda: types.SimpleNamespace(
+            context=types.SimpleNamespace(is_dummy_run=False)
+        ),
+    )
+    torch.manual_seed(0)
+    tp, rank, rows, hidden = 2, 0, 3, 8
+    taps = [torch.randn(rows, hidden) for _ in "ab"]
+    full = nn.Linear(2 * hidden, hidden, bias=False)
+    shards = full.weight.detach().chunk(tp, dim=0)
+
+    class _Group:
+        world_size = tp
+        device_communicator = None
+
+        def all_gather(self, out, use_custom, dim):
+            x = torch.cat(taps, dim=-1)
+            return torch.cat([x @ w.t() for w in shards], dim=dim)
+
+    draft = m3.MiniMaxM3DSpark.__new__(m3.MiniMaxM3DSpark)
+    nn.Module.__init__(draft)
+    draft.fc = nn.Linear(2 * hidden, hidden // tp, bias=False)
+    draft.fc.weight.data = shards[rank].clone()
+    draft._fc_group, draft._fc_custom_ag = _Group(), False
+    attn = types.SimpleNamespace(kv=types.SimpleNamespace(bound=True))
+    draft.layers = [types.SimpleNamespace(self_attn=attn)]
+    monkeypatch.setattr(draft, "_context_kv_weight", lambda: "kv_weight")
+    seen = []
+    monkeypatch.setattr(
+        draft, "_write_context_tail", lambda full_, w, p, s: seen.append((full_, w))
+    )
+    draft.write_context_kv(taps, torch.arange(rows), torch.arange(rows))
+    ((got, w),) = seen
+    assert w == "kv_weight" and got.shape == (rows, hidden)
+    torch.testing.assert_close(got, full(torch.cat(taps, -1)))

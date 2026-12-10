@@ -109,10 +109,10 @@ The `stateless_init_dp_group()` method (in `ParallelConfig`) calls `stateless_in
 
 ### Synchronized busy loop
 
-The DP busy loop overrides the base `EngineCore.busy_loop()` to synchronize state across DP ranks: every round by default, every N paired rounds after a busy sync with `ATOM_DP_SYNC_INTERVAL` (see [DP state sync interval](#dp-state-sync-interval)). The `_sync_dp_state()` method packs five signals into an int64 tensor and performs a single `AllReduce(MAX)`:
+The DP busy loop overrides the base `EngineCore.busy_loop()` to synchronize state across DP ranks: every round by default, every N paired rounds after a busy sync with `ATOM_DP_SYNC_INTERVAL` (see [DP state sync interval](#dp-state-sync-interval)). The `_sync_dp_state()` method packs eight signals into an int64 tensor and performs a single `AllReduce(MAX)`:
 
 ```python
-# State synced: [has_unfinished, shutdown, held, hidden, decoding]
+# State synced: [has_unfinished, shutdown, held, hidden, decoding, ready_id, -ready_id, expired]
 state_tensor = torch.tensor(
     [
         int(local_has_unfinished),
@@ -120,6 +120,9 @@ state_tensor = torch.tensor(
         int(local_held),
         int(local_hidden),  # ATOM_DP_IDLE_WHEN_BLOCKED: work the vote left out
         int(local_decoding),  # Scheduler.has_running_decode()
+        ready_id,  # dp_sync command id when held and ready, else 0
+        -ready_id,
+        dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
     ],
     dtype=torch.int64, device="cpu",
 )
@@ -139,7 +142,7 @@ This ensures:
 When a DP rank has no real work but other ranks do, it executes dummy batches to participate in collective operations:
 
 - **`_execute_dummy_batch()`** — runs `ModelRunner.dummy_execution`, a batch with no request, through the model, triggering AllReduce and MORI collectives so other ranks are not blocked. `ForwardMode.decide` gives it the group's phase (prefill when any peer prefills) and its width: the group's `running_bs` / `running_tokens` on a decode or a token-graph prefill, one running token on a ragged step (two under TBO, so it splits). Its rows have batch id -1, slot -1 and position 0. It runs everything its peers run, the LM head included (its collective under the DP-sharded head), and samples nothing: `postprocess` cuts the head output (the logits, or the greedy ids under `ATOM_DP_LM_HEAD_MODE=argmax`) to its zero scheduled rows. A pass where no rank has a request runs nothing: the busy loop skips it (every round by default; with `ATOM_DP_SYNC_INTERVAL=N`, up to N-1 dummy rounds still run after a drain, see [DP state sync interval](#dp-state-sync-interval)). A step that reaches the runner with no rank scheduling a request (requests exist but none could be scheduled) runs the same way on every rank, at the smallest captured `running_bs` (one request with none captured).
-- **Yielding a decode** — when prefill token graphs are recorded, a peer prefills and the group's prefill delayer (not a rank-local one) lets it, a decoding rank skips its own decode and runs the dummy too (`Scheduler._schedule`, on `_group_prefill_tick`). Its dummy brings back the tokens its last decode sampled (deferred output), which `_execute_dummy_batch` postprocesses like any step's whenever the rank has running requests. `ForwardMode._pad_to_token_graph` raises every rank to the bucket the step replays, since ranks replaying different buckets hang the group.
+- **Yielding a decode** — With separate prefill/decode scheduling and recorded prefill token graphs, a decode-only rank runs a dummy batch when the group prefill delayer admits a peer's prefill (`Scheduler._should_yield_decode_to_group_prefill`). Its dummy brings back the tokens its last decode sampled (deferred output), which `_execute_dummy_batch` postprocesses like any step's whenever the rank has running requests. With mixed scheduling, a decode-only rank runs its own decode alongside the prefilling peer. When the group replays a prefill graph, `ForwardMode._pad_to_token_graph` pads every rank to the same bucket.
 
 ### Device assignment
 
