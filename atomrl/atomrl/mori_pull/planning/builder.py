@@ -10,7 +10,8 @@ import hashlib
 import json
 import os
 import time
-from typing import Any, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from mori.pull.plan.plan import merge_plans, plan_rounds
 
@@ -129,7 +130,7 @@ def build_plan(
     all_trainer_ranks: bool = False,
     threads: int = 32,
     rollout_prepare: Sequence[str] = (),
-    trainer_factory: Optional[str] = None,
+    trainer_factory: str | None = None,
 ) -> dict[str, Any]:
     """Build or load a cached plan. Returns ``{plan, key, cached, report?}``.
 

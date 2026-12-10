@@ -7,14 +7,13 @@
 from __future__ import annotations
 
 import os
-from typing import Optional
 
 import torch
 from mori.pull.torch.apply import apply_plan
 from mori.pull.torch.views import apply_view
 
 
-def verify_plan(plan, src: dict, ranks, single: Optional[dict], world: int) -> dict:
+def verify_plan(plan, src: dict, ranks, single: dict | None, world: int) -> dict:
     """Execute every rollout rank's reads locally from the trainers' real tensors; each
     parameter must equal what vLLM's own loader put there (``single`` for one rank,
     else ``ranks``' real dumps), permuted ones after their view."""
@@ -73,7 +72,7 @@ def verify_checkpoint_plan(
     real: dict[str, torch.Tensor] = {}
     for f in sorted(x for x in os.listdir(model_dir) if x.endswith(".safetensors")):
         with safe_open(os.path.join(model_dir, f), framework="pt") as fh:
-            for n in fh.keys():
+            for n in fh:
                 if n in names:
                     real[n] = fh.get_tensor(n)
     res = {"params": 0, "equal": 0, "mismatch": [], "coverage_short": []}
