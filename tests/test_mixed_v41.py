@@ -51,24 +51,42 @@ def builder():
         yield b
 
 
-def test_mixed_extend_preserves_two_layouts_and_commits_each_request(builder):
+@pytest.mark.parametrize(
+    "bounded,finishing", [(False, True), (True, True), (True, False)]
+)
+def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
+    builder, bounded, finishing
+):
+    from atom.model_ops.attentions.deepseek_v41.backend import DECODER_ROWS
+
     var = builder.model_runner.forward_vars
     members = builder.h2d_group_members()["step_metadata"]
     owner = PublicationOwner("cpu")
     group = owner.group("step_metadata", [owner.bind(var[n], n) for n in members])
     builder.model_runner.h2d_groups = {"step_metadata": group}
+    if bounded:
+        builder._decoder_replays = True
+        builder.max_bs = 4
+        bufs = builder._step_buffer_copies(DECODER_ROWS, builder._step_buffer_names())
+        bufs.update(builder._decoder_layout_buffers())
+        var.update(bufs)
+        name = f"{DECODER_ROWS}v41_step"
+        builder.model_runner.h2d_groups[name] = owner.group(
+            name, [owner.bind(buf, n) for n, buf in bufs.items()]
+        )
     cache = builder.cache = builder._allocate_cache(8, 4)
     batch = SimpleNamespace(
         is_dummy_run=False,
-        is_final_chunk=[False, True, False],
+        is_final_chunk=[False, finishing, False],
         replaying={},
         req_ids=(82, 47, 16),
-        num_scheduled_tokens=np.asarray([3, 2, 1], np.int32),
+        num_scheduled_tokens=np.asarray([3, 6, 1], np.int32),
         state_slots_committed=[2, 0, 3],
-        context_lens=[35, 2, 6],
+        context_lens=[35, 11, 6],
         block_tables=[BlockTable([1, 4]), BlockTable([3]), BlockTable([6])],
         total_seqs_num=3,
-        total_tokens_num=6,
+        total_seqs_num_prefill=2,
+        total_tokens_num=10,
         total_tokens_num_decode=1,
         total_seqs_num_decode=1,
         is_mixed=True,
@@ -79,26 +97,41 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(builder):
             block_copies=(),
         ),
     )
-    cache.cursor[:, 0] = torch.tensor([0, 111, 32, 5])
+    cache.cursor[:, 0] = torch.tensor([5, 111, 32, 5])
     # The runner has already published the one local decode input row.
     stage_query_layout(builder, [1], 1, 1)
     owner.begin()
     assert builder.step_needs_eager(batch)
-    metadata, positions = builder.build(batch, 4, 8, 3, is_prefill=True)
-    builder.prepare_model_inputs(torch.arange(6), metadata)
+    metadata, positions = builder.build(batch, 4, 12, 6, is_prefill=True)
+    builder.prepare_model_inputs(torch.arange(10), metadata)
     owner.finish()
     assert (
         metadata.is_mixed and metadata.step.is_prefill and not metadata.step.tentative
     )
     assert metadata.step.slots.tolist() == [2, 0, 3, 0]
-    assert metadata.cu_seqlens_q.tolist() == [0, 3, 5, 6, 6]
-    assert metadata.batch_id_per_q_token.tolist() == [0, 0, 0, 1, 1, 2, -1, -1]
-    assert positions.tolist() == [32, 33, 34, 0, 1, 5, 0, 0]
+    assert metadata.cu_seqlens_q.tolist() == [0, 3, 9, 10, 10]
+    assert metadata.batch_id_per_q_token.tolist() == [0] * 3 + [1] * 6 + [2, -1, -1]
+    assert positions.tolist() == [32, 33, 34, 5, 6, 7, 8, 9, 10, 5, 0, 0]
     assert metadata.step.block_tables[:3, :2].tolist() == [[1, 4], [3, 0], [6, 0]]
-    assert metadata.sampled_token_indices.tolist() == [2, 4, 5]
+    assert metadata.sampled_token_indices.tolist() == [2, 8, 9]
     assert var["cu_seqlens_q"].gpu[:2].tolist() == [0, 1]
     assert var["batch_id_per_q_token"].gpu[:1].tolist() == [0]
-    assert cache.cursor[:, 0].tolist() == [2, 111, 35, 6]
+    assert cache.cursor[:, 0].tolist() == [11, 111, 35, 6]
+    if bounded:
+        plan = metadata.step.decoder
+        tail = plan.tail
+        real_rows = [5, 6, 7, 8, 9] if finishing else [9]
+        assert tail.running_tokens == 16 and plan.last.numel() == 4
+        assert plan.filled == plan.filled_gpu.item() == len(real_rows)
+        assert plan.tail_rows[: plan.filled].tolist() == real_rows
+        assert plan.last_rows.tolist() == ([8, 9] if finishing else [9])
+        assert plan.finishing_gpu.item() == len(plan.last_rows)
+        assert tail.positions[: plan.filled].tolist() == positions[real_rows].tolist()
+        assert [s.slot for s in tail.requests] == ([0, 3] if finishing else [3])
+        starts = [7, 0] if finishing else [0]
+        assert tail.request_floors.tolist() == starts
+        assert tail.swa_replay_start.tolist() == starts + [0] * (4 - len(starts))
+        assert tail.block_tables[len(starts) - 1, 0].item() == 6
 
 
 @pytest.mark.parametrize("fail", [False, True])

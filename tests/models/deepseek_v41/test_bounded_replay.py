@@ -245,6 +245,38 @@ def test_a_replay_plan_runs_each_finishing_request_on_its_last_rows():
 
 
 @cuda
+def test_mixed_decoder_window_indices_match_split_requests():
+    from tests.attentions.deepseek_v41.helpers import (
+        PagedRequest,
+        begin_step,
+        decoder_publisher,
+    )
+
+    cache = _cache(pages=32, window=8)
+    publish = decoder_publisher(cache, 4, 32, 4, "cuda")
+    mixed = _forward_step(
+        cache,
+        [12, 6, 1],
+        [32, 0, 21],
+        [True, False, False],
+        lambda step, tables: publish(step, tables, num_prefills=2),
+    ).decoder
+    segments = _segments(cache, mixed.tail)[: mixed.filled]
+    # The first request reads its isolated bounded tail, including the
+    # truncated window at every position before the last.
+    prompt = _forward_step(cache, [12], [32], [True]).decoder
+    assert segments[:8] == _segments(cache, prompt.tail)[:8]
+    # The decode reads seven committed ring rows from its original slot and
+    # the current KV row from the extend plane, after the eight prefill rows.
+    decode = begin_step(
+        cache, (PagedRequest(102, 21, 0, 1, 2, (16,)),), is_prefill=True
+    )
+    [(prefix, current)] = _segments(cache, decode)
+    assert len(prefix) == 7 and current == [0]
+    assert segments[8:] == [(prefix, [8])]
+
+
+@cuda
 def test_a_forward_finishing_no_prompt_publishes_a_tail_of_padding():
     """The rows a DP rank runs the decoder on while a peer does."""
     cache = _cache(pages=128, window=128)

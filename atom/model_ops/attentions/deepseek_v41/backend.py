@@ -931,7 +931,14 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # A serving prefill, an idle rank's included; not a warmup's, which
         # computes every row.
         if self._decoder_replays and is_prefill and cache is self.cache:
-            step.decoder = self._publish_decoder(step, rows, cache, running_bs)
+            num_prefills = (
+                batch.total_seqs_num_prefill
+                if getattr(batch, "is_mixed", False)
+                else len(spans)
+            )
+            step.decoder = self._publish_decoder(
+                step, rows, cache, running_bs, num_prefills=num_prefills
+            )
         metadata = self._assemble_metadata(
             cache,
             step,
@@ -1011,16 +1018,17 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         step.requests = tuple(spans)
         return True
 
-    def _publish_decoder(self, step, rows, cache, running_bs):
-        """The `ReplayPlan` of the rows a replaying prefill's decoder runs on:
-        each finishing request's last window rows (`tail_spans`), its window
-        starting there, laid out for ``running_bs`` requests (`lay_out_tail`)
+    def _publish_decoder(self, step, rows, cache, running_bs, *, num_prefills=None):
+        """The `ReplayPlan` of finishing prefill tails and appended decode
+        rows (`tail_spans`), laid out for ``running_bs`` requests (`lay_out_tail`)
         as a step of their own in the `DECODER_ROWS` buffers -- one set of
         addresses per request bucket, so its recording (`DecoderGraph`) reads
         what every replay publishes. No compress plan: the forward's
         compression ran over every row."""
         window = self.geometry.window_size
-        picks = tail_spans(step, window)
+        if num_prefills is None:
+            num_prefills = len(step.requests)
+        picks = tail_spans(step, window, num_prefills)
         width = tail_width(running_bs, window, self.max_num_batched_tokens)
         layout = lay_out_tail(picks, running_bs, width)
         lengths = np.asarray([n for _, n, _ in picks], dtype=np.int32)
@@ -1039,7 +1047,13 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             )
 
         slots = stage("state_slot_out", [span.slot for span in spans], running_bs)
-        floors = stage("replay_start", [span.position for span in spans], running_bs)
+        # A finishing prefill rebuilds its decoder ring from the tail. An
+        # appended decode continues the ring the previous forward committed.
+        window_starts = np.asarray(
+            [span.end - n if i < num_prefills else 0 for span, n, i in picks],
+            dtype=np.int32,
+        )
+        floors = stage("replay_start", window_starts, running_bs)
         plan = {
             name: stage(name, getattr(layout, name))
             for name in ("rows", "query_ids", "last", "query_ptrs", "last_rows")
@@ -1065,7 +1079,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         if group is not None:
             group.publish()
-        tail.request_floors = tail.request_positions.astype(np.int32)
+        tail.request_floors = window_starts
         tail.request_cached_until = np.zeros(len(spans), np.int32)
         # This tail runs prefill attention, but bypasses cache.begin_step().
         # Bind the same reserved source before eager execution or graph capture.
@@ -1185,14 +1199,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
 
     def prepare_mixed(self, batch, running_bs, running_tokens, ubatch_slices=None):
         """A decode anchor is a one-token extend of its own committed prefix."""
-        if (
-            self.geometry.speculative_tokens
-            or self._decoder_replays
-            or batch.total_tokens_num_decode != batch.total_seqs_num_decode
+        if self.geometry.speculative_tokens or (
+            batch.total_tokens_num_decode != batch.total_seqs_num_decode
         ):
-            raise ValueError(
-                "CSA2 mixed batches require ordinary decode and full decoder execution"
-            )
+            raise ValueError("CSA2 mixed batches require ordinary one-token decode")
         # Token assembly has already published the decode-local layout.
         # Stage the full extend in this forward slot's step metadata group.
         buffers = self.model_runner.forward_vars

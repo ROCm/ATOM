@@ -144,10 +144,13 @@ def test_validator_allows_v4_dspark():
     [
         (None, False, None),
         (_spec(), False, "V4.1 speculative decoding"),
-        (None, True, "--no-decoder-swa-bounded-replay"),
+        (None, True, None),
+        (_spec(), True, "V4.1 speculative decoding"),
     ],
 )
-def test_v41_mixed_requires_ordinary_decode_and_full_decoder(spec, replay, refusal):
+def test_v41_mixed_requires_ordinary_decode_with_either_replay_mode(
+    spec, replay, refusal
+):
     hf = _FakeHF()
     hf.model_type = "deepseek_v41"
     cfg = _FakeConfig(hf=hf, spec=spec)
