@@ -80,21 +80,6 @@ class TransferSlotPool(_store_pool.TransferSlotPool):
     SETTING_PREFIX = "umbp_store."
 
 
-class _TrustReportingPusher:
-    """The PP load-terminal pusher, adding the trust reports to each output
-    it pushes (`UMBPStoreOffloadConnector._with_trust_reports`)."""
-
-    def __init__(self, pusher: Any, add_reports: Any) -> None:
-        self._pusher = pusher
-        self._add_reports = add_reports
-
-    def try_send(self, output: KVConnectorOutput) -> bool:
-        return self._pusher.try_send(self._add_reports(output))
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._pusher, name)
-
-
 class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
     """Dense or M3 PAGE offload worker backed by a UMBP standalone server."""
 
@@ -319,20 +304,13 @@ class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
     def get_finished(self) -> KVConnectorOutput:
         return self._with_trust_reports(super().get_finished())
 
-    def _open_load_terminal_pusher(self) -> Any:
-        pusher = super()._open_load_terminal_pusher()
-        if pusher is None:
-            return None
-        return _TrustReportingPusher(pusher, self._with_trust_reports)
-
     def _with_trust_reports(self, output: KVConnectorOutput) -> KVConnectorOutput:
         """Add, for every load terminal in ``output``, whether this worker
         still loads from its server (:data:`.taint.TRUST_CHANNEL`).
 
-        Every rank of every stage reports each load's terminal, through this
-        poll or the PP pusher, so each report reaches the same TP/PP quorum
-        as the terminal it rides with, and fails there if any rank no longer
-        trusts the server. The scheduler then marks the server in its own
+        Every rank of every stage reports each load's terminal through this
+        poll, so each report reaches the same TP/PP quorum as the terminal it
+        rides with, and fails there if any rank no longer trusts the server. The scheduler then marks the server in its own
         process (`UMBPStoreOffloadScheduler.connector_completion`).
         """
         loads = output.finished_loading | output.failed_loading

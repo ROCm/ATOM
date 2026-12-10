@@ -840,6 +840,9 @@ def test_a_put_that_raises_marks_the_server_in_this_process_only(
     stored = _save_req(50, 16)
     worker._do_save_req(stored)
     elsewhere._do_save_req(stored)
+    # A load of the other worker that ended before the mark was placed.
+    early = _load_req(50, hbm=0, lmc=16, block_ids=[8, 9, 10, 11], generation=1)
+    same_process._do_load_req(early)
     server.raise_on = "put"
     with caplog.at_level(logging.ERROR, logger="atom"):
         worker._do_save_req(_save_req(51, 16, offset=100))
@@ -854,9 +857,16 @@ def test_a_put_that_raises_marks_the_server_in_this_process_only(
     load = _load_req(50, hbm=0, lmc=16, block_ids=[8, 9, 10, 11])
     worker._do_load_req(load)
     assert worker.get_finished().failed_loading == {load.load_operation}
-    # Another worker of this process sees the process's mark, and stops too.
+    # Another worker of this process sees the process's mark, and stops too:
+    # it reports the mark with a load that ended before the mark was placed,
+    # and refuses the next one.
+    reported = same_process.get_finished()
+    assert reported.finished_loading == {early.load_operation}
+    assert reported.connector_completions == {_trust(early.load_operation, False)}
     same_process._do_load_req(load)
-    assert same_process.get_finished().failed_loading == {load.load_operation}
+    reported = same_process.get_finished()
+    assert reported.failed_loading == {load.load_operation}
+    assert reported.connector_completions == {_trust(load.load_operation, False)}
     # One of another server does not; nor would another worker process.
     elsewhere._do_load_req(load)
     assert elsewhere.get_finished().finished_loading == {load.load_operation}
@@ -944,40 +954,6 @@ def test_a_workers_mark_reaches_the_scheduler_with_a_load_terminal(
     assert ADDRESS in scheduler_marks
     monkeypatch.setattr(taint, "_TAINTED", scheduler_marks)
     assert lookup.lookup(_seq(0, 16)) == 0
-
-
-def test_the_pp_pusher_carries_the_trust_report(server, make_worker, monkeypatch):
-    """Under PP a stage pushes its load terminals to the head instead of
-    keeping them for the poll; the trust report rides in the same push."""
-    from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
-
-    pushed = []
-
-    class FakePusher:
-        def __init__(self, pp_rank, address):
-            self.pp_rank = pp_rank
-
-        def try_send(self, output):
-            pushed.append(output)
-            return True
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(store_worker_mod, "stages_push_load_terminals", lambda c: True)
-    monkeypatch.setattr(store_worker_mod, "PPKVStatusPusher", FakePusher)
-    worker, _ = make_worker(save_slots=8)
-    worker._load_terminal_pusher = worker._open_load_terminal_pusher()
-    assert worker._load_terminal_pusher.pp_rank == 0
-    worker._do_save_req(_save_req(70, 16))
-    worker.get_finished()
-    taint.mark(ADDRESS, "a put raised")
-    load = _load_req(70, hbm=0, lmc=16, block_ids=[8, 9, 10, 11])
-    worker._do_load_req(load)
-    [output] = pushed
-    assert output.failed_loading == {load.load_operation}
-    assert output.connector_completions == {_trust(load.load_operation, False)}
-    assert worker.get_finished().connector_completions == set()
 
 
 # --- startup and close -------------------------------------------------------
