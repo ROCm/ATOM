@@ -281,7 +281,7 @@ class KdaPreBuild:
     replay_window: int = field(default=0, metadata={"sym": "w"})
     # column groups a ``gemv_groups`` unit (a staging: a load round trip and a
     # barrier). Two take that latency half as often; one holds half the weights
-    # in flight, leaving the VGPRs x loaded ahead needs (``gemv_staging``)
+    # in flight, leaving the VGPRs x loaded ahead needs (``kda_plan.gemv_staging``)
     gemv_unit: int = field(default=2, metadata={"sym": "u"})
     # units a ``gemv_groups`` unit's x is loaded ahead of its MFMAs (held in
     # VGPRs meanwhile): x was just written by other CTAs, so one unit ahead
@@ -820,31 +820,6 @@ def attnres(c, task, sg, on, tls):
     enter_stage("k1.mix")
     stage_mix(c, task)
     stamp(on, tls, c["tid"], 3)
-
-
-def gemv_staging(s: int) -> dict:
-    """``gemv_groups``' staging for an s-row step (``KdaPreBuild.gemv_unit`` /
-    ``x_ahead``): from three token groups on, a column group a unit with x
-    four units ahead; else two groups a unit with x one ahead.
-
-    At ``W_AHEAD_ROWS`` rows (two groups, the second of four rows), the
-    weights two column groups ahead (``w_ahead``). A wave's
-    loads complete in issue order (vmcnt), so an x load issued after a unit's
-    weights, stored (waited for) ``x_ahead`` - 1 units on, waits for them too:
-    the weights stay in flight their two column groups (2 G units) only with x
-    2 G - 1 ahead, more only costs VGPRs. The one shape it was measured at
-    (S20, B4 at K4) and that fits them: a short group's x is one 16 B chunk a
-    thread; at 17 and 19 rows the build spills (as main's staging does there,
-    gfx950 AOT, qlen 1), at 18 only the weights-ahead one does."""
-    g = groups(s)
-    if s == W_AHEAD_ROWS:
-        return {"gemv_unit": 1, "w_ahead": 2, "x_ahead": 2 * g - 1}
-    return {"gemv_unit": 1, "x_ahead": 4} if g >= 3 else {}
-
-
-# ``gemv_staging``'s w_ahead: S20-shaped steps (B4 at K4) measured K1 -6.8%
-# on bf16 planes (T0, same sums) and -3.2% on FP8 planes (3 of 3 paired rounds)
-W_AHEAD_ROWS = TG + 4
 
 
 def xu_row(unit):
