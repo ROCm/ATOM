@@ -479,11 +479,18 @@ def test_binding_falls_back_only_for_unrecognized_draft_modules():
     assert draft_calls == [draft, shared]
 
 
-@pytest.mark.parametrize("paged_state", [False, True])
-@pytest.mark.parametrize("daemon_extra_gib", [0, 3])
-def test_mixed_profile_is_not_charged_to_graph_pools(
-    monkeypatch, caplog, paged_state, daemon_extra_gib, runner_module
+def _budgeted_runner(
+    monkeypatch,
+    runner_module,
+    *,
+    paged_state,
+    daemon_extra_gib,
+    keeps_request_state,
+    kv_transfer_config=None,
+    state_transfer_slots=0,
 ):
+    """A runner whose `get_num_blocks` profiles a mixed step on CPU stand-ins;
+    returns it and the `profile_mixed_memory` mock."""
     import torch
 
     from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -525,7 +532,7 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         pipeline_parallel_size=1,
         is_multinode_tp=False,
         enable_rapidserve=False,
-        kv_transfer_config=None,
+        kv_transfer_config=kv_transfer_config,
     )
     runner.drafter = SimpleNamespace(uses_confidence_schedule=True, mtp_k=7)
     runner._tr_hybrid_active = lambda: False
@@ -535,7 +542,7 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
     )
     runner.attn_metadata_builder = SimpleNamespace(
         state_owner=None,
-        state_transfer_slots=lambda: 0,
+        state_transfer_slots=lambda: state_transfer_slots,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")
             if paged_state
@@ -544,6 +551,7 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         checkpoint_image_bytes=lambda: 256,
         checkpoint_page_unit_bytes=lambda: gib,
         sub_pool_specs=runner._sub_pool_specs,
+        keeps_request_state=lambda: keeps_request_state,
     )
 
     def profile(runner):
@@ -563,9 +571,66 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
 
     profile = Mock(side_effect=profile)
     monkeypatch.setattr(runner_module, "profile_mixed_memory", profile)
+    return runner, profile
+
+
+@pytest.mark.parametrize("keeps_request_state", [False, True])
+@pytest.mark.parametrize("paged_state", [False, True])
+@pytest.mark.parametrize("daemon_extra_gib", [0, 3])
+def test_mixed_profile_is_not_charged_to_graph_pools(
+    monkeypatch,
+    caplog,
+    paged_state,
+    daemon_extra_gib,
+    keeps_request_state,
+    runner_module,
+):
+    runner, profile = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=paged_state,
+        daemon_extra_gib=daemon_extra_gib,
+        keeps_request_state=keeps_request_state,
+    )
     with caplog.at_level("INFO", logger="atom"):
         result = runner.get_num_blocks()
     # 180 GiB budget - 112 live - 2 non-torch - 1.6 graphs - 4 safety.
     assert result["num_kvcache_blocks"] == 60
+    assert result["keeps_request_state"] is keeps_request_state
     assert profile.call_count == 1
     assert sum("Memory budget:" in r.message for r in caplog.records) == 1
+
+
+_PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+_CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config, slots, keeps",
+    [
+        (_PRODUCER, 8, True),
+        (_PRODUCER, 0, False),
+        (_CONSUMER, 8, False),
+        (None, 8, False),
+    ],
+)
+def test_get_num_blocks_reports_a_deferred_producer_keeps_request_state(
+    monkeypatch, runner_module, kv_transfer_config, slots, keeps
+):
+    """The engine reads `keeps_request_state` from what `get_num_blocks`
+    ships (`EngineCore`), not from the runner's helper: a deferred producer
+    with state transfer slots keeps final-chunk events per request, so the
+    shipped entry is True even though its attention builder keeps none."""
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=True,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+        kv_transfer_config=kv_transfer_config,
+        state_transfer_slots=slots,
+    )
+    result = runner.get_num_blocks()
+    assert result["state_transfer_slots"] == slots
+    assert (runner._final_chunk_ready == {}) is keeps
+    assert result["keeps_request_state"] is keeps

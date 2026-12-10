@@ -809,13 +809,14 @@ _MULTIMODAL_MODEL_TYPES: dict[str, str] = {
     "mistral3": "text_config",
     "glm5_next": "text_config",  # GLM-5.3-Flash: text-only hybrid KDA/DSA runtime
     "qwen4_exp": "text_config",
+    "muse_spark": "text_config",  # Muse Spark Open: served text-only
 }
 
 # Text sub-config model_types that this image's transformers has no class for.
 # Loaded as a bare PretrainedConfig; the ATOM model normalizes the aliases it
 # needs at construction time.
 _PLAIN_TEXT_CONFIG_MODEL_TYPES: frozenset[str] = frozenset(
-    {"kimi_linear", "glm5_next_text", "qwen4_exp_text"}
+    {"kimi_linear", "glm5_next_text", "qwen4_exp_text", "muse_spark_text"}
 )
 
 # multimodal models fully supported by plugin mode
@@ -1003,6 +1004,18 @@ def _is_minimax_m3_config(hf_config: PretrainedConfig) -> bool:
         if "minimax_m3" in model_type or "minimaxm3" in model_type:
             return True
     return False
+
+
+def _is_deepseek_dense_mla_config(hf_config: PretrainedConfig) -> bool:
+    """DeepSeek-V3/R1 MLA: no sparse indexer, and not V4, which reads as
+    model_type deepseek_v3 too and keeps its own name in `architectures`."""
+    architectures = getattr(hf_config, "architectures", None) or ()
+    return (
+        getattr(hf_config, "model_type", None) == "deepseek_v3"
+        and getattr(hf_config, "kv_lora_rank", None) is not None
+        and getattr(hf_config, "index_topk", None) is None
+        and not any(str(arch).startswith("DeepseekV4") for arch in architectures)
+    )
 
 
 _MINIMAX_M3_MLP_LAYER_TYPES = {"dense": 0, "sparse": 1}
@@ -1844,6 +1857,9 @@ class EPLBConfig:
     #   "naive"  -> greedy replicate + balanced_packing (spread thinly)
     #   "biased" -> fully replicate top-K hottest experts to all GPUs
     #               (K = num_redundant // num_gpus, per-node in multi-node)
+    #   "swap"   -> no redundant experts, one node, dp_size == ep_size: expert
+    #               swaps across ranks from the live placement on the load
+    #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
 
     def __post_init__(self):
@@ -1876,7 +1892,11 @@ class EPLBConfig:
         assert self.placement_policy in {
             "naive",
             "biased",
-        }, "eplb.placement_policy must be one of {'naive','biased'}"
+            "swap",
+        }, "eplb.placement_policy must be one of {'naive','biased','swap'}"
+        assert (
+            self.placement_policy != "swap" or self.num_redundant_experts == 0
+        ), "eplb.placement_policy 'swap' needs num_redundant_experts == 0"
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":
@@ -2069,7 +2089,8 @@ def kv_cache_torch_dtype(kv_cache_dtype: str) -> torch.dtype:
 
 def _check_fp4_kv(kv_cache_dtype: str, *, is_m3: bool, is_v41: bool) -> None:
     """``--kv-cache-dtype fp4`` (MXFP4) is MiniMax-M3.1's to ask for and DeepSeek-V4.1's
-    own, and ``nvfp4`` is MiniMax-M3's alone; each is refused for every other model.
+    own, and ``nvfp4`` is MiniMax-M3's (DeepSeek-V3/R1 MLA's has already become its MLA
+    page format, `Config._check_kv_cache_dtype`); each is refused for every other model.
     The guard admits the MiniMax-M3 architecture and
     ``minimax_m3.config.validate_runtime_config`` then refuses what is not M3.1
     (a model with dense attention layers)."""
@@ -2078,7 +2099,12 @@ def _check_fp4_kv(kv_cache_dtype: str, *, is_m3: bool, is_v41: bool) -> None:
             "--kv-cache-dtype fp4 is supported by MiniMax-M3.1 and DeepSeek-V4.1 only"
         )
     if kv_cache_dtype == "nvfp4" and not is_m3:
-        raise ValueError("--kv-cache-dtype nvfp4 is supported by MiniMax-M3 only")
+        # DeepSeek-V3/R1 MLA's nvfp4 was already turned into its MLA page
+        # format (`Config._check_kv_cache_dtype`).
+        raise ValueError(
+            "--kv-cache-dtype nvfp4 is supported by MiniMax-M3 and DeepSeek-V3/R1 "
+            "MLA only"
+        )
 
 
 def resolve_draft_kv_dtype(
@@ -2429,6 +2455,10 @@ class Config:
     # its ranks (weight_cache.session.open_session); None: they load from disk.
     weight_cache_session: dict | None = field(default=None, init=False)
     kv_cache_dtype: str = "bf16"
+    # The MLA KV page format when it is not the one `kv_cache_dtype` names:
+    # "nvfp4" (`--kv-cache-dtype nvfp4` on DeepSeek MLA), with kv_cache_dtype
+    # then "fp8" for everything else it sets. None otherwise.
+    mla_kv_format: str | None = field(default=None, init=False)
     index_cache_dtype: str | None = None
     # FP4 physical layout, resolved before config is sent to scheduler/workers.
     # DSA permits an explicit OPUS opt-in; V4/V4.1 follow their scorer backend.
@@ -3522,6 +3552,22 @@ class Config:
 
     def _check_kv_cache_dtype(self) -> None:
         """Validate FP4 support and report performance guidance before sizing."""
+        if self.kv_cache_dtype == "nvfp4" and _is_deepseek_dense_mla_config(
+            self.hf_config
+        ):
+            if self.plugin_config is not None:
+                # Only the native MLA builder reads `mla_kv_format`; a bridge
+                # would get the fp8 below and run an FP8 cache.
+                raise ValueError(
+                    "--kv-cache-dtype nvfp4 on DeepSeek-V3/R1 MLA runs on native "
+                    "ATOM only; the vLLM/SGLang bridges do not support it."
+                )
+            # The NVFP4 MLA pages replace the cache. The query dtype and the
+            # prefill attention, which the MLA path also reads off
+            # kv_cache_dtype, stay those of an FP8 cache.
+            self.mla_kv_format = "nvfp4"
+            self.kv_cache_dtype = "fp8"
+            return
         if self.kv_cache_dtype != "fp4":
             return
         from atom.utils.selector import Family, attn_family
