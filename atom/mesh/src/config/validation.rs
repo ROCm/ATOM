@@ -451,7 +451,7 @@ impl ConfigValidator {
                     ("decode", config.mode.get_decode_policy(&config.policy)),
                     ("encode", config.mode.get_encode_policy(&config.policy)),
                 ] {
-                    let (pools, why) = policy.pd_pools();
+                    let (pools, why) = policy.pools();
                     if (pool != "encode" || encode_in_use) && !pools.contains(&pool) {
                         return Err(ConfigError::IncompatibleConfig {
                             reason: format!(
@@ -461,11 +461,16 @@ impl ConfigValidator {
                         });
                     }
                 }
-            } else if let PolicyConfig::LeastLoad { .. } = &config.policy {
-                return Err(ConfigError::IncompatibleConfig {
-                    reason: "least_load places PD decode only; set --pd-disaggregation and --decode-policy least_load"
-                        .to_string(),
-                });
+            } else {
+                let (pools, why) = config.policy.pools();
+                if !pools.contains(&"regular") {
+                    return Err(ConfigError::IncompatibleConfig {
+                        reason: format!(
+                            "{} {why}; a regular router cannot use it",
+                            config.policy.name()
+                        ),
+                    });
+                }
             }
         }
 
@@ -892,6 +897,8 @@ mod tests {
             prefill_error.contains("set --prefill-policy"),
             "{prefill_error}"
         );
+        // No encode configured: least_load as the main policy also falls back to decode.
+        assert!(pd(least_load.clone(), Some(PolicyConfig::Random), None).is_ok());
         let fallback_error = pd(least_load.clone(), None, None).unwrap_err().to_string();
         assert!(
             fallback_error.contains("set --prefill-policy"),

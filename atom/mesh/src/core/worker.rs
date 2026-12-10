@@ -187,21 +187,17 @@ pub trait Worker: Send + Sync + fmt::Debug {
     fn release_prefill_tokens(&self, tokens: usize);
 
     /// KV tokens reserved on this worker for requests whose decode has not finished.
-    fn decode_kv_tokens(&self) -> usize {
-        0
-    }
+    fn decode_kv_tokens(&self) -> usize;
 
     /// In-flight requests reserved here without a prompt length.
-    fn decode_untokenized(&self) -> usize {
-        0
-    }
+    fn decode_untokenized(&self) -> usize;
 
     /// Charge a decode request's prompt tokens; `None` counts it as untokenized.
     /// Pair with [`Self::release_decode_tokens`] through a [`WorkerLoadGuard`].
-    fn charge_decode_tokens(&self, _tokens: Option<usize>) {}
+    fn charge_decode_tokens(&self, tokens: Option<usize>);
 
     /// Release a charge taken by [`Self::charge_decode_tokens`].
-    fn release_decode_tokens(&self, _tokens: Option<usize>) {}
+    fn release_decode_tokens(&self, tokens: Option<usize>);
 
     /// Get the worker routing key load tracker
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad;

@@ -449,7 +449,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::WORKER_DECODE_KV_TOKENS,
         kind: MetricKind::Gauge,
-        help: "Prompt tokens charged to a decode worker (url@rank) from placement until its decode response finishes, whatever the decode policy; only requests the router tokenized are charged, so it stays 0 when neither the prefill nor the decode policy uses tokens",
+        help: "Prompt tokens charged to a decode worker (url@rank) from placement until its decode response finishes, whatever the decode policy; only requests the router tokenized are charged: gRPC PD tokenizes every request, HTTP PD only when the prefill or decode policy uses tokens (so it stays 0 there under round_robin on both pools)",
         status: MetricStatus::Active,
     },
     MetricSpec {
