@@ -846,6 +846,7 @@ class EPShardedMoeBlock(nn.Module):
         use_device_splits = (
             device_a2a_enabled() and self.ep_size > 1 and local_counts.is_cuda
         )
+        count_work = None
         if use_device_splits:
             gathered = torch.empty(
                 self.ep_size * self.num_experts,
@@ -883,6 +884,7 @@ class EPShardedMoeBlock(nn.Module):
         send_splits, recv_splits = host_split_pair(
             local_counts.view(self.ep_size, self.experts_per_rank),
             recv_counts_by_sender,
+            count_work,
         )
         recv_counts_by_sender = recv_counts_by_sender.contiguous()
 

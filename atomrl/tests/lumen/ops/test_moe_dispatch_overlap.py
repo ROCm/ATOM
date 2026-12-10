@@ -15,7 +15,7 @@ from atomrl.lumen.ops.moe.dispatch_layout import (
     transpose_variable_chunks,
     weighted_token_reduce,
 )
-from atomrl.lumen.ops.moe.dispatch_overlap import begin_count_exchange
+from atomrl.lumen.ops.moe.dispatch_overlap import begin_count_exchange, host_split_pair
 from torch import nn
 
 
@@ -103,6 +103,40 @@ def test_begin_count_exchange_launches_async_collective(monkeypatch):
     assert waited == []
     assert exchange.wait_for_splits() == ([3, 5], [7, 1])
     assert waited == [True]
+
+
+def _late_counts(stream):
+    """Counts written on ``stream`` behind a long sleep, so a reader that does
+    not wait for them sees the stale zeros."""
+    counts = torch.zeros(2, 4, dtype=torch.int64, device="cuda")
+    torch.cuda.synchronize()
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(200_000_000)
+        counts.fill_(3)
+    return counts
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_host_split_pair_waits_for_counts_on_current_stream(monkeypatch):
+    monkeypatch.setenv("LUMEN_MOE_DEVICE_A2A", "1")
+    counts = _late_counts(torch.cuda.current_stream())
+
+    assert host_split_pair(counts, counts) == ([12, 12], [12, 12])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_host_split_pair_waits_for_counts_work(monkeypatch):
+    monkeypatch.setenv("LUMEN_MOE_DEVICE_A2A", "1")
+    producer = torch.cuda.Stream()
+    counts = _late_counts(producer)
+    done = producer.record_event()
+
+    class _Work:
+        def wait(self):
+            torch.cuda.current_stream().wait_event(done)
+
+    assert host_split_pair(counts, counts, _Work()) == ([12, 12], [12, 12])
+    producer.synchronize()
 
 
 def test_lumen_config_maps_and_patches_moe_dispatch_overlap():

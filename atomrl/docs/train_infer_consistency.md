@@ -10,7 +10,7 @@ have nothing left to correct; the runs below use no rollout IS.
 |---|---|
 | Models | Qwen3-8B (dense), Qwen3-30B-A3B (MoE) |
 | Precisions | ATOM BF16 rollout with BF16 trainer; ATOM `per_block_fp8` rollout with FP8 (`blockwise2d`) trainer |
-| Hardware | AMD Instinct MI350X (gfx950), ATOM TP1 rollout, FSDP2 trainer |
+| Hardware | 8× AMD Instinct MI350X (gfx950), ATOM TP1 rollout, FSDP2 trainer; server and software in [Measured environment](#measured-environment) |
 | Switch | `ATOMRL_CONSISTENT=1` in [`examples/DAPO/run_dapo.sh`](../examples/DAPO/run_dapo.sh) |
 | Reproduce | [`examples/DAPO/repro_consistency.sh`](../examples/DAPO/repro_consistency.sh) |
 
@@ -141,7 +141,8 @@ How to read these tables:
 - The 100-step runs were made on earlier revisions of this branch, before it was squashed into its final commit,
   on the image above with aiter `2037a77`. They have **not** been re-measured on the final commit.
   Qwen3-30B-A3B runs: 2026-11-29 and 11-30. Qwen3-8B runs: 2026-11-27 to 11-29.
-- The one run on the final commit is the 20-step 8B BF16 check in the Qwen3-8B section below (2026-12-08).
+- The one run on the final code is the 20-step 8B BF16 check in the Qwen3-8B section below (2026-12-08).
+  The server, software versions and source revision of every run are in [Measured environment](#measured-environment).
 
 ### Qwen3-30B-A3B, 100 steps
 
@@ -187,7 +188,7 @@ throughput ratio is only indicative.
 | FP8 | 8x32 | same day | 1.95e-2 | 655.6 / 732.3 | 66.79 / 57.36 |
 
 - Verified on the final code (2026-12-08, `repro_consistency.sh --model 8b --precision bf16 --shape p1g8 --steps 20`,
-  the runtime code of `4a778ebe4`, both arms through `run_dapo.sh`): the consistent arm has all five mismatch
+  the runtime code of `d92cfc935`, both arms through `run_dapo.sh`): the consistent arm has all five mismatch
   metrics exactly 0 on all 20 steps; the baseline is non-zero on all 20 (`abs_diff` mean 1.67e-2). Timing excludes the
   first step, which took 233 s in the consistent arm (CUDA graph capture) against 54 s in the baseline. Over the other 19 steps:
   rollout 71.5 vs 74.8 tok/GPU/s (baseline / consistent, +4.6%), step 17.2 vs 16.0 s (-7%). This is one 20-step
@@ -219,6 +220,34 @@ In the Qwen3-30B-A3B runs reward rises over the 100 steps in both arms. For BF16
 steps 1 to 20 and 81 to 100 is -0.863 to -0.475 (baseline) and -0.838 to -0.338 (consistent) at 1x8,
 -0.719 to -0.155 and -0.735 to -0.180 at 8x16, -0.733 to -0.164 and -0.713 to -0.165 at 8x32.
 With one run per arm this only shows that training does not degrade.
+
+## Measured environment
+
+All runs used one server and one container image.
+
+| | |
+|---|---|
+| Server | Supermicro AS-8126GS-TNMR (board H14DSG-OD) |
+| GPUs | 8× AMD Instinct MI350X (gfx950) |
+| CPU | 2× AMD EPYC 9575F, 64 cores and 128 threads each (256 threads) |
+| Host memory | 3 TB |
+| Host software | Ubuntu 24.04, kernel 6.8.0-38, amdgpu driver 6.16.13 |
+| Container image | `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119` (image ID `edd3b7a9deee`) |
+| ROCm | 7.2.3 (PyTorch built against HIP 7.2.53211) |
+| Python | 3.12.13 |
+| PyTorch | 2.10.0+git8514f05 |
+| Transformers | 5.12.0 |
+| Triton | 3.8.0+amd.rocm7.2.0.git7cb7b059 |
+| AITER | `2037a77` (`amd-aiter` 0.1.30.dev252) |
+
+The versions are those inside the image, read with `importlib.metadata` and `torch.version.hip`.
+
+Source revision. AtomRL and Lumen are one tree here (`atomrl/lumen`), so one commit covers both.
+
+| Runs | Revision |
+|---|---|
+| 20-step Qwen3-8B BF16 check, 2026-12-08 | runtime code of `d92cfc935` (`port the Qwen3-30B-A3B optimizations from Lumen dev/moe`). It was `4a778ebe4` before the branch was rebased; the commit time and content are the same. |
+| 100-step Qwen3-8B and Qwen3-30B-A3B runs, 2026-11-27 to 11-30 | An earlier revision of this branch, before it was squashed. The commit was not recorded and those revisions are not kept, so it cannot be named. |
 
 ## Limits
 

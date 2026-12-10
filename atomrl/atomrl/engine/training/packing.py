@@ -246,7 +246,11 @@ def packed_token_log_probs(
 
     Args:
         logits: ``(total_padded, V)`` model output (may include TP-alignment
-            padding beyond ``cu_seqlens[-1]``).
+            padding beyond ``cu_seqlens[-1]``). ``V`` must be the full vocabulary
+            on this rank: the fused path calls the cross-entropy with no process
+            group, so a vocab-parallel shard would be normalized over its own
+            slice and give wrong log-probs without an error. The Megatron engine
+            builds its model with ``parallel_output=False`` for this reason.
         packed_ids: ``(total_padded,)`` packed token IDs.
         cu_seqlens: ``(B+1,)`` cumulative sequence lengths.
         temperature: logits are divided by this before ``log_softmax``, matching

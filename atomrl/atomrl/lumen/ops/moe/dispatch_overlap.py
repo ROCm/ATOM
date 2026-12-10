@@ -92,6 +92,7 @@ def _pinned(slot: str, flat: torch.Tensor) -> torch.Tensor:
 def host_split_pair(
     send_counts: torch.Tensor,
     recv_counts: torch.Tensor,
+    counts_work: Any | None = None,
 ) -> tuple[list[int], list[int]]:
     """Return host split lists without draining the compute stream.
 
@@ -100,6 +101,12 @@ def host_split_pair(
     the copy. Sum and D2H run on a side stream that does not wait for that
     gather. A 1-D tensor is copied as-is; a 2-D tensor is summed over its
     last dimension.
+
+    The side stream must still wait for the counts themselves. Pass the async
+    collective that wrote them as ``counts_work``: NCCL launched it after the
+    current stream had queued its inputs, so its completion covers both. Without
+    ``counts_work`` the side stream waits for the whole current stream, which is
+    correct but gives up the overlap.
     """
     if not device_a2a_enabled() or not send_counts.is_cuda:
         send_flat = send_counts if send_counts.dim() == 1 else send_counts.sum(dim=-1)
@@ -117,9 +124,14 @@ def host_split_pair(
             )
 
     stream = _side_stream()
+    if counts_work is None:
+        stream.wait_stream(torch.cuda.current_stream())
     send_counts.record_stream(stream)
     recv_counts.record_stream(stream)
     with torch.cuda.stream(stream):
+        if counts_work is not None:
+            # Work.wait() blocks the current stream, which is the side stream here.
+            counts_work.wait()
         send_flat = send_counts if send_counts.dim() == 1 else send_counts.sum(dim=-1)
         recv_flat = recv_counts if recv_counts.dim() == 1 else recv_counts.sum(dim=-1)
         send_flat = send_flat.contiguous().reshape(-1)
