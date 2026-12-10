@@ -58,6 +58,7 @@ from atom.utils.distributed.utils import (
 from atom.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
+    maybe_refreeze_gc_heap,
     tune_gc,
     unfreeze_gc_heap,
 )
@@ -685,6 +686,7 @@ class EngineCore:
         next_metrics_push = 0.0
         try:
             while True:
+                maybe_refreeze_gc_heap()
                 self.utility_handler.process_queue(self.utility_queue, self)
                 now = time.monotonic()
                 if now >= next_metrics_push:
@@ -1401,6 +1403,7 @@ class DPEngineCoreProc(EngineCore):
             # Interval 1 syncs every round, as on main: no gate.
             gate = DPSyncGate(interval) if interval > 1 else None
             while True:
+                maybe_refreeze_gc_heap()
                 sync_now = gate is None or gate.should_sync()
                 if sync_now:
                     # Utility commands can hold the engine (offload, weight

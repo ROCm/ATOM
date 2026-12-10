@@ -63,7 +63,11 @@ from atom.utils import (
     shutdown_all_processes,
     worker_process_name,
 )
-from atom.utils.gc_utils import maybe_attach_gc_debug_callback, tune_gc
+from atom.utils.gc_utils import (
+    maybe_attach_gc_debug_callback,
+    maybe_refreeze_gc_heap,
+    tune_gc,
+)
 from atom.utils.numa_utils import numa_bind_to_node
 from atom.utils.zmq_push import PushSender
 
@@ -295,6 +299,7 @@ class AsyncIOProc:
     def busy_loop(self):
         """Main event loop: dequeue RPCs and dispatch to runners."""
         while True:
+            maybe_refreeze_gc_heap()
             func_name, args = self.get_func()
             if self._side_kv_error is not None:
                 raise RuntimeError(

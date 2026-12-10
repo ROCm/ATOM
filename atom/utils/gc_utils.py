@@ -149,6 +149,7 @@ def freeze_gc_heap(context: str) -> int:
     gc.collect()
     before = gc.get_freeze_count()
     gc.freeze()
+    _refreeze["armed"] = True
     total = gc.get_freeze_count()
     logger.info(
         "[gc] %s: froze %d objects (%d already frozen)", context, total - before, before
@@ -343,3 +344,43 @@ def gc_census(top: int = 30, types_per_owner: int = 2) -> dict:
             for who, c in sorted(by_owner.items(), key=lambda kv: -kv[1])
         ],
     }
+
+
+# `maybe_refreeze_gc_heap` state: armed by the startup freeze, so a refreeze
+# never takes startup garbage along before `freeze_gc_heap` collected it.
+_refreeze: dict = {"interval": None, "next": 0.0, "armed": False}
+
+
+def maybe_refreeze_gc_heap() -> None:
+    """Every `ATOM_GC_REFREEZE_S` seconds, freeze what survived since the last
+    freeze. Called once per busy-loop iteration; off (0) by default.
+
+    The startup freeze leaves out what serving itself keeps alive for a long
+    time. On a P/D decode engine that is every KV block's `token_ids` array:
+    `BlockPool.publish` stores a fresh one per reused block, so by the time the
+    pool has turned over once (~1M blocks a rank at c2048) a gen-2 pass walks a
+    million arrays -- ~50 ms on an idle core (CPU repro on the real BlockPool),
+    80-160 ms stalls of the whole DP group in the c2048 run. `gc.freeze()` is
+    O(1) (a list splice) and frozen objects are still freed by reference
+    counting, so this only stops rescanning them.
+
+    The young generations are collected first, so cycles made since the last
+    pass are not frozen; garbage already promoted to gen 2 would be, which is
+    the trade: `atom:gc_collected_total` says how much that is (none measured
+    on the engine core).
+    """
+    st = _refreeze
+    interval = st["interval"]
+    if interval is None:
+        from atom.utils import envs
+
+        interval = st["interval"] = envs.ATOM_GC_REFREEZE_S
+        st["next"] = time.monotonic() + interval
+    if interval <= 0 or not st["armed"]:
+        return
+    now = time.monotonic()
+    if now < st["next"]:
+        return
+    st["next"] = now + interval
+    gc.collect(1)
+    gc.freeze()

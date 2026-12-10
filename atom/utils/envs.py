@@ -1091,6 +1091,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # stop scanning it.  On by default; set 0 to keep the old behaviour.
     # See freeze_gc_heap in atom/utils/gc_utils.py.
     "ATOM_GC_FREEZE": lambda: os.getenv("ATOM_GC_FREEZE", "1") == "1",
+    # Seconds between re-freezes of what serving keeps alive (0: off). See
+    # maybe_refreeze_gc_heap in atom/utils/gc_utils.py.
+    "ATOM_GC_REFREEZE_S": lambda: float(os.getenv("ATOM_GC_REFREEZE_S", "0") or 0),
     # Log every garbage collection: generation, duration, objects reclaimed.
     "ATOM_GC_DEBUG": lambda: os.getenv("ATOM_GC_DEBUG", "0") == "1",
     # "t0,t1,t2" for gc.set_threshold(); empty keeps CPython's default.
