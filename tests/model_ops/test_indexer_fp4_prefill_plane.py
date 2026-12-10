@@ -12,12 +12,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from aiter_stub import stubbed_aiter
+from aiter_stub import gpu_stack_missing, importable, stubbed_aiter
 
 try:  # a GPU AITER build; else the rows' AITER imports are faked (CPU CI)
     from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
     from atom.model_ops.indexer import rows as rows_module
 except ImportError:
+    if importable("aiter"):  # an AITER build without what the rows import
+        pytest.skip("this AITER lacks the indexer rows' ops", allow_module_level=True)
     with stubbed_aiter("aiter.ops", "aiter.ops.flydsl"):
         from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
         from atom.model_ops.indexer import rows as rows_module
@@ -171,7 +173,7 @@ def _by_row(selected):
     return selected.sort(dim=1).values
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
+@pytest.mark.skipif(gpu_stack_missing() is not None, reason="ROCm GPU required")
 @pytest.mark.parametrize("stable", [False, True], ids=["radix", "stable"])
 @pytest.mark.parametrize("rank", [0, 7])
 @pytest.mark.parametrize(
