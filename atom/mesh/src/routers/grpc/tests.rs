@@ -1609,7 +1609,7 @@ mod i_atom_refusals {
     type Answer = (StatusCode, &'static str); // a status and its error code
     const SERVED: Answer = (StatusCode::OK, "");
     const MEDIA: Answer = (StatusCode::BAD_REQUEST, "unsupported_media");
-    // ATOM's request builder refuses logprobs (`atom_bridge::unserved`).
+    // ATOM's request builder refuses logprobs (`atom_worker::unserved`).
     const LOGPROBS: Answer = (StatusCode::BAD_REQUEST, "engine_request_build_failed");
     const MESSAGE_TOOLS: Answer = (StatusCode::BAD_REQUEST, "unsupported_message_tools");
     const NAMESPACED: Answer = (StatusCode::BAD_REQUEST, "unsupported_namespaced_tools");

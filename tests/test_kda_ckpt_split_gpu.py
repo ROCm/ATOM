@@ -59,7 +59,10 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
     conv0 = torch.randn(8, 4, D, device=dev, dtype=torch.bfloat16).transpose(-1, -2)
     batch = step(scheduled, cached=cached, slots=slots)
     plan = SimpleNamespace(
-        device=dev, _midstep_targets=lambda batch, grid: targets, _kda_off_main=True
+        device=dev,
+        _midstep_targets=lambda batch, grid: targets,
+        _kda_off_main=True,
+        ring_planner=None,
     )
     cu = torch.tensor([0, 300, t], device=dev, dtype=torch.int32)
     has = torch.tensor([False, True], device=dev)

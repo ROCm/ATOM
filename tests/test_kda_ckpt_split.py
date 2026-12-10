@@ -203,6 +203,7 @@ def call_builder(k3, targets, batch, monkeypatch, off_main=True):
         device="cpu",
         _midstep_targets=lambda batch, grid: targets,
         _kda_off_main=off_main,
+        ring_planner=None,
     )
     transfers, make_tensor = [], torch.tensor
 
