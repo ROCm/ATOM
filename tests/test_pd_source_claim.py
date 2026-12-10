@@ -622,6 +622,7 @@ def _pp_prefill(stages=2):
         stream_output_queue=queue.Queue(),
         _pp_kv_aggregator=None,
         _in_flight=deque(),
+        _stages_push_load_terminals=False,
         _pending_prefix_hash=deque(),
         _defer_prefix_hash=False,
         _dynamic_chunking_enabled=False,
@@ -638,7 +639,8 @@ def _pp_step(core):
 
 
 def _pp_parked(core, ranks):
-    """A request prefilled through the pipeline and published to every stage."""
+    """A request prefilled through the pipeline and published to every stage,
+    which keeps no saved prefill: decode's write requests carry the blocks."""
     seq = Sequence(
         [1, 2, 3, 4],
         4,
@@ -649,7 +651,10 @@ def _pp_parked(core, ranks):
     _pp_step(core)
     assert seq.id in core.scheduler.deferred_free_blocks
     _pp_step(core)
-    assert all(seq.id in rank._completed_prefills for rank in ranks)
+    connector = core.scheduler.kv_connector
+    assert not connector._reqs_need_save, "published"
+    assert str(seq.id) in connector._awaiting_send, "its send claim held"
+    assert not any(rank._completed_prefills for rank in ranks)
     return seq
 
 
@@ -721,7 +726,6 @@ def test_a_stage_told_twice_reports_once(monkeypatch):
     """Prefill's abort and decode's notice may both reach a stage. A second
     report would open a stage tally at the head that nothing completes."""
     rank = _producer_rank(pp_rank=1, pp_size=2)
-    rank._completed_prefills[3] = {"block_ids": [1], "slot_index": -1}
 
     rank._abort_transfers([3])
     first = rank.get_finished().connector_completions
