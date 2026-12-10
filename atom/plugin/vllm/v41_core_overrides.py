@@ -596,13 +596,24 @@ def _attend_block(
     self._fork_select(hidden, qr, qr_scale, cache, step, rope, compressed=compressed)
     if queries is not None:
         qr, qr_scale = queries.take(qr, qr_scale)
-    query = self.wq_b(qr, x_scale=qr_scale).unflatten(-1, (self.heads, self.head_dim))
+    query = None
+    if not fused and self._decode_q_window_enabled and queries is None:
+        query = self._try_decode_query_window(
+            qr, qr_scale, kv_normed, cache, step, rope
+        )
+    window_written = query is not None
+    if window_written:
+        kv, window_kv = None, None
+    else:
+        query = self.wq_b(qr, x_scale=qr_scale).unflatten(
+            -1, (self.heads, self.head_dim)
+        )
     # On the unfused path, one launch for both rotations, KV FP8 bytes and, where a
     # decode allows it, the window write. `window_kv` is what is left for
     # `write_window` below, which is nothing when that fold happened. The
     # unfused FP8 attention reads MXFP8 Q (`query_fp8`); fused attention takes BF16 Q.
     a8w4, query_fp8 = False, None
-    if not fused:
+    if not fused and not window_written:
         a8w4 = self._use_a8w4_attention(query, cache)
         query_fp8 = cache.query_fp8(query, a8w4=a8w4)
         if queries is None:

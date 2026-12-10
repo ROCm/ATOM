@@ -8,6 +8,7 @@ import logging
 import torch
 from aiter import QuantType
 from aiter.dist.parallel_state import get_tp_group
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.batched_gemm_op_a8w8 import batched_gemm_a8w8_mxscale_bpreshuffle
 
 try:
@@ -325,6 +326,19 @@ class Attention(nn.Module):
             config.num_attention_heads * self.head_dim,
             quant_config=converted_linear_config(config),
         )
+        self._decode_q_window_enabled = (
+            envs.ATOM_DSV41_DECODE_WQ_B_Q_KV
+            and tp_size == 4
+            and self.heads == 16
+            and self.head_dim == 512
+            and config.q_lora_rank == 1280
+            and self.wq_b.quant_type.value == QuantType.per_Token.value
+            and get_gfx_runtime() == "gfx942"
+            and torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            == 80
+        )
         self.kv_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         # Both latents are slices of the one `wqkv_a` output and neither norm
         # reads the other's result, so they are one launch rather than two.
@@ -536,6 +550,66 @@ class Attention(nn.Module):
             )
         return self._fused_attention_support
 
+    def _try_decode_query_window(self, q, q_scale, kv, cache, step, rope):
+        """Return a rotated query after writing KV, or None for ordinary projection."""
+        if not (
+            step.decode
+            and not step.tentative
+            and step.running_tokens == 1
+            and not cache.kv_fp8
+            and not cache.window_fp8
+            and not cache.packed
+            and rope.rope_dim == 64
+            and q.shape[-1] == q.numel() == 1280
+            and q.is_contiguous()
+            and q.dtype == torch.float8_e4m3fnuz
+            and q_scale is not None
+            and q_scale.dtype == torch.float32
+            and q_scale.numel() == 1
+            and kv.dtype == torch.bfloat16
+            and kv.shape[-1] == kv.numel() == 512
+            and kv.is_contiguous()
+        ):
+            return None
+        weight, scale = self.wq_b.weight, self.wq_b.weight_scale
+        if not (
+            self.wq_b.bias is None
+            and not self.wq_b.is_output_padded
+            and self.wq_b.native_a8_group_rows is None
+            and getattr(weight, "is_shuffled", False)
+            and weight.shape == (8192, 1280)
+            and weight.dtype == q.dtype
+            and weight.is_contiguous()
+            and scale.dtype == torch.float32
+            and scale.numel() == 8192
+            and scale.is_contiguous()
+            and cache.pool.dtype == torch.bfloat16
+            and cache.pool.shape[-1] == 512
+            and cache.pool.is_contiguous()
+        ):
+            return None
+        window = cache.geometry.window(self.spec.layer_id, cache.num_pages)
+        if not window.ring_slots == window.ring_stride == window.run_rows == 128:
+            return None
+        from atom.model_ops.deepseek_v41.decode_query_window import decode_query_window
+
+        return decode_query_window(
+            q,
+            weight,
+            q_scale,
+            scale,
+            rope.cos_cache,
+            rope.sin_cache,
+            step.positions,
+            kv,
+            cache.pool,
+            step.batch_ids,
+            step.cu_seqlens_q,
+            step.slots,
+            window.ring_start,
+            window.slot_rows,
+        )
+
     def _use_a8w4_attention(self, query, cache):
         """The choice precedes RoPE: Q8 production does not rotate BF16 Q."""
         return cache.packed and supports_a8w4_attention(query, self.softmax_scale)
@@ -629,14 +703,29 @@ class Attention(nn.Module):
         )
         if queries is not None:
             qr, qr_scale = queries.take(qr, qr_scale)
-        query = self.wq_b(qr, x_scale=qr_scale).unflatten(
-            -1, (self.heads, self.head_dim)
-        )
-        prepared = (
-            None
-            if fused
-            else self._prepare_attention(query, kv_normed, cache, step, rope, queries)
-        )
+        query = None
+        if not fused and self._decode_q_window_enabled and queries is None:
+            query = self._try_decode_query_window(
+                qr, qr_scale, kv_normed, cache, step, rope
+            )
+        if query is None:
+            query = self.wq_b(qr, x_scale=qr_scale).unflatten(
+                -1, (self.heads, self.head_dim)
+            )
+            prepared = (
+                None
+                if fused
+                else self._prepare_attention(
+                    query, kv_normed, cache, step, rope, queries
+                )
+            )
+        else:
+            prepared = (
+                False,
+                None,
+                None,
+                None,
+            )  # the BF16 Decode ring is already written
         # A forked compressor was already waited at the scorer; it is named
         # too because a TR recording holds every forked stream until it is
         # joined -- with or without a forked scorer (`ATOM_DSV41_SIDE_STREAMS`
