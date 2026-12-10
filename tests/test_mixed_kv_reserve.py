@@ -709,34 +709,52 @@ def test_intermediate_profile_has_bounded_schedulable_shapes(
 
 
 @pytest.mark.parametrize(
-    "decode_bs, width, bound, expected",
+    "decode_bs, width, bound, reduced, expected",
     [
-        (0, 7, 64, []),
+        (0, 7, 64, False, []),
+        (0, 7, 64, True, []),
         # No sharded head, or unbounded: only the maximum.
-        (128, 7, 0, [(0, 128, 7)]),
+        (128, 7, 0, False, [(0, 128, 7)]),
+        (128, 7, 0, True, [(0, 128, 7)]),
         # DEP8 MTP6 all2all: the maximum (896 tokens) runs the replicated head,
         # so add the largest sharded decode, 9 x 7 = 63 <= 64 tokens.
-        (128, 7, 64, [(0, 128, 7), (0, 9, 7)]),
-        # allgather's 12: one 7-token request is its largest sharded decode.
-        (128, 7, 12, [(0, 128, 7), (0, 1, 7)]),
+        (128, 7, 64, False, [(0, 128, 7), (0, 9, 7)]),
+        # A confidence-scheduled drafter can verify narrower queries: 16 x 4
+        # reaches the bound itself.
+        (128, 7, 64, True, [(0, 128, 7), (0, 16, 4)]),
+        # allgather's 12: one 7-token request at full width ...
+        (128, 7, 12, False, [(0, 128, 7), (0, 1, 7)]),
+        # ... but 12 tokens with reduced widths. Copilot's case: 12 requests,
+        # 84-token budget, full width 7 -- 12 q=1 rows gather [dp * 12, V],
+        # more than the full-width probe's [dp * 7, V].
+        (12, 7, 12, True, [(0, 12, 7), (0, 2, 6)]),
         # The maximum itself is within the bound: it already runs sharded.
-        (9, 7, 64, [(0, 9, 7)]),
-        (64, 1, 64, [(0, 64, 1)]),
-        (65, 1, 64, [(0, 65, 1), (0, 64, 1)]),
-        # Even one request is above the bound: no decode runs sharded.
-        (128, 7, 6, [(0, 128, 7)]),
+        (9, 7, 64, False, [(0, 9, 7)]),
+        (9, 7, 64, True, [(0, 9, 7)]),
+        (64, 1, 64, False, [(0, 64, 1)]),
+        (65, 1, 64, False, [(0, 65, 1), (0, 64, 1)]),
+        # Even one request is above the bound: no full-width decode runs
+        # sharded, but a narrower verify still does.
+        (128, 7, 6, False, [(0, 128, 7)]),
+        (128, 7, 6, True, [(0, 128, 7), (0, 1, 6)]),
     ],
 )
 def test_dp_decode_profile_covers_the_sharded_head_at_its_bound(
-    decode_bs, width, bound, expected
+    decode_bs, width, bound, reduced, expected
 ):
     """The mixed profile also runs the largest decode the DP-sharded head still
     takes when the maximum decode is above its token bound, so its exchange
     buffers are measured before KV sizing."""
-    shapes = dp_decode_profile_shapes(decode_bs, width, bound)
+    shapes = dp_decode_profile_shapes(decode_bs, width, bound, reduced_widths=reduced)
     assert shapes == expected
     for _, n_decode, q in shapes[1:]:
         assert n_decode * q <= bound < decode_bs * width
+        assert n_decode <= decode_bs and 1 <= q <= width
+    if len(shapes) > 1 and reduced:
+        # No admissible (requests, width) pair takes the sharded head with
+        # more tokens than the probe.
+        best = max(min(decode_bs, bound // q) * q for q in range(1, width + 1))
+        assert shapes[1][1] * shapes[1][2] == best
 
 
 def test_dp_head_bound_comes_from_the_models_heads():
@@ -1058,6 +1076,33 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
         torch.arange(4, dtype=torch.int32),
     )
     assert result.draft_token_ids is drafts
+
+
+@pytest.mark.parametrize("long_context", [False, True])
+def test_reduced_width_head_probe_keeps_full_draft_reservation(long_context):
+    """The at-bound pure decode at a reduced verify width is a valid profile
+    batch: every request still carries the full draft span and lookahead."""
+    max_len, lookahead = 4096, 7
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_model_len=max_len,
+            max_num_seqs=8,
+            speculative_config=SimpleNamespace(use_dspark=lambda: True),
+        ),
+        block_size=64,
+        drafter=SimpleNamespace(mtp_k=7),
+        pool_plan=SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2}),
+    )
+    shapes = dp_decode_profile_shapes(8, 8, 12, reduced_widths=True)
+    assert shapes == [(0, 8, 8), (0, 2, 6)]
+    _, n_decode, q = shapes[1]
+    batch, _ = _batch(runner, 0, n_decode, q, long_context=long_context)
+    assert not batch.has_prefill
+    assert batch.total_tokens_num == n_decode * q == 12
+    assert batch.num_spec_step == 7
+    assert all(len(draft) == 7 for draft in batch.scheduled_spec_decode_tokens)
+    for context, table in zip(batch.context_lens, batch.block_tables):
+        assert len(table) * runner.block_size >= context + lookahead
 
 
 @pytest.mark.parametrize("max_seqs", [512, 1024])
