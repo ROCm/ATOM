@@ -4078,11 +4078,6 @@ class Config:
                 "DeepSeek-V4.1 speculative decoding",
                 "CSA2 mixed extends commit every row; draft verification needs tentative state",
             ),
-            (
-                family == Family.CSA2 and self.enable_decoder_swa_bounded_replay,
-                "DeepSeek-V4.1 decoder SWA bounded replay",
-                "use --no-decoder-swa-bounded-replay so decode rows keep their full window",
-            ),
             # The same predicate `DeepseekV4Attention.forward` routes on: a
             # TR_HYBRID V4 layer takes its narrow split order on EVERY forward,
             # captured or not, and that order has no mixed form -- it hands the

@@ -328,13 +328,18 @@ comm-fused integration tests verify that its factory rejects TBO and DP > 1.
 
 ## Native mixed prefill and decode
 
-Launch with `--enable-mixed-prefill-decode --no-decoder-swa-bounded-replay`
+Launch with `--enable-mixed-prefill-decode`
 and leave speculative decoding disabled. The chunked scheduler can then append
 ordinary one-token decode requests after the prefill requests in a step. CSA2
 runs one ragged eager extend across these requests. Each request keeps its own
 positions, PAGE table, STATE slot, compression boundaries and Engram history.
-The LM head samples the final scheduled token of each request. Encoder SWA
-bounded replay may stay enabled.
+The LM head reads the final scheduled row of each request. Encoder and decoder
+SWA bounded replay can both use their defaults. With decoder replay enabled,
+layer 20 still compresses the entire extend. Each finishing prefill contributes
+its last window to the decoder and each decode contributes its current row,
+which reads the preceding keys from its committed decoder ring. Prefills that
+continue in a later step contribute no decoder rows. Layer 39 returns one
+output per finishing prefill or decode at its original row in the extend.
 
 A mixed step makes every DP-attention rank run eagerly for that step. Pure
 steps retain their configured graph policy. Startup measures the workspace of
