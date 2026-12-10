@@ -3121,8 +3121,9 @@ class Scheduler:
                 # the partials in waiting_requests: the backlog flag counts
                 # only the fresh requests beyond them
                 partial_requests=self._partial_prefill_count,
-                # the busy decode interval's queue (partials not counted)
-                queued_requests=len(self.waiting),
+                # the busy decode interval's queue (partials and requests a
+                # drain holds back not counted)
+                queued_requests=admittable_waiting,
                 # read by the delayer's initial ramp only
                 free_slots=free_slots,
                 probe=functools.partial(self._prefill_probe, limits, found),

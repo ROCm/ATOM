@@ -334,3 +334,13 @@ def test_the_delayer_sees_the_waiting_queue(seq_factory):
     _add(sched, _three(seq_factory))
     sched.schedule()
     assert spy.kwargs[-1]["queued_requests"] == 3
+
+
+def test_the_busy_queue_leaves_out_requests_a_drain_holds_back(seq_factory):
+    sched = _sched(4096)
+    spy = _SpyDelayer()
+    sched.prefill_delayer = spy
+    _add(sched, _three(seq_factory))
+    sched.admission_closed = True  # pause_generation(mode="drain")
+    sched.schedule()
+    assert spy.kwargs[-1]["queued_requests"] == 0
