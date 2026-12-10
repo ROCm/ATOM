@@ -42,6 +42,18 @@ def uniform_f32(value):
     return uniform(fx.Float32(value).bitcast(fx.Int32)).bitcast(fx.Float32)
 
 
+def opaque_i32(n: int):
+    """``n`` as a scalar LLVM cannot see through: a loop to it is a real loop
+    (a constant trip count is unrolled, and the unrolled body is then scheduled
+    as one block, its loads hoisted together)."""
+
+    return fx.Int32(
+        llvm.InlineAsmOp(
+            T.i32, [], f"s_mov_b32 $0, {int(n)}", "=s", has_side_effects=True
+        ).result
+    )
+
+
 def spin_pause() -> None:
     """Keep tagged-mailbox polling loads inside the retry loop and sleep
     ``POLL_SLEEP_UNITS`` between polls (``s_nop 0`` at 1; see ``atom.mono.polling``)."""
