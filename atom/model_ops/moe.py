@@ -114,6 +114,7 @@ from atom.quantization.quark.utils import (
     dequant_weight_online,
     dequantize_nvfp4,
     quant_weight_online,
+    try_write_mxfp4_gate_up_pow2,
 )
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
@@ -4700,72 +4701,89 @@ class FusedMoE(torch.nn.Module):
             return
 
         inter = self.intermediate_size_per_partition
+        # Gate and up own complete rows on each rank, even when w2 must gather.
+        packed_gate = (
+            need_gather_w2
+            and self.tp_size == 4
+            and source_quant_type == QuantType.per_1x32
+            and source_quant_dtype == dtypes.fp4x2
+            and online_quant_type == QuantType.per_Token
+            and online_quant_dtype == torch.float8_e4m3fnuz
+            and inter == 576
+            and try_write_mxfp4_gate_up_pow2(
+                old_w13_data,
+                old_w13_scale,
+                self.w13_weight.data,
+                self.w13_weight_scale.data,
+            )
+        )
         for expert_id in range(self.local_num_experts):
-            # --- w13 column-parallel ---
-            w13_local = old_w13_data[expert_id]
-            w1_size = w13_local.shape[0] // 2
+            if not packed_gate:
+                # --- w13 column-parallel ---
+                w13_local = old_w13_data[expert_id]
+                w1_size = w13_local.shape[0] // 2
 
-            if need_dequant:
-                w13_scale = old_w13_scale[expert_id]
-                s1_size = w13_scale.shape[0] // 2
-                w1_bf16 = _dequant_func(
-                    w13_local[:w1_size],
-                    w13_scale[:s1_size],
-                    (old_w13_scale_2[expert_id, 0] if source_is_nvfp4 else None),
-                )
-                w3_bf16 = _dequant_func(
-                    w13_local[w1_size:],
-                    w13_scale[s1_size:],
-                    (old_w13_scale_2[expert_id, 1] if source_is_nvfp4 else None),
-                )
-            else:
-                w1_bf16 = w13_local[:w1_size]
-                w3_bf16 = w13_local[w1_size:]
-            # Drop the source's padding.
-            w1_bf16 = w1_bf16[:inter].contiguous()
-            w3_bf16 = w3_bf16[:inter].contiguous()
-
-            if source_is_nvfp4:
-                w1_q, w1_s = _quant_weight(w1_bf16)
-                w3_q, w3_s = _quant_weight(w3_bf16)
-                w13_expert = self.w13_weight.data[expert_id]
-                w13_scale_expert = self.w13_weight_scale.data[expert_id]
-                target_half_rows = w13_expert.shape[0] // 2
-                self._copy_quant_storage(
-                    w13_expert[: w1_q.shape[0], : w1_q.shape[1]],
-                    w1_q,
-                )
-                self._copy_quant_storage(
-                    w13_expert[
-                        target_half_rows : target_half_rows + w3_q.shape[0],
-                        : w3_q.shape[1],
-                    ],
-                    w3_q,
-                )
-                self._copy_quant_storage(
-                    w13_scale_expert[: w1_s.shape[0], : w1_s.shape[1]],
-                    w1_s,
-                )
-                self._copy_quant_storage(
-                    w13_scale_expert[
-                        target_half_rows : target_half_rows + w3_s.shape[0],
-                        : w3_s.shape[1],
-                    ],
-                    w3_s,
-                )
-                del w1_q, w3_q, w1_s, w3_s
-            else:
-                for shard_id, weight in (("w1", w1_bf16), ("w3", w3_bf16)):
-                    FusedMoE._write_online_quant_shard(
-                        self,
-                        expert_id,
-                        shard_id,
-                        weight,
-                        online_quant_type,
-                        online_quant_dtype,
-                        source_quant_dtype=source_quant_dtype,
+                if need_dequant:
+                    w13_scale = old_w13_scale[expert_id]
+                    s1_size = w13_scale.shape[0] // 2
+                    w1_bf16 = _dequant_func(
+                        w13_local[:w1_size],
+                        w13_scale[:s1_size],
+                        (old_w13_scale_2[expert_id, 0] if source_is_nvfp4 else None),
                     )
-            del w1_bf16, w3_bf16
+                    w3_bf16 = _dequant_func(
+                        w13_local[w1_size:],
+                        w13_scale[s1_size:],
+                        (old_w13_scale_2[expert_id, 1] if source_is_nvfp4 else None),
+                    )
+                else:
+                    w1_bf16 = w13_local[:w1_size]
+                    w3_bf16 = w13_local[w1_size:]
+                # Drop the source's padding.
+                w1_bf16 = w1_bf16[:inter].contiguous()
+                w3_bf16 = w3_bf16[:inter].contiguous()
+
+                if source_is_nvfp4:
+                    w1_q, w1_s = _quant_weight(w1_bf16)
+                    w3_q, w3_s = _quant_weight(w3_bf16)
+                    w13_expert = self.w13_weight.data[expert_id]
+                    w13_scale_expert = self.w13_weight_scale.data[expert_id]
+                    target_half_rows = w13_expert.shape[0] // 2
+                    self._copy_quant_storage(
+                        w13_expert[: w1_q.shape[0], : w1_q.shape[1]],
+                        w1_q,
+                    )
+                    self._copy_quant_storage(
+                        w13_expert[
+                            target_half_rows : target_half_rows + w3_q.shape[0],
+                            : w3_q.shape[1],
+                        ],
+                        w3_q,
+                    )
+                    self._copy_quant_storage(
+                        w13_scale_expert[: w1_s.shape[0], : w1_s.shape[1]],
+                        w1_s,
+                    )
+                    self._copy_quant_storage(
+                        w13_scale_expert[
+                            target_half_rows : target_half_rows + w3_s.shape[0],
+                            : w3_s.shape[1],
+                        ],
+                        w3_s,
+                    )
+                    del w1_q, w3_q, w1_s, w3_s
+                else:
+                    for shard_id, weight in (("w1", w1_bf16), ("w3", w3_bf16)):
+                        FusedMoE._write_online_quant_shard(
+                            self,
+                            expert_id,
+                            shard_id,
+                            weight,
+                            online_quant_type,
+                            online_quant_dtype,
+                            source_quant_dtype=source_quant_dtype,
+                        )
+                del w1_bf16, w3_bf16
 
             # w2 row-parallel: optionally gather before quantization
             # w2 mxfp4    [e, m, n]->[e, m, n//2//tp]->[e, m, n//32//tp]
