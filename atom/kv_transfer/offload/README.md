@@ -137,6 +137,7 @@ Four rules carry the module:
 | `mooncake_store/pool.py` | `TransferSlotPool` named for the Mooncake Store. |
 | `mooncake_store/taint.py` | The Store's taint marker, placed after a put Mooncake gave up on, which every client of the Store checks before it loads. |
 | `mooncake_store/scheduler.py`, `mooncake_store/worker.py` | `mooncake_store` scheduler (lookups across the Store pools, the taint marker, read-lease renewal) and worker (NIC selection, Mooncake groups, RDMA-aware slot settlement, the taint marker, startup probe). |
+| `mooncake_store/lazy.py` | `mooncake_store.save_policy: lazy`: `LazyMooncakeStoreOffloadScheduler`, the `lazy_save` policy over the Store (demotions as ordinary save requests, lookups read from the HBM hit); see "Lazy saves" below. |
 
 The engine-side counterpart of the state tier lives outside this directory:
 `atom/model_engine/state_offload.py` holds `StateOffloadIndex`, which applies the
@@ -156,7 +157,9 @@ the connector statistic `state_touches_unrefreshed`.
 
 That paragraph is the LMCache tier's. On the Mooncake Store
 (`mooncake_store/state_tier.py`) a step's touches are one `exists` on a thread of
-their own, which neither reorders the Store's eviction nor blocks the step; its
+their own, which does not block the step. Like any Store lookup it leases each
+image it finds, and a lease moves the image back in the master's eviction
+order (the master evicts by the later of a put and its last lease's end); its
 verdict arrives at a later `get_finished`, and a confirmed image is trusted for
 the fixed floor `_TIER_VERIFIED_MIN_S`. A state store or load stops at the window
 its KV saves stop at, counted from the scheduler's stamp (`state_dispatched_at`):
@@ -550,8 +553,10 @@ reverse).
   fails, the request recomputes and saves the chunks into its own pool, once
   per prefix, never with another layout's bytes. Asking each rank's own pool
   needs the workers' NIC placement in the scheduler (a follow-up).
-- `batch_is_exist` gives each present key a 10 s read lease (master default),
-  and only the lease keeps it from eviction. A request that waits for KV
+- `batch_is_exist` gives each present key's group a read lease
+  (`--default_kv_lease_ttl`, 10 s by default), which keeps it from eviction and
+  from removal, and moves it back in the eviction order: the master evicts by
+  the later of an object's put and its last lease's end. A request that waits for KV
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
@@ -725,6 +730,10 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
+| `mooncake_store.save_policy` | `eager` | `eager` stores every prompt chunk a prefill computes; `lazy` only the blocks the GPU prefix cache is about to evict ("Lazy saves" below). An unprefixed `save_policy` is an error. |
+| `mooncake_store.capacity_gib` | -- | Lazy only: the Store's capacity, every owner's GiB together, for the duplicate-first dry run. |
+| `mooncake_store.eviction_high_watermark` | 0.89 | Lazy only: the master's `--eviction_high_watermark_ratio`. |
+| `mooncake_store.lease_ttl_s` | 10 | Lazy only: the master's `--default_kv_lease_ttl`, in seconds; how long a lookup's answer is read. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
 
 `OFFLOAD_COPY_WORKERS`, `OFFLOAD_LOAD_WORKERS`, `OFFLOAD_MIN_LOAD_TOKENS`,
@@ -771,9 +780,12 @@ this worker config.
 - **Owners need transparent huge pages** (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`,
   page cache dropped and memory compacted first); 4 KiB pages exhaust the NIC's
   registration budget.
-- **Leases and timeouts.** A read lease lasts 10 s (`--default_kv_lease_ttl`);
-  a get that completes later returns `LEASE_EXPIRED` and fails its load. Every
-  transfer batch waits at most 60 s, hard-coded in Mooncake.
+- **Leases and timeouts.** A read lease lasts 10 s by default
+  (`--default_kv_lease_ttl`; the M3.1 kit runs 120 s); a get that completes
+  later returns `LEASE_EXPIRED` and fails its load. While it lasts the leased
+  group is neither evicted nor removed, and the master evicts by the later of
+  a put and its last lease's end. Every transfer batch waits at most 60 s,
+  hard-coded in Mooncake.
 - **HBM.** The pool (1.25 GiB per worker by default, plus 2 MiB to align it)
   is allocated after the KV cache, and so are the staging buffers scattered
   windows go through: one per save and load thread, each at most
@@ -813,6 +825,73 @@ this worker config.
   a slower stage is still writing: each stage puts a prompt's chunks tail
   first, and its prefix grows only when its head window lands. At c112, 13 of
   a run's 22 uneven lookups came before the master's first eviction.
+
+### Lazy saves (`mooncake_store.save_policy`)
+
+`mooncake_store.save_policy: lazy` runs `lazy_save`'s policy over the Store
+(`mooncake_store/lazy.py`): no request stores its prompt; a finished or
+preempted request's prompt blocks are keyed by their Store digests, and the
+keyed unsaved blocks the next allocations would evict are demoted -- pinned
+and stored -- before HBM evicts them. The Store then holds what HBM evicted
+rather than a copy of it, and the two together hold more prefixes.
+
+- **A demotion is an ordinary save request** of the Store's worker: chunk i is
+  `block_ids[i]` under digest i of `chunk_hashes`, from `skip_leading_tokens`
+  0, stamped with the dispatch time the scheduler's abandon clock starts at
+  (`save_abandon_timeout_s`; the worker stops reading 60 s, at most, before).
+  The worker skips chunks the Store holds and reports a failure unless every
+  chunk is held or put, which is what a demotion needs. Each rank's object of
+  a chunk joins the chunk's Mooncake group, as eager saves do. Under PP the
+  head sends each demotion to every stage, and it counts as stored only once
+  every stage reported it stored; a failure on any stage leaves its blocks
+  dirty and pauses demotions 1 s, doubling to 30 s while failures repeat.
+- **Lookups ask from chunk 0 and are read from the HBM hit.** A query asks
+  every rank's key of every prompt chunk, as an eager lookup does, and keeps
+  which chunks each rank holds; the hit is the run every rank holds from where
+  the request's HBM hit ends, 0 when there is none. It is read again on every
+  admission round, against that round's HBM hit, for as long as its leases
+  last (`mooncake_store.lease_ttl_s`), and chunks this scheduler demoted
+  since the query count as held. An answer that can no longer stand -- one
+  left untaken a lease long (a request queued behind full sequence slots),
+  one held past the lease, or one keys no pool answered decide -- is asked
+  again before admission takes it, and the request waits for the new answer
+  as for any lookup in flight (`OFFLOAD_LOOKUP_DEFER_S`) instead of being
+  admitted without a load.
+- **Duplicate-first is a dry run.** A copy of a chunk HBM holds too cannot be
+  removed while a lookup's lease on its group lasts (`OBJECT_HAS_LEASE`), and
+  every lookup leases its whole prompt: with the kit's 120 s lease the copies
+  of active conversations would bounce every removal. Once the Store is full
+  (`capacity_gib` at `eviction_high_watermark`), the scheduler counts what the
+  policy would reclaim (`lazy_dup_would_reclaim`) and how many of those a
+  lease would have bounced (`lazy_dup_would_bounce`); nothing is removed.
+  Exclusive tiers (`ATOM_OFFLOAD_LAZY_EXCLUSIVE=1`) are refused.
+- **Requirements**, refused at startup otherwise: `chunk_tokens` equal to the KV
+  block size (one chunk per block, 128 for MiniMax-M3.1), a role that saves,
+  prefix caching, the engine's own `BlockPool` (not `umbp_pool`'s), early
+  block release on both sides, `data_parallel_size` 1 (the DP ranks would
+  share a Store holding only what each rank evicted, while DP routing counts
+  on finding there what another rank computed), and a layout without a state
+  tier (`kimi_k3`, or `m3` with `draft_window_state`).
+- **One lazy writer per namespace.** The scheduler counts its own demotions as
+  held past a query; another writer's it sees only through a fresh query. An
+  eager writer beside a lazy one only adds what the lazy one may find.
+- **The master's settings are part of the policy.** The kit runs
+  `--default_kv_lease_ttl=120000 --eviction_high_watermark_ratio=0.89
+  --eviction_ratio=0.02`; set `lease_ttl_s` and `eviction_high_watermark` to
+  match, and record them with any A/B.
+- **A restarted prefill server** finds in the Store only what it demoted
+  before: what HBM still held is gone with it.
+- Statistics, beside the `lazy_*` ones of `lazy_save`: `lazy_demoted_chunks`,
+  `lazy_hbm_saved_blocks` (saved blocks HBM still holds: copies in both
+  tiers), `lazy_dup_would_reclaim`, `lazy_dup_would_bounce`, and
+  `lazy_unconfirmed_left_hbm` (chunks of a failed or abandoned demotion that
+  left HBM before a retry stored them, so some ranks' objects may be left
+  behind; counted, not removed), `lazy_answer_stale` (answers taken after
+  their leases ran out: 0 when `lease_ttl_s` matches the master) and
+  `lazy_lookup_reasked` (answers asked again), the last two also as the
+  Prometheus counters `atom:mooncake_store_lazy_answers_stale_total` and
+  `atom:mooncake_store_lazy_lookups_reasked_total`. `uneven_lookups` and
+  `stranded_objects` count only past the HBM hit.
 
 ### Not supported in phase 1
 

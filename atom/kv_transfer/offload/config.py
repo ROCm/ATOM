@@ -611,6 +611,19 @@ def lmcache_tier_horizon_tokens(config) -> int | None:
     return int(gib * 2**30 * pp_size / sum(stage_bytes))
 
 
+def store_tier_horizon_tokens(config, capacity_bytes: float) -> int | None:
+    """Prompt tokens a store of `capacity_bytes` holds when it keeps every
+    rank's bytes of a token (each PP stage's KV, on each of its TP ranks), or
+    None when the model's KV bytes per token are unknown (`_pp_stage_kv_bytes`).
+    """
+    pp_size = int(getattr(config, "pipeline_parallel_size", 1) or 1)
+    tp_size = int(getattr(config, "tensor_parallel_size", 1) or 1)
+    stage_bytes = _pp_stage_kv_bytes(config, pp_size)
+    if stage_bytes is None or capacity_bytes <= 0:
+        return None
+    return int(capacity_bytes / (tp_size * sum(stage_bytes)))
+
+
 def scale_cpu_size_for_pp(cfg, config) -> None:
     """Split the CPU offload budget across PP stages by layer count.
 

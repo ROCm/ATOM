@@ -451,6 +451,23 @@ class _AtomMetricsCollector:
                 "Lazy policy: demotions the CPU tier refused or failed.",
                 offload.get("lazy_demotions_failed", 0),
             ),
+            (
+                "atom:mooncake_store_lazy_answers_stale",
+                (
+                    "Mooncake Store lazy policy: lookup answers taken after their "
+                    "read leases ran out (0 when mooncake_store.lease_ttl_s "
+                    "matches the master)."
+                ),
+                offload.get("lazy_answer_stale", 0),
+            ),
+            (
+                "atom:mooncake_store_lazy_lookups_reasked",
+                (
+                    "Mooncake Store lazy policy: lookups asked again because "
+                    "their answer could no longer stand."
+                ),
+                offload.get("lazy_lookup_reasked", 0),
+            ),
         ):
             metric = CounterMetricFamily(name, documentation)
             metric.add_metric([], float(value))

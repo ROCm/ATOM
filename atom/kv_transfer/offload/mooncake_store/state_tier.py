@@ -307,7 +307,10 @@ class StoreStateCodec:
         return self.touch_many([h])[0]
 
     def touch_many(self, hashes) -> list[TouchResult]:
-        # `exists` grants a short read lease but does not reorder eviction.
+        # `exists` grants a read lease (`--default_kv_lease_ttl`), during
+        # which the image is neither evicted nor removed, and moves it back in
+        # the eviction order: the master evicts by the later of its put and
+        # its last lease's end.
         # A negative code (`RPC_FAIL`) is unanswered: kept, as a raising touch.
         found = self._client.exists([self.key(h) for h in hashes])
         return [
