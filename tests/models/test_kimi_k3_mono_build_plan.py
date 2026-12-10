@@ -16,6 +16,7 @@ pytest.importorskip("flydsl")
 
 from atom.models.kimi_k3.mono.build_plan import K3Plan, k1_constants, k2_constants
 from atom.models.kimi_k3.mono.config import layer_block
+from atom.models.kimi_k3.mono.kda_plan import gemv_staging
 from atom.models.kimi_k3.mono.kernels import layer as k2
 from atom.models.kimi_k3.mono.kernels.attention import kda as k1
 from atom.mono.runtime.consensus import MonoUnsupported
@@ -28,19 +29,20 @@ class _IxKey(NamedTuple):
     qlen: int
 
 
-def _plans(layers=6):
+def _plans(layers=6, w8=(False, False)):
     """Layer 0 on the production path, every 3rd an MLA layer running K2 alone,
-    the rest KDA layers running both."""
+    the rest KDA layers running both; ``w8``: K1's and K2's dense planes FP8."""
     plans = []
+    w_in_s, w_o_s = (object() if w else None for w in w8)
     for i in range(layers):
         blocks, write_idx = layer_block(i)
         seam = SimpleNamespace(eps=1e-5, out_eps=1e-5)
         kda = SimpleNamespace(
             blocks=blocks, write_idx=write_idx, seam=seam, onorm_eps=1e-5,
-            lower_bound=-5.0,
+            lower_bound=-5.0, w_in_s=w_in_s,
         )  # fmt: skip
         moe = SimpleNamespace(
-            blocks=blocks, write_idx=write_idx, seam=seam, ln_eps=1e-5
+            blocks=blocks, write_idx=write_idx, seam=seam, ln_eps=1e-5, w_o_s=w_o_s
         )
         mla = i % 3 == 2
         plans.append(
@@ -54,8 +56,8 @@ def _plans(layers=6):
     return plans
 
 
-def _plan(replay_cap=0, indexer_keys=()):
-    plans = _plans()
+def _plan(replay_cap=0, indexer_keys=(), w8=(False, False)):
+    plans = _plans(w8=w8)
     return K3Plan(
         k1_layers=k1_constants(plans),
         k2_layers=k2_constants(plans),
@@ -79,6 +81,30 @@ def test_a_step_names_each_mono_layers_k1_and_every_k2():
         k.tokens == 8 and k.qlen == 8 for k in keys if isinstance(k, k1.KdaPreBuild)
     )
     assert all(k.tokens == 8 for k in keys if isinstance(k, k2.K2Build))
+
+
+@pytest.mark.parametrize("k2_w8", [False, True])
+@pytest.mark.parametrize("k1_w8", [False, True])
+def test_fp8_dense_planes_select_the_w8_builds(k1_w8, k2_w8):
+    plan = _plan(w8=(k1_w8, k2_w8))
+    assert {k.w8 for k in plan.k1_keys(8, 8).values()} == {k1_w8}
+    assert {k.w8 for k in plan.k2_keys(8).values()} == {k2_w8}
+
+
+@pytest.mark.parametrize("w8", [False, True])
+def test_k1_keys_take_the_staging_of_their_shape(w8):
+    """The lean staging at K4 batch 5 on bf16 only (``kda_plan.LEAN_STAGING``):
+    the plan passes each step's rows, qlen and weights."""
+    plan = _plan(w8=(w8, False))
+    for rows, qlen in ((25, 5), (25, 1), (45, 5), (45, 9), (40, 5)):
+        want = gemv_staging(rows, qlen, w8)
+        for key in plan.k1_keys(rows, qlen).values():
+            assert {f: getattr(key, f) for f in ("gemv_unit", "x_ahead")} == {
+                "gemv_unit": want.get("gemv_unit", 2),
+                "x_ahead": want.get("x_ahead", 1),
+            }, (rows, qlen, w8)
+    lean = plan.k1_keys(25, 5).values()
+    assert {key.gemv_unit for key in lean} == ({2} if w8 else {1})
 
 
 def test_the_indexer_is_named_only_on_the_steps_it_serves():

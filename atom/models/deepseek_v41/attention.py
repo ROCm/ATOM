@@ -461,11 +461,13 @@ class Attention(nn.Module):
 
     def _wo_a_bmm_weight(self, w, rows):
         """Use a fresh K-major operand for wide BF16 projections on MI308X."""
-        if (
-            self._wo_a_k_major_min_rows > 0
-            and rows >= self._wo_a_k_major_min_rows
-            and w.is_cuda
-        ):
+        min_rows = self._wo_a_k_major_min_rows
+        if min_rows is None:
+            # Measured TP4 wo_a shapes where the transposed-view BMM is slow.
+            use_copy = rows in (4096, 8192) and w.shape == (2, 1024, 4096)
+        else:
+            use_copy = 0 < min_rows <= rows
+        if use_copy and w.is_cuda:
             props = torch.cuda.get_device_properties(w.device)
             if (
                 getattr(props, "gcnArchName", "").split(":")[0] == "gfx942"

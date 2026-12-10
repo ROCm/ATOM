@@ -101,6 +101,17 @@ def _graph_side_streams_default() -> str:
     return "0" if raw.isdigit() and int(raw) > 4 and _runs_on_gfx950() else "1"
 
 
+def _strict_flag_env(name: str, default: bool) -> bool:
+    """``0`` or ``1`` (stripped; unset or empty reads as ``default``); anything
+    else raises, so a typo fails the load instead of reading as either."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    if raw not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
 def _profiler_detail_env(name: str) -> bool:
     # Unset or empty falls back to ATOM_PROFILER_MORE, so the per-option flag
     # always wins when given and ATOM_PROFILER_MORE=1 alone still enables all.
@@ -267,6 +278,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
+    # P/D producer (`kv_producer`, PP=1) whose attention keeps recurrent state
+    # (Kimi-K3, GDN hybrids, DeepSeek-V4.1 CSA2): 1 = defer output like every
+    # other role, holding each handoff request's T0 in flight instead of
+    # decoding it (`defers_output`, `Scheduler._inflight_token_block`).
+    # Default 0 = such a producer runs undeferred. Paged producers always
+    # defer; PP never does.
+    "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
+        "ATOM_PD_PRODUCER_DEFER_OUTPUT", "0"
+    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
@@ -570,8 +590,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Set to 0 before model loading to retain FP32 fn and FP32 mHC computation.
     "ATOM_MHC_USE_BF16": lambda: os.getenv("ATOM_MHC_USE_BF16", "1") == "1",
     # Minimum BF16 wo_a rows for a K-major copy on MI308X. Zero disables it.
-    "ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS": lambda: int(
-        os.getenv("ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS", "4096")
+    "ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS": lambda: (
+        int(os.environ["ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS"])
+        if "ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS" in os.environ
+        else None
     ),
     # V4.1 delayed mHC: HIP Mega-MHC on supported gfx950/gfx1250 shapes, mega_mhc's gfx942
     # ASM seam for seams with a post where AITER supports it, else Triton.
@@ -846,6 +868,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checked by atom/mono/polling.py at import, which needs no ATOM import; 1
     # restores the pre-backoff polling (ROCm/ATOM#3369).
     "ATOM_MONO_POLL_SLEEP_UNITS": lambda: os.getenv("ATOM_MONO_POLL_SLEEP_UNITS"),
+    # Kimi-K3 mono: on each full-attention (MLA) layer that runs K2, the v-up
+    # BMM, g_proj, sigmoid and mul become K2's first stage (kernels/stages/
+    # mla_post.py) instead of four kernels between the MLA decode and K2. Needs
+    # g_proj and kv_b_proj in the FP8 online quant (they are in the recipe).
+    # Not bit-identical to the four kernels (GEMM summation order). On by
+    # default; 0 turns it off. Anything but 0 / 1 raises.
+    "ATOM_MONO_MLA_POST": lambda: _strict_flag_env("ATOM_MONO_MLA_POST", True),
+    # Kimi-K3 mono: the NEXT MLA layer's prep as tail stages of the preceding
+    # layer's K2 (kernels/stages/mla_prep.py: the attention seam + per-token
+    # FP8 quant (P0) and the fused q_a / kv_a projection (P1);
+    # kernels/stages/mla_prep_qkv.py: its two RMSNorms (P2), q_b, the absorb
+    # BMM, rope and the FP8 KV-cache write (P3 .. P5)). Not bit-identical
+    # (row-reduction / GEMM order). On by default; 0 turns it off. Anything but
+    # 0 / 1 raises.
+    "ATOM_MONO_MLA_PREP": lambda: _strict_flag_env("ATOM_MONO_MLA_PREP", True),
     # DeepSeek-V4.1: how many of an attention layer's branches leave the main
     # stream. 0 none; 1 the compressor, on the MoE's `alt_stream`, waited at
     # the scorer that first reads it; 2 the indexer as well, on one of its own.
@@ -1470,6 +1507,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_WEIGHT_DUMP_DIR": lambda: os.getenv("ATOM_WEIGHT_DUMP_DIR", ""),
     "ATOM_WEIGHT_DUMP_LAYERS": lambda: os.getenv("ATOM_WEIGHT_DUMP_LAYERS", "0"),
     "ATOM_WEIGHT_DUMP_EXIT": lambda: os.getenv("ATOM_WEIGHT_DUMP_EXIT", "1") == "1",
+    # Per-rank checksums of every model and drafter parameter and buffer,
+    # written here on demand by POST /debug/state_checksum (the route answers
+    # only while this is set). Empty disables.
+    "ATOM_DIAG_DIR": lambda: os.getenv("ATOM_DIAG_DIR", ""),
     # Sampler top-K logits log — int K, 0/empty disables.
     "ATOM_DEBUG_TOPK": lambda: int(os.getenv("ATOM_DEBUG_TOPK", "0") or "0"),
     "ATOM_DEBUG_TOPK_PATH": lambda: os.getenv("ATOM_DEBUG_TOPK_PATH", ""),
@@ -1713,6 +1754,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENGRAM_OVERLAP": lambda: os.getenv("ATOM_ENGRAM_OVERLAP", "1") == "1",
     # Fuse FP32 post-wkv gating and residual addition; 0 selects the torch reference.
     "ATOM_ENGRAM_FUSED_GATE": lambda: os.getenv("ATOM_ENGRAM_FUSED_GATE", "1") == "1",
+    # Programs a layer of the Engram UVA gather when it runs forked on the side
+    # stream (a prefill's lookup beside the early layers). The gather is bound
+    # by host-memory latency and bandwidth, not by CUs: uncapped it launches
+    # one persistent program a CU a layer (512 at 16K tokens on MI355X) and
+    # holds nearly every CU for ~2.7 ms, starving the compute stream it is
+    # meant to overlap. 32 keeps the gather at ~2.8 ms and frees the CUs.
+    # The kernel strides over its rows, so the rows are the same at any cap.
+    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) is never capped,
+    # nor is the vLLM plugin's lookup (it forks on every step, decode too).
+    # 0 removes the cap; a negative or non-integer value warns and keeps 32.
+    "ATOM_ENGRAM_UVA_SIDE_PROGRAMS": lambda: _nonnegative_int_env(
+        "ATOM_ENGRAM_UVA_SIDE_PROGRAMS", 32
+    ),
     # --- KV offload (LMCache) ---
     # Unset or empty always means the default, so a knob can be cleared inline.
     # A set but unusable value warns and falls back for the token thresholds

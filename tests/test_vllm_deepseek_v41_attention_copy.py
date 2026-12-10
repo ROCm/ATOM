@@ -479,7 +479,10 @@ def test_the_copy_still_covers_both_dispatch_arms():
             "atom/model_ops/engram/device/staging.py",
             "EngramStaging",
             ("start", "consume", "join"),
-            "0157dcda578a73f6",
+            # core's prefill fork passes the UVA side-grid cap (#4402); not
+            # ported on purpose: the plugin forks on decode too and stays
+            # uncapped
+            "e741ffd6402a6419",
         ),
     ],
 )

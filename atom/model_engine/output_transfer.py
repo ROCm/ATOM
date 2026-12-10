@@ -85,6 +85,15 @@ class D2HQueue:
         self._free.append(slot)
         return output
 
+    def peek(self):
+        """The oldest transfer's output, as ``receive`` returns it, left
+        queued for the ``receive`` that consumes it."""
+        if not self._pending:
+            return None
+        slot = self._pending[0]
+        slot.copy_done.synchronize()
+        return self._copy_output(slot.array_view)
+
     def drain(self) -> None:
         """Wait for every pending transfer, then drop its output and source."""
         while self._pending:

@@ -804,3 +804,16 @@ def test_bf16_wo_a_k_major_operand_from_the_threshold(single_rank, small_config)
     assert torch.equal(attention._wo_a_bmm_weight(w, 8192), w.transpose(1, 2))
     attention._wo_a_k_major_min_rows = 0
     assert attention._wo_a_bmm_weight(w, 8192).data_ptr() == w.data_ptr()
+
+    attention._wo_a_k_major_min_rows = None
+    assert attention._wo_a_bmm_weight(w, 4096).data_ptr() == w.data_ptr()
+    tp4 = torch.empty((2, 1024, 4096), device=w.device, dtype=w.dtype)
+    is_mi308x = (
+        getattr(props, "gcnArchName", "").split(":")[0] == "gfx942"
+        and props.multi_processor_count == 80
+    )
+    for rows in (4095, 4096, 4097, 6144, 8191, 8192, 8193, 10240):
+        operand = attention._wo_a_bmm_weight(tp4, rows)
+        assert (operand.data_ptr() != tp4.data_ptr()) == (
+            is_mi308x and rows in (4096, 8192)
+        )
