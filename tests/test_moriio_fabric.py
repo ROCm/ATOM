@@ -482,9 +482,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
                 remote_offsets,
                 strict=True,
             ):
-                pairs = (
-                    [(2, 1)] if local.kind == "slot" else list(zip(lb_ids, rb_ids))
-                )
+                pairs = [(2, 1)] if local.kind == "slot" else list(zip(lb_ids, rb_ids))
                 for lb, rb in pairs:
                     lo = l_base + local.offset(lb)
                     ro = r_base + peer.offset(rb)
