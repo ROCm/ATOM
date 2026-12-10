@@ -639,7 +639,19 @@ the pools' `masters`, and the key rule's `namespace`, `chunk_tokens` and `world`
 with `min_load_tokens`, the threshold the engine resolved (`OFFLOAD_MIN_LOAD_TOKENS`
 when set, else the Store's own 512), and `chain_check`, the hex
 digest of the first chunk of tokens `0..chunk_tokens`, by which a router checks
-that it computes the same keys.
+that it computes the same keys. A server whose ranks keep their blocks in a
+shared UMBP L1 pool (`umbp_pool`) also reports `kv_pool`, the same for every
+rank: `backend`, the UMBP server's `address`, the share `group` as the pools
+derive it (the setting itself with `ipc` when it is set), the `transport`,
+`share_ratio` and `fetch`. With `transport` `ipc`, ranks on one node that
+report one `address` and `group` are a share group. With `fabric`, a share
+group spans the trays whose L1 services peer: its ranks report one `group`,
+and each tray its own `address`. A rank with
+`fetch` on copies the prefix it misses from the other pools of its group
+before it computes it. A rank with `fetch` off copies nothing in, but its pool
+still publishes its blocks, and the other ranks of its group copy from it. A
+rank with a `share_ratio` below 1 keeps some blocks private, and its events do
+not say which.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
