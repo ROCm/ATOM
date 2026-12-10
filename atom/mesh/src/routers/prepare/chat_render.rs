@@ -541,7 +541,8 @@ fn render_v41_as_vllm(
         // the reasoning the prompt opens.
         return Err("This Chat API contract does not support required or named tool_choice in thinking mode".into());
     }
-    let (messages, tools) = ChatControls::DeepseekV41.messages(sent);
+    let (mut messages, tools) = ChatControls::DeepseekV41.messages(sent);
+    read_reasoning_as_vllm(sent, &mut messages);
     let last_role = messages
         .last()
         .and_then(|m| m.get("role"))
@@ -594,6 +595,24 @@ fn render_v41_as_vllm(
     }
     let opener = controls.opener(&text);
     Ok((text, opener))
+}
+
+/// A message's `reasoning` as vLLM reads it: its reasoning, over its
+/// `reasoning_content` (`ChatCompletionRequest._normalize_messages_before`,
+/// then `DeepseekV41Tokenizer`'s `_normalize_messages`); ATOM's adapter reads
+/// `reasoning_content` alone. `messages` are `sent`'s as `ChatControls::messages`
+/// gives them, after the system message the tools may have added.
+fn read_reasoning_as_vllm(sent: &Map<String, Value>, messages: &mut [Value]) {
+    let sent = field(sent, "messages")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let added = messages.len().saturating_sub(sent.len());
+    for (message, read) in sent.iter().zip(&mut messages[added..]) {
+        let reasoning = message.get("reasoning").filter(|r| !r.is_null());
+        if let (Some(reasoning), Some(read)) = (reasoning, read.as_object_mut()) {
+            read.insert("reasoning_content".into(), reasoning.clone());
+        }
+    }
 }
 
 fn field<'a>(body: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
@@ -984,6 +1003,47 @@ mod tests {
         };
         assert_eq!(call(r#"{"p": "C:\kdir"}"#), json!({"p": "C:\\kdir"}));
         assert_eq!(call("{"), json!({"_raw": "{"}));
+    }
+
+    /// vLLM reads a history message's `reasoning` as its reasoning, over its
+    /// `reasoning_content`; ATOM's adapter reads `reasoning_content` alone.
+    #[test]
+    fn v41_as_vllm_reads_a_messages_reasoning() {
+        let tool = json!({"type": "function", "function": {"name": "f"}});
+        let sent = json!({
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a", "reasoning": "R1"},
+                {"role": "assistant", "content": "b", "reasoning": "R2", "reasoning_content": "old"},
+                {"role": "assistant", "content": "c", "reasoning": null, "reasoning_content": "R3"},
+            ],
+            "tools": [tool],
+        });
+        let sent = sent.as_object().unwrap();
+        let (atom, _) = ChatControls::DeepseekV41.messages(sent);
+        let (mut vllm, _) = ChatControls::DeepseekV41.messages(sent);
+        read_reasoning_as_vllm(sent, &mut vllm);
+        let reasoning = |messages: &[Value]| -> Vec<Value> {
+            messages[2..]
+                .iter()
+                .map(|m| m.get("reasoning_content").cloned().unwrap_or(Value::Null))
+                .collect()
+        };
+        assert_eq!(vllm[0]["role"], "system", "the tools' system message");
+        assert_eq!(
+            reasoning(&vllm),
+            vec![json!("R1"), json!("R2"), json!("R3")]
+        );
+        assert_eq!(
+            reasoning(&atom),
+            vec![Value::Null, json!("old"), json!("R3")]
+        );
+        // Without tools, no message is added.
+        let mut plain = sent.clone();
+        plain.remove("tools");
+        let (mut vllm, _) = ChatControls::DeepseekV41.messages(&plain);
+        read_reasoning_as_vllm(&plain, &mut vllm);
+        assert_eq!(vllm[1]["reasoning_content"], "R1");
     }
 
     /// V3.2 and V4 render their mode and V4 its effort as their checkpoints

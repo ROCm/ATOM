@@ -146,7 +146,7 @@ fn is_vllm_grpc(worker: &dyn Worker) -> bool {
 
 /// How vLLM's server reads a reply, where it differs from the router's own: a reply
 /// starts after the reasoning opener its prompt ends on. A DeepSeek-V4.1 model's opener
-/// and parsers are vLLM's (`deepseek_v41`, `dsml_v41`; `prepare_chat_with`).
+/// and parsers are vLLM's (`deepseek_v41`, `dsml_v41_vllm`; `prepare_chat_with`).
 fn vllm_servers() -> ReplyDialect {
     ReplyDialect {
         reasoning: ReasoningSpec {

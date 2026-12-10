@@ -188,6 +188,38 @@ def render_cases():
             ]
         ),
     )
+    # The alias where the history's reasoning is kept: tools present, or
+    # drop_thinking off (vLLM reads `reasoning` over `reasoning_content`).
+    alias_history = [
+        U("Weather in Hangzhou?"),
+        {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning": "r via alias",
+            "tool_calls": [call("call_a", "get_weather", {"city": "杭州"})],
+        },
+        T("call_a", "Sunny."),
+        {
+            "role": "assistant",
+            "content": "It is sunny.",
+            "reasoning": "alias wins",
+            "reasoning_content": "not this",
+        },
+        U("And tomorrow?"),
+    ]
+    add(
+        "history_reasoning_alias_tools",
+        "reasoning_history",
+        req(alias_history, tools=TOOLS),
+    )
+    add(
+        "history_reasoning_alias_keep",
+        "reasoning_history",
+        req(
+            [U("q"), {"role": "assistant", "content": "a", "reasoning": "r via alias"}, U("q2")],
+            chat_template_kwargs={"drop_thinking": False},
+        ),
+    )
     add(
         "history_reasoning_keep",
         "reasoning_history",
@@ -654,6 +686,44 @@ def parse_cases():
         think,
         "x</think>" + calls(invoke("get_weather", '{"city": "Oslo", "days": 1}')),
     )
+    # A call without its block (vLLM's CONTENT -> INVOKE_PREFIX).
+    add("think_bare_invoke", "malformed", think, "x</think>Let me check.\n" + w1)
+    add("think_bare_invoke_only", "malformed", think, "x</think>\n\n" + w1)
+    # Calls after a block's closer: a second block, a bare call; the text
+    # between and after them dropped.
+    add(
+        "think_two_blocks",
+        "malformed",
+        think,
+        "x</think>Hi." + calls(w1) + "\nmiddle text\n" + calls(w2) + "\ntrailing",
+    )
+    add(
+        "think_block_then_bare_invoke",
+        "malformed",
+        think,
+        "x</think>Hi." + calls(w1) + "\nmid\n" + w2 + "\nafter",
+    )
+    # Values typed by the tool's schema (`_fix_arg_types`).
+    add(
+        "think_schema_coercion",
+        "malformed",
+        think,
+        "x</think>"
+        + calls(
+            invoke(
+                "get_weather",
+                param("city", "false", False),
+                param("days", "3", True),
+            ),
+            invoke(
+                "search_docs",
+                param("query", "12", False),
+                param("filters", '{"limits": {"max": "5"}}', True),
+                param("exact", "True", True),
+            ),
+            invoke("run_shell", param("cmd", "ls"), param("timeout", "2.0", True)),
+        ),
+    )
     add(
         "think_bad_json_nonstring",
         "malformed",
@@ -828,7 +898,7 @@ def main():
         "model": MODEL,
         "parser_configs": [
             # The gRPC router in front of vLLM (`--backend vllm`), no parser
-            # flags: vLLM's reading, with deepseek_v41 / dsml_v41 by default
+            # flags: vLLM's reading, with deepseek_v41 / dsml_v41_vllm by default
             # for a DeepSeek-V4.1 checkpoint. Render cases use this one.
             {
                 "name": "vllm_default",
@@ -836,11 +906,12 @@ def main():
                 "tool_call_parser": None,
                 "reading": "vllm",
             },
-            # The same, with the parsers named as srt-slurm would name them.
+            # The same, with the parsers named explicitly (`dsml_v41` is
+            # ATOM's reading of the block, `dsml_v41_vllm` vLLM's).
             {
                 "name": "vllm_explicit",
                 "reasoning_parser": "deepseek_v41",
-                "tool_call_parser": "dsml_v41",
+                "tool_call_parser": "dsml_v41_vllm",
                 "reading": "vllm",
             },
             # Before this change (gRPC to other backends): the router's own

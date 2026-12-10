@@ -89,9 +89,10 @@ pub fn sent_chat_body(
 }
 
 /// The reasoning and tool parsers vLLM's DeepSeek-V4.1 recipe serves with
-/// (`--reasoning-parser deepseek_v41 --tool-call-parser deepseek_v41`).
+/// (`--reasoning-parser deepseek_v41 --tool-call-parser deepseek_v41`): the
+/// tool parser is `DsmlParser::v41_as_vllm` (`dsml_v41` is ATOM's reading).
 pub(crate) const V41_REASONING_PARSER: &str = crate::reasoning::DEEPSEEK_V41;
-pub(crate) const V41_TOOL_PARSER: &str = "dsml_v41";
+pub(crate) const V41_TOOL_PARSER: &str = "dsml_v41_vllm";
 
 /// `prepare_chat`, rendering the prompt with the chat's body as `sent` where the
 /// caller has it: an encoder reads it (`chat_render::render_chat`), and so does a model

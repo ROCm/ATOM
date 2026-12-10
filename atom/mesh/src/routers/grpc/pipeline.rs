@@ -260,7 +260,6 @@ impl Pipeline {
         render::chat_aggregator::process_typed(stream, resp_ctx).await
     }
 
-    /// Plan the request and dispatch it with the plan's loads, which its stream holds.
     /// `prepare::prepare_chat_with` on the preparation pool: the chat's render and encode
     /// (with fastokens where `--fastokens-models` lists the model) run there, as the HTTP
     /// routers' routing tokenization does, not on the async runtime. Inline where the
@@ -291,6 +290,7 @@ impl Pipeline {
             .map_err(refused)?
     }
 
+    /// Plan the request and dispatch it with the plan's loads, which its stream holds.
     async fn dispatch(
         &self,
         payload: &mut GenerationPayload,

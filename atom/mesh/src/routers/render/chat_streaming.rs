@@ -283,6 +283,67 @@ async fn run_chat_stream(
                 meta,
                 ..
             } => {
+                // What the reasoning parser held back at the reply's end, read as the
+                // reply's last piece.
+                if let Some(held) = flush_reasoning(&reasoning_parser).await {
+                    if !held.reasoning_text.is_empty() {
+                        let chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                            .created(created)
+                            .add_choice_reasoning(INDEX, held.reasoning_text)
+                            .maybe_system_fingerprint(system_fingerprint.clone())
+                            .build();
+                        format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
+                        send_bytes(tx, &sse_buffer, "flushed reasoning")?;
+                    }
+                    let tool_choice_enabled =
+                        !matches!(tool_choice, Some(ToolChoice::Value(ToolChoiceValue::None)));
+                    let delta = held.normal_text;
+                    let chunks = if delta.is_empty() {
+                        Vec::new()
+                    } else if tool_choice_enabled
+                        && tools.is_some()
+                        && (tool_parser_available || used_json_schema)
+                    {
+                        if is_specific_function {
+                            process_specific_function_stream(
+                                &delta,
+                                &mut has_tool_call,
+                                tool_choice,
+                                request_id,
+                                model,
+                                created,
+                                system_fingerprint.as_deref(),
+                                history_tool_calls_count,
+                            )
+                        } else {
+                            process_tool_calls_stream(
+                                &delta,
+                                &mut tool_parser,
+                                &mut has_tool_call,
+                                tools.as_ref().unwrap(),
+                                ctx.tool_parser_factory.as_ref(),
+                                ctx.configured_tool_parser.as_deref(),
+                                request_id,
+                                model,
+                                created,
+                                system_fingerprint.as_deref(),
+                                history_tool_calls_count,
+                                used_json_schema,
+                            )
+                            .await
+                        }
+                    } else {
+                        vec![ChatCompletionStreamResponse::builder(request_id, model)
+                            .created(created)
+                            .add_choice_content(INDEX, "assistant", delta)
+                            .maybe_system_fingerprint(system_fingerprint.clone())
+                            .build()]
+                    };
+                    for c in chunks {
+                        format_sse_chunk_into(&mut sse_buffer, &c, null_usage);
+                        send_bytes(tx, &sse_buffer, "flushed content")?;
+                    }
+                }
                 if let SequenceDecoderOutput::Text(text) = stop_decoder.flush() {
                     if !text.is_empty() {
                         let chunk = ChatCompletionStreamResponse::builder(request_id, model)
@@ -420,6 +481,24 @@ pub(super) fn process_chunk_tokens(
         }
     }
     (chunk_text, false)
+}
+
+/// What a DeepSeek-V4.1 reasoning parser (vLLM's reading) still holds when the reply
+/// ends: the possible start of a marker, and content that is only whitespace so far,
+/// handed out as vLLM's lexer hands them out at the end of a reply. Reading the empty
+/// rest of the reply whole (`detect_and_parse_reasoning`) drains it from the state it
+/// is in. Other parsers keep what they held.
+async fn flush_reasoning(
+    reasoning_parser: &Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>>,
+) -> Option<ParserResult> {
+    let mut parser = reasoning_parser.as_ref()?.lock().await;
+    if parser.model_type() != crate::reasoning::DEEPSEEK_V41 {
+        return None;
+    }
+    parser
+        .detect_and_parse_reasoning("")
+        .map_err(|e| warn!("Reasoning parsing error: {}", e))
+        .ok()
 }
 
 #[allow(clippy::too_many_arguments)]

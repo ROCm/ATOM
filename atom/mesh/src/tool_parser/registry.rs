@@ -187,6 +187,7 @@ impl ParserFactory {
         registry.register_parser("qwen_coder", || Box::new(QwenCoderParser::new()));
         registry.register_parser("dsml", || Box::new(DsmlParser::new()));
         registry.register_parser("dsml_v41", || Box::new(DsmlParser::v41()));
+        registry.register_parser("dsml_v41_vllm", || Box::new(DsmlParser::v41_as_vllm()));
         registry.register_parser("glm", || Box::new(Glm4MoeParser::glm45()));
         registry.register_parser("glm45_moe", || Box::new(Glm4MoeParser::glm45()));
         registry.register_parser("glm47_moe", || Box::new(Glm4MoeParser::glm47()));

@@ -9,7 +9,9 @@
 //!   repeated `<think>` while reasoning is dropped;
 //! - the DSML tool block's opener (`<｜DSML｜ calls>`, or V4's block name
 //!   `<｜DSML｜ tool_calls>` with V4.1's spacing) ends reasoning too and stays,
-//!   with all that follows it, for the `dsml_v41` tool parser;
+//!   with all that follows it, for the `dsml_v41_vllm` tool parser; so does a
+//!   call without its block (`<｜DSML｜ invoke name="`) in content, which in
+//!   reasoning is reasoning;
 //! - text is never trimmed at a chunk boundary: only the reasoning's trailing
 //!   whitespace is held, until more reasoning follows, and dropped when the
 //!   reasoning ends (`strip_trailing_reasoning_whitespace`); content that is
@@ -22,7 +24,16 @@ const THINK_START: &str = "<think>";
 const THINK_END: &str = "</think>";
 /// The tool block's openers vLLM's V4.1 config accepts (`TOOL_START`).
 const TOOL_STARTS: [&str; 2] = ["<｜DSML｜ calls>", "<｜DSML｜ tool_calls>"];
+/// A call's opener, which starts the calls from content (`INVOKE_PREFIX`).
+const INVOKE_PREFIX: &str = "<｜DSML｜ invoke name=\"";
 const MARKERS: [&str; 4] = [THINK_START, THINK_END, TOOL_STARTS[0], TOOL_STARTS[1]];
+const CONTENT_MARKERS: [&str; 5] = [
+    THINK_START,
+    THINK_END,
+    TOOL_STARTS[0],
+    TOOL_STARTS[1],
+    INVOKE_PREFIX,
+];
 
 /// The largest text a reply may hold back, as the crate's parsers bound theirs.
 const MAX_BUFFER: usize = 65536;
@@ -91,7 +102,11 @@ impl DeepseekV41Parser {
                 self.buffer.clear();
                 return out;
             }
-            if let Some((at, marker)) = earliest(&self.buffer, &MARKERS) {
+            let markers: &[&str] = match self.state {
+                State::Content => &CONTENT_MARKERS,
+                _ => &MARKERS,
+            };
+            if let Some((at, marker)) = earliest(&self.buffer, markers) {
                 let before = self.buffer[..at].to_string();
                 let after = at + marker.len();
                 match (self.state, marker) {
@@ -106,7 +121,7 @@ impl DeepseekV41Parser {
                         self.state = State::Reasoning;
                     }
                     (State::Content, THINK_END) => self.push_content(&mut out, &before),
-                    (state, tool_start) => {
+                    (state, tools_start) => {
                         if state == State::Reasoning {
                             self.push_reasoning(&mut out, &before);
                             self.end_reasoning();
@@ -114,7 +129,7 @@ impl DeepseekV41Parser {
                             self.push_content(&mut out, &before);
                         }
                         self.held_content_ws.clear();
-                        out.normal_text.push_str(tool_start);
+                        out.normal_text.push_str(tools_start);
                         self.state = State::Tools;
                     }
                 }
@@ -124,7 +139,7 @@ impl DeepseekV41Parser {
             let keep = if flush {
                 0
             } else {
-                held_tail(&self.buffer, &MARKERS)
+                held_tail(&self.buffer, markers)
             };
             let ready = self.buffer[..self.buffer.len() - keep].to_string();
             self.buffer.drain(..ready.len());
@@ -301,5 +316,25 @@ mod tests {
             one_shot(&format!("<think>p{v4_name}")),
             (v4_name.into(), "p".into())
         );
+    }
+
+    /// A call without its block starts the calls from content, as vLLM's
+    /// `INVOKE_PREFIX` does, the whitespace before it dropped; in reasoning
+    /// it is reasoning.
+    #[test]
+    fn a_call_without_its_block_ends_the_content_not_the_reasoning() {
+        let call = "<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>";
+        let reply = format!("{THINK_START}plan</think>\n\n{call}");
+        let expected = (call.to_string(), "plan".to_string());
+        assert_eq!(one_shot(&reply), expected);
+        for size in 1..=5 {
+            assert_eq!(
+                streamed(&chunks(&reply, size)),
+                expected,
+                "chunk size {size}"
+            );
+        }
+        let reply = format!("{THINK_START}plan {call}");
+        assert_eq!(one_shot(&reply), (String::new(), format!("plan {call}")));
     }
 }
