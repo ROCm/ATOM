@@ -502,6 +502,25 @@ def test_the_stage_messages_mark_ready_and_cache_saved_until_stop(monkeypatch):
     sp._follow_stage(c, reader)  # returns at EOF too
 
 
+def test_the_stage_messages_retire_an_aborted_source_after_its_save(monkeypatch):
+    """ABORTED follows the SAVED of the same step down the pipe; the send
+    process, which caches the save, retires the source and reports it done."""
+    c = as_child(Harness(SINGLE, 0), monkeypatch, ready=())
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    entry = {"block_ids": SRC, "swa_block_ids": [], "slot_index": -1}
+    for message in (
+        (sp.SAVED, {"r": entry}),
+        (sp.ABORTED, ["r", "never-saved"]),
+        (sp.STOP, None),
+    ):
+        writer.send(message)
+    sp._follow_stage(c, reader)
+    assert "r" not in c._completed_prefills
+    assert c._done_ids == ["r"]
+    assert "r" in c._unpulled.retired and "never-saved" not in c._unpulled.retired
+    writer.close()
+
+
 # ---- T3: releases ----
 
 
@@ -940,6 +959,14 @@ def test_the_stage_hands_ready_saved_and_close_to_its_link(monkeypatch):
         {9: {"block_ids": [4, 5], "swa_block_ids": [], "slot_index": -1}}
     )
     assert 9 not in stage._completed_prefills
+    # An advertised abort goes to the send process too, behind that save.
+    link.reset_mock()
+    meta = protocol.ConnectorMetadata()
+    meta.add_new_req_to_save(10, [6], {"transfer_id": "xfer-c"})
+    meta.reqs_not_processed = {10}
+    stage.start_load_kv(meta)
+    assert [name for name, _, _ in link.method_calls] == ["saved", "aborted"]
+    link.aborted.assert_called_once_with({10})
     stage.close()
     link.close.assert_called_once_with()
 
