@@ -895,6 +895,8 @@ def _prefetch(self, width):
     # neither order the inputs nor join the graph capture.
     self.stream.wait_stream(compute)
     with torch.cuda.stream(self.stream):
+        # Uncapped grid (no `side_programs`): this path forks on every step,
+        # decode included, and the cap is measured only for core's prefill fork.
         self._lookup(width)
 
 

@@ -125,19 +125,23 @@ class MonoCompressor:
     latent / key rows a check reads."""
 
     @classmethod
-    def bind(cls, model, max_rows: int, kv_fp8: bool, dev) -> "MonoCompressor | None":
+    def bind(
+        cls, model, max_rows: int, kv_fp8: bool, table_cols: int, dev
+    ) -> "MonoCompressor | None":
         """``model``'s layers the launch serves (``compress_weights``), None
-        where it serves none."""
+        where it serves none; its builds' PAGE tables ``table_cols`` columns
+        (``CompressBuild.table_cols``)."""
         bound = {
             spec.layer_id: compress_weights(block.attn)
             for spec, block in zip(model.topology, model.layers)
         }
         layers = {layer: w for layer, w in bound.items() if w is not None}
-        return cls(layers, max_rows, kv_fp8, dev) if layers else None
+        return cls(layers, max_rows, kv_fp8, table_cols, dev) if layers else None
 
-    def __init__(self, layers: dict, max_rows: int, kv_fp8: bool, dev):
+    def __init__(self, layers: dict, max_rows: int, kv_fp8: bool, table_cols, dev):
         """``layers``: layer id -> its ``CompressWeights``."""
         self.kv_fp8 = kv_fp8
+        self.table_cols = table_cols
         _, served = served_norms(layers)
         self.layers = {layer: w for layer, w in layers.items() if layer in served}
         self.scratch = uncached_bytes(cp.scratch_bytes(max_rows), dev)
@@ -216,6 +220,9 @@ class MonoCompressor:
             and pages.shape[1] == per_page
             and pages.stride()[1:] == (HEAD_DIM, 1)
             and (scale is None or scale.stride()[1:] == (HEAD_DIM // 32, 1))
+            # an FP8 pool's pages dense in their planes: the build's strides
+            # (``compress.build_constants``)
+            and (scale is None or pages.is_contiguous() and scale.is_contiguous())
             # the FP4 index cache's units only (an FP8 one has no scales)
             and cache.geometry.index_fp4
             and units.layout == FP4_MFMA
@@ -227,7 +234,7 @@ class MonoCompressor:
             and kv_state.stride()[1:] == (HEAD_DIM, 1)
             and score_state.stride() == kv_state.stride()
             and tables.dtype == torch.int32
-            and tables.stride(1) == 1
+            and tables.stride() == (self.table_cols, 1)
         )
         if not served:
             return None
@@ -241,13 +248,12 @@ class MonoCompressor:
             "cplan": p(plan.compress_plan_gpu), "ncap": ncap,
             "wplan": p(plan.write_plan_gpu), "nwcap": nwcap, "slots": p(step.slots),
             "kv_state": p(kv_state), "score_state": p(score_state),
-            "state_stride": kv_state.stride(0), "ring": ring, "ape": p(w.ape),
+            "state_stride": kv_state.stride(0), "ape": p(w.ape),
             "norm_w": p(w.norm_w), "cos": p(rope.cos_cache), "sin": p(rope.sin_cache),
             "pages": p(pages), "page_stride": pages.stride(0) * pages.element_size(),
             "page_scale": p(scale),
             "scale_stride": scale.stride(0) * scale.element_size(),
-            "tables": p(tables), "table_stride": tables.stride(0),
-            "per_page": per_page, "wk": p(w.wk), "k_norm_w": p(w.k_norm_w),
+            "tables": p(tables), "wk": p(w.wk), "k_norm_w": p(w.k_norm_w),
             "ivals": p(units.values), "iscales": p(units.scales),
             "latent": p(self.latent), "keys": p(self.keys),
             "scratch": p(self.scratch), "layer": spec.layer_id, "tl": p(self.tl),

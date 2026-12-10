@@ -66,7 +66,7 @@ from atom.mono.device.ops import (
     uniform,
 )
 from atom.mono.device.sync import sreg
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import pair_layout
 from atom.mono.runtime.abi import KernelAbi, python_signature
@@ -88,10 +88,9 @@ K_WQKV_S = RUN_ARG_NAMES.index("k1_wqkv_s")
 # the launch's own arguments, not the table's
 _TAIL = ("scratch", "numa_word", "sym", "peers", "rank", "tl")
 
-# widths the run kernel is built for: up to two 6-row verify steps. Past 12
-# rows runnable() has no seam to take: slice_x8 is capped at 12 rows
-# (``attn_pre.SLICE_X8_MAX_TOKENS``; its wider builds spill)
-RUN_MAX_TOKENS = 12
+# widths the run kernel is built for: up to three 6-row verify steps, the
+# widest ``slice_x8`` seam (``attn_pre.SLICE_X8_MAX_TOKENS``)
+RUN_MAX_TOKENS = k1.SLICE_X8_MAX_TOKENS
 
 
 @dataclass(frozen=True)
@@ -393,7 +392,10 @@ def build_layer_run(rkey: RunBuild):
         # no timeline build: the stages' stamp pointer, never stored to
         tls: fx.Array[fx.Int64, 1, 16]
 
-    name = kernel_symbol("v41_lrun", s=s, kv8=int(post.kv_fp8), sh=int(pre.shard))
+    name = kernel_symbol(
+        "v41_lrun", s=s, kv8=int(post.kv_fp8), sh=int(pre.shard),
+        **parallel_tag(pre.tp, post.ep, post.moe_tp),
+    )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def run_kernel(

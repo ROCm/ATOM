@@ -73,7 +73,7 @@ from atom.mono.device.ops import (
 )
 from atom.mono.device.ranks import group_view
 from atom.mono.device.sync import Mailbox, preg, publish
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
@@ -460,7 +460,7 @@ def build_engram(key: EngramBuild):
     peer = peer_layout(key.peer)
     attn_ranks = key.peer.ranks(WriterGroup.ATTN)
     name = kernel_symbol(
-        "v41_engram", s=key.rows, tp=key.tp, sp=int(key.split),
+        "v41_engram", s=key.rows, sp=int(key.split), **parallel_tag(key.tp),
         **({"m": key.mode} if key.mode else {}),
     )  # fmt: skip
 
