@@ -88,12 +88,17 @@ def a8w4_runtime(monkeypatch):
     query = Mock(return_value="opus")
     api = ModuleType("aiter.ops.mla_sparse_prefill")
     api.get_mla_sparse_prefill_v41_backend = query
+    # The `wo_a` condition of the backend decision: whether group32 FP8
+    # linears run BF16 here.
+    linear = ModuleType("atom.model_ops.linear")
+    query.group32_runs_bf16 = linear.native_group32_runs_bf16 = Mock(return_value=False)
     name = "atom.model_ops.attentions.deepseek_v41.a8w4_attention"
     path = Path(__file__).resolve().parents[1] / (name.replace(".", "/") + ".py")
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     with monkeypatch.context() as imports:
         imports.setitem(sys.modules, api.__name__, api)
+        imports.setitem(sys.modules, linear.__name__, linear)
         spec.loader.exec_module(module)
     monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "off")
@@ -200,3 +205,29 @@ def test_fp4_calibration_distinguishes_actual_target_backend(
     validate_calibration(
         {**profile(), "identity": adapter}, fallback, width=5, max_batch=4
     )
+
+
+@pytest.mark.parametrize("group32_runs_bf16", [False, True])
+def test_fp4_calibration_follows_the_wo_a_the_layers_run(
+    tmp_path, monkeypatch, a8w4_runtime, group32_runs_bf16
+):
+    """Where only the fused Q/O ASM contract serves A8W4, calibration records
+    it only if the layers will run it: that contract needs the group32 FP8
+    `wo_a` GEMM."""
+    monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "auto")
+    a8w4_runtime.group32_runs_bf16.return_value = group32_runs_bf16
+    a8w4_runtime.side_effect = lambda *args, q_dtype, **kwargs: (
+        "asm" if q_dtype == torch.bfloat16 else None
+    )
+    got = identity_of(
+        tmp_path,
+        monkeypatch,
+        hf_config=SimpleNamespace(
+            model_type="deepseek_v41_text", num_attention_heads=64, head_dim=512
+        ),
+        kv_cache_dtype="fp4",
+        speculative_config=SimpleNamespace(draft_kv_dtype="fp4"),
+        dspark=SimpleNamespace(draft_kv_dtype="auto"),
+    )
+    assert ("target_attention_dtype" in got) is (not group32_runs_bf16)
+    assert got.get("target_attention_dtype", "a8w4") == "a8w4"

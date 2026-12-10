@@ -19,7 +19,6 @@ region must write through a caller-owned buffer because a fresh tensor changes
 address on every replay.
 """
 
-import functools
 import logging
 from contextlib import contextmanager, nullcontext
 from functools import wraps
@@ -33,6 +32,7 @@ from atom.model_ops.attentions.deepseek_v41.backend import (
 from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache, cut_slab
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     fused_sparse_attn_v41_paged_2src,
+    sparse_attn_v41_a8w4_qo,
     sparse_attn_v41_paged_2src,
 )
 from atom.model_ops.attentions.deepseek_v41.metadata import RequestSpan
@@ -542,16 +542,6 @@ def _attn_out_buffer(self, hidden):
     )
 
 
-@functools.cache
-def _log_asm_a8w4_declined():
-    """Once per process: native ATOM would run "asm" A8W4 on this cache."""
-    logger.warning(
-        "DeepSeek-V4.1 vLLM plugin: AITER serves A8W4 attention here only "
-        "through its fused Q/O ASM contract, which this copy does not carry; "
-        "the NVFP4 KV cache attends through the BF16 packed kernels instead."
-    )
-
-
 def _attend_block(
     self,
     attn_out,
@@ -566,6 +556,7 @@ def _attend_block(
     attn_out_scale=None,
     *,
     fused=False,
+    backend=None,
 ):
     """Everything from the compressor fork to the attention rows, in place.
 
@@ -577,18 +568,21 @@ def _attend_block(
 
     `hidden_scale_dtype` is set when `_forward` passed the scale as a uint8
     view; the scale is viewed back to it here. `fused` explicitly selects
-    MXFP8 output and requires both `attn_out` and `attn_out_scale`; the latter
-    crosses the capture break as uint8. A fused step with no requests zeros
+    MXFP8 output and the fused norm path; `backend` is `_forward`'s
+    `_use_a8w4_attention` choice. MXFP8 output, from the fused kernel or from
+    A8W4's "asm" backend, requires both `attn_out` and `attn_out_scale`; the
+    latter crosses the capture break as uint8. A step with no requests zeros
     the data, writes unit scales and returns before launching attention.
     """
     if hidden_scale_dtype is not None:
         hidden_scale = hidden_scale.view(hidden_scale_dtype)
     step = getattr(cache, "current_step", None) or _step
-    if fused:
+    quantized = fused or backend == "asm"
+    if quantized:
         assert attn_out is not None and attn_out_scale is not None
     else:
         assert attn_out_scale is None
-    if fused and not step.requests:
+    if quantized and not step.requests:
         self._zero_mxfp8(attn_out, attn_out_scale)
         return
     compressed = self._fork_compress(hidden, cache, step, rope)
@@ -612,17 +606,13 @@ def _attend_block(
     # decode allows it, the window write. `window_kv` is what is left for
     # `write_window` below, which is nothing when that fold happened. The
     # unfused FP8 attention reads MXFP8 Q (`query_fp8`); fused attention takes BF16 Q.
-    # A8W4 runs here only on AITER's MXFP8-Q contract ("opus"), which returns
-    # BF16 rows into `attn_out`. Core's "asm" contract writes MXFP8 O into
-    # planes its forward allocates outside the eager region; this copy does not
-    # carry those planes across the break, so a packed cache served only by
-    # "asm" attends through the BF16 packed kernels here (logged once).
-    a8w4, query_fp8 = False, None
-    if not fused:
-        backend = self._use_a8w4_attention(query, cache)
-        if backend == "asm":
-            _log_asm_a8w4_declined()
-        a8w4 = backend == "opus"
+    a8w4, query_fp8 = backend is not None, None
+    if backend == "asm":
+        # The attention kernel rotates and quantizes BF16 Q itself.
+        kv, window_kv = cache.rope_quant_window(
+            self.spec.layer_id, None, kv_normed, rope, step, a8w4=True
+        )
+    elif not fused:
         query_fp8 = cache.query_fp8(query, a8w4=a8w4)
         if queries is None:
             kv, window_kv = cache.rope_quant_window(
@@ -646,8 +636,8 @@ def _attend_block(
     if cache.packed and not a8w4:
         pool = (pool, cache.ring_view(self.spec.layer_id))
     kwargs = {"out": flat_query}
-    if fused:
-        attend = fused_sparse_attn_v41_paged_2src
+    if quantized:
+        attend = sparse_attn_v41_a8w4_qo if a8w4 else fused_sparse_attn_v41_paged_2src
         attending = flat_query
         kwargs = {
             "rope": rope,
@@ -706,7 +696,7 @@ def _attend_block(
         )
         # Preserve the prior ring until every query has consumed its prefix.
         cache.write_window(self.spec.layer_id, window_kv, step)
-    if fused:
+    if quantized:
         # AITER wrote both caller-owned planes; neither may be rebound on replay.
         return
     flat_out = attn_out.flatten(0, 1)
@@ -725,13 +715,22 @@ def _forward(
 ):
     """`Attention.forward` with its attention half inside a capture break."""
     fused = self._use_fused_attention(hidden, cache, rope)
-    scale_view_kwargs = {}
-    if fused:
-        leading_shape = (
-            hidden.shape[:-1]
-            if queries is None
-            else torch.Size((*hidden.shape[:-2], queries.rows.numel()))
+    leading_shape = (
+        hidden.shape[:-1]
+        if queries is None
+        else torch.Size((*hidden.shape[:-2], queries.rows.numel()))
+    )
+    # A8W4's backend, chosen once here, as core's forward does once its query
+    # exists; `_use_a8w4_attention` reads only that query's shape and device.
+    backend = None
+    if not fused:
+        shape_only = torch.empty((), device=hidden.device).expand(
+            *leading_shape, self.heads, self.head_dim
         )
+        backend = self._use_a8w4_attention(shape_only, cache)
+    quantized = fused or backend == "asm"
+    scale_view_kwargs = {}
+    if quantized:
         attn_out, attn_out_scale = self._fused_output_buffers(
             leading_shape.numel(), hidden.device
         )
@@ -757,9 +756,10 @@ def _forward(
         queries,
         hidden_fp8,
         fused=fused,
+        backend=backend,
         **scale_view_kwargs,
     )
-    if fused:
+    if quantized:
         return self._project_quantized_out(
             attn_out, attn_out_scale, leading_shape, hidden.dtype
         )

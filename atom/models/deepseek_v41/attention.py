@@ -539,16 +539,13 @@ class Attention(nn.Module):
 
     def _use_a8w4_attention(self, query, cache):
         """A8W4's AITER backend for this query, or None; the choice precedes
-        RoPE. "asm" rotates and quantizes BF16 Q in the attention kernel and
-        emits the MXFP8 `wo_a` input itself, so it needs the group32 FP8
-        `wo_a`. "opus" reads MXFP8 Q and returns BF16 rows for `_project_out`.
+        RoPE, and `forward` makes it once. "asm" rotates and quantizes BF16 Q
+        in the attention kernel and emits the MXFP8 `wo_a` input itself; "opus"
+        reads MXFP8 Q and returns BF16 rows for `_project_out`.
         """
         if not cache.packed:
             return None
-        backend = a8w4_attention_backend(query, self.softmax_scale)
-        if backend == "asm" and self.wo_a.runs_bf16:
-            return None
-        return backend
+        return a8w4_attention_backend(query, self.softmax_scale, self.wo_a.runs_bf16)
 
     def _fused_output_buffers(self, rows, device):
         """Allocate the MXFP8 planes owned by the caller's captured graph."""
@@ -642,25 +639,21 @@ class Attention(nn.Module):
         query = self.wq_b(qr, x_scale=qr_scale).unflatten(
             -1, (self.heads, self.head_dim)
         )
+        # Chosen here, once; every later step of the forward is told.
+        backend = None if fused else self._use_a8w4_attention(query, cache)
         prepared = (
             None
             if fused
-            else self._prepare_attention(query, kv_normed, cache, step, rope, queries)
-        )
-        # A8W4's MXFP8 output, allocated outside the eager attention region so
-        # the recorded `_project_quantized_out` reads it where every replay
-        # writes it.
-        a8w4_out = (
-            cache.query_fp8(query, a8w4=True)
-            if not fused and self._use_a8w4_attention(query, cache) == "asm"
-            else None
+            else self._prepare_attention(
+                query, kv_normed, cache, step, rope, queries, backend
+            )
         )
         # A forked compressor was already waited at the scorer; it is named
         # too because a TR recording holds every forked stream until it is
         # joined -- with or without a forked scorer (`ATOM_DSV41_SIDE_STREAMS`
         # 1 forks the compressor alone).
         join_stream(self.index_stream, self.compress_stream)
-        if fused:
+        if fused or backend == "asm":
             x_fp8, x_scale = self._fused_output_buffers(
                 query.shape[:-2].numel(), query.device
             )
@@ -669,6 +662,7 @@ class Attention(nn.Module):
                 cache,
                 step,
                 queries,
+                prepared,
                 rope=rope,
                 fused=True,
                 out=x_fp8,
@@ -677,19 +671,6 @@ class Attention(nn.Module):
             )
             return self._project_quantized_out(
                 x_fp8, x_scale, query.shape[:-2], query.dtype
-            )
-        if a8w4_out is not None:
-            self._attend(
-                query, cache, step, queries, prepared, rope=rope, a8w4_out=a8w4_out
-            )
-            rows = query.shape[:-2].numel()
-            # [rows, H, D] / [rows, H, D // 32] are the row layout's
-            # [rows, G, H * D // G] / [rows, G, H * D // (32 G)]: views only.
-            return self._project_quantized_out(
-                a8w4_out[0].view(rows, self.groups, -1),
-                a8w4_out[1].view(rows, self.groups, -1),
-                query.shape[:-2],
-                query.dtype,
             )
         output = self._attend(query, cache, step, queries, prepared)
         return self._project_out(
@@ -724,7 +705,7 @@ class Attention(nn.Module):
         )
         step.attention_inputs = False, None, source, window
 
-    def _prepare_attention(self, query, kv_normed, cache, step, rope, queries):
+    def _prepare_attention(self, query, kv_normed, cache, step, rope, queries, backend):
         """Capture fixed-shape preparation; stage variable sources live.
 
         A token bucket fixes ordinary BF16/fallback Q and current-KV buffers.
@@ -735,37 +716,35 @@ class Attention(nn.Module):
             not step.decode
             and (cache.kv_fp8 or (cache.packed and envs.ATOM_DSV41_A8W4_ATTN != "off"))
         ):
-            # FP4 auto eligibility can change with live query dimensions.
-            # Query inside the live region for the inputs. `forward` asks once
-            # more in the captured caller, only to allocate "asm" A8W4's output
-            # planes outside the eager region; `_attend` asserts they agree.
-            self._prepare_attention_live(query, kv_normed, cache, step, rope, queries)
+            self._prepare_attention_live(
+                query, kv_normed, cache, step, rope, queries, backend
+            )
             return None
-        a8w4 = self._use_a8w4_attention(query, cache)
         return self._attention_inputs(
-            query, kv_normed, cache, step, rope, queries, a8w4=a8w4
+            query, kv_normed, cache, step, rope, queries, backend
         )
 
     @eager_region(live=_live_rows)
-    def _prepare_attention_live(self, query, kv_normed, cache, step, rope, queries):
+    def _prepare_attention_live(
+        self, query, kv_normed, cache, step, rope, queries, backend
+    ):
         """Keep request-dependent source addresses on the live step."""
         if not step.requests:
             return
-        a8w4 = self._use_a8w4_attention(query, cache)
         step.attention_inputs = self._attention_inputs(
-            query, kv_normed, cache, step, rope, queries, a8w4=a8w4
+            query, kv_normed, cache, step, rope, queries, backend
         )
 
-    def _attention_inputs(self, query, kv_normed, cache, step, rope, queries, *, a8w4):
-        """`a8w4` is `_use_a8w4_attention`'s backend; the prepared tuple
+    def _attention_inputs(self, query, kv_normed, cache, step, rope, queries, backend):
+        """`backend` is `forward`'s `_use_a8w4_attention`; the prepared tuple
         carries whether A8W4 runs."""
-        if a8w4 == "asm":
+        if backend == "asm":
             # The attention kernel rotates and quantizes BF16 Q itself.
             kv, window_kv = cache.rope_quant_window(
                 self.spec.layer_id, None, kv_normed, rope, step, a8w4=True
             )
             return True, None, kv, window_kv
-        a8w4 = bool(a8w4)
+        a8w4 = backend is not None
         query_fp8 = cache.query_fp8(query, a8w4=a8w4)
         if queries is None:
             kv, window_kv = cache.rope_quant_window(
@@ -791,15 +770,13 @@ class Attention(nn.Module):
         fused=False,
         out=None,
         out_scale=None,
-        a8w4_out=None,
     ):
         """Consume live sources in one of two output modes.
 
         `fused=True` writes inverse-rotated MXFP8 into the caller's `out` and
-        `out_scale` graph buffers and returns None. Otherwise return BF16
-        attention for `_project_out`. `a8w4_out`: the ASM A8W4 `(values, scales)`
-        MXFP8 planes, which the A8W4 kernel writes inverse-rotated and
-        quantized; it returns None then too.
+        `out_scale` graph buffers and returns None: through the fused kernel,
+        or, where the prepared sources are A8W4's, AITER's fused Q/O ASM
+        kernel. Otherwise return BF16 attention for `_project_out`.
         """
         if fused:
             assert out is not None and out_scale is not None
@@ -810,22 +787,10 @@ class Attention(nn.Module):
             if fused:
                 self._zero_mxfp8(out, out_scale)
                 return None
-            if a8w4_out is not None:
-                self._zero_mxfp8(*a8w4_out)
-                return None
             return query
         if prepared is None:
             prepared = step.attention_inputs
         a8w4, query_fp8, kv, window_kv = prepared
-        # `forward` chose `a8w4_out` from the captured caller's query; a live
-        # preparation chose the backend from the live one. AITER's "asm"
-        # eligibility depends on the row count, so check that they agree:
-        # an "asm" tuple without the planes, or the planes beside a rotated
-        # query, would attend wrongly.
-        assert (a8w4_out is not None) == (a8w4 and query_fp8 is None), (
-            "A8W4 output planes and the prepared attention inputs disagree "
-            "on the fused Q/O ASM backend"
-        )
         step.attention_inputs = None
         prefix, prefix_indptr, second, second_indptr = (
             cache.attention_indices(self.spec, step, a8w4=a8w4)
@@ -834,33 +799,14 @@ class Attention(nn.Module):
         )
         flat_query = query.flatten(0, 1)
         pool = cache.main_view(self.spec.kv_owner)
-        if a8w4_out is not None:
-            if step.decode:
-                cache.write_window(self.spec.layer_id, window_kv, step)
-            sparse_attn_v41_a8w4_qo(
-                flat_query,
-                rope.cos_cache,
-                rope.sin_cache,
-                cache.rope_positions(step) if queries is None else queries.positions,
-                pool,
-                prefix,
-                prefix_indptr,
-                cache.ring_view(self.spec.layer_id) if step.decode else kv,
-                second,
-                second_indptr,
-                self.attn_sink,
-                self.softmax_scale,
-                tuple(part.flatten(0, 1) for part in a8w4_out),
-            )
-            if not step.decode:
-                # Preserve the prior ring until every query has consumed it.
-                cache.write_window(self.spec.layer_id, window_kv, step)
-            return None
         if cache.packed and not a8w4:
             pool = (pool, cache.ring_view(self.spec.layer_id))
         kwargs = {"out": flat_query}
         if fused:
-            attend = fused_sparse_attn_v41_paged_2src
+            # A8W4 here is only the fused Q/O ASM contract: BF16 Q in, MXFP8 O out.
+            attend = (
+                sparse_attn_v41_a8w4_qo if a8w4 else fused_sparse_attn_v41_paged_2src
+            )
             attending = flat_query
             kwargs = {
                 "rope": rope,

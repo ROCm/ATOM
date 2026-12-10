@@ -50,7 +50,10 @@ def make_case(heads, decode, ratio=2, *, cache_dtype="fp4"):
         pytest.skip("GPU required")
     query = torch.empty(1, 4, heads, 512, device="cuda", dtype=torch.bfloat16)
     # `run_case` drives the MXFP8-Q contract, which AITER serves with OPUS.
-    if cache_dtype == "fp4" and a8w4_attention_backend(query, 512**-0.5) != "opus":
+    if (
+        cache_dtype == "fp4"
+        and a8w4_attention_backend(query, 512**-0.5, False) != "opus"
+    ):
         pytest.skip("This AITER/device combination has no OPUS A8W4 backend")
     torch.manual_seed(7407 + heads + ratio)
     geo = V41PoolGeometry(
@@ -213,7 +216,7 @@ def test_gfx950_nvfp4_kv_selects_opus_a8w4(heads, dp, monkeypatch):
     local = heads if dp else heads // 4
     for rows in (1, 4, 256):
         query = torch.empty(1, rows, local, 512, device="cuda", dtype=torch.bfloat16)
-        assert a8w4_attention_backend(query, 512**-0.5) == "opus"
+        assert a8w4_attention_backend(query, 512**-0.5, False) == "opus"
         for runs_bf16 in (False, True):
             owner = SimpleNamespace(
                 softmax_scale=512**-0.5, wo_a=SimpleNamespace(runs_bf16=runs_bf16)
@@ -304,7 +307,7 @@ def test_gfx950_preserves_requested_cache_and_attention(
             step,
             case.rope,
             None,
-            a8w4=owner._use_a8w4_attention(case.query, cache),
+            owner._use_a8w4_attention(case.query, cache),
         )
         assert prepared[0] is packed
         assert prepared[1] is not None
