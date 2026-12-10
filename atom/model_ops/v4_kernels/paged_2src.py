@@ -720,8 +720,10 @@ def _sparse_attn_v4_paged_2src_triton(
         )
         return out
     if use_csa_fast_kernel:
+        # The 32-key launch is faster on small MI308X verify batches.
         if (
             use_mi308x_unsplit_tile
+            and T >= 192
             and H == block_h
             and get_gfx_runtime() == "gfx942"
             and _cu_count() == 80

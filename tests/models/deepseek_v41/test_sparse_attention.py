@@ -76,12 +76,20 @@ def test_v4_bf16_counts_sink_once_for_swa_and_global(small_config, length):
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("prefix_count,extend_count", [(512, 128), (100, 40)])
+@pytest.mark.parametrize(
+    "tokens,prefix_count,extend_count",
+    [
+        (96, 512, 128),
+        (191, 512, 128),
+        (192, 512, 128),
+        (1100, 512, 128),
+        (1100, 100, 40),
+    ],
+)
 def test_csa_unsplit_tile_on_gfx942_80cu_matches_the_generic_tile(
-    monkeypatch, prefix_count, extend_count
+    monkeypatch, tokens, prefix_count, extend_count
 ):
-    """A prefill-wide CSA step runs the unsplit kernel
-    with MI308X's 16-key tile; it gives the generic 32-key tile's output."""
+    """Check the MI308X tile at small verify and large prefill widths."""
     from unittest.mock import MagicMock, Mock
 
     from atom.model_ops.attentions.deepseek_v41.packed_attention import (
@@ -90,7 +98,7 @@ def test_csa_unsplit_tile_on_gfx942_80cu_matches_the_generic_tile(
     from atom.model_ops.v4_kernels import paged_2src
 
     torch.manual_seed(13)
-    tokens, heads, dim = 1100, 16, 512
+    heads, dim = 16, 512
     q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
     pool = torch.randn(1 << 16, dim, device="cuda", dtype=torch.bfloat16)
     kv = torch.randn(tokens, dim, device="cuda", dtype=torch.bfloat16)
@@ -128,7 +136,7 @@ def test_csa_unsplit_tile_on_gfx942_80cu_matches_the_generic_tile(
     generic = sparse_attn_v4_paged_2src(*args)
     knobs = ("BLOCK_K", "PREFIX_BLOCK_K", "num_warps", "waves_per_eu")
     assert [tuple(call.kwargs[k] for k in knobs) for call in launch.call_args_list] == [
-        (16, 16, 2, 0),
+        (16, 16, 2, 0) if tokens >= 192 else (32, 32, 4, 2),
         (32, 32, 4, 2),
     ]
     torch.testing.assert_close(mi308x, generic, rtol=1 / 64, atol=2**-10)
