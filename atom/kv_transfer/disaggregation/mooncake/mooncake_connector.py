@@ -2357,6 +2357,15 @@ class MooncakeConnector(KVConnectorBase):
         """Every write of ``transfer_id`` is done; caller holds ``_completion_lock``."""
         self.done_sending.add(transfer_id)
 
+    def _mark_source_safe(self, transfer_id: TransferId) -> None:
+        """This PP stage runs no write of aborted ``transfer_id`` and serves no later
+        one; the head frees the shared pages once every stage has said so (the
+        `pd_source_safe` channel's PP quorum)."""
+        with self._completed_prefills_lock:
+            self._admission_results.add(
+                ConnectorCompletion("pd_source_safe", transfer_id, True)
+            )
+
     def _drop_completed_prefill(self, transfer_id: TransferId) -> None:
         """Forget a done transfer's ready event and, at TP-TP, its saved prefill."""
         with self._completed_prefills_lock:
@@ -3227,20 +3236,19 @@ class MooncakeConnector(KVConnectorBase):
         """Report an aborted request's send, unless this rank already did.
         Caller holds ``_completion_lock``.
 
-        Under PP prefill each stage writes only its own layers into decode, and
-        a stage that served its write already dropped its entry, so every stage
-        reports through the PP quorum (`pd_source_safe`), whether or not it
-        still holds one; the head frees the shared pages once all have."""
+        Under PP prefill each stage writes only its own layers into decode and
+        keeps no saved prefill, so every stage reports through the PP quorum
+        (`_mark_source_safe`); the head frees the shared pages once all have.
+        Under ATOM_PD_SEND_PROCESS this runs in the stage's send process, which
+        serves its writes, and both reports cross to the stage."""
         with self._completed_prefills_lock:
             held = transfer_id in self._completed_prefills
-            if self.pp_size > 1:
-                self._admission_results.add(
-                    ConnectorCompletion("pd_source_safe", transfer_id, True)
-                )
         self._drop_completed_prefill(transfer_id)
         with self._transfer_refcount_lock:
             self._transfer_refcount.pop(transfer_id, None)
-        if held and self.pp_size == 1:
+        if self.pp_size > 1:
+            self._mark_source_safe(transfer_id)
+        elif held:
             self._mark_done_sending(transfer_id)
 
     def _record_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
