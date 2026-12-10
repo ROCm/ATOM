@@ -25,8 +25,10 @@ import time
 from typing import Any
 
 import msgpack
+import numpy as np
 import torch
 
+from atom.kv_transfer.disaggregation.sharded_transfer import coalesce_contiguous
 from atom.model_engine.kv_block_pool import KVPoolMemory
 
 logger = logging.getLogger("atom")
@@ -141,9 +143,54 @@ def desc_fabric_info(packed_desc: bytes) -> tuple[bool, int]:
 def repeated_blocks(block_ids: list[int]) -> list[int]:
     """The block ids that appear more than once, sorted."""
     seen: set[int] = set()
-    repeated: set[int] = set()
-    for b in block_ids:
-        if b in seen:
-            repeated.add(b)
-        seen.add(b)
-    return sorted(repeated)
+    return sorted({b for b in block_ids if b in seen or seen.add(b)})
+
+
+def build_page_batch(
+    local_regions: list[Any],
+    remote_regions: list[Any],
+    local_offsets: list[int],
+    remote_offsets: list[int],
+    local_block_ids: list[int],
+    remote_block_ids: list[int],
+    *,
+    into_remote: bool,
+    local_slot: int = -1,
+    remote_slot: int = -1,
+) -> tuple[list[int], list[int], list[int]]:
+    """Pool-relative ``(local_offsets, remote_offsets, sizes)`` for one fabric
+    request, read into local blocks or written into remote ones, with adjacent
+    segments contiguous on both ends merged.
+
+    A ``slot`` region moves its one unit from ``local_slot`` to ``remote_slot``
+    (or back for a read); ``_Region.offset`` refuses ``-1``.
+    """
+    written = remote_block_ids if into_remote else local_block_ids
+    repeated = repeated_blocks(written)
+    if repeated:
+        raise ValueError(
+            f"{'remote' if into_remote else 'local'} blocks {repeated[:8]} "
+            f"appear more than once among the {len(written)} a fabric batch "
+            "writes; its copies run concurrently, so they must not overlap"
+        )
+    local_offs: list[int] = []
+    remote_offs: list[int] = []
+    sizes: list[int] = []
+    for local, peer, l_base, r_base in zip(
+        local_regions, remote_regions, local_offsets, remote_offsets, strict=True
+    ):
+        pairs = (
+            [(local_slot, remote_slot)]
+            if local.kind == "slot"
+            else zip(local_block_ids, remote_block_ids)
+        )
+        for lb, rb in pairs:
+            local_offs.append(l_base + local.offset(lb))
+            remote_offs.append(r_base + peer.offset(rb))
+            sizes.append(local.unit)
+    merged = coalesce_contiguous(
+        np.asarray(local_offs, dtype=np.int64),
+        np.asarray(remote_offs, dtype=np.int64),
+        np.asarray(sizes, dtype=np.int64),
+    )
+    return tuple(a.tolist() for a in merged)

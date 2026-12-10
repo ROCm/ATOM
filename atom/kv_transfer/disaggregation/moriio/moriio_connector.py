@@ -35,10 +35,10 @@ from atom.kv_transfer.disaggregation.base import (
 )
 from atom.kv_transfer.disaggregation.moriio.fabric import (
     FabricPoolMemory,
+    build_page_batch,
     desc_fabric_info,
     is_fabric_backend,
     pool_span,
-    repeated_blocks,
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     _MORIIO_AVAILABLE,
@@ -47,7 +47,6 @@ from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     get_port_offset,
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_engine import MoRIIOWrapper
-from atom.kv_transfer.disaggregation.sharded_transfer import coalesce_contiguous
 from atom.kv_transfer.disaggregation.types import (
     ConnectorMetadata,
     EngineId,
@@ -233,6 +232,7 @@ class MoRIIOConnector(KVConnectorBase):
         self._page_regions: list[_Region] = []
         self._page_offsets: list[int] = []
         self._page_views: list[Any] | None = None
+        self._has_fabric_slots = False
         self._transfer_stats = envs.ATOM_MORIIO_TRANSFER_STATS
         # Read mode: (posted, bytes, blocks, segments) per request in flight.
         self._page_reads: dict[ReqId, tuple[float, int, int, int]] = {}
@@ -583,6 +583,7 @@ class MoRIIOConnector(KVConnectorBase):
             for i, r in enumerate(slots)
         ]
         self._page_offsets = [int(r.base_addr) - base for r in regions + slots]
+        self._has_fabric_slots = bool(slots)
         views = [page.view for page in pages]
         self._page_views = views if all(v is not None for v in views) else None
         if self._verify_kv and self._page_views is None:
@@ -873,7 +874,7 @@ class MoRIIOConnector(KVConnectorBase):
             return
 
         for req_id, meta in metadata.reqs_to_recv.items():
-            if self.use_fabric and self._rejects_fabric_tp_mismatch(req_id, meta):
+            if self.use_fabric and self._rejects_fabric_transfer(req_id, meta):
                 self._fail_before_transfer(req_id, meta)
                 continue
             remote_engine_id = f"{meta.remote_host}:{meta.remote_handshake_port}"
@@ -976,29 +977,13 @@ class MoRIIOConnector(KVConnectorBase):
             self.tp_rank,
             meta.remote_dp_rank,
         )
-        if self._rejects_transfer_subset(req_id, meta):
-            self._fail_before_transfer(req_id, meta)
-            return
-        if self.use_fabric and self._rejects_fabric_tp_mismatch(req_id, meta):
+        if self._rejects_transfer_subset(req_id, meta) or (
+            self.use_fabric and self._rejects_fabric_transfer(req_id, meta)
+        ):
             self._fail_before_transfer(req_id, meta)
             return
         local_slot = int(getattr(meta, "local_slot_index", -1))
         remote_slot = int(getattr(meta, "remote_slot_index", -1))
-        if (
-            self.use_fabric
-            and any(r.kind == "slot" for r in self._page_regions)
-            and (local_slot < 0 or remote_slot < 0)
-        ):
-            # As on the write path: the PAGE units alone would land.
-            logger.error(
-                "req %s: the fabric layout carries a STATE slot, but the read "
-                "names slot %d <- %d; refusing to move the KV without it",
-                req_id,
-                local_slot,
-                remote_slot,
-            )
-            self._fail_before_transfer(req_id, meta)
-            return
         try:
             self._read_blocks(
                 request_id=req_id,
@@ -1050,19 +1035,32 @@ class MoRIIOConnector(KVConnectorBase):
                 exc_info=True,
             )
 
-    def _rejects_fabric_tp_mismatch(self, req_id: ReqId, meta: ReqMeta) -> bool:
-        """Fabric pairs TP rank i to rank i, so producer and consumer TP must match."""
+    def _rejects_fabric_transfer(self, req_id: ReqId, meta: ReqMeta) -> bool:
+        """Refuse fabric transfers with mismatched TP or a missing STATE slot."""
         remote_tp_size = int(getattr(meta, "tp_size", 0) or 0) or self.tp_size
-        if remote_tp_size == self.tp_size:
-            return False
-        logger.error(
-            "req %s: moriio_backend fabric needs equal TP (producer %d, "
-            "consumer %d); refusing transfer",
-            req_id,
-            remote_tp_size,
-            self.tp_size,
-        )
-        return True
+        if remote_tp_size != self.tp_size:
+            logger.error(
+                "req %s: moriio_backend fabric needs equal TP (producer %d, "
+                "consumer %d); refusing transfer",
+                req_id,
+                remote_tp_size,
+                self.tp_size,
+            )
+            return True
+        if self._has_fabric_slots:
+            local_slot = int(getattr(meta, "local_slot_index", -1))
+            remote_slot = int(getattr(meta, "remote_slot_index", -1))
+            if local_slot < 0 or remote_slot < 0:
+                logger.error(
+                    "req %s: the fabric layout carries a STATE slot, but the "
+                    "transfer names slot %d <-> %d; refusing to move the KV "
+                    "without it",
+                    req_id,
+                    local_slot,
+                    remote_slot,
+                )
+                return True
+        return False
 
     @staticmethod
     def _rejects_transfer_subset(req_id: ReqId, meta: ReqMeta) -> bool:
@@ -1127,21 +1125,7 @@ class MoRIIOConnector(KVConnectorBase):
                 self._fail_before_transfer(req_id, meta)
                 return
         elif self.use_fabric:
-            if self._rejects_fabric_tp_mismatch(req_id, meta):
-                self._fail_before_transfer(req_id, meta)
-                return
-            if any(r.kind == "slot" for r in self._page_regions) and (
-                src_slot < 0 or dst_slot < 0
-            ):
-                # The PAGE units alone would land, and decode would resume from
-                # whatever the destination STATE slot last held.
-                logger.error(
-                    "req %s: the fabric layout carries a STATE slot, but the transfer "
-                    "names slot %d -> %d; refusing to move the KV without it",
-                    req_id,
-                    src_slot,
-                    dst_slot,
-                )
+            if self._rejects_fabric_transfer(req_id, meta):
                 self._fail_before_transfer(req_id, meta)
                 return
         elif self._state_tensors and (src_slot < 0 or dst_slot < 0):
@@ -1464,43 +1448,18 @@ class MoRIIOConnector(KVConnectorBase):
         local_slot: int = -1,
         remote_slot: int = -1,
     ) -> tuple[list[int], list[int], list[int]]:
-        """Pool-relative (local offsets, remote offsets, sizes) of one request,
-        read into the local blocks or written into the remote ones. A SLOT
-        region moves its one unit from ``local_slot`` to ``remote_slot`` (or
-        back, for a read); `_Region.offset` refuses a slot of -1."""
-        written = remote_block_ids if into_remote else local_block_ids
-        repeated = repeated_blocks(written)
-        if repeated:
-            raise ValueError(
-                f"{'remote' if into_remote else 'local'} blocks {repeated[:8]} "
-                f"appear more than once among the {len(written)} a fabric batch "
-                "writes; its copies run concurrently, so they must not overlap"
-            )
-        local_offs: list[int] = []
-        remote_offs: list[int] = []
-        sizes: list[int] = []
-        for local, peer, l_base, r_base in zip(
+        """Pool-relative (local offsets, remote offsets, sizes) of one request."""
+        return build_page_batch(
             self._page_regions,
             remote_regions,
             self._page_offsets,
             remote_offsets,
-            strict=True,
-        ):
-            pairs = (
-                [(local_slot, remote_slot)]
-                if local.kind == "slot"
-                else zip(local_block_ids, remote_block_ids)
-            )
-            for lb, rb in pairs:
-                local_offs.append(l_base + local.offset(lb))
-                remote_offs.append(r_base + peer.offset(rb))
-                sizes.append(local.unit)
-        merged = coalesce_contiguous(
-            np.asarray(local_offs, dtype=np.int64),
-            np.asarray(remote_offs, dtype=np.int64),
-            np.asarray(sizes, dtype=np.int64),
+            local_block_ids,
+            remote_block_ids,
+            into_remote=into_remote,
+            local_slot=local_slot,
+            remote_slot=remote_slot,
         )
-        return tuple(a.tolist() for a in merged)
 
     def _write_pages(
         self, request: dict[str, Any], engine_id: str, src: list[int], dst: list[int]

@@ -200,6 +200,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             _Region("page.1.k_scale", "page", 0, 32, 4, False, 32),
         ]
         conn._page_offsets = [0, 1000]
+        conn._has_fabric_slots = with_slot
         remote_offsets = [64, 5000]
         if with_slot:
             conn._page_regions.append(
@@ -379,6 +380,17 @@ class FabricBatchAndSlotTest(unittest.TestCase):
         self.assertIn("equal TP", logs.output[0])
         self.assertEqual(handshakes, [])
         self.assertEqual(reader._failed_before_read, {"r1"})
+
+        # Read path also refuses a missing STATE slot before handshake.
+        slotless = self.recv_meta([2], [3], local_slot_index=1)
+        slotless_meta = SimpleNamespace(
+            reqs_to_recv={"r1b": slotless}, request_id_to_transfer_id={"r1b": 13}
+        )
+        with self.assertLogs("atom", "ERROR") as logs:
+            reader.start_load_kv(slotless_meta)
+        self.assertIn("refusing to move the KV without it", logs.output[0])
+        self.assertEqual(handshakes, [])
+        self.assertIn("r1b", reader._failed_before_read)
 
         # Consumer write path refuses before sending WRITE_REQ.
         writer, _, _ = self.make_conn(producer=False, with_slot=True)
