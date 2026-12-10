@@ -229,11 +229,13 @@ class Glm5MonoKernel:
         # The schedule is fixed, not configurable. Each of these was measured
         # against the alternative and the loser is gone rather than switched
         # off: the shared-expert hoist (-0.94% at S=12), the head-group merge
-        # (-2.47% at S=12, -0.21% at S=6) and a 6-sample qkv_a tile (-1.81% at
-        # S=6, -0.87% at S=12), all bit-exact against the schedule they
-        # replace. Deduplicating the routed MoE measured 7.5% / 2.7% SLOWER and
-        # prefetching more than one `ug` sample measured flat, so neither is
-        # here at all.
+        # (-2.47% at S=12, -0.21% at S=6), a 6-sample qkv_a tile against the
+        # 4-sample one (-1.81% at S=6, -0.87% at S=12), and an 8-sample tile
+        # at exactly S=8 outside the in-launch indexer, where it reads the
+        # weight once (``qkv_sample_tile_for``), all bit-exact against the
+        # schedule they replace. Deduplicating the routed MoE measured 7.5% /
+        # 2.7% SLOWER and prefetching more than one `ug` sample measured flat,
+        # so neither is here at all.
         t = W.t
         self.expert_mxfp4 = t["w_ug"].dtype is torch.uint8
         self.atom_experts = (

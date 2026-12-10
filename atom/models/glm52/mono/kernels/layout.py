@@ -250,11 +250,10 @@ DOWN_VECTOR_INDEX_UNITS = 32
 # weights are issued, so the two sets are not live together.
 QKV_PREFETCH_FIRST_VGPRS = 160
 
-# Samples the input projection takes a tile (``build_glm5_monokernel``'s
-# ``qkv_sample_tile``), and the tile the in-launch indexer builds keep
-# (``qkv_sample_tile_cap``).
-QKV_SAMPLE_TILE = 8
-INDEXER_QKV_SAMPLE_TILE = 6
+# Samples the input projection takes a tile (``qkv_sample_tile_for``): 6,
+# and 8 at exactly 8 rows outside the in-launch indexer builds.
+QKV_SAMPLE_TILE = 6
+QKV_SAMPLE_TILE_8_ROWS = 8
 
 # The static LDS a workgroup may hold, in 4-byte words: 163,840 B, what gfx950
 # reports as ``shared_memory_per_block``.
@@ -300,24 +299,27 @@ def down_index_vector(
     )
 
 
-def qkv_sample_tile_rows(samples: int, attention_bf16_rows: bool, qkv_sample_tile: int = 6) -> int:
+def qkv_sample_tile_rows(samples: int, attention_bf16_rows: bool, qkv_sample_tile: int) -> int:
     """Samples the input projection takes a tile (the row-major BF16 weight is
     read once up to 8 samples)."""
 
     return samples if attention_bf16_rows and samples <= 8 else min(samples, qkv_sample_tile)
 
 
-def qkv_sample_tile_cap(qkv_sample_tile: int, with_indexer: bool) -> int:
-    """The input projection's sample tile a build uses. The in-launch indexer
-    (TP4) adds SAMPLE_TILE * 4608 words of LDS; an 8-sample tile there exceeds
-    ``LDS_BUDGET_WORDS`` from 8 rows up, so those builds keep the 6-sample
-    tile."""
+def qkv_sample_tile_for(samples: int, with_indexer: bool) -> int:
+    """The input projection's sample tile a build uses: 8 only at exactly 8
+    samples (two k3 requests), where one tile reads the weight once and
+    measured faster on MI355X; 6 at every other width, where an 8-sample tile
+    would still read it twice (8+2 at 10 samples, 8+4 at 12) and was not
+    measured. The in-launch indexer builds (TP4) keep 6 at 8 samples too: the
+    indexer adds SAMPLE_TILE * 4608 words of LDS, and an 8-sample tile there
+    exceeds ``LDS_BUDGET_WORDS``."""
 
-    return min(qkv_sample_tile, INDEXER_QKV_SAMPLE_TILE) if with_indexer else qkv_sample_tile
+    return QKV_SAMPLE_TILE_8_ROWS if samples == 8 and not with_indexer else QKV_SAMPLE_TILE
 
 
 def qkv_prefetch_vgprs(
-    samples: int, attention_bf16_rows: bool, k_chunks_per_unit: int, qkv_sample_tile: int = 6
+    samples: int, attention_bf16_rows: bool, k_chunks_per_unit: int, qkv_sample_tile: int
 ) -> int:
     """VGPRs the prefetch-first input projection holds: every unit's two 16-byte
     weight loads, beside the f32 x values the input norm reduces."""
@@ -327,7 +329,7 @@ def qkv_prefetch_vgprs(
 
 
 def qkv_prefetch_first(
-    samples: int, attention_bf16_rows: bool, k_chunks_per_unit: int, qkv_sample_tile: int = 6
+    samples: int, attention_bf16_rows: bool, k_chunks_per_unit: int, qkv_sample_tile: int
 ) -> bool:
     """Whether the input projection issues its weights before the input norm."""
 
@@ -453,7 +455,7 @@ def lds_arena(
     """The monokernel's static LDS arena, in 4-byte words: the strides and
     region offsets ``build_glm5_monokernel`` lays its work array out with, and
     ``WORK_WORDS``, the array's size. ``sample_tile`` is the input projection's
-    SAMPLE_TILE (``qkv_sample_tile_rows`` of ``qkv_sample_tile_cap``)."""
+    SAMPLE_TILE (``qkv_sample_tile_rows`` of ``qkv_sample_tile_for``)."""
 
     S, H, L = samples, heads, output_heads
     SPLIT_KEYS = sparse_keys_per_task(S, H)

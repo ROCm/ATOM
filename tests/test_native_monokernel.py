@@ -771,6 +771,124 @@ def test_glm_kv_caches_ok_refuses_unallocated_caches():
     assert caches_ok({"layer_3": SimpleNamespace(k_cache=cache)}) is True
 
 
+def test_glm_refresh_indexer_quantizes_q_where_the_attention_does():
+    """``_refresh_quantizes_q`` reads the decisions the model made at init
+    (``Indexer.quantized_q`` in FP8, the input norm's column-major 128-group
+    FP8 quant, not the attention's Triton branch), and the FP8 refresh hands
+    fused_qkv_a_proj the input norm's FP8 output with its scale and the
+    indexer the q_a norm's FP8 q with its scale (and a folded projection's
+    k / weights)."""
+    import torch
+
+    from tests.aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load, pytest.MonkeyPatch.context() as mp:
+        runner = load("atom.models.glm52.mono.runner")
+        fp8 = runner.dtypes.fp8
+        mp.setattr(runner, "use_triton_gemm", lambda: False)
+
+        def layer(
+            quantized_q=True,
+            quant_dtype=fp8,
+            transpose_scale=True,
+            e8m0=False,
+            indexer=True,
+            skip_topk=False,
+        ):
+            return SimpleNamespace(
+                self_attn=SimpleNamespace(
+                    indexer=(
+                        SimpleNamespace(quantized_q=quantized_q) if indexer else None
+                    ),
+                    skip_topk=skip_topk,
+                    quant_dtype=quant_dtype,
+                ),
+                input_layernorm=SimpleNamespace(
+                    _aiter_transpose_scale=transpose_scale, _aiter_e8m0_scale=e8m0
+                ),
+            )
+
+        assert runner._refresh_quantizes_q(layer())
+        for off in (
+            dict(indexer=False),
+            dict(skip_topk=True),
+            dict(quantized_q=False),
+            dict(quant_dtype=torch.bfloat16),
+            dict(transpose_scale=False),
+            dict(e8m0=True),
+        ):
+            assert not runner._refresh_quantizes_q(layer(**off)), off
+        mp.setattr(runner, "use_triton_gemm", lambda: True)
+        assert not runner._refresh_quantizes_q(layer())
+
+        # The FP8 refresh's wiring, its kernels replaced.
+        seen = {}
+        x_fp8, x_scale = torch.zeros(2, 8), torch.ones(2, 1)
+        normalized = torch.full((2, 8), 2.0)
+        qr, qr_scale = torch.zeros(2, 4), torch.full((2, 1), 3.0)
+
+        def norm_quant(state, residual, weight, eps, **kwargs):
+            seen["norm"] = kwargs
+            return x_fp8, x_scale, normalized
+
+        def q_norm_quant(q_c, weight, eps, **kwargs):
+            seen["q_c"] = q_c
+            return (qr, qr_scale), None, None, None
+
+        layernorm = types.ModuleType("atom.model_ops.layernorm")
+        layernorm.rms_norm_per_group_fp8_quant = norm_quant
+        deepseek_v2 = types.ModuleType("atom.models.deepseek_v2")
+        deepseek_v2._fuse_rmsnorm_quant = q_norm_quant
+        mp.setitem(sys.modules, "atom.model_ops.layernorm", layernorm)
+        mp.setitem(sys.modules, "atom.models.deepseek_v2", deepseek_v2)
+
+        class Indexer:
+            quantized_q = True
+
+            def __call__(self, *args, **kwargs):
+                seen["indexer"] = (args, kwargs)
+
+        state, positions, rope = torch.ones(2, 8), torch.arange(2), object()
+        for split in ([4, 2, 1], [4, 2, 1, 3, 1]):
+            qkv = torch.arange(2 * sum(split), dtype=torch.float32).view(2, -1)
+
+            def qkv_a(x, scale, qkv=qkv):
+                seen["qkv_a"] = (x, scale)
+                return qkv
+
+            refreshed = SimpleNamespace(
+                self_attn=SimpleNamespace(
+                    indexer=Indexer(),
+                    skip_topk=False,
+                    fused_qkv_a_proj=qkv_a,
+                    qkv_a_split=split,
+                    q_a_layernorm=SimpleNamespace(weight=torch.ones(4), eps=1e-6),
+                    quant_dtype=fp8,
+                    qknorm_quant_type=None,
+                    indexer_rope_emb=rope,
+                ),
+                input_layernorm=SimpleNamespace(weight=torch.ones(8), eps=1e-6),
+            )
+            seen.clear()
+            runner.Glm52MonoRunner._refresh_indexer(refreshed, state, positions, True)
+            assert seen["norm"]["transpose_scale"] is True
+            assert seen["qkv_a"][0] is x_fp8 and seen["qkv_a"][1] is x_scale
+            assert torch.equal(seen["q_c"], qkv[:, :4])
+            args, kwargs = seen["indexer"]
+            assert args[0] is normalized
+            assert args[1] is qr
+            assert args[2] is qr_scale
+            assert args[3] is positions and args[4] is rope
+            folded = kwargs["projected_k_weights"]
+            if len(split) == 3:
+                assert folded is None
+            else:
+                assert [part.tolist() for part in folded] == [
+                    qkv[:, 7:10].tolist(),
+                    qkv[:, 10:].tolist(),
+                ]
+
+
 def test_glm_bf16_linear_mapping():
     import torch
 
@@ -1355,25 +1473,48 @@ def test_glm_down_index_form_follows_units_a_wave():
 
 
 def test_glm_qkv_prefetch_first_within_its_vgpr_budget():
-    """The input projection issues its weights before the input norm up to
-    ``qkv_sample_tile`` samples, unless the weights and the held x exceed
-    ``QKV_PREFETCH_FIRST_VGPRS`` (the BF16-row attention at six samples)."""
+    """The input projection's tile is 6 samples, 8 only at exactly 8 rows
+    outside the in-launch indexer; at the tile a build uses, it issues its
+    weights before the input norm up to that many samples, unless the weights
+    and the held x exceed ``QKV_PREFETCH_FIRST_VGPRS`` (the BF16-row attention
+    from six samples)."""
+    served = (1, 2, 4, 5, 6, 8, 10, 12)
+    assert [glm_layout.qkv_sample_tile_for(s, False) for s in served] == [
+        6,
+        6,
+        6,
+        6,
+        6,
+        8,
+        6,
+        6,
+    ]
+    assert {glm_layout.qkv_sample_tile_for(s, True) for s in range(1, 13)} == {6}
+    # 10 and 12 rows keep main's 6+4 / 6+6 tiles.
+    for samples in (10, 12):
+        tile = glm_layout.qkv_sample_tile_for(samples, False)
+        assert glm_layout.qkv_sample_tile_rows(samples, False, tile) == 6
 
-    def first(samples, bf16_rows):
-        return glm_layout.qkv_prefetch_first(samples, bf16_rows, 1 if bf16_rows else 2)
+    def first(samples, bf16_rows, with_indexer=False):
+        tile = glm_layout.qkv_sample_tile_for(samples, with_indexer)
+        return glm_layout.qkv_prefetch_first(
+            samples, bf16_rows, 1 if bf16_rows else 2, tile
+        )
 
-    assert [s for s in range(1, 13) if first(s, False)] == [1, 2, 3, 4, 5, 6]
+    assert [s for s in range(1, 13) if first(s, False)] == [1, 2, 3, 4, 5, 6, 8]
+    assert [s for s in range(1, 13) if first(s, False, with_indexer=True)] == [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+    ]
     assert [s for s in range(1, 13) if first(s, True)] == [1, 2, 3, 4, 5]
-    assert (
-        glm_layout.qkv_prefetch_vgprs(5, True, 1) <= glm_layout.QKV_PREFETCH_FIRST_VGPRS
-    )
-    assert (
-        glm_layout.qkv_prefetch_vgprs(6, True, 1) > glm_layout.QKV_PREFETCH_FIRST_VGPRS
-    )
-    assert (
-        glm_layout.qkv_prefetch_vgprs(6, False, 2)
-        <= glm_layout.QKV_PREFETCH_FIRST_VGPRS
-    )
+    budget = glm_layout.QKV_PREFETCH_FIRST_VGPRS
+    assert glm_layout.qkv_prefetch_vgprs(5, True, 1, 6) <= budget
+    assert glm_layout.qkv_prefetch_vgprs(6, True, 1, 6) > budget
+    assert glm_layout.qkv_prefetch_vgprs(8, False, 2, 8) <= budget
 
 
 def test_glm_q_b_and_o_staging_words():
@@ -1409,7 +1550,7 @@ def _glm_work_words(
     bf16_rows = attention is AttentionWeight.BF16_ABSORB_FP8
     ptpc = attention is AttentionWeight.FP8_PTPC
     if sample_tile is None:
-        tile = glm_layout.qkv_sample_tile_cap(glm_layout.QKV_SAMPLE_TILE, with_indexer)
+        tile = glm_layout.qkv_sample_tile_for(samples, with_indexer)
         sample_tile = glm_layout.qkv_sample_tile_rows(samples, bf16_rows, tile)
     return glm_layout.lds_arena(
         samples,

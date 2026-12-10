@@ -94,7 +94,6 @@ from atom.models.glm52.mono.kernels.layout import (
     N_ROW_TILES,
     Q_B_TILE,
     QKV_A_TILE,
-    QKV_SAMPLE_TILE,
     ROUTER_TILE,
     ROW_TILE,
     UG_TILE,
@@ -115,7 +114,7 @@ from atom.models.glm52.mono.kernels.layout import (
     down_waves_per_row_group,
     lds_arena,
     qkv_prefetch_first,
-    qkv_sample_tile_cap,
+    qkv_sample_tile_for,
     qkv_sample_tile_rows,
     fp8_kv_upper_pair_lane,
     fp8_pe_upper_pair_lane,
@@ -272,7 +271,8 @@ def build_glm5_monokernel(
     dn_shared_hoist: bool = True,
     split_head_merge: bool = True,
     ug_prefetch: int = 1,
-    qkv_sample_tile: int = QKV_SAMPLE_TILE,
+    # None: the width's measured tile (``qkv_sample_tile_for``).
+    qkv_sample_tile: int | None = None,
 ):
     """Return the ``@flyc.jit`` launcher for one rank's whole layer.
 
@@ -375,7 +375,8 @@ def build_glm5_monokernel(
     QK_DIM = KV_LORA + PE_DIM
     # The input projection is processed ``qkv_sample_tile`` samples at a time.
     # Besides keeping the MFMA N dimension dense, this caps its normalized
-    # activation tile (48 KiB at 4 samples for S=8).  Later stages either
+    # BF16 activation tile at 12 KiB a sample: 72 KiB at the 6-sample tile,
+    # 96 KiB at S=8's 8-sample tile.  Later stages either
     # consume a smaller tensor or use the FP8 representation and therefore fit
     # all samples at once.
     #
@@ -388,9 +389,11 @@ def build_glm5_monokernel(
     # traffic; it is bit-identical, because the samples are independent output
     # columns and each one's K chunks accumulate in the same order either way.
     # The row-major BF16 weight is 32 MB: S=8 reads it once, staging the tile
-    # before the prefetch to stay in registers. The in-launch indexer builds
-    # keep a 6-sample tile (``qkv_sample_tile_cap``).
-    qkv_sample_tile = qkv_sample_tile_cap(qkv_sample_tile, with_indexer)
+    # before the prefetch to stay in registers. The tile is 6, and 8 only at
+    # exactly S=8 outside the in-launch indexer builds, the one width where 8
+    # reads the weight once and was measured (``qkv_sample_tile_for``).
+    if qkv_sample_tile is None:
+        qkv_sample_tile = qkv_sample_tile_for(S, with_indexer)
     SAMPLE_TILE = qkv_sample_tile_rows(S, attention_bf16_rows, qkv_sample_tile)
     QA_NKC = HIDDEN // 64
     QA_UNITS = QA_NKC // (attention_k_chunks_per_unit * WAVES)
@@ -2985,8 +2988,9 @@ def build_glm5_monokernel(
             gpu.barrier()
             stamp("split", tt, 5)
             # scores = K Q^T on MFMA.  The 64-key tile maps the eight waves to
-            # (four row groups, two K halves); the batch-8 32-key tile uses two
-            # row groups and four waves per K half.  All waves subsequently own
+            # (four row groups, two K halves); the 32-key tile (TP8 above 4
+            # samples except at 8, ``sparse_keys_per_task``) uses two row
+            # groups and four waves per K half.  All waves subsequently own
             # one attention head for softmax and P@V.
             for hgi in range_constexpr(SPLIT_GROUPS):
                 head_group = (hg0 + hgi) if const_expr(SPLIT_MERGE) else hg0
