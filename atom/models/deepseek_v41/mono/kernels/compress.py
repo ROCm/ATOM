@@ -98,11 +98,22 @@ HOST_SPAN = 64
 ABI = KernelAbi(
     (
         "x", "w", "parts", "cplan", "ncap", "wplan", "nwcap", "slots", "kv_state",
-        "score_state", "state_stride", "ring", "ape", "norm_w", "cos", "sin",
+        "score_state", "state_stride", "ape", "norm_w", "cos", "sin",
         "pages", "page_stride", "page_scale", "scale_stride", "tables",
-        "table_stride", "per_page", "wk", "k_norm_w", "ivals", "iscales",
+        "wk", "k_norm_w", "ivals", "iscales",
         "latent", "keys", "scratch", "layer", "tl",
     )
+)  # fmt: skip
+
+# the plan rows' arguments (``plan_rows``), read at its start in the layer
+# kernel (``kernargs.stage_args``, which skips those the build fixes,
+# ``build_constants``): its projection's (``project``) are K1's time, read
+# where the kernel starts
+PLAN_ROWS_ARGS = (
+    "cplan", "ncap", "wplan", "nwcap", "slots", "kv_state", "score_state",
+    "state_stride", "ape", "norm_w", "cos", "sin", "pages",
+    "page_stride", "page_scale", "scale_stride", "tables",
+    "wk", "k_norm_w", "ivals", "iscales", "latent", "keys",
 )  # fmt: skip
 
 
@@ -154,9 +165,17 @@ class CompressBuild:
     # K slices a row group (``QUARTERS`` at most): the projection's CTAs are
     # its row groups x this
     quarters: int = QUARTERS
+    # the pool's (``build_plan.pool_layout``): the rows a PAGE holds at the
+    # ratio, the compressor ring's slots a request; a step's PAGE tables'
+    # columns (``build_plan.table_columns``) -- ``build_constants``
+    page_rows: int = 0
+    ring: int = 0
+    table_cols: int = 0
 
     def __post_init__(self):
         assert self.ratio in (1, 2)
+        assert self.page_rows > 0 and self.ring >= self.ratio, self
+        assert self.table_cols > 0, self
         assert self.quarters <= QUARTERS
         assert HIDDEN % (self.quarters * WAVES * KSTEP) == 0
         assert self.proj_ctas <= BLOCKS
@@ -225,6 +244,18 @@ class CompressBuild:
     @property
     def lds_words(self) -> int:
         return max(WAVES * self.chunks * 64 * 4, self.a_red + WAVES + CP_SLICES)
+
+
+def build_constants(key: CompressBuild) -> dict:
+    """The arguments build ``key`` fixes, by name: the rows a PAGE holds at
+    its ratio (``per_page``), its ring's slots, the PAGE tables' row stride;
+    an FP8 pool's page strides too, its planes' pages dense
+    (``MonoCompressor._args`` serves no other)."""
+    out = {"per_page": key.page_rows, "ring": key.ring, "table_stride": key.table_cols}
+    if key.kv_fp8:
+        out["page_stride"] = key.page_rows * HEAD_DIM
+        out["scale_stride"] = key.page_rows * HEAD_DIM // 32
+    return out
 
 
 def _row4(ptr, i):
@@ -723,29 +754,30 @@ def build_compress(key: CompressBuild):
     def compress(
         x: Int64, w: Int64, parts: Int64, cplan: Int64, ncap: Int32, wplan: Int64,
         nwcap: Int32, slots: Int64, kv_state: Int64, score_state: Int64,
-        state_stride: Int64, ring: Int32, ape: Int64, norm_w: Int64, cos: Int64,
+        state_stride: Int64, ape: Int64, norm_w: Int64, cos: Int64,
         sin: Int64, pages: Int64, page_stride: Int64, page_scale: Int64,
-        scale_stride: Int64, tables: Int64, table_stride: Int32, per_page: Int32,
+        scale_stride: Int64, tables: Int64,
         wk: Int64, k_norm_w: Int64, ivals: Int64, iscales: Int64, latent: Int64,
         keys: Int64, scratch: Int64, layer: Int32, tl: Int64,
     ):  # fmt: skip
         tid = fx.thread_idx.x
         smem = fx.SharedAllocator().allocate(Smem).peek()
         lds, tls = smem.words.ptr, smem.tls.ptr
+        args = {
+            "cplan": cplan, "ncap": ncap, "wplan": wplan, "nwcap": nwcap,
+            "slots": slots, "kv_state": kv_state, "score_state": score_state,
+            "state_stride": state_stride, "ape": ape, "norm_w": norm_w,
+            "cos": cos, "sin": sin, "pages": pages, "page_stride": page_stride,
+            "page_scale": page_scale, "scale_stride": scale_stride,
+            "tables": tables, "wk": wk,
+            "k_norm_w": k_norm_w, "ivals": ivals, "iscales": iscales,
+            "latent": latent, "keys": keys,
+        }  # fmt: skip
+        args.update(build_constants(key))
         c = {
             "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64,
             "t": fx.block_idx.x, "lds": lds, "ldsf": fx.recast_iter(fx.Float32, lds),
-            "args": {
-                "cplan": cplan, "ncap": ncap, "wplan": wplan, "nwcap": nwcap,
-                "slots": slots, "kv_state": kv_state, "score_state": score_state,
-                "state_stride": state_stride, "ring": ring, "ape": ape,
-                "norm_w": norm_w, "cos": cos, "sin": sin, "pages": pages,
-                "page_stride": page_stride, "page_scale": page_scale,
-                "scale_stride": scale_stride, "tables": tables,
-                "table_stride": table_stride, "per_page": per_page, "wk": wk,
-                "k_norm_w": k_norm_w, "ivals": ivals, "iscales": iscales,
-                "latent": latent, "keys": keys,
-            },
+            "args": args,
             "r_w": rsrc(w, key.cols * HIDDEN * 2),
             "r_x": rsrc(x, key.rows * HIDDEN * 2),
             "r_parts": rsrc(parts, parts_bytes(key.rows)),
@@ -768,9 +800,9 @@ def build_compress(key: CompressBuild):
     def launch(
         x: Int64, w: Int64, parts: Int64, cplan: Int64, ncap: Int32, wplan: Int64,
         nwcap: Int32, slots: Int64, kv_state: Int64, score_state: Int64,
-        state_stride: Int64, ring: Int32, ape: Int64, norm_w: Int64, cos: Int64,
+        state_stride: Int64, ape: Int64, norm_w: Int64, cos: Int64,
         sin: Int64, pages: Int64, page_stride: Int64, page_scale: Int64,
-        scale_stride: Int64, tables: Int64, table_stride: Int32, per_page: Int32,
+        scale_stride: Int64, tables: Int64,
         wk: Int64, k_norm_w: Int64, ivals: Int64, iscales: Int64, latent: Int64,
         keys: Int64, scratch: Int64, layer: Int32, tl: Int64,
         stream: fx.Stream = _CURRENT_STREAM,
@@ -778,8 +810,8 @@ def build_compress(key: CompressBuild):
         _ = keyed
         compress(
             x, w, parts, cplan, ncap, wplan, nwcap, slots, kv_state, score_state,
-            state_stride, ring, ape, norm_w, cos, sin, pages, page_stride,
-            page_scale, scale_stride, tables, table_stride, per_page, wk, k_norm_w,
+            state_stride, ape, norm_w, cos, sin, pages, page_stride,
+            page_scale, scale_stride, tables, wk, k_norm_w,
             ivals, iscales, latent, keys, scratch, layer, tl,
         ).launch(grid=(key.ctas,), block=(THREADS,), stream=stream)  # fmt: skip
 
