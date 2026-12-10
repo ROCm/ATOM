@@ -20,6 +20,7 @@ from atom.models.glm52.mono.kernels.geometry_config import (
     GLM5_AGENTX_BATCHES,
     GLM5_CONFIG,
     GLM5_GRAPH_BATCHES,
+    AttentionWeight,
     glm5_kernel_samples,
     glm5_tp_config,
 )
@@ -743,6 +744,33 @@ def test_glm_full_and_shared_layers_use_one_sparse_buffer():
         module.shared_sparse_buffer([full, reused])
 
 
+def test_glm_kv_caches_ok_refuses_unallocated_caches():
+    """The startup memory-profile forward runs before the KV caches are
+    allocated (``kv_cache_data`` is None): mono refuses that step instead of
+    indexing None, and accepts the same step once a fused cache is there."""
+    import torch
+
+    module = _glm_mono_contract_module()
+    layers = [SimpleNamespace(layer_idx=3)]
+    shared = torch.zeros(16, dtype=torch.int32)
+
+    def caches_ok(kv_cache_data):
+        return module.kv_caches_ok(
+            SimpleNamespace(kv_cache_data=kv_cache_data),
+            layers,
+            "bf16",
+            GLM5_CONFIG,
+            shared,
+            8,
+        )
+
+    assert caches_ok(None) is False
+    cache = torch.zeros(
+        4, 1, GLM5_CONFIG.kv_lora + GLM5_CONFIG.pe_dim, dtype=torch.bfloat16
+    )
+    assert caches_ok({"layer_3": SimpleNamespace(k_cache=cache)}) is True
+
+
 def test_glm_bf16_linear_mapping():
     import torch
 
@@ -1362,6 +1390,91 @@ def test_glm_q_b_and_o_staging_words():
                 glm_layout.o_stage_words(samples, heads, ptpc) * per_word
                 == samples * heads * glm_layout.V_DIM
             )
+
+
+def _glm_work_words(
+    samples,
+    tp,
+    attention,
+    *,
+    sample_tile=None,
+    with_indexer=False,
+    index_max_seq=4096,
+    indexer_cp=False,
+):
+    """The static LDS words ``build_glm5_monokernel`` sizes for one build, from
+    the same ``lds_arena`` it calls; ``sample_tile`` overrides the input
+    projection's tile the build would take."""
+    cfg = glm5_tp_config(tp)
+    bf16_rows = attention is AttentionWeight.BF16_ABSORB_FP8
+    ptpc = attention is AttentionWeight.FP8_PTPC
+    if sample_tile is None:
+        tile = glm_layout.qkv_sample_tile_cap(glm_layout.QKV_SAMPLE_TILE, with_indexer)
+        sample_tile = glm_layout.qkv_sample_tile_rows(samples, bf16_rows, tile)
+    return glm_layout.lds_arena(
+        samples,
+        cfg.local_heads,
+        2048,
+        output_heads=cfg.local_heads,
+        sample_tile=sample_tile,
+        with_indexer=with_indexer,
+        index_max_seq=index_max_seq,
+        indexer_cp=indexer_cp,
+        attention_ptpc=ptpc,
+        absorb_ptpc=ptpc or bf16_rows,
+        inter=cfg.inter,
+        native_fp4_mfma=True,
+        expert_mxfp4=True,
+        moe_dedup=False,
+    )["WORK_WORDS"]
+
+
+def test_glm_lds_arena_fits_every_served_build():
+    """The 8-sample input-projection tile and TP8's 64-key split tiles at 8
+    rows fit the static LDS budget in every build mono serves: TP8 and TP4 on
+    the external indexer at every attention format, and the TP4 in-launch
+    indexer (FP8 PTPC, CP on and off), at every launch width the kernel takes
+    (1-12 samples)."""
+    from atom.models.glm52.mono.config import FUSED_INDEX_MAX_SEQ
+
+    budget = glm_layout.LDS_BUDGET_WORDS
+    # 64-key split tiles at TP8 only up to 4 samples and at exactly 8.
+    assert [s for s in range(1, 13) if glm_layout.sparse_keys_per_task(s, 8) == 64] == [
+        1,
+        2,
+        3,
+        4,
+        8,
+    ]
+    for samples in range(1, 13):
+        for tp in (8, 4):
+            for attention in AttentionWeight:
+                assert _glm_work_words(samples, tp, attention) <= budget
+        for indexer_cp in (False, True):
+            for index_max_seq in (glm_layout.INDEX_SEG, FUSED_INDEX_MAX_SEQ):
+                assert (
+                    _glm_work_words(
+                        samples,
+                        4,
+                        AttentionWeight.FP8_PTPC,
+                        with_indexer=True,
+                        index_max_seq=index_max_seq,
+                        indexer_cp=indexer_cp,
+                    )
+                    <= budget
+                )
+    # Why the in-launch indexer keeps the 6-sample tile: 8 overflows at 8 rows.
+    assert (
+        _glm_work_words(
+            8,
+            4,
+            AttentionWeight.FP8_PTPC,
+            sample_tile=8,
+            with_indexer=True,
+            index_max_seq=glm_layout.INDEX_SEG,
+        )
+        > budget
+    )
 
 
 def test_glm_mono_kernel_is_always_built_for_atom_bf16_rope_tables():

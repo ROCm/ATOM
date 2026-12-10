@@ -88,11 +88,13 @@ from atom.models.glm52.mono.kernels.layout import (
     INDEX_RADIX_BINS,
     INDEX_RADIX_DIGITS,
     INDEX_TILE,
+    LDS_BUDGET_WORDS,
     N_QKV_A,
     N_ROUTER,
     N_ROW_TILES,
     Q_B_TILE,
     QKV_A_TILE,
+    QKV_SAMPLE_TILE,
     ROUTER_TILE,
     ROW_TILE,
     UG_TILE,
@@ -111,11 +113,10 @@ from atom.models.glm52.mono.kernels.layout import (
     down_shared_hoisted,
     down_units_per_wave,
     down_waves_per_row_group,
-    o_stage_words,
-    q_b_stage_words,
+    lds_arena,
     qkv_prefetch_first,
+    qkv_sample_tile_cap,
     qkv_sample_tile_rows,
-    down_x_words,
     fp8_kv_upper_pair_lane,
     fp8_pe_upper_pair_lane,
     index_cp_capacity,
@@ -271,7 +272,7 @@ def build_glm5_monokernel(
     dn_shared_hoist: bool = True,
     split_head_merge: bool = True,
     ug_prefetch: int = 1,
-    qkv_sample_tile: int = 8,
+    qkv_sample_tile: int = QKV_SAMPLE_TILE,
 ):
     """Return the ``@flyc.jit`` launcher for one rank's whole layer.
 
@@ -372,13 +373,6 @@ def build_glm5_monokernel(
     O_K = L * V_DIM
     N_UG = S * MOE_SLOTS * I_PER_SLOT
     QK_DIM = KV_LORA + PE_DIM
-    # split LDS: bf16 q of all heads, then the KV latent / k_pe tiles (bf16 pairs); row
-    # strides are padded by 4 words so the MFMA operand rows spread over the banks
-    QS = QK_DIM // 2 + 4
-    KS = KV_LORA // 2 + 4
-    PS = PE_DIM // 2 + 4
-    KT_OFF = H * QS
-    PT_OFF = KT_OFF + SPLIT_KEYS * KS
     # The input projection is processed ``qkv_sample_tile`` samples at a time.
     # Besides keeping the MFMA N dimension dense, this caps its normalized
     # activation tile (48 KiB at 4 samples for S=8).  Later stages either
@@ -394,29 +388,41 @@ def build_glm5_monokernel(
     # traffic; it is bit-identical, because the samples are independent output
     # columns and each one's K chunks accumulate in the same order either way.
     # The row-major BF16 weight is 32 MB: S=8 reads it once, staging the tile
-    # before the prefetch to stay in registers.
-    # The in-launch indexer (TP4) adds SAMPLE_TILE * 4608 words of LDS; an
-    # 8-sample tile there exceeds the 40960-word budget from 8 rows up, so
-    # those builds keep the 6-sample tile.
-    if with_indexer:
-        qkv_sample_tile = min(qkv_sample_tile, 6)
+    # before the prefetch to stay in registers. The in-launch indexer builds
+    # keep a 6-sample tile (``qkv_sample_tile_cap``).
+    qkv_sample_tile = qkv_sample_tile_cap(qkv_sample_tile, with_indexer)
     SAMPLE_TILE = qkv_sample_tile_rows(S, attention_bf16_rows, qkv_sample_tile)
     QA_NKC = HIDDEN // 64
     QA_UNITS = QA_NKC // (attention_k_chunks_per_unit * WAVES)
     QA_PREFETCH_FIRST = qkv_prefetch_first(S, attention_bf16_rows, attention_k_chunks_per_unit, qkv_sample_tile)
-    # Per-sample strides of the MoE FP8 activation tile and its block scales,
-    # in LDS.  ``HIDDEN // 4`` (1536) and ``XQ_GROUPS`` (192) are both multiples
-    # of the 32 LDS banks, so when the up/gate MFMA's B column is the SAMPLE --
-    # which is what one expert serving many rows means -- all 16 columns start
-    # on the same bank and the read is a 16-way conflict.  Skewing each stride
-    # by one bank group spreads them; +4 words is optimal for the 16-byte
-    # activation read (16 lanes x 4 banks needs two cycles regardless) and +1
-    # makes the one-word scale read conflict-free.  Neither changes LDS size:
-    # ``X_WORDS`` is set by sparse attention, not by this tile.
-    XQ_X_STRIDE = HIDDEN // 4 + 4
-    XQ_S_STRIDE = (XQ_GROUPS if native_fp4_mfma else XQ_BLOCKS) + 1
-    INDEX_BF16_OFF = SAMPLE_TILE * HIDDEN // 4
-    INDEX_Q_BF16_OFF = S * Q_LORA // 4
+    # The static LDS arena: strides, region offsets and its size, laid out by
+    # ``lds_arena`` (``layout.py``), which the CPU tests size every served
+    # build with. Each is unpacked into its own local: FlyDSL keys its compile
+    # cache on the builder's closure scalars (see ``DN_BATCH`` below).
+    ARENA = lds_arena(
+        S,
+        H,
+        topk,
+        output_heads=L,
+        sample_tile=SAMPLE_TILE,
+        with_indexer=with_indexer,
+        index_max_seq=index_max_seq,
+        indexer_cp=indexer_cp,
+        attention_ptpc=attention_ptpc,
+        absorb_ptpc=absorb_ptpc,
+        inter=expert_inter,
+        native_fp4_mfma=native_fp4_mfma,
+        expert_mxfp4=expert_mxfp4,
+        moe_dedup=moe_dedup,
+    )
+    QS, KS, PS = ARENA["QS"], ARENA["KS"], ARENA["PS"]
+    KT_OFF, PT_OFF = ARENA["KT_OFF"], ARENA["PT_OFF"]
+    XQ_X_STRIDE, XQ_S_STRIDE = ARENA["XQ_X_STRIDE"], ARENA["XQ_S_STRIDE"]
+    INDEX_BF16_OFF, INDEX_Q_BF16_OFF = ARENA["INDEX_BF16_OFF"], ARENA["INDEX_Q_BF16_OFF"]
+    MISC_OFF, KEYS_OFF, DNW_OFF = ARENA["MISC_OFF"], ARENA["KEYS_OFF"], ARENA["DNW_OFF"]
+    RED_OFF, OUT_OFF, GRP_OFF = ARENA["RED_OFF"], ARENA["OUT_OFF"], ARENA["GRP_OFF"]
+    UG_ROUTED, UG_MASK_WORDS = ARENA["UG_ROUTED"], ARENA["UG_MASK_WORDS"]
+    WORK_WORDS = ARENA["WORK_WORDS"]
     DN_TILE = dn_tile(S, expert_mxfp4)
     N_DN_TILES = HIDDEN // DN_TILE
     # Both of these MUST live here, in ``build_glm5_monokernel``'s scope, and
@@ -454,52 +460,6 @@ def build_glm5_monokernel(
         if (_SPLIT_QHEADS and heads % WAVES == 0 and (WAVES * KV_LORA // 4) % THREADS == 0)
         else heads
     )
-    RED_WORDS = WAVES * 64 * 4
-    LDS_KEYS = max(264 if with_indexer else 0, SPLIT_KEYS, S * MOE_SLOTS)
-
-    # TileRT lineage: use one phase-overlaid arena instead of summing every
-    # stage's LDS requirement.  The Kimi kernel reuses this same fusion pattern.
-    # The largest X users are the four-sample input projection, all-sample MoE FP8
-    # activations, and sparse attention.  Metadata, reductions, and outputs live
-    # after that common X region because they are simultaneously live in GEMVs.
-    SPLIT_X_WORDS = PT_OFF + SPLIT_KEYS * PS
-    index_lds_words = LOCAL_INDEX_CAPACITY if with_indexer and (not TILED_INDEXER or indexer_cp) else 0
-    X_WORDS = max(
-        SAMPLE_TILE * HIDDEN // 2,
-        S * XQ_X_STRIDE,
-        q_b_stage_words(S, attention_ptpc),
-        o_stage_words(S, L, attention_ptpc),
-        SPLIT_X_WORDS,
-        index_lds_words,
-        (INDEX_BF16_OFF + SAMPLE_TILE * HIDDEN // 2) if with_indexer and attention_ptpc else 0,
-        (INDEX_Q_BF16_OFF + S * Q_LORA // 2) if with_indexer and attention_ptpc else 0,
-        down_x_words(S, expert_inter, expert_mxfp4, native_fp4_mfma),
-    )
-    MISC_OFF = X_WORDS
-    MISC_WORDS = max(
-        8 + S * XQ_S_STRIDE,
-        S * MOE_SLOTS * (expert_inter // (32 if native_fp4_mfma else 128)),
-        N_SPLIT + 2 + (4 if absorb_ptpc else 0),
-    )
-    KEYS_OFF = MISC_OFF + MISC_WORDS
-    DNW_OFF = KEYS_OFF + LDS_KEYS
-    RED_OFF = DNW_OFF + S * MOE_SLOTS
-    OUT_OFF = RED_OFF + RED_WORDS
-    # UK writes its 128-row result straight from the reduction tile to q_lat;
-    # all remaining stages need at most these compact output tiles.
-    OUT_WORDS = max(S * ROW_TILE, S * 2 * UG_TILE)
-    # ---- expert-group table (``moe_dedup``)
-    # The routed (sample, slot) units of one step name only ``UG_GROUPS``
-    # DISTINCT experts, so the up/gate stage visits each expert once and gives
-    # its rows the MFMA's own N columns instead of re-reading the weight tile
-    # per row.  ROUTED units at a time: a lead flag, a member mask (one nibble
-    # per sample, slot + 1, zero = this sample does not route here), then the
-    # compacted (expert, mask) list the task loop walks, then the count.
-    UG_ROUTED = S * TOP_K
-    UG_MASK_WORDS = (S * 4 + 31) // 32
-    UG_GROUP_WORDS = UG_ROUTED * (2 + 2 * UG_MASK_WORDS) + 1 if moe_dedup and S > 1 else 0
-    GRP_OFF = OUT_OFF + OUT_WORDS
-    WORK_WORDS = GRP_OFF + UG_GROUP_WORDS
     # 40960 words = 163,840 B, which is what the device reports as usable:
     # `torch.cuda.get_device_properties(0).shared_memory_per_block == 163840`
     # on gfx950. This read 32768 (131,072 B) -- a 128 KB cap 32 KB BELOW the
@@ -519,10 +479,10 @@ def build_glm5_monokernel(
     # not in that tuple, so the overrun used to take the engine down instead --
     # and `fused_indexer_refusal` has no width check to catch it earlier, so
     # the fused path at an unsupported width was a crash, not a fallback.
-    if WORK_WORDS > 40960:
+    if WORK_WORDS > LDS_BUDGET_WORDS:
         raise ValueError(
             f"static LDS {WORK_WORDS * 4} B exceeds the gfx950 per-workgroup "
-            f"budget of 163840 B at S={S}"
+            f"budget of {LDS_BUDGET_WORDS * 4} B at S={S}"
         )
 
     base, first, acc = {}, {}, 0
