@@ -1148,7 +1148,6 @@ class DSparkProposer(Drafter):
         """
         draft_tokens = self.draft_tokens_per_seq
         query_rows = self.query_rows_per_seq
-        block_size = self.runner.block_size
         running_bs = anchor_positions.shape[0]
 
         # The block is bidirectional -- every draft position attends the whole
