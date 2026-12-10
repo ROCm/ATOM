@@ -141,6 +141,7 @@ class _Engine:
             self._state in (WORK, STALLED),
             False,
             self._state is OFFLOAD,
+            False,
         )
 
     def _validate_dp_sync_interval(self, interval):

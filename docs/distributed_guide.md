@@ -109,10 +109,10 @@ The `stateless_init_dp_group()` method (in `ParallelConfig`) calls `stateless_in
 
 ### Synchronized busy loop
 
-The DP busy loop overrides the base `EngineCore.busy_loop()` to synchronize state across DP ranks: every round by default, every N paired rounds after a busy sync with `ATOM_DP_SYNC_INTERVAL` (see [DP state sync interval](#dp-state-sync-interval)). The `_sync_dp_state()` method packs five signals into an int64 tensor and performs a single `AllReduce(MAX)`:
+The DP busy loop overrides the base `EngineCore.busy_loop()` to synchronize state across DP ranks: every round by default, every N paired rounds after a busy sync with `ATOM_DP_SYNC_INTERVAL` (see [DP state sync interval](#dp-state-sync-interval)). The `_sync_dp_state()` method packs eight signals into an int64 tensor and performs a single `AllReduce(MAX)`:
 
 ```python
-# State synced: [has_unfinished, shutdown, held, hidden, decoding]
+# State synced: [has_unfinished, shutdown, held, hidden, decoding, ready_id, -ready_id, expired]
 state_tensor = torch.tensor(
     [
         int(local_has_unfinished),
@@ -120,6 +120,9 @@ state_tensor = torch.tensor(
         int(local_held),
         int(local_hidden),  # ATOM_DP_IDLE_WHEN_BLOCKED: work the vote left out
         int(local_decoding),  # Scheduler.has_running_decode()
+        ready_id,  # dp_sync command id when held and ready, else 0
+        -ready_id,
+        dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
     ],
     dtype=torch.int64, device="cpu",
 )
