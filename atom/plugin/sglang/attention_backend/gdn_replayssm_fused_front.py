@@ -7,6 +7,10 @@ Reached only through SGLangGatedDeltaNet's opt-in path
 update restricted to width 4, varlen speculative windows, no bias and SiLU, and
 keeps that update's multiply/add order and scratch indexing. The q/k L2 norm,
 recurrence, ring, commit, flush and tracking state stay in ReplaySSM.
+
+The kernel copies the bodies of ``_causal_conv1d_update_kernel``
+(atom/model_ops/mamba_ops/causal_conv1d.py) and ``fused_gdn_gating_kernel``
+(atom/model_ops/attention_gdn.py). A fix to either must be repeated here.
 """
 
 from __future__ import annotations
@@ -149,7 +153,8 @@ def _fused_replayssm_verify_front_kernel(
         + conv_states_input_coord * stride_conv_state_in_seq
         + conv_state_token_offset * stride_conv_state_in_tok
         + (idx_feats * stride_conv_state_in_dim)[None, :]
-        + ((idx_tokens + (1 if True else seqlen)) * stride_conv_state_in_tok)[:, None]
+        # A speculative step advances the window by one token.
+        + ((idx_tokens + 1) * stride_conv_state_in_tok)[:, None]
     )
     mask = (
         (conv_states_input_coord < num_cache_lines)

@@ -838,6 +838,8 @@ def causal_conv1d_fn(
     return query, key, value
 
 
+# atom/plugin/sglang/attention_backend/gdn_replayssm_fused_front.py copies the
+# width-4 speculative path of this kernel; repeat fixes there.
 @triton.jit()
 def _causal_conv1d_update_kernel(
     # Pointers to matrices
