@@ -2374,8 +2374,12 @@ class MooncakeConnector(KVConnectorBase):
         (decode went away mid-pull) would keep the scheduler's send claim, so
         the blocks and state slot, for ever. Retiring refuses any later write
         request, so decode fails that receive instead of reading reused pages.
-        Idle counts from the last write's exit, after its write window, so no
-        posted RDMA of it remains.
+        Idle counts from the last write's exit. A write that succeeded left no
+        RDMA behind. One that failed may have: Mooncake gives up on a sync write
+        without cancelling what it posted (`_rdma_write`), and an abort retires
+        such a source at once. That late RDMA only reads the source, and lands
+        in the destination of a receive decode has already failed and holds
+        (``ATOM_PD_FAILED_WRITE_HOLD_S``), so no live request reads its bytes.
         """
         if not self.is_producer or getattr(self, "pp_size", 1) != 1:
             return []
