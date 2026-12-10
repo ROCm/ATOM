@@ -763,25 +763,30 @@ class TestThroughBlockManager:
             )
 
         monkeypatch.setattr(bm_module, "make_block_pool", make)
-        rank0, rank1, rank2 = BlockManager(cfg), BlockManager(cfg), BlockManager(cfg)
-        getattr(rank1.kv, "umbp", rank1.kv).reports_misses = True
+        rank0, rank1, rank2, rank3 = (BlockManager(cfg) for _ in range(4))
+        for rank in (rank1, rank3):
+            getattr(rank.kv, "umbp", rank.kv).reports_misses = True
         tokens = list(range(20))
         first = seq_factory(tokens)
         rank0.allocate(first, 0)
         rank0.hash_blocks(first, len(tokens))
         settle(rank0.kv)
 
-        # Two more blocks than rank 0 holds: the probe stops at the sixth, and
-        # the seventh, the prompt's last, is never asked for.
-        longer = tokens + list(range(100, 108))
-        for rank in (rank1, rank2):
-            seq = seq_factory(longer)
+        def copy_in(rank, prompt):
+            """Probe the group for `prompt` on `rank` and wait out the copy."""
+            seq = seq_factory(prompt)
             assert rank.shared_prefix_pending(seq)
             deadline = time.monotonic() + 10
             while rank.kv.fetch_pending(seq.id):
                 assert time.monotonic() < deadline, "background fetch never landed"
                 time.sleep(0.001)
                 rank.poll_shared_fetches()
+
+        # Two more blocks than rank 0 holds: the probe stops at the sixth, and
+        # the seventh, the prompt's last, is never asked for.
+        longer = tokens + list(range(100, 108))
+        copy_in(rank1, longer)
+        copy_in(rank2, longer)
         missed, copied = rank1._event_log
         assert isinstance(missed, BlockRemoved) and isinstance(copied, BlockStored)
         assert missed.medium == "CPU" and len(missed.block_hashes) == 1
@@ -790,10 +795,11 @@ class TestThroughBlockManager:
         # The same probe on a rank whose server keeps no store.
         (only,) = rank2._event_log
         assert isinstance(only, BlockStored)
-        # A probe that finds everything it asks for misses nothing.
-        again = seq_factory(tokens + [200, 201])
-        rank1.shared_prefix_pending(again)
-        assert len(rank1._event_log) == 2
+        # A probe that finds everything it asks for misses nothing: rank 3
+        # holds no block, so it asks the group for all five of this prompt.
+        copy_in(rank3, tokens + [200, 201])
+        (landed,) = rank3._event_log
+        assert isinstance(landed, BlockStored) and len(landed.block_hashes) == 5
 
     def test_a_media_seeded_probe_reports_no_miss(self, l1, monkeypatch, seq_factory):
         """A media-seeded chain's blocks cannot be named by a consumer of the
