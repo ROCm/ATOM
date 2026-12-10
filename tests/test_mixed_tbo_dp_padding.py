@@ -161,9 +161,8 @@ def test_unequal_dp_rows_keep_token_padding_and_restore_full_draft_state(
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-@pytest.mark.parametrize("mixed", [False, True])
-def test_aux_capture_uses_live_offsets(monkeypatch, compiled, mixed):
-    from atom.spec_decode.drafter import Drafter
+def test_aux_capture_uses_live_offsets(monkeypatch, compiled):
+    from atom.spec_decode.aux_capture import aux_hook
     from atom.utils import forward_context as fc
 
     context = SimpleNamespace(
@@ -176,11 +175,7 @@ def test_aux_capture_uses_live_offsets(monkeypatch, compiled, mixed):
         raising=False,
     )
     buffer = torch.full((6, 2), -1.0, device="cuda")
-    drafter = SimpleNamespace(
-        config=SimpleNamespace(enable_mixed_prefill_decode=mixed, enable_tbo=True),
-        _aux_buffers=[buffer],
-    )
-    hook = Drafter._make_aux_hook(drafter, 0, lambda output, module: output)
+    hook = aux_hook(lambda output, module: output, buffer)
 
     def run(x):
         hook(None, (), x)

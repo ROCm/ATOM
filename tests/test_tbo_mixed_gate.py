@@ -12,14 +12,13 @@ cannot handle -- a cut that would leave a pure-decode ubatch -- must surface
 here as can_split=False.
 """
 
-import ast
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
+from aiter_stub import atom_without_aiter
 
-from atom.utils import envs
 from atom.utils.tbo.ubatching import mixed_tbo_vote, prefill_tbo_vote
 
 
@@ -73,7 +72,7 @@ def test_pure_prefill_can_split():
 )
 def test_mixed_vote_keeps_decode_in_the_last_child(prefill, decode, can_split):
     meets_min, actual, ub0, ub1 = mixed_tbo_vote(
-        np.asarray([prefill, decode]), 2, prefill, 8192
+        np.asarray([prefill, decode]), 2, prefill
     )
     assert actual == can_split
     if can_split:
@@ -88,32 +87,10 @@ def test_tbo_off_reports_no_split(runner_tbo_eligibility):
     assert runner_tbo_eligibility(runner, batch) == (False, False, 0, 0)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def runner_tbo_eligibility():
-    # Execute the real CPU-only method and splitter without importing the
-    # runner's GPU kernels. This keeps the backstop covered in non-GPU CI.
-    path = Path(__file__).resolve().parents[1] / "atom/model_engine/model_runner.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    cls = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "ModelRunner"
-    )
-    method = next(
-        node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_local_tbo_eligibility"
-    )
-    scope = {
-        "ScheduledBatch": SimpleNamespace,
-        "mixed_tbo_vote": mixed_tbo_vote,
-        "prefill_tbo_vote": prefill_tbo_vote,
-        "envs": envs,
-    }
-    exec(  # noqa: S102 - execute the trusted repository method, not GPU imports
-        compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope
-    )
-    return scope["_local_tbo_eligibility"]
+    with atom_without_aiter() as load:
+        yield load("atom.model_engine.model_runner").ModelRunner._local_tbo_eligibility
 
 
 @pytest.mark.parametrize("pcp_size,is_mixed", [(1, True), (2, False)])
@@ -139,3 +116,56 @@ def test_runner_sizes_supported_mixed_and_pcp_collectives(
         assert ub0 + ub1 == sum(tokens)
     else:
         assert (ub0, ub1) == (0, 0)  # PCP cuts request groups after voting.
+
+
+@pytest.mark.parametrize("fixed_buffer", [False, True])
+def test_installed_aux_tap_uses_each_live_context(monkeypatch, fixed_buffer):
+    with atom_without_aiter() as load:
+        drafter = load("atom.spec_decode.drafter")
+        fc = load("atom.utils.forward_context")
+        target = torch.nn.Module()
+        target.layers = torch.nn.ModuleList([torch.nn.Identity()])
+        buffer = torch.full((6, 2), -1.0)
+        calls = []
+
+        def write(tensor, tokens):
+            calls.append(tensor)
+            buffer[tokens] = tensor
+
+        def set_context(offset=0, order=None, draft=False):
+            monkeypatch.setattr(
+                fc._forward_context_local,
+                "ctx",
+                SimpleNamespace(
+                    context=SimpleNamespace(
+                        is_draft=draft,
+                        ubatch_token_offset=offset,
+                        ubatch_token_order=order,
+                    )
+                ),
+                raising=False,
+            )
+
+        set_context()
+        spec = drafter.AuxCaptureSpec(
+            layer_ids=(0,),
+            hidden_size=2,
+            extract=lambda output, module: output,
+        )
+        drafter.install_aux_taps(
+            target,
+            spec,
+            (0,),
+            lambda lid: buffer if fixed_buffer else write,
+        )
+        first = torch.ones(2, 2)
+        target.layers[0](first)
+        set_context(offset=3)
+        target.layers[0](torch.full((2, 2), 2.0))
+        set_context(order=torch.tensor([5, 2]))
+        target.layers[0](torch.full((2, 2), 3.0))
+        set_context(draft=True)
+        target.layers[0](torch.full((2, 2), 99.0))
+        assert buffer[:, 0].tolist() == [1, 1, 3, 2, 2, 3]
+        if not fixed_buffer:
+            assert len(calls) == 3 and calls[0] is first

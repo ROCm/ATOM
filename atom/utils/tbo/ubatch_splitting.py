@@ -140,6 +140,12 @@ def prefill_token_halves(tokens: int) -> tuple[int, int] | None:
     return half, tokens - half
 
 
+def mixed_token_halves(total: int, prefill_tokens: int) -> tuple[int, int] | None:
+    """Both children inherit prefill mode, so cut strictly inside prefill."""
+    halves = prefill_token_halves(total)
+    return halves if halves is not None and halves[0] < prefill_tokens else None
+
+
 def cut_prefill_ubatches(
     num_reqs: int,
     num_scheduled_tokens: np.ndarray,
@@ -194,12 +200,12 @@ def split_mixed_token_midpoint(
     """Use the ordinary prefill cut over all scheduled tokens, including decode.
 
     The midpoint must stay inside prefill, so only the last micro-batch has
-    decode rows. The vote uses the same `prefill_token_halves` boundary.
+    decode rows. The vote uses the same `mixed_token_halves` boundary.
     Each child records its own prefill rows and tokens for metadata assembly.
     """
     toks = np.asarray(num_scheduled_tokens[:num_reqs], dtype=np.int64)
-    halves = prefill_token_halves(int(toks.sum()))
-    if halves is None or halves[0] >= num_prefill_tokens:
+    halves = mixed_token_halves(int(toks.sum()), num_prefill_tokens)
+    if halves is None:
         return None
     slices = cut_prefill_ubatches(num_reqs, toks, int(toks.sum()))
     if slices is None:
