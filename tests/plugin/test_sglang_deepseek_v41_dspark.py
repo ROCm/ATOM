@@ -3244,3 +3244,38 @@ class TestFusedGreedyDraft:
             )
             is None
         )
+
+    @needs_native_dspark
+    def test_block_receives_strided_anchors_and_owns_its_scratch(self, monkeypatch):
+        from aiter.dist import parallel_state
+        from aiter.tuned_gemm import tgemm
+
+        from atom.model_ops import dspark_markov_argmax as op
+        from atom.model_ops.packed_argmax import EMPTY
+
+        wrapper = self._gate_wrapper(monkeypatch, vocab_start_idx=3)
+        wrapper.target_atom_config = None
+        wrapper.model.head.weight = torch.arange(12.0).reshape(3, 4)
+        group = object()
+        monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
+        monkeypatch.setattr(tgemm, "mm", lambda x, w: x @ w.T)
+        inputs = torch.arange(40.0).reshape(10, 4)
+        anchors = torch.arange(10).reshape(2, 5)[:, 0]
+        buffers = []
+
+        def sample(logits, prev, w1, w2, out, start, tp, packed, use_custom):
+            assert prev is anchors and start == 3 and tp is group
+            assert w1 is wrapper.model.markov_head.markov_w1.weight
+            assert w2 is wrapper.model.markov_head.markov_w2.weight
+            assert torch.equal(
+                logits, (inputs @ wrapper.model.head.weight.T).view(2, 5, 3)
+            )
+            assert packed.shape == (5, 2) and packed.eq(EMPTY).all()
+            buffers.append(packed)
+            out.copy_(prev[:, None] + torch.arange(5))
+
+        monkeypatch.setattr(op, "dspark_markov_block_argmax_tp", sample)
+        for _ in range(2):
+            ids = wrapper.atom_v41_greedy_draft_block(inputs, anchors, 5)
+            assert torch.equal(ids, torch.arange(10).view(2, 5))
+        assert buffers[0].data_ptr() != buffers[1].data_ptr()
