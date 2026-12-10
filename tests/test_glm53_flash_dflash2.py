@@ -69,6 +69,17 @@ def test_glm53_public_profile_and_near_misses_are_exact():
             resolve_dflash2_profile(draft, target)
 
 
+def test_glm53_profile_accepts_native_text_config():
+    from atom.models.qwen38.dflash2_contract import resolve_dflash2_profile
+
+    draft, target = dflash2_profile_configs("glm53_flash")
+    text = target.text_config
+    text.architectures = target.architectures
+    text.text_config = text
+    text.get_text_config = lambda: text
+    assert resolve_dflash2_profile(draft, text).profile_id == "glm53_flash"
+
+
 def test_glm53_dflash_is_tp4_only_without_ep_dcp_or_mono():
     from atom.models.qwen38.dflash2_contract import validate_dflash2_admission
 

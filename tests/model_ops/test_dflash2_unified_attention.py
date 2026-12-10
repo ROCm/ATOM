@@ -14,9 +14,10 @@ ROOT = Path(__file__).resolve().parents[2]
 ADAPTER = ROOT / "atom" / "model_ops" / "dflash2_attention.py"
 
 
+@pytest.mark.parametrize("sliding_window", [2048, 0])
 @pytest.mark.parametrize("proposals", [1, 3, 7])
 def test_adapter_routes_dynamic_block_metadata_to_unified_attention(
-    monkeypatch, proposals
+    monkeypatch, proposals, sliding_window
 ):
     calls = []
     module = ModuleType("aiter.ops.unified_attention")
@@ -57,7 +58,7 @@ def test_adapter_routes_dynamic_block_metadata_to_unified_attention(
         k_descale,
         v_descale,
         16,
-        2048,
+        sliding_window,
     )
 
     assert actual.shape == query.shape
@@ -71,10 +72,14 @@ def test_adapter_routes_dynamic_block_metadata_to_unified_attention(
     assert call["cu_seqlens_q"] is query_start_loc
     assert call["max_seqlen_q"] == query_width
     assert call["seqused_k"] is kv_lens
-    assert call["max_seqlen_k"] == int(kv_lens.max())
+    if sliding_window:
+        assert call["max_seqlen_k"] == sliding_window + query_width - 1
+        assert call["window_size"] == (sliding_window - 1, 0)
+    else:
+        assert call["max_seqlen_k"] == int(kv_lens.max())
+        assert call["window_size"] == (-1, -1)
     assert call["softmax_scale"] == pytest.approx(64**-0.5)
     assert call["causal"] is True
-    assert call["window_size"] == (2047, 0)
     assert call["block_table"] is block_tables
     assert call["softcap"] == 0.0
     assert call["q_descale"] is None

@@ -33,6 +33,15 @@ class DFlash2LosslessModel(Protocol):
     def bind_dflash2_sampling(self, binding: DFlash2SamplingBinding) -> None: ...
 
 
+def _has_dflash2_lossless(model) -> bool:
+    # Not isinstance(model, DFlash2LosslessModel): from Python 3.12 that looks
+    # members up with getattr_static, which misses an nn.Module's submodules
+    # (candidate_selector lives in _modules).
+    return getattr(model, "supports_dflash2_lossless", False) is True and all(
+        hasattr(model, name) for name in ("candidate_selector", "bind_dflash2_sampling")
+    )
+
+
 class DFlash2Lossless(DSparkLossless):
     """DFlash2's selector state over DSpark's request-keyed q lifecycle."""
 
@@ -40,9 +49,7 @@ class DFlash2Lossless(DSparkLossless):
     def arm(cls, drafter):
         if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             return None
-        if not isinstance(drafter.model, DFlash2LosslessModel) or not (
-            drafter.model.supports_dflash2_lossless
-        ):
+        if not _has_dflash2_lossless(drafter.model):
             raise AssertionError(
                 "DFlash2Lossless requires the native DFlash2 lossless capability"
             )

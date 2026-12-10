@@ -71,6 +71,43 @@ def glm53_target_post_layer_hidden(output, block: nn.Module) -> torch.Tensor:
     return hidden
 
 
+def kimi_k31_target_attn_res_hidden(output, block: nn.Module) -> torch.Tensor:
+    raise TypeError(
+        "the Kimi-K3.1 DFlash2 tap reads the next target layer's attn-residual "
+        "mixture; bind it to the target stack with kimi_k31_attn_res_extract"
+    )
+
+
+def kimi_k31_attn_res_extract(target_layers, layer_ids):
+    """The extract for taps on a Kimi-K3 target's attn-residual stream.
+
+    The target carries a bank of block snapshots plus a running prefix; the
+    stream a layer hands on is the mixture the NEXT layer's attn-residual
+    forms over them (`KimiDecoderLayer.aggregate_hidden_state`), which is
+    what SGLang captures for a target with an attn-residual bank.
+    """
+    successors: dict[int, nn.Module] = {}
+    for layer_id in layer_ids:
+        if not 0 <= layer_id < len(target_layers) - 1:
+            raise ValueError(
+                f"Kimi DFlash2 tap on target layer {layer_id} needs a successor "
+                f"in a {len(target_layers)}-layer stack"
+            )
+        layer = target_layers[layer_id]
+        if not hasattr(layer, "check_aggregate_source"):
+            raise TypeError(
+                "Kimi DFlash2 needs a Kimi-K3 target; target layer "
+                f"{layer_id} is {type(layer).__name__}"
+            )
+        layer.check_aggregate_source(target_layers[layer_id + 1])
+        successors[layer_id] = target_layers[layer_id + 1]
+
+    def extract(output, block: nn.Module) -> torch.Tensor:
+        return block.aggregate_hidden_state(output, successors[block.layer_idx])
+
+    return extract
+
+
 def glm53_flash_target_post_layer_hidden(output, block: nn.Module) -> torch.Tensor:
     """Contract GLM-5.3-Flash's completed mHC residual to one H4096 stream.
 

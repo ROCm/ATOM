@@ -93,7 +93,42 @@ PROFILE_CASES = {
         "top_k": 16,
         "adapter": "glm53_post_layer",
     },
+    # As `_normalize_dflash2_config` re-declares the MLA checkpoint: one KV
+    # head of the 512 + 64 latent width, the MLA geometry under dflash2_mla.
+    "kimi_k31_pro": {
+        "target_architecture": "KimiK31ForConditionalGeneration",
+        "target_model_type": "kimi_k31",
+        "text_model_type": "kimi_linear",
+        "hidden_size": 7168,
+        "vocab_size": 163840,
+        "target_depth": 93,
+        "draft_depth": 5,
+        "heads": 96,
+        "kv_heads": 1,
+        "head_dim": 576,
+        "mlp": 14336,
+        "window": 1024,
+        "max_positions": 1048576,
+        "rope_theta": 50000,
+        "attention_bias": False,
+        "rms_norm_eps": 1e-5,
+        "hidden_act": "silu",
+        "taps": (7, 23, 51, 67, 83, 91),
+        "mask": 163824,
+        "top_k": 32,
+        "adapter": "kimi_k31_attn_res",
+        "block": 5,
+        "mla": (1536, 512, 128, 64, 128),
+    },
 }
+
+MLA_FIELDS = (
+    "q_lora_rank",
+    "kv_lora_rank",
+    "qk_nope_head_dim",
+    "qk_rope_head_dim",
+    "v_head_dim",
+)
 
 
 def dflash2_profile_configs(profile_id: str):
@@ -130,7 +165,7 @@ def dflash2_profile_configs(profile_id: str):
         },
         attention_bias=case["attention_bias"],
         dflash_config={
-            "block_size": 8,
+            "block_size": case.get("block", 8),
             "conv_kernel_size": 2,
             "conv_group_size": 16,
             "selector_rank": 256,
@@ -141,4 +176,7 @@ def dflash2_profile_configs(profile_id: str):
         rms_norm_eps=case["rms_norm_eps"],
         hidden_act=case["hidden_act"],
     )
+    if "mla" in case:
+        draft.dflash_config["attention_mode"] = "mla"
+        draft.dflash2_mla = dict(zip(MLA_FIELDS, case["mla"]))
     return draft, target

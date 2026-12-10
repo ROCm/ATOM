@@ -15,10 +15,15 @@ from torch import nn
 from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
 from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_draw_pack
 from atom.model_ops.utils import atom_parameter
+from atom.model_ops.vocab_topk import local_topk, merge_gathered_topk
 from atom.plugin import is_plugin_mode
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
+
+# Past this many logits an unsharded head's `topk_select` (two radix passes)
+# outruns `vocab_topk`'s per-tile selection (gfx950).
+_VOCAB_TOPK_TP1_MAX = 1 << 24
 
 
 @triton.jit
@@ -367,6 +372,21 @@ class ParallelLMHead(VocabParallelEmbedding):
             raise ValueError(
                 f"top_k {top_k} exceeds local vocabulary width {local_width}"
             )
+        pairs = self.tp_size > 1
+        if local_logits.is_cuda and (
+            pairs or local_logits.numel() <= _VOCAB_TOPK_TP1_MAX
+        ):
+            local = local_topk(
+                local_logits, top_k, self.vocab_start_idx, self.num_embeddings, pairs
+            )
+            if not pairs:
+                return local
+            gathered = get_tp_group().all_gather(
+                local, dim=0, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
+            )
+            return merge_gathered_topk(gathered, self.tp_size, top_k)
+        # aiter's topk_select serves k > 1 on float32 only.
+        local_logits = local_logits.float()
 
         local_ids = torch.arange(
             self.vocab_start_idx,
@@ -409,7 +429,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             .permute(1, 0, 2, 3)
             .reshape(rows, self.tp_size * top_k, 2)
         )
-        values = gathered[..., 0]
+        values = gathered[..., 0].contiguous()
         ids = gathered[..., 1].contiguous().view(torch.int32).to(torch.int64)
         global_values, slots = topk_select(
             values,

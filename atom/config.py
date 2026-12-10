@@ -1519,6 +1519,34 @@ def _normalize_dflash2_config(hf_config: PretrainedConfig) -> None:
         int(value) for value in values["target_layer_ids"]
     ]
     hf_config.dflash_with_draft = True
+    if values.get("attention_mode") == "mla" and not hasattr(hf_config, "dflash2_mla"):
+        _expose_dflash2_mla_latent_pool(hf_config)
+
+
+def _expose_dflash2_mla_latent_pool(hf_config: PretrainedConfig) -> None:
+    """Re-declare an MLA DFlash2 draft as the pool it caches into.
+
+    The draft attends in the absorbed form: each layer caches one
+    ``kv_lora_rank + qk_rope_head_dim`` latent row per token, shared by every
+    head as both K and V, in a pool of its own outside the target's. So the
+    config the pool, the attention family and the draft-pool checks read is
+    one KV head of the latent width; the MLA geometry the draft itself needs
+    moves under ``dflash2_mla``. Without ``kv_lora_rank`` the family is MHA,
+    which is what owns a draft pool.
+    """
+    from atom.models.qwen38.dflash2_contract import MLA_GEOMETRY_FIELDS
+
+    missing = [f for f in MLA_GEOMETRY_FIELDS if getattr(hf_config, f, None) is None]
+    if missing:
+        raise ValueError(f"DFlash2 MLA draft config is missing {missing[0]!r}.")
+    mla = {f: int(getattr(hf_config, f)) for f in MLA_GEOMETRY_FIELDS}
+    mla["num_key_value_heads"] = int(hf_config.num_key_value_heads)
+    mla["head_dim"] = int(getattr(hf_config, "head_dim", 0) or 0)
+    for f in MLA_GEOMETRY_FIELDS:
+        delattr(hf_config, f)
+    hf_config.dflash2_mla = mla
+    hf_config.num_key_value_heads = 1
+    hf_config.head_dim = mla["kv_lora_rank"] + mla["qk_rope_head_dim"]
 
 
 def _normalize_moe_config_fields(
@@ -3528,8 +3556,14 @@ class Config:
                 # no per-model constants.
                 train_block = getattr(draft_cfg, "dspark_block_size", None)
                 if self.speculative_config.use_dflash():
-                    max_spec = train_block = (
-                        int(draft_cfg.dflash_config["block_size"]) - 1
+                    from atom.models.qwen38.dflash2_contract import (
+                        dflash2_max_proposals,
+                        resolve_dflash2_profile,
+                    )
+
+                    train_block = int(draft_cfg.dflash_config["block_size"]) - 1
+                    max_spec = dflash2_max_proposals(
+                        resolve_dflash2_profile(draft_cfg, self.hf_config)
                     )
                 elif self.speculative_config.use_block_drafter_with_draft():
                     # Standalone draft: attends a paged sibling KV holding the

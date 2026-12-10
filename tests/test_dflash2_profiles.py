@@ -13,7 +13,11 @@ from atom.models.qwen38.dflash2_contract import (
     resolve_dflash2_profile,
     validate_dflash2_admission,
 )
-from tests.dflash2_profile_fixtures import PROFILE_CASES, dflash2_profile_configs
+from tests.dflash2_profile_fixtures import (
+    MLA_FIELDS,
+    PROFILE_CASES,
+    dflash2_profile_configs,
+)
 
 
 def test_profiles_are_immutable_and_declarative():
@@ -151,6 +155,18 @@ _NEAR_MISS_FIELDS = (
     ),
     ("top_k", lambda d, t: d.dflash_config.__setitem__("selector_top_k", 1)),
     ("block", lambda d, t: d.dflash_config.__setitem__("block_size", 7)),
+    (
+        "mla_geometry",
+        lambda d, t: setattr(
+            d,
+            "dflash2_mla",
+            {
+                **dict.fromkeys(MLA_FIELDS, 64),
+                **(getattr(d, "dflash2_mla", None) or {}),
+                "kv_lora_rank": 256,
+            },
+        ),
+    ),
 )
 
 

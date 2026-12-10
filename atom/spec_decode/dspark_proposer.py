@@ -115,6 +115,7 @@ class DSparkProposer(Drafter):
         self._fused_meta = (
             self._with_draft
             and not self.model.block_attention_is_mla
+            and not self._block_shift
             and self.model.fused_block_metadata_ok()
         )
         if self._fused_meta:
@@ -262,7 +263,7 @@ class DSparkProposer(Drafter):
             anchor_positions,
             scheduled_bs=running_bs,
             # Anchors at 0, so every row's context is exactly the block.
-            max_seqlen_k=1 + self.draft_tokens_per_seq,
+            max_seqlen_k=1 + self.draft_tokens_per_seq + self._block_shift,
             stage=stage,
         )
 
@@ -357,15 +358,18 @@ class DSparkProposer(Drafter):
                 "DSpark block query rows must cover a positive suffix of "
                 f"[anchor, drafts]: got {query_rows} rows for {draft_tokens} drafts"
             )
+        shift = self._block_shift
         i64 = {"dtype": torch.int64, "device": self.device}
         i32 = {"dtype": torch.int32, "device": self.device}
         # Query-row positions passed into the block backbone. Ordinary DSpark
-        # covers anchor+1..anchor+S; DFlash2 covers anchor..anchor+S.
+        # covers anchor+1..anchor+S; DFlash2 covers bonus..bonus+S, with the
+        # bonus at anchor+1.
         self._blk_positions = torch.zeros(max_bs, query_rows, **i64)
-        # Flat slot mapping for newly written proposal KV only. A model may
-        # query the context-owned anchor row without owning its cache write.
-        self._blk_slots = torch.zeros(max_bs * draft_tokens, **i64)
-        # Per-request KV length = anchor + 1 + emitted draft tokens.
+        # Flat slot mapping for the KV the block writes: the proposal rows, or
+        # every query row where the block starts at the bonus.
+        self._blk_slots = torch.zeros(max_bs * self._block_write_rows, **i64)
+        # Per-request KV length = anchor + 1 + emitted draft tokens (+ the
+        # bonus row where the block starts at it).
         self._blk_ctx_lens = torch.zeros(max_bs, **i32)
         # Query starts are graph-stable because every active request has the
         # model-declared row count.
@@ -376,8 +380,8 @@ class DSparkProposer(Drafter):
             **i32,
         )
         self._blk_offsets = torch.arange(
-            first_query_offset,
-            draft_tokens + 1,
+            first_query_offset + shift,
+            draft_tokens + 1 + shift,
             **i64,
         )
         if self.model.block_attention_is_mla:
@@ -618,6 +622,18 @@ class DSparkProposer(Drafter):
         if query_rows is None:
             return self.draft_tokens_per_seq
         return int(query_rows(self.draft_tokens_per_seq))
+
+    @property
+    def _block_shift(self) -> int:
+        """1 where the block starts at the bonus token one past the anchor."""
+        return int(getattr(self.model, "block_starts_at_bonus", False))
+
+    @property
+    def _block_write_rows(self) -> int:
+        """Block rows whose KV the pass writes, the suffix of its query rows."""
+        if self._block_shift:
+            return self.query_rows_per_seq
+        return self.draft_tokens_per_seq
 
     def _resolve_mtp_k(self) -> int:
         draft_cfg = self.speculative_config.draft_model_hf_config
@@ -1146,7 +1162,6 @@ class DSparkProposer(Drafter):
         replays a graph recorded on such a batch; a drafted block reaches the
         kernel eagerly at any `running_bs` the startup sweep did not capture.
         """
-        draft_tokens = self.draft_tokens_per_seq
         query_rows = self.query_rows_per_seq
         running_bs = anchor_positions.shape[0]
 
@@ -1234,9 +1249,8 @@ class DSparkProposer(Drafter):
             return
 
         block_tables = self._block_tables(running_bs)
-        slots = self._blk_slots[: running_bs * draft_tokens].view(
-            running_bs, draft_tokens
-        )
+        write_rows = self._block_write_rows
+        slots = self._blk_slots[: running_bs * write_rows].view(running_bs, write_rows)
         self._block_tail(
             attn_metadata,
             anchor_positions,
@@ -1254,7 +1268,7 @@ class DSparkProposer(Drafter):
         anchor_positions: torch.Tensor,  # [running_bs]
         block_positions: torch.Tensor,  # [running_bs, query_rows]
         block_tables: torch.Tensor,  # [running_bs, C]
-        slots: torch.Tensor,  # [running_bs, draft_tokens] proposal-row slots
+        slots: torch.Tensor,  # [running_bs, write_rows] written-row slots
         dtype_q,
         *,
         scheduled_bs: int,
@@ -1267,11 +1281,11 @@ class DSparkProposer(Drafter):
         query_rows = self.query_rows_per_seq
         block_size = self.runner.block_size
         running_bs = anchor_positions.shape[0]
-        proposal_positions = block_positions[:, -draft_tokens:]
-        # Sequence length includes S emitted positions after the anchor. The
-        # query block may start at anchor (DFlash2) or anchor+1 (default).
+        proposal_positions = block_positions[:, -self._block_write_rows :]
+        # Sequence length includes S emitted positions after the anchor, and
+        # the bonus row where the block starts at it (DFlash2).
         ctx_lens = self._blk_ctx_lens[:running_bs]  # stable
-        global_lens = anchor_positions + (1 + draft_tokens)
+        global_lens = anchor_positions + (1 + draft_tokens + self._block_shift)
         entry_tokens = self._draft_entry_tokens
         if self._draft_is_dcp_sharded:
             # DCP shards KV token-wise round-robin: one block table entry covers
@@ -1489,7 +1503,7 @@ class DSparkProposer(Drafter):
         what lets the build borrow only the first column of the tail's block
         table.
         """
-        block = 1 + self.draft_tokens_per_seq
+        block = 1 + self.draft_tokens_per_seq + self._block_shift
         if self._draft_is_dcp_sharded:
             block = (
                 block + self.dcp_world_size - 1 - self.dcp_rank
@@ -1548,7 +1562,9 @@ class DSparkProposer(Drafter):
             scheduled_bs=scheduled_bs,
             # Upper bound rather than a .max() host sync: every context_len is
             # at most the target pass's longest sequence plus the block.
-            max_seqlen_k=int(attn_metadata.max_seqlen_k) + draft_tokens,
+            max_seqlen_k=int(attn_metadata.max_seqlen_k)
+            + draft_tokens
+            + self._block_shift,
             stage=stage,
         )
 

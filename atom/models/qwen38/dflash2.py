@@ -16,6 +16,11 @@ from torch import nn
 from atom.model_loader.weight_names import WeightsMapper
 from atom.model_ops.dflash2_attention import dflash2_paged_block_attention
 from atom.model_ops.dflash2_conv import dflash2_grouped_conv
+from atom.model_ops.dflash2_kv_write import (
+    dflash2_norm_rope_cache,
+    layer_stride,
+    positions_in_range,
+)
 from atom.model_ops.layernorm import DualRMSNorm, RMSNorm
 from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from atom.model_ops.utils import atom_parameter
@@ -38,6 +43,8 @@ from atom.models.qwen38.dflash2_selector import (
 from atom.models.qwen38.dflash2_taps import (
     glm53_flash_target_post_layer_hidden,
     glm53_target_post_layer_hidden,
+    kimi_k31_attn_res_extract,
+    kimi_k31_target_attn_res_hidden,
     minimax_m31_target_post_layer_hidden,
     qwen38_target_post_layer_hidden,
 )
@@ -53,6 +60,7 @@ _TAP_ADAPTERS = {
     "minimax_m31_post_layer": minimax_m31_target_post_layer_hidden,
     "glm53_flash_post_layer": glm53_flash_target_post_layer_hidden,
     "glm53_post_layer": glm53_target_post_layer_hidden,
+    "kimi_k31_attn_res": kimi_k31_target_attn_res_hidden,
 }
 
 
@@ -68,27 +76,28 @@ def dflash2_tap_adapter(profile: dflash2_contract.DFlash2Profile):
 
 
 def validate_dflash2_rope_bound(
-    max_model_len: int, proposal_count: int, rope_rows: int
+    max_model_len: int, block_rows: int, rope_rows: int
 ) -> None:
-    required_rows = max_model_len + proposal_count
+    required_rows = max_model_len + block_rows
     if required_rows > rope_rows:
         raise ValueError(
-            f"max_model_len {max_model_len} + {proposal_count} proposals "
-            f"requires {required_rows} RoPE rows, but the DFlash2 RoPE cache "
-            f"has {rope_rows}"
+            f"max_model_len {max_model_len} + a {block_rows}-row block past the "
+            f"anchor requires {required_rows} RoPE rows, but the DFlash2 RoPE "
+            f"cache has {rope_rows}"
         )
 
 
 def validate_dflash2_positions(
     positions: torch.Tensor, rope_max_row: int
 ) -> torch.Tensor:
-    valid = torch.all((positions >= 0) & (positions <= rope_max_row))
     if positions.is_cuda:
         torch._assert_async(
-            valid,
+            positions_in_range(positions, rope_max_row),
             f"DFlash2 positions exceed RoPE cache maximum {rope_max_row}",
         )
-    elif not bool(valid):
+        return positions
+    valid = torch.all((positions >= 0) & (positions <= rope_max_row))
+    if not bool(valid):
         observed = int(positions.max()) if positions.numel() else -1
         raise RuntimeError(
             f"DFlash2 position {observed} exceeds RoPE cache maximum {rope_max_row}"
@@ -237,13 +246,15 @@ class DFlash2Attention(nn.Module):
         from atom.utils.forward_context import get_forward_context
 
         q, k, v = self._qkv(hidden_states)
-        q, k = self.qk_norm(q, k)
-        q, k = self.rotary_emb(positions, q, k)
         if not self.kv.bound:
+            q, k = self.qk_norm(q, k)
+            q, k = self.rotary_emb(positions, q, k)
             output = q.new_zeros((q.shape[0], self.num_heads * self.head_dim))
             return linear_out(self.o_proj(output))
         metadata = get_forward_context().attn_metadata
-        self._write_kv(k, v, metadata.slot_mapping[: q.shape[0]])
+        q = self.norm_rope_write(
+            q, k, v, 0, 1, positions, metadata.slot_mapping[: q.shape[0]]
+        )
         output = self.block_attn(
             q.view(-1, self.num_heads, self.head_dim),
             self.kv.k_cache,
@@ -262,21 +273,10 @@ class DFlash2Attention(nn.Module):
         import aiter
 
         if k.shape[0] != slots.numel():
-            proposal_width = self.block_size - 1
-            if (
-                proposal_width < 1
-                or slots.numel() % proposal_width
-                or k.shape[0] != slots.numel() // proposal_width * self.block_size
-            ):
-                raise ValueError(
-                    "DFlash2 KV rows must be context rows or [anchor, proposals] "
-                    f"blocks: got {k.shape[0]} rows for {slots.numel()} slots"
-                )
-            batch = slots.numel() // proposal_width
-            # Projected target context already owns the anchor slot. The block
-            # representation queries that KV but writes only proposal rows.
-            k = k.view(batch, self.block_size, -1)[:, 1:].flatten(0, 1)
-            v = v.view(batch, self.block_size, -1)[:, 1:].flatten(0, 1)
+            raise ValueError(
+                "DFlash2 writes the KV of every context or block row: got "
+                f"{k.shape[0]} rows for {slots.numel()} slots"
+            )
         k_cache, v_cache = self.kv.k_cache, self.kv.v_cache
         if k_cache.dtype.itemsize == 1:
             maximum = torch.finfo(k_cache.dtype).max
@@ -292,13 +292,76 @@ class DFlash2Attention(nn.Module):
             self.kv.v_scale,
         )
 
+    def norm_rope_write(
+        self,
+        q,
+        k,
+        v,
+        kv_stride_l,
+        num_layers,
+        positions,
+        slots,
+        k_weight=None,
+        cache_stride_l=0,
+    ):
+        """q/k norm + RoPE and the K/V write of ``num_layers`` layers from
+        this one's (`dflash2_norm_rope_cache`); returns the query, if any."""
+        if k.shape[0] != slots.numel():
+            raise ValueError(
+                "DFlash2 writes the KV of every context or block row: got "
+                f"{k.shape[0]} rows for {slots.numel()} slots"
+            )
+        rope = self.rotary_emb
+        return dflash2_norm_rope_cache(
+            q,
+            k,
+            v,
+            kv_stride_l,
+            num_layers,
+            positions,
+            slots,
+            None if q is None else self.q_norm.weight,
+            self.k_norm.weight if k_weight is None else k_weight,
+            0 if k_weight is None else k_weight.stride(0),
+            self.qk_norm._eps,
+            rope.cos_cache.squeeze(-2).squeeze(-2),
+            rope.sin_cache.squeeze(-2).squeeze(-2),
+            self.kv.k_cache,
+            self.kv.v_cache,
+            cache_stride_l,
+            self.kv.k_scale,
+            self.kv.v_scale,
+        )
+
     def write_context_kv(self, ctx_hidden, positions, slot_mapping):
         from aiter.tuned_gemm import tgemm
 
-        kv = tgemm.mm(ctx_hidden, self.qkv_proj.weight[self.q_size :], None)
-        k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
-        k = self.rotary_emb(positions, self.k_norm(k))
-        self._write_kv(k, v, slot_mapping)
+        kv = tgemm.mm(ctx_hidden, self.context_kv_weight(), None)
+        self.write_context_rows(kv, 1, positions, slot_mapping)
+
+    def context_kv_weight(self) -> torch.Tensor:
+        """The rows of the projection a context row's KV comes from."""
+        return self.qkv_proj.weight[self.q_size :]
+
+    def context_norm_weight(self) -> torch.Tensor:
+        return self.k_norm.weight
+
+    def write_context_rows(
+        self, kv, num_layers, positions, slots, norm_weight=None, cache_stride_l=0
+    ) -> None:
+        """Write ``num_layers`` layers' context KV, laid out side by side in
+        ``kv``, from this layer's cache at ``cache_stride_l``."""
+        self.norm_rope_write(
+            None,
+            kv[:, : self.kv_size],
+            kv[:, self.kv_size : 2 * self.kv_size],
+            2 * self.kv_size,
+            num_layers,
+            positions,
+            slots,
+            k_weight=norm_weight,
+            cache_stride_l=cache_stride_l,
+        )
 
 
 class DFlash2DecoderLayer(DSparkGQADecoderLayer):
@@ -446,6 +509,8 @@ class _DFlash2SlidingBlockAttention:
         self.cache_block_size = int(kwargs["block_size"])
         self.kv_dtype = kwargs["kv_dtype"]
         self.sliding_window = int(sliding_window)
+        self.softmax_scale = float(kwargs["softmax_scale"])
+        self.causal_block = bool(kwargs.get("causal_block", False))
 
     def check_cache(self, k_cache, v_cache) -> None:
         built = (self.cache_block_size, self.num_kv_heads, self.head_size)
@@ -490,6 +555,8 @@ class _DFlash2SlidingBlockAttention:
             v_descale,
             self.cache_block_size,
             self.sliding_window,
+            softmax_scale=self.softmax_scale,
+            causal_block=self.causal_block,
         )
 
 
@@ -497,11 +564,16 @@ class DFlash2Model(DSparkDraftModel):
     """Profile-driven native draft compatible with the shared block ABI."""
 
     block_attention_is_mla = False
+    # [bonus, mask x (block_size - 1)] at the bonus position onward, every
+    # row's KV written: the block the checkpoint was trained on.
+    block_starts_at_bonus = True
     kv_pool_spec = DraftKvPoolSpec()
     supports_lossless_draft = True
     supports_dflash2_lossless = True
     lossless_block_verify = False
     dflash2_sampling: DFlash2SamplingBinding | None = None
+    # `_context_kv_plan`'s (cache binding, plan or None); None until built.
+    _ctx_kv: tuple | None = None
 
     packed_modules_mapping: ClassVar[dict[str, tuple]] = {
         "q_proj": ("qkv_proj", "q"),
@@ -518,6 +590,18 @@ class DFlash2Model(DSparkDraftModel):
         orig_to_new_prefix={"norm.": "final_norm."},
     )
     skip_weight_prefixes: ClassVar[list[str]] = ["embed_tokens.", "lm_head."]
+    decoder_layer_class: ClassVar[type] = DFlash2DecoderLayer
+
+    def __new__(cls, atom_config=None, *args, **kwargs):
+        # One public architecture for both attention kinds: an MLA config
+        # (re-declared by `_normalize_dflash2_config`) builds the MLA draft.
+        hf_config = getattr(atom_config, "hf_config", None)
+        model_class = cls
+        if cls is DFlash2Model and getattr(hf_config, "dflash2_mla", None):
+            from atom.models.kimi_k3_dflash2 import KimiK3DFlash2
+
+            model_class = KimiK3DFlash2
+        return super().__new__(model_class)
 
     def __init__(self, atom_config, layer_offset: int = 0) -> None:
         super().__init__()
@@ -549,7 +633,7 @@ class DFlash2Model(DSparkDraftModel):
         self.hidden_norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         self.layers = nn.ModuleList(
             [
-                DFlash2DecoderLayer(
+                self.decoder_layer_class(
                     config,
                     layer_offset + index,
                     quant_config,
@@ -584,14 +668,15 @@ class DFlash2Model(DSparkDraftModel):
             head_size=attn.head_dim,
             block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
             kv_dtype=draft_kv_dtype(atom_config),
-            softmax_scale=attn.head_dim**-0.5,
+            softmax_scale=getattr(attn, "softmax_scale", attn.head_dim**-0.5),
             sliding_window=self.profile.sliding_window,
+            causal_block=self.profile.causal_block,
         )
         for layer in self.layers:
             layer.self_attn.use_block_read(block_attn)
         self._rope_max_row = int(attn.rotary_emb.cos_cache.shape[0]) - 1
         validate_dflash2_rope_bound(
-            int(atom_config.max_model_len), self.block_size - 1, self._rope_max_row + 1
+            int(atom_config.max_model_len), self.block_size, self._rope_max_row + 1
         )
 
     def prepare_paged_block(
@@ -660,6 +745,10 @@ class DFlash2Model(DSparkDraftModel):
                     f"DFlash2 target stack layer {layer_id} has {layer_index_attr} "
                     f"{observed!r}, expected {layer_id}"
                 )
+        if self.profile.tap_adapter_id == "kimi_k31_attn_res":
+            return AuxCaptureSpec(
+                ids, hidden_size, kimi_k31_attn_res_extract(target_layers, ids)
+            )
         return AuxCaptureSpec(ids, hidden_size, self._tap_adapter)
 
     def checkpoint_weight_names(self) -> tuple[str, ...]:
@@ -770,6 +859,7 @@ class DFlash2Model(DSparkDraftModel):
             if unexpected:
                 details.append(f"unexpected checkpoint weights: {sorted(unexpected)}")
             raise ValueError("; ".join(details))
+        self._ctx_kv = None
         return loaded
 
     def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -778,12 +868,62 @@ class DFlash2Model(DSparkDraftModel):
     def write_context_kv(
         self, taps, positions, slot_mapping=None, pcp_num_tokens=None
     ) -> None:
-        super().write_context_kv(
-            taps,
-            self.rope_positions(positions),
+        from atom.utils.forward_context import get_forward_context
+
+        positions = self.rope_positions(positions)
+        plan = None
+        if (
+            pcp_num_tokens is None
+            and slot_mapping is not None
+            and not get_forward_context().context.is_dummy_run
+        ):
+            plan = self._context_kv_plan()
+        if plan is None:
+            super().write_context_kv(taps, positions, slot_mapping, pcp_num_tokens)
+            return
+        from aiter.tuned_gemm import tgemm
+
+        weight, norm_weight, cache_stride_l = plan
+        kv = tgemm.mm(self.project_context(taps), weight, None)
+        self.context_layers[0].self_attn.write_context_rows(
+            kv,
+            len(self.context_layers),
+            positions,
             slot_mapping,
-            pcp_num_tokens,
+            norm_weight,
+            cache_stride_l,
         )
+
+    def _context_kv_plan(self):
+        """``(every layer's `context_kv_weight` as one weight, the layers'
+        `context_norm_weight` stacked, element stride between layers'
+        caches)``, so one GEMM and one `write_context_rows` write every
+        layer's context K/V; None where the caches are not at one fixed stride.
+
+        Built eagerly, outside capture, once per cache binding; `load_weights`
+        drops it, since the weight is a copy."""
+        attns = [layer.self_attn for layer in self.context_layers]
+        if not attns[0].kv.bound:
+            return None
+        binding = tuple(
+            t.data_ptr() for a in attns for t in (a.kv.k_cache, a.kv.v_cache)
+        )
+        if self._ctx_kv is None or self._ctx_kv[0] != binding:
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                return None
+            stride = layer_stride([a.kv.k_cache for a in attns])
+            plan = None
+            if (
+                stride >= 0
+                and stride == layer_stride([a.kv.v_cache for a in attns])
+                and all(a.kv.k_scale is attns[0].kv.k_scale for a in attns)
+                and all(a.kv.v_scale is attns[0].kv.v_scale for a in attns)
+            ):
+                weight = torch.cat([a.context_kv_weight() for a in attns])
+                norm_weight = torch.stack([a.context_norm_weight() for a in attns])
+                plan = (weight.contiguous(), norm_weight.contiguous(), stride)
+            self._ctx_kv = (binding, plan)
+        return self._ctx_kv[1]
 
     def write_projected_context_kv(self, hidden, positions, slot_mapping):
         for layer in self.context_layers:
@@ -845,10 +985,9 @@ class DFlash2Model(DSparkDraftModel):
         block_ids[:, 0] = input_ids
         hidden = self.embed_tokens(block_ids.flatten())
         residual = None
+        rope_positions = self.rope_positions(block_positions)
         for layer in self.layers:
-            hidden, residual = layer(
-                self.rope_positions(block_positions), hidden, residual
-            )
+            hidden, residual = layer(rope_positions, hidden, residual)
         hidden, _ = self.final_norm(hidden, residual)
         proposal_hidden = hidden.view(batch, self.block_size, -1)[:, 1:]
         return proposal_hidden.flatten(0, 1), proposal_hidden

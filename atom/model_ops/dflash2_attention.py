@@ -48,8 +48,16 @@ def dflash2_paged_block_attention(
     v_descale: torch.Tensor,
     entry_tokens: int,
     sliding_window: int,
+    *,
+    softmax_scale: float | None = None,
+    causal_block: bool = False,
 ) -> torch.Tensor:
-    """Adapt ATOM's uniform DFlash2 block metadata to unified attention."""
+    """Adapt ATOM's uniform DFlash2 block metadata to unified attention.
+
+    ``causal_block`` reads the block causally (a row sees the rows before it),
+    as the Kimi-K3.1 MLA draft was trained; otherwise every row sees the whole
+    block. Either way each row's left context is its own sliding window.
+    """
     if _AITER_OP is None:
         raise RuntimeError(_AITER_COMPATIBILITY_ERROR)
     batch = kv_lens.shape[0]
@@ -64,7 +72,13 @@ def dflash2_paged_block_attention(
             f"K={k_cache.shape[1]} and V={v_cache.shape[1]}"
         )
 
-    output = torch.empty_like(query)
+    if sliding_window > 0:
+        # A window read sees at most window + rows - 1 keys. AIter routes and
+        # splits the KV range on max_seqlen_k when the call is recorded, and
+        # the draft graph is recorded with a context of just the block, so
+        # that bound, not the live context, is what a replay must be sized for.
+        max_kv_len = max(max_kv_len, sliding_window + max_query_len - 1)
+    output = query.new_empty((*query.shape[:-1], v_cache.shape[-1]))
     return _AITER_OP(
         q=query,
         k=k_cache,
@@ -74,7 +88,9 @@ def dflash2_paged_block_attention(
         max_seqlen_q=max_query_len,
         seqused_k=kv_lens,
         max_seqlen_k=max_kv_len,
-        softmax_scale=query.shape[-1] ** -0.5,
+        softmax_scale=(
+            query.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
+        ),
         causal=True,
         window_size=(sliding_window - 1, 0) if sliding_window > 0 else (-1, -1),
         block_table=block_tables,
@@ -83,5 +99,5 @@ def dflash2_paged_block_attention(
         k_descale=k_descale,
         v_descale=v_descale,
         equal_seqlen_q=True,
-        bidirectional_query_block=True,
+        bidirectional_query_block=not causal_block,
     )
