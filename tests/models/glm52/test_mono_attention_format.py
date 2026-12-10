@@ -218,9 +218,7 @@ def test_block128_w_uk_w_uv_scales_are_the_per_tensor_scale_on_the_kernel_grid()
     assert torch.equal(
         t["s_uk"], torch.full((uk_rows // 128, CFG.nope_dim // 64), 0.25)
     )
-    assert torch.equal(
-        t["s_uv"], torch.full((uv_rows // 128, CFG.kv_lora // 128), 0.5)
-    )
+    assert torch.equal(t["s_uv"], torch.full((uv_rows // 128, CFG.kv_lora // 128), 0.5))
     assert t["s_uk"].is_contiguous() and t["s_uv"].is_contiguous()
 
 
