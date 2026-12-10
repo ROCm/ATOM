@@ -22,7 +22,7 @@ use http::HeaderMap;
 
 use crate::core::placement::backend::vllm::VllmAdapter;
 use crate::core::placement::PlacementPlan;
-use crate::core::{Worker, WorkerLoadGuard};
+use crate::core::{RuntimeType, Worker, WorkerLoadGuard};
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -301,7 +301,21 @@ impl GrpcEngine {
             PlacementPlan::Pair {
                 prefill, decode, ..
             } => {
-                // ATOM pairs run through `AtomPairs`; here both legs would run one request whole.
+                // ATOM pairs run through `AtomPairs`, and vLLM pairs only under
+                // `--backend vllm` (a vLLM worker added after startup, through
+                // `/workers`, reaches this arm too); here both legs would run one
+                // request whole.
+                let is_vllm = |w: &Arc<dyn Worker>| w.metadata().runtime_type == RuntimeType::Vllm;
+                if is_vllm(prefill) || is_vllm(decode) {
+                    let runtime = |worker: &Arc<dyn Worker>| worker.metadata().runtime_type.clone();
+                    return Err(EngineError::RequestBuildFailed(format!(
+                        "P/D over gRPC pairs {} prefill {} with {} decode {} only with --backend vllm",
+                        runtime(prefill),
+                        prefill.url(),
+                        runtime(decode),
+                        decode.url()
+                    )));
+                }
                 if prefill.is_atom() || decode.is_atom() {
                     let runtime = |worker: &Arc<dyn Worker>| worker.metadata().runtime_type.clone();
                     return Err(EngineError::RequestBuildFailed(format!(

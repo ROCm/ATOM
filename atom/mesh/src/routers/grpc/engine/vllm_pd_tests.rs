@@ -720,6 +720,45 @@ async fn decode_rank_servers_each_take_their_own_pairs() {
 
 /// Ranks 0..3 behind one gRPC endpoint cannot be pinned (servicer 0.5.5
 /// ignores data_parallel_rank): refused at startup. HTTP pins them.
+/// Without `--backend vllm` (no vLLM pairing), a vLLM pair -- a worker added
+/// through `/workers` after the startup check -- is refused, not sent to both
+/// workers whole with SGLang's bootstrap fields.
+#[tokio::test]
+async fn vllm_pair_without_vllm_pairing_is_refused() {
+    let p = spawn_mock(Behavior::Hang).await;
+    let d = spawn_mock(Behavior::Hang).await;
+    let (pw, dw) = (prefill_worker(&p, 1), decode_worker(&d));
+    let (engine, plan, mut payload) = (GrpcEngine::new(), pair(&pw, &dw), payload(false));
+    let dispatched = dispatch(&engine, &plan, &mut payload);
+    let refused = tokio::time::timeout(Duration::from_secs(5), dispatched)
+        .await
+        .expect("the pair was sent to the workers instead of refused");
+    match refused {
+        Err(EngineError::RequestBuildFailed(m)) => assert!(m.contains("--backend vllm"), "{m}"),
+        Err(other) => panic!("expected a refusal, got {other:?}"),
+        Ok(_) => panic!("a vLLM pair must be refused without vLLM pairing"),
+    }
+    assert_eq!((p.request_count(), d.request_count()), (0, 0));
+}
+
+/// `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` takes whole seconds; anything else
+/// leaves the limit off (with a warning).
+#[test]
+fn kv_wait_timeout_takes_whole_seconds() {
+    use super::parse_kv_wait_timeout as parse;
+    assert_eq!(parse(Some(" 30 ")), Some(Duration::from_secs(30)));
+    for off in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("10s"),
+        Some("1.5"),
+        Some("-1"),
+    ] {
+        assert_eq!(parse(off), None, "{off:?}");
+    }
+}
+
 #[tokio::test]
 async fn multi_rank_prefill_behind_one_grpc_endpoint_is_refused() {
     let p = spawn_mock(Behavior::Hang).await;

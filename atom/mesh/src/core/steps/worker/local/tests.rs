@@ -677,11 +677,14 @@ async fn a_model_without_a_rendering_keeps_its_tokenizer_when_its_last_worker_le
     );
 }
 
-/// A vLLM pair's dual dispatch ends P's load and prefill charge at P's Complete, while D's
-/// call has not even opened.
+/// A vLLM pair without vLLM pairing (`--backend vllm`) is refused, not run whole on both
+/// legs, and the refusal releases both workers' loads and P's prefill charge. Under
+/// `--backend vllm`, P's load ends at its Complete
+/// (`vllm_pd::tests::prefill_reply_is_read_while_decode_waits_for_kv`).
 #[tokio::test]
-async fn a_vllm_pair_s_prefill_load_ends_at_p_s_complete() {
+async fn a_vllm_pair_without_vllm_pairing_is_refused_and_releases_its_loads() {
     use crate::core::{worker::ConnectionMode, BasicWorkerBuilder, Worker, WorkerType};
+    use crate::routers::token_handle::engine_error::EngineError;
 
     let worker = |url: String, worker_type| -> Arc<dyn Worker> {
         let builder = BasicWorkerBuilder::new(url)
@@ -718,21 +721,19 @@ async fn a_vllm_pair_s_prefill_load_ends_at_p_s_complete() {
     let loads = PlanLoads::reserve(&plan, None);
     assert_eq!((prefill.load(), prefill.prefill_tokens()), (1, 7));
     let engine = GrpcEngine::new();
-    let dispatching = engine.dispatch(&plan, loads, &mut payload, dispatch);
-    tokio::pin!(dispatching);
-    let released = async {
-        while prefill.load() > 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::select! {
-        _ = &mut dispatching => panic!("D's call never opens"),
-        released = tokio::time::timeout(Duration::from_secs(5), released) => {
-            released.expect("P's load ends at its Complete");
-        }
-    }
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.dispatch(&plan, loads, &mut payload, dispatch),
+    )
+    .await
+    .expect("the pair was sent to the workers instead of refused");
+    assert!(
+        matches!(refused, Err(EngineError::RequestBuildFailed(_))),
+        "{:?}",
+        refused.err()
+    );
     assert_eq!((prefill.load(), prefill.prefill_tokens()), (0, 0));
-    assert_eq!(decode.load(), 1);
+    assert_eq!(decode.load(), 0);
 }
 
 #[tokio::test]
