@@ -6698,7 +6698,7 @@ class Scheduler:
                     # undercount the offset by whole blocks.
                     first_remote_index = i
                 remote_hashes.append(blk.hash)
-                remote_tokens.extend(blk.token_ids)
+                remote_tokens.frombytes(blk.token_bytes)
                 prev_hash = blk.hash
             if remote_hashes:
                 # first_remote_index is always set when remote_hashes is

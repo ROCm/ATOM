@@ -923,6 +923,16 @@ class TestRegisterReceivedPrefix:
             return compute_hash(token_ids, prefix)
 
         monkeypatch.setattr(bm, "compute_hash", tracked_compute_hash)
+        # A run of blocks is hashed in bulk: record its blocks' tokens.
+        bulk = bm_module.chained_block_hashes
+
+        def bulk_spy(tokens, hbs, start, end, prev):
+            computed_token_groups.extend(
+                list(tokens[i * hbs : (i + 1) * hbs]) for i in range(start, end)
+            )
+            return bulk(tokens, hbs, start, end, prev)
+
+        monkeypatch.setattr(bm_module, "chained_block_hashes", bulk_spy)
 
         assert bm.register_received_prefix(received) == 2
         assert received.num_cached_tokens == 16
