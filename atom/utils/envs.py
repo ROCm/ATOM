@@ -1305,6 +1305,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_LM_HEAD_MODE": lambda: os.getenv(
         "ATOM_DP_LM_HEAD_MODE", "all2all"
     ).lower(),
+    # Row bound of the DP-sharded decode head under "all2all" / "allgather":
+    # a step whose DP-agreed running_tokens is above it runs the replicated
+    # full-vocab GEMM on its own rows instead, with no collective (what a pure
+    # DP vLLM rank does). Sharding saves weight reads, not FLOPs: every rank
+    # still multiplies Σrows x V/dp = rows x V, so once the GEMM is compute
+    # bound the hidden all-gather, the logits exchange and its permute copy are
+    # pure overhead (DSv4.1 DEP8, 630 verify rows a rank: ~1.0 ms of the
+    # ~1.6 ms head path). 0 (default) keeps every unified decode sharded.
+    # "argmax" ignores it: its sampler takes ids, which the replicated path
+    # does not produce.
+    "ATOM_DP_LM_HEAD_MAX_ROWS": lambda: _nonnegative_int_env(
+        "ATOM_DP_LM_HEAD_MAX_ROWS", 0
+    ),
     # Pure-DP draft greedy argmax: shard the draft lm_head vocab across the DP
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging
     # only the packed [N, 2]. Active only for a unified (rectangular) pure-DP

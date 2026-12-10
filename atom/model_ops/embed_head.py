@@ -503,7 +503,21 @@ class ParallelLMHead(VocabParallelEmbedding):
             or not getattr(context, "running_tokens_are_unified", False)
         ):
             return False
-        return get_forward_context().dp_metadata is not None
+        if get_forward_context().dp_metadata is None:
+            return False
+        # `running_tokens` is DP-agreed here (unified + dp_metadata), so every
+        # rank reaches the same verdict and none is left in the collective.
+        return not self._rows_above_dp_head_bound(context)
+
+    @staticmethod
+    def _rows_above_dp_head_bound(context) -> bool:
+        """Whether ATOM_DP_LM_HEAD_MAX_ROWS sends this unified decode to the
+        replicated GEMM: set (> 0), a logits mode (not "argmax"), and the
+        step's DP-agreed ``running_tokens`` above it."""
+        bound = envs.ATOM_DP_LM_HEAD_MAX_ROWS
+        if bound <= 0 or envs.ATOM_DP_LM_HEAD_MODE == "argmax":
+            return False
+        return int(context.running_tokens) > bound
 
     def _dp_sharded_logits(self, x: torch.Tensor, mode: str) -> torch.Tensor:
         """This rank's own rows out of a DP-vocab-sharded lm_head.
