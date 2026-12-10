@@ -75,12 +75,13 @@ def _use_gfx942_tile(q, k, v, h, g, cu_seqlens, chunks, BT, NT, head_major_vk):
     return _is_gfx942_80cu(q.device.index)
 
 
-@triton.heuristics(
-    {
-        "USE_G": lambda args: args["g"] is not None,
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)
+_CHUNK_O_HEURISTICS = {
+    "USE_G": lambda args: args["g"] is not None,
+    "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+}
+
+
+@triton.heuristics(_CHUNK_O_HEURISTICS)
 @triton.autotune(
     configs=[
         triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
@@ -227,12 +228,9 @@ def chunk_fwd_kernel_o(
 
 # The same JIT function and heuristics, launched with a fixed config instead of
 # going through the autotuner.
-_chunk_fwd_kernel_o_gfx942_tile = triton.heuristics(
-    {
-        "USE_G": lambda args: args["g"] is not None,
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)(chunk_fwd_kernel_o.fn.fn)
+_chunk_fwd_kernel_o_gfx942_tile = triton.heuristics(_CHUNK_O_HEURISTICS)(
+    chunk_fwd_kernel_o.fn.fn
+)
 
 
 def chunk_fwd_o(
