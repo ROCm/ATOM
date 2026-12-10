@@ -19,7 +19,6 @@ from atom.models.deepseek_v41.mono import indexer_aot as v41
 from atom.models.deepseek_v41.mono.indexer_plan import KeyPlan
 from atom.mono.dsa_indexer import build
 from atom.mono.runtime import aot_preload as aot
-from atom.mono.runtime import code_objects as co
 from atom.mono.runtime import step_kernels
 
 PLAN = KeyPlan(
@@ -180,6 +179,11 @@ def test_keys_take_the_slowest_kinds_first_widest_first():
 
 
 def test_compiled_here_reads_the_compiled_artifact():
+    # the reader of FlyDSL's compiled artifact (``code_objects``) needs FlyDSL;
+    # the rest of this module runs without it
+    pytest.importorskip("flydsl")
+    from atom.mono.runtime import code_objects as co
+
     assert aot._compiled_here(SimpleNamespace(_last_compiled=(1, "artifact")))
     assert not aot._compiled_here(SimpleNamespace(_last_compiled=None))
     with pytest.raises(co.CodeObjectError):
