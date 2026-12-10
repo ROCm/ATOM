@@ -43,7 +43,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
-CORE_FORWARD_DIGEST = "5e0b7a6b4b987668"
+CORE_FORWARD_DIGEST = "ca74921da0a78485"
 
 
 @pytest.fixture

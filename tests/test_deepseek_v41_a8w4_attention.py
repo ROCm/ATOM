@@ -262,6 +262,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
                 "_prepare_attention",
                 "_prepare_attention_live",
                 "_attention_inputs",
+                "_compact_bf16_prefill",
                 "_attend",
             ],
             scope,
@@ -338,6 +339,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
             "_prepare_attention",
             "_prepare_attention_live",
             "_attention_inputs",
+            "_compact_bf16_prefill",
             "_attend",
         ):
             setattr(model, name, MethodType(scope[name], model))
