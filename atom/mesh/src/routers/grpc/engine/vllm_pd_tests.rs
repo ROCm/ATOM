@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 //! vLLM Mooncake P/D over gRPC against in-process mock vLLM workers: a tonic
 //! server implementing `VllmEngine` (shaped as smg-grpc-servicer 0.5.5
 //! answers) and a mock Mooncake bootstrap `/query` per prefill.
@@ -718,8 +721,6 @@ async fn decode_rank_servers_each_take_their_own_pairs() {
     }
 }
 
-/// Ranks 0..3 behind one gRPC endpoint cannot be pinned (servicer 0.5.5
-/// ignores data_parallel_rank): refused at startup. HTTP pins them.
 /// Without `--backend vllm` (no vLLM pairing), a vLLM pair -- a worker added
 /// through `/workers` after the startup check -- is refused, not sent to both
 /// workers whole with SGLang's bootstrap fields.
@@ -741,6 +742,83 @@ async fn vllm_pair_without_vllm_pairing_is_refused() {
     assert_eq!((p.request_count(), d.request_count()), (0, 0));
 }
 
+/// `dispatch_vllm_mooncake_with` for one pair, the KV wait limit given.
+async fn dispatch_with_kv_wait(
+    prefill: &Arc<dyn Worker>,
+    decode: &Arc<dyn Worker>,
+    stream: bool,
+    kv_wait: Duration,
+) -> Result<TokenHandle, EngineError> {
+    let info = fetch_vllm_prefill_info(
+        std::slice::from_ref(prefill),
+        &reqwest::Client::new(),
+        PrefillTransport::Grpc,
+    )
+    .await
+    .unwrap();
+    let adapter = VllmAdapter::new(Arc::new(info));
+    let settings = super::PairSettings {
+        kv_wait: Some(kv_wait),
+        abort_released_prefill: false,
+    };
+    super::dispatch_vllm_mooncake_with(&adapter, prefill, decode, &payload(stream), None, settings)
+        .await
+}
+
+/// A streamed decode that has not answered within the KV wait limit after
+/// its prefill finished is aborted, and the request fails.
+#[tokio::test]
+async fn kv_wait_limit_aborts_a_streamed_decode_that_never_answers() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Hang).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+
+    let dispatched = dispatch_with_kv_wait(&pw, &dw, true, Duration::from_millis(100));
+    match tokio::time::timeout(Duration::from_secs(5), dispatched)
+        .await
+        .expect("the KV wait limit never fired")
+    {
+        Err(EngineError::DecodeError(m)) => assert!(m.contains("did not answer within"), "{m}"),
+        Err(other) => panic!("expected the KV wait error, got {other:?}"),
+        Ok(_) => panic!("decode never answers"),
+    }
+    assert!(d.aborted("req-1").await, "decode must be aborted");
+}
+
+/// A non-streamed decode answers only with its whole reply, so a reply
+/// that takes longer than the KV wait limit is not cut.
+#[tokio::test]
+async fn kv_wait_limit_does_not_cut_a_long_non_streamed_decode() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Decode {
+        tokens: vec![5, 6],
+        delay_ms: 400,
+        then_hang: false,
+    })
+    .await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+
+    let handle = dispatch_with_kv_wait(&pw, &dw, false, Duration::from_millis(100))
+        .await
+        .expect("a long non-streamed decode must not be cut by the KV wait limit");
+    let items = collect(handle).await;
+    assert!(
+        matches!(items.as_slice(), [Ok(TokenChunk::Complete { token_ids, .. })] if token_ids == &vec![5, 6]),
+        "{items:?}"
+    );
+    assert_eq!(d.abort_count(), 0);
+}
+
 /// `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` takes whole seconds; anything else
 /// leaves the limit off (with a warning).
 #[test]
@@ -759,6 +837,8 @@ fn kv_wait_timeout_takes_whole_seconds() {
     }
 }
 
+/// Ranks 0..3 behind one gRPC endpoint cannot be pinned (servicer 0.5.5
+/// ignores data_parallel_rank): refused at startup. HTTP pins them.
 #[tokio::test]
 async fn multi_rank_prefill_behind_one_grpc_endpoint_is_refused() {
     let p = spawn_mock(Behavior::Hang).await;

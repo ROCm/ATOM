@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 //! vLLM Mooncake P/D over gRPC: both legs sent at once, as the HTTP path's
 //! `dispatch_vllm_mooncake_internal` sends them.
 //!
@@ -30,9 +33,11 @@
 //!     burst of such aborts parks all of them, and every later pull from that
 //!     prefill waits behind them. `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL=1`
 //!     aborts instead.
-//! - `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default): a decode that has
-//!   not answered that long after its prefill finished is aborted and the
-//!   request fails, rather than waiting for KV indefinitely.
+//! - `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default): a streamed decode
+//!   that has not answered that long after its prefill finished is aborted and
+//!   the request fails, rather than waiting for KV indefinitely. A non-streamed
+//!   decode answers only with its whole reply, so the limit does not apply to
+//!   it (it would cut a long generation, not a stalled KV transfer).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -365,6 +370,24 @@ fn transport_note(status: &tonic::Status) -> &'static str {
     }
 }
 
+/// How a pair is sent, from the router's environment (see the module docs).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PairSettings {
+    /// `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS`.
+    pub kv_wait: Option<Duration>,
+    /// `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL`.
+    pub abort_released_prefill: bool,
+}
+
+impl PairSettings {
+    fn from_env() -> Self {
+        Self {
+            kv_wait: kv_wait_timeout(),
+            abort_released_prefill: abort_released_prefill(),
+        }
+    }
+}
+
 /// Send a vLLM Mooncake P/D pair (see the module docs).
 pub(crate) async fn dispatch_vllm_mooncake(
     adapter: &VllmAdapter,
@@ -372,6 +395,25 @@ pub(crate) async fn dispatch_vllm_mooncake(
     decode: &Arc<dyn Worker>,
     payload: &GenerationPayload,
     prefill_load: Option<WorkerLoadGuard>,
+) -> Result<TokenHandle, EngineError> {
+    dispatch_vllm_mooncake_with(
+        adapter,
+        prefill,
+        decode,
+        payload,
+        prefill_load,
+        PairSettings::from_env(),
+    )
+    .await
+}
+
+pub(crate) async fn dispatch_vllm_mooncake_with(
+    adapter: &VllmAdapter,
+    prefill: &Arc<dyn Worker>,
+    decode: &Arc<dyn Worker>,
+    payload: &GenerationPayload,
+    prefill_load: Option<WorkerLoadGuard>,
+    settings: PairSettings,
 ) -> Result<TokenHandle, EngineError> {
     let ctx = adapter
         .prepare_pair(prefill.as_ref(), decode.as_ref())
@@ -407,7 +449,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
         prefill.url().to_string(),
         prefill_load,
         payload.request_id.clone(),
-        abort_released_prefill(),
+        settings.abort_released_prefill,
     );
     let mut decode_call = VllmCall::new(decode_client, decode_req);
     // Armed once prefill finished, when a KV wait timeout is set.
@@ -436,7 +478,10 @@ pub(crate) async fn dispatch_vllm_mooncake(
             {
                 match outcome {
                     Ok(()) => {
-                        if let Some(timeout) = kv_wait_timeout() {
+                        // Only a streamed decode answers (sends its headers)
+                        // once its KV is in: a non-streamed one answers with
+                        // its whole reply, so the limit would cut generation.
+                        if let Some(timeout) = settings.kv_wait.filter(|_| payload.stream) {
                             kv_wait.as_mut().reset(tokio::time::Instant::now() + timeout);
                             kv_wait_armed = true;
                         }
@@ -461,7 +506,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
                 return Err(EngineError::DecodeError(format!(
                     "decode {} did not answer within {:?} after its prefill finished (KV transfer {})",
                     decode.url(),
-                    kv_wait_timeout().unwrap_or_default(),
+                    settings.kv_wait.unwrap_or_default(),
                     pair.transfer_id
                 )));
             }

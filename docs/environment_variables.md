@@ -845,7 +845,7 @@ Read by the atomesh router (`atom/mesh`, `routers/grpc/engine/vllm_engine.rs` an
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | **ATOMESH_VLLM_GRPC_CONNECTIONS** | int | 4 | HTTP/2 connections the router opens to each vLLM gRPC worker; calls go to them in turn, so a connection that goes away fails only its share of the calls in flight. 1..=64; other values warn and use 4. |
-| **ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS** | int | 0 (off) | When set, a pair whose decode has not answered this many seconds after its prefill finished is aborted on decode and fails, instead of waiting for KV indefinitely. Whole seconds only: any other value (`10s`, `1.5`) warns and leaves the limit off. |
+| **ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS** | int | 0 (off) | When set, a streamed request whose decode has not answered this many seconds after its prefill finished is aborted on decode and fails, instead of waiting for KV indefinitely. A non-streamed decode answers only with its whole reply, so the limit does not apply to it (it would cut a long generation, not a stalled KV transfer). Whole seconds only: any other value (`10s`, `1.5`) warns and leaves the limit off. |
 | **ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL** | bool | 0 | `1` aborts a prefill leg the pair no longer needs (decode failed, or the client went away). By default such a prefill finishes its one token: aborting one whose KV decode is already pulling leaves a vLLM Mooncake producer's pull waiting until `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`. |
 
 ## Mooncake PD MLA landing

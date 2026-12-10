@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 //! vLLM engine gRPC client (`vllm serve --grpc`, smg-grpc-servicer), over the
 //! protocol generated from `proto/smg/vllm_engine.proto` (smg-grpc-client
 //! 1.17.0's; see `build.rs`). The generated types are the ones

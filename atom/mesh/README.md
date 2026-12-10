@@ -423,8 +423,9 @@ Workers are `vllm serve --grpc` with
   stream and 512 MiB connection windows, which size h2's small-DATA-frame
   budget), and each vLLM worker gets `ATOMESH_VLLM_GRPC_CONNECTIONS` (default
   4) connections, used in turn.
-- `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default) fails a pair whose
-  decode has not answered that long after its prefill finished.
+- `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default) fails a streamed
+  pair whose decode has not answered that long after its prefill finished; a
+  non-streamed decode answers only with its whole reply, so it is not limited.
 - The environment variables are in `docs/environment_variables.md`.
 - Each prefill DP rank must be its own server (external load balancing): a
   servicer up to 0.5.5 ignores `data_parallel_rank`, so a prefill whose `/query`
