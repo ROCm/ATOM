@@ -120,16 +120,32 @@ def fused_sparse_attn_v41_paged_2src(
     positions,
     out=None,
     out_scale=None,
-    tail_plan=None,
+    plan_context=None,
 ):
     """Raw BF16 Q to inverse-rotated MXFP8 output."""
     dim = query.shape[-1]
+    pool = _split(pool, dim)
+    kv = _split(kv, dim)
+    tail_plan = None
+    if plan_context is not None:
+        step, ratio = plan_context
+        tail_plan = decode_tail_plan(
+            step,
+            ratio,
+            query,
+            pool,
+            kv,
+            kv_indices_prefix,
+            kv_indptr_prefix,
+            kv_indices_extend,
+            kv_indptr_extend,
+        )
     output, output_scale, _ = fused_norm_rope_attn_rope_cast(
         query,
-        *_split(pool, dim),
+        *pool,
         kv_indices_prefix,
         kv_indptr_prefix,
-        *_split(kv, dim),
+        *kv,
         kv_indices_extend,
         kv_indptr_extend,
         attn_sink,

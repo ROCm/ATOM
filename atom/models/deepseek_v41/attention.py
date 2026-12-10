@@ -28,7 +28,6 @@ from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
     supports_a8w4_attention,
 )
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
-    decode_tail_plan,
     fused_attention_available,
     fused_sparse_attn_v41_paged_2src,
     sparse_attn_v41_paged_2src,
@@ -816,17 +815,7 @@ class Attention(nn.Module):
                 # ring: the second source, beside the selection in the pool.
                 ring = cache.ring_view(self.spec.layer_id)
                 if fused and queries is None and self.heads == 64:
-                    kwargs["tail_plan"] = decode_tail_plan(
-                        step,
-                        self.spec.ratio,
-                        flat_query,
-                        pool,
-                        ring,
-                        prefix,
-                        prefix_indptr,
-                        second,
-                        second_indptr,
-                    )
+                    kwargs["plan_context"] = (step, self.spec.ratio)
                 output = attend(
                     attending,
                     pool,

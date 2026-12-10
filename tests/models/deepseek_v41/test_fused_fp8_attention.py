@@ -689,7 +689,7 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("tokens", [264, 288])
+@pytest.mark.parametrize("tokens", [264, 288, 528])
 def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch, tokens):
     from atom.model_ops.attentions.deepseek_v41 import fp8_attention
 
