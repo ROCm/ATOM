@@ -130,6 +130,25 @@ def test_inverse_rope_strided_tables(ropes, monkeypatch, strided_sin):
     assert torch.equal(out, ref)
 
 
+@pytest.mark.parametrize("rotary_dim", [0, 48])
+def test_inverse_rope_partial_tail(rotary_dim, monkeypatch):
+    monkeypatch.setenv("ATOM_FORCE_ATTN_TRITON", "1")
+    args = _inputs(6, 640, 6, seed=1)
+    positions = torch.arange(6, device="cuda")
+    cos = torch.zeros(6, rotary_dim // 2, device="cuda", dtype=torch.bfloat16)
+    sin = torch.ones_like(cos)
+    ref = paged_2src.sparse_attn_v4_paged_2src(*args)
+    if rotary_dim:
+        pairs = ref[..., -rotary_dim:].unflatten(-1, (-1, 2))
+        ref[..., -rotary_dim:] = torch.stack(
+            (pairs[..., 1], -pairs[..., 0]), dim=-1
+        ).flatten(-2)
+    out = paged_2src.sparse_attn_v4_paged_2src(
+        *args, rope_cos=cos, rope_sin=sin, rope_positions=positions
+    )
+    assert torch.equal(out, ref)
+
+
 def test_split_steps_take_one_launch_fewer(ropes, monkeypatch):
     """Where the step splits, the fused call launches no inverse-RoPE kernel."""
     from torch.profiler import ProfilerActivity, profile

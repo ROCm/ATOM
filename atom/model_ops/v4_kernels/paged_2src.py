@@ -1004,7 +1004,13 @@ def sparse_attn_v4_paged_2src(
     if out is not None and not out.is_contiguous():
         raise ValueError("prefill output must be contiguous")
     inverse_rope = None
+    if (rope_sin is None) != (rope_cos is None) or (rope_positions is None) != (
+        rope_cos is None
+    ):
+        raise ValueError("supply rope_cos, rope_sin and rope_positions together")
     if rope_cos is not None:
+        if rope_cos.ndim != 2 or 2 * rope_cos.shape[-1] > q.shape[-1]:
+            raise ValueError("RoPE tables must be 2D and fit the head dimension")
         if rope_sin.shape != rope_cos.shape:
             raise ValueError("rope_sin and rope_cos must have the same shape")
         if rope_sin.stride() != rope_cos.stride():

@@ -30,7 +30,7 @@ def _inverse_rope_gptj_kernel(
     S,
     BLOCK_S: tl.constexpr,
     BLOCK_RD: tl.constexpr,
-    BLOCK_RD_HALF: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
 ):
     # int64 to avoid 32-bit overflow in x_offs (s_offs * stride_x_s).
     pid_h = tl.program_id(0).to(tl.int64)
@@ -46,7 +46,7 @@ def _inverse_rope_gptj_kernel(
     # each used for a pair of adjacent elements → index = d_offs // 2
     d_cos_offs = d_offs // 2
     cos_offs = pos[:, None] * stride_cos_s + d_cos_offs[None, :] * stride_cos_d
-    cos_mask = s_mask[:, None] & (d_cos_offs < BLOCK_RD_HALF)[None, :]
+    cos_mask = s_mask[:, None] & (d_cos_offs < ROTARY_DIM // 2)[None, :]
     # FP32 math whatever the table / activation dtype, as the complex multiply
     # this kernel replaced
     cos = tl.load(cos_ptr + cos_offs, mask=cos_mask).to(tl.float32)
@@ -55,7 +55,7 @@ def _inverse_rope_gptj_kernel(
     x_offs = (
         s_offs[:, None] * stride_x_s + pid_h * stride_x_h + d_offs[None, :] * stride_x_d
     )
-    x_mask = s_mask[:, None] & (d_offs < BLOCK_RD)[None, :]
+    x_mask = s_mask[:, None] & (d_offs < ROTARY_DIM)[None, :]
     x = tl.load(x_ptr + x_offs, mask=x_mask).to(tl.float32)
 
     # GPT-J inverse: swap pairs and negate evens of (x * sin), then add x * cos.
@@ -66,7 +66,7 @@ def _inverse_rope_gptj_kernel(
     x_sin = x * sin
     even_mask = (d_offs % 2 == 0)[None, :]
     x_negated = tl.where(even_mask, -x_sin, x_sin)
-    x_negated = tl.reshape(x_negated, (BLOCK_S, BLOCK_RD_HALF, 2))
+    x_negated = tl.reshape(x_negated, (BLOCK_S, BLOCK_RD // 2, 2))
     x_negated = tl.flip(x_negated, 2)
     x_rotated = tl.reshape(x_negated, (BLOCK_S, BLOCK_RD))
 
@@ -100,6 +100,10 @@ def inverse_rope_inplace(
         positions: ``[num_tokens]`` int — per-token position ids.
         rope_dim: width of the trailing rope slice of ``head_dim``.
     """
+    if rope_dim < 0 or rope_dim > x.shape[-1] or rope_dim % 2:
+        raise ValueError("rope_dim must be even and fit the head dimension")
+    if rope_dim == 0 or x.numel() == 0:
+        return
     rope = x[..., -rope_dim:]
     S, H, rd = rope.shape
     BLOCK_RD = triton.next_power_of_2(rd)
@@ -118,6 +122,6 @@ def inverse_rope_inplace(
         S,
         BLOCK_S=BLOCK_S,
         BLOCK_RD=BLOCK_RD,
-        BLOCK_RD_HALF=BLOCK_RD // 2,
+        ROTARY_DIM=rd,
         num_warps=4,
     )
