@@ -25,8 +25,10 @@ For the in-process path, the public configuration remains
 layouts: `m3` for MiniMax-M3 PAGE regions
 (including its NSA index cache), `kimi_k3` when the text config has
 `model_type == "kimi_linear"` (dense paged MLA KV plus a KDA per-request state
-tier), `qwen` for GDN hybrids (`qwen3_next`, `qwen3_5_*`; a subclass of the
-K3 tier over an MHA page image), `hybrid` when `hf_config.compress_ratios` is
+tier), `qwen` for GDN hybrids (`qwen3_next`, `qwen3_5_*`, `qwen4_exp`; a
+subclass of the K3 tier over a PAGE image in the MHA pool, or in the QSA arena
+for Qwen3.8, whose image also carries the PLE windows), `hybrid` when
+`hf_config.compress_ratios` is
 present (DSV4 PAGE+SLOT), and `dense` otherwise.
 `kv_transfer_config.offload_layout` can override compatible choices without
 giving scheduler and worker different connector names. MiniMax-M3 cannot be
@@ -101,7 +103,7 @@ Four rules carry the module:
 | `hybrid/dsv4/codec.py` | `DSV4PageSlotCodec`, `DSV4CheckpointCodec`, and `DSV4CheckpointStore`: unified GPU layout plans plus AOS1 framing/storage. |
 | `hybrid/dsv4/triton_page_slot.py` | Raw-`uint8` PAGE/SLOT gather/scatter kernels; PAGE is forward-indexed and SLOT is reverse-indexed. |
 | `hybrid/kimi_k3/connector.py` | Kimi-K3 worker and scheduler: the dense paged-KV path plus one extra leg for the KDA per-request state tier. |
-| `hybrid/qwen/connector.py` | Qwen GDN worker and scheduler. Subclasses the K3 tier; the pages come from the MHA pool. |
+| `hybrid/qwen/connector.py` | Qwen GDN worker and scheduler. Subclasses the K3 tier; the pages come from the MHA pool or Qwen3.8's QSA arena. |
 | `hybrid/kimi_k3/staging.py` | Single-entry bounded GPU staging buffer, D2H/H2D copy stream, and producer event for one flat state entry per transfer. |
 | `hybrid/kimi_k3/state_object.py` | One state checkpoint as a single opaque object keyed by ATOM's own hash, bypassing LMCache's `ChunkedTokenDatabase` (state bytes are not token-sliceable). |
 | `hybrid/kimi_k3/state_tier.py` | Worker-side store/load driver for the state tier on its own executor; reports store/finished/failed hash sets for the engine-side `StateOffloadIndex` to apply. |
@@ -122,11 +124,13 @@ Four rules carry the module:
 | `mp/native_state_{layout,scheduler,worker}.py` | The PAGE-backed native-state layout and `stores_state_images`, scheduler leases, and the worker's restore into an Active SLOT. Its registration and block-id validation are `mp/worker.py`'s (shared with the plugin), and `require_native_state_server` is `mp/deployment.py`'s. |
 | `kv_store/client.py` | The store client protocol every KV-store backend implements (register/unregister/exists/put/get/close/stats), and `CallRefused`. |
 | `kv_store/keys.py` | Layout namespace (with each backend's own prefix), the prompt's 16-byte chunk hash chain, and object key spelling. |
-| `kv_store/layouts.py` | The layouts a KV store moves (dense, M3 PAGE, V4.1 replay PAGE) and the codec for each; a backend names the subset it moves. |
+| `kv_store/layouts.py` | The layouts a KV store moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV beside its state images) and the codec for each; a backend names the subset it moves. |
 | `kv_store/pool.py` | `TransferSlotPool`: the registered save/load slots in HBM, with quarantine. |
+| `kv_store/save_pipeline.py` | Opt-in save pipeline (`ATOM_STORE_SAVE_BATCH_CHUNKS`, default 0): one sender thread per worker makes a save's lookups and puts, so the save thread packs the next batch while the previous one is put. |
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
-| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included) and the startup refusals (layouts other than dense, M3 PAGE, and V4.1 PAGE, DCP > 1, odd chunks). |
-| `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE). |
+| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
+| `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
+| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
 | `mooncake_store/keys.py` | The `atomkv1-` namespace prefix, Mooncake groups, and the taint marker key. |
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
@@ -149,6 +153,16 @@ admission that would load an image not confirmed within `tier_verified_for_s`
 `OFFLOAD_LOOKUP_DEFER_S`, for that verdict. Touches that only confirmed presence
 (the image is held by another backend only, or the touch raised) are counted in
 the connector statistic `state_touches_unrefreshed`.
+
+That paragraph is the LMCache tier's. On the Mooncake Store
+(`mooncake_store/state_tier.py`) a step's touches are one `exists` on a thread of
+their own, which neither reorders the Store's eviction nor blocks the step; its
+verdict arrives at a later `get_finished`, and a confirmed image is trusted for
+the fixed floor `_TIER_VERIFIED_MIN_S`. A state store or load stops at the window
+its KV saves stop at, counted from the scheduler's stamp (`state_dispatched_at`):
+past it the engine may have handed the store's units, or an aborted request's
+load slot, to another request. A joint park waits the Store's
+`save_abandon_timeout_s`, past every load's deadline.
 
 ## LMCache Multiprocess (`lmcache_mp`)
 
@@ -313,6 +327,19 @@ layout of its own and keeps the namespace that gave it, so native ATOM's V4.1
 tiers stay reachable across the change. The vLLM plugin, which had no V4.1
 tiers before, also hashes V4.1's `sliding_window` and `candidate_block_size`.
 
+A load-only tier (`kv_role: kv_consumer`) can stop being asked once what it
+holds is back in HBM, for example a recorded benchmark warmup after it was
+replayed: `POST /offload/lookups` with `{"enabled": false}` makes every DP
+engine start no tier lookup for new requests, and `true` resumes them. An
+answer a request already holds still loads, and a load planned before the
+switch re-takes its pin with one synchronous lookup when it is dispatched. A
+lookup that no request has consumed yet, answered or still in flight, is
+released, so that request prefills its prompt and is not held back waiting
+for the tier. The call
+answers 409 with each engine's reply unless all of them applied it. A tier
+that saves refuses to switch off: without a lookup its saves would store
+every prompt from token 0.
+
 ### MP lifetime and representation
 
 Engine group `0` contains ordinary PAGE views, where block ID `0` is valid
@@ -416,8 +443,11 @@ regions in `KVTransferTensors.block_regions`, with no SLOT state and a tensor
 view for every region. M3's regions include the NSA index cache and the draft
 KV. The `m3-page-regions` codec namespace keeps these objects separate from
 dense KV objects and from V4.1's `v41-replay-page-v1` objects. V4.1 stores PAGE
-regions only; its request state is rebuilt by replay. Other stateful layouts
-and DCP greater than 1 remain unsupported.
+regions only; its request state is rebuilt by replay. Kimi-K3 moves its dense
+KV with `DenseKVByteCodec` and its KDA state as checkpoint images through
+`StoreStateCodec` (`mooncake_store/state_tier.py`), one object per (PP stage,
+TP rank) and prefix hash. Other stateful layouts and DCP greater than 1 remain
+unsupported.
 
 ### Data path
 
@@ -448,6 +478,11 @@ reverse).
   quarantined (below) leaves the rest working. A save packs a window (highest chunks
   first, like the dense tail-to-head order), then puts it; a load gets a
   window (lowest first), then unpacks it.
+  With `ATOM_STORE_SAVE_BATCH_CHUNKS` set (1-64), a sender thread puts each
+  batch while the save packs the next. A non-integer or a value outside
+  0-64 raises at connector init, and so, with the flag at 1-64, does
+  `OFFLOAD_COPY_WORKERS` > 1: the sender's one preparing flag serves a
+  single save thread.
 
 ### Keys and lookup
 
@@ -523,7 +558,27 @@ reverse).
   their leases right before the get. The load goes ahead whatever that
   answers -- the engine parked the request when it admitted it, and only the
   load's report wakes it -- so a prefix evicted meanwhile fails the get like
-  any other miss. Workers have nothing to unpin. A miss at get time fails the
+  any other miss. With `ATOM_STORE_ASYNC_RENEW=1` (opt-in, default off) the
+  renewal runs on the renewal executor instead of blocking the scheduler
+  (which otherwise waits up to 1 s) and the load stays parked, retried each
+  step, until the renewal finishes or 1 s after its submission (a renewal
+  queued behind others in a burst can time out before it ran): a load
+  whose renewal has not finished goes out one or more steps later than with
+  the synchronous renewal, while a fresh hit (no renewal needed), a rejected
+  submission or a new submission while an earlier renewal is still stuck
+  dispatches in the same step; a renewal already queued behind a hung RPC
+  stays parked until its own 1 s timeout. A finished renewal -- judged by
+  completion, not by how late the scheduler polls -- a timeout (1 s), an
+  executor error, a cancelled renewal, a rejected submission or a renewal
+  still stuck from an earlier load then dispatch the get exactly as above. Polls while parked
+  (not steps: the idle drain polls every 1 ms) and each fallback reason are
+  counted (`renew_parked`, `renew_fallback_<reason>` in `[OFFLOAD-PERF]`,
+  which needs `OFFLOAD_PROFILE=1`). Aborting before the dispatch releases the reservation
+  without a get and cancels a queued renewal; a running one cannot be
+  cancelled, so it is kept until it returns and later loads skip renewal
+  (`renew_fallback_renewal_busy`) meanwhile. After the dispatch the blocks
+  stay until the workers'
+  terminal report. Workers have nothing to unpin. A miss at get time fails the
   load and the request recomputes, once.
 - After a load succeeds, the scheduler publishes the loaded prefix into the HBM
   prefix index (`offload_load_start_tokens`), so a later turn finds it in HBM
@@ -539,6 +594,12 @@ reverse).
   stage reports the same per-chunk set (a stage that stopped early would
   otherwise leave those groups short of their all-stage quorum for good). An
   exception from the GPU copy claims neither; `_guard` reports the failure.
+  With `ATOM_STORE_SAVE_BATCH_CHUNKS` on, the save instead waits for its
+  queued puts, then, if a fresh device fence succeeds, claims the source
+  quiescent and reports source-safe every chunk below the lowest one read
+  (on the staged path that can repeat a group already reported before a
+  later one raised; the aggregators drop repeats); if the fence fails, it
+  reports the failure without either claim.
 - Every load ends in exactly one done or failed, all-or-nothing: any key whose
   result is not exactly the chunk's size (missing, unready, lease expired, an
   object of another size) fails the whole load.
@@ -629,6 +690,16 @@ reverse).
   otherwise re-pack the request's unsaved range on every PP stage every step.
   A failed save the base retires instead (its request finished, or its ID was
   reused) has nothing to pace and pauses nothing.
+- The base retries one request's failed save at most
+  `OFFLOAD_MAX_FAILED_SAVE_RETRIES` times (3) since its last stored save, and
+  never once that save has made no progress (a new range dispatched, or a save
+  stored) for `save_abandon_timeout_s`. Past either it drops the save with a
+  warning, so the request's blocks and state slot are freed; its prefix is
+  then missing from the Store and a later hit on it recomputes. Without the
+  bound a client whose puts all fail kept every request it saved parked in
+  `deferred_free_blocks` until admission stalled: each retry restarts the
+  reclaim clock, as it must, since the workers count a save's source read
+  deadline from its dispatch.
 - At startup every worker sends one chunk of random bytes through the Store and
   compares it back: an unregistered pool, an unreachable owner or a misrouted
   NIC fails startup instead of turning every lookup into a miss.
@@ -658,7 +729,9 @@ settings. The same keys work in `kv_connector_extra_config` of
 
 `OFFLOAD_COPY_WORKERS`, `OFFLOAD_LOAD_WORKERS`, `OFFLOAD_MIN_LOAD_TOKENS`,
 `OFFLOAD_PROFILE` and the `OFFLOAD_GPU_STAGING_*` knobs apply as for the dense
-path.
+path, except that `ATOM_STORE_SAVE_BATCH_CHUNKS` 1-64 needs
+`OFFLOAD_COPY_WORKERS=1`. `ATOM_STORE_ASYNC_RENEW=1` (default off) moves the
+pre-load lease renewal off the scheduler thread; see the lease paragraph above.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).
@@ -718,7 +791,11 @@ this worker config.
   `put_chunks`; `windows`, the windows the save reached, each looked up once,
   and `segments`, the runs of missing chunks it packed and put, of which
   `in_place_segments` in place; `put_bytes`, the bytes of the chunks it
-  put, held chunks not included; `exists_ms`, `pack_ms`, `put_ms`)
+  put, held chunks not included; `exists_ms`, `pack_ms`, `put_ms`; with
+  `ATOM_STORE_SAVE_BATCH_CHUNKS` on, `segments` counts batches, `put_ms`
+  sums the native time of the save's puts, and `exists_ms` is the wait for
+  each lookup, which includes the time it queues behind this save's earlier
+  puts on the sender thread and building the next window's keys)
   and `[OFFLOAD-LOAD-PROF]` (`get_ms`, `unpack_ms`, `retrieve_ms`,
   `effective_gbps`) per operation, with `status=ok` or the failure that ended
   it, whose rate-limited warning names the first Mooncake result code.
@@ -739,9 +816,9 @@ this worker config.
 
 ### Not supported in phase 1
 
-- Layouts other than dense, MiniMax-M3/M3.1 PAGE, and V4.1's replay PAGEs
-  (DSV4 PAGE+SLOT, Kimi-K3 state tier) and DCP > 1 on the offload side: refused
-  at startup.
+- Layouts other than dense, MiniMax-M3/M3.1 PAGE, V4.1's replay PAGEs and
+  Kimi-K3 (DSV4 PAGE+SLOT, Qwen's state tier) and DCP > 1 on the offload side:
+  refused at startup.
 - Decode-side offload, and reading the Store from decode workers: decode DRAM
   joins as Store owners only.
 - A second offload connector beside it in one `multi`.
@@ -1625,6 +1702,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_COPY_WORKERS` | 1 | SAVE daemon threads. |
 | `OFFLOAD_LOAD_WORKERS` | 1 | LOAD daemon threads. One is enough until the CPU tier serves real traffic; past that, requests park inside `retrieve` and the scheduler admits fewer of them. Each thread costs one more `gpu_staging_buffer_bytes` per rank. |
 | `OFFLOAD_MAX_PENDING_SAVES` | `max(2, 2 × OFFLOAD_COPY_WORKERS)`, × `pipeline_parallel_size` on Kimi-K3's connector | Positive integer bound on total admitted worker saves (running + queued), acquired before SLOT snapshot or executor submission. |
+| `OFFLOAD_MAX_FAILED_SAVE_RETRIES` | 3 | Retries of one request's failed chunked save since its last stored save before the save is dropped and the request's blocks are released without it; 0 drops at the first failure. |
 | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |
 | `OFFLOAD_GPU_STAGING_MAX_BYTES` | — (48 MiB for `mooncake_store`) | Hard cap on staging bytes (clamps the chunk count). |
 | `OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER` | 0 | Free the staging buffer after each transfer (lower idle HBM, higher churn). |
@@ -1632,6 +1710,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_PUBLICATION_TIMEOUT_S` | 5.0 | Finite, nonnegative maximum wait after PAGE or AOS1 submission for session visibility. `0` performs exactly one immediate probe. |
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
+| `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per

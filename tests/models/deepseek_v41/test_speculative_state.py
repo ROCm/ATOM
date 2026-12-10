@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Every accepted prefix must recover history, window rows and compressor state."""
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
 
-pytest.importorskip("aiter", reason="the paged cache reaches AITER")
+require_gpu_stack("aiter", reason="the paged cache reaches AITER")
 
 from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
 from atom.model_ops.attentions.deepseek_v41.checkpoints import StateCopies

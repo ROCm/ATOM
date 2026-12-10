@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A sparse capture's layout defines every selected key its warmup MLA reads."""
 
 from types import SimpleNamespace
@@ -6,14 +8,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-try:
-    import aiter  # noqa: F401
+require_gpu_stack(reason="aiter MLA backend unavailable")
 
-    from atom.model_ops.attentions import backends
-    from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
-except (ImportError, RuntimeError) as exc:
-    pytest.skip(f"aiter MLA backend unavailable: {exc}", allow_module_level=True)
+from atom.model_ops.attentions import backends
+from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
 
 
 @pytest.mark.parametrize("q", [1, 4])

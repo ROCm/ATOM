@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The W4A8 GEMV engine on gfx950: MXFP4 weights x MXFP8 activations, rows as the MFMA N.
 
 One ``v_mfma_scale_f32_16x16x128_f8f6f4`` multiplies a **unit**: 16 weight rows
@@ -44,7 +45,7 @@ from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
 from atom.models.qwen38.mono.kernels.device import buffer_ops as bo
-from atom.models.qwen38.mono.kernels.device.ops import CM_NT, fp8_pack4, xred
+from atom.models.qwen38.mono.kernels.device.ops import CM_NT, fp8_pack4, lane_amax
 
 # the f8f6f4 formats, the E4M3 range and codes
 from atom.mono.device.mx import (
@@ -208,11 +209,7 @@ def group_amax(vals, lanes):
     m = fx.max(
         fx.max(abs_f(vals[0]), abs_f(vals[1])), fx.max(abs_f(vals[2]), abs_f(vals[3]))
     )
-    off = 1
-    while off < lanes:
-        m = xred(m, off, fx.max)
-        off *= 2
-    return m
+    return lane_amax(m, lanes)
 
 
 def abs_f(v):

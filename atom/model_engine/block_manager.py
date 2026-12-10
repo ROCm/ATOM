@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from itertools import islice
 from math import inf, isinf
 from time import monotonic
+from typing import Any
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -22,12 +23,13 @@ from atom.distributed.kv_events import (
     KVCacheEvent,
 )
 from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
-from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
     checkpoint_copy_ops_per_batch,
 )
+from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefix_hash import (
     block_hash,
     chained_block_hashes,
@@ -45,6 +47,7 @@ from atom.model_engine.state_runtime import (
     StateTransfer,
     midstep_target_ok,
     snap_midstep_position,
+    snapped_checkpoint_interval,
 )
 from atom.utils import envs
 
@@ -53,7 +56,7 @@ logger = logging.getLogger("atom")
 
 def _make_block_stored(
     hashes: list[int],
-    tokens: list[int],
+    tokens: list[int] | array.array,
     parent: int | None,
     block_size: int,
     medium: str = MEDIUM_GPU,
@@ -77,13 +80,8 @@ def _make_block_stored(
     matched by tokens. It borrows the shape of vLLM's `(mm_identifier, offset)`
     pair, but not its meaning (vLLM's offset is the media's position).
     """
-    # A list, not the `array("i")` the publish paths carry: the event is
-    # msgpack-encoded and msgspec has no encoding for an array. The publisher
-    # counts encode failures rather than raising, so an array here takes the
-    # event stream down without stopping anything.
-    assert isinstance(
-        tokens, list
-    ), f"BlockStored.token_ids must be a list, got {type(tokens).__name__}"
+    # `tokens` is a list or an `array("i")`: the publisher's encoder
+    # (`kv_events.event_encoder`) writes either as the same msgpack array.
     extra_keys = None
     if cache_seed != -1:
         extra_keys = [((format(cache_seed & (2**64 - 1), "016x"), 0),)] * len(hashes)
@@ -126,6 +124,9 @@ class JointBoundaryDecision:
     the other fields are unset. `state_from_hbm` tells the commit which tier the
     STATE leg came from (HBM image vs. an image-sized H2D), decided here because
     it is a read of the same cache state the boundary was computed against.
+    A non-zero `state_floor` means there is no image at all: the forward from
+    the boundary rebuilds the state, whole by the prompt's end and for a resume
+    from `state_floor` on (`OffloadJointRecord.state_floor`).
     """
 
     boundary_tokens: int = 0
@@ -133,7 +134,12 @@ class JointBoundaryDecision:
     kv_tokens: int = 0
     claim_tokens: int = 0
     state_from_hbm: bool = False
+    state_floor: int = 0
     skip_reason: str | None = None
+
+    @property
+    def rebuilds_state(self) -> bool:
+        return self.state_floor > 0
 
 
 @dataclass
@@ -231,8 +237,11 @@ class BlockManager:
         config: Config,
         *,
         state_runtime: StateRuntime = DEFAULT_STATE_RUNTIME,
+        kv_connector: Any = None,
     ):
         self._min_load_tokens = config.offload_min_load_tokens
+        # Asked whether a P/D receive brings a request's state whole.
+        self._kv_connector = kv_connector
         block_size = config.kv_cache_block_size
         num_blocks = config.num_kvcache_blocks
         assert num_blocks > 0
@@ -254,8 +263,12 @@ class BlockManager:
         # round writes. Set by the scheduler, which knows whether this engine
         # drafts; admission charges for it and `may_append` allocates it.
         self.draft_lookahead = 0
+        # Admission protects the mixed tick's decodes. The scheduler updates
+        # this after P/D promotion and clears it before selecting decodes.
+        self.reserved_decode_blocks = 0
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
+        self.state_rebuild: StateRebuild | None = config.state_rebuild
         self.enable_prefix_caching = config.enable_prefix_caching
         # Each seq's prompt-block hash chain, as `(cache_seed, chain)`
         # (`_prompt_hashes`). Content hashes only: pool hits and resource fit
@@ -292,13 +305,20 @@ class BlockManager:
         # The compressed KV blocks. Same class the sliding window uses for its
         # own index space — hash eviction has to happen at the same moment in
         # both or a prefix hit could be honoured by one pool and not the other.
-        self.kv = BlockPool(
+        self.kv: KVBlockPool = make_block_pool(
+            config,
             num_blocks,
             on_evict=self._record_evicted,
             cache_policy=envs.ATOM_PREFIX_CACHE_POLICY,
             protected_ratio=envs.ATOM_PREFIX_CACHE_PROTECTED_RATIO,
             on_remap=self._note_index_change,
             reserve_null_block=state_runtime.checkpoint_spec is not None,
+            kv_connector=kv_connector,
+        )
+        # Sequences whose prompt chain a content-sharing pool was already asked
+        # for (`_fetch_shared_prefix`), by the seed it was asked under.
+        self._shared_prefix_asked: WeakKeyDictionary[Sequence, int] = (
+            WeakKeyDictionary()
         )
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
@@ -313,10 +333,30 @@ class BlockManager:
         # `state_slots_per_req` is what a live request asks for.
         pool_entries: dict = getattr(config, "pool_entries", None) or {}
         pool_per_req: dict = getattr(config, "pool_entries_per_req", None) or {}
-        # Total capacity, kept so callers can tell "all slots busy" (transient)
-        # from "no slots were ever created" (permanent).
+        # Slots live requests can take (transfer slots are carved off below), kept
+        # so callers can tell "all slots busy" from "no slots were ever created".
         self.num_state_slots = int(pool_entries.get(STATE_SLOT_CLASS, 0))
         self.state_slots_per_req = int(pool_per_req.get(STATE_SLOT_CLASS, 1)) or 1
+        # A P/D producer's transfer slots, sized by the runner past the live ones:
+        # the top of the pool, where a finished request's state waits for its push.
+        self.num_state_transfer_slots = config.state_transfer_slots
+        if self.num_state_transfer_slots:
+            self.num_state_slots -= self.num_state_transfer_slots
+            logger.info(
+                "State pool: %d slots for live requests, %d P/D transfer slots",
+                self.num_state_slots,
+                self.num_state_transfer_slots,
+            )
+        self._free_transfer_slots: deque[int] = deque(
+            range(
+                self.num_state_slots,
+                self.num_state_slots + self.num_state_transfer_slots,
+            )
+        )
+        # Finished requests moved to a transfer slot, and those that kept
+        # their live slot because every transfer slot was taken.
+        self.transfer_slot_moves = 0
+        self.transfer_slots_full = 0
         # Tokens between rungs of the checkpoint ladder, shared by every
         # Pool.STATE class (--state-checkpoint-interval-tokens).
         #
@@ -364,7 +404,7 @@ class BlockManager:
         from atom.model_engine.state_offload import (
             state_tier_capability,
             state_tier_chunk_tokens,
-            state_tier_cpu_entries,
+            state_tier_index_cap,
             state_tier_verified_for_s,
         )
 
@@ -414,6 +454,9 @@ class BlockManager:
         self._state_checkpoint_cache: StateCheckpointCache = (
             self.paged_state_checkpoints or self.state
         )
+        if self.num_state_transfer_slots:
+            # `deallocate` then hands a transfer slot back to its own list.
+            self.state.release_many = self._release_live_or_transfer_slots
         # Where a readable backend can snapshot inside a forward; see
         # `midstep_target_ok`. Zero for a backend that cannot.
         self.midstep_grid = state_runtime.transfer.midstep_grid
@@ -444,9 +487,9 @@ class BlockManager:
             and self.state_checkpoint_interval_tokens > 0
             and self.state_checkpoint_interval_tokens % self.hash_block_size
         ):
-            snapped = (
-                self.state_checkpoint_interval_tokens // self.hash_block_size
-            ) * self.hash_block_size
+            snapped = snapped_checkpoint_interval(
+                self.state_checkpoint_interval_tokens, self.hash_block_size
+            )
             logger.warning(
                 f"--state-checkpoint-interval-tokens="
                 f"{self.state_checkpoint_interval_tokens} is not a multiple of "
@@ -481,6 +524,10 @@ class BlockManager:
         # (`kimi_k3.state_tier`, `_JointPark`, `_state_tier`). The exported funnel
         # key and the log label keep the short `state_tier` string.
         self.state_tier_boundaries = 0
+        # Joint boundaries with no image behind them: the forward rebuilds the
+        # state (`JointBoundaryDecision.rebuilds_state`). Counted in
+        # `joint_boundaries`, in neither of the two above.
+        self.state_rebuilt_boundaries = 0
         # Admissions whose gated boundary neither tier could produce by the time
         # `allocate` ran. Non-zero is expected under pressure (the CPU index is
         # optimistic, and an HBM checkpoint can be unindexed inside the same
@@ -541,11 +588,7 @@ class BlockManager:
                 # Not `slot_bytes`: under MTP a slot holds more than an image
                 # (DSpark3: 42.45 vs 29.51 MiB), and dividing by it would cap
                 # this index a third below the codec, hiding images it holds.
-                max_cpu_entries=(
-                    state_tier_cpu_entries(checkpoint_spec, config)
-                    if checkpoint_spec is not None
-                    else None
-                ),
+                max_cpu_entries=state_tier_index_cap(checkpoint_spec, config),
                 verified_for_s=state_tier_verified_for_s(config),
             )
             # Attached rather than passed at construction: the coordinator is
@@ -585,6 +628,19 @@ class BlockManager:
     def complete_previous_state_batch(self) -> None:
         """Complete state reads and copies issued by the previous batch."""
         self.state.release_pins()
+        self.complete_previous_checkpoint_batch()
+
+    def complete_previous_checkpoint_batch(self) -> None:
+        """Complete the PAGE checkpoint copies and restores the previous batch
+        issued: stores turn READY (and are nominated for the CPU tier), restore
+        pins and scratch slots go back.
+
+        Idempotent, and safe with no pass in between: every op it completes
+        was begun by `take_checkpoint_ops` for a batch that has since been
+        issued. An idle DP pass, which builds no batch, calls this alone.
+        Not `state.release_pins`: that is a per-pass clock (a pin for the next
+        batch survives exactly one call), so only a scheduling pass may tick it.
+        """
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.complete_previous_batch()
 
@@ -598,6 +654,7 @@ class BlockManager:
             relocations=relocations,
             checkpoint_stores=stores,
             checkpoint_restores=restores,
+            block_copies=self.kv.take_block_copies(),
         )
 
     def state_checkpoint_fates(self) -> dict[str, int]:
@@ -643,7 +700,17 @@ class BlockManager:
         self.total_evicted_blocks += 1
         self._note_index_change(h)
         if self._event_log is not None:
-            self._event_log.append(_make_block_removed([h]))
+            # Evictions in a row report as one event: a load evicts a block for
+            # each it brings in, a thousand at a time.
+            last = self._event_log[-1] if self._event_log else None
+            if (
+                type(last) is BlockRemoved
+                and last.medium == MEDIUM_GPU
+                and last.group_idx is None
+            ):
+                last.block_hashes.append(h)
+            else:
+                self._event_log.append(_make_block_removed([h]))
         self._state_checkpoint_cache.unindex(h)
 
     def _fresh_block(self) -> int:
@@ -651,24 +718,22 @@ class BlockManager:
 
         The raise is unreachable through `Scheduler` and the checkpoint cache
         cannot make it reachable: a READY unpinned checkpoint counts as
-        available, and both callers sit behind a pin-aware check in the same
-        pass. `allocate` protects the checkpoint it is about to pin -- the
-        joint boundary when that image is in HBM, otherwise the HBM-hit
-        checkpoint -- and sees the pin taken before the fresh blocks.
-        `may_append` runs only in a pass that scheduled no prefill
-        (`scheduler.py`, `if num_seqs_prefill > 0` returns first), so every
-        pin was already released at the top of that pass -- except for the
-        draft lookahead an admission allocates right after its `allocate`.
-        `can_allocate` charged those blocks (`draft_lookahead_blocks`) against
-        the HBM-hit checkpoint; when a joint needs more, `_fit_joint` charges
-        that same demand plus the private tail against the checkpoint
-        `allocate` will pin. Under contention the reachable outcome is a
-        refused admission, not this.
-
-        That second half rests on prefill and decode never sharing a pass. If
-        the mixed batch that `scheduler.py` has a TODO for lands, `may_append`
-        starts running alongside this pass's pins and the argument has to be
-        redone.
+        available, and each caller sits right behind a pin-aware check that
+        counts the same set. `allocate` protects the checkpoint it is about to
+        pin -- the joint boundary when that image is in HBM, otherwise the
+        HBM-hit checkpoint -- and sees the pin taken before the fresh blocks,
+        and the draft lookahead an admission allocates right after its
+        `allocate` included: `can_allocate` charged those blocks
+        (`draft_lookahead_blocks`) against the HBM-hit checkpoint, and when a
+        joint needs more, `_fit_joint` charges that same demand plus the private
+        tail against the checkpoint `allocate` will pin. `may_append` follows
+        `_has_page_units(append_blocks_needed(...))`. Both ask about the same
+        eligible set (`_is_evictable`:
+        READY, unpinned): pins this pass's prefill admissions took -- a mixed
+        step's -- are outside it for both, and nothing is consumed between the
+        two (the scheduler's decode loop may preempt in between, which only
+        frees). Under contention the reachable outcome is a refused admission
+        or a skipped decode, not this.
         """
         if not self._ensure_page_units(1):
             raise AssertionError("No PAGE unit available for a fresh KV block")
@@ -769,7 +834,7 @@ class BlockManager:
         """
         if self.dcp_world_size <= 1:
             return (seq_len + self.block_size - 1) // self.block_size
-        from atom.model_ops.dcp_ops import get_dcp_local_seq_lens
+        from atom.distributed.dcp_layout import get_dcp_local_seq_lens
 
         local_len = get_dcp_local_seq_lens(
             np.array([seq_len]),
@@ -1046,6 +1111,9 @@ class BlockManager:
         # nothing hands the state back unless the two are fetched together.
         if not seq.has_per_req_cache or self.paged_state_checkpoints is None:
             return self._no_joint("no_paged_checkpoints")
+        # A receive's producer writes the state whole: no boundary needs ours.
+        if self.receives_state_whole(seq):
+            return self._no_joint("state_supplied")
         hbs = self._hash_block_size()
         # Resolved once from config at construction (`state_tier_chunk_tokens`),
         # not off the connector object: the scheduler holds whatever
@@ -1078,6 +1146,12 @@ class BlockManager:
         # `_resumable_from` accepts, so a decrement-and-rescan walk would spend
         # a fixpoint pass per rung to reach the same answer.
         candidate = self._gated_hit(seq, cap, chain)
+        # A state that holds only trailing positions needs no rung, when the
+        # forward from the boundary writes all of them.
+        rebuilt = self._rebuild_boundary(seq, cap, len(block_hashes))
+        state_rebuilt = rebuilt > candidate
+        if state_rebuilt:
+            candidate = rebuilt
         if candidate <= hbm_boundary:
             return self._no_joint("no_rung_above_hbm")
         tokens = candidate * hbs
@@ -1129,8 +1203,31 @@ class BlockManager:
             boundary_hash=h,
             kv_tokens=kv_tokens,
             claim_tokens=claim_tokens,
-            state_from_hbm=self.paged_state_checkpoints.contains(h),
+            state_from_hbm=(
+                not state_rebuilt and self.paged_state_checkpoints.contains(h)
+            ),
+            state_floor=(
+                tokens + self.state_rebuild.resume_read_tokens if state_rebuilt else 0
+            ),
         )
+
+    def _rebuild_boundary(self, seq: Sequence, cap: int, resident: int) -> int:
+        """The furthest boundary, in hash blocks and at most `cap`, that a
+        prefill can resume at on a fresh state slot, or 0 when there is none.
+
+        On the joint chunk grid, `StateRebuild.tokens` or more before the
+        sequence's end, so the forward writes every position the state holds;
+        and past the `resident` blocks the HBM hit still holds, so every block
+        that forward writes is this request's own rather than a shared one.
+        """
+        if self.state_rebuild is None:
+            return 0
+        hbs, chunk = self.hash_block_size, self._joint_chunk_tokens
+        tokens = min(cap * hbs, len(seq) - self.state_rebuild.tokens)
+        tokens -= tokens % chunk
+        if tokens <= resident * hbs or tokens % hbs:
+            return 0
+        return tokens // hbs
 
     @staticmethod
     def _no_joint(reason: str) -> JointBoundaryDecision:
@@ -1161,10 +1258,13 @@ class BlockManager:
             return
         seq.offload_joint.boundary_tokens = decision.boundary_tokens
         seq.offload_joint.boundary_hash = decision.boundary_hash
+        seq.offload_joint.state_floor = decision.state_floor
         seq.offload_joint.kv_tokens = decision.kv_tokens
         seq.offload_joint.claim_tokens = decision.claim_tokens
         self.joint_boundaries += 1
-        if decision.state_from_hbm:
+        if decision.rebuilds_state:
+            self.state_rebuilt_boundaries += 1
+        elif decision.state_from_hbm:
             self.state_hbm_boundaries += 1
         else:
             self.state_tier_boundaries += 1
@@ -1230,11 +1330,20 @@ class BlockManager:
         avoiding a second hash pass.
         """
         if probe is None:
-            return self._evaluate(seq, self._admission_walk, record, block_hashes)
+            return self._evaluate(
+                seq,
+                self._admission_walk,
+                record,
+                block_hashes,
+            )
         assert block_hashes is None, "the probe carries its own chain"
         probe.num_new_blocks = None
         probe.num_cached_blocks = self._evaluate(
-            seq, self._admission_walk, record, probe.block_hashes, probe
+            seq,
+            self._admission_walk,
+            record,
+            probe.block_hashes,
+            probe,
         )
         return probe.num_cached_blocks
 
@@ -1258,11 +1367,12 @@ class BlockManager:
             block_hashes.clear()
         if seq.has_per_req_cache and not self.state.has_free(self.state_slots_per_req):
             return -1
+        reserved = self.reserved_decode_blocks
         if not self.enable_prefix_caching:
             num_new_blocks = self.num_pool_blocks(
                 len(seq)
             ) + self.draft_lookahead_blocks(len(seq))
-            if not self._has_page_units(num_new_blocks):
+            if not self._has_page_units(num_new_blocks + reserved):
                 return -1
             if probe is not None:
                 probe.num_new_blocks = num_new_blocks
@@ -1289,7 +1399,11 @@ class BlockManager:
         # so a boundary is only resumable where somebody checkpointed the state.
         # `_gated_hit` settles the two gates jointly; neither can be applied to
         # the other's answer.
-        resumable = self._gated_hit(seq, compressed_hit, block_hashes)
+        resumable = (
+            compressed_hit
+            if self.receives_state_whole(seq)
+            else self._gated_hit(seq, compressed_hit, block_hashes)
+        )
         # A checkpoint far below the compressed hit loses to a bounded replay,
         # which keeps the whole hit and rebuilds the state at its end.
         num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
@@ -1324,7 +1438,7 @@ class BlockManager:
             protected_hash=protected_hash,
         )
         self._record_checkpoint_end(seq)
-        if not self._has_page_units(num_new_blocks, protected_hash):
+        if not self._has_page_units(num_new_blocks + reserved, protected_hash):
             return -1
         # `record_allocation` re-checks a joint against this demand instead of
         # walking the hit again.
@@ -1335,7 +1449,8 @@ class BlockManager:
         # budget checks; refused probes avoid the extra LMCache hash walk.
         if record:
             self.record_allocation(
-                seq, AdmissionProbe(num_cached_blocks, block_hashes, num_new_blocks)
+                seq,
+                AdmissionProbe(num_cached_blocks, block_hashes, num_new_blocks),
             )
         # After the refusal, not before it. The chain is O(prompt) xxhash plus
         # two temporaries per block, and a refused admission discards it — a
@@ -1346,8 +1461,8 @@ class BlockManager:
         # `num_prompt_tokens` alone. Its one reader is `midstep_positions`.
         #
         # Free unless a backend declares `readable_midstep`: the call returns
-        # at its first line otherwise. Qwen GDN does under
-        # `ATOM_GDN_STATE_MIDSTEP=1`, and then every admission pays it.
+        # at its first line otherwise. Enabled Kimi PAGE checkpoints pay it
+        # by default; Qwen GDN opts in with `ATOM_GDN_STATE_MIDSTEP=1`.
         self._extend_hash_chain(seq, block_hashes)
         return num_cached_blocks
 
@@ -1399,7 +1514,9 @@ class BlockManager:
         if not decision.state_from_hbm and extra == 0:
             return decision
         protected = decision.boundary_hash if decision.state_from_hbm else None
-        if self._has_page_units(num_new_blocks + extra, protected):
+        if self._has_page_units(
+            num_new_blocks + extra + self.reserved_decode_blocks, protected
+        ):
             return decision
         reason = (
             "partial_chunk_no_room"
@@ -1410,6 +1527,8 @@ class BlockManager:
 
     def _walk_prefix(self, seq: Sequence) -> _PrefixWalk:
         """`seq`'s contiguous HBM prefix hit, the costly half of `can_allocate`."""
+        if self.kv.shares_content and self.enable_prefix_caching:
+            self._fetch_shared_prefix(seq)
         prompt = self._prompt_hashes(seq)
         if self.fast_prefix_walk:
             hashes, ids = self._hit_walk(seq, prompt)
@@ -1427,6 +1546,53 @@ class BlockManager:
         return _PrefixWalk(
             seq.num_tokens, seq.cache_seed, self.kv.index_version, hashes, ids
         )
+
+    def _fetch_shared_prefix(self, seq: Sequence) -> None:
+        """Have the pool bring in what other pools hold of `seq`'s prompt.
+
+        Once per sequence and cache seed, before its first walk: the blocks
+        arrive free and indexed, so the walk that follows hits them like any
+        local prefix and `allocate` claims them. Only the part of the chain
+        past the local hit is asked for, and never the last hash block, which
+        the walk does not match either.
+        """
+        if self._shared_prefix_asked.get(seq) == seq.cache_seed:
+            return
+        self._shared_prefix_asked[seq] = seq.cache_seed
+        n = self._n_hash_blocks(seq) - 1
+        if n <= 0:
+            return
+        chain = chained_block_hashes(
+            seq.token_ids, self.hash_block_size, 0, n, seq.cache_seed
+        )
+        get = self.kv.index_get
+        local = 0
+        while local < n and get(chain[local]) is not None:
+            local += 1
+        if local == n:
+            return
+        tokens_of = lambda i: self._hash_block_tokens(seq, local + i)
+        if self.kv.async_fetch:
+            # Copied in the background; the scheduler holds the sequence back
+            # while it is in flight (`shared_prefix_pending`).
+            self.kv.fetch_async(seq.id, chain[local:], tokens_of)
+            return
+        self.kv.fetch(chain[local:], tokens_of)
+
+    def shared_prefix_pending(self, seq: Sequence) -> bool:
+        """Whether `seq` should wait for its prefix to arrive from other pools.
+
+        Starts the copy on the first ask (`_fetch_shared_prefix`, which a
+        walk would otherwise start), so the scheduler can ask before probing.
+        """
+        if not (
+            self.kv.shares_content
+            and self.enable_prefix_caching
+            and self.kv.async_fetch
+        ):
+            return False
+        self._fetch_shared_prefix(seq)
+        return self.kv.fetch_pending(seq.id)
 
     def _admission_walk(self, seq: Sequence) -> _PrefixWalk:
         """The exact probe's walk, kept on the fast walk for `seq`'s `allocate`
@@ -1616,11 +1782,13 @@ class BlockManager:
         decision: JointBoundaryDecision,
     ) -> int:
         """The `_state_resume_hash` `allocate` would restore from, when HBM
-        does not hold it; -1 for no state, an HBM-held one, or a replay."""
+        does not hold it; -1 for no state, an HBM-held one, a rebuilt one, or a
+        replay. Asked before `decision` is committed, so its own
+        `rebuilds_state` is the one that counts, not the seq's."""
         if not seq.has_per_req_cache:
             return -1
         joint = decision.skip_reason is None
-        if joint and decision.state_from_hbm:
+        if joint and (decision.state_from_hbm or decision.rebuilds_state):
             return -1
         hit_hash = (
             block_hashes[num_cached_blocks - 1]
@@ -1640,15 +1808,25 @@ class BlockManager:
                 return -1
         return h
 
+    def receives_state_whole(self, seq: Sequence) -> bool:
+        """A connector writes `seq`'s per-request state whole (a P/D receive),
+        so the hit here is KV-only and no state of this node's is resumed."""
+        conn = self._kv_connector
+        return conn is not None and conn.supplies_state(seq)
+
     def _state_resume_hash(self, seq: Sequence, joint_hash: int, hit_hash: int) -> int:
         """The hash whose state `seq` resumes from, or -1 for none.
 
         The joint boundary when there is one (above the HBM hit by
         construction), else the HBM hit's last block. A replay rebuilds the
-        state instead of restoring it, so it resumes from none.
+        state instead of restoring it, so it resumes from none, as does a
+        boundary whose forward writes the whole state; and a P/D receive takes
+        it from its producer.
         """
+        if self.receives_state_whole(seq):
+            return -1
         if joint_hash != -1:
-            return joint_hash
+            return -1 if seq.offload_joint.rebuilds_state else joint_hash
         return -1 if self.tier_resume_replays(seq) else hit_hash
 
     def lower_hit_to_chunk(
@@ -1707,17 +1885,40 @@ class BlockManager:
             return False
         if lowered and self._gated_hit(seq, lowered, chain) != lowered:
             return False
-        # `probe.num_new_blocks` already counts a cached-free block of the hit
-        # as one to allocate: claiming it or taking a fresh one costs the same
-        # unit. Only a dropped block some request still holds is a new unit.
+        return self._lower_probe_hit(probe, lowered)
+
+    def lower_hit_to_receive(self, probe: AdmissionProbe, keep_blocks: int) -> bool:
+        """Lower `probe`'s hit to the `keep_blocks` a P/D receive keeps.
+
+        The receive writes every block past them, so `allocate` must give it
+        private ones there, not claim the hit's. Lowers `probe` in place and
+        returns True, or returns False, leaving it alone, when the lowered
+        demand does not fit beside the decode reserve (`_lower_probe_hit`).
+        True with nothing to lower otherwise.
+        """
+        if keep_blocks >= probe.num_cached_blocks or probe.num_new_blocks is None:
+            return True
+        return self._lower_probe_hit(probe, keep_blocks)
+
+    def _lower_probe_hit(self, probe: AdmissionProbe, lowered: int) -> bool:
+        """Lower `probe`'s hit to its first `lowered` blocks if the pool can
+        back the blocks past them beside the decode reserve.
+
+        `probe.num_new_blocks` already counts a cached-free block of the hit
+        as one to allocate: claiming it or taking a fresh one costs the same
+        unit. Only a dropped block some request still holds is a new unit.
+        Lowers `probe` in place and returns True, or returns False, leaving it
+        alone.
+        """
+        chain = probe.block_hashes
         in_use = 0
-        for i in range(lowered, hit_blocks):
+        for i in range(lowered, probe.num_cached_blocks):
             block_id = self.kv.lookup(chain[i])
             if block_id != -1 and self.kv.is_used(block_id):
                 in_use += 1
         demand = probe.num_new_blocks + in_use
         protected = chain[lowered - 1] if lowered else None
-        if not self._has_page_units(demand, protected):
+        if not self._has_page_units(demand + self.reserved_decode_blocks, protected):
             return False
         probe.num_cached_blocks = lowered
         probe.num_new_blocks = demand
@@ -1802,7 +2003,7 @@ class BlockManager:
         if hit_hash == -1:
             return True
         if self.paged_state_checkpoints is not None:
-            if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+            if self.paged_state_checkpoints.begin_restore(hit_hash, seq):
                 return True
             return self._request_state_load(seq, hit_hash)
         return self._request_state_load(seq, hit_hash)
@@ -1898,8 +2099,7 @@ class BlockManager:
                 # Partial reset by design: the claim is clamped, not zeroed,
                 # so this cannot go through `reset_joint`.
                 if int(seq.offload_joint.boundary_tokens or 0) > claimed_tokens:
-                    seq.offload_joint.boundary_tokens = 0
-                    seq.offload_joint.boundary_hash = -1
+                    seq.offload_joint.drop_boundary()
                     seq.offload_joint.kv_tokens = 0
                 seq.offload_joint.claim_tokens = min(
                     int(seq.offload_joint.claim_tokens or 0),
@@ -1947,6 +2147,7 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
+        self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
             seq.block_table.append(self._fresh_block())
         seq.num_cached_tokens = num_cached_blocks * hbs
@@ -2009,8 +2210,7 @@ class BlockManager:
             seq.num_cached_tokens = 0
             # Clears only the boundary here, as the pre-record code did -- a
             # partial reset, not a full `reset_joint`.
-            seq.offload_joint.boundary_tokens = 0
-            seq.offload_joint.boundary_hash = -1
+            seq.offload_joint.drop_boundary()
             seq.offload_joint.hbm_hit_tokens = 0
         return True
 
@@ -2049,13 +2249,15 @@ class BlockManager:
     def _state_leg_secured(self, seq: Sequence) -> bool:
         """Whether something will really put state behind this seq's boundary.
 
-        Exactly three ways that can be true, and they are the three exits
+        Three of the ways that can be true are the three exits
         `_attach_state_slots` takes when it returns True with a boundary
         claimed: a PAGE restore was queued, a fork source was adopted or read,
         or a CPU load was requested. A cold start is not one of them -- it
         returns True as well, which is correct with no boundary and wrong with
-        one.
+        one -- except under a boundary whose own forward writes the state.
         """
+        if seq.offload_joint.rebuilds_state:
+            return True  # the prefill from the boundary writes all of it
         if seq.offload_joint.load_hash != -1:
             return True  # a CPU load is in flight for it
         if getattr(seq, "state_fork_src", -1) != -1:
@@ -2110,7 +2312,7 @@ class BlockManager:
             seq.state_fork_src = -1
             if hit_hash == -1:
                 return True  # cold start: nothing claimed, nothing to restore
-            if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+            if self.paged_state_checkpoints.begin_restore(hit_hash, seq):
                 # Queued for the next batch, which gathers the image out of its
                 # PAGE units into the committed slot. What the caller holds is
                 # what it asked for.
@@ -2546,7 +2748,6 @@ class BlockManager:
         record = self._event_log is not None
         store_run_parent: int | None = h if h != -1 else None
         store_run_hashes: list[int] = []
-        store_run_tokens: list[int] = []
         # Prompt blocks the seq's chain covers (`_prompt_hashes`) are named
         # from it; only the rest are hashed here.
         known = self._prompt_hash_chains.get(seq)
@@ -2559,12 +2760,14 @@ class BlockManager:
             self.kv.publish(seq.block_table[i], h, token_ids)
             if record:
                 store_run_hashes.append(h)
-                store_run_tokens.extend(token_ids)
         if record and store_run_hashes:
             self._event_log.append(
                 _make_block_stored(
                     store_run_hashes,
-                    store_run_tokens,
+                    # The run's blocks are consecutive in the seq: one slice
+                    # of its token array, which `event_encoder` writes (packed
+                    # from `_PACK_MIN_TOKENS` tokens on).
+                    seq.token_ids[start * hbs : end * hbs],
                     store_run_parent,
                     hbs,
                     token_offset=start * hbs,
@@ -3025,8 +3228,8 @@ class BlockManager:
         The midstep twin of `checkpoint_cut`. Same candidate positions — the
         grid rung, the demand, the prompt-end anchor — but where `checkpoint_cut`
         must pick *one* and shorten the chunk onto it, this returns all of them:
-        a backend that reads its chunk kernel's interior states takes a snapshot
-        at each without the forward ending there.
+        a backend that obtains interior states takes a snapshot at each
+        without the main forward ending there.
 
         `checkpointers_at` is not consulted. That function answers "the forward
         ended here, keep or not", and its `successor_room` test is about a fork's
@@ -3100,6 +3303,10 @@ class BlockManager:
             return 0
         return snap_midstep_position(anchor, start, end, self.midstep_grid)
 
+    @property
+    def plans_midstep(self) -> bool:
+        return self._state_checkpoint_cache.readable_midstep
+
     def _midstep_applies(self, seq: Sequence) -> bool:
         cache = self._state_checkpoint_cache
         return cache.readable_midstep and cache.applies(seq)
@@ -3107,7 +3314,7 @@ class BlockManager:
     def align_midstep_chunk(self, seq: Sequence, start: int, chunk: int) -> int:
         """`chunk` shortened so a non-final prefill chunk ends on a block boundary.
 
-        A readable class needs no cut onto its rungs, so the budget alone ends
+        A readable class normally needs no rung cut, so the budget alone ends
         a chunk -- anywhere. The next chunk would then start off the block
         grid, every position on *its* grid would be off it too, and
         `midstep_positions` would have to drop them all: for a prompt longer
@@ -3123,26 +3330,39 @@ class BlockManager:
         aligned = (start + chunk) // hbs * hbs - start
         return aligned if aligned > 0 else chunk
 
-    def plan_midstep(self, seq: Sequence, start: int, end: int) -> None:
-        """Reserve a destination slot for every checkpoint this forward covers.
+    def plan_midstep(
+        self, seq: Sequence, start: int, end: int, *, cut_floor: int = 0
+    ) -> int:
+        """Reserve destinations and return the forward's end after any anchor cut.
 
-        Called once the chunk `(start, end]` is settled and before the batch is
-        built, which is the only window where both are true: the positions are
-        known, and the free list can still be committed against without racing
-        an admission later in the same scheduling pass.
+        Called after admission and before the batch is built: `(start, end]`
+        gives the proposed positions and reservations cannot race a later
+        admission. `cut_floor` protects indivisible or replayed token spans.
 
         Overwrites rather than accumulates. A reservation is good for exactly
         one forward, so a second plan for the same seq means the first forward
         never ran — hand its slots back rather than leak them.
         """
-        if not self._state_checkpoint_cache.readable_midstep:
-            return
+        cache = self._state_checkpoint_cache
+        if not cache.readable_midstep:
+            return end
         if seq.midstep_reservations:
             self.cancel_midstep(seq)
-        seq.midstep_reservations = self._state_checkpoint_cache.reserve_midstep(
-            seq, self.midstep_positions(seq, start, end)
-        )
         seq.midstep_anchor_pos = self.midstep_anchor(seq, start, end)
+        positions = self.midstep_positions(seq, start, end)
+        anchor = seq.checkpoint_end_pos
+        if (
+            cache is self.paged_state_checkpoints
+            and max(start, cut_floor) < anchor <= end
+            and cache.needs_anchor_cut(seq, positions)
+        ):
+            # No borrowed slot: the next batch copies the runtime slot before
+            # the suffix forward writes it. Keep the exact hash-block anchor.
+            seq.midstep_anchor_pos = anchor
+            self.chunks_cut_for_end += int(anchor < end)
+            return anchor
+        seq.midstep_reservations = cache.reserve_midstep(seq, positions)
+        return end
 
     def commit_midstep(self, seq: Sequence) -> None:
         """File this forward's reservations, now that its bytes exist.
@@ -3152,6 +3372,7 @@ class BlockManager:
         position this seq has already moved past.
         """
         if not seq.midstep_reservations:
+            seq.midstep_anchor_pos = 0
             return
         self._state_checkpoint_cache.publish_midstep(seq.midstep_reservations, seq)
         # The rightmost published position, for the decode-side spacing rule in
@@ -3168,10 +3389,18 @@ class BlockManager:
     def cancel_midstep(self, seq: Sequence) -> None:
         """Hand back reservations whose forward is not going to run."""
         if not seq.midstep_reservations:
+            seq.midstep_anchor_pos = 0
             return
         self._state_checkpoint_cache.cancel_midstep(seq.midstep_reservations)
         seq.midstep_reservations = []
         seq.midstep_anchor_pos = 0
+
+    def state_floor(self, seq: Sequence) -> int:
+        """The first position `seq`'s state is whole at for a resume, 0 where
+        that is everywhere: past a rebuilt boundary
+        (`OffloadJointRecord.state_floor`), no checkpoint is cut or kept
+        below it (`checkpoint_cut`, `checkpointers_at`)."""
+        return seq.offload_joint.state_floor
 
     def checkpoint_cut(
         self, seq: Sequence, start: int, end: int, *, record: bool = True
@@ -3198,11 +3427,16 @@ class BlockManager:
         class still needs the forward to land there, and the readable ones lose
         nothing by being handed a position they would have taken anyway.
 
+        PAGE scratch exhaustion is settled later, after admission, by
+        `plan_midstep`: it can return an anchor cut backed by the runtime slot.
+
         This gate and the one in `checkpointers_at` are a pair and change
         together. Suppressing the cut alone leaves `checkpointers_at` refusing
         every off-grid position it is then handed — zero checkpoints kept, no
-        error, no warning, and a hit rate that quietly collapses.
+        error, no warning, and a hit rate that quietly collapses. Their
+        `state_floor` too: a cut may land on it, never below.
         """
+        start = max(start, self.state_floor(seq) - 1)
         applicable = [c for c in self.state_caches if c.applies(seq)]
         if all(c.readable_midstep for c in applicable):
             return 0
@@ -3275,6 +3509,7 @@ class BlockManager:
             "joint_boundaries": self.joint_boundaries,
             "state_hbm": self.state_hbm_boundaries,
             "state_tier": self.state_tier_boundaries,
+            "state_rebuilt": self.state_rebuilt_boundaries,
             "state_gate_lost_boundary": self.state_gate_lost_boundary,
             "orphan_load_slots_reclaimed": self._orphan_load_slots_reclaimed,
         } | self.state_checkpoint_fates()
@@ -3339,6 +3574,9 @@ class BlockManager:
         that nothing will ever resume from. A decode boundary (`snapshot_step`
         >= 0) is kept only by a class whose `decode_keep` is not `KEEP_NONE`.
 
+        Nothing below `state_floor`: there a resume would read rows the prefill
+        from a rebuilt boundary has not written.
+
         The position must be exact. A checkpoint holds state as of the forward's
         last token, so a forward that overshoots a rung is ahead of the hash it
         would be filed under; the scheduler cuts prefill chunks to land here,
@@ -3387,7 +3625,7 @@ class BlockManager:
         position at or past the prompt end is past it too.
         """
         interval = self.state_checkpoint_interval_tokens
-        if interval == 0 or pos <= 0:
+        if interval == 0 or pos <= 0 or pos < self.state_floor(seq):
             return []
         # -1: no grid, so `pos % interval` has nothing to say and asking it
         # would be a ZeroDivisionError's less honest cousin — -1 divides
@@ -3429,9 +3667,16 @@ class BlockManager:
             #
             # Only on the aimed path. Midstep positions are all prompt
             # positions, so generation is where `aimed=False` puts every class
-            # back on this one. The twin of the `checkpoint_cut` gate; see
-            # there for why the two cannot move separately.
-            if not (aimed and c.readable_midstep)
+            # back on this one. PAGE also uses this path when `plan_midstep`
+            # cut at an anchor without a scratch reservation.
+            if (
+                not (aimed and c.readable_midstep)
+                or (
+                    c is self.paged_state_checkpoints
+                    and pos == seq.midstep_anchor_pos
+                    and not any(p == pos for _s, p, _h in seq.midstep_reservations)
+                )
+            )
             and c.applies(seq)
             and next_forward_tokens >= c.successor_room
             and (snapshot_step < 0 or c.decode_keep != KEEP_NONE)
@@ -3493,6 +3738,13 @@ class BlockManager:
             return 0
 
         indexed_tokens = 0
+        log = self._event_log
+        # The BlockStored the blocks indexed in a row join, as `hash_blocks`
+        # reports a forward's as one run: a load indexes a thousand blocks at
+        # a time, and an event for each, its tokens boxed into a list, more
+        # than doubled what the load costs the scheduler thread. A block
+        # already indexed reports nothing, and the next one starts a run.
+        run: BlockStored | None = None
         for i in range(start_block, end_block):
             token_ids = self._hash_block_tokens(seq, i)
             block_id = seq.block_table[i]
@@ -3528,22 +3780,27 @@ class BlockManager:
                 # is safe because `_unindex` only drops an entry that still
                 # points at the block being reused.
                 block.update(block_hash, token_ids)
+                run = None
             else:
                 self.kv.publish(block_id, block_hash, token_ids)
-                if self._event_log is not None:
-                    self._event_log.append(
-                        _make_block_stored(
+                if log is not None:
+                    if run is not None and log[-1] is run:
+                        run.block_hashes.append(block_hash)
+                        run.token_ids.extend(token_ids)
+                        if run.extra_keys is not None:
+                            run.extra_keys.append(run.extra_keys[0])
+                    else:
+                        run = _make_block_stored(
                             [block_hash],
-                            # The only BlockStored site fed straight from
-                            # `_hash_block_tokens`; the other two accumulate
-                            # into a list already. See `_make_block_stored`.
-                            list(token_ids),
+                            # A copy: the block keeps `token_ids` itself, and
+                            # the run grows its array in place.
+                            token_ids[:],
                             parent_hash if parent_hash != -1 else None,
                             hbs,
                             token_offset=i * hbs,
                             cache_seed=seq.cache_seed,
                         )
-                    )
+                        log.append(run)
 
             indexed_tokens += hbs
             parent_hash = block_hash
@@ -3739,6 +3996,7 @@ class BlockManager:
         # go back on the free list, so the intent dies with it.
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.forget_pending(seq)
+            self.paged_state_checkpoints.rerank_checkpoints(seq)
         # A midstep reservation is the same intent one step earlier: a slot
         # held for a forward that is now not going to run. Handed back vacant —
         # publishing it would file a hash over bytes nobody wrote. Before the
@@ -3790,30 +4048,60 @@ class BlockManager:
         seq.offload_joint.load_hash = -1
         seq.offload_joint.reset_joint()
 
-    def can_append(
-        self, seq: Sequence, num_new_tokens: int = 1, lookahead: int = 0
-    ) -> bool:
-        """Whether the pool can back what `may_append` takes for this step.
+    def _release_live_or_transfer_slots(self, slots) -> None:
+        """Hand back live slots to the pool, transfer slots to their own list."""
+        for slot in slots or ():
+            if slot >= self.num_state_slots:
+                self._free_transfer_slots.append(slot)
+            elif slot >= 0:
+                self.state.release(slot)
 
-        Sized on `len(seq) + max(num_new_tokens, lookahead)`. A decode step's
-        `num_new_tokens` (`1 + mtp_k`) already exceeds its draft lookahead
-        (`mtp_k - 1`), so the lookahead never raises the bar there; it is
-        passed so the check states what it covers.
+    def move_state_to_transfer_slot(self, seq: Sequence) -> tuple[int, int] | None:
+        """Re-home a finished P/D request's state in a transfer slot.
+
+        Returns ``(src, dst)``: the caller must copy slot ``src`` into ``dst``
+        before the next forward, which may reuse ``src``. None when every
+        transfer slot is taken: the request keeps its live slot.
         """
+        if not self._free_transfer_slots:
+            self.transfer_slots_full += 1
+            return None
+        src = seq.state_slot
+        dst = self._free_transfer_slots.popleft()
+        self.state.release_many(seq.state_slots)
+        seq.state_slots = [dst]
+        self.transfer_slot_moves += 1
+        return src, dst
+
+    def transfer_slot_occupancy(self) -> dict[str, int]:
+        """Transfer slots in use and in total, and the moves made or missed."""
+        total = self.num_state_transfer_slots
+        return {
+            "transfer_slots_total": total,
+            "transfer_slots_used": total - len(self._free_transfer_slots),
+            "transfer_slot_moves": self.transfer_slot_moves,
+            "transfer_slots_full": self.transfer_slots_full,
+        }
+
+    def append_blocks_needed(
+        self, seq: Sequence, num_new_tokens: int = 1, lookahead: int = 0
+    ) -> int:
+        """Free pages needed by the decode admission check, before allocating."""
         seq_len = len(seq)
         current_blocks = len(seq.block_table)
         ebs = self._effective_block_size()
         reach = seq_len + max(num_new_tokens, lookahead)
         needed_blocks = (reach + ebs - 1) // ebs
         new_blocks_needed = max(0, needed_blocks - current_blocks)
-        return self._has_page_units(new_blocks_needed)
+        return new_blocks_needed
 
     def may_append(self, seq: Sequence, num_new_tokens: int = 1, lookahead: int = 0):
         """Allocate every block this step's KV writes land in.
 
         The target writes up to `len(seq) - 1`; the draft round writes
         `lookahead` positions past that (`draft_kv_lookahead`). Checking that
-        the pool has room (`can_append`) is not the same as allocating it: a
+        the pool has room (`_has_page_units(append_blocks_needed(...))`) is not
+        the same as allocating it: a
         position past the last allocated block reads block id 0 from the zeroed
         block-table tail, overwriting the padding block or unrelated live KV.
         """
@@ -3875,7 +4163,7 @@ class BlockManager:
     def record_remote_store(
         self,
         block_hashes: list[int],
-        token_ids: list[int],
+        token_ids: list[int] | array.array,
         parent_block_hash: int | None = None,
         token_offset: int | None = None,
         cache_seed: int = -1,

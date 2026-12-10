@@ -20,6 +20,10 @@ shapes keep the gate's own GEMM.
 tokens. Mixed image/text prefills use the shared fused two-bias router;
 expert dispatch, quantization, shared overlap and combination stay in V4.
 
+Where the shared expert is native MXFP8 and runs on the layer's stream, it
+reads the MXFP8 pair of its input that the FFN seam writes with the norm
+(`takes_mxfp8_input`), so it launches no quantize of its own.
+
 The shared expert is its own module unless it has the routed experts' format:
 an FP4PTPC checkpoint's per-channel FP8 one is fused into the routed experts
 that online quantization makes per-channel FP8 (FusedMoE's fused shared slot).
@@ -28,6 +32,7 @@ that online quantization makes per-channel FP8 (FusedMoE's fused shared slot).
 import torch
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
+from atom.model_ops.deepseek_v41.fused_route import FusedRoute
 from atom.model_ops.deepseek_v41.router import (
     router_logits as fixed_order_router_logits,
 )
@@ -50,6 +55,11 @@ def v41_record_tbo_expert_output(output: torch.Tensor) -> None:
         output.record_stream(torch.cuda.current_stream())
 
 
+def _text_only_step() -> bool:
+    """No image rows this step: `MoE._topk` routes with the one bias."""
+    return getattr(get_forward_context().attn_metadata, "image_mask", None) is None
+
+
 class MoE(V4MoE):
     def __init__(
         self,
@@ -59,11 +69,18 @@ class MoE(V4MoE):
         *,
         quant_config,
         alt_stream: torch.cuda.Stream | None = None,
+        enable_eplb: bool = True,
     ):
         args = DeepseekV4Args.from_hf_config(config)
         args.quant_config = quant_config
         args.moe_fp8_activations = True
-        super().__init__(layer_id, args, prefix=prefix, alt_stream=alt_stream)
+        super().__init__(
+            layer_id,
+            args,
+            prefix=prefix,
+            alt_stream=alt_stream,
+            enable_eplb=enable_eplb,
+        )
         if config.fp4ptpc and not self._fuse_shared_into_routed:
             # Standalone, the per-channel FP8 shared expert has no GEMM at TP4.
             raise ValueError(f"{prefix}: {FP4PTPC_RECIPE}")
@@ -72,6 +89,14 @@ class MoE(V4MoE):
         )
 
         self.experts.custom_routing_function = self._topk
+        # `_topk` on a text-only step (its bias and scaling factor), in one
+        # launch with the placement.
+        self.experts.fused_route = FusedRoute.for_layer(
+            self.experts,
+            self.gate.e_score_correction_bias,
+            self.routed_scaling_factor,
+            applies=_text_only_step,
+        )
 
     def _topk(self, hidden_states, gating_output, topk, renormalize):
         image_mask = getattr(get_forward_context().attn_metadata, "image_mask", None)
@@ -147,5 +172,20 @@ class MoE(V4MoE):
         v41_record_tbo_expert_output(routed)
         return routed, is_complete
 
-    def forward(self, hidden):
-        return super().forward(hidden.reshape(-1, hidden.shape[-1])).view_as(hidden)
+    def routed_with_shared_mxfp8(self, x, x_fp8, x_scale):
+        routed = super().routed_with_shared_mxfp8(x, x_fp8, x_scale)
+        v41_record_tbo_expert_output(routed)
+        return routed
+
+    def forward(self, hidden, hidden_fp8=None, hidden_scale=None):
+        """``hidden_fp8`` / ``hidden_scale``: the MXFP8 pair of ``hidden`` that
+        the FFN seam writes with the norm, for the shared expert in place of
+        its own quantize launch; only where `takes_mxfp8_input` holds."""
+        width = hidden.shape[-1]
+        if hidden_fp8 is None:
+            return super().forward(hidden.reshape(-1, width)).view_as(hidden)
+        return self.single_stream_moe_forward(
+            hidden.reshape(-1, width),
+            hidden_fp8.reshape(-1, width),
+            hidden_scale.reshape(-1, width // 32),
+        ).view_as(hidden)

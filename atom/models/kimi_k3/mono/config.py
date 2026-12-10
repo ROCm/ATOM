@@ -27,11 +27,11 @@ closes each one:
 * **TP sharding** -- ``SUPPORTED_TP``; ``Dims`` refuses any size that does not
   divide every width.
 * **weight layouts** -- ``weights.py`` checks each tensor it binds.
-* **KV dtype** -- the conv state must be bf16 and the recurrent state fp32.
-  ``ATOM_GDN_SSM_DTYPE`` is checked here, but that is the *request*; the pools
-  that were actually allocated are checked in ``runner._conv_state`` and
-  ``runner._recurrent_state`` -- at build for the first mono layer, and again
-  where each step packs them.
+* **KV dtype** -- the conv state must be bf16 and the recurrent state fp32 or
+  fp16 (``KdaPreBuild.state16``). ``ATOM_GDN_SSM_DTYPE`` is checked here, but
+  that is the *request*; the pools that were actually allocated are checked in
+  ``runner._conv_state`` and ``runner._recurrent_state`` -- at build for every
+  mono layer, and again, against the build, where each step packs them.
 """
 
 from dataclasses import dataclass
@@ -214,11 +214,6 @@ def layer_block(layer_id: int) -> tuple[int, int]:
     )
 
 
-def num_blocks(layers: int) -> int:
-    """The block-residual buffer's width for a model of ``layers`` layers."""
-    return -(-layers // ATTN_RES_BLOCK)
-
-
 def config_refusal(atom_config) -> str | None:
     """Why this deployment cannot use K3 mono decode, or None."""
     hf = getattr(atom_config.hf_config, "text_config", atom_config.hf_config)
@@ -251,10 +246,10 @@ def config_refusal(atom_config) -> str | None:
         common_refusals(atom_config, Dims, SUPPORTED_TP, refuse_decode_cp=False)
         + resident_grid_refusals(atom_config, _served_connectors(atom_config))
     ) + [
-        # the KDA recurrence reads and writes fp32 state in place; a narrower
-        # pool would be read as fp32 rather than converted
+        # the KDA recurrence reads and writes the state in place as fp32 or as
+        # fp16; any other pool would be reinterpreted rather than converted
         (
-            envs.ATOM_GDN_SSM_DTYPE == "fp32",
+            envs.ATOM_GDN_SSM_DTYPE in ("fp32", "fp16"),
             f"ATOM_GDN_SSM_DTYPE={envs.ATOM_GDN_SSM_DTYPE}",
         ),
         # the model's own widths, which the kernels bake

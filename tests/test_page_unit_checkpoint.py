@@ -2,12 +2,15 @@
 
 """Control-plane invariants for PAGE-backed state checkpoint images."""
 
+import array
+import itertools
 import pickle
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 
 import pytest
 
+from atom.model_engine import block_pool, page_unit_checkpoint
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.page_unit_checkpoint import (
@@ -152,7 +155,7 @@ def test_empty_batch_does_not_complete_a_queued_restore():
         enabled=True,
     )
     checkpoint_id, _ = ready(coordinator.store, 101)
-    assert coordinator.begin_restore(101, dst_slot=4)
+    assert coordinator.begin_restore(101, _seq(4))
 
     coordinator.complete_previous_batch()
     assert coordinator.store.records[checkpoint_id].pin_count == 1
@@ -758,12 +761,15 @@ def test_page_unit_needs_target_page_bytes():
         published_page_unit_bytes(_Builder([state_pool("s", 64, entries_per_req=1)]))
 
 
-def _snapshot_coordinator(free_slots, decode_keep=KEEP_SNAPSHOT):
+def _snapshot_coordinator(
+    free_slots, decode_keep=KEEP_SNAPSHOT, *, readable_midstep=False
+):
     c = PagedStateCheckpointCoordinator(
         BlockPool(20),
         PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25),
         enabled=True,
         decode_keep=decode_keep,
+        readable_midstep=readable_midstep,
     )
     pool = StateSlotPool(free_slots)
     c.attach_midstep_scratch(pool, 8)
@@ -777,6 +783,28 @@ def _seq(slot, spec_slots=()):
         state_slots=[slot, *spec_slots],
         num_forwards=0,
     )
+
+
+@pytest.mark.parametrize(
+    "free_slots, anchor, expected", [(1, 40, [40]), (1, 0, [32]), (2, 40, [32, 40])]
+)
+def test_page_midstep_scratch_prefers_the_anchor(free_slots, anchor, expected):
+    coordinator, pool = _snapshot_coordinator(free_slots, readable_midstep=True)
+    seq = _seq(5)
+    seq.midstep_anchor_pos = anchor
+    reservations = coordinator.reserve_midstep(seq, [(32, 101), (40, 102)])
+    assert [pos for _slot, pos, _hash in reservations] == expected
+    coordinator.cancel_midstep(reservations)
+    assert pool.num_free() == free_slots
+
+
+def test_a_stored_anchor_leaves_scratch_for_the_ladder():
+    coordinator, _ = _snapshot_coordinator(1, readable_midstep=True)
+    seq = _seq(5)
+    seq.midstep_anchor_pos = 40
+    ready(coordinator.store, 102)
+    reservations = coordinator.reserve_midstep(seq, [(32, 101), (40, 102)])
+    assert [pos for _slot, pos, _hash in reservations] == [32]
 
 
 @pytest.mark.parametrize(
@@ -822,3 +850,198 @@ def test_a_slot_copied_as_is_borrows_nothing(decode_keep, step):
     stores, _ = c.take_checkpoint_ops()
     assert [(op.src_slot, op.step, op.scratch_slot) for op in stores] == [(5, -1, -1)]
     assert pool.has_free()
+
+
+class TestOneLruWithCachedBlocks:
+    """Checkpoints and cached prefix blocks compete in one LRU.
+
+    Before, `ensure_free_units` evicted a checkpoint only once the free list
+    was empty -- every cached prefix block went first, however recently it was
+    released and however long the checkpoint had sat unused. An agentic run
+    fills the pool with images of turns that the next turn has superseded and
+    then spends the prefixes the next turns need.
+    """
+
+    @pytest.fixture(autouse=True)
+    def clock(self, monkeypatch):
+        ticks = itertools.count(1)
+
+        def tick():
+            return float(next(ticks))
+
+        monkeypatch.setattr(block_pool, "monotonic", tick)
+        monkeypatch.setattr(page_unit_checkpoint, "monotonic", tick)
+
+    @staticmethod
+    def cache_block(pool, h):
+        """Take a vacant block, index it under `h` and release it (cached)."""
+        block_id = pool.pop()
+        pool.allocate(block_id)
+        pool.publish(block_id, h, array.array("i", [h]))
+        pool.free(block_id)
+        return block_id
+
+    @staticmethod
+    def fill_vacant(pool):
+        while pool.num_free - pool.num_reusable_free:
+            pool.allocate(pool.pop())
+
+    def test_a_colder_checkpoint_goes_before_a_cached_block(self):
+        pool, store = make_store(num_units=10)
+        ready(store, 101)  # used at t=1..
+        self.cache_block(pool, 7)  # released after it
+        self.fill_vacant(pool)
+
+        assert store.ensure_free_units(1)
+
+        assert store.lookup(101) == -1, "the colder checkpoint was kept"
+        assert pool.lookup(7) >= 0, "the warmer cached block was spent"
+        assert store.evictions == 1
+
+    def test_a_warmer_checkpoint_stays_behind_an_older_cached_block(self):
+        pool, store = make_store(num_units=10)
+        self.cache_block(pool, 7)
+        ready(store, 101)
+        self.fill_vacant(pool)
+
+        assert store.ensure_free_units(1)
+
+        assert store.lookup(101) >= 0
+        assert store.evictions == 0
+
+    def test_vacant_blocks_still_go_first(self):
+        pool, store = make_store(num_units=10)
+        ready(store, 101)
+        self.cache_block(pool, 7)
+        assert pool.num_free - pool.num_reusable_free > 0
+
+        assert store.ensure_free_units(1)
+
+        assert store.evictions == 0
+
+    def test_a_demoted_checkpoint_goes_first(self):
+        pool, store = make_store(num_units=10)
+        self.cache_block(pool, 7)
+        ready(store, 101)
+        self.fill_vacant(pool)
+
+        store.demote(101)
+        assert store.ensure_free_units(1)
+
+        assert store.lookup(101) == -1
+        assert pool.lookup(7) >= 0
+
+    def test_a_restore_rewarms_a_demoted_checkpoint(self):
+        pool, store = make_store(num_units=10)
+        self.cache_block(pool, 7)
+        ready(store, 101)
+        store.demote(101)
+        store.begin_restore(101, dst_slot=3)
+        store.take_restore_ops()
+        store.complete_inflight()  # restore done, pin released
+        self.fill_vacant(pool)
+
+        assert store.ensure_free_units(1)
+
+        assert store.lookup(101) >= 0
+
+
+class TestRerankCheckpoints:
+    """When a request's blocks go back, its own images are as warm as them and
+    the image it resumed from is superseded by any deeper one it stored."""
+
+    @staticmethod
+    def coordinator():
+        return PagedStateCheckpointCoordinator(
+            BlockPool(40),
+            PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25),
+            enabled=True,
+        )
+
+    @staticmethod
+    def store_for(c, seq, h):
+        c.checkpoint(seq, 0, h)
+        c.take_checkpoint_ops()
+        c.complete_previous_batch()
+        assert c.store.contains(h)
+
+    @staticmethod
+    def resume(c, seq, h):
+        assert c.begin_restore(h, seq)
+        c.take_checkpoint_ops()
+        c.complete_previous_batch()
+
+    def two_turns(self):
+        c = self.coordinator()
+        self.store_for(c, _seq(0), 11)  # turn 1's prompt end
+        turn2 = _seq(1)
+        self.resume(c, turn2, 11)
+        self.store_for(c, turn2, 22)  # turn 2's prompt end
+        c.rerank_checkpoints(turn2)
+        return c
+
+    def test_the_superseded_image_is_kept_until_its_successor_is_restored(self):
+        """Turn 3 may not match turn 2's anchor (the generation prompt
+        landing in its block) and then needs turn 1's."""
+        c = self.two_turns()
+
+        assert c.store._lru[c.store.lookup(11)] != float("-inf")
+        assert c.checkpoints_demoted == 0
+
+    def test_restoring_the_successor_demotes_the_superseded_image(self):
+        c = self.two_turns()
+
+        self.resume(c, _seq(2), 22)  # turn 3
+
+        assert next(iter(c.store._lru)) == c.store.lookup(11)
+        assert c.store._lru[c.store.lookup(11)] == float("-inf")
+        assert c.store.contains(11), "demoted, not released"
+        assert c.checkpoints_demoted == 1
+
+    def test_a_fallback_to_the_older_image_demotes_nothing(self):
+        c = self.two_turns()
+
+        self.resume(c, _seq(2), 11)  # turn 3 could not match 22
+
+        assert c.store._lru[c.store.lookup(11)] != float("-inf")
+        assert c.checkpoints_demoted == 0
+        # 11 has now been restored twice (turn 3 fell back to it): never demoted
+        self.resume(c, _seq(3), 22)
+        assert c.checkpoints_demoted == 0
+
+    def test_nothing_is_demoted_without_a_deeper_ready_image(self):
+        c = self.coordinator()
+        self.store_for(c, _seq(0), 11)
+        turn2 = _seq(1)
+        self.resume(c, turn2, 11)
+        c.rerank_checkpoints(turn2)
+
+        assert c.store._lru[c.store.lookup(11)] != float("-inf")
+        assert c.checkpoints_demoted == 0
+
+    def test_a_midstep_image_is_ranked_like_a_boundary(self):
+        c, _ = _snapshot_coordinator(2, readable_midstep=True)
+        self.store_for(c, _seq(0), 11)
+        turn2 = _seq(1)
+        turn2.midstep_anchor_pos = 40
+        self.resume(c, turn2, 11)
+        c.publish_midstep(c.reserve_midstep(turn2, [(40, 22)]), turn2)
+        c.take_checkpoint_ops()
+        c.complete_previous_batch()
+        assert c.store.contains(22)
+        c.rerank_checkpoints(turn2)
+
+        self.resume(c, _seq(2), 22)
+
+        assert c.checkpoints_demoted == 1
+
+    def test_a_requests_own_image_is_rewarmed_when_it_finishes(self):
+        c = self.coordinator()
+        seq = _seq(0)
+        self.store_for(c, seq, 11)
+        self.store_for(c, _seq(1), 22)
+        assert next(iter(c.store._lru)) == c.store.lookup(11)
+
+        c.rerank_checkpoints(seq)
+
+        assert next(reversed(c.store._lru)) == c.store.lookup(11)

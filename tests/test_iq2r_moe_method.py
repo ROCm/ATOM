@@ -1,19 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from types import SimpleNamespace
 
 import pytest
 import torch
-from import_guard import skip_if_dependency_missing
+from conftest import gpu_stack_import
 
 # The IQ2R config parser tests live in tests/test_quant_config.py, which runs
 # without AITER.
-try:
-    # aiter/triton absent under bare non-GPU pytest
-    import atom.model_ops.moe as moe_mod
-except ImportError as exc:
-    skip_if_dependency_missing(exc, "requires full atom import env")
+moe_mod = gpu_stack_import("atom.model_ops.moe")
 
 
 @pytest.fixture
@@ -160,11 +157,11 @@ def test_iq2r_glm53_packed_post_load_checks_checkpoint_codebooks(
 def test_glm53_weights_mapping_targets_every_compiled_tensor(aiter_iq2r):
     compiler = pytest.importorskip("aiter.quantization.iq2r.glm5.compile")
     from atom.model_loader.weight_names import CheckpointNameRewriter
-    from atom.models.deepseek_v2 import GlmMoeDsaForCausalLM
 
+    deepseek_v2 = gpu_stack_import("atom.models.deepseek_v2")
     layer = _glm53_packed_layer(_glm53_packed_method(4, 0, 512))
     rewriter = CheckpointNameRewriter(
-        weights_mapping=GlmMoeDsaForCausalLM.weights_mapping
+        weights_mapping=deepseek_v2.GlmMoeDsaForCausalLM.weights_mapping
     )
     mapped = sorted(
         rewriter.rewrite(key)

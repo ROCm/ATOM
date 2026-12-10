@@ -14,6 +14,7 @@ from atom.model_loader.weight_names import (
     shared_expert_prefixes,
     shared_expert_slot_name,
 )
+from atom.model_ops.fused_moe.expert_layout import zero_unpacked_expert_padding
 from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
     ReloadPolicyMixin,
@@ -583,9 +584,8 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     ) -> None:
         """Write a whole fused expert buffer sent under ATOM's own name.
 
-        Checks support, writes through the fence, and registers every expert
-        slice for the relayout -- the same three obligations as the per-expert
-        route, reached by a different name.
+        Checks support, writes through the fence, clears padding, and registers
+        every expert slice for the relayout, as the per-expert route does.
 
         ``w13_weight`` and ``w2_weight`` are real parameters of the FusedMoE,
         so a trainer that mirrors ATOM's state dict rather than the
@@ -620,6 +620,13 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 f"shard, not the global tensor -- or one tensor per expert."
             )
         self._copy_into_param(param, tensor.to(device=self.device, dtype=param.dtype))
+        # Whole-buffer copies bypass the loaders' tail clearing. Only this
+        # buffer is row-major now; its unwritten counterpart may still be shuffled.
+        zero_unpacked_expert_padding(
+            param.data if param_name == "w13_weight" else None,
+            param.data if param_name == "w2_weight" else None,
+            module.intermediate_size_per_partition,
+        )
         # One tensor covers every expert, so every slice of the buffer is new.
         arrived = self._expert_relayout_pending.setdefault((module, param_name), {})
         for expert_id in range(param.shape[0]):
@@ -1201,8 +1208,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     def _complete_sync(self, require_full: bool, clear_kv_cache: bool = True) -> None:
         """Finish this rank's part of the open sync.
 
-        Relays out its experts, drops the KV computed with the old weights,
-        and waits for its writes: FINISH lets a forward run next, perhaps on
+        Relays out its experts, has the model re-derive what it reads beside
+        its parameters, drops the KV computed with the old weights, and waits
+        for its writes: FINISH lets a forward run next, perhaps on
         another stream. A fused FP8 parameter some shards of which never came
         was not written at all, so the sync fails.
 
@@ -1213,6 +1221,8 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """
         sync = self._sync
         self._relayout_rewritten_experts()
+        if sync is not None:
+            self._after_weight_update()
         if clear_kv_cache:
             self.clear_kv_cache()
         unwritten = sorted(self._packed_weight_accum)
@@ -1233,6 +1243,27 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     f"parameter(s) as they were ({missing[:20]}); only a sync "
                     f"that rewrites every parameter makes them whole again"
                 )
+
+    def _after_weight_update(self) -> None:
+        """Tell every module of the model whose class defines
+        ``after_weight_update()`` that the sync has written: one that reads
+        weights beside its parameters (a mono decode's re-laid-out copies)
+        re-derives them in place. After the relayout -- a copy derived from an
+        expert must see its final layout -- and behind a wait for the device: a
+        replay still in flight would read a half-rebuilt buffer."""
+        model = getattr(self, "model", None)
+        if not isinstance(model, torch.nn.Module):
+            return
+        hooks = [
+            m.after_weight_update
+            for m in model.modules()
+            if callable(getattr(type(m), "after_weight_update", None))
+        ]
+        if not hooks:
+            return
+        _synchronize(self.device)
+        for hook in hooks:
+            hook()
 
     def _params_a_full_sync_rewrites(self) -> dict[str, torch.nn.Parameter]:
         """The parameters the checkpoint wrote at load, the ones a trainer's

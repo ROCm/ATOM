@@ -33,8 +33,8 @@ def plain_mla_model(config) -> bool:
     One latent row per token and no per-request state (``Family.MLA``), which
     is what the producer stages and a DCP consumer lands. DeepSeek-V4 carries
     a ``kv_lora_rank`` too (its V3 schema defaults one) but is its own family,
-    and the MLA hybrids register slot regions, which both paths skip, so
-    reserving for either would hold back HBM nothing uses.
+    and the MLA hybrids keep per-request state in slot regions. Neither path
+    skips a model for its slot regions, so this test alone keeps both out.
     """
 
     hf_config = getattr(config, "hf_config", None)

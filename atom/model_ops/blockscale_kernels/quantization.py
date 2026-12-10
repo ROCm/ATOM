@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import torch
 import triton
 import triton.language as tl
@@ -16,8 +18,10 @@ FP8_TL_DTYPE = tl.constexpr(
     tl.float8e4b8 if FP8_DTYPE is torch.float8_e4m3fnuz else tl.float8e4nv
 )
 # The amax floor of every FP8 activation quant: aiter's MoE input quant's, so
-# one model's quant sites all agree
-AMAX_FLOOR = tl.constexpr(1e-10)
+# one model's quant sites all agree; ``AMAX_FLOOR_VALUE`` is the same floor
+# as a plain float, for callers outside Triton
+AMAX_FLOOR_VALUE = 1e-10
+AMAX_FLOOR = tl.constexpr(AMAX_FLOOR_VALUE)
 
 
 @triton.jit

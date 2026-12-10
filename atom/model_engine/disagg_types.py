@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 Wire types and message enum for the prefill↔decode disaggregation channel.
@@ -22,7 +23,6 @@ class DisaggMsgType(enum.Enum):
 
     BLOCK_ASSIGNMENT = b"\xa0"  # decode → prefill: assign KV blocks for a new seq
     PREFILL_DONE = b"\xa1"  # prefill → decode: prefill forward pass complete
-    ABORT = b"\xa2"  # decode → prefill: cancel a pending sequence
 
 
 @dataclass
