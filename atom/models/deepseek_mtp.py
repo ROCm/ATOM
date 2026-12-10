@@ -311,13 +311,15 @@ class DeepSeekMultiTokenPredictor(nn.Module):
         mtp_layer = self.layers[str(self.mtp_start_layer_idx + current_step_idx)]
         return mtp_layer.shared_head.head.compute_argmax_token(hidden_states, out=out)
 
-    def set_skip_topk(self, skip: bool) -> None:
-        """Toggle ``skip_topk`` on MTP sparse-attention layers.
+    def set_skip_topk(self, skip: bool) -> bool:
+        """Toggle ``skip_topk`` on MTP sparse-attention layers; return whether
+        a layer now skips.
 
-        Used by ``EagleProposer`` for ``index_share_for_mtp_iteration``: draft
-        step 0 sets ``skip=False`` (compute indexer top-k), steps 1+ set
-        ``skip=True`` (reuse step 0's ``sparse_kv_indices_buffer``).
-        Matches vLLM ``DeepSeekMultiTokenPredictor.set_skip_topk``.
+        Used through ``DeepSeekMTP.set_skip_topk`` by ``EagleProposer`` for
+        ``index_share_for_mtp_iteration``: after draft step 0 (which computes
+        the indexer top-k) it sets ``skip=True`` for steps 1+ (reuse step 0's
+        ``sparse_kv_indices_buffer``), and ``skip=False`` once the draft loop
+        ends. Matches vLLM ``DeepSeekMultiTokenPredictor.set_skip_topk``.
         """
         toggled = False
         for layer in self.layers.values():
@@ -330,10 +332,7 @@ class DeepSeekMultiTokenPredictor(nn.Module):
             if getattr(self_attn, "indexer", None) is not None:
                 self_attn.skip_topk = skip
                 toggled = True
-        # Read by `DeepSeekMTP.runs_eager`: the compiled forward fixed the
-        # `skip_topk` branch when Dynamo traced it, and the custom dispatcher
-        # replays it without guards.
-        self.topk_skipped = skip and toggled
+        return skip and toggled
 
 
 @support_torch_compile
@@ -342,6 +341,10 @@ class DeepSeekMTP(nn.Module):
     packed_modules_mapping_override: dict[str, tuple[str, int]] | None = None
     supports_indexer_projection_fusion = True
     reuse_draft_graph_step_buffers = True
+    # Whether an MTP layer skips its index top-k (`set_skip_topk`), read by
+    # `runs_eager` on every draft call: a plain attribute, so the read never
+    # falls through to `nn.Module.__getattr__`.
+    topk_skipped = False
 
     @staticmethod
     def draft_graph_hidden_state_shape(draft_hf) -> tuple[int, ...]:
@@ -458,7 +461,7 @@ class DeepSeekMTP(nn.Module):
         return self.model.compute_draft_ids(hidden_states, spec_step_idx, out=out)
 
     def set_skip_topk(self, skip: bool) -> None:
-        self.model.set_skip_topk(skip)
+        self.topk_skipped = self.model.set_skip_topk(skip)
 
     def runs_eager(self, *args, **kwargs) -> bool:
         """`support_torch_compile`: a draft step that reuses step 0's index
@@ -466,7 +469,7 @@ class DeepSeekMTP(nn.Module):
         `skip_topk` False and the custom dispatcher replays it without Dynamo's
         guards, so it would recompute the index, and a draft graph captured
         from it would record that."""
-        return getattr(self.model, "topk_skipped", False)
+        return self.topk_skipped
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         # Params for weights, fp8 weight scales, fp8 activation scales
