@@ -194,6 +194,27 @@ _FLYDSL_PA_MAX_PARTITIONS = 256
 _FLYDSL_PA_TILE = 256
 _FLYDSL_PA_BLOCK_SIZES = (16, 64, 128)
 _FLYDSL_PA_ARCHS = ("gfx942", "gfx950", "gfx1250")
+# Architectures validated for the Wave32 Triton 5D-SHUFFLE decode kernel.
+# Keep as an explicit validated whitelist rather than a negative exclusion
+# so unvalidated legacy archs (gfx908/gfx90a/gfx1030/gfx110x) fail fast.
+_TRITON_SHUFFLE_PA_ARCHS = frozenset({"gfx1201"})
+
+
+def _non_gluon_pa_decode_log_target(
+    k_cache: torch.Tensor, v_cache: torch.Tensor
+) -> str:
+    """Routing label for non-Gluon GPUs when ATOM_PA_FLYDSL=1 is declined."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if (
+        get_gfx_runtime() in _TRITON_SHUFFLE_PA_ARCHS
+        and k_cache.dim() == 5
+        and v_cache.dim() == 5
+    ):
+        return "triton_shuffle"
+    return "unsupported(no gluon)"
+
+
 _flydsl_pa_routed: set[tuple] = set()
 _flydsl_plan_refused: set[tuple] = set()
 
@@ -754,7 +775,7 @@ def run_pa_decode(
                 else (
                     "gluon"
                     if pa_decode_gluon_supports_arch()
-                    else "unsupported(no gluon)"
+                    else _non_gluon_pa_decode_log_target(k_cache, v_cache)
                 )
             ),
             q.shape[0],
@@ -844,6 +865,45 @@ def run_pa_decode(
         )
 
     if not pa_decode_gluon_supports_arch():
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        arch = get_gfx_runtime()
+        # Route only explicitly validated RDNA4 archs (gfx1201) to the Wave32
+        # Triton 5D-SHUFFLE kernel. FlyDSL-capable archs (gfx1250) preserve
+        # their fail-fast contract, and unvalidated non-FlyDSL archs fail fast
+        # without a dead-end ATOM_PA_FLYDSL=1 hint.
+        if arch in _TRITON_SHUFFLE_PA_ARCHS:
+            if k_cache.dim() == 5 and v_cache.dim() == 5:
+                from atom.model_ops.triton_pa_decode_rdna import (
+                    pa_decode_triton_shuffle,
+                )
+
+                return pa_decode_triton_shuffle(
+                    output=output,
+                    q=q,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    context_lens=context_lens,
+                    block_tables=block_tables,
+                    softmax_scale=softmax_scale,
+                    max_seqlen_q=max_seqlen_q,
+                    q_scale=q_scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    alibi_slopes=alibi_slopes,
+                    sinks=sinks,
+                    sliding_window=sliding_window,
+                )
+            raise RuntimeError(
+                f"Neither gluon nor FlyDSL paged decode supports {arch}, and "
+                "Triton 5D-SHUFFLE decode requires 5D KV caches "
+                f"(got k_cache {tuple(k_cache.shape)}, v_cache {tuple(v_cache.shape)})"
+            )
+        if arch not in _FLYDSL_PA_ARCHS:
+            raise RuntimeError(
+                f"Neither gluon nor FlyDSL paged decode supports {arch}, and "
+                "this architecture is not validated for Triton 5D-SHUFFLE decode"
+            )
         raise RuntimeError(
             "This GPU has no gluon paged decode: set ATOM_PA_FLYDSL=1"
             if not envs.ATOM_PA_FLYDSL
