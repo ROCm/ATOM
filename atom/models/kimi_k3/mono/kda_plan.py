@@ -47,7 +47,7 @@ def gemv_staging(s: int, qlen: int, w8: bool) -> dict:
 # pools, with and without ReplaySSM, every AttnRes block count of Kimi-K3.1's
 # KDA layers (1 .. 8, with and without a block write). There the default spills
 # on bf16 weights and not on FP8 ones, so FP8 keeps it, as does every other
-# shape.
+# shape but ``AHEAD_STAGING``'s.
 LEAN_STAGING = {
     (25, 5, False): {"gemv_unit": 1},
     (45, 5, False): {"gemv_unit": 1, "x_ahead": 3},

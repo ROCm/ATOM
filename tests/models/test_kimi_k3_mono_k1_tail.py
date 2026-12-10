@@ -4,9 +4,10 @@
 """K1's KDA tail hand-offs and its GEMV weight staging. A chunk task convs the
 whole head's q / k itself (no QK hand-off between a head's chunks), a task's
 f_b rows and ReplaySSM records are issued with its other inputs, a head split
-over parts writes its conv state after the norm's poll, and S20-shaped steps
-keep the GEMV's weights two column groups ahead (``kda_plan.AHEAD_STAGING``). Each
-keeps every sum and its order; only the round trips between them move."""
+over parts writes its conv state after the norm's poll, and K4 batch 4 (20
+rows at qlen 5) keeps the GEMV's weights two column groups ahead
+(``kda_plan.AHEAD_STAGING``). Each keeps every sum and its order; only the
+round trips between them move."""
 
 from dataclasses import fields
 
