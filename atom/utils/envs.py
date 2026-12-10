@@ -1702,6 +1702,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_LM_HEAD_PICKS": lambda: (
         os.getenv("ATOM_DP_LM_HEAD_PICKS", "0").lower() in ("1", "true")
     ),
+    # A DSpark draft's target taps captured into the column blocks of one
+    # [tokens, taps * hidden] buffer instead of one buffer a tap, so the FC
+    # reads them joined (`DSparkDraft.concat_taps`) without the eager
+    # torch.cat of every step's rows: the same bytes. Every tap on this PP
+    # stage, no context parallelism; a mono runner refuses the strided
+    # buffers (its steps then take the original path). 0 (default): a buffer
+    # a tap.
+    "ATOM_DSPARK_JOINED_TAPS": lambda: (
+        os.getenv("ATOM_DSPARK_JOINED_TAPS", "0").lower() in ("1", "true")
+    ),
     # The DEP8 vocab shard (25008 x 6144) of the all2all DP-sharded LM head:
     # the top row count `lm_head_wide` serves it at (its range 64..192 by
     # default); above it, and at 0 throughout, `tgemm.mm` serves the shard,

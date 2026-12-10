@@ -75,6 +75,31 @@ def pcp_aux_rows(n: int) -> int | None:
     return pcp_pad_len(n, pcp_ws) // pcp_ws
 
 
+def _joined_taps() -> bool:
+    """``ATOM_DSPARK_JOINED_TAPS``, on a step without context parallelism
+    (its tap gather wants each buffer whole)."""
+    from atom.utils import envs
+
+    return envs.ATOM_DSPARK_JOINED_TAPS and get_pcp_world_size() == 1
+
+
+def aux_capture_buffers(
+    layer_ids, own, rows: int, hidden: int, device, dtype, joined: bool = False
+) -> list[torch.Tensor]:
+    """A ``[rows, hidden]`` capture buffer a tap in ``layer_ids`` (none for a
+    tap ``own`` lacks: an earlier PP stage's). ``joined`` (every tap this
+    stage's): the column blocks of one ``[rows, taps * hidden]`` buffer, in
+    ``layer_ids`` order, which a projection reads joined without a copy
+    (`DSparkDraft.concat_taps`)."""
+    if joined and len(layer_ids) > 1 and all(lid in own for lid in layer_ids):
+        block = torch.zeros(rows, len(layer_ids) * hidden, device=device, dtype=dtype)
+        return [block[:, i * hidden : (i + 1) * hidden] for i in range(len(layer_ids))]
+    return [
+        torch.zeros(rows if lid in own else 0, hidden, device=device, dtype=dtype)
+        for lid in layer_ids
+    ]
+
+
 def aux_blocks(drafter: "Drafter") -> list[torch.Tensor]:
     """The drafter's capture buffers, the leading ones replaced by the block
     relayed from earlier PP stages (`take_relayed_aux`), if any."""
@@ -599,15 +624,15 @@ class Drafter(abc.ABC):
         # A tap on an earlier PP stage reaches `take_relayed_aux` instead, so it
         # gets no rows and no hook. install_aux_taps still rejects bad ids.
         own = tuple(lid for lid in spec.layer_ids if tap_is_resident(layers, lid))
-        self._aux_buffers = [
-            torch.zeros(
-                self.max_num_tokens if lid in own else 0,
-                spec.hidden_size,
-                device=self.device,
-                dtype=self.dtype,
-            )
-            for lid in spec.layer_ids
-        ]
+        self._aux_buffers = aux_capture_buffers(
+            spec.layer_ids,
+            own,
+            self.max_num_tokens,
+            spec.hidden_size,
+            self.device,
+            self.dtype,
+            joined=_joined_taps(),
+        )
         install_aux_taps(
             target_model,
             spec,

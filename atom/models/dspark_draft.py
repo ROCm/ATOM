@@ -589,6 +589,31 @@ class DSparkGQADecoderLayer(nn.Module):
         self.self_attn.write_context_kv(ctx_hidden, positions, slot_mapping)
 
 
+def joined_columns(taps: Sequence[torch.Tensor]) -> torch.Tensor | None:
+    """``torch.cat(taps, dim=-1)`` as a view, where the taps are the adjacent
+    column blocks, in order, of one row-major buffer whose rows hold exactly
+    them (the same bytes the concatenation would copy); None otherwise."""
+    first = taps[0]
+    if first.dim() != 2 or first.stride(1) != 1:
+        return None
+    rows, width = first.shape
+    total = width * len(taps)
+    if first.stride(0) != total and rows > 1:
+        return None
+    step = width * first.element_size()
+    for i, t in enumerate(taps):
+        if (
+            t.shape != first.shape
+            or t.dtype != first.dtype
+            or t.device != first.device
+            or t.stride() != first.stride()
+            or t.untyped_storage().data_ptr() != first.untyped_storage().data_ptr()
+            or t.data_ptr() != first.data_ptr() + i * step
+        ):
+            return None
+    return first.as_strided((rows, total), (total, 1))
+
+
 class DSparkDraftModel(nn.Module):
     """What a DSpark draft model must provide to ``DSparkProposer``."""
 
@@ -732,8 +757,13 @@ class DSparkDraftModel(nn.Module):
     @staticmethod
     def concat_taps(taps: Sequence[torch.Tensor]) -> torch.Tensor:
         """The taps as one ``[N, target_hidden * num_taps]`` tensor, for a
-        projection that wants it; no copy when they arrive already joined."""
-        return taps[0] if len(taps) == 1 else torch.cat(tuple(taps), dim=-1)
+        projection that wants it; no copy when they arrive already joined, as
+        one tensor or as the adjacent column blocks of one buffer, in order
+        (``ATOM_DSPARK_JOINED_TAPS``, `aux_capture_buffers`)."""
+        if len(taps) == 1:
+            return taps[0]
+        joined = joined_columns(taps)
+        return joined if joined is not None else torch.cat(tuple(taps), dim=-1)
 
     def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
         """Fuse the target aux taps into one [N, hidden] context tensor,
