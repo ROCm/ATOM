@@ -237,6 +237,23 @@ def indexer_module(monkeypatch):
         yield load("atom.models.deepseek_v41.mono.indexer")
 
 
+def test_draft_runner_takes_no_index_workspace(monkeypatch):
+    """The draft's runner (its own ``__init__``, not the target's) allocates
+    its buffers through the target runner's code, which reads
+    ``index_workspace``: the draft has no indexer, so it is None, and the draft
+    stays on the mono path (an AttributeError there turned it off)."""
+    from aiter_stub import atom_under_stubs
+
+    with atom_under_stubs() as load:
+        draft_runner = load("atom.models.deepseek_v41.mono.draft_runner")
+        monkeypatch.setattr(
+            draft_runner.DraftMonoRunner, "_bind_agreed", lambda self, bind: None
+        )
+        plan = SimpleNamespace(block_rows=6)
+        runner = draft_runner.DraftMonoRunner(object(), plan)
+    assert runner.index_workspace is None
+
+
 @pytest.fixture
 def dispatch_module(monkeypatch):
     from aiter_stub import atom_under_stubs

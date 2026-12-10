@@ -69,6 +69,9 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         self.plan = plan
         self.width = plan.block_rows
         self.derived = derived
+        # the target's runner shares the standalone indexer's workspace; the
+        # draft has no indexer, so its buffers are its own
+        self.index_workspace = None
         self._bind_agreed(lambda: self._bind_draft(draft))
 
     def _bind_draft(self, draft) -> None:
