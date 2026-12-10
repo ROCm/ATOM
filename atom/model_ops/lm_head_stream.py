@@ -63,6 +63,11 @@ MEASURED_SHAPES = frozenset({(50016, 6144)})
 # unmeasured below 64 rows). The DEP4 shard (50016, 6144) stays on tgemm.mm (its tuned opus config: 44.0 vs 54.2 us
 # at M 64).
 WIDE_SHAPES = {(200064, 6144): (1, 192), (25008, 6144): (64, 192)}
+# The DEP8 shard's top row the wide head serves (ATOM_LM_HEAD_WIDE_SHARD_MAX_ROWS, 192 by default: all of the above;
+# 0 sends that shard to tgemm.mm at every row count), for a table that holds tuned rows for the shard: with them
+# tgemm.mm is no longer the default kernel the range above was checked bit-identical to and measured against, and the
+# row counts where it is faster are a measurement's (b1204/opd3).
+DEP8_SHARD = (25008, 6144)
 WIDE_ROWS = (1, 192)  # the kernel's (lm_head_wide_launch's MMAX)
 # A/B switch (read at call time; a module attribute, not an env flag): False keeps tgemm.mm.
 _STREAM = True
@@ -178,13 +183,16 @@ def _common(x: torch.Tensor, w: torch.Tensor, bias) -> bool:
 
 
 def _wide(x: torch.Tensor, w: torch.Tensor, bias) -> bool:
-    rows = WIDE_SHAPES.get(tuple(w.shape))
-    return (
-        rows is not None
-        and x.dim() == 2
-        and max(rows[0], WIDE_ROWS[0]) <= x.shape[0] <= min(rows[1], WIDE_ROWS[1])
-        and _common(x, w, bias)
-    )
+    shape = tuple(w.shape)
+    rows = WIDE_SHAPES.get(shape)
+    if rows is None or x.dim() != 2:
+        return False
+    top = min(rows[1], WIDE_ROWS[1])
+    if shape == DEP8_SHARD:
+        from atom.utils import envs
+
+        top = min(top, envs.ATOM_LM_HEAD_WIDE_SHARD_MAX_ROWS)
+    return max(rows[0], WIDE_ROWS[0]) <= x.shape[0] <= top and _common(x, w, bias)
 
 
 def _usable(x: torch.Tensor, w: torch.Tensor, bias) -> bool:

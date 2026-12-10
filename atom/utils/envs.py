@@ -1702,6 +1702,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_LM_HEAD_PICKS": lambda: (
         os.getenv("ATOM_DP_LM_HEAD_PICKS", "0").lower() in ("1", "true")
     ),
+    # The DEP8 vocab shard (25008 x 6144) of the all2all DP-sharded LM head:
+    # the top row count `lm_head_wide` serves it at (its range 64..192 by
+    # default); above it, and at 0 throughout, `tgemm.mm` serves the shard,
+    # with the bf16 table's tuned rows where it holds them.
+    "ATOM_LM_HEAD_WIDE_SHARD_MAX_ROWS": lambda: int(
+        os.getenv("ATOM_LM_HEAD_WIDE_SHARD_MAX_ROWS", "192")
+    ),
     # An all-greedy verify (`dp_greedy_verify`: no logprobs, structured output,
     # required channel, relaxed acceptance or context parallelism) that reaches
     # the logits path (no verify head, the DP picks off or not this head) takes
