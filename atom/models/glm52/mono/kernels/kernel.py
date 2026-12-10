@@ -395,6 +395,11 @@ def build_glm5_monokernel(
     # columns and each one's K chunks accumulate in the same order either way.
     # The row-major BF16 weight is 32 MB: S=8 reads it once, staging the tile
     # before the prefetch to stay in registers.
+    # The in-launch indexer (TP4) adds SAMPLE_TILE * 4608 words of LDS; an
+    # 8-sample tile there exceeds the 40960-word budget from 8 rows up, so
+    # those builds keep the 6-sample tile.
+    if with_indexer:
+        qkv_sample_tile = min(qkv_sample_tile, 6)
     SAMPLE_TILE = qkv_sample_tile_rows(S, attention_bf16_rows, qkv_sample_tile)
     QA_NKC = HIDDEN // 64
     QA_UNITS = QA_NKC // (attention_k_chunks_per_unit * WAVES)
