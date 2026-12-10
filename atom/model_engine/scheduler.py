@@ -4169,7 +4169,11 @@ class Scheduler:
 
         # ATOM_POOL_ORDER_PROBE_COPIES=0: ranking a request must not pull its
         # prefix in from other pools; it may be far from running.
-        bm.copies_suppressed = not envs.ATOM_POOL_ORDER_PROBE_COPIES
+        # A budget for the copies (ATOM_POOL_COPY_BUDGET) implies it: the probe
+        # asks for every waiting request, whatever the pool can keep.
+        bm.copies_suppressed = (
+            not envs.ATOM_POOL_ORDER_PROBE_COPIES or envs.ATOM_POOL_COPY_BUDGET > 0
+        )
         try:
             ordered = [seq for _, seq in sorted(enumerate(self.waiting), key=key)]
         finally:
@@ -5128,12 +5132,22 @@ class Scheduler:
             or not bm.copies_shared_prefixes
         ):
             return 0
+        # ATOM_POOL_COPY_BUDGET: a copy is free blocks, and the next copies
+        # evict it. So no more are started than the pool can keep until their
+        # requests run: the blocks given to waiting requests' copies are
+        # bounded, and the requests past the bound are copied in as those
+        # ahead of them are admitted (or by admission itself).
+        budget = bm.shared_copy_budget
+        backlog = bm.shared_copy_backlog(self.waiting) if budget else 0
         started = 0
         for seq in self._early_copy_window():
             if seq.status != SequenceStatus.WAITING:
                 continue
+            if budget and backlog >= budget:
+                break
             if bm.start_shared_prefix_copy(seq):
                 started += 1
+                backlog += bm.shared_copy_blocks(seq) if budget else 0
                 if started >= self._EARLY_COPY_PER_TICK:
                     break
         return started

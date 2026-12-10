@@ -4,7 +4,7 @@
 import array
 import logging
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import islice
 from math import inf, isinf
@@ -339,6 +339,14 @@ class BlockManager:
         # Set by the scheduler around a probe that must start no copy
         # (ATOM_POOL_ORDER_PROBE_COPIES=0): the walk then only reads the index.
         self.copies_suppressed = False
+        # Blocks each sequence's last copy was given, and how many of a pool's
+        # blocks the copies of requests still waiting may take before the
+        # early copy starts no more (ATOM_POOL_COPY_BUDGET, a share of the
+        # pool; 0 = no bound).
+        self._shared_prefix_blocks: WeakKeyDictionary[Sequence, int] = (
+            WeakKeyDictionary()
+        )
+        self._shared_copy_budget = min(1.0, max(0.0, envs.ATOM_POOL_COPY_BUDGET))
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
         # state). The backing tensor is pre-allocated by ModelRunner and
@@ -1645,7 +1653,8 @@ class BlockManager:
         if self.kv.async_fetch:
             # Copied in the background; the scheduler holds the sequence back
             # while it is in flight (`shared_prefix_pending`).
-            self.kv.fetch_async(seq.id, chain[local:], tokens_of)
+            if self.kv.fetch_async(seq.id, chain[local:], tokens_of):
+                self._shared_prefix_blocks[seq] = self.kv.fetch_size(seq.id)
             return
         self.kv.fetch(chain[local:], tokens_of)
 
@@ -1696,6 +1705,7 @@ class BlockManager:
         if waited < self._shared_prefix_reask_s:
             return False
         del self._shared_prefix_asked[seq]
+        self._shared_prefix_blocks.pop(seq, None)
         self.shared_prefix_reasks += 1
         logger.info(
             "Request %s: prefix asked for again at admission, %.1f s after the "
@@ -1705,6 +1715,26 @@ class BlockManager:
             self.shared_prefix_reasks,
         )
         return True
+
+    @property
+    def shared_copy_budget(self) -> int:
+        """How many blocks the copies of waiting requests may take before the
+        early copy starts no more (ATOM_POOL_COPY_BUDGET); 0 = no bound."""
+        return int(self._shared_copy_budget * self.kv.num_blocks)
+
+    def shared_copy_backlog(self, waiting: Iterable[Sequence]) -> int:
+        """Blocks copied in, or being copied in, for requests of `waiting`
+        that have not run yet: what the next copies would evict."""
+        blocks = self._shared_prefix_blocks
+        if not blocks:
+            return 0
+        # One holding blocks was admitted before (preempted, or parked for a
+        # receive): its copy is in its block table, not among the free blocks.
+        return sum(blocks.get(seq, 0) for seq in waiting if not seq.block_table)
+
+    def shared_copy_blocks(self, seq: Sequence) -> int:
+        """Blocks `seq`'s last copy was given (0: none started)."""
+        return self._shared_prefix_blocks.get(seq, 0)
 
     @property
     def copies_shared_prefixes(self) -> bool:

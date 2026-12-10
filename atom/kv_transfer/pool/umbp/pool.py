@@ -596,6 +596,7 @@ class UmbpL1Pool(KVBlockPool):
         asked = time.perf_counter()
         keys = [_key(h) for h in hashes]
         *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        probed = time.perf_counter()
         room = self.num_free - len(self._stash) - len(self._granted)
         n = min(available, room)
         if n > 0:
@@ -633,14 +634,20 @@ class UmbpL1Pool(KVBlockPool):
             self._clear_generation,
             self._pass,
             # What the caller's thread spent before the copy was on its way:
-            # asking what other pools hold and for the blocks to copy into.
-            submitted - asked,
+            # asking what other pools hold and for the blocks to copy into
+            # (the second part alone: UMBP evicts for them, and writes the
+            # last copies it evicts to its store first).
+            (submitted - asked, submitted - probed),
         )
         return True
 
     def fetch_pending(self, owner: Hashable) -> bool:
         self._check_fetch_state()
         return owner in self._fetches
+
+    def fetch_size(self, owner: Hashable) -> int:
+        entry = self._fetches.get(owner)
+        return len(entry[1]) if entry is not None else 0
 
     def _check_fetch_state(self) -> None:
         if self._fetch_error is not None:
@@ -729,14 +736,15 @@ class UmbpL1Pool(KVBlockPool):
                 logger.info(
                     "UMBP pool %s: fetched %d of %d blocks from peer pools in the "
                     "background (%.1f MiB, %.1f ms until indexed), %s, "
-                    "%.1f ms to ask",
+                    "%.1f ms to ask (%.1f ms for the blocks)",
                     self.pool_id,
                     copied,
                     len(ids),
                     copied_bytes / (1 << 20),
                     elapsed * 1e3,
                     when,
-                    asking * 1e3,
+                    asking[0] * 1e3,
+                    asking[1] * 1e3,
                 )
 
     def _fetch_executor(self):
@@ -1473,6 +1481,9 @@ class UmbpBlockPool(KVBlockPool):
 
     def fetch_pending(self, owner: Hashable) -> bool:
         return self.umbp.fetch_pending(owner)
+
+    def fetch_size(self, owner: Hashable) -> int:
+        return self.umbp.fetch_size(owner)
 
     def wait_fetch(self, owner: Hashable, timeout_s: float) -> bool:
         return self.umbp.wait_fetch(owner, timeout_s)

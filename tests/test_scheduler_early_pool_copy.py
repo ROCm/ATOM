@@ -496,3 +496,68 @@ def test_no_pool_no_wait(monkeypatch, seq_factory):
     sched.add(seq)
 
     assert _prefills(sched.schedule()) == 1
+
+
+# -- ATOM_POOL_COPY_BUDGET: the copies of waiting requests are bounded -------
+
+
+def _budgeted(monkeypatch, seq_factory, n, blocks_each, budget_blocks):
+    sched, delayer, pool, seqs = _make(monkeypatch, seq_factory, n=n)
+    bm = sched.block_manager
+    monkeypatch.setattr(
+        BlockManager, "shared_copy_budget", property(lambda self: budget_blocks)
+    )
+
+    def start(seq):
+        if not pool.start(seq):
+            return False
+        bm._shared_prefix_blocks[seq] = blocks_each
+        return True
+
+    monkeypatch.setattr(bm, "start_shared_prefix_copy", start)
+    return sched, delayer, pool, seqs
+
+
+def test_budget_stops_the_early_copy_once_waiting_copies_fill_it(
+    monkeypatch, seq_factory
+):
+    sched, _, pool, seqs = _budgeted(monkeypatch, seq_factory, 5, 10, 25)
+
+    # 10 + 10 is under 25, the third takes it past: no fourth.
+    assert sched._early_copy_shared_prefixes() == 3
+    assert sched._early_copy_shared_prefixes() == 0
+    assert pool.asked == [seq.id for seq in seqs[:3]]
+
+
+def test_budget_frees_up_as_copied_requests_leave_waiting(monkeypatch, seq_factory):
+    sched, _, pool, seqs = _budgeted(monkeypatch, seq_factory, 5, 10, 25)
+    sched._early_copy_shared_prefixes()
+
+    sched.waiting.remove(seqs[0])  # admitted
+
+    assert sched._early_copy_shared_prefixes() == 1
+    assert pool.asked == [seq.id for seq in seqs[:4]]
+
+
+def test_no_budget_copies_as_before(monkeypatch, seq_factory):
+    sched, _, _, _ = _budgeted(monkeypatch, seq_factory, 5, 10, 0)
+
+    assert sched._early_copy_shared_prefixes() == 5
+
+
+def test_budget_keeps_the_ordering_probe_from_starting_copies(
+    monkeypatch, seq_factory
+):
+    monkeypatch.setenv("ATOM_POOL_COPY_BUDGET", "0.25")
+    sched, _, _, _ = _budgeted(monkeypatch, seq_factory, 3, 10, 25)
+    bm = sched.block_manager
+    seen = []
+    monkeypatch.setattr(
+        bm,
+        "can_allocate_memoized",
+        lambda seq: seen.append(bm.copies_suppressed) or 0,
+    )
+
+    sched._order_waiting(0.0)
+
+    assert seen == [True, True, True] and bm.copies_suppressed is False

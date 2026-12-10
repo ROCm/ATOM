@@ -2168,6 +2168,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_ORDER_PROBE_COPIES": lambda: (
         os.getenv("ATOM_POOL_ORDER_PROBE_COPIES", "1") == "1"
     ),
+    # Share of the pool's blocks the copies of requests still waiting may hold
+    # (in flight, or landed and not yet admitted) before the early copy starts
+    # no more; the ordering probe then starts none either. A burst whose
+    # prefixes are more than the pool otherwise has its copies evict each
+    # other (and what was local). 0: no bound.
+    "ATOM_POOL_COPY_BUDGET": lambda: _finite_float_env(
+        "ATOM_POOL_COPY_BUDGET", 0.0, allow_zero=True
+    ),
     # Waiting requests the early pool copy looks at
     # (`_early_copy_shared_prefixes`). With a small pool (P on PP2) the
     # prefixes of 64 waiting requests are more than it holds, and their copies
