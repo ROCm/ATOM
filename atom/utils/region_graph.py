@@ -54,6 +54,7 @@ __all__ = [
     "graph_pool",
     "join_stream",
     "prefill_token_graph_capture",
+    "release_eager_cache",
     "retain_eager_cache",
     "token_graph",
 ]
@@ -343,7 +344,7 @@ def join_stream(*streams: torch.cuda.Stream | None) -> None:
 def retain_eager_cache(enabled: bool):
     """Keep primed eager allocations across target and draft request captures.
 
-    Scoped to this thread's startup capture; other recordings keep PyTorch's
+    Scoped to this thread's startup or rollout recapture; other recordings keep PyTorch's
     usual cache-clearing behavior. No allocator functions are replaced.
     """
     previous = getattr(_local, "retain_eager_cache", False)
@@ -373,6 +374,12 @@ def _capture_whole(graph, pool):
             capture_error_mode="thread_local",
         ):
             yield
+
+
+def release_eager_cache() -> None:
+    """Release free eager blocks unless the current capture retains them."""
+    if not getattr(_local, "retain_eager_cache", False):
+        torch.cuda.empty_cache()
 
 
 def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:

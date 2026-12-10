@@ -423,7 +423,10 @@ def test_prefill_capture_preserves_primed_mixed_cache(
     runner._record_tr_graphs = lambda: events.append("token")
     runner._record_prefill_req_graphs = lambda: events.append("request")
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
-    runner._record_prefill_graphs(keep_eager_cache=primed)
+    from atom.utils.region_graph import retain_eager_cache
+
+    with retain_eager_cache(primed):
+        runner._record_prefill_graphs()
     assert events == (["token", "request"] if primed else ["token", "request", "empty"])
 
 
@@ -518,19 +521,25 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         gpu_memory_utilization=0.9,
     )
     runner.forward_vars = {
-        name: SimpleNamespace(gpu=None)
-        for name in ("input_ids", "positions", "outputs")
+        "input_ids": SimpleNamespace(gpu=torch.zeros(1, dtype=torch.long)),
+        "positions": SimpleNamespace(gpu=torch.zeros(1), np=np.zeros(1)),
+        "outputs": torch.zeros(1),
     }
+    runner.model = lambda *args: torch.zeros(1)
+    runner.use_mrope = runner.mark_trace = False
+    runner.verify_head = None
+    runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int32)
+    runner._bucket_ubatches = lambda *args: None
+    runner._build_capture = lambda build, *args, **kwargs: build(*args, **kwargs)
     runner._tr_hybrid_active = lambda: False
     runner.start_capture_profiler = lambda: None
     runner.warmup_kv_cache = Mock(return_value=primed)
-    # Exercise capture entry/exit and the final prefill recording without
-    # executing the unrelated per-bucket model kernels.
-    runner._dspark_capture_q_buckets = lambda _: []
+    runner._dspark_capture_q_buckets = lambda _: [1]
     runner.h2d_owner = Mock()
     runner.attn_metadata_builder = SimpleNamespace(
         blank_cache_write_targets=lambda: None,
-        build_for_cudagraph_capture=lambda bs: None,
+        build_for_cudagraph_capture=lambda **kwargs: (None, SimpleNamespace()),
+        publish_query_metadata=Mock(),
         supports_token_graph=False,
         reset_cache_after_capture=Mock(),
     )
@@ -538,11 +547,13 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     runner._record_prefill_req_graphs = lambda: events.append("prefill")
     monkeypatch.setattr(indexer_cp, "warmup_exchange", lambda *args: None)
     monkeypatch.setattr(runner_module, "graph_capture", nullcontext)
+    monkeypatch.setattr(runner_module, "set_forward_context", lambda **kwargs: None)
     monkeypatch.setattr(runner_module, "reset_forward_context", lambda: None)
     monkeypatch.setenv("ATOM_DIAG_DIR", "unused" if diagnostics else "")
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (64, 128))
     for name in ("memory_reserved", "memory_allocated"):
         monkeypatch.setattr(torch.cuda, name, lambda: 0)
+    monkeypatch.setattr(region_graph, "graph_pool", lambda: (1, 2))
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
@@ -560,25 +571,52 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         torch.cuda.empty_cache()
         yield
 
-    @contextmanager
-    def profiler():
-        region_graph._record_whole(lambda: events.append("request"))
-        yield
+    def draft_capture(*args):
+        region_graph._record_whole(lambda: events.append("draft"))
 
+    runner.drafter = SimpleNamespace(
+        mtp_k=0,
+        uses_confidence_schedule=False,
+        context_kv_only=False,
+        warmup_draft_graphs=draft_capture,
+    )
     monkeypatch.setattr(torch.cuda, "graph", default_capture)
-    runner.capture_profiler = profiler()
+    runner.capture_profiler = nullcontext()
 
     runner.capture_cudagraph()
     runner.warmup_kv_cache.assert_called_once_with()
-    assert events == (
-        ["begin", "request", "end", "prefill"]
-        if primed
-        else ["empty", "request", "prefill", "empty"]
-        + (["empty", "empty"] if diagnostics else [])
-    )
+    if primed:
+        assert events == ["begin", "end", "begin", "draft", "end", "prefill"]
+    else:
+        assert events.count("empty") == 3 + (4 if diagnostics else 0)
+        assert [e for e in events if e != "empty"] == ["draft", "prefill"]
     assert [call.args[0] for call in runner.state_checksum.call_args_list] == (
-        ["capture_prefill", "post_capture"] if diagnostics else []
+        ["capture_bs1_q1", "capture_draft", "capture_prefill", "post_capture"]
+        if diagnostics
+        else []
     )
+    events.clear()
+    region_graph.release_eager_cache()
+    assert events == ["empty"]
+
+
+def test_release_eager_cache_restores_nested_scope_on_error(monkeypatch, runner_module):
+    from atom.utils.region_graph import release_eager_cache, retain_eager_cache
+
+    empty = Mock()
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty)
+    release_eager_cache()
+    with retain_eager_cache(True):
+        release_eager_cache()
+        with (
+            pytest.raises(RuntimeError, match="capture failed"),
+            retain_eager_cache(False),
+        ):
+            release_eager_cache()
+            raise RuntimeError("capture failed")
+        release_eager_cache()
+    release_eager_cache()
+    assert empty.call_count == 3
 
 
 @pytest.mark.parametrize("eager", [False, True])
