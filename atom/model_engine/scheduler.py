@@ -1670,13 +1670,21 @@ class Scheduler:
         exists on this rank that this tick could run: nobody can use the budget
         the clamp would hold back.
 
-        Counted: the running partials, the failed remote receives still parked
-        for their local-prefill fallback (Phase 2 resolves those), and the
-        waiting requests Phase 2 could admit (`_lift_competitors`)."""
+        Counted: the running partials Phase 1 resumes (not one held for its
+        state checkpoint), the failed remote receives still parked for their
+        local-prefill fallback (Phase 2 resolves those), and the waiting
+        requests Phase 2 could admit (`_lift_competitors`)."""
         self._lpt_lifted = False
         if not self._lpt_lift_when_alone or self.long_prefill_token_threshold <= 0:
             return
-        work = self._partial_prefill_count + len(self.failed_recving_kv_req_ids)
+        work = self._partial_prefill_count
+        if work and self._checkpoint_holds:
+            work = sum(
+                1
+                for seq in self.running
+                if seq.is_partial_prefill and seq.id not in self._checkpoint_holds
+            )
+        work += len(self.failed_recving_kv_req_ids)
         if work <= 1:
             work += self._lift_competitors(2 - work)
         if work == 0:
@@ -1686,14 +1694,24 @@ class Scheduler:
         if work == 1:
             st[1] += 1
             self._lpt_lifted = True
+        if st[0] % 1000 == 0:
+            logger.info(
+                "long-prefill lift: %d of %d ticks with prefill work ran "
+                "unclamped (threshold %d tokens)",
+                st[1],
+                st[0],
+                self.long_prefill_token_threshold,
+            )
 
     def _lift_competitors(self, limit: int) -> int:
-        """Waiting requests, up to `limit`, Phase 2 could admit this tick: none
-        without a free running slot, and none Phase 2 walks past for an
-        in-flight tier lookup (bounded by `_prefix_bypass_limit`, where Phase 2
-        stops). Side-effect free; a request held at the P/D admission gate
-        still counts, which only keeps the clamp."""
-        if len(self.running) >= self.max_num_seqs:
+        """Waiting requests, up to `limit` and the free running slots, Phase 2
+        could admit this tick: none Phase 2 walks past for an in-flight tier
+        lookup (bounded by `_prefix_bypass_limit`, where Phase 2 stops), and
+        none from the first that cannot allocate its blocks on (Phase 2 stops
+        there; a tier resume owns its blocks). Side-effect free; a request held
+        at the P/D admission gate still counts, which only keeps the clamp."""
+        limit = min(limit, self.max_num_seqs - len(self.running))
+        if limit <= 0:
             return 0
         lookup_skips = self._prefix_bypass_limit()
         found = 0
@@ -1703,6 +1721,11 @@ class Scheduler:
                 if lookup_skips < 0:
                     break
                 continue
+            if (
+                self._tier_waiter_resume(seq) is None
+                and self.block_manager.can_allocate_memoized(seq) < 0
+            ):
+                break
             found += 1
             if found >= limit:
                 break

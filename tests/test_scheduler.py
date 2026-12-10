@@ -2655,6 +2655,59 @@ class TestLongPrefillTokenThreshold:
         assert list(batch.num_scheduled_tokens) == [64]
         assert sched._lpt_lift_stats == [2, 2]
 
+    def test_lift_counts_no_more_waiters_than_free_slots(
+        self, seq_factory, monkeypatch
+    ):
+        """Two long prompts but one running slot: only the first can be
+        admitted this tick, so it is alone and takes the whole budget."""
+        sched = self._lift_sched(monkeypatch, max_num_seqs=1)
+        sched.add(seq_factory(list(range(200))))
+        sched.add(seq_factory(list(range(500, 700))))
+        batch, _ = sched.schedule()
+        assert list(batch.num_scheduled_tokens) == [64]
+        assert sched._lpt_lift_stats == [1, 1]
+
+    def test_lift_ignores_a_waiter_that_cannot_allocate(self, seq_factory, monkeypatch):
+        """Phase 2 stops at the first waiter whose blocks do not fit, so that
+        waiter (and any behind it) is no competitor of the running partial."""
+        sched = self._lift_sched(monkeypatch)
+        a = seq_factory(list(range(200)))
+        b = seq_factory(list(range(500, 520)))
+        sched.add(a)
+        sched.add(b)
+        refused = {b.id}
+        real = sched.block_manager.can_allocate_memoized
+        monkeypatch.setattr(
+            sched.block_manager,
+            "can_allocate_memoized",
+            lambda seq: -1 if seq.id in refused else real(seq),
+        )
+        sched._decide_long_prefill_lift()
+        assert sched._lpt_lifted
+        refused.clear()
+        sched._decide_long_prefill_lift()
+        assert not sched._lpt_lifted
+
+    def test_lift_ignores_a_partial_held_for_its_checkpoint(
+        self, seq_factory, monkeypatch
+    ):
+        """A partial whose next chunk waits for its state checkpoint does not
+        run this tick (Phase 1 skips it), so it does not share the budget."""
+        sched = self._lift_sched(monkeypatch)
+        a = seq_factory(list(range(200)))
+        b = seq_factory(list(range(300, 500)))
+        for seq in (a, b):
+            sched.add(seq)
+        sched.schedule()
+        for seq in (a, b):
+            seq.is_partial_prefill = True
+        sched._partial_prefill_count = 2
+        sched._decide_long_prefill_lift()
+        assert not sched._lpt_lifted
+        sched._checkpoint_holds[b.id] = 16
+        sched._decide_long_prefill_lift()
+        assert sched._lpt_lifted
+
     def test_lift_ignores_a_waiter_blocked_on_its_tier_lookup(
         self, seq_factory, monkeypatch
     ):
