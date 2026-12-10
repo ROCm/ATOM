@@ -455,8 +455,10 @@ class _AtomMetricsCollector:
                 "atom:mooncake_store_lazy_answers_stale",
                 (
                     "Mooncake Store lazy policy: lookup answers taken after their "
-                    "read leases ran out (0 when mooncake_store.lease_ttl_s "
-                    "matches the master)."
+                    "read leases ran out. Stale answers are asked again before "
+                    "they are taken, so this stays near 0 whatever "
+                    "mooncake_store.lease_ttl_s is: check the lease against the "
+                    "P startup log and the master's --default_kv_lease_ttl."
                 ),
                 offload.get("lazy_answer_stale", 0),
             ),
@@ -464,7 +466,9 @@ class _AtomMetricsCollector:
                 "atom:mooncake_store_lazy_lookups_reasked",
                 (
                     "Mooncake Store lazy policy: lookups asked again because "
-                    "their answer could no longer stand."
+                    "their answer could no longer stand. Rises with every "
+                    "request that waits past mooncake_store.lease_ttl_s, so "
+                    "faster when the lease is set short."
                 ),
                 offload.get("lazy_lookup_reasked", 0),
             ),

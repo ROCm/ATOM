@@ -855,6 +855,117 @@ def test_phase_2_waits_for_an_untaken_answer_asked_again(
     assert (stats["lazy_lookup_reasked"], stats["lazy_answer_stale"]) == (1, 0)
 
 
+def test_an_answer_asked_again_gets_a_defer_window_of_its_own(
+    cluster, built, clock, monkeypatch
+):
+    """Phase 2 saw the arrival query in flight (the defer clock started), then
+    broke on full sequence slots before reaching the request again for a
+    lease. The answer it asks again is waited for in a window of its own, not
+    the one that ran out while it queued."""
+    sched, _pool = _lazy(built, 64, lease_ttl_s=LEASE)
+    seq = _prompt(6)
+    sid = str(seq.id)
+    _put(cluster, sched, _digests(seq)[2:5])
+    held = _HeldQueries(sched, monkeypatch)
+    sched.offer_lookups([seq])
+    seq.offload_hbm_probe_tokens = 2 * BLOCK
+    assert sched.lookup_pending(seq)  # in flight: the defer clock starts
+    held.release.set()
+    _wait_answer(sched, seq)
+    assert sid in sched._lookup_defer_since  # nothing reached it since
+    clock[0] += LEASE  # queued behind full slots
+    held.release.clear()
+    assert sched.lookup_pending(seq)  # asked again, and waited for
+    assert sched._perf_count("lazy_lookup_reasked") == 1
+    assert sched._perf_count("lookup_defer_expired") == 0
+    held.release.set()
+    _wait_answer(sched, seq)
+    assert not sched.lookup_pending(seq)
+    assert sched.get_num_new_matched_tokens(seq) == (5 * BLOCK, True)
+
+
+def test_a_lease_shorter_than_the_defer_window_keeps_its_defer_clock(
+    cluster, built, clock, monkeypatch
+):
+    """Every answer is past its lease a moment after it lands: asked again
+    each time, the request is still waited for only one defer window, then
+    admitted as for any lookup -- not held back for good."""
+    monkeypatch.setenv("OFFLOAD_LOOKUP_DEFER_S", "2")
+    lease = 0.5
+    sched, _pool = _lazy(built, 64, lease_ttl_s=lease)
+    seq = _prompt(6)
+    _put(cluster, sched, _digests(seq)[2:5])
+    held = _HeldQueries(sched, monkeypatch)
+    sched.offer_lookups([seq])
+    seq.offload_hbm_probe_tokens = 2 * BLOCK
+    waited = 0
+    while sched.lookup_pending(seq):
+        waited += 1
+        assert waited < 20, "the request is held back for good"
+        held.release.set()
+        _wait_answer(sched, seq)
+        held.release.clear()
+        clock[0] += lease
+    held.release.set()
+    # Asked again at 0.5, 1, 1.5, 2 and 2.5 s; past the 2 s window at 2.5.
+    assert waited == 5
+    assert sched._perf_count("lookup_defer_expired") == 1
+    assert sched._perf_count("lazy_lookup_reasked") == 5
+
+
+def test_phase_2_waits_for_a_key_no_pool_answered_where_the_run_ends(
+    cluster, built, monkeypatch
+):
+    """A held answer whose run a key no pool answered decides is asked again
+    by Phase 2, and the request waits for it rather than go without a load."""
+    sched, _pool = _lazy(built, 64, pp=2)
+    namespace = sched._namespace
+    seq = _prompt(6)
+    sid = str(seq.id)
+    digests = _digests(seq)
+    _put(cluster, sched, digests[2:6], ranks=[0], world=2)
+    _put(cluster, sched, digests[2:5], ranks=[1], world=2)
+    unanswered = keys.rank_key_prefix(namespace, 1, 2) + digests[5].hex()
+    cluster.exist_codes[unanswered] = store_client.RPC_FAIL
+    assert _matched(sched, seq, 2 * BLOCK) == (0, False)
+    assert sid in sched._presences  # held, deciding nothing
+    held = _HeldQueries(sched, monkeypatch)
+    # The pool answers again: rank 1 lacks chunk 5.
+    cluster.exist_codes.pop(unanswered)
+    for pool in sched._lookup_client.backend._pools:
+        pool.paused_until = 0.0
+    assert sched.lookup_pending(seq)  # asked again; Phase 2 waits
+    assert sched._lookup_client.is_pending(sid)
+    assert sched._perf_count("lazy_lookup_reasked") == 1
+    held.release.set()
+    _wait_answer(sched, seq)
+    assert not sched.lookup_pending(seq)
+    assert sched.get_num_new_matched_tokens(seq) == (5 * BLOCK, True)
+
+
+def test_an_answer_whose_query_start_was_forgotten_is_asked_again(cluster, built):
+    """`AsyncStoreLookup.asked_at` is bounded: an untaken answer whose start it
+    no longer knows may be past its lease, so it is asked again."""
+    sched, _pool = _lazy(built, 64, lease_ttl_s=LEASE)
+    seq = _prompt(6)
+    sid = str(seq.id)
+    _put(cluster, sched, _digests(seq)[2:5])
+    sched.offer_lookups([seq])
+    _wait_answer(sched, seq)
+    lookup = sched._lookup_client
+    with lookup.lock:
+        del lookup.asked_at[sid]  # crowded out by newer queries
+    seq.offload_hbm_probe_tokens = 2 * BLOCK
+    assert not sched.lookup_ready(seq) and sched.lookup_would_defer(seq)
+    asked = _exists_calls(cluster)
+    sched.lookup_pending(seq)
+    assert sched._perf_count("lazy_lookup_reasked") == 1
+    _wait_answer(sched, seq)
+    assert _exists_calls(cluster) == asked + 1
+    assert lookup.query_started(sid) is not None
+    assert sched.get_num_new_matched_tokens(seq) == (5 * BLOCK, True)
+
+
 def test_a_parked_requests_answer_is_not_asked_again(cluster, built, clock):
     """Admitted and parked for its load, a request keeps the answer its load
     was read from until the load is dispatched, whatever its age."""
@@ -1577,3 +1688,75 @@ def test_a_request_queued_past_the_lease_still_loads_from_the_store(
     stats = sched.get_statistics()
     assert stats["lazy_lookup_reasked"] == (1 if queued else 0)
     assert stats["lazy_answer_stale"] == 0
+
+
+def test_a_request_deferred_on_arrival_then_queued_past_the_lease_still_loads(
+    cluster, built, monkeypatch
+):
+    """Phase 2 saw the request's arrival query in flight, which starts its
+    defer clock; then full sequence slots made Phase 2 break before reaching
+    it for longer than a lease. When a slot frees while the answer asked again
+    is still in flight, the request is waited for and parks for its load,
+    rather than admitted on a defer window that ran out while it queued.
+    Scaled from 120 s / 2 s (lease / defer window) to 0.6 s / 0.3 s."""
+    lease = 0.6
+    monkeypatch.setenv("OFFLOAD_LOOKUP_DEFER_S", "0.3")
+    sched = _unbound(built, step=4 * BLOCK, lease_ttl_s=lease)
+    engine = Scheduler(
+        MockConfig(
+            enable_prefix_caching=True,
+            num_kvcache_blocks=6000,  # the fillers decode through the test
+            kv_cache_block_size=BLOCK,
+            max_num_batched_tokens=sched._config.max_num_batched_tokens,
+            max_model_len=100_000,
+            offload_min_load_tokens=0,
+        )
+    )
+    engine.kv_connector = sched
+    sched.bind_block_manager(engine.block_manager)
+    seq = _prompt(6)
+    _put(cluster, sched, _digests(seq))  # demoted by an earlier life
+    held = _HeldQueries(sched, monkeypatch)
+    engine.add(seq)
+    sched.offer_lookups([seq])
+    _engine_step(engine, cluster)  # its query in flight: the defer clock starts
+    assert seq.status == SequenceStatus.WAITING
+    assert str(seq.id) in sched._lookup_defer_since
+    fillers = [
+        Sequence(
+            [900 + 10 * i, 901 + 10 * i, 902 + 10 * i],
+            BLOCK,
+            sampling_params=SamplingParams(max_tokens=100_000),
+        )
+        for i in range(engine.max_num_seqs)
+    ]
+    for filler in fillers:
+        engine.add(filler)
+    _engine_step(engine, cluster)
+    held.release.set()
+    _wait_answer(sched, seq)
+    assert len(engine.running) == engine.max_num_seqs
+    assert seq.status == SequenceStatus.WAITING
+    # Queued behind the full slots for longer than a lease.
+    started = time.monotonic()
+    while time.monotonic() - started < lease + 0.1:
+        _engine_step(engine, cluster)
+    assert seq.status == SequenceStatus.WAITING
+    # A slot frees while the next answer asked again is in flight.
+    held.release.clear()
+    time.sleep(lease + 0.05)
+    engine.abort_request(fillers[0].id)
+    loads = [r for r in _engine_step(engine, cluster) if r.load_spec]
+    held.release.set()
+    for _ in range(300):
+        if loads or seq.status != SequenceStatus.WAITING:
+            break
+        loads += [r for r in _engine_step(engine, cluster) if r.load_spec]
+    assert len(loads) == 1, f"loads={len(loads)}, the request {seq.status.name}"
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    (load,) = loads
+    assert (load.load_spec.hbm_cached_tokens, load.load_spec.lmcache_cached_tokens) == (
+        0,
+        6 * BLOCK,
+    )
+    assert sched._perf_count("lookup_defer_expired") == 0

@@ -61,10 +61,16 @@ the Store from where the HBM hit ends:
   it: the prefetch and Phase 2's `lookup_pending` drop it, with the memo entry
   and an unarmed load spec, and send the query anew (`_ask_again`), so the
   request waits for the answer as for any lookup in flight
-  (`OFFLOAD_LOOKUP_DEFER_S`) instead of being admitted without a load. Until
-  then it is not `lookup_ready` and `lookup_would_defer` holds, which keeps
-  the early load off it. Only past the defer window does admission go ahead
-  on no answer, as for any lookup; the match then asks again on its own.
+  (`OFFLOAD_LOOKUP_DEFER_S`) instead of being admitted without a load. The
+  window is the new query's own when the answer dropped is older than a
+  window (or its start is unknown): a defer clock an earlier wait left
+  running -- Phase 2 saw the arrival query in flight, then broke on full
+  sequence slots before reaching the request again -- is reset. A younger
+  one keeps the clock, so a lease shorter than a round trip, or a key no pool
+  keeps answering, cannot hold the request back for good. Until then it is
+  not `lookup_ready` and `lookup_would_defer` holds, which keeps the early
+  load off it. Only past the defer window does admission go ahead on no
+  answer, as for any lookup; the match then asks again on its own.
 
 * Duplicate-first: a dry run. Removing a copy fails while any lookup's lease
   on its group lasts (120 s as deployed) and every lookup leases its whole
@@ -496,7 +502,7 @@ class LazyMooncakeStoreOffloadScheduler(
     def _answer_needs_asking_again(self, seq) -> bool:
         """Whether `seq`, still waiting, holds an answer admission may no
         longer take (module doc): one not taken yet whose query left a lease
-        ago, one held or only remembered past the lease, or one that keys no
+        ago or at an unknown time, one held or only remembered past the lease, or one that keys no
         pool answered decide from where its HBM hit ends now. Side-effect
         free; a query in flight is no such answer."""
         if getattr(seq, "status", None) != SequenceStatus.WAITING:
@@ -506,10 +512,10 @@ class LazyMooncakeStoreOffloadScheduler(
         if client.is_pending(sid):
             return False
         if client.answered(sid):
+            # A query whose start was forgotten (`AsyncStoreLookup.asked_at` is
+            # bounded) is as good as one a lease old.
             started = client.query_started(sid)
-            return (
-                started is not None and time.monotonic() - started >= self._lease_ttl_s
-            )
+            return started is None or time.monotonic() - started >= self._lease_ttl_s
         presence = self._held_presence(seq, sid)
         if presence is not None:
             return self._presence_hit(seq, presence) is None
@@ -522,9 +528,23 @@ class LazyMooncakeStoreOffloadScheduler(
     def _ask_again(self, seq) -> bool:
         """Drop the answer `_answer_needs_asking_again` found -- untaken, held
         or remembered, and an unarmed load spec read from it -- and send the
-        query anew. Whether it was sent."""
+        query anew, with a defer window of its own when the answer dropped is
+        older than one (module doc). Whether it was sent."""
         sid = str(seq.id)
         client = self._lookup_client
+        started = client.query_started(sid)
+        if started is None:
+            presence = self._presences.get(sid)
+            if presence is not None and presence[0]() is seq:
+                started = presence[1].asked_at
+        if started is None or time.monotonic() - started > envs.OFFLOAD_LOOKUP_DEFER_S:
+            # The answer dropped is older than a defer window: a defer clock an
+            # earlier wait left running (Phase 2 broke on full sequence slots
+            # before it reached `lookup_pending` again) is not this query's,
+            # and must not leave it no window. One a defer window old or less
+            # keeps its clock: a lease shorter than a round trip, or a key no
+            # pool keeps answering, must not hold the request back for good.
+            self._lookup_defer_since.pop(sid, None)
         client.clear_lookup_status(sid)
         entry = self._lookup_results.get(sid)
         if entry is not None and entry[0] is seq:

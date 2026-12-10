@@ -887,11 +887,19 @@ rather than a copy of it, and the two together hold more prefixes.
   `lazy_unconfirmed_left_hbm` (chunks of a failed or abandoned demotion that
   left HBM before a retry stored them, so some ranks' objects may be left
   behind; counted, not removed), `lazy_answer_stale` (answers taken after
-  their leases ran out: 0 when `lease_ttl_s` matches the master) and
-  `lazy_lookup_reasked` (answers asked again), the last two also as the
-  Prometheus counters `atom:mooncake_store_lazy_answers_stale_total` and
+  their leases ran out) and `lazy_lookup_reasked` (answers asked again), the
+  last two also as the Prometheus counters
+  `atom:mooncake_store_lazy_answers_stale_total` and
   `atom:mooncake_store_lazy_lookups_reasked_total`. `uneven_lookups` and
   `stranded_objects` count only past the HBM hit.
+- **`lazy_answer_stale` does not check the lease.** An answer past
+  `lease_ttl_s` is asked again before admission takes it, so the count stays
+  near 0 whether `lease_ttl_s` is set too short or too long. Check the lease
+  against the P's startup log (`Mooncake Store lazy: ... lease Ns`) and the
+  master's `--default_kv_lease_ttl`. A `lease_ttl_s` set too short shows as
+  `lazy_lookup_reasked` rising with every request that waits longer than it;
+  one set too long only as failed loads (chunks evicted after the master's
+  lease ended), which fall back to prefill.
 
 ### Not supported in phase 1
 
