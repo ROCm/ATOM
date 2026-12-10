@@ -311,7 +311,8 @@ combine knob as a quality/throughput tradeoff.
 ## EPLB
 
 Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
-(`load_window_size`, `rebalance_interval`, `rebalance_min_balancedness`, ...).
+(`load_window_size`, `rebalance_interval`, `rebalance_min_balancedness`, ...); see the
+[EPLB guide](eplb_guide.md).
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
