@@ -36,12 +36,13 @@ def staging(monkeypatch):
     s = staging_mod.EngramStaging.__new__(staging_mod.EngramStaging)
     s.host = SimpleNamespace(device="cpu")
     s.stream = Mock(name="side")
+    s.side_programs = 32
     s.step = SimpleNamespace(served_by_round=False)
     s._served = s._inline = False
     order = []
     s._snapshot = Mock(side_effect=lambda w: order.append("snapshot"))
     s._advance_cursor = Mock(side_effect=lambda w: order.append("cursor"))
-    s._lookup = Mock(side_effect=lambda w, *a: order.append("lookup"))
+    s._lookup = Mock(side_effect=lambda w, *a, **k: order.append("lookup"))
     return SimpleNamespace(staging=s, compute=compute, entered=entered, order=order)
 
 
@@ -68,6 +69,7 @@ def test_otherwise_the_lookup_forks_and_join_closes_it(staging, monkeypatch):
     assert staging.order == ["snapshot", "cursor", "lookup"]
     s.stream.wait_stream.assert_called_once_with(staging.compute)
     assert staging.entered == [s.stream]
+    s._lookup.assert_called_once_with(8, max_programs=32)
     s.join()
     staging.compute.wait_stream.assert_called_once_with(s.stream)
 

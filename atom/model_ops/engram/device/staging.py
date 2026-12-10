@@ -39,12 +39,6 @@ def _expandable_segments() -> bool:
     )
 
 
-def side_programs_from_env() -> int | None:
-    """ATOM_ENGRAM_UVA_SIDE_PROGRAMS as `EngramStaging.side_programs`: 0 reads
-    as None, no cap."""
-    return envs.ATOM_ENGRAM_UVA_SIDE_PROGRAMS or None
-
-
 @dataclass(frozen=True)
 class EngramStep:
     """One forward's Engram inputs at fixed addresses, its full width.
@@ -70,15 +64,13 @@ class EngramStep:
 
 
 class EngramStaging:
-    # The UVA gather's programs a layer when it runs forked on the side stream
-    # (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; None: one a CU, as inline). The gather is
-    # bound by host-memory latency and bandwidth, not by CUs: one a CU holds
-    # every CU for the whole gather and starves the compute stream it is meant
-    # to overlap.
-    side_programs: int | None = None
-
     def __init__(self, uva):
-        self.side_programs = side_programs_from_env()
+        # The UVA gather's programs a layer when `start` forks a prefill's
+        # lookup onto the side stream (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; 0: one a
+        # CU, as inline). The gather is bound by host-memory latency and
+        # bandwidth, not by CUs: one a CU holds every CU for the whole gather
+        # and starves the compute stream it is meant to overlap.
+        self.side_programs = envs.ATOM_ENGRAM_UVA_SIDE_PROGRAMS
         self.uva = uva
         self.host = host = uva.host
         self.stream = torch.cuda.Stream(host.device)
@@ -198,14 +190,16 @@ class EngramStaging:
             return {layer: gathered[i] for i, layer in enumerate(self.host.layer_ids)}
         return {layer: buf.gpu[:width] for layer, buf in self.host.buffers.items()}
 
-    def _lookup(self, width, stream=None):
+    def _lookup(self, width, stream=None, max_programs=0):
         """Every layer's rows looked up from their hashed ids (`_snapshot`'s),
         on the current stream, ``stream`` (default: the side stream; the
         compute stream when `start` does not fork), then reassembled over TP
         by one all-gather where the private collective serves; each layer's
-        `done` recorded once its rows are complete. Only on the side stream is
-        the gather's grid capped (`side_programs`): inline it is the compute
-        stream's own work and keeps every CU."""
+        `done` recorded once its rows are complete. ``max_programs`` caps the
+        gather's programs a layer (0: one a CU); only `start`'s prefill fork
+        passes one (`side_programs`), the caller that knows the lookup overlaps
+        compute. Inline it is the compute stream's own work and keeps every
+        CU."""
         host = self.host
         stream = self.stream if stream is None else stream
         rows = self._rows(width)
@@ -215,7 +209,7 @@ class EngramStaging:
             head_start=host.head_start,
             local_heads=host.local_heads,
             total_heads=host.total_heads,
-            max_programs=self.side_programs if stream is self.stream else None,
+            max_programs=max_programs,
         )
         if self.collective is None:
             for i, layer in enumerate(host.layer_ids):
@@ -310,7 +304,8 @@ class EngramStaging:
         # past the fork: the side stream reads the snapshot, not the cursor
         self._advance_cursor(width)
         with torch.cuda.stream(self.stream):
-            self._lookup(width)
+            # a prefill's lookup overlapping the early layers: capped
+            self._lookup(width, max_programs=self.side_programs)
 
     def consume(self, layer, width):
         host = self.host

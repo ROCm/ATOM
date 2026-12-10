@@ -1755,7 +1755,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # holds nearly every CU for ~2.7 ms, starving the compute stream it is
     # meant to overlap. 32 keeps the gather at ~2.8 ms and frees the CUs.
     # The kernel strides over its rows, so the rows are the same at any cap.
-    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) is never capped.
+    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) is never capped,
+    # nor is the vLLM plugin's lookup (it forks on every step, decode too).
     # 0 removes the cap; a negative or non-integer value warns and keeps 32.
     "ATOM_ENGRAM_UVA_SIDE_PROGRAMS": lambda: _nonnegative_int_env(
         "ATOM_ENGRAM_UVA_SIDE_PROGRAMS", 32

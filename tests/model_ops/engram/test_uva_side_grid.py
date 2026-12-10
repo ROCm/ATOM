@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_ENGRAM_UVA_SIDE_PROGRAMS: the UVA gather's grid is capped only when it
-runs forked on the side stream (a prefill's lookup beside the early layers).
+"""ATOM_ENGRAM_UVA_SIDE_PROGRAMS: the UVA gather's grid is capped only when
+core's `EngramStaging.start` forks a prefill's lookup onto the side stream.
 Inline on the compute stream -- a decode step, or a graph window kept on one
-stream -- it keeps one program a CU. The kernel strides over its rows, so a
-smaller grid covers the same rows."""
+stream -- and on the vLLM plugin's fork (every step, decode included) it keeps
+one program a CU. The kernel strides over its rows, so a smaller grid covers
+the same rows.
+
+Against the stand-in AITER/Triton where they cannot run, so Pre Checkin (no
+AITER, no Triton) runs this file."""
 
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -13,14 +17,13 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 
 from atom.utils import envs, forward_context
 
-try:
-    from atom.model_ops.engram.device import staging as staging_mod
-    from atom.model_ops.engram.device import uva as uva_mod
-except ImportError as _e:  # aiter/triton absent under bare non-GPU pytest
-    pytest.skip(f"requires the device Engram imports: {_e}", allow_module_level=True)
+with atom_without_aiter() as load:
+    staging_mod = load("atom.model_ops.engram.device.staging")
+    uva_mod = load("atom.model_ops.engram.device.uva")
 
 
 ENV = "ATOM_ENGRAM_UVA_SIDE_PROGRAMS"
@@ -54,14 +57,13 @@ def test_env_falls_back_on_an_unusable_value(monkeypatch, raw):
 def test_the_default_grid_is_one_program_a_cu():
     # 16K tokens x 1 local head: 1024 blocks of 16 rows, 256 CUs
     assert uva_mod.uva_grid(16384, 16, 256) == 256
-    assert uva_mod.uva_grid(16384, 16, 256, None) == 256
+    assert uva_mod.uva_grid(16384, 16, 256, 0) == 256
     # a small step is not padded up to the cap
     assert uva_mod.uva_grid(40, 16, 256) == 3
 
 
-def test_a_cap_bounds_the_grid_and_zero_is_uncapped():
+def test_a_cap_bounds_the_grid():
     assert uva_mod.uva_grid(16384, 16, 256, 32) == 32
-    assert uva_mod.uva_grid(16384, 16, 256, 0) == 256
     # never above the blocks there are, nor above the CUs
     assert uva_mod.uva_grid(40, 16, 256, 32) == 3
     assert uva_mod.uva_grid(16384, 16, 8, 32) == 8
@@ -117,9 +119,7 @@ def _gather(layers=2, sms=256):
     return gather
 
 
-@pytest.mark.parametrize(
-    "max_programs, want", [(None, 256), (0, 256), (32, 32), (48, 48)]
-)
+@pytest.mark.parametrize("max_programs, want", [(0, 256), (32, 32), (48, 48)])
 def test_the_gather_launches_the_capped_grid(monkeypatch, max_programs, want):
     launch = _Launch()
     monkeypatch.setattr(uva_mod, "_uva_lookup_kernel", launch)
@@ -138,21 +138,39 @@ def test_the_gather_launches_the_capped_grid(monkeypatch, max_programs, want):
 # --- where the cap applies -------------------------------------------------
 
 
-def _staging(side_programs):
-    s = staging_mod.EngramStaging.__new__(staging_mod.EngramStaging)
-    s.side_programs = side_programs
-    s.host = SimpleNamespace(
+def _host():
+    return SimpleNamespace(
         device="cpu",
         layer_ids=[2, 5],
         _tp_group=None,
         local_heads=1,
         head_start=0,
         total_heads=1,
+        embed_width=3,
+        max_num_tokens=4,
+        prefetcher=SimpleNamespace(
+            _tables={2: SimpleNamespace(head_dim=3), 5: SimpleNamespace(head_dim=3)}
+        ),
         buffers={
             2: SimpleNamespace(gpu=torch.zeros(4, 3)),
             5: SimpleNamespace(gpu=torch.zeros(4, 3)),
         },
     )
+
+
+def _ready(s):
+    """A staging's step state: everything `start` reads besides the lookup."""
+    s.step = SimpleNamespace(served_by_round=False)
+    s._served = s._inline = False
+    s._snapshot = Mock()
+    s._advance_cursor = Mock()
+    return s
+
+
+def _staging(side_programs):
+    s = staging_mod.EngramStaging.__new__(staging_mod.EngramStaging)
+    s.side_programs = side_programs
+    s.host = _host()
     s.local_width = 3
     s.lookup = torch.zeros(2 * 4 * 3)
     s.uva = SimpleNamespace(row_ids=torch.zeros(2, 4, dtype=torch.int64))
@@ -160,11 +178,7 @@ def _staging(side_programs):
     s.collective = None
     s.stream = Mock(name="side")
     s.done = {2: Mock(), 5: Mock()}
-    s.step = SimpleNamespace(served_by_round=False)
-    s._served = s._inline = False
-    s._snapshot = Mock()
-    s._advance_cursor = Mock()
-    return s
+    return _ready(s)
 
 
 @pytest.fixture
@@ -204,7 +218,7 @@ def test_a_decode_lookup_inline_keeps_the_default_grid(streams, monkeypatch):
     s.start(4)
     assert s._inline
     s.stream.wait_stream.assert_not_called()
-    assert _cap(s) is None
+    assert _cap(s) == 0
 
 
 def test_a_single_stream_graph_window_keeps_the_default_grid(streams, monkeypatch):
@@ -212,28 +226,60 @@ def test_a_single_stream_graph_window_keeps_the_default_grid(streams, monkeypatc
     s = _staging(32)
     s.start(4)
     assert s._inline
-    assert _cap(s) is None
+    assert _cap(s) == 0
 
 
-def test_the_lookup_caps_only_on_the_side_stream():
+def test_the_lookup_caps_only_when_its_caller_asks():
+    # the stream alone does not pick the cap: the vLLM plugin's fork issues
+    # `_lookup` on the side stream on every step, decode included
     s = _staging(32)
     s._lookup(4, Mock(name="compute"))
-    assert _cap(s) is None
+    assert _cap(s) == 0
     s._lookup(4)
-    assert _cap(s) == 32
+    assert _cap(s) == 0
     s._lookup(4, s.stream)
+    assert _cap(s) == 0
+    s._lookup(4, max_programs=32)
     assert _cap(s) == 32
-
-
-@pytest.mark.parametrize("raw, want", [("0", None), ("32", 32), ("", 32), ("7", 7)])
-def test_side_programs_comes_from_the_env_and_zero_is_uncapped(monkeypatch, raw, want):
-    monkeypatch.setenv(ENV, raw)
-    assert staging_mod.side_programs_from_env() == want
 
 
 def test_an_uncapped_side_stream_keeps_the_default_grid(streams, monkeypatch):
     _context(monkeypatch, single=False, prefill=True)
-    s = _staging(None)
+    s = _staging(0)
     s.start(4)
     s.stream.wait_stream.assert_called_once_with(streams)
-    assert _cap(s) is None
+    assert _cap(s) == 0
+
+
+@pytest.mark.parametrize("raw, want", [(None, 32), ("", 32), ("0", 0), ("7", 7)])
+def test_init_reads_the_cap_and_a_forked_prefill_uses_it(
+    streams, monkeypatch, raw, want
+):
+    # built through `__init__`, so the env read is the one production makes
+    if raw is None:
+        monkeypatch.delenv(ENV, raising=False)
+    else:
+        monkeypatch.setenv(ENV, raw)
+    monkeypatch.setattr(staging_mod.torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(staging_mod.torch.cuda, "Event", Mock())
+    monkeypatch.setattr(staging_mod, "UvaGather", Mock())
+    uva = SimpleNamespace(
+        host=_host(),
+        hash_tables=SimpleNamespace(ngram=3),
+        row_ids=torch.zeros(2, 4, dtype=torch.int64),
+    )
+    s = _ready(staging_mod.EngramStaging(uva))
+    assert s.side_programs == want
+    _context(monkeypatch, single=False, prefill=True)
+    s.start(4)
+    assert _cap(s) == want
+
+
+def test_the_vllm_fork_keeps_the_default_grid(streams, monkeypatch):
+    # vLLM itself is not needed: without it the capture break is the identity
+    with atom_without_aiter() as load:
+        overrides = load("atom.plugin.vllm.v41_core_overrides")
+    s = _staging(32)
+    overrides._prefetch(s, 4)  # the undecorated fork the plugin installs
+    s.stream.wait_stream.assert_called_once_with(streams)
+    assert _cap(s) == 0
