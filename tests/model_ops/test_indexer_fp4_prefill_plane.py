@@ -263,6 +263,10 @@ def test_dcp_fp4_prefill_plane_scores_bit_identically(width, rank, stable):
         for (span, a), (held_span, b) in zip(fresh, held):
             assert span == held_span
             assert _same_live(a, b, ends[span])
-        assert torch.equal(_by_row(held_out), _by_row(fresh_out))
+        # The logits agree bit for bit (above); a radix top-k may still break
+        # ties at the k-th value differently run to run, so the selections are
+        # compared only where two runs without the plane agree.
+        if torch.equal(_by_row(again_out), _by_row(fresh_out)):
+            assert torch.equal(_by_row(held_out), _by_row(fresh_out))
         if torch.equal(again_out, fresh_out):  # the top-k is deterministic
             assert torch.equal(held_out, fresh_out)
