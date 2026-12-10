@@ -56,12 +56,13 @@ def fp8_e8m0_group_scale(amax):
 
 @functools.cache
 def fp8_cast_saturates_inf() -> bool:
-    """Whether Triton's FP32 -> FP8 cast saturates an Inf to FP8_MAX here, where
-    aiter's quant writes NaN: gfx950's ``v_cvt_scalef32_pk_fp8_f32`` does,
-    gfx1250's ``v_cvt_scalef32_pk8_fp8_f32`` does not. Assumed off gfx1250."""
-    from aiter.jit.utils.chip_info import get_gfx
+    """Whether Triton's FP32 -> FP8 cast may saturate an Inf to FP8_MAX on the
+    live GPU, where aiter's quant writes NaN. Measured: gfx950's
+    ``v_cvt_scalef32_pk_fp8_f32`` does, gfx1250's ``v_cvt_scalef32_pk8_fp8_f32``
+    does not. Off gfx1250 the NaN is written explicitly (correct either way)."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx() != "gfx1250"
+    return get_gfx_runtime() != "gfx1250"
 
 
 @triton.jit

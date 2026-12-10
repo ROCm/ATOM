@@ -5,6 +5,8 @@
 and the model wiring, on CPU with AITER stubbed."""
 
 import ast
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 with atom_under_stubs() as load:
     gate_quant = load("atom.model_ops.triton_fused_sigmoid_mul_quant")
+    quantization = load("atom.model_ops.blockscale_kernels.quantization")
 
 
 def _method(cls_name, name):
@@ -96,6 +99,47 @@ def test_mla_out_gate_gets_the_o_proj_e8m0_switch():
         "_is_e8m0_blockscale",
     )
     (call,) = _calls(
-        _method("KimiFullAttention", "_gated_core"), "fused_sigmoid_mul_maybe_quant"
+        _method("KimiFullAttention", "_gate"), "fused_sigmoid_mul_maybe_quant"
     )
     assert _is_self_attr(_keyword(call, "e8m0_scale"), "o_proj_e8m0_scale")
+
+
+# GPU_ARCHS names gfx1250 last, which get_gfx() would follow: the live GPU decides
+@pytest.mark.parametrize("live, saturates", [("gfx950", True), ("gfx1250", False)])
+def test_inf_as_nan_follows_the_live_gpu_not_gpu_archs(monkeypatch, live, saturates):
+    monkeypatch.setenv("GPU_ARCHS", "gfx950;gfx1250")
+    chip_info = types.ModuleType("aiter.jit.utils.chip_info")
+    chip_info.get_gfx_runtime = lambda: live
+    chip_info.get_gfx = lambda: "gfx1250"
+    monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip_info)
+    quantization.fp8_cast_saturates_inf.cache_clear()
+    try:
+        assert quantization.fp8_cast_saturates_inf() is saturates
+    finally:
+        quantization.fp8_cast_saturates_inf.cache_clear()
+
+
+class _LaunchRecorder:
+    """A Triton kernel stand-in: ``kernel[grid](...)`` records the keywords."""
+
+    def __init__(self):
+        self.launches = []
+
+    def __getitem__(self, grid):
+        return lambda *args, **kwargs: self.launches.append(kwargs)
+
+
+@pytest.mark.parametrize("saturates", [True, False])
+@pytest.mark.parametrize("e8m0_scale", [True, False])
+def test_out_gate_launch_passes_inf_as_nan(monkeypatch, e8m0_scale, saturates):
+    kernel = _LaunchRecorder()
+    monkeypatch.setattr(
+        gate_quant, "_fused_sigmoid_mul_fp8_group_quant_tiled_kernel", kernel
+    )
+    monkeypatch.setattr(gate_quant, "fp8_cast_saturates_inf", lambda: saturates)
+    x = torch.zeros(8, 256, dtype=torch.bfloat16)
+    gate_quant.fused_sigmoid_mul_fp8_quant_tiled(
+        x, x, transpose_scale=True, block_n=256, e8m0_scale=e8m0_scale
+    )
+    (launch,) = kernel.launches
+    assert launch["INF_AS_NAN"] == (e8m0_scale and saturates)
