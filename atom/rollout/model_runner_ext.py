@@ -263,6 +263,9 @@ class RLHFModelRunner(
 
                 self._hook_captured_hidden_states[layer_idx] = hidden_states.detach()
 
+            # Also reads ``(hidden + residual, None)``: a model may hand the
+            # layer's summed output to a hook marked so a second time.
+            hook.takes_summed_output = True
             return hook
 
         for layer_idx in sorted(self._aux_layer_ids):
