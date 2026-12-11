@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """DCP's FP4 prefill rows scored into a plane held for the server's life
 (`LogitsWorkspace.for_any_width`) instead of one allocated per call: the

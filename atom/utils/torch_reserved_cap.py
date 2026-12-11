@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Cap torch's caching allocator once the engine is built (`ATOM_TORCH_CAP_HEADROOM_GIB`).
 
@@ -24,11 +25,11 @@ def cap_fraction(
 ) -> float | None:
     """The allocator fraction that leaves `headroom` bytes free beside the memory
     outside torch now (``total - free - reserved``), or None when the cap would
-    not leave torch `room` bytes (the profiled activation peak; at least a GiB)
-    above what it has reserved already."""
+    not leave torch `room` bytes (the profiled activation peak) above what it has
+    reserved already, or when no peak was profiled (`room` 0)."""
     outside = max(total - free - reserved, 0)
     cap = total - outside - headroom
-    if cap < reserved + max(room, GIB):
+    if room <= 0 or cap < reserved + room:
         return None
     return cap / total
 
@@ -47,12 +48,12 @@ def apply(headroom_gib: float, device=None, room: int = 0) -> float | None:
         # A capture rerun (e.g. after a rollout wake) must not keep an older cap.
         torch.cuda.set_per_process_memory_fraction(1.0, device)
         logger.warning(
-            "ATOM_TORCH_CAP_HEADROOM_GIB=%g: no cap (torch reserved %.2f GiB, free %.2f GiB "
-            "leave no %.2f GiB of activation room under it)",
+            "ATOM_TORCH_CAP_HEADROOM_GIB=%g: no cap (torch reserved %.2f GiB, free %.2f GiB; "
+            "profiled activation peak %.2f GiB, 0 = none profiled)",
             headroom_gib,
             reserved / GIB,
             free / GIB,
-            max(room, GIB) / GIB,
+            room / GIB,
         )
         return None
     torch.cuda.set_per_process_memory_fraction(fraction, device)
