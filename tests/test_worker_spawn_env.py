@@ -39,8 +39,12 @@ XFER_NEVER = str(4 * 1024 * 1024)
 
 @pytest.fixture(autouse=True)
 def _launcher_env(monkeypatch):
-    monkeypatch.delenv(VAR, raising=False)
-    monkeypatch.delenv(XFER, raising=False)
+    # setenv first: delenv of a variable that is not set records nothing, so
+    # a value a test's code writes (setup_sglang_plugin_process) would
+    # outlive the test.
+    for name in (VAR, XFER):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
 
 class _Recorder:
@@ -99,7 +103,7 @@ def test_pageable_copy_env_keeps_the_launchers_value(monkeypatch):
 
 def test_sglang_plugin_stages_its_workers_pageable_copies(monkeypatch):
     # The launcher's environment, which SGLang's workers inherit (the
-    # autouse fixture unsets XFER and puts it back afterwards).
+    # autouse fixture unsets XFER and restores it afterwards).
     monkeypatch.setenv("GPU_ARCHS", "")
     setup_sglang_plugin_process(None)
     assert os.environ[XFER] == XFER_NEVER
