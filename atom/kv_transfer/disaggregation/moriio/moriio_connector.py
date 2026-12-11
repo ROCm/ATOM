@@ -718,11 +718,13 @@ class MoRIIOConnector(KVConnectorBase):
         self._state_tp_split = self._state_tp_split_from(transfer_tensors)
         if self._state_tensors:
             # As on RDMA: records need their cursor, and the producer's
-            # transfer slots sit at the top of the state pool.
+            # transfer slots sit at the top of the state pool. Located the same
+            # way, so a push from a transfer slot waits for the copy that fills
+            # it (`_has_transfer_slots`): setting only the boundary left the
+            # flag False, and pushes read the slot before that copy, sending
+            # the KDA state of the slot's previous request.
             self._check_replay_cursor()
-            self._first_transfer_slot = self._num_state_slots - int(
-                getattr(self._config, "state_transfer_slots", 0) or 0
-            )
+            self._locate_transfer_slots()
             if not self.is_producer and self.transfer_mode == "read":
                 raise NotImplementedError(
                     "moriio read mode moves block-addressed KV only, and this "
