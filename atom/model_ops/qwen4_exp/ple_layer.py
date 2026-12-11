@@ -50,6 +50,7 @@ from atom.model_ops.qwen4_exp.ple_host_table import (
 )
 from atom.model_ops.utils import atom_parameter
 from atom.plugin import is_plugin_mode
+from atom.process_env import HOST_MEMORY_ENV, host_memory_is_gtt
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -206,10 +207,23 @@ def _host_table_available() -> bool:
     if torch.version.hip is None or torch.empty(0).device.type != "cuda":
         return False
     if is_plugin_mode():
-        # A framework's own loader (e.g. SGLang --load-format dummy) runs no
-        # process_weights_after_loading, so shard_bases would stay zero.
-        logger.info("PLE n-gram table: in HBM (plugin mode)")
-        return False
+        # The framework side decides whether ATOM's loader runs and the
+        # operator asked for the host table (PluginConfig.ple_host_table).
+        plugin_config = getattr(get_current_atom_config(), "plugin_config", None)
+        if not getattr(plugin_config, "ple_host_table", False):
+            logger.info("PLE n-gram table: in HBM (plugin mode, ple_host_table off)")
+            return False
+        # The host framework starts this process, so ATOM could not have set the
+        # variable ROCr reads as the process opens the GPU. Without it the
+        # ~95 GiB page-locked table is userptr memory that compaction migrates,
+        # each migration freezing decode.
+        if not host_memory_is_gtt():
+            logger.info(
+                "PLE n-gram table: in HBM (plugin mode: export %s=0 before "
+                "starting the server to keep it on the host)",
+                HOST_MEMORY_ENV,
+            )
+            return False
     if not envs.ATOM_ENGRAM_UVA:
         logger.info("PLE n-gram table: in HBM (ATOM_ENGRAM_UVA=0)")
         return False

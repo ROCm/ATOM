@@ -105,6 +105,11 @@ def _make_sglang_sys_modules(
     """Build the sys.modules dict needed to mock sglang imports."""
     mock_runtime_context = MagicMock()
     mock_runtime_context.get_server_args = mock_server_args_mod.get_global_server_args
+    # The in-effect load format: the raw one unless a test sets its own.
+    raw_args = mock_server_args_mod.get_global_server_args.return_value
+    mock_runtime_context.get_model.return_value = _Obj(
+        load_format=getattr(raw_args, "load_format", None)
+    )
     mods = {
         "sglang": MagicMock(),
         "sglang.srt": MagicMock(),
@@ -347,6 +352,29 @@ def test_sglang_config_dp_attention_disabled(monkeypatch):
     cfg = _run_sglang_config_test(monkeypatch, {"enable_dp_attention": False})
     assert cfg.enable_dp_attention is False
     assert cfg.plugin_config.sglang_enable_dp_attention is False
+
+
+@pytest.mark.parametrize(
+    ("load_format", "flag", "expected"),
+    [
+        ("auto", True, True),
+        ("auto", False, False),
+        ("auto", None, False),
+        ("dummy", True, False),
+    ],
+)
+def test_sglang_config_sets_ple_host_table(monkeypatch, load_format, flag, expected):
+    """The host table is asked for by a real load with --ple-offload-embedding."""
+    cfg = _run_sglang_config_test(
+        monkeypatch, {"load_format": load_format, "ple_offload_embedding": flag}
+    )
+    assert cfg.plugin_config.ple_host_table is expected
+
+
+def test_sglang_config_ple_offload_embedding_unknown_to_server_args(monkeypatch):
+    """A SGLang without the flag leaves the table in HBM."""
+    cfg = _run_sglang_config_test(monkeypatch, {"load_format": "auto"})
+    assert cfg.plugin_config.ple_host_table is False
 
 
 def test_sglang_config_derives_data_parallel_rank(monkeypatch):

@@ -46,7 +46,7 @@ DIFFUSION_ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
 _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
 # the GPU (``gpu_worker_env``).
-_HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
 
 
 def _apply(values: Mapping[str, str | None]) -> None:
@@ -74,6 +74,14 @@ def scoped_env(**values: str | None) -> Iterator[None]:
         _apply(before)
 
 
+def host_memory_is_gtt() -> bool:
+    """Whether this process runs with ``HSA_USERPTR_FOR_PAGED_MEM=0``, so the
+    host memory it page-locks is GTT memory that compaction does not migrate
+    (see ``gpu_worker_env``). ROCr read the variable when the process opened
+    the GPU: a process cannot change it by setting it later."""
+    return os.environ.get(HOST_MEMORY_ENV) == "0"
+
+
 def gpu_worker_env() -> dict[str, str]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
@@ -92,7 +100,7 @@ def gpu_worker_env() -> dict[str, str]:
     The thunk allocates them on one GPU, not on the NUMA node of the GPU that
     reads them, and they count against TTM's limit (half the RAM); a launcher
     that wants userptr memory sets the variable itself."""
-    return {_HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0")}
+    return {HOST_MEMORY_ENV: os.environ.get(HOST_MEMORY_ENV, "0")}
 
 
 def setup_api_server_metrics() -> None:
