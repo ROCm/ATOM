@@ -161,14 +161,83 @@ def test_the_draft_reads_window_and_block_in_place_bit_for_bit(batch, monkeypatc
     assert torch.equal(got, want)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dim", [64, 128, 256, 512])
+@pytest.mark.parametrize("unaligned", [False, True])
+def test_wide_tile_lds_budget_covers_the_compiled_kernel(
+    monkeypatch, dtype, dim, unaligned
+):
+    batch = 20
+    q = torch.empty((batch, WIDTH, HEADS, dim), dtype=dtype, device="cuda")
+    context = q.new_empty((batch, RING, dim))
+    keys = q.new_empty((batch, WIDTH, dim))
+    sink = q.new_empty((HEADS,), dtype=torch.float32)
+    indices = q.new_empty((batch, WIDTH, RING + WIDTH), dtype=torch.int32)
+    kernel = two_buffers._sparse_attn_2buf_triton_kernel
+    run = kernel.run
+    resources = []
+
+    def compile_only(*args, **kwargs):
+        # Query metadata even on 64 KiB devices: warmup compiles the wide tile
+        # without launching a workgroup that would exceed that device's LDS.
+        if unaligned:
+            # The pointer alignment participates in Triton's specialization.
+            # The compiler only needs the layout and dtype for this warmup.
+            args = tuple(
+                (
+                    arg.new_empty(arg.numel() + 1)[1:].view_as(arg)
+                    if isinstance(arg, torch.Tensor)
+                    else arg
+                )
+                for arg in args
+            )
+        kwargs["warmup"] = True
+        compiled = run(*args, **kwargs)
+        resources.append(
+            (
+                kwargs["BLOCK_H"],
+                kwargs["BLOCK_D"],
+                kwargs["BLOCK_K"],
+                compiled.metadata.shared,
+            )
+        )
+        return compiled
+
+    monkeypatch.setattr(kernel, "run", compile_only)
+    monkeypatch.setattr(two_buffers, "_max_shared_mem", lambda _: 160 * 1024)
+    two_buffers.sparse_attn_two_buffers(
+        q, context, keys, sink, indices, dim**-0.5, first_only=RING
+    )
+    assert len(resources) == 1
+    heads, block_d, block_k, shared = resources[0]
+    assert heads == two_buffers._WIDE[0]
+    assert (
+        0
+        < shared
+        <= two_buffers._tile_shared_bytes(heads, block_d, block_k, q.element_size())
+    )
+
+
 # Rows 100, 200, 320: the 64-head tile.
 @pytest.mark.parametrize("batch", [20, 40, 64])
-def test_the_wide_tile_sums_the_same_terms(batch):
+def test_the_wide_tile_sums_the_same_terms(batch, monkeypatch):
     """Not bit-identical to the 16-head tile (another accumulation order of
     the score and value products), and no further from the fp32 result."""
+    budget = two_buffers._max_shared_mem(torch.cuda.current_device())
+    if budget < two_buffers._tile_shared_bytes(two_buffers._WIDE[0], DIM, 16, 2):
+        pytest.skip("wide tile exceeds this device's LDS budget")
     inputs = _attention_inputs(batch, seed=100 + batch)
-    assert batch * WIDTH >= two_buffers._WIDE_ROWS
+    kernel = two_buffers._sparse_attn_2buf_triton_kernel
+    run = kernel.run
+    launched = []
+
+    def record(*args, **kwargs):
+        launched.append(kwargs["BLOCK_H"])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(kernel, "run", record)
     got = draft_attention(*inputs[:4], inputs[4], SCALE).float()
+    assert launched == [two_buffers._WIDE[0]]
     narrow = _concatenating(*inputs).float()
     exact = _oracle(*inputs)
     err_wide = ((got - exact).norm() / exact.norm()).item()
@@ -176,6 +245,18 @@ def test_the_wide_tile_sums_the_same_terms(batch):
     assert err_wide <= 1.05 * err_narrow + 1e-6, (err_wide, err_narrow)
     # Every element within a couple of bf16 steps of the 16-head result.
     torch.testing.assert_close(got, narrow, atol=4e-3, rtol=1.6e-2)
+
+
+# Rows 100 and 320 where the 64-head tile does not fit the device (MI308X).
+@pytest.mark.parametrize("batch", [20, 64])
+def test_the_wide_rows_keep_the_narrow_tile_where_the_wide_one_does_not_fit(
+    batch, monkeypatch
+):
+    inputs = _attention_inputs(batch, seed=200 + batch)
+    small = two_buffers._tile_shared_bytes(two_buffers._WIDE[0], DIM, 16, 2) - 1
+    monkeypatch.setattr(two_buffers, "_max_shared_mem", lambda _device: small)
+    got = draft_attention(*inputs[:4], inputs[4], SCALE)
+    assert torch.equal(got, _concatenating(*inputs))
 
 
 def test_the_draft_concatenates_off_the_triton_attention(monkeypatch):
