@@ -61,9 +61,12 @@ gfx942 = pytest.mark.skipif(not _gfx942(), reason="gfx942 GPU required")
 
 
 @pytest.fixture
-def kernel(hip):
-    if hip._kernel() is None:
-        pytest.skip("hipcc could not build the kernel")
+def kernel(hip, hip_gfx942):
+    # Skip only where hipcc is absent; a build that fails with it present is a
+    # regression and must fail the test.
+    if not os.path.exists(hip_gfx942.hipcc_path()):
+        pytest.skip("hipcc not found")
+    assert hip._kernel() is not None, "hipcc could not build the kernel"
 
 
 @pytest.fixture
