@@ -938,9 +938,10 @@ mod tests {
             ]),
             ["prefill", "encode"]
         );
-        // idx2idx maps a prefill rank to a decode rank: it needs both pools addressed.
-        let idx2idx = |pools: &str| {
-            let args = [
+        // In P/D mode idx2idx maps a prefill rank to a decode rank: it needs both pools
+        // addressed. Regular mode pairs nothing and takes the policy as it is.
+        let idx2idx = |pd: bool, pools: &str| {
+            let mut args = vec![
                 "atomesh",
                 "--backend",
                 "atom",
@@ -950,11 +951,21 @@ mod tests {
                 "--dp-aware-pools",
                 pools,
             ];
-            parse(&args).unwrap()
+            if pd {
+                args.extend(["--pd-disaggregation", "--decode", "http://d:8000"]);
+            }
+            let prefill = if pd {
+                vec![("http://p:8000".to_string(), None)]
+            } else {
+                Vec::new()
+            };
+            let args = CliArgs::try_parse_from(args).unwrap();
+            args.to_router_config(prefill)
         };
-        assert!(idx2idx("prefill").is_err());
-        assert!(idx2idx("decode,encode").is_err());
-        assert!(idx2idx("prefill,decode").is_ok());
+        assert!(idx2idx(true, "prefill").is_err());
+        assert!(idx2idx(true, "decode,encode").is_err());
+        assert!(idx2idx(true, "prefill,decode").is_ok());
+        assert!(idx2idx(false, "regular").is_ok());
     }
 
     #[test]

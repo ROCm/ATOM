@@ -537,7 +537,9 @@ impl ConfigValidator {
                 && config.addresses_dp_ranks(&WorkerType::Prefill {
                     bootstrap_port: None,
                 });
-            if config.prefill_on_decode_rank() && !pd_ranks {
+            // Only a P/D planner pairs a prefill with a decode: in regular mode the
+            // mapping policy has no effect, and is accepted as it is without the pools.
+            if config.mode.is_pd_mode() && config.prefill_on_decode_rank() && !pd_ranks {
                 return Err(ConfigError::IncompatibleConfig {
                     reason: "--atom-pd-rank-mapping-policy idx2idx maps a prefill rank to a \
                              decode rank: --dp-aware-pools must name prefill and decode"
@@ -1015,8 +1017,16 @@ mod tests {
 
     #[test]
     fn test_validate_dp_aware_pools() {
+        let pd = || RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://p:8000".into(), None)],
+            decode_urls: vec!["http://d:8000".into()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        };
         let validate = |dp_aware, pools: &[&str], mapping| {
             let config = RouterConfig {
+                mode: pd(),
                 dp_aware,
                 dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
                 backend: BackendType::Atom,
@@ -1046,6 +1056,7 @@ mod tests {
         // ATOM backend's, over gRPC every backend's, as gRPC detects the runtime.
         let other_backend = |connection_mode, pools: &[&str]| {
             let config = RouterConfig {
+                mode: pd(),
                 dp_aware: true,
                 dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
                 connection_mode,
@@ -1060,6 +1071,16 @@ mod tests {
         assert!(other_backend(grpc.clone(), &["decode", "prefill"]).is_ok());
         let error = other_backend(grpc, &["prefill"]).unwrap_err();
         assert!(error.contains("must name prefill and decode"), "{error}");
+        // Regular mode pairs nothing, so the mapping policy is not held to the pools there.
+        let regular = RouterConfig {
+            dp_aware: true,
+            dp_aware_pools: vec!["regular".to_string()],
+            backend: BackendType::Atom,
+            atom_pd_rank_mapping_policy: idx2idx,
+            ..Default::default()
+        };
+        assert!(!regular.mode.is_pd_mode() && regular.prefill_on_decode_rank());
+        assert!(ConfigValidator::validate_compatibility(&regular).is_ok());
     }
 
     #[test]
