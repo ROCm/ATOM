@@ -91,6 +91,21 @@ def table_rows(per_rank: int, world: int, shared: int) -> list[tuple[int, int, i
     return rows
 
 
+def routed_slice(routed: int, world: int, local: int, shared: int) -> int:
+    """Routed experts per engine. The staged table puts peer `p`'s slice at
+    block `p`, which holds only if every engine owns `routed // world` of
+    them: EP gives a remainder to the last rank, and FusedMoE's assert that
+    rules it out is gone under `python -O`."""
+    per_rank, rest = divmod(routed, world)
+    if rest or local != per_rank + shared:
+        raise ValueError(
+            f"--enable-dwdp: {routed} routed experts do not split evenly over "
+            f"{world} engines (this one holds {local}, {shared} of them fused "
+            "shared)"
+        )
+    return per_rank
+
+
 class SlotSchedule:
     """Which layer each staging slot holds, by run count rather than layer
     index: layer i's run frees its slot for the layer `SLOTS` runs on, so the
@@ -135,9 +150,14 @@ class DWDPRuntime:
         self.layers = layers
         self.rank, self.world, self.device = rank, world, device
         first = layers[0]
-        self.per_rank = first.expert_layout.num_routed_physical // world
         self.local_experts = first.local_num_experts
-        self.shared = self.local_experts - self.per_rank
+        self.shared = first.num_fused_shared_experts
+        self.per_rank = routed_slice(
+            first.expert_layout.num_routed_physical,
+            world,
+            self.local_experts,
+            self.shared,
+        )
         self.names = [n for n in EXPERT_TENSORS if getattr(first, n, None) is not None]
         for n in self.names:
             if getattr(first, n).shape[0] % self.local_experts:

@@ -1733,11 +1733,17 @@ class ModelRunner:
         """
         return bool(TokenGraph.captured_sizes("prefill"))
 
+    def _warmup_dp_size(self) -> int:
+        """Engines that step together; a DWDP engine profiles alone."""
+        if getattr(self.config, "enable_dwdp", False):
+            return 1
+        return get_dp_group().world_size
+
     def warmup_max_tokens(self) -> int:
         """Tokens one warmup forward carries: the activation peak KV sizing allows."""
         max_tokens = self.config.max_num_batched_tokens
         if not self.config.enable_dp_attention:
-            max_tokens //= forward_dp_size(self.config)
+            max_tokens //= self._warmup_dp_size()
         pcp_size = self.config.prefill_context_parallel_size
         if pcp_size > 1:
             max_tokens = max(1, max_tokens // pcp_size)
@@ -1748,8 +1754,7 @@ class ModelRunner:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         max_model_len = self.config.max_model_len
-        # Engines that step together; a DWDP engine profiles alone.
-        dp_size = forward_dp_size(self.config)
+        dp_size = self._warmup_dp_size()
         warmup_max_tokens = self.warmup_max_tokens()
 
         num_seqs = min(warmup_max_tokens // max_model_len, self.config.max_num_seqs)

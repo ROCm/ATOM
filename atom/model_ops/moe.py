@@ -287,6 +287,12 @@ class FusedMoEParallelConfig:
         )
 
     @property
+    def splits_shared_rows(self) -> bool:
+        """Whether EP ranks split a legacy-fused shared expert's rows between
+        them. A DWDP rank runs it alone, on all of its rows."""
+        return self.use_ep and not self.dwdp
+
+    @property
     def selected_all2all_backend(self) -> str | None:
         if not self.exchanges_tokens:
             return None
@@ -1673,13 +1679,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # migration. The Triton forward paths bypass that routing flow, and their
         # weight layout is not migration-safe, so EPLB must use the standard path
         # even when no redundant experts are configured.
-        if getattr(get_current_atom_config(), "eplb_enable", False):
-            self.use_triton = False
-            self.use_triton_decode = False
-            self.use_triton_ep = False
         # DWDP swaps only the expert tensors for a staged whole table: the
         # Triton paths read their own prepared layouts and an EP expert map.
-        if self.moe.moe_parallel_config.dwdp:
+        atom_config = get_current_atom_config()
+        if getattr(atom_config, "eplb_enable", False) or getattr(
+            atom_config, "enable_dwdp", False
+        ):
             self.use_triton = False
             self.use_triton_decode = False
             self.use_triton_ep = False
@@ -4065,9 +4070,7 @@ class FusedMoE(torch.nn.Module):
             dp_logical_ratio=self.moe_parallel_config.dp_logical_ratio,
         )
         if self.expert_layout.mode is SharedExpertMode.LEGACY_AITER:
-            # EP ranks split the shared expert's rows between them; a DWDP rank
-            # holds its rows alone and runs the shared expert on all of them.
-            ep_shares_rows = self.use_ep and not self.moe_parallel_config.dwdp
+            ep_shares_rows = self.moe_parallel_config.splits_shared_rows
             init_aiter_topK_meta_data(
                 n_routed_experts=num_experts,
                 n_shared_experts=self.num_fused_shared_experts,

@@ -140,9 +140,9 @@ def reports_prefill_backlog(config) -> bool:
     `share_cache` routing balances on. A lockstep DP engine reports from
     `DPEngineCoreProc`'s loop instead."""
     return (
-        config.dp_load_balance == "share_cache"
-        and config.parallel_config.data_parallel_size > 1
+        config.parallel_config.data_parallel_size > 1
         and not dp_lockstep(config)
+        and config.dp_load_balance == "share_cache"
     )
 
 

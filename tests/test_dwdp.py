@@ -8,6 +8,7 @@ CPU only. Each test names one place a pure-DP engine would otherwise meet its
 peers, and fails if that place is still taken under `--enable-dwdp`.
 """
 
+import dataclasses
 import os
 import types
 
@@ -36,6 +37,7 @@ def modules():
         yield (
             load("atom.model_engine.model_runner"),
             load("atom.model_engine.llm_engine"),
+            load("atom.model_ops.moe"),
         )
 
 
@@ -52,14 +54,14 @@ _PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 
 
 def _dwdp(**overrides):
-    values = dict(
-        enable_dwdp=True,
-        enforce_eager=True,
-        tensor_parallel_size=1,
-        parallel_config=_pc(),
-        kv_transfer_config=_PRODUCER,
-        max_num_batched_tokens=65536,
-    )
+    values = {
+        "enable_dwdp": True,
+        "enforce_eager": True,
+        "tensor_parallel_size": 1,
+        "parallel_config": _pc(),
+        "kv_transfer_config": _PRODUCER,
+        "max_num_batched_tokens": 65536,
+    }
     values.update(overrides)
     return atom_config_double(**values)
 
@@ -215,17 +217,22 @@ def test_a_dp_sharded_argmax_head_is_refused(monkeypatch):
 
 
 @pytest.mark.parametrize("preset,value", [(None, "0"), ("1", "1")])
-def test_peer_pulls_use_rocr_engine_round_robin(monkeypatch, preset, value):
-    """Set before the engines start; an explicit setting wins. Validation
-    alone leaves the environment as it was."""
+def test_peer_pulls_use_rocr_engine_round_robin(monkeypatch, caplog, preset, value):
+    """The workers start with it; an explicit setting wins, with a warning.
+    Neither validation nor the worker env writes this process's environment."""
+    from atom.process_env import gpu_worker_env
+
+    var = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
     # setenv first so the variable is restored after the test either way
-    monkeypatch.setenv("HSA_ENABLE_SDMA_RECOMMENDED_ENG", preset or "")
+    monkeypatch.setenv(var, preset or "")
     if preset is None:
-        monkeypatch.delenv("HSA_ENABLE_SDMA_RECOMMENDED_ENG")
-    Config._init_dwdp(_dwdp())
-    assert os.environ.get("HSA_ENABLE_SDMA_RECOMMENDED_ENG") == preset
-    Config.dwdp_engine_env()
-    assert os.environ["HSA_ENABLE_SDMA_RECOMMENDED_ENG"] == value
+        monkeypatch.delenv(var)
+    with caplog.at_level("WARNING", logger="atom"):
+        Config._init_dwdp(_dwdp())
+    assert (var in caplog.text) is (preset is not None)
+    assert gpu_worker_env(dwdp=True)[var] == value
+    assert var not in gpu_worker_env()
+    assert os.environ.get(var) == preset
 
 
 @pytest.mark.parametrize("dwdp,deferred", [(False, True), (True, False)])
@@ -274,16 +281,17 @@ def test_prepare_config_validates_the_final_topology(monkeypatch, modules, legac
 
 
 @pytest.mark.parametrize("dwdp,tokens", [(False, 8192), (True, 32768)])
-def test_warmup_profiles_a_whole_batch_per_dwdp_engine(modules, dwdp, tokens):
+def test_warmup_profiles_a_whole_batch_per_dwdp_engine(
+    monkeypatch, modules, dwdp, tokens
+):
     """A DWDP engine schedules up to the full token budget on its own."""
-    runner = types.SimpleNamespace(
-        config=atom_config_double(
-            enable_dwdp=dwdp,
-            max_num_batched_tokens=32768,
-            parallel_config=_pc(4),
-        )
+    mr = modules[0]
+    monkeypatch.setattr(mr, "get_dp_group", lambda: types.SimpleNamespace(world_size=4))
+    runner = object.__new__(mr.ModelRunner)
+    runner.config = atom_config_double(
+        enable_dwdp=dwdp, max_num_batched_tokens=32768, parallel_config=_pc(4)
     )
-    assert modules[0].ModelRunner.warmup_max_tokens(runner) == tokens
+    assert runner.warmup_max_tokens() == tokens
 
 
 @pytest.mark.parametrize("dwdp,size", [(False, 4), (True, 1)])
@@ -412,10 +420,39 @@ def test_a_drafter_built_after_the_target_is_not_staged(monkeypatch):
     assert dwdp._LAYERS == [target]
 
 
-def test_the_dwdp_moe_config_shards_as_ep_without_exchanging_tokens(monkeypatch):
-    pytest.importorskip("aiter")
-    from atom.model_ops import moe
+@pytest.mark.parametrize(
+    "routed,world,local,shared",
+    [(128, 4, 33, 1), (128, 8, 16, 0), (256, 4, 65, 1)],
+)
+def test_every_engine_owns_an_equal_routed_slice(routed, world, local, shared):
+    from atom.model_ops.fused_moe.dwdp import routed_slice
 
+    assert routed_slice(routed, world, local, shared) == routed // world
+
+
+@pytest.mark.parametrize(
+    "routed,world,local,shared",
+    [
+        (60, 8, 8, 1),  # 60 = 7 * 8 + 4: ranks 0-6 hold 7, the last 11
+        (60, 8, 12, 1),  # the last rank of the same split
+        (8, 3, 3, 0),
+        (128, 4, 32, 1),  # a fused shared expert the layer does not hold
+    ],
+)
+def test_an_uneven_expert_split_is_refused(routed, world, local, shared):
+    """Peer p's slice sits at block p of the staged table only if every engine
+    owns routed // world experts; FusedMoE's divisibility assert is stripped
+    under `python -O`."""
+    from atom.model_ops.fused_moe.dwdp import routed_slice
+
+    with pytest.raises(ValueError, match="do not split evenly"):
+        routed_slice(routed, world, local, shared)
+
+
+def test_the_dwdp_moe_config_shards_as_ep_without_exchanging_tokens(
+    monkeypatch, modules
+):
+    moe = modules[2]
     monkeypatch.setattr(
         moe, "get_dp_group", lambda: types.SimpleNamespace(rank_in_group=2)
     )
@@ -428,7 +465,11 @@ def test_the_dwdp_moe_config_shards_as_ep_without_exchanging_tokens(monkeypatch)
         2,
         1,
     )
-    assert pc.exchanges_tokens is False
+    # A DWDP rank keeps its rows and runs a legacy-fused shared expert on all
+    # of them; the same EP layout without DWDP exchanges tokens and splits it.
+    assert (pc.exchanges_tokens, pc.splits_shared_rows) == (False, False)
+    ep = dataclasses.replace(pc, dwdp=False)
+    assert (ep.exchanges_tokens, ep.splits_shared_rows) == (True, True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

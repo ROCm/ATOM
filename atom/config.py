@@ -2946,8 +2946,10 @@ class Config:
             ),
             (
                 spec is not None and not dspark_producer,
-                "speculative decoding is supported only as a P/D kv_producer "
-                "with a DSpark drafter",
+                (
+                    "speculative decoding is supported only as a P/D kv_producer "
+                    "with a DSpark drafter"
+                ),
             ),
             (
                 dspark_producer and self.dspark.draft_window_state,
@@ -2959,20 +2961,26 @@ class Config:
             (self.enable_mixed_prefill_decode, "mixed prefill/decode is not supported"),
             (
                 local != dp,
-                "DWDP runs on one node: --data-parallel-size-local must equal "
-                "--data-parallel-size",
+                (
+                    "DWDP runs on one node: --data-parallel-size-local must equal "
+                    "--data-parallel-size"
+                ),
             ),
             (role == "kv_consumer", "a P/D decode instance cannot run DWDP"),
             (
                 role != "kv_producer" and not envs.ATOM_DWDP_AGGREGATED,
-                "DWDP serves P/D prefill (kv_role kv_producer): aggregated, "
-                "every decode step pulls every peer's experts; set "
-                "ATOM_DWDP_AGGREGATED=1 to run it anyway",
+                (
+                    "DWDP serves P/D prefill (kv_role kv_producer): aggregated, "
+                    "every decode step pulls every peer's experts; set "
+                    "ATOM_DWDP_AGGREGATED=1 to run it anyway"
+                ),
             ),
             (
                 envs.ATOM_USE_TRITON_MOE or envs.ATOM_USE_TRITON_MOE_A4W4,
-                "ATOM_USE_TRITON_MOE / ATOM_USE_TRITON_MOE_A4W4 read their own "
-                "expert layouts, which the staged expert table does not replace",
+                (
+                    "ATOM_USE_TRITON_MOE / ATOM_USE_TRITON_MOE_A4W4 read their own "
+                    "expert layouts, which the staged expert table does not replace"
+                ),
             ),
             (self.enable_rapidserve, "RapidServe is not supported"),
             (self.dp_logical_size > 0, "simulated DP is not supported"),
@@ -2980,8 +2988,10 @@ class Config:
             (is_plugin_mode(), "plugin mode is not supported"),
             (
                 not self.enforce_eager,
-                "--enforce-eager is required: the expert prefetch is not "
-                "captured in CUDA graphs",
+                (
+                    "--enforce-eager is required: the expert prefetch is not "
+                    "captured in CUDA graphs"
+                ),
             ),
             (
                 "expandable_segments:True"
@@ -3014,15 +3024,8 @@ class Config:
                 self.max_num_batched_tokens,
                 DWDP_MIN_BATCHED_TOKENS,
             )
-
-    @staticmethod
-    def dwdp_engine_env() -> None:
-        """Process environment the DWDP engines must start with: set in the
-        launching process before they spawn. With the driver's per-pair
-        recommended SDMA engine, a GPU pulling from several peers can put two
-        of them on one engine; ROCr's own round-robin spreads them. Only
-        GPU-to-GPU copies are affected."""
-        if os.environ.setdefault("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0") != "0":
+        # The workers default it to 0 (`process_env.gpu_worker_env`).
+        if os.environ.get("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0") != "0":
             logger.warning(
                 "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "
                 "pulls from several peers may share an SDMA engine."
