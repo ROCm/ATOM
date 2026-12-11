@@ -229,6 +229,26 @@ def scheduler(mock_config):
     return Scheduler(mock_config)
 
 
+@pytest.fixture
+def aiter_shape(monkeypatch):
+    """The MLA decode tests' fake aiter get_mla_decode_shape_support
+    (``mla_decode_layers``). Imported on first use, so a session that builds
+    no MLA layer never loads attention_mla under the stand-ins."""
+    import mla_decode_layers
+
+    return mla_decode_layers.fake_shape_support(monkeypatch)
+
+
+@pytest.fixture
+def native(monkeypatch, aiter_shape):
+    """The configuration a 12-head MLA decode layer is built in
+    (``mla_decode_layers.native_config``); a test module's own ``native``
+    fixture takes precedence."""
+    import mla_decode_layers
+
+    return mla_decode_layers.native_config(monkeypatch)
+
+
 @pytest.fixture(autouse=True)
 def reset_sequence_counter():
     """Reset Sequence.counter before each test for predictable IDs."""
@@ -448,7 +468,12 @@ def projection(monkeypatch):
     cls = next(
         n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MLAAttention"
     )
-    method_names = {"_q_proj_and_k_up_proj", "forward_impl"}
+    method_names = {
+        "_q_proj_and_k_up_proj",
+        "forward_impl",
+        "decode_q_out",
+        "_write_q_out",
+    }
     methods = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in method_names
     ]
@@ -467,6 +492,7 @@ def projection(monkeypatch):
         "qrep_for_step": lambda *args: False,
         "pcp_is_enabled": lambda: False,
         "_MLA_Q_OUT_PADDED_DIM": 16,
+        "AttentionMetaData": object,
     }
     exec(  # noqa: S102 - checked-in production bodies, following the V-up CPU test
         compile(

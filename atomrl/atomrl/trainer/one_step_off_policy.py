@@ -21,6 +21,9 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from typing import Any
 
+from atomrl.insight.api.observer import NULL_OBSERVER, Observer
+from atomrl.insight.api.stages import SPAN_SYNC_DRAIN
+
 
 class OneStepOffPolicyRollout:
     """Keeps at most one rollout batch in flight on a background thread.
@@ -29,9 +32,15 @@ class OneStepOffPolicyRollout:
     training side mutates while it runs.
     """
 
-    def __init__(self, collect: Callable[[int], Any], total_steps: int) -> None:
+    def __init__(
+        self,
+        collect: Callable[[int], Any],
+        total_steps: int,
+        observer: Observer = NULL_OBSERVER,
+    ) -> None:
         self._collect = collect
         self._total_steps = total_steps
+        self._observer = observer
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="atomrl-rollout",
@@ -91,7 +100,11 @@ class OneStepOffPolicyRollout:
 
     def before_sync(self) -> float:
         """The engine must be idle while it loads the new weights."""
-        return self.drain()
+        started_ns = time.time_ns()
+        waited = self.drain()
+        if self._observer.enabled and self._pending is not None:
+            self._observer.record_span(SPAN_SYNC_DRAIN, started_ns, time.time_ns())
+        return waited
 
     def after_sync(self, rollout_version: int) -> None:
         """Nothing to do: the next batch is submitted by ``take``."""
