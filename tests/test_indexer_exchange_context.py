@@ -89,6 +89,8 @@ def test_exchange_scores_local_rows_then_gathers_and_filters_on_its_stream(fp4):
     def score(query, weights, cache, local_rows, **kwargs):
         assert local_rows.split.world == 1 and rows.split.world == 2
         assert "gather" not in kwargs and kwargs["out"] is out
+        # A prefill band may take the sampled top-k (score_topk decides).
+        assert kwargs["sampled_topk"] is True
         calls.append("score")
         return out
 
@@ -254,3 +256,4 @@ def test_only_eligible_prefill_dispatches_the_exchange(
     assert len(scores) == (0 if eligible else 1)
     if scores:
         assert "gather" not in scores[0]
+        assert scores[0]["sampled_topk"] == prefill
