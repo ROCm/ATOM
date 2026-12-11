@@ -35,7 +35,7 @@ pub(crate) mod tool_constraints;
 mod tests;
 
 use capabilities::Capabilities;
-use chat_render::ChatControls;
+use chat_render::{ChatControls, RenderDialect};
 use chat_template::{merged_template_kwargs, render_chat_messages, ProcessedMessages};
 use dialect::{DecoderRequest, ForcedToolChoice, ReplyDialect};
 use generation_payload::{
@@ -88,6 +88,12 @@ pub fn sent_chat_body(
         .map_err(|e| error::bad_request("invalid_request", e.to_string()))
 }
 
+/// The reasoning and tool parsers vLLM's DeepSeek-V4.1 recipe serves with
+/// (`--reasoning-parser deepseek_v41 --tool-call-parser deepseek_v41`): the
+/// tool parser is `DsmlParser::v41_as_vllm` (`dsml_v41` is ATOM's reading).
+pub(crate) const V41_REASONING_PARSER: &str = crate::reasoning::DEEPSEEK_V41;
+pub(crate) const V41_TOOL_PARSER: &str = "dsml_v41_vllm";
+
 /// `prepare_chat`, rendering the prompt with the chat's body as `sent` where the
 /// caller has it: an encoder reads it (`chat_render::render_chat`), and so does a model
 /// whose workers take its structured output (`Capabilities::structured_output`). The
@@ -119,10 +125,17 @@ pub fn prepare_chat_with(
         ));
     }
     let default_kwargs = profile.as_ref().map(|p| &p.default_kwargs);
-    let (dialect, caps) = match &profile {
-        Some(profile) => (Arc::clone(&profile.dialect), profile.caps),
-        None => (Arc::<ReplyDialect>::default(), Capabilities::default()),
+    let (dialect, caps, render) = match &profile {
+        Some(profile) => (Arc::clone(&profile.dialect), profile.caps, profile.render),
+        None => (
+            Arc::<ReplyDialect>::default(),
+            Capabilities::default(),
+            RenderDialect::Atom,
+        ),
     };
+    // A DeepSeek-V4.1 chat to vLLM workers renders, and its reply is read, as vLLM's
+    // `--tokenizer-mode deepseek_v41` server does: its parsers are the defaults.
+    let vllm_v41 = render == RenderDialect::Vllm && controls == Some(ChatControls::DeepseekV41);
     // A worker deriving the structured output reads `tool_choice` as sent: none sent is
     // none, not ingress normalization's.
     let as_sent = caps.structured_output;
@@ -169,8 +182,10 @@ pub fn prepare_chat_with(
         false => merged_template_kwargs(&body_ref, default_kwargs),
     };
     let (text, rendered_opener) = match controls {
-        Some(_) => chat_render::render_chat(&body_ref, sent, &*tokenizer, controls, None)
-            .map(|(text, opener)| (text, Some(opener))),
+        Some(_) => {
+            chat_render::render_chat_as(&body_ref, sent, &*tokenizer, controls, None, render)
+                .map(|(text, opener)| (text, Some(opener)))
+        }
         None => render_chat_messages(&body_ref, &body_ref.messages, &*tokenizer, &template_kwargs)
             .map(|processed| (processed.text, None)),
     }
@@ -243,9 +258,11 @@ pub fn prepare_chat_with(
         tool_parser_factory: components.tool_parser_factory.clone(),
         reasoning_parser_factory: components.reasoning_parser_factory.clone(),
         configured_tool_parser: (components.configured_tool_parser.clone())
-            .or_else(|| dialect.tool_parser.clone()),
+            .or_else(|| dialect.tool_parser.clone())
+            .or_else(|| vllm_v41.then(|| V41_TOOL_PARSER.to_string())),
         configured_reasoning_parser: (components.configured_reasoning_parser.clone())
-            .or_else(|| dialect.reasoning.parser_name.clone()),
+            .or_else(|| dialect.reasoning.parser_name.clone())
+            .or_else(|| vllm_v41.then(|| V41_REASONING_PARSER.to_string())),
         prompt_opener,
         dialect,
     };

@@ -1,11 +1,17 @@
 //! Reasoning parsers the `reasoning-parser` crate does not carry, registered
 //! into its factory beside the crate's own.
 
+mod deepseek_v41;
 mod kimi_k3;
 
 use crate::reasoning_parser::{
     BaseReasoningParser, ParseError, ParserConfig, ParserFactory, ParserResult, ReasoningParser,
 };
+
+/// The name `--reasoning-parser` takes for DeepSeek-V4.1 as vLLM splits it
+/// (`deepseek_v41::DeepseekV41Parser`), the default for a DeepSeek-V4.1 model
+/// whose vLLM gRPC workers the router renders for.
+pub const DEEPSEEK_V41: &str = "deepseek_v41";
 
 /// The name prefix of a parser read from the marker an ATOM worker ends reasoning with.
 const MARKERS: &str = "atom_markers:";
@@ -16,6 +22,9 @@ pub fn register(factory: &ParserFactory) {
     factory
         .registry()
         .register_parser("kimi_k3", || Box::new(kimi_k3::KimiK3Parser::default()));
+    factory.registry().register_parser(DEEPSEEK_V41, || {
+        Box::new(deepseek_v41::DeepseekV41Parser::default())
+    });
 }
 
 /// The name of the parser for a reasoning channel `<x>` opens and `end` (`</x>`)

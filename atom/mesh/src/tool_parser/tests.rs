@@ -42,6 +42,7 @@ fn test_supported_tool_parser_registrations_and_model_mappings() {
         "qwen_xml",
         "dsml",
         "dsml_v41",
+        "dsml_v41_vllm",
         "glm45_moe",
         "glm47_moe",
         "kimi_k3",

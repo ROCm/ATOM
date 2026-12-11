@@ -165,6 +165,11 @@ impl PrepareHandle {
         Self { state: Weak::new() }
     }
 
+    /// Whether the pool runs (not `closed()`, not shut down).
+    pub fn is_open(&self) -> bool {
+        self.state.upgrade().is_some()
+    }
+
     pub fn prepare_deadline(&self) -> Instant {
         let timeout = self
             .state

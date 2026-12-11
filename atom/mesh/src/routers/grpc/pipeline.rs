@@ -16,6 +16,7 @@ use crate::{
             traits::PdPlanner,
             types::{PlacementError, PlacementPlan, Protocol, RequestDescriptor},
         },
+        prepare_pool::{JobContext, PrepareError},
         WorkerRegistry, UNKNOWN_MODEL_ID,
     },
     observability::metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
@@ -26,7 +27,8 @@ use crate::{
     },
     routers::{
         comm::{
-            error, metrics_utils::error_type_from_status,
+            error::{self, IngressError},
+            metrics_utils::error_type_from_status,
             placement_response::placement_err_to_response,
         },
         prepare::{
@@ -153,13 +155,10 @@ impl Pipeline {
             bool_to_static_str(streaming),
         );
 
-        let (mut payload, resp_ctx) = match prepare::prepare_chat_with(
-            req,
-            headers,
-            model_id,
-            &components,
-            sent.as_deref(),
-        ) {
+        let (mut payload, resp_ctx) = match self
+            .prepare_chat_in_pool(req, headers, model_id, &components, sent)
+            .await
+        {
             Ok(t) => t,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
@@ -259,6 +258,36 @@ impl Pipeline {
         let stream = self.dispatch(&mut payload, &resp_ctx).await?;
 
         render::chat_aggregator::process_typed(stream, resp_ctx).await
+    }
+
+    /// `prepare::prepare_chat_with` on the preparation pool: the chat's render and encode
+    /// (with fastokens where `--fastokens-models` lists the model) run there, as the HTTP
+    /// routers' routing tokenization does, not on the async runtime. Inline where the
+    /// context has no pool.
+    async fn prepare_chat_in_pool(
+        &self,
+        req: Arc<ChatCompletionRequest>,
+        headers: Option<HeaderMap>,
+        model_id: Option<String>,
+        components: &Arc<AppContext>,
+        sent: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
+    ) -> Result<(GenerationPayload, ResponseContext), Response> {
+        let pool = &components.prepare_pool;
+        if !pool.is_open() {
+            return prepare::prepare_chat_with(req, headers, model_id, components, sent.as_deref());
+        }
+        let app = Arc::clone(components);
+        #[allow(clippy::result_large_err)] // prepare_chat_with's `Response` error
+        let job = move |_: &JobContext| {
+            prepare::prepare_chat_with(req, headers, model_id, &app, sent.as_deref())
+        };
+        let refused = |e: PrepareError| IngressError::from(e).response("/v1/chat/completions");
+        pool.submit(pool.prepare_deadline(), job)
+            .await
+            .map_err(refused)?
+            .wait()
+            .await
+            .map_err(refused)?
     }
 
     /// Plan the request and dispatch it with the plan's loads, which its stream holds.

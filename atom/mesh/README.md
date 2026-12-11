@@ -454,6 +454,20 @@ Workers are `vllm serve --grpc` with
 - `--backend vllm` is required for vLLM gRPC workers in P/D mode.
 - The vLLM protocol is `proto/smg/vllm_engine.proto` (smg-grpc-client 1.17.0's),
   compiled in-process; SGLang workers keep smg-grpc-client 1.0.0.
+- A model whose workers are `vllm serve --grpc` gets a vLLM profile (`ModelProfile`): a
+  DeepSeek-V4.1 chat renders and its reply is read as vLLM's server does
+  (`--tokenizer-mode deepseek_v41 --reasoning-parser deepseek_v41 --tool-call-parser
+  deepseek_v41`): `chat_template_kwargs.thinking` / `enable_thinking`, the top-level
+  `reasoning_effort`, `add_generation_prompt` and `continue_final_message` as vLLM
+  resolves them; the reply split by the `deepseek_v41` reasoning parser (reasoning when
+  the prompt opens it) and the `dsml_v41_vllm` tool parser, which are the defaults for
+  a DeepSeek-V4.1 checkpoint unless `--reasoning-parser` / `--tool-call-parser` name
+  others (`dsml_v41` is ATOM's reading of the block, as for ATOM's workers). A forced
+  tool call (`required` or named) in thinking mode is refused.
+- The chat's render and encode run on the preparation pool (`--prepare-workers`);
+  `--fastokens-models` makes the encode fastokens'. `scripts/parity_dsv41/run.sh` (repo
+  root) checks the token ids and parsed replies against vLLM's own renderer and parser,
+  on CPU.
 
 ## Architecture
 

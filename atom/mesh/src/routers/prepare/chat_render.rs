@@ -302,6 +302,20 @@ fn v32_tools_as_the_checkpoint_writes_them(prompt: &str) -> String {
     prompt.replace(&ports_head, V32_TOOLS_HEAD)
 }
 
+/// Whose server a controlled chat (`ChatControls`) is rendered as: its model's
+/// (`ModelProfile::render`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RenderDialect {
+    /// ATOM's (HTTP routing, the ATOM bridge, gRPC to SGLang and ATOM).
+    #[default]
+    Atom,
+    /// vLLM's, for a model whose workers are `vllm serve --grpc`: DeepSeek-V4.1
+    /// chats render as vLLM's `DeepseekV41Tokenizer` renders them
+    /// (`render_v41_as_vllm`), whose tokens the engine runs. Other controlled
+    /// models keep ATOM's controls.
+    Vllm,
+}
+
 /// The prompt `chat` renders to with `tokenizer`, and the channel opener it
 /// ends on (`ResponseContext::prompt_opener`). An encoder reads the chat's
 /// body as `sent` where the caller has it: the typed request drops or
@@ -314,6 +328,25 @@ pub(crate) fn render_chat(
     tokenizer: &dyn Tokenizer,
     controls: Option<ChatControls>,
     default_kwargs: Option<&HashMap<String, Value>>,
+) -> Result<(String, Option<String>), String> {
+    render_chat_as(
+        chat,
+        sent,
+        tokenizer,
+        controls,
+        default_kwargs,
+        RenderDialect::Atom,
+    )
+}
+
+/// [`render_chat`], a controlled chat rendered as `dialect`'s server renders it.
+pub(crate) fn render_chat_as(
+    chat: &ChatCompletionRequest,
+    sent: Option<&Map<String, Value>>,
+    tokenizer: &dyn Tokenizer,
+    controls: Option<ChatControls>,
+    default_kwargs: Option<&HashMap<String, Value>>,
+    dialect: RenderDialect,
 ) -> Result<(String, Option<String>), String> {
     let Some(controls) = controls else {
         let text = match default_kwargs {
@@ -328,6 +361,9 @@ pub(crate) fn render_chat(
         return Ok((text, opener));
     };
     let sent = body_as_sent(chat, sent)?;
+    if dialect == RenderDialect::Vllm && controls == ChatControls::DeepseekV41 {
+        return render_v41_as_vllm(&sent, tokenizer);
+    }
     let text = controls.render(chat, &sent, tokenizer)?;
     let openers: &[&str] = match controls {
         ChatControls::KimiK3 => &K3_OPENERS,
@@ -385,6 +421,197 @@ fn body_as_sent<'a>(
     match serde_json::to_value(chat).map_err(|e| e.to_string())? {
         Value::Object(typed) => Ok(Cow::Owned(typed)),
         _ => Ok(Cow::Owned(Map::new())),
+    }
+}
+
+/// DeepSeek-V4.1's turn markers (vLLM's `DEEPSEEK_TURN_BOUNDARY_TOKENS`).
+const V41_USER: &str = "<｜User｜>";
+const V41_ASSISTANT: &str = "<｜Assistant｜>";
+const THINK_CLOSE: &str = "</think>";
+
+/// vLLM's DeepSeek-V4.1 named efforts (`REASONING_EFFORT_MAPPINGS`).
+const V41_VLLM_EFFORTS: [&str; 4] = ["low", "high", "xhigh", "max"];
+
+/// The controls vLLM renders a DeepSeek-V4.1 chat with.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VllmV41Controls {
+    pub(crate) thinking: bool,
+    /// A name of `V41_VLLM_EFFORTS` or a budget in [1, 100].
+    pub(crate) reasoning_effort: Value,
+    pub(crate) drop_thinking: bool,
+    pub(crate) add_generation_prompt: bool,
+    pub(crate) continue_final_message: bool,
+}
+
+impl VllmV41Controls {
+    /// vLLM's: `ChatCompletionRequest.build_chat_params` merges the request's
+    /// `add_generation_prompt`, `continue_final_message`, `reasoning_effort`
+    /// (and with it `enable_thinking`, unless the kwargs set it) over
+    /// `chat_template_kwargs`; `DeepseekV41Tokenizer.apply_chat_template`
+    /// then reads thinking as `thinking or enable_thinking` (on when neither
+    /// is set), an effort of `none` as chat mode and no effort as `high`.
+    pub(crate) fn of(sent: &Map<String, Value>) -> Result<Self, String> {
+        let mut kwargs: Map<String, Value> = field(sent, "chat_template_kwargs")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let flag = |name: &str, default: bool| field(sent, name).map_or(default, truthy);
+        let add_generation_prompt = flag("add_generation_prompt", true);
+        let continue_final_message = flag("continue_final_message", false);
+        if add_generation_prompt && continue_final_message {
+            return Err(
+                "Cannot set both `continue_final_message` and `add_generation_prompt` to True."
+                    .into(),
+            );
+        }
+        if let Some(effort) = field(sent, "reasoning_effort").filter(|e| *e != "auto") {
+            if !kwargs.contains_key("enable_thinking") {
+                kwargs.insert("enable_thinking".into(), json!(*effort != "none"));
+            }
+            kwargs.insert("reasoning_effort".into(), effort.clone());
+        }
+        let mut thinking = match (kwargs.get("thinking"), kwargs.get("enable_thinking")) {
+            (None, None) => true,
+            (thinking, enable) => thinking.is_some_and(truthy) || enable.is_some_and(truthy),
+        };
+        let mut effort = kwargs
+            .get("reasoning_effort")
+            .filter(|e| !e.is_null())
+            .cloned();
+        if effort.as_ref().is_some_and(|e| e == "none") {
+            thinking = false;
+            effort = None;
+        }
+        let effort = effort.unwrap_or_else(|| json!("high"));
+        let budget = effort
+            .as_i64()
+            .filter(|_| effort.is_i64() || effort.is_u64())
+            .is_some_and(|b| (1..=100).contains(&b));
+        let named = effort
+            .as_str()
+            .is_some_and(|e| V41_VLLM_EFFORTS.contains(&e));
+        if !budget && !named {
+            return Err("DeepSeek V4.1 reasoning_effort must be low, high, xhigh, max, or an integer within [1, 100] in chat_template_kwargs".into());
+        }
+        Ok(Self {
+            thinking,
+            reasoning_effort: effort,
+            drop_thinking: kwargs.get("drop_thinking").is_none_or(truthy),
+            add_generation_prompt,
+            continue_final_message,
+        })
+    }
+
+    /// Where vLLM's DeepSeek-V4.1 parser starts the reply: in reasoning when
+    /// thinking, unless the prompt's newest think or turn marker closes it
+    /// (`ParserEngine.set_prompt_token_ids`). The opener names that start.
+    pub(crate) fn opener(&self, prompt: &str) -> Option<String> {
+        if !self.thinking {
+            return None;
+        }
+        let newest = [THINK_OPEN, THINK_CLOSE, V41_USER, V41_ASSISTANT]
+            .into_iter()
+            .filter_map(|marker| prompt.rfind(marker).map(|at| (at, marker)))
+            .max_by_key(|(at, _)| *at);
+        match newest {
+            Some((_, THINK_CLOSE)) => None,
+            _ => Some(THINK_OPEN.to_string()),
+        }
+    }
+}
+
+/// A DeepSeek-V4.1 chat as vLLM renders it (`--tokenizer-mode deepseek_v41`),
+/// and the opener its reply starts after (`VllmV41Controls::opener`). The
+/// messages and tools go to llm-tokenizer's port as ATOM's adapter hands them
+/// over (the same as vLLM's normalization for the chats the parity harness
+/// covers). The port writes a generation header after a final user turn
+/// whatever `add_generation_prompt` says, and none after a final assistant
+/// turn: vLLM's encoder writes it exactly when `add_generation_prompt`.
+fn render_v41_as_vllm(
+    sent: &Map<String, Value>,
+    tokenizer: &dyn Tokenizer,
+) -> Result<(String, Option<String>), String> {
+    let controls = VllmV41Controls::of(sent)?;
+    let choice = field(sent, "tool_choice");
+    let forced = matches!(choice, Some(Value::Object(_)))
+        || choice.and_then(Value::as_str) == Some("required");
+    if forced && controls.thinking {
+        // vLLM forces the DSML block with a structural tag; the router's
+        // constraint for a forced call is a JSON schema, which would stop
+        // the reasoning the prompt opens.
+        return Err("This Chat API contract does not support required or named tool_choice in thinking mode".into());
+    }
+    let (mut messages, tools) = ChatControls::DeepseekV41.messages(sent);
+    read_reasoning_as_vllm(sent, &mut messages);
+    let last_role = messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if controls.continue_final_message && last_role != "assistant" {
+        return Err("continue_final_message requires a final assistant message".into());
+    }
+    let kwargs: HashMap<String, Value> = [
+        ("thinking".to_string(), json!(controls.thinking)),
+        (
+            "reasoning_effort".to_string(),
+            controls.reasoning_effort.clone(),
+        ),
+        ("drop_thinking".to_string(), json!(controls.drop_thinking)),
+    ]
+    .into_iter()
+    .collect();
+    let params = ChatTemplateParams {
+        add_generation_prompt: controls.add_generation_prompt,
+        continue_final_message: controls.continue_final_message,
+        tools: tools.as_deref(),
+        template_kwargs: Some(&kwargs),
+        ..Default::default()
+    };
+    let mut text = tokenizer
+        .apply_chat_template(&messages, params)
+        .map_err(|e| format!("Failed to apply chat template: {e}"))?;
+    let header = format!(
+        "{V41_ASSISTANT}{}",
+        if controls.thinking {
+            THINK_OPEN
+        } else {
+            THINK_CLOSE
+        }
+    );
+    if !controls.continue_final_message {
+        if last_role == "assistant" {
+            if controls.add_generation_prompt && !text.ends_with(&header) {
+                text.push_str(&header);
+            }
+        } else if !controls.add_generation_prompt {
+            for opened in [THINK_OPEN, THINK_CLOSE] {
+                if let Some(cut) = text.strip_suffix(&format!("{V41_ASSISTANT}{opened}")) {
+                    text.truncate(cut.len());
+                    break;
+                }
+            }
+        }
+    }
+    let opener = controls.opener(&text);
+    Ok((text, opener))
+}
+
+/// A message's `reasoning` as vLLM reads it: its reasoning, over its
+/// `reasoning_content` (`ChatCompletionRequest._normalize_messages_before`,
+/// then `DeepseekV41Tokenizer`'s `_normalize_messages`); ATOM's adapter reads
+/// `reasoning_content` alone. `messages` are `sent`'s as `ChatControls::messages`
+/// gives them, after the system message the tools may have added.
+fn read_reasoning_as_vllm(sent: &Map<String, Value>, messages: &mut [Value]) {
+    let sent = field(sent, "messages")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let added = messages.len().saturating_sub(sent.len());
+    for (message, read) in sent.iter().zip(&mut messages[added..]) {
+        let reasoning = message.get("reasoning").filter(|r| !r.is_null());
+        if let (Some(reasoning), Some(read)) = (reasoning, read.as_object_mut()) {
+            read.insert("reasoning_content".into(), reasoning.clone());
+        }
     }
 }
 
@@ -569,6 +796,12 @@ fn apply_reasoning_controls(
     }
 }
 
+/// The DeepSeek-V4.1 parity dumper (`scripts/parity_dsv41`), a child of
+/// this module so it reads the kwargs the router renders with.
+#[cfg(test)]
+#[path = "../../../tests/parity_dsv41/dumper.rs"]
+mod parity_dsv41;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,6 +822,80 @@ mod tests {
             parsed.chat().unwrap().clone(),
             body.as_object().unwrap().clone(),
         )
+    }
+
+    /// vLLM's DeepSeek-V4.1 controls: `[request fields, thinking, effort,
+    /// add_generation_prompt]`, or an error where vLLM answers 400.
+    #[test]
+    fn v41_controls_are_vllms() {
+        let cases = json!([
+            [{}, true, "high", true],
+            [{"chat_template_kwargs": {"thinking": false}}, false, "high", true],
+            [{"chat_template_kwargs": {"enable_thinking": false}}, false, "high", true],
+            [{"chat_template_kwargs": {"thinking": false, "enable_thinking": true}}, true, "high", true],
+            // ATOM's own spellings are not vLLM's.
+            [{"chat_template_kwargs": {"thinking_mode": "chat"}}, true, "high", true],
+            [{"thinking": {"type": "disabled"}}, true, "high", true],
+            [{"reasoning_effort": "none"}, false, "high", true],
+            [{"reasoning_effort": "max"}, true, "max", true],
+            // A top-level effort sets enable_thinking unless the kwargs do.
+            [{"reasoning_effort": "low", "chat_template_kwargs": {"thinking": false}}, true, "low", true],
+            [{"reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": false}}, false, "low", true],
+            [{"chat_template_kwargs": {"reasoning_effort": 30}}, true, 30, true],
+            [{"add_generation_prompt": false}, true, "high", false],
+            [{"reasoning_effort": "minimal"}, null, null, null],
+            [{"reasoning_effort": "medium"}, null, null, null],
+            [{"chat_template_kwargs": {"reasoning_effort": 101}}, null, null, null],
+            [{"continue_final_message": true}, null, null, null],
+        ]);
+        for case in cases.as_array().unwrap() {
+            let (_, body) = chat(&case[0]);
+            let got = VllmV41Controls::of(&body);
+            if case[1].is_null() {
+                assert!(got.is_err(), "{case}: {got:?}");
+                continue;
+            }
+            let got = got.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(
+                (
+                    json!(got.thinking),
+                    got.reasoning_effort,
+                    json!(got.add_generation_prompt)
+                ),
+                (case[1].clone(), case[2].clone(), case[3].clone()),
+                "{case}"
+            );
+        }
+    }
+
+    /// The reply starts in reasoning when thinking, unless the prompt's newest
+    /// think or turn marker is a closer.
+    #[test]
+    fn v41_opener_is_where_vllms_parser_starts() {
+        let (_, body) = chat(&json!({}));
+        let thinking = VllmV41Controls::of(&body).unwrap();
+        let opener = |prompt: &str| thinking.opener(prompt);
+        assert_eq!(
+            opener("<｜User｜>q<｜Assistant｜><think>").as_deref(),
+            Some(THINK_OPEN)
+        );
+        assert_eq!(opener("<｜User｜>q<｜Assistant｜></think>"), None);
+        // Continuing a final assistant message past its reasoning.
+        assert_eq!(opener("<｜Assistant｜><think>r</think>Autumn"), None);
+        // An earlier turn's closer does not count.
+        assert_eq!(
+            opener("<think>r</think>a<｜end▁of▁sentence｜><｜User｜>q").as_deref(),
+            Some(THINK_OPEN)
+        );
+        // `add_generation_prompt: false` after a final user turn opens no block,
+        // but the newest marker is the user turn's, so the reply still starts in
+        // reasoning: vLLM's render server answers `reasoning_ended: false` for
+        // it (`ParserEngine.is_reasoning_end`: a turn boundary leaves the
+        // thinking default), parity case `add_generation_prompt_false`.
+        assert_eq!(opener("<｜User｜>Hello").as_deref(), Some(THINK_OPEN));
+        let (_, body) = chat(&json!({"reasoning_effort": "none"}));
+        let chat_mode = VllmV41Controls::of(&body).unwrap();
+        assert_eq!(chat_mode.opener("<｜Assistant｜><think>"), None);
     }
 
     /// Each encoder gets the mode and effort ATOM gives it: `[model_type,
@@ -702,6 +1009,47 @@ mod tests {
         };
         assert_eq!(call(r#"{"p": "C:\kdir"}"#), json!({"p": "C:\\kdir"}));
         assert_eq!(call("{"), json!({"_raw": "{"}));
+    }
+
+    /// vLLM reads a history message's `reasoning` as its reasoning, over its
+    /// `reasoning_content`; ATOM's adapter reads `reasoning_content` alone.
+    #[test]
+    fn v41_as_vllm_reads_a_messages_reasoning() {
+        let tool = json!({"type": "function", "function": {"name": "f"}});
+        let sent = json!({
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a", "reasoning": "R1"},
+                {"role": "assistant", "content": "b", "reasoning": "R2", "reasoning_content": "old"},
+                {"role": "assistant", "content": "c", "reasoning": null, "reasoning_content": "R3"},
+            ],
+            "tools": [tool],
+        });
+        let sent = sent.as_object().unwrap();
+        let (atom, _) = ChatControls::DeepseekV41.messages(sent);
+        let (mut vllm, _) = ChatControls::DeepseekV41.messages(sent);
+        read_reasoning_as_vllm(sent, &mut vllm);
+        let reasoning = |messages: &[Value]| -> Vec<Value> {
+            messages[2..]
+                .iter()
+                .map(|m| m.get("reasoning_content").cloned().unwrap_or(Value::Null))
+                .collect()
+        };
+        assert_eq!(vllm[0]["role"], "system", "the tools' system message");
+        assert_eq!(
+            reasoning(&vllm),
+            vec![json!("R1"), json!("R2"), json!("R3")]
+        );
+        assert_eq!(
+            reasoning(&atom),
+            vec![Value::Null, json!("old"), json!("R3")]
+        );
+        // Without tools, no message is added.
+        let mut plain = sent.clone();
+        plain.remove("tools");
+        let (mut vllm, _) = ChatControls::DeepseekV41.messages(&plain);
+        read_reasoning_as_vllm(&plain, &mut vllm);
+        assert_eq!(vllm[1]["reasoning_content"], "R1");
     }
 
     /// V3.2 and V4 render their mode and V4 its effort as their checkpoints

@@ -4117,6 +4117,30 @@ mod f_atom_reasoning_opener {
         );
     }
 
+    /// A DeepSeek-V4.1 reply read as vLLM reads it, cut where its reasoning parser holds
+    /// text back (a marker's possible start, content that is whitespace so far), keeps
+    /// that text streamed as unary, as vLLM's lexer hands it out at the reply's end.
+    #[tokio::test]
+    async fn a_v41_reply_ending_on_held_text_keeps_it_streamed() {
+        let v41 = |stream| {
+            let mut ctx = ctx(stream, Some("<think>"));
+            let factory = test_mocks::reasoning_parser_factory();
+            crate::reasoning::register(&factory);
+            ctx.reasoning_parser_factory = Some(factory);
+            ctx.configured_reasoning_parser = Some(crate::reasoning::DEEPSEEK_V41.to_string());
+            ctx
+        };
+        for (reply, reasoning, content) in [
+            ("plan</think>The answer is a<", "plan", "The answer is a<"),
+            ("still planning </thi", "still planning </thi", ""),
+            ("plan</think>\n\n", "plan", "\n\n"),
+        ] {
+            let expected = (reasoning.to_string(), content.to_string());
+            assert_eq!(unary_in(reply, v41(false)).await, expected, "{reply}");
+            assert_eq!(streamed_in(reply, v41(true)).await, expected, "{reply}");
+        }
+    }
+
     /// ATOM reads an answer its response format constrains as written, past the reasoning
     /// the prompt opened (`structured_response_channel`): its markers are the model's words.
     #[tokio::test]
