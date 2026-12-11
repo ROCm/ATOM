@@ -633,7 +633,9 @@ class Round:
         self.said = {
             k: own_words(c["body"])
             for k, c in said.items()
-            if text(author) and author != GHOST and c["login"] == author
+            if text(author)
+            and login_key(author) != login_key(GHOST)
+            and login_key(c["login"]) == login_key(author)
         }
         self.said["PR body"] = own_words(body if isinstance(body, str) else "")
         self.jobs = jobs_at(read_json(work / CHECK_RUNS), self.trees["head"])
@@ -649,6 +651,15 @@ class Round:
         bad = [n for n, row in lines if row is None or not text(row.get("id"))]
         if bad:
             raise PanelError(f"{PRIOR}: line(s) {bad} are not a finding with an id")
+        # A carried finding holds to the severity rule as a new one does: an inferred
+        # one an earlier block carried as Important would be posted as one again.
+        bad = [
+            n
+            for n, row in lines
+            if row.get("basis") == "inferred" and row.get("sev") in IMPORTANT
+        ]
+        if bad:
+            raise PanelError(f"{PRIOR}: line(s) {bad}: {INFERRED_IS_NO_IMPORTANT}")
         rows = [row for _, row in lines]
         distinct(rows, PRIOR)
         self.prior = {r["id"]: r for r in rows}
@@ -931,7 +942,7 @@ def quote_span(quote, source):
     """(first, end) of the run of `source`'s non-blank lines that `quote` is, each line
     and the quote one_spaced, or None: a quote is whole lines of what the author said,
     never a word or a half-line cut out of them, and its lines are where it is (two
-    quotes of the same lines are one fact: fold_quotes)."""
+    quotes of the same lines are one fact; of other lines, two)."""
     lines = [one_spaced(x) for x in source.splitlines() if x.strip()]
     # The lines joined as a quote joins them, with where each line starts and ends.
     starts, ends, at = {}, {}, 0
@@ -1026,30 +1037,6 @@ def link(label, url):
 GITHUB_URL = re.compile(r"https://github\.com/[A-Za-z0-9._~/#?=&%-]+")
 
 
-def fold_quotes(said, order):
-    """Fold, in `said` ({fact: (card text, finder names)}), an author's quote whose lines
-    lie within a longer quote's lines of the same source, at the same commit, into that
-    longer one: a quote is whole lines of the author's words (quote_span), so one
-    within another is the same lines, one fact, stated by both finders (named in
-    `order`). Quotes of lines that only overlap, or of other sources, stay apart."""
-
-    def lines(f):
-        return f[4][1] - f[4][0]
-
-    quotes = sorted((f for f in said if f[0] == "author"), key=lines)
-    for f in quotes:
-        hosts = [
-            g
-            for g in quotes
-            if g != f and g in said and g[1:4] == f[1:4]
-            if g[4][0] <= f[4][0] and f[4][1] <= g[4][1]
-        ]
-        if hosts:
-            shown, names = said[hosts[0]]
-            merged = set(names) | set(said.pop(f)[1])
-            said[hosts[0]] = (shown, [n for n in order if n in merged])
-
-
 def validation_line(finders, rnd):
     """The card's Validation line from every finder's checked `validation` ([(name,
     validation)]): each fact any of them states, once (validation_facts), every model
@@ -1064,7 +1051,6 @@ def validation_line(finders, rnd):
             names = said.setdefault(fact, (shown, []))[1]
             if name not in names:
                 names.append(name)
-    fold_quotes(said, [name for name, _ in finders])
 
     def by(names):
         return f" ({', '.join(names)})" if len(names) < len(finders) else ""
@@ -1805,15 +1791,71 @@ def kept_quorum(alive):
     return len(alive) // 2 + 1
 
 
-def canonical(fid, dups, up):
-    """Follow duplicate_of while its target stands (`up`: posted on its own votes, or
-    an open finding of the last round still open), to the last that does; a cycle
-    stands as its least id."""
-    seen = []
-    while fid in dups and dups[fid] in up and fid not in seen:
-        seen.append(fid)
-        fid = dups[fid]
-    return min(seen[seen.index(fid) :]) if fid in seen else fid
+def fold_hosts(up, votes, dropped=frozenset()):
+    """{id: the finding it is shown under} for the findings that stand (`up`, in the
+    union's order). Two are one defect where a majority of the seats keeping either
+    marks them so, a mark either way round between them counting alike: which of two
+    alike findings is the duplicate is arbitrary. The findings so joined, however the
+    marks chain, are one group, shown under one host -- an open finding of the last
+    round (which folds into nothing), else a verified one, else the one more readers
+    named as a host of the group's members, else the first. A verified finding never
+    folds into an inferred one: under an inferred open finding of the last round, the
+    group's verified members are one finding of their own, posted once under the best
+    of them. A `dropped` finding (old code ranked below Important) joins its group,
+    never hosting it nor folding into it."""
+    ids = [f["id"] for f in up]
+    rows = list(votes.values())
+
+    def marks(seat, guest, host):
+        row = seat.get(guest, {})
+        return row.get("vote") == "SURVIVED" and row.get("duplicate_of") == host
+
+    def joined(a, b):
+        for one in (a, b):
+            keeping = [s for s in rows if s.get(one, {}).get("vote") == "SURVIVED"]
+            said = sum(marks(s, a, b) or marks(s, b, a) for s in keeping)
+            if keeping and said >= kept_quorum(keeping):
+                return True
+        return False
+
+    group = {i: i for i in ids}
+
+    def root(i):
+        while group[i] != i:
+            i = group[i]
+        return i
+
+    for n, a in enumerate(ids):
+        for b in ids[n + 1 :]:
+            if joined(a, b):
+                group[root(b)] = root(a)
+    found = {f["id"]: f for f in up}
+
+    def verified(i):
+        return found[i].get("basis") != "inferred"
+
+    hosts = {}
+    for members in {
+        root(i): [j for j in ids if root(j) == root(i)] for i in ids
+    }.values():
+
+        def standing(i, members=members):
+            named = sum(any(marks(s, g, i) for g in members) for s in rows)
+            return (bool(found[i].get("prior")), verified(i), named, -ids.index(i))
+
+        members = [j for j in members if j not in dropped]
+        if not members:
+            continue
+        host = max(members, key=standing)
+        # Its verified members, never folded into an inferred host, are one finding of
+        # their own, under the best of them.
+        mates = [j for j in members if verified(j) and not found[j].get("prior")]
+        own = max(mates, key=standing) if mates and not verified(host) else None
+        for i in members:
+            into = own if own and verified(i) else host
+            if i != into and not found[i].get("prior"):
+                hosts[i] = into
+    return hosts
 
 
 def own_outcome(f, cast, quorum):
@@ -1831,81 +1873,30 @@ def own_outcome(f, cast, quorum):
     return "undecided", f["sev"]
 
 
-def joined_host(fid, votes, basis, order, prior=frozenset()):
-    """The finding `fid` folds into where a majority of the readers keeping it mark it
-    and one other finding the same defect -- either way round, a mark on either row --
-    but name no host by a majority; or None. Which of two alike findings hosts the
-    group is arbitrary, so the marks are one vote that they are one. The host is the
-    one that can be (an open finding of the last round, which folds into nothing; a
-    verified one, never folded into an inferred one), else the one more readers
-    named, else the first: `fid` folds only where the other is it."""
-    keeping = [r for r in votes.values() if r.get(fid, {}).get("vote") == "SURVIVED"]
-
-    def marks(rows, src, dst):
-        row = rows.get(src, {})
-        return row.get("vote") == "SURVIVED" and row.get("duplicate_of") == dst
-
-    together = collections.Counter()
-    for rows in keeping:
-        together.update(
-            {
-                g
-                for g in rows
-                if g != fid and (marks(rows, fid, g) or marks(rows, g, fid))
-            }
-        )
-    joined = [g for g, n in together.items() if n >= kept_quorum(keeping)]
-    if len(joined) != 1:
-        return None
-    other = joined[0]
-
-    def standing(host, guest):
-        return (
-            host in prior,
-            basis.get(host) != "inferred",
-            sum(marks(rows, guest, host) for rows in keeping),
-            -order.get(host, len(order)),
-        )
-
-    return other if standing(other, fid) > standing(fid, other) else None
-
-
 def decide(found, votes, quorum):
     """([(finding, outcome, cast)], {id: the id the card shows it as}) of the new
     findings and
     the open ones of the last round (`prior`). A new one is posted | killed | undecided
     | duplicate | repeat | dropped: a finding folds only where its own votes post it, and
-    only into a posted finding (a duplicate) or an open finding of the last round still
-    open (a repeat of it), a chain of duplicate marks followed while its target stands
-    -- a killed or undecided one stays so; the one it folds into takes the
-    highest severity among its own and the folded survivors'. An open one of the last round is
+    only into the host of its group (fold_hosts) -- a posted finding (a duplicate) or an
+    open finding of the last round still open (a repeat of it); a killed or undecided
+    one stays so; the host takes the highest severity among its own and the folded
+    survivors'. An open one of the last round is
     open | closed | undecided (PRIOR_OUTCOME), folds into nothing, and is carried at the
     severity prior.jsonl carried it with, or a higher one folded into it."""
     cast = {
         f["id"]: [v[f["id"]] for v in votes.values() if f["id"] in v] for f in found
     }
     own = {f["id"]: own_outcome(f, cast[f["id"]], quorum) for f in found}
-    dups = {}
-    basis = {f["id"]: f.get("basis") for f in found}
-    order = {f["id"]: i for i, f in enumerate(found)}
-    for f in found:
-        alive = [b for b in cast[f["id"]] if b["vote"] == "SURVIVED"]
-        target = majority([b.get("duplicate_of") for b in alive], kept_quorum(alive))
-        if target is None and not f.get("prior"):
-            prior = {g["id"] for g in found if g.get("prior")}
-            target = joined_host(f["id"], votes, basis, order, prior)
-        # A verified finding never folds into an inferred one: the group is shown as
-        # its host, and an inferred host would carry the verified one's severity --
-        # Important on a line marked "to check". It is posted as its own.
-        shown_weaker = basis.get(target) == "inferred" and f.get("basis") != "inferred"
-        if target and target != f["id"] and not f.get("prior") and not shown_weaker:
-            dups[f["id"]] = target
-    # What stands to fold into: a finding its own votes post, or one of the last round
-    # still open (PRIOR_OUTCOME: posted, open).
-    up = {f["id"] for f in found if own[f["id"]][0] == "posted"}
-    # The finding each would fold into, were its own votes to post it (itself if none):
-    # a candidate, not where it lands -- that is shown_as, below.
-    into = {f["id"]: canonical(f["id"], dups, up) for f in found}
+    # What folds: a finding its own votes post, or one of the last round still open
+    # (PRIOR_OUTCOME: posted, open); a killed or undecided one stays so.
+    up = [f for f in found if own[f["id"]][0] == "posted"]
+    # Old code ranked below Important is dropped: it joins its group, never hosts it.
+    dropped = {
+        f["id"] for f in up if f.get("missed") and own[f["id"]][1] not in IMPORTANT
+    }
+    # The finding each is shown under: its group's host, or itself.
+    into = {f["id"]: f["id"] for f in found} | fold_hosts(up, votes, dropped)
     # The severities of the new findings that survived, by the finding each folds into.
     group = collections.defaultdict(list)
     for f in found:
@@ -2379,6 +2370,11 @@ def main(argv):
     | check <work> <finder> | union <work> [finder...] | seat <work> <seat>
     | check-ballot <work> <seat> | gate <work>.
     A finder is one of FINDERS by name, a seat by the name `seat` gave it."""
+    # SKILL.md has the operator run this file directly: the version is said here, as
+    # fetch.sh and render.sh say it, before an older Python fails deep inside a step.
+    if sys.version_info < (3, 10):  # noqa: UP036 -- run by an operator's python3
+        print("review-pr needs Python 3.10 or later", file=sys.stderr)
+        return 1
     known = len(argv) >= 2 and argv[0] in STEP_STAGES
     unfit = unfit_work(argv[0], argv[1]) if known else ""
     if unfit:

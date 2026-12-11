@@ -604,6 +604,17 @@ def test_a_quote_over_lines_and_from_a_review_is_taken(work):
     assert f"in [`{AUTHOR_LOGIN}`]({AUTHOR_ROW['url']})'s review or comment" in line
 
 
+def test_the_authors_login_is_matched_without_regard_to_case(work):
+    """GitHub compares logins without regard to case (login_key): a review of the
+    author's is theirs however pr_meta and the review case the login."""
+    write_rows(
+        work / _panel.REVIEWS,
+        [dict(REVIEW_ROW), dict(AUTHOR_ROW, user=AUTHOR_LOGIN.upper())],
+    )
+    review = dict(AUTHOR, sha="abc1234", numbers="GSM8K 0.96", where="PRR_2")
+    assert _panel.validation_problem({"author": [review]}, _panel.Round(work)) == ""
+
+
 @pytest.mark.parametrize("login", [None, "ghost"])
 def test_a_deleted_authors_comments_are_no_ones_and_the_body_stays_theirs(work, login):
     """A deleted account is no one's: GitHub names none (or `ghost`) for the PR's
@@ -740,15 +751,15 @@ def test_every_report_of_the_authors_is_cited_and_shown(work):
     assert "in the PR body" in line and "'s review or comment" in line
 
 
-def test_a_quote_within_another_of_the_same_source_is_one_fact(work):
-    """Two finders quoting the author's lines, one taking a line more, quote the same
-    lines: the shorter folds into the longer, stated by both, shown once. Quotes of
-    other lines stay apart."""
+def test_a_quote_within_another_is_each_finders_own(work):
+    """Two finders quoting the author's lines, one taking a line more, quote different
+    lines: each quote is shown as its own fact, named by the finder that gave it, so no
+    finder is shown quoting a line it did not."""
     longer = dict(AUTHOR, numbers="MI355X: GSM8K 0.95 at the head.")
     line = validation_of(work, {"author": [AUTHOR]}, {"author": [longer]})
-    assert line == "Validation: " + AUTHOR_LINE.replace(
-        "`GSM8K 0.95 at the head.`", "`MI355X: GSM8K 0.95 at the head.`"
-    ).format(at="no commit cited")
+    short = AUTHOR_LINE.format(at="no commit cited")
+    long = short.replace("`GSM8K 0.95", "`MI355X: GSM8K 0.95")
+    assert line == f"Validation: {short} (finder-a); {long} (finder-b)"
 
 
 def test_finders_quoting_the_same_words_are_one_fact(work):
@@ -2406,6 +2417,139 @@ def test_a_verified_finding_hosts_an_inferred_one_marked_one_either_way(work):
     ]
 
 
+def test_three_findings_the_readers_join_are_posted_once_at_their_highest(work):
+    """A (an inferred nit) and C (a verified nit) are marked one, and B (a verified
+    warn) one with A: the readers say the three are one defect. It is posted once,
+    hosted by a verified one, at the highest severity among them."""
+    rows = [
+        finding("a.py", 1, "nit", "K3", basis="inferred"),
+        finding("a.py", 2, "warn", "K3"),
+        finding("a.py", 3, "nit", "K3"),
+    ]
+    union(work, [finder(work, "finder-a", rows)])
+    votes = [
+        ("r1.1.1", "SURVIVED", {"duplicate_of": "r1.1.3"}),
+        ("r1.1.2", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+        ("r1.1.3", "SURVIVED"),
+    ]
+    seat(work, "v1", votes)
+    seat(work, "v2", votes)
+    assert gate(work) == 0
+    # C is verified and named a host by both readers: the group's host, at B's warn.
+    assert [(f["id"], f["sev"]) for f in verdict(work)["findings"]] == [
+        ("r1.1.3", "warn")
+    ]
+
+
+def test_three_findings_joined_by_marks_either_way_round_are_posted_once(work):
+    """One reader marks A a duplicate of C, the other C of A, and both mark B of A:
+    every pair the readers join is one edge, whichever way it was marked."""
+    rows = [
+        finding("a.py", 1, "nit", "K3", basis="inferred"),
+        finding("a.py", 2, "warn", "K3"),
+        finding("a.py", 3, "nit", "K3"),
+    ]
+    union(work, [finder(work, "finder-a", rows)])
+    b_of_a = ("r1.1.2", "SURVIVED", {"duplicate_of": "r1.1.1"})
+    seat(
+        work,
+        "v1",
+        [
+            ("r1.1.1", "SURVIVED", {"duplicate_of": "r1.1.3"}),
+            b_of_a,
+            ("r1.1.3", "SURVIVED"),
+        ],
+    )
+    seat(
+        work,
+        "v2",
+        [
+            ("r1.1.1", "SURVIVED"),
+            b_of_a,
+            ("r1.1.3", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+        ],
+    )
+    assert gate(work) == 0
+    assert len(verdict(work)["findings"]) == 1
+
+
+@pytest.mark.parametrize("v2_into", ["r2.1.1", "r1.1.1"])
+def test_verified_findings_joined_with_an_inferred_open_one_are_posted_once(
+    work, v2_into
+):
+    """An inferred open finding of the last round hosts its group, but a verified one
+    never folds into it: the group's verified members are one finding of their own,
+    posted once under the best of them -- whether marked into one another or each
+    into the open one."""
+    scope(work, 2, prior=[dict(PRIOR[0], sev="nit", basis="inferred")])
+    rows = [finding("a.py", 1, "warn", "K3"), finding("a.py", 2, "warn", "K3")]
+    st = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    union(work, [finder(work, "finder-a", rows, step=st)])
+    votes = [
+        ("r1.1.1", "SURVIVED"),
+        ("r2.1.1", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+        ("r2.1.2", "SURVIVED", {"duplicate_of": v2_into}),
+    ]
+    seat(work, "v1", votes)
+    seat(work, "v2", votes)
+    assert gate(work) == 0
+    news = [f["id"] for f in verdict(work)["findings"] if f["id"].startswith("r2")]
+    assert len(news) == 1
+
+
+def test_findings_joined_through_dropped_old_code_are_posted_once(work):
+    """Old code the readers rank below Important is dropped, never a host, but the
+    findings joined through it are still one defect: posted once."""
+    scope(work, 2)
+    rows = [
+        finding("a.py", 1, "warn", "K3", missed=True),
+        finding("a.py", 2, "nit", "K3"),
+        finding("a.py", 3, "nit", "K3"),
+    ]
+    union(work, [finder(work, "finder-a", rows)])
+    votes = [
+        ("r2.1.1", "SURVIVED", {"sev": "nit"}),
+        ("r2.1.2", "SURVIVED", {"duplicate_of": "r2.1.1"}),
+        ("r2.1.3", "SURVIVED", {"duplicate_of": "r2.1.1"}),
+    ]
+    seat(work, "v1", votes)
+    seat(work, "v2", votes)
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r2.1.2"]
+
+
+def test_the_host_is_named_by_the_marks_within_its_group(work):
+    """Both readers mark A a duplicate of B; one also marks C of A, the other D of A,
+    neither a majority, so C and D stand apart. Within the group of A and B, B is the
+    one the readers named the host: marks from outside the group pick nothing."""
+    rows = [finding("a.py", line, "warn", "K3") for line in (1, 2, 3, 4)]
+    union(work, [finder(work, "finder-a", rows)])
+    a_of_b = ("r1.1.1", "SURVIVED", {"duplicate_of": "r1.1.2"})
+    seat(
+        work,
+        "v1",
+        [
+            a_of_b,
+            ("r1.1.2", "SURVIVED"),
+            ("r1.1.3", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+            ("r1.1.4", "SURVIVED"),
+        ],
+    )
+    seat(
+        work,
+        "v2",
+        [
+            a_of_b,
+            ("r1.1.2", "SURVIVED"),
+            ("r1.1.3", "SURVIVED"),
+            ("r1.1.4", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+        ],
+    )
+    assert gate(work) == 0
+    ids = [f["id"] for f in verdict(work)["findings"]]
+    assert "r1.1.2" in ids and "r1.1.1" not in ids
+
+
 def test_a_duplicate_cycle_keeps_one(work):
     a = finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])
     b = finder(work, "finder-b", [finding("a.py", 2, "warn", "K3")])
@@ -3031,6 +3175,23 @@ def test_a_prior_line_that_is_not_an_open_finding_is_refused(work, line, capsys)
     assert union(work, [finder(work, "finder-a", [])]) == 1
     assert "prior.jsonl: line(s) [2]" in capsys.readouterr().out
     assert gate(work) == 1 and nothing_to_post(work)
+
+
+def test_an_older_python_is_told_the_version_before_any_step(work, monkeypatch, capsys):
+    """SKILL.md has the operator run _panel.py directly: an older Python is told the
+    version it needs, not a TypeError deep inside a step."""
+    monkeypatch.setattr(_panel.sys, "version_info", (3, 6, 9))
+    assert _panel.main(["union", str(work)]) == 1
+    assert "Python 3.10 or later" in capsys.readouterr().err
+
+
+def test_a_carried_inferred_finding_ranked_important_is_refused(work, capsys):
+    """A carried finding holds to the severity rule as a new one does: an inferred one
+    an earlier block carried as Important is refused, never posted as Important."""
+    scope(work, 2, prior=[dict(PRIOR[0], basis="inferred", sev="warn")])
+    assert union(work, [finder(work, "finder-a", [])]) == 1
+    out = capsys.readouterr().out
+    assert "prior.jsonl: line(s) [1]" in out and "never Important" in out
 
 
 def test_clear_deletes_downstream_first_and_tries_every_name(work, monkeypatch):

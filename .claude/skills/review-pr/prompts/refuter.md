@@ -73,8 +73,8 @@ either. A verified finding never folds into an inferred one: marked so, the infe
 one folds into it. Where each names a defect the other does not, neither is a
 duplicate: keep both, and say in a `note` on each which part restates the other. A
 fold takes a majority of the readers keeping the finding, a mark either way round
-between the same two counting as one: where you differ on it, the finding is posted
-as its own. Rank each finding for itself, never for the
+between the same two counting as one, and findings so joined through one another are
+one group: where you differ on it, the finding is posted as its own. Rank each finding for itself, never for the
 cap of three Nits: the gate cuts the Nits over it and names them. A duplicate's own Action is shown only beside a
 note on it, under its id. A finding's `raised_by` lists the ids of comments already on the
 PR that say it (`comments.txt`, `id=...`): they are shown with the finding, not a reason to

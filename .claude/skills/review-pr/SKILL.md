@@ -112,7 +112,7 @@ is this one, save one a rule asks of the base tip (K3).
 **Classify every CI failure before blaming the PR.** A red check is not automatically the PR's fault:
 - Read the failed step/service (`ci/failed-<id>.log`, each log's end). An external `docs/readthedocs.com` build failing on a `.claude/`-only or code-only change is unrelated infra (those files do not feed the RTD sphinx docs) — do not treat it as a content failure (ATOM#1549).
 - Compare against main: if main's runs of the same job (GitHub's public API, `https://api.github.com/repos/ROCm/ATOM/actions/...`) fail in the same window, it is baseline/flaky, not a regression introduced here.
-- A `ci/failed-<id>.log` that is gh's `failed to get run log: HTTP 410` (GitHub's Gone: the log expired) or `failed to get run log: log not found` (404: GitHub has no log for it) is a log GitHub no longer serves: on an old run the failure is months-stale and meaningless against today's main — it is unread, never quoted (below), and where a check needed it the finding asks for a rebase + fresh run. A run whose conclusion is `action_required` (awaiting a maintainer's approval) or `startup_failure` (it never started) has no jobs and so no log by design, and fetch.sh reads none: it is not run, naming its conclusion, never a failed fetch. Only a `failure` or `timed_out` run whose log is missing, or holds any other gh error text, is a fetch that failed: it is unread, never expired or green. Either is said in the `why` of the ruling that reads it (K5's), never as a job in `validation`, whose jobs are only the head's finished ones (a `NOT RUN` `why` may name it); where a check needed that run, Step 5's "A check the run cannot finish" makes it a finding.
+- A `ci/failed-<id>.log` that is gh's `failed to get run log: HTTP 410` (GitHub's Gone: the log expired) or `failed to get run log: log not found` (404: GitHub has no log for it) is a log GitHub no longer serves: on an old run the failure is months-stale and meaningless against today's main — it is unread, never quoted (below), and where a check needed it the finding asks for a rebase + fresh run. A run whose conclusion is `action_required` (awaiting a maintainer's approval) or `startup_failure` (it never started) has no jobs and so no log by design, and fetch.sh reads none: it is not run, naming its conclusion, never a failed fetch. Only a `failure` or `timed_out` run whose log is missing, or holds any other gh error text, is a fetch that failed: it is unread, never expired or green. Either is said in the `why` of the ruling that reads it (K5's): a run not run has no finished job for `validation` to cite (a `NOT RUN` `why` may name it), and a failed job cited there shows only GitHub's conclusion; where a check needed that run, Step 5's "A check the run cannot finish" makes it a finding.
 
 ---
 
@@ -152,7 +152,7 @@ both post.
   readers (Step 7.7) re-check each open finding themselves, and their majority keeps it
   open -- carried, listed apart, counted by its severity -- or closes it. Never refile one as a new finding (the readers
   mark a restatement `duplicate_of` its id, and it is carried, not posted twice -- save
-  a verified restatement of an inferred open finding, which is posted as its own: a
+  verified restatements of an inferred open finding, posted once as their own: a
   verified finding never folds into an inferred one). From round 4
   with an Important finding still open, the card asks the author to reconsider the
   approach.
@@ -461,8 +461,9 @@ and carries them to the next round. Every text field is one line of at most 2000
 characters. The card's `what` is the first finder's; its Validation line is one line of
 every fact any finder states -- each job, the author's report (commit, quote, where),
 a state with no evidence and its reason -- each once, a fact not every finder states
-followed by the names of those that do: a quote whose lines lie within a longer
-quote's lines of the same source, cited at the same commit, is those lines, shown once; other words of the author, or a reason worded otherwise,
+followed by the names of those that do: a quote of the same lines of the same source,
+cited at the same commit, is one fact, shown once; a quote of other lines (one within
+another included), other words of the author, or a reason worded otherwise,
 are shown beside the first, never folded into it ("What you cite and what you say"). A backbone file's Step 4
 status is shown by finder, named, where they differ. Every object holds exactly its own
 keys -- `steps.json` the sections and entries the skeleton wrote, each entry the
@@ -506,9 +507,8 @@ your words.
   head that ran to a result (`success`, `failure` or `timed_out`; a skipped, cancelled
   or unfinished one is no evidence, and refused). The card renders each job's name, linked
   to the job, and its conclusion from that file; you never type them. A job is read
-  when you read its own record there, and, for a failed one, its log (a green job has no
-  log in the run, and its record is what there is; a failed one whose log is missing or
-  a gh error is unread, and never cited). A workflow's
+  when you read its own record there; the card shows the conclusion GitHub gives it,
+  and what a failed one's log says, or that it is unread, is the K5 ruling's. A workflow's
   conclusion in `ci/runs.json` alone is not a run you read: one whose every job was
   skipped concludes `success`. Not a finding, not clearance either.
 - numbers the author reports from a run you did not see (the PR body, a comment) →
@@ -582,9 +582,10 @@ rank a finding the same way:
    shows a finding's shape; its mark is never its severity: this rule ranks it. A
    defect two derived rules name, K11 among them, is filed under the one that ranks it
    higher (an engine read of an `ATOM_*` variable: N1's ⚠️ above HK5's unmarked
-   title); at a tie, under REVIEW.md's own line (K1-K10) over any other (a base-tip
+   title); at a tie, under any rule naming the failure more narrowly than K11 (which
+   names every defect, so yields to each), REVIEW.md's own lines first (a base-tip
    caller: K3, not B5; a sibling a fix lacks: K8, unless A1 or K11 ranks it `red`),
-   any other over K11, and else the one `rules_expanded.txt` lists first. A request
+   and else the one `rules_expanded.txt` lists first. A request
    for evidence the run lacks -- a run's result a check needs -- is K5's wherever K5 is
    derived ("A check the run cannot finish", Step 5), whatever rule's check needed it;
    a rule whose break is the missing thing itself keeps it (A2's other models or archs
@@ -661,7 +662,8 @@ row on an open finding of the last round adds a `note` at most (its severity is 
 it was carried with, or a higher one of a new finding restating it, and it folds into
 nothing); a `sev_why` goes only beside a `sev` above the finding's own, and a verified
 finding never folds into an inferred one (marked so, the inferred one folds into it;
-an open one of the last round folds into nothing); a reader checks
+under an inferred open finding of the last round, which folds into nothing, the
+verified ones are posted once as their own); a reader checks
 it before it
 stops (`_panel.py check-ballot "$WORK"
 reader-<k>`). When every reader has exited, the gate reads the ballot of every seat
@@ -673,9 +675,10 @@ finding it folds into -- a majority of the seats that kept it decides (a seat th
 killed it says nothing of it): a fold is a decision too, so short of such a majority
 marking it a duplicate, a finding is posted as its own, never folded on one reader's
 word. Marks either way round between the same two findings are one vote that they
-are one defect (which of two alike findings hosts the group is arbitrary): the group
-is hosted by the one that can be -- an open finding of the last round, else a
-verified one -- else the one more readers named, else the first. A finding whose vote, or whose severity among those keeping it, is short of a
+are one defect (which of two alike findings is the duplicate is arbitrary), and the
+findings so joined, however the marks chain, are one group posted once: hosted by
+the one that can be -- an open finding of the last round, else a verified one --
+else the one more readers named a host within the group, else the first. A finding whose vote, or whose severity among those keeping it, is short of a
 majority (one seat each way, say: one reader of two keeping it lowering an Important to
 a Nit) stops the gate (NO MAJORITY, naming each; `panel_tally.json` holds the votes): no
 tie-break decides for the panel; seat another reader and run the gate again. A seat
@@ -786,7 +789,9 @@ pre-existing findings are posted (and then no "nothing to fix"). A finding's id 
 `r<round>.<k>.<n>`: `<k>` the finder's place among the finders union
 took, in the order `union` was given them (`finder-a` 1, `finder-b` 2 as Step 7.7 runs it), `<n>` the finding's line in that
 finder's `findings.jsonl`. A Nit the cap cuts is off the card whole, with what folded
-into it and any reader's word on it: the Panel line names its id.
+into it and any reader's word on it, and is dropped for good: no block carries it, and
+a later round takes it again only as a finding in that round's scope. The Panel line
+names its id.
 
 ---
 
