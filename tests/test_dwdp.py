@@ -406,17 +406,18 @@ def test_a_forward_cut_short_loads_in_place():
     assert (s, loads) == (0, [(0, 0), (1, 1)])
 
 
-def test_a_drafter_built_after_the_target_is_not_staged(monkeypatch):
-    """A producer's drafter never runs its MoE: staging its layers would make
-    the next forward's first layer load on the critical path."""
+def test_a_moe_layer_built_after_the_target_is_refused(monkeypatch):
+    """A drafter's MoE layer would hold one slice with nothing staging the
+    rest: refused at load time, not at its first forward."""
     from atom.model_ops.fused_moe import dwdp
 
     monkeypatch.setattr(dwdp, "_LAYERS", [])
     monkeypatch.setattr(dwdp, "_SEALED", False)
-    target, draft = object(), object()
+    target = object()
     dwdp.register_dwdp_layer(target)
     dwdp.seal_dwdp_layers()
-    dwdp.register_dwdp_layer(draft)
+    with pytest.raises(ValueError, match="after the target model"):
+        dwdp.register_dwdp_layer(object())
     assert dwdp._LAYERS == [target]
 
 

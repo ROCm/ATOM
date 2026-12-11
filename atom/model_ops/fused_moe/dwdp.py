@@ -46,19 +46,24 @@ STATS_EVERY = 50
 _RUNTIME: DWDPRuntime | None = None
 # The target model's DWDP MoE layers in construction order, which is the order
 # they run in: a model wrapper (mono, SP) need not expose them through
-# `modules()`. Sealed once the target is built: a drafter built after it never
-# runs its MoE on a producer, and would break the cross-forward prefetch.
+# `modules()`. Sealed once the target is built: a MoE layer built after it (a
+# drafter's) would hold only its own slice with nothing staging the rest, so
+# it is refused as it is built.
 _LAYERS: list = []
 _SEALED = False
 
 
 def register_dwdp_layer(layer) -> None:
-    if not _SEALED:
-        _LAYERS.append(layer)
+    if _SEALED:
+        raise ValueError(
+            "--enable-dwdp: a MoE layer was built after the target model (a "
+            "drafter's?); only the target's MoE layers are staged"
+        )
+    _LAYERS.append(layer)
 
 
 def seal_dwdp_layers() -> None:
-    """The target model is built: later MoE layers (a drafter's) are not staged."""
+    """The target model is built: a MoE layer built later is refused."""
     global _SEALED
     _SEALED = True
 

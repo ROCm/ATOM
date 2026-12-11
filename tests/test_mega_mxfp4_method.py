@@ -126,6 +126,29 @@ def test_eplb_controls_effective_triton_backend(
     assert method.use_triton_decode is expected_triton
 
 
+@pytest.mark.parametrize("dwdp", [False, True])
+def test_dwdp_turns_off_the_triton_backend(monkeypatch, dwdp):
+    # The Triton paths read their own prepared layouts, not the staged table.
+    config = SimpleNamespace(eplb_enable=False, enable_dwdp=dwdp)
+    monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(moe_mod, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)
+    monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE", True)
+    monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE_DECODE", True)
+    monkeypatch.setattr(moe_mod.envs, "ATOM_MOE_GU_ITLV", False)
+    quant_config = SimpleNamespace(
+        quant_type=object(), quant_dtype=object(), quant_method=None, is_dynamic=True
+    )
+    moe_config = SimpleNamespace(
+        a_quant_dtype=None, mxfp4_fp8_activations=False, use_ep=False
+    )
+
+    method = moe_mod.Mxfp4MoEMethod(quant_config, moe_config)
+
+    assert (method.use_triton, method.use_triton_decode) == (not dwdp, not dwdp)
+    assert method.use_triton_ep is False
+
+
 @pytest.mark.parametrize("fp8_activations", [False, True])
 def test_standard_post_routing_arguments_are_preserved(monkeypatch, fp8_activations):
     calls = []
