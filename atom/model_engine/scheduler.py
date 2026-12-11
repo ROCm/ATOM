@@ -1870,8 +1870,8 @@ class Scheduler:
         for as many passes as the long one has chunks. The reserve is the sum
         of what the short requests at the head have left to compute, at most
         the lane's share of the budget; a request past
-        ATOM_PREFILL_ORDER_MAX_WAIT_S at the head takes the whole share, as
-        the order has put it first whatever its size.
+        ATOM_PREFILL_ORDER_MAX_WAIT_S at the head that fits the pool takes the
+        whole share, as the order has put it first whatever its size.
 
         Walks the queue in its order (`_order_waiting`), a bounded number of
         heads. One that Phase 2 would pass over -- not waiting for admission,
@@ -1910,6 +1910,12 @@ class Scheduler:
                     continue
                 order_class, left = self._order_class(seq, now, tier_probe)
                 if order_class == 1:
+                    # The order does not look at whether it fits. One that
+                    # does not is put back by Phase 2, which ends there: the
+                    # share would be kept from the running prefills pass after
+                    # pass, and it is their blocks it waits for.
+                    if bm.can_allocate_memoized(seq) < 0:
+                        break
                     return cap
                 if order_class != 2 or left > cap - reserve:
                     break

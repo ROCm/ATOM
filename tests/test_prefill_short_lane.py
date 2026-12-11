@@ -35,11 +35,13 @@ def _sched(monkeypatch, lane=None, order="cached_first", **config):
         monkeypatch.setenv("ATOM_PREFILL_SHORT_LANE", str(lane))
     return Scheduler(
         MockConfig(
-            max_num_seqs=8,
-            max_num_batched_tokens=BUDGET,
-            num_kvcache_blocks=8000,
-            max_model_len=8192,
-            **config,
+            **{
+                "max_num_seqs": 8,
+                "max_num_batched_tokens": BUDGET,
+                "num_kvcache_blocks": 8000,
+                "max_model_len": 8192,
+                **config,
+            }
         )
     )
 
@@ -200,6 +202,25 @@ def test_head_past_the_orders_max_wait_reserves_the_whole_share(
     assert sched.short_lane_unused_tokens == 0
 
 
+def test_head_past_the_max_wait_that_does_not_fit_the_pool_reserves_nothing(
+    monkeypatch, seq_factory
+):
+    # 1500 blocks of 4 tokens: the running prefill holds 1250 of them, and
+    # the 750 the aged request needs are not there until it has finished.
+    sched, long = _with_long_partial(
+        monkeypatch, seq_factory, lane=0.5, num_kvcache_blocks=1500
+    )
+    aged = _request(sched, seq_factory, 3000, waited=120.0)
+    assert sched.block_manager.can_allocate_memoized(aged) < 0
+
+    assert sched._short_lane_reserve(BUDGET) == 0
+    # Pass after pass the running prefill keeps the whole budget.
+    for _ in range(3):
+        assert _run_pass(sched) == {long.id: BUDGET}
+    assert list(sched.waiting) == [aged]
+    assert sched.short_lane_reserved_tokens == 0
+
+
 def test_reserve_admission_leaves_goes_to_a_running_prefill_without_a_chunk(
     monkeypatch, seq_factory
 ):
@@ -242,6 +263,17 @@ def test_prefill_delayer_turns_the_reserve_off(monkeypatch, seq_factory):
     assert sched._short_lane_reserve(BUDGET) == 128
 
     monkeypatch.setattr(sched, "prefill_delayer", object())
+
+    assert sched._short_lane_reserve(BUDGET) == 0
+
+
+def test_scheduling_delay_factor_turns_the_reserve_off(monkeypatch, seq_factory):
+    sched, _ = _with_long_partial(monkeypatch, seq_factory, lane=0.5)
+    _request(sched, seq_factory, 128)
+    assert sched._short_lane_reserve(BUDGET) == 128
+
+    # Phase 2 may then not run at all in a pass.
+    monkeypatch.setattr(sched, "delay_factor", 0.5)
 
     assert sched._short_lane_reserve(BUDGET) == 0
 
