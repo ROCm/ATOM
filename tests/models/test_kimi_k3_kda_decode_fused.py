@@ -172,7 +172,8 @@ def test_wave_fallback_skips_capacity_and_passes_flush_resources(
     modules, monkeypatch, verify
 ):
     c = layer_case(modules, monkeypatch, verify=verify)
-    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 5)
+    # 3 padded requests x 2 local heads exceed two waves of 2 CUs.
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 2)
     c.attn._init_fused_kda_decode()
 
     def no_capacity_check(cache):
@@ -303,7 +304,7 @@ def test_unsupported_steps_execute_existing_path(modules, monkeypatch, reason):
         modules, monkeypatch, verify=True, hd=64 if reason == "head" else 128
     )
     if reason == "wave":
-        monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 5)
+        monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 2)
     elif reason == "arch":
         monkeypatch.setattr(modules.kimi, "get_gfx_runtime", lambda: "gfx1250")
     elif reason in ("classic", "plugin"):
@@ -344,6 +345,44 @@ def test_unsupported_steps_execute_existing_path(modules, monkeypatch, reason):
     torch.testing.assert_close(out, torch.full_like(out, 3))
 
 
+@pytest.mark.parametrize(
+    "cus,lean",
+    [
+        (6, False),  # 6 programs: one round of one a CU
+        (3, True),  # two programs a CU: past the second wave's floor, lean
+    ],
+)
+def test_fused_launch_is_lean_past_one_program_a_cu(modules, monkeypatch, cus, lean):
+    c = layer_case(modules, monkeypatch, verify=True)
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: cus)
+    c.attn._init_fused_kda_decode()
+    c.attn._forward_impl(c.hidden)
+    ((_, kw),) = c.calls.fused
+    assert kw["LEAN"] is lean
+    assert kw.get("waves_per_eu") == (2 if lean else None)
+
+
+@pytest.mark.parametrize("cus", [5, 4])  # 1.2 and 1.5 programs a CU
+def test_a_second_wave_below_the_lean_floor_keeps_the_split_path(
+    modules, monkeypatch, cus
+):
+    c = layer_case(modules, monkeypatch, verify=True)
+    # 6 programs: past one wave, below fused_kda_lean_from
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: cus)
+    c.attn._init_fused_kda_decode()
+    c.attn._forward_impl(c.hidden)
+    assert not c.calls.fused and len(c.calls.split) == 1
+
+
+def test_glm_keeps_the_one_wave_guard(modules, monkeypatch):
+    c = layer_case(modules, monkeypatch, verify=True, glm=True)
+    # 6 programs on 3 CUs: a second wave Kimi takes lean (2 a CU), GLM not.
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 3)
+    c.attn._init_fused_kda_decode()
+    c.attn._forward_impl(c.hidden)
+    assert not c.calls.fused and len(c.calls.split) == 1
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("case", ["fused", "wave", "quant"])
 def test_route_is_logged_once_after_pool_qualification(
@@ -352,8 +391,9 @@ def test_route_is_logged_once_after_pool_qualification(
     c = layer_case(modules, monkeypatch, verify=True)
     c.attn.tp_size, c.attn.tp_rank = 2, rank
     if case == "wave":
-        # 3 padded requests x 2 local heads exceed 5 CUs: never qualified.
-        monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 5)
+        # 3 padded requests x 2 local heads exceed two waves of 2 CUs: never
+        # qualified.
+        monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 2)
     elif case == "quant":
         # An FP8 f_b_proj (TP4 x PP2 DSpark) never takes the fused kernel.
         c.attn.f_b_proj.quant_type = modules.kimi.QuantType.per_Token
@@ -378,9 +418,9 @@ def test_route_is_logged_once_after_pool_qualification(
         expected = {
             "fused": [
                 (
-                    "Fused KDA one-wave guard: at most 3 padded requests per step and "
-                    "8 rows per verify window (tp=2, local_heads=2); other steps use "
-                    "the split fallback."
+                    "Fused KDA wave guard: up to 3 padded requests per step, then "
+                    "from 5 to 6 (lean launch), and 8 rows per verify window (tp=2, "
+                    "local_heads=2); other steps use the split fallback."
                 )
             ],
             "wave": [],
@@ -392,6 +432,24 @@ def test_route_is_logged_once_after_pool_qualification(
             ],
         }[case]
         assert messages == (expected if rank == 0 else [])
+    finally:
+        report.cache_clear()
+
+
+def test_one_wave_route_log_names_no_lean_range(modules, caplog):
+    # GLM's floor (212 at 256 CUs, 2 heads) lies past its one-wave max (128).
+    report = modules.kimi._log_fused_kda_route
+    report.cache_clear()
+    try:
+        with caplog.at_level("INFO", logger="atom"):
+            report(8, 128, 2, 8, 128, 212)
+        assert [r.getMessage() for r in caplog.records] == [
+            (
+                "Fused KDA wave guard: up to 128 padded requests per step, and 8 "
+                "rows per verify window (tp=8, local_heads=2); other steps use "
+                "the split fallback."
+            )
+        ]
     finally:
         report.cache_clear()
 
@@ -487,3 +545,15 @@ def test_prefill_and_empty_steps_keep_existing_behavior(modules, monkeypatch, pr
     out = c.attn._forward_impl(c.hidden)
     assert not c.calls.fused and len(c.calls.conv) == int(prefill)
     torch.testing.assert_close(out, torch.full_like(out, 3 if prefill else 0))
+
+
+def test_tp8_on_mi355x_admits_36_to_42_requests_to_the_second_wave(
+    modules, monkeypatch
+):
+    c = layer_case(modules, monkeypatch, verify=True)
+    c.attn.num_local_heads = 12  # 96 KDA heads / TP8
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 256)
+    c.attn._init_fused_kda_decode()
+    # one wave up to 21; 22-35 split; 36-42 lean
+    assert c.attn._fused_kda_max_seqs == 42
+    assert c.attn._fused_kda_lean_min_seqs == 36
