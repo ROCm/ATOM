@@ -372,6 +372,14 @@ class RLTrainer:
             or os.environ.get("ATOMRL_USE_RAY_CONTROLLER", "0") == "1"
             or bool(getattr(config.cluster, "ray_address", None))
         )
+        r3 = config.moe.r3
+        if getattr(r3, "enabled", False) or getattr(r3, "rollout_replay", False):
+            from atomrl.moe.r3_scope import assert_r3_rollout_returns_routes
+
+            assert_r3_rollout_returns_routes(
+                generation_backend=self._gen_backend,
+                ray_controller=self._use_ray_controller,
+            )
         self._critic_worker: Any = None
         self._kl_ctrl: Any = None
         self._ray_cluster: RayCluster | None = None

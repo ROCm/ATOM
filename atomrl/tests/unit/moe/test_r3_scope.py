@@ -8,10 +8,12 @@ from types import SimpleNamespace
 import pytest
 from atomrl.core.config import AtomRLConfig
 from atomrl.moe.r3_scope import (
+    assert_r3_rollout_returns_routes,
     assert_supported_r3,
     atom_transport_from_config,
     r3_fields_from_config,
 )
+from atomrl.trainer.rl_trainer import RLTrainer
 from atomrl.workers.rollout_worker import AtomRolloutWorker
 
 
@@ -120,3 +122,48 @@ def test_the_fifo_atom_rollout_worker_refuses_r3(monkeypatch, flag):
     )
     with pytest.raises(RuntimeError, match="ray_http"):
         worker.init_model()
+
+
+def test_an_atom_rollout_without_the_ray_controller_is_refused():
+    with pytest.raises(RuntimeError, match="Ray controller"):
+        assert_r3_rollout_returns_routes(
+            generation_backend="atom", ray_controller=False
+        )
+
+
+@pytest.mark.parametrize(
+    "backend, ray_controller", [("atom", True), ("vllm", False), ("vllm", True)]
+)
+def test_an_atom_rollout_on_the_ray_controller_or_a_vllm_rollout_passes(
+    backend, ray_controller
+):
+    assert_r3_rollout_returns_routes(
+        generation_backend=backend, ray_controller=ray_controller
+    )
+
+
+def _ray_atom_r3_config(flag: str) -> AtomRLConfig:
+    cfg = _r3_atom_config(flag)
+    cfg.policy.generation.atom_cfg.transport = "ray_http"
+    return cfg
+
+
+@pytest.mark.parametrize("flag", R3_FLAGS)
+def test_the_trainer_refuses_r3_on_an_atom_rollout_without_the_ray_controller(
+    monkeypatch, flag
+):
+    """``transport: ray_http`` passes the config check, but without the Ray
+    controller the trainer would build the FIFO AtomEngine."""
+    monkeypatch.delenv("ATOMRL_USE_RAY_CONTROLLER", raising=False)
+    cfg = _ray_atom_r3_config(flag)
+    assert not cfg.controller.ray.enabled
+    with pytest.raises(RuntimeError, match="Ray controller"):
+        RLTrainer(cfg)
+
+
+@pytest.mark.parametrize("flag", R3_FLAGS)
+def test_the_trainer_admits_r3_on_a_ray_atom_rollout(monkeypatch, flag):
+    monkeypatch.delenv("ATOMRL_USE_RAY_CONTROLLER", raising=False)
+    cfg = _ray_atom_r3_config(flag)
+    cfg.controller.ray.enabled = True
+    RLTrainer(cfg)

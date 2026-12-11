@@ -97,3 +97,22 @@ def assert_supported_r3(
             f"got {replay_mode!r}. Distribution replay is not supported yet "
             "(neither vLLM nor ATOM returns router logits)."
         )
+
+
+def assert_r3_rollout_returns_routes(
+    *, generation_backend: str, ray_controller: bool
+) -> None:
+    """Raise when an R3 job's ATOM rollout would run without the Ray controller.
+
+    ``atom_cfg.transport`` is read only by the Ray controller's setup; without
+    the controller the trainer builds the FIFO AtomEngine whatever the
+    transport says, and that returns no routes. Call only when R3
+    (``enabled`` or ``rollout_replay``) is on.
+    """
+    if (generation_backend or "").strip().lower() == "atom" and not ray_controller:
+        raise RuntimeError(
+            "moe.r3 with an ATOM rollout requires the Ray controller "
+            "(controller.ray.enabled, ATOMRL_USE_RAY_CONTROLLER=1 or "
+            "cluster.ray_address); without it the trainer builds the FIFO "
+            "AtomEngine, which returns no routed_experts."
+        )
