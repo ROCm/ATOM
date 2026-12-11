@@ -7,7 +7,7 @@ import torch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
-from atom.config import get_current_atom_config
+from atom.config import get_current_atom_config, is_internode_mega
 from atom.model_ops.fused_moe.expert_layout import SharedExpertMode
 from atom.model_ops.fused_moe.gathered_shared_ids import copy_shared_expert_ids_
 from atom.model_ops.triton_topk_softmax import triton_topk_softmax
@@ -43,7 +43,8 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     # On a layer EPLB places, the shared expert is an ordinary routed expert.
     # Otherwise it is a LOCAL_REPLICA, fused when the env asks and the
     # selected dispatch takes its rows; under EPLB, FusedMoE checks a layer
-    # EPLB does not place against the dispatch.
+    # EPLB does not place against the dispatch. Internode MegaMoE takes no
+    # shared expert: the layer keeps its own MLP.
     requested_all2all = getattr(config, "moe_all2all_backend", "auto")
     mori_selected = (
         requested_all2all in {"auto", "mori"}
@@ -57,6 +58,7 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
         and not config.eplb_enable
         and not (
             envs.ATOM_FUSE_SHARED_EXPERT
+            and not is_internode_mega(config)
             and _dispatch_accepts_local_replica_shared_expert()
         )
     ):

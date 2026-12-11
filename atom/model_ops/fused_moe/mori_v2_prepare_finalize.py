@@ -34,17 +34,20 @@ from aiter.ops.flydsl.moe_common import GateMode
 
 import atom.model_ops.fused_moe.modular_kernel as mk
 from atom.model_ops.fused_moe.config import FusedMoEQuantConfig
+from atom.model_ops.fused_moe.mega_cco import (
+    CCO_DEVCOMM_BYTES,
+    mega_communicator,
+    register_closer,
+)
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 try:
     import mori
-    from mori.cco import Communicator
 
     MORI_AVAILABLE = True
 except ImportError:  # pragma: no cover
     mori = None  # type: ignore
-    Communicator = None  # type: ignore
     MORI_AVAILABLE = False
 
 logger = logging.getLogger("atom")
@@ -86,34 +89,6 @@ def _import_mega_recipe() -> SimpleNamespace:
         DispatchKind=DispatchKind,
         CombineKind=CombineKind,
     )
-
-
-def _init_cco_comm(
-    ep_size: int,
-    ep_rank: int,
-    ep_src_global_rank: int,
-    per_rank_vmm: int,
-) -> Any:
-    """Collective: create a cco Communicator over the EP group, sized for one
-    MegaMoE. Never shared: _MEGA_TRANSPORTS already dedups equal MegaMoEs, and
-    two different ones would overrun a communicator sized for either.
-
-    The mori cco unique-id is generated on the EP leader and broadcast over the
-    EP gloo cpu_group (mirrors mori.shmem.shmem_torch_process_group_init but for
-    the cco fabric). All EP ranks must call this together.
-    """
-    uid = Communicator.get_unique_id() if ep_rank == 0 else None
-    uid = _broadcast_from_ep_group(uid, src=ep_src_global_rank)
-    comm = Communicator.init(ep_size, ep_rank, uid, per_rank_vmm=per_rank_vmm)
-    comm.barrier()
-    logger.info(
-        "[MORI-V2] cco Communicator ready: ep_rank=%d ep_size=%d "
-        "per_rank_vmm=%.2fGiB",
-        ep_rank,
-        ep_size,
-        per_rank_vmm / (1 << 30),
-    )
-    return comm
 
 
 # Keyed by everything MegaMoE fixes at construction -- the recipe and geometry,
@@ -174,72 +149,20 @@ def accepts_local_replica_shared_expert() -> bool:
     return _MEGA_STAGE1_FUSED
 
 
-# The one VMM granule a DevComm's resource window takes; init_mega_transport
-# creates one on the communicator it sizes.
-_CCO_DEVCOMM_BYTES = 2 << 20
-
-# The communicators ATOM created for MegaMoE itself (see _mega_communicator);
-# close_mega_transports() destroys them.
-_OWN_COMMUNICATORS: list = []
-# The all2all manager's communicator, once a MegaMoE has borrowed it. It is sized
-# for that MegaMoE alone, and the manager destroys it.
-_BORROWED_COMMUNICATOR: Any = None
 # Set once every rank has been checked to run the same MegaMoE settings.
 _SETTINGS_AGREED = False
 
 
-def _mega_communicator(
-    all2all_manager: Any,
-    *,
-    ep_size: int,
-    ep_rank: int,
-    ep_src_global_rank: int,
-    per_rank_vmm: int,
-) -> Any:
-    """The cco communicator a MegaMoE allocates its arena on.
-
-    The EP group's MoriV2All2AllManager owns one: it is created once, at the
-    capacity asked for, and destroyed with the process groups -- after
-    close_mega_transports(). It cannot grow, so it serves the first MegaMoE
-    only; a second, differently shaped one gets a communicator of its own.
-    """
-    global _BORROWED_COMMUNICATOR
-    if _BORROWED_COMMUNICATOR is None:
-        _BORROWED_COMMUNICATOR = all2all_manager.get_or_create_cco_communicator(
-            per_rank_vmm
-        )
-        return _BORROWED_COMMUNICATOR
-    logger.warning(
-        "[MegaMoEGfx1250] the EP group's cco communicator is sized for the "
-        "first MegaMoE; this differently shaped one gets its own"
-    )
-    comm = _init_cco_comm(ep_size, ep_rank, ep_src_global_rank, per_rank_vmm)
-    _OWN_COMMUNICATORS.append(comm)
-    return comm
-
-
 def close_mega_transports() -> None:
-    """Close every MegaMoE this process built, newest first, then destroy the
-    communicators ATOM created for them.
-
-    The arenas live on cco communicators; the all2all manager destroys its own
-    with the process groups, so this has to run first (ModelRunner.exit does).
-    Collective, as building them was. Every close is attempted; an error is
-    raised once all have run.
-    """
-    global _BORROWED_COMMUNICATOR
+    """Close every MegaMoE this process built, newest first, each before its
+    DevComm, while their communicators are alive (close_mega_operators runs
+    this first). Every close is attempted; an error is raised once all have
+    run."""
     transports = list(_MEGA_TRANSPORTS.values())
-    communicators = list(_OWN_COMMUNICATORS)
     _MEGA_TRANSPORTS.clear()
-    _OWN_COMMUNICATORS.clear()
-    _BORROWED_COMMUNICATOR = None
-    # Required order: each MegaMoE, newest first, then its DevComm, while their
-    # communicator is alive; then the communicators ATOM created. The borrowed
-    # one goes later, in destroy_dist_env(). ExitStack runs callbacks last-in
-    # first-out, and runs the rest when one raises.
+    # ExitStack runs callbacks last-in first-out, and runs the rest when one
+    # raises.
     with contextlib.ExitStack() as stack:
-        for comm in communicators:
-            stack.callback(comm.destroy)
         for mega in transports:
             dev_comm = getattr(mega, "_atom_dev_comm", None)
             if dev_comm is not None:
@@ -254,14 +177,6 @@ def _gather_from_ep_group(value: Any) -> list:
     gathered = [None] * ep.world_size
     dist.all_gather_object(gathered, value, group=ep.cpu_group)
     return gathered
-
-
-def _broadcast_from_ep_group(value: Any, src: int) -> Any:
-    from aiter.dist.parallel_state import get_ep_group
-
-    objs = [value]
-    dist.broadcast_object_list(objs, src=src, group=get_ep_group().cpu_group)
-    return objs[0]
 
 
 def _launch_settings(gate_mode: Any) -> tuple:
@@ -403,7 +318,7 @@ def init_mega_transport(
     the one it wants -- bf16 unless it says otherwise. See combine_wire_for_step.
 
     ``all2all_manager`` is the EP group's MoriV2All2AllManager; its cco
-    communicator carries the first MegaMoE's arena (see _mega_communicator).
+    communicator carries the first MegaMoE's arena (see mega_communicator).
     """
     _check_settings_agree(gate_mode)
     api = _import_mega_recipe()
@@ -436,9 +351,9 @@ def init_mega_transport(
     # MegaMoE's arena -- exactly what the constructor allocates -- plus the
     # DevComm created below, asked for in full before the communicator exists.
     per_rank_vmm = (
-        MegaMoEGfx1250.required_vmm_bytes(recipe, geometry) + _CCO_DEVCOMM_BYTES
+        MegaMoEGfx1250.required_vmm_bytes(recipe, geometry) + CCO_DEVCOMM_BYTES
     )
-    comm = _mega_communicator(
+    comm = mega_communicator(
         all2all_manager,
         ep_size=ep_size,
         ep_rank=ep_rank,
@@ -467,6 +382,7 @@ def init_mega_transport(
     mega._atom_per_rank_size = int(mega._atom_dev_comm.per_rank_size)
     comm.barrier()
     _MEGA_TRANSPORTS[key] = mega
+    register_closer(close_mega_transports)
     logger.info(
         "[MegaMoEGfx1250] Created: ep_rank=%d ep_size=%d hidden=%d inter=%d "
         "experts=%d topk=%d M=%d dispatch=%s wire=%s combine=%s "

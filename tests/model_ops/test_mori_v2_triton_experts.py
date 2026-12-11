@@ -19,6 +19,7 @@ from aiter_stub import importable, stubbed_aiter
 _FAKE_TRITON = () if importable("triton") else ("triton", "triton.language")
 with stubbed_aiter("aiter.ops.flydsl.moe_common", "aiter.fused_moe", *_FAKE_TRITON):
     from atom.model_ops.fused_moe import mori_v2_prepare_finalize as mv2
+from atom.model_ops.fused_moe import mega_cco
 
 TOKENS, TOPK, EPR, WORLD, MAX_TOKENS = 4, 2, 3, 4, 16
 ARENA_BYTES = 3 << 20
@@ -142,16 +143,19 @@ def fresh_state(monkeypatch):
         gathered.append(value)
         return [value] * WORLD
 
-    monkeypatch.setattr(
-        mv2, "Communicator", SimpleNamespace(get_unique_id=lambda: "uid", init=init)
+    cco = SimpleNamespace(
+        Communicator=SimpleNamespace(get_unique_id=lambda: "uid", init=init)
     )
-    monkeypatch.setattr(mv2, "_broadcast_from_ep_group", lambda value, src: value)
+    monkeypatch.setitem(sys.modules, "mori", SimpleNamespace(cco=cco))
+    monkeypatch.setitem(sys.modules, "mori.cco", cco)
+    monkeypatch.setattr(mega_cco, "_broadcast_from_ep_group", lambda value, src: value)
     monkeypatch.setattr(mv2, "_import_mega_recipe", lambda: API)
     monkeypatch.setattr(mv2, "_import_mega", lambda: Mega)
     monkeypatch.setattr(mv2, "_gather_from_ep_group", gather)
     monkeypatch.setattr(mv2, "_MEGA_TRANSPORTS", {})
-    monkeypatch.setattr(mv2, "_OWN_COMMUNICATORS", [])
-    monkeypatch.setattr(mv2, "_BORROWED_COMMUNICATOR", None)
+    monkeypatch.setattr(mega_cco, "_OWN_COMMUNICATORS", [])
+    monkeypatch.setattr(mega_cco, "_BORROWED_COMMUNICATOR", None)
+    monkeypatch.setattr(mega_cco, "_CLOSERS", [])
     monkeypatch.setattr(mv2, "_SETTINGS_AGREED", False)
     monkeypatch.setattr(Mega, "built", [])
     return SimpleNamespace(log=log, own=own, gathered=gathered, manager=Manager(log))
@@ -188,7 +192,7 @@ def test_layers_share_one_megamoe_on_the_borrowed_communicator(fresh_state):
     assert _build(fresh_state, situ_beta=beta.clone()) is first
     assert Mega.built == [first]
     assert first.communicator is fresh_state.manager.comm
-    assert fresh_state.manager.sizes == [ARENA_BYTES + mv2._CCO_DEVCOMM_BYTES]
+    assert fresh_state.manager.sizes == [ARENA_BYTES + mega_cco.CCO_DEVCOMM_BYTES]
     assert first.recipe.combine_wires == ("bf16", "fp4")
     assert first._atom_dev_comm is fresh_state.manager.comm.dev_comms[0]
     assert first._atom_per_rank_size == ARENA_BYTES
@@ -211,7 +215,7 @@ def test_a_second_shape_gets_its_own_communicator(fresh_state):
     second = _build(fresh_state, max_tokens=2 * MAX_TOKENS)
     assert first.communicator is fresh_state.manager.comm
     assert second.communicator is fresh_state.own[0]
-    assert mv2._OWN_COMMUNICATORS == fresh_state.own
+    assert mega_cco._OWN_COMMUNICATORS == fresh_state.own
     assert len(fresh_state.manager.sizes) == 1
 
 
@@ -222,7 +226,7 @@ def test_megamoes_of_equal_size_never_share_a_communicator(fresh_state):
     third = _build(fresh_state, activation="relu")
     assert first.communicator is fresh_state.manager.comm
     assert second.communicator is not third.communicator
-    assert mv2._OWN_COMMUNICATORS == fresh_state.own
+    assert mega_cco._OWN_COMMUNICATORS == fresh_state.own
     assert fresh_state.own == [second.communicator, third.communicator]
 
 
@@ -256,7 +260,7 @@ def test_teardown_order_survives_a_failing_close(fresh_state):
     newest.close = fresh_state.log.call("mega1.close", RuntimeError("close failed"))
 
     with pytest.raises(RuntimeError, match="close failed"):
-        mv2.close_mega_transports()
+        mega_cco.close_mega_operators()
     # Newest first, each MegaMoE before its DevComm, all of them before the
     # communicators ATOM created; the borrowed one is the manager's to destroy.
     assert fresh_state.log == [
@@ -266,8 +270,8 @@ def test_teardown_order_survives_a_failing_close(fresh_state):
         "manager_comm.dev_comm.close",
         "own_comm0.destroy",
     ]
-    assert not mv2._MEGA_TRANSPORTS and not mv2._OWN_COMMUNICATORS
-    assert mv2._BORROWED_COMMUNICATOR is None
+    assert not mv2._MEGA_TRANSPORTS and not mega_cco._OWN_COMMUNICATORS
+    assert mega_cco._BORROWED_COMMUNICATOR is None
 
 
 def _mega(dispatch=DispatchKind.MORI, combine=CombineKind.FUSED_SCATTER):
