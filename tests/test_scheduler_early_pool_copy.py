@@ -545,9 +545,7 @@ def test_no_budget_copies_as_before(monkeypatch, seq_factory):
     assert sched._early_copy_shared_prefixes() == 5
 
 
-def test_budget_keeps_the_ordering_probe_from_starting_copies(
-    monkeypatch, seq_factory
-):
+def test_budget_keeps_the_ordering_probe_from_starting_copies(monkeypatch, seq_factory):
     monkeypatch.setenv("ATOM_POOL_COPY_BUDGET", "0.25")
     sched, _, _, _ = _budgeted(monkeypatch, seq_factory, 3, 10, 25)
     bm = sched.block_manager

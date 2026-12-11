@@ -912,6 +912,10 @@ class Scheduler:
     # whose media its prefill kept cannot, and is finished instead.
     can_recompute_prompts = True
     pd_admission: PdAdmissionController | None = None
+    # ATOM_PREFILL_SHORT_LANE as `__init__` settles it; 0 keeps nothing back.
+    _short_lane = 0.0
+    # How many heads of the waiting queue `_short_lane_reserve` looks at.
+    _SHORT_LANE_HEADS = 16
 
     def __init__(
         self,
@@ -1011,6 +1015,16 @@ class Scheduler:
                 f"ATOM_PREFILL_ORDER must be fcfs or cached_first, got {self._prefill_order!r}"
             )
         self._prefill_order_max_wait_s = envs.ATOM_PREFILL_ORDER_MAX_WAIT_S
+        # The share of a pass's prefill budget `_short_lane_reserve` may keep
+        # from the running prefills. It reads the order's classes, so only
+        # under "cached_first"; never the whole budget, so they still advance.
+        if self._prefill_order == "cached_first":
+            self._short_lane = min(max(envs.ATOM_PREFILL_SHORT_LANE, 0.0), 0.75)
+        # Tokens the lane kept from the running prefills, and those of them
+        # the pass left unspent (`_schedule`), since startup.
+        self.short_lane_reserved_tokens = 0
+        self.short_lane_unused_tokens = 0
+        self._short_lane_reported = (0, 0)
 
         # Speculative decoding. A P/D producer is excluded for the same reason
         # `PrefillScheduler` is: it prefills, samples T0 and hands the request
@@ -1803,6 +1817,107 @@ class Scheduler:
                 self.max_num_batched_tokens,
             )
 
+    def _continue_partial_prefills(
+        self,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+        budget: int,
+    ) -> tuple[int, int]:
+        """Phase 1: give each running prefill that has no chunk in this pass
+        its next one, in `running` order, while `budget` (what prefill may
+        batch this pass) has room. Stops at the first that gets none. Returns
+        the pass's `(num_seqs_prefill, num_batched_tokens)` with them added."""
+        for seq in self.running:
+            if num_seqs_prefill >= self.max_num_seqs:
+                break
+            if not seq.is_partial_prefill:
+                continue
+            if seq.id in self._checkpoint_holds:
+                continue
+            if seq.id in scheduled_seqs:
+                continue  # took its chunk earlier in this pass
+            resume = seq.num_cached_tokens
+            start = self.block_manager.replay_start(seq, resume, hit=False)
+            chunk = self._partial_prefill_chunk(
+                seq,
+                start,
+                resume,
+                num_batched_tokens,
+                cap_from=max(resume, seq.replay_until),
+                budget=budget,
+            )
+            if chunk:
+                self._resume_prefill(seq, start, hit=False)
+                chunk = self._finalize_prefill_chunk(seq, start, chunk)
+            if chunk <= 0:
+                break
+            self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
+            num_batched_tokens += chunk
+            num_seqs_prefill += 1
+            seq.type = SequenceType.PREFILL
+            scheduled_seqs[seq.id] = seq
+            num_scheduled_tokens.append(chunk)
+        return num_seqs_prefill, num_batched_tokens
+
+    def _short_lane_reserve(self, prefill_budget: int) -> int:
+        """ATOM_PREFILL_SHORT_LANE: how many tokens of this pass's
+        `prefill_budget` Phase 1 leaves for the head of `waiting`.
+
+        Without it a long running prefill takes the whole budget pass after
+        pass, and a request with a few thousand tokens left waits behind it
+        for as many passes as the long one has chunks. The reserve is the sum
+        of what the short requests at the head have left to compute, at most
+        the lane's share of the budget; a request past
+        ATOM_PREFILL_ORDER_MAX_WAIT_S at the head takes the whole share, as
+        the order has put it first whatever its size.
+
+        Walks the queue in its order (`_order_waiting`), a bounded number of
+        heads. One that Phase 2 would pass over -- not waiting for admission,
+        its copy from another pool in flight, held at the connector's
+        admission gate -- is skipped. The walk ends at the first request that
+        already holds blocks, does not fit the pool now, or has more left than
+        the share still has: the queue behind it is no shorter.
+
+        0 with no free slot for Phase 2 to admit into, and where the pass is
+        not sized by the token budget alone: under a prefill delayer, whose
+        probes count on the whole budget, and under a scheduling delay factor,
+        which may keep Phase 2 from running at all."""
+        cap = int(self._short_lane * prefill_budget)
+        if (
+            cap <= 0
+            or self.prefill_delayer is not None
+            or self.delay_factor > 0
+            or len(self.running) >= self.max_num_seqs
+        ):
+            return 0
+        bm = self.block_manager
+        conn = getattr(self, "kv_connector", None)
+        tier_probe = getattr(conn, "tier_probe", None)
+        admission_ready = getattr(conn, "admission_ready", None)
+        copies = bm.copies_shared_prefixes
+        now = time.time()
+        reserve = 0
+        bm.copies_suppressed = self._order_probes_start_no_copy()
+        try:
+            for seq in itertools.islice(self.waiting, 0, self._SHORT_LANE_HEADS):
+                if seq.status != SequenceStatus.WAITING:
+                    continue
+                if copies and bm.shared_prefix_in_flight(seq):
+                    continue
+                if callable(admission_ready) and not admission_ready(seq):
+                    continue
+                order_class, left = self._order_class(seq, now, tier_probe)
+                if order_class == 1:
+                    return cap
+                if order_class != 2 or left > cap - reserve:
+                    break
+                reserve += left
+        finally:
+            bm.copies_suppressed = False
+        return reserve
+
     def _partial_prefill_chunk(
         self,
         seq: Sequence,
@@ -2044,7 +2159,19 @@ class Scheduler:
                     f"({window['empty_seconds'] * 1e3:.1f} ms in the asks "
                     f"that copied nothing)"
                 )
+            if self._short_lane > 0:
+                reserved, unused = self._short_lane_reported
+                line += (
+                    f" | short lane: "
+                    f"{self.short_lane_reserved_tokens - reserved} tokens kept, "
+                    f"{self.short_lane_unused_tokens - unused} unspent"
+                )
             logger.info(line)
+        if self._short_lane > 0:
+            self._short_lane_reported = (
+                self.short_lane_reserved_tokens,
+                self.short_lane_unused_tokens,
+            )
         times.reset()
 
     def heartbeat_throughput(self, now: float) -> None:
@@ -3022,35 +3149,19 @@ class Scheduler:
         # Phase 2 in lockstep. Inside that, skip the running-queue scan entirely
         # when no seq is mid-prefill — the common steady-state decode case —
         # using the counter maintained by postprocess / preempt / finished-removal.
+        # ATOM_PREFILL_SHORT_LANE: what of the budget they leave to the short
+        # requests at the head of `waiting`, which Phase 2 admits below.
+        short_lane_reserve = 0
         if delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0:
-            for seq in self.running:
-                if num_seqs_prefill >= self.max_num_seqs:
-                    break
-                if not seq.is_partial_prefill:
-                    continue
-                if seq.id in self._checkpoint_holds:
-                    continue
-                resume = seq.num_cached_tokens
-                start = self.block_manager.replay_start(seq, resume, hit=False)
-                chunk = self._partial_prefill_chunk(
-                    seq,
-                    start,
-                    resume,
-                    num_batched_tokens,
-                    cap_from=max(resume, seq.replay_until),
-                    budget=prefill_budget,
-                )
-                if chunk:
-                    self._resume_prefill(seq, start, hit=False)
-                    chunk = self._finalize_prefill_chunk(seq, start, chunk)
-                if chunk <= 0:
-                    break
-                self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
-                num_batched_tokens += chunk
-                num_seqs_prefill += 1
-                seq.type = SequenceType.PREFILL
-                scheduled_seqs[seq.id] = seq
-                num_scheduled_tokens.append(chunk)
+            if self._short_lane > 0:
+                short_lane_reserve = self._short_lane_reserve(prefill_budget)
+            num_seqs_prefill, num_batched_tokens = self._continue_partial_prefills(
+                scheduled_seqs,
+                num_scheduled_tokens,
+                num_seqs_prefill,
+                num_batched_tokens,
+                prefill_budget - short_lane_reserve,
+            )
 
         # ---- Phase 2: new requests from waiting ----
         section_started = time.perf_counter()
@@ -3550,6 +3661,24 @@ class Scheduler:
             self._commit_calibration_arm()
             self._inflight_prefix_wait.pop(seq.id, None)
         times.admission += time.perf_counter() - section_started
+
+        if short_lane_reserve:
+            # What Phase 2 left of the reserve goes to the partial prefills
+            # that got no chunk above. One that took its chunk is not extended
+            # (its forward's start and checkpoint cut are settled), so with no
+            # other partial the rest stays unspent this pass.
+            if num_batched_tokens < prefill_budget:
+                num_seqs_prefill, num_batched_tokens = self._continue_partial_prefills(
+                    scheduled_seqs,
+                    num_scheduled_tokens,
+                    num_seqs_prefill,
+                    num_batched_tokens,
+                    prefill_budget,
+                )
+            self.short_lane_reserved_tokens += short_lane_reserve
+            self.short_lane_unused_tokens += min(
+                short_lane_reserve, max(0, prefill_budget - num_batched_tokens)
+            )
 
         # Admission is complete; decode spends the pages protected above.
         self.block_manager.reserved_decode_blocks = 0
@@ -4232,36 +4361,50 @@ class Scheduler:
 
         def key(item: tuple[int, Sequence]) -> tuple[int, int, int]:
             pos, seq = item
-            if seq.status == SequenceStatus.ABORTED or self._is_offload_prefill_resume(
-                seq
-            ):
-                return (0, 0, pos)
-            if now - seq.arrive_time >= self._prefill_order_max_wait_s:
-                return (1, 0, pos)
-            cached_blocks = bm.can_allocate_memoized(seq)
-            if cached_blocks < 0:
-                return (3, 0, pos)
-            hbm = cached_blocks * bm.hash_block_size
-            cached = max(
-                hbm,
-                seq.offload_joint.kv_prefix_tokens,
-                tier_probe(seq, hbm) if tier_probe is not None else 0,
-            )
-            return (2, max(0, seq.num_prompt_tokens - cached), pos)
+            return (*self._order_class(seq, now, tier_probe), pos)
 
-        # ATOM_POOL_ORDER_PROBE_COPIES=0: ranking a request must not pull its
-        # prefix in from other pools; it may be far from running.
-        # A budget for the copies (ATOM_POOL_COPY_BUDGET) implies it: the probe
-        # asks for every waiting request, whatever the pool can keep.
-        bm.copies_suppressed = (
-            not envs.ATOM_POOL_ORDER_PROBE_COPIES or envs.ATOM_POOL_COPY_BUDGET > 0
-        )
+        bm.copies_suppressed = self._order_probes_start_no_copy()
         try:
             ordered = [seq for _, seq in sorted(enumerate(self.waiting), key=key)]
         finally:
             bm.copies_suppressed = False
         self.waiting.clear()
         self.waiting.extend(ordered)
+
+    def _order_class(self, seq: Sequence, now: float, tier_probe) -> tuple[int, int]:
+        """`seq`'s place in the "cached_first" order (`_order_waiting`), before
+        the tie by queue position: its class, and within the class of requests
+        ranked by size, the prompt tokens it has left to compute (else 0).
+
+        0: aborted, or an offload resume. 1: waited
+        ATOM_PREFILL_ORDER_MAX_WAIT_S or longer. 2: ranked by what is left.
+        3: does not fit the pool right now."""
+        if seq.status == SequenceStatus.ABORTED or self._is_offload_prefill_resume(seq):
+            return (0, 0)
+        if now - seq.arrive_time >= self._prefill_order_max_wait_s:
+            return (1, 0)
+        bm = self.block_manager
+        cached_blocks = bm.can_allocate_memoized(seq)
+        if cached_blocks < 0:
+            return (3, 0)
+        hbm = cached_blocks * bm.hash_block_size
+        cached = max(
+            hbm,
+            seq.offload_joint.kv_prefix_tokens,
+            tier_probe(seq, hbm) if tier_probe is not None else 0,
+        )
+        return (2, max(0, seq.num_prompt_tokens - cached))
+
+    @staticmethod
+    def _order_probes_start_no_copy() -> bool:
+        """Whether the order's probes leave a request's prefix in the other
+        pools (`BlockManager.copies_suppressed`).
+
+        ATOM_POOL_ORDER_PROBE_COPIES=0: ranking a request must not pull its
+        prefix in from other pools; it may be far from running.
+        A budget for the copies (ATOM_POOL_COPY_BUDGET) implies it: the probe
+        asks for every waiting request, whatever the pool can keep."""
+        return not envs.ATOM_POOL_ORDER_PROBE_COPIES or envs.ATOM_POOL_COPY_BUDGET > 0
 
     def _is_offload_prefill_resume(self, seq: Sequence) -> bool:
         """True when offload already owns blocks and should resume suffix prefill.

@@ -1978,6 +1978,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_ORDER_MAX_WAIT_S": lambda: _finite_float_env(
         "ATOM_PREFILL_ORDER_MAX_WAIT_S", 60.0, allow_zero=True
     ),
+    # Under "cached_first": the share of a pass's prefill budget kept from the
+    # running prefills' next chunks for short ready requests at the head of the
+    # waiting queue. 0: none is kept. The scheduler caps it at 0.75.
+    "ATOM_PREFILL_SHORT_LANE": lambda: _finite_float_env(
+        "ATOM_PREFILL_SHORT_LANE", 0.0, allow_zero=True
+    ),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
