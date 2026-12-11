@@ -10,7 +10,6 @@ unweighted bf16 key skips the passes: one 8-bit count picks its top byte.
 import torch
 import triton
 import triton.language as tl
-from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.model_ops.sampler import SAMPLER_EPS
 from atom.model_ops.spec_sampling.sampling_filter import (
@@ -36,11 +35,6 @@ from atom.model_ops.spec_sampling.sampling_filter import (
 # of its bins at once.
 _FILTER_WEIGH_BLOCK_V = 256
 _FILTER_WEIGH_WARPS = 4
-# gfx1250 BF16 V4.1, vocab 129280: two warps per weighted pass win once the
-# launch has about 2048 row/split programs. Smaller launches need more warps.
-_GFX1250_WEIGH_VOCAB = 129_280
-_GFX1250_WEIGH_MIN_ROWS = 256
-_GFX1250_WEIGH_WARPS = 2
 
 # Where the last count (`_ratio_filter_floor_kernel`) and the cut
 # (`_ratio_filter_cut_kernel`) take the key prefix from: the last pass's step
@@ -226,7 +220,6 @@ def _ratio_filter_pass_kernel(
     K_PER_ROW: tl.constexpr,
     P_PER_ROW: tl.constexpr,
     WEIGH: tl.constexpr,
-    PACK_COUNTS: tl.constexpr,
     COUNTED: tl.constexpr,
 ):
     """One (draft row, vocab split) of filter pass ``filter_pass``: count, and
@@ -285,14 +278,8 @@ def _ratio_filter_pass_kernel(
         if WEIGH:
             # Each lane keeps its own bins, summed once after the loop: a
             # cross-lane sum per tile costs more than the binning.
-            if PACK_COUNTS:
-                # Lay out tokens along the contiguous axis. Four integer
-                # counts share each word to reduce the accumulator footprint.
-                lane_counts = tl.zeros((BINS // 4, BLOCK_V), dtype=tl.uint32)
-                lane_masses = tl.zeros((BINS, BLOCK_V), dtype=tl.float32)
-            else:
-                lane_counts = tl.zeros((BLOCK_V, BINS), dtype=tl.int32)
-                lane_masses = tl.zeros((BLOCK_V, BINS), dtype=tl.float32)
+            lane_counts = tl.zeros((BLOCK_V, BINS), dtype=tl.int32)
+            lane_masses = tl.zeros((BLOCK_V, BINS), dtype=tl.float32)
         else:
             counts = tl.zeros((BINS,), dtype=tl.int32)
         n_tiles = tl.cdiv(vocab_size, BLOCK_V)
@@ -314,37 +301,16 @@ def _ratio_filter_pass_kernel(
             if WEIGH:
                 # Every row of the launch weighs (a branch on its own top-p
                 # costs more than it saves); a row without one ignores it.
-                if PACK_COUNTS:
-                    hit = tl.where(under, digit, BINS)[None, :] == bins[:, None]
-                    group = tl.where(under, digit >> 2, BINS)
-                    step = tl.full((BLOCK_V,), 1, tl.uint32) << ((digit & 3) << 3)
-                    lane_counts += tl.where(
-                        group[None, :] == tl.arange(0, BINS // 4)[:, None],
-                        step[None, :],
-                        0,
-                    )
-                else:
-                    hit = tl.where(under, digit, BINS)[:, None] == bins[None, :]
-                    lane_counts += hit.to(tl.int32)
+                hit = tl.where(under, digit, BINS)[:, None] == bins[None, :]
+                lane_counts += hit.to(tl.int32)
                 x = tl.where(x >= float("-inf"), x, float("-inf"))
                 p = tl.exp(x / temp - row_max) * inv_z
-                if PACK_COUNTS:
-                    lane_masses += tl.where(hit, p[None, :], 0.0)
-                else:
-                    lane_masses += tl.where(hit, p[:, None], 0.0)
+                lane_masses += tl.where(hit, p[:, None], 0.0)
             else:
                 counts += tl.histogram(digit, BINS, mask=under)
         if WEIGH:
-            if PACK_COUNTS:
-                byte_shift = (tl.arange(0, 4) * 8)[None, :, None]
-                unpacked = ((lane_counts[:, None, :] >> byte_shift) & 255).reshape(
-                    BINS, BLOCK_V
-                )
-                counts = tl.sum(unpacked.to(tl.int32), axis=1)
-                masses = tl.sum(lane_masses, axis=1)
-            else:
-                counts = tl.sum(lane_counts, axis=0)
-                masses = tl.sum(lane_masses, axis=0)
+            counts = tl.sum(lane_counts, axis=0)
+            masses = tl.sum(lane_masses, axis=0)
         else:
             masses = tl.zeros((BINS,), dtype=tl.float32)
         part = (filter_pass % 2 * num_tokens + row).to(tl.int64)
@@ -422,7 +388,6 @@ def _ratio_filter_byte_pick_kernel(
 def _ratio_filter_floor_kernel(
     logits_ptr,  # raw target logits
     logits_rows_ptr,  # [num_tokens] or None when already gathered
-    tile_maxima_ptr,  # [n_tiles, num_tokens] raw maxima, for the weighted floor
     cu_num_draft_tokens_ptr,  # [batch_size]
     temperatures_ptr,  # [batch_size] fp32, pre-clamped
     top_k_ptr,
@@ -511,41 +476,33 @@ def _ratio_filter_floor_kernel(
             logits_ptr, logits_rows_ptr, row, logits_row_stride
         )
         for tile in range(split * tiles_per_split, tile_end):
-            can_match = True
-            if tile_maxima_ptr is not None:
-                # Weighted passes already account for all mass above the prefix.
-                # A tile below it contributes no counts. A NaN bound is unknown.
-                tile_max = tl.load(tile_maxima_ptr + tile * num_tokens + row)
-                upper_prefix = _logit_key(tile_max, KEY_BITS) >> LAST_BITS
-                can_match = (upper_prefix >= prefix) | ~(tile_max >= -float("inf"))
-            if can_match:
-                offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-                vmask = offs < vocab_size
-                x = tl.load(logits_row + offs, vmask, other=float("-inf")).to(
-                    tl.float32
+            offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+            vmask = offs < vocab_size
+            x = tl.load(
+                logits_row + offs,
+                mask=vmask,
+                other=float("-inf"),
+            ).to(tl.float32)
+            key = _logit_key(x, KEY_BITS)
+            if PREFIX == _PREFIX_ZERO:
+                counts += tl.histogram(
+                    (key >> (KEY_BITS - LAST_BITS)).to(tl.int32), LAST_BINS, mask=vmask
                 )
-                key = _logit_key(x, KEY_BITS)
-                if PREFIX == _PREFIX_ZERO:
-                    counts += tl.histogram(
-                        (key >> (KEY_BITS - LAST_BITS)).to(tl.int32),
-                        LAST_BINS,
-                        mask=vmask,
+            else:
+                under = vmask & ((key >> LAST_BITS) == prefix)
+                counts += tl.histogram(
+                    (key & (LAST_BINS - 1)).to(tl.int32), LAST_BINS, mask=under
+                )
+            if (not WEIGHED) and (PREFIX != _PREFIX_ZERO):
+                above = vmask & ((key >> LAST_BITS) > prefix)
+                mass = 0.0
+                if tl.max(above.to(tl.int32), axis=0) > 0:
+                    x = tl.where(x >= float("-inf"), x, float("-inf"))
+                    mass = tl.sum(
+                        tl.where(above, tl.exp(x / temp - row_max) * inv_z, 0.0),
+                        axis=0,
                     )
-                else:
-                    under = vmask & ((key >> LAST_BITS) == prefix)
-                    counts += tl.histogram(
-                        (key & (LAST_BINS - 1)).to(tl.int32), LAST_BINS, mask=under
-                    )
-                if (not WEIGHED) and (PREFIX != _PREFIX_ZERO):
-                    above = vmask & ((key >> LAST_BITS) > prefix)
-                    mass = 0.0
-                    if tl.max(above.to(tl.int32), axis=0) > 0:
-                        x = tl.where(x >= float("-inf"), x, float("-inf"))
-                        mass = tl.sum(
-                            tl.where(above, tl.exp(x / temp - row_max) * inv_z, 0.0),
-                            axis=0,
-                        )
-                    tl.store(floor_mass_ptr + tile * num_tokens + row, mass)
+                tl.store(floor_mass_ptr + tile * num_tokens + row, mass)
         tl.store(
             floor_counts_ptr
             + (row * tl.num_programs(1) + split).to(tl.int64) * LAST_BINS
@@ -672,9 +629,6 @@ def descend_floor(
     parts: tuple[torch.Tensor, ...],
     counted: int,
     logits_rows: torch.Tensor | None = None,
-    tile_maxima: torch.Tensor | None = None,
-    *,
-    warmup: bool = False,
 ) -> None:
     """Each descended row's floor and renormalized ``row_inv_z``, in ``rows =
     (row_max, row_inv_z, row_floor)``, through ``parts = (filter_f32,
@@ -706,48 +660,30 @@ def descend_floor(
     # the mass down.
     top_byte = key_bits == 2 * _FILTER_LAST_BITS and not weigh
     block_v = _FILTER_WEIGH_BLOCK_V if weigh else _FILTER_BLOCK_V
-    pass_tiles_per_split = triton.cdiv(triton.cdiv(vocab_size, block_v), _FILTER_SPLIT)
-    pass_warps = (_FILTER_WEIGH_WARPS if weigh else 8,)
-    if (
-        weigh
-        and key_bits == 16
-        and vocab_size == _GFX1250_WEIGH_VOCAB
-        and (warmup or num_tokens >= _GFX1250_WEIGH_MIN_ROWS)
-        and get_gfx_runtime() == "gfx1250"
-    ):
-        # The first serving batch can be on either side of the cutoff.
-        pass_warps = (
-            (*pass_warps, _GFX1250_WEIGH_WARPS) if warmup else (_GFX1250_WEIGH_WARPS,)
-        )
     for filter_pass in range(0 if top_byte else passes):
-        for num_warps in pass_warps:
-            _ratio_filter_pass_kernel[(num_tokens, _FILTER_SPLIT)](
-                target_logits,
-                logits_rows,
-                cu_num_draft_tokens,
-                temperatures,
-                *request_filter,
-                row_max,
-                row_inv_z,
-                filter_i32,
-                filter_f32,
-                num_tokens,
-                vocab_size,
-                stride,
-                batch_size,
-                search_steps,
-                SAMPLER_EPS,
-                filter_pass,
-                pass_tiles_per_split,
-                BLOCK_V=block_v,
-                **layout,
-                WEIGH=weigh,
-                # A counter is incremented at most once per tile, so each
-                # packed byte is exact while a split visits at most 255 tiles.
-                PACK_COUNTS=num_warps == _GFX1250_WEIGH_WARPS
-                and pass_tiles_per_split <= 255,
-                num_warps=num_warps,
-            )
+        _ratio_filter_pass_kernel[(num_tokens, _FILTER_SPLIT)](
+            target_logits,
+            logits_rows,
+            cu_num_draft_tokens,
+            temperatures,
+            *request_filter,
+            row_max,
+            row_inv_z,
+            filter_i32,
+            filter_f32,
+            num_tokens,
+            vocab_size,
+            stride,
+            batch_size,
+            search_steps,
+            SAMPLER_EPS,
+            filter_pass,
+            triton.cdiv(triton.cdiv(vocab_size, block_v), _FILTER_SPLIT),
+            BLOCK_V=block_v,
+            **layout,
+            WEIGH=weigh,
+            num_warps=_FILTER_WEIGH_WARPS if weigh else 8,
+        )
     # The last count: one program per tile for a small batch, so a row's
     # whole vocab is not one program's to walk.
     floor_n_tiles = triton.cdiv(vocab_size, _FILTER_BLOCK_V)
@@ -767,7 +703,6 @@ def descend_floor(
         _ratio_filter_floor_kernel[(num_tokens, splits)](
             target_logits,
             logits_rows,
-            tile_maxima if weigh else None,
             cu_num_draft_tokens,
             temperatures,
             *request_filter,
