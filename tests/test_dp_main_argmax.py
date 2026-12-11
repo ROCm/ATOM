@@ -12,6 +12,7 @@ test_token_constraint_wiring.py.
 
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -552,8 +553,9 @@ class _ThreadDP:
         t.copy_(out)
 
     def run(self, fn):
-        """``fn(rank)`` on every rank at once -> each rank's result."""
-        results, errors = [None] * self.size, []
+        """``fn(rank)`` on every rank at once -> each rank's result. A rank
+        that fails breaks the barrier, so its peers stop waiting for it; the
+        failure re-raised is that rank's own, not a peer's BrokenBarrierError."""
 
         def worker(rank):
             self.local.group = types.SimpleNamespace(
@@ -561,20 +563,22 @@ class _ThreadDP:
                 rank_in_group=rank,
                 device_group=types.SimpleNamespace(rank=rank),
             )
+            returned = False
             try:
-                results[rank] = fn(rank)
-            except BaseException as e:  # noqa: BLE001 - re-raised below
-                errors.append(e)
-                self.barrier.abort()
+                result = fn(rank)
+                returned = True
+                return result
+            finally:
+                if not returned:
+                    self.barrier.abort()
 
-        threads = [threading.Thread(target=worker, args=(r,)) for r in range(self.size)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        if errors:
-            raise errors[0]
-        return results
+        with ThreadPoolExecutor(max_workers=self.size) as pool:
+            futures = [pool.submit(worker, rank) for rank in range(self.size)]
+        errors = [f.exception() for f in futures if f.exception() is not None]
+        for e in errors:
+            if not isinstance(e, threading.BrokenBarrierError):
+                raise e
+        return [f.result() for f in futures]
 
 
 # Made-up per-rank us at ``m`` tokens per rank, replicated flat at 100: rank 0
