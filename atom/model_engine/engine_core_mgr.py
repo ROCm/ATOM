@@ -1392,9 +1392,12 @@ class CoreManager:
                 "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS needs --enable_prefix_caching "
                 "and ATOM_FRONTEND_PREFIX_HASH=1 (the frontend prompt hash chain)"
             )
+        from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+        # Index only (`record`, `confirmed_hits`): it never reads a tier.
         return PrefixSpreadRouter(
             envs.ATOM_DP_PREFIX_IDLE_TOKENS,
-            KVConnectorFactory.offload_tier(config),
+            OffloadTierProfile(),
             config.max_num_seqs,
         )
 
