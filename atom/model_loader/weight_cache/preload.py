@@ -238,10 +238,11 @@ def _off(why: str) -> None:
 
 
 class _Engine:
-    """A launch's engine arguments, as `run_daemon` takes an API server's."""
+    """A launch's engine arguments, as `run_daemon` takes an API server's, and
+    whether it asked for a parallel first start."""
 
-    def __init__(self, model: str, kwargs: dict):
-        self.model, self.kwargs = model, kwargs
+    def __init__(self, model: str, kwargs: dict, placeholders: bool):
+        self.model, self.kwargs, self.placeholders = model, kwargs, placeholders
 
     def _get_engine_kwargs(self) -> dict:
         """A copy: a Config keeps and fills what it is given."""
@@ -254,12 +255,13 @@ def launch_engine(path: str) -> _Engine:
         return _Engine(*pickle.loads(base64.b64decode(json.load(f)["engine"])))
 
 
-def record_launch(model: str, kwargs: dict) -> str | None:
-    """Called by a launch's main process (ATOM_PRELOAD=1) before it starts
+def record_launch(model: str, kwargs: dict, placeholders: bool) -> str | None:
+    """Called by a launch's main process (ATOM_PRELOAD) before it starts
     any process: save its engine's arguments (LLMEngine's) and its
     environment, to start a daemon with. Returns the launch's name, which its
     session carries to its processes (session.open_session); None: the
-    launch goes without the cache."""
+    launch goes without the cache. ``placeholders``: saved with them, for
+    that daemon (a parallel first start)."""
     if os.getpid() == 1:
         # Its exit stops the container, and the daemon in it.
         _off(
@@ -270,14 +272,14 @@ def record_launch(model: str, kwargs: dict) -> str | None:
         return None
     launch = f"{os.getpid()}_{time.time()!r}"
     try:
-        _record_launch(launch, model, kwargs)
+        _record_launch(launch, model, kwargs, placeholders)
     except Exception as e:  # noqa: BLE001 - the launch runs all the same
         _off(f"its launch cannot be recorded ({e!r})")
         return None
     return launch
 
 
-def _record_launch(launch: str, model: str, kwargs: dict) -> None:
+def _record_launch(launch: str, model: str, kwargs: dict, placeholders: bool) -> None:
     d = socket_dir()
     # The records of launches that are gone, with any file beside one.
     for old in glob.glob(os.path.join(d, "launch_*.json*")):
@@ -294,10 +296,11 @@ def _record_launch(launch: str, model: str, kwargs: dict) -> None:
         env.pop(k, None)
         if k in os.environ:
             env[k] = os.environ[k]
+    engine = pickle.dumps((model, kwargs, placeholders))
     record = {
         # The daemon reads the engine's arguments back from this file.
         "argv": [sys.executable, "-m", __package__, "daemon", path],
-        "engine": base64.b64encode(pickle.dumps((model, kwargs))).decode(),
+        "engine": base64.b64encode(engine).decode(),
         "cwd": os.getcwd(),
         "env": env,
         "cpus": sorted(os.sched_getaffinity(0)),

@@ -85,14 +85,17 @@ def _ranks(config) -> list[_Rank]:
     return ranks
 
 
-def open_session(config, model: str, kwargs: dict) -> bool:
-    """Called once by an engine's main process (ATOM_PRELOAD=1) with its
+def open_session(config, model: str, kwargs: dict, placeholders: bool) -> bool:
+    """Called once by an engine's main process (ATOM_PRELOAD) with its
     Config and the engine arguments it comes from (LLMEngine's), before it
     starts its ranks. True: its launch uses a daemon, which its ranks find in
     their Config (``weight_cache_session``), and the session is this engine's
     to serve (`serve_notices`) and to close (`close_session`). False: it goes
     without the cache, and calls neither. Raises when the daemon on the
-    launch's GPUs would have to be replaced and other servers use it."""
+    launch's GPUs would have to be replaced and other servers use it.
+    ``placeholders``: a daemon it starts hands its weights out before it has
+    loaded them (a parallel first start); that daemon is told so from here
+    (its launch's record)."""
     global _session
     if _session is not None:
         # One launch a process: this engine's ranks must not take, or stop,
@@ -103,7 +106,7 @@ def open_session(config, model: str, kwargs: dict) -> bool:
     if why:
         _off(f"the weight cache does not support {', '.join(why)}")
         return False
-    launch = record_launch(model, kwargs)
+    launch = record_launch(model, kwargs, placeholders)
     if launch is None:
         return False
     try:
@@ -116,6 +119,8 @@ def open_session(config, model: str, kwargs: dict) -> bool:
     except Exception as e:  # noqa: BLE001 - the launch runs all the same
         _off(f"no weight cache daemon could be looked for or started ({e!r})")
         return False
+    if placeholders and session.get("started"):
+        session["placeholders"] = True  # its ranks take them (serve_notices)
     config.weight_cache_session = _session = session
     return True
 
@@ -150,7 +155,7 @@ def _find_or_start(ranks: list[_Rank], launch: str) -> dict:
         elif sock is None:
             reasons = ["another version of ATOM started it"]
         else:
-            reasons = _attach(sock, ranks, launch)
+            reasons = _attach(sock, ranks, launch, False)
             if not reasons:
                 log = next(iter(held.values())).get("log")
                 return {
@@ -175,7 +180,7 @@ def _find_or_start(ranks: list[_Rank], launch: str) -> dict:
     started = _spawn_daemon(launch)
     logger.info(
         f"{_TAG} started weight cache daemon pid {started['pid']} (log "
-        f"{started['log']}); the ranks wait for it to load"
+        f"{started['log']}); the ranks wait for its weights"
     )
     return {
         **session,
@@ -191,8 +196,15 @@ def serve_notices(tell) -> bool:
     **args)``: every engine's answer, raising why one could not): from here
     on they do what the daemon's `stop`, `load` and `restore` ask of the
     servers that have its weights. False: the session is closed, no longer
-    that engine's to close (the process's next engine may open one)."""
+    that engine's to close (the process's next engine may open one). Raises
+    for a parallel first start whose daemon does not say that it wrote its
+    checkpoint: it has gone, or refuses the launch's main process."""
+    # A parallel first start: its ranks took placeholders of the daemon it
+    # started, which writes them; its attach below waits for that.
+    placeholders = bool(_session.get("placeholders"))
     if not all(session_holds(_session, p) for p in _session["paths"]):
+        if placeholders:
+            raise _unwritten("holds its GPUs no more")
         # No daemon to ask from here: its ranks could not use its weights and
         # stopped it (client), or it has gone since they took them.
         logger.warning(
@@ -208,9 +220,11 @@ def serve_notices(tell) -> bool:
     why = (
         []
         if _control is not None
-        else _attach(_session["socket"], _mine, _session["launch"])
+        else _attach(_session["socket"], _mine, _session["launch"], placeholders)
     )
     if why:
+        if placeholders:
+            raise _unwritten(f"does not take its main process ({'; '.join(why)})")
         # Its ranks keep the weights they mapped; nothing here can change them.
         logger.warning(
             f"{_TAG} this launch's weight cache daemon does not take its main "
@@ -225,13 +239,27 @@ def serve_notices(tell) -> bool:
     except Exception as e:  # noqa: BLE001 - told to whoever asks for a load
         why = str(e) or repr(e)
         logger.info(f"{_TAG} this server will refuse a load of other weights: {why}")
-    tell(WEIGHTS_IN_USE_CMD, changed=False)
+    # Placeholders its engines started on are followed as a load is.
+    tell(WEIGHTS_IN_USE_CMD, changed=placeholders)
     with contextlib.suppress(OSError):  # the daemon may have gone
         _send(_control, {"serves": True, "rewrite": why})
     threading.Thread(
         target=_listen, args=(_control, tell), name="weight-cache", daemon=True
     ).start()
     return True
+
+
+def _unwritten(why: str) -> RuntimeError:
+    """A parallel first start that must not serve: the daemon it started has
+    gone, or refuses the launch's main process (``why``), so nothing says
+    that it wrote the placeholders the launch's ranks took."""
+    return RuntimeError(
+        f"{_TAG} this launch asked for a parallel first start, and its daemon "
+        f"(pid {_session['pid']}, log {_session['log']}) {why}. Its ranks hold "
+        "placeholders it has not said it wrote, or stopped it and loaded from "
+        "disk (their logs say which). Start it with ATOM_PRELOAD=1, or without "
+        "ATOM_PRELOAD"
+    )
 
 
 def _stop(
@@ -454,9 +482,14 @@ def _listen(conn: socket.socket, tell) -> None:
             _send(conn, {"why": why, "undone": undone})
 
 
-def _attach(sock: str, ranks: list[_Rank], launch: str) -> list[str]:
+def _attach(
+    sock: str, ranks: list[_Rank], launch: str, until_written: bool
+) -> list[str]:
     """Ask the daemon at ``sock`` whether it serves ``launch``, and stay
-    connected if it does. Returns why it does not ([]: it does)."""
+    connected if it does. Returns why it does not ([]: it does).
+    ``until_written``: asked for as long as the daemon says it writes its
+    weights (a parallel first start's launch, whose ranks hold them), where
+    any other gives up as `_answered` does."""
     global _control
     request = {
         "cmd": "attach",
@@ -481,6 +514,9 @@ def _attach(sock: str, ranks: list[_Rank], launch: str) -> list[str]:
 
     try:
         conn, reply = _answered(ask)
+        while until_written and reply.get("changing"):
+            conn.close()
+            conn, reply = _answered(ask)
     except Exception as e:  # noqa: BLE001
         return [f"it does not answer: {e!r}"]
     if reply.get("fits"):
