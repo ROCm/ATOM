@@ -93,13 +93,11 @@ class EagleProposer(Drafter):
         # for this rank's round-robin queries only, so a sequence's last-token
         # selection is on one rank and steps 1+ run on every rank.
         draft_hf = self.speculative_config.draft_model_hf_config
-        mtp_inner = getattr(self.model, "model", None)
         self.share_mtp_indices = (
             self.speculative_config.method == "mtp"
             and getattr(draft_hf, "index_share_for_mtp_iteration", False)
             and hasattr(draft_hf, "index_topk")
-            and mtp_inner is not None
-            and hasattr(mtp_inner, "set_skip_topk")
+            and hasattr(self.model, "set_skip_topk")
             and get_dcp_world_size() == 1
             and get_pcp_world_size() == 1
         )
@@ -451,6 +449,10 @@ class EagleProposer(Drafter):
             super()._warmup_draft_graphs(build_pristine_context, end_trace)
         finally:
             restore()
+            if self.share_mtp_indices:
+                # Only the recorded steps 1+ skip; every later draft forward
+                # (step 0, compute_draft_kv) runs the indexer.
+                self.model.set_skip_topk(False)
 
     def _step_warmup_inputs(self, running_bs, **staged):
         """Put the warmup context into the shape a mid-step sees.
@@ -468,7 +470,10 @@ class EagleProposer(Drafter):
         Python branch inside the draft's attention, and `propose` turns it on
         only after step 0. Warming without it records the branch that recomputes
         the index, which a replay then repeats every step -- the sharing this
-        flavor logs as enabled would be dead, silently.
+        flavor logs as enabled would be dead, silently. Under torch.compile the
+        compiled code fixed that branch when it was traced (with the skip off),
+        so a draft model that shares indices runs its eager forward while the
+        skip is on (`DeepSeekMTP.runs_eager`), and the capture records that.
         """
         fc = get_forward_context()
         # Where each synthetic sequence actually is. Warming at position 0 would
@@ -477,7 +482,7 @@ class EagleProposer(Drafter):
         staged["positions"].copy_(fc.attn_metadata.context_lens[:running_bs])
         zeros = torch.zeros(running_bs, dtype=torch.int32, device=self.device)
         if self.share_mtp_indices:
-            self.model.model.set_skip_topk(True)
+            self.model.set_skip_topk(True)
             # What step 0 leaves for the steps that reuse its selection.
             self.runner.attn_metadata_builder.compact_topk_indices(
                 zeros.to(torch.int64)
@@ -727,204 +732,213 @@ class EagleProposer(Drafter):
         mid_label = (
             self.step.label(scheduled_bs, running_bs) if self.step else step0_label
         )
-        for i in range(self.mtp_k):
-            # `tok` is this step's real row count, NOT `scheduled_bs`: step 0
-            # runs the target's whole token stream (a prefill chunk, or
-            # scheduled_bs*(mtp_k+1) on decode) and only steps 1+ run one row
-            # per sequence -- labelling both as `scheduled_bs` collapsed the two
-            # shape axes into one. Taken pre-PCP-split on purpose: the sharded
-            # count is a rank-local detail.
-            with record_function(
-                f"propose_eagle[{i}/{self.mtp_k} tok={input_ids.shape[0]} "
-                f"{mid_label if i else step0_label}]"
-            ):
-                self._publish_draft_shape(
-                    forward_context,
-                    # Steps 1+ run one row per sequence, padded to `running_bs`
-                    # with `scheduled_bs` of them real -- DP sizes its gather
-                    # from the count the forward RUNS. Step 0 carries the
-                    # target's stream at the target's running tokens.
-                    scheduled_tokens=scheduled_bs if i else target_scheduled_tokens,
-                    running_tokens=running_bs if i else input_ids.shape[0],
-                    running_tokens_are_unified=i > 0,
-                    scheduled_tokens_gpu=batch_info[0:1] if i else batch_info[1:2],
-                )
-                # ---- Prefill Context Parallel (draft i==0 prefill) --------
-                # The draft's first pass is a prefill that reuses the target's
-                # 1/pcp-reindexed attn_metadata, so it must run on this rank's
-                # 1/pcp query shard (input_ids / positions / previous hidden) and
-                # all-gather the draft hidden back to full token order before the
-                # last-token sampling gather. Later draft steps are decode
-                # (is_prefill False) and run full — identical to the non-PCP path.
-                # `input_ids` / `positions` / `hidden_states` themselves stay full
-                # so the post-i==0 decode-metadata setup (which indexes with the
-                # full `last_token_indices`) is unchanged.
-                pcp_draft_prefill = i == 0 and _pcp_active_for_draft_model(self.model)
-                if pcp_draft_prefill:
-                    (
-                        d_input_ids,
-                        d_positions,
-                        d_hidden,
-                        n_global_draft,
-                        pcp_ws,
-                    ) = _pcp_split_draft_inputs(input_ids, positions, hidden_states)
-                else:
-                    d_input_ids, d_positions, d_hidden = (
-                        input_ids,
-                        positions,
-                        hidden_states,
-                    )
-                # index_share_for_mtp_iteration: step 0 runs the MTP indexer;
-                # steps 1+ skip it and read the compacted sparse_kv buffer.
-                if self.share_mtp_indices and i == 0:
-                    self.model.model.set_skip_topk(False)
-                head_input = None
-                if i and self.step is not None:
-                    # Steps 1+ are the declared pass: one row per sequence, at
-                    # a batch the startup sweep already warmed. The head rides
-                    # in the recording, so this hands back both of its outputs.
-                    ret_hidden_states, graphed_ids = self.step.run(
-                        running_bs,
-                        **self._stage_step_inputs(
-                            running_bs, d_input_ids, d_positions, d_hidden
-                        ),
-                    )
-                elif getattr(self.model, "draft_returns_head_input", False) and (
-                    i or not (forward_context.context.is_prefill or pcp_draft_prefill)
+        try:
+            for i in range(self.mtp_k):
+                # `tok` is this step's real row count, NOT `scheduled_bs`: step 0
+                # runs the target's whole token stream (a prefill chunk, or
+                # scheduled_bs*(mtp_k+1) on decode) and only steps 1+ run one row
+                # per sequence -- labelling both as `scheduled_bs` collapsed the two
+                # shape axes into one. Taken pre-PCP-split on purpose: the sharded
+                # count is a rank-local detail.
+                with record_function(
+                    f"propose_eagle[{i}/{self.mtp_k} tok={input_ids.shape[0]} "
+                    f"{mid_label if i else step0_label}]"
                 ):
-                    # (`_step_forward`) Step 0 of a decode runs every row but
-                    # hands back only each sequence's last one; a step 1+ that
-                    # no declared pass covers runs here, eagerly.
-                    ret_hidden_states, head_input = self.model.forward_with_head(
-                        d_input_ids,
-                        d_positions,
-                        d_hidden,
-                        selected_rows=None if i else last_token_indices,
+                    self._publish_draft_shape(
+                        forward_context,
+                        # Steps 1+ run one row per sequence, padded to `running_bs`
+                        # with `scheduled_bs` of them real -- DP sizes its gather
+                        # from the count the forward RUNS. Step 0 carries the
+                        # target's stream at the target's running tokens.
+                        scheduled_tokens=scheduled_bs if i else target_scheduled_tokens,
+                        running_tokens=running_bs if i else input_ids.shape[0],
+                        running_tokens_are_unified=i > 0,
+                        scheduled_tokens_gpu=batch_info[0:1] if i else batch_info[1:2],
                     )
-                    graphed_ids = None
-                else:
-                    ret_hidden_states = self.model(
-                        input_ids=d_input_ids,
-                        positions=d_positions,
-                        hidden_states=d_hidden,
+                    # ---- Prefill Context Parallel (draft i==0 prefill) --------
+                    # The draft's first pass is a prefill that reuses the target's
+                    # 1/pcp-reindexed attn_metadata, so it must run on this rank's
+                    # 1/pcp query shard (input_ids / positions / previous hidden) and
+                    # all-gather the draft hidden back to full token order before the
+                    # last-token sampling gather. Later draft steps are decode
+                    # (is_prefill False) and run full — identical to the non-PCP path.
+                    # `input_ids` / `positions` / `hidden_states` themselves stay full
+                    # so the post-i==0 decode-metadata setup (which indexes with the
+                    # full `last_token_indices`) is unchanged.
+                    pcp_draft_prefill = i == 0 and _pcp_active_for_draft_model(
+                        self.model
                     )
-                    graphed_ids = None
-                if pcp_draft_prefill:
-                    ret_hidden_states = pcp_allgather_rerange(
-                        ret_hidden_states, pcp_ws
-                    )[:n_global_draft]
-                if self.share_mtp_indices and i == 0:
-                    self.model.model.set_skip_topk(True)
-                    self.runner.attn_metadata_builder.compact_topk_indices(
-                        last_token_indices
-                    )
+                    if pcp_draft_prefill:
+                        (
+                            d_input_ids,
+                            d_positions,
+                            d_hidden,
+                            n_global_draft,
+                            pcp_ws,
+                        ) = _pcp_split_draft_inputs(input_ids, positions, hidden_states)
+                    else:
+                        d_input_ids, d_positions, d_hidden = (
+                            input_ids,
+                            positions,
+                            hidden_states,
+                        )
+                    head_input = None
+                    if i and self.step is not None:
+                        # Steps 1+ are the declared pass: one row per sequence, at
+                        # a batch the startup sweep already warmed. The head rides
+                        # in the recording, so this hands back both of its outputs.
+                        ret_hidden_states, graphed_ids = self.step.run(
+                            running_bs,
+                            **self._stage_step_inputs(
+                                running_bs, d_input_ids, d_positions, d_hidden
+                            ),
+                        )
+                    elif getattr(self.model, "draft_returns_head_input", False) and (
+                        i
+                        or not (forward_context.context.is_prefill or pcp_draft_prefill)
+                    ):
+                        # (`_step_forward`) Step 0 of a decode runs every row but
+                        # hands back only each sequence's last one; a step 1+ that
+                        # no declared pass covers runs here, eagerly.
+                        ret_hidden_states, head_input = self.model.forward_with_head(
+                            d_input_ids,
+                            d_positions,
+                            d_hidden,
+                            selected_rows=None if i else last_token_indices,
+                        )
+                        graphed_ids = None
+                    else:
+                        ret_hidden_states = self.model(
+                            input_ids=d_input_ids,
+                            positions=d_positions,
+                            hidden_states=d_hidden,
+                        )
+                        graphed_ids = None
+                    if pcp_draft_prefill:
+                        ret_hidden_states = pcp_allgather_rerange(
+                            ret_hidden_states, pcp_ws
+                        )[:n_global_draft]
+                    # index_share_for_mtp_iteration: step 0 ran the MTP indexer;
+                    # steps 1+ skip it and read the compacted sparse_kv buffer.
+                    if self.share_mtp_indices and i == 0:
+                        self.model.set_skip_topk(True)
+                        self.runner.attn_metadata_builder.compact_topk_indices(
+                            last_token_indices
+                        )
 
-                # Step 0 gathers one row per sequence out of the token stream;
-                # steps 1+ already are one row per sequence.
-                if i == 0:
-                    hidden_out = (
-                        self.step.buffer("hidden_states", running_bs)
-                        if self._reuse_step_buffers
-                        else None
-                    )
-                    if head_input is not None:
-                        sample_hidden_states = (
-                            ret_hidden_states
-                            if hidden_out is None
-                            else hidden_out.copy_(ret_hidden_states)
+                    # Step 0 gathers one row per sequence out of the token stream;
+                    # steps 1+ already are one row per sequence.
+                    if i == 0:
+                        hidden_out = (
+                            self.step.buffer("hidden_states", running_bs)
+                            if self._reuse_step_buffers
+                            else None
+                        )
+                        if head_input is not None:
+                            sample_hidden_states = (
+                                ret_hidden_states
+                                if hidden_out is None
+                                else hidden_out.copy_(ret_hidden_states)
+                            )
+                        else:
+                            # out=None is index_select's own default: it allocates.
+                            sample_hidden_states = torch.index_select(
+                                ret_hidden_states, 0, last_token_indices, out=hidden_out
+                            )
+                    else:
+                        sample_hidden_states = ret_hidden_states[:running_bs]
+                    # This step's row is owned storage -- the assembled matrix's
+                    # async D2H reads it while later replays run.
+                    exported = draft_token_ids[i]
+                    if graphed_ids is not None:
+                        next_input_ids = graphed_ids[:running_bs]
+                        exported.copy_(next_input_ids)
+                    elif head_input is not None:
+                        next_input_ids = self.model.compute_draft_ids_from_head(
+                            head_input, out=exported
                         )
                     else:
-                        # out=None is index_select's own default: it allocates.
-                        sample_hidden_states = torch.index_select(
-                            ret_hidden_states, 0, last_token_indices, out=hidden_out
+                        # Every draft model EagleProposer can build implements this
+                        # (DSpark's do not, but they never reach here), and it is
+                        # token-identical to compute_logits().argmax(-1) because
+                        # is_draft suppresses the LM head's prefill last-token slice.
+                        next_input_ids = self.model.compute_draft_ids(
+                            sample_hidden_states, out=exported
                         )
-                else:
-                    sample_hidden_states = ret_hidden_states[:running_bs]
-                # This step's row is owned storage -- the assembled matrix's
-                # async D2H reads it while later replays run.
-                exported = draft_token_ids[i]
-                if graphed_ids is not None:
-                    next_input_ids = graphed_ids[:running_bs]
-                    exported.copy_(next_input_ids)
-                elif head_input is not None:
-                    next_input_ids = self.model.compute_draft_ids_from_head(
-                        head_input, out=exported
-                    )
-                else:
-                    # Every draft model EagleProposer can build implements this
-                    # (DSpark's do not, but they never reach here), and it is
-                    # token-identical to compute_logits().argmax(-1) because
-                    # is_draft suppresses the LM head's prefill last-token slice.
-                    next_input_ids = self.model.compute_draft_ids(
-                        sample_hidden_states, out=exported
-                    )
 
-                if i < self.mtp_k - 1:
-                    # Read before step 0's rewrite below flips it to decode.
-                    from_prefill = context.is_prefill
-                    if i == 0:
-                        i0_max_seqlen_q, positions = self._enter_decode_metadata(
+                    if i < self.mtp_k - 1:
+                        # Read before step 0's rewrite below flips it to decode.
+                        from_prefill = context.is_prefill
+                        if i == 0:
+                            i0_max_seqlen_q, positions = self._enter_decode_metadata(
+                                scheduled_bs,
+                                running_bs,
+                                positions,
+                                last_token_indices,
+                                num_reject_tokens,
+                            )
+                            # From here the loop owns the pass's positions buffer.
+                            # `prepare_mtp_decode` derives each step's SWA extents
+                            # from it, so it must be `running_bs` wide before the
+                            # metadata advance; padding only before forward is late.
+                            if self.step is not None:
+                                positions = self.step.stage(
+                                    running_bs, {"positions": positions}
+                                )["positions"]
+
+                        workinfos = self._advance_decode_metadata(
                             scheduled_bs,
                             running_bs,
                             positions,
-                            last_token_indices,
-                            num_reject_tokens,
+                            i0_max_seqlen_q,
+                            num_reject_tokens=num_reject_tokens if i == 0 else None,
+                            from_prefill=from_prefill,
                         )
-                        # From here the loop owns the pass's positions buffer.
-                        # `prepare_mtp_decode` derives each step's SWA extents
-                        # from it, so it must be `running_bs` wide before the
-                        # metadata advance; padding only before forward is late.
-                        if self.step is not None:
-                            positions = self.step.stage(
-                                running_bs, {"positions": positions}
-                            )["positions"]
+                        builder = self.runner.attn_metadata_builder
+                        if has_flat_kv and "slot_mapping" not in workinfos:
+                            # MLA/MHA path: slot derived from flat kv_indices. Both,
+                            # and the slot_mapping written below, are the ones
+                            # `_enter_decode_metadata` installed -- no backend
+                            # returns them, so this branch is exactly the case where
+                            # `attn_metadata` still holds them.
+                            raw_slots = attn_metadata.kv_indices[
+                                attn_metadata.kv_indptr[1 : running_bs + 1] - 1
+                            ]
+                            if getattr(builder, "dcp_world_size", 1) > 1:
+                                # DCP interleave-S: only rank ((ctx-1)//S) % W owns this
+                                # draft token; other ranks' kv_indptr didn't grow, so
+                                # raw_slots would point at a stale slot. Emit -1. S=1 is
+                                # the original round-robin ``(ctx-1) % W``.
+                                S = getattr(builder, "cp_kv_cache_interleave_size", 1)
+                                ctx = attn_metadata.context_lens[:running_bs]
+                                owned = (
+                                    ((ctx - 1) // S) % builder.dcp_world_size
+                                ) == builder.dcp_rank
+                                attn_metadata.slot_mapping[:] = torch.where(
+                                    owned, raw_slots, -1
+                                )
+                            else:
+                                attn_metadata.slot_mapping[:] = raw_slots
+                        # A pad row's slot is some real sequence's, and the draft
+                        # writes KV through it. -1 is this path's existing "skip"
+                        # sentinel (the DCP branch above emits it too), and the aiter
+                        # cache kernels honour it.
+                        #
+                        # Outside the branch above: a backend that RETURNS a
+                        # slot_mapping computed it over `running_bs` rows too, so
+                        # leaving this inside was how those pad rows kept a live
+                        # slot.
+                        if running_bs > scheduled_bs:
+                            attn_metadata.slot_mapping[scheduled_bs:] = -1
 
-                    workinfos = self._advance_decode_metadata(
-                        scheduled_bs,
-                        running_bs,
-                        positions,
-                        i0_max_seqlen_q,
-                        num_reject_tokens=num_reject_tokens if i == 0 else None,
-                        from_prefill=from_prefill,
-                    )
-                    builder = self.runner.attn_metadata_builder
-                    if has_flat_kv and "slot_mapping" not in workinfos:
-                        # MLA/MHA path: slot derived from flat kv_indices. Both,
-                        # and the slot_mapping written below, are the ones
-                        # `_enter_decode_metadata` installed -- no backend
-                        # returns them, so this branch is exactly the case where
-                        # `attn_metadata` still holds them.
-                        raw_slots = attn_metadata.kv_indices[
-                            attn_metadata.kv_indptr[1 : running_bs + 1] - 1
-                        ]
-                        if getattr(builder, "dcp_world_size", 1) > 1:
-                            # DCP interleave-S: only rank ((ctx-1)//S) % W owns this
-                            # draft token; other ranks' kv_indptr didn't grow, so
-                            # raw_slots would point at a stale slot. Emit -1. S=1 is
-                            # the original round-robin ``(ctx-1) % W``.
-                            S = getattr(builder, "cp_kv_cache_interleave_size", 1)
-                            ctx = attn_metadata.context_lens[:running_bs]
-                            owned = (
-                                ((ctx - 1) // S) % builder.dcp_world_size
-                            ) == builder.dcp_rank
-                            attn_metadata.slot_mapping[:] = torch.where(
-                                owned, raw_slots, -1
-                            )
-                        else:
-                            attn_metadata.slot_mapping[:] = raw_slots
-                    # A pad row's slot is some real sequence's, and the draft
-                    # writes KV through it. -1 is this path's existing "skip"
-                    # sentinel (the DCP branch above emits it too), and the aiter
-                    # cache kernels honour it.
-                    #
-                    # Outside the branch above: a backend that RETURNS a
-                    # slot_mapping computed it over `running_bs` rows too, so leaving
-                    # this inside was how those pad rows kept a live slot.
-                    if running_bs > scheduled_bs:
-                        attn_metadata.slot_mapping[scheduled_bs:] = -1
-
-                    input_ids = next_input_ids
-                    hidden_states = sample_hidden_states
+                        input_ids = next_input_ids
+                        hidden_states = sample_hidden_states
+        finally:
+            if self.share_mtp_indices:
+                # The skip covers steps 1+ only: every draft forward outside
+                # them (step 0, compute_draft_kv) writes the index K cache and
+                # selects.
+                self.model.set_skip_topk(False)
 
         # self.runner.debug(f"final {draft_token_ids=}")
         # [scheduled_bs, mtp_k], contiguous: every consumer indexes by sequence.
