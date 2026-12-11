@@ -235,87 +235,78 @@ impl AtomPairs {
             )?;
             return Ok(Opened::after_prefill(stream));
         }
-        // D's API process prepares the decode leg's structured output while P prefills:
-        // over the Session that is a round trip of its own, which the decode's submit
-        // would otherwise wait for after P's answer, on the way to the first token.
-        // Either failing ends the pair at once and drops, and so cancels, the other, as
-        // in the chunked pair above; where both have ended, P's answer is read first.
-        let (kv, prepared, prefill_end) = {
-            // P answers its handoff: at once when it took the early handoff asked of
-            // it, else with its Complete, when the prefill has ended.
-            let answering = start_prefill(calls, prefill, &prefill_client, prefill_request);
-            let preparing = calls.prepare(&decode_client, &mut decode_request, true);
-            tokio::pin!(answering, preparing);
-            let mut prepared = None;
-            let answer = loop {
-                tokio::select! {
-                    biased;
-                    answer = &mut answering => break answer?,
-                    done = &mut preparing, if prepared.is_none() => {
-                        prepared = Some(done.map_err(decode_error)?);
-                    }
-                }
-            };
-            let (kv, mut prefill_end) = match answer {
-                PrefillAnswer::Early(kv, rest) => {
-                    (kv, Some(PrefillEnd::follow(rest, prefill_load)))
-                }
-                PrefillAnswer::Done(complete) => {
-                    // P has completed; D's stream must not keep P loaded.
-                    drop(prefill_load);
-                    (complete.kv_transfer_params_json, None)
-                }
-            };
-            // P's answer is read before the preparation is waited for: a prefill that
-            // handed nothing off ends the pair now, as it did before.
-            let kv = kv
-                .ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
-            let mut kv: Value = serde_json::from_str(&kv)
-                .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
-            adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
-            let prepared = match (prepared, prefill_end.as_mut()) {
-                (Some(prepared), _) => prepared,
-                (None, None) => preparing.await.map_err(decode_error)?,
-                // P answered early and still prefills: its failure meanwhile ends the
-                // pair with P's error, and leaving here hangs up on P.
-                (None, Some(prefill_end)) => loop {
-                    tokio::select! {
-                        done = &mut preparing => break done.map_err(decode_error)?,
-                        failed = prefill_end.failed() => {
-                            if let Some(error) = failed {
-                                return Err(error);
-                            }
-                        }
-                    }
-                },
-            };
-            (kv, prepared, prefill_end)
+        // D's leg in one piece: its API process prepares its structured output while P
+        // prefills (over the Session a round trip of its own, which the decode's submit
+        // would otherwise wait for after P's answer, on the way to the first token), then
+        // it waits for P's handoff and starts with it. Until then the leg states its role
+        // in the pair, which is what that preparation depends on.
+        decode_request.kv_transfer_params_json = Some(plan.decode_kv_before_handoff().to_string());
+        let (handoff, handed_off) = oneshot::channel::<String>();
+        let decode_leg = async {
+            let prepared = calls.prepare(&decode_client, decode_request).await;
+            let mut prepared = prepared.map_err(decode_error)?;
+            let kv = handed_off
+                .await
+                .map_err(|_| internal("the pair ended before its prefill handed off"))?;
+            let request = prepared.request_mut();
+            request.kv_transfer_params_json = Some(kv);
+            let streamed = request.stream;
+            open_stream(prepared.start(decode, &decode_client), streamed).await
         };
-        decode_request.kv_transfer_params_json = Some(kv.to_string());
-        let streamed = decode_request.stream;
-        let starting = calls.start_prepared(decode, &decode_client, decode_request, prepared);
-        let Some(mut prefill_end) = prefill_end else {
-            let stream = open_stream(starting, streamed).await?;
-            return Ok(Opened::after_prefill(stream));
+        tokio::pin!(decode_leg);
+        // P answers its handoff: at once when it took the early handoff asked of it,
+        // else with its Complete, when the prefill has ended. Either leg failing ends
+        // the pair at once and drops, and so cancels, the other, as in the chunked pair
+        // above; where both have ended, P's answer is read first. Before the handoff
+        // D's leg can only end in an error.
+        let answer = tokio::select! {
+            biased;
+            answer = start_prefill(calls, prefill, &prefill_client, prefill_request) => answer?,
+            Err(error) = &mut decode_leg => return Err(error),
         };
-        // D receives while P still prefills. P failing first ends the pair with P's
-        // error; leaving here drops `prefill_end`, which hangs up on P.
-        let opening = open_stream(starting, streamed);
-        tokio::pin!(opening);
-        let stream = loop {
-            tokio::select! {
-                opened = &mut opening => break opened?,
-                failed = prefill_end.failed() => {
-                    if let Some(error) = failed {
-                        return Err(error);
-                    }
-                }
+        let (kv, mut prefill_end) = match answer {
+            PrefillAnswer::Early(kv, rest) => (kv, Some(PrefillEnd::follow(rest, prefill_load))),
+            PrefillAnswer::Done(complete) => {
+                // P has completed; D's stream must not keep P loaded.
+                drop(prefill_load);
+                (complete.kv_transfer_params_json, None)
             }
         };
+        // A prefill that handed nothing off ends the pair now, D's leg unawaited.
+        let kv =
+            kv.ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
+        let mut kv: Value = serde_json::from_str(&kv)
+            .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
+        adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
+        let _ = handoff.send(kv.to_string());
+        // After an early handoff D prepares, starts and receives while P still prefills.
+        let stream = while_prefilling(prefill_end.as_mut(), decode_leg).await?;
         Ok(Opened {
             stream,
-            prefill_end: Some(prefill_end),
+            prefill_end,
         })
+    }
+}
+
+/// `work` beside a prefill that answered early and still runs (`end`): P failing first
+/// ends it with P's error, and leaving then drops `end`, which hangs up on P.
+async fn while_prefilling<T>(
+    end: Option<&mut PrefillEnd>,
+    work: impl Future<Output = Result<T, EngineError>>,
+) -> Result<T, EngineError> {
+    let Some(end) = end else {
+        return work.await;
+    };
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return done,
+            failed = end.failed() => {
+                if let Some(error) = failed {
+                    return Err(error);
+                }
+            }
+        }
     }
 }
 

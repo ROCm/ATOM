@@ -115,7 +115,8 @@ pub fn parse_atom_prefill_info(
 
 /// What a pair's legs carry beside the request, written into HTTP's bodies and gRPC's
 /// requests alike: P's kv_transfer_params, and D's where D runs beside P (chunked). In
-/// a relay, D's come from P's answer (`AtomAdapter::enrich_decode_kv`).
+/// a relay, D's come from P's answer (`AtomAdapter::enrich_decode_kv`); until then its
+/// leg states its role alone (`decode_kv_before_handoff`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AtomPairPlan {
     pub prefill_kv: Value,
@@ -125,6 +126,25 @@ pub struct AtomPairPlan {
 impl AtomPairPlan {
     /// P runs one token; D decodes from its KV.
     pub const PREFILL_MAX_TOKENS: i64 = 1;
+
+    /// States D's role in a pair in its kv_transfer_params `kv`.
+    fn set_decode_role(kv: &mut Value) {
+        kv["do_remote_prefill"] = json!(true);
+        kv["do_remote_decode"] = json!(false);
+    }
+
+    /// What a relay's D carries until P's handoff replaces it: its role in the pair and
+    /// nothing of a transfer. ATOM prepares a request's structured output from whether
+    /// it is a P/D leg, which this says, so D can be prepared while P prefills.
+    pub fn decode_kv_before_handoff(&self) -> Value {
+        debug_assert!(
+            self.decode_kv.is_none(),
+            "a chunked pair's D has its params"
+        );
+        let mut kv = json!({});
+        Self::set_decode_role(&mut kv);
+        kv
+    }
 }
 
 #[derive(Debug)]
@@ -219,8 +239,7 @@ impl AtomAdapter {
         prefill_kv["transfer_id"] = json!(pair.transfer_id);
         let mut decode_kv = template.clone();
         decode_kv["chunked_transfer"] = json!(true);
-        decode_kv["do_remote_prefill"] = json!(true);
-        decode_kv["do_remote_decode"] = json!(false);
+        AtomPairPlan::set_decode_role(&mut decode_kv);
         decode_kv["transfer_id"] = json!(pair.transfer_id);
         self.enrich_decode_kv(&mut decode_kv, ctx)?;
         Ok(AtomPairPlan {
@@ -521,6 +540,38 @@ mod tests {
             prefill_body["kv_transfer_params"].clone(),
             decode_body["kv_transfer_params"].clone(),
         )
+    }
+
+    #[test]
+    fn a_decode_leg_states_one_role_before_a_relays_handoff_and_in_a_chunked_pair() {
+        let prefill = make_prefill_http("http://p:8000", "m", Some(8998));
+        let decode = make_decode_http("http://d:8000", "m");
+        let plan = |chunked: bool| {
+            let mut info = AtomPrefillInfo::default();
+            info.tp_sizes.insert(prefill.url().to_string(), 1);
+            if chunked {
+                let template = json!({"remote_host": "10.0.0.1", "do_remote_prefill": false});
+                info.chunked_transfer
+                    .insert(prefill.url().to_string(), template);
+            }
+            let adapter = AtomAdapter::new(Arc::new(info));
+            let ctx = adapter
+                .prepare_pair(prefill.as_ref(), decode.as_ref())
+                .unwrap();
+            adapter.plan_pair(&ctx, true, false).unwrap()
+        };
+        // A relay's D has nothing of a transfer until P hands off: its role alone.
+        let relay = plan(false);
+        assert_eq!(relay.decode_kv, None);
+        let role = relay.decode_kv_before_handoff();
+        let stated = json!({"do_remote_prefill": true, "do_remote_decode": false});
+        assert_eq!(role, stated);
+        // A chunked pair's D states the same role, whatever its template says.
+        let chunked = plan(true).decode_kv.unwrap();
+        for (field, value) in role.as_object().unwrap() {
+            assert_eq!(&chunked[field], value, "{chunked}");
+        }
+        assert_eq!(chunked["remote_host"], "10.0.0.1");
     }
 
     #[test]

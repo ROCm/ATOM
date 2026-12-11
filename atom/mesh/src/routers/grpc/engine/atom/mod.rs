@@ -18,7 +18,7 @@ use tonic::{metadata::MetadataValue, transport::Channel, Request, Status, Stream
 use self::session::AtomSessions;
 use self::stream::http_error;
 use crate::atom_engine::grpc::{
-    atom_engine_client::AtomEngineClient, prepare_structured_output_response::Response as Prepared,
+    atom_engine_client::AtomEngineClient, prepare_structured_output_response::Response as Derived,
     Frames, GenerateRequest, GenerateResponse, GetModelInfoRequest, GetModelInfoResponse,
     GetServerInfoRequest, GetServerInfoResponse, HealthCheckRequest, HealthCheckResponse,
     PrepareStructuredOutputRequest, PrepareStructuredOutputResponse,
@@ -49,10 +49,10 @@ impl AtomCalls {
         &self,
         worker: &Arc<dyn Worker>,
         client: &AtomClient,
-        mut request: GenerateRequest,
+        request: GenerateRequest,
     ) -> Result<Responses, EngineError> {
-        let prepared = self.prepare(client, &mut request, false).await?;
-        self.start_prepared(worker, client, request, prepared).await
+        let prepared = self.prepare(client, request).await?;
+        prepared.start(worker, client).await
     }
 
     /// The Sessions `request` goes over, or None when it goes as a Generate call: the
@@ -69,92 +69,89 @@ impl AtomCalls {
         }
     }
 
-    /// What `start_prepared` sends `request` with. Over the Session that is its
-    /// engine_v1 sampling, for which ATOM's API process is asked once when the request
-    /// has a StructuredOutput (taken from it here). A Generate call carries its
-    /// StructuredOutput itself: None, and the request is left as it is.
-    /// `awaits_handoff`: a decode leg prepared before its prefill has answered, whose
-    /// kv_transfer_params are still to come; ATOM prepares it as the P/D leg it is.
+    /// `request` made ready to start. Over the Session that is its engine_v1 sampling,
+    /// for which ATOM's API process is asked once when the request has a
+    /// StructuredOutput; a Generate call carries its StructuredOutput itself. ATOM is
+    /// asked with the request as it is now: what its caller changes afterwards
+    /// (`Prepared::request_mut`) is not prepared again.
     pub(crate) async fn prepare(
         &self,
         client: &AtomClient,
-        request: &mut GenerateRequest,
-        awaits_handoff: bool,
-    ) -> Result<Option<SamplingParams>, EngineError> {
-        if self.sessions_for(request).is_none() {
-            return Ok(None);
+        request: GenerateRequest,
+    ) -> Result<Prepared, EngineError> {
+        let Some(sessions) = self.sessions_for(&request) else {
+            return Ok(Prepared::Generate(request));
+        };
+        let (request, sampling) = prepare_structured_output(client, request).await?;
+        Ok(Prepared::Session(
+            sessions.clone(),
+            request,
+            Box::new(sampling),
+        ))
+    }
+}
+
+/// A request ready to start over the calls that prepared it.
+pub(crate) enum Prepared {
+    /// Over the Session, with the engine_v1 sampling the submit carries: the request's
+    /// StructuredOutput was taken into it.
+    Session(Arc<AtomSessions>, GenerateRequest, Box<SamplingParams>),
+    /// As a Generate call, which carries the request as it is.
+    Generate(GenerateRequest),
+}
+
+impl Prepared {
+    /// The request, for what is known only after its preparation: a decode leg's
+    /// kv_transfer_params, which its prefill hands off.
+    pub(crate) fn request_mut(&mut self) -> &mut GenerateRequest {
+        match self {
+            Self::Session(_, request, _) | Self::Generate(request) => request,
         }
-        prepare_structured_output(client, request, awaits_handoff)
-            .await
-            .map(Some)
     }
 
-    /// `start`, with what `prepare` returned for `request` over these calls; anything
-    /// else is refused.
-    pub(crate) async fn start_prepared(
-        &self,
+    /// Starts the request on `worker`'s instance, which `client` reaches. Dropping the
+    /// stream before its last message ends the request at ATOM.
+    pub(crate) async fn start(
+        self,
         worker: &Arc<dyn Worker>,
         client: &AtomClient,
-        request: GenerateRequest,
-        prepared: Option<SamplingParams>,
     ) -> Result<Responses, EngineError> {
-        match (self.sessions_for(&request), prepared) {
-            (Some(sessions), Some(sampling)) => {
+        match self {
+            Self::Session(sessions, request, sampling) => {
                 let stream = request.stream;
-                let (spec, prompt) = request::request_spec(request, sampling)?;
+                let (spec, prompt) = request::request_spec(request, *sampling)?;
                 let submitted = sessions.submit(worker, spec, prompt, stream).await?;
                 Ok(Box::pin(submitted))
             }
-            // Not prepared: the request still carries its StructuredOutput, which a
-            // Generate call sends as it is.
-            (None, None) => {
+            Self::Generate(request) => {
                 let call = client.generate(request).await;
                 Ok(Box::pin(call.map_err(EngineError::Transport)?))
             }
-            // Not what `prepare` returned for this request over these calls. One
-            // prepared for the Session has had its StructuredOutput taken, which a
-            // Generate call would send it without; one not prepared has no sampling
-            // for the Session to send.
-            (Some(_), None) | (None, Some(_)) => Err(EngineError::RequestBuildFailed(
-                "the request was not prepared for the call it starts over".into(),
-            )),
         }
     }
 }
 
-/// The kv_transfer_params a decode leg is prepared with before its prefill has answered.
-/// ATOM derives the structured fields from whether the request is a P/D leg, which this
-/// says; the checks it makes on the params' content (a chunked receive's topology,
-/// cache_seed, mrope_position_delta, early_handoff) find nothing here and run on the
-/// real params when the Session admits the submit.
-const HANDOFF_TO_COME: &str = r#"{"do_remote_prefill":true,"do_remote_decode":false}"#;
-
-/// The engine_v1 sampling the Session sends for `request`, whose StructuredOutput this
-/// takes: its own fields and those ATOM's PrepareStructuredOutput derives from that
+/// `request`, its StructuredOutput taken, and the engine_v1 sampling the Session sends
+/// for it: its own fields and those ATOM's PrepareStructuredOutput derives from that
 /// StructuredOutput, when it has one.
 async fn prepare_structured_output(
     client: &AtomClient,
-    request: &mut GenerateRequest,
-    awaits_handoff: bool,
-) -> Result<SamplingParams, EngineError> {
+    mut request: GenerateRequest,
+) -> Result<(GenerateRequest, SamplingParams), EngineError> {
     let mut sampling = request::engine_sampling(request.sampling.as_ref());
     let Some(structured_output) = request.structured_output.take() else {
-        return Ok(sampling);
-    };
-    let kv_transfer_params_json = match &request.kv_transfer_params_json {
-        None if awaits_handoff => Some(HANDOFF_TO_COME.to_string()),
-        kv => kv.clone(),
+        return Ok((request, sampling));
     };
     let asked = PrepareStructuredOutputRequest {
         structured_output: Some(structured_output),
         sampling: Some(sampling.clone()),
         stop_token_sequences: request.stop_token_sequences.clone(),
-        kv_transfer_params_json,
+        kv_transfer_params_json: request.kv_transfer_params_json.clone(),
     };
     let answer = client.prepare_structured_output(asked).await;
     let derived = match answer.map_err(EngineError::Transport)?.response {
-        Some(Prepared::Sampling(derived)) => derived,
-        Some(Prepared::Error(error)) => return Err(http_error(error)),
+        Some(Derived::Sampling(derived)) => derived,
+        Some(Derived::Error(error)) => return Err(http_error(error)),
         None => {
             return Err(EngineError::Http {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -166,7 +163,7 @@ async fn prepare_structured_output(
     sampling.json_schema = derived.json_schema;
     sampling.structured_tool_format = derived.structured_tool_format;
     sampling.structured_reasoning_end = derived.structured_reasoning_end;
-    Ok(sampling)
+    Ok((request, sampling))
 }
 
 /// Why GetServerInfo gave no answer.

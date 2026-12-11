@@ -1714,69 +1714,42 @@ mod routed {
         let decode = worker(&url, WorkerType::Decode);
         let client = AtomClient::connect(&url).await.unwrap();
         let over = AtomCalls::Session(Arc::new(AtomSessions::default()));
-        let mut request = GenerateRequest {
+        // What its pair gives the leg until the prefill hands off.
+        let before_handoff = r#"{"do_remote_prefill":true,"do_remote_decode":false}"#;
+        let request = GenerateRequest {
             request_id: "r".into(),
             prompt_token_ids: vec![1, 2],
             structured_output: Some(StructuredOutput {
                 response_format_json: Some(r#"{"type":"json_object"}"#.into()),
                 ..Default::default()
             }),
+            kv_transfer_params_json: Some(before_handoff.into()),
             ..Default::default()
         };
 
-        // Prepared while its prefill still runs: ATOM is asked now, for a P/D leg
-        // whose kv_transfer_params are still to come.
-        let prepared = over.prepare(&client, &mut request, true).await.unwrap();
+        // Prepared while its prefill still runs: ATOM is asked now, with the leg's
+        // kv_transfer_params as they are.
+        let mut prepared = over.prepare(&client, request).await.unwrap();
         let asked = fake.asked.lock().clone();
         let [asked] = &asked[..] else {
             panic!("{asked:?}")
         };
-        let kv = asked.kv_transfer_params_json.as_deref().unwrap();
         assert_eq!(
-            serde_json::from_str::<Json>(kv).unwrap(),
-            json!({"do_remote_prefill": true, "do_remote_decode": false})
+            asked.kv_transfer_params_json.as_deref(),
+            Some(before_handoff)
         );
-        assert!(request.structured_output.is_none());
+        assert!(prepared.request_mut().structured_output.is_none());
 
         // The prefill has answered: the decode starts with what was prepared, its
         // submit the first thing ATOM hears of it since.
-        request.kv_transfer_params_json = Some(r#"{"transfer_id":"t"}"#.into());
-        let starting = over.start_prepared(&decode, &client, request, prepared);
+        prepared.request_mut().kv_transfer_params_json = Some(r#"{"transfer_id":"t"}"#.into());
+        let starting = prepared.start(&decode, &client);
         let (mut call, started) = tokio::join!(accept(&mut calls, PROTOCOL_VERSION), starting);
         assert!(started.is_ok());
         let (spec, prompt, kv) = one_request(&mut call).await;
         assert_eq!(fake.asked.lock().len(), 1);
         assert_eq!((prompt, kv), (vec![1, 2], json!({"transfer_id": "t"})));
         assert_eq!(spec.sampling, Some(prepared_sampling(asked)));
-    }
-
-    #[tokio::test]
-    async fn a_request_is_started_only_with_what_was_prepared_for_it_over_its_calls() {
-        use crate::routers::grpc::engine::atom::AtomCalls;
-
-        let (url, _, _calls) = serve("{}").await;
-        let decode = worker(&url, WorkerType::Decode);
-        let client = AtomClient::connect(&url).await.unwrap();
-        let request = || GenerateRequest {
-            request_id: "r".into(),
-            prompt_token_ids: vec![1, 2],
-            ..Default::default()
-        };
-        // Prepared for the Session, its StructuredOutput taken: not a Generate call's.
-        let generate = AtomCalls::Generate;
-        let prepared = Some(pb::SamplingParams::default());
-        let started = generate.start_prepared(&decode, &client, request(), prepared);
-        assert!(matches!(
-            started.await,
-            Err(EngineError::RequestBuildFailed(_))
-        ));
-        // Not prepared: the Session has no sampling to send it with.
-        let session = AtomCalls::Session(Arc::new(AtomSessions::default()));
-        let started = session.start_prepared(&decode, &client, request(), None);
-        assert!(matches!(
-            started.await,
-            Err(EngineError::RequestBuildFailed(_))
-        ));
     }
 
     /// The sampling a Session submit carries for a request ATOM was `asked` to

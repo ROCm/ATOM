@@ -2938,10 +2938,11 @@ def test_prepare_refuses_what_the_chat_route_refuses_with_a_400(chat, fields, me
     assert engine.grammars == []
 
 
-# What atomesh prepares a relay's decode leg with while its prefill still runs
-# (`HANDOFF_TO_COME`, atom/mesh/src/routers/grpc/engine/atom/mod.rs), and what that
-# leg carries once the prefill has handed off.
-HANDOFF_TO_COME = '{"do_remote_prefill":true,"do_remote_decode":false}'
+# What atomesh's relay gives its decode leg while its prefill still runs
+# (`AtomPairPlan::decode_kv_before_handoff`,
+# atom/mesh/src/core/placement/backend/atom.rs), and what that leg carries once the
+# prefill has handed off.
+BEFORE_HANDOFF = '{"do_remote_prefill":true,"do_remote_decode":false}'
 HANDED_OFF = json.dumps(
     {
         "do_remote_prefill": True,
@@ -2972,7 +2973,7 @@ def test_prepare_answers_a_decode_leg_alike_before_and_after_its_handoff(
     kv_transfer_params say: a leg prepared before its handoff stays prepared."""
     before, after = (
         _prepare(chat(FakeEngine()), structured, kv_transfer_params_json=params)
-        for params in (HANDOFF_TO_COME, HANDED_OFF)
+        for params in (BEFORE_HANDOFF, HANDED_OFF)
     )
     assert before == after
     if refusal is None:
