@@ -11,10 +11,13 @@ compress/state boundary does.
 """
 
 import array
+import random
+from collections import OrderedDict
 
 import pytest
 
-from atom.model_engine.block_pool import BlockPool
+from atom.model_engine import block_pool
+from atom.model_engine.block_pool import BlockPool, ReleaseOrder
 
 
 def toks(*ids: int) -> array.array:
@@ -376,3 +379,223 @@ class TestEvictionAccounting:
         assert stats["blocks_free_reusable"] == 1
         assert stats["blocks_free"] - stats["blocks_free_reusable"] == 2
         assert stats["blocks_indexed"] == 1
+
+
+class DictReleaseOrder:
+    """`ReleaseOrder`'s interface over the `OrderedDict` the pool used before
+    it, one dict operation per method — the reference the arrays must match."""
+
+    def __init__(self, capacity: int):
+        self.d: OrderedDict[int, float] = OrderedDict()
+
+    def __len__(self):
+        return len(self.d)
+
+    def __contains__(self, block_id):
+        return block_id in self.d
+
+    def __iter__(self):
+        return iter(self.d)
+
+    def items(self):
+        return self.d.items()
+
+    def first(self):
+        return next(iter(self.d))
+
+    def released(self, block_id):
+        return self.d[block_id]
+
+    def put(self, block_id, released):
+        self.d[block_id] = released
+
+    def discard(self, block_id):
+        self.d.pop(block_id, None)
+
+    def popleft(self):
+        return self.d.popitem(last=False)
+
+    def clear(self):
+        self.d.clear()
+
+
+class TestReleaseOrder:
+    """The arrays replace an `OrderedDict` whose deletes made it rehash every
+    few hundred thousand releases; order, times and membership must not
+    change with it."""
+
+    @pytest.mark.parametrize("seed", range(8))
+    def test_matches_an_ordered_dict_under_random_churn(self, seed):
+        rng = random.Random(seed)
+        capacity = rng.choice([1, 2, 7, 64, 300])
+        order, ref = ReleaseOrder(capacity), OrderedDict()
+        for step in range(4000):
+            op = rng.random()
+            block_id = rng.randrange(capacity)
+            if op < 0.45:
+                order.put(block_id, float(step))
+                ref[block_id] = float(step)
+            elif op < 0.75:
+                order.discard(block_id)
+                ref.pop(block_id, None)
+            elif op < 0.95:
+                if ref:
+                    assert order.popleft() == ref.popitem(last=False)
+                else:
+                    with pytest.raises(KeyError):
+                        order.popleft()
+            elif op < 0.97:
+                order.clear()
+                ref.clear()
+            assert len(order) == len(ref)
+            assert bool(order) is bool(ref)
+            assert (block_id in order) is (block_id in ref)
+            if ref:
+                front = next(iter(ref))
+                assert order.first() == front
+                assert order.released(front) == ref[front]
+            if step % 97 == 0:
+                assert list(order.items()) == list(ref.items())
+        assert list(order.items()) == list(ref.items())
+
+    def test_setting_a_present_id_keeps_its_place_and_takes_the_new_time(self):
+        order = ReleaseOrder(4)
+        for block_id in (2, 0, 3):
+            order.put(block_id, 1.0)
+        order.put(0, 9.0)
+        assert list(order.items()) == [(2, 1.0), (0, 9.0), (3, 1.0)]
+        assert len(order) == 3
+
+    def test_both_ends_of_the_id_range_and_reuse_after_clear(self):
+        order = ReleaseOrder(5)
+        order.put(4, 4.0)
+        order.put(0, 0.0)
+        assert list(order) == [4, 0]
+        order.discard(4)
+        order.discard(4)  # absent: a no-op, as `pop(id, None)` was
+        assert list(order) == [0]
+        order.clear()
+        assert len(order) == 0 and list(order) == [] and 0 not in order
+        order.put(0, 1.0)
+        order.put(4, 2.0)
+        assert order.popleft() == (0, 1.0)
+        assert order.popleft() == (4, 2.0)
+        with pytest.raises(KeyError):
+            order.popleft()
+
+    def test_a_pool_of_capacity_zero_is_empty(self):
+        order = ReleaseOrder(0)
+        assert len(order) == 0 and list(order) == []
+        with pytest.raises(KeyError):
+            order.popleft()
+
+
+def snapshot(pool: BlockPool):
+    return (
+        list(pool._cached.items()),
+        list(pool._protected.items()),
+        sorted(pool._reused),
+        pool.next_reusable_release(),
+        pool.eviction_stats(),
+        pool.index_version,
+        pool.num_blocks,
+    )
+
+
+class TestPoolMatchesTheOrderedDictPool:
+    """The whole pool, driven identically with the arrays and with the
+    `OrderedDict` it had before: every hand-out, eviction and release time
+    has to come out the same."""
+
+    @pytest.mark.parametrize("policy", ["lru", "slru"])
+    @pytest.mark.parametrize("seed", range(6))
+    def test_random_interleaved_churn(self, monkeypatch, policy, seed):
+        clock = [0.0]
+        monkeypatch.setattr(block_pool, "monotonic", lambda: clock[0])
+        num_blocks = 24
+        pools = []
+        for reference in (False, True):
+            pool = BlockPool(
+                num_blocks=num_blocks - 4,
+                max_blocks=num_blocks,
+                cache_policy=policy,
+                protected_ratio=0.25,
+            )
+            pool.stamp_release = True
+            if reference:
+                pool._cached = DictReleaseOrder(num_blocks)
+                pool._protected = DictReleaseOrder(num_blocks)
+            pools.append(pool)
+        rng = random.Random(seed)
+        held: list[int] = []
+        next_hash = 1
+        for step in range(3000):
+            clock[0] = float(step)
+            op = rng.random()
+            new, ref = pools
+            if op < 0.30 and new.num_free:
+                outs = [p.pop() for p in pools]
+                assert outs[0] == outs[1]
+                block_id = outs[0]
+                for p in pools:
+                    p.allocate(block_id)
+                if rng.random() < 0.85:
+                    for p in pools:
+                        p.publish(block_id, next_hash, toks(next_hash))
+                    next_hash += 1
+                held.append(block_id)
+            elif op < 0.60 and held:
+                block_id = held.pop(rng.randrange(len(held)))
+                for p in pools:
+                    p.free(block_id)
+            elif op < 0.80 and next_hash > 1:
+                hashes = [rng.randrange(1, next_hash) for _ in range(3)]
+                hits = [new.lookup(h) for h in hashes if new.lookup(h) >= 0]
+                assert hits == [ref.lookup(h) for h in hashes if ref.lookup(h) >= 0]
+                hits = list(dict.fromkeys(hits))
+                if rng.random() < 0.5:
+                    for p in pools:
+                        p.claim_many(hits)
+                else:
+                    for p in pools:
+                        for block_id in hits:
+                            p.claim(block_id)
+                held.extend(hits)
+            elif op < 0.86:
+                outs = [p.retire_top() for p in pools]
+                assert outs[0] == outs[1]
+                if outs[0] is not None and outs[0].moved_to >= 0:
+                    retired, moved_to = outs[0].retired, outs[0].moved_to
+                    held = [moved_to if b == retired else b for b in held]
+            elif op < 0.92:
+                k = rng.randrange(1, 4)
+                assert new.extend(k) == ref.extend(k)
+            elif op < 0.93:
+                for p in pools:
+                    p.clear_index()
+            assert snapshot(new) == snapshot(ref), f"step {step}"
+            # `_take_named` and `_unindex` look in `_protected` only for these.
+            assert set(new._protected) <= new._reused
+        while held:
+            block_id = held.pop()
+            for p in pools:
+                p.free(block_id)
+        assert snapshot(new) == snapshot(ref)
+        assert [new.pop() for _ in range(new.num_free)] == [
+            ref.pop() for _ in range(ref.num_free)
+        ]
+
+    def test_churn_never_grows_the_container(self):
+        # The point of the arrays: ids are dense, so a release after any
+        # number of claims and frees writes into storage that already exists.
+        pool = BlockPool(num_blocks=8)
+        for h in range(8):
+            published(pool, pool.pop(), h + 1)
+        sizes = (len(pool._cached._prev), len(pool._cached._released))
+        for _ in range(1000):
+            for h in range(1, 9):
+                block_id = pool.lookup(h)
+                pool.claim(block_id)
+                pool.free(block_id)
+        assert (len(pool._cached._prev), len(pool._cached._released)) == sizes
+        assert len(pool._cached) == 8

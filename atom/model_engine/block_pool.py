@@ -2,8 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import array
-from collections import OrderedDict
-from collections.abc import Callable, Hashable, Iterable
+from collections.abc import Callable, Hashable, Iterable, Iterator
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from itertools import islice
@@ -11,6 +10,109 @@ from time import monotonic
 
 from atom.model_engine.kv_block import Block
 from atom.model_engine.kv_block_pool import KVBlockPool
+
+
+class ReleaseOrder:
+    """Block ids in release order, each with its release time.
+
+    What an `OrderedDict[int, float]` gave the pool — append at the back,
+    remove any id, pop the front, all O(1) — as a doubly linked list threaded
+    through flat arrays indexed by block id. Block ids are dense in
+    `[0, capacity)`, so the arrays are allocated once and never grow.
+
+    A dict cannot be used here at scale: deleting leaves a dummy slot that
+    later inserts do not reuse, so a steady free/claim churn exhausts the table
+    and forces an O(n) rebuild in the middle of a scheduler step — ~100 ms at
+    the ~650K entries a large decode pool holds, which every DP rank then waits
+    for. The arrays here are never rebuilt, and hold no Python objects.
+
+    Setting an id already present keeps its position and replaces its time,
+    as assigning to an existing `OrderedDict` key does.
+    """
+
+    __slots__ = ("_end", "_len", "_next", "_prev", "_released")
+
+    def __init__(self, capacity: int):
+        # Slot `capacity` is the sentinel: its `_next` is the front, its
+        # `_prev` the back. `_prev[i] == -1` is what makes `i` absent.
+        self._end = end = capacity
+        self._prev = array.array("i", [-1]) * (capacity + 1)
+        self._next = array.array("i", [-1]) * (capacity + 1)
+        self._prev[end] = self._next[end] = end
+        self._released = array.array("d", [0.0]) * capacity
+        self._len = 0
+
+    def __len__(self) -> int:
+        return self._len
+
+    def __contains__(self, block_id: int) -> bool:
+        return self._prev[block_id] >= 0
+
+    def __iter__(self) -> Iterator[int]:
+        nxt, end = self._next, self._end
+        block_id = nxt[end]
+        while block_id != end:
+            yield block_id
+            block_id = nxt[block_id]
+
+    def items(self) -> Iterator[tuple[int, float]]:
+        released = self._released
+        for block_id in self:
+            yield block_id, released[block_id]
+
+    def first(self) -> int:
+        """The front id; the container must not be empty."""
+        return self._next[self._end]
+
+    def released(self, block_id: int) -> float:
+        return self._released[block_id]
+
+    def put(self, block_id: int, released: float) -> None:
+        self._released[block_id] = released
+        prev = self._prev
+        if prev[block_id] < 0:
+            end = self._end
+            back = prev[end]
+            prev[block_id] = back
+            prev[end] = block_id
+            nxt = self._next
+            nxt[block_id] = end
+            nxt[back] = block_id
+            self._len += 1
+
+    def discard(self, block_id: int) -> None:
+        prev = self._prev
+        before = prev[block_id]
+        if before >= 0:
+            nxt = self._next
+            after = nxt[block_id]
+            nxt[before] = after
+            prev[after] = before
+            prev[block_id] = -1
+            self._len -= 1
+
+    def popleft(self) -> tuple[int, float]:
+        """Remove and return the front id and its time; raises when empty."""
+        nxt, end = self._next, self._end
+        block_id = nxt[end]
+        if block_id == end:
+            raise KeyError("pop from an empty ReleaseOrder")
+        after = nxt[block_id]
+        nxt[end] = after
+        prev = self._prev
+        prev[after] = end
+        prev[block_id] = -1
+        self._len -= 1
+        return block_id, self._released[block_id]
+
+    def clear(self) -> None:
+        # Walks only the members; `_next` is left as is, so the walk is safe.
+        prev = self._prev
+        for block_id in self:
+            prev[block_id] = -1
+        end = self._end
+        prev[end] = self._next[end] = end
+        self._len = 0
 
 
 @dataclass(frozen=True)
@@ -64,12 +166,13 @@ class BlockPool(KVBlockPool):
     spending the cached block first. Only that store reads the time, so it is
     taken only once a store is attached (`stamp_release`); otherwise it is 0.
 
-    `_cached` is an insertion-ordered mapping rather than a queue because
-    `claim` takes a *named* block off the free list on every prefix hit: left
-    in place, its entry would put the block back at its old position when it is
-    freed again, which is the LRU order inverted for exactly the blocks being
-    reused most. Removing it costs O(1) here and O(n) from a deque, on a path
-    that runs once per hit block.
+    `_cached` is a `ReleaseOrder` rather than a queue because `claim` takes a
+    *named* block off the free list on every prefix hit: left in place, its
+    entry would put the block back at its old position when it is freed again,
+    which is the LRU order inverted for exactly the blocks being reused most.
+    Removing it costs O(1) here and O(n) from a deque, on a path that runs once
+    per hit block. It is not an `OrderedDict` because that churn makes a dict
+    rebuild itself; see `ReleaseOrder`.
 
     Optional ``slru`` puts blocks claimed for reuse into a bounded protected
     queue on release. New content remains probationary until claimed, so a
@@ -95,13 +198,13 @@ class BlockPool(KVBlockPool):
         self.cache_policy = cache_policy
         self.protected_ratio = protected_ratio
         self.stamp_release = False
-        self._protected: OrderedDict[int, float] = OrderedDict()
         self._reused: set[int] = set()
         # `max_blocks` is how far `extend` may go, and so how many Block
         # objects exist. It is the pool's share of a fixed plane rather than
         # its current size; a pool with a pinned boundary passes neither and
         # gets a maximum equal to its size.
         self.max_blocks: int = num_blocks if max_blocks is None else max_blocks
+        self._protected = ReleaseOrder(self.max_blocks)
         # Zero-padded block tables must never read a raw checkpoint image.
         self._first_block = int(reserve_null_block)
         if not self._first_block <= num_blocks <= self.max_blocks:
@@ -124,7 +227,7 @@ class BlockPool(KVBlockPool):
         # presence in a container — is what makes an id free. `pop` skips the
         # stale entries.
         self._vacant: list[int] = list(range(self._first_block, num_blocks))
-        self._cached: OrderedDict[int, float] = OrderedDict()
+        self._cached = ReleaseOrder(self.max_blocks)
         self._free: set[int] = set(self._vacant)
         self._used: set[int] = set()
         # Raw PAGE units reserved by multi-unit objects such as state checkpoints.
@@ -193,9 +296,9 @@ class BlockPool(KVBlockPool):
         """
         cached = self._cached
         if cached:  # the usual answer: the front entry is live
-            block_id = next(iter(cached))
+            block_id = cached.first()
             if block_id in self._free and self.blocks[block_id].hash != -1:
-                return cached[block_id]
+                return cached.released(block_id)
         for container in (cached, self._protected):
             for block_id, released in container.items():
                 if block_id in self._free and self.blocks[block_id].hash != -1:
@@ -304,8 +407,9 @@ class BlockPool(KVBlockPool):
         callers that count evictions must not count those.
         """
         block = self.blocks[block_id]
-        self._protected.pop(block_id, None)
-        self._reused.discard(block_id)
+        if block_id in self._reused:  # see `_take_named`
+            self._protected.discard(block_id)
+            self._reused.discard(block_id)
         dropped = False
         if block.hash != -1 and self._hash_to_block_id.get(block.hash) == block_id:
             del self._hash_to_block_id[block.hash]
@@ -334,12 +438,12 @@ class BlockPool(KVBlockPool):
                 self._free.discard(block_id)
                 return block_id
         while self._cached:
-            block_id, _ = self._cached.popitem(last=False)
+            block_id, _ = self._cached.popleft()
             if block_id in self._free and self.blocks[block_id].hash != -1:
                 self._free.discard(block_id)
                 return block_id
         while self._protected:
-            block_id, _ = self._protected.popitem(last=False)
+            block_id, _ = self._protected.popleft()
             if block_id in self._free and self.blocks[block_id].hash != -1:
                 self._free.discard(block_id)
                 return block_id
@@ -360,8 +464,13 @@ class BlockPool(KVBlockPool):
         leftover entry is only a wasted pop.
         """
         self._free.discard(block_id)
-        self._cached.pop(block_id, None)
-        self._protected.pop(block_id, None)
+        self._cached.discard(block_id)
+        # Only `free` puts an id in `_protected`, and only one in `_reused`;
+        # every path that drops it from `_reused` drops it from there too. The
+        # set lookup skips a call on every hit and allocation, and under
+        # plain LRU `_reused` is always empty.
+        if block_id in self._reused:
+            self._protected.discard(block_id)
 
     def allocate(self, block_id: int) -> Block:
         """Take `block_id` for fresh content, evicting whatever it held."""
@@ -407,10 +516,10 @@ class BlockPool(KVBlockPool):
         if block.hash != -1:
             released = monotonic() if self.stamp_release else 0.0
             if block_id in self._reused:
-                self._protected[block_id] = released
+                self._protected.put(block_id, released)
                 self._trim_protected()
             else:
-                self._cached[block_id] = released
+                self._cached.put(block_id, released)
             return
         heappush(self._vacant, block_id)
         # Stale entries are skipped, not removed, so the heap can outgrow the
@@ -424,9 +533,9 @@ class BlockPool(KVBlockPool):
         # Bound protection so new prefixes can compete for cache space.
         limit = int(self.num_usable_blocks * self.protected_ratio)
         while len(self._protected) > limit:
-            block_id, released = self._protected.popitem(last=False)
+            block_id, released = self._protected.popleft()
             self._reused.discard(block_id)
-            self._cached[block_id] = released
+            self._cached.put(block_id, released)
 
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None:
         """Reserve arbitrary PAGE-sized units for raw storage."""
