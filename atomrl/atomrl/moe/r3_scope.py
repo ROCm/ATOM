@@ -76,8 +76,8 @@ def assert_supported_r3(
             "moe.r3.enabled=true requires policy.generation_backend in "
             f"{SUPPORTED_R3_GENERATION_BACKENDS}; got {generation_backend!r}."
         )
-    transport = (atom_transport or "").strip().lower()
-    if backend == "atom" and transport != SUPPORTED_R3_ATOM_TRANSPORT:
+    # Exact match: the trainer picks the Ray rollout only on this exact value.
+    if backend == "atom" and atom_transport != SUPPORTED_R3_ATOM_TRANSPORT:
         raise RuntimeError(
             "moe.r3.enabled=true with an ATOM rollout requires "
             f"policy.generation.atom_cfg.transport={SUPPORTED_R3_ATOM_TRANSPORT}; "

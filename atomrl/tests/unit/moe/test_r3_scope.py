@@ -39,10 +39,11 @@ def test_distribution_replay_is_refused():
         )
 
 
-@pytest.mark.parametrize("transport", ["fifo", ""])
+@pytest.mark.parametrize("transport", ["fifo", "", "Ray_HTTP", "ray_http "])
 def test_an_atom_rollout_off_the_ray_transport_is_refused(transport):
     """Only the Ray ATOM rollout turns capture on; the FIFO AtomEngine returns
-    no routes, so the job would train without replay."""
+    no routes, so the job would train without replay. The trainer takes the Ray
+    rollout only on exactly ``ray_http``, so any other spelling is FIFO."""
     with pytest.raises(RuntimeError, match="ray_http"):
         assert_supported_r3(
             replay_mode="hard_assignment",
