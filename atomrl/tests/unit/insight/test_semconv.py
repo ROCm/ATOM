@@ -118,7 +118,13 @@ def test_the_trainer_emits_no_unlisted_weight_sync_literal() -> None:
     """A new literal key in the trainer must be mapped here or listed as raw."""
     source = Path(rl_trainer.__file__).read_text(encoding="utf-8")
     literals = set(re.findall(r'"((?:timing/|mem/)?weight_sync[\w/]*)"', source))
-    known = set(IPC) | set(RDMA) | set(SHARED_FOLDER) | set(MORI_PULL) | {"timing/weight_sync_s"}
+    known = (
+        set(IPC)
+        | set(RDMA)
+        | set(SHARED_FOLDER)
+        | set(MORI_PULL)
+        | {"timing/weight_sync_s"}
+    )
     known_prefixes = (
         "timing/weight_sync_sender_",
         "timing/weight_sync_recv_",
