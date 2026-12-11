@@ -142,7 +142,10 @@ def _postprocess(
     runner = SimpleNamespace(
         tokenID_processor=SimpleNamespace(zero_spec_counts=torch.zeros(8)),
         sampler=sampler,
-        rejection_sampler=SimpleNamespace(forward=mock.Mock(side_effect=_Reached)),
+        rejection_sampler=SimpleNamespace(
+            synthetic_acceptance_rates=None,
+            forward=mock.Mock(side_effect=_Reached),
+        ),
         drafter=SimpleNamespace(lossless=lossless),
         _served=None,
         _settle_outputs=None,
@@ -174,6 +177,8 @@ def _postprocess(
         logits=logits,
         spec=spec,
         temperatures=temperatures,
+        target_logits=forward.args[1],
+        indexed_logits=forward.kwargs["indexed_logits"],
         bonus_ids=forward.args[2],
         target_ids=forward.kwargs["target_token_ids"],
         broadcast=group.broadcast,
@@ -226,4 +231,7 @@ def test_every_other_step_keeps_the_two_calls(monkeypatch, kwargs, draws_target)
     assert not run.sampler.verify_picks.called
     assert run.sampler.sample_verification_tokens.called is draws_target
     run.sampler.assert_called_once()
+    assert run.indexed_logits is (kwargs.get("ratio") is not None)
+    if run.indexed_logits:
+        assert run.target_logits is run.logits
     assert run.bonus_ids.tolist() == [5, 5]
