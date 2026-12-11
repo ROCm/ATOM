@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """V4 Mono shares native FP4 pages across both scale layouts."""
 
 import importlib.util
@@ -154,7 +156,8 @@ def test_real_indexer_stages_compile(mfma, rows, qlen, phase):
     from atom.models.deepseek_v4.mono.build import kernel_kwargs
     from atom.models.deepseek_v4.mono.config import MoeMode, V4Config
     from atom.models.deepseek_v4.mono.kernels.layer import build_dsv4_kernel
-    from atom.mono.runtime.compile import compile_only, launcher_resources
+    from atom.mono.runtime.code_objects import launcher_resources
+    from atom.mono.runtime.compile import compile_only
 
     cfg = V4Config(
         compress_ratio=4,

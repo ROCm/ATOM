@@ -194,8 +194,9 @@ class PublicationOwner:
         if self.device.type == "cuda":
             if torch.cuda.current_device() != self.device.index:
                 raise PublicationError("publication on the wrong device")
-            if torch.cuda.is_current_stream_capturing():
-                raise PublicationError("publish metadata before actual graph capture")
+            # `begin` / `resume` checked that this epoch's stream is not
+            # capturing, so a publish only checks it is still on that stream.
+            # A capture starts only on a sealed epoch (`check_sealed`).
             if self._get_current_stream is not None:
                 same_stream = (
                     self._get_current_stream(self.device.index)[0] == self._stream_id
@@ -203,6 +204,10 @@ class PublicationOwner:
             else:
                 same_stream = torch.cuda.current_stream(self.device) == self._stream
             if not same_stream:
+                if torch.cuda.is_current_stream_capturing():
+                    raise PublicationError(
+                        "publish metadata before actual graph capture"
+                    )
                 raise PublicationError("publish on the owner's current compute stream")
 
     def begin(self):
@@ -227,6 +232,13 @@ class PublicationOwner:
             group._header_busy = False
             group._after_publish = []
         self._state = "active"
+
+    def check_sealed(self):
+        """Raise inside an open epoch. A graph capture calls it once before it
+        starts: captured there, a publish would record the epoch's host
+        metadata as it stands."""
+        if self._state == "active":
+            raise PublicationError("seal the epoch (finish) before graph capture")
 
     def finish(self):
         """Seal preparation and cover every queued source read."""

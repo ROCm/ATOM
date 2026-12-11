@@ -350,6 +350,55 @@ class TestKVOffloadEnv:
             },
         }
 
+    def test_extra_config_expansion_keeps_quotes_and_backslashes(self, monkeypatch):
+        # Expanded after parsing: a quote cannot break the JSON and a backslash stays
+        # literal instead of becoming a JSON escape.
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "lmcache")
+        monkeypatch.setenv("LZ_DIR", 'C:\\tmp\\new "dir"')
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"lmcache.local_disk": "${LZ_DIR}", "n": 3, "l": ["$LZ_DIR"]}',
+        )
+        extra = self._kv()["kv_connector_extra_config"]
+        assert extra["lmcache.local_disk"] == 'C:\\tmp\\new "dir"'
+        assert extra["l"] == ['C:\\tmp\\new "dir"']
+        assert extra["n"] == 3
+
+    def test_extra_config_expands_env_vars(self, monkeypatch):
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
+        monkeypatch.setenv("HEAD_NODE_IP", "10.0.0.7")
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"mooncake_store.master": "${HEAD_NODE_IP}:26051", '
+            '"mooncake_store.metadata": "http://$HEAD_NODE_IP:26080/metadata"}',
+        )
+        assert self._kv()["kv_connector_extra_config"] == {
+            "mooncake_store.master": "10.0.0.7:26051",
+            "mooncake_store.metadata": "http://10.0.0.7:26080/metadata",
+        }
+
+    def test_extra_config_without_dollar_is_unchanged(self, monkeypatch):
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
+        monkeypatch.setenv("HEAD_NODE_IP", "10.0.0.7")
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"mooncake_store.master": "HEAD_NODE_IP:26051"}',
+        )
+        assert self._kv()["kv_connector_extra_config"] == {
+            "mooncake_store.master": "HEAD_NODE_IP:26051"
+        }
+
+    def test_extra_config_unset_env_var_is_left_literal(self, monkeypatch):
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
+        monkeypatch.delenv("ATOM_TEST_UNSET_HEAD_IP", raising=False)
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"mooncake_store.master": "${ATOM_TEST_UNSET_HEAD_IP}:26051"}',
+        )
+        assert self._kv()["kv_connector_extra_config"] == {
+            "mooncake_store.master": "${ATOM_TEST_UNSET_HEAD_IP}:26051"
+        }
+
     def test_pd_connector_and_offload_become_multi(self, monkeypatch):
         monkeypatch.setenv("ATOM_KV_OFFLOAD", "lmcache")
         pd = {"kv_connector": "mooncake", "kv_role": "kv_producer"}

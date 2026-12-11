@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """SGLang plugin model adapter registry."""
 
 from __future__ import annotations
@@ -133,7 +136,7 @@ def _prepare_deepseek_v41_config(atom_config: Any, model_arch: str) -> None:
     # Under DSpark the draft taps (layers 37-39) run on the tail, and the
     # in-forward draft context write takes each request's last window rows,
     # the ones its first draft block reads
-    # (`V41DSparkTargetSurface.finish_forward`, native's `_move_aux_rows` +
+    # (`V41DSparkTargetSurface.finish_forward`, native's
     # `DeepseekV41DSpark.write_context_kv`).
     if not deepseek_v41_envs.ATOM_SGLANG_V41_DECODER_REPLAY:
         atom_config.enable_decoder_swa_bounded_replay = False

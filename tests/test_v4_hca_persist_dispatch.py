@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Dispatch rules of the persistent HCA decode kernel (``ATOM_V4_HCA_PERSIST``).
-Mocked: no GPU and no aiter kernel needed."""
+Mocked: no aiter kernel launched; ``paged_decode`` imports only where the GPU
+stack does."""
 
 from __future__ import annotations
 
@@ -8,9 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton", reason="paged_decode defines Triton kernels")
-pytest.importorskip("aiter", reason="paged_decode imports the AITER runtime")
+require_gpu_stack("triton", reason="paged_decode defines Triton kernels")
+require_gpu_stack("aiter", reason="paged_decode imports the AITER runtime")
 
 from atom.model_ops.v4_kernels import hca_persist, paged_decode
 

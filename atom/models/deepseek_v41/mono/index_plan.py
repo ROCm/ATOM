@@ -26,9 +26,20 @@ STEP = 64  # keys an FP4 walk step: a wave's 4 MFMA tiles, 8 pages
 WALK_ROWS = 6  # query rows an FP4 walk scores off each key load
 HEADS = 32  # the indexer's heads (``index_n_heads``)
 DIM = 128  # an index head's dims (``index_head_dim``)
-# the two selections: a token's top rows, and on a candidate-producing layer its
-# top blocks -- each a tree over its own bound (``kind_bound``)
-KINDS = {"sel": TOPK, "blk": TOPK_BLOCKS}
+# the selections: a token's top rows, on a candidate-producing layer its top
+# blocks, and on a prefiltering FULL layer (``prefilters``) the blocks its rows
+# are ranked within -- each a tree over its own bound (``kind_bound``)
+KINDS = {"sel": TOPK, "blk": TOPK_BLOCKS, "bsel": TOPK}
+# a prefiltering row's columns ranked: its TOPK best blocks' rows
+PREFILTER_COLS = TOPK * BLOCK_ROWS
+
+
+def region_kind(kind):
+    """The kind whose mailbox regions a ``kind`` tree's lists go to: the
+    prefilter's ("bsel") the candidate blocks' -- a FULL layer never runs a
+    candidate producer's tree, and a bsel level's lists (as many as a blk
+    level's: the same segments of blocks) are a quarter of its size."""
+    return "blk" if kind == "bsel" else kind
 
 
 def imin(a, b):
@@ -199,25 +210,85 @@ def blocks(bound):
     return cdiv(imax(bound, 0), BLOCK_ROWS)
 
 
-def compacts(cols):
+def selects_within_candidates(cols):
     """Does a candidate-producing layer's row rank only its candidate blocks'
-    rows, compacted (``index_score._compact``)? Once its newest block is block
+    rows (its selection's lists reading them by block,
+    ``index_score._candidate_column``)? Once its newest block is block
     ``TOPK_BLOCKS - 1`` or later; ``cols`` its bound or its
     ``candidate_bound``, the same answer. Its selection is the same for finite
     scores: every top-``TOPK`` row lies in a block whose maximum is at least
     that row's score, so among the top-``TOPK_BLOCKS`` blocks (ties: the lower
     column, the lower block, in both trees). With exactly ``TOPK_BLOCKS``
-    blocks the compaction moves nothing."""
+    blocks its candidates are every block, in place."""
     return cols > (TOPK_BLOCKS - 1) * BLOCK_ROWS
+
+
+def prefilters(bound):
+    """Does a FULL row rank only the rows of its ``TOPK`` best blocks (the
+    "bsel" tree over its block maxima, whose final list then ranks those
+    blocks' ``PREFILTER_COLS`` rows in block order,
+    ``index_score._select_within_blocks``)? Once it has more than ``TOPK``
+    blocks. Its selection is the unfiltered one for any values: a block's
+    maximum is its best visible row under the selection's own order
+    (``order_key``: NaN, the infinities and -0 / +0 as the select ranks them),
+    so every block ranked above a selected row's holds a row ranked above it
+    -- the lower column first on ties, as the lower block -- selected too,
+    one a block: fewer than ``TOPK`` blocks can. A partly visible newest
+    block's rows past the bound rank lowest and last: never taken, the row
+    holding more than ``TOPK`` visible ones."""
+    return blocks(bound) > TOPK
+
+
+def ranks_whole(bound):
+    """Does a FULL row of a prefiltering step rank every column itself (at
+    most ``PREFILTER_COLS``: one ``REINDEX_SEG`` list), not ``prefilters``?"""
+    return blocks(bound) <= TOPK
+
+
+# a step whose longest FULL row passes this ranks its rows prefiltered
+# (``prefilter_step``): the whole-row tree's levels cost more past it
+PREFILTER_LONG = 1 << 17
+
+
+def prefilter_step(bounds, ctas):
+    """Does a prefiltering build's FULL layer rank this step's rows prefiltered
+    (``index_score._run_prefiltered``), else as a build without the prefilter
+    (the whole-row tree)? A choice the step makes for every row
+    (``bounds``, int numpy): its longest row at most ``PREFILTER_COLS`` (one
+    ``REINDEX_SEG`` list), its longest row's whole-row tree past one list while
+    its blocks' tree is one, the whole-row tree's level-0 lists past a round of
+    ``ctas``, or its longest row past ``PREFILTER_LONG``. The step plan's
+    word ``prefilter_at`` (``fill_shares``)."""
+    longest = int(np.max(bounds, initial=0))
+    return (
+        longest <= PREFILTER_COLS
+        or segments(longest) > 1 >= segments(blocks(longest))
+        or len(bounds) * segments(longest) > ctas
+        or longest > PREFILTER_LONG
+    )
 
 
 def candidate_bound(bound):
     """The columns a candidate-producing layer's row ranks: its candidate
-    blocks' rows moved to the row's front in block order, the newest block
+    blocks' rows in block order (place p's at 8p ..), the newest block
     (pinned, partly visible: its ``(bound - 1) % BLOCK_ROWS + 1`` rows) last;
     every column while it has at most ``TOPK_BLOCKS`` blocks."""
     newest = (TOPK_BLOCKS - 1) * BLOCK_ROWS + ((bound - 1) & (BLOCK_ROWS - 1)) + 1
     return imin(bound, newest)
+
+
+# the widest candidate-producing build whose selection ranks every column
+# (``producer_ranks_every_column``)
+PRODUCER_EVERY_COLUMN_ROWS = 12
+
+
+def producer_ranks_every_column(rows: int) -> bool:
+    """Does a candidate-producing build of ``rows`` rows rank a short row's
+    every column with a FULL row's tree, beside its blocks' tree, rather than
+    its ``candidate_bound`` columns? The same selection either way
+    (``selects_within_candidates``); a narrow build ranks every column, a wide
+    one its candidates."""
+    return rows <= PRODUCER_EVERY_COLUMN_ROWS
 
 
 def block_chunks(bound, j):
@@ -422,13 +493,33 @@ def word_split(word):
     return word >> SPLIT_BIT
 
 
-def fill_shares(shares, rows):
-    """``rows`` [S, 4] int32 (the plan's rows past its tasks) := each row's
-    (first column, ``share_word``, 0, 0) of ``row_shares``."""
+def share_row(ctas, t):
+    """The step plan's row of step row t's share: past its ``ctas`` task rows
+    (``fill_walk_plan``), a row each (``fill_shares``)."""
+    return ctas + t
+
+
+# the word of the plan's share row of step row 0 (``share_row``) that holds
+# ``prefilter_step``, whichever rows the plan covers
+PREFILTER_WORD = 2
+
+
+def prefilter_at(ctas):
+    """The step plan's int32 word that holds ``prefilter_step``."""
+    return share_row(ctas, 0) * 4 + PREFILTER_WORD
+
+
+def fill_shares(shares, plan, lo, ctas, prefilter):
+    """``plan`` [ctas + rows, 4] int32's share rows of step rows lo .. (one a
+    row of ``shares``) := each row's (first column, ``share_word``, 0, 0) of
+    ``row_shares``, and word ``prefilter_at`` the step's ``prefilter``
+    (``prefilter_step``)."""
     first, cols, split = shares
+    rows = plan[share_row(ctas, lo) : share_row(ctas, lo + len(first))]
     rows.fill(0)
     rows[:, 0] = first
     rows[:, 1] = share_word(cols.astype(np.int64), split.astype(np.int64))
+    plan.reshape(-1)[prefilter_at(ctas)] = prefilter
 
 
 # a REINDEX token's chunks at most: its candidate blocks' rows
@@ -469,6 +560,14 @@ def kind_bound(kind, bound):
     return bound if kind == "sel" else blocks(bound)
 
 
+def kind_lists(kind, share, level, seg=SEG, gate=None):
+    """Lists a token whose ``kind`` tree reads ``share`` (raw bound, columns,
+    split) runs at ``level`` (``list_count``); ``gate(raw bound)``: none on a
+    row it refuses (the prefilter's blocks' tree on the rows it takes)."""
+    n = list_count(kind_bound(kind, share[1]), level, KINDS[kind], seg)
+    return n if gate is None else sel(gate(share[0]), n, 0)
+
+
 def top_level(kind, bound_max, seg=SEG):
     """A ``kind`` selection tree's last level for bounds up to ``bound_max``."""
     return levels(kind_bound(kind, bound_max), KINDS[kind], seg)
@@ -487,8 +586,10 @@ def reindex_bound(bound_max):
 
 def trees(kind, bound_max):
     """The (bound, seg) of each ``kind`` tree a build for bounds up to
-    ``bound_max`` runs: the columns', and for the selection a REINDEX row's."""
-    if kind == "blk":
+    ``bound_max`` runs: the columns', and for the selection a REINDEX row's
+    (a row ranking its candidates' columns too: a candidate producer's, a
+    prefiltering one's)."""
+    if kind != "sel":
         return ((bound_max, SEG),)
     return ((bound_max, SEG), (reindex_bound(bound_max), REINDEX_SEG))
 
@@ -506,47 +607,3 @@ def region_slots(kind, level, bound_max):
         for b, s in trees(kind, bound_max)
         if level < top_level(kind, b, s)
     )
-
-
-# The anchored first pass of a list's select (``topk.radix_select``'s
-# ``anchor``): each list's k-th order key of the step before, a word a list of
-# every tree a selecting layer may run, then its split rows' merge -- [row]
-# [``anchor_row_words``] words in front of the layer's ``isel``, ANCHOR_ROWS
-# rows of them (``runner._allocate``). Any word gives the same selection: a
-# window that misses the k-th runs the four radix passes.
-ANCHOR = True
-ANCHOR_ROWS = 64  # at least a runner's ``max_rows`` (``config.MAX_ROWS``)
-
-
-def anchor_trees(bound_max):
-    """(kind, seg, tree bound) of every tree with anchors, in slot order: the
-    candidate blocks', the columns' and a REINDEX row's (Python ints)."""
-    (full, seg), (reindex, rseg) = trees("sel", bound_max)
-    return (("blk", SEG, bound_max), ("sel", seg, full), ("sel", rseg, reindex))
-
-
-def anchor_base(bound_max, kind, seg, level):
-    """A row's first anchor word of the ``kind`` / ``seg`` tree's ``level``
-    lists (list j's at j past it); kind "merge": the split row's merge, past
-    every tree's (Python ints)."""
-    off = 0
-    for k, s, b in anchor_trees(bound_max):
-        for lv in range(top_level(k, b, s) + 1):
-            if (k, s, lv) == (kind, seg, level):
-                return off
-            off += list_slots(k, lv, b, s)
-    assert kind == "merge", (kind, seg, level)
-    return off
-
-
-def anchor_row_words(bound_max):
-    """A row's anchor words in a build for bounds up to ``bound_max``."""
-    return anchor_base(bound_max, "merge", 0, 0) + 1
-
-
-def anchor_bytes(bound_max):
-    """The anchors in front of a layer's ``isel``, whole 256-byte units (the
-    selection keeps its alignment): 0 with ANCHOR off."""
-    if not ANCHOR:
-        return 0
-    return cdiv(ANCHOR_ROWS * anchor_row_words(bound_max) * 4, 256) * 256

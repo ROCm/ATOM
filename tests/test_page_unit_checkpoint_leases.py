@@ -2,6 +2,8 @@
 
 """Native PAGE image leases used by external checkpoint transfers."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from atom.model_engine.block_pool import BlockPool
@@ -226,7 +228,7 @@ def test_suspended_restore_can_resume_or_release_its_source_pin():
     ready(c, 101)
     checkpoint_id = c.store.lookup(101)
 
-    assert c.begin_restore(101, dst_slot=9)
+    assert c.begin_restore(101, SimpleNamespace(state_slot=9))
     suspended = c.suspend_queued_restore(9)
     assert suspended is not None
     assert c.take_checkpoint_ops()[1] == ()
@@ -238,7 +240,7 @@ def test_suspended_restore_can_resume_or_release_its_source_pin():
     c.complete_previous_batch()
     assert c.store.records[checkpoint_id].pin_count == 0
 
-    assert c.begin_restore(101, dst_slot=10)
+    assert c.begin_restore(101, SimpleNamespace(state_slot=10))
     suspended = c.suspend_queued_restore(10)
     assert suspended is not None
     c.release_suspended_restore(suspended)

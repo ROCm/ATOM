@@ -2,12 +2,13 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2026 ATOM Project Contributors
 
-"""CPU unit tests for the Prefill Context Parallel (PCP) pure helpers.
+"""Unit tests for the Prefill Context Parallel (PCP) pure helpers.
 
 PCP fails when two places disagree about which rows a rank owns, so these pin
 the conventions (pad first, then round-robin; dense pads with zeros, padding
 queries get empty segments) and assert paired helpers against each other.
-CPU-only: parallel-state reads are monkeypatched.
+Host tensors only: parallel-state reads are monkeypatched. The helpers'
+modules import only where the GPU stack does.
 
 Groups:
   * draft prefill split  --- `_pcp_split_draft_inputs`
@@ -25,9 +26,11 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import require_gpu_stack
 from import_guard import skip_if_dependency_missing
 
 torch = pytest.importorskip("torch")
+require_gpu_stack(reason="requires full atom import env")
 
 # atom.config first, so a circular import on the mainline path cannot be
 # mistaken for an absent dependency below.
@@ -507,6 +510,56 @@ def test_needs_id_sync_is_one_predicate_for_both_groups():
     assert mr._needs_id_sync(True, True) is True
     # ids the group's ranks already hold alike need no sync
     assert mr._needs_id_sync(True, True, ids_agree=True) is False
+
+
+def test_greedy_ids_agree_on_plain_greedy_steps_only(monkeypatch):
+    """An all-greedy step that sampled its logits holds the same ids on every
+    TP rank; a sampled or speculative step, or one under PCP / SP, does not."""
+    mr = _import_or_skip_dep("atom.model_engine.model_runner")
+    monkeypatch.setattr(mr, "pcp_is_enabled", lambda: False)
+    monkeypatch.setattr(mr, "sp_is_enabled", lambda: False)
+    # prepare_sample's numpy verdict over the batch's temperatures
+    assert mr._greedy_ids_agree(np.bool_(True), None) is True
+    assert mr._greedy_ids_agree(np.bool_(False), None) is False
+    assert mr._greedy_ids_agree(True, SimpleNamespace()) is False
+    for pcp, sp in ((True, False), (False, True)):
+        monkeypatch.setattr(mr, "pcp_is_enabled", lambda v=pcp: v)
+        monkeypatch.setattr(mr, "sp_is_enabled", lambda v=sp: v)
+        assert mr._greedy_ids_agree(True, None) is False
+
+
+def test_tp_ids_broadcast_is_skipped_only_where_the_ranks_agree(monkeypatch):
+    """postprocess's TP id broadcast: skipped on a plain all-greedy step, kept
+    on a sampled or speculative one and wherever the ids feed the next forward
+    without the ranks already agreeing on them."""
+    mr = _import_or_skip_dep("atom.model_engine.model_runner")
+    monkeypatch.setattr(mr, "pcp_is_enabled", lambda: False)
+    monkeypatch.setattr(mr, "sp_is_enabled", lambda: False)
+    greedy = {
+        "world_size": 4,
+        "is_deferred_out": True,
+        "has_drafter": False,
+        "served": False,
+        "verify_ids_agree": False,
+        "all_greedy": np.bool_(True),
+        "spec_decode_metadata": None,
+    }
+    sampled = {**greedy, "all_greedy": np.bool_(False)}
+    assert mr._tp_ids_need_broadcast(**greedy) is False
+    assert mr._tp_ids_need_broadcast(**sampled) is True
+    speculative = {**greedy, "has_drafter": True, "spec_decode_metadata": object()}
+    assert mr._tp_ids_need_broadcast(**speculative) is True
+    # the ranks already agree on an overridden step's ids and a verify head's
+    assert mr._tp_ids_need_broadcast(**{**sampled, "served": True}) is False
+    assert mr._tp_ids_need_broadcast(**{**sampled, "verify_ids_agree": True}) is False
+    # nothing to agree on: one rank, or ids the next forward does not read
+    assert mr._tp_ids_need_broadcast(**{**sampled, "world_size": 1}) is False
+    assert mr._tp_ids_need_broadcast(**{**sampled, "is_deferred_out": False}) is False
+    drafter_reads = {**sampled, "is_deferred_out": False, "has_drafter": True}
+    assert mr._tp_ids_need_broadcast(**drafter_reads) is True
+    # under PCP / SP an all-greedy step's ids can differ by a near-tie
+    monkeypatch.setattr(mr, "pcp_is_enabled", lambda: True)
+    assert mr._tp_ids_need_broadcast(**greedy) is True
 
 
 def test_settle_target_pcp_split_snapshots_pcp_split(monkeypatch):

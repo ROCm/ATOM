@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Mono's split-K sparse attention over NVFP4 K/V pages (gfx950, single-buffer 18432 B
 pages, f16 MFMA over the exact dequantized products): the partitions' output, max
 and sum against a torch float64 reference of the same pages, and the merged
@@ -13,8 +14,9 @@ import sys
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 VLLM_REF = os.environ.get("ATOM_NVFP4_VLLM_REF")
 pytestmark = pytest.mark.skipif(

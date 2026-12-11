@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """GLM-5.2 mono: per-width build preparation."""
 
-import pytest
 import torch
+from conftest import require_gpu_stack
 
 # `mono.runner` binds the TP group through `aiter.dist.parallel_state` at
-# module load.  Skip on the non-GPU unit gate; runs wherever AITER is present.
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+# module load.  Skip on the non-GPU unit gate; runs wherever the AITER stack
+# runs.
+require_gpu_stack("aiter", reason="needs the AITER GPU kernel library")
 
 from atom.models.glm52.mono.runner import Glm52MonoRunner
 

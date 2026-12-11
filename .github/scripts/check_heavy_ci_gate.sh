@@ -105,21 +105,37 @@ check_relevant_paths() {
     return 0
   fi
 
-  local changed_files filter_result filter_status
-  if ! changed_files="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename')"; then
+  local changed_files expected_files filter_result filter_status
+  # One JSON array a file, [path, path before a rename]: a path is data, not
+  # split on any character it may hold.
+  if ! changed_files="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[] | [.filename, .previous_filename]')"; then
     echo "Failed to query PR changed files; skipping heavy CI."
     emit_undecidable "files-query-failed"
     exit 0
   fi
+  # How many files the PR changes, to tell a complete list from a cut one.
+  expected_files="$(jq -r '.changed_files // empty' <<< "${CURRENT_PR:-null}")"
+  if [ -z "${expected_files}" ]; then
+    expected_files="$(jq -r '.pull_request.changed_files // empty' "${EVENT_PATH}")"
+  fi
 
-  filter_status=0
-  filter_result="$(
-    CHANGED_FILES="${changed_files}" python3 - <<'PY'
+  # The list goes on stdin: an environment variable holds at most 128 KiB.
+  local filter_program
+  filter_program="$(cat <<'PY'
 import fnmatch
+import json
 import os
 import sys
 
-files = [line.strip() for line in os.environ["CHANGED_FILES"].splitlines() if line.strip()]
+# GitHub lists at most this many files.
+MAX_LISTED_FILES = 3000
+
+entries = [json.loads(line) for line in sys.stdin.read().split("\n") if line]
+# A change touches both sides of a rename.
+files = sorted({path for entry in entries for path in entry if path})
+expected = os.environ.get("EXPECTED_FILES", "")
+# As the evaluator: a list shorter than the PR's file count is cut short.
+complete = len(entries) >= int(expected) if expected.isdigit() else len(entries) < MAX_LISTED_FILES
 ignore_patterns = [
     line.strip()
     for line in os.environ.get("CI_GATE_PATHS_IGNORE", "").splitlines()
@@ -146,28 +162,47 @@ relevant = [
     and not any(matches(pattern, path) for pattern in ignore_patterns)
 ]
 
+if not complete:
+    print(f"Changed files: {len(entries)} listed of {expected or '?'}, cut short; none ruled out")
+    sys.exit(0)
+
 print(f"Changed files: {len(files)}; relevant files for this workflow: {len(relevant)}")
 for path in relevant[:20]:
     print(f"  relevant: {path}")
 if len(relevant) > 20:
     print(f"  ... {len(relevant) - 20} more relevant file(s)")
 
-# 0: relevant files; 1: nothing the include list names; 2: the rest ignored.
+# 0: relevant files; 10: nothing the include list names; 11: the rest ignored.
+# Codes of their own: any other exit (an exception) decides nothing.
 included = not include_patterns or any(
     matches(pattern, path) for pattern in include_patterns for path in files
 )
-sys.exit(0 if relevant else 2 if included else 1)
+sys.exit(0 if relevant else 11 if included else 10)
 PY
+)"
+  filter_status=0
+  filter_result="$(
+    printf '%s\n' "${changed_files}" \
+      | EXPECTED_FILES="${expected_files}" python3 -c "${filter_program}"
   )" || filter_status=$?
-  if [ "${filter_status}" -ne 0 ]; then
-    echo "${filter_result}"
-    local reason="ignored-paths-only"
-    if [ "${filter_status}" -eq 1 ]; then
-      reason="paths-not-included"
-    fi
-    emit_decision "false" "${reason}"
-    exit 0
-  fi
+  case "${filter_status}" in
+    0) ;;
+    10 | 11)
+      echo "${filter_result}"
+      local reason="ignored-paths-only"
+      if [ "${filter_status}" -eq 10 ]; then
+        reason="paths-not-included"
+      fi
+      emit_decision "false" "${reason}"
+      exit 0
+      ;;
+    *)
+      echo "${filter_result}"
+      echo "Failed to check the changed files (exit ${filter_status})."
+      emit_undecidable "paths-check-failed"
+      exit 0
+      ;;
+  esac
 
   echo "${filter_result}"
 }
@@ -504,15 +539,18 @@ if [ "${ACTION}" = "labeled" ]; then
   check_label_event
 fi
 
+# A draft never runs heavy CI, labels included (as in ci_gate/decide.py).
+if [ "${IS_DRAFT}" = "true" ]; then
+  emit_decision "false" "draft-pull-request"
+  exit 0
+fi
+
+# A suite's label asks for it whatever the paths say (a core change the
+# plugin suites leave to main, say).
 load_pr_labels
 MATCHED_LABEL="$(find_allowed_pr_label "${PR_LABELS}" || true)"
 if [ -n "${MATCHED_LABEL}" ]; then
   allow_heavy_ci "label-present" "${MATCHED_LABEL}"
-  exit 0
-fi
-
-if [ "${IS_DRAFT}" = "true" ]; then
-  emit_decision "false" "draft-pull-request"
   exit 0
 fi
 

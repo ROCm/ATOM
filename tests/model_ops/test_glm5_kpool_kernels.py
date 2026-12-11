@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """GPU parity checks for the GLM-5.3 pooled-indexer kernels."""
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-aiter = pytest.importorskip("aiter", reason="requires the AITER runtime")
+aiter = require_gpu_stack("aiter", reason="requires the AITER runtime")
 pytest.importorskip("triton", reason="requires Triton")
 
 from atom.model_ops.glm5_next import kpool

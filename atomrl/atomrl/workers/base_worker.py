@@ -1,6 +1,10 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2024 Bytedance Ltd. and/or its affiliates
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://github.com/verl-project/verl/blob/8357f1e0a7ce4c06dc970c2c637d49b33815f5cc/verl/single_controller/base/worker.py
 
 """Abstract base class for Ray-side AtomRL workers."""
 
@@ -128,6 +132,7 @@ if _torch.cuda.is_available():
 del _setup_gpu_visibility_early
 
 import logging
+import time
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -226,6 +231,18 @@ class BaseWorker(ABC):
             "node_id": ctx.get_node_id(),
             "gpu_ids": [str(g) for g in gpu_ids],
         }
+
+    def get_process_info(
+        self, attempt_dir: str | None = None, attempt_token: str | None = None
+    ) -> dict[str, Any]:
+        """This worker's process, host and GPU identity, for Insight's manifest."""
+        from atomrl.utils.process_info import process_info
+
+        return {"rank": self.rank, **process_info(attempt_dir, attempt_token)}
+
+    def wall_time_ns(self) -> int:
+        """This process's wall clock, for Insight's cross-host clock calibration."""
+        return time.time_ns()
 
     def setup_distributed(
         self,

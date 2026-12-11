@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Whether DeepSeek-V4.1's high-interactivity (hi) monokernels serve this deployment (``ATOM_DSV41_MONO_HI``).
 
 - "auto" (the default): on for exactly the deployment they are built for, gfx950 (MI355X, every CU) at TP2, TP4 or
@@ -11,7 +12,8 @@
 - "1": the same, but a deployment they do not serve is an error (raised, naming why).
 - "0": never.
 
-Decided once, at ``install_mono_decode`` (after ATOM's own mono refusals, ``config.config_refusal``), before anything
+Decided once, at ``install_mono_decode`` (after the refusals mono's two paths share, ``config.config_refusal``; ATOM's
+own kernels' refusals, ``config.atom_refusal``, come after it and leave the hi path alone), before anything
 of the hi path is imported or allocated: this module reads the configuration, the environment and the device's
 properties only. Every configuration field it reads is the value ATOM's ``Config`` settled on (after its own
 overrides: V4.1's KV page is 128 tokens whatever ``--block-size`` says), the one the hook and ATOM's cache use.

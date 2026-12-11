@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Receive trained weights straight into resident GPU memory over RCCL.
 
@@ -25,10 +26,8 @@ command, which fences serving around it as it does any other sync.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-import os
 import time
 import traceback
 from collections.abc import Callable
@@ -41,6 +40,7 @@ from aiter.dist.parallel_state import get_world_group
 
 from atom.distributed.group_agreement import group_min_each
 from atom.model_engine.collective_rpc import WeightReloadRefused
+from atom.process_env import scoped_env
 from atom.rollout import rdma_protocol
 from atom.rollout.weight_bucket import decode_bucket
 from atom.rollout.weight_updater import _discard_sync_state_on_error, _one_update
@@ -92,7 +92,6 @@ def _out_of_step(got, message: str) -> RDMAStreamOutOfStep:
     return cls(message)
 
 
-@contextlib.contextmanager
 def _aborted_not_ended_on_timeout():
     """Build a group under TORCH_NCCL_ASYNC_ERROR_HANDLING=2, which a
     ProcessGroupNCCL reads once, when built: a collective of it that times
@@ -100,16 +99,7 @@ def _aborted_not_ended_on_timeout():
     raises. Under torch's default the watchdog ends the process instead: the
     runner, and the engine with it. The engine's other groups keep the
     process's setting."""
-    name = "TORCH_NCCL_ASYNC_ERROR_HANDLING"
-    saved = os.environ.get(name)
-    os.environ[name] = "2"
-    try:
-        yield
-    finally:
-        if saved is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = saved
+    return scoped_env(TORCH_NCCL_ASYNC_ERROR_HANDLING="2")
 
 
 def _receive(tensor: torch.Tensor, group, timeout: timedelta) -> None:

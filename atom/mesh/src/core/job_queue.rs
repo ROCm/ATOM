@@ -17,10 +17,13 @@ use wfaas::WorkflowId;
 use crate::{
     app_context::AppContext,
     config::{RouterConfig, RoutingMode},
-    core::steps::{
-        create_local_worker_workflow_data, create_tokenizer_workflow_data,
-        create_worker_removal_workflow_data, create_worker_update_workflow_data,
-        TokenizerConfigRequest, TokenizerRemovalRequest,
+    core::{
+        steps::{
+            create_local_worker_workflow_data, create_tokenizer_workflow_data,
+            create_worker_removal_workflow_data, create_worker_update_workflow_data,
+            TokenizerConfigRequest, TokenizerRemovalRequest,
+        },
+        WorkerType,
     },
     protocols::worker_spec::{JobStatus, WorkerConfigRequest, WorkerUpdateRequest},
 };
@@ -376,21 +379,34 @@ impl JobQueue {
                 let workers: Vec<(String, &str, Option<u16>)> = match &router_config.mode {
                     RoutingMode::Regular { worker_urls } => worker_urls
                         .iter()
-                        .map(|url| (url.clone(), "regular", None))
+                        .map(|url| (url.clone(), WorkerType::Regular.as_str(), None))
                         .collect(),
                     RoutingMode::PrefillDecode {
                         prefill_urls,
                         decode_urls,
+                        encode,
                         ..
                     } => {
+                        let prefill = WorkerType::Prefill {
+                            bootstrap_port: None,
+                        };
                         let prefill_workers = prefill_urls
                             .iter()
-                            .map(|(url, port)| (url.clone(), "prefill", *port));
+                            .map(|(url, port)| (url.clone(), prefill.as_str(), *port));
 
-                        let decode_workers =
-                            decode_urls.iter().map(|url| (url.clone(), "decode", None));
+                        let decode_workers = decode_urls
+                            .iter()
+                            .map(|url| (url.clone(), WorkerType::Decode.as_str(), None));
 
-                        prefill_workers.chain(decode_workers).collect()
+                        let encode_workers = encode
+                            .urls
+                            .iter()
+                            .map(|url| (url.clone(), WorkerType::Encode.as_str(), None));
+
+                        prefill_workers
+                            .chain(decode_workers)
+                            .chain(encode_workers)
+                            .collect()
                     }
                 };
 

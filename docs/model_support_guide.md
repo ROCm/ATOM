@@ -24,7 +24,7 @@ support_model_arch_dict = {
 }
 ```
 
-ATOM resolves the HuggingFace `architectures` field from a model's `config.json` against this dictionary. If the architecture string matches a key, ATOM imports and instantiates the corresponding class. An architecture that is another's model under a new name (`KimiK31ForConditionalGeneration`) is listed in `ARCH_ALIASES` (`atom/config.py`) instead: `get_hf_config` loads it as that model, so every table keyed by architecture holds one entry for both.
+ATOM resolves the HuggingFace `architectures` field from a model's `config.json` against this dictionary. If the architecture string matches a key, ATOM imports and instantiates the corresponding class. An architecture that is another's model under a new name (`KimiK31ForConditionalGeneration`) is listed in `ARCH_ALIASES` (`atom/config.py`) instead: `get_hf_config` loads it as that model, so every table keyed by architecture holds one entry for both. Where the `model_type` of a multimodal checkpoint and of its text and vision sub-configs is renamed too (`qwen4_moe`), `MODEL_TYPE_ALIASES` beside it maps those.
 
 ## Supported model architectures
 
@@ -43,6 +43,7 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 | `Glm4MoeForCausalLM` | `atom.models.glm4_moe` | `Glm4MoeForCausalLM` | Yes | No | GQA, partial RoPE (0.5 factor), QK norm, shared+routed experts, sigmoid scoring, grouped top-k |
 | `Glm5NextForConditionalGeneration` | `atom.models.glm5_next` | `Glm5NextForConditionalGeneration` | Yes | Yes | Text-only GLM-5.3-Flash: hybrid KDA + pooled sparse MLA, mHC, NoPE zero padding; PCP/DCP/MTP/TBO not yet supported |
 | `Qwen3NextForCausalLM` | `atom.models.qwen3_next` | `Qwen3NextForCausalLM` | Yes | No | Hybrid architecture: full attention + Gated DeltaNet linear attention, GQA, QK norm, FusedMoE |
+| `MuseSparkForConditionalGeneration` | `atom.models.muse_spark` | `MuseSparkForConditionalGeneration` | Yes | No | Text-only Muse Spark Open: GQA with output gate and weightless q/k/o norm, SWA + NoPE full layers, per-expert post-norm before the top-k sum, fp32 gated residual stream, logit softcap |
 | `KimiK3ForConditionalGeneration` | `atom.models.kimi_k3` | `KimiK3ForConditionalGeneration` | Yes | Yes | Hybrid architecture: MLA full attention + KDA linear attention, SiTU activation, MXFP4 latent MoE, MoonViT3d vision tower |
 | `KimiK31ForConditionalGeneration` | `atom.models.kimi_k3` | `KimiK3ForConditionalGeneration` | Yes | Yes | Original MXFP4/BF16 weights; NoPE DSA on the MLA layers, FP8 index cache and BF16 MLA KV; initial TP8 text path, see recipe for validation limits |
 | `DeepseekV41ForCausalLM` | `atom.models.deepseek_v41` | `DeepseekV41ForCausalLM` | Yes | Yes | CSA2 topology, Single-Pass mHC, Engram n-gram memory, FP8 or FP4 index plane with a paged scorer, native W4A8/FP4 weights, vision tower, native DSpark speculation |
@@ -116,6 +117,14 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 - **Normalization:** RMSNorm with eps=1e-5, post-attention norm uses `x_pad_to_multiple=256`.
 - **Pipeline parallelism:** Supports auxiliary hidden state layers for EAGLE3 speculative decoding (`get_eagle3_aux_hidden_state_layers`).
 
+### Muse Spark Open (`MuseSparkForConditionalGeneration`)
+
+- **Architecture:** Text stack of a multimodal checkpoint (`muse_spark` root config, `muse_spark_text` sub-config); the vision and audio towers are skipped via `skip_weight_prefixes`. The module tree keeps the checkpoint's `model.language_model.*` names so the Quark exclude list matches without remapping.
+- **Attention:** `QKVParallelLinear` plus a query-sized `gate_proj` (sigmoid output gate). q and k get a weightless per-head RMSNorm (q times `qk_scale_factor`) before RoPE; layers with `layer_rope_theta == 0` are NoPE. `layer_types` selects a 2048-token sliding window. The output gets a weightless per-head RMSNorm before the gate.
+- **MoE:** Replicated `pre_expert_proj`/`post_expert_proj` (8192 <-> 4096). Routing is `sigmoid(logits * output_multiplier)` with a selection-only `e_score_correction_bias`. Every expert output is RMS-normalized before the weighted top-k sum, so the experts run as a top-1 `FusedMoE` over tokens repeated top-k times (all-reduced before the combine under TP, after it under EP).
+- **Normalization / residual:** fp32 residual stream; zero-centred RMSNorm weights (`w + 1`, final norm `w + 0`); norm-preserving gated residuals after each sub-block's post-norm.
+- **Logits:** fp32 lm_head, times `output_multiplier`, then a tanh softcap (`final_logit_softcapping`).
+
 ### GLM-5 / GlmMoeDsa (`GlmMoeDsaForCausalLM`)
 
 - **Architecture:** Reuses `DeepseekV2ForCausalLM` entirely — GLM-5 is structurally similar to DeepSeek V3.2.
@@ -155,6 +164,8 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 - **Layer structure:** `KimiDecoderLayer` containing either `KimiFullAttention` (MLA math stored in the paged-MHA cache with V padded to `q_head_dim`) or `KimiKDAAttention` (KDA linear attention), plus `KimiSparseMoeBlock` / `KimiMLP`.
 - **KDA Recurrent State:** The KDA layers keep per-request recurrent state in the generic per-request slot pool, like Qwen3-Next's Gated DeltaNet.
 - **MoE:** MXFP4 latent MoE (`KimiSparseMoeBlock`) with SiTU activation and optional dual-stream shared/routed overlap (`ATOM_K3_SHARED_EXPERT_OVERLAP`).
+- **TP row sharding:** The decoder uses `TpRowShard` for the latent MoE tail and attention residual with a 4096-token floor. Admission is limited to TP8 blocks with shared experts and TBO disabled. A step must also exceed the dual-stream token threshold and run outside graph capture/TBO. Smaller steps and other TP widths retain replicated reductions. The local row path folds prefix, routed and shared outputs in FP32, casts once to the output dtype, then gathers the residual and returns fresh zero addends.
+- **Row-tail floor:** For Kimi-K3.1-Pro on gfx950 at TP8/DCP8/PP1 and client concurrency 1, 4096 was the lowest tested prefill with lower first-choices-chunk TTFT versus main. The tested points were 4096/8192/12288/16384 input tokens with 128 output tokens, prefix caching disabled and a 16384-token batch budget. This does not locate the exact crossover; inputs below 4096 were not measured. The measurements do not establish gains on other hardware, TP widths or larger actual batch row counts.
 - **Vision:** `atom/models/kimi_k3_vl.py` implements MoonViT3d — patch embed with a bilinearly resampled learnable position grid, 27 blocks with packed `wqkv` and complex 2D RoPE over non-causal varlen attention, then an `sd2_tpool` 2x2 merge and a `patchmergerv2` projector into the 7168-wide text space. Replicated per TP rank (~0.9 GB bf16), built only on the first pipeline rank.
 - **Image tokens:** The HF processor emits one `<|media_pad|>` per image and expands it inside the model. ATOM instead expands it during input processing (`build_kimi_k3_inputs` in `atom/models/kimi_k3/image_processing.py`, using the shared helper in `atom/multimodal/processing.py`) so the scheduler, KV blocks and positions see the true prompt length. It also returns each run as an `embedding_spans` entry, so image prefills chunk like text through `atom/model_engine/multimodal_runtime.py`.
 - **Pipeline parallel:** pp2 x tp4 runs with or without the DSpark drafter (`--enforce-eager`: PP decode has no CUDA graphs yet). The drafter sits on the last stage; `PPAuxRelay` (`atom/spec_decode/pp_aux_relay.py`) brings it the aux hidden states captured on earlier stages.
@@ -423,6 +434,7 @@ Multi-Token Prediction (MTP) models serve as lightweight draft models for specul
 | `atom/models/deepseek_mtp.py` | DeepSeek MTP draft model: `DeepSeekMTP`, `DeepSeekMultiTokenPredictor`, `DeepSeekMultiTokenPredictorLayer`, `SharedHead` |
 | `atom/models/mixtral.py` | Mixtral model: `MixtralForCausalLM`, `MixtralModel`, `MixtralDecoderLayer`, `MixtralAttention`, `MixtralMoE` |
 | `atom/models/gpt_oss.py` | GPT-OSS model: `GptOssForCausalLM`, `GptOssModel`, `TransformerBlock`, `OAIAttention`, `MLPBlock` |
+| `atom/models/muse_spark.py` | Muse Spark Open model: `MuseSparkForConditionalGeneration`, `MuseSparkTextModel`, `MuseSparkDecoderLayer`, `MuseSparkAttention`, `MuseSparkMoE`, `MuseSparkLMHead` |
 | `atom/models/glm4_moe.py` | GLM4-MoE model: `Glm4MoeForCausalLM`, `Glm4MoeModel`, `Glm4MoeDecoderLayer`, `Glm4MoeAttention`, `Glm4MoE`, `Glm4MoeMLP` |
 | `atom/models/qwen3_5.py` | Qwen3.5 model: `Qwen3_5ForConditionalGenerationTextOnly`, `Qwen3_5MoeForConditionalGenerationTextOnly`, `Qwen3_5Model`, `Qwen3_5MoeModel`, `Qwen3_5DecoderLayer`, `Qwen3_5RMSNorm`, `Qwen3_5Attention`, `Qwen3_5GatedDeltaNet`, `Qwen3_5SparseMoeBlock`, `Qwen3_5MLP` |
 | `atom/models/qwen3_next.py` | Qwen3-Next model: `Qwen3NextForCausalLM`, `Qwen3NextModel`, `Qwen3NextDecoderLayer`, `Qwen3NextAttention`, `Qwen3NextGatedDeltaNet`, `Qwen3NextSparseMoeBlock`, `Qwen3NextMLP` |

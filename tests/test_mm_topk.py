@@ -174,3 +174,47 @@ def test_v4_equal_score_experts_match_native_router(renormalize, dtype):
     assert 193 in ids[1].tolist() and 150 not in ids[1].tolist()
     torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
     torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_v4_nan_and_inf_rows_match_native_router(dtype):
+    """Whole-row NaN logits (a warmup batch's) and +Inf ones route as the
+    native router does: +Inf clamped to FLT_MAX, a NaN score never picked and
+    weighing nothing, a picked slot never picked again."""
+    from aiter.jit.utils.chip_info import get_gfx
+
+    from atom.model_ops.moe import FusedMoE
+
+    if not get_gfx().startswith("gfx9"):
+        pytest.skip("V4's 384-expert wave64 tie order")
+    torch.manual_seed(3938)
+    rows = 64
+    logits = torch.randn(rows, 384, device="cuda").to(dtype)
+    logits[::5] = float("nan")
+    logits[2::5] = float("inf")
+    bias = (torch.randn(384, device="cuda") * 0.05).float()
+    alt = (torch.randn(384, device="cuda") * 0.05).float()
+    mask = torch.arange(rows, device="cuda") % 3 == 1
+    ids = torch.empty((rows, 6), dtype=torch.int32, device="cuda")
+    weights = torch.empty((rows, 6), device="cuda")
+    routes = [
+        FusedMoE.select_experts(
+            hidden_states=logits,
+            router_logits=logits,
+            top_k=6,
+            use_grouped_topk=False,
+            renormalize=True,
+            scoring_func="sqrtsoftplus",
+            e_score_correction_bias=b,
+            routed_scaling_factor=1.5,
+        )
+        for b in (bias, alt)
+    ]
+    expected_weights, expected_ids = [
+        torch.where(mask[:, None], image, text) for text, image in zip(*routes)
+    ]
+    mm_topk(None, logits, bias, alt, None, 0, True, 1.5, ids, weights, image_mask=mask)
+    assert torch.equal(ids, expected_ids.to(torch.int32))
+    assert torch.equal(
+        weights.view(torch.int32), expected_weights.float().view(torch.int32)
+    )
