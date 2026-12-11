@@ -33,8 +33,15 @@ def _nested(obj: Any, *keys: str, default: Any = None) -> Any:
 
 
 def r3_fields_from_config(config: Any) -> tuple[bool, str, str]:
-    """Return ``(enabled, replay_mode, generation_backend)`` from a config tree."""
-    enabled = bool(_nested(config, "moe", "r3", "enabled", default=False) or False)
+    """Return ``(enabled, replay_mode, generation_backend)`` from a config tree.
+
+    ``enabled`` is whether the job asks for the rollout's expert ids at all:
+    ``moe.r3.enabled`` or ``moe.r3.rollout_replay``.
+    """
+    enabled = bool(
+        _nested(config, "moe", "r3", "enabled", default=False)
+        or _nested(config, "moe", "r3", "rollout_replay", default=False)
+    )
     replay_mode = str(
         _nested(
             config,

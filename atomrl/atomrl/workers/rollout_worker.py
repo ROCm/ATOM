@@ -59,7 +59,7 @@ class AtomRolloutWorker(BaseWorker):
             record_router_logits=bool(moe.get("record_router_logits", True)),
             replay_mode=str(moe.get("replay_mode", "hard_assignment")),
         )
-        if r3_cfg.enabled:
+        if r3_cfg.enabled or moe.get("rollout_replay", False):
             assert_supported_r3(
                 replay_mode=r3_cfg.replay_mode,
                 generation_backend=str(policy.get("generation_backend", "") or ""),

@@ -7,7 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 from atomrl.core.config import AtomRLConfig
-from atomrl.moe.r3_scope import assert_supported_r3, atom_transport_from_config
+from atomrl.moe.r3_scope import (
+    assert_supported_r3,
+    atom_transport_from_config,
+    r3_fields_from_config,
+)
 from atomrl.workers.rollout_worker import AtomRolloutWorker
 
 
@@ -60,21 +64,28 @@ def test_a_vllm_rollout_ignores_the_atom_transport():
     )
 
 
-def _r3_atom_config() -> AtomRLConfig:
+# Either flag asks the rollout for its expert ids, so either one is held to
+# the same scope.
+R3_FLAGS = ["enabled", "rollout_replay"]
+
+
+def _r3_atom_config(flag: str) -> AtomRLConfig:
     cfg = AtomRLConfig()
     cfg.policy.generation_backend = "atom"
-    cfg.moe.r3.enabled = True
+    setattr(cfg.moe.r3, flag, True)
     return cfg
 
 
-def test_config_admits_r3_with_a_ray_atom_rollout():
-    cfg = _r3_atom_config()
+@pytest.mark.parametrize("flag", R3_FLAGS)
+def test_config_admits_r3_with_a_ray_atom_rollout(flag):
+    cfg = _r3_atom_config(flag)
     cfg.policy.generation.atom_cfg.transport = "ray_http"
     cfg.__post_init__()
 
 
-def test_config_refuses_r3_with_a_fifo_atom_rollout():
-    cfg = _r3_atom_config()
+@pytest.mark.parametrize("flag", R3_FLAGS)
+def test_config_refuses_r3_with_a_fifo_atom_rollout(flag):
+    cfg = _r3_atom_config(flag)
     assert cfg.policy.generation.atom_cfg.transport == "fifo"
     with pytest.raises(RuntimeError, match="ray_http"):
         cfg.__post_init__()
@@ -86,7 +97,15 @@ def test_atom_transport_is_read_from_a_dict_config():
     assert atom_transport_from_config({"policy": {}}) == "fifo"
 
 
-def test_the_fifo_atom_rollout_worker_refuses_r3(monkeypatch):
+@pytest.mark.parametrize("flag", R3_FLAGS)
+def test_either_flag_counts_as_r3_on(flag):
+    enabled, _, _ = r3_fields_from_config({"moe": {"r3": {flag: True}}})
+    assert enabled
+    assert not r3_fields_from_config({"moe": {"r3": {}}})[0]
+
+
+@pytest.mark.parametrize("flag", R3_FLAGS)
+def test_the_fifo_atom_rollout_worker_refuses_r3(monkeypatch, flag):
     monkeypatch.setattr(
         "atomrl.workers.rollout_worker.AtomEngine",
         lambda **kwargs: SimpleNamespace(init=lambda: None),
@@ -96,7 +115,7 @@ def test_the_fifo_atom_rollout_worker_refuses_r3(monkeypatch):
         1,
         {
             "policy": {"generation_backend": "atom"},
-            "moe": {"r3": {"enabled": True}},
+            "moe": {"r3": {flag: True}},
         },
     )
     with pytest.raises(RuntimeError, match="ray_http"):
