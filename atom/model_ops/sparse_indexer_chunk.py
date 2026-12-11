@@ -32,6 +32,15 @@ _LOGIT_BYTES = 4  # fp32
 _ROW_TILE = 128
 
 
+def _cap_bytes(budget_mb: int) -> int:
+    """The logits buffer's byte cap: the descriptor's, or the soft budget
+    where tighter (``0`` = no soft budget)."""
+    budget_bytes = budget_mb * 1024 * 1024
+    if budget_bytes > 0:
+        return min(budget_bytes, _BUFFER_DESCRIPTOR_LIMIT_BYTES)
+    return _BUFFER_DESCRIPTOR_LIMIT_BYTES
+
+
 def sparse_indexer_row_chunk(total_rows: int, row_width: int, budget_mb: int) -> int:
     """Rows to score per ``fp8_mqa_logits`` call for a ``[rows, row_width]`` buffer.
 
@@ -47,13 +56,8 @@ def sparse_indexer_row_chunk(total_rows: int, row_width: int, budget_mb: int) ->
     if total_rows <= 0 or row_width <= 0:
         return max(total_rows, 1)
 
-    budget_bytes = budget_mb * 1024 * 1024
-    cap_bytes = _BUFFER_DESCRIPTOR_LIMIT_BYTES
-    if budget_bytes > 0:
-        cap_bytes = min(budget_bytes, cap_bytes)
-
     # Exclusive bound: the kernel needs bytes < cap, not <=.
-    max_rows = (cap_bytes - 1) // (row_width * _LOGIT_BYTES)
+    max_rows = (_cap_bytes(budget_mb) - 1) // (row_width * _LOGIT_BYTES)
     if max_rows >= total_rows:
         return total_rows
     if max_rows >= _ROW_TILE:
@@ -86,6 +90,15 @@ def plane_capacity(rows, width):
     """fp32 elements of one `width`-column band: up to `rows` query rows, as
     many as the logits budget allows. Scoring runs in bands of it."""
     return logits_rows(rows, width) * width
+
+
+def paged_plane_capacity(rows, max_width):
+    """fp32 elements that hold every `logits_rows` band of up to `rows` rows
+    at any width up to `max_width`: a paged scorer's plane, whose bands are as
+    wide as the step's longest row. A band the cap allows stays under it; a
+    row wider than the cap is a band of its own."""
+    cap = (_cap_bytes(envs.ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB) - 1) // _LOGIT_BYTES
+    return max(max_width, min(rows * max_width, cap))
 
 
 def capped_logits_rows(rows, width, capacity, min_rows=1):
@@ -224,6 +237,12 @@ class LogitsWorkspace:
         """A plane of `plane_capacity(rows, width)`: one band of up to `rows`
         query rows, as many as the logits budget allows."""
         return cls(plane_capacity(rows, width), device)
+
+    @classmethod
+    def for_any_width(cls, rows: int, max_width: int, device) -> "LogitsWorkspace":
+        """A plane for `rows` query rows of any width up to `max_width`, which
+        never cuts a band below the logits budget's (`paged_plane_capacity`)."""
+        return cls(paged_plane_capacity(rows, max_width), device)
 
     @property
     def nbytes(self) -> int:
