@@ -12,10 +12,8 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize("fused_attention", [False, True])
-@pytest.mark.parametrize("fused_woa", [False, True])
-@pytest.mark.parametrize("leading_shape", [(1, 3), (2, 2)])
-def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
+@pytest.fixture(scope="module")
+def projection_code():
     source = (
         Path(__file__).resolve().parents[1] / "atom/models/deepseek_v41/attention.py"
     )
@@ -31,6 +29,15 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
         and node.name in {"_project_out", "_project_quantized_out"}
     ]
     assert len(methods) == 2
+    return compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec")
+
+
+@pytest.mark.parametrize("fused_attention", [False, True])
+@pytest.mark.parametrize("fused_woa", [False, True])
+@pytest.mark.parametrize("leading_shape", [(1, 3), (2, 2)])
+def test_attention_output_projection(
+    projection_code, fused_attention, fused_woa, leading_shape
+):
     rows = torch.Size(leading_shape).numel()
     groups, rank, head_dim = 2, 64, 32
     x = torch.empty(rows, groups, 8 * head_dim, dtype=torch.float8_e4m3fn)
@@ -49,7 +56,7 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
         "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant": fused,
     }
     exec(  # noqa: S102 - execute production methods without GPU-only imports.
-        compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"),
+        projection_code,
         scope,
     )
     model = SimpleNamespace(
@@ -104,3 +111,87 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
     else:
         assert not kwargs
     assert result is model.wo_b.return_value
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "decode",
+        "flag-off",
+        "prefill",
+        "tentative",
+        "bounded",
+        "per-tensor",
+        "static-scale",
+    ],
+)
+def test_single_row_bf16_projection_handoff(projection_code, monkeypatch, case):
+    """Check wo_b's dtype, views and scale using the actual _project_out dispatch."""
+    # The isolated GPU graph test covers the Triton arithmetic. Here only
+    # the CUDA device predicate is simulated, so CPU CI can cover dispatch.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    per_token = SimpleNamespace(value="per_token")
+    wo_b = Mock(
+        runs_bf16=False,
+        quant_type=(
+            SimpleNamespace(value="per_tensor") if case == "per-tensor" else per_token
+        ),
+        params_dtype=torch.float8_e4m3fnuz,
+        input_scale=torch.tensor(0.25) if case == "static-scale" else None,
+    )
+    model = SimpleNamespace(
+        heads=16,
+        head_dim=512,
+        groups=2,
+        o_rank=1024,
+        _decode_woa_fp8=case != "flag-off",
+        wo_a=SimpleNamespace(
+            runs_bf16=True, weight=torch.ones(2048, 4096, dtype=torch.bfloat16)
+        ),
+        wo_b=wo_b,
+    )
+    output = torch.zeros(1, 1, 16, 512, dtype=torch.bfloat16)
+    positions = torch.tensor([127])
+    rotated = torch.ones_like(output)
+    rope = Mock(return_value=rotated)
+    q = torch.empty(1, 2048, dtype=torch.float8_e4m3fnuz)
+    scale = torch.tensor([[0.25]])
+    fused = Mock(return_value=(q, scale))
+    scope = {
+        "torch": torch,
+        "QuantType": SimpleNamespace(per_Token=per_token),
+        "woa_m1_fp8": fused,
+    }
+    exec(projection_code, scope)  # noqa: S102 - run the same production code as above.
+    step = (
+        None
+        if case == "bounded"
+        else SimpleNamespace(decode=case != "prefill", tentative=case == "tentative")
+    )
+    result = scope["_project_out"](model, output, rope, positions, step)
+    rope.assert_called_once()
+    assert rope.call_args.args[0].data_ptr() == output.data_ptr()
+    assert rope.call_args.args[1].data_ptr() == positions.data_ptr()
+    assert rope.call_args.kwargs == {"inverse": True}
+    wo_b.assert_called_once()
+    (activation,), kwargs = wo_b.call_args
+    assert result is wo_b.return_value
+    assert activation.shape == (1, 1, 2048)
+    if case == "decode":
+        fused.assert_called_once()
+        x, weight = fused.call_args.args
+        assert x.shape == (1, 2, 4096) and x.data_ptr() == rotated.data_ptr()
+        assert (
+            weight.shape == (2, 1024, 4096)
+            and weight.data_ptr() == model.wo_a.weight.data_ptr()
+        )
+        assert activation.dtype == q.dtype and activation.data_ptr() == q.data_ptr()
+        assert kwargs["x_scale"].shape == (1, 1, 1)
+        assert (
+            kwargs["x_scale"].dtype == torch.float32
+            and kwargs["x_scale"].data_ptr() == scale.data_ptr()
+        )
+    else:
+        fused.assert_not_called()
+        assert activation.dtype == torch.bfloat16 and not kwargs
+        assert torch.all(activation == 4096)
