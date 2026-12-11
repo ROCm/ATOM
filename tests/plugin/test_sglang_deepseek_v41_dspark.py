@@ -3204,6 +3204,7 @@ class TestFusedGreedyDraft:
         from atom.models.deepseek_v41 import dspark as native
 
         class _Model:
+            _fused_markov = native.DeepseekV41DSpark._fused_markov
             _sharded_markov_sample = native.DeepseekV41DSpark._sharded_markov_sample
             markov_head = property(lambda self: self.mtp[-1].markov_head)
 
