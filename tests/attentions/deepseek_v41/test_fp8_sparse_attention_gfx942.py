@@ -6,6 +6,7 @@ reference on the dequantized rows and against the Triton path, plus its
 dispatch policy and fallbacks."""
 
 import logging
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -321,7 +322,15 @@ def test_warm_up_skips_a_cpu_device(hip, hip_gfx942, monkeypatch, fresh_kernel):
     hip.warm_up("cpu")
 
 
-def test_code_object_built_once_per_source_and_flags(hip_gfx942, monkeypatch, tmp_path):
+@pytest.fixture
+def home(hip_gfx942, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    return tmp_path
+
+
+def test_code_object_built_once_per_source_and_flags(
+    hip_gfx942, monkeypatch, tmp_path, home
+):
     builds = []
 
     def hipcc(cmd, **kwargs):
@@ -331,12 +340,32 @@ def test_code_object_built_once_per_source_and_flags(hip_gfx942, monkeypatch, tm
 
     src = tmp_path / "k.hip"
     src.write_text("// v1")
-    monkeypatch.setattr(hip_gfx942.tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr(hip_gfx942.subprocess, "run", hipcc)
     first = hip_gfx942._code_object(str(src), ())
+    assert first.startswith(str(home / ".cache" / "atom" / "hip"))
     assert hip_gfx942._code_object(str(src), ()) == first
     assert len(builds) == 1
     assert hip_gfx942._code_object(str(src), ("-DX",)) != first
     src.write_text("// v2")
     assert hip_gfx942._code_object(str(src), ()) != first
     assert len(builds) == 3
+
+
+def test_cache_dir_is_private(hip_gfx942, home):
+    path = hip_gfx942._cache_dir()
+    assert path == str(home / ".cache" / "atom" / "hip")
+    assert os.stat(path).st_mode & 0o077 == 0
+
+
+def test_cache_dir_writable_by_others_is_refused(hip_gfx942, home):
+    os.chmod(hip_gfx942._cache_dir(), 0o777)
+    with pytest.raises(PermissionError, match="writable by other users"):
+        hip_gfx942._cache_dir()
+
+
+def test_cache_dir_of_another_user_is_refused(hip_gfx942, home, monkeypatch):
+    hip_gfx942._cache_dir()
+    uid = os.geteuid()
+    monkeypatch.setattr(hip_gfx942.os, "geteuid", lambda: uid + 1)
+    with pytest.raises(PermissionError, match="not a directory owned"):
+        hip_gfx942._cache_dir()
