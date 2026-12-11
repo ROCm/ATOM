@@ -68,7 +68,9 @@ def ranks(monkeypatch):
         return local.comm.gather(local.rank, x)
 
     group = SimpleNamespace(
-        reduce_scatter_tensor=reduce_scatter_tensor, all_gather=all_gather
+        reduce_scatter_tensor=reduce_scatter_tensor,
+        all_gather=all_gather,
+        device_communicator=None,
     )
     monkeypatch.setattr(tp_rows, "get_tp_group", lambda: group)
     monkeypatch.setattr(kimi, "get_tensor_model_parallel_rank", lambda: local.rank)
@@ -218,8 +220,11 @@ def test_local_row_sum_matches_prefix_first_fp32_fold(
     routed = torch.full_like(prefix, routed_value)
     shared = torch.full_like(prefix, shared_value)
     before = [x.clone() for x in (prefix, routed, shared)]
-    rows = SimpleNamespace(scatter=lambda x: x, gather=lambda x: x)
+    rows = SimpleNamespace(
+        scatter=lambda x: x, scatter_on=lambda x, stream: lambda: x, gather=lambda x: x
+    )
     block = SimpleNamespace(
+        alt_stream=None,
         gate=lambda x: None,
         routed_expert_down_proj=lambda x: x,
         experts=lambda x, logits: routed,
@@ -420,6 +425,7 @@ def logged(ranks, monkeypatch):
     logged_group = SimpleNamespace(
         reduce_scatter_tensor=_logs("reduce_scatter", group.reduce_scatter_tensor),
         all_gather=_logs("all_gather", group.all_gather),
+        device_communicator=None,
     )
     monkeypatch.setattr(tp_rows, "get_tp_group", lambda: logged_group)
     all_reduce = _logs("all_reduce", kimi.tensor_model_parallel_all_reduce)
@@ -506,14 +512,59 @@ def _base_forward(layer, x, bank, add, add2):
     return prefix, h, shared, bank
 
 
+class _Stream:
+    """Logs the stream calls `TpRowShard.scatter_on` makes."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def wait_stream(self, other):
+        _events.log.append((f"{self.name}.wait_stream", other.name))
+
+    def record_event(self):
+        _events.log.append((f"{self.name}.record_event", 0))
+        return self.name
+
+    def wait_event(self, event):
+        _events.log.append((f"{self.name}.wait_event", event))
+
+
+class _SideNccl:
+    """The TP group's PyNccl communicator: the group's reduce, on `stream`."""
+
+    disabled = False
+
+    def __init__(self, group):
+        self.group = group
+
+    def reduce_scatter(self, out, x, stream):
+        _events.log.append((f"{stream.name}.reduce_scatter", x.shape[0]))
+        out.copy_(self.group.reduce_scatter_tensor(x))
+
+
+def _side_path(monkeypatch):
+    """PyNccl on the TP group and a current stream, as on a GPU."""
+    group = tp_rows.get_tp_group()
+    group.device_communicator = SimpleNamespace(pynccl_comm=_SideNccl(group))
+    current = _Stream("current")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
+
+
+@pytest.mark.parametrize("side", [False, True], ids=["no-pynccl", "side-stream"])
 @pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
 @pytest.mark.parametrize("tokens", [4096, 4101])
-def test_row_sharded_layer_sums_to_the_base(logged, monkeypatch, tokens, layer_num):
+def test_row_sharded_layer_sums_to_the_base(
+    logged, monkeypatch, tokens, layer_num, side
+):
     layers = _layers(layer_num)
     inputs = _inputs(tokens)
     base = logged(
         lambda rank: _base_forward(layers[rank], *(x.clone() for x in inputs))
     )
+    if side:
+        _side_path(monkeypatch)
+        for layer in layers:
+            layer.block_sparse_moe.alt_stream = _Stream("alt")
 
     def unexpected_moe_entry(*args, **kwargs):
         pytest.fail("the admitted decoder path must call the row tail directly")
@@ -524,6 +575,20 @@ def test_row_sharded_layer_sums_to_the_base(logged, monkeypatch, tokens, layer_n
 
     chunk = -(-tokens // WORLD)
     padded = chunk * WORLD
+    # The shared reduce-scatter is queued before the routed experts; on the
+    # side stream the current stream waits for it only before the fold. (The
+    # fake PyNccl reuses the group's logged reduce, hence two entries.)
+    shared_scatter = (
+        [
+            ("alt.wait_stream", "current"),
+            ("alt.reduce_scatter", padded),
+            ("reduce_scatter", padded),
+            ("alt.record_event", 0),
+        ]
+        if side
+        else [("reduce_scatter", padded)]
+    )
+    shared_wait = [("current.wait_event", "alt")] if side else []
     for (want, _), (got, log) in zip(base, rows):
         assert log == [
             ("attn_res", tokens),
@@ -531,14 +596,15 @@ def test_row_sharded_layer_sums_to_the_base(logged, monkeypatch, tokens, layer_n
             ("reduce_scatter", padded),
             ("attn_res", chunk),
             ("all_gather", chunk),
+            ("shared_experts", tokens),
+            *shared_scatter,
             ("gate", tokens),
             ("routed_expert_down_proj", tokens),
             ("experts", tokens),
             ("reduce_scatter", padded),
             ("routed_expert_norm", chunk),
             ("routed_expert_up_proj", chunk),
-            ("shared_experts", tokens),
-            ("reduce_scatter", padded),
+            *shared_wait,
             ("all_gather", chunk),
         ]
         residual, routed, shared, bank = got

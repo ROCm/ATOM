@@ -650,12 +650,21 @@ class KimiSparseMoeBlock(nn.Module):
         prefix_rows: torch.Tensor,
     ) -> torch.Tensor:
         """Scatter routed/shared partials, normalize and project local rows,
-        fold prefix/routed/shared in FP32, then cast once and gather."""
+        fold prefix/routed/shared in FP32, then cast once and gather.
+
+        The shared experts run first so their reduce-scatter runs on
+        `alt_stream` under the routed experts (same reduce, same sums). That
+        assumes routed experts that tolerate a kernel beside them, unlike
+        MegaMoE's fused routes (`allows_concurrent_shared_stream`); none of
+        them reaches this tail."""
+        shared_rows = rows.scatter_on(
+            self.shared_experts(hidden_states), self.alt_stream
+        )
         router_logits = self.gate(hidden_states)
         routed_input = self.routed_expert_down_proj(hidden_states)
         routed_output = self.experts(routed_input, router_logits)
         routed_output = self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
-        shared_output = rows.scatter(self.shared_experts(hidden_states))
+        shared_output = shared_rows()
         # Match apply_attn_res's order without mutating the caller's prefix.
         output = prefix_rows.to(dtype=torch.float32, copy=True)
         output.add_(routed_output)
