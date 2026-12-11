@@ -185,16 +185,17 @@ const STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 /// token chunk is, have spent a budget of half this window, each the bytes it is short
 /// of 256: a frame held unread, until it is read; a frame that arrives on a stream the
 /// router has already reset (a cancelled request, a health check that timed out), for
-/// good. A frame of 256 bytes or more gives its excess back. That is about a million
-/// small frames here, against about 128 at 65,535 bytes, where an adaptive window starts
-/// both windows whatever is set; that is why this client does not use one.
+/// good (hyperium/h2#1015; hyperium/h2#1016 stops charging those). A frame of 256 bytes
+/// or more gives its excess back. That is about a million small frames here, against
+/// about 128 at 65,535 bytes, where an adaptive window starts both windows whatever is
+/// set; that is why this client does not use one.
 ///
-/// The size is for a whole instance's token streams left unread for seconds, and for
-/// what cancelled requests leave behind over a connection's life: 1024 streams of up to
-/// 250 chunks a second each are 256,000 frames a second, which this window holds for
-/// about 4 s (128 MiB would for 1 s). It is a bound for each connection and allocates
-/// nothing: this much payload unread at most, or about half of it in h2's bookkeeping
-/// where the frames are small.
+/// The size is for a whole instance's token streams left unread for seconds, and, until
+/// h2 stops charging them, for what cancelled requests leave behind over a connection's
+/// life: 1024 streams of up to 250 chunks a second each are 256,000 frames a second,
+/// which this window holds for about 4 s (128 MiB would for 1 s). It is a bound for each
+/// connection and allocates nothing: this much payload unread at most, or about half of
+/// it in h2's bookkeeping where the frames are small.
 const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 
 impl AtomClient {
