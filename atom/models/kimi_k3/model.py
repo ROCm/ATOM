@@ -1258,6 +1258,16 @@ class KimiKDAAttention(nn.Module):
         self.layer_num = _extract_layer_idx(prefix)
         self.activation = "silu"
         self.base_linear_attention = True
+        # aiter's public prefill ops, bound once: the KDA recurrence and the
+        # token x channel tile conv a step off main's path runs
+        # (`GDNAttentionMetadata.kda_route`).
+        from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
+            causal_conv1d_split_qkv_triton_tile_fn,
+        )
+        from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+
+        self._tile_conv = causal_conv1d_split_qkv_triton_tile_fn
+        self._chunk_kimi_delta_attn = chunk_kimi_delta_attn
 
         # Register under a stable name so the kda_attention_with_output custom op
         # can recover this module from the forward context. The op is the
@@ -1529,9 +1539,21 @@ class KimiKDAAttention(nn.Module):
         cu_seqlens: torch.Tensor | None,
         output_final_state: bool,
     ):
-        from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+        return self._chunk_kda(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+        )
 
-        return chunk_kimi_delta_attn(
+    def _chunk_kda(self, q, k, v, g, beta, **call):
+        """``chunk_kimi_delta_attn`` with this layer's fixed arguments;
+        ``call`` carries the per-call ones (states, ``cu_seqlens``, ``out``)."""
+        return self._chunk_kimi_delta_attn(
             q=q,
             k=k,
             v=v,
@@ -1545,18 +1567,69 @@ class KimiKDAAttention(nn.Module):
             beta=beta.float(),
             A_log=self.A_log,
             dt_bias=self.dt_bias,
-            initial_state=initial_state,
-            output_final_state=output_final_state,
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
             use_beta_sigmoid_in_kernel=True,
             safe_gate=self._kda_gate_lower_bound is not None,
             lower_bound=self._kda_gate_lower_bound,
-            cu_seqlens=cu_seqlens,
             # V-first state, matching the layout mamba_v_cache holds and the
             # fused decode kernel writes. Without it the state comes back
             # K-first and decode reads it transposed.
             state_v_first=True,
+            **call,
+        )
+
+    def _run_kda_paged(self, q, k, v, g, beta, kda_metadata, ssm_state):
+        """`_run_kda` with the state read from and written back to
+        ``ssm_state[state_indices]`` by the kernels themselves."""
+        out, _ = self._chunk_kda(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            output_final_state=False,
+            cu_seqlens=kda_metadata.non_spec_query_start_loc,
+            out=torch.empty_like(v),
+            state_cache=ssm_state,
+            state_indices=kda_metadata.non_spec_state_indices_tensor,
+            has_initial_state=kda_metadata.has_initial_state,
+        )
+        return out
+
+    def _conv(self, mixed_qkv, kda_metadata, conv_state, state_indices_in):
+        """A prefill's causal conv, split into q, k, v: aiter's token x channel
+        tile conv on a step the builder routed off main's path (no state fork),
+        else the row kernel."""
+        md = kda_metadata
+        if md.kda_route != "main":
+            return self._tile_conv(
+                mixed_qkv.transpose(0, 1),
+                self.conv_weight,
+                None,
+                conv_state,
+                md.non_spec_query_start_loc,
+                self.local_proj_size,
+                self.local_proj_size,
+                cache_indices=md.non_spec_state_indices_tensor,
+                has_initial_state=md.has_initial_state,
+                activation=self.activation,
+                # aiter memoizes its chunk schedule here, once a step
+                metadata=md,
+            )
+        return causal_conv1d_fn(
+            mixed_qkv.transpose(0, 1),
+            self.conv_weight,
+            None,
+            activation=self.activation,
+            conv_states=conv_state,
+            has_initial_state=md.has_initial_state,
+            cache_indices=md.non_spec_state_indices_tensor,
+            cache_indices_in=state_indices_in,
+            query_start_loc=md.non_spec_query_start_loc,
+            k_dim_size=self.local_proj_size,
+            v_dim_size=self.local_proj_size,
+            metadata=md,
         )
 
     def _prefill_kda(self, q, k, v, gate, beta, initial, ckpt):
@@ -1572,6 +1645,79 @@ class KimiKDAAttention(nn.Module):
         initial = initial.index_select(0, ckpt["kda_rows"])
         out, state = self._run_kda(q, k, v, gate, beta, initial, cu, True)
         return out[:, :num_tokens], state[:num_rows], state[num_rows:]
+
+    def _settle_prefill(
+        self,
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        initial,
+        kda_metadata,
+        mixed_qkv,
+        conv_state,
+        ssm_state,
+    ) -> torch.Tensor:
+        """An eager prefill's recurrence, each request's final state and the
+        step's checkpoints; returns ``[1, T, heads, head_dim]``. ``initial`` is
+        None off main's path (``kda_route`` paged or split), else the gathered
+        initial states."""
+        if kda_metadata.kda_route == "split":
+            from atom.model_ops.kimi_k3.kda_ckpt_split import run_checkpoint_split
+
+            return run_checkpoint_split(
+                self,
+                q,
+                k,
+                v,
+                gate,
+                beta,
+                kda_metadata,
+                mixed_qkv,
+                conv_state,
+                ssm_state,
+                kda_metadata.ssm_checkpoints["kda_split"],
+            )
+        state_indices = kda_metadata.non_spec_state_indices_tensor
+        query_start_loc = kda_metadata.non_spec_query_start_loc
+        ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
+        if initial is None:
+            # The kernels wrote the final states into the pool.
+            kda_out = self._run_kda_paged(q, k, v, gate, beta, kda_metadata, ssm_state)
+            head_states = ssm_state
+        elif ckpt is not None and "kda_tokens" in ckpt:
+            kda_out, last_state, head_states = self._prefill_kda(
+                q, k, v, gate, beta, initial, ckpt
+            )
+        else:
+            kda_out, last_state = self._run_kda(
+                q, k, v, gate, beta, initial, query_start_loc, True
+            )
+            head_states = last_state
+        if initial is not None:
+            # last_state already has ssm_state's dtype (fla preserves the
+            # initial_state dtype; the gathered initial is allocated as such),
+            # so no .to() cast is needed.
+            ssm_state[state_indices] = last_state
+        if ckpt is not None:
+            write_state_checkpoints(
+                head_states,
+                ssm_state,
+                mixed_qkv,
+                conv_state,
+                ckpt["rows"],
+                ckpt["slots"],
+                ckpt["offs"],
+                ckpt["is_end"],
+                ckpt["runtime"],
+                query_start_loc,
+                query_start_loc,
+                chunk_size=1,
+                conv_state_len=kda_metadata.ssm_conv_state_len,
+                h_rows=ckpt["h_rows"],
+            )
+        return kda_out
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # hidden_states is a (fp8, scale) tuple when input_layernorm fused the
@@ -1703,20 +1849,7 @@ class KimiKDAAttention(nn.Module):
         query_start_loc = kda_metadata.non_spec_query_start_loc
 
         if kda_metadata.num_prefills > 0:
-            q, k, v = causal_conv1d_fn(
-                mixed_qkv.transpose(0, 1),
-                conv_weights,
-                None,
-                activation=self.activation,
-                conv_states=conv_state,
-                has_initial_state=kda_metadata.has_initial_state,
-                cache_indices=state_indices,
-                cache_indices_in=state_indices_in,
-                query_start_loc=query_start_loc,
-                k_dim_size=self.local_proj_size,
-                v_dim_size=self.local_proj_size,
-                metadata=kda_metadata,
-            )
+            q, k, v = self._conv(mixed_qkv, kda_metadata, conv_state, state_indices_in)
             q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
             k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
             v = rearrange(v, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -1725,40 +1858,26 @@ class KimiKDAAttention(nn.Module):
             # replacing the gather + separate zero-write.
             from atom.model_ops.kimi_k3 import gather_kda_initial_state
 
-            initial = gather_kda_initial_state(
-                ssm_state, state_indices_in, kda_metadata.has_initial_state
+            # None off main's path: the kernels read the pool in place.
+            initial = (
+                None
+                if kda_metadata.kda_route != "main"
+                else gather_kda_initial_state(
+                    ssm_state, state_indices_in, kda_metadata.has_initial_state
+                )
             )
-            ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
-            if ckpt is not None and "kda_tokens" in ckpt:
-                kda_out, last_state, head_states = self._prefill_kda(
-                    q, k, v, gate, beta, initial, ckpt
-                )
-            else:
-                kda_out, last_state = self._run_kda(
-                    q, k, v, gate, beta, initial, query_start_loc, True
-                )
-                head_states = last_state
-            # last_state already has ssm_state's dtype (fla preserves the
-            # initial_state dtype; the gathered initial is allocated as such),
-            # so no .to() cast is needed.
-            ssm_state[state_indices] = last_state
-            if ckpt is not None:
-                write_state_checkpoints(
-                    head_states,
-                    ssm_state,
-                    mixed_qkv,
-                    conv_state,
-                    ckpt["rows"],
-                    ckpt["slots"],
-                    ckpt["offs"],
-                    ckpt["is_end"],
-                    ckpt["runtime"],
-                    query_start_loc,
-                    query_start_loc,
-                    chunk_size=1,
-                    conv_state_len=kda_metadata.ssm_conv_state_len,
-                    h_rows=ckpt["h_rows"],
-                )
+            kda_out = self._settle_prefill(
+                q,
+                k,
+                v,
+                gate,
+                beta,
+                initial,
+                kda_metadata,
+                mixed_qkv,
+                conv_state,
+                ssm_state,
+            )
             # o_norm only reads this tensor, so keep the contiguous KDA output
             # instead of materializing an identical copy into `out`.
             assert kda_out.dtype == fused_in.dtype, (
@@ -2063,26 +2182,12 @@ class KimiKDAAttention(nn.Module):
         """A prefill's causal conv and chunked recurrence, reading and writing
         each request's conv/ssm state slots: ``[T, heads, head_dim]``.
         ``gate`` is ``[1, T, heads, head_dim]``, ``beta`` ``[1, T, heads]``."""
-        conv_weights = self.conv_weight
         state_indices = kda_metadata.non_spec_state_indices_tensor
         state_indices_in = kda_metadata.non_spec_state_indices_in_tensor
         if state_indices_in is None:
             state_indices_in = state_indices
         query_start_loc = kda_metadata.non_spec_query_start_loc
-        q, k, v = causal_conv1d_fn(
-            mixed_qkv.transpose(0, 1),
-            conv_weights,
-            None,
-            activation=self.activation,
-            conv_states=conv_state,
-            has_initial_state=kda_metadata.has_initial_state,
-            cache_indices=state_indices,
-            cache_indices_in=state_indices_in,
-            query_start_loc=query_start_loc,
-            k_dim_size=self.local_proj_size,
-            v_dim_size=self.local_proj_size,
-            metadata=kda_metadata,
-        )
+        q, k, v = self._conv(mixed_qkv, kda_metadata, conv_state, state_indices_in)
         q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
         k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
         v = rearrange(v, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -2091,23 +2196,27 @@ class KimiKDAAttention(nn.Module):
         # replacing the gather + separate zero-write.
         from atom.model_ops.kimi_k3 import gather_kda_initial_state
 
-        initial = gather_kda_initial_state(
-            ssm_state, state_indices_in, kda_metadata.has_initial_state
-        )
-        kda_out, last_state = self._run_kda(
-            q,
-            k,
-            v,
-            gate,
-            beta,
-            initial,
-            query_start_loc,
-            True,
-        )
-        # last_state already has ssm_state's dtype (fla preserves the
-        # initial_state dtype; the gathered initial is allocated as such),
-        # so no .to() cast is needed.
-        ssm_state[state_indices] = last_state
+        if kda_metadata.kda_route != "main":
+            # The kernels read and write the states in the pool.
+            kda_out = self._run_kda_paged(q, k, v, gate, beta, kda_metadata, ssm_state)
+        else:
+            initial = gather_kda_initial_state(
+                ssm_state, state_indices_in, kda_metadata.has_initial_state
+            )
+            kda_out, last_state = self._run_kda(
+                q,
+                k,
+                v,
+                gate,
+                beta,
+                initial,
+                query_start_loc,
+                True,
+            )
+            # last_state already has ssm_state's dtype (fla preserves the
+            # initial_state dtype; the gathered initial is allocated as such),
+            # so no .to() cast is needed.
+            ssm_state[state_indices] = last_state
         # `_kda_recurrence` returns this tensor itself, and `_project_out`'s
         # o_norm reads it (on a replay, the copy the region's step makes).
         assert kda_out.dtype == mixed_qkv.dtype, (

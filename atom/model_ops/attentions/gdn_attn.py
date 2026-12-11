@@ -168,6 +168,11 @@ class GDNAttentionMetadata:
     # True if any sequence reads its state from a slot other than the one it
     # writes. Host-side so backends can skip fork handling without a device sync.
     has_state_fork: bool = False
+    # Kimi-K3's KDA prefill route for this step, set once by its builder and
+    # read by every layer: "main" (row conv, gathered state, head re-run),
+    # "paged" (tile conv, FlashKDA on the state pool) or "split" (paged, cut
+    # at the interior checkpoints).
+    kda_route: str = "main"
     spec_sequence_masks: torch.Tensor | None = None  # shape: [batch,]
     spec_token_indx: torch.Tensor | None = None
     non_spec_token_indx: torch.Tensor | None = None
