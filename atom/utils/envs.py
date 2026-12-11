@@ -37,6 +37,13 @@ def _dp_sync_backend_env() -> str:
     return value
 
 
+def _dp_state_sync_backend_env() -> str:
+    value = os.getenv("ATOM_DP_STATE_SYNC_BACKEND", "gloo").lower()
+    if value not in ("gloo", "rccl"):
+        raise ValueError("ATOM_DP_STATE_SYNC_BACKEND must be 'gloo' or 'rccl'")
+    return value
+
+
 def _dp_sync_verify_env() -> int:
     raw = os.getenv("ATOM_DP_SYNC_VERIFY", "0")
     try:
@@ -438,6 +445,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_IDLE_WHEN_BLOCKED": lambda: _optional_flag_env(
         "ATOM_DP_IDLE_WHEN_BLOCKED"
     ),
+    # DP engine loop: seconds an idle busy loop (no rank has work) waits before
+    # its next state sync; 0 spins as before. Input or KV output wakes it
+    # early. Back-to-back gloo all_reduces between DEP8 trays (tens of
+    # thousands a second) lost a TCP segment that was never redelivered and
+    # hung the group in `_sync_dp_state`.
+    "ATOM_DP_IDLE_SYNC_WAIT_S": lambda: _finite_float_env(
+        "ATOM_DP_IDLE_SYNC_WAIT_S", 0.002, allow_zero=True
+    ),
+    # Transport of the engine-level DP state vote (`_sync_dp_state`,
+    # hold_round included): "gloo" (default) keeps the TCP group; "rccl" builds
+    # a separate RCCL group in each engine core process on its rank's first
+    # GPU, so the per-pass vote never touches TCP. Set identically on every DP
+    # rank. Independent of ATOM_DP_SYNC_BACKEND (the model runners' metadata).
+    "ATOM_DP_STATE_SYNC_BACKEND": _dp_state_sync_backend_env,
+    # Rendezvous port of that RCCL group; 0 = the DP master port + 50.
+    "ATOM_DP_STATE_SYNC_PORT": lambda: int(os.getenv("ATOM_DP_STATE_SYNC_PORT", "0")),
     # --- DP prefill cost balancing (DP attention with more than one rank) ---
     # Under DP attention every rank prefills in the same lockstep step and the
     # step lasts as long as the slowest rank. With the same token budget, a rank

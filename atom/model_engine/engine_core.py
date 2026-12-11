@@ -53,6 +53,7 @@ from atom.utils import (
 )
 from atom.utils.distributed.utils import (
     stateless_destroy_torch_distributed_process_group,
+    stateless_init_torch_distributed_process_group,
 )
 from atom.utils.gc_utils import (
     freeze_gc_heap,
@@ -1266,6 +1267,12 @@ class EngineCore:
 
 
 class DPEngineCoreProc(EngineCore):
+    # ATOM_DP_STATE_SYNC_BACKEND=rccl: the state vote's RCCL group and buffer.
+    _state_group = None
+    _state_buf = None
+    # ATOM_DP_IDLE_SYNC_WAIT_S, read in __init__; 0 spins between idle syncs.
+    _idle_sync_wait_s = 0.0
+
     def __init__(self, config: Config, input_address: str, output_address: str):
         # self.dp_group = config.parallel_config.dp_group
         self.dp_rank = config.parallel_config.data_parallel_rank
@@ -1274,6 +1281,10 @@ class DPEngineCoreProc(EngineCore):
         self._shutting_down = False
 
         self._init_prefill_delayer(config, self.dp_group)
+        self._idle_sync_wait_s = float(envs.ATOM_DP_IDLE_SYNC_WAIT_S)
+        # RCCL group for the state vote (ATOM_DP_STATE_SYNC_BACKEND=rccl).
+        if envs.ATOM_DP_STATE_SYNC_BACKEND == "rccl":
+            self._init_state_rccl_group(config)
         # `share_cache` routing reads each rank's own prefill backlog.
         self._report_backlog = config.dp_load_balance == "share_cache"
         self._idle_when_blocked = self._resolve_idle_when_blocked(config)
@@ -1320,16 +1331,73 @@ class DPEngineCoreProc(EngineCore):
         ), f"local_dp_rank={local_dp_rank} outside [0,{local_dp_size})"
 
         self.dp_rank = dp_rank
+        # Before `stateless_init_dp_group` moves it (by this rank's index).
+        self._dp_master_port0 = config.parallel_config.data_parallel_master_port
         self.dp_group = config.parallel_config.stateless_init_dp_group()
         # NOTE: PrefillDelayer attachment lives in __init__ (after
         # super().__init__ creates self.scheduler) — not here. This
         # function runs during super().__init__, before self.scheduler
         # exists.
 
+    def _init_state_rccl_group(self, config: Config) -> None:
+        """An RCCL group of the DP engine cores, on this rank's first GPU.
+
+        Separate from the model runners' groups (its own communicator, its own
+        process), so its collectives never interleave with theirs. The TCP
+        store is only used for the rendezvous."""
+        from atom.config import local_device_index
+
+        pc = config.parallel_config
+        dev = torch.device("cuda", local_device_index(config, config.tp_rank_start))
+        port = int(envs.ATOM_DP_STATE_SYNC_PORT) or self._dp_master_port0 + 50
+        torch.cuda.set_device(dev)
+        t0 = time.monotonic()
+        self._state_group = stateless_init_torch_distributed_process_group(
+            pc.data_parallel_master_ip,
+            port,
+            self.dp_rank,
+            pc.data_parallel_size,
+            backend="nccl",
+            group_name="atom_dp_state_sync",
+        )
+        self._state_buf = torch.zeros(5, dtype=torch.int64, device=dev)
+        # Warm-up: builds the communicator now, on every rank together.
+        torch.distributed.all_reduce(
+            self._state_buf, op=torch.distributed.ReduceOp.MAX, group=self._state_group
+        )
+        torch.cuda.synchronize(dev)
+        t1 = time.monotonic()
+        n = 200
+        for _ in range(n):
+            torch.distributed.all_reduce(
+                self._state_buf,
+                op=torch.distributed.ReduceOp.MAX,
+                group=self._state_group,
+            )
+            self._state_buf.tolist()
+        per = (time.monotonic() - t1) / n * 1e6
+        logger.info(
+            "%s: DP state sync over RCCL: dp_rank=%d device=%s port=%d "
+            "init %.2fs, %.1f us/sync, mem %.1f MiB",
+            self.label,
+            self.dp_rank,
+            dev,
+            port,
+            t1 - t0,
+            per,
+            torch.cuda.memory_reserved(dev) / 2**20,
+        )
+
     def exit(self):
         super().exit()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
+        if state_group := getattr(self, "_state_group", None):
+            self._state_group = None
+            try:
+                stateless_destroy_torch_distributed_process_group(state_group)
+            except Exception as e:  # noqa: BLE001 - exiting anyway
+                logger.warning(f"{self.label}: RCCL state group shutdown: {e}")
 
     def hold_round(self) -> None:
         # A peer reads its utility command only after the state sync it is
@@ -1457,6 +1525,15 @@ class DPEngineCoreProc(EngineCore):
                     self._advance_pool_before_idle()
                     if blocked:
                         time.sleep(BLOCKED_IDLE_SLEEP_S)
+                    elif self._idle_sync_wait_s > 0:
+                        # Pace the idle state sync: back-to-back gloo all_reduces
+                        # (tens of thousands a second across trays) lose a TCP
+                        # segment between DEP8 trays that is never redelivered,
+                        # and the whole group hangs in `_sync_dp_state`. Input or
+                        # KV output wakes the wait early.
+                        self._wake_event.clear()
+                        if self.input_queue.empty() and self.utility_queue.empty():
+                            self._wake_event.wait(self._idle_sync_wait_s)
                     continue
 
                 self.scheduler.engine_stats.note_busy(now)
@@ -1558,9 +1635,20 @@ class DPEngineCoreProc(EngineCore):
                 dtype=torch.int64,
                 device="cpu",
             )
-            torch.distributed.all_reduce(
-                state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
-            )
+            if self._state_group is not None:
+                # ATOM_DP_STATE_SYNC_BACKEND=rccl: over the GPU fabric.
+                buf = self._state_buf
+                buf.copy_(state_tensor)
+                torch.distributed.all_reduce(
+                    buf, op=torch.distributed.ReduceOp.MAX, group=self._state_group
+                )
+                state_tensor = buf
+            else:
+                torch.distributed.all_reduce(
+                    state_tensor,
+                    op=torch.distributed.ReduceOp.MAX,
+                    group=self.dp_group,
+                )
             # One decode for the five flags.
             unfinished, shutdown, held, hidden, decoding = state_tensor.tolist()
             self._dp_group_hidden_work = hidden == 1

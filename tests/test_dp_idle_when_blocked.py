@@ -13,6 +13,7 @@ dummy forward and KV drain are recorded instead of run.
 """
 
 import itertools
+import queue
 import time
 from types import SimpleNamespace
 
@@ -410,6 +411,48 @@ def test_deferred_frees_alone(make, monkeypatch, enabled):
         assert events == ["drain"] * 5 + ["exit"]  # polled, no forward
     else:
         assert events == ["dummy"] * 5 + ["exit"]  # a DP dummy per pass
+
+
+class _WaitLog:
+    """Stands in for the engine's `_wake_event`: records each idle wait."""
+
+    def __init__(self):
+        self.waits = []
+
+    def clear(self):
+        pass
+
+    def set(self):
+        pass
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+        return False
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_idle_sync_wait_paces_an_idle_group(make, monkeypatch, queued):
+    # ATOM_DP_IDLE_SYNC_WAIT_S: a pass with no work on any rank waits on the
+    # wake event before the next state sync, unless input is already queued.
+    s, _ = make(conn=False)
+    loop = Loop(s, enabled=False, shutdown_at=4)
+    p = loop.proc
+    p._idle_sync_wait_s = 0.25
+    p._wake_event = log = _WaitLog()
+    p.input_queue, p.utility_queue = queue.Queue(), queue.Queue()
+    if queued:
+        p.input_queue.put(object())
+    assert loop.run(monkeypatch) == ["exit"]  # idle passes run nothing
+    if queued:
+        assert log.waits == []
+    else:
+        assert log.waits and set(log.waits) == {0.25}
+
+
+def test_idle_sync_wait_defaults_off_on_a_bare_proc():
+    # A proc built without __init__ spins between idle syncs, as before.
+    assert DPEngineCoreProc._idle_sync_wait_s == 0.0
+    assert DPEngineCoreProc._state_group is None
 
 
 def test_idle_pass_completes_the_last_batchs_page_checkpoints(make, monkeypatch):

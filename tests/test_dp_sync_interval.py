@@ -101,6 +101,9 @@ def _run(
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,
             _generation_paused=False,
+            # DPEngineCoreProc class defaults: gloo state vote, no idle wait.
+            _state_group=None,
+            _idle_sync_wait_s=0.0,
             label=f"rank-{rank}",
             dp_group=group,
             utility_queue=None,
