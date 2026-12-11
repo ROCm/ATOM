@@ -12,7 +12,7 @@ reads.
 import torch
 import triton
 import triton.language as tl
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.model_ops.v4_kernels.paged_2src import (
     _BLOCK_H,
@@ -190,7 +190,7 @@ def _mxfp8_2src_kernel(
 
 def warm_up_hip(device):
     """Build the gfx942 HIP kernel for `device` now, before any graph capture."""
-    if envs.ATOM_DSV41_FP8_KV_HIP and get_gfx() == "gfx942":
+    if envs.ATOM_DSV41_FP8_KV_HIP and get_gfx_runtime() == "gfx942":
         _hip.warm_up(device)
 
 
@@ -211,7 +211,7 @@ def hip_applies(
         envs.ATOM_DSV41_FP8_KV_HIP
         and query.shape[0] >= _HIP_MIN_TOKENS
         and all(t.dtype == torch.int32 and t.is_contiguous() for t in lists)
-        and get_gfx() == "gfx942"
+        and get_gfx_runtime() == "gfx942"
         and _hip.applies(
             query,
             tuple(plane.view(torch.uint8) for plane in pool),
