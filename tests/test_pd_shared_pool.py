@@ -462,6 +462,41 @@ class TestDecodeEngine:
         assert prefill.can_allocate(nxt) == 6
         assert prefill.kv.umbp.blocks_fetched == 6
 
+    def test_admission_asks_again_once_the_last_ask_is_old(
+        self, decode, engine, received, seq_factory
+    ):
+        seq = received(TOKENS)
+        decode.add(seq)
+        decode.schedule()
+        decode._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_recving={seq.id})
+        )
+        decode.schedule()
+        settle(decode.block_manager.kv.umbp)
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        nxt = seq_factory(TOKENS + [100, 101], block_size=BLOCK)
+        assert prefill.shared_prefix_pending(nxt)
+        land(prefill, nxt)
+        asked = []
+        count_fetches(prefill, asked)
+
+        # ATOM_POOL_COPY_REASK_S unset: asked once, however long ago.
+        prefill._shared_prefix_asked_at[nxt] -= 100
+        assert not prefill.rearm_shared_prefix(nxt)
+        # Set: not for a request asked more recently than that ...
+        prefill._shared_prefix_reask_s = 1000.0
+        assert not prefill.rearm_shared_prefix(nxt)
+        assert not prefill.shared_prefix_pending(nxt) and asked == []
+        # ... and once it has waited that long, admission's ask goes through
+        # again: the copy landed is still here, so nothing is left to copy.
+        prefill._shared_prefix_reask_s = 50.0
+        assert prefill.rearm_shared_prefix(nxt)
+        assert prefill.shared_prefix_reasks == 1
+        assert not prefill.shared_prefix_pending(nxt)
+        assert prefill.can_allocate(nxt) == 6
+        # Re-armed once an ask: the second call finds a fresh ask.
+        assert not prefill.rearm_shared_prefix(nxt)
+
     def test_preempted_after_its_receive_it_prefills_from_the_pool(
         self, decode, received
     ):
