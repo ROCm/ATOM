@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``weights.SparseMoeLayer``'s shared-expert gate: the shared expert fused into the
 MXFP4 routed tables (129 experts, ``num_fused_shared_experts == 1``: an MXFP4 shared
 expert, or ``ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4``) and an MXFP8 shared MLP of its own
@@ -11,8 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack()
 from aiter import QuantType, dtypes
 
 from atom.models.minimax_m3.mono import weights

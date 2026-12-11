@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`per_1x32` fused RMSNorm+quant carrying E4M3 values, not packed E2M1.
 
 DeepSeek-V4.1's `native_quant_config` is `per_1x32` with an FP8 value dtype, a
@@ -18,8 +20,9 @@ rest.
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 
 from aiter import QuantType
 

@@ -10,7 +10,7 @@ an index layer's normed row (NB) and query-done flags, and the flags the
 layer kernel hands over by (X8F among them). Each is only put and polled
 (``Mailbox``), never read or written as plain words, so its copies are the
 mailbox's alone (MID is plain words only off ``RouteShape.down_y``: DP
-attention or expert parallel, which ``V41MonoDecodeRunner._numa`` builds
+attention or expert parallel, which ``StepPlan.numa`` builds
 single).
 
 The kernels sharing a scratch (K1 then K2, or the layer kernel) take one table

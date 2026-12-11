@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K2 on Kimi-K3's full-attention (MLA) layers.
 
 K2 is ``o_proj`` plus everything after it, none of which is KDA's. A
@@ -13,9 +14,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import, require_gpu_stack
 
 from atom.models.kimi_k3.mono.config import Dims, layer_block
 from atom.mono.runtime.consensus import MonoUnsupported
+
+# The K3 mono runner imports FlyDSL and AITER's kernels, which import only
+# where the GPU stack runs.
+_RUNNER_NEEDS = "importing the K3 mono runner"
 
 LAYERS = 93  # Kimi-K3
 # the full-attention layers (config.json linear_attn_config.kda_layers is 1-based
@@ -35,8 +41,7 @@ def test_no_full_attention_layer_closes_a_block():
 
 
 def test_k2_tags_stay_clear_of_k1_s():
-    pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-    pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
+    require_gpu_stack("flydsl", "aiter", reason=_RUNNER_NEEDS)
     from atom.models.kimi_k3.mono.runner import K2_TAG0
 
     k1_tags = {i + 1 for i in range(LAYERS)}  # ``Mailbox``: tag = layer + 1
@@ -105,8 +110,10 @@ def test_the_block_check_runs_before_bind_moe_allocates(stub_binds, monkeypatch)
     monkeypatch.setattr(
         stub_binds,
         "bind_moe",
-        lambda layer, lid, dims, rank: seen.append(lid)
-        or SimpleNamespace(layer_id=lid, write_idx=layer_block(lid)[1]),
+        lambda layer, lid, dims, rank: (
+            seen.append(lid)
+            or SimpleNamespace(layer_id=lid, write_idx=layer_block(lid)[1])
+        ),
     )
     stub_binds.bind_model(_model(13, full=(3, 12)), None, 0)
     assert 12 not in seen and 3 in seen
@@ -119,7 +126,7 @@ def test_a_failing_bind_moe_on_a_full_attention_layer_falls_back_alone(
 
     def flaky(layer, lid, dims, rank):
         if lid == 3:
-            raise MonoUnsupported("o_proj is quantized")
+            raise MonoUnsupported("o_proj must use per-token FP8")
         return real(layer, lid, dims, rank)
 
     monkeypatch.setattr(stub_binds, "bind_moe", flaky)
@@ -139,8 +146,7 @@ def test_no_kda_layer_still_refuses(stub_binds):
 # ------------------------------------------------------------------- runner
 @pytest.fixture
 def runner_module():
-    pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-    pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
+    require_gpu_stack("flydsl", "aiter", reason=_RUNNER_NEEDS)
     from atom.models.kimi_k3.mono import runner
 
     return runner
@@ -173,8 +179,9 @@ def _ffn_only_runner(runner_module, calls, core):
     runner.inner = SimpleNamespace(layers={3: _k2_layer(calls, core)})
     runner._k1 = runner._fallback = lambda *a, **k: pytest.fail("not this layer's path")
 
-    def k2(build, plan, core_in, prefix, blocks):
-        calls["k2"] = (build, plan, core_in, prefix, blocks)
+    def k2(launchers, step, plan, core_in, prefix, blocks, post=None):
+        assert post is None, "no MLA post fold on this layer"
+        calls["k2"] = (launchers, plan, core_in, prefix, blocks)
         return "k2 out"
 
     runner._k2 = k2
@@ -189,7 +196,7 @@ def _step(runner_module, core):
     plan = LayerPlan(3, None, object())
     prefix, blocks = torch.ones(ROWS, HIDDEN), torch.zeros(ROWS, 4, HIDDEN)
     add, add2 = torch.full((ROWS, HIDDEN), 2.0), None
-    args = ("build", plan, "positions", prefix, blocks, add, add2, None)
+    args = ("launchers", (ROWS, 1), plan, "positions", prefix, blocks, add, add2, None)
     return runner, calls, args
 
 
@@ -198,14 +205,14 @@ def test_a_full_attention_layer_runs_its_attention_then_k2(runner_module):
     runner, calls, args = _step(runner_module, core)
     out = runner._layer(*args)
 
-    _, plan, _, prefix, blocks, add, add2, _ = args
+    _, _, plan, _, prefix, blocks, add, add2, _ = args
     seam_prefix, seam_blocks, seam_add, seam_add2 = calls["seam"]
-    before, _ = layer_block(3)
     assert seam_prefix is prefix and seam_add is add and seam_add2 is add2
-    assert seam_blocks.shape == (ROWS, before, HIDDEN)
+    # The whole fixed-size bank: the seam reads the layer's `before` slots itself.
+    assert seam_blocks is blocks
     assert calls["attn"] == ("positions", "normed")
     # K2 gets the seam's prefix (it updates it in place), not the one it was handed
-    assert calls["k2"][0] == "build" and calls["k2"][1] is plan
+    assert calls["k2"][0] == "launchers" and calls["k2"][1] is plan
     assert calls["k2"][2] is core
     assert calls["k2"][3] is calls["new_prefix"]
     assert calls["k2"][4] is blocks
@@ -247,7 +254,9 @@ def _plan(layer_id, *, kda, moe):
 
 def _stub_moe(blocks=1):
     seam = SimpleNamespace(eps=1e-6, out_eps=1e-6)
-    return SimpleNamespace(blocks=blocks, write_idx=-1, seam=seam, ln_eps=1e-6)
+    return SimpleNamespace(
+        blocks=blocks, write_idx=-1, seam=seam, ln_eps=1e-6, w_o_s=None
+    )
 
 
 def _stub_kda(blocks=1):
@@ -258,6 +267,7 @@ def _stub_kda(blocks=1):
         seam=seam,
         onorm_eps=1e-6,
         lower_bound=-5.0,
+        w_in_s=None,
     )
 
 
@@ -265,35 +275,44 @@ def _stub_kda(blocks=1):
 def test_k2_builds_cover_full_attention_layers_and_k1_builds_do_not(
     runner_module, state16
 ):
-    runner = object.__new__(runner_module.K3MonoDecodeRunner)
-    runner.debug = False
-    runner.state_len = 3
-    runner.state16 = state16
-    runner.replay_cap = 0  # no ReplaySSM record buffers
-    runner.plans = [
+    plans = [
         _plan(1, kda=_stub_kda(), moe=_stub_moe()),
         _plan(3, kda=None, moe=_stub_moe()),
         _plan(5, kda=None, moe=None),
     ]
-    assert sorted(runner._k2_keys(8)) == [1, 3]
-    assert sorted(runner._k1_keys(8, 8)) == [1]
-    assert all(k.state16 is state16 for k in runner._k1_keys(8, 8).values())
+    plan = runner_module.K3Plan(
+        k1_layers=runner_module.k1_constants(plans),
+        k2_layers=runner_module.k2_constants(plans),
+        state_len=3,
+        state16=state16,
+        replay_cap=0,  # no ReplaySSM record buffers
+        replay_window=0,
+        diag=False,
+    )
+    assert sorted(plan.k2_keys(8)) == [1, 3]
+    assert sorted(plan.k1_keys(8, 8)) == [1]
+    assert all(k.state16 is state16 for k in plan.k1_keys(8, 8).values())
     # same blocks, same eps: the full-attention layer reuses the KDA layer's build
-    keys = runner._k2_keys(8)
+    keys = plan.k2_keys(8)
     assert keys[1] == keys[3]
+    # one K1 and one K2 build name the step, no indexer
+    assert len(plan.kernels((8, 8))) == 2
 
 
 # ----------------------------------------------------------- forward_pre_o
 def test_forward_pre_o_is_forward_without_o_proj():
-    try:
-        from atom.models.kimi_k3.model import KimiFullAttention
-    except ImportError as error:  # the model module imports the GPU stack
-        pytest.skip(f"atom.models.kimi_k3.model needs the GPU stack: {error}")
+    # The model module imports the GPU stack.
+    model = gpu_stack_import("atom.models.kimi_k3.model")
+    KimiFullAttention = model.KimiFullAttention
 
     core = torch.ones(2, 4)
-    fake = SimpleNamespace(_gated_core=lambda positions, hidden: (core, None))
-    assert KimiFullAttention.forward_pre_o(fake, None, None) is core
+    fused = []
 
-    quantized = SimpleNamespace(_gated_core=lambda positions, hidden: (core, core))
-    with pytest.raises(AssertionError, match="quantized"):
-        KimiFullAttention.forward_pre_o(quantized, None, None)
+    def gated_core(positions, hidden, fuse_o_quant=True):
+        fused.append(fuse_o_quant)
+        return core, None
+
+    fake = SimpleNamespace(_gated_core=gated_core)
+    assert KimiFullAttention.forward_pre_o(fake, None, None) is core
+    # K2 takes the bf16 core, FP8 o_proj or not: never the gate's fused o_proj quant
+    assert fused == [False]

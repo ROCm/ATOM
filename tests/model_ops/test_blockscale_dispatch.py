@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Availability is resolved at import; execution errors must remain visible."""
 
 import importlib.util
@@ -6,8 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-aiter = pytest.importorskip("aiter", reason="the dispatch under test is AITER's")
+aiter = require_gpu_stack("aiter", reason="the dispatch under test is AITER's")
 
 from atom.model_ops import blockscale
 

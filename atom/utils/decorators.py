@@ -476,6 +476,10 @@ def _support_torch_compile(
     cls.__bases__ = cls.__bases__ + (TorchCompileWrapperWithCustomDispatcher,)
 
     old_init = cls.__init__
+    # A model's step its compiled code does not serve runs the eager forward:
+    # ``runs_eager(self, *args, **kwargs) -> bool``, asked once per call, only by a
+    # model that defines it (MiniMax-M3: a captured decode step of its QKV chain).
+    runs_eager = getattr(cls, "runs_eager", None)
 
     def __init__(self, atom_config: Config, **kwargs):
         old_init(self, atom_config=atom_config, **kwargs)
@@ -502,7 +506,11 @@ def _support_torch_compile(
         # torch.compiler.is_compiling() means we are inside the compilation
         # e.g. TPU has the compilation logic in model runner, so we don't
         # need to compile the model inside.
-        if self.do_not_compile or torch.compiler.is_compiling():
+        if (
+            self.do_not_compile
+            or torch.compiler.is_compiling()
+            or (runs_eager is not None and runs_eager(self, *args, **kwargs))
+        ):
             return self.forward(*args, **kwargs)
 
         # print("self.compiled_codes", self.compiled_codes)

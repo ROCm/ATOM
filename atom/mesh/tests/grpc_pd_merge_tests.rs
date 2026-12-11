@@ -58,8 +58,8 @@ fn ip(n: u32) -> InputLogprobs {
 }
 
 #[tokio::test]
-async fn pd_merge_t1_skip_prefill_when_no_input_logprobs() {
-    // I2: when need_input_logprobs == false, prefill is never polled.
+async fn pd_merge_t1_prefill_drained_beside_decode_when_no_input_logprobs() {
+    // When need_input_logprobs == false, prefill is drained to its Complete beside decode.
     let (prefill, prefill_polls) = scripted_stream_with_poll_counter(vec![
         ScriptedItem::Ok(partial(1)),
         ScriptedItem::Ok(complete_with_input_logprobs(None)),
@@ -79,8 +79,8 @@ async fn pd_merge_t1_skip_prefill_when_no_input_logprobs() {
     assert_eq!(yielded.len(), 4, "3 Partial + 1 Complete from decode only");
     assert_eq!(
         prefill_polls.load(Ordering::SeqCst),
-        0,
-        "prefill must NOT be polled when need_input_logprobs=false"
+        2,
+        "prefill is drained to its Complete, and no further"
     );
 }
 

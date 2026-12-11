@@ -155,8 +155,7 @@ impl WorkerManager {
                 let api_key = worker.api_key().clone();
                 let worker_type = match worker.worker_type() {
                     WorkerType::Regular => None,
-                    WorkerType::Prefill { .. } => Some("prefill".to_string()),
-                    WorkerType::Decode => Some("decode".to_string()),
+                    worker_type => Some(worker_type.as_str().to_string()),
                 };
                 let is_http = matches!(worker.connection_mode(), ConnectionMode::Http);
                 let client = client.clone();

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import importable
 
 from atom.kv_transfer.disaggregation.types import KVTransferRegion
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
@@ -20,7 +22,7 @@ from atom.kv_transfer.offload.hybrid.dsv4.codec import (
 )
 
 _TRITON_MODULE_NAME = "atom.kv_transfer.offload.hybrid.dsv4.triton_page_slot"
-_REAL_TRITON_AVAILABLE = importlib.util.find_spec("triton") is not None
+_REAL_TRITON_AVAILABLE = importable("triton")
 _CPU_CONTRACT_MODULE = None
 
 

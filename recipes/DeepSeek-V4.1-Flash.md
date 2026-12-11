@@ -1,8 +1,14 @@
 # DeepSeek-V4.1-Flash
 
 The native text backbone and the paged ModelRunner/Scheduler lifecycle are
-usable. With `--kv_cache_dtype fp8`, AITER's `mla_sparse_prefill_v41`
-attends over contiguous MXFP8 data and scale planes. With FP4 KV,
+usable. With `--kv_cache_dtype fp8`, eligible layers use AITER's
+`fused_norm_rope_attn_rope_cast` by default over contiguous MXFP8 data and
+scale planes. Its public `is_fused_norm_rope_attn_rope_cast_supported` query
+owns device, shape and RoPE support; ATOM additionally requires MXFP8 Q
+latents, eight-head output groups and a quantized `wo_a`. Other FP8 layers,
+including FP4PTPC and BF16 projection configurations, retain
+`mla_sparse_prefill_v41`. See the [execution details](../docs/deepseek_v41_performance.md#cache-format-and-attention-boundary).
+With FP4 KV,
 `ATOM_DSV41_A8W4_ATTN=auto` (the default) uses native A8W4 on supported
 gfx950 configurations, as selected by AITER's V4.1 capability API. Setting
 `ATOM_DSV41_A8W4_ATTN=off`, or using a query/backend that cannot run A8W4,
@@ -36,7 +42,7 @@ for MI308X, [gfx942 (MI308X)](#gfx942-mi308x).
 | FP8 (default) or FP4 (`--index_cache_dtype fp4`) index plane, paged scorer, whole-forward target graph | Complete; a decode step is the draft's replay plus the target's, and prefill scores in the plane too |
 | DSpark speculation and accepted-prefix state commit | Fixed-width lifecycle supported at level 0; [quality and throughput acceptance remain incomplete](../docs/deepseek_v41_dspark.md#current-limitations) |
 | Candidate-only indexing, Engram residency and fusion | Partial: Engram UVA/overlap and fusions exist. Visibility-sized scratch, candidate-only Reindex and HBM residency remain |
-| Fused decode (mono) for DSpark verify steps of up to 12 rows and their draft backbone | On by default (`ATOM_MONO_ENABLE`) but currently refused: its MoE kernel still runs MXFP4 activations; see [Fused decode](#fused-decode-mono) |
+| Fused decode (mono) for decode and DSpark verify steps and the draft backbone | On by default (`ATOM_MONO_ENABLE`) on the deployments `config.config_refusal` and `config.atom_refusal` admit; see [Fused decode](#fused-decode-mono) |
 | Decoder SWA bounded replay (the decoder on each prompt's last window rows) | On by default (`--no-decoder-swa-bounded-replay`); see [the runtime guide](../docs/deepseek_v41_runtime.md#decoder-swa-bounded-replay) |
 | Encoder SWA bounded replay (no state checkpoints; a hit rebuilds one PAGE) | On by default (`--no-encoder-swa-bounded-replay`); see [the runtime guide](../docs/deepseek_v41_runtime.md#encoder-swa-bounded-replay) |
 | P/D disaggregation (Mooncake) | 1P1D TP2+TP2 validated with DSpark (gsm8k and AgentX c32); MoRI-IO not yet admitted. See [the PD guide](pd_disaggregation_guide.md#deepseek-v41-flash) |
@@ -263,26 +269,34 @@ local-completions`, `num_concurrent=32`):
 
 ## Fused decode (mono)
 
-A DSpark verify step of up to 12 rows (two requests' verifies; it is routed by
-its rows alone) runs as two persistent kernels a layer
+A decode or DSpark verify step (routed by its rows alone, however they split
+into requests) runs as persistent kernels a layer
 (`atom/models/deepseek_v41/mono/`): K1 (mHC seam, attention norm, q / kv
 projections, the indexer query) and K2, which runs K2a (the indexer's scores
 and top-k at any context length, the sparse decode attention, the output
 projections and their all-reduce, the FFN seam) and then K2b (the MoE and its
-all-reduce) in one launch. Each step width has its own kernel build. The
-compressor and Engram stay on the original modules. The DSpark draft's block
-backbone of up to two requests (its three window-only stages, 5 rows each)
-runs on the same kernels, after a prefill as after a decode; its LM head and Markov sampler are unchanged. It is on by
-default; `ATOM_MONO_ENABLE=0` turns it off. The deployment it serves and the
-conditions it checks before taking over are listed under `ATOM_MONO_ENABLE` in
-the [environment variable guide](../docs/environment_variables.md); any other
-deployment, and every other target step (prefill, more rows), keeps the
-original path.
+all-reduce) in one launch; where the layer kernel serves the step, K1 and K2
+of a layer are one launch (`kernels/layer.py`, a compressing layer's
+compressor in it). Each step width has its own kernel builds, every key from
+the deployment's plan (`build_plan.StepPlan`, made once at install). The
+compressor, the Engram gate, the final norm and LM head and the draft's
+context write run in launches of their own where built, else on the original
+modules. The DSpark draft's block backbone (its three window-only stages)
+runs on the same kernels, after a prefill as after a decode, its head and
+Markov sampler in one launch where built. A step runs up to the rows its
+plan's widest step holds (`build_plan.widest_step`); under DP attention with
+`--moe-backend mega` the steps past the mono MoE's widest take MegaMoE for the
+MoE. It is on by default; `ATOM_MONO_ENABLE=0` turns it off. The deployments
+it serves are what `config.config_refusal` (the premises shared with the hi
+monokernels) and `config.atom_refusal` (ATOM's kernels' own) let through,
+each refusal with its reason (see
+`ATOM_MONO_ENABLE` in the [environment variable
+guide](../docs/environment_variables.md)); any other deployment, and every
+other target step (prefill, more rows), keeps the original path.
 
-The routed experts now take MXFP8 activations on interleaved gate/up rows
-(the checkpoint reference's precision; MXFP4 activations cost ~1.4pp of
-GSM8K at TP4). K2b still reads separated rows with MXFP4 activations, so
-mono refuses every layer until K2b follows, and decode runs the original path.
+The routed experts run A8W4 (MXFP4 weights, MXFP8 activations, gate / up
+interleaved: the checkpoint reference's precision), read in place from the
+MoE's own tensors; any other layout is refused when the weights bind.
 
 Against the original path on the same inputs (`ATOM_MONO_CHECK=1` with
 `--enforce-eager`), every target layer's outputs and the indexer's selection
@@ -307,8 +321,9 @@ concurrency 2) the check mode holds as at TP4, and GSM8K 3-shot on the first
 200 questions is 0.940 / 0.945 (mono / original) with acceptance 49.5% /
 49.2%. At TP8 the shared expert's down projection has K = 288, which AITER's
 gfx950 group-32 FP8 GEMM cannot step (it needs a multiple of 64): the loader
-pads the shared expert's pair in place to 320 (`fp8_group32_k_pad_align`,
-`kernels/dims.py`'s `SHARED_PAD`) until ROCm/aiter#7967. On MI355X at TP8 the
+stores the shared expert's pair padded in place to 320 (`fp8_group32_k_pad_align`,
+`kernels/dims.py`'s `SHARED_PAD`) until ROCm/aiter#7967, and the mono decode
+computes the 288 alone. On MI355X at TP8 the
 mono decode runs with it (forced acceptance 3.51: 3.88 ms a decode step, TPOT
 p50 1.52 ms at c1 and c8), and GSM8K on all 1,319 questions at 64 in flight is
 0.9727 / 0.9719 (strict / flexible).

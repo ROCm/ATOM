@@ -23,7 +23,7 @@ heads, as the original does.
             clamp(rn(x inv), +-448); then the head weight rn(rn(w q_scale) x
             weights_scale) -> global ``iq_out`` / ``iqs_out`` / ``iw_out``;
             on the FP4 plane (``stage_iquant_fp4``) ``quantize_fp4``'s group-32
-            E8M0 E2M1 instead, the scales in the row-group scorer's packed
+            E8M0 E2M1 instead, the scales in the mqa_rowgroup scorer's packed
             order and the weight rn(w x weights_scale)
 """
 
@@ -34,7 +34,8 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
 from atom.models.deepseek_v41.mono import index_plan as ip
-from atom.models.deepseek_v41.mono.kernels.red import acc_sum
+from atom.mono.device.gemv import acc_sum
+from atom.mono.device.lane_max import lane_amax, lane_max
 from atom.mono.device.mx import FP8_MAX, clamp_fp8
 from atom.mono.device.ops import (
     CM_NT,
@@ -42,14 +43,13 @@ from atom.mono.device.ops import (
     bf16_round,
     bf_hi,
     bf_lo,
-    butterfly,
     fp8_pack4,
     lane_gather,
     ld_i32,
+    pin_v,
     row_shr,
     rsrc,
     traced,
-    wave_umax_dpp,
 )
 from atom.mono.device.sync import Quad
 from atom.mono.plan.execution import THREADS, WAVES
@@ -201,11 +201,7 @@ def stage_iquant(c, task):
     if wave == 0:
         got = poll_query(c, t, h, lane)
         x0, x1 = bf2_f32(got[0][0])
-        amax = butterfly(
-            fx.max(fx.max(abs(x0), abs(x1)), fx.Float32(AMAX_SEED)),
-            (1, 2, 4, 8, 16, 32),
-            fx.max,
-        )
+        amax = lane_amax(fx.max(fx.max(abs(x0), abs(x1)), fx.Float32(AMAX_SEED)))
         scale = amax * fx.Float32(1.0 / FP8_MAX)
         inv = fx.Float32(1.0) / scale
         q = fp8_pack4(
@@ -235,8 +231,8 @@ def step_queried(c):
     # lane whatever S is (S unrolled loads held at once spill K1 at large S),
     # and a uniform branch on an SGPR, not a VGPR live through K1
     assert c["S"] <= 64, c["S"]
-    row = fx.min(c["lane"], fx.Int32(c["S"] - 1))
-    return ip.scored(wave_umax_dpp(ld_i32(c["args"]["ibound"], row)))
+    row = pin_v(fx.min(c["lane"], fx.Int32(c["S"] - 1)))
+    return ip.scored(fx.Int32(lane_max(fx.Uint32(ld_i32(c["args"]["ibound"], row)))))
 
 
 @traced
@@ -313,7 +309,7 @@ def iq_group_fp4(c, group, t0, n, rope, iw, red, red_task):
         cs, sn = rope
         x0 = bf16_round(live.select(v0 * cs - v1 * sn, v0))
         x1 = bf16_round(live.select(v0 * sn + v1 * cs, v1))
-        amax = butterfly(fx.max(abs(x0), abs(x1)), (1, 2, 4, 8), fx.max)
+        amax = lane_amax(fx.max(abs(x0), abs(x1)), 16)
         bits = (fx.max(amax, fx.Float32(FP4_MIN_AMAX)) * fx.Float32(1.0 / 6.0)).bitcast(
             fx.Int32
         )
@@ -341,7 +337,7 @@ def iq_group_fp4(c, group, t0, n, rope, iw, red, red_task):
             c["put"](c["iqdone"], row * IQ_GROUPS + g, 1)
 
 
-# the FP4 query's E8M0 scales a token, as the row-group scorer packs them:
+# the FP4 query's E8M0 scales a token, as the mqa_rowgroup scorer packs them:
 # [32-dim chunk][head % 16][head // 16, the M tiles padded to a dword]
 QS_M_TILES = -(-(ip.HEADS // 16) // 4) * 4
 QS_BYTES = ip.DIM // 32 * 16 * QS_M_TILES
@@ -377,7 +373,7 @@ def stage_iquant_fp4(c, task, live):
     if live:
         got = poll_query(c, t, h, lane)
         x0, x1 = bf2_f32(got[0][0])
-        amax = butterfly(fx.max(abs(x0), abs(x1)), (1, 2, 4, 8), fx.max)
+        amax = lane_amax(fx.max(abs(x0), abs(x1)), 16)
         bits = (fx.max(amax, fx.Float32(FP4_MIN_AMAX)) * fx.Float32(1.0 / 6.0)).bitcast(
             fx.Int32
         )

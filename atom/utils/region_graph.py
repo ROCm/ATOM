@@ -37,6 +37,7 @@ import threading
 import warnings
 import weakref
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any, ClassVar
 
 import torch
@@ -53,6 +54,8 @@ __all__ = [
     "graph_pool",
     "join_stream",
     "prefill_token_graph_capture",
+    "release_eager_cache",
+    "retain_eager_cache",
     "token_graph",
 ]
 
@@ -313,10 +316,13 @@ def prefill_token_graph_capture() -> bool:
 
 def forks(stream: torch.cuda.Stream | None) -> bool:
     """Whether a region declared on ``stream`` runs beside the main stream
-    in this forward -- recorded, or inside a whole-forward capture."""
+    in this forward -- recorded, or inside a whole-forward capture that may
+    branch (`side_stream`'s gate). A recorded region's fork stays under
+    `graph_records_single_stream`: the region runs eagerly between segments,
+    so its fork is no branch of a graph."""
     if stream is None:
         return False
-    return _recorder() is not None or forward_context.get_forward_context().in_hipgraph
+    return _recorder() is not None or forward_context.graph_may_fork()
 
 
 def join_stream(*streams: torch.cuda.Stream | None) -> None:
@@ -334,6 +340,48 @@ def join_stream(*streams: torch.cuda.Stream | None) -> None:
         main.wait_stream(stream)
 
 
+@contextmanager
+def retain_eager_cache(enabled: bool):
+    """Keep primed eager allocations across target and draft request captures.
+
+    Scoped to this thread's startup or rollout recapture; other recordings keep PyTorch's
+    usual cache-clearing behavior. No allocator functions are replaced.
+    """
+    previous = getattr(_local, "retain_eager_cache", False)
+    _local.retain_eager_cache = enabled
+    try:
+        yield
+    finally:
+        _local.retain_eager_cache = previous
+
+
+@contextmanager
+def _capture_whole(graph, pool):
+    if getattr(_local, "retain_eager_cache", False):
+        # torch.cuda.graph.__enter__ empties the eager cache. Capture directly
+        # on the caller's current stream, as _Recorder.begin does, to keep it.
+        torch.cuda.synchronize()
+        graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+        try:
+            yield
+        finally:
+            graph.capture_end()
+    else:
+        with torch.cuda.graph(
+            graph,
+            pool,
+            stream=torch.cuda.current_stream(),
+            capture_error_mode="thread_local",
+        ):
+            yield
+
+
+def release_eager_cache() -> None:
+    """Release free eager blocks unless the current capture retains them."""
+    if not getattr(_local, "retain_eager_cache", False):
+        torch.cuda.empty_cache()
+
+
 def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:
     """`_record_segments` with no break: every region is recorded inline, as a
     whole-forward capture records it."""
@@ -343,12 +391,7 @@ def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, 
     # thread_local, as `_Recorder.begin` captures: "global" invalidates a
     # capture when any thread makes an unsafe HIP call, and the NCCL watchdog
     # polls `hipEventQuery` every ~100 ms.
-    with torch.cuda.graph(
-        graph,
-        pool,
-        stream=torch.cuda.current_stream(),
-        capture_error_mode="thread_local",
-    ):
+    with _capture_whole(graph, pool):
         output = fn(*args, **kwargs)
     weak = output if output is None else weak_ref_tensors(output)
     return _Segments([_SegmentReplay(graph)], weak), output

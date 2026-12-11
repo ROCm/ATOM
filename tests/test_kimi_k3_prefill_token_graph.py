@@ -147,7 +147,7 @@ def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
         config=SimpleNamespace(max_num_batched_tokens=8),
         forward_vars={"positions": SimpleNamespace(gpu=positions)},
     )
-    build = kimi._KimiMLAGDNCommon.build_for_token_graph_capture
+    build = kimi.KimiAiterMLAGDNMetadataBuilder.build_for_token_graph_capture
     builder = SimpleNamespace(model_runner=runner)
 
     attn_metadata, context = build(builder, 8)
@@ -160,7 +160,8 @@ def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
     assert torch.count_nonzero(positions[:8]) == 0
     assert bool((positions[8:] == 7).all())
     for tokens in (0, 9):
-        with pytest.raises(ValueError, match="exceeds max_num_batched_tokens"):
+        message = f"bucket {tokens} is outside \\(0, max_num_batched_tokens=8]"
+        with pytest.raises(ValueError, match=message):
             build(builder, tokens)
 
 
@@ -417,6 +418,8 @@ def _dense_impl(prefix_k, prefix_v):
         rope_is_zero_pad=False,
         use_flydsl_fp8_prefill_attn=False,
         _flydsl_fp8_mha_ok=None,
+        kv_format=None,
+        _prefill_k_cat_arch=False,
         split_prefill_recording=True,
         _gather_cached_kv_b_proj=gather,
     )

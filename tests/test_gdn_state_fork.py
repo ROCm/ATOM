@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """A state fork reaching a decode forward, on both the plain and spec paths.
 
@@ -17,12 +18,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import gpu_stack_import
 
-pytest.importorskip(
-    "atom.model_ops.attentions.gdn_attn",
-    reason="requires AITER to import the attention backends",
-    exc_type=ImportError,
-)
+# requires AITER, and a GPU for it, to import the attention backends
+gpu_stack_import("atom.model_ops.attentions.gdn_attn")
 
 import torch
 

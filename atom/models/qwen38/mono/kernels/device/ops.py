@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Adapted from ATOM atom/mono/device/ops.py (MIT, Copyright (C) 2026 Advanced
 # Micro Devices, Inc.), itself ported from the FlyDSL GLM-5 layer kernel.
-"""L0 device primitives for gfx950 monokernels: buffer resources, global loads / stores, opaque copies,
+"""L0 device primitives for gfx950 monokernels: buffer resources, global loads / stores,
 torch-order reductions, f64 math and MFMA, the kernel symbol.
 
 The register-only primitives (lane shuffles and reductions, hardware math, bf16 / fp8 packing, the bf16 MFMA, the
@@ -29,6 +30,10 @@ from flydsl.expr import rocdl
 from flydsl.expr.typing import T, as_ir_value
 
 from atom.models.qwen38.mono.kernels.device import buffer_ops as bo
+from atom.mono.device.lane_max import (  # noqa: F401 - re-exported: the blocks import them from here
+    lane_amax,
+    lane_max,
+)
 from atom.mono.device.ops import (  # noqa: F401 - re-exported: the blocks import them from here
     CM_DEV,
     CM_NT,
@@ -40,7 +45,6 @@ from atom.mono.device.ops import (  # noqa: F401 - re-exported: the blocks impor
     bf_lo,
     butterfly,
     fp8_pack4,
-    fresh,
     global_load,
     hw_exp2,
     hw_rsq,
@@ -48,11 +52,13 @@ from atom.mono.device.ops import (  # noqa: F401 - re-exported: the blocks impor
     memrealtime,
     mfma_bf16,
     permlane_swap,
+    pin_s,
+    pin_s64,
+    pin_v,
     readlane,
     spin_pause,
     traced,
     uniform,
-    wave_max,
     wave_sum,
     xred,
     xshfl,
@@ -89,24 +95,6 @@ def global_store(addr, value):
         (t.element_type if isinstance(t, ir.VectorType) else t).width // 8
     )
     llvm.StoreOp(v, ptr.result, alignment=nbytes)
-
-
-# ------------------------------------------------------------------ opaque copies
-
-
-def fresh_s(v):
-    """A copy of the uniform Int32 ``v`` that LLVM cannot merge with another copy."""
-    asm = llvm.InlineAsmOp(
-        T.i32, [fx.Int32(v).ir_value()], "; fresh $0", "=s,0", has_side_effects=True
-    )
-    return fx.Int32(asm.result)
-
-
-def fresh_s64(v):
-    asm = llvm.InlineAsmOp(
-        T.i64, [fx.Int64(v).ir_value()], "; fresh $0", "=s,0", has_side_effects=True
-    )
-    return fx.Int64(asm.result)
 
 
 # ------------------------------------------------------------------ rsqrt as torch rounds it
@@ -235,7 +223,12 @@ def torch_tree(vals):
 
 
 def _no_neg():
-    return ir.Attribute.parse("#rocdl<mfma_neg_modifier none>")
+    # FlyDSL 0.5.5's LLVM spells the enum attribute ``#rocdl.mfma_neg_modifier<none>``; earlier
+    # FlyDSL releases parse only ``#rocdl<mfma_neg_modifier none>``.
+    try:
+        return ir.Attribute.parse("#rocdl.mfma_neg_modifier<none>")
+    except ir.MLIRError:
+        return ir.Attribute.parse("#rocdl<mfma_neg_modifier none>")
 
 
 def mfma_f64_16x16x4(a, b, c):

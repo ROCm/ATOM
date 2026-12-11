@@ -173,6 +173,11 @@ on:
           - atomesh-cicd
           - atomesh-cicd-mi350
           - atomesh-cicd-mi355-crusoe
+      atomesh_held_nodes:
+        description: 'TW only. Comma-separated nodes the team already holds with hold jobs, e.g. pit2-p03-g42,pit2-p03-g53. When set, cells do not submit a scheduler job (the QOS node limit is used up by the hold jobs): each cell takes its first nodes from this list in order, prefill side first, leases them from the GPU pool and starts over ssh. It kills nothing on the nodes. Empty = submit with sbatch'
+        required: false
+        default: ''
+        type: string
       atomesh_single_node:
         description: 'Single-node P/D placement; auto lets Slurm select an idle node, an explicit node pins the job'
         required: false
@@ -272,6 +277,18 @@ jobs:
       reason: ${{ steps.gate.outputs.reason }}
       decidable: ${{ steps.gate.outputs.decidable }}
     steps:
+      - name: Authorize manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
+            --jq '.user.permissions.admin or .user.permissions.maintain')"
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
+            exit 1
+          fi
       - name: Checkout ATOM repo
         uses: actions/checkout@v6
 
@@ -414,6 +431,9 @@ jobs:
           RUN_ALL_MODELS: ${{ github.event_name == 'workflow_dispatch' && inputs.run_all_models || github.event_name != 'workflow_dispatch' }}
           MODEL_NAMES: ${{ github.event_name == 'workflow_dispatch' && inputs.model_names || '' }}
           CASE_NAMES: ${{ github.event_name == 'workflow_dispatch' && inputs.case_names || '' }}
+          # Only here: the config tests above expand every suite and must not
+          # be handed one dispatch's node list.
+          ATOMESH_HELD_NODES: ${{ github.event_name == 'workflow_dispatch' && inputs.atomesh_held_nodes || '' }}
           EVENT_SCHEDULE: ${{ github.event_name == 'schedule' && github.event.schedule || '' }}
           ATOMESH_IMAGE: ${{ steps.image.outputs.image }}
           ATOMESH_BENCHMARK_CONCURRENCY: ${{ github.event_name == 'workflow_dispatch' && inputs.benchmark_concurrency || '' }}
@@ -541,8 +561,10 @@ jobs:
     name: Mooncake RDMA smoke test
     needs: [ci-gate, load-config]
     # Defense-in-depth: the current smoke path is workflow_dispatch-only.
+    # It submits with sbatch, so it is skipped when the cells run on held nodes
+    # (atomesh_held_nodes): there the QOS has no node left for it.
     # Keep forked PRs off ATOMesh self-hosted runners if that changes later.
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && github.event_name == 'workflow_dispatch' && inputs.suite == 'smoke' }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && github.event_name == 'workflow_dispatch' && inputs.suite == 'smoke' && inputs.atomesh_held_nodes == '' }}
     runs-on: ${{ inputs.atomesh_slurm_submit_runner }}
     timeout-minutes: 75
     env:
@@ -1560,6 +1582,7 @@ jobs:
       atom_source: ${{ github.event_name == 'workflow_dispatch' && inputs.atom_source || 'mounted' }}
       model_root: ${{ needs.load-config.outputs.model_root }}
       dashboard_hardware: ${{ needs.load-config.outputs.dashboard_hardware }}
+      submit_mode: ${{ github.event_name == 'workflow_dispatch' && inputs.atomesh_held_nodes != '' && 'held' || 'sbatch' }}
 
   summarize-results:
     name: Summarize ATOMesh benchmark results
