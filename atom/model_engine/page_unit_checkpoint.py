@@ -1132,6 +1132,10 @@ class PageUnitCheckpointStore:
         turns need. `demote` reaches the same image only once its successor is
         restored, which a turn that never resumes never does.
 
+        An anchor a waiting request claims (`BlockPool.retention`,
+        `ATOM_SCHED_RETAIN_WAITING_PREFIX`) is kept, unless that request's
+        chain also reaches the image that landed: it resumes from that one.
+
         One with an offload store dispatched (`_offload_pins`) is not touched at
         all: it stays READY and indexed until that store settles, and only then
         is it superseded (`_retry_superseded`), so no store ever runs against a
@@ -1140,11 +1144,17 @@ class PageUnitCheckpointStore:
         """
         hit = False
         offloading = {pin.checkpoint_id for pin in self._offload_pins.values()}
+        # Ranks are per waiting request (`set_waiting_retention`), so an
+        # anchor's best claimant reaches the image that just landed exactly
+        # when both carry the same rank; a lower one resumes from the anchor.
+        claimed = self.pool.retention
+        reach = claimed.get(self.records[keep].prefix_hash, float("inf"))
         for prefix_hash, checkpoint_id in list(self.hash_to_checkpoint.items()):
             if (
                 checkpoint_id == keep
                 or prefix_hash not in hashes
                 or checkpoint_id not in self._anchors
+                or claimed.get(prefix_hash, reach) < reach
             ):
                 continue
             record = self.records[checkpoint_id]
@@ -1370,6 +1380,8 @@ class PagedStateCheckpointCoordinator:
             self._scratch_queued.append((h, slot, seq, anchor))
             if seq is not None:
                 self._stored_by.setdefault(id(seq), []).append(h)
+            if anchor:
+                seq.checkpoint_anchor_hash = h
 
     def cancel_midstep(self, reservations: list[tuple]) -> None:
         """Hand back scratch slots whose forward never ran."""
@@ -1387,7 +1399,12 @@ class PagedStateCheckpointCoordinator:
         if h not in chain:
             return
         cut = chain.index(h)
-        own = self.anchor_of(seq) if self.anchor_of is not None else -1
+        # The hash its anchor store was queued under: a midstep anchor is filed
+        # where the forward's grid snapped it, which `anchor_of` (the unsnapped
+        # `checkpoint_end_pos`) does not name.
+        own = getattr(seq, "checkpoint_anchor_hash", -1)
+        if own < 0 and self.anchor_of is not None:
+            own = self.anchor_of(seq)
         if own in chain:  # a rung past its own anchor must not release that anchor
             cut = min(cut, chain.index(own))
         self.store.note_supersedes(h, frozenset(chain[:cut]), anchor)
@@ -1594,9 +1611,10 @@ class PagedStateCheckpointCoordinator:
             if op is None:
                 self.checkpoints_dropped += 1
                 continue
-            self._note_supersedes(
-                seq, h, self.anchor_of is not None and self.anchor_of(seq) == h
-            )
+            anchor = self.anchor_of is not None and self.anchor_of(seq) == h
+            if anchor:
+                seq.checkpoint_anchor_hash = h
+            self._note_supersedes(seq, h, anchor)
             if build:
                 scratch = self._scratch.pop()
                 self._scratch_issued.append(scratch)

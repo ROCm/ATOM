@@ -107,6 +107,100 @@ def test_a_rung_past_its_own_anchor_keeps_that_anchor():
     assert c.store.contains(11) and c.store.contains(13)
 
 
+def test_a_rung_past_a_snapped_midstep_anchor_keeps_that_anchor():
+    """A midstep anchor is filed where the forward's grid snapped it (block 2,
+    hash 11), not at the unsnapped `checkpoint_end_pos` `anchor_of` names
+    (block 3, hash 12): a deeper rung of the same request keeps the anchor
+    that was actually stored."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
+    s = seq()
+    s.anchor_hash = 12  # the unsnapped anchor's block
+    s.midstep_anchor_pos = 8  # where this forward's grid put it
+    c.publish_midstep([(3, 8, 11)], s)
+    c._take_scratch_stores(4)
+    c.take_checkpoint_ops()
+    c.complete_previous_batch()
+    land(c, s, 13)  # a rung of the same request past it
+    assert c.store.contains(11) and c.store.contains(13)
+
+
+def test_stores_begun_after_the_free_keep_the_anchor():
+    """The final forward queues the anchor and a rung past it; the request
+    finishes (or is preempted) before they begin, which clears
+    `checkpoint_end_pos`: the rung still keeps the anchor it filed."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
+    s = seq()
+    s.midstep_anchor_pos = 8
+    c.publish_midstep([(3, 8, 11), (4, 16, 13)], s)
+    s.anchor_hash = -1  # `anchor_of` once the free cleared the anchor
+    c._take_scratch_stores(4)
+    c.take_checkpoint_ops()
+    c.complete_previous_batch()
+    assert c.store.contains(11) and c.store.contains(13)
+
+
+def test_the_filed_anchor_hash_outlives_the_free(monkeypatch, seq_factory):
+    """A request re-admitted at its snapped anchor resumes from it and does not
+    queue it again: without the filed hash the guard would name the unsnapped
+    block, and a rung past it would release the anchor."""
+    from test_state_checkpoint import PAGED_COPY_RUNTIME, ckpt_config
+
+    monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "1")
+    bm = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
+    s = seq_factory(list(range(1, 22)))
+    s.checkpoint_anchor_hash = bm.full_prompt_chain(s)[2]
+    bm.deallocate(s)
+    assert s.checkpoint_anchor_hash == bm.full_prompt_chain(s)[2]
+
+
+def test_an_anchor_a_waiting_request_claims_is_kept():
+    """A forked session lands deeper on the chain of a waiting request's
+    anchor: that request resumes from it (`ATOM_SCHED_RETAIN_WAITING_PREFIX`)."""
+    c = coordinator()
+    parent, child, other = seq(5), seq(6), seq(7)
+    chains = {id(parent): [10, 11], id(child): [10, 11, 12, 13]}
+    chains[id(other)] = [10, 11, 12]
+    c.chain_of = lambda s: chains[id(s)]
+    land(c, parent, 11)
+    c.store.pool.set_retention({10: 0, 11: 0})  # the parent's next turn waits
+    land(c, child, 13)
+    assert c.store.contains(11) and c.store.contains(13)
+    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
+    c.store.pool.set_retention(None)  # it left the queue: released next time
+    land(c, other, 12)
+    assert not c.store.contains(11)
+
+
+def test_a_claimant_that_reaches_the_landed_image_lets_the_anchor_go():
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    land(c, seq(), 11)
+    c.store.pool.set_retention({10: 1, 11: 0, 12: 0, 13: 0})
+    land(c, seq(), 13)  # rank 0 resumes from 13; rank 1 never reached 11
+    assert not c.store.contains(11)
+
+
+def test_a_claimed_anchor_is_not_deferred_behind_its_offload_store():
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    land(c, seq(), 11)
+    op, _units = c.store.acquire_checkpoint_source(11)
+    c.store.pool.set_retention({10: 0, 11: 0})
+    land(c, seq(), 13)
+    c.store.release_offload_store_source(op)
+    c.store.settle_offload_store(op)
+    assert c.store.contains(11)
+    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
+
+
 def test_a_scratch_published_anchor_is_released_too():
     c = coordinator()
     chain = [10, 11, 12, 13]
