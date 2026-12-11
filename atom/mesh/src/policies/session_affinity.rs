@@ -267,14 +267,20 @@ impl SessionTable {
             .collect()
     }
 
-    /// Drop the bindings `remove` selects. Counts change after the shards are
-    /// released, so the count lock is never taken before a shard lock.
+    /// Drop the bindings `remove` selects. Removals are tallied per worker and
+    /// subtracted after the shards are released, so the count lock is never
+    /// taken before a shard lock and is held for one update per worker.
     fn remove_where(&self, mut remove: impl FnMut(&String, &StickyAssignment) -> bool) {
-        let mut removed = Vec::new();
+        let mut removed: HashMap<WorkerIdentity, usize> = HashMap::new();
         self.assignments.retain(|key, assignment| {
             let drop = remove(key, assignment);
             if drop {
-                removed.push(assignment.worker.clone());
+                match removed.get_mut(&assignment.worker) {
+                    Some(count) => *count += 1,
+                    None => {
+                        removed.insert(assignment.worker.clone(), 1);
+                    }
+                }
             }
             !drop
         });
@@ -282,8 +288,13 @@ impl SessionTable {
             return;
         }
         let mut counts = self.counts();
-        for worker in &removed {
-            uncount(&mut counts, worker);
+        for (worker, removed) in removed {
+            if let Some(count) = counts.get_mut(&worker) {
+                *count -= removed;
+                if *count == 0 {
+                    counts.remove(&worker);
+                }
+            }
         }
     }
 
@@ -408,6 +419,16 @@ impl SessionTable {
         self.assignments
             .get(key)
             .is_some_and(|entry| entry.inherited)
+    }
+
+    /// The per-worker counts match a recount of the bindings.
+    #[cfg(test)]
+    fn assert_counts(&self) {
+        let mut recount = HashMap::new();
+        for entry in self.assignments.iter() {
+            *recount.entry(entry.worker.clone()).or_insert(0) += 1;
+        }
+        assert_eq!(*self.counts(), recount);
     }
 
     #[cfg(test)]
@@ -1054,18 +1075,22 @@ mod tests {
         table.bind("b", identity(0), now, AFFINITY_NEW, false, None);
         table.bind("c", identity(1), now, AFFINITY_NEW, false, None);
         assert_eq!(table.counts_for(&workers, None), [2, 1]);
+        table.assert_counts();
 
         table.bind("b", identity(1), now, AFFINITY_REBIND, false, None);
         assert_eq!(table.counts_for(&workers, None), [1, 2]);
+        table.assert_counts();
 
         let idle = now - Duration::from_secs(60);
         table.set_last_access("a", idle);
         table.retain_live(now);
         assert_eq!(table.counts_for(&workers, None), [0, 2]);
+        table.assert_counts();
 
         table.set_last_access("c", idle);
         assert_eq!(table.evict_least_recent(1), 1);
         assert_eq!(table.counts_for(&workers, None), [0, 1]);
+        table.assert_counts();
         // A session placed again does not count its own binding.
         assert_eq!(table.counts_for(&workers, Some("b")), [0, 0]);
     }
