@@ -101,6 +101,15 @@ if ! gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha \
   echo "NOTE: '$BASE_REF' has no tip (deleted/renamed); using recorded base" >&2
   echo "  $(cat "$WORK/base_head.txt") -- historical, so staleness cannot be judged" >&2
 fi
+# The merge target is the base as the PR left it (merge_target): a merged or closed PR's
+# base tip holds what came after it, which no review of it may read. base_head.txt holds
+# it, the one commit every later step names as the base.
+TARGET=$(merge_target "$(cat "$WORK/base_head.txt")") || {
+  echo "no merge target for PR #$PR: $(json_at "$WORK/pr_meta.json" state), and the commit" >&2
+  echo "  it merged into or was closed against could not be read; nothing downstream could" >&2
+  echo "  be trusted" >&2; exit 1; }
+echo "${TARGET%% *}" > "$WORK/base_head.txt"
+TARGET_KIND=${TARGET#* }
 
 # Linked issue: the one GitHub itself links as closed by this PR (closingIssuesReferences),
 # not a pattern over the body.
@@ -210,19 +219,11 @@ CONFIRM
 head_images
 
 # The merge target, fetched fresh: the PR's imports are resolved in the tree git merges
-# its head into, and the agents read base files from it. $BASE_SHA is the base branch tip
-# read from the API above, not a local ref and not the PR's historical merge base --
-# the two differ by exactly the window in which an import goes stale.
-git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
-  || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$BASE_SHA" 2>/dev/null || true
-
-# A merged PR's base tip is routinely downstream of its own merge commit: merge-target/ is
-# then after the PR, not its base (applies_check says so).
-MERGE_SHA=$(json_at "$WORK/pr_meta.json" mergeCommit oid)
-if [ -n "$MERGE_SHA" ]; then
-  git -C "$PROJECT_ROOT" cat-file -e "${MERGE_SHA}^{commit}" 2>/dev/null \
-    || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$MERGE_SHA" 2>/dev/null || true
-fi
+# its head into, and the agents read base files from it. $BASE_SHA is the merge target
+# (merge_target, above: an open PR's base tip read from the API, not a local ref and not
+# the PR's historical merge base -- the two differ by exactly the window in which an
+# import goes stale).
+has_commit "$BASE_SHA" || true
 
 # Whether the PR still merges into the branch it targets. Its merge drivers are the merge
 # base's (attr_source, git_attr).
@@ -257,11 +258,12 @@ for rec in sys.stdin.buffer.read().split(b"\0\0"):
 TARGET_WT="$WORK/merge-target"
 if git -C "$PROJECT_ROOT" worktree add --lock --reason review-pr --detach \
   "$TARGET_WT" "$BASE_SHA" >/dev/null 2>&1; then
-  echo "MERGE TARGET: $TARGET_WT (checked out at $BASE_SHA)" | tee "$WORK/merge_target.txt"
+  echo "MERGE TARGET: $TARGET_WT (checked out at $BASE_SHA, $TARGET_KIND)" \
+    | tee "$WORK/merge_target.txt"
   echo "  read base files from there, or: git show $BASE_SHA:<path>" \
     | tee -a "$WORK/merge_target.txt"
 else
-  echo "MERGE TARGET: unavailable -- use git show $BASE_SHA:<path>" \
+  echo "MERGE TARGET: unavailable ($BASE_SHA, $TARGET_KIND) -- use git show $BASE_SHA:<path>" \
     | tee "$WORK/merge_target.txt"
 fi
 # Every finder's directory (_panel.FINDERS), each with steps.json holding every key and

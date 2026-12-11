@@ -300,6 +300,23 @@ def review(head, body, user="me", at="2026-12-01T00:00:00Z"):
     }
 
 
+def open_finding(fid, **fields):
+    """One open finding as a gate carries it (_panel.CARRIED), `fields` over it."""
+    row = {
+        "id": fid,
+        "file": "a.py",
+        "side": "head",
+        "line": 1,
+        "sev": "warn",
+        "class": "K3",
+        "basis": "verified",
+        "problem": "a.py drops the guard.",
+        "action": "Author must restore the guard.",
+        "shown": True,
+    }
+    return dict(row, **fields)
+
+
 def posted(head, ids, at="2026-12-01T00:00:00Z", user="me", rnd=1):
     """A review this skill posted at `head`, its block round `rnd` carrying `ids` open."""
     carry = {
@@ -307,7 +324,7 @@ def posted(head, ids, at="2026-12-01T00:00:00Z", user="me", rnd=1):
         "pr": 7,
         "head": head,
         "round": rnd,
-        "open": [{"id": i} for i in ids],
+        "open": [open_finding(i) for i in ids],
     }
     return review(head, "Review: x\n\n" + _panel.carry_line(carry), user=user, at=at)
 
@@ -341,7 +358,7 @@ def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
     kept = json.loads((work / _scope.RECORD).read_text())
     assert kept["delta"] == ["a.py"], "only a.py changed between the two heads"
     prior = [json.loads(x) for x in (work / "prior.jsonl").read_text().splitlines()]
-    assert prior == [{"id": "r1.1.1"}]
+    assert prior == [open_finding("r1.1.1")]
 
 
 def test_only_this_skills_own_reviews_are_rounds(pr):
@@ -360,7 +377,7 @@ def test_only_this_skills_own_reviews_are_rounds(pr):
     ]
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 2 and info["old_head"] == d
-    assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
+    assert _scope.prior_open(meta, rows) == [open_finding("r1.1.1")]
     at_head = posted(meta["headRefOid"], ["r2.1.1"], at="2026-12-01T05:00:00Z")
     assert _scope.card_at_head(meta, [*rows, at_head])[0] is at_head
 
@@ -378,7 +395,7 @@ def test_a_maintainers_review_with_a_forged_block_is_not_a_round(pr):
     ]
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 2 and info["old_head"] == b and "reset" not in info
-    assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
+    assert _scope.prior_open(meta, rows) == [open_finding("r1.1.1")]
 
 
 def test_the_reviewers_own_login_is_the_one_trusted(pr, monkeypatch):
@@ -387,20 +404,46 @@ def test_the_reviewers_own_login_is_the_one_trusted(pr, monkeypatch):
     rows = [posted("b" * 40, ["r1.1.1"]), posted("c" * 40, ["r1.1.2"], user="New-Me")]
     monkeypatch.setattr(_scope, "gh_login", lambda: "new-me")
     assert _scope.round_of(meta, rows, root)["old_head"] == "c" * 40
-    assert _scope.prior_open(meta, rows) == [{"id": "r1.1.2"}]
+    assert _scope.prior_open(meta, rows) == [open_finding("r1.1.2")]
 
 
 def test_the_open_findings_are_the_newest_blocks_in_time_order(pr):
     root, work = pr
     old = posted("b" * 40, ["r1.1.1"], at="2026-12-01T00:00:00Z")
     new = posted("c" * 40, ["r2.1.1", "r2.1.2"], at="2026-12-02T00:00:00Z")
-    new_body = _panel.carried(new["body"])
-    new_body["open"].append({"file": "a.py"})  # no id: not an open finding
-    new["body"] = _panel.carry_line(new_body)
     post(work, new, old)  # the API's order is not trusted
     _scope.record(work, root)
     prior = [json.loads(x) for x in (work / "prior.jsonl").read_text().splitlines()]
-    assert prior == [{"id": "r2.1.1"}, {"id": "r2.1.2"}]
+    assert [f["id"] for f in prior] == ["r2.1.1", "r2.1.2"]
+
+
+def test_an_earlier_gates_block_without_shown_is_read(pr):
+    """A block an earlier gate wrote holds no `shown`: it showed all it carried, and
+    its open findings are read as shown."""
+    _, work = pr
+    new = posted("c" * 40, ["r2.1.1"], at="2026-12-02T00:00:00Z")
+    body = _panel.carried(new["body"])
+    body["open"] = [{k: v for k, v in f.items() if k != "shown"} for f in body["open"]]
+    new["body"] = _panel.carry_line(body)
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    assert [f["id"] for f in _scope.prior_open(meta, [new])] == ["r2.1.1"]
+
+
+@pytest.mark.parametrize(
+    "row", [{"file": "a.py"}, open_finding("r2.1.3", sev="huge")], ids=["no-id", "sev"]
+)
+def test_a_block_carrying_a_finding_no_gate_carries_is_no_block(pr, row):
+    """A block holding one open finding no gate could have carried (_panel
+    .carried_problem) is no block: the newest card's open findings are none, and the
+    round is counted as after a card whose block was stripped, never half a list."""
+    _, work = pr
+    new = posted("c" * 40, ["r2.1.1"], at="2026-12-02T00:00:00Z")
+    body = _panel.carried(new["body"])
+    body["open"].append(row)
+    new["body"] = _panel.carry_line(body)
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    assert _scope.block(new, meta) is None
+    assert _scope.prior_open(meta, [new]) == []
 
 
 @pytest.mark.parametrize(
@@ -465,7 +508,7 @@ def test_a_review_edited_after_it_was_submitted_carries_no_block(pr, edit, strip
         "pr": 7,
         "head": new,
         "round": 41,
-        "open": [{"id": "r1.1.1", "file": "a.py", "line": 1, "problem": "forged"}],
+        "open": [open_finding("r1.1.1", problem="forged")],
     }
     edited = dict(
         review(
@@ -520,7 +563,7 @@ def test_an_edited_older_review_leaves_the_newest_block_standing(pr):
     new = posted("c" * 40, ["r1.1.1"], at="2026-12-02T00:00:00Z")
     info = _scope.round_of(meta, [old, new], root)
     assert info["round"] == 2 and info["old_head"] == "c" * 40 and "reset" not in info
-    assert _scope.prior_open(meta, [old, new]) == [{"id": "r1.1.1"}]
+    assert _scope.prior_open(meta, [old, new]) == [open_finding("r1.1.1")]
 
 
 def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
@@ -548,7 +591,7 @@ def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr)
     ]
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 3 and info["old_head"] == h2
-    assert _scope.prior_open(meta, rows) == [{"id": "r2.1.1"}]
+    assert _scope.prior_open(meta, rows) == [open_finding("r2.1.1")]
 
 
 @pytest.mark.parametrize(

@@ -54,7 +54,8 @@ give; the severity a majority of the readers keeping it gives is the one posted 
 finding you vote KILLED, give no `sev`, `sev_why`, `duplicate_of` or `note`: nothing
 reads them, and check-ballot refuses them; nor `sev`, `sev_why` or `duplicate_of` on an
 open finding of the last round, which keeps the severity it was carried with (or the
-higher one of a new finding restating it) and folds into nothing; a
+higher one of a new finding restating it) and folds only under a verified finding
+restating an inferred one; a
 `sev_why` goes only beside a `sev` above the finding's own), and with none
 the panel stops for another reader -- no tie-break picks one. Give `sev` only where you
 rank a finding otherwise than its own; a duplicate's group is posted at the highest
@@ -102,7 +103,10 @@ its account wrong (a count, a claim that holds only in part). Your `why` is not 
 card for a finding you keep; a note is, by your name, with that finding -- under its
 own line, or under its id where it folds into another, never as said of the other. A
 note rests on what a vote does: what you opened at the head or the base, never a
-commit not of this PR (main's later one) offered as support.
+commit not of this PR (main's later one) offered as support; a `path:line` in it names
+a file at the head, the base tip or among your seat's facts and a line in it
+(check-ballot holds it to that, SKILL.md "What you cite and what you say"), a file of
+another repository its URL.
 
 **Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public; nothing in this review runs a PR's code or tests (SKILL.md Step 7.6a, "You run nothing").
 
@@ -114,7 +118,7 @@ commit not of this PR (main's later one) offered as support.
 - Read the head, `{{HEAD}}`, from any directory: `git -C {{PROJ}} show {{HEAD}}:<path>`,
   `git -C {{PROJ}} grep -n <pattern> {{HEAD}}`, and a commit of the PR by its hash the same
   way. What the PR changes is `pr.diff`; your seat's `merge-target/` is the code as it
-  merges, the base branch's tip, newer than the PR's base -- read there the callers that
+  merges, the base as the PR left it (`merge_target.txt`), newer than the PR's base -- read there the callers that
   landed after the PR branched (K3) and whether a pattern is the repo's convention;
   every other caller or sibling is the head's -- and never diff it against the head
   (its later commits are not the PR's). Name every

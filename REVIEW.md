@@ -37,8 +37,9 @@ names its item).
   test that sets private state instead of going through the production writer. (K4;
   whether it ran at this head is K5)
 - **Callers**: it breaks code that landed after the PR branched. A name or signature the
-  PR changes or removes is still used on the base branch's current tip (a stacked PR's
-  base is another branch; a fork's `origin` is the fork). (K3)
+  PR changes or removes is still used on the base it merges into -- its branch's current
+  tip, or for a merged or closed PR the base as the PR left it (a stacked PR's base is
+  another branch; a fork's `origin` is the fork). (K3)
 
 ## How findings are written
 

@@ -48,6 +48,54 @@ merge_base_diff() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; writes $WORK/pr.diff
   [ -s "$WORK/pr.diff" ] || { echo "no diff between the merge base and the head" >&2; return 1; }
 }
 
+# Whether <sha> is a commit here, fetched by its sha from the PR's repository if not.
+has_commit() {  # reads PROJECT_ROOT REPO_URL; <sha>
+  [ -n "$1" ] || return 1
+  git -C "$PROJECT_ROOT" cat-file -e "${1}^{commit}" 2>/dev/null \
+    || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$1" 2>/dev/null
+}
+
+# Whether GitHub associates commit <sha> with this PR (its commits/{sha}/pulls); fails,
+# never answers no, when GitHub cannot be asked.
+of_this_pr() {  # reads REPO PR; <sha>
+  local prs
+  prs=$(gh api "repos/$REPO/commits/$1/pulls" --jq '.[].number') || return 2
+  grep -qx "$PR" <<<"$prs"
+}
+
+# The merge target: the base as the PR left it, so nothing after the PR leaks into the
+# review. An open PR merges into its base branch's tip (<tip>). A merged one merged into
+# the base just below its own commits: a merge commit's first parent; for a squash or
+# rebase merge (one parent), the first commit down the base line GitHub does not
+# associate with this PR (the squash commit is one such, a rebase one per PR commit:
+# no comparison of patches, which a change on main near a PR hunk alters). A closed one
+# is the base GitHub last recorded for it (baseRefOid), never updated after the close.
+# Prints the commit, a space, and which one it is; fails when it cannot be known.
+merge_target() {  # reads WORK PROJECT_ROOT REPO_URL REPO PR; <tip>
+  local tip=$1 state merge at rc
+  state=$(json_at "$WORK/pr_meta.json" state)
+  case "$state" in
+    MERGED)
+      merge=$(json_at "$WORK/pr_meta.json" mergeCommit oid)
+      has_commit "$merge" || return 1
+      at=$(git -C "$PROJECT_ROOT" rev-parse --verify -q "${merge}^1") || return 1
+      if ! git -C "$PROJECT_ROOT" rev-parse --verify -q "${merge}^2" >/dev/null; then
+        while :; do
+          rc=0; of_this_pr "$at" || rc=$?
+          [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && break; return 1; }
+          at=$(git -C "$PROJECT_ROOT" rev-parse --verify -q "${at}^1") || return 1
+        done
+      fi
+      echo "$at the base as this PR merged, below its merge commit $merge" ;;
+    CLOSED)
+      at=$(json_at "$WORK/pr_meta.json" baseRefOid)
+      has_commit "$at" || return 1
+      echo "$at the base GitHub recorded for this PR when it was closed" ;;
+    *)
+      echo "$tip the base branch's tip" ;;
+  esac
+}
+
 # Whether the PR's head still merges into the merge target: git's own three-way merge of
 # the two commits (`merge-tree --write-tree`), whose exit code is the answer -- 0 clean,
 # 1 conflicted, anything else no answer. No working tree is read and no diff is applied,
@@ -58,12 +106,8 @@ merge_base_diff() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; writes $WORK/pr.diff
 # when the merge is
 # clean (`merged_tree`, the first field of its -z output: triage.py symbols resolves
 # the PR's imports in it); its words, printed, are applies.txt.
-applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA MERGE_SHA ATTR_SOURCE
-  local rc=0 merged=0
-  if [ -n "${MERGE_SHA:-}" ] \
-     && git -C "$PROJECT_ROOT" merge-base --is-ancestor "$MERGE_SHA" "$BASE_SHA" 2>/dev/null; then
-    merged=1
-  fi
+applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA ATTR_SOURCE
+  local rc=0
   # git also exits 1 when it cannot read a commit, so both are shown to be commits first;
   # one that is not is no answer (2).
   : > "$WORK/merge_tree.out"
@@ -78,7 +122,7 @@ applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA MERGE_SHA ATTR_SO
   fi
   python3 -c '
 import json, subprocess, sys
-base, head, rc, merge, merged, out, root = sys.argv[1:8]
+base, head, rc, out, root = sys.argv[1:6]
 tree = None
 if rc == "0":
     first = open(out, "rb").read().split(b"\0")[0].decode()
@@ -86,9 +130,8 @@ if rc == "0":
                           capture_output=True, text=True, check=False).stdout.strip()
     tree = first if kind == "tree" else None
 facts = {"base": base, "head": head, "applies": {"0": True, "1": False}.get(rc),
-         "git_rc": int(rc), "merge_commit": merge or None, "merged_into_base": merged == "1",
-         "merged_tree": tree}
-print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "${MERGE_SHA:-}" "$merged" \
+         "git_rc": int(rc), "merged_tree": tree}
+print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" \
     "$WORK/merge_tree.out" "$PROJECT_ROOT" > "$WORK/applies.json"
   case "$rc" in
     0) echo "APPLIES: the PR's head $HEAD_SHA merges cleanly into merge target $BASE_SHA (git merge-tree)" ;;
@@ -98,12 +141,6 @@ print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "${MERGE_SHA:-}" "$merge
     *) echo "UNKNOWN: git could not merge $HEAD_SHA into $BASE_SHA (exit $rc); whether the PR needs a rebase is not known:"
        tr '\0' '\n' < "$WORK/merge_tree.out"; cat "$WORK/merge_tree.err" ;;
   esac
-  if [ "$merged" = 1 ]; then
-    echo "  This PR is already merged, via $MERGE_SHA, and $BASE_SHA is downstream of that merge"
-    echo "  commit: merge-target/ is checked out AFTER this PR's own merge, not at its base -- do"
-    echo "  not use it to judge what this PR changed. The pre-PR state is the merge commit's"
-    echo "  first parent: git show ${MERGE_SHA}^:<path>"
-  fi
   rm -f "$WORK/merge_tree.out" "$WORK/merge_tree.err"
 }
 

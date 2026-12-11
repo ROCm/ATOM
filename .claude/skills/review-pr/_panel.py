@@ -228,10 +228,17 @@ CARRIED = (
     "problem",
     "action",
     "raised",
+    # Whether the card that carried it showed it: a Nit the cap cut is carried unshown,
+    # and the next card says so where it lists it still open (still_line). A block
+    # without it is an earlier gate's, which showed all it carried.
+    "shown",
 )
 # A carried finding's problem, and the card line of one still open or closed, is cut to
 # this many characters: the open findings ride in every later review's body.
 CARRY_PROBLEM = 300
+# An author's quote is shown on the Validation line cut to this many characters: the
+# fact is its whole lines (quote_span), which the source holds; the line stays readable.
+QUOTE_SHOWN = 160
 # GitHub refuses a review body over 65536 characters, and with it the whole review.
 BODY_CAP = 60000
 # What the vote makes of an open finding of the last round, by its own outcome.
@@ -288,6 +295,11 @@ def git(root, *args, stdin=None):
         err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
         raise GitError(f"git {args[0]} failed: {err[0] if err else proc.returncode}")
     return proc.stdout
+
+
+def line_count(data):
+    """How many lines `data` (bytes) holds, a last one with no newline counted."""
+    return data.count(b"\n") + (not (data.endswith(b"\n") or not data))
 
 
 def read_bytes(path, name=None):
@@ -427,16 +439,52 @@ def short(value, limit):
     return value[:limit].rsplit(" ", 1)[0] + "…"
 
 
-def carried_fields(finding):
+def carried_fields(finding, shown=None):
     """The fields of a finding the hidden block carries, its problem and Action cut to
     CARRY_PROBLEM characters (the Action is what a reader's note on it, later, is read
     beside: notes_lines); `raised` (annotate) only where it names a comment (it rides
-    in every later review's body)."""
+    in every later review's body); `shown`, whether this card shows it, where given."""
     keep = {k: finding.get(k) for k in CARRIED if k != "raised" or finding.get(k)}
+    if shown is not None:
+        keep["shown"] = shown
     for k in ("problem", "action"):
         if isinstance(keep[k], str):
             keep[k] = short(keep[k], CARRY_PROBLEM)
     return keep
+
+
+def carried_problem(row):
+    """Why one open finding a hidden block carries is none a gate could have carried,
+    or '': exactly CARRIED's keys (`raised` only where it names a comment, `shown`
+    where the gate that carried it wrote one), each value
+    one a finding holds -- text, an enum, a line or none -- and an inferred one never
+    Important. The one check of a carried finding: a block that holds one that fails
+    is no block (_scope.block), and prior.jsonl holding one is refused (Round)."""
+    if not isinstance(row, dict):
+        return "not an object"
+    optional = ("raised", "shown")
+    keys = keys_problem(row, [k for k in CARRIED if k not in optional], optional)
+    if keys:
+        return keys
+    bad = [k for k in ("id", "file", "class", "problem", "action") if not text(row[k])]
+    if bad:
+        return f"{bad[0]} is not one line of text"
+    for k, allowed in (("side", SIDES), ("sev", SEVERITY), ("basis", BASES)):
+        if row[k] not in allowed:
+            return f"{k} {row[k]!r} is not one of {', '.join(allowed)}"
+    line = row["line"]
+    if line is not None and (type(line) is not int or line < 1):
+        return f"line {line!r} is neither a line number nor null"
+    if type(row.get("shown", True)) is not bool:
+        return f"shown {row['shown']!r} is not true or false"
+    raised = row.get("raised", [])
+    if not isinstance(raised, list) or not all(
+        isinstance(r, dict) and text(r.get("login")) for r in raised
+    ):
+        return "raised is not a list of comments, each with its author's login"
+    if row["basis"] == "inferred" and row["sev"] in IMPORTANT:
+        return INFERRED_IS_NO_IMPORTANT
+    return ""
 
 
 def distinct(rows, where):
@@ -557,6 +605,7 @@ class Round:
 
     def __init__(self, work):
         work = pathlib.Path(work)
+        self.work = work
         self.kept, self.facts, self.meta = (
             read_json(work / n) for n in (SCOPE, RULES, META)
         )
@@ -648,22 +697,16 @@ class Round:
         if type(self.required) is not bool:
             raise PanelError(f"{REQUIREMENT}: required is not true or false")
         lines = jsonl(work / PRIOR)
-        bad = [n for n, row in lines if row is None or not text(row.get("id"))]
-        if bad:
-            raise PanelError(f"{PRIOR}: line(s) {bad} are not a finding with an id")
-        # A carried finding holds to the severity rule as a new one does: an inferred
-        # one an earlier block carried as Important would be posted as one again.
-        bad = [
-            n
-            for n, row in lines
-            if row.get("basis") == "inferred" and row.get("sev") in IMPORTANT
-        ]
-        if bad:
-            raise PanelError(f"{PRIOR}: line(s) {bad}: {INFERRED_IS_NO_IMPORTANT}")
+        for n, row in lines:
+            problem = carried_problem(row)
+            if problem:
+                raise PanelError(
+                    f"{PRIOR}: line {n}: no open finding a block carries: {problem}"
+                )
         rows = [row for _, row in lines]
         distinct(rows, PRIOR)
         self.prior = {r["id"]: r for r in rows}
-        self.seen = {}
+        self.seen, self.listed = {}, {}
 
     def site(self, path, side):
         """The line count of `path` in `side`'s tree, or None where it is no file. A
@@ -679,12 +722,48 @@ class Round:
                 blob = git(self.root, "cat-file", "blob", f"{self.trees[side]}:{path}")
             except (GitError, UnicodeEncodeError):
                 blob = None
-            if blob is None:
-                self.seen[key] = None
-            else:
-                ends = blob.endswith(b"\n") or not blob
-                self.seen[key] = blob.count(b"\n") + (not ends)
+            self.seen[key] = None if blob is None else line_count(blob)
         return self.seen[key]
+
+    def listing(self, side):
+        """Every file path of `side`'s tree, read once."""
+        if side not in self.listed:
+            out = git(self.root, "ls-tree", "-r", "--name-only", "-z", self.trees[side])
+            self.listed[side] = out.decode("utf-8", "surrogateescape").split("\0")
+        return self.listed[side]
+
+    def cited(self, path):
+        """The places a path cited in prose names, as (lines of, a file) thunks, or None
+        where it is no file path at all. The path is read as prose writes one: from the
+        repository's root or by its last parts, behind any prefix (`./`, a diff's `b/`,
+        a seat's `head/` or `merge-target/`, an absolute path): the longest of its tails
+        naming a file at the head, the base tip or among the run's facts (ARTIFACTS)
+        decides. None of them naming one, it is a path only where its extension is one
+        the trees hold -- else it is a word (`torch.float32`), not a citation."""
+        parts = [p for p in path.split("/") if p not in ("", ".")]
+        facts = set(
+            read_bytes(self.work / ARTIFACTS).decode("utf-8", "replace").split()
+        )
+        for k in range(len(parts)):
+            tail = "/".join(parts[k:])
+            places = [
+                (lambda p=p, side=side: self.site(p, side))
+                for side in SIDES
+                for p in self.listing(side)
+                if p == tail or p.endswith("/" + tail)
+            ]
+            places += [
+                (lambda f=f: line_count(read_bytes(self.work / f)))
+                for f in facts
+                if f == tail or f.endswith("/" + tail)
+            ]
+            if places:
+                return places
+        if "exts" not in self.listed:
+            paths = (p for s in SIDES for p in self.listing(s) if "." in p)
+            self.listed["exts"] = {p.rsplit(".", 1)[-1].lower() for p in paths}
+        ext = parts[-1].rsplit(".", 1)[-1].lower() if parts else ""
+        return [] if ext in self.listed["exts"] else None
 
 
 def out_of_scope(finding, rnd):
@@ -723,6 +802,39 @@ def place_problem(where, side, line, rnd):
     if line is not None and not 1 <= line <= rnd.site(where, side):
         return [f"line {line} is not a line of {where} at the {side}"]
     return []
+
+
+# A `path:line` or `path:first-last` prose cites: a path whose last part has a
+# letter-led extension, not inside a word or a URL (CITED_URL is taken out first).
+CITED = re.compile(
+    r"(?<![\w.\-/$])((?:[\w.\-$]*/)*[\w\-]+(?:\.[\w\-]+)*\.[A-Za-z]\w*):(\d+)(?:-(\d+))?(?!\d)"
+)
+CITED_URL = re.compile(r"https?://\S+")
+
+
+def cited_problem(words, rnd):
+    """Why a `path:line` the text `words` cites is no line the run holds, or '': the
+    path names a file at the head, the base tip or among the run's facts (Round.cited,
+    as prose writes a path) and its line, or its range, lies within one of them. A word
+    that is no path (`torch.float32:1`) is not read; a file of another repository is
+    cited by its URL, which is not read either."""
+    if not isinstance(words, str):
+        return ""
+    for m in CITED.finditer(CITED_URL.sub(" ", words)):
+        path, first = m.group(1), int(m.group(2))
+        last = int(m.group(3) or first)
+        places = rnd.cited(path)
+        if places is None:
+            continue
+        if not places:
+            return (
+                f"cites {m.group(0)}, but {path} names no file at the head, the base tip "
+                "or among the run's facts (a file of another repository is cited by its "
+                "URL)"
+            )
+        if not any(1 <= first <= last <= (lines() or 0) for lines in places):
+            return f"cites {m.group(0)}, past the end of every file {path} names"
+    return ""
 
 
 def raised_problem(raised_by, rnd):
@@ -777,6 +889,9 @@ def problems(finding, rnd):
     else:
         bad += place_problem(where, side, line, rnd)
     bad += raised_problem(finding.get("raised_by"), rnd)
+    for k in ("problem", "action"):
+        why = cited_problem(finding[k], rnd)
+        bad += [f"{k} {why}"] if why else []
     if type(missed) is not bool:
         bad.append("missed is not true or false")
     elif missed and (sev not in IMPORTANT or rnd.number < 2):
@@ -798,7 +913,14 @@ def card_problem(card, rnd):
     if why:
         return f"{CARD} {why}"
     why = validation_problem(card.get("validation"), rnd)
-    return f"{CARD} `validation`: {why}" if why else ""
+    if why:
+        return f"{CARD} `validation`: {why}"
+    none = card["validation"].get("none")
+    for where, words in (("what", card["what"]), ("why", (none or {}).get("why"))):
+        why = cited_problem(words, rnd)
+        if why:
+            return f"{CARD} `{where}` {why}"
+    return ""
 
 
 # The Validation line's states with no evidence (SKILL.md Step 7.6a): N/A, nothing to
@@ -1004,7 +1126,10 @@ def validation_facts(v, rnd):
         at = f"at {code(name)} ({what})" if what else "no commit cited"
         quote = one_spaced(a["numbers"])
         span = quote_span(quote, rnd.said[a["where"]])
-        said = f"author-reported, {at} — {code(quote)}, {said_where(a['where'], rnd)}"
+        # The fact is its whole lines (span); the card shows their start, the rest
+        # where the author said it.
+        shown = code(short(quote, QUOTE_SHOWN))
+        said = f"author-reported, {at} — {shown}, {said_where(a['where'], rnd)}"
         facts[("author", name, what, a["where"], span)] = said
     if "none" in v:
         kind, why = v["none"]["kind"], v["none"]["why"]
@@ -1236,21 +1361,19 @@ def annotate(finding, folds, comments, notes):
     """`finding` as the card shows it and the hidden block carries it: with the
     findings folded into it (`folds`: id and place each), `raised` -- every comment
     already on the PR it or a fold restates, by `raised_by` id, its author and link as
-    the run holds them (`comments`), with an open finding's own as its block carried
-    them -- and `notes`, each reader's word on what the finding it was written on gets
+    the run holds them (`comments`), with each open finding's own, its or a fold's, as
+    its block carried them -- and `notes`, each reader's word on what the finding it was written on gets
     wrong, its account or its Action (`notes`: {id: [(seat, note)]}), this finding's
     and each fold's apart.
     The one place a finding's company on the card is decided: finding_line, still_line
     and carried_fields read only this. An open finding's fields are as its block holds
     them, each read as its type allows (a `raised` that is no list carries nothing)."""
-    carried = finding.get("raised")
-    refs = (
-        [r for r in carried if isinstance(r, dict)] if isinstance(carried, list) else []
-    )
+    refs = []
     for f in (finding, *folds):
-        for cited in f.get("raised_by") or ():
-            ref = comments.get(cited)
-            if ref and ref not in refs:
+        carried = f.get("raised")
+        cited = [comments.get(c) for c in f.get("raised_by") or ()]
+        for ref in [*(carried if isinstance(carried, list) else ()), *cited]:
+            if isinstance(ref, dict) and ref not in refs:
                 refs.append(ref)
     out = {k: v for k, v in finding.items() if k != "raised_by"}
     out["folded"] = [
@@ -1371,8 +1494,11 @@ def carried(body):
 
 def still_line(prior):
     """One card line for a finding of an earlier round still open: its own words, as
-    that round's hidden block carried them, each a code span."""
+    that round's hidden block carried them, each a code span, and, for one that card
+    did not show (a Nit its cap cut), that it was not shown."""
     anchor = shown_anchor(prior)
+    if prior.get("shown") is False:
+        anchor += " (not shown last round: over the cap of Nits)"
     sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
     problem = code(short(str(prior.get("problem")), CARRY_PROBLEM))
     out = f"{sev} {anchor} {problem}{raised(prior)} [{code(str(prior['id']))}]"
@@ -1608,7 +1734,7 @@ def check_ballot(work, name):
     d = seat_dir(work, name)
     clear(pathlib.Path(work), GATE_OUT)
     ids = {r["id"]: r for _, r in jsonl(d / UNION) if isinstance(r, dict) and "id" in r}
-    votes, void = ballot(d / BALLOT, ids)
+    votes, void = ballot(d / BALLOT, ids, Round(work))
     if ids and not votes and not void:
         void = [f"{name}: no {BALLOT} voting on {len(ids)} finding(s)"]
     for line in void:
@@ -1670,9 +1796,10 @@ def seat(work, name):
     return d
 
 
-def ballot(path, ids):
+def ballot(path, ids, rnd):
     """({finding id: row}, [void lines]) of one seat; `ids` maps each finding of the
-    union to its row. A ballot with any void line (a malformed row, a finding voted on
+    union to its row, and a note's cited lines are held to the round's trees (rnd,
+    cited_problem). A ballot with any void line (a malformed row, a finding voted on
     twice, a finding not voted on) or that cannot be read is no ballot at all: the seat
     did not vote (prompts/refuter.md)."""
     seat_name = path.parent.name
@@ -1685,6 +1812,9 @@ def ballot(path, ids):
     rows, void, count = {}, [], collections.Counter()
     for n, row in lines:
         why = ballot_problem(row, ids)
+        if not why and row.get("note") is not None:
+            cited = cited_problem(row["note"], rnd)
+            why = f"note {cited}" if cited else ""
         if why:
             void.append(f"{seat_name}:{n}: {why}")
             continue
@@ -1796,13 +1926,14 @@ def fold_hosts(up, votes, dropped=frozenset()):
     union's order). Two are one defect where a majority of the seats keeping either
     marks them so, a mark either way round between them counting alike: which of two
     alike findings is the duplicate is arbitrary. The findings so joined, however the
-    marks chain, are one group, shown under one host -- an open finding of the last
-    round (which folds into nothing), else a verified one, else the one more readers
-    named as a host of the group's members, else the first. A verified finding never
-    folds into an inferred one: under an inferred open finding of the last round, the
-    group's verified members are one finding of their own, posted once under the best
-    of them. A `dropped` finding (old code ranked below Important) joins its group,
-    never hosting it nor folding into it."""
+    marks chain, are one group, shown under one host -- a verified one (a verified
+    finding never folds into an inferred one), else an open finding of the last
+    round, else the one more readers named as a host of the group's members, else the
+    first. An open finding of the last round under a host of this round is superseded:
+    a verified finding of this round restates what it only inferred. Under another
+    open one (marks chained through this round's findings can join two) it stays
+    open, folded into nothing. A `dropped` finding (old code ranked below
+    Important) joins its group, never hosting it nor folding into it."""
     ids = [f["id"] for f in up]
     rows = list(votes.values())
 
@@ -1841,20 +1972,16 @@ def fold_hosts(up, votes, dropped=frozenset()):
 
         def standing(i, members=members):
             named = sum(any(marks(s, g, i) for g in members) for s in rows)
-            return (bool(found[i].get("prior")), verified(i), named, -ids.index(i))
+            return (verified(i), bool(found[i].get("prior")), named, -ids.index(i))
 
         members = [j for j in members if j not in dropped]
         if not members:
             continue
         host = max(members, key=standing)
-        # Its verified members, never folded into an inferred host, are one finding of
-        # their own, under the best of them.
-        mates = [j for j in members if verified(j) and not found[j].get("prior")]
-        own = max(mates, key=standing) if mates and not verified(host) else None
         for i in members:
-            into = own if own and verified(i) else host
-            if i != into and not found[i].get("prior"):
-                hosts[i] = into
+            # An open finding folds only under one of this round, which supersedes it.
+            if i != host and not (found[i].get("prior") and found[host].get("prior")):
+                hosts[i] = host
     return hosts
 
 
@@ -1882,7 +2009,8 @@ def decide(found, votes, quorum):
     open finding of the last round still open (a repeat of it); a killed or undecided
     one stays so; the host takes the highest severity among its own and the folded
     survivors'. An open one of the last round is
-    open | closed | undecided (PRIOR_OUTCOME), folds into nothing, and is carried at the
+    open | closed | undecided (PRIOR_OUTCOME) | superseded (kept, but folded under a
+    host of this round, which carries it on): one still open is carried at the
     severity prior.jsonl carried it with, or a higher one folded into it."""
     cast = {
         f["id"]: [v[f["id"]] for v in votes.values() if f["id"] in v] for f in found
@@ -1897,16 +2025,18 @@ def decide(found, votes, quorum):
     }
     # The finding each is shown under: its group's host, or itself.
     into = {f["id"]: f["id"] for f in found} | fold_hosts(up, votes, dropped)
-    # The severities of the new findings that survived, by the finding each folds into.
+    # The severities of the findings that stand, by the finding each folds into.
     group = collections.defaultdict(list)
-    for f in found:
-        if own[f["id"]][0] == "posted" and not f.get("prior"):
+    for f in up:
+        if into[f["id"]] != f["id"]:
             group[into[f["id"]]].append(own[f["id"]][1])
     final = {}
     for f in found:
         outcome, sev = own[f["id"]]
         if f.get("prior"):
             outcome, sev = PRIOR_OUTCOME[outcome], f["sev"]
+            if outcome in STANDING and into[f["id"]] != f["id"]:
+                outcome = "superseded"
         if into[f["id"]] == f["id"] and outcome in ("posted", *STANDING):
             sev = max([sev, *group[f["id"]]], key=RANK.index)
         if outcome == "posted" and f["missed"] and sev not in IMPORTANT:
@@ -1922,7 +2052,7 @@ def decide(found, votes, quorum):
             outcome = "duplicate"
         out.append((dict(f, sev=sev), outcome, cast[f["id"]]))
         # Where the card shows it: under the finding it folded into, or as itself.
-        folded = outcome in ("duplicate", "repeat")
+        folded = outcome in ("duplicate", "repeat", "superseded")
         shown_as[f["id"]] = into[f["id"]] if folded else f["id"]
     return out, shown_as
 
@@ -1966,8 +2096,10 @@ def panel_notes(panel, rnd, rows, sat, quorum, cut, still):
     if len(sat) == 1:
         line += " (one reader: no severity was checked by a second)"
     # A finding is counted where the card shows it: a Nit the cap cuts is no posted
-    # one, and a duplicate cut with the Nit it folded into is no folded one.
-    hidden = sum(len(f.get("folded", ())) for f in cut)
+    # one, and a duplicate cut with the Nit it folded into is no folded one (an open
+    # finding of the last round it superseded is counted in the last-round clause).
+    dups = {f["id"] for f, out, _ in rows if out == "duplicate"}
+    hidden = sum(x.get("id") in dups for f in cut for x in f.get("folded", ()))
     said["posted"] -= len(cut)
     said["duplicate"] -= hidden
     line += f"; {len(new)} found, {said['posted']} posted, {said['killed']} killed"
@@ -1980,12 +2112,15 @@ def panel_notes(panel, rnd, rows, sat, quorum, cut, still):
     if cut:
         ids = ", ".join(code(f["id"]) for f in cut)
         line += f", {len(cut)} Nit(s) over the cap of {MAX_NITS} not shown ({ids}"
-        line += f"; {hidden} folded into them)" if hidden else ")"
+        line += f"; {hidden} folded into them" if hidden else ""
+        line += "; carried to the next round)"
     if len(rows) > len(new):
         line += (
             f"; {len(rows) - len(new)} open from the last round: {said['open']} still "
             f"open, {said['closed']} closed"
         )
+        if said["superseded"]:
+            line += f", {said['superseded']} restated by a finding of this round"
     notes = [line]
     for path, said_by in panel["differ"]["core_files"].items():
         each = ", ".join(f"{status} ({name})" for name, status in said_by.items())
@@ -2106,7 +2241,7 @@ def vote(work):
     ids = {f["id"]: f for f in found}
     votes, void = {}, []
     for name in sat:
-        votes[name], bad = ballot(work / SEATS / name / BALLOT, ids)
+        votes[name], bad = ballot(work / SEATS / name / BALLOT, ids, rnd)
         void += bad
         if ids and not votes[name] and not bad:
             void.append(f"{name}: no {BALLOT} voting on {len(ids)} finding(s)")
@@ -2166,7 +2301,8 @@ def vote(work):
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
         "round": rnd.number,
-        "open": [carried_fields(f) for f in posted + still],
+        "open": [carried_fields(f, True) for f in posted + still]
+        + [carried_fields(f, False) for f in cut],
     }
     v = verdict_of(rnd, (cards, panel), posted, (still, closed), notes, carry)
     body = render_card(v)
@@ -2375,6 +2511,10 @@ def main(argv):
     if sys.version_info < (3, 10):  # noqa: UP036 -- run by an operator's python3
         print("review-pr needs Python 3.10 or later", file=sys.stderr)
         return 1
+    # A refusal may quote what a finder wrote, a path no encoding holds among it: it is
+    # printed escaped, never a traceback in its place.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="backslashreplace")
     known = len(argv) >= 2 and argv[0] in STEP_STAGES
     unfit = unfit_work(argv[0], argv[1]) if known else ""
     if unfit:

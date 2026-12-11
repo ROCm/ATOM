@@ -379,8 +379,9 @@ def unedited(review):
 
 def block(review, meta):
     """The hidden block of one review, when it is this skill's for this PR at the head
-    the review was posted on, with a round (1 on) and a list of open findings, in a
-    body nobody edited after it was submitted (`unedited`); else None."""
+    the review was posted on, with a round (1 on) and a list of open findings, each one
+    a gate could have carried (_panel.carried_problem), in a body nobody edited after it
+    was submitted (`unedited`); else None."""
     if not unedited(review):
         return None
     data = _panel.carried(review.get("body"))
@@ -390,7 +391,10 @@ def block(review, meta):
         return None
     if type(data.get("round")) is not int or data["round"] < 1:
         return None
-    return data if isinstance(data.get("open"), list) else None
+    rows = data.get("open")
+    if not isinstance(rows, list) or any(map(_panel.carried_problem, rows)):
+        return None
+    return data
 
 
 def mine(meta, rows):
@@ -475,15 +479,12 @@ def round_of(meta, rows, root):
 
 
 def prior_open(meta, rows):
-    """The open findings the newest of this skill's reviews carried, each with an id;
-    [] when that review carries no valid block (never an older review's list)."""
+    """The open findings the newest of this skill's reviews carried, every one checked
+    by `block`; [] when that review carries no valid block (never an older review's
+    list)."""
     posted = mine(meta, rows)
     newest = posted[-1][1] if posted else None
-    return [
-        f
-        for f in (newest or {}).get("open", [])
-        if isinstance(f, dict) and _panel.text(f.get("id"))
-    ]
+    return list((newest or {}).get("open", []))
 
 
 def names(root, source, old, new):

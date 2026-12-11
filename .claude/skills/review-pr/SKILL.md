@@ -80,7 +80,11 @@ file is a fact. This list is the one description of what each holds:
   every run: a fetch GitHub refuses either list fails, never a run with no CI to cite.
   `ci/failed-<id>.log`: the failed-step log of each failed or timed-out run.
 - `head/`: the PR's changed files at its head; `merge-target/`: a worktree of the merge
-  target, the base branch's tip.
+  target, the base as the PR left it -- its branch's tip while the PR is open; once
+  merged, the base just below its own commits (however it was merged: a merge, a
+  squash or a rebase); once closed, the base GitHub recorded for it
+  (`merge_target.txt` says which). This is what "the base tip" names throughout: what
+  came after the PR is never in it.
 
 Read the diff, the PR body and every prior comment before proceeding. They are leads,
 never evidence: an earlier review, a comment, an approval or the PR body saying a thing
@@ -151,9 +155,11 @@ both post.
   withdrawn -- or `union` refuses it. It decides nothing and no reader sees it: the
   readers (Step 7.7) re-check each open finding themselves, and their majority keeps it
   open -- carried, listed apart, counted by its severity -- or closes it. Never refile one as a new finding (the readers
-  mark a restatement `duplicate_of` its id, and it is carried, not posted twice -- save
-  verified restatements of an inferred open finding, posted once as their own: a
-  verified finding never folds into an inferred one). From round 4
+  mark a restatement `duplicate_of` its id, and it is carried, not posted twice) --
+  save an inferred one you have now traced to its break: file that as a new verified
+  finding, which the readers mark one with it, and which supersedes it (a verified
+  finding never folds into an inferred one: the open one folds under it and stops
+  being carried). From round 4
   with an Important finding still open, the card asks the author to reconsider the
   approach.
 - Every round: a finding is in a file of the PR (round 1) or of the delta (later), or
@@ -500,7 +506,13 @@ so two finders citing it alike show it once. A judgment is your own words -- a r
 with no evidence (shown with each finder's name where they differ), a finding's problem
 and Action (each finding its own line), the PR's `what` (the first finder's) -- and is
 never compared as a fact. A field is one or the other: never a summary of a fact in
-your words.
+your words. A `path:line` (or `path:first-last`) in your words is a fact too: `union`,
+and `check-ballot` for a reader's note, holds it to a file at the head, the base tip or
+among the run's facts (`artifacts.txt`) and a line in it, as a finding's own place --
+the path as you would write it (from the root, by its last parts, behind `./`, a
+diff's `b/`, `head/`, `merge-target/` or `$WORK/`). A word with no file extension the
+trees hold (`torch.float32:1`) is no path and is not read; a file of another
+repository is cited by its URL, which is not read either.
 - a run you read → `"run": {"jobs"}`: the CI jobs you read, each once, by its check
   run `id` in `ci/check_runs.json`, a number as that file holds it (what each showed is its conclusion there, never
   your words; what it leaves unexercised is a finding, not a gloss) -- a job at this
@@ -523,7 +535,8 @@ your words.
   stand (blank lines aside -- a table's header and a data row take the `|---|` row
   between them), joined by a space, each line's leading spaces and any run of spaces
   one space, a table row with its pipes -- never a summary, a word or a half-line:
-  `union` refuses a quote that is not whole lines the source holds. `sha`
+  `union` refuses a quote that is not whole lines the source holds (the card shows its
+  first 160 characters, cut at a word: the fact is the whole lines). `sha`
   is the commit the author says they ran, as they name it in that same source (7 to 40
   hex digits; `union` refuses one the source does not name), or `unstated` when it names
   none by hash (a commit named in words is in the quote). Two places the author reported
@@ -659,11 +672,10 @@ line, after the Action the last round's block carried -- never as said of anothe
 finding). A ballot votes on every finding, each row holding those keys and no other,
 and none its vote leaves unread: a KILLED row is `id`, `vote` and `why` alone, and a
 row on an open finding of the last round adds a `note` at most (its severity is the one
-it was carried with, or a higher one of a new finding restating it, and it folds into
-nothing); a `sev_why` goes only beside a `sev` above the finding's own, and a verified
-finding never folds into an inferred one (marked so, the inferred one folds into it;
-under an inferred open finding of the last round, which folds into nothing, the
-verified ones are posted once as their own); a reader checks
+it was carried with, or a higher one of a new finding restating it, and it folds only
+under a verified finding restating an inferred one); a `sev_why` goes only beside a `sev` above the finding's own, and a verified
+finding never folds into an inferred one (marked so, the inferred one folds into it,
+an open one of the last round included, which it then supersedes); a reader checks
 it before it
 stops (`_panel.py check-ballot "$WORK"
 reader-<k>`). When every reader has exited, the gate reads the ballot of every seat
@@ -677,8 +689,10 @@ marking it a duplicate, a finding is posted as its own, never folded on one read
 word. Marks either way round between the same two findings are one vote that they
 are one defect (which of two alike findings is the duplicate is arbitrary), and the
 findings so joined, however the marks chain, are one group posted once: hosted by
-the one that can be -- an open finding of the last round, else a verified one --
-else the one more readers named a host within the group, else the first. A finding whose vote, or whose severity among those keeping it, is short of a
+a verified one (never folded into an inferred one), else an open finding of the
+last round, else the one more readers named a host within the group, else the
+first; an open finding of the last round under another host is superseded, folded
+under it and carried on by it. A finding whose vote, or whose severity among those keeping it, is short of a
 majority (one seat each way, say: one reader of two keeping it lowering an Important to
 a Nit) stops the gate (NO MAJORITY, naming each; `panel_tally.json` holds the votes): no
 tie-break decides for the panel; seat another reader and run the gate again. A seat
@@ -757,7 +771,7 @@ Review: [✅ LGTM — 0 Important, 0 Nit[, nothing to fix | <pre>] | ⚠️ NEED
 Coverage: [rules.json's coverage verdict][ and, in round 1 of a diff beyond one pass, the advice to split]
 Scope: [the scope gate's, with the round and the range it read]
 Validation: [CI read at this head — [`<job name>`](<job link>): <conclusion>[ (<finder>)], ...][; <author's>[ (<finder>)]][; N/A — `<none.why>`[ (<finder>)] | NOT RUN — `<none.why>`[ (<finder>)]], each fact once, the jobs first and the rest in the order the finders state them, `(<finder>)` after one not every finder states
-Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <c> Nit(s) over the cap of 3 not shown (`<id>`, ...[; <j> folded into them])][; <l> open from the last round: ... still open, ... closed]
+Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <c> Nit(s) over the cap of 3 not shown (`<id>`, ...[; <j> folded into them]; carried to the next round)][; <l> open from the last round: ... still open, ... closed[, ... restated by a finding of this round]]
 [Finders differ on Step 4 for `<path>`: <status> (<finder>), <status> (<finder>).]
 [Round <N>: an Important finding is still open after <N-1> rounds -- reconsider the approach rather than patch it again.]
 [Filed under `<id>`, which is not on this card (killed | old code below Important | over the cap of 3 Nits): <rules> -- re-check that rule's concern on its own.]
@@ -789,9 +803,10 @@ pre-existing findings are posted (and then no "nothing to fix"). A finding's id 
 `r<round>.<k>.<n>`: `<k>` the finder's place among the finders union
 took, in the order `union` was given them (`finder-a` 1, `finder-b` 2 as Step 7.7 runs it), `<n>` the finding's line in that
 finder's `findings.jsonl`. A Nit the cap cuts is off the card whole, with what folded
-into it and any reader's word on it, and is dropped for good: no block carries it, and
-a later round takes it again only as a finding in that round's scope. The Panel line
-names its id.
+into it and any reader's word on it, but not lost: the block carries it, marked not
+shown, and the next round's readers re-check it like any open finding; still open,
+it is listed with the others (no cap on those), saying the last card did not show
+it. The Panel line names its id.
 
 ---
 

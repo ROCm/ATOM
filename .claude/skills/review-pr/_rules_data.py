@@ -198,7 +198,7 @@ mentions the name is not. A false default, refusal or remedy a user would follow
     {
         "id": "K3",
         "category": "K",
-        "title": "Callers on the base branch's current tip of what the PR changes** 🔴/⚠️",
+        "title": "Callers on the base tip (the merge target) of what the PR changes** 🔴/⚠️",
         "body": """\
 The PR's CI ran on a merge with its base as the base was then; the base has moved, and `git
 merge-tree` is clean when nothing conflicts textually. For every def, method, field,
