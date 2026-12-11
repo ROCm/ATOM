@@ -1560,9 +1560,7 @@ def causal_conv1d_update(
         else:
             _update_block_n = 256
             _update_options = {"num_warps": 4, "T_MODE": 0, "enable_fp_fusion": False}
-        if _KDA_CONV1D_GLUON_ENABLED and (
-            (_fast_spec and batch == 128) or (_fast_decode and batch > 0)
-        ):
+        if _KDA_CONV1D_GLUON_ENABLED and batch > 0:
             _gluon_kernel = _get_kda_conv1d_gluon_kernel(x.device, _fast_spec)
             if _gluon_kernel is not None:
                 _update_kernel = _gluon_kernel

@@ -3,7 +3,11 @@
 
 Channels are assigned in adjacent pairs per lane. Four contiguous FP32 weight
 taps are loaded together, and the three history values serve both convolution
-and state updates. Large batches stage history in LDS while weights load.
+and state updates. Large batches (USE_HISTORY_TDM) stage the input row and history in LDS with
+one fused TDM load while weights load. A 512-channel tile lies inside one of q,
+k and v, so that path writes its output through one descriptor and evaluates
+SiLU with the bit-exact, shorter ``silu_exact``. Smaller batches measured
+faster with the buffer-load path and its three masked stores.
 
 One descriptor per tensor covers this request's rows; request and state-slot
 bases remain 64-bit while bounded within-request offsets are int32. Read and
@@ -15,13 +19,17 @@ import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 from triton.experimental.gluon.language.amd.cdna5 import buffer
 
+from .kda_conv1d_gluon_silu import silu_exact
+
 
 @gluon.jit
-def _conv4(h0, h1, h2, x, w0, w1, w2, w3):
+def _conv4(h0, h1, h2, x, w0, w1, w2, w3, EXACT_SILU: gl.constexpr):
     acc = h0.to(gl.float32) * w0 + 0.0
     acc = acc + h1.to(gl.float32) * w1
     acc = acc + h2.to(gl.float32) * w2
     acc = acc + x.to(gl.float32) * w3
+    if EXACT_SILU:
+        return silu_exact(acc)
     return acc / (1.0 + gl.exp(-acc))
 
 
@@ -115,7 +123,7 @@ def kda_conv1d_gluon_decode_kernel(
     gl.static_assert(SILU_ACTIVATION and seqlen == 1 and state_len == 3)
     gl.static_assert(not IS_VARLEN and not IS_SPEC_DECODING)
     gl.static_assert(dim == 4608 and k_dim_size == 1536 and v_dim_size == 1536)
-    gl.static_assert(BLOCK_N == 512)
+    gl.static_assert(BLOCK_N == 512 and k_dim_size % BLOCK_N == 0)
     gl.static_assert(x_ptr.dtype.element_ty == gl.bfloat16)
     gl.static_assert(conv_state_ptr.dtype.element_ty == gl.bfloat16)
     gl.static_assert(w_ptr.dtype.element_ty == gl.float32)
@@ -142,6 +150,9 @@ def kda_conv1d_gluon_decode_kernel(
     gl.static_assert(stride_x_dim == 1 and stride_conv_state_dim == 1)
     gl.static_assert(stride_w_dim == 4 and stride_w_width == 1)
     gl.static_assert(stride_q_dim == 1 and stride_k_dim == 1 and stride_v_dim == 1)
+    if USE_HISTORY_TDM:
+        # q, k and v share one layout, so a tile's output needs one descriptor.
+        gl.static_assert(stride_q_seq == stride_k_seq and stride_q_seq == stride_v_seq)
     x_offset = c * stride_x_dim
     state_offset = c * stride_conv_state_dim
     X_BOUND: gl.constexpr = ((seqlen - 1) * stride_x_token + dim) * 2
@@ -155,15 +166,27 @@ def kda_conv1d_gluon_decode_kernel(
     gl.static_assert(
         0 < Q_BOUND < 2**31 and 0 < K_BOUND < 2**31 and 0 < V_BOUND < 2**31
     )
-    x_desc = buffer.make_buffer_descriptor(xbase, X_BOUND)
-    # Issue x before the independent history/weight loads.
-    x_decode = buffer.load(x_desc, x_offset, valid, 0)
     src = (
         conv_state_ptr + read_slot * stride_conv_state_seq + off * stride_conv_state_tok
     )
+    channel_base = gl.program_id(1) * BLOCK_N
     if USE_HISTORY_TDM:
-        channel_base = gl.program_id(1) * BLOCK_N
         shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+        x_tdm_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+            base=xbase,
+            shape=(1, dim),
+            strides=(dim, 1),
+            block_shape=(1, BLOCK_N),
+            layout=shared,
+        )
+        x_buf = gl.allocate_shared_memory(
+            x_tdm_desc.dtype, x_tdm_desc.block_shape, x_tdm_desc.layout
+        )
+        x_tdm_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+            x_tdm_desc,
+            add_offsets=[0, channel_base],
+            set_bounds=[1, dim - channel_base],
+        )
         history_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
             base=src,
             shape=(3, dim),
@@ -176,10 +199,18 @@ def kda_conv1d_gluon_decode_kernel(
         )
         # The fourth LDS row is only tile padding. Keep it outside the global bounds.
         history_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
-            history_desc, add_offsets=[0, channel_base], set_bounds=[3, dim - channel_base]
+            history_desc,
+            add_offsets=[0, channel_base],
+            set_bounds=[3, dim - channel_base],
         )
-        gl.amd.cdna5.tdm.async_load(history_desc, dest=history_buf, warp_used_hint=1)
+        # One TDM issue: warp 0 moves the history rows, warp 1 the input row.
+        gl.amd.cdna5.tdm.async_load_fused(
+            [(history_desc, history_buf, 1), (x_tdm_desc, x_buf, 2)]
+        )
     else:
+        x_desc = buffer.make_buffer_descriptor(xbase, X_BOUND)
+        # Issue x before the independent history/weight loads.
+        x_decode = buffer.load(x_desc, x_offset, valid, 0)
         history_desc = buffer.make_buffer_descriptor(src, HISTORY_BOUND)
         h0 = buffer.load(history_desc, state_offset, valid, 0)
         h1 = buffer.load(history_desc, state_offset + stride_conv_state_tok, valid, 0)
@@ -222,9 +253,20 @@ def kda_conv1d_gluon_decode_kernel(
 
     dst = conv_state_ptr + write_slot * stride_conv_state_seq
     state_desc = buffer.make_buffer_descriptor(dst, STATE_BOUND)
-    q_desc = buffer.make_buffer_descriptor(query_ptr + row * stride_q_seq, Q_BOUND)
-    k_desc = buffer.make_buffer_descriptor(key_ptr + row * stride_k_seq, K_BOUND)
-    v_desc = buffer.make_buffer_descriptor(value_ptr + row * stride_v_seq, V_BOUND)
+    if USE_HISTORY_TDM:
+        # The tile's output: q, k or v, chosen once instead of three masked stores.
+        part = channel_base // k_dim_size
+        if part == 0:
+            out_ptr = query_ptr
+        elif part == 1:
+            out_ptr = key_ptr
+        else:
+            out_ptr = value_ptr
+        out_desc = buffer.make_buffer_descriptor(out_ptr + row * stride_q_seq, Q_BOUND)
+    else:
+        q_desc = buffer.make_buffer_descriptor(query_ptr + row * stride_q_seq, Q_BOUND)
+        k_desc = buffer.make_buffer_descriptor(key_ptr + row * stride_k_seq, K_BOUND)
+        v_desc = buffer.make_buffer_descriptor(value_ptr + row * stride_v_seq, V_BOUND)
     if USE_HISTORY_TDM:
         # Finish reading the input slot before any potentially aliasing state write.
         gl.amd.cdna5.tdm.async_wait(0)
@@ -240,6 +282,9 @@ def kda_conv1d_gluon_decode_kernel(
         h2 = gl.convert_layout(
             gl.reshape(history_buf.slice(2, 1).load(row_layout), (BLOCK_N,)), layout
         )
+        x_decode = gl.convert_layout(
+            gl.reshape(x_buf.load(row_layout), (BLOCK_N,)), layout
+        )
     buffer.store(h1, state_desc, state_offset, valid)
     buffer.store(h2, state_desc, state_offset + stride_conv_state_tok, valid)
     for t in range(nt):
@@ -250,23 +295,28 @@ def kda_conv1d_gluon_decode_kernel(
             (state_offset + (t + 2) * stride_conv_state_tok).to(gl.int32),
             valid,
         )
-        acc = _conv4(h0, h1, h2, xt, w0, w1, w2, w3)
-        _write_qkv_buffer(
-            acc,
-            q_desc,
-            k_desc,
-            v_desc,
-            t,
-            c,
-            dim,
-            k_dim_size,
-            stride_q_seq,
-            stride_k_seq,
-            stride_v_seq,
-            stride_q_dim,
-            stride_k_dim,
-            stride_v_dim,
-        )
+        acc = _conv4(h0, h1, h2, xt, w0, w1, w2, w3, USE_HISTORY_TDM)
+        if USE_HISTORY_TDM:
+            buffer.store(
+                acc, out_desc, (t * stride_q_seq + c - part * k_dim_size).to(gl.int32)
+            )
+        else:
+            _write_qkv_buffer(
+                acc,
+                q_desc,
+                k_desc,
+                v_desc,
+                t,
+                c,
+                dim,
+                k_dim_size,
+                stride_q_seq,
+                stride_k_seq,
+                stride_v_seq,
+                stride_q_dim,
+                stride_k_dim,
+                stride_v_dim,
+            )
         h0, h1, h2 = h1, h2, xt
 
 

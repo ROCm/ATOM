@@ -82,6 +82,7 @@ def run_update(monkeypatch):
                 or read_indices.data_ptr() == write_indices.data_ptr()
             )
             assert options["SAME_STATE_INDICES"] == same_view
+            assert options["BLOCK_N"] == 256
             assert options["FAST_SILU"] == (
                 conv._KDA_CONV1D_FAST_SILU_ENABLED and conv._has_gluon_fast_dividef()
             )
@@ -272,9 +273,14 @@ def test_unsupported_modes_keep_generic_dispatch(run_update, guard):
         (False, 256, "shared_read", False, "gluon_decode_history_tdm"),
         (False, 257, "fork", False, "gluon_decode_history_tdm"),
         (False, 512, "inplace", False, "gluon_decode_history_tdm"),
+        (True, 1, "inplace", False, "gluon_tdm"),
+        (True, 7, "fork", True, "gluon_tdm"),
+        (True, 31, "shared_read", True, "gluon_tdm"),
+        (True, 32, "inplace", True, "gluon_tdm"),
         (True, 128, "inplace", False, "gluon_tdm"),
         (True, 128, "fork", True, "gluon_tdm"),
         (True, 128, "shared_read", True, "gluon_tdm"),
+        (True, 129, "fork", True, "gluon_tdm"),
     ],
 )
 def test_gluon_opt_in_matches_generic(
@@ -352,8 +358,7 @@ def test_separate_history_pool_uses_generic(monkeypatch, run_update):
     _same_bytes(source, original_source)
 
 
-def test_gluon_unsupported_spec_batch_keeps_reuse(monkeypatch, run_update):
-    monkeypatch.setattr(conv, "_KDA_CONV1D_GLUON_ENABLED", True)
+def test_gluon_spec_without_gluon_opt_in_keeps_reuse(run_update):
     _compare(run_update, _case(spec=True), expected="fast")
 
 

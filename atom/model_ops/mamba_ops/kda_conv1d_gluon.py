@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in gfx1250 Gluon/TDM path for KDA W4 five-token verification.
 
-The host dispatch restricts this experimental kernel to batch 128, 4608 BF16
+The host dispatch restricts this experimental kernel to 4608 BF16
 channels, FP32 contiguous four-tap weights, and SiLU without bias or APC.
-Each CTA handles one request and a 256-channel tile. Separate TDM loads stage
-up to five input rows and three history rows in LDS. The hardware bounds each
-copy to the active rows. Weight loads use buffer instructions. The five
-convolution steps reuse the input and history registers for state updates.
+Each CTA handles one request and a 256-channel tile. Separate TDM loads stage up to five input rows and three
+history rows in LDS. The hardware bounds each copy to the active rows. Weight
+loads use buffer instructions. The five convolution steps reuse the input and
+history registers for state updates. A tile lies inside one of q, k and v, so
+each step writes its output through one descriptor; the state and output
+descriptors end at the request's last row, which bounds the stores without
+masks. Precise SiLU is the bit-exact, shorter ``silu_exact``.
 
 Metadata is read as one uniform scalar-memory group before pad/empty filtering.
 The host must provide contiguous int32 query bounds with at least batch + 1
@@ -18,6 +21,8 @@ input, state, or output accesses after the inactive-request check.
 
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
+
+from .kda_conv1d_gluon_silu import silu_exact
 
 
 @gluon.jit
@@ -129,6 +134,10 @@ def kda_conv1d_gluon_tdm_kernel(
     gl.static_assert(not IS_APC_ENABLED and (not HAS_BIAS))
     gl.static_assert(IS_VARLEN and IS_SPEC_DECODING and SILU_ACTIVATION)
     gl.static_assert(BLOCK_N == 256 and gl.num_warps() == 4)
+    gl.static_assert(dim == 3 * k_dim_size and k_dim_size == v_dim_size)
+    gl.static_assert(k_dim_size % BLOCK_N == 0)
+    gl.static_assert(stride_q_seq == stride_k_seq and stride_q_seq == stride_v_seq)
+    gl.static_assert(stride_q_dim == 1 and stride_k_dim == 1 and stride_v_dim == 1)
     gl.static_assert(KERNEL_WIDTH == 4)
     gl.static_assert(seqlen == 5 and state_len == 7)
     gl.static_assert(IS_SPEC_DECODING)
@@ -158,11 +167,7 @@ def kda_conv1d_gluon_tdm_kernel(
     total_tokens = gl.load(query_start_loc_ptr + batch).to(gl.int64)
     actual_t = end - start
     q_base = start * stride_q_seq
-    k_base = start * stride_k_seq
-    v_base = start * stride_v_seq
     q_t_stride = stride_q_seq
-    k_t_stride = stride_k_seq
-    v_t_stride = stride_v_seq
     inactive = actual_t == 0
     if USE_PAD_SLOT:
         # Bitwise OR evaluates both predicates; neither load is made
@@ -179,7 +184,6 @@ def kda_conv1d_gluon_tdm_kernel(
     shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     channel_base = gl.program_id(1) * BLOCK_N
     channel = channel_base + gl.arange(0, BLOCK_N, layout=layout)
-    valid_channel = channel < dim
     FIRST_ROWS: gl.constexpr = 8
     desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
         base=x_ptr,
@@ -240,25 +244,26 @@ def kda_conv1d_gluon_tdm_kernel(
     w2 = gl.convert_layout(w2, layout)
     w3 = gl.convert_layout(w3, layout)
     bias = gl.full((BLOCK_N,), 0, gl.float32, layout)
+    # Rows 2 + t for t >= actual_t lie past this bound: their stores are dropped.
     state_desc = gl.amd.cdna5.buffer.make_buffer_descriptor(
         conv_state_ptr + out_slot * stride_conv_state_seq,
-        ((seqlen + 1) * stride_conv_state_tok + dim * stride_conv_state_dim) * 2,
-    )
-    query_desc = gl.amd.cdna5.buffer.make_buffer_descriptor(
-        query_ptr + q_base,
-        ((actual_t - 1) * q_t_stride + (k_dim_size - 1) * stride_q_dim + 1).to(gl.int32)
+        ((actual_t + 1) * stride_conv_state_tok + dim * stride_conv_state_dim).to(
+            gl.int32
+        )
         * 2,
     )
-    key_desc = gl.amd.cdna5.buffer.make_buffer_descriptor(
-        key_ptr + k_base,
-        ((actual_t - 1) * k_t_stride + (k_dim_size - 1) * stride_k_dim + 1).to(gl.int32)
-        * 2,
+    # The tile's output: q, k or v, chosen once instead of three masked stores.
+    part = channel_base // k_dim_size
+    if part == 0:
+        out_ptr = query_ptr
+    elif part == 1:
+        out_ptr = key_ptr
+    else:
+        out_ptr = value_ptr
+    out_desc = gl.amd.cdna5.buffer.make_buffer_descriptor(
+        out_ptr + q_base, ((actual_t - 1) * q_t_stride + k_dim_size).to(gl.int32) * 2
     )
-    value_desc = gl.amd.cdna5.buffer.make_buffer_descriptor(
-        value_ptr + v_base,
-        ((actual_t - 1) * v_t_stride + (v_dim_size - 1) * stride_v_dim + 1).to(gl.int32)
-        * 2,
-    )
+    out_channel = (channel - part * k_dim_size).to(gl.int32)
     # Wait for both transfers before the first consumer or overlapping state write.
     gl.amd.cdna5.tdm.async_wait(0)
     col0 = gl.convert_layout(
@@ -274,14 +279,11 @@ def kda_conv1d_gluon_tdm_kernel(
     partial0 = col0.to(gl.float32) * w0 + bias
     partial0 = partial0 + col1.to(gl.float32) * w1
     partial0 = partial0 + col2.to(gl.float32) * w2
-    gl.amd.cdna5.buffer.store(col1, state_desc, h_off, valid_channel)
-    gl.amd.cdna5.buffer.store(
-        col2, state_desc, h_off + stride_conv_state_tok, valid_channel
-    )
+    gl.amd.cdna5.buffer.store(col1, state_desc, h_off)
+    gl.amd.cdna5.buffer.store(col2, state_desc, h_off + stride_conv_state_tok)
     for t in gl.static_range(5):
         x = gl.reshape(x_buf.slice(t, 1).load(row_layout), (BLOCK_N,))
         x = gl.convert_layout(x, layout)
-        active = (t < actual_t) & valid_channel
         if t == 0:
             acc = partial0
         else:
@@ -292,29 +294,14 @@ def kda_conv1d_gluon_tdm_kernel(
         col0 = col1
         col1 = col2
         col2 = x
-        denominator = 1 + gl.exp(-acc)
         if FAST_SILU:
-            acc = gl.extra.libdevice.fast_dividef(acc, denominator)
+            acc = gl.extra.libdevice.fast_dividef(acc, 1 + gl.exp(-acc))
         else:
-            acc = acc / denominator
+            acc = silu_exact(acc)
+        # Both descriptors end at the request's last row; later rows are dropped.
         gl.amd.cdna5.buffer.store(
-            x, state_desc, h_off + (t + 2) * stride_conv_state_tok, active
+            x, state_desc, h_off + (t + 2) * stride_conv_state_tok
         )
         gl.amd.cdna5.buffer.store(
-            acc.to(query_ptr.dtype.element_ty),
-            query_desc,
-            (t * q_t_stride + channel * stride_q_dim).to(gl.int32),
-            active & (channel < k_dim_size),
-        )
-        gl.amd.cdna5.buffer.store(
-            acc.to(key_ptr.dtype.element_ty),
-            key_desc,
-            (t * k_t_stride + (channel - k_dim_size) * stride_k_dim).to(gl.int32),
-            active & (channel >= k_dim_size) & (channel < 2 * k_dim_size),
-        )
-        gl.amd.cdna5.buffer.store(
-            acc.to(value_ptr.dtype.element_ty),
-            value_desc,
-            (t * v_t_stride + (channel - 2 * k_dim_size) * stride_v_dim).to(gl.int32),
-            active & (channel >= 2 * k_dim_size),
+            acc.to(query_ptr.dtype.element_ty), out_desc, t * q_t_stride + out_channel
         )
