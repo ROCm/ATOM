@@ -163,6 +163,7 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install "ray[default]>=2.9" "omegaconf>=2.3,<2.4" datasets accelerate \
             safetensors "transformers==5.16.1" triton pyzmq pytest \
+            "math_verify[antlr4_9_3]==0.9.0" \
             "tomli>=2; python_version < '3.11'" \
             "megatron-core==0.18.2; python_version >= '3.12'"
           SETUPTOOLS_SCM_PRETEND_VERSION_FOR_ATOM=0.0.0+cpu.ci pip install --no-deps -e .

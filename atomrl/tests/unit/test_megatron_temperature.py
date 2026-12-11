@@ -83,7 +83,9 @@ def _base_engine(w, dynamic: bool):
     e._logprob_chunk_size = 2
     e._dynamic_batch = dynamic
     e._max_tokens_per_gpu = 64
-    e.module = SimpleNamespace(train=lambda: None, eval=lambda: None)
+    e.module = SimpleNamespace(
+        train=lambda: None, eval=lambda: None, set_is_first_microbatch=lambda: None
+    )
     e._ddp = SimpleNamespace(zero_grad_buffer=lambda: None)
     e.optimizer = SimpleNamespace(zero_grad=lambda: None)
     e._forward_logits = lambda ids, model=None, upcast=False: w[ids]
@@ -166,7 +168,7 @@ def _pp_engine(w, monkeypatch):
     e._logprob_chunk_size = 2
     e._cp, e._ep, e._is_moe, e._is_last_stage = 1, 1, False, True
     e._r3_enabled = False
-    e.module = SimpleNamespace(train=lambda: None)
+    e.module = SimpleNamespace(train=lambda: None, set_is_first_microbatch=lambda: None)
     e._ddp = SimpleNamespace(zero_grad_buffer=lambda: None)
     e.optimizer = SimpleNamespace(
         zero_grad=lambda: None, step=lambda: (True, torch.tensor(0.0), None)

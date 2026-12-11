@@ -15,6 +15,7 @@ import shutil
 import sys
 import time
 from collections.abc import Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +24,9 @@ import torch.nn.functional as F
 
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
-    kl_penalty,
     policy_gradient_loss,
     reduce_reported_loss,
+    reference_kl_penalty,
     sft_loss,
 )
 from atomrl.algorithms.score_centering import NO_SCORE_CENTERING, ScoreCentering
@@ -35,6 +36,7 @@ from atomrl.engine.training.base_engine import BaseEngine, EngineRegistry
 from atomrl.insight.api.markers import stage_marker
 from atomrl.insight.api.stages import (
     STAGE_OLD_LOG_PROB,
+    STAGE_REF,
     STAGE_UPDATE_ACTOR,
     STAGE_UPDATE_WEIGHTS,
 )
@@ -413,6 +415,7 @@ class AtomActorWorker(BaseWorker):
                 "moe_router_bias_update_rate": meg_cfg.get(
                     "moe_router_bias_update_rate", None
                 ),
+                "freeze_moe_router": meg_cfg.get("freeze_moe_router", False),
                 "moe_token_dispatcher_type": meg_cfg.get(
                     "moe_token_dispatcher_type", "alltoall"
                 ),
@@ -424,6 +427,7 @@ class AtomActorWorker(BaseWorker):
                 ),
                 "moe_mori_kernel_type": meg_cfg.get("moe_mori_kernel_type"),
                 "moe_permute_fusion": meg_cfg.get("moe_permute_fusion", False),
+                "te_attention_backend": meg_cfg.get("te_attention_backend"),
                 # One key: the Megatron TransformerConfig field name, which is
                 # what all three engines read. ``r3_enabled`` was an alias.
                 "moe_enable_routing_replay": r3_enabled,
@@ -527,6 +531,7 @@ class AtomActorWorker(BaseWorker):
             "weight_decay": float(policy.get("weight_decay", 0.01)),
             "clip_grad": float(policy.get("max_grad_norm", 1.0)),
             "lr_warmup_steps": int(policy.get("lr_warmup_steps", 10)),
+            "lr_warmup_init": float(policy.get("lr_warmup_init", 0.0)),
             "lr_warmup_steps_ratio": float(policy.get("warmup_ratio", 0.0)),
         }
         for key in ("adam_beta1", "adam_beta2", "adam_eps"):
@@ -559,9 +564,25 @@ class AtomActorWorker(BaseWorker):
             self._device,
         )
 
+    def snapshot_reference_weights(self) -> None:
+        """Keep the current (initial) weights as the reference policy that
+        ``compute_ref_log_probs`` runs under (megatron_native only;
+        ``RLTrainer._megatron_native`` refuses the rest)."""
+        self._engine.snapshot_reference_weights()
+
     @stage_marker(STAGE_OLD_LOG_PROB)
     def compute_log_probs(self, batch: DataProto) -> DataProto:
-        """Return per-token log-probs (and optionally entropy) for the policy.
+        """Return per-token log-probs (and optionally entropy) for the policy."""
+        return self._log_probs(batch, reference=False)
+
+    @stage_marker(STAGE_REF)
+    def compute_ref_log_probs(self, batch: DataProto) -> DataProto:
+        """Return the reference policy's per-token log-probs, under the weights
+        ``snapshot_reference_weights`` kept (``controller.ray.ref_in_actor``)."""
+        return self._log_probs(batch, reference=True)
+
+    def _log_probs(self, batch: DataProto, *, reference: bool) -> DataProto:
+        """The forward behind ``compute_log_probs`` and ``compute_ref_log_probs``.
 
         Uses the SAME packed-varlen forward as the training step and as
         ``RLTrainer._compute_log_probs_for_model`` (remove-padding + AITER
@@ -582,7 +603,8 @@ class AtomActorWorker(BaseWorker):
 
         # Megatron backend owns its own (GPTModel) forward + logprob path.
         if hasattr(self._engine, "engine_compute_log_probs"):
-            out = self._engine.engine_compute_log_probs(batch)
+            with self._engine.reference_weights() if reference else nullcontext():
+                out = self._engine.engine_compute_log_probs(batch)
             src = getattr(self._engine, "is_mp_src_rank_with_outputs", None)
             if src is not None and not src():
                 return DataProto(meta=dict(batch.meta))
@@ -1006,12 +1028,20 @@ class AtomActorWorker(BaseWorker):
             batch_num_tokens=bnt,
             global_batch_size=global_batch_size,
         )
-
-        kl_c = float(_cfg("kl_coeff", 0.0))
         ref_logp = data.get("ref_log_probs")
-        if kl_c > 0.0 and ref_logp is not None:
-            ref_logp = ref_logp.to(dev)[..., :L]
-            loss = loss + kl_c * kl_penalty(token_log_probs, ref_logp, mask=mask)
+        ref_kl = reference_kl_penalty(
+            algo_name,
+            _cfg,
+            token_log_probs,
+            ref_logp.to(dev)[..., :L] if ref_logp is not None else None,
+            mask=mask,
+            loss_agg_mode=loss_agg_mode,
+            dp_size=dp,
+            batch_num_tokens=bnt,
+            global_batch_size=global_batch_size,
+        )
+        if ref_kl is not None:
+            loss = loss + ref_kl.coeff * ref_kl.value
 
         # KL diagnostics (verl-aligned, detached, over response tokens). Return
         # per-micro SUM + token COUNT (not a per-sequence mean): the controller
@@ -1579,18 +1609,6 @@ class AtomActorWorker(BaseWorker):
                 torch.distributed.destroy_process_group(checkpoint_group)
         return global_step
 
-    @staticmethod
-    def _sent_nbytes(param: torch.Tensor, keep_fp32: bool) -> int:
-        """Bytes ``update_weights_ipc_send`` puts on the wire for one parameter.
-
-        Mirrors the FP32 -> BF16 cast below; ``numel()`` on a DTensor is already
-        the global count, which is what the receiver sees.
-        """
-        itemsize = param.element_size()
-        if param.dtype == torch.float32 and not keep_fp32:
-            itemsize = torch.bfloat16.itemsize
-        return itemsize * param.numel()
-
     @stage_marker(STAGE_UPDATE_WEIGHTS)
     def update_weights_ipc_send(
         self,
@@ -1722,12 +1740,11 @@ class AtomActorWorker(BaseWorker):
         # runner reading through a stale, shorter mapping. Qwen3-30B-A3B's fused
         # expert weight is 768 MiB, past the 512 MiB default. vLLM re-opens per
         # bucket and needs no such floor.
-        min_bucket_bytes = 0
-        if is_atom:
-            min_bucket_bytes = max(
-                (self._sent_nbytes(p, keep_fp32) for _, p in params),
-                default=0,
-            )
+        # The engine says how large that is: the Megatron engines hand out a
+        # one-shot stream gathered by collectives, which only the send drains.
+        min_bucket_bytes = (
+            self._engine.largest_export_tensor_bytes(keep_fp32) if is_atom else 0
+        )
 
         # ATOM's receive loop needs the whole bucket for its largest tensor
         # and one mapping per cycle, so it keeps the verl protocol.
