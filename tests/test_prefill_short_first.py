@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Short requests first (ATOM_PREFILL_SHORT_FIRST_ROWS).
 
 In arrival order a rank's prefill step goes first to the chunks of the long

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Session affinity with ATOM_DP_SESSION_PREFIX_OWNER_TOKENS.
 
 Session affinity places a new session on the lightest rank. With the switch

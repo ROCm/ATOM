@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU-only admission-port regressions; no real distributed or GPU work.
 
 For the pinned default-off differential test set GPU3_ADMISSION_BASE to the
@@ -320,12 +323,7 @@ def _base_class(rel, name):
     return getattr(module, name)
 
 
-@pytest.mark.parametrize("explicit_zero", [False, True])
-@pytest.mark.parametrize("prefix", [False, True])
-@pytest.mark.parametrize("balance", [False, True])
-def test_default_off_exact_pinned_schedule_trace(
-    monkeypatch, seq_factory, explicit_zero, prefix, balance
-):
+def _all_off(monkeypatch, explicit_zero):
     for key in KNOBS:
         monkeypatch.delenv(key, raising=False)
     if explicit_zero:
@@ -336,121 +334,267 @@ def test_default_off_exact_pinned_schedule_trace(
             "ATOM_PREFILL_LONG_CAP_BUSY",
         ):
             monkeypatch.setenv(key, "0")
-    base_cls = _base_class("atom/model_engine/scheduler.py", "Scheduler")
-    config = {
-        "max_num_seqs": 64,
-        "num_kvcache_blocks": 400,
-        "kv_cache_block_size": 4,
-        "max_model_len": 256,
-        "max_num_batched_tokens": 16,
-        "long_prefill_token_threshold": 8,
-        "enable_prefix_caching": prefix,
-        "enable_dp_attention": balance,
-        "parallel_config": SimpleNamespace(data_parallel_size=2),
-    }
-    old, new = [cls(MockConfig(**config)) for cls in (base_cls, Scheduler)]
-    if balance:
-        for sched in (old, new):
-            sched.set_prefill_delayer(_Delayer([100.0]))
 
+
+def _pinned_scheduler(cls, seq_factory, prefix, balance):
+    """`cls` on the pinned default-off scenario: four prompts in arrival
+    order, with `prefix` behind a cached prefix of the second one and with
+    `balance` under a DP cost exchange."""
+    sched = cls(
+        MockConfig(
+            max_num_seqs=64,
+            num_kvcache_blocks=400,
+            kv_cache_block_size=4,
+            max_model_len=256,
+            max_num_batched_tokens=16,
+            long_prefill_token_threshold=8,
+            enable_prefix_caching=prefix,
+            enable_dp_attention=balance,
+            parallel_config=SimpleNamespace(data_parallel_size=2),
+        )
+    )
+    if balance:
+        sched.set_prefill_delayer(_Delayer([100.0]))
+    if prefix:
+        seed = seq_factory(list(range(1000, 1036)))
+        sched.block_manager.allocate(seed, 0)
+        sched.block_manager.hash_blocks(seed, 36)
+        sched.block_manager.deallocate(seed)
+    seqs = [
+        _prompt(seq_factory, first, length)
+        for first, length in [(2000, 40), (1000, 40), (3000, 4), (4000, 28)]
+    ]
+    for seq in seqs:
+        sched.add(seq)
+    return sched, seqs
+
+
+def _pinned_step(sched, seqs, tick, balance):
+    """One step of the pinned scenario with the forward's bookkeeping applied:
+    the step's (request, tokens, type) in batch order, every request's state,
+    both queues, the tick's cost and limit and the partial-prefill count."""
+    if balance:
+        sched.prefill_delayer.allow = tick not in (2, 5)
+    batch, selected = sched.schedule()
+    by_id = {s.id: i for i, s in enumerate(seqs)}
+    order = [
+        (by_id[s.id], int(k), s.type.name)
+        for s, k in zip(selected.values(), batch.num_scheduled_tokens)
+    ]
+    state = [
+        (
+            s.num_cached_tokens,
+            s.is_partial_prefill,
+            s.status.name,
+            list(s.block_table),
+        )
+        for s in seqs
+    ]
+    queues = (
+        [by_id[s.id] for s in sched.waiting],
+        [by_id[s.id] for s in sched.running],
+    )
+    for s, k in zip(selected.values(), batch.num_scheduled_tokens):
+        if s.type == SequenceType.PREFILL:
+            s.num_cached_tokens += int(k)
+            partial = s.num_cached_tokens < s.num_prompt_tokens
+            if not partial:
+                s.append_token(99)
+            if partial != s.is_partial_prefill:
+                sched._partial_prefill_count += 1 if partial else -1
+                s.is_partial_prefill = partial
+    assert sched._partial_prefill_count == sum(
+        s.is_partial_prefill for s in sched.running
+    )
+    return (
+        order,
+        state,
+        queues,
+        sched._tick_cost,
+        sched._tick_cost_limit,
+        sched._partial_prefill_count,
+    )
+
+
+def _forbid_short_first(monkeypatch, sched):
     def forbidden(*args):
         pytest.fail("default-off called short-first/skip path")
 
-    monkeypatch.setattr(new, "_short_first_order", forbidden)
-    monkeypatch.setattr(new, "_count_passed_over", forbidden)
-    requests = [[], []]
-    for i, sched in enumerate((old, new)):
-        if prefix:
-            seed = seq_factory(list(range(1000, 1036)))
-            sched.block_manager.allocate(seed, 0)
-            sched.block_manager.hash_blocks(seed, 36)
-            sched.block_manager.deallocate(seed)
-        for first, length in [(2000, 40), (1000, 40), (3000, 4), (4000, 28)]:
-            seq = _prompt(seq_factory, first, length)
-            requests[i].append(seq)
-            sched.add(seq)
+    monkeypatch.setattr(sched, "_short_first_order", forbidden)
+    monkeypatch.setattr(sched, "_count_passed_over", forbidden)
 
-    def snapshot(sched, seqs):
-        batch, selected = sched.schedule()
-        by_id = {s.id: i for i, s in enumerate(seqs)}
-        order = [
-            (by_id[s.id], int(k), s.type.name)
-            for s, k in zip(selected.values(), batch.num_scheduled_tokens)
-        ]
-        state = [
-            (
-                s.num_cached_tokens,
-                s.is_partial_prefill,
-                s.status.name,
-                list(s.block_table),
-            )
-            for s in seqs
-        ]
-        queues = (
-            [by_id[s.id] for s in sched.waiting],
-            [by_id[s.id] for s in sched.running],
-        )
-        for s, k in zip(selected.values(), batch.num_scheduled_tokens):
-            if s.type == SequenceType.PREFILL:
-                s.num_cached_tokens += int(k)
-                partial = s.num_cached_tokens < s.num_prompt_tokens
-                if not partial:
-                    s.append_token(99)
-                if partial != s.is_partial_prefill:
-                    sched._partial_prefill_count += 1 if partial else -1
-                    s.is_partial_prefill = partial
-        assert sched._partial_prefill_count == sum(
-            s.is_partial_prefill for s in sched.running
-        )
-        return (
-            order,
-            state,
-            queues,
-            sched._tick_cost,
-            sched._tick_cost_limit,
-            sched._partial_prefill_count,
-        )
 
+# The pinned scenario's steps on main's scheduler, each step's (request,
+# tokens, type) in batch order, by (prefix, balance). Recorded with
+# `test_default_off_exact_pinned_schedule_trace` (GPU3_ADMISSION_BASE = a main
+# checkout), which compares the whole state; this copy runs without one.
+P, D = "PREFILL", "DECODE"
+PINNED_ORDER = {
+    (False, False): [
+        [(0, 8, P), (1, 8, P)],
+        [(0, 8, P), (1, 8, P)],
+        [(0, 8, P), (1, 8, P)],
+        [(0, 8, P), (1, 8, P)],
+        [(0, 8, P), (1, 8, P)],
+        [(2, 4, P), (3, 8, P)],
+        [(3, 8, P)],
+        [(3, 8, P)],
+        [(3, 4, P)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+    ],
+    (False, True): [
+        [(0, 8, P), (1, 8, P)],
+        [(0, 8, P), (1, 8, P)],
+        [],
+        [(0, 8, P), (1, 8, P)],
+        [(0, 8, P), (1, 8, P)],
+        [],
+        [(0, 8, P), (1, 8, P)],
+        [(2, 4, P), (3, 8, P)],
+        [(3, 8, P)],
+        [(3, 8, P)],
+        [(3, 4, P)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+    ],
+    (True, False): [
+        [(0, 8, P), (1, 4, P), (2, 4, P)],
+        [(0, 8, P), (3, 8, P)],
+        [(0, 8, P), (3, 8, P)],
+        [(0, 8, P), (3, 8, P)],
+        [(0, 8, P), (3, 4, P)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+        [(0, 1, D), (1, 1, D), (2, 1, D), (3, 1, D)],
+    ],
+    (True, True): [
+        [(0, 8, P), (1, 4, P)],
+        [(0, 8, P), (2, 4, P)],
+        [(1, 1, D), (2, 1, D)],
+        [(0, 8, P), (3, 8, P)],
+        [(0, 8, P), (3, 8, P)],
+        [(1, 1, D), (2, 1, D)],
+        [(0, 8, P), (3, 8, P)],
+        [(3, 4, P)],
+        [(1, 1, D), (2, 1, D), (0, 1, D), (3, 1, D)],
+        [(1, 1, D), (2, 1, D), (0, 1, D), (3, 1, D)],
+        [(1, 1, D), (2, 1, D), (0, 1, D), (3, 1, D)],
+        [(1, 1, D), (2, 1, D), (0, 1, D), (3, 1, D)],
+    ],
+}
+
+
+@pytest.mark.parametrize("explicit_zero", [False, True])
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("balance", [False, True])
+def test_default_off_schedules_the_pinned_order(
+    monkeypatch, seq_factory, explicit_zero, prefix, balance
+):
+    """Every switch unset or 0: the short-first code is never entered, no
+    request is counted as passed over and each step is main's."""
+    _all_off(monkeypatch, explicit_zero)
+    sched, seqs = _pinned_scheduler(Scheduler, seq_factory, prefix, balance)
+    _forbid_short_first(monkeypatch, sched)
+    for tick, expected in enumerate(PINNED_ORDER[prefix, balance]):
+        assert _pinned_step(sched, seqs, tick, balance)[0] == expected, tick
+    assert all(s.num_skipped_steps == 0 for s in seqs)
+
+
+@pytest.mark.parametrize("explicit_zero", [False, True])
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("balance", [False, True])
+def test_default_off_exact_pinned_schedule_trace(
+    monkeypatch, seq_factory, explicit_zero, prefix, balance
+):
+    _all_off(monkeypatch, explicit_zero)
+    base_cls = _base_class("atom/model_engine/scheduler.py", "Scheduler")
+    old, old_seqs = _pinned_scheduler(base_cls, seq_factory, prefix, balance)
+    new, new_seqs = _pinned_scheduler(Scheduler, seq_factory, prefix, balance)
+    _forbid_short_first(monkeypatch, new)
     for tick in range(12):
-        if balance:
-            old.prefill_delayer.allow = new.prefill_delayer.allow = tick not in (2, 5)
-        assert snapshot(old, requests[0]) == snapshot(new, requests[1])
-    assert all(s.num_skipped_steps == 0 for s in requests[1])
+        assert _pinned_step(old, old_seqs, tick, balance) == _pinned_step(
+            new, new_seqs, tick, balance
+        )
+    assert all(s.num_skipped_steps == 0 for s in new_seqs)
+
+
+def _delayer_trace(cls):
+    """`cls`'s decision and countdown state on each of the pinned 20 ticks."""
+    delayer = cls(
+        dp_size=1,
+        cpu_group=None,
+        max_num_batched_tokens=16,
+        prefill_decode_interval=2,
+        exchange_prefill_costs=True,
+    )
+    trace = []
+    for tick in range(20):
+        delayer._prefill_executed_since_last_decision = tick in (1, 9)
+        decision = delayer.should_allow_prefill(
+            prefillable=tick % 5 != 0,
+            pending_tokens=(tick * 3) % 17,
+            running_decode_batch=0 if tick % 7 == 0 else 8,
+            kv_usage=0.95 if tick == 13 else 0.1,
+            has_partial=tick % 3 == 0,
+            prefill_cost=20.5,
+            waiting_requests=3,
+            prefill_budget=16,
+        )
+        trace.append(
+            (
+                tuple(decision),
+                delayer._decode_interval_remaining,
+                delayer._hold_ticks,
+                delayer._stall_count,
+                list(delayer.rank_prefill_costs),
+            )
+        )
+    return trace
+
+
+# Main's delayer on the pinned ticks: (allow, prefillable ranks), the decode
+# interval left, hold ticks, stall count and the exchanged costs. Recorded
+# with `test_default_off_delayer_matches_pinned_trace`.
+PINNED_DELAYER = [
+    ((True, 0), 0, 0, 0, [20.0]),
+    ((False, 1), 0, 1, 0, [20.0]),
+    ((False, 1), 0, 2, 0, [20.0]),
+    ((False, 1), 0, 3, 0, [20.0]),
+    ((False, 1), 0, 4, 0, [20.0]),
+    ((True, 0), 0, 0, 0, [20.0]),
+    ((False, 1), 0, 1, 0, [20.0]),
+    ((True, 1), 0, 0, 0, [20.0]),
+    ((False, 1), 0, 1, 0, [20.0]),
+    ((False, 1), 0, 2, 0, [20.0]),
+    ((True, 0), 0, 0, 0, [20.0]),
+    ((True, 1), 0, 0, 0, [20.0]),
+    ((False, 1), 0, 1, 0, [20.0]),
+    ((True, 1), 0, 0, 0, [20.0]),
+    ((True, 1), 0, 0, 0, [20.0]),
+    ((True, 0), 0, 0, 0, [20.0]),
+    ((False, 1), 0, 1, 0, [20.0]),
+    ((False, 1), 0, 2, 1, [20.0]),
+    ((False, 1), 0, 3, 0, [20.0]),
+    ((False, 1), 0, 4, 0, [20.0]),
+]
+
+
+def test_default_off_delayer_decides_the_pinned_trace(monkeypatch):
+    """ATOM_PREFILL_COST_CEIL unset: the cost rides the exchange truncated and
+    every decision is main's."""
+    monkeypatch.delenv("ATOM_PREFILL_COST_CEIL", raising=False)
+    assert _delayer_trace(PrefillDelayer) == PINNED_DELAYER
 
 
 def test_default_off_delayer_matches_pinned_trace(monkeypatch):
     monkeypatch.delenv("ATOM_PREFILL_COST_CEIL", raising=False)
-    cls = _base_class("atom/model_engine/prefill_delayer.py", "PrefillDelayer")
-    kwargs = {
-        "dp_size": 1,
-        "cpu_group": None,
-        "max_num_batched_tokens": 16,
-        "prefill_decode_interval": 2,
-        "exchange_prefill_costs": True,
-    }
-    old, new = cls(**kwargs), PrefillDelayer(**kwargs)
-    for tick in range(20):
-        for d in (old, new):
-            d._prefill_executed_since_last_decision = tick in (1, 9)
-        kwargs = {
-            "prefillable": tick % 5 != 0,
-            "pending_tokens": (tick * 3) % 17,
-            "running_decode_batch": 0 if tick % 7 == 0 else 8,
-            "kv_usage": 0.95 if tick == 13 else 0.1,
-            "has_partial": tick % 3 == 0,
-            "prefill_cost": 20.5,
-            "waiting_requests": 3,
-        }
-        assert tuple(old.should_allow_prefill(**kwargs)) == tuple(
-            new.should_allow_prefill(**kwargs)
-        )
-        for attr in (
-            "_decode_interval_remaining",
-            "_hold_ticks",
-            "_stall_count",
-            "rank_prefill_costs",
-        ):
-            assert getattr(old, attr) == getattr(new, attr)
+    base_cls = _base_class("atom/model_engine/prefill_delayer.py", "PrefillDelayer")
+    assert _delayer_trace(base_cls) == _delayer_trace(PrefillDelayer)
 
 
 @pytest.mark.parametrize(
