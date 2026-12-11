@@ -124,11 +124,47 @@ pub enum SessionParentMode {
     Group,
 }
 
+/// What keys a request's session: the headers checked in order, and how a
+/// parent session groups its children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionKeys {
+    pub headers: Vec<String>,
+    pub parent_mode: SessionParentMode,
+}
+
+impl SessionKeys {
+    /// What `dp_sticky` keys on with session affinity off, as it did before
+    /// session affinity: `x-session-id` only, without parent groups.
+    pub fn legacy() -> Self {
+        Self {
+            headers: vec!["x-session-id".to_string()],
+            parent_mode: SessionParentMode::Independent,
+        }
+    }
+}
+
+/// Session affinity as the policies get it, resolved once from the config by
+/// [`RouterConfig::session_settings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSettings {
+    /// `None` when session affinity is off; `dp_sticky` then keys on
+    /// [`SessionKeys::legacy`].
+    pub keys: Option<SessionKeys>,
+    pub ttl_secs: u64,
+    pub max_entries: usize,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        SessionAffinityConfig::default().settings()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionAffinityConfig {
     /// Headers checked in order for a session key. An empty list turns session
-    /// affinity off: `dp_sticky` then keys on `x-session-id` only.
+    /// affinity off, parent groups included.
     pub session_id_headers: Vec<String>,
     pub ttl_secs: u64,
     pub max_entries: usize,
@@ -147,8 +183,17 @@ impl Default for SessionAffinityConfig {
 }
 
 impl SessionAffinityConfig {
-    pub fn is_enabled(&self) -> bool {
-        !self.session_id_headers.is_empty()
+    /// These settings, with session affinity off when the header list is empty.
+    /// Use [`RouterConfig::session_settings`], which also turns it off for gRPC.
+    pub fn settings(&self) -> SessionSettings {
+        SessionSettings {
+            keys: (!self.session_id_headers.is_empty()).then(|| SessionKeys {
+                headers: self.session_id_headers.clone(),
+                parent_mode: self.parent_mode,
+            }),
+            ttl_secs: self.ttl_secs,
+            max_entries: self.max_entries,
+        }
     }
 
     /// Reject settings that would expire every request, bound nothing, or name a
@@ -832,20 +877,17 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
-    /// Session affinity as the policies get it. gRPC workers do not support it:
-    /// the gRPC pipeline reports no dispatch or failure to the policies, so a
-    /// binding could never be released. There the session headers and parent
-    /// groups are off, and `dp_sticky` keys on `x-session-id` as it did before
-    /// session affinity; the TTL and table size still bound its table.
-    pub fn effective_session_affinity(&self) -> SessionAffinityConfig {
+    /// Session affinity as every policy gets it; the one place that decides
+    /// whether it is on. It is off with an empty header list, and with gRPC
+    /// workers: the gRPC pipeline reports no dispatch or failure to the
+    /// policies, so a binding could never be released. Off, `dp_sticky` keys on
+    /// [`SessionKeys::legacy`]; the TTL and table size still bound its table.
+    pub fn session_settings(&self) -> SessionSettings {
+        let mut settings = self.session_affinity.settings();
         if matches!(self.connection_mode, ConnectionMode::Grpc { .. }) {
-            return SessionAffinityConfig {
-                session_id_headers: Vec::new(),
-                parent_mode: SessionParentMode::Independent,
-                ..self.session_affinity.clone()
-            };
+            settings.keys = None;
         }
-        self.session_affinity.clone()
+        settings
     }
 
     /// Whether a worker of `worker_type` is registered as its DP ranks
@@ -1218,23 +1260,37 @@ mod tests {
     }
 
     #[test]
-    fn grpc_workers_turn_session_affinity_off() {
-        let http = RouterConfig::default();
-        assert_eq!(http.effective_session_affinity(), http.session_affinity);
-
-        let grpc = RouterConfig {
-            connection_mode: ConnectionMode::Grpc { port: None },
-            session_affinity: SessionAffinityConfig {
-                ttl_secs: 60,
-                parent_mode: SessionParentMode::Group,
-                ..SessionAffinityConfig::default()
-            },
+    fn session_keys_are_resolved_per_mode() {
+        let grouped = SessionAffinityConfig {
+            ttl_secs: 60,
+            parent_mode: SessionParentMode::Group,
+            ..SessionAffinityConfig::default()
+        };
+        let config = |connection_mode, session_affinity| RouterConfig {
+            connection_mode,
+            session_affinity,
             ..RouterConfig::default()
         };
-        let effective = grpc.effective_session_affinity();
-        assert!(!effective.is_enabled());
-        assert_eq!(effective.parent_mode, SessionParentMode::Independent);
-        assert_eq!(effective.ttl_secs, 60);
+        let off = SessionAffinityConfig {
+            session_id_headers: Vec::new(),
+            ..grouped.clone()
+        };
+        for (name, config, keys) in [
+            (
+                "http",
+                config(ConnectionMode::Http, grouped.clone()),
+                Some(SessionKeys {
+                    headers: DEFAULT_SESSION_ID_HEADERS.map(str::to_string).to_vec(),
+                    parent_mode: SessionParentMode::Group,
+                }),
+            ),
+            ("grpc", config(ConnectionMode::Grpc { port: None }, grouped.clone()), None),
+            ("off", config(ConnectionMode::Http, off), None),
+        ] {
+            let settings = config.session_settings();
+            assert_eq!(settings.keys, keys, "{name}");
+            assert_eq!(settings.ttl_secs, 60, "{name}");
+        }
     }
 
     #[test]

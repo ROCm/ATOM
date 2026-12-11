@@ -40,7 +40,7 @@ use super::{
     LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
 };
 use crate::{
-    config::{SessionAffinityConfig, SessionParentMode},
+    config::{SessionKeys, SessionParentMode, SessionSettings},
     core::Worker,
     observability::metrics::{
         metrics_labels::{
@@ -490,7 +490,7 @@ pub struct SessionAffinityPolicy {
     /// is dropped, taking its bindings out of the entries gauge, on the
     /// dropping thread.
     _sweeper: PeriodicTask,
-    config: SessionAffinityConfig,
+    keys: SessionKeys,
     profile: SessionProfile,
     table: Arc<SessionTable>,
     /// Places a session without a usable binding, and every request without a
@@ -507,7 +507,7 @@ impl std::fmt::Debug for SessionAffinityPolicy {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SessionAffinityPolicy")
-            .field("config", &self.config)
+            .field("keys", &self.keys)
             .field("profile", &self.profile)
             .field("inner", &self.inner.name())
             .field("scope", &self.scope)
@@ -516,18 +516,20 @@ impl std::fmt::Debug for SessionAffinityPolicy {
 }
 
 impl SessionAffinityPolicy {
+    /// With session affinity off (`settings.keys` is `None`) the table keys on
+    /// [`SessionKeys::legacy`].
     pub(crate) fn new(
-        config: SessionAffinityConfig,
+        settings: SessionSettings,
         inner: Arc<dyn LoadBalancingPolicy>,
         scope: SessionAffinityScope,
         profile: SessionProfile,
     ) -> Self {
-        let ttl = Duration::from_secs(config.ttl_secs);
+        let ttl = Duration::from_secs(settings.ttl_secs);
         let table = Arc::new(SessionTable::new(ttl, scope));
         let interval = SWEEP_INTERVAL.min(ttl).as_secs().max(1);
         let sweeper = {
             let table = Arc::clone(&table);
-            let max_entries = config.max_entries;
+            let max_entries = settings.max_entries;
             PeriodicTask::spawn(interval, "session-affinity-sweeper", move || {
                 table.maintain(Instant::now(), max_entries);
             })
@@ -535,7 +537,7 @@ impl SessionAffinityPolicy {
         Self {
             _sweeper: sweeper,
             table,
-            config,
+            keys: settings.keys.unwrap_or_else(SessionKeys::legacy),
             profile,
             inner,
             scope,
@@ -556,8 +558,8 @@ impl SessionAffinityPolicy {
     /// The table key for a request: borrowed from its headers, except a parent
     /// group key, which is built.
     fn binding_key<'a>(&self, headers: Option<&'a http::HeaderMap>) -> Option<Cow<'a, str>> {
-        let session = extract_first_header(headers, &self.config.session_id_headers);
-        match self.config.parent_mode {
+        let session = extract_first_header(headers, &self.keys.headers);
+        match self.keys.parent_mode {
             SessionParentMode::Group => extract_header_value(headers, PARENT_SESSION_HEADER)
                 .map(|parent_id| Cow::Owned(format!("{PARENT_KEY_PREFIX}{parent_id}")))
                 .or(session.map(Cow::Borrowed)),
@@ -861,12 +863,12 @@ mod tests {
     use super::*;
     use crate::policies::dp_sticky::NO_SESSION;
     use crate::{
-        config::SessionParentMode,
+        config::{SessionAffinityConfig, SessionParentMode},
         core::{BasicWorkerBuilder, WorkerType},
     };
 
     fn dp_sticky(config: SessionAffinityConfig) -> SessionAffinityPolicy {
-        SessionAffinityPolicy::dp_sticky_scoped(config, SessionAffinityScope::Regular)
+        SessionAffinityPolicy::dp_sticky_scoped(config.settings(), SessionAffinityScope::Regular)
     }
 
     fn workers() -> Vec<Arc<dyn Worker>> {
@@ -1299,7 +1301,7 @@ mod tests {
             [(true, 0, "inherit"), (false, 1, "new")]
         {
             let policy = SessionAffinityPolicy::new(
-                SessionAffinityConfig::default(),
+                SessionSettings::default(),
                 Arc::new(crate::policies::dp_sticky::LeastSessionsPolicy),
                 SessionAffinityScope::Regular,
                 SessionProfile {
@@ -1334,7 +1336,7 @@ mod tests {
     async fn the_session_layer_forwards_every_hook_to_its_inner_policy() {
         let inner = Arc::new(Recording::default());
         let policy = SessionAffinityPolicy::new(
-            SessionAffinityConfig::default(),
+            SessionSettings::default(),
             inner.clone(),
             SessionAffinityScope::Regular,
             SessionProfile {

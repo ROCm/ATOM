@@ -14,7 +14,7 @@ use super::{
     PolicyFactory,
 };
 use crate::{
-    config::{PolicyConfig, SessionAffinityConfig},
+    config::{PolicyConfig, SessionSettings},
     core::{Worker, WorkerRegistry, WorkerType},
     kv_index::PrefixMatchProvider,
 };
@@ -33,7 +33,7 @@ pub struct PolicyRegistry {
 
     /// Session table settings for every `dp_sticky` this registry creates,
     /// including one picked by a worker hint.
-    session_affinity: SessionAffinityConfig,
+    session_affinity: SessionSettings,
 
     /// Prefill policy for PD mode (set once at startup, lock-free reads via OnceLock)
     prefill_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
@@ -61,14 +61,14 @@ fn forget_worker(policy: &Arc<dyn LoadBalancingPolicy>, worker_url: &str) {
 impl PolicyRegistry {
     /// Create a new PolicyRegistry with a default policy
     pub fn new(default_policy_config: PolicyConfig) -> Self {
-        Self::with_session_affinity(default_policy_config, SessionAffinityConfig::default())
+        Self::with_session_affinity(default_policy_config, SessionSettings::default())
     }
 
     /// Create a registry whose policies share these session-affinity settings.
     /// Each policy still gets its own session table.
     pub fn with_session_affinity(
         default_policy_config: PolicyConfig,
-        session_affinity: SessionAffinityConfig,
+        session_affinity: SessionSettings,
     ) -> Self {
         let default_policy = PolicyFactory::create_from_config(
             &default_policy_config,

@@ -47,7 +47,7 @@ use super::{
     LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, DEFAULT_REQUEST_TOKEN_EQUIVALENT,
     NO_HEALTHY_WORKERS, TEXT_BYTES_PER_TOKEN,
 };
-use crate::{config::SessionAffinityConfig, core::Worker};
+use crate::{config::SessionSettings, core::Worker};
 
 pub(crate) const NO_SESSION: &str = "no_session";
 
@@ -108,7 +108,7 @@ impl SessionAffinityPolicy {
     #[cfg(test)]
     pub(crate) fn dp_sticky() -> Self {
         Self::dp_sticky_scoped(
-            SessionAffinityConfig::default(),
+            SessionSettings::default(),
             SessionAffinityScope::Regular,
         )
     }
@@ -119,16 +119,16 @@ impl SessionAffinityPolicy {
     /// (`inherit`) while that worker is within the binding-count bound (see the
     /// `session_affinity` module docs).
     pub(crate) fn dp_sticky_scoped(
-        config: SessionAffinityConfig,
+        settings: SessionSettings,
         scope: SessionAffinityScope,
     ) -> Self {
-        Self::new(config, Arc::new(LeastSessionsPolicy), scope, DP_STICKY)
+        Self::new(settings, Arc::new(LeastSessionsPolicy), scope, DP_STICKY)
     }
 
     /// [`Self::dp_sticky_prefill_with`] with the default session settings.
     #[cfg(test)]
     pub(crate) fn dp_sticky_prefill(config: DpStickyConfig) -> Self {
-        Self::dp_sticky_prefill_with(SessionAffinityConfig::default(), config)
+        Self::dp_sticky_prefill_with(SessionSettings::default(), config)
     }
 
     /// `dp_sticky` for a PD prefill pool: as [`Self::dp_sticky_scoped`], but a
@@ -136,7 +136,7 @@ impl SessionAffinityPolicy {
     /// the table charges each request its prompt (a hit only its growth), and
     /// with a rebalance factor an overloaded session moves (`rebalance`).
     pub(crate) fn dp_sticky_prefill_with(
-        affinity: SessionAffinityConfig,
+        affinity: SessionSettings,
         config: DpStickyConfig,
     ) -> Self {
         Self::new(

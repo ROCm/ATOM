@@ -7,7 +7,7 @@ use super::{
     CacheAwareConfig, CacheAwarePolicy, DpStickyConfig, LoadBalancingPolicy, PowerOfTwoPolicy,
     PrefixHashConfig, PrefixHashPolicy, RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy,
 };
-use crate::config::{PolicyConfig, SessionAffinityConfig, SessionParentMode};
+use crate::config::{PolicyConfig, SessionSettings};
 
 /// Factory for creating policy instances
 pub struct PolicyFactory;
@@ -20,7 +20,7 @@ impl PolicyFactory {
     /// without tokens.
     pub(crate) fn create_from_config(
         config: &PolicyConfig,
-        affinity: &SessionAffinityConfig,
+        affinity: &SessionSettings,
         scope: SessionAffinityScope,
     ) -> Arc<dyn LoadBalancingPolicy> {
         match config {
@@ -31,7 +31,7 @@ impl PolicyFactory {
                 rebalance_factor,
                 rebalance_slack,
             } => {
-                let affinity = dp_sticky_affinity(affinity);
+                let affinity = affinity.clone();
                 if scope == SessionAffinityScope::Prefill {
                     return Arc::new(SessionAffinityPolicy::dp_sticky_prefill_with(
                         affinity,
@@ -89,13 +89,13 @@ impl PolicyFactory {
     /// own `affinity` table in the regular scope.
     pub(crate) fn create_by_name(
         name: &str,
-        affinity: &SessionAffinityConfig,
+        affinity: &SessionSettings,
     ) -> Option<Arc<dyn LoadBalancingPolicy>> {
         match name.to_lowercase().as_str() {
             "random" => Some(Arc::new(RandomPolicy::new())),
             "round_robin" | "roundrobin" => Some(Arc::new(RoundRobinPolicy::new())),
             "dp_sticky" | "dpsticky" => Some(Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
-                dp_sticky_affinity(affinity),
+                affinity.clone(),
                 SessionAffinityScope::Regular,
             ))),
             "power_of_two" | "poweroftwo" => Some(Arc::new(PowerOfTwoPolicy::new())),
@@ -107,20 +107,6 @@ impl PolicyFactory {
     }
 }
 
-/// `dp_sticky` pins sessions whether or not session affinity is on. Off, it keys
-/// on `x-session-id` only, without parent groups, as it did before session
-/// affinity existed.
-fn dp_sticky_affinity(affinity: &SessionAffinityConfig) -> SessionAffinityConfig {
-    if affinity.is_enabled() {
-        return affinity.clone();
-    }
-    SessionAffinityConfig {
-        session_id_headers: vec!["x-session-id".to_string()],
-        parent_mode: SessionParentMode::Independent,
-        ..affinity.clone()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,19 +114,19 @@ mod tests {
     fn create(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
         PolicyFactory::create_from_config(
             config,
-            &SessionAffinityConfig::default(),
+            &SessionSettings::default(),
             SessionAffinityScope::Regular,
         )
     }
 
     fn by_name(name: &str) -> Option<Arc<dyn LoadBalancingPolicy>> {
-        PolicyFactory::create_by_name(name, &SessionAffinityConfig::default())
+        PolicyFactory::create_by_name(name, &SessionSettings::default())
     }
 
     #[test]
     fn only_a_prefill_dp_sticky_asks_for_request_text() {
         let dp_sticky = PolicyConfig::dp_sticky();
-        let affinity = SessionAffinityConfig::default();
+        let affinity = SessionSettings::default();
         let prefill = |config| {
             PolicyFactory::create_from_config(config, &affinity, SessionAffinityScope::Prefill)
         };
@@ -308,11 +294,12 @@ mod tests {
 
     #[tokio::test]
     async fn affinity_off_keeps_dp_sticky_on_x_session_id_only() {
-        let off = SessionAffinityConfig {
+        let off = crate::config::SessionAffinityConfig {
             session_id_headers: Vec::new(),
-            parent_mode: SessionParentMode::Group,
-            ..SessionAffinityConfig::default()
-        };
+            parent_mode: crate::config::SessionParentMode::Group,
+            ..Default::default()
+        }
+        .settings();
         let dp_sticky = PolicyFactory::create_from_config(
             &PolicyConfig::dp_sticky(),
             &off,
@@ -345,7 +332,7 @@ mod tests {
 
     #[test]
     fn each_pool_table_keeps_its_scope() {
-        let affinity = SessionAffinityConfig::default();
+        let affinity = SessionSettings::default();
         for (scope, label) in [
             (SessionAffinityScope::Prefill, "prefill"),
             (SessionAffinityScope::Decode, "decode"),

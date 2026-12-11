@@ -120,14 +120,15 @@ impl RouterFactory {
 mod tests {
     use super::*;
     use crate::{
-        config::{PolicyConfig, RouterConfig, SessionAffinityConfig},
+        config::{PolicyConfig, RouterConfig, SessionAffinityConfig, SessionParentMode},
         core::{prepare_pool::PreparePoolRuntime, BasicWorkerBuilder, Worker},
         policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy},
     };
 
-    /// The scope a pool's `dp_sticky` table reports, and the branch of a first
-    /// request keyed only on `x-custom-session`.
-    async fn table_of(policy: Arc<dyn LoadBalancingPolicy>) -> (&'static str, &'static str) {
+    /// The scope a pool's `dp_sticky` table reports, and the branches of two
+    /// children of one parent: the first keyed only on `x-custom-session`, the
+    /// second also on `x-session-id`.
+    async fn table_of(policy: Arc<dyn LoadBalancingPolicy>) -> (&'static str, [&'static str; 2]) {
         let scope = policy
             .as_any()
             .downcast_ref::<SessionAffinityPolicy>()
@@ -135,14 +136,21 @@ mod tests {
             .scope_label();
         let workers: Vec<Arc<dyn Worker>> =
             vec![Arc::new(BasicWorkerBuilder::new("http://w1:8000").build())];
-        let mut headers = http::HeaderMap::new();
-        headers.insert("x-custom-session", "session-1".parse().unwrap());
-        let info = SelectWorkerInfo {
-            headers: Some(&headers),
-            ..Default::default()
-        };
-        let (_, decision) = policy.select_with_decision(&workers, &info).await;
-        (scope, decision.branch)
+        let mut branches = [""; 2];
+        for (branch, session_id) in branches.iter_mut().zip([None, Some("child-2")]) {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("x-custom-session", "child".parse().unwrap());
+            headers.insert("x-dynamo-parent-session-id", "root".parse().unwrap());
+            if let Some(session_id) = session_id {
+                headers.insert("x-session-id", session_id.parse().unwrap());
+            }
+            let info = SelectWorkerInfo {
+                headers: Some(&headers),
+                ..Default::default()
+            };
+            *branch = policy.select_with_decision(&workers, &info).await.1.branch;
+        }
+        (scope, branches)
     }
 
     #[tokio::test]
@@ -150,10 +158,11 @@ mod tests {
         let pool =
             PreparePoolRuntime::new(RouterConfig::default().resolved_prepare_pool().unwrap())
                 .unwrap();
-        // gRPC turns the session headers off: dp_sticky keys on x-session-id only.
-        for (connection_mode, branch) in [
-            (ConnectionMode::Http, "new"),
-            (ConnectionMode::Grpc { port: None }, "no_session"),
+        // HTTP groups the children under their parent. gRPC turns the session
+        // headers and parent groups off: dp_sticky keys on x-session-id only.
+        for (connection_mode, branches) in [
+            (ConnectionMode::Http, ["new", "hit"]),
+            (ConnectionMode::Grpc { port: None }, ["no_session", "new"]),
         ] {
             let grpc = matches!(connection_mode, ConnectionMode::Grpc { .. });
             let config = RouterConfig {
@@ -168,6 +177,7 @@ mod tests {
                 connection_mode,
                 session_affinity: SessionAffinityConfig {
                     session_id_headers: vec!["x-custom-session".to_string()],
+                    parent_mode: SessionParentMode::Group,
                     ..SessionAffinityConfig::default()
                 },
                 ..Default::default()
@@ -192,7 +202,7 @@ mod tests {
                 pools.push(("encode", policies.get_encode_policy()));
             }
             for (scope, policy) in pools {
-                assert_eq!(table_of(policy).await, (scope, branch), "grpc={grpc}");
+                assert_eq!(table_of(policy).await, (scope, branches), "grpc={grpc}");
             }
         }
     }

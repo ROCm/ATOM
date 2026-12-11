@@ -1276,7 +1276,7 @@ mod tests {
         );
 
         let off = launch_config(&["--session-id-headers", ""]).expect("router config");
-        assert!(!off.session_affinity.is_enabled());
+        assert_eq!(off.session_settings().keys, None);
     }
 
     #[test]
