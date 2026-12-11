@@ -381,6 +381,19 @@ impl PairSettings {
     }
 }
 
+/// Refuses, as the client's error (400), a request for several completions
+/// (`n` > 1): a pair's decode output is read as one choice, so the others
+/// would be mixed into it or lost. (`best_of` > 1 is refused before, on the
+/// gRPC `/v1/completions` path.)
+fn require_one_completion(payload: &GenerationPayload) -> Result<(), EngineError> {
+    match payload.sampling.n {
+        n if n > 1 => Err(EngineError::RequestBuildFailed(format!(
+            "vLLM P/D over gRPC serves one completion per request, not n = {n}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Send a vLLM Mooncake P/D pair (see the module docs).
 pub(crate) async fn dispatch_vllm_mooncake(
     adapter: &VllmAdapter,
@@ -408,6 +421,7 @@ pub(crate) async fn dispatch_vllm_mooncake_with(
     prefill_load: Option<WorkerLoadGuard>,
     settings: PairSettings,
 ) -> Result<TokenHandle, EngineError> {
+    require_one_completion(payload)?;
     let ctx = adapter
         .prepare_pair(prefill.as_ref(), decode.as_ref())
         .map_err(|e| {
