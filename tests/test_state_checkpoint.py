@@ -1475,7 +1475,7 @@ class TestPagedCopyCheckpoint:
         index = self._with_tier(bm, h)
 
         second = stateful_seq(list(range(48)))
-        assert bm._attach_state_slots(second, h) is True
+        assert bm._attach_state_slots(second, h, bm.checkpoint_limit(first)) is True
 
         assert second.offload_joint.load_hash == h
         assert second.state_slot >= 0, "the H2D writes this slot directly"
@@ -1498,7 +1498,7 @@ class TestPagedCopyCheckpoint:
         index = self._with_tier(bm, h)  # advertised in BOTH
 
         second = stateful_seq(list(range(48)))
-        assert bm._attach_state_slots(second, h) is True
+        assert bm._attach_state_slots(second, h, bm.checkpoint_limit(first)) is True
 
         assert second.offload_joint.load_hash == -1
         assert index.requested == [], "a resident image must not pay a park"
@@ -1518,7 +1518,7 @@ class TestPagedCopyCheckpoint:
         self._with_tier(bm)  # votes for nothing
 
         second = stateful_seq(list(range(48)))
-        assert bm._attach_state_slots(second, h) is False
+        assert bm._attach_state_slots(second, h, bm.checkpoint_limit(first)) is False
         assert second.offload_joint.load_hash == -1
         assert bm.checkpoint_funnel()["state_gate_lost_boundary"] == 1
 
@@ -2286,7 +2286,7 @@ class TestPagedCopyCheckpoint:
         bm.paged_state_checkpoints.unindex(h)
 
         second = stateful_seq(list(range(48)))
-        assert bm._attach_state_slots(second, h) is False
+        assert bm._attach_state_slots(second, h, bm.checkpoint_limit(first)) is False
 
         assert second.state_slot >= 0, "the seq keeps slots to recompute into"
         assert bm.state.num_free() == free_slots - bm.state_slots_per_req
@@ -3817,6 +3817,105 @@ class TestPromptEndAnchorTemplateMargin:
         assert resumed == anchor
 
 
+class TestATurnInsideItsAnchorsBlock:
+    """A turn that adds less than a block to the previous turn's prompt.
+
+    Its own anchor steps back to the boundary the previous turn's anchor is on,
+    so it resumes from that image and files none: nothing is cut for or kept
+    at a forward's start. The image is then still the session's newest anchor,
+    and the turn's read must not spend it. Under the Kimi-K3 recipe
+    (`ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE=1`) the read demoted it, the
+    store spent it first, and the turn after resumed from 0.
+
+    PAGE checkpoints, no ladder and no demand rung, so the anchor is the only
+    checkpoint a prompt leaves.
+    """
+
+    BLOCK = 16
+    PROMPT = 6 * BLOCK + 5  # anchored at 6 blocks
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        monkeypatch.delenv("ATOM_STATE_CHECKPOINT_DEMAND", raising=False)
+        monkeypatch.delenv("ATOM_STATE_CHECKPOINT_END_MARGIN", raising=False)
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE", "0")
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE", "1")
+        self._next_token = iter(range(1000, 10**7))
+
+    def _bm(self):
+        return make_block_manager(
+            ckpt_config(
+                kv_cache_block_size=self.BLOCK,
+                num_kvcache_blocks=600,
+                max_num_batched_tokens=4096,
+                max_model_len=4096,
+                pool_entries={"state": 8},
+                state_checkpoint_interval_tokens=-1,
+                state_checkpoint_demand=False,
+            ),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+
+    def _fresh(self, n):
+        return [next(self._next_token) for _ in range(n)]
+
+    def _run_turn(self, bm, tokens):
+        """Admit, prefill on the checkpoint cuts, free: (resumed at, anchor,
+        the hash the anchor is filed under)."""
+        seq = Sequence(tokens, self.BLOCK, has_per_req_cache=True)
+        assert bm.allocate(seq, bm.can_allocate(seq))
+        resumed, anchor = seq.num_cached_tokens, seq.checkpoint_end_pos
+        while seq.num_cached_tokens < seq.num_prompt_tokens:
+            start = seq.num_cached_tokens
+            target = bm.checkpoint_cut(seq, start, seq.num_prompt_tokens)
+            chunk = (target or seq.num_prompt_tokens) - start
+            bm.hash_blocks(seq, chunk, start_tokens=start)
+            seq.num_cached_tokens = start + chunk
+            bm.take_state_maintenance_ops()
+            bm.complete_previous_state_batch()
+        h = bm.prefix_hash_chain(seq, [], anchor // self.BLOCK)[-1]
+        bm.deallocate(seq)
+        return resumed, anchor, h
+
+    def _session(self, bm):
+        """Another session's anchor, then turn 1's: (theirs, turn 1's prompt,
+        its anchor, its hash)."""
+        *_, other = self._run_turn(bm, self._fresh(self.PROMPT))
+        t1 = self._fresh(self.PROMPT)
+        _, a1, h1 = self._run_turn(bm, t1)
+        return other, t1, a1, h1
+
+    @pytest.mark.parametrize("added", [0, 10], ids=["resent", "short_reply"])
+    def test_turn_3_resumes_from_the_anchor_turn_2_read_and_kept(self, added):
+        bm = self._bm()
+        store = bm.paged_state_checkpoints.store
+        other, t1, a1, h1 = self._session(bm)
+        t2 = t1 + self._fresh(added)
+        r2, a2, h2 = self._run_turn(bm, t2)
+        assert (r2, a2, h2) == (a1, a1, h1), "turn 2's anchor is turn 1's image"
+        # Read by the turn it is the anchor of: not spent, so an offload tier
+        # that leaves spent anchors behind still takes it.
+        assert store.records[store.lookup(h1)].restores == 0
+        # Nor demoted: the store spends the other session's older image first.
+        assert store.ensure_free_units(store.pool.num_free + 1)
+        assert store.contains(h1) and not store.contains(other)
+        r3, a3, _ = self._run_turn(bm, t2 + self._fresh(30))
+        assert r3 == a2 < a3
+
+    def test_a_turn_that_files_its_own_anchor_still_spends_the_one_it_read(self):
+        """The control: a turn crossing a block files its anchor past the one
+        it resumed from, which is then spent first, ahead of older images."""
+        bm = self._bm()
+        store = bm.paged_state_checkpoints.store
+        other, t1, a1, h1 = self._session(bm)
+        r2, a2, h2 = self._run_turn(bm, t1 + self._fresh(40))
+        assert r2 == a1 < a2
+        assert store.records[store.lookup(h1)].restores == 1
+        assert store.ensure_free_units(store.pool.num_free + 1)
+        assert not store.contains(h1)
+        assert store.contains(other) and store.contains(h2)
+
+
 class TestLadderOffButCheckpointingOn:
     """`-1`: no interval rungs, demand and anchor still place checkpoints.
 
@@ -5111,7 +5210,9 @@ class TestResumeHash:
             offload, "hold_admission", lambda x: asked.append(x) or hold(x)
         )
         monkeypatch.setattr(
-            bm, "_attach_state_slots", lambda s, x: attached.append(x) or attach(s, x)
+            bm,
+            "_attach_state_slots",
+            lambda s, x, t: attached.append(x) or attach(s, x, t),
         )
         second = stateful_seq(list(range(48)))
         probe = AdmissionProbe()
