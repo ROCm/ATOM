@@ -2480,8 +2480,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         the target's, or a drafter's that runs as a prefill. A block drafter
         (DSpark) runs its pass as a decode (`context.is_prefill = False`).
 
-        No MLA layer found answers yes. The runner attaches its drafter before
-        it builds this builder, so the first answer is kept."""
+        No MLA layer found answers yes. Scanned once, at the first cached
+        sparse prefill, when the runner's model and drafter are in place."""
         known = getattr(self, "_dense_prefill_layer", None)
         if known is not None:
             return known

@@ -129,11 +129,17 @@ def test_a_dense_layer_keeps_it_on_a_sparse_step(monkeypatch, make):
     assert built == ["dcp", "csr"]
 
 
-def test_the_first_answer_is_kept():
-    """The runner attaches its drafter before it builds the metadata builder,
-    so the first scan sees every layer and is not repeated each step."""
-    runner = _runner(_model(True), drafter=_dspark())
+def test_the_layers_are_scanned_once():
+    """The scan runs at the first cached sparse prefill, not every step."""
+    scans = []
+
+    class Counted(torch.nn.ModuleList):
+        def modules(self):
+            scans.append(1)
+            return super().modules()
+
+    runner = _runner(Counted([_mla(True)]), drafter=_dspark())
     builder = _builder(runner)
     assert builder._has_dense_prefill_layer() is False
-    runner.model = _model(False)
     assert builder._has_dense_prefill_layer() is False
+    assert len(scans) == 1
