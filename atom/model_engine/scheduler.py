@@ -3163,11 +3163,17 @@ class Scheduler:
         # Phase 2 in lockstep. Inside that, skip the running-queue scan entirely
         # when no seq is mid-prefill — the common steady-state decode case —
         # using the counter maintained by postprocess / preempt / finished-removal.
+        # Phase 2's first prefill-delay check, taken here so Phase 1 reserves
+        # nothing for a Phase 2 that admits nobody. Not repeated: `_passed_delay`
+        # restarts the prompt-latency clock.
+        delay_passed = delayer_allows and (
+            self.delay_factor <= 0 or self._passed_delay(time.time())
+        )
         if delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0:
             # Partials leave the reserve of the budget to Phase 2's waiting
             # requests (ATOM_SCHED_PARTIAL_RESERVE_TOKENS).
-            partial_budget = prefill_budget - self._partial_reserve_tokens(
-                prefill_budget
+            partial_budget = prefill_budget - (
+                self._partial_reserve_tokens(prefill_budget) if delay_passed else 0
             )
             for seq in self.running:
                 if num_seqs_prefill >= self.max_num_seqs:
@@ -3204,14 +3210,20 @@ class Scheduler:
         # Early-loading requests held in `prefix_waiters` (they keep their place
         # but bound nothing: they are not waiting on a lookup).
         early_waiting = 0
+        delay_checked = False  # the first check is `delay_passed`, above
         while (
             delayer_allows
-            and (self.delay_factor <= 0 or self._passed_delay(time.time()))
+            and (
+                (self.delay_factor <= 0 or self._passed_delay(time.time()))
+                if delay_checked
+                else delay_passed
+            )
             and self.waiting
             and num_seqs_prefill < self.max_num_seqs
             and num_batched_tokens < prefill_budget
             and self._tick_cost < self._tick_cost_limit
         ):
+            delay_checked = True
             if len(prefix_waiters) > early_waiting:
                 # A lookup waiter is parked, so each further head spends the
                 # bypass budget -- except an early load in flight, which is

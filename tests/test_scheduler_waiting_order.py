@@ -230,6 +230,27 @@ class TestPartialReserve:
         *_, batch2 = _long_then_short(sched, seq_factory)
         assert list(batch2.num_scheduled_tokens) == [BUDGET]
 
+    def test_no_reserve_when_the_prefill_delay_holds_phase_2(self, seq_factory):
+        sched = _reserve_sched(128)
+        sched.delay_factor = 1e6  # the short request has not waited long enough
+        long_seq = seq_factory(list(range(900)))
+        sched.add(long_seq)
+        batch1, _ = sched.schedule()  # nothing runs yet: the delay passes
+        sched.postprocess(list(sched.running), _empty_output(), batch=batch1)
+        short = seq_factory(list(range(5000, 5064)))
+        short.arrive_time = time.time()
+        sched.add(short)
+        with mock.patch.object(
+            sched, "_passed_delay", wraps=sched._passed_delay
+        ) as passed_delay:
+            batch2, _ = sched.schedule()
+        # Phase 2 admits nobody this step: the partial keeps the whole budget,
+        # and the delay is checked once (it restarts the prompt-latency clock).
+        assert list(batch2.req_ids) == [long_seq.id]
+        assert list(batch2.num_scheduled_tokens) == [BUDGET]
+        assert short in sched.waiting
+        assert passed_delay.call_count == 1
+
     def test_partials_keep_one_aligned_unit(self, seq_factory):
         sched = _reserve_sched(BUDGET)
         long_seq, short, batch2 = _long_then_short(sched, seq_factory, short_len=250)
