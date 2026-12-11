@@ -34,7 +34,25 @@ def _e2m1(code):
 
 
 @triton.jit
-def _read_plane(values, scales, rows, dims, valid, D: tl.constexpr, FP4: tl.constexpr):
+def _fp8_byte(words, k: tl.constexpr, step):
+    raw = ((words >> (8 * k)) & 0xFF).to(tl.uint8)
+    return (raw.to(FP8_TL_DTYPE, bitcast=True).to(tl.float32) * step).to(tl.bfloat16)
+
+
+@triton.jit
+def _read_plane(
+    values,
+    scales,
+    rows,
+    dims,
+    valid,
+    D: tl.constexpr,
+    FP4: tl.constexpr,
+    WORDS: tl.constexpr = False,
+):
+    """`rows` of one plane, decoded to BF16 over `dims`. `WORDS` (MXFP8 only)
+    reads whole rows in 32-bit words; its callers pass every `dims` of the
+    row, and every other caller gets the byte-wise read."""
     rows = rows.to(tl.int64)
     if FP4:
         raw = tl.load(
@@ -49,6 +67,29 @@ def _read_plane(values, scales, rows, dims, valid, D: tl.constexpr, FP4: tl.cons
             other=0,
         )
         scale = code.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        result = (value * scale).to(tl.bfloat16)
+    elif WORDS:
+        # Ignores `dims`: it must be the whole row.
+        tl.static_assert(dims.shape[0] == D)
+        W: tl.constexpr = D // 4
+        G: tl.constexpr = D // 32
+        R: tl.constexpr = valid.shape[0]
+        words = tl.load(
+            values.to(tl.pointer_type(tl.uint32))
+            + rows[:, None] * W
+            + tl.arange(0, W)[None, :],
+            valid[:, None],
+            other=0,
+        )
+        code = tl.load(
+            scales + rows[:, None] * G + tl.arange(0, G)[None, :],
+            valid[:, None],
+            other=127,
+        )
+        step = tl.reshape(tl.broadcast_to(_e8m0(code)[:, :, None], (R, G, 8)), (R, W))
+        even = tl.join(_fp8_byte(words, 0, step), _fp8_byte(words, 2, step))
+        odd = tl.join(_fp8_byte(words, 1, step), _fp8_byte(words, 3, step))
+        result = tl.reshape(tl.join(even, odd), (R, D))
     else:
         raw = tl.load(
             values + rows[:, None] * D + dims[None, :], valid[:, None], other=0
@@ -59,8 +100,8 @@ def _read_plane(values, scales, rows, dims, valid, D: tl.constexpr, FP4: tl.cons
             valid[:, None],
             other=127,
         )
-        scale = _e8m0(code)
-    return (value * scale).to(tl.bfloat16)
+        result = (value * _e8m0(code)).to(tl.bfloat16)
+    return result
 
 
 @triton.jit
@@ -174,22 +215,37 @@ def _gather_prefix(
     window_scale,
     D: tl.constexpr,
     PLANAR: tl.constexpr,
+    TAGGED: tl.constexpr,
 ):
     i = tl.program_id(0) * 16 + tl.arange(0, 16)
-    start = tl.load(ptr + first)
-    count = tl.load(ptr + end) - start
+    dims = tl.arange(0, D)
+    if TAGGED:
+        start = tl.load(ptr + first)
+        count = tl.load(ptr + end) - start
+    else:
+        start = 0
+        count = CAPACITY
     valid = (i < count) & (i < CAPACITY)
     row = tl.load(addresses + start + i, valid, other=0)
-    if PLANAR:
+    if not TAGGED:
+        # untagged rows are `decode_rows`'s, the BF16-query path's
+        value = _read_plane(pool, main_scale, row, dims, valid, D, False, WORDS=True)
+    elif PLANAR:
         fp8 = (row & 1) != 0
-        dims = tl.arange(0, D)
         main = _read_plane(pool, main_scale, row >> 1, dims, valid & ~fp8, D, True)
         swa = _read_plane(window, window_scale, row >> 1, dims, valid & fp8, D, False)
         value = tl.where(fp8[:, None], swa, main)
     else:
-        value = load_mixed_rows(pool, row, tl.arange(0, D), valid, D)
+        value = load_mixed_rows(pool, row, dims, valid, D)
+    # int64 output rows only for `decode_rows`; the tagged form stores as main
+    if TAGGED:
+        out_rows = i
+    else:
+        out_rows = i.to(tl.int64)
     tl.store(
-        out + i[:, None] * D + tl.arange(0, D)[None, :], value, i[:, None] < CAPACITY
+        out + out_rows[:, None] * D + dims[None, :],
+        value,
+        i[:, None] < CAPACITY,
     )
 
 
@@ -217,4 +273,28 @@ def gather_prefix_rows(pool, addresses, ptr, output, first, end):
             window_scale,
             output.shape[1],
             planar,
+            True,
+        )
+
+
+def decode_rows(source, rows, output):
+    """Decode the MXFP8 `(data, scale)` rows that int32 `rows` [N] names, in
+    order, into BF16 `output` [N, D]: `_gather_prefix` with untagged rows of
+    one plane pair."""
+    data, scale = source
+    if output.shape[0]:
+        _gather_prefix[(triton.cdiv(output.shape[0], 16),)](
+            data,
+            rows,
+            None,
+            output,
+            0,
+            0,
+            output.shape[0],
+            scale,
+            None,
+            None,
+            output.shape[1],
+            True,
+            False,
         )
