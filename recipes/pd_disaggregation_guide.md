@@ -54,12 +54,13 @@ write request is refused, decode aborts the request, and the prefill is lost.
 Without the bound a whole-prompt transfer is served however late decode asks,
 so keep the value above the longest time a request may wait between the end of
 its prefill and decode's write request. In the DeepSeek-V4.1-Flash P/D runs
-that wait is a second or two and stayed under 30 s at concurrency 2048; a
-deployment whose decode takes minutes to reach a queued request (long
-generations at full decode concurrency) should raise it towards the router's
-request timeout, or set `0`. Past the bound the prefill rank is also no longer
-held back by decode: it has the slot of the request it gave back and admits
-the next one.
+that wait is a second or two; once the load had started the longest were 18 s
+at concurrency 2048 and 24 s in a run whose prefill tier was degraded (in a
+run's first minute a few requests waited up to 73 s). A deployment whose
+decode takes minutes to reach a queued request (long generations at full
+decode concurrency) should raise it towards the router's request timeout, or
+set `0`. Past the bound the prefill rank is also no longer held back by
+decode: it has the slot of the request it gave back and admits the next one.
 
 `atom:requests_deferred_free` on the prefill counts the finished requests still
 waiting. The bound covers whole-prompt (non-chunked) transfers at PP=1: those

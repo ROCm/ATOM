@@ -175,8 +175,10 @@ PD_UNPULLED_SOURCE_TIMEOUT_S = 300.0
 # comes for one is refused at once. Forgotten, that request fails as well, after
 # waiting PREFILL_LOOKUP_TIMEOUT in a send worker for a save that is gone. Not
 # for longer: a legacy transfer id is the producer's sequence id, which a
-# front-end worker or a gRPC Session window issues again after 2^24 newer
-# requests, and the request that gets it must be served.
+# front-end worker, a gRPC Session window or the API process of a server with
+# --grpc-port issues again after 2^24 newer requests, and the request that
+# gets it is to be served. The time is the router's default request timeout,
+# past which the router has given the request up.
 PD_RETIRED_SOURCE_TTL_S = 1800.0
 PD_RETIRED_SOURCES_MAX = 1 << 16
 # How often the consumer's write-request thread polls the compute-stream events
@@ -2370,7 +2372,21 @@ class MooncakeConnector(KVConnectorBase):
     # A write request that still comes for it is refused before any read, for
     # as long as the source is remembered (`PD_RETIRED_SOURCE_TTL_S`); after
     # that it finds no saved prefill and fails in its transfer, which reads no
-    # page either. A later request that is issued the same id is served.
+    # page either. A save under the id of a source given back is a later
+    # request's (sequence ids come round again) and ends the refusal, so that
+    # request is served.
+    #
+    # One case stays as it was. A write request is matched to a saved prefill
+    # by its transfer id alone, so one of an id's earlier owner that reaches a
+    # later request's save under that id (it arrives after the save, or up to
+    # PREFILL_LOOKUP_TIMEOUT before it) is taken for the later request's. Where
+    # the block counts agree it is written that request's pages, as before.
+    # Where they differ it fails the count check, as before, and that failed
+    # write now gives the later request's source back: that request's own write
+    # request is refused if it comes afterwards. It takes a decode leg that
+    # still asks once its id was issued again: after 2^24 newer requests on its
+    # id window, or after a restart of the prefill process, whose ids start
+    # again.
 
     def _submit_legacy_write(self, request_data: dict) -> None:
         """Queue a legacy write request on the send pool, or refuse one whose

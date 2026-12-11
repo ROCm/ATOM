@@ -318,9 +318,13 @@ from its entry alone and a key next to `connectors` is not read). Never while
 a write request for it is queued or running, and a write request that still
 comes afterwards fails before it reads a page
 (`MooncakeConnector._retire_unpulled_sources`): refused at once while the
-source is remembered (`PD_RETIRED_SOURCE_TTL_S`, 30 minutes, or until a later
-request is issued its id, since sequence ids come round again), and by the
-missing saved prefill after that. Without
+source is remembered (`PD_RETIRED_SOURCE_TTL_S`, 30 minutes, or until a save
+under its id is cached: sequence ids come round again, and that save is a
+later request's), and by the missing saved prefill after that. A write request
+carries no identity but its transfer id, so the exception is one of an id's
+earlier owner that reaches a later request's save under that id: it is taken
+for that request's, as it always was, and where the block counts differ its
+failed write now gives that source back. Without
 it a request whose decode leg was cancelled before decode asked kept its pages
 and state slot for good. The chunked path ends the same way through
 `pd_source_safe` (`ChunkedPrefill.source_safe`).

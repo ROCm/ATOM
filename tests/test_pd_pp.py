@@ -1759,8 +1759,17 @@ def _asymmetric_dcp(conn, request):
     request.update(src_block_ids=[3, 4, 5, 6], consumer_dcp_size=4)
 
 
+def _unhashable_transfer_id(conn, request):
+    # The write listener leaves such a request to its transfer, whose lookup
+    # (the real one here) raises on the id.
+    del conn._wait_for_prefill_data
+    conn._completed_prefills_cv = threading.Condition(conn._completed_prefills_lock)
+    request.update(transfer_id=[7])
+
+
 _PRE_WRITE_FAILURES = {
     "missing-final-slot": lambda conn, request: request.update(src_slot_index=-1),
+    "unhashable-transfer-id": _unhashable_transfer_id,
     "prefill-data-timeout": lambda conn, request: setattr(
         conn, "_wait_for_prefill_data", lambda _transfer_id: None
     ),

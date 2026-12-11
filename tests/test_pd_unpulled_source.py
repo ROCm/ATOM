@@ -334,8 +334,9 @@ def test_a_later_request_issued_the_id_of_a_source_given_back_is_served(
     monkeypatch, clock
 ):
     # A legacy transfer id is the producer's sequence id, and a front-end
-    # worker or a gRPC Session window issues an id again after 2^24 newer
-    # requests: the save under it then is the new request's.
+    # worker, a gRPC Session window or a --grpc-port API process issues an id
+    # again after 2^24 newer requests: the save under it then is the new
+    # request's.
     conn = _producer()
     conn._execute_transfer = _served(conn, 7)
     conn.cache_saved_prefills({7: dict(SAVED)})
@@ -352,8 +353,9 @@ def test_a_later_request_issued_the_id_of_a_source_given_back_is_served(
 
 def test_a_source_given_back_is_forgotten_after_a_while(monkeypatch, clock):
     # Then a request issued its id is served even when decode asks before
-    # this rank has its save, and a late write request of the first owner,
-    # no longer refused here, finds no saved prefill in its transfer.
+    # this rank has its save. A late write request of the first owner is no
+    # longer refused here: its transfer finds no saved prefill, or the save
+    # of a later request issued the id, which it is then taken for.
     conn = _producer(hold=True)
     conn._execute_transfer = _served(conn, 7)
     conn.cache_saved_prefills({7: dict(SAVED)})
@@ -394,7 +396,8 @@ def test_sources_given_back_long_ago_are_forgotten_when_another_is(clock):
 def test_a_write_request_with_an_unhashable_id_fails_in_its_transfer(
     monkeypatch, clock
 ):
-    # As it did before, and not in the listener, which every transfer needs.
+    # As it did before, and not in the listener, which every transfer needs
+    # (the transfer's side: `unhashable-transfer-id` in test_pd_pp.py).
     conn = _producer()
     conn._execute_transfer = conn.executed.append
     broken = _write_request(7) | {"transfer_id": [7]}
