@@ -30,6 +30,7 @@ pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
+pub(crate) use session_affinity::SessionAffinityScope;
 pub use session_affinity::SessionAffinityPolicy;
 pub use tree::PrefixMatchResult;
 

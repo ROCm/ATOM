@@ -45,7 +45,8 @@ use crate::{
     observability::metrics::{
         metrics_labels::{
             AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_INHERIT, AFFINITY_NEW, AFFINITY_REBALANCE,
-            AFFINITY_REBIND, WORKER_CHANGE_RANK_MAPPING,
+            AFFINITY_REBIND, WORKER_CHANGE_RANK_MAPPING, WORKER_DECODE, WORKER_ENCODE,
+            WORKER_PREFILL, WORKER_REGULAR,
         },
         MeshMetrics,
     },
@@ -72,10 +73,10 @@ pub(crate) enum SessionAffinityScope {
 impl SessionAffinityScope {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Regular => "regular",
-            Self::Prefill => "prefill",
-            Self::Decode => "decode",
-            Self::Encode => "encode",
+            Self::Regular => WORKER_REGULAR,
+            Self::Prefill => WORKER_PREFILL,
+            Self::Decode => WORKER_DECODE,
+            Self::Encode => WORKER_ENCODE,
         }
     }
 }
@@ -496,7 +497,6 @@ pub struct SessionAffinityPolicy {
     /// Places a session without a usable binding, and every request without a
     /// session key.
     inner: Arc<dyn LoadBalancingPolicy>,
-    scope: SessionAffinityScope,
     /// Serializes count -> choose -> insert for a session without a usable
     /// binding, so a burst of new sessions does not land on one worker and the
     /// inner policy's pick is the one that is bound.
@@ -510,7 +510,7 @@ impl std::fmt::Debug for SessionAffinityPolicy {
             .field("keys", &self.keys)
             .field("profile", &self.profile)
             .field("inner", &self.inner.name())
-            .field("scope", &self.scope)
+            .field("scope", &self.table.scope)
             .finish_non_exhaustive()
     }
 }
@@ -540,14 +540,13 @@ impl SessionAffinityPolicy {
             keys: settings.keys.unwrap_or_else(SessionKeys::legacy),
             profile,
             inner,
-            scope,
             assign_lock: tokio::sync::Mutex::new(()),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn scope_label(&self) -> &'static str {
-        self.scope.as_str()
+        self.table.scope.as_str()
     }
 
     #[cfg(test)]

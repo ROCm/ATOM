@@ -10,7 +10,10 @@ use super::{
 };
 #[cfg(feature = "python")]
 use crate::routers::atom_bridge::AtomBridgeRouter;
-use crate::{app_context::AppContext, config::RoutingMode, core::ConnectionMode};
+use crate::{
+    app_context::AppContext, config::RoutingMode, core::ConnectionMode,
+    policies::SessionAffinityScope,
+};
 
 /// Factory for creating router instances based on configuration
 pub struct RouterFactory;
@@ -74,12 +77,18 @@ impl RouterFactory {
         let main = &ctx.router_config.policy;
         let mode = &ctx.router_config.mode;
         let policies = &ctx.policy_registry;
-        policies.set_prefill_policy(policies.create_prefill_policy(mode.get_prefill_policy(main)));
-        policies.set_decode_policy(policies.create_decode_policy(mode.get_decode_policy(main)));
+        policies.set_prefill_policy(
+            policies.create_pool_policy(mode.get_prefill_policy(main), SessionAffinityScope::Prefill),
+        );
+        policies.set_decode_policy(
+            policies.create_pool_policy(mode.get_decode_policy(main), SessionAffinityScope::Decode),
+        );
         // Only the HTTP PD router sends to encode workers, those registered later
         // through the worker API included.
         if matches!(ctx.router_config.connection_mode, ConnectionMode::Http) {
-            policies.set_encode_policy(policies.create_encode_policy(mode.get_encode_policy(main)));
+            policies.set_encode_policy(
+                policies.create_pool_policy(mode.get_encode_policy(main), SessionAffinityScope::Encode),
+            );
         }
 
         // Workers are registered before the router is built, but the P/D policy

@@ -234,28 +234,14 @@ impl PolicyRegistry {
         })
     }
 
-    pub fn create_prefill_policy(&self, config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
-        PolicyFactory::create_from_config(
-            config,
-            &self.session_affinity,
-            SessionAffinityScope::Prefill,
-        )
-    }
-
-    pub fn create_decode_policy(&self, config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
-        PolicyFactory::create_from_config(
-            config,
-            &self.session_affinity,
-            SessionAffinityScope::Decode,
-        )
-    }
-
-    pub fn create_encode_policy(&self, config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
-        PolicyFactory::create_from_config(
-            config,
-            &self.session_affinity,
-            SessionAffinityScope::Encode,
-        )
+    /// The policy of a pool: a `dp_sticky` gets its own session table in
+    /// `scope`.
+    pub(crate) fn create_pool_policy(
+        &self,
+        config: &PolicyConfig,
+        scope: SessionAffinityScope,
+    ) -> Arc<dyn LoadBalancingPolicy> {
+        PolicyFactory::create_from_config(config, &self.session_affinity, scope)
     }
 
     /// Get current model->policy mappings (for debugging/monitoring)
