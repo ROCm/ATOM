@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """An EngineCore must exit once its busy loop returns.
 
@@ -13,6 +14,7 @@ alive until something SIGKILLs it.
 
 import inspect
 import os
+import selectors
 import subprocess
 import sys
 import textwrap
@@ -62,16 +64,20 @@ _CHILD = textwrap.dedent("""
     """)
 
 
-def _exits(mode: str, timeout: float = 10) -> bool:
+def _exits(mode: str, timeout: float = 10, start_timeout: float = 300) -> bool:
     """Whether the child exits within `timeout` of finishing its script.
 
     Timed from the child's "ready" line, so a slow torch import is not
-    mistaken for the hang."""
+    mistaken for the hang; reaching that line is bounded by `start_timeout`."""
     child = _CHILD.format(tests_dir=TESTS_DIR)
     proc = subprocess.Popen(
         [sys.executable, "-c", child, mode], stdout=subprocess.PIPE, text=True
     )
     try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            started = sel.select(start_timeout)
+        assert started, f"child did not start within {start_timeout}s"
         assert proc.stdout.readline().strip() == "ready", "child failed to start"
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
