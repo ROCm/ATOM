@@ -699,6 +699,10 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             and all(c.is_offload for c in self._connectors[1:])
         )
 
+    @property
+    def only_moves_kv(self) -> bool:
+        return all(c.only_moves_kv for c in self._connectors)
+
     def supplies_state(self, seq) -> bool:
         return any(c.supplies_state(seq) for c in self._connectors)
 

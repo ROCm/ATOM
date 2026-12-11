@@ -1146,12 +1146,16 @@ class EngineUtilityHandler:
         request the engine has then ends with (the answer's ``aborted``: how
         many ran, how many waited); those that come after wait, or with
         ``closed`` (the weights are gone for good) end the same way. An engine
-        that takes neither (`weights_stop_refusal`) refuses before it pauses.
+        that takes neither (`weights_stop_refusal`) refuses before it pauses,
+        one with a KV connector also while it has requests an ``abort`` would
+        end (not ``closed``: no weights are left to serve those).
         ``undo``: the runners undo what they did to the weights since their
         load (the answer's ``result``: what)."""
         deadline = time.monotonic() + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
+        ends = bool(args.get("abort")) and not args.get("closed")
+        quiet = min(deadline, time.monotonic() + _KV_QUIESCE_TIMEOUT_S)
         why = (
-            self.engine.weights_stop_refusal()
+            self.engine.weights_stop_refusal(ends, quiet)
             if args.get("rewrite") or args.get("abort")
             else None
         )
@@ -1184,9 +1188,14 @@ class EngineUtilityHandler:
                 _remaining_timeout(args, 300.0),
             )
         if args.get("abort") and "error" not in reply:
-            reply["aborted"] = self.engine.abort_requests(
-                args["abort"], deadline, bool(args.get("closed"))
-            )
+            try:
+                reply["aborted"] = self.engine.abort_requests(
+                    args["abort"], deadline, bool(args.get("closed"))
+                )
+            except RuntimeError as exc:
+                # What a KV connector holds cannot be preempted: none ended
+                # (an engine held for a restore's undo whose daemon has gone).
+                reply = self._error_reply(WEIGHTS_STOPPED_CMD, exc)
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 

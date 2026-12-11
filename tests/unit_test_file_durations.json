@@ -811,6 +811,7 @@
  "tests/test_vllm_weekly_schedule.py": 1.08,
  "tests/test_warmup_batch_phase.py": 0.0,
  "tests/test_weight_cache.py": 20.34,
+ "tests/test_weight_cache_pd.py": 0.5,
  "tests/test_weight_name_rewrite.py": 0.35,
  "tests/test_weight_sync_coverage.py": 0.93,
  "tests/test_weight_sync_expert_routing.py": 0.12,

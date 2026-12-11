@@ -325,16 +325,20 @@ def test_what_a_stop_runs_on_the_workers_is_the_engines_alone_to_run():
 
 
 class Tier:
-    """A scheduler's KV connector, of any kind: told only by its name."""
+    """A scheduler's KV connector that keeps KV: an offload tier, or a KV
+    pool the servers of a group share."""
+
+    only_moves_kv = False
 
     def drop_cached_kv(self):
         pytest.fail("dropped what it keeps")
 
 
 @pytest.mark.parametrize("stop", [{"rewrite": True}, {"abort": "server_abort: x"}])
-def test_an_engine_with_a_kv_connector_takes_no_stop_of_its_weights(stop):
-    # Its connector exchanges KV with a node a stop does not reach, or keeps
-    # it in an offload tier: refused before it pauses, asks or ends anything.
+def test_an_engine_whose_kv_connector_keeps_kv_takes_no_stop_of_its_weights(stop):
+    # What it keeps cannot be forgotten, or is read by other servers: refused
+    # before it pauses, asks or ends anything (one that only moves KV, and
+    # which connectors do: test_weight_cache_pd.py).
     sched, seqs = _running(2)
     engine = _engine(sched)
     sched.kv_connector = Tier()
@@ -350,7 +354,7 @@ def test_an_engine_with_a_kv_connector_takes_no_stop_of_its_weights(stop):
     assert "error" not in held and engine._generation_paused
     # An engine without one takes a stop.
     sched.kv_connector = None
-    assert engine.weights_stop_refusal() is None
+    assert engine.weights_stop_refusal(True, 0.0) is None
 
 
 def test_a_launch_tells_its_engines_why_and_logs_how_many_requests_ended(monkeypatch):

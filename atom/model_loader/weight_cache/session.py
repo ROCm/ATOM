@@ -64,6 +64,8 @@ _mine: list = []
 # Where the daemon says the launch before left the experts it moved
 # (_Server._placement), for the launch's ranks.
 _placement: dict = {}
+# Whether the launch's engines have a KV connector, kept for serve_notices.
+_kv_connector = False
 
 
 class _Rank(NamedTuple):
@@ -93,7 +95,7 @@ def open_session(config, model: str, kwargs: dict) -> bool:
     to serve (`serve_notices`) and to close (`close_session`). False: it goes
     without the cache, and calls neither. Raises when the daemon on the
     launch's GPUs would have to be replaced and other servers use it."""
-    global _session
+    global _session, _kv_connector
     if _session is not None:
         # One launch a process: this engine's ranks must not take, or stop,
         # the daemon of the one that has it, whose session stays as it is.
@@ -117,6 +119,7 @@ def open_session(config, model: str, kwargs: dict) -> bool:
         _off(f"no weight cache daemon could be looked for or started ({e!r})")
         return False
     config.weight_cache_session = _session = session
+    _kv_connector = bool(config.kv_transfer_config)
     return True
 
 
@@ -227,7 +230,7 @@ def serve_notices(tell) -> bool:
         logger.info(f"{_TAG} this server will refuse a load of other weights: {why}")
     tell(WEIGHTS_IN_USE_CMD, changed=False)
     with contextlib.suppress(OSError):  # the daemon may have gone
-        _send(_control, {"serves": True, "rewrite": why})
+        _send(_control, {"serves": True, "rewrite": why, "kv_connector": _kv_connector})
     threading.Thread(
         target=_listen, args=(_control, tell), name="weight-cache", daemon=True
     ).start()
@@ -380,7 +383,8 @@ def _listen(conn: socket.socket, tell) -> None:
     # Weights that changed, which its engines could not go on with: they are
     # told so again at the next `use`, whatever that one says.
     owed = False
-    # In use until a restore's `undo` held it, with no stop done since.
+    # Stopped only by a restore's `undo` or by a stop it refused, with no stop
+    # done since it was in use: the daemon has written nothing meanwhile.
     only_held = False
     while True:
         try:
@@ -393,9 +397,9 @@ def _listen(conn: socket.socket, tell) -> None:
                     tell(WEIGHTS_IN_USE_CMD, changed=owed)
                     _stopped = False
                     logger.warning(
-                        f"{_TAG} the weight cache daemon has gone during a restore "
-                        "that had written nothing: this server serves on, and its "
-                        "weights can no longer be stopped, loaded or restored"
+                        f"{_TAG} the weight cache daemon has gone having written "
+                        "nothing since this server used its weights: it serves on, "
+                        "and they can no longer be stopped, loaded or restored"
                     )
                 except Exception as e:  # noqa: BLE001 - closed below instead
                     logger.error(f"{_TAG} this server could not go on: {e!r}")
@@ -418,9 +422,12 @@ def _listen(conn: socket.socket, tell) -> None:
             what = f"a load of {model} starts" if model else "the weights are stopped"
             if told["restore"]:
                 what = "a restore writes the weights again"
+            does = "ends the requests it has"
+            if _kv_connector:  # it ends none: refused with any in flight
+                does = "takes it with no request in flight"
             logger.warning(
-                f"{_TAG} {what}: this server ends the requests it has, and new "
-                "ones wait until the weights are in use again"
+                f"{_TAG} {what}: this server {does}, and new ones wait until the "
+                "weights are in use again"
             )
         try:
             if told["event"] == "undo":
@@ -431,9 +438,14 @@ def _listen(conn: socket.socket, tell) -> None:
                 only_held = not was  # a stop before it may have written
             elif stops:
                 # Until a `use` its engines follow; held no more, done or not.
+                unwritten = only_held or not _stopped
                 _stopped, only_held = True, False
                 ended = _ENDED_BY_LOAD if model else _ENDED_BY_STOP
-                _stop(tell, False, _ENDED_BY_RESTORE if told["restore"] else ended)
+                try:
+                    _stop(tell, False, _ENDED_BY_RESTORE if told["restore"] else ended)
+                except Exception:
+                    only_held = unwritten  # refused: nothing is written since
+                    raise
             else:
                 owed = owed or told["changed"]
                 tell(WEIGHTS_IN_USE_CMD, changed=owed)

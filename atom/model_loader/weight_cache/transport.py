@@ -36,7 +36,7 @@ from atom.model_loader.weight_cache.values import (
 _MAX_MESSAGE = 1 << 30
 # The messages' version, in every request: a server and a daemon of different
 # versions do not use each other.
-PROTOCOL = 1
+PROTOCOL = 2
 # A server answers `stop` once nothing of it runs on the weights: a forward
 # step at most, and what its engines take to hear of it.
 _NOTICE_TIMEOUT_S = 600
@@ -500,8 +500,9 @@ class _Server:
         self.users: dict = {}
         # The connected main processes of launches, by connection: the launch,
         # whom to name, its answers to notices, whether its servers serve, why
-        # they could not go on with weights rewritten under them, and whether
-        # they are unfollowed (could not go on at the last resume).
+        # they could not go on with weights rewritten under them, whether they
+        # have a KV connector, and whether they are unfollowed (could not go
+        # on at the last resume).
         self.launches: dict = {}
         self.stopped = False  # `stop`: the weights are not to be used
         # Set by the daemon that runs this server (run_daemon): the checkpoint
@@ -687,6 +688,7 @@ class _Server:
                             "replies": queue.Queue(),
                             "serves": False,
                             "rewrite": None,
+                            "kv_connector": False,
                             "unfollowed": False,
                         }
             if not known:
@@ -867,7 +869,11 @@ class _Server:
                 except OSError:
                     break  # it has gone
                 if "serves" in said:
-                    launch.update(serves=True, rewrite=said.get("rewrite"))
+                    launch.update(
+                        serves=True,
+                        rewrite=said.get("rewrite"),
+                        kv_connector=said["kv_connector"],
+                    )
                 else:
                     launch["replies"].put(said)
         finally:
@@ -922,15 +928,24 @@ class _Server:
         why = self._tell_launches({"event": "undo"}, said)
         return [u for s in said for u in s.get("undone") or ()], why
 
-    def _tell_launches(self, event: dict, answers: list | None = None) -> list[str]:
+    def _tell_launches(
+        self,
+        event: dict,
+        answers: list | None = None,
+        kv_connector: bool | None = None,
+    ) -> list[str]:
         """Give ``event`` to every launch that has the weights and wait for
         each one's answer (kept in ``answers``). Returns why one could not do
         as told. A launch whose main process goes while it is told, its ranks
         not yet, refuses a `stop` only: a load that is done must not fail for
         it at the `use`, and what a restore writes after an `undo` is told by
-        a stop."""
+        a stop. ``kv_connector``: only to those with one, or to those without."""
         with self._lock:
-            launches = [(c, x) for c, x in self.launches.items() if x["serves"]]
+            launches = [
+                (c, x)
+                for c, x in self.launches.items()
+                if x["serves"] and kv_connector in (None, x["kv_connector"])
+            ]
         why = []
         for conn, launch in launches:
             while not launch["replies"].empty():  # to a notice given up on
@@ -986,7 +1001,9 @@ class _Server:
     ) -> list[str]:
         """`stop`: the weights are not to be used (``load``: for the load of
         that checkpoint; ``restore``: the one held, written again by a
-        `restore`). The servers end the requests they have. Returns
+        `restore`). The servers end the requests they have; those with a KV
+        connector end none and refuse with any in flight, so they are told
+        first: no other server has ended one for a stop they refuse. Returns
         once no server runs anything on the weights, and none does until
         `resume`. Returns why not ([]: done), and then the servers use them
         as before; ``firm``: they stay stopped whatever a server answers, and
@@ -1002,7 +1019,9 @@ class _Server:
             with contextlib.suppress(OSError):  # a rank that has gone
                 self._tell(gpu, "writing")
         event = {"event": "stop", "load": load, "restore": restore}
-        why = self._tell_launches(event)
+        why = self._tell_launches(event, kv_connector=True)
+        if firm or not why:
+            why += self._tell_launches(event, kv_connector=False)
         if why and not firm and not was:  # a stop before this one stays
             self.resume(changed=False)
         return why

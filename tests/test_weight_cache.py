@@ -3008,7 +3008,8 @@ def _served_launch(d, launch, answer):
     (the event) says: why it could not, or None."""
     conn, reply = d.ask(cmd="attach", launch=launch, keys=dict(d.server.keys))
     assert reply["fits"]
-    transport._send(conn, {"serves": True, "rewrite": None})
+    served = {"serves": True, "rewrite": None, "kv_connector": False}
+    transport._send(conn, served)
     told = []
 
     def listen():
@@ -3800,7 +3801,7 @@ def test_what_a_launch_decided_reaches_its_ranks(launch):
     field = {f.name: f for f in dataclasses.fields(Config)}["weight_cache_session"]
     assert field.default is None and not field.init
     config = Config.__new__(Config)  # a real one, with no checkpoint to read
-    config.parallel_config = ParallelConfig()
+    config.parallel_config, config.kv_transfer_config = ParallelConfig(), {}
     assert session.open_session(config, "m", {}) is True
     # Each engine's processes get a copy of that Config, pickled to them.
     theirs = pickle.loads(pickle.dumps(engine_core_mgr.engine_config(config, 1, 0)))

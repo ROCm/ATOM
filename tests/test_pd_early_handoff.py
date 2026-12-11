@@ -2021,11 +2021,31 @@ def test_early_answer_carries_the_pp_size(monkeypatch, api):
         ("aborted", False),
         ("unschedulable: too long", False),
         ("logprob_error", False),
+        ("server_abort: the weights are gone", False),
         (None, False),
     ],
 )
 def test_prefill_success_follows_the_engine_leave_reason(api, reason, ok):
     assert api._prefill_succeeded(reason) is ok
+
+
+def test_a_request_the_server_ended_unscheduled_is_answered_503(monkeypatch, api):
+    """Ended by the server before P scheduled it (its weights stopped, their
+    daemon gone): the router gets the 503 and why, as on any route, not line
+    1, for which a decode would wait for KV that never comes."""
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
+    _, calls = _engine(api, monkeypatch, scheduled=False)
+
+    async def go():
+        gen = _generate(api, dict(ROUTER_ASKS))
+        first = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0.01)
+        _finished(calls, reason="server_abort: the weights are gone")
+        with pytest.raises(api.ServerAborted, match="the weights are gone"):
+            await first
+
+    asyncio.run(go())
+    assert calls.aborted == [] and not calls.listener.waiting
 
 
 # --------------------------------------------- CoreManager: dispatched DP rank

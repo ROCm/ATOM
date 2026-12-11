@@ -619,12 +619,8 @@ class EngineCore:
                 f"{max(0.0, deadline - time.monotonic()):.0f}s for KV transfers "
                 f"in flight before the KV pool changes"
             )
-        while self.has_pending_kv_work():
-            if time.monotonic() >= deadline:
-                raise RuntimeError("KV transfers are still in flight")
-            self._next_idle_kv_drain = 0.0
-            self._advance_idle_kv_transfer(dispatch_new=False)
-            time.sleep(0.01)
+        if not self._await_kv_transfers(deadline):
+            raise RuntimeError("KV transfers are still in flight")
         if not scheduler.can_recompute_prompts and not scheduler.is_finished():
             raise RuntimeError(
                 f"{type(scheduler).__name__} cannot recompute the requests it "
@@ -641,27 +637,60 @@ class EngineCore:
         if scheduler.can_recompute_prompts:
             scheduler.preempt_running()
 
-    def weights_stop_refusal(self) -> str | None:
+    def _await_kv_transfers(self, deadline: float) -> bool:
+        """Let the KV transfers in flight report back, starting none; whether
+        all have by ``deadline``."""
+        while self.has_pending_kv_work():
+            if time.monotonic() >= deadline:
+                return False
+            self._next_idle_kv_drain = 0.0
+            self._advance_idle_kv_transfer(dispatch_new=False)
+            time.sleep(0.01)
+        return True
+
+    def weights_stop_refusal(self, ends: bool, deadline: float) -> str | None:
         """Why this engine takes no stop of its weights that ends its requests
-        or has them rewritten (None: it does), asked before it pauses: a KV
-        connector exchanges KV with a node the stop does not reach, or keeps
-        it in an offload tier that cannot forget it (`drop_cached_kv`)."""
-        connector = self.scheduler.kv_connector
-        if connector is not None:
+        or has them rewritten (None: it does), asked before it pauses. One
+        with a KV connector takes none: the connector exchanges KV with a node
+        the stop does not reach, or keeps it where it cannot be forgotten
+        (`drop_cached_kv`). But one whose connector only moves a request's KV
+        to or from another server (`only_moves_kv`: P/D without an offload
+        tier): that server is not told of a request ended here, so such an
+        engine takes a stop that ``ends`` its requests only with none in
+        flight (``deadline``: until when its KV transfers in flight may
+        report back)."""
+        scheduler = self.scheduler
+        connector = scheduler.kv_connector
+        if connector is None:
+            return None
+        if not connector.only_moves_kv:
             return (
                 f"its KV connector ({type(connector).__name__}) exchanges or "
                 "keeps KV: a server with one takes no stop or load of its weights"
             )
-        return None
+        if not ends:
+            return None
+        # A transfer ends while this waits; a request does not.
+        busy = scheduler.get_num_unfinished_requests()
+        if not busy and self._await_kv_transfers(deadline):
+            return None
+        return (
+            f"its KV connector ({type(connector).__name__}) exchanges KV with "
+            "a node that is not told of a request ended here, and it has "
+            f"{f'{busy} request(s)' if busy else 'KV transfers'} in flight: "
+            "drain it at the router first"
+        )
 
     def abort_requests(
         self, reason: str, deadline: float, closed: bool = False
     ) -> tuple[int, int]:
         """End every request this engine has as ``reason``: (how many ran,
         how many waited); ``closed``: and each that comes later, as it comes.
-        No engine that cannot preempt its requests comes here: one with a KV
-        connector was refused before it paused (`weights_stop_refusal`), the
-        others' launches go without the weight cache (`unsupported`)."""
+        Raises, ending none, where one cannot be preempted
+        (`prepare_kv_change`): only an engine with a KV connector, which comes
+        with none in flight (`weights_stop_refusal`) unless ``closed``. The
+        launches of the others that cannot go without the weight cache
+        (`unsupported`)."""
         running = len(self.scheduler.running)
         self.prepare_kv_change(weights=False, deadline=deadline)
         ended = self._end_waiting(reason)

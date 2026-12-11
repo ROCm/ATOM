@@ -19,14 +19,19 @@ Checked on (MI355X, compile and graphs on):
   and back, `stop`, and `restore` under load; the daemon killed while the
   servers were stopped, and while a `restore` held them;
 - DeepSeek-V4.1-Flash, TP4 with DSpark: restart, `stop`, `restore` (a `load`
-  is refused).
+  is refused);
+- DeepSeek-V4-Flash, TP4, a prefill and a decode server on two nodes
+  (`mooncake` over TCP, `ATOM_MONO_ENABLE=0`): a restart of each; idle,
+  `stop`, `restore`, and `load` of another checkpoint and back on each, each
+  rank's weights then equal to a disk load's; under traffic, a `stop` and a
+  `load` refused on either, with no request ended.
 
 Not run on this version: the acceptance rate of a drafter mapped from the
 daemon; a `restore` that has to write (the daemon's own rewrite after a
-launch was killed is the same write); a `stop` on a server with a KV
-connector. Other models and settings are
-untested. The server's log says when a daemon's weights cannot be used, and
-why.
+launch was killed is the same write); a `stop` or a `load` on a P/D server
+with a `moriio` connector, with KV over RDMA, or with several connectors
+(`multi`). Other models and settings are untested. The server's log says
+when a daemon's weights cannot be used, and why.
 
 Not refused, and not run with the cache: prefill or decode context
 parallelism, mixed prefill-decode scheduling, several API server processes
@@ -266,23 +271,58 @@ A `load` is refused:
 A server that takes no other weights still takes a `stop`, a `load` of the
 checkpoint held, and a `restore` that writes nothing.
 
-A server with a KV connector (P/D, an offload tier) takes no `stop` either:
-the requests it would end are not told to the node it exchanges KV with, and
-an offload tier cannot forget the KV of other weights. While one has a
-daemon's weights, a `stop`, a `load` of another checkpoint and a `restore`
-that has to write are refused for every server on that daemon. The `load`
-is refused before any server is told. The `restore` is refused once the
-servers have held their engines and undone their changes: no request ends,
-and they go on. The `stop` is refused only once the other servers on that
-daemon have ended their requests: they serve on, the requests they had are
-gone. A `restore` that finds nothing to write is done: it holds the engines
-and ends no request.
+A server with a KV connector ends no request for a `stop`, a `load` of
+another checkpoint or a `restore` that has to write: the node it exchanges
+KV with would not be told.
+
+- A prefill or decode server of a P/D deployment (a `moriio` or `mooncake`
+  connector as `kv_producer` or `kv_consumer`), whose connector only moves a
+  request's KV between servers, takes them while it has no request and no KV
+  transfer in flight (it waits up to 30 s for the transfers), and refuses
+  them otherwise: drain it at the router and ask again.
+- Any other takes none of them: an offload tier, alone or beside a P/D
+  connector, cannot forget the KV of other weights, and a shared KV pool
+  holds KV its other servers go on reading. Its `load` is refused before any
+  server is told.
+
+Such a refusal ends no request on any server of that daemon: those with a KV
+connector are told first. A `restore` is refused once the servers have held
+their engines and undone their changes, and they go on. A `restore` that
+finds nothing to write is done: it holds the engines and ends no request.
+
+### P/D on several servers
+
+Each server has the weights of its own daemon, and a `load` writes those
+only. Nothing checks that a prefill server and a decode server hold the same
+checkpoint: KV computed with one and decoded with the other gives wrong
+output and no error. The refusal above is no guard against that: a server
+under load takes a `load` in a gap between two requests. And the router sends
+a request to the decode server only after its prefill, so an idle decode
+server does not know of one that is being prefilled for it. To load another
+checkpoint:
+
+1. Take the traffic away at the router and wait until it has no request in
+   flight to these servers. Keep it so until step 4: a server's own check
+   sees the requests its scheduler has, not one it has taken and not yet
+   scheduled, nor one that comes later.
+2. `load` on every prefill server. One that still has a request or a transfer
+   in flight refuses: ask again. Once it is done, every KV that server handed
+   off has arrived whole.
+3. Then `load` on every decode server, the same way.
+4. Give the traffic back.
+
+A request that reaches a stopped P/D server waits, as on any server (see
+[Requests](#requests)), until the router gives up on it
+(`--request-timeout-secs`, 1800 s by default). A prefill server keeps the
+KV of a request until its decode server has read it, and refuses a `stop` or
+a `load` until then.
 
 ## Requests
 
 - A server ends the requests it has when the weights stop: for a `stop`, for
   a `load` (once the checkpoint is ready to be written, not before) and for a
   `restore` that has to write. It finishes the forward step it is in first.
+  A server with a KV connector has none then (see above).
 - Each ended request is answered 503 and which of the three ended it; a
   streaming one, whose 200 went out when it was taken, gets an error event in
   its API's form (on the chat and completions routes with the code
@@ -356,7 +396,9 @@ come by itself:
   by a `load`);
 - `load` for a model with a post-load hook (the hook run again, and its
   graphs captured again, after the write);
-- `stop` and `load` with a KV connector;
+- `stop` and `load` on a P/D server that has requests (ended on both
+  servers), and on one with an offload tier; a check that a prefill and a
+  decode server hold the same weights;
 - the cache under pipeline parallelism and with streaming online
   quantization;
 - other ways to treat the requests a server has at a `load` than ending
