@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
 
+import numpy as np
 import pytest
 from conftest import MockConfig, with_min_load
 from test_lmcache_mp_async_lookup import _Adapter, _Client
@@ -35,6 +36,7 @@ from atom.model_engine.page_unit_checkpoint import (
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Replay, Sequence, SequenceStatus, SequenceType
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+from atom.sampling_params import SamplingParams
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
 
 
@@ -689,7 +691,9 @@ def test_loads_are_not_limited_by_the_save_limit(monkeypatch):
     terminal(scheduler, request.save_operation)
 
 
-def engine_scheduler(monkeypatch, *, adapter=None, role="offload", **overrides):
+def engine_scheduler(
+    monkeypatch, *, adapter=None, role="offload", midstep=False, **overrides
+):
     adapter = adapter if adapter is not None else Adapter()
     monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
     monkeypatch.setenv("OFFLOAD_MIN_SAVE_TOKENS", "0")
@@ -697,31 +701,32 @@ def engine_scheduler(monkeypatch, *, adapter=None, role="offload", **overrides):
     monkeypatch.setattr(
         mp_scheduler, "_make_scheduler_adapter", lambda _config, **kwargs: adapter
     )
-    config = MockConfig(
-        num_kvcache_blocks=40,
-        enable_prefix_caching=True,
-        pool_entries={"state": 4},
-        state_checkpoint_interval_tokens=0,
-        state_checkpoint_demand=False,
-        kv_transfer_config={
+    defaults = {
+        "num_kvcache_blocks": 40,
+        "enable_prefix_caching": True,
+        "pool_entries": {"state": 4},
+        "state_checkpoint_interval_tokens": 0,
+        "state_checkpoint_demand": False,
+        "kv_transfer_config": {
             "kv_connector": "lmcache_mp",
             "kv_role": role,
-            "kv_connector_extra_config": {
-                "lmcache.chunk_size": 8,
-            },
+            "kv_connector_extra_config": {"lmcache.chunk_size": 8},
         },
-        **overrides,
-    )
+    }
+    config = MockConfig(**{**defaults, **overrides})
     connector = LMCacheMPConnectorScheduler(config)
     monkeypatch.setattr(
         "atom.utils.forward_context.get_kvconnector", lambda _role, _config: connector
     )
     spec = PagedStateCheckpointSpec(10, 50, "native-engine-test", image_bytes=25)
+    transfer = (  # readable midstep: Kimi-K3 / GDN write the anchor mid-forward
+        StateTransfer.copy(spec.layout_id, readable_midstep=True, midstep_grid=1)
+        if midstep
+        else StateTransfer.copy(spec.layout_id)
+    )
     engine = Scheduler(
         config,
-        state_runtime=StateRuntime(
-            transfer=StateTransfer.copy(spec.layout_id), checkpoint_spec=spec
-        ),
+        state_runtime=StateRuntime(transfer=transfer, checkpoint_spec=spec),
     )
     assert connector._block_manager is engine.block_manager
     return engine, connector, adapter
@@ -1389,3 +1394,151 @@ def test_the_shell_forwards_a_taken_back_admission_to_the_scheduler(monkeypatch)
     )
     connector.cancel_preadmission("seq")
     assert taken_back == ["seq"]
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_a_request_finishing_before_its_checkpoint_is_ready_still_saves(
+    monkeypatch, switch
+):
+    """`ATOM_SCHED_SAVE_PENDING_CKPT`: a max_tokens=1 request finishes while
+    its prompt-end image is still being stored. Off, the save is dropped at
+    `request_finished` (the image is not READY yet); on, the save stays open
+    and the ordinary save loop emits it once the image lands."""
+    monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", switch)
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    seq = sequence()
+    h, _op = checkpoint(scheduler, checkpoints, seq, 16, ready=False)  # being stored
+    scheduler.update_state_after_alloc(seq)
+    seq.leave_reason = "stop"
+    scheduler.request_finished(seq)
+    assert scheduler.should_defer_free(seq) is (switch == "1")
+
+    checkpoints.complete_previous_batch()  # READY a batch later
+    assert checkpoints.contains(h)
+    requests = scheduler.build_connector_meta().requests
+    if switch == "0":
+        assert requests == []
+        return
+    [request] = requests
+    assert request.native_state.prefix_hash == h
+    assert request.native_state.boundary_tokens == 16
+    assert scheduler.should_defer_free(seq) is True  # in flight
+    terminal(scheduler, request.save_operation)
+    assert scheduler.should_defer_free(seq) is False
+
+
+def test_an_image_only_filed_does_not_hold_the_request(monkeypatch):
+    """A filed image dies with the request (`forget_pending`) and an idle
+    engine never drains it, so it must not keep the request open."""
+    monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    seq = sequence()
+    checkpoints.checkpoint(seq, 0, scheduler._boundary_hash(seq, 16))
+    scheduler.update_state_after_alloc(seq)
+    seq.leave_reason = "stop"
+    assert scheduler.should_defer_free(seq) is False
+
+
+def test_a_store_dropped_before_it_lands_stops_the_wait(monkeypatch):
+    monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    seq = sequence()
+    h, _op = checkpoint(scheduler, checkpoints, seq, 16, ready=False)
+    scheduler.update_state_after_alloc(seq)
+    seq.leave_reason = "stop"
+    assert scheduler.should_defer_free(seq) is True
+    checkpoints.unindex(h)  # its boundary block was evicted
+    assert scheduler.should_defer_free(seq) is False
+
+
+def test_an_unaligned_or_aborted_pending_checkpoint_is_not_waited_for(monkeypatch):
+    monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    seq = sequence()
+    checkpoint(scheduler, checkpoints, seq, 12, ready=False)  # off the 8-grid
+    scheduler.update_state_after_alloc(seq)
+    seq.leave_reason = "stop"
+    assert scheduler.should_defer_free(seq) is False
+    other = sequence(2, token_offset=100)
+    checkpoint(scheduler, checkpoints, other, 16, ready=False)
+    scheduler.update_state_after_alloc(other)
+    other.leave_reason = "aborted"
+    assert scheduler.should_defer_free(other) is False
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_a_one_token_request_beside_a_decode_saves_its_anchor(monkeypatch, switch):
+    """`ATOM_SCHED_SAVE_PENDING_CKPT` through `schedule()`/`postprocess()` in
+    deferred-output mode, the anchor written mid-forward (Kimi-K3): another
+    request keeps decoding, so the step after the one-token request's prefill
+    begins its store before the finish lands, and the save is emitted. A lone
+    request (the next step runs nothing) still gets no save, switch or not."""
+    monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", switch)
+    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")  # anchor on the 8 grid
+    engine, _connector, _ = engine_scheduler(
+        monkeypatch,
+        adapter=_MissFromAdapter(0),  # nothing in the tier
+        midstep=True,
+        state_checkpoint_interval_tokens=-1,
+        pool_entries={"state": 8},
+    )
+    assert engine.is_deferred_out
+    decode = Sequence(
+        list(range(5000, 5010)),
+        4,
+        sampling_params=SamplingParams(max_tokens=12),
+        has_per_req_cache=True,
+    )
+    one = Sequence(
+        list(range(100, 126)),
+        4,
+        sampling_params=SamplingParams(max_tokens=1),
+        has_per_req_cache=True,
+    )
+    for seq in (decode, one):
+        engine.add(seq)
+    saves, held, k = [], [], 0  # held: ids sampled last step (deferred output)
+    for _ in range(40):
+        result = engine.schedule()
+        batch = result[0] if result is not None else None
+        meta = batch.connector_meta_output if batch is not None else None
+        new = [r for r in getattr(meta, "requests", []) if r.save_operation]
+        saves += [
+            (r.save_operation.req_id, r.native_state.boundary_tokens) for r in new
+        ]
+        if batch is None or not batch.req_ids:
+            if engine.owes_output():
+                engine.postprocess((), _deferred_out(held), batch=None)
+                held = []
+        else:
+            out, held = _deferred_out(held), []
+            for i, rid in enumerate(batch.req_ids):
+                if i < batch.total_seqs_num_prefill and not batch.is_final_chunk[i]:
+                    continue
+                k += 1
+                held.append((rid, (1000 + k,)))
+            engine.postprocess(list(result[1].values()), out, batch=batch)
+        ops = {r.save_operation for r in new}
+        engine._update_from_kv_xfer_finished(
+            KVConnectorOutput(
+                finished_saving=set(ops),
+                connector_completions={
+                    ConnectorCompletion(NATIVE_STATE_MP_STORE_CHANNEL, op, True)
+                    for op in ops
+                },
+            )
+        )
+    assert one.is_finished and decode.is_finished
+    assert ((one.id, 24) in saves) is (switch == "1"), saves
+
+
+def _deferred_out(ids_tokens):
+    n = len(ids_tokens)
+    return ScheduledBatchOutput(
+        req_ids=[rid for rid, _ in ids_tokens],
+        token_ids=[tuple(t) for _, t in ids_tokens],
+        num_rejected=np.zeros(n, np.int32),
+        num_bonus=np.zeros(n, np.int32),
+        draft_token_ids=None,
+        is_deferred_out=True,
+    )

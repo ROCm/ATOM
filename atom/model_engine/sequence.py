@@ -461,6 +461,12 @@ class Sequence:
         # Without a reservation, a PAGE forward ending here uses a boundary
         # copy from the runtime slot because shared scratch was exhausted.
         self.midstep_anchor_pos = 0
+        # The hash its prompt-end anchor store was queued under (-1: none yet):
+        # `midstep_anchor_pos`'s block, not `checkpoint_end_pos`'s, where the grid
+        # moved it. `ATOM_SCHED_DROP_SUPERSEDED_CKPT` keeps this image. Kept
+        # through a free: stores queued before it begin after it, and a
+        # re-admission that resumes from this image does not queue it again.
+        self.checkpoint_anchor_hash = -1
         # Where this seq last kept a checkpoint. Prefill lands on the grid so
         # this tracks it, but a speculative decode step lands wherever
         # `1 + accepted` puts it, and there the grid is unreachable — see

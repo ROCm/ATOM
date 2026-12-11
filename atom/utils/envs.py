@@ -306,6 +306,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
         os.getenv("ATOM_PREFIX_CACHE_PROTECTED_RATIO", "0.5")
     ),
+    # Queue-aware eviction (off by default): a free cached KV block or a state
+    # checkpoint whose hash is in a waiting request's prompt chain is spent only
+    # after every other evictable one, and then from the request furthest back
+    # in the queue first. Under FIFO admission plain LRU evicts the queue head's
+    # prefix first -- it was released longest ago -- which is exactly the one
+    # needed next. Order only: nothing is pinned, so admission fit is unchanged.
+    "ATOM_SCHED_RETAIN_WAITING_PREFIX": lambda: _flag_env(
+        "ATOM_SCHED_RETAIN_WAITING_PREFIX", "0"
+    ),
+    # Floor each prompt-end state checkpoint (the anchor the next turn resumes
+    # from) onto the offload tier's chunk grid, as the joint load does. The
+    # LMCache MP native-state tier stores a boundary only on that grid, so an
+    # off-grid anchor never reaches the CPU tier. Off by default.
+    "ATOM_SCHED_ANCHOR_TIER_CHUNK": lambda: _flag_env(
+        "ATOM_SCHED_ANCHOR_TIER_CHUNK", "0"
+    ),
+    # LMCache MP native-state saves for a request that finishes while its
+    # prompt-end image is still being stored (every max_tokens=1 warm-up
+    # request): keep the save open until the image lands. Off by default.
+    "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
+    ),
+    # Release an earlier turn's PAGE prompt-end anchor once a deeper image on
+    # the same prompt chain is READY, instead of keeping it until the LRU
+    # reaches it. Rungs and decode images are kept. Off by default.
+    "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
+    ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)

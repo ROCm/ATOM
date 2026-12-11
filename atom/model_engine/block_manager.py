@@ -4,7 +4,7 @@
 import array
 import logging
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import islice
 from math import inf, isinf
@@ -441,6 +441,9 @@ class BlockManager:
                 readable_midstep=state_runtime.transfer.readable_midstep,
                 decode_keep=state_runtime.transfer.decode_keep,
             )
+            if envs.ATOM_SCHED_DROP_SUPERSEDED_CKPT:
+                self.paged_state_checkpoints.chain_of = self.full_prompt_chain
+                self.paged_state_checkpoints.anchor_of = self.prompt_anchor_hash
         # The rolling state class: per-request slots plus a content index over
         # the free ones. A checkpoint IS a free slot whose content is still
         # valid, so it holds no capacity of its own and never blocks admission.
@@ -549,6 +552,10 @@ class BlockManager:
         # capability above is the same gate the tier itself uses.
         if kv_offload_enabled:
             self._joint_chunk_tokens = state_tier_chunk_tokens(config)
+        # The prompt-end anchor's grid when no joint load sets one: the CPU
+        # tier's chunk, set by the scheduler once its connector is known
+        # (`align_anchor_to_tier_chunk`, `ATOM_SCHED_ANCHOR_TIER_CHUNK`).
+        self._anchor_chunk_tokens = 0
         self.state_offload: StateOffloadIndex | None = None
         # (req_id, hash, target_group) admitted this pass and not yet handed to
         # the connector. Kept here rather than in the index because the slot
@@ -987,6 +994,48 @@ class BlockManager:
             cached = (seed, self._adopt_shipped_chain(seq))
             self._prompt_hash_chains[seq] = cached
         return cached[1]
+
+    def set_waiting_retention(self, waiting: Iterable[Sequence]) -> int:
+        """Name the cached content the waiting queue will claim, in queue order
+        (`BlockPool.set_retention`; `ATOM_SCHED_RETAIN_WAITING_PREFIX`).
+
+        Each request's full prompt-block chain, ranked by its place in
+        `waiting` (0 = head); a hash two requests share keeps the earlier rank.
+        The chain is the one admission walks (`_prompt_hashes`), completed here
+        for a request that has not been walked yet, so it is hashed once
+        either way. Returns how many hashes are named.
+        """
+        rank_of: dict[int, int] = {}
+        for rank, seq in enumerate(waiting):
+            for h in self.full_prompt_chain(seq):
+                if h not in rank_of:
+                    rank_of[h] = rank
+        self.kv.set_retention(rank_of)
+        return len(rank_of)
+
+    def full_prompt_chain(self, seq: Sequence) -> list[int]:
+        """`seq`'s prompt-block hash chain over every full prompt block: the
+        chain admission walks (`_prompt_hashes`), completed where no walk has
+        reached yet. Hashed once per block either way."""
+        chain = self._prompt_hashes(seq)
+        n = full_prompt_blocks(seq, self.hash_block_size)
+        if len(chain) < n:
+            h = chain[-1] if chain else seq.cache_seed
+            for i in range(len(chain), n):
+                h = self._block_hash(seq, chain, i, h)
+        return chain
+
+    def prompt_anchor_hash(self, seq: Sequence) -> int:
+        """The hash `seq`'s prompt-end anchor is filed under at
+        `checkpoint_end_pos`, -1 without one. A midstep anchor the forward's
+        grid snapped back is filed under its own hash
+        (`Sequence.checkpoint_anchor_hash`, set when that store is queued)."""
+        n = seq.checkpoint_end_pos // self.hash_block_size
+        chain = self.full_prompt_chain(seq)
+        return chain[n - 1] if 0 < n <= len(chain) else -1
+
+    def clear_waiting_retention(self) -> None:
+        self.kv.set_retention(None)
 
     def _adopt_shipped_chain(self, seq: Sequence) -> list[int]:
         """The frontend's chain for `seq` (consumed), or `[]` to hash here.
@@ -3082,9 +3131,9 @@ class BlockManager:
         # hit included (`scheduler._cut_floor` lets it land there).
         if seq.replays_hit:
             demand = 0
-        # Onto the LMCache chunk grid when the joint load serves this tier, as
-        # the prompt-end anchor is (`_record_checkpoint_end`), and for the same
-        # missing chunk. A demand sits where prompts fork, so the chunk covering
+        # Onto the LMCache chunk grid when the joint load serves this tier (or
+        # the anchor floor, `ATOM_SCHED_ANCHOR_TIER_CHUNK`), as the prompt-end
+        # anchor is (`_record_checkpoint_end`), and for the same missing chunk. A demand sits where prompts fork, so the chunk covering
         # it also holds tokens past the fork, and LMCache keys a chunk by all of
         # its tokens: the next fork's lookup stops at the chunk floor. Once the
         # prefix leaves HBM, `_joint_kv_boundary` takes rungs only up to that
@@ -3108,7 +3157,7 @@ class BlockManager:
         # for as long as the prefix stays in HBM, where one more cut would
         # have let them resume at S. A hit at 0 is no floored anchor (one under
         # a chunk never is), so a short shared header keeps its rung.
-        chunk = self._joint_chunk_tokens
+        chunk = self._joint_chunk_tokens or self._anchor_chunk_tokens
         hit_tokens = hit * self.hash_block_size
         if (
             demand
@@ -3258,7 +3307,14 @@ class BlockManager:
         # floor. Either way the floor costs no extra cut. An anchor below one
         # chunk stays put: the joint load has no whole chunk to restore it from,
         # so flooring it to 0 would only take away its HBM reuse.
-        chunk = self._joint_chunk_tokens
+        #
+        # The LMCache MP native-state tier has the same constraint without the
+        # joint load (`_joint_chunk_tokens` is 0 there): its saves walk the
+        # prompt in whole chunks and store a boundary only where an HBM
+        # checkpoint sits on the chunk grid, so an off-grid anchor is never
+        # stored and the next turn recomputes everything once its HBM copy is
+        # gone. `_anchor_chunk_tokens` applies the same floor for that tier.
+        chunk = self._joint_chunk_tokens or self._anchor_chunk_tokens
         if (
             chunk > self.hash_block_size
             and chunk % self.hash_block_size == 0
@@ -3267,6 +3323,17 @@ class BlockManager:
             end -= end % chunk
         if end > 0:
             seq.checkpoint_end_pos = end
+
+    def align_anchor_to_tier_chunk(self, chunk_tokens: int) -> bool:
+        """Floor each prompt-end anchor to `chunk_tokens` (the CPU tier's chunk),
+        as the joint load already does with its own chunk. Only a chunk that is
+        a coarser multiple of the hash block changes anything; returns whether
+        the floor is in force."""
+        chunk = int(chunk_tokens or 0)
+        if chunk <= self.hash_block_size or chunk % self.hash_block_size:
+            return False
+        self._anchor_chunk_tokens = chunk
+        return True
 
     def _extend_hash_chain(self, seq: Sequence, block_hashes: list[int]) -> None:
         """Cache the chained hash of *every* block of the prompt on `seq`.
