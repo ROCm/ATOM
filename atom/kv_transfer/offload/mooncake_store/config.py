@@ -197,10 +197,22 @@ def parse_mooncake_store_config(
 def pool_sharing(kv_transfer_config: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """What DP routing may count on (`KVConnectorFactory.pool_sharing`): every
     rank loads from the one Store, so a session may move off a crowded owner
-    once a margin is set. None without one, which leaves routing as it was."""
-    margin = parse_mooncake_store_config(kv_transfer_config).session_migrate_margin
+    once a margin is set. None without one, which leaves routing as it was.
+
+    Raises:
+        ValueError: A margin with per-NIC pools on distinct masters, where a
+            moved session could not find its history (as `offload_tier`).
+    """
+    cfg = parse_mooncake_store_config(kv_transfer_config)
+    margin = cfg.session_migrate_margin
     if margin is None:
         return None
+    if len(cfg.store_masters()) > 1:
+        raise ValueError(
+            "mooncake_store.session_migrate_margin needs one shared Mooncake "
+            "Store pool; mooncake_store.pools addresses distinct master/metadata "
+            "pairs"
+        )
     return {"loads": True, "session_migrate_margin": margin}
 
 

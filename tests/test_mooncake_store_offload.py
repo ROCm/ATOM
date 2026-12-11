@@ -498,6 +498,29 @@ def test_a_session_migrate_margin_is_what_routing_may_move_sessions_on():
     assert KVConnectorFactory.pool_sharing(config)["session_migrate_margin"] == 0.2
 
 
+def test_a_session_migrate_margin_needs_one_shared_pool():
+    """A session moved to a rank on another NIC's pool would find no history."""
+    from atom.kv_transfer.offload.mooncake_store.config import pool_sharing
+
+    def pools(second_master):
+        return {
+            "rdma0": {"master": "10.0.0.1:26051", "metadata": METADATA},
+            "rdma1": {"master": second_master, "metadata": METADATA},
+        }
+
+    def extra(second_master):
+        return _extra(
+            master=None, metadata=None, protocol="rdma", pools=pools(second_master)
+        )
+
+    one, two = extra("10.0.0.1:26051"), extra("10.0.0.1:26151")
+    # Per-NIC pools on one master still share it; without a margin nothing is asked.
+    assert pool_sharing({**one, "mooncake_store.session_migrate_margin": 0.2})
+    assert pool_sharing(two) is None
+    with pytest.raises(ValueError, match="one shared Mooncake Store pool"):
+        pool_sharing({**two, "mooncake_store.session_migrate_margin": 0.2})
+
+
 def test_config_falls_back_to_the_top_level_dict_and_resolves_the_host(monkeypatch):
     monkeypatch.setenv("ATOM_HOST_IP", "10.9.9.9")
     cfg = parse_mooncake_store_config(
