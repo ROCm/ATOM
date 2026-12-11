@@ -114,7 +114,8 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
 Initial ramp
 ------------
 With ``prefill_ramp`` (``ATOM_PREFILL_INITIAL_RAMP``) and a positive decode
-interval or the adaptive policy, the only rules that hold prefill back, the ramp
+interval (or busy decode interval) or the adaptive policy, the only rules that
+hold prefill back, the ramp
 starts armed and fires on every decision while every rank reports
 a full chunk and KV is below the high watermark: the same as a decode interval
 of 0 (and no adaptive wait) until the seq slots or the KV fill. A full chunk
@@ -653,9 +654,12 @@ class PrefillDelayer:
         # request into a free seq slot and fills target_fill of a prefill chunk
         # (or the batch budget cannot take the next request; partials alone never
         # count), release at once ahead of the decode interval and adaptive rule.
-        # Only those two ever hold prefill back, so only they arm it.
+        # Only those ever hold prefill back -- the decode interval, its
+        # busy-phase value and the adaptive rule -- so only they arm it.
         self.prefill_ramp = bool(prefill_ramp) and (
-            prefill_decode_interval > 0 or admit_policy == "adaptive"
+            prefill_decode_interval > 0
+            or self.busy_decode_interval > 0
+            or admit_policy == "adaptive"
         )
 
         # `_FIXED_SLOTS`-slot SUM-reduce buffer (gloo-safe). Encoding:

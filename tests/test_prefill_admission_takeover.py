@@ -598,6 +598,32 @@ def test_default_off_delayer_matches_pinned_trace(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "interval, busy, policy, armed",
+    [
+        (0, 0, "interval", False),
+        (3, 0, "interval", True),
+        (0, 4, "interval", True),
+        # adaptive drops the busy interval and arms the ramp by itself
+        (0, 4, "adaptive", True),
+    ],
+)
+def test_busy_interval_alone_arms_the_initial_ramp(interval, busy, policy, armed):
+    """The busy decode interval holds prefill back with a base interval of 0,
+    so it arms the initial ramp as the base interval does."""
+    delayer = PrefillDelayer(
+        dp_size=1,
+        cpu_group=None,
+        max_num_batched_tokens=16,
+        prefill_decode_interval=interval,
+        busy_decode_interval=busy,
+        admit_policy=policy,
+        prefill_ramp=True,
+    )
+    assert delayer.busy_decode_interval == (0 if policy == "adaptive" else busy)
+    assert delayer.prefill_ramp is armed and delayer.ramp_active is armed
+
+
+@pytest.mark.parametrize(
     "helper", ["_resume_partial_prefills", "_resume_long_partials"]
 )
 @pytest.mark.parametrize("budget", [0, 4])
