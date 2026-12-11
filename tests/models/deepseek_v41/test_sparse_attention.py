@@ -377,3 +377,34 @@ def test_csa_split_warps_on_gfx942_80cu_keep_the_four_warp_output(
     ):
         assert torch.equal(table, four)
     torch.testing.assert_close(table, four, rtol=1 / 64, atol=2**-10)
+
+
+def test_csa_complete_tiles_check_both_live_lengths(monkeypatch):
+    from atom.model_ops.v4_kernels import paged_2src
+
+    args = list(_wide_verify_args(batch=8, seed=19))
+    tokens = args[0].shape[0]
+    for indices, indptr, lengths in (
+        (2, 3, [512, 511, 0, 512, 511, 0]),
+        (5, 6, [128, 128, 127, 0, 127, 0]),
+    ):
+        # Retain full graph buffer capacity even for ragged and empty rows.
+        sizes = torch.tensor(lengths * (tokens // 6), device="cuda", dtype=torch.int32)
+        args[indptr][1:] = sizes.cumsum(0)
+        assert args[indices].numel() == tokens * max(lengths)
+
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
+    run = paged_2src._sparse_attn_v4_paged_2src_triton
+    kernel = paged_2src._sparse_attn_v4_paged_2src_csa_split_kernel
+    launch = kernel.run
+    actual = run(*args, split_config=packed_attention._csa_split_config)
+
+    def masked(*args, **kwargs):
+        assert (kwargs["EXPECT_PREFIX"], kwargs["EXPECT_EXTEND"]) == (512, 128)
+        kwargs.update(EXPECT_PREFIX=0, EXPECT_EXTEND=0)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(kernel, "run", masked)
+    expected = run(*args, split_config=packed_attention._csa_split_config)
+    assert torch.equal(actual, expected)
