@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796995467190,
+  "lastUpdate": 1797008244451,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -6860,6 +6860,46 @@ window.BENCHMARK_DATA = {
             "value": 0.8961,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48780111806 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612101503 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1615 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "xysheng-AMD",
+            "username": "xysheng-AMD",
+            "email": "xysheng@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "bed02ebf57dcd2b6ee22f329a70013f233e7ccc1",
+          "message": "[atomrl] GRPO on the Ray path with Megatron native, and an updated release image (#4295)\n\n## Motivation\n\nAtomRL's Ray path with Megatron native training lacked several GRPO\npieces: a reference\npolicy held in the actors, the reference KL as a loss term on every\nbackend, and old log-probs\ntaken from the training forward. Its release image also needed fixes to\nrun them.\n\n## Changes\n\n- **GRPO on the Ray path with Megatron native**: the reference policy\nheld in the actors (`controller.ray.ref_in_actor`,\nweights and the routers' `expert_bias` exchanged in place for each\nreference forward, which\nruns through its own actor entry, `compute_ref_log_probs`, marked as the\nreference stage;\nrefused at setup with R3, `moe.r3.enabled`, which has no rollout routing\nto replay for the\n  reference); KL to\nit, on every backend (`reference_kl_loss`:\n`kl_controller.kl_penalty_forward`'s\nk1 / k2 / k3 on the clamped log-ratio, with the score-function weight;\nevery loss site adds\nit through `reference_kl_penalty`, which reduces it as that algorithm's\npolicy loss is, under\nthe same mask; `MegatronEngine` forms each row's loss in one method,\n`_row_policy_loss`; it\nreplaces the row-mean `kl_penalty`, and a `kl_penalty` it cannot form is\nrefused at setup);\n`algorithm.force_on_policy_ratio` (old log-probs from the training\nforward, token IS formed\nin the loss, unsupported combinations refused at setup before a model\nloads, including\nrollout IS without the rollout log-probs; response positions the rollout\nnever reported take\nthe forward's own log-prob first, as the trainer-side correction's do,\nthrough the\n`fill_unreported_log_probs` both now share, reported as\n`rollout_corr/unreported_frac` and\n`rollout_corr/unreported_logp_mean`; nothing is filled under a\nscore-centering head);\n  leave-one-out advantages (`grpo_leave_one_out`); a Math-Verify\nreward, registered as `hf_math_verify` in `REWARD_REGISTRY` beside\n`dapo` and chosen by\n`reward.scorer` (the verl reward interface scores with it too, and\nraises without\n  math_verify); whole prompts up to\n`policy.max_prompt_length`, where a prompt that fills the sequence gets\nan empty response\non both Ray rollout paths without the engine, which would reject it, and\nleaves the loss\n(R3 with such a cap is refused at setup, as an empty response has no\nrouting);\n`lr_warmup_init`; `freeze_moe_router`; `token_mult_prob_error` logged\nfor the\nmismatch gate, reading the rollout's log-probs as reported. Which\ntraining path honours each new option is\none table, `trainer/option_paths.py`; every trainer (RLTrainer,\nAsyncRLTrainer, OPDTrainer,\nSpecDistillTrainer) calls its one setup entry, `check_setup`, before a\nmodel loads.\n`reward.type`, `reward.function` and `reward.model_name`, which no\ntrainer reads, are gone\nfrom the config and the example yamls; `RewardWorker`, which no trainer\nconstructs, keeps only\n  its placeholder reward.\n- **Log-prob forwards sharded the way the update is**: the old-log-prob\nand reference forwards\nnow use the update's row order, so a row's log-probs do not depend on\nwhich micro batch it\nlanded in; the longest-first balancing also works when rows do not\ndivide evenly over the\n  workers.\n- **The release image**\n(`rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`): the recipe\npins, the examples' settings on its stack (the Megatron native ones with\n`te_attention_backend: fused`), vLLM 0.31's expert names in the RDMA\nreload check, docs and\n  `release/VALIDATION.md`.\n- **Fixes seen on Qwen3-30B-A3B**: the colocated IPC sync read the\none-shot weight export once\nto size its buckets and then sent nothing; the bucket floor now comes\nfrom the engine, which\nrecords the largest tensor it exports when it loads the HF checkpoint.\nMegatron native FP8 training: packed `max_seqlen`\nunder FP8 padding, the pinned ROCm TE's FP8 extra-state classes, and\nTE's FP8 weights cast\nafresh in the dense loops through megatron-core's\n`set_is_first_microbatch()`.\n- **With score centering (#3980)**: an empty response carries the empty\n`[0, k]` sampler head\nthe rollout assembly requires, and the force path's entropy is taken at\nthe sampling\n  temperature, as the log-probs are.\n- **CI and images**: the AtomRL CPU unit tests install\n`math_verify[antlr4_9_3]==0.9.0`, as the\nrelease image installs math_verify, so the Math-Verify tests run there.\nThe verl plugin images install\n  it too, with antlr4 4.9 as omegaconf and hydra need.\n\n## Tests\n\nNew or extended: `test_grpo_leave_one_out.py`, `test_loss_functions.py`,\n`test_reference_kl_callers.py` (each loss site's KL,\n`MegatronEngine._row_policy_loss`),\n`test_option_paths.py` (the setup entry, SpecDistillTrainer, the shipped\nSpecDistill configs,\nthe two R3 refusals),\n`test_async_trainer_deprecation.py`,\n`test_math_reward.py`, `test_math_verify_reward.py`,\n`test_megatron_base_engine.py`\n(reference weights and the routers' `expert_bias`, KL loss,\n`force_on_policy_ratio`, the\nin-actor reference stage, the in-loss fill and its metrics,\n`token_mult_prob_error` masked\nbefore the `exp`, the entropy temperature),\n`test_rl_trainer_alignment.py` (the option table's refusals at setup,\nthe rollout kind,\n`kl_penalty` on every backend, the empty response on both Ray rollout\npaths and, with score\ncentering, on the synchronous one, `token_mult_prob_error` read as\nreported),\n`test_rollout_correction.py` (the trainer-side fill), `test_config.py`\n(every DAPO example\nloads through the schema), `test_profiler_launch.py` (every worker\nentry point, `compute_ref_log_probs` included, carries its stage\nmarker),\n`test_logprob_row_order.py`, `test_megatron_native_router_freeze.py`,\n`test_megatron_fp8_weight_cache.py`, `test_packed_max_seqlen.py`,\n`test_megatron_native_fp8_extra_state.py`,\n`test_megatron_native_attention_backend.py`,\n`test_actor_worker_ipc_bucket.py` (CPU: the bucket floor from the\nengine, the one-shot export\nsent whole), `test_actor_worker_ipc_fp8.py`,\n`test_rdma_weight_transfer.py`,\n`test_metric_utils.py`.",
+          "timestamp": "2026-12-11T13:32:36Z",
+          "url": "https://github.com/ROCm/ATOM/commit/bed02ebf57dcd2b6ee22f329a70013f233e7ccc1"
+        },
+        "date": 1797008243680,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9515,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48822742563 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612101503 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9492 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8908,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48822742563 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612101503 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1387 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8893,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48822742563 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612101503 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.16 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
