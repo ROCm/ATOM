@@ -318,7 +318,7 @@ def test_csa_split_table_matches_the_unsplit_kernel_on_wide_verify(monkeypatch, 
 @pytest.mark.parametrize(
     "batch,prefix,extend,splits,warps",
     [
-        (1, 512, 128, 16, 4),
+        (1, 512, 128, 20, 4),
         (8, 512, 128, 3, 4),
         (16, 512, 128, 3, 2),
         (64, 512, 128, 2, 2),
