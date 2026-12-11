@@ -71,10 +71,28 @@ def sum_partials(poll, own, pair_of, tp):
     """The ``tp`` ranks' bf16 pair partials at ``pair_of(src)`` of the mailbox
     region ``own``, summed in fp32 in rank order 0 .. tp - 1: one poll batch ->
     (lo sum, hi sum). Every rank sums in the same order, so they agree."""
-    ws = poll([(own, pair_of(src), 1) for src in range(tp)])
-    acc0, acc1 = bf2_f32(ws[0][0])
-    for src in range_constexpr(1, tp):
-        lo, hi = bf2_f32(ws[src][0])
-        acc0 = acc0 + lo
-        acc1 = acc1 + hi
-    return acc0, acc1
+    return sum_partials_batch(poll, own, [pair_of], tp)[0]
+
+
+def poll_words(poll, own, ats):
+    """The value words of pairs ``ats`` of the mailbox region ``own``, all in
+    one poll batch: a round trip for every pass of a strided stage."""
+    return [w[0] for w in poll([(own, at, 1) for at in ats], len(ats))]
+
+
+def sum_partials_batch(poll, own, pairs_of, tp):
+    """``sum_partials`` of several items at once, every item's ``tp`` pairs
+    (``pairs_of[i](src)``) in one poll: [(lo sum, hi sum)] an item, each in
+    rank order."""
+    n = len(pairs_of)
+    specs = [(own, pairs_of[i](src), 1) for i in range(n) for src in range(tp)]
+    ws = poll(specs) if n == 1 else poll(specs, len(specs))
+    out = []
+    for i in range_constexpr(n):
+        acc0, acc1 = bf2_f32(ws[i * tp][0])
+        for src in range_constexpr(1, tp):
+            lo, hi = bf2_f32(ws[i * tp + src][0])
+            acc0 = acc0 + lo
+            acc1 = acc1 + hi
+        out.append((acc0, acc1))
+    return out

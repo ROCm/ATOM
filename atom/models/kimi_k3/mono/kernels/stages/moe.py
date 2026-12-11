@@ -14,9 +14,10 @@ final reduce run a token group at a time (``group_view``). The original path
 rank; here each rank computes its eighth and the rows are all-gathered over
 the peer buffer.
 
-    early (one task each, x the row K2a's AttnRes publishes; weights first):
-      router  (7 x 16 rows of this rank's 112 experts): fp32 logits -> every
-              rank's RLOG
+    early (one task each, x the row K2a's AttnRes publishes (XRDY); weights
+    first):
+      router  (7 x 16 rows of this rank's 112 experts, 4 K parts): fp32
+              partial logits -> every rank's RLOGP
       latent  (28 x 16 rows of this rank's 448): bf16, quantized once a
               32-column block (two row groups) to MXFP4 as aiter's inline
               quant -> every rank's LATQ / LATSC
@@ -38,7 +39,7 @@ the peer buffer.
             (the fused AR + RMSNorm form) -> LN (plain, LNRDY flags)
     up      (56 x 16 rows of this rank's 896 a token group): LN GEMV + SHP ->
             bf16 -> every rank's FINAL
-    reduce  (56 x 128 columns, ``reduce``): FINAL in rank order -> bf16 out
+    reduce  (56 x 128 columns): FINAL in rank order -> bf16 out
 
 Peer regions are reused by every layer: the mailbox tag tells a layer's
 pairs from an earlier layer's, and the step's first kernel finds them
@@ -87,7 +88,11 @@ from atom.mono.device.ops import (
     uniform,
     wave_sum,
 )
-from atom.mono.device.ranks import sum_partials
+from atom.mono.device.ranks import (
+    poll_words,
+    sum_partials,
+    sum_partials_batch,
+)
 from atom.mono.device.select import (
     BATCH,
     count_beaten,
@@ -105,23 +110,23 @@ from atom.mono.plan.layout import PAIR_BYTES, byte_layout, pair_layout
 REGIONS = (
     "sgu",
     "h",
-    "rpart",
     "lpart",
     "route",
     "ugf",
-    "lmsq",
     "lnrdy",
     "shrdy",
-    "rlog",
     "latq",
     "latsc",
     "latr",
     "latg",
     "fin",
     "fing",
+    "rlogp",
+    "lsq",
+    "estg",
 )
 # the regions every rank pushes into (every peer's copy)
-PEER_REGIONS = ("rlog", "latq", "latsc", "latr", "latg", "fin", "fing")
+PEER_REGIONS = ("rlogp", "latq", "latsc", "latr", "latg", "lsq", "fin", "fing")
 
 
 TP = 8
@@ -237,13 +242,16 @@ class MoeBuild:
 def peer_pairs(s):
     """The peer regions, pairs: name -> count."""
     return {
-        "rlog": TP * s * (E // TP),
+        # [src rank][part][token][E // TP]: every part's fp32 partial logits
+        "rlogp": TP * R_PARTS * s * (E // TP),
         "latq": s * LAT // 8,  # MXFP4 words, 8 latent columns each
         "latsc": s * LAT // 32,  # E8M0 codes, one a 32-column block
         # the owner's partials of its latent columns (``lat_owner``):
         # [token group][src][token][LAT_OWN]; the owners' sums: [token][LAT]
         "latr": TP * s * LAT_OWN // 2,
         "latg": s * LAT // 2,
+        # [lnorm task][token]: the owner's sum of squares of the task's columns
+        "lsq": LN_TASKS * s,
         # the layer output's all-reduce in two halves (``final_owner``): a
         # column's partials go to the rank owning its 896 (its up columns) --
         # [src rank][token][UP_N], group-major as LATR -- and the owner's sum
@@ -259,13 +267,13 @@ def scratch_layout(key: MoeBuild) -> dict:
     pairs = {
         "sgu": s * SI,
         "h": s * SI // 2,
-        "rpart": R_GROUPS * R_PARTS * s * ROWS,
         "lpart": L_GROUPS * L_PARTS * s * ROWS,
         "route": s * 2 * TOPK,
         "ugf": max_u(s) * UG_GROUPS,
-        "lmsq": LN_TASKS * s,
         "lnrdy": LN_TASKS * LN_HALVES_MAX,
         "shrdy": UP_TASKS,
+        # a router / latent task's flag, its x slice multiplied (``yield_pays``)
+        "estg": R_TASKS + L_TASKS,
     }
     return pair_layout(pairs.items())
 
@@ -365,9 +373,9 @@ def pk_fp4_bf16(old, word, scale, j):
 def early_out(c, kind, i, q, red, t0=0, scales=None):
     """Task (i, q) of ``kind`` (0 router, 1 latent, 2 sgu): its 16 rows for
     tokens t0 .. (``red`` holds that token group). The router's parts q > 0
-    publish fp32 partials, part 0 adds them in part order and sends the fp32
-    rows to every rank's RLOG; the latent: ``latent_out``; sgu bf16 to SGU
-    (``scales``: a ``w8`` sgu's, ``gemv.pair_scales``)."""
+    each send their fp32 partial to every rank's RLOGP, where the route adds
+    them in part order (``route_logits``); the latent: ``latent_out``; sgu
+    bf16 to SGU (``scales``: a ``w8`` sgu's, ``gemv.pair_scales``)."""
     s, tid = c["S"], c["tid"]
     sg = group_rows(s, t0 // TG)
     if const_expr(kind == 1):
@@ -379,30 +387,13 @@ def early_out(c, kind, i, q, red, t0=0, scales=None):
             t = tid // (ROWS // 2)
             v0, v1 = gemv.row_pair(red, rp, t, scales)
             c["put_bf"](c["sgu"], (t0 + t) * 2 * SI + i * ROWS + 2 * rp, [v0, v1])
-    else:
-        if tid < ROWS * sg:
-            r = tid % ROWS
-            t = tid // ROWS
-            v = row_sum(red, r, t)
-            at = lambda qq: ((i * R_PARTS + qq) * s + t0 + t) * ROWS + r
-            if q > 0:
-                c["put"](c["rpart"], at(q), v)
-            if q == 0:
-                got = c["poll"]([(c["rpart"], at(qq), 1) for qq in range(1, R_PARTS)])
-                for qq in range_constexpr(R_PARTS - 1):
-                    v = v + f32_of(got[qq][0])
-                fx.ptr_store(v, c["av"] + tid)
-        gpu.barrier()
-        if (q == 0) & (tid < ROWS * sg):
-            r = tid % ROWS
-            t = tid // ROWS
-            v = fx.ptr_load(c["av"] + tid)
-            for p in range_constexpr(TP):
-                c["put"](
-                    c["peer"]["rlog"][p],
-                    (c["rank"] * s + t0 + t) * (E // TP) + i * ROWS + r,
-                    v,
-                )
+    elif tid < ROWS * sg:
+        r = tid % ROWS
+        t = tid // ROWS
+        v = row_sum(red, r, t)
+        at = ((c["rank"] * R_PARTS + q) * s + t0 + t) * (E // TP) + i * ROWS + r
+        for p in range_constexpr(TP):
+            c["put"](c["peer"]["rlogp"][p], at, v)
     gpu.barrier()
 
 
@@ -527,7 +518,7 @@ def early_loads(c, kind, i, q):
 @traced
 def early_compute(c, kind, i, q, ops):
     """Early task (i, q): x's K slice (the row this launch's AttnRes stage
-    publishes, once its ``xflags`` flags are up) against ``ops`` -> ``early_out``.
+    publishes, once its XRDY flags are up) against ``ops`` -> ``early_out``.
 
     The slice is staged a slab at a time (``gemv.slabs``). At every row count up
     to 8 that is one slab and the whole slice, as it always was; a wider step
@@ -543,6 +534,8 @@ def early_compute(c, kind, i, q, ops):
         scales = gemv.pair_scales(c["args"]["w_sgu_s"], i * ROWS, tid)
     if tid < c["xflags"]:
         c["poll"]([(c["xrdy"], tid, 1)])
+    if const_expr(kind == 2 and yield_pays(s, c["w8"])):
+        wait_estg(c)
     gpu.barrier()
     if const_expr(groups(s) > 1):
         acc = early_units(
@@ -551,6 +544,8 @@ def early_compute(c, kind, i, q, ops):
         for g in range_constexpr(groups(s)):
             fx.ptr_store(acc[g], red + (wave * 64 + lane) * 4)
             gpu.barrier()
+            if const_expr(g == 0):
+                early_staged(c, kind, i, q)
             early_out(c, kind, i, q, red, TG * g, scales)
         return
     # one token group: its rows staged a slab at a time against the slab's
@@ -572,7 +567,38 @@ def early_compute(c, kind, i, q, ops):
         )
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
+    early_staged(c, kind, i, q)
     early_out(c, kind, i, q, red, 0, scales)
+
+
+@traced
+def early_staged(c, kind, i, q):
+    """Where ``yield_pays``: router / latent task (i, q) is past its MFMAs
+    (every wave: behind a barrier), so it reads no more x -> its ESTG flag,
+    which the shared gate/up's tasks wait for before staging theirs."""
+    if const_expr(kind != 2 and yield_pays(c["S"], c["w8"])):
+        first, parts = {0: (0, R_PARTS), 1: (R_TASKS, L_PARTS)}[kind]
+        if c["tid"] == 0:
+            c["put"](c["estg"], first + i * parts + q, 1)
+
+
+def yield_pays(rows: int, w8: bool) -> bool:
+    """The shared gate/up's x staged after the router's and latent's only on
+    bf16 planes (``w8`` off), within one token group whose x it stages in two
+    slabs or more: with one slab it has no x to hold back, and past one group
+    the router's and latent's units hold its tasks back longer than its x
+    costs them (bf16: -0.67 us/layer at S10, 0 at S5, +0.8 at S35 and S45).
+    On FP8 planes it does not pay: K2 2.6% slower with it at S15 (B3 at K4),
+    1.9-3.6% in each of 3 paired rounds, so FP8 keeps main's order."""
+    return not w8 and groups(rows) == 1 and len(gemv.slabs(HIDDEN, rows)) > 1
+
+
+@traced
+def wait_estg(c):
+    """The shared gate/up's wait (``yield_pays``): every router / latent task's
+    ESTG flag (``early_staged``)."""
+    if c["tid"] < R_TASKS + L_TASKS:
+        c["poll"]([(c["estg"], c["tid"], 1)])
 
 
 def early_units(c, q, klen, ops, w8=False):
@@ -626,23 +652,15 @@ def stage_route(c, t):
     search over all 896 keys (``wave_kth``), with the same order."""
     lane, wave, red = c["lane"], c["wave"], c["red"]
     a = c["args"]
+    per = E // 64
+    # every wave loads the bias; wave 0 reads it past ``route_logits``' poll
+    bias = [ld_f32(a["bias"], lane + 64 * i) for i in range(per)]
+    route_logits(c, t)
     if wave == 0:
-        s = c["S"]
-        per = E // 64
-        specs = []
-        for i in range_constexpr(per):
-            e = lane + 64 * i
-            src = e // (E // TP)
-            specs.append(
-                (c["peer"]["rlog_own"], (src * s + t) * (E // TP) + e % (E // TP), 1)
-            )
-        # the bias does not depend on the logits: in flight under the poll
-        bias = [ld_f32(a["bias"], lane + 64 * i) for i in range(per)]
-        got = c["poll"](specs)
         stamp(c["tl_on"], c["tls"], c["tid"], 14)
         keys, sigs = [], []
         for i in range_constexpr(per):
-            lg = f32_of(got[i][0])
+            lg = fx.ptr_load(red + (R_LOGIT + lane + 64 * i))
             sg = hw_rcp(fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
             sc = sg + bias[i]
             # a NaN logit (a warmup's garbage row) ranks last
@@ -689,10 +707,39 @@ def stage_route(c, t):
 
 
 # The route's words of ``red`` (one wave's): the picks' sigmoids and experts
-# by rank. The candidates: ``rcand`` (``put_key`` entries) and their sigmoids
-# ``rsig``, an LDS region of the stage union.
+# by rank; the token's logits past them, every wave's. The
+# candidates: ``rcand`` (``put_key`` entries) and their sigmoids ``rsig``, an
+# LDS region of the stage union.
 R_SIG = 64
 R_EXP = R_SIG + TOPK
+R_LOGIT = 1024
+
+
+@traced
+def route_logits(c, t):
+    """Token t's 896 logits from every rank's four K parts
+    (RLOGP), added in part order ->
+    ``red`` (R_LOGIT + expert). Every wave polls: a thread two experts' parts
+    (one past 896, ``THREADS`` < E), one batch."""
+    s, tid, red = c["S"], c["tid"], c["red"]
+    es = [tid + THREADS * k for k in range(-(-E // THREADS))]
+    specs = []
+    for k in range_constexpr(len(es)):
+        e = fx.min(es[k], E - 1)
+        src = e // (E // TP)
+        for q in range_constexpr(R_PARTS):
+            at = ((src * R_PARTS + q) * s + t) * (E // TP) + e % (E // TP)
+            specs.append((c["peer"]["rlogp_own"], at, 1))
+    got = c["poll"](specs, len(specs))
+    for k in range_constexpr(len(es)):
+        v = f32_of(got[k * R_PARTS][0])
+        for q in range_constexpr(1, R_PARTS):
+            v = v + f32_of(got[k * R_PARTS + q][0])
+        if es[k] < E:
+            fx.ptr_store(v, red + (R_LOGIT + es[k]))
+    gpu.barrier()
+
+
 # Candidates, two a lane: past this many the route takes the radix path.
 ROUTE_CAP = 128
 ROUTE_SLOTS = ROUTE_CAP + BATCH  # ``wave_compact``'s dead tail included
@@ -750,11 +797,19 @@ def load_route(c):
     rt = c["rt"]
     mw = mask_words(s)
     n = s * 2 * TOPK
-    for i in range_constexpr(passes(n)):
-        j = tid + THREADS * i
-        if j < n:
-            v = c["poll"]([(c["route"], j, 1)])[0][0]
-            fx.ptr_store(v, rt["route"] + j)
+    if const_expr(passes(n) > 1):
+        # every pass's word in one batch (a pass past n polls the last word)
+        js = [tid + THREADS * i for i in range(passes(n))]
+        got = poll_words(c["poll"], c["route"], [fx.min(j, n - 1) for j in js])
+        for i in range_constexpr(len(js)):
+            if js[i] < n:
+                fx.ptr_store(got[i], rt["route"] + js[i])
+    else:
+        for i in range_constexpr(passes(n)):
+            j = tid + THREADS * i
+            if j < n:
+                v = c["poll"]([(c["route"], j, 1)])[0][0]
+                fx.ptr_store(v, rt["route"] + j)
     for i in range_constexpr(passes(E * mw)):
         j = tid + THREADS * i
         if j < E * mw:
@@ -802,33 +857,70 @@ def load_route(c):
     return uniform(tot)
 
 
+# Past this width the latent lands after the route, so gathering it first
+# only delays the route table: S15 0.8% faster with it, S20 0.6% slower (bf16
+# planes). On FP8 planes it shows no gain at S15 (K2 within 0.05% on average,
+# 3 paired rounds of mixed sign, +-3%), so FP8 keeps main's order
+# (``latq_first``).
+LATQ_FIRST_ROWS = 15
+# ``load_latq``'s passes a poll (five pairs each, ``POLL_MAX`` bounds the batch)
+LATQ_BATCH = 2
+
+
+def latq_first(s: int, w8: bool) -> bool:
+    """The latent gathered before the route (``load_latq``): up to
+    ``LATQ_FIRST_ROWS`` rows on bf16 planes (``w8`` off)."""
+    return not w8 and s <= LATQ_FIRST_ROWS
+
+
+def latq_passes(s):
+    """``load_latq``'s 512-block passes at ``s`` rows."""
+    return -(-s * (LAT // 32) // THREADS)
+
+
 @traced
 def load_latq(c):
     """Every rank's quantized latent (LATQ words, LATSC codes, ``latent_out``)
     -> LDS: a thread a (token, 32-block), its four words and its code; the
     codes packed four a word (a 128-column step's, block 4 st + b in byte b),
-    so that 64 rows of the latent fit LDS."""
+    so that 64 rows of the latent fit LDS.
+
+    ``LATQ_BATCH`` passes' pairs a poll: a round trip a batch, not a pass.
+
+    Where ``latq_first`` it comes here before the route, most CTAs
+    long before the latent lands: the last row's codes alone are waited for
+    first (its token group is quantized last, ``early_compute``), one a thread
+    of two waves -- 112 pairs a CTA spinning, not the first pass's 2560."""
     s, tid = c["S"], c["tid"]
     nblk = s * (LAT // 32)
-    for i in range_constexpr((nblk + THREADS - 1) // THREADS):
-        b = fx.min(tid + THREADS * i, nblk - 1)
-        t = b // (LAT // 32)
-        kb = b % (LAT // 32)
-        w0 = t * (LAT // 8) + kb * 4
-        got = c["poll"](
-            [(c["peer"]["latq_own"], w0 + q, 1) for q in range(4)]
-            + [(c["peer"]["latsc_own"], t * (LAT // 32) + kb, 1)]
-        )
-        if const_expr(i == 0):
+    if const_expr(latq_first(s, c["w8"])):
+        if tid < LAT // 32:
+            c["poll"]([(c["peer"]["latsc_own"], (s - 1) * (LAT // 32) + tid, 1)])
+        gpu.barrier()
+    npass = latq_passes(s)
+    for j in range_constexpr(-(-npass // LATQ_BATCH)):
+        n = min(LATQ_BATCH, npass - j * LATQ_BATCH)
+        bs = [fx.min(tid + THREADS * (j * LATQ_BATCH + p), nblk - 1) for p in range(n)]
+        ts = [b // (LAT // 32) for b in bs]
+        kbs = [b % (LAT // 32) for b in bs]
+        w0s = [ts[p] * (LAT // 8) + kbs[p] * 4 for p in range(n)]
+        specs = []
+        for p in range_constexpr(n):
+            specs += [(c["peer"]["latq_own"], w0s[p] + q, 1) for q in range(4)]
+            specs += [(c["peer"]["latsc_own"], ts[p] * (LAT // 32) + kbs[p], 1)]
+        got = c["poll"](specs)
+        if const_expr(j == 0):
             stamp(c["tl_on"], c["tls"], tid, 17)
-        # a step's four blocks are four adjacent lanes (nblk and THREADS are
-        # multiples of 4): their codes, each in its byte, summed across them
-        packed = butterfly(got[4][0] << ((kb % 4) * 8), (1, 2))
-        if tid + THREADS * i < nblk:
-            for q in range_constexpr(4):
-                fx.ptr_store(got[q][0], c["latq"] + (w0 + q))
-            if kb % 4 == 0:
-                fx.ptr_store(packed, c["latsc"] + (t * (LAT // 128) + kb // 4))
+        for p in range_constexpr(n):
+            t, kb, w0 = ts[p], kbs[p], w0s[p]
+            # a step's four blocks are four adjacent lanes (nblk and THREADS
+            # are multiples of 4): their codes, each in its byte, summed
+            packed = butterfly(got[5 * p + 4][0] << ((kb % 4) * 8), (1, 2))
+            if tid + THREADS * (j * LATQ_BATCH + p) < nblk:
+                for q in range_constexpr(4):
+                    fx.ptr_store(got[5 * p + q][0], c["latq"] + (w0 + q))
+                if kb % 4 == 0:
+                    fx.ptr_store(packed, c["latsc"] + (t * (LAT // 128) + kb // 4))
     gpu.barrier()
 
 
@@ -1398,24 +1490,22 @@ def ln_halves_of(s: int, g: int) -> range:
 @traced
 def stage_lnorm(c, j, h=0):
     """Columns 128 j ..: the ranks' latent partials summed in rank order (fp32
-    -> bf16; on their owner, ``lat_owner``, which sends the sum to every
-    rank's LATG -- the others read it there), every task's sum of squares ->
-    rstd -> bf16(acc rstd w) -> LN; then LNRDY (j, h).
+    -> bf16) by their owner (``lat_owner``, ``lnorm_owner``), which sends the
+    sums to every rank's LATG and their sums of squares to every rank's LSQ;
+    every rank (the owner too) reads all its passes' sums in one batch, then
+    every task's sums of squares -> rstd -> bf16(acc rstd w) -> LN; then
+    LNRDY (j, h).
 
     One wave a token (64 column pairs): a pass of 8 tokens, ``s / 8`` passes;
     half h of them (``ln_passes``: all of them for one half, ``ln_halves``).
-    Every pass's sums of squares go out before any is polled, so the step
-    takes one task-to-task hop, not one a pass. The values wait in registers
-    across it.
-    """
+    A rank waits for the owners' pushes alone, not for every task's sums of
+    squares after them."""
     s, tid, lane, red = c["S"], c["tid"], c["lane"], c["red"]
     a = c["args"]
     n = s * 64
     owner = lat_owner(j) == c["rank"]
     base = lat_first(c["rank"]) * 128
-    # this half's passes (``ln_passes``)
     ps = ln_passes(passes(n), ln_halves(s), h)
-    # a pass's two norm weights, one word, issued before any poll
     lnw = [
         fx.Int32(
             bo.buffer_load(
@@ -1427,40 +1517,32 @@ def stage_lnorm(c, j, h=0):
         )
         for i in ps
     ]
-    held = []
+    # a pass's (mine, token, column pair); a pass past n repeats the last token
+    items = []
     for k in range_constexpr(len(ps)):
         e = tid + THREADS * ps[k]
-        mine = e < n
-        t = fx.min(e // 64, s - 1)
-        col = j * 128 + 2 * (e % 64)
-        # defined before the traced ``if``: a name its branches bind is not
-        # seen past it
-        lo, hi = fx.Float32(0.0), fx.Float32(0.0)
-        if owner:
-            # the owner: the ranks' partials in rank order -> every rank
-            lo, hi = sum_partials(
-                c["poll"],
-                c["peer"]["latr_own"],
-                lambda src, t=t, col=col: (group_row(src, t, s) * LAT_OWN + col - base)
-                // 2,
-                TP,
-            )
-            lo, hi = bf16_round(lo), bf16_round(hi)
-            for p in range_constexpr(TP):
-                c["put_bf"](c["peer"]["latg"][p], t * LAT + col, [lo, hi])
-        else:
-            w = c["poll"]([(c["peer"]["latg_own"], (t * LAT + col) // 2, 1)])[0][0]
-            lo, hi = bf2_f32(w)
-        sq = wave_sum(lo * lo + hi * hi)
-        if mine & (lane == 0):
-            c["put"](c["lmsq"], j * s + t, sq)
+        items.append((e < n, fx.min(e // 64, s - 1), j * 128 + 2 * (e % 64)))
+    if owner:
+        lnorm_owner(c, j, items, base)
+    got = poll_words(
+        c["poll"],
+        c["peer"]["latg_own"],
+        [(items[k][1] * LAT + items[k][2]) // 2 for k in range(len(items))],
+    )
+    held = []
+    for k in range_constexpr(len(items)):
+        mine, t, col = items[k]
+        lo, hi = bf2_f32(got[k])
         held.append((mine, t, col, lo, hi))
     stamp(c["tl_on"], c["tls"], tid, 15)
-    for k in range_constexpr(len(ps)):
-        mine, t = held[k][0], held[k][1]
-        if mine & (lane < LN_TASKS):
-            v = c["poll"]([(c["lmsq"], lane * s + t, 1)])[0][0]
-            fx.ptr_store(f32_of(v), red + (t * 32 + lane))
+    sqs = c["peer"]["lsq_own"]
+    if lane < LN_TASKS:
+        v = c["poll"](
+            [(sqs, lane * s + items[k][1], 1) for k in range(len(items))], len(items)
+        )
+        for k in range_constexpr(len(items)):
+            if items[k][0]:
+                fx.ptr_store(f32_of(v[k][0]), red + (items[k][1] * 32 + lane))
     gpu.barrier()
     for k in range_constexpr(len(ps)):
         mine, t, col, lo, hi = held[k]
@@ -1480,6 +1562,32 @@ def stage_lnorm(c, j, h=0):
             )
     publish(c["put"], c["lnrdy"], h * LN_TASKS + j, fx.Int32(1), tid == 0)
     gpu.barrier()
+
+
+@traced
+def lnorm_owner(c, j, items, base):
+    """The owner's half of ``stage_lnorm``: every pass's 8 partials in one
+    poll, each summed in rank order (``sum_partials_batch``) -> bf16 -> every
+    rank's LATG; the sum's sum of squares -> every rank's LSQ."""
+    s, lane = c["S"], c["lane"]
+    sums = sum_partials_batch(
+        c["poll"],
+        c["peer"]["latr_own"],
+        [
+            lambda src, t=t, col=col: (group_row(src, t, s) * LAT_OWN + col - base) // 2
+            for _, t, col in items
+        ],
+        TP,
+    )
+    for k in range_constexpr(len(items)):
+        mine, t, col = items[k]
+        lo, hi = bf16_round(sums[k][0]), bf16_round(sums[k][1])
+        for p in range_constexpr(TP):
+            c["put_bf"](c["peer"]["latg"][p], t * LAT + col, [lo, hi])
+        sq = wave_sum(lo * lo + hi * hi)
+        if mine & (lane == 0):
+            for p in range_constexpr(TP):
+                c["put"](c["peer"]["lsq"][p], j * s + t, sq)
 
 
 @traced
@@ -1556,9 +1664,33 @@ def final_owner(c, t, col, v0, v1):
 
 @traced
 def stage_reduce(c, j):
-    """Columns 128 j .. of every token group (``reduce_rows``)."""
-    for g in range_constexpr(groups(c["S"])):
-        reduce_rows(group_view(c, g), j)
+    """Columns 128 j .. of every token group (``reduce_rows``; past one pass:
+    ``reduce_batched``)."""
+    if const_expr(passes(c["S"] * 64) > 1):
+        reduce_batched(c, j)
+    else:
+        for g in range_constexpr(groups(c["S"])):
+            reduce_rows(group_view(c, g), j)
+
+
+@traced
+def reduce_batched(c, j):
+    """``reduce_rows`` over the whole step, every pass's FING pair in one
+    poll (a pass past ``s * 64`` items polls the last one): FING and ``out``
+    are [token][HIDDEN] across the groups, so the items are the groups'."""
+    s, tid = c["S"], c["tid"]
+    n = s * 64
+    if j // (UP_N // 128) != c["rank"]:
+        es = [tid + THREADS * i for i in range(passes(n))]
+        ats = []
+        for i in range_constexpr(len(es)):
+            e = fx.min(es[i], n - 1)
+            ats.append(((e // 64) * HIDDEN + j * 128 + 2 * (e % 64)) // 2)
+        got = poll_words(c["poll"], c["peer"]["fing_own"], ats)
+        for i in range_constexpr(len(es)):
+            if es[i] < n:
+                bo.buffer_store(got[i], rsrc(c["args"]["out"]), ats[i])
+    gpu.barrier()
 
 
 @traced
@@ -1598,15 +1730,26 @@ def route_lds(s: int):
     return RouteLds
 
 
-def mask_lds(s: int):
+def mask_lds(s: int, past_ug: bool = False):
     """The experts' token bitmaps: a member of a build's stage union, read by
-    ``load_route`` alone (before ``load_latq`` fills the ug member)."""
+    ``load_route`` alone (before ``load_latq`` fills the ug member; after it,
+    ``past_ug``, from past the ug member's words)."""
 
     @fx.struct
     class MaskLds:
         mask: fx.Array[fx.Int32, E * mask_words(s), 16]
 
-    return MaskLds
+    @fx.struct
+    class MaskPastUgLds:
+        ug: fx.Array[fx.Int32, ug_words(s), 16]
+        mask: fx.Array[fx.Int32, E * mask_words(s), 16]
+
+    return MaskPastUgLds if past_ug else MaskLds
+
+
+def ug_words(s: int) -> int:
+    """``ug_lds``' 32-bit words (each array a multiple of 4: no padding)."""
+    return s * LAT // 8 + s * LAT // 128 + THREADS
 
 
 def ug_lds(s: int):
