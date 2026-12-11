@@ -30,8 +30,8 @@ pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
-pub(crate) use session_affinity::SessionAffinityScope;
 pub use session_affinity::SessionAffinityPolicy;
+pub(crate) use session_affinity::SessionAffinityScope;
 pub use tree::PrefixMatchResult;
 
 /// Tokens one in-flight request counts as in a worker's load, for the policies

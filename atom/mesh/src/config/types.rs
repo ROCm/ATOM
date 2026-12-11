@@ -1284,7 +1284,11 @@ mod tests {
                     parent_mode: SessionParentMode::Group,
                 }),
             ),
-            ("grpc", config(ConnectionMode::Grpc { port: None }, grouped.clone()), None),
+            (
+                "grpc",
+                config(ConnectionMode::Grpc { port: None }, grouped.clone()),
+                None,
+            ),
             ("off", config(ConnectionMode::Http, off), None),
         ] {
             let settings = config.session_settings();

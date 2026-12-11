@@ -107,10 +107,7 @@ impl SessionAffinityPolicy {
     /// `dp_sticky` with the default settings.
     #[cfg(test)]
     pub(crate) fn dp_sticky() -> Self {
-        Self::dp_sticky_scoped(
-            SessionSettings::default(),
-            SessionAffinityScope::Regular,
-        )
+        Self::dp_sticky_scoped(SessionSettings::default(), SessionAffinityScope::Regular)
     }
 
     /// `dp_sticky`: sessions placed by fewest session bindings, and a placement
@@ -118,10 +115,7 @@ impl SessionAffinityPolicy {
     /// session is bound to a usable candidate goes to the parent's worker
     /// (`inherit`) while that worker is within the binding-count bound (see the
     /// `session_affinity` module docs).
-    pub(crate) fn dp_sticky_scoped(
-        settings: SessionSettings,
-        scope: SessionAffinityScope,
-    ) -> Self {
+    pub(crate) fn dp_sticky_scoped(settings: SessionSettings, scope: SessionAffinityScope) -> Self {
         Self::new(settings, Arc::new(LeastSessionsPolicy), scope, DP_STICKY)
     }
 

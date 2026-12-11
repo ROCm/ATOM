@@ -78,7 +78,8 @@ impl RouterFactory {
         let mode = &ctx.router_config.mode;
         let policies = &ctx.policy_registry;
         policies.set_prefill_policy(
-            policies.create_pool_policy(mode.get_prefill_policy(main), SessionAffinityScope::Prefill),
+            policies
+                .create_pool_policy(mode.get_prefill_policy(main), SessionAffinityScope::Prefill),
         );
         policies.set_decode_policy(
             policies.create_pool_policy(mode.get_decode_policy(main), SessionAffinityScope::Decode),
@@ -87,7 +88,8 @@ impl RouterFactory {
         // through the worker API included.
         if matches!(ctx.router_config.connection_mode, ConnectionMode::Http) {
             policies.set_encode_policy(
-                policies.create_pool_policy(mode.get_encode_policy(main), SessionAffinityScope::Encode),
+                policies
+                    .create_pool_policy(mode.get_encode_policy(main), SessionAffinityScope::Encode),
             );
         }
 
