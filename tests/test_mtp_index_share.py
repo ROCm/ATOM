@@ -5,7 +5,8 @@
 
 The skip tests run the real ``DeepSeekMultiTokenPredictor.set_skip_topk`` and
 ``DeepSeekMTP.runs_eager`` over stand-in layers, and the real
-``EagleProposer._warmup_draft_graphs`` and ``_propose`` around them. On a host
+``EagleProposer._warmup_draft_graphs``, ``_step_warmup_inputs`` and
+``_propose`` around them. On a host
 without a usable AITER (the CPU job) the modules load against its stand-ins.
 """
 
@@ -243,6 +244,37 @@ def test_the_skip_is_off_after_the_draft_graph_warmup(m, monkeypatch, fails):
 
     assert attn.mtp_block.self_attn.skip_topk is False
     assert mtp.runs_eager() is False
+
+
+def test_the_draft_graph_warmup_records_steps_1_plus_skipping_topk(m, monkeypatch):
+    """The real `_step_warmup_inputs` turns the skip on before steps 1+ are
+    captured, with the selection step 0 leaves (`compact_topk_indices`), so
+    the draft graph records the eager forward that reuses it rather than the
+    compiled code traced with the skip off."""
+    attn = _layer("indexer")
+    mtp, ran = _compiled_draft(m, {"80": attn})
+    p = _sharing_proposer(m, mtp)
+    p.device = torch.device("cpu")
+    compacted = []
+    p.runner.attn_metadata_builder.compact_topk_indices = compacted.append
+    monkeypatch.setattr(
+        m.eagle_proposer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata=SimpleNamespace(context_lens=torch.tensor([7, 9]))
+        ),
+    )
+    positions = torch.zeros(2, dtype=torch.int64)
+
+    p._step_warmup_inputs(2, positions=positions)
+
+    assert mtp.runs_eager() is True
+    assert attn.mtp_block.self_attn.skip_topk is True
+    (rows,) = compacted
+    assert rows.tolist() == [0, 0]
+
+    mtp(input_ids=None, positions=positions, hidden_states=None)
+    assert ran == ["forward"]
 
 
 def test_compact_topk_indices_packs_the_rows_to_the_front(m, monkeypatch):
