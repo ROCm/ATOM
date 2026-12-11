@@ -436,6 +436,24 @@ def test_route_is_logged_once_after_pool_qualification(
         report.cache_clear()
 
 
+def test_one_wave_route_log_names_no_lean_range(modules, caplog):
+    # GLM's floor (212 at 256 CUs, 2 heads) lies past its one-wave max (128).
+    report = modules.kimi._log_fused_kda_route
+    report.cache_clear()
+    try:
+        with caplog.at_level("INFO", logger="atom"):
+            report(8, 128, 2, 8, 128, 212)
+        assert [r.getMessage() for r in caplog.records] == [
+            (
+                "Fused KDA wave guard: up to 128 padded requests per step, and 8 "
+                "rows per verify window (tp=8, local_heads=2); other steps use "
+                "the split fallback."
+            )
+        ]
+    finally:
+        report.cache_clear()
+
+
 def test_static_checks_are_not_repeated_after_pool_qualification(modules, monkeypatch):
     c = layer_case(modules, monkeypatch, verify=True)
     c.attn._forward_impl(c.hidden)

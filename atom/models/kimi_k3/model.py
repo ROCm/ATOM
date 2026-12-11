@@ -105,13 +105,18 @@ def _log_fused_kda_route(
     # After pool qualification; deduplicate the same geometry across layers.
     log = logging.getLogger("atom")
     if capacity:
+        # A one-wave class (GLM) has no lean range: its floor lies past the max.
+        lean = (
+            f", then from {lean_min} to {max_seqs} (lean launch)"
+            if lean_min <= max_seqs
+            else ""
+        )
         log.info(
-            "Fused KDA wave guard: up to %d padded requests per step, then from "
-            "%d to %d (lean launch), and %d rows per verify window (tp=%d, "
-            "local_heads=%d); other steps use the split fallback.",
+            "Fused KDA wave guard: up to %d padded requests per step%s, and %d "
+            "rows per verify window (tp=%d, local_heads=%d); other steps use "
+            "the split fallback.",
             one_wave,
-            lean_min,
-            max_seqs,
+            lean,
             capacity,
             tp_size,
             num_heads,
@@ -1158,7 +1163,7 @@ class KimiKDAAttention(nn.Module):
     fused_kda_waves = 2
     # ... but the second wave pays only from this many programs a CU: on
     # MI355X at TP8 (K5, 128K, 3 paired rounds) the decode step was slower
-    # fused-lean than split at 24 and 28 requests (1.13, 1.31 a CU), even at
+    # fused-lean than split at 24 and 28 requests (1.13, 1.31 a CU), tied at
     # 32 (1.5), and faster at 36 and 40 (1.69, 1.88). Between one wave and
     # this (22-35 requests at TP8), steps keep the split path.
     fused_kda_lean_from = 1.65
