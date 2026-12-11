@@ -52,6 +52,31 @@ python3 -m sglang.launch_server \
     2>&1 | tee log.serve.log &
 ```
 
+### Opting out of HIP EAGLE rejection sampling
+
+On HIP, SGLang turns on rejection sampling at startup for EAGLE runs that pass its
+auto-enable check (top-k 1, no token map, default accept thresholds, not
+deterministic), so that requests asking for sampling keep those semantics.
+Setting `ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1` skips that: those requests
+are then verified greedily, and their temperature, top-p, top-k and min-p are not
+applied during verification. All-greedy batches are verified greedily either
+way. The variable defaults to `0`; set it before starting the server and restart
+any running server:
+
+```bash
+export ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1
+```
+
+It installs only on the SGLang versions the plugin supports
+(`SUPPORTED_SGLANG_VERSIONS`, currently 0.5.22). On another version, or if
+SGLang's auto-enable predicate no longer has the expected shape, startup aborts.
+Do not combine it with `--speculative-use-rejection-sampling` or
+`--speculative-use-block-verification`: either option, or a resolved true value,
+aborts startup. Use it only when greedy verification is acceptable for the
+workload. The hook is temporary until SGLang honours an explicit
+`speculative_use_rejection_sampling=False`
+([sgl-project/sglang#56971](https://github.com/sgl-project/sglang/issues/56971)).
+
 ### Launching client for validating the accuracy
 ```bash
 addr=localhost

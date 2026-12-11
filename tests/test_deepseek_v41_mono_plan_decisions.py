@@ -26,7 +26,7 @@ from aiter_stub import atom_without_aiter
 FIXTURE = Path(__file__).parent / "models" / "deepseek_v41" / "fixtures"
 LAYERS = 40
 ENGRAM_LAYERS = (1, 14)
-# the run kernel's runs at TP8 and 6 or 12 rows: the consecutive layers with no embedding, Engram, compressor,
+# the run kernel's runs at TP8 and 6, 12 or 18 rows: the consecutive layers with no embedding, Engram, compressor,
 # indexer or tap (one layer kernel build, so one run kernel build)
 RUN_SPANS = [(3, 7), (9, 13), (15, 19), (21, 23), (25, 27), (29, 31), (33, 35)]
 RUN_LAYERS = [i for lo, hi in RUN_SPANS for i in range(lo, hi + 1)]
@@ -74,9 +74,7 @@ def tp4(mods):
 def _builds(plan, s: int) -> dict:
     """Layer id -> the layer kernel build of an s-row step, for the layers that run it fused."""
     return {
-        shape.layer_id: plan.layer_build(
-            s, key, ratio=shape.compress_ratio, post=post
-        )
+        shape.layer_id: plan.layer_build(s, key, shape, post=post)
         for shape, key, post in zip(
             plan.layers, plan.layer_keys(s), plan.stage_post_keys(s)
         )
@@ -103,7 +101,7 @@ def _run_keys(mods, plan, s: int) -> list:
 # -- run spans and runnable ---------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("s", [6, 12])
+@pytest.mark.parametrize("s", [6, 12, 18])
 def test_tp8_runs_span_the_plain_layers_between_the_special_ones(mods, tp8, s, caplog):
     with caplog.at_level(logging.INFO, logger=mods.runner.logger.name):
         spans = _spans(mods, tp8, s)
@@ -113,9 +111,9 @@ def test_tp8_runs_span_the_plain_layers_between_the_special_ones(mods, tp8, s, c
     )
 
 
-@pytest.mark.parametrize("s", [13, 16, 24, 48])
+@pytest.mark.parametrize("s", [19, 24, 48])
 def test_tp8_widths_above_the_run_limit_get_no_run(mods, tp8, s):
-    assert mods.lr.RUN_MAX_TOKENS == 12
+    assert mods.lr.RUN_MAX_TOKENS == 18
     assert _spans(mods, tp8, s) == {}
     assert _run_keys(mods, tp8, s) == []
     assert not any(mods.lr.runnable(b) for b in _builds(tp8, s).values())
@@ -160,10 +158,11 @@ def test_the_draft_plan_builds_no_run(mods, s):
 
 
 @pytest.mark.parametrize("s", [6, 12])
-def test_kernels_hold_the_run_build_over_the_plain_layer_build(mods, tp8, s):
+def test_kernels_hold_the_run_build_not_the_plain_layer_build(mods, tp8, s):
+    # every layer of a runnable build runs the run kernel, a run of one too
     keys = tp8.kernels(s)
     plain = _builds(tp8, s)[3]
-    assert {plain} < set(keys) and mods.lr.RunBuild(plain) in keys
+    assert plain not in keys and mods.lr.RunBuild(plain) in keys
     # one run build: every run layer is one layer kernel build
     assert {_builds(tp8, s)[i] for i in RUN_LAYERS} == {plain}
     assert _run_keys(mods, tp8, s) == [mods.lr.RunBuild(plain)]
