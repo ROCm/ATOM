@@ -744,6 +744,8 @@ def _forward(
         return self._project_quantized_out(
             attn_out, attn_out_scale, leading_shape, hidden.dtype
         )
+    # vLLM rotates in _project_out after the capture break. The split-KV
+    # inverse fold is benchmarked on the SGLang BF16 path.
     return self._project_out(
         attn_out,
         rope,

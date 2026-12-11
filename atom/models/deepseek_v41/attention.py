@@ -457,20 +457,20 @@ class Attention(nn.Module):
             "mxfp8 epilogue" if self._fuse_woa_quant else "shape unsupported",
         )
 
-    def _project_out(self, output, rope, positions):
+    def _project_out(self, output, rope, positions, *, rotated=False):
         """Inverse RoPE fused into the MXFP8 group quant, then the grouped FP8
         `wo_a` GEMM and `wo_b`. Where `wo_a.runs_bf16` (no group32 FP8 GEMM),
         the inverse RoPE runs in place in BF16 and `wo_a` is one bmm written
         through a strided view straight into `wo_b`'s input. `positions` are
         the rows' positions, in the order of `output`'s leading dims.
+        `rotated`: the attention already applied that inverse RoPE
+        (`_folds_inverse_rope`).
         """
         rows = output.shape[:-2].numel()
         if self.wo_a.runs_bf16:
-            x = rope(
-                output.reshape(1, rows, self.heads, self.head_dim).contiguous(),
-                positions.flatten(),
-                inverse=True,
-            )
+            x = output.reshape(1, rows, self.heads, self.head_dim).contiguous()
+            if not rotated:
+                x = rope(x, positions.flatten(), inverse=True)
             # The bmm writes through y's [groups, rows, o_rank] view, so y is
             # already wo_b's [rows, groups * o_rank] input: no transpose copy.
             w = self.wo_a.weight.view(self.groups, self.o_rank, -1)
@@ -513,6 +513,18 @@ class Attention(nn.Module):
             dtype=dtype,
         )
         return self.wo_b(y.view(*leading_shape, -1))
+
+    def _folds_inverse_rope(self, cache):
+        """Whether the BF16 sparse attention applies `_project_out`'s inverse
+        RoPE itself (`sparse_attn_v4_paged_2src`'s `rope_cos`): the BF16 `wo_a`
+        path over a BF16 unpacked cache, where a split-KV step folds it into
+        the combine launch (`ATOM_DSV41_FOLD_INVERSE_ROPE`)."""
+        return (
+            self.wo_a.runs_bf16
+            and not cache.kv_fp8
+            and not cache.packed
+            and envs.ATOM_DSV41_FOLD_INVERSE_ROPE
+        )
 
     def _use_fused_attention(self, activation, cache, rope):
         """Whether this forward attends through `fused_sparse_attn_v41_paged_2src`:
@@ -660,12 +672,17 @@ class Attention(nn.Module):
             return self._project_quantized_out(
                 x_fp8, x_scale, query.shape[:-2], query.dtype
             )
-        output = self._attend(query, cache, step, queries, prepared)
-        return self._project_out(
-            output.view_as(query),
-            rope,
-            cache.rope_positions(step) if queries is None else queries.positions,
+        positions = cache.rope_positions(step) if queries is None else queries.positions
+        fold = self._folds_inverse_rope(cache)
+        output = self._attend(
+            query,
+            cache,
+            step,
+            queries,
+            prepared,
+            inverse_rope=rope if fold else None,
         )
+        return self._project_out(output.view_as(query), rope, positions, rotated=fold)
 
     def _prepare_fused_attention(self, q, kv, cache, step, rope):
         """Graph-owned Q planes; request-dependent KV destinations stay live."""
@@ -749,12 +766,14 @@ class Attention(nn.Module):
         fused=False,
         out=None,
         out_scale=None,
+        inverse_rope=None,
     ):
         """Consume live sources in one of two output modes.
 
         `fused=True` writes inverse-rotated MXFP8 into the caller's `out` and
         `out_scale` graph buffers and returns None. Otherwise return BF16
-        attention for `_project_out`.
+        attention for `_project_out`, inverse-rotated by `inverse_rope` (a
+        RotaryEmbedding) where given (`_folds_inverse_rope`).
         """
         if fused:
             assert out is not None and out_scale is not None
@@ -799,6 +818,16 @@ class Attention(nn.Module):
         else:
             attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
             attending = flat_query
+            if inverse_rope is not None:
+                kwargs.update(
+                    rope_cos=inverse_rope.cos_cache,
+                    rope_sin=inverse_rope.sin_cache,
+                    rope_positions=(
+                        cache.rope_positions(step)
+                        if queries is None
+                        else queries.positions
+                    ),
+                )
         if step.decode:
             cache.write_window(self.spec.layer_id, window_kv, step)
             if cache.packed and not a8w4:

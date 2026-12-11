@@ -256,7 +256,8 @@ def test_forward_orders_window_and_side_stream_joins(
         Attention._fused_output_buffers, instance
     )
     instance._attend = lambda query, *a, **k: (log.append("attend"), query)[1]
-    instance._project_out = lambda *a: None
+    instance._folds_inverse_rope = lambda cache: False
+    instance._project_out = lambda *a, rotated=False: None
     instance._project_quantized_out = lambda *a: None
     cache = SimpleNamespace(
         norm_rope_quant_window=lambda *a: (
