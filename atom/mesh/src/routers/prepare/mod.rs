@@ -201,7 +201,17 @@ pub fn prepare_chat_with(
         // ATOM's `prompt_starts_in_reasoning`.
         prompt_opens_reasoning: reasoning.marker_opener(&processed.text).is_some(),
     });
-    let prompt_opener = reasoning.prompt_opener(&processed.text, rendered_opener, &template_kwargs);
+    let configured_reasoning_parser = (components.configured_reasoning_parser.clone())
+        .or_else(|| dialect.reasoning.parser_name.clone());
+    let prompt_opener = reasoning
+        .prompt_opener(&processed.text, rendered_opener, &template_kwargs)
+        .or_else(|| {
+            let parser = configured_reasoning_parser.as_deref();
+            let parser =
+                parser.or_else(|| crate::reasoning::model_reasoning_parser(model_id_str))?;
+            let opener = crate::reasoning::prompt_opener_of(parser)?;
+            response_context::prompt_opener(&processed.text, &[opener])
+        });
 
     let stop_decoder = dialect.stop_decoder(
         &tokenizer,
@@ -244,8 +254,7 @@ pub fn prepare_chat_with(
         reasoning_parser_factory: components.reasoning_parser_factory.clone(),
         configured_tool_parser: (components.configured_tool_parser.clone())
             .or_else(|| dialect.tool_parser.clone()),
-        configured_reasoning_parser: (components.configured_reasoning_parser.clone())
-            .or_else(|| dialect.reasoning.parser_name.clone()),
+        configured_reasoning_parser,
         prompt_opener,
         dialect,
     };
