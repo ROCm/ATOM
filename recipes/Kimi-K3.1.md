@@ -122,8 +122,11 @@ topology in the next section.
 PCP is rejected while the model is built (the indexer's projections live in
 the fused q_a projection, and the PCP indexer projects k itself). At startup,
 TBO is rejected, PP rejects any speculative method but DSpark, and P/D rejects
-a PP decode (a kv_consumer with PP > 1) and a PP prefill over MoRIIO. K3.1 P/D
-needs Mooncake: MoRIIO moves neither the DSA index cache nor a DCP decode's KV
+a PP decode (a kv_consumer with PP > 1) and a PP prefill over MoRIIO. The
+released DSpark drafter (`Inferact/Kimi-K3.1-Pro-DSpark`, whose window ring
+lives in the KDA state slot) is rejected under PP, PCP or P/D; the P/D launch
+below uses the DSpark-preview drafter. K3.1 P/D needs Mooncake: MoRIIO moves
+neither the DSA index cache nor a DCP decode's KV
 shard, so its output is wrong even when it starts. Online quantization of the
 other layers, other PP or Mooncake topologies, expert parallelism, DP
 attention, other speculative methods and plugins are untested. The vision wrapper is registered, but image inference has not
