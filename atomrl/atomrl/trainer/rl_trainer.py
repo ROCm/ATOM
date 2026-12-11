@@ -59,6 +59,7 @@ from atomrl.insight.api.identity import (
 )
 from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
+from atomrl.utils.fsdp_utils import warn_hw_queues
 from atomrl.utils.metrics import MetricsTracker
 from atomrl.utils.profiler import DistProfiler
 from atomrl.workers import AtomActorWorker, RefPolicyWorker
@@ -407,6 +408,7 @@ class RLTrainer:
         self._device = torch.device(
             f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
         )
+        warn_hw_queues(self._world_size, self._device)
 
     def setup(self) -> None:
         """Initialize models, optimizer, dataset, and algorithm."""
@@ -654,7 +656,7 @@ class RLTrainer:
         if getattr(self.config.checkpointing, "resume", True):
             self._try_resume_checkpoint()
 
-        if self._is_distributed:
+        if self._is_distributed and self._world_size > 1:
             torch.distributed.barrier()
 
         logger.info(
@@ -2338,7 +2340,7 @@ class RLTrainer:
             self._atom_engine.sleep_inprocess()
             logger.info("Weight sync: inference engine released (in-process sleep).")
 
-        if self._is_distributed:
+        if self._is_distributed and self._world_size > 1:
             torch.distributed.barrier()
         torch.cuda.empty_cache()
 
@@ -2416,7 +2418,7 @@ class RLTrainer:
         del cpu_state
         gc.collect()
 
-        if self._is_distributed:
+        if self._is_distributed and self._world_size > 1:
             torch.distributed.barrier()
 
         # All ranks point their engine at the new weights.
@@ -2433,7 +2435,7 @@ class RLTrainer:
                         exc,
                     )
                     self._atom_engine.sleep()
-            if self._is_distributed:
+            if self._is_distributed and self._world_size > 1:
                 torch.distributed.barrier()
 
     def _fetch_actor_cpu_state(self) -> dict[str, torch.Tensor] | None:
@@ -2528,7 +2530,7 @@ class RLTrainer:
             )
             sequences = encoding["input_ids"].to(self._device)
             seq_mask = encoding["attention_mask"].to(self._device)
-            if self._is_distributed:
+            if self._is_distributed and self._world_size > 1:
                 torch.distributed.barrier()
                 shape_tensor = torch.tensor(
                     list(sequences.shape), device=self._device, dtype=torch.long
@@ -2562,7 +2564,9 @@ class RLTrainer:
             sequences = torch.zeros(1, 1, dtype=torch.long, device=self._device)
             seq_mask = torch.zeros(1, 1, dtype=torch.long, device=self._device)
 
-        if self._is_distributed:
+        # a single rank has nothing to share, and with world size 1 any RCCL collective here
+        # makes the first FSDP2 forward hang
+        if self._is_distributed and self._world_size > 1:
             torch.distributed.barrier()
             shape_tensor = torch.tensor(
                 list(sequences.shape), device=self._device, dtype=torch.long
@@ -2722,7 +2726,7 @@ class RLTrainer:
             rollout_lp = None
             plens = []
 
-        if self._is_distributed:
+        if self._is_distributed and self._world_size > 1:
             torch.distributed.barrier()
             meta_t = torch.tensor(
                 [sequences.shape[0], sequences.shape[1], 1 if want_lp else 0],
@@ -2914,7 +2918,7 @@ class RLTrainer:
             rewards = torch.zeros(N, dtype=torch.float32, device=self._device)
             accs = torch.zeros(N, dtype=torch.float32, device=self._device)
 
-        if self._is_distributed:
+        if self._is_distributed and self._world_size > 1:
             torch.distributed.broadcast(rewards, src=0)
             torch.distributed.broadcast(accs, src=0)
         return rewards, responses, accs.tolist()
@@ -4214,7 +4218,7 @@ class RLTrainer:
                     logger.info(
                         "Inference engine slept after generation — freeing GPU for training."
                     )
-            if self._use_atom and self._is_distributed:
+            if self._use_atom and self._is_distributed and self._world_size > 1:
                 torch.distributed.barrier()
             torch.cuda.empty_cache()
             self._log_gpu_mem("post_atom_sleep", step)
@@ -6128,7 +6132,7 @@ class RLTrainer:
                 self._atom_engine.sleep()
             except (OSError, RuntimeError):
                 pass
-        if self._is_distributed:
+        if self._is_distributed and self._world_size > 1:
             torch.distributed.barrier()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

@@ -155,6 +155,14 @@ pass yet.
       <td></td>
     </tr>
     <tr>
+      <td><a href="SimWAM_NAVSIM/README.md">SimWAM NAVSIM</a></td>
+      <td>SimWAM action-expert FlowGRPO, manual data parallel and CUDA graphs</td>
+      <td><code>simwam-navsim-grpo</code></td>
+      <td>1×4 MI350X</td>
+      <td>long run</td>
+      <td></td>
+    </tr>
+    <tr>
       <td rowspan="2"><a href="SDDD/README.md">SDDD</a></td>
       <td>Eagle3 distillation smoke, Qwen3-8B teacher</td>
       <td><code>sddd-eagle3-smoke-hf</code></td>
