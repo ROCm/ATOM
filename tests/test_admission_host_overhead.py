@@ -26,6 +26,7 @@ from test_state_checkpoint import (
     stateful_seq,
 )
 
+from atom.model_engine import block_manager as bm_module
 from atom.model_engine.block_manager import AdmissionProbe, BlockManager
 from atom.model_engine.prefix_hash import (
     attach_shipped_chains,
@@ -299,7 +300,9 @@ def test_hash_collision(block, fast_hit, slow_hit):
         bm.fast_prefix_walk = fast
         chain = chained_block_hashes(probe, BLOCK, 0, 10, -1)
         target = bm.kv.block(bm.kv.lookup(chain[block]))
-        target.token_ids = array.array("i", list(target.token_ids[:-1]) + [999])
+        target.update(
+            target.hash, array.array("i", list(target.token_ids[:-1]) + [999])
+        )
         assert bm.can_allocate(Sequence(probe, BLOCK), record=False) == want
 
 
@@ -466,6 +469,19 @@ def relinked(chain, i):
     return chain
 
 
+def test_a_chain_forged_between_its_sampled_links_is_adopted():
+    # What a chain's sender is trusted with, and why a gRPC Session's client is not
+    # by default (ATOM_GRPC_ROUTER_PREFIX_HASH): the fingerprint is of these tokens
+    # and links 0, 5 and 9 hold, so block 3 passes under PROMPT's hash and the
+    # request hits PROMPT's KV for all 10 blocks, where 3 are its own.
+    bm = published(range(40))
+    seq = shipped_seq(PROMPT[:12] + [777] * 4 + PROMPT[16:])
+    forged = shipped_seq(PROMPT).prompt_hash_chain.hashes
+    seq.prompt_hash_chain = seq.prompt_hash_chain._replace(hashes=forged)
+    assert bm.can_allocate(seq, record=False) == 10
+    assert (bm.shipped_chains_adopted, bm.shipped_chains_rejected) == (1, 0)
+
+
 @pytest.mark.parametrize("ship", [0, 1])
 def test_prompt_blocks_are_published_under_the_chain(monkeypatch, ship):
     """A preempted seq: 10 prompt blocks from the chain, 2 hashed at publish."""
@@ -478,6 +494,14 @@ def test_prompt_blocks_are_published_under_the_chain(monkeypatch, ship):
     hashed = []
     real = bm.compute_hash
     monkeypatch.setattr(bm, "compute_hash", lambda *a: hashed.append(a) or real(*a))
+    # A run past the chain is hashed in bulk: count its blocks.
+    bulk = bm_module.chained_block_hashes
+
+    def bulk_spy(tokens, hbs, start, end, prev):
+        hashed.extend(range(start, end))
+        return bulk(tokens, hbs, start, end, prev)
+
+    monkeypatch.setattr(bm_module, "chained_block_hashes", bulk_spy)
     bm.hash_blocks(seq, seq.num_tokens)
     names = [bm.kv.block(b).hash for b in seq.block_table[:12]]
     assert names == reference_chain(PROMPT + list(range(50, 55)), BLOCK, -1, 12)

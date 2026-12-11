@@ -2065,7 +2065,9 @@ class MooncakeConnector(KVConnectorBase):
 
     def _build_kv_staging(self, tt) -> KVTransferRegion | None:
         """One bounded pool for every eligible byte-layout adapter on this P rank."""
-        if not self._kv_staging_reserve or self._has_slot_regions:
+        # Slot regions (a draft ring) go direct beside it: the reserve is what
+        # admits a model's PAGEs to staging.
+        if not self._kv_staging_reserve:
             return None
         views = tt.block_tensor_views
         if len(views) != len(tt.block_regions):
@@ -2152,7 +2154,8 @@ class MooncakeConnector(KVConnectorBase):
 
     def _build_landing(self) -> LandingReceiver | None:
         spec = self._landing_spec
-        if spec is None or self._has_slot_regions:
+        # Slot regions are written in place beside it (`_execute_block_slot_transfer`).
+        if spec is None:
             return None
         regions = [
             i
@@ -4500,9 +4503,11 @@ class MooncakeConnector(KVConnectorBase):
         if plan.cuts is not None and src_block_ids:
             # PAGEs cut by head take the block-only path, staged where it can,
             # once the checks above passed; the slots below split by TP segment.
-            pages = {**request_data, "consumer_base_addrs": consumer_block_addrs}
+            # In place, not a copy: a landed transfer's `_landed_slots` must
+            # reach this request's write-done.
+            request_data["consumer_base_addrs"] = consumer_block_addrs
             if not self._execute_block_transfer(
-                pages,
+                request_data,
                 target,
                 src_block_ids,
                 dst_block_ids,

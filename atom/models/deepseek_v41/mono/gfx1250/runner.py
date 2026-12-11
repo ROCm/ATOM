@@ -27,6 +27,7 @@ from aiter.dist.parallel_state import (
     get_tp_group,
 )
 
+from atom.distributed.group_agreement import group_agree
 from atom.model_ops.engram.device.staging import EngramStagedRows
 from atom.models.deepseek_v41.mono.gfx1250 import buffers
 from atom.models.deepseek_v41.mono.gfx1250.config import (
@@ -34,11 +35,16 @@ from atom.models.deepseek_v41.mono.gfx1250.config import (
     NL,
     ROWS_PER_REQ,
     TP,
+    admission_refusal,
 )
 from atom.models.deepseek_v41.mono.gfx1250.debug import RunnerDebug, timeline
+from atom.models.deepseek_v41.mono.gfx1250.device_query import entry_symbol
 from atom.models.deepseek_v41.mono.gfx1250.inputs import StepInputs
+from atom.models.deepseek_v41.mono.gfx1250.kernels.dims import CL, CTAS, THREADS
+from atom.models.deepseek_v41.mono.gfx1250.poll_watch import OutputGuard, PollWatch
 from atom.models.deepseek_v41.mono.gfx1250.tables import StepTables
 from atom.mono.plan.build_key import source_digest
+from atom.mono.runtime.code_objects import launcher_code_objects
 from atom.mono.runtime.compile import compile_only
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.peer_memory import SymmetricPeerBuffer
@@ -170,9 +176,23 @@ class SingleStepRunner(StepInputs, RunnerDebug):
         self._timer = timeline(self.rank)  # ATOM_MONO_TIMELINE (``debug``)
         self._eng_rows = None
         # the poll-timeout counter's copy, read a launch late (``_check_timeouts``)
-        self._to_buf = torch.empty(2, dtype=torch.int32, pin_memory=True)
-        self._to_event = torch.cuda.Event()
-        self._to_pending, self._to_seen = False, 0
+        self._poll_watch = PollWatch(
+            self.rank,
+            torch.empty(2, dtype=torch.int32, pin_memory=True),
+            torch.cuda.Event(),
+        )
+        # the step's reading, queued behind its target launch (``verify_outputs``) and settled where ``ModelRunner`` hands
+        # its ids out (``settle_outputs``)
+        self._guard = OutputGuard(
+            self.rank,
+            [
+                (
+                    torch.empty(2, dtype=torch.int32, pin_memory=True),
+                    torch.cuda.Event(),
+                )
+                for _ in range(4)
+            ],
+        )
         # every width built now (each a compile or a disk-cache load, then a TP barrier: ``prepare``), not on its first
         # step: a width first met mid-serve stalled every request for its JIT (~18 s cold)
         t0 = time.perf_counter()
@@ -192,19 +212,37 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             M = self.K["step"]
             kw = {"NL": NL, "ndr": NDR, "trd": rows // 6 * 5}
             # two launches: target .. verification, then the draft (the host reads the verdict between)
-            launch = tuple(
-                M.build(rows, self.rank, part=pt, sources=SOURCES, **kw)[0]
+            built = [
+                M.build(rows, self.rank, part=pt, sources=SOURCES, **kw)
                 for pt in ("target", "draft")
-            )
+            ]
+            launch = tuple(b[0] for b in built)
             # compile (JIT or disk cache) before the first launch of this width, then wait for every rank: the step
             # kernel's cross-rank polls give up after 2 s, and ranks compiling a width seconds apart made that first
             # launch time out and compute on stale / zero peer data (KV / index / compressor state stays wrong after)
             with compile_only():
                 for ln in launch:
                     ln(*self._launch_args(), stream=torch.cuda.current_stream())
+            # whether this device runs the built code objects (ISA, wave width, resident CTAs) -- every rank takes the
+            # verdict alike, so none waits at the barrier for one that refused
+            why = self._admission(launch, [b[1]["SMEM"] for b in built])
+            if not group_agree(why is None, get_tp_group().cpu_group):
+                raise MonoUnsupported(
+                    why or "single-launch step: another rank's device cannot run it"
+                )
             torch.distributed.barrier(group=get_tp_group().cpu_group)
             self.builds[rows] = launch
         return True
+
+    def _admission(self, launch, smem) -> str | None:
+        """``config.admission_refusal`` of this width's compiled launchers on this rank's device."""
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        binaries = [
+            (elf, entry_symbol(elf), CTAS, THREADS, sm, CL)
+            for ln, sm in zip(launch, smem)
+            for elf in launcher_code_objects(ln)
+        ]
+        return admission_refusal(binaries, props)
 
     def _fast_launchers(self, rows):
         """The width's launchers: each @flyc.jit launcher's first call goes through flyc.compile (which launches it)
@@ -238,27 +276,16 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             T_.tp.data_ptr(),
         )
 
+    def settle_outputs(self, deferred: bool) -> None:
+        """``ModelRunner`` is about to hand ids out (``StepOverrideModel.settle_outputs``): raises ``StepTimeout`` when
+        the step they belong to timed out a poll."""
+        self._guard.handed_out(deferred)
+
     def _check_timeouts(self) -> None:
-        """The kernel's poll-timeout counter (hx.note_timeout: scratch cyc int32 [0] count, [1] last site), read a
-        launch late without a sync; any timeout means that step computed on stale peer data.
-        """
-        if self._to_pending and self._to_event.query():
-            n, site = self._to_buf.tolist()
-            if n != self._to_seen:
-                logger.error(
-                    "V4.1 single-launch step: %d cross-rank poll timeouts so far (rank %d, last site %d)",
-                    n,
-                    self.rank,
-                    site,
-                )
-                self._to_seen = n
-            self._to_pending = False
-        if not self._to_pending:
-            self._to_buf.copy_(
-                self.scratch["cyc"].view(torch.int32)[:2], non_blocking=True
-            )
-            self._to_event.record()
-            self._to_pending = True
+        """The kernel's poll-timeout counter (hx.note_timeout), read a launch late without a sync; any timeout means
+        that step computed on stale peer data, so this raises ``StepTimeout`` (``poll_watch``) rather than let the serve
+        go on from a state that is already wrong."""
+        self._poll_watch.check(self.scratch["cyc"].view(torch.int32)[:2])
 
     def _layer_ids(self):
         ids = getattr(self, "_layer_ids_c", None)
@@ -365,6 +392,7 @@ class SingleStepRunner(StepInputs, RunnerDebug):
                 .clone()
             )
             self.verify_ready.record()
+            self._guard.start(self.scratch["cyc"].view(torch.int32)[:2])
         out.record_stream(cur)
         verdict.record_stream(cur)
         cur.wait_event(self.verify_ready)

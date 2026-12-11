@@ -56,7 +56,7 @@ impl<F: Deref<Target = [u8]>> Inbound<F> {
     }
 
     /// The bytes `r` names; an absent ref is an empty buffer.
-    fn buffer(&self, r: Option<&pb::BufferRef>) -> Result<&[u8], String> {
+    pub fn buffer(&self, r: Option<&pb::BufferRef>) -> Result<&[u8], String> {
         let Some(r) = r else { return Ok(&[]) };
         if r.frame == 0 {
             return Err("buffer refers to frame 0, which is the envelope".into());
@@ -82,6 +82,17 @@ impl<F: Deref<Target = [u8]>> Inbound<F> {
         Ok(bytes
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()) as u32)
+            .collect())
+    }
+
+    pub fn ints(&self, r: Option<&pb::BufferRef>) -> Result<Vec<i64>, String> {
+        let bytes = self.buffer(r)?;
+        if bytes.len() % 8 != 0 {
+            return Err("an int64 buffer must be a multiple of 8 bytes".into());
+        }
+        Ok(bytes
+            .chunks_exact(8)
+            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
             .collect())
     }
 

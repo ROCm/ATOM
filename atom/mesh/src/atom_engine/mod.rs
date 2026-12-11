@@ -8,6 +8,7 @@ pub mod grpc {
 }
 #[cfg(test)]
 mod frames_tests;
+pub mod hash_chain;
 #[cfg(feature = "atom-engine")]
 pub mod link;
 #[cfg(feature = "atom-engine")]

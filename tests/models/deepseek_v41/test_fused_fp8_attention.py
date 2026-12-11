@@ -271,7 +271,9 @@ def test_fused_support_query_is_owned_by_aiter(single_rank, monkeypatch, support
         return supported
 
     monkeypatch.setattr(attention, "fused_attention_available", supports)
-    monkeypatch.setattr("atom.model_ops.linear.native_group32_runs_bf16", lambda: False)
+    monkeypatch.setattr(
+        "atom.model_ops.linear.native_group32_runs_bf16", lambda *_: False
+    )
     config = SimpleNamespace(
         fp4ptpc=False,
         head_dim=512,
@@ -359,7 +361,7 @@ def test_fused_attention_requires_mxfp8_projections(
     monkeypatch.setattr(
         linear,
         "native_group32_runs_bf16",
-        (lambda: wo_a_bf16) if fp4ptpc else (lambda: next(bf16_answers)),
+        (lambda *_: wo_a_bf16) if fp4ptpc else (lambda *_: next(bf16_answers)),
     )
     supports = []
     monkeypatch.setattr(

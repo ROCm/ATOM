@@ -23,12 +23,13 @@ from atom.distributed.kv_events import (
     KVCacheEvent,
 )
 from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
-from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.model_engine.kv_block import STATE_SLOT_CLASS, TOKEN_ITEMSIZE
 from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
     checkpoint_copy_ops_per_batch,
 )
+from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefix_hash import (
     block_hash,
     chained_block_hashes,
@@ -123,6 +124,9 @@ class JointBoundaryDecision:
     the other fields are unset. `state_from_hbm` tells the commit which tier the
     STATE leg came from (HBM image vs. an image-sized H2D), decided here because
     it is a read of the same cache state the boundary was computed against.
+    A non-zero `state_floor` means there is no image at all: the forward from
+    the boundary rebuilds the state, whole by the prompt's end and for a resume
+    from `state_floor` on (`OffloadJointRecord.state_floor`).
     """
 
     boundary_tokens: int = 0
@@ -130,7 +134,12 @@ class JointBoundaryDecision:
     kv_tokens: int = 0
     claim_tokens: int = 0
     state_from_hbm: bool = False
+    state_floor: int = 0
     skip_reason: str | None = None
+
+    @property
+    def rebuilds_state(self) -> bool:
+        return self.state_floor > 0
 
 
 @dataclass
@@ -259,6 +268,7 @@ class BlockManager:
         self.reserved_decode_blocks = 0
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
+        self.state_rebuild: StateRebuild | None = config.state_rebuild
         self.enable_prefix_caching = config.enable_prefix_caching
         # Each seq's prompt-block hash chain, as `(cache_seed, chain)`
         # (`_prompt_hashes`). Content hashes only: pool hits and resource fit
@@ -310,6 +320,9 @@ class BlockManager:
         self._shared_prefix_asked: WeakKeyDictionary[Sequence, int] = (
             WeakKeyDictionary()
         )
+        # The background copies to tell the event stream of once they land:
+        # by owner, the sequence, the first block it asked for and its chain.
+        self._shared_fetches: dict[Any, tuple[Sequence, int, list[int]]] = {}
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
         # state). The backing tensor is pre-allocated by ModelRunner and
@@ -514,6 +527,10 @@ class BlockManager:
         # (`kimi_k3.state_tier`, `_JointPark`, `_state_tier`). The exported funnel
         # key and the log label keep the short `state_tier` string.
         self.state_tier_boundaries = 0
+        # Joint boundaries with no image behind them: the forward rebuilds the
+        # state (`JointBoundaryDecision.rebuilds_state`). Counted in
+        # `joint_boundaries`, in neither of the two above.
+        self.state_rebuilt_boundaries = 0
         # Admissions whose gated boundary neither tier could produce by the time
         # `allocate` ran. Non-zero is expected under pressure (the CPU index is
         # optimistic, and an HBM checkpoint can be unindexed inside the same
@@ -889,6 +906,36 @@ class BlockManager:
         hbs = self.hash_block_size
         return seq.token_ids[i * hbs : (i + 1) * hbs]
 
+    def _hash_run(
+        self, seq: Sequence, start: int, end: int, parent: int, known=()
+    ) -> tuple[list[int], list[bytes]]:
+        """`(hashes, token bytes)` of hash blocks `[start, end)` of `seq`,
+        chained from `parent` (block `start - 1`'s hash, or the seed).
+
+        Hashes `known` (the seq's prompt chain) names are taken from it; the
+        rest are hashed here, a run in one pass (`chained_block_hashes`, the
+        same digests as `compute_hash` block by block). The bytes are what each
+        block keeps (`Block.token_bytes`), sliced off one copy of the run: an
+        untracked object per block where an `array` slice was a tracked one.
+        """
+        if end <= start:
+            return [], []
+        hbs = self.hash_block_size
+        tokens = seq.token_ids
+        if end - start == 1:  # a decode step's block: one slice serves both
+            block = tokens[start * hbs : end * hbs]
+            if start < len(known):
+                return [known[start]], [block.tobytes()]
+            return [self.compute_hash(block, parent)], [block.tobytes()]
+        named = min(max(len(known), start), end)
+        hashes = list(known[start:named])
+        if named < end:
+            prev = hashes[-1] if hashes else parent
+            hashes += chained_block_hashes(tokens, hbs, named, end, prev)
+        step = hbs * TOKEN_ITEMSIZE
+        raw = tokens[start * hbs : end * hbs].tobytes()
+        return hashes, [raw[o : o + step] for o in range(0, len(hashes) * step, step)]
+
     def _replay_hit(self, seq: Sequence, compressed_hit: int, hit: int) -> int:
         """`hit` widened to `compressed_hit` when replaying is cheaper.
 
@@ -1132,6 +1179,12 @@ class BlockManager:
         # `_resumable_from` accepts, so a decrement-and-rescan walk would spend
         # a fixpoint pass per rung to reach the same answer.
         candidate = self._gated_hit(seq, cap, chain)
+        # A state that holds only trailing positions needs no rung, when the
+        # forward from the boundary writes all of them.
+        rebuilt = self._rebuild_boundary(seq, cap, len(block_hashes))
+        state_rebuilt = rebuilt > candidate
+        if state_rebuilt:
+            candidate = rebuilt
         if candidate <= hbm_boundary:
             return self._no_joint("no_rung_above_hbm")
         tokens = candidate * hbs
@@ -1183,8 +1236,31 @@ class BlockManager:
             boundary_hash=h,
             kv_tokens=kv_tokens,
             claim_tokens=claim_tokens,
-            state_from_hbm=self.paged_state_checkpoints.contains(h),
+            state_from_hbm=(
+                not state_rebuilt and self.paged_state_checkpoints.contains(h)
+            ),
+            state_floor=(
+                tokens + self.state_rebuild.resume_read_tokens if state_rebuilt else 0
+            ),
         )
+
+    def _rebuild_boundary(self, seq: Sequence, cap: int, resident: int) -> int:
+        """The furthest boundary, in hash blocks and at most `cap`, that a
+        prefill can resume at on a fresh state slot, or 0 when there is none.
+
+        On the joint chunk grid, `StateRebuild.tokens` or more before the
+        sequence's end, so the forward writes every position the state holds;
+        and past the `resident` blocks the HBM hit still holds, so every block
+        that forward writes is this request's own rather than a shared one.
+        """
+        if self.state_rebuild is None:
+            return 0
+        hbs, chunk = self.hash_block_size, self._joint_chunk_tokens
+        tokens = min(cap * hbs, len(seq) - self.state_rebuild.tokens)
+        tokens -= tokens % chunk
+        if tokens <= resident * hbs or tokens % hbs:
+            return 0
+        return tokens // hbs
 
     @staticmethod
     def _no_joint(reason: str) -> JointBoundaryDecision:
@@ -1215,10 +1291,13 @@ class BlockManager:
             return
         seq.offload_joint.boundary_tokens = decision.boundary_tokens
         seq.offload_joint.boundary_hash = decision.boundary_hash
+        seq.offload_joint.state_floor = decision.state_floor
         seq.offload_joint.kv_tokens = decision.kv_tokens
         seq.offload_joint.claim_tokens = decision.claim_tokens
         self.joint_boundaries += 1
-        if decision.state_from_hbm:
+        if decision.rebuilds_state:
+            self.state_rebuilt_boundaries += 1
+        elif decision.state_from_hbm:
             self.state_hbm_boundaries += 1
         else:
             self.state_tier_boundaries += 1
@@ -1491,8 +1570,8 @@ class BlockManager:
             for i in range(self._n_hash_blocks(seq) - 1):
                 h = self._block_hash(seq, prompt, i, h)
                 block_id = self.kv.lookup(h)
-                if block_id == -1 or self.kv.block(block_id).token_ids != (
-                    self._hash_block_tokens(seq, i)
+                if block_id == -1 or self.kv.block(block_id).token_bytes != (
+                    self._hash_block_tokens(seq, i).tobytes()
                 ):
                     break
                 hashes.append(h)
@@ -1529,9 +1608,45 @@ class BlockManager:
         if self.kv.async_fetch:
             # Copied in the background; the scheduler holds the sequence back
             # while it is in flight (`shared_prefix_pending`).
-            self.kv.fetch_async(seq.id, chain[local:], tokens_of)
+            started = self.kv.fetch_async(seq.id, chain[local:], tokens_of)
+            if started and self._events_enabled:
+                self._shared_fetches[seq.id] = (seq, local, chain)
             return
         self.kv.fetch(chain[local:], tokens_of)
+
+    def poll_shared_fetches(self) -> None:
+        """Index what finished background copies brought in, and report those
+        blocks to the event stream. A consumer of the events otherwise never
+        learns that this rank holds them, and cannot place the blocks the rank
+        then computes after them, whose parent it has not seen stored here."""
+        for owner, indexed in self.kv.poll_fetches():
+            entry = self._shared_fetches.pop(owner, None)
+            if entry is not None and indexed:
+                self._record_fetched(*entry, indexed)
+
+    def _record_fetched(
+        self, seq: Sequence, first: int, chain: list[int], indexed
+    ) -> None:
+        """One BlockStored for each run of blocks a copy from other pools
+        indexed in a row, as `hash_blocks` reports a forward's: `indexed` are
+        their positions past block `first` of `seq`'s `chain`, in order."""
+        hbs = self.hash_block_size
+        run: list[int] = []
+        for i in (*indexed, None):
+            if run and (i is None or i != run[-1] + 1):
+                start = first + run[0]
+                self.record_remote_store(
+                    block_hashes=[chain[first + j] for j in run],
+                    token_ids=list(
+                        seq.token_ids[start * hbs : (start + len(run)) * hbs]
+                    ),
+                    parent_block_hash=chain[start - 1] if start else None,
+                    token_offset=start * hbs,
+                    cache_seed=seq.cache_seed,
+                )
+                run = []
+            if i is not None:
+                run.append(i)
 
     def shared_prefix_pending(self, seq: Sequence) -> bool:
         """Whether `seq` should wait for its prefix to arrive from other pools.
@@ -1604,11 +1719,14 @@ class BlockManager:
             ids += new_ids[:miss]
             break
         last = len(ids) - 1
-        if last >= 0 and self.kv.block(ids[last]).token_ids != (
-            self._hash_block_tokens(seq, last)
+        if last >= 0 and self.kv.block(ids[last]).token_bytes != (
+            self._hash_block_tokens(seq, last).tobytes()
         ):
             for i, block_id in enumerate(ids):
-                if self.kv.block(block_id).token_ids != self._hash_block_tokens(seq, i):
+                if (
+                    self.kv.block(block_id).token_bytes
+                    != self._hash_block_tokens(seq, i).tobytes()
+                ):
                     del hashes[i:], ids[i:]
                     break
         return hashes, ids
@@ -1736,11 +1854,13 @@ class BlockManager:
         decision: JointBoundaryDecision,
     ) -> int:
         """The `_state_resume_hash` `allocate` would restore from, when HBM
-        does not hold it; -1 for no state, an HBM-held one, or a replay."""
+        does not hold it; -1 for no state, an HBM-held one, a rebuilt one, or a
+        replay. Asked before `decision` is committed, so its own
+        `rebuilds_state` is the one that counts, not the seq's."""
         if not seq.has_per_req_cache:
             return -1
         joint = decision.skip_reason is None
-        if joint and decision.state_from_hbm:
+        if joint and (decision.state_from_hbm or decision.rebuilds_state):
             return -1
         hit_hash = (
             block_hashes[num_cached_blocks - 1]
@@ -1771,13 +1891,14 @@ class BlockManager:
 
         The joint boundary when there is one (above the HBM hit by
         construction), else the HBM hit's last block. A replay rebuilds the
-        state instead of restoring it, so it resumes from none, and a P/D
-        receive takes it from its producer.
+        state instead of restoring it, so it resumes from none, as does a
+        boundary whose forward writes the whole state; and a P/D receive takes
+        it from its producer.
         """
         if self.receives_state_whole(seq):
             return -1
         if joint_hash != -1:
-            return joint_hash
+            return -1 if seq.offload_joint.rebuilds_state else joint_hash
         return -1 if self.tier_resume_replays(seq) else hit_hash
 
     def lower_hit_to_chunk(
@@ -1903,8 +2024,8 @@ class BlockManager:
         for i in range(hbm_blocks):
             h = self._block_hash(seq, prompt, i, h)
             block_id = self.kv.lookup(h)
-            if block_id < 0 or self.kv.block(block_id).token_ids != (
-                self._hash_block_tokens(seq, i)
+            if block_id < 0 or self.kv.block(block_id).token_bytes != (
+                self._hash_block_tokens(seq, i).tobytes()
             ):
                 logger.debug(
                     "[JOINT-RETREAT] seq %s: HBM hit block %d of %d is gone",
@@ -2050,8 +2171,7 @@ class BlockManager:
                 # Partial reset by design: the claim is clamped, not zeroed,
                 # so this cannot go through `reset_joint`.
                 if int(seq.offload_joint.boundary_tokens or 0) > claimed_tokens:
-                    seq.offload_joint.boundary_tokens = 0
-                    seq.offload_joint.boundary_hash = -1
+                    seq.offload_joint.drop_boundary()
                     seq.offload_joint.kv_tokens = 0
                 seq.offload_joint.claim_tokens = min(
                     int(seq.offload_joint.claim_tokens or 0),
@@ -2162,8 +2282,7 @@ class BlockManager:
             seq.num_cached_tokens = 0
             # Clears only the boundary here, as the pre-record code did -- a
             # partial reset, not a full `reset_joint`.
-            seq.offload_joint.boundary_tokens = 0
-            seq.offload_joint.boundary_hash = -1
+            seq.offload_joint.drop_boundary()
             seq.offload_joint.hbm_hit_tokens = 0
         return True
 
@@ -2202,13 +2321,15 @@ class BlockManager:
     def _state_leg_secured(self, seq: Sequence) -> bool:
         """Whether something will really put state behind this seq's boundary.
 
-        Exactly three ways that can be true, and they are the three exits
+        Three of the ways that can be true are the three exits
         `_attach_state_slots` takes when it returns True with a boundary
         claimed: a PAGE restore was queued, a fork source was adopted or read,
         or a CPU load was requested. A cold start is not one of them -- it
         returns True as well, which is correct with no boundary and wrong with
-        one.
+        one -- except under a boundary whose own forward writes the state.
         """
+        if seq.offload_joint.rebuilds_state:
+            return True  # the prefill from the boundary writes all of it
         if seq.offload_joint.load_hash != -1:
             return True  # a CPU load is in flight for it
         if getattr(seq, "state_fork_src", -1) != -1:
@@ -2705,12 +2826,19 @@ class BlockManager:
         known = known[1] if known and known[0] == seq.cache_seed else ()
         if 0 < start <= len(known) and known[start - 1] != h:
             known = ()
-        for i in range(start, end):
-            token_ids = self._hash_block_tokens(seq, i)
-            h = known[i] if i < len(known) else self.compute_hash(token_ids, h)
-            self.kv.publish(seq.block_table[i], h, token_ids)
-            if record:
-                store_run_hashes.append(h)
+        if end - start == 1 and start >= len(known):
+            # A decode step's block, inline: one slice hashed and kept.
+            block = seq.token_ids[start * hbs : end * hbs]
+            h = self.compute_hash(block, h)
+            self.kv.publish(seq.block_table[start], h, block.tobytes())
+            store_run_hashes.append(h)
+        elif end > start:
+            hashes, tokens = self._hash_run(seq, start, end, h, known)
+            table, publish = seq.block_table, self.kv.publish
+            for i, run_hash, token_bytes in zip(range(start, end), hashes, tokens):
+                publish(table[i], run_hash, token_bytes)
+            h = hashes[-1]
+            store_run_hashes = hashes
         if record and store_run_hashes:
             self._event_log.append(
                 _make_block_stored(
@@ -3346,6 +3474,13 @@ class BlockManager:
         seq.midstep_reservations = []
         seq.midstep_anchor_pos = 0
 
+    def state_floor(self, seq: Sequence) -> int:
+        """The first position `seq`'s state is whole at for a resume, 0 where
+        that is everywhere: past a rebuilt boundary
+        (`OffloadJointRecord.state_floor`), no checkpoint is cut or kept
+        below it (`checkpoint_cut`, `checkpointers_at`)."""
+        return seq.offload_joint.state_floor
+
     def checkpoint_cut(
         self, seq: Sequence, start: int, end: int, *, record: bool = True
     ) -> int:
@@ -3377,8 +3512,10 @@ class BlockManager:
         This gate and the one in `checkpointers_at` are a pair and change
         together. Suppressing the cut alone leaves `checkpointers_at` refusing
         every off-grid position it is then handed — zero checkpoints kept, no
-        error, no warning, and a hit rate that quietly collapses.
+        error, no warning, and a hit rate that quietly collapses. Their
+        `state_floor` too: a cut may land on it, never below.
         """
+        start = max(start, self.state_floor(seq) - 1)
         applicable = [c for c in self.state_caches if c.applies(seq)]
         if all(c.readable_midstep for c in applicable):
             return 0
@@ -3451,6 +3588,7 @@ class BlockManager:
             "joint_boundaries": self.joint_boundaries,
             "state_hbm": self.state_hbm_boundaries,
             "state_tier": self.state_tier_boundaries,
+            "state_rebuilt": self.state_rebuilt_boundaries,
             "state_gate_lost_boundary": self.state_gate_lost_boundary,
             "orphan_load_slots_reclaimed": self._orphan_load_slots_reclaimed,
         } | self.state_checkpoint_fates()
@@ -3515,6 +3653,9 @@ class BlockManager:
         that nothing will ever resume from. A decode boundary (`snapshot_step`
         >= 0) is kept only by a class whose `decode_keep` is not `KEEP_NONE`.
 
+        Nothing below `state_floor`: there a resume would read rows the prefill
+        from a rebuilt boundary has not written.
+
         The position must be exact. A checkpoint holds state as of the forward's
         last token, so a forward that overshoots a rung is ahead of the hash it
         would be filed under; the scheduler cuts prefill chunks to land here,
@@ -3563,7 +3704,7 @@ class BlockManager:
         position at or past the prompt end is past it too.
         """
         interval = self.state_checkpoint_interval_tokens
-        if interval == 0 or pos <= 0:
+        if interval == 0 or pos <= 0 or pos < self.state_floor(seq):
             return []
         # -1: no grid, so `pos % interval` has nothing to say and asking it
         # would be a ZeroDivisionError's less honest cousin — -1 divides
@@ -3701,7 +3842,7 @@ class BlockManager:
 
             if canonical_id != -1:
                 canonical = self.kv.block(canonical_id)
-                if canonical.token_ids != token_ids:
+                if canonical.token_bytes != token_ids.tobytes():
                     logger.warning(
                         "Hash collision while publishing offload prefix: "
                         "seq=%s block=%d canonical=%d",
@@ -3730,9 +3871,9 @@ class BlockManager:
                     else:
                         run = _make_block_stored(
                             [block_hash],
-                            # A copy: the block keeps `token_ids` itself, and
-                            # the run grows its array in place.
-                            token_ids[:],
+                            # The run grows this fresh slice in place: the
+                            # block keeps its own bytes (`Block.token_bytes`).
+                            token_ids,
                             parent_hash if parent_hash != -1 else None,
                             hbs,
                             token_offset=i * hbs,
@@ -3774,22 +3915,21 @@ class BlockManager:
         if h is None:
             return 0
 
-        for i in range(start, num_full):
-            token_ids = self._hash_block_tokens(seq, i)
-            h = self.compute_hash(token_ids, h)
+        hashes, tokens = self._hash_run(seq, start, num_full, h)
+        for i, h, token_bytes in zip(range(start, num_full), hashes, tokens):
             block_id = seq.block_table[i]
             block = self.kv.block(block_id)
             indexed_block_id = self.kv.lookup(h)
             if indexed_block_id == -1:
-                self.kv.publish(block_id, h, token_ids)
+                self.kv.publish(block_id, h, token_bytes)
             else:
                 indexed_block = self.kv.block(indexed_block_id)
-                if indexed_block.token_ids != token_ids:
+                if indexed_block.token_bytes != token_bytes:
                     raise RuntimeError(
                         "Hash collision while registering received prefix: "
                         f"seq={seq.id} block={block_id} indexed={indexed_block_id}"
                     )
-                block.update(h, token_ids)
+                block.update(h, token_bytes)
 
         seq.num_hashed_tokens = max(seq.num_hashed_tokens, num_full * hbs)
         # The decode consumer has no local prefill postprocess to publish these
@@ -3881,7 +4021,7 @@ class BlockManager:
             if block_id < 0:
                 break
             block = self.kv.block(block_id)
-            if block.hash != block_hash or block.token_ids != token_ids:
+            if block.hash != block_hash or block.token_bytes != token_ids.tobytes():
                 break
             self.kv.claim(block_id)
             claimed.append(block_id)
@@ -4109,8 +4249,10 @@ class BlockManager:
         """Emit a BlockStored for blocks received from a remote KV transfer
         producer (Mooncake/MoriIO decode side). Called by the KVConnector
         worker once the transfer completes so external KV-cache consumers
-        (LMCache, etc.) can track them. The KV now sits in this engine's HBM,
-        so the medium is GPU like any block computed here.
+        (LMCache, etc.) can track them, and for each run of blocks a copy from
+        the pools of this rank's share group indexed (`_record_fetched`). The
+        KV now sits in this engine's HBM, so the medium is GPU like any block
+        computed here.
 
         `token_offset` is the sequence position of the first remote block;
         `cache_seed` is the seq's (see `_make_block_stored`)."""

@@ -28,6 +28,11 @@ this; nothing of it lives on the engine or the scheduler. Before each
    DP group has a running decode (`DPEngineCoreProc.dp_group_decoding`,
    carried on the existing per-step `_sync_dp_state` reduction).
 
+With `ATOM_OFFLOAD_MIDFORWARD_LOAD` (off by default) it also starts loads while
+a forward runs (`OffloadLoadWait._midforward_pass`): a request that arrives
+during a forward then has its load in flight, or landed, when the next step
+begins, instead of started there.
+
 Installed only for a KV connector whose offload tier loads early
 (`supports_early_load`: Mooncake Store); other connectors get no hook. No
 collective runs here and the step count is unchanged, so DP lockstep holds.
@@ -39,8 +44,12 @@ import logging
 import time
 
 from atom.kv_transfer import progress_doorbell
-from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
-from atom.model_engine.sequence import SequenceStatus
+from atom.kv_transfer.disaggregation.types import (
+    connector_metadata_has_work,
+    kv_config_has_producer,
+)
+from atom.kv_transfer.offload.mooncake_store import async_lookup
+from atom.model_engine.sequence import SequenceStatus, get_exit_sequence
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -89,6 +98,9 @@ class LoadWaitState:
     def _reset(self) -> None:
         self.steps = 0  # steps that started at least one load ahead of schedule()
         self.loads = 0  # loads started ahead of schedule()
+        self.midforward = 0  # loads started while a forward ran
+        self.passes = 0  # passes run while a forward ran
+        self.late = 0  # of those, ended after the forward's reply had arrived
         self.fresh = 0  # answers fetched before schedule() for a doorbell
         self.skipped = 0  # hold on: steps with nothing worth holding for
         self.waits = 0  # hold on: steps that held
@@ -113,15 +125,19 @@ class LoadWaitState:
         now = time.monotonic()
         if now - self._last_log < self.LOG_INTERVAL_S:
             return
-        if self.steps or self.fresh:
+        if self.steps or self.fresh or self.passes:
             logger.info(
-                "%s: [LOAD-WAIT] last %.0fs: steps=%d loads=%d fresh=%d "
+                "%s: [LOAD-WAIT] last %.0fs: steps=%d loads=%d midfwd=%d "
+                "midfwd_passes=%d midfwd_late=%d fresh=%d "
                 "skipped=%d waits=%d landed=%d timed_out=%d wakes=%d "
                 "avg_wait=%.1fms max_wait=%.1fms avg_bound=%.1fms tick=%.1fms",
                 label,
                 now - self._last_log,
                 self.steps,
                 self.loads,
+                self.midforward,
+                self.passes,
+                self.late,
                 self.fresh,
                 self.skipped,
                 self.waits,
@@ -140,7 +156,7 @@ class LoadWaitState:
 # -- scheduler-side passes (read the scheduler; no state of their own on it) ----
 
 
-def prestart_tier_loads(scheduler) -> list:
+def prestart_tier_loads(scheduler, *, during_forward: bool = False) -> list:
     """Run this tick's early tier load ahead of `schedule()` and return the
     requests it parked.
 
@@ -157,15 +173,29 @@ def prestart_tier_loads(scheduler) -> list:
     page reservation (`reserved_decode_blocks`) is installed only inside
     `_schedule()`. That is an ordering requirement, not a tuning choice; the
     pass inside `_schedule()`, behind the reservation, runs instead.
+
+    `during_forward`: a pass between two ticks, on a P/D producer
+    (`OffloadLoadWait._midforward_pass`). `running` then holds the forward's
+    own batch, which a producer hands off instead of decoding, and a producer
+    reserves no decode pages (no mixed scheduling), so nothing stops the pass.
+    It is no tick: it counts none and leaves the next tick its own pass, so the
+    retry and prune cadences keep their pace.
     """
-    if not scheduler.waiting or scheduler.has_running_decode():
+    if not scheduler.waiting:
+        return []
+    if not during_forward and scheduler.has_running_decode():
         return []
     scheduler._prefetch_waiting_lookups()
     early_load = scheduler._early_load
     entries = early_load.entries
     before = set(entries)
+    tick = early_load.tick
     early_load.mark_tick_pass_ran()
-    if not scheduler._early_load_tier_prefixes():
+    parked = scheduler._early_load_tier_prefixes()
+    if during_forward:
+        early_load.tick = tick
+        early_load.take_tick_pass()
+    if not parked:
         return []
     started = [
         seq
@@ -253,6 +283,8 @@ class OffloadLoadWait:
         # When the completion query now outstanding was requested; -inf when
         # it was requested outside this hook (taken as before any doorbell).
         self._asked_at = float("-inf")
+        # Requests whose loads the last forward's passes started.
+        self._midforward: list = []
 
     # -- hooks ---------------------------------------------------------------
 
@@ -264,12 +296,17 @@ class OffloadLoadWait:
         scheduler = engine.scheduler
         state = self.state
         self._asked_at = float("-inf")
-        started = prestart_tier_loads(scheduler)
+        own = prestart_tier_loads(scheduler)
+        # Loads started while the last forward ran and still in flight are
+        # held for like this step's own.
+        started = own + [s for s in self._midforward if scheduler._still_loading(s)]
+        self._midforward.clear()
         held = False
         if started:
-            self._ship_connector_meta()
-            state.steps += 1
-            state.loads += len(started)
+            if own:
+                self._ship_connector_meta()
+                state.steps += 1
+                state.loads += len(own)
             if self.hold:
                 budget = state.budget_s(
                     *load_wait_tradeoff(scheduler, started),
@@ -287,6 +324,65 @@ class OffloadLoadWait:
         if not held:
             self._fetch_fresh_answer()
         state.maybe_log(engine.label)
+
+    # -- while a forward runs --------------------------------------------------
+
+    def start_loads_during_forwards(self, config) -> bool:
+        """`ATOM_OFFLOAD_MIDFORWARD_LOAD`: have `_midforward_pass` run each
+        time a tier lookup answers while the engine waits for a forward. False
+        where it cannot: an engine that decodes (only a P/D producer's running
+        batch is known to need no pages later), pipeline parallelism, TP ranks
+        on another node (no side channel to them), a state offload tier (its
+        loads go with a step's metadata)."""
+        engine = self._engine
+        mgr = engine.runner_mgr
+        if not kv_config_has_producer(config.kv_transfer_config):
+            why = "the engine is not a P/D producer"
+        elif config.pipeline_parallel_size > 1:
+            why = "pipeline parallelism"
+        elif not mgr.side_kv_sockets:
+            why = "TP ranks on another node have no side channel"
+        elif engine.scheduler.block_manager.state_offload is not None:
+            why = "a state offload tier"
+        else:
+            mgr.while_forward = self._midforward_pass
+            async_lookup.on_answer = mgr.wake
+            return True
+        logger.warning(
+            "%s: ATOM_OFFLOAD_MIDFORWARD_LOAD is set but stays off: %s",
+            engine.label,
+            why,
+        )
+        return False
+
+    def _midforward_pass(self) -> None:
+        """On the engine thread, idle until the forward's reply: take the
+        requests that arrived, start the tier loads whose lookups answered and
+        send them to the workers' side channel, where they run beside the
+        forward. Otherwise such a load starts at the next step, after the whole
+        forward, and mostly misses that step's hold too.
+
+        Nothing the running batch uses is touched: nothing is scheduled, and a
+        load writes only the blocks it was just given. Rank-local, no
+        collective. A pass that is still running when the forward replies
+        delays that reply's read, and with it the DP peers' next step: those
+        are counted (`midfwd_late`).
+        """
+        engine = self._engine
+        scheduler = engine.scheduler
+        state = self.state
+        if engine.pull_and_process_input_queue():
+            # The exit request is the engine loop's to act on.
+            engine.input_queue.put_nowait([get_exit_sequence()])
+        started = prestart_tier_loads(scheduler, during_forward=True)
+        if started:
+            meta = scheduler.kv_connector.build_load_meta()
+            if connector_metadata_has_work(meta):
+                engine.runner_mgr.send_side_kv(meta)
+            self._midforward += started
+            state.midforward += len(started)
+        state.passes += 1
+        state.late += engine.runner_mgr.reply_arrived()
 
     # -- internals -------------------------------------------------------------
 
@@ -394,9 +490,19 @@ def load_wait_hook(engine, config) -> OffloadLoadWait | None:
     connector, a P/D-only connector, dense or DSV4 offload): the same decision
     the engine's channel and its workers' load pools take."""
     if not progress_doorbell.enabled(config):
+        if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD:
+            logger.warning(
+                "%s: ATOM_OFFLOAD_MIDFORWARD_LOAD is set but stays off: no "
+                "offload load wait (ATOM_OFFLOAD_LOAD_EVENT_WAIT=0, or no "
+                "offload tier that loads early)",
+                engine.label,
+            )
         return None
-    return OffloadLoadWait(
+    hook = OffloadLoadWait(
         engine,
         config.parallel_config.data_parallel_size,
         hold=envs.ATOM_OFFLOAD_LOAD_WAIT_HOLD,
     )
+    if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD:
+        hook.start_loads_during_forwards(config)
+    return hook

@@ -11,7 +11,6 @@ against real files.
 import atexit
 import concurrent.futures
 import itertools
-import json
 import logging
 import os
 import threading
@@ -28,6 +27,7 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from atom.model_loader.weight_utils import (
     download_weights_from_hf,
     filter_duplicate_safetensors_files,
+    safetensors_header,
 )
 from atom.utils import envs
 
@@ -43,34 +43,20 @@ if "F8_E8M0" not in safetensors.torch._TYPES and hasattr(torch, "float8_e8m0fnu"
     safetensors.torch._TYPES["F8_E8M0"] = torch.float8_e8m0fnu
 
 
-_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
-
-
 def _read_header(st_file: str) -> tuple[dict, int] | None:
     """A safetensors file's header and the file offset its data starts at.
 
     The header is a little-endian u64 byte count followed by that much JSON, so
-    this costs one small read and never touches the tensor data.
+    this costs one small read and never touches the tensor data
+    (`safetensors_header`).
 
     Returns None if the header cannot be read, so the caller falls back to the
     real reader and that produces the real diagnostic -- a truncated or corrupt
     file should not be reported as a JSON error from a fast path.
     """
     try:
-        with open(st_file, "rb") as f:
-            raw_len = f.read(8)
-            if len(raw_len) != 8:
-                return None
-            header_len = int.from_bytes(raw_len, "little")
-            if not 0 < header_len <= _MAX_SAFETENSORS_HEADER_BYTES:
-                return None
-            raw_header = f.read(header_len)
-            if len(raw_header) != header_len:
-                return None
-            header = json.loads(raw_header)
+        header_len, header = safetensors_header(st_file)
     except (OSError, ValueError):
-        return None
-    if not isinstance(header, dict):
         return None
     header.pop("__metadata__", None)
     return header, 8 + header_len

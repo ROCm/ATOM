@@ -185,6 +185,22 @@ fn media_parts(request: &ChatCompletionRequest) -> impl Iterator<Item = (&'stati
         .filter_map(media_url)
 }
 
+/// A generate request's media (`ParsedInference::media_count`).
+fn generate_media_count(generate: &GenerateRequest) -> usize {
+    fn items(data: &serde_json::Value) -> usize {
+        match data {
+            serde_json::Value::Array(values) => values.iter().map(items).sum(),
+            serde_json::Value::Null => 0,
+            _ => 1,
+        }
+    }
+    let items = |data: &Option<serde_json::Value>| data.as_ref().map_or(0, items);
+    items(&generate.image_data)
+        + items(&generate.video_data)
+        + items(&generate.audio_data)
+        + usize::from(generate.input_embeds.is_some())
+}
+
 /// A media part's kind and URL; `None` for text.
 fn media_url(part: &ContentPart) -> Option<(&'static str, &str)> {
     match part {
@@ -490,22 +506,9 @@ impl ParsedInference {
     /// nested as a batch's are, count the non-null items they hold, so `[]`
     /// and `[[],[]]` count none), and its `input_embeds` as one.
     pub(crate) fn media_count(&self) -> usize {
-        fn items(data: &serde_json::Value) -> usize {
-            match data {
-                serde_json::Value::Array(values) => values.iter().map(items).sum(),
-                serde_json::Value::Null => 0,
-                _ => 1,
-            }
-        }
         match self {
             Self::Chat(chat) => media_parts(chat).count(),
-            Self::Generate(generate) => {
-                let items = |data: &Option<serde_json::Value>| data.as_ref().map_or(0, items);
-                items(&generate.image_data)
-                    + items(&generate.video_data)
-                    + items(&generate.audio_data)
-                    + usize::from(generate.input_embeds.is_some())
-            }
+            Self::Generate(generate) => generate_media_count(generate),
             Self::Completion(_) | Self::Messages(_) | Self::Responses(_) => 0,
         }
     }
@@ -536,6 +539,16 @@ impl ParsedInference {
             front,
         };
         (metadata, Some(routed))
+    }
+
+    /// Whether a chat has a content part other than text.
+    pub(crate) fn chat_carries_media(chat: &ChatCompletionRequest) -> bool {
+        media_parts(chat).next().is_some()
+    }
+
+    /// Whether a `/generate` request has image, video, audio or embedding input.
+    pub(crate) fn generate_carries_media(generate: &GenerateRequest) -> bool {
+        generate_media_count(generate) > 0
     }
 
     pub fn chat(&self) -> Option<&ChatCompletionRequest> {

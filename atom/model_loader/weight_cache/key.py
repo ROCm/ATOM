@@ -18,8 +18,10 @@ import os
 from torch import nn
 
 from atom.model_loader.weight_cache.values import _fp, _norm
-from atom.model_loader.weight_iterator import _MAX_SAFETENSORS_HEADER_BYTES
-from atom.model_loader.weight_utils import local_model_dir
+from atom.model_loader.weight_utils import (
+    _MAX_SAFETENSORS_HEADER_BYTES,
+    local_model_dir,
+)
 
 # Launch options (Config fields) that change the loaded weights, or decide
 # whether loading changes an object. The cache does not find these by itself:

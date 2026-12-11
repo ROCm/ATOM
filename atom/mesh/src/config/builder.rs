@@ -1,7 +1,7 @@
 use super::{
     AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, EncodeConfig,
     FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
-    RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig,
+    RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig, VllmKvConnector,
 };
 use crate::core::ConnectionMode;
 
@@ -45,6 +45,16 @@ impl RouterConfigBuilder {
 
     pub fn backend(mut self, backend: BackendType) -> Self {
         self.config.backend = backend;
+        self
+    }
+
+    pub fn vllm_kv_connector(mut self, connector: VllmKvConnector) -> Self {
+        self.config.vllm_kv_connector = connector;
+        self
+    }
+
+    pub fn vllm_moriio_peers(mut self, peers: Vec<super::VllmMoriioPeer>) -> Self {
+        self.config.vllm_moriio_peers = peers;
         self
     }
 
@@ -164,6 +174,13 @@ impl RouterConfigBuilder {
 
     pub fn atom_pd_rank_mapping_policy(mut self, policy: AtomPdRankMappingPolicy) -> Self {
         self.config.atom_pd_rank_mapping_policy = policy;
+        self
+    }
+
+    /// Sends each request to an ATOM gRPC worker over its instance's Session, but one
+    /// sampling `n` above 1, which keeps its Generate call.
+    pub fn atom_grpc_session(mut self, enable: bool) -> Self {
+        self.config.atom_grpc_session = enable;
         self
     }
 
@@ -508,6 +525,17 @@ impl RouterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An embedder sends ATOM requests over the Session with the builder alone.
+    #[test]
+    fn test_atom_grpc_session_is_set_by_the_builder() {
+        let built = |enable| {
+            let builder = RouterConfigBuilder::new().regular_mode(Vec::new());
+            builder.atom_grpc_session(enable).build().unwrap()
+        };
+        assert!(built(true).atom_grpc_session);
+        assert!(!built(false).atom_grpc_session);
+    }
 
     /// Test that .to_builder() round-trip conversion works correctly
     #[test]

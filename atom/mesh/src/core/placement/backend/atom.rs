@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::super::planner::{idx2idx, Idx2Idx};
 use super::super::types::AdapterError;
-use super::{BackendAdapter, PairCtx};
+use super::{prefill_kv, BackendAdapter, PairCtx, PdFlow, PdProfile};
 use crate::config::types::AtomPdRankMappingPolicy;
 use crate::core::{Worker, WorkerRegistry};
 
@@ -64,7 +64,7 @@ pub fn offers_early_handoff(data: &Value) -> bool {
         == Some(EARLY_HANDOFF_VERSION)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AtomPrefillInfo {
     pub tp_sizes: HashMap<String, usize>,
     pub chunked_transfer: HashMap<String, Value>,
@@ -298,6 +298,13 @@ fn downcast(ctx: &PairCtx) -> Result<&AtomPairCtx, AdapterError> {
 }
 
 impl BackendAdapter for AtomAdapter {
+    fn profile(&self) -> PdProfile {
+        PdProfile {
+            flow: PdFlow::PullAfterPrefill,
+            owns_worker_request_id: false,
+        }
+    }
+
     fn prepare_pair(
         &self,
         prefill: &dyn Worker,
@@ -346,6 +353,10 @@ impl BackendAdapter for AtomAdapter {
     /// metadata from the completed prefill response in execute_atom_relay.
     fn inject_decode_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
         let pair = downcast(ctx)?;
+        // E's output is P's input; D receives P's KV instead.
+        body.as_object_mut()
+            .ok_or(AdapterError::BodyNotObject)?
+            .remove(EC_TRANSFER_PARAMS);
         let chunkable = Self::can_chunk_request(body, pair.carries_media);
         if let Some(kv) = self.plan_pair(ctx, chunkable, false)?.decode_kv {
             body.as_object_mut()
@@ -368,7 +379,48 @@ impl BackendAdapter for AtomAdapter {
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String> {
         downcast(ctx).ok().map(|c| c.transfer_id.clone())
     }
+
+    /// P's params, enriched for decode (`enrich_decode_kv`), with P's
+    /// prompt-id echo carried over.
+    fn decode_kv_from_prefill(
+        &self,
+        prefill_body: &Value,
+        ctx: &PairCtx,
+    ) -> Result<Value, AdapterError> {
+        let mut kv = prefill_kv(prefill_body)?;
+        self.enrich_decode_kv(&mut kv, ctx)?;
+        let carried = Self::carry_prompt_token_ids(prefill_body, &mut kv);
+        debug!(
+            "ATOM PD request_id={} carried {} prompt token ids to decode",
+            downcast(ctx)?.transfer_id,
+            carried
+        );
+        Ok(kv)
+    }
+
+    /// E runs for a chat with media. It answers once, without streaming.
+    fn encode_request(&self, body: &Value, route: &str, media_count: usize) -> Option<Value> {
+        let path = route.split('?').next().unwrap_or(route);
+        if path != "/v1/chat/completions" || media_count == 0 {
+            return None;
+        }
+        let mut encode_body = body.clone();
+        let obj = encode_body.as_object_mut()?;
+        obj.insert("stream".to_string(), Value::Bool(false));
+        obj.remove("stream_options");
+        Some(encode_body)
+    }
+
+    fn inject_encode_output(&self, body: &mut Value, params: Value) -> Result<(), AdapterError> {
+        body.as_object_mut()
+            .ok_or(AdapterError::BodyNotObject)?
+            .insert(EC_TRANSFER_PARAMS.to_string(), params);
+        Ok(())
+    }
 }
+
+/// E's opaque output: an `atom.ec_transfer` handle naming its transport.
+pub const EC_TRANSFER_PARAMS: &str = "ec_transfer_params";
 
 /// The prefill worker that the ATOM P/D rank-mapping `policy` pairs with `decode`.
 pub fn apply_atom_pd_rank_mapping_policy(
