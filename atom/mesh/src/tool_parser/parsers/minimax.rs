@@ -1066,6 +1066,42 @@ mod tests {
         );
     }
 
+    /// A tool call MiniMax-M3.1-Flash generated, captured raw from `/v1/completions`
+    /// (no server-side parser): every tag carries the namespace token, and nested
+    /// list items arrive as repeated `<item>` elements.
+    #[tokio::test]
+    async fn a_captured_m3_tool_call_with_nested_lists_parses_by_schema() {
+        let output = r#"]<]minimax[>[<tool_call>
+]<]minimax[>[<invoke name="create_tasks">]<]minimax[>[<project>atlas]<]minimax[>[</project>]<]minimax[>[<tasks>]<]minimax[>[<item>]<]minimax[>[<title>fix login]<]minimax[>[</title>]<]minimax[>[<priority>1]<]minimax[>[</priority>]<]minimax[>[<tags>]<]minimax[>[<item>auth]<]minimax[>[</item>]<]minimax[>[<item>bug]<]minimax[>[</item>]<]minimax[>[</tags>]<]minimax[>[</item>]<]minimax[>[<item>]<]minimax[>[<title>write docs]<]minimax[>[</title>]<]minimax[>[<priority>3]<]minimax[>[</priority>]<]minimax[>[<tags>]<]minimax[>[<item>docs]<]minimax[>[</item>]<]minimax[>[</tags>]<]minimax[>[</item>]<]minimax[>[</tasks>]<]minimax[>[</invoke>
+]<]minimax[>[</tool_call>"#;
+        let tools = vec![Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "create_tasks".to_string(),
+                description: None,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "project": {"type": "string"},
+                        "tasks": {"type": "array", "items": {"type": "object", "properties": {
+                            "title": {"type": "string"},
+                            "priority": {"type": "integer"},
+                            "tags": {"type": "array", "items": {"type": "string"}}
+                        }}}
+                    }
+                }),
+                strict: None,
+            },
+        }];
+        assert_eq!(
+            complete_args(output, &tools).await,
+            json!({"project": "atlas", "tasks": [
+                {"title": "fix login", "priority": 1, "tags": ["auth", "bug"]},
+                {"title": "write docs", "priority": 3, "tags": ["docs"]}
+            ]})
+        );
+    }
+
     /// An element holding both text and children keeps its text under `$text`,
     /// as vLLM's `minimax_m3_mixed_content_is_preserved_as_text_field`.
     #[tokio::test]
