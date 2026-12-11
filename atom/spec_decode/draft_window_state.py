@@ -413,8 +413,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         group = runner.h2d_groups[DRAFT_STATE_GROUP]
         # Lists of `batch` index state-holding seqs; `state_rows` maps them to
         # batch rows. A row holding none keeps -1 and writes no ring.
-        slots = np.full(running_bs, -1, dtype=np.int64)
-        slots[batch.state_rows] = batch.state_slots_committed
+        slots = self.window.request_slots(batch, running_bs)
         starts = var["draft_ring_starts"]
         starts.acquire_write()
         starts.np[:running_bs, 0] = self.window.ring_starts(slots)

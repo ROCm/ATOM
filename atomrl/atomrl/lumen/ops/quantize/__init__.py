@@ -29,6 +29,7 @@ from atomrl.lumen.ops.quantize.ops import (
     is_cdna4,
     quant_fp8_blockwise_impl,
     quant_fp8_blockwise_segment_m_impl,
+    quant_fp8_blockwise_weight_3d,
     quant_fp8_tensorwise_impl,
     transpose_packed_fp4,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "is_cdna4",
     "quant_fp8_blockwise_impl",
     "quant_fp8_blockwise_segment_m_impl",
+    "quant_fp8_blockwise_weight_3d",
     "quant_fp8_tensorwise_impl",
     "quantized_linear",
     "transpose_packed_fp4",

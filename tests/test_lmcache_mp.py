@@ -136,6 +136,62 @@ def test_mp_config_rejects_unsupported_topologies(kwargs, message):
         deployment._validate_mp_config(_config(**kwargs))
 
 
+def _with_dspark_draft(config, arch):
+    """`config` with a DSpark draft of `arch` (a GQA, so MHA-family, stack): the
+    released sliding-window draft, whose KV a Kimi target keeps in its window
+    ring, or a GQA draft that keeps its own paged pool."""
+    config.kv_cache_block_size = 64
+    config.dspark = SimpleNamespace(draft_window_state=False)
+    config.speculative_config = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        draft_kv_dtype="fp8",
+        draft_model_hf_config=SimpleNamespace(
+            architectures=[arch],
+            model_type="qwen3",
+            num_hidden_layers=5,
+            num_key_value_heads=16,
+            num_attention_heads=96,
+            hidden_size=7168,
+            head_dim=64,
+            sliding_window=2048,
+        ),
+    )
+    return config
+
+
+def test_k3_dcp8_admits_the_ring_draft_and_refuses_a_paged_pool_draft(monkeypatch):
+    """lmcache_mp at K3 TP8/DCP8 takes a draft whose KV rides the KDA state
+    slot (no PAGE region of its own) and refuses one that adds paged regions."""
+    import atom.config
+    from atom.spec_decode.draft_kv import draft_owns_paged_kv_pool
+
+    # aiter's fp8 dtype, without aiter.
+    monkeypatch.setattr(
+        atom.config, "kv_cache_torch_dtype", lambda d: torch.float8_e4m3fn
+    )
+
+    def k3(arch):
+        return _with_dspark_draft(
+            _config(model_type="kimi_linear", tp=8, dcp=8, kv_lora_rank=512), arch
+        )
+
+    ring = k3("K3DSparkGQASWAModel")
+    assert not draft_owns_paged_kv_pool(ring)
+    assert deployment._validate_mp_config(ring) == (8, 1)
+    pooled = k3("K3DSparkGQAModel")
+    assert draft_owns_paged_kv_pool(pooled)
+    with pytest.raises(NotImplementedError, match="does not support DCP"):
+        deployment._validate_mp_config(pooled)
+    # A paged-pool draft also keeps an MLA target's PAGE object from counting
+    # as TP-replicated (its regions are per-rank shards).
+    glm = _config(model_type="glm_moe_dsa", tp=8, kv_lora_rank=512)
+    assert deployment._config_has_fully_replicated_tp_pages(glm)
+    assert not deployment._config_has_fully_replicated_tp_pages(
+        _with_dspark_draft(glm, "K3DSparkGQAModel")
+    )
+
+
 def test_mp_config_accepts_arbitrary_model_type():
     assert deployment._validate_mp_config(_config(model_type="ordinary_mha")) == (
         2,

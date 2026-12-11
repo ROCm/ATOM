@@ -94,6 +94,7 @@ def test_engine_push_loops_use_shared_interval(monkeypatch, kind, configured, in
             False,
             shutdown,
             True,
+            False,
         ),
         _validate_dp_sync_interval=lambda interval: interval,
         runner_mgr=SimpleNamespace(call_func=lambda *args, **kwargs: None),

@@ -423,18 +423,60 @@ class TestScheduleTicksTheWindow:
 
 
 class TestGroupPrefillTick:
-    """An idle DP rank dummy-prefills beside a peer's prefill only when the
-    runners recorded prefill token graphs, whatever ATOM_TOKEN_GRAPH_SIZES
-    says: a backend without `supports_token_graph` records none, and its
-    dummy prefill would have no bucket to run on."""
+    """When a peer prefills, the scheduling mode determines who yields decode."""
 
     @pytest.mark.parametrize("recorded", [False, True])
-    def test_follows_recorded_graphs_not_the_env(self, monkeypatch, recorded):
+    @pytest.mark.parametrize("mixed", [False, True])
+    @pytest.mark.parametrize("local", [False, True])
+    def test_yields_only_for_separate_phases_with_group_delayer_and_graphs(
+        self, monkeypatch, recorded, mixed, local
+    ):
         monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "256,512")
-        sched = Scheduler(MockConfig(), prefill_token_graphs=recorded)
-        sched.set_prefill_delayer(SimpleNamespace(is_local=False))
+        sched = Scheduler(
+            MockConfig(enable_mixed_prefill_decode=mixed), prefill_token_graphs=recorded
+        )
+        sched.set_prefill_delayer(SimpleNamespace(is_local=local))
         decision = PrefillDecision(allow=True, prefillable_ranks=1)
-        assert sched._group_prefill_tick(decision) is recorded
+        assert sched._should_yield_decode_to_group_prefill(decision) is (
+            recorded and not mixed and not local
+        )
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    @pytest.mark.parametrize("has_prefill", [False, True])
+    @pytest.mark.parametrize("has_decode", [False, True])
+    def test_schedules_local_rows_on_group_prefill(
+        self, seq_factory, mixed, has_prefill, has_decode
+    ):
+        sched = Scheduler(
+            MockConfig(enable_mixed_prefill_decode=mixed), prefill_token_graphs=True
+        )
+        decode = seq_factory([10] * 4)
+        if has_decode:
+            sched.add(decode)
+            batch, _ = sched.schedule()
+            _step(sched, batch, batch.req_ids)
+
+        delayer = mock.Mock(spec=PrefillDelayer, is_local=False, max_queue_ms=None)
+        delayer.protects_decode.return_value = False
+        delayer.should_allow_prefill.return_value = PrefillDecision(
+            allow=True, prefillable_ranks=1
+        )
+        sched.set_prefill_delayer(delayer)
+        prompt = seq_factory([20] * 8)
+        if has_prefill:
+            sched.add(prompt)
+
+        result = sched.schedule()
+        prefills = [prompt.id] if has_prefill else []
+        decodes = [decode.id] if has_decode and mixed else []
+        if not (prefills or decodes):
+            assert result is None
+            return
+        assert result is not None
+        batch, _ = result
+        assert batch.req_ids == prefills + decodes
+        assert batch.total_tokens_num_prefill == 8 * len(prefills)
+        assert batch.total_tokens_num_decode == len(decodes)
 
 
 # ── add / extend / query ───────────────────────────────────────────────────
