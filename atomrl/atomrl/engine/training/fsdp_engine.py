@@ -47,6 +47,7 @@ from atomrl.core.config import (
 from atomrl.engine.training.base_engine import BaseEngine, BaseEngineCtx, EngineRegistry
 from atomrl.engine.training.fsdp_backend import FSDP2Backend
 from atomrl.utils.fsdp_utils import (
+    _clip_cpu_sharded_grad_norm_,
     fsdp2_clip_grad_norm_,
     load_fsdp_model_to_gpu,
     load_fsdp_optimizer,
@@ -65,24 +66,6 @@ from atomrl.utils.torch_functional import (
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "WARN"))
-
-
-@torch.no_grad()
-def _clip_cpu_sharded_grad_norm_(
-    model: nn.Module, max_norm: float, device: torch.device, group: dist.ProcessGroup
-) -> torch.Tensor:
-    grads = [
-        param.grad.to_local() for param in model.parameters() if param.grad is not None
-    ]
-    local_norm = torch.nn.utils.get_total_norm(grads, norm_type=2.0)
-    # The gradients live on CPU, but their mesh's process group uses the GPU.
-    total_norm = local_norm.to(device).square_()
-    dist.all_reduce(total_norm, group=group)
-    total_norm.sqrt_()
-    if grads:
-        clip_coef = (max_norm / (total_norm.cpu() + 1e-6)).clamp_(max=1.0)
-        torch._foreach_mul_(grads, clip_coef)
-    return total_norm
 
 
 class FSDP2Engine(BaseEngine):
@@ -142,7 +125,7 @@ class FSDP2Engine(BaseEngine):
 
     @property
     def uses_fsdp2_cpu_offload_policy(self) -> bool:
-        return self.engine_config.param_offload and dist.is_initialized()
+        return bool(getattr(self.module, "_atomrl_cpu_offload_policy", False))
 
     @property
     def is_optimizer_offload_enabled(self) -> bool:
@@ -161,26 +144,13 @@ class FSDP2Engine(BaseEngine):
     def _build_model_optimizer(self) -> None:
         training_cfg = self._make_backend_config()
         fsdp_cfg = self._make_fsdp_config()
-        from_cpu = self.engine_config.load_hf_shards_from_cpu
-
-        if from_cpu:
-            if not dist.is_initialized() or dist.get_world_size() < 2:
-                raise ValueError(
-                    "load_hf_shards_from_cpu requires a multi-rank FSDP2 process group."
-                )
-            if training_cfg.get("use_tiny_lm"):
-                raise ValueError("load_hf_shards_from_cpu requires an HF model.")
-
-        with torch.device("cpu") if from_cpu else nullcontext():
-            module = FSDP2Backend.build_model(self.model_name, training_cfg)
-        module = FSDP2Backend.apply_lumen_optimizations(module, self.quant_config)
-        if self._is_lora:
-            module = self._build_lora_module(module)
-
-        if from_cpu:
-            module = FSDP2Backend.apply_fsdp2_from_cpu(module, fsdp_cfg)
-        else:
-            module = FSDP2Backend.apply_fsdp2(module, fsdp_cfg)
+        module = FSDP2Backend.build_sharded_model(
+            self.model_name,
+            training_cfg,
+            fsdp_cfg,
+            self.quant_config,
+            model_transform=self._build_lora_module if self._is_lora else None,
+        )
 
         self.module = module
 
@@ -698,13 +668,21 @@ class FSDP2Engine(BaseEngine):
         if device in ("cuda", "gpu"):
             if model and not self.uses_fsdp2_cpu_offload_policy:
                 load_fsdp_model_to_gpu(self.module)
-            if optimizer and self.optimizer is not None:
+            if (
+                optimizer
+                and self.optimizer is not None
+                and not self.uses_fsdp2_cpu_offload_policy
+            ):
                 load_fsdp_optimizer(self.optimizer, device)
             gc.collect()
         elif device == "cpu":
             if model and not self.uses_fsdp2_cpu_offload_policy:
                 offload_fsdp_model_to_cpu(self.module)
-            if optimizer and self.optimizer is not None:
+            if (
+                optimizer
+                and self.optimizer is not None
+                and not self.uses_fsdp2_cpu_offload_policy
+            ):
                 offload_fsdp_optimizer(self.optimizer)
 
     # ------------------------------------------------------------------

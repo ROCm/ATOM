@@ -42,6 +42,7 @@ Files:
 - `atomrl/atomrl/engine/inference/vllm_colocate_worker_ext.py`
 - `atomrl/atomrl/engine/training/base_engine.py`
 - `atomrl/atomrl/engine/training/fsdp_engine.py`
+- `atomrl/atomrl/engine/training/fsdp_initialization.py`
 - `atomrl/atomrl/engine/training/vllm_colocate_worker_ext.py`
 - `atomrl/atomrl/rewards/math_reward.py`
 - `atomrl/atomrl/trainer/metric_utils.py`

@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+import pytest
+import torch
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
+
+
+def test_repeated_model_loading_does_not_wrap_packing_itself(monkeypatch):
+    from atomrl.engine.training import packing
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    def original(*args, **kwargs):
+        return "original"
+
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS, "sdpa", original)
+    monkeypatch.setattr(packing, "_original_attn_fn", None)
+    assert packing.patch_attention_for_packing()
+    assert not packing.patch_attention_for_packing()
+    assert packing._original_attn_fn is original
+    assert ALL_ATTENTION_FUNCTIONS["sdpa"](None, None, None, None, None) == "original"
+
+
+def test_offload_policy_tracks_wrapping_not_process_group(monkeypatch):
+    from atomrl.engine.training import fsdp_engine
+
+    engine = fsdp_engine.FSDP2Engine({}, {"param_offload": True}, {})
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    assert not engine.uses_fsdp2_cpu_offload_policy
+    engine.module = torch.nn.Linear(2, 2)
+    engine.module._atomrl_cpu_offload_policy = True
+    engine.optimizer = torch.optim.AdamW(engine.module.parameters())
+    calls = []
+    for name in (
+        "load_fsdp_model_to_gpu",
+        "offload_fsdp_model_to_cpu",
+        "load_fsdp_optimizer",
+        "offload_fsdp_optimizer",
+    ):
+        monkeypatch.setattr(fsdp_engine, name, lambda *args: calls.append(args))
+    engine.to("cuda")
+    engine.to("cpu")
+    assert not calls
+
+
+@pytest.mark.parametrize("strategy", ["replicate", "full_shard"])
+def test_non_distributed_factory_is_materialized(strategy, monkeypatch):
+    from atomrl.engine.training.fsdp_backend import FSDP2Backend
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    model = FSDP2Backend.build_sharded_model(
+        "",
+        {"tiny_lm": {"vocab_size": 17, "dim": 8, "n_layers": 1}},
+        {"enabled": True, "strategy": strategy},
+    )
+    assert all(p.device.type == "cpu" for p in model.parameters())
+    assert model(torch.ones((1, 3), dtype=torch.long)).shape == (1, 3, 17)
+
+
+def test_layout_mismatch_fails_before_tensor_broadcast(monkeypatch):
+    from atomrl.engine.training.fsdp_initialization import validate_model_layout
+
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+
+    def gather(target, layout):
+        target[:] = [layout, ([], [])]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    with pytest.raises(ValueError, match="layouts or aliases differ"):
+        validate_model_layout(torch.nn.Linear(2, 2))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_offload_clips_local_gradients_with_global_norm(tmp_path, monkeypatch, dtype):
+    from atomrl.engine.training.fsdp_engine import _clip_cpu_sharded_grad_norm_
+
+    pytest.importorskip("torch.testing._internal.distributed.fake_pg")
+    store = dist.FileStore(str(tmp_path / "rendezvous"), world_size=2)
+    dist.init_process_group("fake", store=store, rank=0, world_size=2)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        model = torch.nn.Linear(1, 2, bias=False, dtype=dtype)
+        fully_shard(model, mesh=mesh)
+        model.weight.grad = torch.full_like(model.weight, 3.0)
+
+        def sum_squared_norms(value, *, group):
+            assert group is mesh.get_group()
+            torch.testing.assert_close(value, torch.tensor(9.0))
+            value.add_(16.0)
+
+        monkeypatch.setattr(dist, "all_reduce", sum_squared_norms)
+        norm = _clip_cpu_sharded_grad_norm_(
+            model, 2.5, torch.device("cpu"), mesh.get_group()
+        )
+        torch.testing.assert_close(norm, torch.tensor(5.0))
+        torch.testing.assert_close(
+            model.weight.grad.to_local(), torch.tensor([[1.5]], dtype=dtype)
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_offload_rank_without_gradients_still_reduces(monkeypatch):
+    from atomrl.engine.training.fsdp_engine import _clip_cpu_sharded_grad_norm_
+
+    group = object()
+
+    def sum_squared_norms(value, *, group):
+        torch.testing.assert_close(value, torch.tensor(0.0))
+        value.fill_(16.0)
+
+    monkeypatch.setattr(dist, "all_reduce", sum_squared_norms)
+    norm = _clip_cpu_sharded_grad_norm_(
+        torch.nn.Identity(), 2.5, torch.device("cpu"), group
+    )
+    torch.testing.assert_close(norm, torch.tensor(4.0))
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2])
+def test_cpu_checkpoint_restore_preserves_optimizer_parameters(tmp_path, rank):
+    from atomrl.utils.fsdp_utils import restore_offloaded_model_weights
+
+    pytest.importorskip("torch.testing._internal.distributed.fake_pg")
+    store = dist.FileStore(str(tmp_path / "restore"), world_size=3)
+    dist.init_process_group("fake", store=store, rank=rank, world_size=3)
+    try:
+        model = torch.nn.Linear(2, 5, bias=False)
+        model.register_buffer("counter", torch.tensor([0.0]))
+        fully_shard(model, mesh=init_device_mesh("cpu", (3,)))
+        optimizer = torch.optim.AdamW(model.parameters())
+        original = model.weight
+        weights = torch.arange(10.0).reshape(5, 2)
+        restore_offloaded_model_weights(
+            model, {"weight": weights, "counter": torch.tensor([7.0])}
+        )
+        assert model.weight is original is optimizer.param_groups[0]["params"][0]
+        torch.testing.assert_close(model.weight.to_local(), weights.chunk(3)[rank])
+        torch.testing.assert_close(model.counter, torch.tensor([7.0]))
+    finally:
+        dist.destroy_process_group()

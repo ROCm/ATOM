@@ -76,6 +76,7 @@ advance/fp8_quantization
 advance/moe_r3
 advance/sddd
 advance/distributed
+fsdp2_loading
 advance/async_training
 advance/algorithms
 ```

@@ -477,9 +477,6 @@ class RLTrainer:
             "optimizer_offload": fsdp_cfg_dict.get("optimizer_offload", False),
             "grad_offload": fsdp_cfg_dict.get("grad_offload", False),
             "reshard_after_forward": fsdp_cfg_dict.get("reshard_after_forward", True),
-            "load_hf_shards_from_cpu": fsdp_cfg_dict.get(
-                "load_hf_shards_from_cpu", False
-            ),
             "model_dtype": master_dtype_str,
             "mixed_precision": {
                 "param_dtype": compute_dtype_str,
@@ -1979,7 +1976,7 @@ class RLTrainer:
         model_sd = payload.get("model_state_dict")
         if model_sd and self._actor_model is not None:
             if getattr(self._engine, "uses_fsdp2_cpu_offload_policy", False):
-                from atomrl.engine.training.hf_shard_loader import (
+                from atomrl.utils.fsdp_utils import (
                     restore_offloaded_model_weights,
                 )
 

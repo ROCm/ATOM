@@ -310,9 +310,6 @@ class AtomActorWorker(BaseWorker):
                 "optimizer_offload": fsdp_cfg.get("optimizer_offload", False),
                 "grad_offload": fsdp_cfg.get("grad_offload", False),
                 "reshard_after_forward": fsdp_cfg.get("reshard_after_forward", True),
-                "load_hf_shards_from_cpu": fsdp_cfg.get(
-                    "load_hf_shards_from_cpu", False
-                ),
                 "model_dtype": "fp32",
                 "mixed_precision": {
                     "param_dtype": compute_dtype,

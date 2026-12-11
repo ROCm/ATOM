@@ -46,9 +46,18 @@ from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
 from atomrl.trainer.message_queue import AsyncMessageQueue, SampleItem
 from atomrl.trainer.weight_sync import FilesystemWeightSync
+from atomrl.utils.fsdp_utils import clip_fsdp_model_grad_norm_
 from atomrl.utils.metrics import MetricsTracker
 
 logger = logging.getLogger(__name__)
+
+
+def _local_tensor(value: torch.Tensor) -> torch.Tensor:
+    # Rank-zero diagnostics must not trigger a DTensor scalar redistribution.
+    # This also keeps CPUOffloadPolicy gradients away from GPU collectives.
+    from torch.distributed.tensor import DTensor
+
+    return value.to_local() if isinstance(value, DTensor) else value
 
 
 def _algo_num_generations(config: AtomRLConfig) -> int:
@@ -163,21 +172,14 @@ class AsyncRLTrainer:
         logger.info(
             "[rank %d] AsyncRLTrainer: building actor model: %s", self._rank, model_name
         )
-        self._actor_model = FSDP2Backend.build_model(model_name)
-        self._actor_model = FSDP2Backend.apply_lumen_optimizations(
-            self._actor_model, quant
+        fsdp_cfg = {"enabled": self._is_distributed}
+        configured_fsdp = self.config.policy.training.fsdp_cfg
+        if configured_fsdp:
+            fsdp_cfg.update(configured_fsdp)
+        self._actor_model = FSDP2Backend.build_sharded_model(
+            model_name, {}, fsdp_cfg, quant
         )
-
-        if self._is_distributed:
-            fsdp_cfg = {"enabled": True}
-            if (
-                hasattr(self.config.policy, "training")
-                and hasattr(self.config.policy.training, "fsdp_cfg")
-                and self.config.policy.training.fsdp_cfg
-            ):
-                fsdp_cfg.update(self.config.policy.training.fsdp_cfg)
-            self._actor_model = FSDP2Backend.apply_fsdp2(self._actor_model, fsdp_cfg)
-        else:
+        if not self._is_distributed or not fsdp_cfg.get("enabled", True):
             self._actor_model.to(self._device)
 
         self._optimizer = torch.optim.AdamW(
@@ -786,7 +788,7 @@ class AsyncRLTrainer:
                 nan_grads = sum(
                     1
                     for p in self._actor_model.parameters()
-                    if p.grad is not None and p.grad.isnan().any()
+                    if p.grad is not None and _local_tensor(p.grad).isnan().any()
                 )
                 total_grads = sum(
                     1 for p in self._actor_model.parameters() if p.grad is not None
@@ -800,15 +802,13 @@ class AsyncRLTrainer:
 
             nan_fixed = 0
             for p in self._actor_model.parameters():
-                if p.grad is not None and p.grad.isnan().any():
-                    p.grad = torch.where(
-                        p.grad.isnan(), torch.zeros_like(p.grad), p.grad
-                    )
-                    nan_fixed += 1
+                if p.grad is not None:
+                    grad = _local_tensor(p.grad)
+                    if grad.isnan().any():
+                        grad.masked_fill_(grad.isnan(), 0)
+                        nan_fixed += 1
 
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                self._actor_model.parameters(), max_norm=1.0
-            )
+            grad_norm = clip_fsdp_model_grad_norm_(self._actor_model, max_norm=1.0)
             self._optimizer.step()
             self._optimizer.zero_grad(set_to_none=True)
 
@@ -823,7 +823,9 @@ class AsyncRLTrainer:
 
             if self._rank == 0 and step < 6:
                 nan_params = sum(
-                    1 for p in self._actor_model.parameters() if p.data.isnan().any()
+                    1
+                    for p in self._actor_model.parameters()
+                    if _local_tensor(p).isnan().any()
                 )
                 logger.info(
                     "NaN-DEBUG [step=%d] post-optim: grad_norm=%.4f nan_params=%d/%d",

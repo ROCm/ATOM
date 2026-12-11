@@ -710,7 +710,10 @@ def patch_attention_for_packing() -> bool:
         return False
 
     # Save the current sdpa function (should be Lumen's _lumen_aiter_attention_forward)
-    _original_attn_fn = ALL_ATTENTION_FUNCTIONS.get("sdpa")
+    current = ALL_ATTENTION_FUNCTIONS.get("sdpa")
+    if current is _varlen_attention_forward:
+        return False
+    _original_attn_fn = current
     if _original_attn_fn is None:
         logger.warning(
             "No 'sdpa' attention function registered; packing patch skipped."
