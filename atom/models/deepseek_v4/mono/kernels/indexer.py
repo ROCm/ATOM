@@ -937,9 +937,9 @@ def index_select_stages(ctx):
                                 above_count = above_count + (
                                     (c < n_live) & (sk > thr)
                                 ).select(fx.Int32(1), fx.Int32(0))
-                                tie_count = tie_count + ((c < n_live) & (sk == thr)).select(
-                                    fx.Int32(1), fx.Int32(0)
-                                )
+                                tie_count = tie_count + (
+                                    (c < n_live) & (sk == thr)
+                                ).select(fx.Int32(1), fx.Int32(0))
                             above_at, above_total = block_excl_scan(above_count)
                             tie_at, tie_total = block_excl_scan(tie_count)
                             for q in range_constexpr(TK_PER):
@@ -956,7 +956,9 @@ def index_select_stages(ctx):
                                 if ok & (sk == thr):
                                     at = gt + eq_b + ties_done + tie_at
                                     if at < k_want:
-                                        put(mb("i_sel"), s * N_ISEL + at, comp_row(s, c))
+                                        put(
+                                            mb("i_sel"), s * N_ISEL + at, comp_row(s, c)
+                                        )
                                     tie_at = tie_at + 1
                             above_done = above_done + above_total
                             ties_done = ties_done + tie_total
