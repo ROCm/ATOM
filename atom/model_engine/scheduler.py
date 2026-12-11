@@ -3048,6 +3048,7 @@ class Scheduler:
 
             # Its prefix is still being copied in from another rank's pool:
             # admitting it now would recompute what is about to land.
+            self.block_manager.rearm_shared_prefix(seq)
             if self.block_manager.shared_prefix_pending(
                 seq
             ) and not self._land_copy_in_pass(seq):
@@ -4164,7 +4165,13 @@ class Scheduler:
             )
             return (2, max(0, seq.num_prompt_tokens - cached), pos)
 
-        ordered = [seq for _, seq in sorted(enumerate(self.waiting), key=key)]
+        # ATOM_POOL_ORDER_PROBE_COPIES=0: ranking a request must not pull its
+        # prefix in from other pools; it may be far from running.
+        bm.copies_suppressed = not envs.ATOM_POOL_ORDER_PROBE_COPIES
+        try:
+            ordered = [seq for _, seq in sorted(enumerate(self.waiting), key=key)]
+        finally:
+            bm.copies_suppressed = False
         self.waiting.clear()
         self.waiting.extend(ordered)
 

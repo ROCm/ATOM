@@ -598,10 +598,23 @@ class UmbpL1Pool(KVBlockPool):
         *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
         room = self.num_free - len(self._stash) - len(self._granted)
         n = min(available, room)
-        if n <= 0:
-            return False
-        self.prepare(n)
-        n = min(n, len(self._stash))
+        if n > 0:
+            self.prepare(n)
+            n = min(n, len(self._stash))
+        if n < len(keys):
+            # Diagnostic: what limited the copy -- what the other pools hold of
+            # the chain (a leading run), or the room and granted blocks here.
+            logger.info(
+                "UMBP pool %s: request %s asked for %d blocks, other pools hold "
+                "the first %d, room %d, stash %d: copying %d",
+                self.pool_id,
+                owner,
+                len(keys),
+                available,
+                room,
+                len(self._stash),
+                max(n, 0),
+            )
         if n <= 0:
             return False
         ids = [self.pop() for _ in range(n)]

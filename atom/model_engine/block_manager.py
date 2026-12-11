@@ -329,6 +329,16 @@ class BlockManager:
         # Whether asking marks what this rank already holds of the prefix as
         # just used, so the room made for the copy is not taken from it.
         self._refresh_local_prefix = envs.ATOM_POOL_REFRESH_LOCAL_PREFIX
+        # When each sequence was last asked for, and how long after that
+        # admission asks again (`shared_prefix_pending`); 0 asks once.
+        self._shared_prefix_asked_at: WeakKeyDictionary[Sequence, float] = (
+            WeakKeyDictionary()
+        )
+        self._shared_prefix_reask_s = envs.ATOM_POOL_COPY_REASK_S
+        self.shared_prefix_reasks = 0
+        # Set by the scheduler around a probe that must start no copy
+        # (ATOM_POOL_ORDER_PROBE_COPIES=0): the walk then only reads the index.
+        self.copies_suppressed = False
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
         # state). The backing tensor is pre-allocated by ModelRunner and
@@ -1563,7 +1573,11 @@ class BlockManager:
             return _PrefixWalk(
                 seq.num_tokens, seq.cache_seed, self.kv.index_version, [], []
             )
-        if self.kv.shares_content and self.enable_prefix_caching:
+        if (
+            self.kv.shares_content
+            and self.enable_prefix_caching
+            and not self.copies_suppressed
+        ):
             self._fetch_shared_prefix(seq)
         prompt = self._prompt_hashes(seq)
         if self.fast_prefix_walk:
@@ -1605,6 +1619,7 @@ class BlockManager:
             # and asks then.
             return
         self._shared_prefix_asked[seq] = seq.cache_seed
+        self._shared_prefix_asked_at[seq] = monotonic()
         n = self._n_hash_blocks(seq) - 1
         if n <= 0:
             return
@@ -1658,6 +1673,38 @@ class BlockManager:
             return False
         self._fetch_shared_prefix(seq)
         return self.kv.fetch_pending(seq.id)
+
+    def rearm_shared_prefix(self, seq: Sequence) -> bool:
+        """Let admission ask for `seq`'s prefix again (ATOM_POOL_COPY_REASK_S).
+
+        A request is asked for once, usually on the tick it arrived. One that
+        then waited in the queue longer than the pool keeps free blocks finds
+        that copy (and what was local then) evicted, and without a second ask
+        recomputes a prefix the other pools still hold. Called by Phase 2 just
+        before `shared_prefix_pending`: for a request last asked that long ago
+        or longer, with no copy in flight, the next ask goes through again. It
+        copies only what is missing locally and holds the request like the
+        first. True when re-armed.
+        """
+        if (
+            self._shared_prefix_reask_s <= 0
+            or self._shared_prefix_asked.get(seq) != seq.cache_seed
+            or self.kv.fetch_pending(seq.id)
+        ):
+            return False
+        waited = monotonic() - self._shared_prefix_asked_at.get(seq, inf)
+        if waited < self._shared_prefix_reask_s:
+            return False
+        del self._shared_prefix_asked[seq]
+        self.shared_prefix_reasks += 1
+        logger.info(
+            "Request %s: prefix asked for again at admission, %.1f s after the "
+            "last ask (%d so far)",
+            seq.id,
+            waited,
+            self.shared_prefix_reasks,
+        )
+        return True
 
     @property
     def copies_shared_prefixes(self) -> bool:
