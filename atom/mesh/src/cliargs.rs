@@ -320,7 +320,7 @@ pub struct CliArgs {
     /// With gRPC workers these headers and parent groups are off.
     #[arg(
         long,
-        default_value = DEFAULT_SESSION_ID_HEADERS,
+        default_value_t = DEFAULT_SESSION_ID_HEADERS.join(","),
         help_heading = "Routing Policy"
     )]
     pub session_id_headers: String,
@@ -1421,7 +1421,7 @@ impl Default for CliArgs {
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,
-            session_id_headers: DEFAULT_SESSION_ID_HEADERS.to_string(),
+            session_id_headers: DEFAULT_SESSION_ID_HEADERS.join(","),
             session_affinity_ttl_secs: DEFAULT_SESSION_AFFINITY_TTL_SECS,
             session_affinity_max_entries: DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
             session_parent_mode: "independent".to_string(),

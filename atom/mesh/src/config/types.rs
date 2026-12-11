@@ -99,10 +99,15 @@ impl std::str::FromStr for AtomPdRankMappingPolicy {
 /// Idle time before a session binding is eligible for a new placement.
 pub const DEFAULT_SESSION_AFFINITY_TTL_SECS: u64 = 120 * 60;
 
-/// Comma-separated session headers. The first non-empty value wins.
-/// `x-correlation-id` is not a session key: this router treats it as a per-request id.
-pub const DEFAULT_SESSION_ID_HEADERS: &str =
-    "x-dynamo-session-id,x-session-id,x-smg-routing-key,x-session-affinity";
+/// Session headers, in order. The first non-empty value wins. Workers receive
+/// all of them. `x-correlation-id` is not a session key: this router treats it
+/// as a per-request id.
+pub const DEFAULT_SESSION_ID_HEADERS: [&str; 4] = [
+    "x-dynamo-session-id",
+    "x-session-id",
+    "x-smg-routing-key",
+    "x-session-affinity",
+];
 
 /// Most bindings one session table holds. A key that is not stable per session,
 /// such as a per-request value, would otherwise grow the table for a whole TTL.
@@ -133,10 +138,7 @@ pub struct SessionAffinityConfig {
 impl Default for SessionAffinityConfig {
     fn default() -> Self {
         Self {
-            session_id_headers: DEFAULT_SESSION_ID_HEADERS
-                .split(',')
-                .map(str::to_string)
-                .collect(),
+            session_id_headers: DEFAULT_SESSION_ID_HEADERS.map(str::to_string).to_vec(),
             ttl_secs: DEFAULT_SESSION_AFFINITY_TTL_SECS,
             max_entries: DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
             parent_mode: SessionParentMode::Independent,

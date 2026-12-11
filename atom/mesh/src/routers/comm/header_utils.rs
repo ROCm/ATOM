@@ -1,5 +1,7 @@
 use axum::{body::Body, extract::Request, http::HeaderMap};
 
+use crate::config::DEFAULT_SESSION_ID_HEADERS;
+
 /// Parent session header. Group mode derives a shared binding from it.
 pub const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
 /// Copy request headers to a Vec of name-value string pairs
@@ -65,11 +67,10 @@ pub fn should_forward_request_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("anthropic-beta")
         || name.eq_ignore_ascii_case("x-request-id")
         || name.eq_ignore_ascii_case("x-correlation-id")
-        || name.eq_ignore_ascii_case("x-session-id")
-        || name.eq_ignore_ascii_case("x-dynamo-session-id")
+        || DEFAULT_SESSION_ID_HEADERS
+            .iter()
+            .any(|header| name.eq_ignore_ascii_case(header))
         || name.eq_ignore_ascii_case(PARENT_SESSION_HEADER)
-        || name.eq_ignore_ascii_case("x-session-affinity")
-        || name.eq_ignore_ascii_case("x-smg-routing-key")
         || name.eq_ignore_ascii_case("traceparent")
         || name.eq_ignore_ascii_case("tracestate")
         || name
