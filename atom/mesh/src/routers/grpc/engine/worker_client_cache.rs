@@ -165,7 +165,7 @@ impl GrpcClient {
             }
             (Self::Vllm(client), ProtoGenerateRequest::Vllm(boxed_req)) => {
                 let stream = client.generate(*boxed_req).await?;
-                Ok(ProtoStream::Vllm(stream))
+                Ok(ProtoStream::vllm(stream))
             }
             _ => panic!("Mismatched client and request types"),
         }
