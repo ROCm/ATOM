@@ -28,7 +28,7 @@ from .packed_rows import gather_prefix_rows
 # programs, leaves a 96- to 384-token verify unsplit at 1.3-1.8x the time.
 # Widths past the table keep the generic policy. Triton specializes the split
 # kernel on (NUM_SPLITS, num_warps) and the combine kernel on NUM_SPLITS.
-# For a fixed layout at 640 keys the table reaches 13 split and 9 combine
+# For a fixed layout at 640 keys the table reaches 12 split and 8 combine
 # variants across widths, versus 4 of each for the generic policy.
 # Each specialization is compiled on its first cache miss.
 #
@@ -38,8 +38,6 @@ from .packed_rows import gather_prefix_rows
 # These are split + combine medians on ROCm 7.2.4 / Triton 3.8.0, with
 # 25 alternating graph replays per variant and a 512 MiB flush before each.
 _GFX942_80CU_SPLITS = (
-    (4, 20, 4),
-    (6, 16, 4),
     (8, 20, 4),
     (16, 10, 4),
     (20, 8, 4),
@@ -51,7 +49,9 @@ _GFX942_80CU_SPLITS = (
     (80, 2, 4),
     (96, 3, 2),
     (120, 4, 2),
-    (192, 3, 2),
+    (160, 2, 2),
+    (213, 3, 2),
+    (240, 4, 2),
     (1024, 2, 2),
 )
 

@@ -95,7 +95,7 @@ def _transfer_mode(config: Any) -> str:
 
 def _validate_mp_config(config: Any) -> tuple[int, int]:
     """Validate topology constraints shared by generic PAGE layouts."""
-    from atom.spec_decode.draft_kv import draft_owns_kv_pool
+    from atom.spec_decode.draft_kv import draft_owns_paged_kv_pool
 
     tp_size = offcfg._strict_integer(
         "tensor_parallel_size",
@@ -143,7 +143,7 @@ def _validate_mp_config(config: Any) -> tuple[int, int]:
             or getattr(hf, "model_type", None) not in ("glm_moe_dsa", "kimi_linear")
             or getattr(config, "enable_dp_attention", False)
             or dp_size != 1
-            or draft_owns_kv_pool(config)
+            or draft_owns_paged_kv_pool(config)
         ):
             raise NotImplementedError(
                 "lmcache_mp does not support DCP outside GLM DSA / K3 "
@@ -213,11 +213,11 @@ def _config_has_fully_replicated_tp_pages(config: Any) -> bool:
     registering any cache memory.
     """
 
-    from atom.spec_decode.draft_kv import draft_owns_kv_pool
+    from atom.spec_decode.draft_kv import draft_owns_paged_kv_pool
 
     if int(config.decode_context_parallel_size) > 1:
         return False
-    if draft_owns_kv_pool(config):
+    if draft_owns_paged_kv_pool(config):
         # A draft with its own KV pool (an MHA DSpark/EAGLE3 draft,
         # `draft_owns_kv_pool`) appends per-rank-sharded PAGE regions
         # (`draft_kv.py` declares factor 1), so the complete PAGE object is not

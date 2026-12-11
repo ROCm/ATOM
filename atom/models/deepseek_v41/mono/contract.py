@@ -66,27 +66,31 @@ S, P = Space.SCRATCH, Space.PEER
 MODEL = os.environ.get("MODEL", "/mnt/DeepSeek-V4.1-Flash")
 
 
-def seam_regions(part: str, shard: bool, gate: str) -> list[RegionDecl]:
-    """Part ``part``'s seam: the slice's LIN, its squares and the mixes'
-    partials; column-sharded (``attn_pre.shard_seam``), LIN and its squares
-    into every rank's gathered copy, and the gate blocks' sums of the partials
-    into every rank's ``gate`` region (seam A's PMIXG, seam F's PMIXGF)."""
+def seam_regions(
+    part: str, shard: bool, gate: str, norm_rstd: bool = True
+) -> list[RegionDecl]:
+    """Part ``part``'s seam: the slice's LIN, its squares (where its norm
+    takes the rstd, ``AttnPreBuild.norm_rstd``) and the mixes' partials;
+    column-sharded (``attn_pre.shard_seam``), LIN and its squares into every
+    rank's gathered copy, and the gate blocks' sums of the partials into
+    every rank's ``gate`` region (seam A's PMIXG, seam F's PMIXGF)."""
     slice_ = f"{part}.slice"
     regions = [RegionDecl("pmix", S, slice_)]
     if shard:
-        return regions + [
+        regions += [
             RegionDecl("ling", P, slice_),
-            RegionDecl("lssqg", P, slice_),
             RegionDecl(gate, P, f"{part}.gate_block"),
         ]
-    return regions + [RegionDecl("lin", S, slice_), RegionDecl("lssq", S, slice_)]
+        return regions + ([RegionDecl("lssqg", P, slice_)] if norm_rstd else [])
+    regions += [RegionDecl("lin", S, slice_)]
+    return regions + ([RegionDecl("lssq", S, slice_)] if norm_rstd else [])
 
 
 def k1_regions(key: k1.AttnPreBuild) -> list[RegionDecl]:
     """K1's: stages slice, gate, norm, wqkv_a, qkv, wq_b, then (a selecting
     layer's plain norm) index_w, index_quant."""
     regions = [
-        *seam_regions("k1", key.shard, "pmixg"),
+        *seam_regions("k1", key.shard, "pmixg", key.norm_rstd),
         RegionDecl("x8", S, "k1.norm"),
         RegionDecl("x8s", S, "k1.norm"),
         RegionDecl("qkv", S, "k1.wqkv_a"),
@@ -121,12 +125,48 @@ def k1_regions(key: k1.AttnPreBuild) -> list[RegionDecl]:
     return regions
 
 
+def index_tree_tops(
+    kind: str, bound_max: int, rows: int, prefilter: bool
+) -> dict[str, list[int]]:
+    """Each list kind's trees' top levels (``index_plan.top_level``) an
+    indexer of ``kind`` runs (``layer.INDEX_KINDS``; "" a K2 launch's own,
+    every kind of its step's layers): a FULL row's selection the columns'
+    tree, a prefiltering one's blocks' tree (bsel) and its selection within
+    them (the REINDEX tree) too; a REINDEX row's the REINDEX tree; a
+    candidate producer's its blocks' tree (blk) and its selection within
+    them, a narrow build's every column too
+    (``index_plan.producer_ranks_every_column``)."""
+    (full, seg), (reindex, rseg) = ip.trees("sel", bound_max)
+    tops = {
+        "sel": {"full": ip.top_level("sel", full, seg),
+                "re": ip.top_level("sel", reindex, rseg)},
+        "blk": ip.top_level("blk", bound_max),
+        "bsel": ip.top_level("bsel", bound_max),
+    }  # fmt: skip
+    sel = {
+        "": ("full", "re"),
+        kl.INDEX_FULL: ("full", "re") if prefilter else ("full",),
+        kl.INDEX_REINDEX: ("re",),
+        kl.INDEX_PRODUCER: (
+            ("full", "re") if ip.producer_ranks_every_column(rows) else ("re",)
+        ),
+    }[kind]
+    out = {"sel": [tops["sel"][tree] for tree in sel]}
+    if kind in ("", kl.INDEX_PRODUCER):
+        out["blk"] = [tops["blk"]]
+    if prefilter and kind in ("", kl.INDEX_FULL):
+        out["bsel"] = [tops["bsel"]]
+    return out
+
+
 def indexer_regions(
     bound_max: int,
     tok_par: bool,
     split: bool = False,
     prefilter: bool = False,
     plain: bool = False,
+    kind: str = "",
+    rows: int = 0,
 ) -> list[RegionDecl]:
     """The indexer's: the scores, then per kind (sel, blk; ``prefilter``: bsel)
     a stage a tree level, each level but the last putting its lists for the
@@ -141,54 +181,48 @@ def indexer_regions(
     (also awaited by ``k2a.icwait``). ``split``: a split row's final list puts
     its answer's flag on every rank (IXRDY, awaited by ``k2a.imerge``), which
     then puts IRDY. ``plain``: a level's lists plain words, a flag a list its
-    hand-off (``index_score.plain_lists``)."""
+    hand-off (``index_score.plain_lists``). ``kind`` (a layer kernel's,
+    ``layer.INDEX_KINDS``; "" every kind, a K2 launch's own) and its
+    ``rows``: the trees it runs alone (``index_tree_tops``) -- a candidate
+    producer's blocks put ICRDY, a FULL row's alone split."""
+    tops = index_tree_tops(kind, bound_max, rows, prefilter)
 
-    def finals(kind):
-        return tuple(
-            f"k2a.i{kind}{lv}" for lv in range(ip.region_levels(kind, bound_max) + 1)
-        )
+    def finals(tree):
+        return tuple(f"k2a.i{tree}{lv}" for lv in range(max(tops[tree]) + 1))
 
+    space = P if tok_par else S
     regions = [RegionDecl("isf", S, "k2a.iscore")]
-    if tok_par:
-        regions += [
-            RegionDecl("irdy", P, finals("sel")),
-            RegionDecl("icrdy", P, finals("blk")),
-        ]
-    elif split:
+    if split and kind in ("", kl.INDEX_FULL) and not tok_par:
         regions += [
             RegionDecl("irdy", S, (*finals("sel"), "k2a.imerge")),
             RegionDecl("ixrdy", P, finals("sel")),
-            RegionDecl("icrdy", S, finals("blk")),
         ]
     else:
-        ready = finals("sel") + (finals("bsel") if prefilter else ())
-        regions += [
-            RegionDecl("irdy", S, ready),
-            RegionDecl("icrdy", S, finals("blk")),
-        ]
+        ready = finals("sel") + (finals("bsel") if "bsel" in tops else ())
+        regions += [RegionDecl("irdy", space, ready)]
+    if "blk" in tops:
+        regions += [RegionDecl("icrdy", space, finals("blk"))]
     # (a prefilter's regions: the candidate blocks' storage under names of
     # their own, ``index_score.scratch_aliases``; its step's selection is the
     # REINDEX tree's or, on a step that does not prefilter, the whole-row
     # tree's: the sel levels and regions of both, as without it)
-    for kind in ip.KINDS:
-        if kind == "bsel" and not prefilter:
-            continue
+    for tree, top in tops.items():
         regions += [
             RegionDecl(
-                f"i{kind}{lv}f" if plain else f"i{kind}{lv}", S, f"k2a.i{kind}{lv}"
+                f"i{tree}{lv}f" if plain else f"i{tree}{lv}", S, f"k2a.i{tree}{lv}"
             )
-            for lv in range(ip.region_levels(kind, bound_max))
+            for lv in range(max(top))
         ]
     return regions
 
 
 def k2a_regions(
-    key: k2a.AttnPostBuild, shard: bool = False, plain: bool = False
+    key: k2a.AttnPostBuild, shard: bool = False, plain: bool = False, kind: str = ""
 ) -> list[RegionDecl]:
     """K2a's: (a selecting layer) the indexer, then attn_score and irq (or
     ``attn_mla_rowgroup``'s units), wo_a, wo_b (pushing the all-reduce's partials),
     slice, gate, norm; ``shard``: its seam column-sharded (``seam_regions``);
-    ``plain``: ``indexer_regions``'."""
+    ``plain``, ``kind``: ``indexer_regions``'."""
     regions = (
         indexer_regions(
             key.index_bound_max,
@@ -196,6 +230,8 @@ def k2a_regions(
             key.index_split,
             key.index_prefilter,
             plain,
+            kind,
+            key.tokens,
         )
         if key.index_bound_max
         else []
@@ -276,13 +312,15 @@ def k2b_regions(key: MoeBuild) -> list[RegionDecl]:
     return [*front, *handoff, RegionDecl("ffn", P, "k2b.down")]
 
 
-def k2_regions(key: k2.LayerPostBuild, plain: bool = False) -> list[RegionDecl]:
+def k2_regions(
+    key: k2.LayerPostBuild, plain: bool = False, kind: str = ""
+) -> list[RegionDecl]:
     """K2a's and K2b's in one launch, and K2b's wait for a token's normed row.
     ``experts_mega``: K2a and the gates alone, the MoE after the launch reading
-    ``normed`` past it (no row flag). ``plain``: ``indexer_regions``'."""
+    ``normed`` past it (no row flag). ``plain``, ``kind``: ``indexer_regions``'."""
     key_a, key_b = key.halves()
     if key.experts_mega:
-        return k2a_regions(key_a, key.shard, plain)
+        return k2a_regions(key_a, key.shard, plain, kind)
     if key.tok_par:
         # a token's flag here from its owner's norm or the row's gather;
         # the owner pushes its row to every other rank's XG
@@ -301,7 +339,11 @@ def k2_regions(key: k2.LayerPostBuild, plain: bool = False) -> list[RegionDecl]:
             RegionDecl("fgdone", S, "k2a.gate"),
             RegionDecl("cg", P, "k2b.reduce"),
         ]
-    return [*k2a_regions(key_a, key.shard, plain), *k2b_regions(key_b), *gathered]
+    return [
+        *k2a_regions(key_a, key.shard, plain, kind),
+        *k2b_regions(key_b),
+        *gathered,
+    ]
 
 
 def compress_regions() -> list[RegionDecl]:
@@ -356,7 +398,7 @@ def layer_regions(key: kl.LayerBuild, both: set[str]) -> list[RegionDecl]:
     pre = [d for d in k1_regions(key.pre) if not (in_place and d.name == "iq")]
     regions = [
         *own(pre, "k1"),
-        *own(k2_regions(key.post, kl.plain_lists(key)), "k2"),
+        *own(k2_regions(key.post, kl.plain_lists(key), key.index_kind), "k2"),
         RegionDecl("sdone", S, "k1.slice"),
         RegionDecl("gdone", S, "k1.gate"),
         # a token-parallel launch's other ranks' rows past K1's gather
@@ -617,10 +659,11 @@ def deployed_jobs(config, sizes) -> list[tuple]:
     return list(dict.fromkeys(jobs))
 
 
-def variant_jobs(s: int) -> list[tuple]:
+def variant_jobs(s: int, config) -> list[tuple]:
     """The s-row builds of forms the deployments above do not take, each with
     its check: the BF16 pool, the FP8 index plane, a shorter context, the
-    default build keys, and the compressor launch."""
+    default build keys, and the compressor launch (on the pool ``config``'s
+    ``deployments`` lay out)."""
     jobs = []
     for feeds_index, fp4 in ((False, False), (True, False), (True, True)):
         jobs.append(
@@ -683,10 +726,15 @@ def variant_jobs(s: int) -> list[tuple]:
                 tokens=s, tp=1, ep=dp, index_bound_max=65536, index_fp4=True,
                 kv_fp8=True, experts_mega=True,
             )))  # fmt: skip
+    # the PAGE, compressor ring and PAGE tables ``deployments`` lay out
+    deploy = deployments(config)[0]
+    page, _, ring = bp.deploy_pool(config, deploy)
     for ratio in (1, 2):
         for kv_fp8 in (False, True):
             jobs.append((check_compress, cp.CompressBuild(
-                rows=s, ratio=ratio, eps=1e-6, k_eps=1e-6, kv_fp8=kv_fp8
+                rows=s, ratio=ratio, eps=1e-6, k_eps=1e-6, kv_fp8=kv_fp8,
+                page_rows=page // ratio, ring=ring,
+                table_cols=bp.table_columns(deploy),
             )))  # fmt: skip
     return jobs
 
@@ -704,8 +752,9 @@ def _check(job) -> str | None:
 
 if __name__ == "__main__":
     sizes = [int(a) for a in sys.argv[1:]] or [6, 12, 24, 48]
-    jobs = [job for s in sizes for job in variant_jobs(s)]
-    jobs += deployed_jobs(get_hf_config(MODEL), sizes)
+    config = get_hf_config(MODEL)
+    jobs = [job for s in sizes for job in variant_jobs(s, config)]
+    jobs += deployed_jobs(config, sizes)
     # a build a process at a time, every core busy (compile-only: no device)
     with ProcessPoolExecutor(
         min(len(jobs), os.cpu_count()), mp_context=mp.get_context("spawn")
