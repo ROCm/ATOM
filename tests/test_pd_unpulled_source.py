@@ -330,6 +330,80 @@ def test_the_sources_given_back_are_remembered_up_to_a_bound(monkeypatch, clock)
     assert list(conn._source_life.retired) == [1, 2], "the oldest is forgotten first"
 
 
+def test_a_later_request_issued_the_id_of_a_source_given_back_is_served(
+    monkeypatch, clock
+):
+    # A legacy transfer id is the producer's sequence id, and a front-end
+    # worker or a gRPC Session window issues an id again after 2^24 newer
+    # requests: the save under it then is the new request's.
+    conn = _producer()
+    conn._execute_transfer = _served(conn, 7)
+    conn.cache_saved_prefills({7: dict(SAVED)})
+    clock.pass_(TIMEOUT_S)
+    assert _sent(conn) == {7}, "the first request of id 7 was given back"
+
+    conn.cache_saved_prefills({7: dict(SAVED)})
+    _receive(monkeypatch, conn, _write_request(7, "decode-new"))
+
+    assert conn.executed == ["decode-new"]
+    assert conn.write_done == []
+    assert _sent(conn) == {7}, "by its transfer"
+
+
+def test_a_source_given_back_is_forgotten_after_a_while(monkeypatch, clock):
+    # Then a request issued its id is served even when decode asks before
+    # this rank has its save, and a late write request of the first owner,
+    # no longer refused here, finds no saved prefill in its transfer.
+    conn = _producer(hold=True)
+    conn._execute_transfer = _served(conn, 7)
+    conn.cache_saved_prefills({7: dict(SAVED)})
+    clock.pass_(TIMEOUT_S)
+    assert _sent(conn) == {7}
+
+    clock.pass_(mc.PD_RETIRED_SOURCE_TTL_S - 1)
+    _receive(monkeypatch, conn, _write_request(7, "decode-late"))
+    conn._send_executor.run_next()  # the refusal's notification
+    assert conn.write_done == [("decode-late", False, False)]
+    assert conn.executed == []
+
+    clock.pass_(1)
+    _receive(monkeypatch, conn, _write_request(7, "decode-new"))
+    assert 7 not in conn._source_life.retired
+    conn.cache_saved_prefills({7: dict(SAVED)})
+    conn._send_executor.run_next()
+
+    assert conn.executed == ["decode-new"]
+    assert _sent(conn) == {7}
+
+
+def test_sources_given_back_long_ago_are_forgotten_when_another_is(clock):
+    # So that they are not kept for want of a write request to forget them at.
+    conn = _producer()
+    conn.cache_saved_prefills({7: dict(SAVED), 8: dict(SAVED)})
+    clock.pass_(TIMEOUT_S)
+    assert _sent(conn) == {7, 8}
+
+    clock.pass_(mc.PD_RETIRED_SOURCE_TTL_S - TIMEOUT_S)
+    conn.cache_saved_prefills({9: dict(SAVED)})
+    clock.pass_(TIMEOUT_S)
+    assert _sent(conn) == {9}
+
+    assert list(conn._source_life.retired) == [9]
+
+
+def test_a_write_request_with_an_unhashable_id_fails_in_its_transfer(
+    monkeypatch, clock
+):
+    # As it did before, and not in the listener, which every transfer needs.
+    conn = _producer()
+    conn._execute_transfer = conn.executed.append
+    broken = _write_request(7) | {"transfer_id": [7]}
+
+    _receive(monkeypatch, conn, broken, _write_request(8, "decode-2"))
+
+    assert [r["transfer_id"] for r in conn.executed] == [[7], 8]
+
+
 def test_a_pp_stage_serves_its_write_requests_as_before(monkeypatch, clock):
     # A PP stage keeps no saved prefill (stage 0 frees on the consumer's
     # releases), so nothing of its is ever given back or refused.
@@ -345,10 +419,11 @@ def test_a_pp_stage_serves_its_write_requests_as_before(monkeypatch, clock):
 
 
 @pytest.mark.parametrize(
-    "config, expected",
-    [({}, mc.PD_UNPULLED_SOURCE_TIMEOUT_S), ({"unpulled_source_timeout_s": 45}, 45.0)],
+    "config, expected", [({}, None), ({"unpulled_source_timeout_s": 45}, 45.0)]
 )
 def test_the_timeout_is_the_producer_configs_or_the_default(config, expected):
+    if expected is None:  # Read here, so that the file collects without it.
+        expected = mc.PD_UNPULLED_SOURCE_TIMEOUT_S
     assert mc.unpulled_source_timeout_s(config) == expected
 
 

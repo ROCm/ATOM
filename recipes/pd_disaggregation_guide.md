@@ -49,12 +49,24 @@ default stays in force:
 
 The other keys of each entry are left out here.
 
-A decode that asks after that is refused and fails its request, so keep it
-above the longest time a request may wait on the decode side before its KV is
-pulled. `atom:requests_deferred_free` on the prefill counts the finished
-requests still waiting. This covers whole-prompt (non-chunked) transfers at
-PP=1; a chunked transfer gives its source back 60 s after it finished with no
-reader left.
+A decode that asks for a source after it was given back fails its request: its
+write request is refused, decode aborts the request, and the prefill is lost.
+Without the bound a whole-prompt transfer is served however late decode asks,
+so keep the value above the longest time a request may wait between the end of
+its prefill and decode's write request. In the DeepSeek-V4.1-Flash P/D runs
+that wait is a second or two and stayed under 30 s at concurrency 2048; a
+deployment whose decode takes minutes to reach a queued request (long
+generations at full decode concurrency) should raise it towards the router's
+request timeout, or set `0`. Past the bound the prefill rank is also no longer
+held back by decode: it has the slot of the request it gave back and admits
+the next one.
+
+`atom:requests_deferred_free` on the prefill counts the finished requests still
+waiting. The bound covers whole-prompt (non-chunked) transfers at PP=1: those
+of a prefill that does not hand off early (`ATOM_PD_EARLY_HANDOFF=0`, or a
+decode that cannot take it) and is not asked for chunked transfers. A chunked
+transfer gives its source back 60 s after it finished with no reader left, and
+a PP prefill is not covered.
 
 ## Decode admission
 

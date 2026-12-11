@@ -316,8 +316,11 @@ consumer was served, and also once none will be: after a write of it failed
 Mooncake producer's own entry in `connectors`, as each sub-connector is built
 from its entry alone and a key next to `connectors` is not read). Never while
 a write request for it is queued or running, and a write request that still
-comes afterwards is refused before it reads a page
-(`MooncakeConnector._retire_unpulled_sources`). Without
+comes afterwards fails before it reads a page
+(`MooncakeConnector._retire_unpulled_sources`): refused at once while the
+source is remembered (`PD_RETIRED_SOURCE_TTL_S`, 30 minutes, or until a later
+request is issued its id, since sequence ids come round again), and by the
+missing saved prefill after that. Without
 it a request whose decode leg was cancelled before decode asked kept its pages
 and state slot for good. The chunked path ends the same way through
 `pd_source_safe` (`ChunkedPrefill.source_safe`).

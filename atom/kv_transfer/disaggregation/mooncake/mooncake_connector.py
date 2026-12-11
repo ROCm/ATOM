@@ -170,9 +170,14 @@ KV_CACHE_READY_EXPIRED_MAX = 1 << 16
 # keeps it until a consumer comes). The chunked path's counterpart is
 # `chunked_admission_timeout_s`: how long P waits for D's write request there.
 PD_UNPULLED_SOURCE_TIMEOUT_S = 300.0
-# Sources given back without a completed send are remembered up to this many,
-# oldest dropped first, so a write request that still comes for one is refused
-# at once instead of reading pages the scheduler has reused.
+# A source given back without a completed send is remembered this long, and up
+# to this many of them (oldest dropped first), so a write request that still
+# comes for one is refused at once. Forgotten, that request fails as well, after
+# waiting PREFILL_LOOKUP_TIMEOUT in a send worker for a save that is gone. Not
+# for longer: a legacy transfer id is the producer's sequence id, which a
+# front-end worker or a gRPC Session window issues again after 2^24 newer
+# requests, and the request that gets it must be served.
+PD_RETIRED_SOURCE_TTL_S = 1800.0
 PD_RETIRED_SOURCES_MAX = 1 << 16
 # How often the consumer's write-request thread polls the compute-stream events
 # its queued write requests wait for (`_wait_write_fences`).
@@ -1388,9 +1393,10 @@ class _SourceLife:
         self.writers: dict[TransferId, int] = {}
         # Transfers one of whose writes failed while others still ran.
         self.failed: set[TransferId] = set()
-        # Sources given back without a completed send (a dict as an ordered
-        # set): a write request for one is refused.
-        self.retired: dict[TransferId, None] = {}
+        # When each source given back without a completed send was, oldest
+        # first: a write request for one is refused, until it is forgotten
+        # (`_forget_old_retired_sources`) or its id is saved again.
+        self.retired: dict[TransferId, float] = {}
 
 
 class _SendTransfer(threading.local):
@@ -2341,6 +2347,9 @@ class MooncakeConnector(KVConnectorBase):
             if life is not None:
                 now = time.monotonic()
                 for transfer_id in entries:
+                    # A save under the id of a source given back is a later
+                    # request's: sequence ids come round again.
+                    life.retired.pop(transfer_id, None)
                     # A write request already waiting for it stops the clock.
                     if transfer_id not in life.writers:
                         life.unpulled_since[transfer_id] = now
@@ -2358,7 +2367,10 @@ class MooncakeConnector(KVConnectorBase):
     # Such a source is given back here instead: once no write request for it
     # is queued or running, either at once (a write failed: decode aborts that
     # request) or after `unpulled_source_timeout_s` with no consumer at all.
-    # A write request that still comes for it is refused before any read.
+    # A write request that still comes for it is refused before any read, for
+    # as long as the source is remembered (`PD_RETIRED_SOURCE_TTL_S`); after
+    # that it finds no saved prefill and fails in its transfer, which reads no
+    # page either. A later request that is issued the same id is served.
 
     def _submit_legacy_write(self, request_data: dict) -> None:
         """Queue a legacy write request on the send pool, or refuse one whose
@@ -2370,7 +2382,16 @@ class MooncakeConnector(KVConnectorBase):
         # A PP stage keeps no saved prefill, so nothing of its is given back
         # (stage 0 frees on the consumer's releases, `_record_release`).
         transfer_id = request_data.get("transfer_id", request_data["request_id"])
+        try:
+            hash(transfer_id)
+        except TypeError:
+            # An id no saved prefill can have: the request fails in its
+            # transfer, as it did before, and not in this listener, which
+            # every transfer needs.
+            self._send_executor.submit(self._execute_transfer, request_data)
+            return
         with self._completed_prefills_lock:
+            self._forget_old_retired_sources(time.monotonic())
             refused = transfer_id in life.retired
             if not refused:
                 life.writers[transfer_id] = life.writers.get(transfer_id, 0) + 1
@@ -2453,9 +2474,24 @@ class MooncakeConnector(KVConnectorBase):
         ``_completed_prefills_lock`` and saw no write request of it in flight."""
         life = self._source_life
         life.unpulled_since.pop(transfer_id, None)
-        life.retired[transfer_id] = None
-        while len(life.retired) > PD_RETIRED_SOURCES_MAX:
-            del life.retired[next(iter(life.retired))]
+        now = time.monotonic()
+        life.retired.pop(transfer_id, None)  # Re-inserted as the newest.
+        life.retired[transfer_id] = now
+        self._forget_old_retired_sources(now)
+
+    def _forget_old_retired_sources(self, now: float) -> None:
+        """Drop the sources given back ``PD_RETIRED_SOURCE_TTL_S`` ago or
+        earlier, and the oldest beyond ``PD_RETIRED_SOURCES_MAX``; caller holds
+        ``_completed_prefills_lock``."""
+        retired = self._source_life.retired
+        while retired:
+            oldest = next(iter(retired))
+            if (
+                len(retired) <= PD_RETIRED_SOURCES_MAX
+                and now - retired[oldest] < PD_RETIRED_SOURCE_TTL_S
+            ):
+                break
+            del retired[oldest]
 
     def _report_retired_sources(self, transfer_ids: list, why: str) -> None:
         """Tell the scheduler these sources are free, as a completed send does."""
