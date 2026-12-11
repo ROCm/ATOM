@@ -63,11 +63,19 @@ def test_a_cap_wider_than_the_runner_changes_nothing(bound_rows):
 
 @pytest.mark.parametrize(
     "tp, shape, rq",
-    [(8, (25008, 6144), 8), (2, (100032, 6144), 8), (4, (50016, 6144), 4)],
+    [
+        (8, (25008, 6144), 8),
+        (2, (100032, 6144), 8),
+        (4, (50016, 6144), 4),
+        # the measured shard at another TP size (a 100032-row vocab at TP2):
+        # the TP field of the key alone decides
+        (2, (50016, 6144), 8),
+    ],
 )
 def test_an_unmeasured_shape_keeps_the_runner_width(bound_rows, tp, shape, rq):
-    """Other TP sizes (another vocab shard) and other draft lengths have no
-    measured crossover: no cap, as before."""
+    """Other TP sizes (another vocab shard, or the measured shard at another
+    TP size) and other draft lengths have no measured crossover: no cap, as
+    before."""
     assert bound_rows(128, tp=tp, shape=shape, rq=rq) == 128
 
 
