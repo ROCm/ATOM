@@ -105,7 +105,11 @@ MXFP8 Q latents, eight-head output groups and a quantized `wo_a`; AITER's
 public `is_fused_norm_rope_attn_rope_cast_supported` query owns kernel
 eligibility. Its result is cached per layer for the device and RoPE metadata,
 while cache layout is checked each forward. Other FP8 layers use
-`mla_sparse_prefill_v41` with separate preparation and output quantization.
+`mla_sparse_prefill_v41` with separate preparation and output quantization,
+or, where AITER's MXFP8 sparse attention does not serve the device (gfx942
+today), a BF16 query over the MXFP8 planes
+(`sparse_attn_v41_paged_2src_bf16`). The SGLang bridge still refuses FP8 KV
+there.
 Under FP4, main rows use their own format and SWA uses FP8; supported
 configurations use A8W4 as described in the
 [performance guide](deepseek_v41_performance.md#cache-format-and-attention-boundary).
@@ -164,8 +168,17 @@ under decoder bounded replay it places only layers before `decoder_start`
 (0..19 on V4.1-Flash), whose prefills run every row. Later layers keep the
 ordinary EP expert layout, without redundant slots, remapping, load recording
 or migration. Without decoder bounded replay, EPLB places all target MoE
-layers. V4.1 mono decode refuses EPLB because its kernel reads logical expert
-IDs directly. Plugin execution is no longer among them: V4.1
+layers. With `ATOM_EPLB_DECODE_STATS=1` (EPLB on decode load) and
+`ATOM_EPLB_DECODER_LAYERS=1` it places every target MoE layer under decoder
+bounded replay too: on decode load every row runs every layer.
+V4.1 mono decode serves EPLB without redundant experts: the placement
+is then a permutation of the experts over the ranks' slots, which the mono
+router takes on as its gate rows in slot order (`mono/eplb_gate.py`, reordered
+on each layer's commit). With redundant experts it refuses EPLB. With
+`ATOM_EPLB_DECODE_STATS=1` it refuses EPLB at any number of redundant experts,
+since the mono MoE routes in its kernel and records no expert load: mono
+decode is off, and with `ATOM_DSV41_MONO_HI=1` the server fails to start. Plugin
+execution is no longer among them: V4.1
 runs on the vLLM plugin backend, described in
 [the plugin backend guide](vllm_plugin_backend_guide.md). `lmcache_mp` offloads PAGE units. With
 encoder SWA bounded replay (the default) it moves PAGE alone, and a tier load

@@ -173,8 +173,9 @@ per rank).
 The c256, c512, c768, c1280 and c2048 points (2026-12-02) share one software
 stack (the section title keeps its original range).
 P and D run the same image and ATOM tree; they differ in the aiter files.
-PR states are as of 2026-12-02. None of the local changes below is in a PR;
-they are listed so that the tree can be rebuilt.
+PR states are as of 2026-12-02; #4177 is the PR that adds this switch. Rows
+marked "local change" are not in a PR; they are listed so that the tree can
+be rebuilt.
 
 **ATOM tree** (`$ATOM_TREE_LATEST`, P and D), in order of application:
 
@@ -183,7 +184,7 @@ they are listed so that the tree can be rebuilt.
 | base | [`lirzhang/agentx-v41-recipe-de7d8ec1c`](https://github.com/ROCm/ATOM/tree/lirzhang/agentx-v41-recipe-de7d8ec1c) (`de7d8ec1c`) | branch | the 11-26 ladder tree (see [Software stack](#software-stack)): MegaMoE #3187 T1, old revisions of #3772, #3773 and #3777, #3854 | as in the ladder |
 | EPLB empty-window fix | [#3952](https://github.com/ROCm/ATOM/pull/3952) (cherry-pick) | merged 2026-11-30 | lets a P/D prefill instance use EPLB | `--enable-eplb` on P |
 | DP sync packing | [#3741](https://github.com/ROCm/ATOM/pull/3741) commits `ffb5dcb9e`, `2b824978c` | open (draft); requires PR #3741 (not yet merged) | per-step DP sync packs and reads its rows in one call; host only | none |
-| MegaMoE quantization switch | local change (no PR) | not upstream | `ATOM_MEGA_MOE_QUANT=a8w4` (default) or `a4w4`, read at import; `a4w4` quantizes the MegaMoE activations to MXFP4 for target and draft layers | `ATOM_MEGA_MOE_QUANT=a4w4` on P and D |
+| MegaMoE quantization switch | [#4177](https://github.com/ROCm/ATOM/pull/4177) | in main (#4177) | `ATOM_MEGA_MOE_QUANT` = `auto` (default, = `a8w4`), `a8w4` or `a4w4`, read at model build (these runs used an earlier local form of the same switch); `a4w4` quantizes the MegaMoE activations to MXFP4 for target and draft layers | `ATOM_MEGA_MOE_QUANT=a4w4` on P and D |
 | MegaMoE large route in decode graphs ("L3") | local change (no PR), one line in `flydsl_mega_experts.py` (`_max_tokens_hint`) | not upstream | lets a captured decode graph above the small-input capacity take MegaMoE's fused large-input route instead of the staged route | `ATOM_MEGA_CAPTURE_LARGE=1` on D |
 | D write-event fence | [#4064](https://github.com/ROCm/ATOM/pull/4064), first commit `1d2b21ec0` | open; requires PR #4064 (not yet merged) | D's Mooncake write thread waits on a CUDA event recorded at `start_load_kv` instead of `torch.cuda.synchronize()`, which had stalled all eight DP ranks for 8-21 ms several times a second | `ATOM_PD_WRITE_EVENT_FENCE=1` (the default in the PR) |
 | UUID GPU selection | local two-file patch (no PR), mounted from `$DIAG_PATCH_LATEST` | not upstream | maps a `GPU-<uuid>` entry of `ROCR_VISIBLE_DEVICES` back to its physical index for NUMA binding and the matched-rail NIC choice (`atom/utils/numa_utils.py`, `atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py`, the latter built on the tree's connector, #4064 included) | `ROCR_VISIBLE_DEVICES=<UUIDs>`, `ATOM_GPU_UUID_ORDER=<UUIDs of GPUs 0-7>` on P |

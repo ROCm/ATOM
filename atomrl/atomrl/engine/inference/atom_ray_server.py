@@ -558,7 +558,10 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before weight sync."
             )
-        with self.engine.weight_sync_session():
+        # AsyncLLMEngine.weight_sync_session wraps the core manager's session;
+        # the ATOM in the release image has only the core manager's.
+        session = getattr(self.engine, "weight_sync_session", None)
+        with (session or self.engine.core_mgr.weight_sync_session)():
             if use_shm:
                 self._update_weights_from_shm_sync(version)
             else:
@@ -1078,6 +1081,20 @@ class ATOMRayServer:
         return True
 
 
+def _alignment_startup_dir() -> str:
+    """Directory whose ``sitecustomize`` installs the train-inference alignment hooks."""
+    engine_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    startup_dir = os.path.join(engine_dir, "alignment", "startup")
+    # A directory on PYTHONPATH without sitecustomize.py is a silent no-op: the
+    # rollout would run unpatched while ATOMRL_CONSISTENT=1 claims otherwise.
+    if not os.path.isfile(os.path.join(startup_dir, "sitecustomize.py")):
+        raise FileNotFoundError(
+            f"{startup_dir}/sitecustomize.py is missing; the atomrl install does not "
+            "ship the rollout startup hook (package-data engine/alignment/startup/*.py)"
+        )
+    return startup_dir
+
+
 class ATOMReplicaManager(EngineStatsPollMixin):
     """Driver-side controller for colocated ATOM rollout actors."""
 
@@ -1100,6 +1117,8 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         self.servers: list = []
         self.launch_hook = launch_hook
         self._graceful_exit_s: list[float] = []
+        self.driver_node_id: str | None = None
+        self.replica_node_ids: set[str] = set()
         # Retained rather than recomputed in create(): the RDMA rank striding
         # needs both, and a replica running DP internally contributes
         # tp * dp ranks to the group, not tp.
@@ -1115,7 +1134,10 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         import ray
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-        job_id = ray.get_runtime_context().get_job_id()
+        runtime_context = ray.get_runtime_context()
+        job_id = runtime_context.get_job_id()
+        self.driver_node_id = str(runtime_context.get_node_id())
+        self.replica_node_ids.clear()
         infos = self.actor_wg.execute_all_sync("get_colocation_info")
         logger.info("ATOMReplicaManager: colocation infos = %s", infos)
 
@@ -1139,6 +1161,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         for r in range(num_replicas):
             group = infos[r * atom_tp : (r + 1) * atom_tp]
             node_id = group[0]["node_id"]
+            self.replica_node_ids.add(str(node_id))
             all_gpu_ids: list[str] = []
             for info in group:
                 all_gpu_ids.extend(str(g) for g in info["gpu_ids"])
@@ -1161,12 +1184,31 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             }
             if dynamo_required:
                 env_vars["TORCHDYNAMO_DISABLE"] = "0"
+            # The startup hooks install at interpreter start, in the Ray actor and
+            # in each EngineCore it spawns, before ATOM imports the modules they
+            # patch: FP8 MoE weight sync always, alignment for ATOMRL_CONSISTENT=1.
+            startup_dir = _alignment_startup_dir()
+            existing = os.environ.get("PYTHONPATH", "")
+            env_vars["PYTHONPATH"] = (
+                startup_dir + os.pathsep + existing if existing else startup_dir
+            )
             for key in (
+                "ATOMRL_CONSISTENT",
+                "ATOMRL_BI_ROUTER_GEMM",
                 "ATOMRL_ATOM_CHECK_ALIGNMENT",
+                "ATOMRL_ALIGN_STATIC_DECODE",
+                "ATOMRL_ALIGN_POOL_SLOTS",
+                "ATOMRL_ALIGN_SPLIT_KEYS",
+                "ATOMRL_ALIGN_GEMM",
+                "ATOMRL_ALIGN_QK_NORM",
                 "ATOM_ISOLATE_TORCH_COMPILE_CACHE",
                 "ATOM_LOG_LEVEL",
                 "ATOM_USE_TORCH_RMSNORM",
                 "ATOM_FORCE_ATTN_TRITON",
+                "ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE",
+                "ATOM_USE_TRITON_GEMM",
+                "AITER_CONFIG_GEMM_BF16",
+                "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE",
                 "VERL_ATOM_AGENT_LOG",
                 "VERL_MEMORY_AGENT_LOG",
             ):
@@ -1528,6 +1570,11 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         self.rdma_group_name = None
 
     def reload_weights_from_path(self, weight_dir: str) -> None:
+        """Synchronously reload every replica before returning to the caller.
+
+        The ``ray.get`` barrier keeps temporary checkpoint paths valid until
+        all server actors have finished reading them.
+        """
         import ray
 
         ray.get([s.reload_weights_from_path.remote(weight_dir) for s in self.servers])

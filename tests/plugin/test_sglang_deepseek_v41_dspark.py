@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """CPU contract of DeepSeek-V4.1 DSpark on the SGLang plugin path.
 
@@ -1919,11 +1920,9 @@ class TestTargetSurface:
         assert plan.tail_rows.tolist() == [2, 3, 4, 5, 6, 7, 8, 8]
         torch.testing.assert_close(aux[2:9], tail[:7])
         assert not aux[:2].any()
-        # What native's write_context_kv reads under the plan: the tail, in
-        # tail order, every real row its own (padding repeats the last).
-        torch.testing.assert_close(aux[plan.tail_rows][:7], tail[:7])
-        assert len(writes) == 1 and _joined_taps(writes[0][0]) is aux
-        assert writes[0][1].tolist() == list(range(9))
+        # Native's write_context_kv reads the taps as the tail holds them.
+        assert len(writes) == 1
+        torch.testing.assert_close(_joined_taps(writes[0][0]), tail)
 
     def test_radix_hit_under_decoder_replay_writes_its_widened_tail(
         self, monkeypatch, target_forward
@@ -1983,9 +1982,8 @@ class TestTargetSurface:
         assert aux.shape == (9, 12)
         torch.testing.assert_close(aux[3:9], tail[:6])
         assert not aux[:3].any()
-        ((taps, positions),) = writes
-        written = _joined_taps(taps)
-        assert written is aux and positions.tolist() == wide_positions.tolist()
+        ((taps, _),) = writes
+        torch.testing.assert_close(_joined_taps(taps), tail)
         # SGLang's injection sees its own rows; their last is in the tail.
         assert aux.index_select(0, keep)[[2, 4]].abs().sum(-1).gt(0).all()
 
@@ -1994,7 +1992,7 @@ class TestTargetSurface:
         wrapper.model.replay = True
         wrapper.model.late = SimpleNamespace(first=2)
         _, surface = self._surface(monkeypatch, wrapper)
-        with pytest.raises(ValueError, match="V41_DECODER_REPLAY=0"):
+        with pytest.raises(ValueError, match="late layers >= 2"):
             surface.set_layers_to_capture([1, 2, 3])
 
 

@@ -4,6 +4,8 @@
 """Codec for the Session's engine_v1 messages, each an Envelope then the frames its
 BufferRefs name: what the server reads from its client and writes back."""
 
+import array
+import sys
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import NamedTuple
@@ -11,6 +13,7 @@ from typing import NamedTuple
 import numpy as np
 from google.protobuf.message import DecodeError
 
+from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as pb
 from atom.sampling_params import RequiredChannel
@@ -27,6 +30,11 @@ STRUCTURED_FIELDS = (
     "structured_reasoning_end",
 )
 _ROUTING = ("data_parallel_rank", "dp_session_id", "dp_parent_session_id")
+# The Session call metadata of a client that reads Value.int_list_value.
+PACKED_INTS_METADATA = "atom-packed-int-lists"
+# The kv_transfer_params lists that go packed to such a client: the KV connectors'
+# block ids, list[int] by their contract, one per KV block of the prompt.
+_PACKED_KEYS = frozenset(("remote_block_ids", "remote_swa_block_ids"))
 # What the Session reads of a RequestSpec and of its SamplingParams. Any other field
 # set is refused, so one engine_v1 adds later is not dropped unnoticed.
 _READ = frozenset(
@@ -37,6 +45,7 @@ _READ = frozenset(
         "stop_token_sequences",
         "external_request_id",
         "kv_transfer_params",
+        "prompt_hash_chain",
         *_ROUTING,
     )
 )
@@ -60,19 +69,31 @@ class FrameError(ValueError):
     """A message, or one request in it, that this codec cannot read."""
 
 
+class PromptChain(NamedTuple):
+    """A RequestSpec's PromptHashChain: the prompt's block hashes as its client
+    hashed them, and the fingerprint of the ids it hashed."""
+
+    block_hashes: PrefixBlockHashes
+    fingerprint: int  # `prefix_hash.prompt_fingerprint` of the prompt
+
+
 @dataclass
 class SubmitRequest:
     """One RequestSpec: its sampling as Generate's Sampling carries it, which the
     server admits as Generate's, and the rest as `preprocess` takes it."""
 
     seq_id: int
-    prompt_token_ids: list[int]
+    # An `array("i")`, the type a Sequence stores (as the HTTP route's
+    # `prompt_token_ids_b64`): admission copies it with a memcpy, never through a list.
+    prompt_token_ids: array.array
     sampling: dict = field(default_factory=dict)  # the SAMPLING_FIELDS set
     ignore_eos: bool = False
     # STRUCTURED_FIELDS by name, as PrepareStructuredOutput answered them.
     structured: dict = field(default_factory=unstructured)
     stop_token_sequences: list[list[int]] = field(default_factory=list)
     kv_transfer_params: dict | None = None
+    packed_kv: bool = False  # its kv_transfer_params came with a packed int list
+    prompt_hash_chain: PromptChain | None = None
     request_id: str | None = None
     data_parallel_rank: int | None = None
     dp_session_id: str | None = None
@@ -141,7 +162,9 @@ def encode_stream(entries: list[tuple[int, RequestOutput]]) -> list[bytes]:
     return _finish(envelope, [])
 
 
-def encode_completions(items: list[Completion]) -> list[bytes]:
+def encode_completions(items: list[Completion], packed: bool = False) -> list[bytes]:
+    """`items`; `packed` for a client that reads packed int lists, whose
+    kv_transfer_params block ids then ride in data frames."""
     envelope, data = pb.Envelope(completions=pb.Completions()), []
     for c in items:
         msg = envelope.completions.items.add(
@@ -151,7 +174,11 @@ def encode_completions(items: list[Completion]) -> list[bytes]:
         )
         _attach(data, c.completion_token_ids, "<i4", msg.completion_token_ids)
         if c.kv_transfer_params_output is not None:
-            _put_value(c.kv_transfer_params_output, msg.kv_transfer_params_output)
+            _put_value(
+                c.kv_transfer_params_output,
+                msg.kv_transfer_params_output,
+                data if packed else None,
+            )
     return _finish(envelope, data)
 
 
@@ -201,6 +228,20 @@ def _read(frames, parent, name: str, dtype: str) -> np.ndarray:
     return np.frombuffer(frames[ref.frame], dtype, ref.nbytes // size, ref.offset)
 
 
+assert array.array("i").itemsize == 4
+
+
+def _token_array(ids: np.ndarray) -> array.array:
+    """Little-endian int32 `ids` (a view of their frame) as an `array("i")`: two
+    memcpys, where `tolist()` makes one Python int per token (1.4 ms per 143k ids,
+    on the server's loop) and `Sequence` then unboxes each again (1.2 ms)."""
+    tokens = array.array("i")
+    tokens.frombytes(ids.tobytes())
+    if sys.byteorder == "big":
+        tokens.byteswap()
+    return tokens
+
+
 def _unread(msg, read: frozenset) -> list[str]:
     """The fields set in `msg` that are not in `read`."""
     return sorted(f.name for f, _ in msg.ListFields() if f.name not in read)
@@ -222,13 +263,13 @@ def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
     prompt = _read(frames, spec, "prompt_token_ids", "<i4")
     if (prompt < 0).any():
         raise FrameError("prompt token ids must be non-negative")
-    kv = _value_field(spec, "kv_transfer_params")
+    kv = _value_field(spec, "kv_transfer_params", frames)
     if kv is not None and not isinstance(kv, dict):
         raise FrameError("kv_transfer_params must be a map")
     sampling = spec.sampling
     return SubmitRequest(
         seq_id=spec.seq_id,
-        prompt_token_ids=prompt.tolist(),
+        prompt_token_ids=_token_array(prompt),
         sampling={
             n: getattr(sampling, n) for n in SAMPLING_FIELDS if sampling.HasField(n)
         },
@@ -237,8 +278,37 @@ def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
         # An empty one would match at once; the HTTP path drops it as well.
         stop_token_sequences=[list(s.ids) for s in spec.stop_token_sequences if s.ids],
         kv_transfer_params=kv,
+        packed_kv=_packed_kv(spec),
+        prompt_hash_chain=_prompt_chain(spec, frames, len(prompt)),
         request_id=_optional(spec, "external_request_id"),
         **{name: _optional(spec, name) for name in _ROUTING},
+    )
+
+
+def _packed_kv(spec: pb.RequestSpec) -> bool:
+    """Whether `spec`'s kv_transfer_params carry a packed int list among their own
+    entries, where the KV connectors put their block ids (_PACKED_KEYS)."""
+    entries = spec.kv_transfer_params.map_value.entries
+    return any(e.value.WhichOneof("kind") == "int_list_value" for e in entries)
+
+
+def _prompt_chain(spec: pb.RequestSpec, frames, num_tokens: int) -> PromptChain | None:
+    """The chain `spec` carries for its `num_tokens` prompt ids; None when it carries
+    none. One whose sizes do not fit that prompt is refused; whether it is this
+    engine's chain of these ids is checked where it is used."""
+    if not spec.HasField("prompt_hash_chain"):
+        return None
+    chain = spec.prompt_hash_chain
+    hashes, size = _read(frames, chain, "hashes", "<u8"), chain.hash_block_size
+    if (
+        not size
+        or chain.num_prompt_tokens != num_tokens
+        or len(hashes) != num_tokens // size
+    ):
+        raise FrameError("prompt_hash_chain does not fit its prompt")
+    seed = chain.cache_seed if chain.HasField("cache_seed") else -1
+    return PromptChain(
+        PrefixBlockHashes(size, seed, num_tokens, hashes.tobytes()), chain.fingerprint
     )
 
 
@@ -261,8 +331,9 @@ def _structured(msg: pb.SamplingParams) -> dict:
 # ---------------------------------------------------------------- values ---
 
 
-def _put_value(value, msg: pb.Value) -> None:
-    """A JSON-shaped value; tuples go as lists, as json.dumps writes them."""
+def _put_value(value, msg: pb.Value, data: list[bytes] | None = None) -> None:
+    """A JSON-shaped value; tuples go as lists, as json.dumps writes them. With
+    `data`, the message's data frames, a _PACKED_KEYS list goes packed into one."""
     if value is None:
         msg.null_value = True
     elif isinstance(value, bool):
@@ -276,32 +347,53 @@ def _put_value(value, msg: pb.Value) -> None:
     elif isinstance(value, (list, tuple)):
         msg.list_value.SetInParent()
         for item in value:
-            _put_value(item, msg.list_value.items.add())
+            _put_value(item, msg.list_value.items.add(), data)
     elif isinstance(value, dict) and all(isinstance(key, str) for key in value):
         msg.map_value.SetInParent()
         for key, item in value.items():
             entry = msg.map_value.entries.add()
             entry.key.string_value = key
-            _put_value(item, entry.value)
+            packs = data is not None and key in _PACKED_KEYS
+            if not (packs and _put_ints(item, entry.value, data)):
+                _put_value(item, entry.value, data)
     else:
         raise TypeError(f"{value!r} is not JSON-shaped")
 
 
-def _get_value(msg: pb.Value):
-    """`msg`'s JSON-shaped value; bytes, tuples, tensors and pickles are refused."""
+def _put_ints(values, msg: pb.Value, data: list[bytes]) -> bool:
+    """`values` as an int_list_value in a data frame of its own; False, with nothing
+    written, for an empty list or one that is not all ints."""
+    if not isinstance(values, (list, tuple)) or not values:
+        return False
+    try:
+        packed = array.array("q", values)
+    except (TypeError, OverflowError):
+        return False
+    if sys.byteorder == "big":
+        packed.byteswap()
+    data.append(packed.tobytes())
+    msg.int_list_value.frame, msg.int_list_value.nbytes = len(data), len(data[-1])
+    return True
+
+
+def _get_value(msg: pb.Value, frames=()):
+    """`msg`'s JSON-shaped value, its packed int lists read from `frames`; bytes,
+    tuples, tensors and pickles are refused."""
     kind = msg.WhichOneof("kind")
     if kind == "null_value":
         return None
     if kind in ("bool_value", "int_value", "float_value", "string_value"):
         return getattr(msg, kind)
+    if kind == "int_list_value":
+        return _read(frames, msg, kind, "<i8").tolist()
     if kind == "list_value":
-        return [_get_value(item) for item in msg.list_value.items]
+        return [_get_value(item, frames) for item in msg.list_value.items]
     if kind == "map_value":
         entries = msg.map_value.entries
         if all(e.key.HasField("string_value") for e in entries):
-            return {e.key.string_value: _get_value(e.value) for e in entries}
+            return {e.key.string_value: _get_value(e.value, frames) for e in entries}
     raise FrameError(f"a Value of kind {kind} is not JSON-shaped")
 
 
-def _value_field(parent, name: str):
-    return _get_value(getattr(parent, name)) if parent.HasField(name) else None
+def _value_field(parent, name: str, frames=()):
+    return _get_value(getattr(parent, name), frames) if parent.HasField(name) else None

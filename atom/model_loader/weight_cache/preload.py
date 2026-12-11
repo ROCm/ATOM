@@ -1,40 +1,48 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_PRELOAD: start a daemon with a server's own launch, stop one."""
+"""ATOM_PRELOAD: what a launch and its daemon share: the launch's record,
+what a daemon cannot serve (`unsupported`), starting a daemon with a server's
+own launch, stopping one and waiting for its memory."""
 
 from __future__ import annotations
 
 import atexit
+import base64
 import contextlib
+import copy
 import glob
 import hashlib
 import json
 import os
+import pickle
 import signal
-import socket
 import subprocess
 import sys
 import time
 
 import psutil
 
+from atom.model_loader.weight_cache.key import _ENV_VARS
 from atom.model_loader.weight_cache.transport import (
+    PROTOCOL,
+    _connect,
     _recv,
     _send,
     daemon_alive,
+    daemon_files,
     daemon_state,
+    identity_bdf,
     socket_dir,
 )
 from atom.model_loader.weight_cache.values import _TAG, _Miss, logger
-from atom.process_env import PRELOAD_LAUNCH_ENV as _LAUNCH_ENV
 from atom.utils import envs
+from atom.utils.pci_topology import PCI_SYSFS_ROOT
 
 # Starts the daemon in a new session and exits at once, so the daemon is no
 # server's descendant: a server's shutdown kills its whole process tree, and a
 # terminal's Ctrl-C signals its whole process group.
-# It runs on the CPUs the API server had: a runner that starts it is bound to
-# its own GPU's NUMA node.
+# It runs on the CPUs the launch was recorded with.
 _DETACH = (
     "import os, subprocess, sys\n"
     "os.sched_setaffinity(0, [int(c) for c in sys.argv[2].split(',')])\n"
@@ -97,31 +105,101 @@ def _prune_logs(d: str, keep: int = 9) -> None:
     _remove(*[p for _, p in sorted(logs)[:-keep]])
 
 
+def prune_daemon_files() -> None:
+    """Remove the sockets daemons that are gone left here (one that was
+    killed leaves its own)."""
+    _remove(*[path for pid, path in daemon_files() if not _pid_running(pid)])
+
+
 def _launch_path(launch: str) -> str:
-    """Where the API server of ``launch`` saves its command line."""
+    """Where the main process of ``launch`` records it (record_launch)."""
     return os.path.join(socket_dir(), f"launch_{launch}.json")
 
 
-def _launch_file() -> str | None:
-    """Where this launch's API server saved its command line, if it did."""
-    launch = envs.ATOM_PRELOAD_LAUNCH
-    return _launch_path(launch) if launch else None
+# Asked of a process of its own: a GPU runtime in a launch's main process
+# would hold device memory on its first GPU for good.
+_PROBE = (
+    "import json, torch\n"
+    "from atom.model_loader.weight_cache.transport import gpu_identity\n"
+    "n = torch.cuda.device_count()\n"
+    "print(json.dumps([gpu_identity(torch.device('cuda', i)) for i in range(n)]))\n"
+)
+
+
+def gpu_identities() -> list[str]:
+    """gpu_identity of the GPUs this process's children see, by index."""
+    out = subprocess.run(
+        [sys.executable, "-c", _PROBE],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"no GPU could be asked: {out.stderr.strip()[-500:]}")
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def vram_used(identity: str) -> int | None:
+    """Device memory in use on a GPU, as the kernel counts it (no GPU
+    runtime needed); None: it does not say."""
+    try:
+        used = PCI_SYSFS_ROOT / identity_bdf(identity) / "mem_info_vram_used"
+        return int(used.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def await_freed(used, used0: int | None, size: int, where) -> None:
+    """Wait until a stopped daemon's memory on a GPU is free: the driver
+    releases an exited process's device memory asynchronously, so a load
+    that starts at once can still find the GPU full. ``used()``: what is in
+    use there (None: it does not say), ``used0`` before the stop; ``size``:
+    what the daemon held (0: unknown, it was loading)."""
+    if used0 is None:
+        return
+    deadline = time.monotonic() + 120
+    last, steady_since, fell = used0, time.monotonic(), False
+    while time.monotonic() < deadline:
+        now = used()
+        if now is None or (size and now <= used0 - 0.9 * size):
+            return
+        if now != last:
+            fell = fell or now < used0
+            last, steady_since = now, time.monotonic()
+        elif not size and time.monotonic() - steady_since > (2 if fell else 10):
+            return  # freed and settled, or nothing came free
+        time.sleep(0.2)
+    logger.warning(
+        f"{_TAG} the stopped daemon's memory is still not free on {where} after 120s"
+    )
+
+
+def session_holds(session: dict, path: str) -> bool:
+    """Whether the daemon of a launch's session (session.open_session) holds
+    this GPU still: not gone (its ranks stop one they cannot use), and not
+    another one in its place."""
+    held = (daemon_state(path) or {}).get("socket") if daemon_alive(path) else None
+    return held == session["socket"]
 
 
 def unsupported(config) -> list[str]:
     """What in a launch the cache does not serve. Servers map the daemon's
-    weights: nothing may write them in place (EPLB, RLHF updates, RapidServe's
-    own sharing), and a daemon serves the GPUs of its own node. A daemon has no
-    device communicators (sequence parallelism builds on them), a server
-    builds without its weights (--fake-eplb makes a tensor from one), and
+    weights: a runner of another class may write them in place (RLHF
+    updates) or share them its own way (RapidServe); EPLB moves experts in
+    them, and has its daemon to itself (`_Server.moves`). A daemon serves
+    the GPUs of its own node. A daemon has no device
+    communicators (sequence parallelism builds on them), a server builds
+    its model without its weights (--fake-eplb makes a tensor from one), and
     streaming online quantization swaps parameters the daemon's diff holds.
-    Every rank of a launch gets the same answer, on every node."""
+    Asked by a launch's main process, and by a daemon of the launch it is
+    started as."""
     default_runner = "atom.model_engine.model_runner.ModelRunner"
     streams = envs.ATOM_ONLINE_QUANT_STREAMING and config.online_quant_config
     pc = config.parallel_config
     checks = (
         (config.runner_qualname, config.runner_qualname != default_runner),
-        ("EPLB", config.eplb_enable),
         ("--fake-eplb", config.fake_eplb),
         ("streaming online quantization", bool(streams)),
         ("pipeline parallelism", config.pipeline_parallel_size > 1),
@@ -136,18 +214,52 @@ def unsupported(config) -> list[str]:
     return [name for name, used in checks if used]
 
 
+class _InUse(RuntimeError):
+    """The daemon on a launch's GPUs can neither be used nor be stopped."""
+
+
+def _detail(reasons: list[str]) -> str:
+    return "\n  ".join(reasons[:25]) or "another rank cannot (see its log)"
+
+
+def _fail(label: str, reasons: list[str], pid=None) -> _InUse:
+    return _InUse(
+        f"{_TAG} {label}: ATOM_PRELOAD cannot use or replace the weight cache daemon"
+        f"{f' (pid {pid})' if pid else ''}: {_detail(reasons)}\nFix the cause above, or launch "
+        "without ATOM_PRELOAD once the daemon is gone (python -m "
+        "atom.model_loader.weight_cache shutdown; --force stops one that servers use)."
+    )
+
+
 def _off(why: str) -> None:
     logger.warning(
         f"{_TAG} ATOM_PRELOAD is off for this launch, which loads from disk: {why}"
     )
 
 
-def record_launch() -> str | None:
-    """Called by the API server (ATOM_PRELOAD=1) before it starts any
-    process: save its command line and environment, to start a daemon with.
-    Returns the launch's name, which the server gives its processes
-    (``process_env.setup_api_server_launch``); None: this launch goes without
-    the cache, and its processes find no launch."""
+class _Engine:
+    """A launch's engine arguments, as `run_daemon` takes an API server's."""
+
+    def __init__(self, model: str, kwargs: dict):
+        self.model, self.kwargs = model, kwargs
+
+    def _get_engine_kwargs(self) -> dict:
+        """A copy: a Config keeps and fills what it is given."""
+        return copy.deepcopy(self.kwargs)
+
+
+def launch_engine(path: str) -> _Engine:
+    """The engine arguments of the launch recorded at ``path``."""
+    with open(path) as f:
+        return _Engine(*pickle.loads(base64.b64decode(json.load(f)["engine"])))
+
+
+def record_launch(model: str, kwargs: dict) -> str | None:
+    """Called by a launch's main process (ATOM_PRELOAD=1) before it starts
+    any process: save its engine's arguments (LLMEngine's) and its
+    environment, to start a daemon with. Returns the launch's name, which its
+    session carries to its processes (session.open_session); None: the
+    launch goes without the cache."""
     if os.getpid() == 1:
         # Its exit stops the container, and the daemon in it.
         _off(
@@ -158,87 +270,61 @@ def record_launch() -> str | None:
         return None
     launch = f"{os.getpid()}_{time.time()!r}"
     try:
-        _record_launch(launch)
-    except OSError as e:
-        _off(str(e))
+        _record_launch(launch, model, kwargs)
+    except Exception as e:  # noqa: BLE001 - the launch runs all the same
+        _off(f"its launch cannot be recorded ({e!r})")
         return None
     return launch
 
 
-def _record_launch(launch: str) -> None:
+def _record_launch(launch: str, model: str, kwargs: dict) -> None:
     d = socket_dir()
-    for old in glob.glob(os.path.join(d, "launch_*.json")):
+    # The records of launches that are gone, with any file beside one.
+    for old in glob.glob(os.path.join(d, "launch_*.json*")):
         with contextlib.suppress(ValueError, IndexError):
             if not _pid_running(int(os.path.basename(old).split("_")[1])):
-                _remove(old, old + ".daemon")
+                _remove(old)
     path = _launch_path(launch)
-    launch = {
-        "argv": [sys.executable, *sys.orig_argv[1:]],
+    # As it was at exec, with the settings loading goes by and the GPUs
+    # (gpu_identities) as they are now, set or not: a launch that is a script
+    # may have changed them itself.
+    env = _initial_environ()
+    gpus = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+    for k in (*_ENV_VARS, *gpus):
+        env.pop(k, None)
+        if k in os.environ:
+            env[k] = os.environ[k]
+    record = {
+        # The daemon reads the engine's arguments back from this file.
+        "argv": [sys.executable, "-m", __package__, "daemon", path],
+        "engine": base64.b64encode(pickle.dumps((model, kwargs))).decode(),
         "cwd": os.getcwd(),
-        "env": _initial_environ(),
+        "env": env,
         "cpus": sorted(os.sched_getaffinity(0)),
     }
     # 0600: it holds the environment.
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump(launch, f)
-    atexit.register(_remove, path, path + ".daemon")
+        json.dump(record, f)
+    atexit.register(_remove, path)
 
 
-def launch_recorded() -> bool:
-    """Whether this process may start daemons: its API server saved the
-    launch to start them with (record_launch)."""
-    path = _launch_file()
-    return path is not None and os.path.exists(path)
-
-
-def _started_by_launch() -> dict | None:
-    """The daemon this launch has started already, if any."""
-    launch = _launch_file()
-    if launch is None:
-        return None
+def _spawn_daemon(launch: str) -> dict:
+    """Start a daemon with the engine arguments and environment ``launch``
+    recorded (its main process does, once): the daemon's main pid, when it
+    started, and its log. Raises _Miss."""
     try:
-        with open(launch + ".daemon") as f:
-            info = json.load(f)
-    except (OSError, ValueError):
-        return None
-    return None if "error" in info else info
-
-
-def _spawn_daemon() -> dict:
-    """Start a daemon with this server's command line and environment. Every
-    rank calls this; the first one starts it, the others get its pid and log."""
-    launch_path = _launch_file()  # callers check launch_recorded()
-    marker = launch_path + ".daemon"
-    try:
-        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        deadline = time.monotonic() + 180
-        while time.monotonic() < deadline:
-            with contextlib.suppress(OSError, ValueError):
-                with open(marker) as f:
-                    info = json.load(f)
-                if "error" in info:
-                    raise _Miss(info["error"])
-                return info
-            time.sleep(0.2)
-        raise _Miss("the rank that starts the daemon did not report it")
-    pid = None
-    try:
-        with open(launch_path) as f:
-            launch = json.load(f)
-        # The same launch, as a daemon (it names itself anew).
-        env = {k: v for k, v in launch["env"].items() if k != _LAUNCH_ENV}
-        env["ATOM_PRELOAD"] = "daemon"
+        with open(_launch_path(launch)) as f:
+            record = json.load(f)
         _prune_logs(socket_dir())
         log = os.path.join(
             socket_dir(), f"daemon_{time.strftime('%Y%m%d-%H%M%S')}_{os.getpid()}.log"
         )
-        cpus = ",".join(map(str, launch["cpus"]))
+        cpus = ",".join(map(str, record["cpus"]))
         out = subprocess.run(
-            [sys.executable, "-c", _DETACH, log, cpus, *launch["argv"]],
-            cwd=launch["cwd"],
-            env=env,
+            [sys.executable, "-c", _DETACH, log, cpus, *record["argv"]],
+            cwd=record["cwd"],
+            env=record["env"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -251,21 +337,13 @@ def _spawn_daemon() -> dict:
                 f"launcher exited with {out.returncode}: {out.stderr.strip()[-2000:]}"
             )
         pid = int(out.stdout.split()[-1])  # last: a startup hook may print too
-        # With when it started: its pid alone may come to name another process.
-        info = {"pid": pid, "log": log, "created": psutil.Process(pid).create_time()}
-    except Exception as e:  # noqa: BLE001 - the other ranks wait for the marker
-        info = {"error": f"could not start a weight cache daemon: {e!r}"}
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(info, f)
-    except OSError as e:  # the other ranks do not learn of the daemon
-        info = {"error": f"could not record the weight cache daemon: {e!r}"}
-    if "error" in info:
-        if pid is not None:  # started all the same: not next to the disk load
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGTERM)
-        raise _Miss(info["error"])
-    return info
+    except Exception as e:  # noqa: BLE001
+        raise _Miss(f"could not start a weight cache daemon: {e!r}") from None
+    # With when it started: its pid alone may come to name another process.
+    created = None  # gone already: nobody finds it running
+    with contextlib.suppress(psutil.Error):
+        created = psutil.Process(pid).create_time()
+    return {"pid": pid, "log": log, "created": created}
 
 
 def stop_daemon(path: str, timeout_s: float = 180) -> int | None:
@@ -323,7 +401,7 @@ def _uncacheable_file(key: dict) -> str:
 
 def mark_uncacheable(key: dict, why: list[str]) -> None:
     """A daemon's load with this key left state the cache cannot share, and
-    would again: launches with it load from disk, until `stop` (after a
+    would again: launches with it load from disk, until `shutdown` (after a
     change to loading code, as for everything the key does not see)."""
     with contextlib.suppress(OSError), open(_uncacheable_file(key), "w") as f:
         json.dump(why[:10], f)
@@ -344,42 +422,49 @@ def forget_uncacheable() -> int:
     return len(marks)
 
 
-def _hold_unused(path: str, wait_s: float = 5):
-    """Before stopping this GPU's daemon. (connection, None): no server uses
-    it, and none gets its weights while the connection is open. (None, None):
-    no daemon serves here. (None, why): it must not be stopped."""
+def _hold_unused(path: str, launch: str | None = None, wait_s: float = 5):
+    """Before stopping the daemon that holds this GPU. (connection, None):
+    no server uses that daemon, and none gets its weights while the
+    connection is open; the ranks of one ``launch`` each get one. (None,
+    None): no daemon holds this GPU. (None, why): it must not be stopped."""
+    # Whoever asks for the same launch stops the same daemon together.
+    by = launch or f"pid {os.getpid()}"
     deadline = time.monotonic() + wait_s
     while True:  # this server has just closed its own connection
-        others = None
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        others, sock = None, None
         try:
-            sock.settimeout(10)
-            sock.connect(path)
-            _send(sock, {"cmd": "hold"})
+            sock = _connect(path, timeout=10)
+            _send(sock, {"cmd": "hold", "v": PROTOCOL, "by": by})
             reply = _recv(sock)
             if reply.get("held"):
                 sock.settimeout(None)
                 return sock, None
-            others = reply.get("clients") or None  # none: it is being stopped
-        except FileNotFoundError:
-            sock.close()
-            return None, None  # not serving (yet): nobody can be connected
-        except ConnectionRefusedError:
-            if not daemon_alive(path):
+            if "error" in reply:
                 sock.close()
-                return None, None  # it has stopped serving and exited
+                return None, reply["error"]
+            others = reply.get("clients") or None  # none: it is being stopped
+        except (FileNotFoundError, ConnectionRefusedError):
+            # Its socket is not there (any more): gone, or of another version.
+            if not daemon_alive(path):
+                return None, None
         except Exception as e:  # noqa: BLE001 - every rank must reach the agreement
-            sock.close()
+            if sock is not None:
+                sock.close()
             if not daemon_alive(path):
                 return None, None  # it exited by itself while it was asked
             return None, f"could not ask the daemon whether servers use it: {e!r}"
-        sock.close()
+        if sock is not None:
+            sock.close()
         if time.monotonic() > deadline:
             break
         time.sleep(0.1)
     if others is None:
-        return None, "the daemon on this GPU is being stopped, or does not answer"
+        return None, (
+            "the daemon on this GPU is being stopped, or does not answer (one "
+            "started by another version of ATOM does not: stop it with python -m "
+            "atom.model_loader.weight_cache shutdown --force)"
+        )
     return None, (
-        f"{others} other running server(s) use the daemon's weights on this GPU; they keep "
-        "them in memory, so a new daemon would not fit. Stop them first"
+        f"{others} other running server(s) use the daemon's weights; they keep them "
+        "in memory, so a new daemon would not fit. Stop them first"
     )

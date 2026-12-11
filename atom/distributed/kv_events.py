@@ -13,11 +13,13 @@ import queue
 import threading
 import time
 from abc import ABC, abstractmethod
+from array import array
 from collections import deque
 from collections.abc import Iterable
 from typing import Any, Final
 
 import msgspec
+import numpy as np
 
 logger = logging.getLogger("atom")
 
@@ -51,11 +53,66 @@ class KVCacheEvent(
     """
 
 
+# A token as msgpack writes a uint32: the 0xce marker, then its four bytes.
+_PACKED_TOKEN: Final = np.dtype([("marker", "u1"), ("token", ">u4")])
+# From this many tokens on an array is packed by numpy; a shorter one goes out
+# as the list it is. numpy has a fixed cost of a couple of microseconds a
+# call, more than encoding a short list: decode stores one block of 16 tokens
+# a sequence a step, where the list is twice as fast, and at 128 tokens the
+# two meet.
+_PACK_MIN_TOKENS: Final = 128
+
+
+def pack_token_ids(tokens: array) -> msgspec.Raw:
+    """`tokens` as the msgpack array a `BlockStored` carries, laid out by numpy.
+
+    A list costs one PyInt per token to build and another visit to encode, on
+    the scheduler thread, and a Store load promotes a hundred thousand tokens
+    at a time. Here every token takes msgpack's 5-byte uint32 form, which a
+    decoder reads as the integer it is.
+    """
+    n = len(tokens)
+    packed = np.empty(n, dtype=_PACKED_TOKEN)
+    packed["marker"] = 0xCE
+    packed["token"] = np.asarray(tokens)
+    if n < 16:
+        head = bytes([0x90 | n])
+    elif n < 1 << 16:
+        head = b"\xdc" + n.to_bytes(2, "big")
+    else:
+        head = b"\xdd" + n.to_bytes(4, "big")
+    return msgspec.Raw(head + packed.tobytes())
+
+
+def _encode_token_array(obj: Any) -> list[int] | msgspec.Raw:
+    """The event encoder's `enc_hook`: a token array as `pack_token_ids` lays
+    it out, or as a list when it is short (`_PACK_MIN_TOKENS`), which is then
+    byte for byte what a list field encodes to. msgspec has no encoding of its
+    own for an `array`."""
+    if isinstance(obj, array):
+        return obj.tolist() if len(obj) < _PACK_MIN_TOKENS else pack_token_ids(obj)
+    raise NotImplementedError(f"KV events cannot encode a {type(obj).__name__}")
+
+
+def event_encoder() -> msgspec.msgpack.Encoder:
+    """The msgpack encoder of KV event batches.
+
+    An event's `token_ids` may be the `array("i")` a sequence keeps its tokens
+    in: it goes out as a msgpack array of the same values a list would give
+    (the same bytes too when it is short), so producers hand over a slice and
+    the wire layout stays here.
+    """
+    return msgspec.msgpack.Encoder(enc_hook=_encode_token_array)
+
+
 class BlockStored(KVCacheEvent):
     """A run of contiguous prefix-cacheable blocks just became resident."""
 
     block_hashes: list[int]
     parent_block_hash: int | None
+    # A decoder reads a list. A producer may hand over the `array("i")` a
+    # sequence keeps its tokens in: `event_encoder` writes it as the same
+    # msgpack array.
     token_ids: list[int]
     block_size: int
     lora_id: int | None
@@ -252,7 +309,7 @@ class ZmqEventPublisher(EventPublisher):
 
         self._dp_rank = data_parallel_rank
         self._topic_bytes = topic.encode("utf-8")
-        self._encoder = encoder or msgspec.msgpack.Encoder()
+        self._encoder = encoder or event_encoder()
         # Queue items are (seq, payload) tuples; None is the shutdown sentinel.
         self._queue: queue.Queue[tuple[int, bytes] | None] = queue.Queue(
             maxsize=buffer_steps

@@ -117,6 +117,7 @@ from atom.models.deepseek_v4.mono.kernels.plan import (
 from atom.models.deepseek_v4.mono.kernels.primitives import rsrc, uniform
 from atom.models.deepseek_v4.mono.sources import SOURCES
 from atom.mono.device.ops import kernel_symbol
+from atom.mono.plan.build_key import parallel_tag
 
 
 def build_dsv4_kernel(
@@ -638,7 +639,7 @@ def build_dsv4_kernel(
         "dsv4_mono",
         s=S,
         q=tokens_per_seq,
-        tp=npes,
+        **parallel_tag(npes),
         ph=phase,
         c=compress_ratio,
         moe=MoeMode(moe_mode).value,

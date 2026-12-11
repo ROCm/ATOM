@@ -137,10 +137,14 @@ class SinkChannel:
         with self._cond:
             self._state = STATE_FAILED
             self._reason = f"{type(exc).__name__}: {exc}"
-            for event, _ in self._queue:
-                self._drop_locked(event.kind, DROP_SINK_ERROR)
-            self._queue.clear()
+            queue, self._queue = self._queue, deque()
             self._queued_bytes = 0
+        # Counted outside the lock: offer() takes it on the trainer thread, and
+        # the queue can hold tens of thousands of events.
+        kinds = Counter(event.kind for event, _ in queue)
+        with self._cond:
+            self._dropped[DROP_SINK_ERROR] += len(queue)
+            self._dropped_kinds.update(kinds)
         logger.warning("Insight sink %s disabled: %s", self.name, self._reason)
 
     def _run(self) -> None:
@@ -196,6 +200,10 @@ class SinkChannel:
             self._sink.close()
         except Exception as exc:  # noqa: BLE001
             logger.warning("Insight sink %s failed to close: %s", self.name, exc)
+            with self._cond:
+                if self._state == STATE_RUNNING:
+                    self._state = STATE_FAILED
+                    self._reason = f"close failed: {type(exc).__name__}: {exc}"
         with self._cond:
             if self._state == STATE_RUNNING:
                 self._state = STATE_STOPPED

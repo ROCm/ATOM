@@ -21,6 +21,7 @@ use crate::{
     app_context::AppContext,
     core::{
         placement::{
+            backend::atom::EC_TRANSFER_PARAMS,
             planner::DefaultPlanner,
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
         },
@@ -427,6 +428,14 @@ pub(crate) async fn read_body(body: axum::body::Body, limit: usize) -> Result<By
     })
 }
 
+/// Removes a client's `ec_transfer_params` from a PD body where it enters the
+/// router: only an encode worker's output may reach prefill.
+pub(crate) fn drop_client_encode_output(body: &mut serde_json::Value) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove(EC_TRANSFER_PARAMS);
+    }
+}
+
 pub struct InferenceEnvelope {
     pub uri: Uri,
     pub headers: HeaderMap,
@@ -476,11 +485,10 @@ impl InferenceEnvelope {
             // Build the PD forwarding body during the first CPU job. Serializing
             // the typed routing view would discard backend-specific fields.
             let pd_body = if pd {
-                Some(
-                    serde_json::from_slice(&body).map_err(|error: serde_json::Error| {
-                        IngressError::invalid(error.to_string())
-                    })?,
-                )
+                let mut pd_body = serde_json::from_slice(&body)
+                    .map_err(|error: serde_json::Error| IngressError::invalid(error.to_string()))?;
+                drop_client_encode_output(&mut pd_body);
+                Some(pd_body)
             } else {
                 None
             };
@@ -816,12 +824,16 @@ impl IngressRouting {
             .flatten()
     }
 
-    /// A planner restricted to `candidates`.
+    /// A planner over `candidates`, plus in PD mode the encode workers, which
+    /// serve a request's encode step and never the request itself.
     pub(crate) fn planner(
         &self,
-        candidates: Vec<Arc<dyn Worker>>,
+        mut candidates: Vec<Arc<dyn Worker>>,
         policies: Arc<PolicyRegistryAdapter>,
     ) -> DefaultPlanner {
+        if self.pd {
+            candidates.extend(self.worker_registry.get_encode_workers());
+        }
         DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::with_candidates(
                 self.worker_registry.clone(),
@@ -848,7 +860,13 @@ impl IngressRouting {
         workers.retain(|w| matches!(w.connection_mode(), ConnectionMode::Http));
         let configured = !workers.is_empty();
         workers.retain(|w| {
-            endpoint.supports(w.as_ref()) && matches!(w.worker_type(), WorkerType::Regular) != pd
+            let in_topology = match w.worker_type() {
+                WorkerType::Regular => !pd,
+                WorkerType::Prefill { .. } | WorkerType::Decode => pd,
+                // Encode workers serve only the encode step, never a request
+                WorkerType::Encode => false,
+            };
+            in_topology && endpoint.supports(w.as_ref())
         });
         if configured && workers.is_empty() {
             return Err(IngressError::new(
@@ -973,7 +991,7 @@ impl IngressRouting {
         if let Some(messages) = sent.get_mut("messages").filter(|_| routed.is_some()) {
             digest_sent_media(messages);
         }
-        render_chat(chat, Some(&sent), &*entry.tokenizer, Some(controls))
+        render_chat(chat, Some(&sent), &*entry.tokenizer, Some(controls), None)
             .map(|(prompt, _)| prompt)
             .map_err(IngressError::invalid)
     }

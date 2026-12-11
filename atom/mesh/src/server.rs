@@ -619,6 +619,7 @@ async fn serve_with_prepare_pool(
             name,
             source: tokenizer_source.clone(),
             chat_template_path: config.router_config.chat_template.clone(),
+            inline_chat_template: None,
             cache_config: config.router_config.tokenizer_cache.to_option(),
             fail_on_duplicate: false,
         };
@@ -892,7 +893,7 @@ mod tests {
                 decode_policy: None,
                 encode: crate::config::EncodeConfig {
                     urls: vec!["http://encode:8000".to_string()],
-                    policy: None,
+                    ..Default::default()
                 },
             })
             .build_unchecked();

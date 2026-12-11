@@ -20,6 +20,7 @@ from atom.model_ops.blockscale import (
 )
 from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
 from atom.model_ops.deepseek_v41.draft_block import DraftStep, draft_step, rotate_rows
+from atom.model_ops.deepseek_v41.draft_prologue import fused_draft_prologue
 from atom.model_ops.deepseek_v41.dspark import (
     DraftSrcBuffers,
     build_block_state,
@@ -35,6 +36,7 @@ from atom.model_ops.deepseek_v41.rope_window import rope_quant_window
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
 from atom.model_ops.dp_vocab_shard_pad import shard_gemm_pad
 from atom.model_ops.dspark_markov_argmax import (
+    dspark_markov_argmax_into,
     dspark_markov_argmax_tp,
     markov_weights_unsupported,
 )
@@ -43,13 +45,16 @@ from atom.model_ops.layernorm import RMSNorm, rmsnorm2d_fwd_
 from atom.model_ops.linear import ReplicatedLinear
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.peer_embedding import PeerEmbedding, shared_peer_embedding
+from atom.model_ops.topK import (
+    is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config,
+)
 from atom.models.deepseek_v4 import make_v4_quant_config
 from atom.models.deepseek_v4_dspark import (
     DSparkConfidenceHead,
     DSparkMarkovHead,
     _DSparkInner,
 )
-from atom.models.dspark_draft import DSparkDraftModel, VocabShard
+from atom.models.dspark_draft import DSparkDraftModel, VocabShard, concat_row_shards
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
@@ -175,6 +180,26 @@ class DraftAttention(Attention):
         return self._project_out(output, rope, step.positions)
 
 
+def draft_eplb_slots(moe_quant_config, prefix: str) -> bool:
+    """Whether the MoE of the draft layer at ``prefix`` is built under EPLB
+    (``enable_eplb``).
+
+    EPLB never places a draft layer (`_eplb_owns_layer`). Without a fused
+    shared expert it then takes no redundant slots: they would only widen its
+    expert layout (the draft's routed experts + R physical experts, 128 + R on
+    V4.1-Flash) off the layout MegaMoE's fused routes serve. A fused shared
+    expert (e.g. ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4) keeps EPLB's layout, where
+    it is a routed expert (`SharedExpertMode.EPLB_ROUTED`): built off EPLB it
+    would be a LOCAL_REPLICA, which MegaMoE's MoRI dispatch outside the compact
+    plan refuses (`refuse_unsupported_local_replica`). The same fusion gate as
+    the layer's FusedMoE decides."""
+    return is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
+        moe_quant_config,
+        shared_expert_prefix=f"{prefix}.ffn.shared_experts",
+        routed_expert_prefix=f"{prefix}.ffn.experts",
+    )
+
+
 class DraftBlock(Block):
     attention_cls = DraftAttention
 
@@ -194,6 +219,9 @@ class DraftBlock(Block):
             prefix=prefix,
             moe_quant_config=moe_quant_config,
             alt_stream=alt_stream,
+            # No redundant slots unless the shared expert is fused
+            # (`draft_eplb_slots`).
+            enable_eplb=draft_eplb_slots(moe_quant_config, prefix),
         )
         if stage == 0:
             self.main_proj = ReplicatedLinear(
@@ -212,12 +240,16 @@ class DraftBlock(Block):
             )
 
 
-def _markov_pick_block(markov, base_logits, anchor_ids, vocab_start, group):
+def _markov_pick_block(
+    markov, base_logits, anchor_ids, vocab_start, group, *, keep_embeds=True
+):
     """The greedy block picked position by position off a vocab shard:
     `dspark_markov_argmax_tp` over ``group`` on this rank's ``base_logits``
     ``[B, T, V / n]`` (its vocab from ``vocab_start``) -> the ids ``[B, T]``
     and the ``W1[x_{k-1}]`` rows ``[B, T, r]`` each position read, which the
-    confidence head takes. The TP and DP shards of the block both pick here."""
+    confidence head takes. The TP and DP shards of the block both pick here.
+    Without ``keep_embeds`` (no confidence head reads them) every position
+    writes its rows to one scratch column and the second value is None."""
     B, T, _ = base_logits.shape
     use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
     # Position k's id lands in column k and is position k + 1's previous
@@ -226,7 +258,7 @@ def _markov_pick_block(markov, base_logits, anchor_ids, vocab_start, group):
     # Each step writes its W1[x] rows into its column of this block, so
     # the confidence head reads them without a stack.
     markov_w1 = markov.markov_w1.weight
-    markov_embeds = markov_w1.new_empty(B, T, markov_w1.shape[1])
+    markov_embeds = markov_w1.new_empty(B, T if keep_embeds else 1, markov_w1.shape[1])
     for k in range(T):
         dspark_markov_argmax_tp(
             base_logits[:, k],
@@ -237,9 +269,9 @@ def _markov_pick_block(markov, base_logits, anchor_ids, vocab_start, group):
             vocab_start,
             group,
             use_custom=use_custom,
-            embed_out=markov_embeds[:, k],
+            embed_out=markov_embeds[:, k if keep_embeds else 0],
         )
-    return out_ids, markov_embeds
+    return out_ids, (markov_embeds if keep_embeds else None)
 
 
 class DeepseekV41DSpark(DSparkDraftModel):
@@ -266,6 +298,12 @@ class DeepseekV41DSpark(DSparkDraftModel):
             )
         self.config = args
         self.draft_kv_dtype = config.dspark.draft_kv_dtype
+        # Whether anything reads the block's confidences: only the confidence
+        # schedule does (the proposers' verify scheduler). Without it the
+        # greedy block skips the confidence head and returns None for it.
+        self.reads_confidence = bool(
+            getattr(config.dspark, "confidence_schedule", True)
+        )
         self.block_size = args.dspark_block_size
         self.window_size, self.vocab_size = args.sliding_window, args.vocab_size
         # Sized at the engine's batch bound, as the backbone's index buffers are.
@@ -451,24 +489,22 @@ class DeepseekV41DSpark(DSparkDraftModel):
         forward = get_forward_context()
         if forward.context.is_dummy_run:
             return
+        # A window is addressed by the step the taps' layers ran, its
+        # positions included: the caller's positions and slots go unused.
+        del positions, slot_mapping
         metadata = forward.attn_metadata
-        cache, step = metadata.cache, metadata.step
-        plan = step.replay
-        if plan is not None:
-            # A replayed forward ran the decoder, whose rows these come from,
-            # on its tail alone: the draft's window takes the same rows.
-            if not plan.tail.requests:
-                return
-            rows, step = plan.tail_rows, plan.tail
-            taps, positions = [tap[rows] for tap in taps], positions[rows]
-        # The forward's own width, padding included, because that is what the
-        # target just ran and what these buffers therefore hold. A padding row
-        # belongs to a zero-length request in `cu_seqlens_q`, so it is
-        # projected and then written nowhere. The rows are cut here, as views,
-        # and `project_context` takes every row it is given.
-        tokens = step.running_tokens
-        taps = [tap[:tokens] for tap in taps]
-        positions = positions[:tokens][None]
+        cache, step = metadata.cache, metadata.step.decoder_step
+        # Its requests' rows, each request's last window among them: past
+        # them every row is padding, which no window write takes. Cut here,
+        # as views; `project_context` takes every row it is given.
+        rows = step.scheduled_tokens
+        if not rows:
+            return
+        short = [tuple(tap.shape) for tap in taps if tap.shape[0] < rows]
+        if short:
+            raise ValueError(f"DSpark taps {short} hold fewer than {rows} rows")
+        taps = [tap[:rows] for tap in taps]
+        positions = step.positions[:rows][None]
         layers = self.context_layers
         fused = self._context_kv_fusion()
         if fused is None:
@@ -576,40 +612,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
         if any(getattr(a, "wkv_shard", None) is None for a in layers):
             self._context_kv_fused = None
             return None
-        shards = [a.wkv_shard for a in layers]
-        # One GEMM needs one layout. A (16, 16)-preshuffled weight permutes
-        # only within 16-row groups, so stages that share it concatenate into
-        # one in that layout.
-        layouts = {
-            (
-                s.native_a8_group_rows,
-                s.input_size,
-                s.output_size,
-                getattr(s.weight, "is_shuffled", False),
-            )
-            for s in shards
-        }
-        (group_rows, _, width, preshuffled), *others = layouts
-        # BF16 shards have no FP8 weights to fuse: per-stage path.
-        bf16 = any(s.runs_bf16 for s in shards)
-        if (
-            others
-            or group_rows is None
-            or bf16
-            or any(s.bias is not None for s in shards)
-        ):
-            fused = None
-        else:
-            weight = torch.cat([s.weight for s in shards])
-            # the concatenation is a new tensor in the stages' layout: it
-            # carries their layout flag, as every loaded weight does
-            weight.is_shuffled = preshuffled
-            fused = (
-                weight,
-                torch.cat([s.weight_scale for s in shards]),
-                group_rows,
-                width,
-            )
+        # One GEMM needs one layout (`concat_row_shards`); BF16 shards have no
+        # FP8 weights to fuse: per-stage path.
+        fused = concat_row_shards([a.wkv_shard for a in layers])
         self._context_kv_fused = fused
         return fused
 
@@ -716,9 +721,26 @@ class DeepseekV41DSpark(DSparkDraftModel):
         # launch-floor work on [B, ring] rows, four of them an `arange`
         # rebuilding a constant.
         ring = cache.geometry.ring_slots
-        step_positions, indices, context_positions = draft_step_indices(
-            positions, ring, self.window_size, width
-        )
+        block_state = None
+        if self._fused_prologue_ok():
+            # The index lists, the anchors' embedding rows and the block's
+            # initial state in one launch: the same five tensors.
+            step_positions, indices, context_positions, block_state = (
+                fused_draft_prologue(
+                    positions,
+                    input_ids,
+                    self.embed.weight,
+                    self._noise_embedding(),
+                    ring,
+                    self.window_size,
+                    width,
+                    self.config.hc_mult,
+                )
+            )
+        else:
+            step_positions, indices, context_positions = draft_step_indices(
+                positions, ring, self.window_size, width
+            )
         # One build for whichever draft runs: the FP8 draft always reads these
         # lists (`DraftAttention.forward` picks it by the window's type); the
         # BF16 one only where `two_source_draft()` says, None keeping its
@@ -738,7 +760,26 @@ class DeepseekV41DSpark(DSparkDraftModel):
             context_positions,
             num_draft=num_draft,
             step=DraftStep(step_positions, indices, src_indices=src),
+            block_state=block_state,
         )
+
+    def _fused_prologue_ok(self) -> bool:
+        """Whether `fused_draft_prologue` can build the block: it reads the
+        anchors' rows straight out of a plain local embedding table (no TP
+        shard, no peer read)."""
+        embed = self.embed
+        weight = getattr(embed, "weight", None)
+        if not (
+            weight is not None
+            and self.head is not None
+            and getattr(embed, "tp_size", 0) == 1
+            and weight.is_cuda
+            and weight.dim() == 2
+            and weight.stride(1) == 1
+        ):
+            return False
+        self._bind_embedding()
+        return self._embed_peer is None
 
     def forward_spec(self, input_ids, positions, num_draft=None):
         width = self.block_size if num_draft is None else num_draft
@@ -755,6 +796,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
         *,
         num_draft=None,
         step=None,
+        block_state=None,
     ):
         """Pure block math; the caller supplies a committed per-request window.
 
@@ -762,6 +804,8 @@ class DeepseekV41DSpark(DSparkDraftModel):
         indices hand them over -- `block_backbone` does, from one kernel. An
         FP8 draft reads only the step's two source lists, so it needs a step
         that carries them; `block_backbone` builds them once a round.
+        `block_state`, ``(residual, pre_mix)``, is the block's initial state
+        when the caller built it with the indices (`fused_draft_prologue`).
         """
         if self.embed is None or self.head is None:
             raise RuntimeError("DSpark must share the loaded target embedding and head")
@@ -770,14 +814,17 @@ class DeepseekV41DSpark(DSparkDraftModel):
             raise ValueError("Draft width must fit the published DSpark block")
         # Every column past the anchor is the same noise token, whose row is
         # kept (`_bind_embedding`); only the anchors are read per step.
-        noise = self._noise_embedding()
-        hc_mult = self.config.hc_mult
-        if self._embed_peer is not None:
-            block = build_peer_block_state(
-                self._embed_peer, anchor_ids.reshape(-1), noise, width, hc_mult
-            )
+        if block_state is not None:
+            block = block_state
         else:
-            block = build_block_state(self.embed(anchor_ids), noise, width, hc_mult)
+            noise = self._noise_embedding()
+            hc_mult = self.config.hc_mult
+            if self._embed_peer is not None:
+                block = build_peer_block_state(
+                    self._embed_peer, anchor_ids.reshape(-1), noise, width, hc_mult
+                )
+            else:
+                block = build_block_state(self.embed(anchor_ids), noise, width, hc_mult)
         state = SinglePassHCState(*block)
         if step is None:
             step = draft_step(context_positions, anchors, width, self.window_size)
@@ -813,7 +860,47 @@ class DeepseekV41DSpark(DSparkDraftModel):
         pad = self._dp_markov_sample_pad(*out, anchor_ids)
         if pad is not None:
             return self._head_and_sample_dp(*out, anchor_ids, pad)
+        if self._lean_head_ok():
+            return self._head_and_sample_lean(*out, anchor_ids)
         return self._head_and_sample(*out, anchor_ids)
+
+    def _lean_head_ok(self) -> bool:
+        """The lean block needs the fused Markov op on a bias-free head."""
+        head = self.head
+        return head is not None and head.bias is None and self._fused_markov()
+
+    def _head_and_sample_lean(self, normed, hc_hidden, anchor_ids):
+        """``_head_and_sample`` minus the launches nothing reads.
+
+        The same head GEMM and the same Markov positions on the same operands,
+        so the same ids, bit for bit. What is gone: the copy of the anchors
+        into an id block (position 0 reads them where they are), the stack of
+        the ``W1[x]`` rows (each position writes its column), and, while no
+        confidence schedule reads a confidence (`reads_confidence`), the
+        confidence head itself; the second value is then None, which the
+        proposers take.
+        """
+        B, T, _ = hc_hidden.shape
+        last = self.mtp[-1]
+        markov = last.markov_head
+        w1, w2 = markov.markov_w1.weight, markov.markov_w2.weight
+        base_logits = self.head.get_logits(normed).view(B, T, -1)
+        keep = self.reads_confidence
+        # The W1[x_{k-1}] rows, the confidence head's input, a column a
+        # position; one scratch column when nobody reads them.
+        embeds = w1.new_empty(B, T if keep else 1, w1.shape[1])
+        out_ids = anchor_ids.new_empty(B, T)
+        for k in range(T):
+            dspark_markov_argmax_into(
+                base_logits[:, k],
+                anchor_ids if k == 0 else out_ids[:, k - 1],
+                w1,
+                w2,
+                out_ids[:, k],
+                embeds[:, k if keep else 0],
+            )
+        confidence = last.confidence_head(hc_hidden, embeds) if keep else None
+        return out_ids, confidence
 
     def _head_and_sample_q(self, normed, hc_hidden, anchor_ids):
         """The lossless block: each x_k drawn from, and its q published to,
@@ -917,15 +1004,19 @@ class DeepseekV41DSpark(DSparkDraftModel):
         base_logits, anchors = head._dp_gathered_shard_logits(
             normed, dp, pad=pad, payload=anchor_ids
         )
+        keep = self.reads_confidence
         out_ids, markov_embeds = _markov_pick_block(
             last.markov_head,
             base_logits.view(world * B, T, vshard),
             anchors.reshape(world * B),
             rank * vshard,
             dp,
+            keep_embeds=keep,
         )
         own = slice(rank * B, (rank + 1) * B)
-        confidence = last.confidence_head(hc_hidden, markov_embeds[own])
+        confidence = (
+            last.confidence_head(hc_hidden, markov_embeds[own]) if keep else None
+        )
         return out_ids[own], confidence
 
     def _head_and_sample_sharded(self, normed, hc_hidden, anchor_ids):

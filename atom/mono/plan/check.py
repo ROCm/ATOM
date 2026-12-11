@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The hand-off contract of a traced kernel, checked at build time.
 
 A mono kernel's CTAs are all co-resident and each walks the program's stages in
@@ -7,8 +8,8 @@ order, a stage's tasks spread over the grid. A poll then always makes progress i
 the stage it waits on comes earlier in the program, or is its own stage and the
 region an exchange (an all-reduce: a task pushes before it waits on its peers'
 pushes). ``check`` holds a ``trace.Record`` to that and to the regions'
-declarations: the stages that put each, the declared space (scope), and no
-mailbox access on an unnamed address.
+declarations: the stages that put each, the declared space (scratch or a
+peer buffer), and no mailbox access on an unnamed address.
 
 A kernel whose grid is split by role breaks the "each CTA walks every stage"
 premise: its roles are branches on the CTA id, so two stages of one program can
@@ -46,9 +47,12 @@ class ContractError(Exception):
     """A traced kernel breaks its hand-off contract."""
 
 
-def check(record: Record, decls: list[RegionDecl]) -> None:
+def check(record: Record, decls: list[RegionDecl], require_epoch: bool = False) -> None:
     """Raise ``ContractError`` listing every breach of ``record`` against
-    ``decls``."""
+    ``decls``. ``require_epoch``: a kernel whose step begin no longer zeroes
+    its mailboxes (``StepMailboxes`` with an epoch word): every mailbox access
+    must carry the step's epoch in its tag, else a pair an earlier step left
+    passes for this one's."""
     by_name = {d.name: d for d in decls}
     first = {}
     for i, stage in enumerate(record.stages):
@@ -65,6 +69,11 @@ def check(record: Record, decls: list[RegionDecl]) -> None:
             problems.append(f"{a.kind} of undeclared region {a.region} in {a.stage}")
             continue
         used.add(a.region)
+        if require_epoch and a.epoch is False:
+            problems.append(
+                f"{a.kind} of {a.region} in {a.stage} by a mailbox without the "
+                "step's epoch"
+            )
         if a.space is not d.space:
             problems.append(
                 f"{a.kind} of {a.region} in {a.stage} as {a.space.value}, declared {d.space.value}"

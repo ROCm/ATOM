@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A preshuffled native 1x32 FP8 weight's scale takes aiter's GEMM layout."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 
 from aiter import QuantType, dtypes
 from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
@@ -37,6 +40,7 @@ def _layer(rows, scale):
         params_dtype=dtypes.fp8,
         needs_preshuffled_weight=True,  # shuffled on every arch
         native_a8_group_rows=rows,
+        runs_bf16=False,  # the group32 FP8 GEMM path, not the BF16 fallback
         weight_scale_row_group=rows,
         bias=None,
         _parameters={},

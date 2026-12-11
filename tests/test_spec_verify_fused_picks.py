@@ -145,6 +145,7 @@ def _postprocess(
         rejection_sampler=SimpleNamespace(forward=mock.Mock(side_effect=_Reached)),
         drafter=SimpleNamespace(lossless=lossless),
         _served=None,
+        _settle_outputs=None,
         structured_output=None,
     )
     logits = torch.zeros(4, 8)

@@ -4,11 +4,15 @@
 """The Session's engine_v1 codec: a SubmitBatch decodes to what preprocess takes, each
 buffer read through its ref, and the server's messages carry what a client reads."""
 
+import array
 import struct
+from types import SimpleNamespace
 
 import pytest
 
 from atom.entrypoints.grpc import frames
+from atom.model_engine import prefix_hash
+from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as pb
 from atom.sampling_params import RequiredChannel
@@ -27,6 +31,10 @@ KV = {
 
 def le32(*ids: int) -> bytes:
     return struct.pack(f"<{len(ids)}i", *ids)
+
+
+def le64(*ids: int) -> bytes:
+    return struct.pack(f"<{len(ids)}q", *ids)
 
 
 def ref(frame: int, nbytes: int, offset: int = 0) -> pb.BufferRef:
@@ -101,7 +109,7 @@ def test_a_submit_batch_decodes_to_what_preprocess_takes():
     assert kind == "submit"
     assert request == frames.SubmitRequest(
         seq_id=(1 << 24) - 1,
-        prompt_token_ids=[0, 5, 70000, 2**31 - 1],
+        prompt_token_ids=array.array("i", [0, 5, 70000, 2**31 - 1]),
         sampling={"temperature": 0.6, "top_k": 20, "top_p": 0.95, "max_tokens": 77},
         ignore_eos=True,
         structured={
@@ -155,7 +163,7 @@ def test_buffers_are_read_through_their_refs_in_shared_or_separate_frames():
         pb.RequestSpec(seq_id=3, prompt_token_ids=ref(1, 12)),
     ]
     _, items = frames.decode_client(submit(specs, shared, le32(6)))
-    prompts = [(r.seq_id, r.prompt_token_ids) for r in items]
+    prompts = [(r.seq_id, list(r.prompt_token_ids)) for r in items]
     assert prompts == [(1, [4, 5]), (2, [6]), (3, [1, 2, 3])]
 
 
@@ -184,7 +192,7 @@ def test_a_request_the_session_cannot_read_is_rejected_alone():
         for n, fields in unreadable.items()
     ]
     _, items = frames.decode_client(submit(specs, le32(7, 8), le32(-1)))
-    assert items[0] == frames.SubmitRequest(1, [7, 8])
+    assert items[0] == frames.SubmitRequest(1, array.array("i", [7, 8]))
     rejected = [(type(item), item.seq_id, item.code) for item in items[1:]]
     assert rejected == [(frames.Rejection, n, frames.INVALID) for n in unreadable]
 
@@ -200,7 +208,6 @@ def _stop_strings() -> pb.SamplingParams:
     [
         ({"arrive_time": 1.5}, "arrive_time"),
         ({"trace": pb.TraceContext(model="m")}, "trace"),
-        ({"prompt_hash_chain": pb.PromptHashChain()}, "prompt_hash_chain"),
         ({"parent_request_id": "p"}, "parent_request_id"),
         ({"multimodal_data": pb.Value(null_value=True)}, "multimodal_data"),
         ({"mrope_position_delta": 2}, "mrope_position_delta"),
@@ -223,6 +230,82 @@ def test_a_field_the_session_does_not_read_is_rejected_not_dropped(fields, name)
     _, [item] = frames.decode_client(submit([spec], le32(7)))
     assert (type(item), item.code) == (frames.Rejection, frames.INVALID)
     assert item.reason == f"the Session does not read {name}"
+
+
+def _chain(tokens, size: int, **fields) -> tuple[pb.PromptHashChain, bytes]:
+    """`tokens`' chain as a client hashes it by `size`, and its frame (frame 2)."""
+    ids = array.array("i", tokens)
+    hashes = array.array(
+        "Q",
+        prefix_hash.chained_block_hashes(ids, size, 0, len(ids) // size, -1),
+    ).tobytes()
+    chain = pb.PromptHashChain(
+        hash_block_size=size,
+        num_prompt_tokens=len(ids),
+        fingerprint=prefix_hash._xxh64(memoryview(ids)),
+    )
+    if hashes:
+        chain.hashes.CopyFrom(ref(2, len(hashes)))
+    for name, value in fields.items():
+        setattr(chain, name, value)
+    return chain, hashes
+
+
+@pytest.mark.parametrize("tokens", [[7, 8, 9, 10, 11], [7, 8, 9, 10], [7]])
+def test_a_prompt_hash_chain_decodes_to_the_block_hashes_preprocess_ships(tokens):
+    chain, hashes = _chain(tokens, 2)
+    spec = pb.RequestSpec(
+        seq_id=1, prompt_token_ids=ref(1, 4 * len(tokens)), prompt_hash_chain=chain
+    )
+    _, [item] = frames.decode_client(submit([spec], le32(*tokens), hashes))
+    assert item.prompt_token_ids == array.array("i", tokens)
+    block_hashes, fingerprint = item.prompt_hash_chain
+    assert block_hashes == PrefixBlockHashes(2, -1, len(tokens), hashes)
+    assert block_hashes.num_blocks == len(tokens) // 2
+    assert fingerprint == chain.fingerprint
+    # What `ship_prompt_hash_chain` takes in place of hashing: the engine's own chain.
+    seq = SimpleNamespace(
+        token_ids=item.prompt_token_ids, num_prompt_tokens=len(tokens), cache_seed=-1
+    )
+    own = SimpleNamespace(**vars(seq))
+    prefix_hash.ship_prompt_hash_chain(seq, 2, block_hashes=block_hashes)
+    prefix_hash.ship_prompt_hash_chain(own, 2)
+    assert seq.prompt_hash_chain == own.prompt_hash_chain
+    assert seq.prompt_hash_chain.fingerprint == fingerprint
+
+
+def test_a_prompt_hash_chain_carries_its_seed():
+    chain, hashes = _chain([7, 8, 9], 2, cache_seed=5)
+    spec = pb.RequestSpec(
+        seq_id=1, prompt_token_ids=ref(1, 12), prompt_hash_chain=chain
+    )
+    _, [item] = frames.decode_client(submit([spec], le32(7, 8, 9), hashes))
+    assert item.prompt_hash_chain.block_hashes.seed == 5
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"hash_block_size": 0},
+        {"hash_block_size": 4},  # one block of 4, not the two it carries
+        {"num_prompt_tokens": 4},  # not this prompt's length
+        {"hashes": ref(2, 8)},  # one hash for two blocks
+        {"hashes": ref(2, 12)},  # not whole u64 values
+        {"hashes": ref(3, 16)},  # a frame the message lacks
+    ],
+)
+def test_a_prompt_hash_chain_that_does_not_fit_its_prompt_is_rejected(fields):
+    chain, hashes = _chain([7, 8, 9, 10, 11], 2)
+    for name, value in fields.items():
+        if name == "hashes":
+            chain.hashes.CopyFrom(value)
+        else:
+            setattr(chain, name, value)
+    spec = pb.RequestSpec(
+        seq_id=1, prompt_token_ids=ref(1, 20), prompt_hash_chain=chain
+    )
+    _, [item] = frames.decode_client(submit([spec], le32(7, 8, 9, 10, 11), hashes))
+    assert (type(item), item.code) == (frames.Rejection, frames.INVALID)
 
 
 def test_a_message_that_is_no_session_request_is_refused_whole():
@@ -278,6 +361,73 @@ def test_completions_carry_usage_times_and_their_ids_by_ref():
     assert frames._get_value(items[1].kv_transfer_params_output) == KV
     assert items[2].external_request_id == "cmpl-5"
     assert message[1] == le32(21, 258)  # little-endian
+
+
+def entries(value: pb.Value) -> dict[str, pb.Value]:
+    return {e.key.string_value: e.value for e in value.map_value.entries}
+
+
+def test_completions_pack_block_ids_for_a_client_that_reads_them():
+    kv = {**KV, "remote_swa_block_ids": (1 << 40, -1), "draft_token_ids": [8, 9]}
+    done = frames.Completion(6, [21], "eos", kv_transfer_params_output=kv)
+    message = frames.encode_completions([done, done], packed=True)
+    first, second = envelope(message).completions.items
+    sent = entries(first.kv_transfer_params_output)
+    kinds = {key: value.WhichOneof("kind") for key, value in sent.items()}
+    assert kinds["remote_block_ids"] == "int_list_value"
+    assert kinds["remote_swa_block_ids"] == "int_list_value"
+    assert kinds["draft_token_ids"] == "list_value"  # only block ids go packed
+    assert buffer(message, sent["remote_block_ids"].int_list_value, "q") == [3, 4, 5]
+    assert message[1:4] == [le32(21), struct.pack("<3q", 3, 4, 5), le64(1 << 40, -1)]
+    read = {**kv, "remote_swa_block_ids": [1 << 40, -1]}
+    for item in (first, second):
+        assert frames._get_value(item.kv_transfer_params_output, message) == read
+    # A client that has not said it reads them gets each id as a Value.
+    (unpacked,) = envelope(frames.encode_completions([done])).completions.items
+    assert "int_list_value" not in str(unpacked)
+    assert frames._get_value(unpacked.kv_transfer_params_output) == read
+
+
+@pytest.mark.parametrize("block_ids", [[], [1, 2.5], ["7"], None])
+def test_block_ids_packed_ints_cannot_carry_go_as_values(block_ids):
+    kv = {**KV, "remote_block_ids": block_ids}
+    done = frames.Completion(6, [21], "eos", kv_transfer_params_output=kv)
+    message = frames.encode_completions([done], packed=True)
+    (item,) = envelope(message).completions.items
+    assert len(message) == 2  # the Envelope and the completion's ids
+    assert frames._get_value(item.kv_transfer_params_output, message) == kv
+
+
+def test_a_packed_int_list_reads_as_the_list_it_stands_for():
+    kv = json_value({"do_remote_prefill": True, "remote_block_ids": [], "x": [[]]})
+    sent = entries(kv)
+    sent["remote_block_ids"].int_list_value.CopyFrom(ref(2, 16, offset=8))
+    sent["x"].list_value.items[0].int_list_value.CopyFrom(ref(2, 8))
+    ids = le64(0, 9, -(1 << 63), (1 << 63) - 1)
+    spec = pb.RequestSpec(seq_id=1, prompt_token_ids=ref(1, 4), kv_transfer_params=kv)
+    _, [request] = frames.decode_client(submit([spec], le32(7), ids))
+    assert request.kv_transfer_params == {
+        "do_remote_prefill": True,
+        "remote_block_ids": [9, -(1 << 63)],
+        "x": [[0]],
+    }
+
+
+@pytest.mark.parametrize(
+    "packed, why",
+    [
+        (ref(3, 8), "names frame 3 of 3"),  # a frame the message lacks
+        (ref(2, 12), "not whole <i8 values"),
+        (ref(2, 8, offset=12), "not whole <i8 values"),  # overruns its frame
+    ],
+)
+def test_a_packed_int_list_the_session_cannot_read_is_rejected(packed, why):
+    kv = json_value({"remote_block_ids": []})
+    entries(kv)["remote_block_ids"].int_list_value.CopyFrom(packed)
+    spec = pb.RequestSpec(seq_id=1, prompt_token_ids=ref(1, 4), kv_transfer_params=kv)
+    _, [item] = frames.decode_client(submit([spec], le32(7), bytes(16)))
+    assert (type(item), item.code) == (frames.Rejection, frames.INVALID)
+    assert why in item.reason
 
 
 def test_kv_transfer_params_that_are_not_json_shaped_are_not_encoded():

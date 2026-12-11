@@ -14,8 +14,10 @@ use reqwest::Client;
 use crate::{
     config::RouterConfig,
     core::{
-        prepare_pool::PrepareHandle, steps::WorkflowEngines, JobQueue, LoadMonitor, WorkerRegistry,
-        WorkerService,
+        model_profile::{ModelProfile, ModelProfiles},
+        prepare_pool::PrepareHandle,
+        steps::WorkflowEngines,
+        JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
     },
     kv_events::KvEventMonitor,
     kv_storage::StorageSources,
@@ -25,7 +27,10 @@ use crate::{
     reasoning_parser::ParserFactory as ReasoningParserFactory,
     routers::{
         atom_bridge::AtomBridgeRuntime,
-        prepare::{chat_render::ChatControls, fast_tokenizer::TokenizeLimits},
+        prepare::{
+            chat_render::ChatControls, fast_tokenizer::TokenizeLimits,
+            thread_tokenizer::release_copies,
+        },
         router_manager::RouterManager,
     },
     tokenizer::registry::TokenizerRegistry,
@@ -55,6 +60,8 @@ pub struct AppContext {
     /// The encoder ATOM renders a tokenizer's chats with, by registry id, for
     /// the checkpoints that have their own (`chat_render`).
     pub(crate) chat_controls: Arc<RwLock<HashMap<String, ChatControls>>>,
+    /// Each model's profile, which registration admits and removal forgets.
+    pub(crate) model_profiles: Arc<ModelProfiles>,
     /// `router_config`'s tokenization byte limits.
     pub(crate) tokenize_limits: TokenizeLimits,
     pub reasoning_parser_factory: Option<ReasoningParserFactory>,
@@ -122,6 +129,33 @@ impl AppContext {
             .get_by_name(model)
             .or_else(|| self.tokenizer_registry.get_by_id(model))?;
         self.chat_controls.read().get(&entry.id).copied()
+    }
+
+    /// The router's own tokenizer, named and loaded as its startup job loads it
+    /// (`server.rs`): its name and source.
+    pub(crate) fn own_tokenizer(&self) -> Option<(&str, &str)> {
+        let config = &self.router_config;
+        let source = config
+            .tokenizer_path
+            .as_deref()
+            .or(config.model_path.as_deref())?;
+        let bridge = self.atom_bridge_runtime.as_ref();
+        let name = bridge.map_or(source, |b| b.served_model_name.as_str());
+        Some((name, source))
+    }
+
+    /// `model`'s profile, if its first worker advertised one.
+    pub(crate) fn model_profile(&self, model: &str) -> Option<Arc<ModelProfile>> {
+        self.model_profiles.get(model)
+    }
+
+    /// Drops the tokenizer registered as `model`, with its thread copies and controls.
+    pub(crate) fn release_tokenizer(&self, model: &str) {
+        if let Some(entry) = self.tokenizer_registry.get_by_name(model) {
+            self.tokenizer_registry.remove_by_id(&entry.id);
+            release_copies(&entry.id);
+            self.chat_controls.write().remove(&entry.id);
+        }
     }
 
     /// Build a context with the caller-owned preparation pool.
@@ -317,6 +351,7 @@ impl AppContextBuilder {
                 .tokenizer_registry
                 .ok_or(AppContextBuildError("tokenizer_registry"))?,
             chat_controls: Default::default(),
+            model_profiles: Default::default(),
             tokenize_limits,
             reasoning_parser_factory: self.reasoning_parser_factory,
             tool_parser_factory: self.tool_parser_factory,

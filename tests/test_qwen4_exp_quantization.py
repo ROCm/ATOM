@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Qwen checkpoint storage, mixed GDN projections, and scale preservation."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton")
+require_gpu_stack("triton")
 pytest.importorskip("aiter.ops.enum", exc_type=ImportError)
 
 from aiter import QuantType, dtypes

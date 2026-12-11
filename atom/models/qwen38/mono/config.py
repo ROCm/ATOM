@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The one Qwen3.8-Flash-Next deployment Mono serves, and why any other is refused.
 
 Mono serves the full 48-layer Quark MXFP4 checkpoint at TP1 with MTP3 verify on MI355X: the target's 36 GDN and 12
@@ -39,6 +40,7 @@ OFFLOAD_CONNECTORS = ("lmcache_offload",)
 
 LAYERS = 48
 HIDDEN = 2560
+VOCAB = 248320
 HC = 4
 HC_RANK = 320
 EXPERTS = 512
@@ -88,6 +90,8 @@ def _shape_checks(hf) -> list[tuple[bool, str]]:
     return [
         (getattr(hf, "num_hidden_layers", None) == LAYERS, "not 48 layers"),
         (getattr(hf, "hidden_size", None) == HIDDEN, "hidden size"),
+        # the draft heads' shape (``heads.prepare``)
+        (getattr(hf, "vocab_size", None) == VOCAB, "vocabulary"),
         (getattr(hf, "hc_count", None) == HC, "HC count"),
         (getattr(hf, "hc_lowrank", None) == HC_RANK, "HC rank"),
         (getattr(hf, "num_experts", None) == EXPERTS, "expert count"),

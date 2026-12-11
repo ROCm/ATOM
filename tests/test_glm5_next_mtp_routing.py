@@ -1,44 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from types import SimpleNamespace
 
 import pytest
+from conftest import gpu_stack_import
 
 from atom.config import SpeculativeConfig, _glm5_next_unsupported_features
 
 
-def _aiter_unavailable(error):
-    missing_aiter = (
-        isinstance(error, ImportError)
-        and error.name is not None
-        and (error.name == "aiter" or error.name.startswith("aiter."))
-    )
-    missing_device = isinstance(error, RuntimeError) and "rocminfo" in str(error)
-    return missing_aiter or missing_device
-
-
 def _mtp_symbols():
-    try:
-        from atom.models.glm5_next_mtp import (
-            Glm5NextMTP,
-            _add_mtp_quant_excludes,
-        )
-    except (ImportError, RuntimeError) as error:
-        if not _aiter_unavailable(error):
-            raise
-        pytest.skip(f"AITER runtime unavailable: {error}")
-    return Glm5NextMTP, _add_mtp_quant_excludes
+    mtp = gpu_stack_import("atom.models.glm5_next_mtp")
+    return mtp.Glm5NextMTP, mtp._add_mtp_quant_excludes
 
 
 def _eagle_proposer():
-    try:
-        from atom.spec_decode.eagle_proposer import EagleProposer
-    except (ImportError, RuntimeError) as error:
-        if not _aiter_unavailable(error):
-            raise
-        pytest.skip(f"AITER runtime unavailable: {error}")
-    return EagleProposer
+    return gpu_stack_import("atom.spec_decode.eagle_proposer").EagleProposer
 
 
 def test_glm5_next_text_routes_to_glm_mtp_model():

@@ -49,6 +49,11 @@ class MemorySink:
         pass
 
 
+class CloseFailingSink(MemorySink):
+    def close(self) -> None:
+        raise OSError("disk full")
+
+
 class FakeCollector:
     def __init__(self, options) -> None:
         self.options = options
@@ -128,6 +133,7 @@ class TracingProfiler(FakeProfiler):
 def _registry() -> PluginRegistry:
     registry = builtin_registry()
     registry.register("sink", "memory", MemorySink)
+    registry.register("sink", "close-failing", CloseFailingSink)
     registry.register("collector", "fake", FakeCollector)
     registry.register("collector", "stuck", StuckCollector)
     registry.register("profiler", "fake", FakeProfiler)
@@ -210,6 +216,14 @@ def test_a_new_sink_needs_only_registration_and_configuration(tmp_path) -> None:
     assert [e.kind for e in MemorySink.instances[0].events] == ["run", "step", "run"]
     states = {p["name"]: p["state"] for p in manager.plugin_states}
     assert states == {"memory": "stopped", "missing": "failed"}
+
+
+def test_a_sink_that_fails_to_close_is_recorded_as_failed(tmp_path) -> None:
+    manager = _manager(tmp_path, sinks={"close-failing": {"enabled": True}})
+    manager.close("complete")
+    [sink] = [p for p in manager.plugin_states if p["name"] == "close-failing"]
+    assert sink["state"] == "failed"
+    assert sink["reason"] == "close failed: OSError: disk full"
 
 
 def test_collectors_get_runtime_services_and_are_stopped(tmp_path) -> None:

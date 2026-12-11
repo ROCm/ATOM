@@ -730,13 +730,16 @@ class InsightManager:
         if self._housekeeping is not None:
             self._housekeeping.join(timeout=2.0)
         finished = self._bus.close(self._settings.shutdown_timeout_s)
+        channels = self._bus.snapshot()
         for handle in self._handles:
             if handle.category == CATEGORY_SINK and handle.state == STATE_RUNNING:
-                handle.set_state(
-                    STATE_STOPPED
-                    if finished.get(handle.name, True)
-                    else STATE_ABANDONED
-                )
+                channel = channels.get(handle.name, {})
+                if not finished.get(handle.name, True):
+                    handle.set_state(STATE_ABANDONED)
+                elif channel.get("state") == STATE_FAILED:
+                    handle.set_state(STATE_FAILED, channel.get("reason", ""))
+                else:
+                    handle.set_state(STATE_STOPPED)
         self._state = state
         if self._manifest is not None:
             self._manifest.update(

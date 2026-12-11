@@ -21,7 +21,14 @@ class TestKdaStrides(unittest.TestCase):
     def test_sglang_ring_owns_scratch_before_capture(self):
         with atom_under_stubs() as load:
             plugin = load("atom.plugin.sglang.attention_backend.gdn_replayssm")
-            temporal = torch.empty(7, HV, D, D)
+            temporal = torch.empty(2, 7, HV, D, D)
+            pool = SimpleNamespace(
+                mamba_map={0: 0, 1: 1},
+                mamba2_layer_index=lambda layer: layer,
+                mamba_pool=SimpleNamespace(
+                    mamba_cache=SimpleNamespace(temporal=temporal)
+                ),
+            )
             args = {
                 "num_v_heads": HV,
                 "head_k_dim": D,
@@ -38,8 +45,8 @@ class TestKdaStrides(unittest.TestCase):
                     torch.cuda, "is_current_stream_capturing", return_value=False
                 ) as capture,
             ):
-                first = plugin.prepare_layer(0, temporal, **args)
-                second = plugin.prepare_layer(1, temporal, **args)
+                first = plugin.prepare_layer(0, pool, **args)
+                second = plugin.prepare_layer(1, pool, **args)
                 self.assertEqual(first[3].shape, (7, HV))
                 self.assertEqual(first[3].dtype, torch.int32)
                 self.assertFalse(first[3].any() or second[3].any())
@@ -51,7 +58,7 @@ class TestKdaStrides(unittest.TestCase):
                     "zeros",
                     side_effect=AssertionError("capture allocated scratch"),
                 ):
-                    again = plugin.prepare_layer(0, temporal, **args)
+                    again = plugin.prepare_layer(0, pool, **args)
                 self.assertIs(first[3], again[3])
                 self.assertEqual(again[-1], "wait")
                 self.assertEqual(wait.call_count, 1)

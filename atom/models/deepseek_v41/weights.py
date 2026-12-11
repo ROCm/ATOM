@@ -5,8 +5,6 @@ Model math does not open checkpoints. This module accounts for every published
 tensor, including explicit draft/vision exclusions and host-owned Engram tables.
 """
 
-import json
-import struct
 import warnings
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -16,6 +14,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
+from atom.model_loader.weight_utils import SafetensorsShards, safetensors_header
 from atom.model_ops.engram.tables import HostEmbeddingTable
 
 from .config import AttentionMode, build_attention_topology
@@ -43,9 +42,8 @@ def shared_tensor(path, name: str) -> torch.Tensor:
     (`host_memory._source_dropper`). Writing through the view faults;
     nothing writes a table. The mapping lives as long as a tensor over it.
     """
-    with open(path, "rb") as stream:
-        header_size = struct.unpack("<Q", stream.read(8))[0]
-        info = json.loads(stream.read(header_size))[name]
+    header_size, header = safetensors_header(path)
+    info = header[name]
     start, end = info["data_offsets"]
     raw = np.memmap(
         path,
@@ -394,10 +392,11 @@ class CheckpointReader:
                 f"{directory!r} is not a checkpoint directory; resolve a hub id "
                 f"with local_model_dir() before reading a checkpoint from it"
             )
-        index = json.loads(
-            (self.directory / "model.safetensors.index.json").read_text()
-        )
-        self.weight_map = index["weight_map"]
+        # The shard index when the checkpoint has one; a snapshot without it
+        # (shards only) is mapped from the shard headers instead. Either way
+        # each shard header is read once, here and for the check below.
+        shards = SafetensorsShards(self.directory)
+        self.weight_map = shards.weight_map
         self._stack = ExitStack()
         self._handles = {}
         missing = schema.keys() - self.weight_map.keys()
@@ -406,14 +405,11 @@ class CheckpointReader:
             raise ValueError(
                 f"Checkpoint schema mismatch: missing={sorted(missing)[:8]}, unexpected={sorted(unexpected)[:8]}"
             )
+        # The disagreement check binds the index to the shards; a map built
+        # from the headers agrees with them by construction.
         seen = set()
-        for shard in sorted(set(self.weight_map.values())):
-            with (self.directory / shard).open("rb") as stream:
-                header_size = struct.unpack("<Q", stream.read(8))[0]
-                header = json.loads(stream.read(header_size))
+        for shard, header in shards.headers.items():
             for name, data in header.items():
-                if name == "__metadata__":
-                    continue
                 if name in seen or self.weight_map.get(name) != shard:
                     raise ValueError(f"Index/shard disagreement: {name}")
                 spec = schema[name]

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The draft step outside the mono draft program, with ATOM's BF16 layer weights.
 
 ``forward`` returns the complete hyper-connection state and the head input of a draft step: the mono draft program's
@@ -24,6 +25,7 @@ from atom.models.qwen38.mono.draft_experts import NativeExperts
 from atom.models.qwen38.mono.kernels import qsa_index
 from atom.models.qwen38.mono.kernels.qsa_epilogue import qsa_norm_rope_cache
 from atom.models.qwen38.mono.step_meta import draft_attention_fused
+from atom.mono.runtime.consensus import MonoUnsupported
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -115,14 +117,10 @@ def attention(module, positions, mixed):
     meta = fc.attn_metadata.qsa_metadata
     rows = mixed.shape[0]
     if not draft_attention_fused(
-        meta, fc.context.is_prefill, rows, module.rope_position_cache
+        meta, fc.context.is_prefill, fc.context.is_draft, rows, module
     ):
         return module(positions, mixed)
     requests = meta.block_tables.shape[0]
-    assert fc.context.is_draft
-    # (BF16 draft caches)
-    assert module.compressed_key_scale is None and module.k_scale_cache is None
-    assert module.indexer.compress_ratio == 4 and module.indexer.index_head_dim == 128
     qkv = module.qkv_proj(mixed)
     gate, q, k, v = qkv.split(
         [module.q_size, module.q_size, module.kv_size, module.kv_size], -1
@@ -183,11 +181,15 @@ def compact_forward(layer, positions, hidden):
 def validate_layer(layer):
     assert layer.tp_size == 1 and layer.ple is None and not layer.fused_hc
     assert layer.layer_type in ("full_attention", "qwen_sparse_attention")
-    assert layer._attn_input_quant_dtype() is None
+    # the checkpoint's draft layer unquantized
+    quant = layer._attn_input_quant_dtype()
+    w13, w2 = layer.mlp.experts.w13_weight, layer.mlp.experts.w2_weight
+    if quant is not None or not w13.dtype == w2.dtype == torch.bfloat16:
+        raise MonoUnsupported(
+            f"draft layer attention input {quant}, experts {w13.dtype} / {w2.dtype}"
+        )
     assert not layer.mlp.fuse_shared and layer.mlp.shared_expert is not None
     assert layer.mlp.n_routed_experts == 512
-    assert layer.mlp.experts.w13_weight.dtype == torch.bfloat16
-    assert layer.mlp.experts.w2_weight.dtype == torch.bfloat16
     for hc in (layer.attn_hyper_connection, layer.mlp_hyper_connection):
         assert hc.hc_count == 4 and hc.hidden_size == 2560 and hc.fused_rank == 320
         assert hc.hc_norm.group_size == 2560

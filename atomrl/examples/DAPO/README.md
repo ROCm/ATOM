@@ -50,6 +50,21 @@ any of those runs from the mean.
 
 All eight pass, with no runtime errors and every weight-sync bucket complete.
 
+### Train-inference consistency
+
+`ATOMRL_CONSISTENT=1` makes the trainer's logprob of every sampled token equal the ATOM
+rollout's, bit for bit, on Qwen3-8B and Qwen3-30B-A3B (examples 4, 5 and 9, FP8 with
+`TRAIN_FP8=1`). `repro_consistency.sh` runs an example twice, with and without it, and
+fails unless every logged `mismatch/*` metric is exactly 0 in the consistent run:
+
+```bash
+bash examples/DAPO/repro_consistency.sh                                   # Qwen3-8B BF16, 20 steps
+bash examples/DAPO/repro_consistency.sh --model 30b --precision fp8 --steps 100
+```
+
+What is aligned, the 100-step results and the limits are in
+[docs/train_infer_consistency.md](../../docs/train_infer_consistency.md).
+
 ### Rollout engine and training backend
 
 Qwen3-30B-A3B, same training config, 4k responses; `k3_kl` is the reference above:

@@ -21,17 +21,19 @@ from types import ModuleType
 
 import grpc
 import setproctitle
+import xxhash
 from fastapi import HTTPException
 from google.protobuf.json_format import MessageToDict
 
 from atom.entrypoints.grpc import atom_grpc_pb2 as pb
 from atom.entrypoints.grpc import atom_grpc_pb2_grpc as pb_grpc
 from atom.entrypoints.grpc import frames
-from atom.entrypoints.grpc.session import Sessions
+from atom.entrypoints.grpc.session import EARLY_PREFILL_FAILED, Sessions
 from atom.entrypoints.openai.api_compatibility import api_compatibility_for
 from atom.entrypoints.openai.frontend_workers import worker_seq_ids
 from atom.entrypoints.openai.protocol import (
     CompletionRequest,
+    ServerAborted,
     resolve_prompt_token_ids,
 )
 from atom.entrypoints.openai.reasoning import _REASONING_OPEN_MARKERS
@@ -42,17 +44,21 @@ from atom.entrypoints.openai.serving_chat import (
 )
 from atom.entrypoints.openai.streaming_dispatch import call_soon_unless_closed
 from atom.model_engine.request import RequestOutput
+from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.structured_output.validation import (
     raise_for_structured_error,
     schema_from_format,
 )
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
 # Also its name in /proc, which threads it starts keep unless they name their own.
 THREAD_NAME = "AtomGrpcServer"
+# The shortest interval at which a client may ping a connection carrying no data.
+MIN_PING_INTERVAL_MS = 10_000
 # The SamplingParams fields a chat's structured output sets.
 STRUCTURED_FIELDS = frames.STRUCTURED_FIELDS
 # Sampling's optional fields: CompletionRequest's defaults stand for absent ones.
@@ -60,8 +66,7 @@ SAMPLING_FIELDS = frames.SAMPLING_FIELDS
 # n above 1 is served unstreamed and without P/D, where atomesh's placement sends it.
 N_STREAMED = "a streamed n above 1 is not served over gRPC; send it unstreamed"
 N_TRANSFERRED = "n above 1 with kv_transfer_params (P/D) is not served over gRPC"
-# Its prefill answers twice, at dispatch and when done, which Generate does not carry.
-EARLY_HANDOFF = "kv_transfer_params.early_handoff (P/D) is not served over gRPC"
+EARLY_RANK_UNKNOWN = "P/D early handoff: DP rank unknown at dispatch"
 ABORTED = "aborted by an Abort for its request_id"
 # The engine calls key their state by request_id, which HTTP makes itself.
 REQUEST_ID_REQUIRED = "request_id is required"
@@ -161,6 +166,11 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 raise ValueError(N_STREAMED)
             if params.n > 1 and kv_transfer_params is not None:
                 raise ValueError(N_TRANSFERRED)
+            if request.stream and kv_transfer_params:
+                # A streamed prefill answers once, when it ends: the relay.
+                kv_transfer_params = {
+                    k: v for k, v in kv_transfer_params.items() if k != "early_handoff"
+                }
             # An empty repeated field is an absent one.
             prompt = resolve_prompt_token_ids(
                 list(request.prompt_token_ids) or None, kv_transfer_params
@@ -195,6 +205,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 )
                 async with contextlib.aclosing(generation):
                     outputs = [output async for output in generation]
+                if outputs[0].get("_early_prefill") is not None:
+                    await self._early_prefill(context, request, outputs[0])
+                    return
             for output in outputs:
                 raise_for_structured_error(output["finish_reason"])  # HTTP chat's 500
             for index, output in enumerate(outputs):
@@ -202,6 +215,29 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         except Exception as error:  # noqa: BLE001 - answered as `_completions` does
             refusal = pb.GenerateResponse(error=_refusal(error, "Generate"))
             await self._write(context, request, refusal)
+
+    async def _early_prefill(self, context, request, output: dict) -> None:
+        """An early-handoff prefill's two answers: its handoff now, as a chunk, and its
+        complete when the prefill ends. A call that ends first aborts the prefill."""
+        early = output["_early_prefill"]
+        try:
+            handoff = pb.GenerateStreamChunk(
+                prompt_tokens=output["num_tokens_input"],
+                kv_transfer_params_json=json.dumps(
+                    output["kv_transfer_output_meta_info"]
+                ),
+            )
+            await self._write(context, request, pb.GenerateResponse(chunk=handoff))
+            done = await asyncio.shield(early.task)
+        except BaseException:
+            early.abort()  # the router left, or its decode failed: nobody reads it
+            raise
+        if not done["ok"]:
+            reason = EARLY_PREFILL_FAILED.format(done["finish_reason"])
+            raise HTTPException(status_code=502, detail=reason)
+        ended = {**output, "finish_reason": done["finish_reason"]}
+        ended["kv_transfer_output_meta_info"] = None  # the chunk carried it
+        await self._write(context, request, _complete(ended))
 
     async def _stream(self, context, request, prompt, params, engine_args) -> None:
         """A streamed Generate: HTTP's stream setup and collector, which merges the
@@ -236,6 +272,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 "kv_transfer_output_meta_info": chunk.get("kv_transfer_params"),
             }
             await self._write(context, request, _complete(output))
+        except ServerAborted:
+            finished = True  # the engine ended it: nothing to abort there
+            raise
         finally:
             api.cleanup_stream(seq_id, aborted=not finished)
             api.cleanup_request(request_id)
@@ -266,8 +305,6 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         Generate and the Session both admit their requests' sampling here."""
         api = self.api
         api._validate_kv_transfer_params(kv_transfer_params)
-        if kv_transfer_params and kv_transfer_params.get("early_handoff"):
-            raise ValueError(EARLY_HANDOFF)
         completion = CompletionRequest(ignore_eos=ignore_eos, **sampling)
         return api.request_sampling_params(completion)
 
@@ -323,6 +360,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             await context.abort(
                 grpc.StatusCode.RESOURCE_EXHAUSTED, "no Session window free"
             )
+        session.packs_ints = _reads_packed_ints(context)
         reader = session.reader = asyncio.create_task(
             self._read(session, request_iterator)
         )
@@ -343,6 +381,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             if session.failed is None:
                 reader.cancel()
             session.close()
+            counts = ", ".join(f"{k} {n}" for k, n in self.sessions.counts.items())
+            logger.info("[grpc] Session ended; all Sessions so far: %s", counts)
 
     async def _read(self, session, request_iterator) -> None:
         """Submits and aborts what the client sends, until its side ends. Each submission
@@ -399,7 +439,22 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         )
         if prompt is None:
             raise ValueError("prompt_token_ids is required")
+        # The chain the router hashed is of the ids it sent, and of no others; and
+        # it is read only where this server's clients are trusted to hash.
+        chain = request.prompt_hash_chain
+        if (
+            prompt is not request.prompt_token_ids
+            or not envs.ATOM_GRPC_ROUTER_PREFIX_HASH
+        ):
+            chain = None
         buffer = self.steps.callback(session.put, session.flush)
+        # A prefill asked for an early handoff runs as HTTP runs it: as a chunked
+        # transfer whose handoff this answers before the prefill ends.
+        early_params = api._early_handoff_params(kv_transfer_params)
+        if early_params is not None:
+            kv_transfer_params = early_params
+            # flush rejects one that hands nothing off
+            submission.early_transfer = early_params["transfer_id"]
 
         def stream_callback(output: RequestOutput) -> None:
             # Timed as the engine delivers it, as Generate times its outputs.
@@ -408,7 +463,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         preprocessing = asyncio.get_running_loop().run_in_executor(
             None,
             partial(
-                api.engine.io_processor.preprocess,
+                _preprocess,
+                api.engine.io_processor,
+                chain,
                 prompt,
                 params,
                 stream_callback=stream_callback,
@@ -430,7 +487,18 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             session.abandon(submission, preprocessing)
             return
         submission.seq = seq
+        session.preprocessed(submission, seq, chain)
         api._validate_sequence_context_length(seq, params)
+        if early_params is not None:
+            # The handoff is answered when P's scheduler schedules the prefill, as
+            # HTTP holds its line 1 (`_wait_until_scheduled`): a request still queued
+            # on P reserves nothing on D. Expected before the submit: P may schedule
+            # the request at once. The notice comes on the listener's thread.
+            loop = asyncio.get_running_loop()
+            api._early_answers().expect(
+                submission.early_transfer,
+                partial(call_soon_unless_closed, loop, session.scheduled, submission),
+            )
         try:
             await api._submit_engine_requests([seq])
         except asyncio.CancelledError:
@@ -441,6 +509,18 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             api.cleanup_stream(seq.id, aborted=True)
             raise
         session.started(submission)
+        if early_params is None:
+            return
+        if seq.pd_routed_dp_rank is None:
+            # Admitted where the rank is not reported: no decode could find this
+            # source. Ended like an aborted request, as HTTP fails it closed.
+            # Its Rejected item says why, as HTTP's error does.
+            submission.early_failure = EARLY_RANK_UNKNOWN
+            api.cleanup_stream(seq.id, aborted=True)
+            logger.error("Session seq %d: %s", seq.id, EARLY_RANK_UNKNOWN)
+            return
+        # Scheduled while the submit was on its way: answered now that the rank is known.
+        session.hand_off(submission)
 
     async def _write(self, context, request, response) -> None:
         kind = "stream_chunk" if response.HasField("chunk") else "response"
@@ -491,13 +571,57 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
 
     async def GetServerInfo(self, request, context):
         kv_transfer_info = self.api.kv_transfer_info_body()
-        kv_transfer_info.pop("early_handoff", None)  # `EARLY_HANDOFF`
+        server_info = {
+            **self.api.server_info_body(),
+            # What a Session's client hashes its prompt chains by; 0: it sends none.
+            "prefix_hash_block_size": _router_hash_block_size(self.api.engine),
+            # Whether a Session's client may send Value.int_list_value.
+            "packed_int_lists": envs.ATOM_GRPC_PACKED_INT_LISTS,
+            # What the Sessions did with both so far (`session.COUNTS`).
+            "session_counts": dict(self.sessions.counts),
+        }
         return pb.GetServerInfoResponse(
             protocol_version=pb.PROTOCOL_VERSION_CURRENT,
             kv_transfer_info_json=json.dumps(kv_transfer_info),
-            server_info_json=json.dumps(self.api.server_info_body()),
+            server_info_json=json.dumps(server_info),
             kv_event_sources_json=json.dumps(self.api.engine.core_mgr.kv_event_sources),
         )
+
+
+def _router_hash_block_size(engine) -> int:
+    """The block size of the chain `ship_prompt_hash_chain` ships for this engine,
+    which is the one a Session's client may hash for it; 0 when it ships none."""
+    if not (envs.ATOM_FRONTEND_PREFIX_HASH and envs.ATOM_GRPC_ROUTER_PREFIX_HASH):
+        return 0
+    return int(getattr(engine.io_processor, "prefix_hash_block_size", 0) or 0)
+
+
+def _reads_packed_ints(context) -> bool:
+    """Whether the Session's client reads packed int lists, as its call's metadata
+    says, and this server sends them."""
+    if not envs.ATOM_GRPC_PACKED_INT_LISTS:
+        return False
+    metadata = tuple(context.invocation_metadata() or ())
+    return (frames.PACKED_INTS_METADATA, "1") in metadata
+
+
+def _with_chain(prompt, chain):
+    """`prompt` with the block hashes its Session client sent, for `preprocess` to
+    ship in place of hashing it: only when they were hashed from these ids (the
+    fingerprint; xxh64 of the id bytes, the GIL released). Their block size and seed
+    are checked where they are shipped, and the engine checks sampled links."""
+    if chain is None:
+        return prompt
+    if xxhash.xxh64_intdigest(memoryview(prompt)) != chain.fingerprint:
+        logger.warning("[grpc] prompt_hash_chain is not of its prompt: hashing here")
+        return prompt
+    return PrefixEncoding(prompt, chain.block_hashes)
+
+
+def _preprocess(io_processor, chain, prompt, *args, **kwargs):
+    """`io_processor.preprocess` of a Session request's `prompt`, with the `chain`
+    its client sent; run on the executor, where the chain's fingerprint is checked."""
+    return io_processor.preprocess(_with_chain(prompt, chain), *args, **kwargs)
 
 
 def _optional(message, name: str, default=None):
@@ -630,6 +754,17 @@ async def _serve(address: str, servicer: AtomEngineServicer, listening: Future) 
     # Without SO_REUSEPORT a second server on the port fails, not shares it; a long
     # prompt's Generate or a Session's SubmitBatch may pass gRPC's default 4 MiB.
     options = [("grpc.so_reuseport", 0), ("grpc.max_receive_message_length", -1)]
+    # A client may ping a connection that carries no data: atomesh's does every 30 s,
+    # while a Session's requests wait on a long prefill or a rail's first registration,
+    # and while it has no call open at all. gRPC core's server defaults allow such a
+    # ping every 5 minutes, and none without a call, and answer the third one out of
+    # order with GOAWAY "too_many_pings", which ends every call on the connection: the
+    # Session and all its requests. A client pinging faster than the interval is
+    # still disconnected (the default two strikes).
+    options += [
+        ("grpc.http2.min_ping_interval_without_data_ms", MIN_PING_INTERVAL_MS),
+        ("grpc.keepalive_permit_without_calls", 1),
+    ]
     try:
         server = grpc.aio.server(options=options)
         pb_grpc.add_AtomEngineServicer_to_server(servicer, server)

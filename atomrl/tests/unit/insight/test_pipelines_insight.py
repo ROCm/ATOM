@@ -107,6 +107,44 @@ def test_groups_states_and_drain(recorder) -> None:
     assert closed["tokens_queued"] == closed["tokens_expired"]
 
 
+BLOCKED = {"budget_blocked", "inflight_cap"}
+
+
+def _state_names(recorder) -> list[str]:
+    return [e["name"] for e in recorder.of("rollout_state")]
+
+
+def test_submitting_is_recorded_when_submission_starts_and_resumes(recorder) -> None:
+    backend = Backend()
+    rollout = _rollout(backend, recorder)  # on-policy: the step's batch is taken
+    rollout.take(0, 0)
+    rollout.before_sync()
+    _eventually(lambda: _state_names(recorder)[-1] == "paused")
+    rollout.after_sync(1)
+    _eventually(lambda: _state_names(recorder)[-1] in BLOCKED)
+    rollout.close()
+    states = _state_names(recorder)
+    assert states[0] == "submitting"
+    assert states[states.index("paused") + 1] == "submitting"
+    assert states.count("submitting") == 2, states
+
+
+class MostlyRejecting(Backend):
+    """Keeps one group in four, so rejected groups keep freeing the budget."""
+
+    def finish(self, handle):
+        return handle if handle % 4 == 0 else None
+
+
+def test_refills_after_rejected_groups_arent_recorded_as_submitting(recorder) -> None:
+    backend = MostlyRejecting()
+    rollout = _rollout(backend, recorder)
+    _eventually(lambda: len(rollout._ready) == 2)  # the step's two kept groups
+    rollout.close()
+    assert len(backend.submitted) > 4  # refilled after the first burst
+    assert _state_names(recorder).count("submitting") == 1
+
+
 def test_partial_rollout_records_the_pause(recorder) -> None:
     backend = Backend()
     rollout = _rollout(backend, recorder, partial=True)

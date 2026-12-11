@@ -11,13 +11,13 @@ The PLE layer is loaded as a delta layer: its PLE block runs Native. ``own_exper
 layer's experts (ATOM's TP1 A4W4 tensors keep the intermediate unpadded).
 """
 
-import json
 from functools import lru_cache
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
+from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 from atom.models.qwen38.mono.kernels.weights import aiter_moe
 from atom.models.qwen38.mono.kernels.weights.fp8row import FP8RowWeight
 from atom.models.qwen38.mono.kernels.weights.layer import MXLinear, QuantizedLayer
@@ -84,21 +84,19 @@ def _key(prefix: str, name: str) -> str:
 
 @lru_cache(maxsize=4)
 def _weight_map(checkpoint: str) -> dict[str, str]:
-    return json.loads((Path(checkpoint) / "model.safetensors.index.json").read_text())[
-        "weight_map"
-    ]
+    """Tensor -> shard of ``checkpoint`` (a directory or a hub id): its shard index, else its shard headers."""
+    return safetensors_weight_map(checkpoint)
 
 
 def read_tensors(keys: list[str], checkpoint, device) -> dict[str, torch.Tensor]:
     weight_map = _weight_map(str(checkpoint))
+    directory = Path(local_model_dir(str(checkpoint)))
     by_file: dict[str, list[str]] = {}
     for key in keys:
         by_file.setdefault(weight_map[key], []).append(key)
     out = {}
     for file, file_keys in by_file.items():
-        with safe_open(
-            str(Path(checkpoint) / file), framework="pt", device=str(device)
-        ) as f:
+        with safe_open(str(directory / file), framework="pt", device=str(device)) as f:
             for key in file_keys:
                 out[key] = f.get_tensor(key)
     return out

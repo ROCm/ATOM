@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """GDN PAGE-image geometry for the Qwen hybrid family.
 
@@ -12,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 from atom.kv_transfer.disaggregation.page_region import page_region
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
@@ -38,12 +41,11 @@ def _published_bytes(*, layers, entry_tokens, kv_dtype, num_kv_heads=1, head_dim
 
 
 def _builder_cls():
-    # gdn_attn imports aiter at module load; CI's CPU runner has none, so only
-    # the tests that need the builder skip there.
-    pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
-    from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadataBuilder
-
-    return GDNAttentionMetadataBuilder
+    # gdn_attn binds AITER kernels at module load; CI's CPU runner has no
+    # AITER and a compile-only host no GPU, so only the tests that need the
+    # builder skip there.
+    gdn_attn = gpu_stack_import("atom.model_ops.attentions.gdn_attn")
+    return gdn_attn.GDNAttentionMetadataBuilder
 
 
 def _uses_paged_checkpoints(config):
@@ -152,6 +154,7 @@ def test_decode_images_get_spare_slots_only_where_they_are_built(
                 state_checkpoint_interval_tokens=interval,
                 kv_cache_block_size=4,
                 decode_context_parallel_size=1,
+                kv_transfer_config=None,
             )
         ),
         state_transfer=lambda: transfer,
@@ -162,6 +165,7 @@ def test_decode_images_get_spare_slots_only_where_they_are_built(
         slots_per_req=lambda: 1,
     )
     builder._checkpoint_interval = _builder_cls()._checkpoint_interval.__get__(builder)
+    builder.state_transfer_slots = _builder_cls().state_transfer_slots.__get__(builder)
     spec = _builder_cls().state_spec(builder)
     assert spec.extra_entries == (DECODE_SNAPSHOT_SCRATCH_SLOTS if spare else 0)
 

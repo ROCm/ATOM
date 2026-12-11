@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which backend `_kv_b_proj_gather` picks, and when it asks.
 
 Dispatch policy only -- no device. The FlyDSL gather serves one corner (gfx950,
@@ -18,9 +20,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton", reason="attention_mla defines @triton.jit kernels")
-pytest.importorskip("aiter", reason="attention_mla imports the AITER runtime")
+# attention_mla defines @triton.jit kernels and binds AITER's at import
+require_gpu_stack(reason="attention_mla imports the AITER runtime")
 
 from atom.model_ops import attention_mla as mla
 

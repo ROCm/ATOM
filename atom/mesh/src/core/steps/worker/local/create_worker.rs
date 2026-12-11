@@ -162,7 +162,7 @@ fn parse_worker_type(config: &WorkerConfigRequest) -> WorkerType {
     }
 }
 
-fn determine_runtime_type(
+pub(super) fn determine_runtime_type(
     connection_mode: &ConnectionMode,
     data: &LocalWorkerWorkflowData,
     config: &WorkerConfigRequest,
@@ -171,19 +171,12 @@ fn determine_runtime_type(
         return RuntimeType::Sglang;
     }
 
-    if let Some(ref detected_runtime) = data.detected_runtime_type {
-        match detected_runtime.as_str() {
-            "vllm" => RuntimeType::Vllm,
-            _ => RuntimeType::Sglang,
-        }
-    } else if let Some(ref runtime) = config.runtime {
-        match runtime.as_str() {
-            "vllm" => RuntimeType::Vllm,
-            _ => RuntimeType::Sglang,
-        }
-    } else {
-        RuntimeType::Sglang
-    }
+    // The detected runtime, else the configured one; an unknown name is SGLang.
+    data.detected_runtime_type
+        .as_deref()
+        .or(config.runtime.as_deref())
+        .and_then(|runtime| runtime.parse().ok())
+        .unwrap_or(RuntimeType::Sglang)
 }
 
 fn build_circuit_breaker_config(app_context: &AppContext) -> CircuitBreakerConfig {
@@ -259,11 +252,11 @@ fn create_dp_aware_workers(
         if let Some(ref tokenizer_path) = config.tokenizer_path {
             builder = builder.tokenizer_path(tokenizer_path.clone());
         }
-        if let Some(ref reasoning_parser) = config.reasoning_parser {
-            builder = builder.reasoning_parser(reasoning_parser.clone());
+        if let Some(parser) = parser(&config.reasoning_parser, final_labels, "reasoning_parser") {
+            builder = builder.reasoning_parser(parser);
         }
-        if let Some(ref tool_parser) = config.tool_parser {
-            builder = builder.tool_parser(tool_parser.clone());
+        if let Some(parser) = parser(&config.tool_parser, final_labels, "tool_call_parser") {
+            builder = builder.tool_parser(parser);
         }
         if let Some(ref chat_template) = config.chat_template {
             builder = builder.chat_template(chat_template.clone());
@@ -287,6 +280,15 @@ fn create_dp_aware_workers(
     }
 
     Ok(workers)
+}
+
+/// The configured parser, else the one an ATOM worker names in GetModelInfo's `label`.
+fn parser(
+    configured: &Option<String>,
+    labels: &HashMap<String, String>,
+    label: &str,
+) -> Option<String> {
+    configured.clone().or_else(|| labels.get(label).cloned())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -317,11 +319,11 @@ fn create_single_worker(
     if let Some(ref tokenizer_path) = config.tokenizer_path {
         builder = builder.tokenizer_path(tokenizer_path.clone());
     }
-    if let Some(ref reasoning_parser) = config.reasoning_parser {
-        builder = builder.reasoning_parser(reasoning_parser.clone());
+    if let Some(parser) = parser(&config.reasoning_parser, final_labels, "reasoning_parser") {
+        builder = builder.reasoning_parser(parser);
     }
-    if let Some(ref tool_parser) = config.tool_parser {
-        builder = builder.tool_parser(tool_parser.clone());
+    if let Some(parser) = parser(&config.tool_parser, final_labels, "tool_call_parser") {
+        builder = builder.tool_parser(parser);
     }
     if let Some(ref chat_template) = config.chat_template {
         builder = builder.chat_template(chat_template.clone());

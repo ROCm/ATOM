@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CSA2 model projections; cache storage and sparse kernels have separate owners."""
 
 import logging
@@ -29,13 +31,14 @@ from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     fused_attention_available,
     fused_sparse_attn_v41_paged_2src,
     sparse_attn_v41_paged_2src,
+    sparse_attn_v41_paged_2src_bf16,
 )
 from atom.model_ops.attentions.deepseek_v41.packed_attention import (
     packed_decode,
     packed_prefill,
 )
 from atom.model_ops.attentions.deepseek_v41.score_planner import score_layout
-from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR, FP8_DTYPE
+from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR_VALUE, FP8_DTYPE
 from atom.model_ops.deepseek_v41.compressor import Compressor
 from atom.model_ops.deepseek_v41.paged_scoring import (
     quantize_query_fp4,
@@ -338,7 +341,7 @@ class Attention(nn.Module):
             self.qk_norm = DualRMSNormBF16(self.q_norm, self.kv_norm, name)
         else:
             self.qk_norm = DualRMSNormMXFP8(
-                self.q_norm, self.kv_norm, name, amax_floor=AMAX_FLOOR.value
+                self.q_norm, self.kv_norm, name, amax_floor=AMAX_FLOOR_VALUE
             )
         # wo_a: grouped LoRA, FP8 + 32x32 e8m0 block scale in the checkpoint.
         # Allocated as a quantized ColumnParallelLinear so both tensors load
@@ -789,11 +792,14 @@ class Attention(nn.Module):
                 "out": out,
                 "out_scale": out_scale,
             }
-        elif a8w4 or cache.kv_fp8:
+        elif query_fp8 is not None:
             attend = sparse_attn_v41_paged_2src
             attending = tuple(part.flatten(0, 1) for part in query_fp8)
             if a8w4:
                 kwargs["pool_scale_dtype"] = torch.float8_e4m3fn
+        elif cache.kv_fp8:
+            attend = sparse_attn_v41_paged_2src_bf16
+            attending = flat_query
         else:
             attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
             attending = flat_query

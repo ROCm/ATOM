@@ -19,6 +19,9 @@ checkpoint's `block_inject_weight` for that module is skipped at load.
 Parameters are replicated, not TP-sharded: ~13 MB per module.
 """
 
+import functools
+import logging
+
 import torch
 from aiter.tuned_gemm import tgemm
 from torch import nn
@@ -33,6 +36,7 @@ from atom.model_ops.qwen4_exp.ops.hc_fused import (
     hc_combine_norm,
     hc_gated_mean,
     hc_gated_mean_quant,
+    hc_row_chunks,
     hc_rows,
 )
 
@@ -49,6 +53,18 @@ HC_ROWS_MAX = 2
 HC_QUANT_ROWS_MAX = 1024
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
+
+logger = logging.getLogger("atom")
+
+
+@functools.cache
+def _log_no_row_kernel(hidden_size: int, hc_count: int) -> None:
+    logger.info(
+        "Hyper-connection of %d x %d has no fused row kernel: "
+        "small batches take norm + GEMMs",
+        hc_count,
+        hidden_size,
+    )
 
 
 class Qwen4ExpGroupedRMSNorm(nn.Module):
@@ -82,6 +98,12 @@ class Qwen4ExpHyperConnection(nn.Module):
         self.hidden_size = hidden_size
         self.hc_count = hc_count
         self.hc_dim = hc_count * hidden_size
+        # 0 where the fused row kernels do not cover this geometry: one- and
+        # two-token batches then take norm + GEMMs like the larger ones
+        self.row_chunks = hc_row_chunks(hidden_size, hc_count)
+        self.rows_max = HC_ROWS_MAX if self.row_chunks else 0
+        if not self.row_chunks:
+            _log_no_row_kernel(hidden_size, hc_count)
         self.hc_norm = Qwen4ExpGroupedRMSNorm(
             self.hc_dim, group_size=hidden_size, eps=eps
         )
@@ -179,7 +201,7 @@ class Qwen4ExpHyperConnection(nn.Module):
     ]:
         """`mix_fused` that also returns `(fp8, scale)`, the per-token quant of
         the mixed activation, for a per_Token FP8 consumer. None outside
-        (HC_ROWS_MAX, HC_QUANT_ROWS_MAX], where that consumer quantizes for
+        (`rows_max`, HC_QUANT_ROWS_MAX], where that consumer quantizes for
         itself."""
         if hyper_input.shape[0] > HC_QUANT_ROWS_MAX:
             quant_dtype = None
@@ -220,7 +242,7 @@ class Qwen4ExpHyperConnection(nn.Module):
         has_inject = self.block_inject_weight is not None
         w_up = self.input_mix_weight_up.weight
         eps = self.hc_norm.variance_epsilon
-        if hyper_input.shape[0] <= HC_ROWS_MAX:
+        if hyper_input.shape[0] <= self.rows_max:
             h, mixed, raw = hc_rows(
                 hyper_input,
                 self.hc_norm.weight,
@@ -229,6 +251,7 @@ class Qwen4ExpHyperConnection(nn.Module):
                 eps,
                 self.hc_count,
                 has_inject,
+                self.row_chunks,
                 block_out,
                 raw_prev,
             )

@@ -33,6 +33,7 @@ from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache, cu
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     fused_sparse_attn_v41_paged_2src,
     sparse_attn_v41_paged_2src,
+    sparse_attn_v41_paged_2src_bf16,
 )
 from atom.model_ops.attentions.deepseek_v41.metadata import RequestSpan
 from atom.model_ops.attentions.deepseek_v41.packed_attention import (
@@ -86,8 +87,9 @@ def _unverified_steps(cache):
 
     Native `_prepare_step` verifies every tentative step with requests (#3136
     dropped its `not batch.is_dummy_run`: native capture batches are not
-    dummies). A plugin dummy batch is fabricated on private scratch with its
-    requests at position 0, which `begin_step` refuses to verify. It keeps the
+    dummies). A plugin dummy batch is fabricated on private scratch with no
+    prefix (`_v41_dummy_batch`: its context is its scheduled tokens), so its
+    requests stand at position 0, which `begin_step` refuses to verify. It keeps the
     verify write grid `tentative` selects; only its step is not a
     verification, as before #3136.
 
@@ -241,18 +243,22 @@ class VllmDeepseekV41MetadataBuilder(DeepseekV41MetadataBuilder):
             zip(batch.req_ids, batch.num_scheduled_tokens, batch.context_lens)
         ):
             length, end = int(length), int(end)
+            # A fabricated request stands where its batch puts it: it has no
+            # previous verdict to shift its start (`start_positions`).
+            position = (
+                end - length
+                if start_positions is None or batch.is_dummy_run
+                else int(start_positions[i])
+            )
             if batch.is_dummy_run:
-                # Warmup uses private scratch. A dummy rank may never mutate
-                # a live slot or PAGE, even when its fabricated block ID is 0.
-                position = 0
-                count = -(-length // self.block_size)
+                # Only its storage differs: private scratch, since a dummy
+                # rank may never mutate a live slot or PAGE, even when its
+                # fabricated block ID is 0.
+                count = -(-(position + length) // self.block_size)
                 blocks = np.arange(next_page, next_page + count, dtype=np.int32)
                 next_page += count
                 slot = len(spans)
             else:
-                position = (
-                    end - length if start_positions is None else int(start_positions[i])
-                )
                 blocks = batch.block_tables[i]
                 slot = slots[i]
             spans.append(RequestSpan(request_id, position, offset, length, slot))
@@ -633,11 +639,14 @@ def _attend_block(
             "out": attn_out,
             "out_scale": attn_out_scale.view(torch.float8_e8m0fnu),
         }
-    elif a8w4 or cache.kv_fp8:
+    elif query_fp8 is not None:
         attend = sparse_attn_v41_paged_2src
         attending = tuple(part.flatten(0, 1) for part in query_fp8)
         if a8w4:
             kwargs["pool_scale_dtype"] = torch.float8_e4m3fn
+    elif cache.kv_fp8:
+        attend = sparse_attn_v41_paged_2src_bf16
+        attending = flat_query
     else:
         attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
         attending = flat_query
@@ -890,6 +899,8 @@ def _prefetch(self, width):
     # neither order the inputs nor join the graph capture.
     self.stream.wait_stream(compute)
     with torch.cuda.stream(self.stream):
+        # Uncapped grid (no `side_programs`): this path forks on every step,
+        # decode included, and the cap is measured only for core's prefill fork.
         self._lookup(width)
 
 

@@ -57,6 +57,11 @@ impl StepExecutor<LocalWorkerWorkflowData> for SubmitTokenizerJobStep {
             .chat_template
             .clone()
             .or_else(|| app_context.router_config.chat_template.clone());
+        // Without one, the worker's `chat_template` label, if it has one
+        let inline_chat_template = match chat_template {
+            Some(_) => None,
+            None => labels.get("chat_template").cloned(),
+        };
 
         // Get cache config from router config
         let cache_config = app_context.router_config.tokenizer_cache.to_option();
@@ -72,7 +77,14 @@ impl StepExecutor<LocalWorkerWorkflowData> for SubmitTokenizerJobStep {
             // 5. Worker labels: served_model_name. Under `--backend atom` or
             //    `vllm` it is the model id `/v1/models` returns, an alias when
             //    the worker serves under `--served-model-name`, so it comes last.
-            let tokenizer_path: String = if let Some(path) = labels
+            // The router's own tokenizer is read from the router's own source.
+            let own = app_context.own_tokenizer();
+            let own = own
+                .filter(|(name, _)| *name == model_id)
+                .map(|(_, source)| source);
+            let tokenizer_path: String = if let Some(path) = own {
+                path.to_string()
+            } else if let Some(path) = labels
                 .get("tokenizer_path")
                 .or_else(|| labels.get("model_path"))
             {
@@ -113,6 +125,7 @@ impl StepExecutor<LocalWorkerWorkflowData> for SubmitTokenizerJobStep {
                 name: model_id.clone(),
                 source: tokenizer_path,
                 chat_template_path: chat_template.clone(),
+                inline_chat_template: inline_chat_template.clone(),
                 cache_config: cache_config.clone(),
                 fail_on_duplicate: false,
             };

@@ -1,5 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
 # Copyright 2024 Bytedance Ltd. and/or its affiliates
-# Copyright 2025 AtomRL Contributors
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://github.com/verl-project/verl/blob/8357f1e0a7ce4c06dc970c2c637d49b33815f5cc/verl/workers/engine/fsdp/transformer_impl.py
+
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -436,17 +442,19 @@ class FSDP2Engine(BaseEngine):
         logits = logits.squeeze(0)  # (total_tokens, V)
         S = int(micro_batch.get("_padded_seq_len", micro_batch["input_ids"].shape[1]))
         temperature = float(micro_batch.get("temperature", 1.0) or 1.0)
+        meta = micro_batch.get("meta", {}) if isinstance(micro_batch, dict) else {}
 
         flat_lp = packed_token_log_probs(
             logits,
             packed.input_ids.squeeze(0),
             packed.cu_seqlens,
             temperature=temperature,
+            # The entropy below reads the same logits.
+            consume_logits=not meta.get("calculate_entropy", False),
         )
         log_probs = unpack_log_probs(flat_lp, packed.cu_seqlens, packed.seq_lens, S)
         result: dict[str, torch.Tensor] = {"log_probs": log_probs}
 
-        meta = micro_batch.get("meta", {}) if isinstance(micro_batch, dict) else {}
         if meta.get("calculate_entropy", False):
             flat_ent = packed_token_entropy(
                 logits.detach(),

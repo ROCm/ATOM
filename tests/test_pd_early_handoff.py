@@ -724,7 +724,7 @@ def _wire(pw, dw, results=None):
         assert message[0] == mc.MSG_WRITE_REQUEST
         dispatch(pw, msgpack.loads(message[1]))
 
-    def complete(data, success):
+    def complete(data, success, started_writes=None):
         if results is None:
             assert success
         else:
@@ -736,6 +736,8 @@ def _wire(pw, dw, results=None):
             data["write_nonce"],
             success=success,
             handoff=data.get("prefill_handoff"),
+            # As the real one outside a transfer: it may have written.
+            started_writes=True if started_writes is None else started_writes,
         )
 
     dw._send_on_socket.side_effect = receive
@@ -1242,7 +1244,9 @@ def test_flag_off_router_chunked_retired_transfer_releases_only_its_own_claim(
             (request, mc.time.monotonic() - mc.PREFILL_LOOKUP_TIMEOUT - 1)
         )
     pw._dispatch_ready_chunked_requests()
-    pw._notify_transfer_result.assert_called_once_with(request, success=False)
+    pw._notify_transfer_result.assert_called_once_with(
+        request, success=False, started_writes=False
+    )
     assert dict(pw._retired_chunked_transfers) == {"xfer-a": False}
 
     seq = pd_sequence(seq_factory)  # transfer "xfer-a", as D's write request
@@ -1694,11 +1698,11 @@ def test_d_declares_what_it_can_receive_and_refuses_exactly_that(
     it accepts (from a P whose TP divides D's)."""
     from fastapi import HTTPException
 
-    from atom.model_engine.llm_engine import InputOutputProcessor
+    from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 
     if "model_type" in shape and not accepts:
         # The shapes this test calls per-request-state models must be ones.
-        assert shape["model_type"] in InputOutputProcessor._per_req_cache_model_types()
+        assert shape["model_type"] in STATE_MODEL_TYPES
     cfg, _ = _config("kv_consumer", **shape)
     _engine(api, monkeypatch, cfg=cfg)
     info = asyncio.run(api.kv_transfer_info())

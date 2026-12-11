@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K3 mono owes the DSpark drafter its aux hidden states.
 
 The drafter taps target layers with forward hooks on ``layers[lid]``. A mono
@@ -13,14 +14,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.mono.runtime.aux_taps import AuxTaps
 
-pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
+require_gpu_stack("flydsl", reason="importing the K3 mono runner needs FlyDSL")
 # the runner imports `aiter.dist.parallel_state` at module scope, so FlyDSL
 # alone is not enough to collect this file -- the same guard
 # `test_minimax_m3_mono_dispatch.py` puts before its own runner import.
-pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
+require_gpu_stack("aiter", reason="the K3 mono runner imports aiter.dist")
 
 from atom.models.kimi_k3.mono.runner import K3MonoDecodeRunner
 from atom.spec_decode.dspark_proposer import DSparkProposer
@@ -56,7 +58,7 @@ def _runner(tapped, *, mono):
     out = (torch.full((ROWS, HIDDEN), 2.0), torch.full((ROWS, HIDDEN), 3.0), None)
     if mono:
         runner._k1 = lambda *a, **k: None
-        runner._k2 = lambda build, plan, core, prefix, blocks: out[1]
+        runner._k2 = lambda launchers, step, plan, core, prefix, blocks, post: out[1]
     else:
         runner._fallback = lambda *a, **k: out
     return runner, out
@@ -64,7 +66,7 @@ def _runner(tapped, *, mono):
 
 def _drive(runner, *, layer_id, mono, prefix):
     plan = SimpleNamespace(mono=mono, ffn_only=False, layer_id=layer_id)
-    return runner._layer(None, plan, None, prefix, None, None, None, None)
+    return runner._layer(None, (ROWS, 1), plan, None, prefix, None, None, None, None)
 
 
 @pytest.mark.parametrize("mono", [True, False])
@@ -115,7 +117,7 @@ def test_the_drafters_extract_gets_the_layer_return_and_the_block_bank(mono):
 
     runner.aux = AuxTaps(runner.aux.layer_ids, runner.aux.buffers, extract)
     plan = SimpleNamespace(mono=mono, ffn_only=False, layer_id=1)
-    runner._layer(None, plan, None, out[0], blocks, None, None, None)
+    runner._layer(None, (ROWS, 1), plan, None, out[0], blocks, None, None, None)
     ((output, layer),) = seen
     assert len(output) == 4 and output[1] is out[1] and output[3] is blocks
     assert layer is runner.inner.layers[1]

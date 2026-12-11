@@ -31,6 +31,16 @@ def _ring_kv_progress(_future) -> None:
     progress_doorbell.ring()
 
 
+# Called with no arguments, on the thread that completes it, each time a lookup
+# answers (`load_wait.OffloadLoadWait`). Must not block.
+on_answer = None
+
+
+def _lookup_answered(_future) -> None:
+    if on_answer is not None:
+        on_answer()
+
+
 # How long the scheduler thread waits for its own advisory renewal RPC: a slow
 # Store RPC must not stall the scheduler and, through the DP lockstep, its peers.
 RENEW_TIMEOUT_S = 1.0
@@ -244,6 +254,7 @@ class AsyncStoreLookup(LookupClient):
             if future is None:
                 return False
             self.pending[sid] = future
+            future.add_done_callback(_lookup_answered)
             return True
 
     def submit_if(self, seq, sid, keep):
