@@ -653,6 +653,21 @@ class LLMEngine:
             "lazy_held_blocks",
             "lazy_demotions_failed",
             "lazy_dups_reclaimed",
+            # The Mooncake Store's (`mooncake_store.lazy`): chunks demotions
+            # stored, saved blocks HBM still holds (copies in both tiers), the
+            # duplicate-first dry run's would-be reclaims and the share a lease
+            # would bounce, and chunks of failed demotions that left HBM unsaved
+            # or were no longer watched (the watch list is bounded).
+            "lazy_demoted_chunks",
+            "lazy_hbm_saved_blocks",
+            "lazy_dup_would_reclaim",
+            "lazy_dup_would_bounce",
+            "lazy_unconfirmed_left_hbm",
+            "lazy_unconfirmed_dropped",
+            # Its lookups' answers taken after their leases ran out, and the
+            # answers it asked again (`mooncake_store.lazy._ask_again`).
+            "lazy_answer_stale",
+            "lazy_lookup_reasked",
             # Tier tokens pinned by lookups whose load is not dispatched yet.
             "lookup_pinned_tokens",
         )
