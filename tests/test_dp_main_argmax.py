@@ -650,7 +650,10 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
             max_num_batched_tokens=96,
             enable_dp_attention=True,
             enable_mixed_prefill_decode=False,
+            enable_tbo_decode=False,
             prefill_context_parallel_size=1,
+            parallel_config=types.SimpleNamespace(data_parallel_size=2),
+            pipeline_parallel_size=1,
             speculative_config=(
                 types.SimpleNamespace(
                     use_dspark=lambda: False, num_speculative_tokens=mtp_k

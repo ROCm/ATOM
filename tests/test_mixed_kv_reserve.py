@@ -128,7 +128,9 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
         pool_plan=SimpleNamespace(paged_entries=54513),
         warmup_max_tokens=lambda: 16384,
         gpu_forward_metrics=object(),
-        tokenID_processor=SimpleNamespace(clean=lambda: events.append("clean")),
+        tokenID_processor=SimpleNamespace(
+            clean=lambda: events.append("clean"), is_pd_producer=False
+        ),
         attn_metadata_builder=SimpleNamespace(reset_cache_after_capture=reset),
     )
     runner._dynamic_chunking = DynamicChunkingWorker(runner)
@@ -216,6 +218,7 @@ def test_cache_priming_pool_limit_is_agreed_before_forward(
         ),
         pool_plan=SimpleNamespace(paged_entries=local_pages),
         warmup_max_tokens=lambda: 16384,
+        tokenID_processor=SimpleNamespace(is_pd_producer=False),
         forward=Mock(side_effect=AssertionError("unexpected forward")),
     )
     monkeypatch.setattr(mixed_profile, "_batch", lambda *a, **kw: (None, 200))
@@ -296,7 +299,9 @@ def test_budget_and_serving_prime_the_same_sequence(
             max_num_seqs=max_seqs,
             max_num_batched_tokens=64,
             max_model_len=16384,
+            enable_tbo_decode=False,
             parallel_config=SimpleNamespace(data_parallel_size=2),
+            pipeline_parallel_size=1,
             speculative_config=SimpleNamespace(use_dspark=lambda: True),
         ),
         max_bs=max_seqs,
@@ -304,7 +309,7 @@ def test_budget_and_serving_prime_the_same_sequence(
         pool_plan=SimpleNamespace(paged_entries=1024),
         warmup_max_tokens=lambda: 64,
         gpu_forward_metrics=None,
-        tokenID_processor=SimpleNamespace(clean=clean),
+        tokenID_processor=SimpleNamespace(clean=clean, is_pd_producer=False),
         attn_metadata_builder=SimpleNamespace(
             temporary_profile_cache=temporary_pool,
             reset_cache_after_capture=lambda: None,
@@ -837,10 +842,13 @@ def test_sharded_head_bound_probe_is_profiled_not_primed(runner_module, dp_size)
             max_num_batched_tokens=16384,
             max_model_len=8192,
             parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+            pipeline_parallel_size=1,
+            enable_tbo_decode=False,
             speculative_config=None,
         ),
         warmup_max_tokens=lambda: 16384,
         drafter=SimpleNamespace(mtp_k=6),
+        tokenID_processor=SimpleNamespace(is_pd_producer=False),
         model=torch.nn.Sequential(_lm_head(64)),
     )
     prime = mixed_profile._prime_shapes(runner)
@@ -850,6 +858,59 @@ def test_sharded_head_bound_probe_is_profiled_not_primed(runner_module, dp_size)
     at_bound = (0, 64 // 7, 7)
     assert at_bound not in prime
     assert (at_bound in profile) == (dp_size > 1)
+
+
+@pytest.mark.parametrize("holds_head", [False, True])
+def test_mixed_profile_runs_the_pp_agreed_bound_probe_on_every_stage(
+    runner_module, monkeypatch, holds_head
+):
+    """Mixed scheduling with PP and DP: only the last stage holds the head,
+    but the stages pass activations on, so every stage's mixed profile must
+    run the same DP decode probes. A stage without the head takes the last
+    stage's bound (64) from the PP MAX, so it runs the at-bound probe too;
+    its own bound (0) would skip it and leave the stages on different
+    forwards."""
+    from atom.model_engine import mixed_profile
+
+    reduced = []
+
+    def pp_max(t, op=None, group=None):
+        reduced.append((group, op))
+        t.copy_(torch.maximum(t, torch.tensor([64])))
+
+    monkeypatch.setattr(
+        mixed_profile, "_pp_group", lambda: SimpleNamespace(device_group="pp")
+    )
+    monkeypatch.setattr(mixed_profile.torch.distributed, "all_reduce", pp_max)
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_num_seqs=512,
+            max_num_batched_tokens=16384,
+            max_model_len=8192,
+            parallel_config=SimpleNamespace(data_parallel_size=8),
+            pipeline_parallel_size=2,
+            enable_tbo_decode=False,
+            speculative_config=SimpleNamespace(
+                num_speculative_tokens=6, use_dspark=lambda: False
+            ),
+        ),
+        device="cpu",
+        warmup_max_tokens=lambda: 16384,
+        tokenID_processor=SimpleNamespace(is_pd_producer=False),
+        model=torch.nn.Sequential(
+            _lm_head(64) if holds_head else torch.nn.Linear(2, 2)
+        ),
+    )
+    if holds_head:
+        runner.drafter = SimpleNamespace(mtp_k=6)
+    profile = mixed_profile._profile_shapes(runner)
+    assert (0, 512, 7) in profile and (0, 64 // 7, 7) in profile
+    assert reduced == [("pp", torch.distributed.ReduceOp.MAX)]
+    # The default (mixed-off) warmup runs this same list: one owner.
+    assert mixed_profile.dp_decode_probe_shapes(runner) == [
+        (0, 512, 7),
+        (0, 64 // 7, 7),
+    ]
 
 
 def test_million_token_profile_does_not_materialize_history(monkeypatch):
@@ -1199,7 +1260,9 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
             SimpleNamespace(use_dspark=lambda: True) if confidence else None
         ),
         enable_dp_attention=dp_attention,
+        enable_tbo_decode=False,
         parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        pipeline_parallel_size=1,
     )
     memory = {"allocated": 80, "reserved": 80, "peak": 85, "reserved_peak": 85}
     observed = []
@@ -1301,7 +1364,7 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         warmup_max_tokens=lambda: token_budget,
         pool_plan=SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2}),
         attn_metadata_builder=SimpleNamespace(temporary_profile_cache=temporary_pool),
-        tokenID_processor=SimpleNamespace(clean=lambda: None),
+        tokenID_processor=SimpleNamespace(clean=lambda: None, is_pd_producer=False),
         model=torch.nn.Module(),
     )
     if confidence:

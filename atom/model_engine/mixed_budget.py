@@ -33,13 +33,14 @@ def max_schedulable_decode(runner) -> tuple[int, int]:
     The one source for the startup DP decode warmup, the mixed memory profile
     and the DP lm_head calibration ladder."""
     config = runner.config
-    if getattr(getattr(runner, "tokenID_processor", None), "is_pd_producer", False):
+    if runner.tokenID_processor.is_pd_producer:
         spec_tokens = 0
     elif getattr(runner, "drafter", None) is not None:
         spec_tokens = runner.drafter.mtp_k
+    elif config.speculative_config is None:
+        spec_tokens = 0
     else:
-        spec = getattr(config, "speculative_config", None)
-        spec_tokens = getattr(spec, "num_speculative_tokens", 0) or 0
+        spec_tokens = config.speculative_config.num_speculative_tokens
     width = 1 + spec_tokens
     decode_bs = max_schedulable_decode_bs(
         config.max_num_seqs, config.max_num_batched_tokens, width

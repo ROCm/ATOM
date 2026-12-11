@@ -70,8 +70,7 @@ from atom.model_engine.mixed_budget import (
     max_schedulable_decode_bs,
 )
 from atom.model_engine.mixed_profile import (
-    dp_decode_profile_shapes,
-    dp_head_probe_bound,
+    dp_decode_probe_shapes,
     profile_mixed_memory,
     warmup_mixed_cache,
 )
@@ -1853,13 +1852,8 @@ class ModelRunner:
             # count in the peak KV sizing reads. The bound is set by now
             # (`_calibrate_dp_lm_heads` runs first, `_maybe_warmup`), and
             # agreed over PP stages, which must all run the same forwards.
-            max_bs, width = max_schedulable_decode(self)
-            for _, decode_bs, _ in dp_decode_profile_shapes(
-                max_bs,
-                width,
-                dp_head_probe_bound(self),
-                tbo_decode=getattr(self.config, "enable_tbo_decode", False),
-            ):
+            # The mixed memory profile runs the same list (one owner).
+            for _, decode_bs, width in dp_decode_probe_shapes(self):
                 decode_seqs = {}
                 for _ in range(decode_bs):
                     seq = Sequence([0] * (width + 1), block_size=self.block_size)

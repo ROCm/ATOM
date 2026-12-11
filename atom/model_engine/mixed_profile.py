@@ -114,13 +114,34 @@ def dp_head_probe_bound(runner) -> int:
     so a stage without it takes the last stage's bound (a MAX all-reduce over
     the PP group; collective: every stage calls it at the same point)."""
     bound = dp_head_max_tokens(runner.model)
-    if getattr(runner.config, "pipeline_parallel_size", 1) <= 1:
+    if runner.config.pipeline_parallel_size <= 1:
         return bound
     t = torch.tensor([bound], dtype=torch.int64, device=runner.device)
     torch.distributed.all_reduce(
         t, op=torch.distributed.ReduceOp.MAX, group=_pp_group().device_group
     )
     return int(t.item())
+
+
+def dp_decode_probe_shapes(runner):
+    """The DP-unified pure-decode probes run before KV sizing ->
+    ``[(0, requests, width), ...]``; [] without DP.
+
+    The one owner for both KV-sizing paths, `ModelRunner.warmup_model` and
+    the mixed memory profile (`_profile_shapes`), so they cannot disagree:
+    the largest schedulable decode (`max_schedulable_decode`) and the
+    sharded head's at-bound probe (`dp_decode_profile_shapes`), at the
+    PP-agreed bound (`dp_head_probe_bound`, a collective over the PP group:
+    every stage calls this at the same point), rounded for decode TBO."""
+    if runner.config.parallel_config.data_parallel_size <= 1:
+        return []
+    decode_bs, width = max_schedulable_decode(runner)
+    return dp_decode_profile_shapes(
+        decode_bs,
+        width,
+        dp_head_probe_bound(runner),
+        tbo_decode=runner.config.enable_tbo_decode,
+    )
 
 
 def _profile_spec_tokens(runner):
@@ -242,24 +263,6 @@ def _prime_shapes(runner):
     return shapes
 
 
-def _dp_head_bound_shapes(runner):
-    """DP-unified decode probes including the sharded head at its token bound.
-
-    Memory profiling only: when the maximum decode is above the DP-sharded
-    head's bound it runs the replicated head, so the largest decode the
-    sharded head still takes is probed too and its exchange buffers are
-    measured before KV sizing. Serving-cache priming does not replay it."""
-    if runner.config.parallel_config.data_parallel_size <= 1:
-        return []
-    decode_bs, width = max_schedulable_decode(runner)
-    return dp_decode_profile_shapes(
-        decode_bs,
-        width,
-        dp_head_probe_bound(runner),
-        tbo_decode=getattr(runner.config, "enable_tbo_decode", False),
-    )
-
-
 def _profile_shapes(runner):
     """Unique workspace probes, including intermediate splits without DPA."""
     width = _profile_spec_tokens(runner) + 1
@@ -272,13 +275,15 @@ def _profile_shapes(runner):
     # Each shape runs once. Repeating mixed shapes between decode steps only
     # measures discarded allocation history; it adds no new workspace probe.
     decode = [(0, n, q) for _, n, q in intermediate if n]
+    # The DP decode probes, the sharded head's at-bound one included, are
+    # memory profiling only: serving-cache priming does not replay them.
     return list(
         dict.fromkeys(
             [
                 *_prime_shapes(runner),
                 *intermediate,
                 *decode,
-                *_dp_head_bound_shapes(runner),
+                *dp_decode_probe_shapes(runner),
             ]
         )
     )

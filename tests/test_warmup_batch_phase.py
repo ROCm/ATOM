@@ -32,11 +32,14 @@ def test_warmup_batch_is_a_prefill(
         max_num_seqs=256,
         max_num_batched_tokens=warmup_tokens,
         enable_dp_attention=True,
+        enable_tbo_decode=False,
+        parallel_config=SimpleNamespace(data_parallel_size=2),
+        pipeline_parallel_size=1,
         speculative_config=None,
     )
     runner.block_size = 16
     runner.label = "test"
-    runner.tokenID_processor = SimpleNamespace(clean=lambda: None)
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
     runner.warmup_max_tokens = lambda: warmup_tokens
     runner.model = torch.nn.Module()
     seen = []
@@ -90,6 +93,9 @@ def test_dp_decode_warmup_independent_of_mixed(
         enable_mixed_prefill_decode=mixed,
         max_num_batched_tokens=tokens,
         prefill_context_parallel_size=1,
+        enable_tbo_decode=False,
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        pipeline_parallel_size=1,
         speculative_config=(
             SimpleNamespace(use_dspark=lambda: True, num_speculative_tokens=width - 1)
             if width > 1
@@ -169,7 +175,10 @@ def test_default_warmup_runs_the_sharded_head_at_its_bound(
         max_num_batched_tokens=4096,
         enable_dp_attention=True,
         enable_mixed_prefill_decode=False,
+        enable_tbo_decode=False,
         prefill_context_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+        pipeline_parallel_size=1,
         speculative_config=(
             SimpleNamespace(use_dspark=lambda: False, num_speculative_tokens=mtp_k)
             if mtp_k
@@ -229,6 +238,8 @@ def test_the_at_bound_probe_takes_the_sharded_head_as_prepare_model_settles_it(
         enable_mixed_prefill_decode=False,
         enable_tbo_decode=tbo_decode,
         prefill_context_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+        pipeline_parallel_size=1,
         speculative_config=None,
     )
     runner.block_size, runner.label = 16, "test"
@@ -303,7 +314,9 @@ def test_a_stage_without_the_head_runs_the_last_stages_bound_probe(
         max_num_batched_tokens=4096,
         enable_dp_attention=True,
         enable_mixed_prefill_decode=False,
+        enable_tbo_decode=False,
         prefill_context_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=8),
         pipeline_parallel_size=2,
         speculative_config=None,
     )
