@@ -571,7 +571,7 @@ class _AtomCausalLMBaseForSglang(nn.Module):
             loaded = load_model_in_plugin_mode(
                 model=self.model, config=self.atom_config, prefix="model."
             )
-        self.model = apply_extension_model_installer(self.model, self.atom_config)
+            self.model = apply_extension_model_installer(self.model, self.atom_config)
         return loaded
 
 

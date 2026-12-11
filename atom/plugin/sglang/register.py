@@ -280,6 +280,11 @@ def register_plugin() -> None:
     setup_sglang_plugin_process(_aiter_gpu_archs())
     extensions.load_extensions()
     _scope_sglang_compile_cache()
+    from atom.plugin.sglang.patches.rejection_sampling_opt_out_patch import (
+        register_rejection_sampling_opt_out,
+    )
+
+    register_rejection_sampling_opt_out()
     _install_model_config_quant_patch()
     _install_loader_quant_patch()
     _register_tc_piecewise_attention_split_ops()

@@ -19,9 +19,14 @@ ROOT = Path(__file__).resolve().parents[2] / "atom"
 
 @pytest.fixture(autouse=True)
 def clean_extension_state(monkeypatch):
+    from atom.plugin import prepare as plugin_prepare
+
     monkeypatch.setattr(extensions, "_loaded", {})
     monkeypatch.setattr(extensions, "_factors", {})
     monkeypatch.setattr(extensions, "_keyed", False)
+    monkeypatch.setattr(
+        plugin_prepare, "_CURRENT_FRAMEWORK", plugin_prepare._CURRENT_FRAMEWORK
+    )
     monkeypatch.delenv("ATOM_EXTENSIONS", raising=False)
     monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
 
@@ -136,11 +141,12 @@ def test_rtpllm_prepare_model_loads_extensions_before_arch_lookup(monkeypatch):
     _installed(monkeypatch, _point("rtp_ext", lambda: called.append("loaded")))
     monkeypatch.setenv("ATOM_EXTENSIONS", "rtp_ext")
 
-    # Supported framework name that prepare_model rejects right after loading extensions,
-    # proving load_extensions() runs before any model architecture lookup or construction.
-    with pytest.raises(ValueError, match="does not support engine"):
-        plugin_prepare.prepare_model(config=object(), engine="vllm")
+    # Passes engine="rtpllm" so the RTP-LLM branch is reached and fails on the dummy
+    # config only after load_extensions() has already run.
+    with pytest.raises(Exception):  # noqa: B017
+        plugin_prepare.prepare_model(config=object(), engine="rtpllm")
     assert called == ["loaded"]
+    assert plugin_prepare.is_rtpllm()
 
 
 def test_legacy_prepare_model_scopes_sglang_compile_cache(monkeypatch, tmp_path):

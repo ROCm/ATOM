@@ -43,9 +43,10 @@ def _uva_lookup_kernel(
     the all-gather that follows a plain concatenation. The ue8m0 scale byte IS
     an fp32 exponent field, so its decode is a shift.
 
-    The grid is persistent and sized to the device rather than to the batch: the
-    table dwarfs any TLB, so the win is in reusing warmed translations, not in
-    one program per row.
+    The grid is persistent and strides over the rows rather than taking one
+    program a row: the table dwarfs any TLB, so the win is in reusing warmed
+    translations. It holds at most one program a CU, fewer when the caller
+    caps it (``UvaGather``'s ``max_programs``); any grid writes every row once.
     """
     layer = tl.program_id(1)
     row = tables + layer * 4
@@ -94,6 +95,16 @@ _TL_DTYPES = {
     torch.float16: tl.float16,
     torch.float32: tl.float32,
 }
+
+
+def uva_grid(num_rows: int, block: int, sms: int, max_programs: int = 0) -> int:
+    """The programs a layer of `_uva_lookup_kernel`: one a ``block`` of rows,
+    at most one a CU (``sms``), at most ``max_programs`` when it is positive
+    (0: no cap)."""
+    grid = min(-(-num_rows // block), sms)
+    if max_programs > 0:
+        grid = min(grid, max_programs)
+    return grid
 
 
 class UvaGather:
@@ -146,6 +157,7 @@ class UvaGather:
         head_start: int,
         local_heads: int,
         total_heads: int,
+        max_programs: int = 0,
     ) -> None:
         """Fill `out` ([layers, tokens, local_heads, head_dim], device) from
         `ids` ([layers, tokens, total_heads]), a layer's from its table.
@@ -154,6 +166,10 @@ class UvaGather:
         index and skips the ones outside its shard, so no index exchange is
         needed. Heads this rank does not own are left as zeros for the
         caller's all-gather.
+
+        `max_programs` caps the programs a layer (the grid's first axis);
+        0 keeps the default, one a CU. The kernel strides over the
+        rows, so the cap changes how many CUs the gather holds, not its result.
         """
         tokens = ids.shape[1]
         num_rows = tokens * local_heads
@@ -166,7 +182,7 @@ class UvaGather:
                 f"{tuple(ids.shape)}, expected {want}"
             )
         block = 16
-        grid = min(-(-num_rows // block), self._sms)
+        grid = uva_grid(num_rows, block, self._sms, max_programs)
         _uva_lookup_kernel[(grid, self.layers)](
             self.rows,
             ids,
