@@ -795,37 +795,28 @@ def index_select_stages(ctx):
                         if zi < TK_BC + 4:
                             lds_st(hist, zi, fx.Int32(0))
                     gpu.barrier()
+
+                    def hist_trip(cb, ks):
+                        for q in range_constexpr(TK_PER):
+                            c = cb + q
+                            ok = c < n_live
+                            u = ok.select(ks[q], fx.Int32(0))
+                            if ok & (((u ^ pfx) & hi) == 0):
+                                fx.atomic_add(
+                                    hist
+                                    + ((u >> sh) & (TK_BINS - 1)) * TK_REP
+                                    + (tid & (TK_REP - 1)),
+                                    fx.Int32(1),
+                                    syncscope=fx.rocdl.SyncScope.Workgroup,
+                                )
+
                     for j in range_constexpr(TK_HOLD):
                         if trip_live(j):
-                            cb, ks = held_trip(j)
-                            for q in range_constexpr(TK_PER):
-                                c = cb + q
-                                ok = c < n_live
-                                u = ok.select(ks[q], fx.Int32(0))
-                                if ok & (((u ^ pfx) & hi) == 0):
-                                    fx.atomic_add(
-                                        hist
-                                        + ((u >> sh) & (TK_BINS - 1)) * TK_REP
-                                        + (tid & (TK_REP - 1)),
-                                        fx.Int32(1),
-                                        syncscope=fx.rocdl.SyncScope.Workgroup,
-                                    )
+                            hist_trip(*held_trip(j))
                     if const_expr(TK_TRIPS > TK_HOLD):
                         for j in range(TK_HOLD, tk_trips, 1, unroll=1):
                             if trip_live(j):
-                                cb, ks = polled_trip(j)
-                                for q in range_constexpr(TK_PER):
-                                    c = cb + q
-                                    ok = c < n_live
-                                    u = ok.select(ks[q], fx.Int32(0))
-                                    if ok & (((u ^ pfx) & hi) == 0):
-                                        fx.atomic_add(
-                                            hist
-                                            + ((u >> sh) & (TK_BINS - 1)) * TK_REP
-                                            + (tid & (TK_REP - 1)),
-                                            fx.Int32(1),
-                                            syncscope=fx.rocdl.SyncScope.Workgroup,
-                                        )
+                                hist_trip(*polled_trip(j))
                     gpu.barrier()
                     # thread t takes bin TK_BINS - 1 - t: the exclusive scan counts those above it
                     need = k_want - gt
@@ -887,81 +878,56 @@ def index_select_stages(ctx):
                 # to [gt + eq_b, ..) below k_want. The gather polls every i_sel slot, so
                 # a radix bug that leaves one unwritten is a hang, not a wrong answer.
                 stamp("i_topk", tt, 3)
+
                 # Atomic output-slot allocation preserves a set but changes its
                 # order across runs/ranks. Attention rounds partials per key
                 # tile, so that permutation changes the result. Like V4.1's
                 # topk writer, rank winners by deterministic thread/local-index
                 # prefixes; histogram atomics above still count exact integers.
+                def compact_trip(cb, ks, above_done, ties_done):
+                    """Write trip (``cb``, ``ks``)'s picks; the counts done after it."""
+                    above_count, tie_count = fx.Int32(0), fx.Int32(0)
+                    for q in range_constexpr(TK_PER):
+                        c = cb + q
+                        sk = ks[q] ^ MIN_I32
+                        above_count = above_count + ((c < n_live) & (sk > thr)).select(
+                            fx.Int32(1), fx.Int32(0)
+                        )
+                        tie_count = tie_count + ((c < n_live) & (sk == thr)).select(
+                            fx.Int32(1), fx.Int32(0)
+                        )
+                    above_at, above_total = block_excl_scan(above_count)
+                    tie_at, tie_total = block_excl_scan(tie_count)
+                    for q in range_constexpr(TK_PER):
+                        c = cb + q
+                        ok = c < n_live
+                        sk = ks[q] ^ MIN_I32
+                        if ok & (sk > thr):
+                            put(
+                                mb("i_sel"),
+                                s * N_ISEL + gt_b + above_done + above_at,
+                                comp_row(s, c),
+                            )
+                            above_at = above_at + 1
+                        if ok & (sk == thr):
+                            at = gt + eq_b + ties_done + tie_at
+                            if at < k_want:
+                                put(mb("i_sel"), s * N_ISEL + at, comp_row(s, c))
+                            tie_at = tie_at + 1
+                    return above_done + above_total, ties_done + tie_total
+
                 above_done, ties_done = fx.Int32(0), fx.Int32(0)
                 for j in range_constexpr(TK_HOLD):
                     if trip_live(j):
-                        cb, ks = held_trip(j)
-                        above_count, tie_count = fx.Int32(0), fx.Int32(0)
-                        for q in range_constexpr(TK_PER):
-                            c = cb + q
-                            sk = ks[q] ^ MIN_I32
-                            above_count = above_count + (
-                                (c < n_live) & (sk > thr)
-                            ).select(fx.Int32(1), fx.Int32(0))
-                            tie_count = tie_count + ((c < n_live) & (sk == thr)).select(
-                                fx.Int32(1), fx.Int32(0)
-                            )
-                        above_at, above_total = block_excl_scan(above_count)
-                        tie_at, tie_total = block_excl_scan(tie_count)
-                        for q in range_constexpr(TK_PER):
-                            c = cb + q
-                            ok = c < n_live
-                            sk = ks[q] ^ MIN_I32
-                            if ok & (sk > thr):
-                                put(
-                                    mb("i_sel"),
-                                    s * N_ISEL + gt_b + above_done + above_at,
-                                    comp_row(s, c),
-                                )
-                                above_at = above_at + 1
-                            if ok & (sk == thr):
-                                at = gt + eq_b + ties_done + tie_at
-                                if at < k_want:
-                                    put(mb("i_sel"), s * N_ISEL + at, comp_row(s, c))
-                                tie_at = tie_at + 1
-                        above_done = above_done + above_total
-                        ties_done = ties_done + tie_total
+                        above_done, ties_done = compact_trip(
+                            *held_trip(j), above_done, ties_done
+                        )
                 if const_expr(TK_TRIPS > TK_HOLD):
                     for j in range(TK_HOLD, tk_trips, 1, unroll=1):
                         if trip_live(j):
-                            cb, ks = polled_trip(j)
-                            above_count, tie_count = fx.Int32(0), fx.Int32(0)
-                            for q in range_constexpr(TK_PER):
-                                c = cb + q
-                                sk = ks[q] ^ MIN_I32
-                                above_count = above_count + (
-                                    (c < n_live) & (sk > thr)
-                                ).select(fx.Int32(1), fx.Int32(0))
-                                tie_count = tie_count + (
-                                    (c < n_live) & (sk == thr)
-                                ).select(fx.Int32(1), fx.Int32(0))
-                            above_at, above_total = block_excl_scan(above_count)
-                            tie_at, tie_total = block_excl_scan(tie_count)
-                            for q in range_constexpr(TK_PER):
-                                c = cb + q
-                                ok = c < n_live
-                                sk = ks[q] ^ MIN_I32
-                                if ok & (sk > thr):
-                                    put(
-                                        mb("i_sel"),
-                                        s * N_ISEL + gt_b + above_done + above_at,
-                                        comp_row(s, c),
-                                    )
-                                    above_at = above_at + 1
-                                if ok & (sk == thr):
-                                    at = gt + eq_b + ties_done + tie_at
-                                    if at < k_want:
-                                        put(
-                                            mb("i_sel"), s * N_ISEL + at, comp_row(s, c)
-                                        )
-                                    tie_at = tie_at + 1
-                            above_done = above_done + above_total
-                            ties_done = ties_done + tie_total
+                            above_done, ties_done = compact_trip(
+                                *polled_trip(j), above_done, ties_done
+                            )
                 gpu.barrier()
                 # part 0 fills the tail (every part writes only below k_want)
                 if part == 0:
