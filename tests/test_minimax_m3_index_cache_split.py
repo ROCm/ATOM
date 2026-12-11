@@ -31,7 +31,7 @@ from conftest import MockConfig
 from atom.distributed import indexer_cp
 from atom.entrypoints.openai.protocol import ServerAborted, raise_for_server_abort
 from atom.model_engine.block_manager import AdmissionProbe, BlockManager
-from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.block_pool import BlockPool, ResidueClassBlockPool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     PageUnitCheckpointStore,
@@ -115,9 +115,30 @@ def _counts(pool):
     return [pool.num_free_in_class(r) for r in range(pool.residue_classes)]
 
 
+def test_one_class_is_mains_pool_in_mains_order():
+    # flag off: `make_block_pool` builds the plain `BlockPool`, which pops
+    # vacant ids lowest first, then cached blocks least recently freed first
+    from atom.model_engine.kv_block_pool import make_block_pool
+
+    config = MockConfig()
+    pool = make_block_pool(config, 8)
+    assert type(pool) is BlockPool
+    assert type(make_block_pool(config, 8, residue_classes=P)) is (
+        ResidueClassBlockPool
+    )
+    taken = [pool.pop() for _ in range(3)]
+    assert taken == [0, 1, 2]
+    for i, block_id in enumerate(taken):
+        pool.allocate(block_id)
+        pool.publish(block_id, 100 + i, array.array("i", [i]))
+    for block_id in (2, 0, 1):  # cached in this order
+        pool.free(block_id)
+    assert [pool.pop() for _ in range(8)] == [3, 4, 5, 6, 7, 2, 0, 1]
+
+
 class TestResidueClasses:
     def test_pop_takes_the_class_asked_for(self):
-        pool = BlockPool(16, residue_classes=P)
+        pool = ResidueClassBlockPool(16, residue_classes=P)
         for position in range(16):
             block_id = pool.pop(position)
             pool.allocate(block_id)
@@ -125,7 +146,7 @@ class TestResidueClasses:
         assert _counts(pool) == [0, 0, 0, 0]
 
     def test_counts_follow_every_way_a_block_moves(self):
-        pool = BlockPool(8, max_blocks=12, residue_classes=P)
+        pool = ResidueClassBlockPool(8, max_blocks=12, residue_classes=P)
         assert _counts(pool) == [2, 2, 2, 2]
         block_id = pool.pop(1)
         pool.allocate(block_id)
@@ -142,7 +163,7 @@ class TestResidueClasses:
         assert _counts(pool) == [3, 3, 3, 3]
 
     def test_empty_class_raises_without_spending_another(self):
-        pool = BlockPool(8, residue_classes=P)
+        pool = ResidueClassBlockPool(8, residue_classes=P)
         for position in (2, 6):
             pool.allocate(pool.pop(position))
         with pytest.raises(AssertionError, match="No free blocks"):
@@ -151,7 +172,7 @@ class TestResidueClasses:
         assert pool.num_free == 6
 
     def test_pop_prefers_vacant_then_cached_within_the_class(self):
-        pool = BlockPool(8, residue_classes=P)
+        pool = ResidueClassBlockPool(8, residue_classes=P)
         ids = [pool.pop(0), pool.pop(0)]  # 0 and 4
         for i, block_id in enumerate(ids):
             pool.allocate(block_id)
@@ -162,7 +183,7 @@ class TestResidueClasses:
         assert pool.pop(1) == 1  # vacant, lowest id
 
     def test_raw_units_take_any_class(self):
-        pool = BlockPool(8, residue_classes=P)
+        pool = ResidueClassBlockPool(8, residue_classes=P)
         units = pool.reserve_units(3, owner="ckpt")
         assert units == [0, 1, 2]
         assert _counts(pool) == [1, 1, 1, 2]
@@ -172,7 +193,7 @@ class TestResidueClasses:
         # from that class must not walk the others' free ids.
         from atom.model_engine import block_pool
 
-        pool = BlockPool(4096, residue_classes=P)
+        pool = ResidueClassBlockPool(4096, residue_classes=P)
         taken = [pool.pop(0) for _ in range(1024)]
         for block_id in taken:
             pool.allocate(block_id)
@@ -196,7 +217,7 @@ class TestResidueClasses:
         assert _counts(pool) == [0, 1024, 1024, 1024]
 
     def test_retire_top_keeps_the_class_of_a_moved_block(self):
-        pool = BlockPool(8, residue_classes=P)
+        pool = ResidueClassBlockPool(8, residue_classes=P)
         for position in range(8):
             pool.allocate(pool.pop(position))
         pool.free(3)  # the only free block of class 3
@@ -209,7 +230,7 @@ class TestResidueClasses:
 
 
 def _checkpoint_store(num_units=8, units_per_image=2):
-    pool = BlockPool(num_units, residue_classes=P)
+    pool = ResidueClassBlockPool(num_units, residue_classes=P)
     store = PageUnitCheckpointStore(
         pool,
         PagedStateCheckpointSpec(
@@ -305,7 +326,7 @@ def test_one_class_takes_no_class_path(monkeypatch, seq_factory):
 
     for name in ("_class_need", "_classes_have_room"):
         monkeypatch.setattr(bm, name, no_class)
-    monkeypatch.setattr(bm.kv, "_take_free_in_class", no_class)
+    assert type(bm.kv) is BlockPool  # main's pool, no class containers
     seq = seq_factory(list(range(3, 9)))
     assert bm.can_allocate(seq) >= 0
     bm.allocate(seq)
@@ -644,6 +665,43 @@ def test_staged_block_transfer_keeps_split_regions_off_the_page_plan():
     assert split_plan.destination_pages.tolist() == [1, 2, 3]
     assert [r.source_region for r in page_plan.regions] == [0]
     assert page_plan.destination_pages.tolist() == [4, 7, 11, 15]
+
+
+def test_builder_declares_the_index_split_the_pool_publishes(monkeypatch):
+    # the writer: the builder's index field carries (splits, this rank), and
+    # the pool tags the index regions it publishes with it; a whole cache none
+    with atom_without_aiter() as load:
+        aa = load("atom.model_ops.attentions.aiter_attention")
+        cp = load("atom.distributed.indexer_cp")
+        mha_kv_pool = load("atom.model_ops.attentions.mha_kv_pool")
+    monkeypatch.setattr(cp, "get_indexer_cp_rank", lambda: 3)
+
+    def index_regions(splits):
+        builder = aa.AiterAttentionMetadataBuilder.__new__(
+            aa.AiterAttentionMetadataBuilder
+        )
+        builder._index_cache_splits = splits
+        builder._index_cache_spec = lambda entry_tokens: SimpleNamespace(
+            rows=1 + P - 1, field_shape=(128 // P,)
+        )
+        fields = builder._index_cache_fields(128)
+        pool = mha_kv_pool.MhaKvPool(
+            layers=1,
+            block_size=128,
+            num_kv_heads=1,
+            head_dim=128,
+            kv_dtype=torch.uint8,
+            extra_fields=fields,
+        )
+        pool.allocate(8, "cpu")
+        pages = pool.transfer_pages(
+            "mha", "mha.x", [10], extra={"index": ([10], 128, torch.uint8)}
+        )
+        units = [p.region.unit_split for p in pages if p.unit_spec.field == "index"]
+        return [f.split for f in fields], units
+
+    assert index_regions(P) == ([(P, 3)], [(P, 3)])
+    assert index_regions(1) == ([None], [None])
 
 
 def test_pool_publishes_a_split_index_field_as_its_field_declares():

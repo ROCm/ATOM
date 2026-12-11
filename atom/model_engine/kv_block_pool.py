@@ -296,8 +296,9 @@ def make_block_pool(
 ) -> KVBlockPool:
     """The scheduler-side pool: the connector's if it provides one, else ATOM's.
 
-    ``residue_classes`` > 1 (MiniMax-M3's split index cache) needs ATOM's pool,
-    which hands out a block by its id's residue; a connector's pool cannot.
+    ``residue_classes`` > 1 (MiniMax-M3's split index cache) needs ATOM's
+    `ResidueClassBlockPool`, which hands out a block by its id's residue; a
+    connector's pool cannot.
     """
     if kv_connector is not None:
         pool = kv_connector.make_block_pool(
@@ -317,17 +318,21 @@ def make_block_pool(
                     "(ATOM_M3_INDEX_CACHE_SPLIT)"
                 )
             return pool
-    from atom.model_engine.block_pool import BlockPool
+    from atom.model_engine.block_pool import BlockPool, ResidueClassBlockPool
 
-    return BlockPool(
-        num_blocks,
-        on_evict=on_evict,
-        cache_policy=cache_policy,
-        protected_ratio=protected_ratio,
-        on_remap=on_remap,
-        reserve_null_block=reserve_null_block,
-        residue_classes=residue_classes,
-    )
+    kwargs = {
+        "on_evict": on_evict,
+        "cache_policy": cache_policy,
+        "protected_ratio": protected_ratio,
+        "on_remap": on_remap,
+        "reserve_null_block": reserve_null_block,
+    }
+    # Decided once: the default pool keeps `BlockPool`'s per-block path.
+    if residue_classes > 1:
+        return ResidueClassBlockPool(
+            num_blocks, residue_classes=residue_classes, **kwargs
+        )
+    return BlockPool(num_blocks, **kwargs)
 
 
 def make_pool_memory(config, rank: int = 0, kv_connector: Any = None) -> KVPoolMemory:
