@@ -1402,25 +1402,38 @@ class MoRIIOConnector(KVConnectorBase):
                 f"appear more than once among the {len(written)} a fabric batch "
                 "writes; its copies run concurrently, so they must not overlap"
             )
-        local_offs: list[int] = []
-        remote_offs: list[int] = []
-        sizes: list[int] = []
+        # One numpy expression per PAGE region rather than a Python iteration
+        # per (region, block): this runs on the worker thread between two
+        # forwards, once per pushed request, and the per-block loop cost ~4.6us
+        # a block (16 PAGE regions), i.e. milliseconds for a long prompt. Same
+        # order and values as the per-block loop, so the batch is identical.
+        n = min(len(local_block_ids), len(remote_block_ids))
+        local_blocks = np.asarray(local_block_ids[:n], dtype=np.int64)
+        remote_blocks = np.asarray(remote_block_ids[:n], dtype=np.int64)
+        local_parts: list[np.ndarray] = []
+        remote_parts: list[np.ndarray] = []
+        size_parts: list[np.ndarray] = []
         for local, peer, l_base, r_base in zip(
             self._page_regions, remote_regions, self._page_offsets, remote_offsets
         ):
-            pairs = (
-                [(local_slot, remote_slot)]
-                if local.kind == "slot"
-                else zip(local_block_ids, remote_block_ids)
-            )
-            for lb, rb in pairs:
-                local_offs.append(l_base + local.offset(lb))
-                remote_offs.append(r_base + peer.offset(rb))
-                sizes.append(local.unit)
+            if local.kind == "slot":
+                local_parts.append(
+                    np.array([l_base + local.offset(local_slot)], dtype=np.int64)
+                )
+                remote_parts.append(
+                    np.array([r_base + peer.offset(remote_slot)], dtype=np.int64)
+                )
+                size_parts.append(np.array([local.unit], dtype=np.int64))
+                continue
+            local_parts.append(l_base + _unit_offsets(local, local_blocks))
+            remote_parts.append(r_base + _unit_offsets(peer, remote_blocks))
+            size_parts.append(np.full(n, local.unit, dtype=np.int64))
+        if not size_parts:
+            return [], [], []
         merged = coalesce_contiguous(
-            np.asarray(local_offs, dtype=np.int64),
-            np.asarray(remote_offs, dtype=np.int64),
-            np.asarray(sizes, dtype=np.int64),
+            np.concatenate(local_parts),
+            np.concatenate(remote_parts),
+            np.concatenate(size_parts),
         )
         return tuple(a.tolist() for a in merged)
 
@@ -2916,6 +2929,20 @@ class _Region:
         """``(chunk, offset within chunk)`` of unit ``index``."""
         offset = self.offset(index)
         return offset // self.chunk_bytes, offset % self.chunk_bytes
+
+
+def _unit_offsets(region: _Region, index: np.ndarray) -> np.ndarray:
+    """`_Region.offset` of every unit in ``index`` at once, with its range check."""
+    count = region.total // region.unit
+    if index.size:
+        bad = (index < 0) | (index >= count)
+        if bad.any():
+            raise ValueError(
+                f"region {region.name}: unit {int(index[bad][0])} is out of range"
+            )
+    if region.reverse:
+        return region.total - (index + 1) * region.unit
+    return index * region.unit
 
 
 class _PostFailed:
