@@ -1324,8 +1324,10 @@ impl PDRouter {
                     return Self::adapter_error_response(error);
                 }
                 let correlation = self.adapter.correlation_id(&ctx);
-                let prefill_dp_rank = self.adapter.prefill_dp_rank(&ctx);
                 if flow == PdFlow::Push {
+                    // Only a push sends the rank: its prefill is posted together
+                    // with decode, which was already told which rank to expect.
+                    let prefill_dp_rank = self.adapter.prefill_dp_rank(&ctx);
                     self.dispatch_vllm_push_internal(
                         headers,
                         body,
@@ -1400,8 +1402,8 @@ impl PDRouter {
             Ok(req) => req,
             Err(resp) => return resp,
         };
-        // MoRI-IO WRITE with prefill DP>1: decode notifies this global rank, so
-        // vLLM's internal load balancer must place the prefill leg on it.
+        // The adapter pinned the prefill rank (`BackendAdapter::prefill_dp_rank`):
+        // decode expects that global rank, so the prefill leg must run on it.
         let prefill_post = match prefill_dp_rank {
             Some(rank) => prefill_post.header("x-data-parallel-rank", rank.to_string()),
             None => prefill_post,

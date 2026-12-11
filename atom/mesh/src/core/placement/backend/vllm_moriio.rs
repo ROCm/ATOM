@@ -12,6 +12,9 @@
 //! therefore works only for a pool on one node (`remote_dp_size_local` equal to
 //! `remote_dp_size`, or the `0` external-DP sentinel); a pool spanning nodes or
 //! per-rank external-LB servers (`remote_dp_size_local == 1`) is rejected.
+//! Prefill DP>1 has not run against vLLM's MoRIIOConnector yet, so
+//! `validate_decode_kv` refuses it for now (as config validation refuses a
+//! declared prefill DP pool); the refusal is lifted when a hardware run covers it.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -107,7 +110,7 @@ impl VllmMoriioAdapter {
             // vLLM's default: unset (0) means `remote_dp_size`, one node holds
             // the whole pool. The consumer reads it the same way.
             Some(0) => {}
-            Some(local) if local == dp_size || (dp_size == 1 && local == 1) => {}
+            Some(local) if local == dp_size => {}
             Some(local) => {
                 return Err(format!(
                     "MoRI-IO READ cannot read from a prefill DP pool that spans nodes or uses \
@@ -117,6 +120,16 @@ impl VllmMoriioAdapter {
                 ))
             }
             None => return Err("MoRI-IO READ requires remote_dp_size_local".into()),
+        }
+        if dp_size > 1 {
+            // Addressable (see the module docs), but not yet run against vLLM's
+            // MoRIIOConnector: refused until a hardware run covers it, as config
+            // validation refuses a declared prefill DP pool.
+            return Err(format!(
+                "MoRI-IO READ from a prefill DP pool (remote_dp_size={dp_size}) is not yet \
+                 validated on hardware with vLLM's MoRIIOConnector, so the router refuses it \
+                 until a run covers it"
+            ));
         }
         if let Some(pool) = &ctx.prefill {
             if tp_size != pool.tp_size as u64 || dp_size != pool.dp_size as u64 {
@@ -379,21 +392,19 @@ mod tests {
         }
     }
 
-    /// P DEP4 on one node: any rank the producer reports is accepted.
+    /// P DEP4 on one node is well formed (any reported rank), but no hardware run
+    /// covers it yet, so it is refused for now; a malformed pool still gets its
+    /// own error (`moriio_read_rejects_spanning_or_external_lb_prefill_and_bad_ranks`).
     #[test]
-    fn moriio_read_accepts_single_node_prefill_dp_pool() {
-        for rank in 0..4 {
+    fn moriio_read_refuses_single_node_prefill_dp_pool_until_validated() {
+        for (local, rank) in [(4, 0), (4, 3), (0, 3)] {
             let mut kv = metadata();
             kv["remote_dp_size"] = json!(4);
-            kv["remote_dp_size_local"] = json!(4);
+            kv["remote_dp_size_local"] = json!(local);
             kv["remote_dp_rank"] = json!(rank);
-            VllmMoriioAdapter::validate_decode_kv(&kv, &context()).unwrap();
+            let error = VllmMoriioAdapter::validate_decode_kv(&kv, &context()).unwrap_err();
+            assert!(error.contains("not yet validated on hardware"), "{error}");
         }
-        let mut kv = metadata();
-        kv["remote_dp_size"] = json!(4);
-        kv["remote_dp_size_local"] = json!(0);
-        kv["remote_dp_rank"] = json!(3);
-        VllmMoriioAdapter::validate_decode_kv(&kv, &context()).unwrap();
     }
 
     #[test]

@@ -2630,11 +2630,11 @@ async fn moriio_write_prefill_dp1_sends_no_rank_header() {
     assert_eq!(result(task).await.status(), StatusCode::OK);
 }
 
-/// READ with P DEP4 on one node: the rank P reports is relayed verbatim; a
-/// prefill pool spanning nodes is rejected before decode.
+/// READ from a prefill DP pool is refused before decode: on one node because no
+/// hardware run covers it yet, and spanning nodes because vLLM cannot read it.
 #[tokio::test]
-async fn moriio_read_relays_prefill_dp_rank_and_rejects_spanning_prefill_pool() {
-    for (local, ok) in [(4, true), (2, false)] {
+async fn moriio_read_refuses_prefill_dp_pool_before_decode() {
+    for (local, reason) in [(4, "not yet validated"), (2, "spans nodes")] {
         let mut p = IngressBackend::start(WorkerType::Prefill {
             bootstrap_port: None,
         })
@@ -2650,22 +2650,21 @@ async fn moriio_read_relays_prefill_dp_rank_and_rejects_spanning_prefill_pool() 
         reply
             .send(axum::Json(json!({"kv_transfer_params": kv})).into_response())
             .unwrap();
-        if ok {
-            let (decode, reply) = d.next_request().await;
-            assert_eq!(decode["kv_transfer_params"], kv);
-            reply
-                .send(axum::Json(json!({"choices":[]})).into_response())
-                .unwrap();
-            assert_eq!(result(task).await.status(), StatusCode::OK);
-        } else {
-            let response = result(task).await;
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-            assert_eq!(
-                response.headers()["x-mesh-error-code"],
-                "invalid_kv_transfer_params"
-            );
-            assert!(d.requests.try_recv().is_err());
-        }
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response.headers()["x-mesh-error-code"],
+            "invalid_kv_transfer_params"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains(reason),
+            "{reason}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(d.requests.try_recv().is_err());
         wait_load(&p.worker, 0).await;
         wait_load(&d.worker, 0).await;
     }

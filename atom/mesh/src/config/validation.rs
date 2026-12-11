@@ -39,17 +39,19 @@ mod moriio_tests {
         let mut missing = valid.clone();
         missing.vllm_moriio_peers.pop();
         assert!(ConfigValidator::validate_compatibility(&missing).is_err());
-        // RT3: prefill DP>1 and divisible P/D TP sizes are valid.
+        // Prefill DP>1 and different (divisible) P/D TP sizes are addressable but
+        // not yet validated on hardware: refused until a run covers them.
         for peer_change in ["prefill-dp", "tp-fan-out", "tp-fan-in"] {
-            let mut ok = valid.clone();
+            let mut pending = valid.clone();
             match peer_change {
-                "prefill-dp" => ok.vllm_moriio_peers[0].dp_size = 4,
-                "tp-fan-out" => ok.vllm_moriio_peers[1].tp_size = 8,
-                _ => ok.vllm_moriio_peers[0].tp_size = 4,
+                "prefill-dp" => pending.vllm_moriio_peers[0].dp_size = 4,
+                "tp-fan-out" => pending.vllm_moriio_peers[1].tp_size = 8,
+                _ => pending.vllm_moriio_peers[0].tp_size = 4,
             }
+            let error = ConfigValidator::validate_compatibility(&pending).unwrap_err();
             assert!(
-                ConfigValidator::validate_compatibility(&ok).is_ok(),
-                "{peer_change}"
+                error.to_string().contains("not yet validated on hardware"),
+                "{peer_change}: {error}"
             );
         }
         for peer_change in [
@@ -121,7 +123,7 @@ mod moriio_tests {
     }
 
     #[test]
-    fn moriio_write_accepts_prefill_dep4_and_decode_dep8_over_two_nodes() {
+    fn moriio_write_refuses_prefill_dep4_and_decode_dep8_over_two_nodes_until_validated() {
         let config = spanning_config(
             VllmKvConnector::MoriioWrite,
             vec![
@@ -130,8 +132,13 @@ mod moriio_tests {
                 node("http://d:8000", "n3", 1, 8, 4, 4),
             ],
         );
-        assert!(ConfigValidator::validate_compatibility(&config).is_ok());
-        // Decode node 3 with its own base port (srtctl #678 today) is rejected.
+        // Well formed, but not yet run on hardware.
+        let error = ConfigValidator::validate_compatibility(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("not yet validated on hardware"),
+            "{error}"
+        );
+        // A decode node with its own base port (one port pair per node) is rejected.
         let mut bad = config.clone();
         bad.vllm_moriio_peers[2].handshake_port = 26008;
         let error = ConfigValidator::validate_compatibility(&bad).unwrap_err();
@@ -146,7 +153,14 @@ mod moriio_tests {
     fn moriio_read_peers_are_optional_but_checked_when_given() {
         let read = |peers| spanning_config(VllmKvConnector::MoriioRead, peers);
         assert!(ConfigValidator::validate_compatibility(&read(vec![])).is_ok());
-        // P DEP4 (TP1) -> D TP8 and P TP4 -> D DEP4 are both valid READ shapes.
+        // P TP1 -> D DEP4 on one node is valid, as on #3593.
+        assert!(ConfigValidator::validate_compatibility(&read(vec![
+            node("http://p:8000", "n1", 1, 1, 1, 0),
+            node("http://d:8000", "n2", 1, 4, 4, 0),
+        ]))
+        .is_ok());
+        // P DEP4 (TP1) -> D TP8 and P TP4 -> D DEP4 are well formed but not yet
+        // validated on hardware: refused until a run covers them.
         for (p, d) in [
             (
                 node("http://p:8000", "n1", 1, 4, 4, 0),
@@ -157,7 +171,11 @@ mod moriio_tests {
                 node("http://d:8000", "n2", 1, 4, 4, 0),
             ),
         ] {
-            assert!(ConfigValidator::validate_compatibility(&read(vec![p, d])).is_ok());
+            let error = ConfigValidator::validate_compatibility(&read(vec![p, d])).unwrap_err();
+            assert!(
+                error.to_string().contains("not yet validated on hardware"),
+                "{error}"
+            );
         }
         // Partial metadata, a spanning READ prefill pool and indivisible TP fail.
         let partial = read(vec![node("http://p:8000", "n1", 1, 1, 1, 0)]);
@@ -253,6 +271,59 @@ mod moriio_tests {
             VllmKvConnector::Mooncake
         );
     }
+}
+
+/// The MoRI-IO topologies the router can address but that have not run against
+/// vLLM's MoRIIOConnector yet: a prefill DP pool, a DP pool spanning nodes, and
+/// different P/D TP sizes. Each stays refused until a hardware run covers it; the
+/// addressing for them (`config::moriio_peers`, the adapters) is in place.
+fn moriio_unvalidated_topology(
+    pools: &std::collections::HashMap<String, std::sync::Arc<moriio_peers::MoriioPeerPool>>,
+    prefill: &std::collections::HashSet<&str>,
+    decode: &std::collections::HashSet<&str>,
+) -> Option<String> {
+    const PENDING: &str = "is not yet validated on hardware with vLLM's MoRIIOConnector, so the \
+                           router refuses it until a run covers it";
+    let mut urls: Vec<&str> = prefill.iter().chain(decode).copied().collect();
+    urls.sort_unstable();
+    if let Some(pool) = urls
+        .iter()
+        .map(|url| &pools[*url])
+        .find(|pool| pool.multi_node())
+    {
+        return Some(format!(
+            "MoRI-IO with a DP pool spanning nodes ({}: {} nodes) {PENDING}",
+            pool.url,
+            pool.hosts.len()
+        ));
+    }
+    let mut prefill: Vec<&str> = prefill.iter().copied().collect();
+    prefill.sort_unstable();
+    if let Some(pool) = prefill
+        .iter()
+        .map(|url| &pools[*url])
+        .find(|pool| pool.dp_size > 1)
+    {
+        return Some(format!(
+            "MoRI-IO with a prefill DP pool ({}: DP {}) {PENDING}",
+            pool.url, pool.dp_size
+        ));
+    }
+    let mut decode: Vec<&str> = decode.iter().copied().collect();
+    decode.sort_unstable();
+    for p in prefill.iter().map(|url| &pools[*url]) {
+        if let Some(d) = decode
+            .iter()
+            .map(|url| &pools[*url])
+            .find(|d| d.tp_size != p.tp_size)
+        {
+            return Some(format!(
+                "MoRI-IO with different P/D TP sizes (prefill {} TP {}, decode {} TP {}) {PENDING}",
+                p.url, p.tp_size, d.url, d.tp_size
+            ));
+        }
+    }
+    None
 }
 
 impl ConfigValidator {
@@ -830,6 +901,9 @@ impl ConfigValidator {
                     )));
                 }
             }
+        }
+        if let Some(reason) = moriio_unvalidated_topology(&pools, &prefill, &decode) {
+            return Err(bad(reason));
         }
         Ok(())
     }

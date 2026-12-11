@@ -299,6 +299,15 @@ and distinct routable handshake/notify listeners. This mode uses static URLs;
 it does not query Mooncake bootstrap or implement ZMQ discovery. The default
 vLLM connector remains Mooncake.
 
+**Not yet validated on hardware, refused for now:** a prefill DP pool, a DP
+pool spanning nodes, and different P/D TP sizes. The router can address them
+(the rules below), but none has run against vLLM's MoRIIOConnector yet, so
+config validation refuses them at startup and READ refuses producer metadata
+with `remote_dp_size` above 1. Each refusal is lifted when a hardware run
+covers it. The addressing follows vLLM commit
+[9c1d45c](https://github.com/vllm-project/vllm/commit/9c1d45c); an older
+connector ignores `is_request_leader` and `remote_hosts`.
+
 Prefill may run a DP pool (for example DEP4) behind one API server: vLLM's
 internal load balancer picks the rank and the producer reports it
 (`remote_dp_rank`, `remote_dp_size`, `remote_dp_size_local`), which the router

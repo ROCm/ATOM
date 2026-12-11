@@ -906,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_moriio_write_per_node_peers_reach_validated_config() {
+    fn cli_moriio_write_per_node_peers_reach_validation() {
         let node = |host: &str, start: usize| {
             format!(
                 r#"{{"url":"http://d:8000","host":"{host}","handshake_port":26004,"notify_port":27004,"tp_size":1,"dp_size":8,"dp_size_local":4,"dp_start_rank":{start}}}"#
@@ -930,11 +930,17 @@ mod tests {
             &peers,
         ])
         .unwrap();
-        let config = args
+        // The three entries reach validation as one two-node decode pool, which is
+        // refused until a hardware run covers it.
+        let error = args
             .to_router_config(vec![("http://p:8000".to_string(), None)])
-            .unwrap();
-        assert_eq!(config.vllm_moriio_peers.len(), 3);
-        assert_eq!(config.vllm_moriio_peers[2].dp_start_rank, Some(4));
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("DP pool spanning nodes (http://d:8000: 2 nodes)"),
+            "{error}"
+        );
     }
 
     #[test]

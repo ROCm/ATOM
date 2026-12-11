@@ -3,7 +3,7 @@
 // Copyright (c) 2026 ATOM Project Contributors
 //! Native MoRIIO WRITE: both peers are known before concurrent P/D dispatch.
 //!
-//! Contract with vLLM's MoRIIOConnector (image 9c1d45c, `moriio_connector.py`):
+//! Contract with vLLM's MoRIIOConnector (vLLM commit 9c1d45c, `moriio_connector.py`):
 //! * Decode notifies the prefill rank named by `remote_dp_rank` at
 //!   `remote_hosts[rank / remote_dp_size_local]`, port `remote_notify_port +
 //!   (rank % remote_dp_size_local) * tp + tp_rank` (`update_state_after_alloc`).
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(kv["remote_dp_size_local"], 4);
         assert_eq!(kv["remote_handshake_port"], 26004);
 
-        // Incompatible TP sizes are refused by config validation.
+        // Compatible P/D TP sizes are relayed as each other's remote_tp_size.
         for (p_tp, d_tp) in [(1, 8), (4, 1)] {
             prefill.tp_size = p_tp;
             let mut decode = peer("http://d:8000", "d", 26004, 1);

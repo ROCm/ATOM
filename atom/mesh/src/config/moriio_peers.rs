@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 //! Static native vLLM MoRI-IO peer metadata (`--vllm-moriio-peers`).
 //!
 //! Every entry describes one node of one HTTP worker's DP pool. Entries that
 //! share a `url` are assembled into a [`MoriioPeerPool`]. The rules below are
-//! the ones vLLM's MoRIIOConnector (vLLM 0.34.0rc1.dev897, image 9c1d45c)
-//! relies on when it addresses a peer rank:
+//! the ones vLLM's MoRIIOConnector (vLLM commit
+//! [9c1d45c](https://github.com/vllm-project/vllm/commit/9c1d45c)) relies on
+//! when it addresses a peer rank:
 //!
 //! * A remote rank `r` lives on pod `r / dp_size_local` and listens on
 //!   `base_port + (r % dp_size_local) * tp_size + tp_rank`
