@@ -96,13 +96,17 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
     }
 }
 
-/// Registers one instance's `workers` once their model admits each one's profile, under
+/// Registers one instance's `workers` once the router admits each
+/// ([`AppContext::admit_worker`]) and their model admits each one's profile, under
 /// the profiles' lock: of two workers starting together, one sets it and the other is
 /// compared.
 fn register_workers(
     app_context: &AppContext,
     workers: &[Arc<dyn Worker>],
 ) -> Result<Vec<WorkerId>, String> {
+    for worker in workers {
+        app_context.admit_worker(worker.as_ref())?;
+    }
     let mut profiles = app_context.model_profiles.lock();
     for worker in workers {
         profiles.admit(app_context, worker.as_ref())?;

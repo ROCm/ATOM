@@ -72,27 +72,19 @@ pub fn decode_kv_transfer_params(ctx: &VllmPairCtx) -> Value {
     })
 }
 
-/// Which transport the vLLM prefill workers are reached by. The bootstrap
-/// `/query` is the connector's own HTTP server either way; what differs is
-/// whether a request can be placed on one DP rank of a multi-rank server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrefillTransport {
-    Http,
-    /// smg-grpc-servicer 0.5.5 ignores `GenerateRequest.data_parallel_rank`,
-    /// so decode could be told the engine of a rank the prefill did not run
-    /// on: a multi-rank (internal-LB) or DP-aware prefill is refused, and each
-    /// prefill DP rank must be its own server (external load balancing).
-    Grpc,
-}
-
 /// The bootstrap address and the `engine_id` of each DP rank of every vLLM
 /// Mooncake prefill in `prefill_workers`, from each server's bootstrap
 /// `/query`. Only the host of the worker URL is used, so `http://` and
 /// `grpc://` workers work alike.
+///
+/// `can_address_dp_rank`: whether the caller can run a request on a given DP
+/// rank of a multi-rank server (HTTP can). Without it, a prefill that is
+/// DP-aware or whose `/query` lists several ranks is refused: decode could be
+/// told the engine of a rank the prefill did not run on.
 pub async fn fetch_vllm_prefill_info(
     prefill_workers: &[Arc<dyn Worker>],
     client: &reqwest::Client,
-    transport: PrefillTransport,
+    can_address_dp_rank: bool,
 ) -> Result<VllmPrefillInfo, String> {
     if prefill_workers.is_empty() {
         return Err(
@@ -171,9 +163,9 @@ pub async fn fetch_vllm_prefill_info(
             ));
         }
 
-        if transport == PrefillTransport::Grpc && (worker.is_dp_aware() || rank_map.len() > 1) {
+        if !can_address_dp_rank && (worker.is_dp_aware() || rank_map.len() > 1) {
             return Err(format!(
-                "vLLM prefill {} serves DP ranks {:?} behind one gRPC endpoint (bootstrap {}/query), but a gRPC vLLM worker cannot be told which rank runs a request (smg-grpc-servicer 0.5.5 ignores data_parallel_rank), so decode could pull KV from the wrong engine; run one vLLM server per prefill DP rank (external load balancing) or use http:// worker URLs",
+                "vLLM prefill {} serves DP ranks {:?} behind one endpoint (bootstrap {}/query), but the router cannot tell it which rank runs a request (over gRPC, smg-grpc-servicer 0.5.5 ignores data_parallel_rank), so decode could pull KV from the wrong engine; run one vLLM server per prefill DP rank (external load balancing) or use http:// worker URLs",
                 worker_url,
                 rank_map.keys().collect::<std::collections::BTreeSet<_>>(),
                 bootstrap_addr

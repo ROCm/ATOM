@@ -25,7 +25,7 @@ use tracing::{debug, error, info, warn};
 use crate::routers::prepare::inference::InferenceMetadata;
 
 use crate::{
-    config::types::{AtomPdRankMappingPolicy, BackendType, RetryConfig, VllmKvConnector},
+    config::types::{AtomPdRankMappingPolicy, BackendType, RetryConfig},
     core::{
         backend_profile::RankCarrier,
         placement::{
@@ -35,10 +35,7 @@ use crate::{
                     EC_TRANSFER_PARAMS,
                 },
                 sglang::SglangAdapter,
-                vllm::{VllmAdapter, VllmPrefillInfo},
-                vllm_moriio::VllmMoriioAdapter,
-                vllm_moriio_write::VllmMoriioWriteAdapter,
-                BackendAdapter, PairCtx, PdFlow,
+                BackendAdapter, PairCtx, PdFlow, VllmPdAdapter,
             },
             planner::DefaultPlanner,
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
@@ -688,15 +685,15 @@ impl PDRouter {
 
         let adapter: Arc<dyn BackendAdapter> = match backend {
             BackendType::Sglang => Arc::new(SglangAdapter),
-            BackendType::Vllm => match ctx.router_config.vllm_kv_connector {
-                VllmKvConnector::Mooncake => Arc::new(VllmAdapter::new(Arc::new(
-                    Self::fetch_vllm_prefill_info(&worker_registry, &client).await?,
-                ))),
-                VllmKvConnector::MoriioRead => Arc::new(VllmMoriioAdapter),
-                VllmKvConnector::MoriioWrite => Arc::new(VllmMoriioWriteAdapter::new(
-                    ctx.router_config.vllm_moriio_peers.clone(),
-                )),
-            },
+            // HTTP sends a request to a DP rank (`X-data-parallel-rank`).
+            BackendType::Vllm => VllmPdAdapter::build(
+                &ctx.router_config,
+                &worker_registry.get_prefill_workers(),
+                &client,
+                true,
+            )
+            .await?
+            .into_dyn(),
             BackendType::Atom => {
                 let mut info = Self::fetch_atom_prefill_info(&worker_registry, &client).await?;
                 info.decode_receive =
@@ -806,18 +803,6 @@ impl PDRouter {
             prefill,
             decode,
         )
-    }
-
-    async fn fetch_vllm_prefill_info(
-        worker_registry: &WorkerRegistry,
-        client: &Client,
-    ) -> Result<VllmPrefillInfo, String> {
-        crate::core::placement::backend::vllm::fetch_vllm_prefill_info(
-            &worker_registry.get_prefill_workers(),
-            client,
-            crate::core::placement::backend::vllm::PrefillTransport::Http,
-        )
-        .await
     }
 
     async fn fetch_atom_prefill_info(

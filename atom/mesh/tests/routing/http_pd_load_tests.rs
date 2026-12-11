@@ -1,7 +1,13 @@
 //! PD load accounting and credential forwarding to prefill and decode workers.
 use super::*;
 use crate::{
-    core::{BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType},
+    config::VllmKvConnector,
+    core::{
+        placement::backend::{
+            vllm_moriio::VllmMoriioAdapter, vllm_moriio_write::VllmMoriioWriteAdapter,
+        },
+        BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType,
+    },
     policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy},
 };
 use axum::{routing::post, Router};

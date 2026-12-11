@@ -5,10 +5,12 @@ pub mod vllm_moriio;
 pub mod vllm_moriio_write;
 
 use std::any::Any;
+use std::sync::Arc;
 
 use serde_json::Value;
 
 use super::types::AdapterError;
+use crate::config::{RouterConfig, VllmKvConnector};
 use crate::core::Worker;
 
 pub type PairCtx = Box<dyn Any + Send + Sync>;
@@ -93,6 +95,50 @@ pub trait BackendAdapter: Send + Sync {
     /// Adds E's `ec_transfer_params` to the body P receives.
     fn inject_encode_output(&self, _body: &mut Value, _params: Value) -> Result<(), AdapterError> {
         Ok(())
+    }
+}
+
+/// The vLLM P/D adapter of the router's `--vllm-kv-connector`, built once
+/// when a P/D router is: the HTTP router runs any of them, the gRPC router
+/// Mooncake's (validation refuses MoRI-IO over gRPC).
+pub enum VllmPdAdapter {
+    Mooncake(Arc<vllm::VllmAdapter>),
+    MoriioRead(Arc<vllm_moriio::VllmMoriioAdapter>),
+    MoriioWrite(Arc<vllm_moriio_write::VllmMoriioWriteAdapter>),
+}
+
+impl VllmPdAdapter {
+    /// Mooncake reads each of `prefill_workers`' bootstrap `/query` here;
+    /// `can_address_dp_rank` is the router's transport's capability
+    /// ([`vllm::fetch_vllm_prefill_info`]).
+    pub async fn build(
+        config: &RouterConfig,
+        prefill_workers: &[Arc<dyn Worker>],
+        client: &reqwest::Client,
+        can_address_dp_rank: bool,
+    ) -> Result<Self, String> {
+        Ok(match config.vllm_kv_connector {
+            VllmKvConnector::Mooncake => {
+                let info =
+                    vllm::fetch_vllm_prefill_info(prefill_workers, client, can_address_dp_rank)
+                        .await?;
+                Self::Mooncake(Arc::new(vllm::VllmAdapter::new(Arc::new(info))))
+            }
+            VllmKvConnector::MoriioRead => {
+                Self::MoriioRead(Arc::new(vllm_moriio::VllmMoriioAdapter))
+            }
+            VllmKvConnector::MoriioWrite => Self::MoriioWrite(Arc::new(
+                vllm_moriio_write::VllmMoriioWriteAdapter::new(config.vllm_moriio_peers.clone()),
+            )),
+        })
+    }
+
+    pub fn into_dyn(self) -> Arc<dyn BackendAdapter> {
+        match self {
+            Self::Mooncake(adapter) => adapter,
+            Self::MoriioRead(adapter) => adapter,
+            Self::MoriioWrite(adapter) => adapter,
+        }
     }
 }
 
