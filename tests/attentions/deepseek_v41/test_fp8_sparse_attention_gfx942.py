@@ -152,6 +152,28 @@ def test_hip_matches_reference_and_triton(
 
 
 @gfx942
+@pytest.mark.parametrize("tokens", [8, 80])
+def test_bf16_entry_with_a_decode_ring_reaches_hip(kernel, launches, hip, tokens):
+    """The production entry `sparse_attn_v41_paged_2src_bf16` over a decode's
+    SWA ring (more ring rows than selected entries). 80 tokens is the width
+    where V4's policy takes one split on an 80-CU device, so the call goes
+    through the gather and falls from it to the split kernel, where HIP takes
+    it; 8 tokens go to the split kernel directly."""
+    from atom.model_ops.attentions.deepseek_v41 import fp8_attention
+
+    torch.manual_seed(17)
+    case = _case(tokens, 16, 8192)
+    query, _, prefix, _, extend, second, _, _ = case
+    assert extend[0].shape[0] > second.numel()
+    if tokens == 80 and fp8_attention._in_kernel(query, prefix, second):
+        pytest.skip("this device's CU count gives 80 tokens more than one split")
+    actual = fp8_attention.sparse_attn_v41_paged_2src_bf16(*case, DIM**-0.5)
+    assert launches == [hip._SPLIT]
+    expected = _reference(*case)
+    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
+
+
+@gfx942
 @pytest.mark.parametrize(
     "tokens, heads, num_splits",
     [
