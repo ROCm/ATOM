@@ -53,7 +53,12 @@ __all__ = ["Glm5MonoKernel"]
 
 
 def prepare_glm5_weights(W: LayerWeights, attention_weight: AttentionWeight | str) -> dict[str, torch.Tensor]:
-    """Pack one layer once for every graph bucket using it."""
+    """Pack one layer once for every graph bucket using it.
+
+    Projections the kernel does not read in place are packed from row-major
+    copies the weight mapping staged in ``W.t``; once packed, those copies are
+    popped from ``W.t``, so a prepared layer holds only the packed form (the
+    layer op overlays the packed tensors on ``W.t``)."""
 
     t = W.t
     expert_mxfp4 = t["w_ug"].dtype is torch.uint8
@@ -84,36 +89,42 @@ def prepare_glm5_weights(W: LayerWeights, attention_weight: AttentionWeight | st
         packed = attention
         packed["w_r"] = pack_bf16(t["w_r"])
         packed.update(dict(zip(("w_ug", "s_ug", "w_dn", "s_dn"), prepare_mxfp4_expert_storage(W, canonical=False))))
-        return packed
-    if in_place:
+    elif in_place:
         raise ValueError(f"{profile.attention_weight.value} attention currently requires ATOM expert storage")
-    packed = pack_layer_weights(
-        t,
-        moe_mode,
-        profile,
-        mxfp4_weight_layout=Mxfp4WeightLayout.NATIVE,
-        mxfp4_scale_layout=Mxfp4ScaleLayout.NATIVE,
-        router_weight_layout=RouterWeightLayout.NATIVE,
-        attention_only=expert_mxfp4,
-    )
-    if expert_mxfp4:
-        packed["w_r"] = pack_bf16(t["w_r"])
-        for weight, scale in (("w_ug", "s_ug"), ("w_dn", "s_dn")):
-            q, scales = t[weight], t[scale]
-            if weight == "w_ug":
-                # Preserve the native-storage optimization: eight gate/up row
-                # pairs form one contiguous MFMA tile at either TP geometry.
-                def pair_rows(value):
-                    experts, rows, cols = value.shape
-                    return (
-                        value.reshape(experts, 2, W.config.inter // 8, 8, cols)
-                        .permute(0, 2, 1, 3, 4)
-                        .reshape(experts, rows, cols)
-                    )
+    else:
+        packed = pack_layer_weights(
+            t,
+            moe_mode,
+            profile,
+            mxfp4_weight_layout=Mxfp4WeightLayout.NATIVE,
+            mxfp4_scale_layout=Mxfp4ScaleLayout.NATIVE,
+            router_weight_layout=RouterWeightLayout.NATIVE,
+            attention_only=expert_mxfp4,
+        )
+        if expert_mxfp4:
+            packed["w_r"] = pack_bf16(t["w_r"])
+            for weight, scale in (("w_ug", "s_ug"), ("w_dn", "s_dn")):
+                q, scales = t[weight], t[scale]
+                if weight == "w_ug":
+                    # Preserve the native-storage optimization: eight gate/up row
+                    # pairs form one contiguous MFMA tile at either TP geometry.
+                    def pair_rows(value):
+                        experts, rows, cols = value.shape
+                        return (
+                            value.reshape(experts, 2, W.config.inter // 8, 8, cols)
+                            .permute(0, 2, 1, 3, 4)
+                            .reshape(experts, rows, cols)
+                        )
 
-                q, scales = pair_rows(q), pair_rows(scales)
-            packed[weight] = pack_mxfp4(q)
-            packed[scale] = pack_mxfp4_scale_tiles(scales)
+                    q, scales = pair_rows(q), pair_rows(scales)
+                packed[weight] = pack_mxfp4(q)
+                packed[scale] = pack_mxfp4_scale_tiles(scales)
+    if not in_place:
+        # The row-major projections staged for packing. W_UK / W_UV stay: they
+        # are production's own tensors (views, nothing to free), and the build
+        # reads their shapes.
+        for name in ("w_qkv_a", "w_q_b", "w_o"):
+            t.pop(name)
     return packed
 
 
