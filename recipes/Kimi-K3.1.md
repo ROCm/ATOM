@@ -168,12 +168,16 @@ python -m atom.entrypoints.openai_server \
   | C16 | 8 | 5 | 32 | - | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
   | C24 | 10 | 5 | 24 | - | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
   | C32 | 20 | 5 | 32 | 24 | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
-  | C48 | 42 | 5 | 24 | 16 | |
+  | C48 | 42 | 5 | 24 | - | |
   | C64 | 64 | 3 | 24 | 16 | `--gpu-memory-utilization 0.93` |
 
   Draft length: per-token step time puts K7 first at batch 1 and K5 first
   from batch 7, so C1 and C4 run K7 and C8 to C48 K5; C64 runs K3 at 64
   sequences. C56 at K3 was measured and rejected (below the C48 to C64 line).
+
+  C48 leaves the busy interval off: in the ROCm/ATOM#4335 A/B on `main` it
+  cost 13% P90 interactivity for a 36% lower TTFT P90, while shortest-first and
+  the reserve alone gave 2-3% more throughput at flat interactivity.
 
   `AITER_REUSE_IDENTICAL_COMM_GROUPS=1` lets the DCP and EP groups reuse the TP
   group's communicators (about 8.6 GiB a rank left for KV); C48 and C64 were
