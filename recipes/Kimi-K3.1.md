@@ -74,9 +74,10 @@ python -m atom.entrypoints.openai_server \
 - `OMP_NUM_THREADS=4`: without it every TP worker runs torch's default
   OpenMP team, one thread per physical core of the host (118 on MI355X).
   ATen's parallel CPU copy behind `pin_memory()`, which `upload_numpy` takes
-  past its 512 KB limit, then cost 31-41 ms a call with 8 ranks at once (NUMA
-  bind on or off), 1.6-7 ms at 29 threads a rank, and 0.05-0.6 ms at 4
-  (0.5-16 MB). The DeepSeek-V4.1 recipes set the same.
+  past its 512 KB limit, then cost 31-40 ms a call with 8 ranks at once (NUMA
+  bind on or off), 1.9-6.2 ms at 29 threads a rank, and 0.07-0.6 ms at 4
+  (1-16 MB, copy to the GPU included). The DeepSeek-V4.1 recipes set the
+  same.
 - Mono decode is on by default (`ATOM_MONO_ENABLE=1`; set it to 0 to run
   the original decode path). It serves decode steps of up to 64 rows, a plain
   decode or a speculative verify (16-row token groups past 16): the 69 KDA
