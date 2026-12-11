@@ -312,10 +312,12 @@ A send that will never complete is reported too. A Mooncake producer rank
 reports a legacy (non-chunked) TP-TP transfer in `finished_sending` once every
 consumer was served, and also once none will be: after a write of it failed
 (decode aborts that request), or when no consumer asked for it within
-`unpulled_source_timeout_s` (300 s by default, in the producer's
-`kv_transfer_config`; 0 waits for ever). Never while a write request for it is
-queued or running, and a write request that still comes afterwards is refused
-before it reads a page (`MooncakeConnector._retire_unpulled_sources`). Without
+`unpulled_source_timeout_s` (300 s by default; 0 waits for ever; a key of the
+Mooncake producer's own entry in `connectors`, as each sub-connector is built
+from its entry alone and a key next to `connectors` is not read). Never while
+a write request for it is queued or running, and a write request that still
+comes afterwards is refused before it reads a page
+(`MooncakeConnector._retire_unpulled_sources`). Without
 it a request whose decode leg was cancelled before decode asked kept its pages
 and state slot for good. The chunked path ends the same way through
 `pd_source_safe` (`ChunkedPrefill.source_safe`).

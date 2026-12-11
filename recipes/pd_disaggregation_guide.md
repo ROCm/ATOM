@@ -29,11 +29,25 @@ cancelled it), nothing reads them, and enough such requests leave a prefill rank
 no state slot to admit with. The producer therefore gives a source back when no
 consumer has asked for it for `unpulled_source_timeout_s` seconds (default
 `300`; `0` waits for ever), and at once when a write of it failed. Set it in the
-producer's Mooncake `--kv-transfer-config`:
+producer's Mooncake config: the top level of `--kv-transfer-config` when
+`kv_connector` is `mooncake`,
 
 ```json
-"unpulled_source_timeout_s": 60
+{"kv_connector": "mooncake", "kv_role": "kv_producer", "unpulled_source_timeout_s": 60}
 ```
+
+and the Mooncake entry of `connectors` under `multi`. The Mooncake connector
+reads its own entry only, so the key next to `connectors` is not read and the
+default stays in force:
+
+```json
+{"kv_connector": "multi", "connectors": [
+  {"kv_connector": "mooncake", "kv_role": "kv_producer", "unpulled_source_timeout_s": 60},
+  {"kv_connector": "mooncake_store"}
+]}
+```
+
+The other keys of each entry are left out here.
 
 A decode that asks after that is refused and fails its request, so keep it
 above the longest time a request may wait on the decode side before its KV is
