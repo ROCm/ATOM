@@ -360,8 +360,8 @@ def sparse_keys_per_task(samples: int, heads: int = WAVES) -> int:
 
     One head group a wave (TP8) narrows to 32-key tiles above 4 samples,
     except at exactly 8 samples, the two requests of a k3 verify step: there
-    64-key tiles split the selection into half as many tasks, which measured
-    faster than 32-key tiles on MI355X. 5-7 and 9-12 samples were not
+    64-key tiles split the selection into half as many tasks, measured as
+    part of the C2 runs (block-FP8, TP8). 5-7 and 9-12 samples were not
     measured at 64 keys and keep 32.
     """
 

@@ -80,9 +80,9 @@ def _refresh_quantizes_q(layer) -> bool:
     that is on block-FP8 (128x128) attention, where the refresh reproduces the
     layer's own forward. Everywhere else the refresh hands the indexer BF16 q
     with no scale. On FP8 PTPC attention that differs from the forward, which
-    hands the indexer per-token FP8 q and its scale; main's refresh does the
-    same today, and an attention-owned helper the refresh and the forward
-    share is left to a follow-up. Read once, when the layer's
+    hands the indexer per-token FP8 q and its scale; the BF16 refresh did the
+    same before this change, and an attention-owned helper the refresh and
+    the forward share is left to a follow-up. Read once, when the layer's
     ``_GlmLayerOp`` is built, from the decisions the model made at init rather
     than derived again:
 
