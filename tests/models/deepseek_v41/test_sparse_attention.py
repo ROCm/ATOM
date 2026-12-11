@@ -190,7 +190,8 @@ def test_csa_split_table_is_gfx942_80cu_with_16_heads(monkeypatch):
     # (splits, warps of the split kernel).
     widths = {
         1: (20, 4),
-        6: (16, 4),
+        5: (20, 4),
+        6: (20, 4),
         12: (10, 4),
         24: (6, 4),
         48: (3, 4),
