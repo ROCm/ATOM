@@ -2295,6 +2295,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         scheduled_tokens_gpu: torch.Tensor | None = None,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        shared_experts=None,
     ) -> torch.Tensor:
         # ATOM_USE_TRITON_MOE_DECODE splits the two kernels by phase: the weights
         # sit in the FlyDSL layout, so prefill falls through to the FlyDSL tail
@@ -2639,6 +2640,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             if shared_add is None
             else {"shared_add": shared_add, "shared_ready": shared_ready}
         )
+        if shared_experts is not None:
+            shared_kwargs["shared_experts"] = shared_experts
         return self.fused_experts(
             hidden_states=x,
             w1=layer.w13_weight,
@@ -6058,6 +6061,15 @@ class FusedMoE(torch.nn.Module):
 
         return isinstance(self.quant_method.fused_experts, MoriV2ModularKernel)
 
+    def combine_accepts_local_shared(self, rows: int) -> bool:
+        if self.gathers_dp_rows or not self.combine_accepts_shared(rows):
+            return False
+        method = self.quant_method
+        return (
+            not (method.use_triton or method.use_triton_ep)
+            and method.fused_experts.accepts_local_shared()
+        )
+
     def forward_maybe_comm_fused(
         self,
         hidden_states: torch.Tensor,
@@ -6067,6 +6079,7 @@ class FusedMoE(torch.nn.Module):
         before_shared_add: Callable[[], None] | None = None,
         stage2_stream: torch.cuda.Stream | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        shared_experts=None,
     ) -> tuple[torch.Tensor, bool]:
         """Return ``(output, complete)`` after fused or ordinary dispatch.
 
@@ -6075,7 +6088,8 @@ class FusedMoE(torch.nn.Module):
         produced ``shared_partial``; `combine_accepts_shared` must hold) has
         the routed combine add ``shared_partial``: the output then contains the
         shared expert, but not the TP reduction. Without it the caller adds
-        ``shared_partial`` itself.
+        ``shared_partial`` itself. A prepared ``shared_experts`` uses the same
+        combine, with the shared computation owned by MegaMoE.
         """
         backend = self._comm_fused_moe
         if backend is not None and backend.supports(hidden_states.shape[0]):
@@ -6090,6 +6104,15 @@ class FusedMoE(torch.nn.Module):
                     stage2_stream=stage2_stream,
                 ),
                 True,
+            )
+        if shared_experts is not None:
+            return (
+                self.forward_impl(
+                    hidden_states,
+                    self._routing_logits(hidden_states, router_logits),
+                    shared_experts=shared_experts,
+                ),
+                False,
             )
         if shared_ready is None:
             return self(hidden_states, router_logits), False
@@ -6142,6 +6165,7 @@ class FusedMoE(torch.nn.Module):
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
         placed: bool = False,
+        shared_experts=None,
     ) -> torch.Tensor:
         """The experts on the routed rows (`x_scale`: they are in the method's
         `routed_rows_wire` already), still on logical experts: placed on the
@@ -6193,6 +6217,8 @@ class FusedMoE(torch.nn.Module):
             if shared_add is None
             else {"shared_add": shared_add, "shared_ready": shared_ready}
         )
+        if shared_experts is not None:
+            shared_kwargs["shared_experts"] = shared_experts
         output = self.quant_method.apply(
             layer=self,
             x=hidden_states,
@@ -6227,6 +6253,7 @@ class FusedMoE(torch.nn.Module):
         router_logits: torch.Tensor,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        shared_experts=None,
     ):
         # There are three mode
         # 1. Pure DP mode: only DP is used
@@ -6287,6 +6314,7 @@ class FusedMoE(torch.nn.Module):
             shared_add=shared_add,
             shared_ready=shared_ready,
             placed=placed,
+            shared_experts=shared_experts,
         )
 
         # Use reduce_scatter when DP > 1 but not using mori all2all kernels
@@ -6320,6 +6348,7 @@ class FusedMoE(torch.nn.Module):
         router_logits: torch.Tensor,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        shared_experts=None,
     ):
         """`shared_add` / `shared_ready`: see `forward_maybe_comm_fused`."""
         assert self.quant_method is not None
@@ -6336,6 +6365,7 @@ class FusedMoE(torch.nn.Module):
                 router_logits,
                 shared_add=shared_add,
                 shared_ready=shared_ready,
+                shared_experts=shared_experts,
             )
 
         # Simulated DP with no peers to gather from: the absent ranks' token
@@ -6364,6 +6394,7 @@ class FusedMoE(torch.nn.Module):
             shared_add=shared_add,
             shared_ready=shared_ready,
             placed=placed,
+            shared_experts=shared_experts,
         )
 
         if dp_repeat > 1:

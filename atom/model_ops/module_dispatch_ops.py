@@ -93,18 +93,24 @@ def _dual_stream_is_active(self, num_tokens: int) -> bool:
 def maybe_dual_stream_forward(
     hidden_states: torch.Tensor,
     layer_name: str,
+    x_fp8: torch.Tensor | None = None,
+    x_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     self = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]
     if _dual_stream_is_active(self, hidden_states.shape[0]):
         return self.dual_stream_moe_forward(hidden_states)
+    if x_fp8 is not None:
+        return self.single_stream_moe_forward(hidden_states, x_fp8, x_scale)
     return self.single_stream_moe_forward(hidden_states)
 
 
 def _maybe_dual_stream_forward_fake(
     hidden_states: torch.Tensor,
     layer_name: str,
+    x_fp8: torch.Tensor | None = None,
+    x_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.empty_like(hidden_states)
 
