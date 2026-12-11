@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 from types import SimpleNamespace
 
 import pytest
 import torch
-from import_guard import skip_if_dependency_missing
+from aiter_stub import atom_without_aiter
 
-try:
-    # aiter/triton absent under bare non-GPU pytest
-    import atom.model_ops.moe as moe_mod
-except ImportError as exc:
-    skip_if_dependency_missing(exc, "requires full atom import env")
+
+@pytest.fixture(scope="module")
+def moe_mod():
+    with atom_without_aiter() as load:
+        yield load("atom.model_ops.moe")
 
 
 def _layer(scoring_func, num_fused_shared_experts):
@@ -41,7 +43,7 @@ def _layer(scoring_func, num_fused_shared_experts):
     ],
 )
 def test_dispatch_fused_shared_expert_folds_the_routed_scale(
-    monkeypatch, scoring_func, fused, scale
+    monkeypatch, moe_mod, scoring_func, fused, scale
 ):
     """An all2all layout appends the shared column after routing: routing gets
     no shared column but still folds the routed scale (ROCm/aiter#8734)."""
