@@ -36,9 +36,10 @@ from atom.model_loader.weight_cache.values import (
 _MAX_MESSAGE = 1 << 30
 # The messages' version, in every request: a server and a daemon of different
 # versions do not use each other.
-PROTOCOL = 2
+PROTOCOL = 3
 # A server answers `stop` once nothing of it runs on the weights: a forward
-# step at most, and what its engines take to hear of it.
+# step at most, and what its engines take to hear of it. A launch that stops
+# its servers itself (`_Server.stopped_by_launch`) says so within it too.
 _NOTICE_TIMEOUT_S = 600
 # Sockets, locks and daemon logs. One place whatever shell a server or
 # `shutdown` runs in, and one that outlives a login: not $XDG_RUNTIME_DIR, which some
@@ -510,9 +511,16 @@ class _Server:
         # only these storages by GPU, said) -> why not, (said) -> why not.
         self.model = None
         self.load = self.restore = None
+        # And whether it is one node's of a launch across nodes, which stops
+        # its servers itself (`_stops_itself`): one has them at a time.
+        self.across = False
         # Why layers a launch left half-moved were not loaded again (_settle).
         self._torn: list[str] = []
         self._changing = threading.Lock()  # one stop, load or restore at a time
+        # While it does a load for a launch that stops its servers itself (one
+        # across nodes: `session._load_across`): (the launch, the connection
+        # the load was asked on). This daemon tells that launch nothing then.
+        self._stops_itself = None
         self.stopping = False
         self.held_by = None  # whoever is about to stop this daemon (_hold)
         self.holds = 0  # its connections
@@ -751,21 +759,31 @@ class _Server:
         return None
 
     def _taken(self, launch) -> str | None:
-        """(Locked.) Why ``launch`` gets none of weights its launches move:
-        another one has them."""
-        if self.moves and any(n for x, n in self.users.items() if x != launch):
+        """(Locked.) Why ``launch`` gets none of weights one launch has at a
+        time: another one has them."""
+        if not any(n for x, n in self.users.items() if x != launch):
+            return None
+        if self.moves:
             return (
                 "a launch that moves the daemon's weights (EPLB) has them, and "
                 "shares them with none"
+            )
+        if self.across:
+            return (
+                "a launch across nodes has the daemon's weights, and shares "
+                "them with none"
             )
         return None
 
     def _leaving(self, launch) -> bool:
         """(Locked.) Every other launch that has the weights is going: its
-        main process attached and has gone, its ranks follow."""
+        main process attached and has gone, its ranks follow. On a daemon
+        across nodes a launch's main process need not attach (another node's
+        that started this daemon): one without a main process here may be."""
         here = {x["launch"] for x in self.launches.values()}
         others = [x for x, n in self.users.items() if n and x != launch]
-        return all(x in self._mains and x not in here for x in others)
+        gone = self._mains | set(others) if self.across else self._mains
+        return all(x in gone and x not in here for x in others)
 
     def _note_moves(self, gpu: str, said: dict) -> None:
         """A server rank says it is moving the experts of layers it maps
@@ -904,6 +922,8 @@ class _Server:
                 elif req["cmd"] == "stop":
                     why = self.stop()
                 else:
+                    if "stops_itself" in req:  # the launch that does
+                        self._stops_itself = (req["stops_itself"], conn)
                     why = self.load(req["model"], None, said)
             except Exception as e:  # noqa: BLE001 - told to whoever asked
                 why = [f"{req['cmd']} failed: {e!r}"]
@@ -915,9 +935,27 @@ class _Server:
                 "failed": bool(why) and (began or now != before),
             }
         finally:
+            self._stops_itself = None
             self._changing.release()
         # Answered once another may begin: whoever asked may ask again at once.
         _send(conn, {"why": why, **state, **said})
+
+    def stopped_by_launch(self) -> list[str]:
+        """Before a load writes: for one whose launch stops its servers
+        itself (`_stops_itself`), say ready and wait until the launch says
+        they are stopped. Returns why the load does not go on ([]: it does,
+        or is no such load)."""
+        if self._stops_itself is None:
+            return []
+        conn = self._stops_itself[1]
+        try:
+            _send(conn, {"ready": True})
+            conn.settimeout(_NOTICE_TIMEOUT_S)
+            go = _recv(conn, limit=1 << 20).get("go")
+            conn.settimeout(None)
+        except Exception:  # noqa: BLE001 - gone, or nothing said in time
+            go = False
+        return [] if go else ["its launch did not say that its servers are stopped"]
 
     def undo(self) -> tuple[list[str], list[str]]:
         """Have the servers hold their engines, ending no request, and undo
@@ -939,12 +977,16 @@ class _Server:
         as told. A launch whose main process goes while it is told, its ranks
         not yet, refuses a `stop` only: a load that is done must not fail for
         it at the `use`, and what a restore writes after an `undo` is told by
-        a stop. ``kv_connector``: only to those with one, or to those without."""
+        a stop. ``kv_connector``: only to those with one, or to those without.
+        Not to a launch that stops its servers itself (`_stops_itself`)."""
+        itself = self._stops_itself and self._stops_itself[0]
         with self._lock:
             launches = [
                 (c, x)
                 for c, x in self.launches.items()
-                if x["serves"] and kv_connector in (None, x["kv_connector"])
+                if x["serves"]
+                and kv_connector in (None, x["kv_connector"])
+                and x["launch"] != itself
             ]
         why = []
         for conn, launch in launches:
@@ -978,10 +1020,14 @@ class _Server:
 
     def cannot_stop(self, rewrite: bool = False) -> list[str]:
         """Why the servers that have the weights could not stop using them
-        ([]: they could); ``rewrite``: nor go on once they hold other values."""
+        ([]: they could); ``rewrite``: nor go on once they hold other values.
+        A launch that stops its servers itself (`_stops_itself`) need not
+        hear this daemon."""
         with self._lock:
             launches = list(self.launches.values())
             heard = {x["launch"] for x in launches if x["serves"]}
+            if self._stops_itself:
+                heard.add(self._stops_itself[0])
             deaf = [x for x, n in self.users.items() if n and x not in heard]
         why = [
             f"the server of {x['peer']}: {x['rewrite']}"

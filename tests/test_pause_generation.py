@@ -426,7 +426,8 @@ def test_a_dp_engine_syncs_its_state_while_its_runners_work_with_other_engines()
 @pytest.fixture
 def launch(monkeypatch):
     """`LLMEngine` built with its engines and its weight cache session stood
-    in: (order of what it did, what its session was told)."""
+    in: (order of what it did, what its session was told); ``coordinator``:
+    whether its node is its launch's."""
     session = llm_engine.weight_session
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=1),
@@ -434,10 +435,13 @@ def launch(monkeypatch):
         enable_rapidserve=False,
     )
     order, served = [], []
+    state = SimpleNamespace(order=order, served=served, session=session)
+    state.coordinator = True
 
     class Core:
         def __init__(self, config):
             order.append("engines")
+            self.is_coordinator = state.coordinator
 
         def broadcast_utility_command_sync(self, cmd, **kw):
             pytest.fail("the session is stood in: it tells the engines nothing")
@@ -455,7 +459,7 @@ def launch(monkeypatch):
     serve = lambda *told: served.append(told) or True  # the session stays its own
     monkeypatch.setattr(session, "serve_notices", serve)
     monkeypatch.setattr(session, "close_session", lambda: order.append("closed"))
-    return SimpleNamespace(order=order, served=served, session=session)
+    return state
 
 
 @pytest.mark.parametrize("preload", ["1", "0", "daemon"])
@@ -486,6 +490,22 @@ def test_an_engine_finds_its_daemon_first_and_hears_it_once_it_serves(
     assert launch.served == [(engine.core_mgr.broadcast_utility_command_sync,)]
     # Closed, it is none of its daemon's servers any more.
     engine.close()
+    assert launch.order[-2:] == ["closed", "engines closed"]
+
+
+def test_only_the_coordinator_of_a_launch_across_nodes_hears_its_daemon(
+    monkeypatch, launch
+):
+    # Another node's engines hear the coordinator's main process; its own
+    # gets here once they have gone, and tells them nothing.
+    monkeypatch.setenv("ATOM_PRELOAD", "1")
+    monkeypatch.setattr(launch.session, "open_session", lambda *a: True)
+    launch.coordinator = False
+
+    engine = llm_engine.LLMEngine("m")
+
+    assert launch.order == ["engines"] and not launch.served
+    engine.close()  # the session is still its own to close
     assert launch.order[-2:] == ["closed", "engines closed"]
 
 

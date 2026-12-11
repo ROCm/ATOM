@@ -709,6 +709,14 @@ finish the current forward. Shutdown is observed on a sync round and still
 drains unfinished work before exit. Validate command latency and multi-node
 correctness before selecting N.
 
+### Weight cache
+
+Set `ATOM_PRELOAD` alike on every node: each node's launch keeps the weights
+of its own ranks in a daemon on that node
+([weight cache](weight_cache.md#data-parallelism-across-nodes)). One startup
+collective, run with the cache or without, checks that every node's launch
+uses a daemon or none does; every rank raises on a mismatch.
+
 ### Ports
 
 Engine sockets are derived from the DP master port; both ends compute them

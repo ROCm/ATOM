@@ -24,7 +24,16 @@ Checked on (MI355X, compile and graphs on):
   (`mooncake` over TCP, `ATOM_MONO_ENABLE=0`): a restart of each; idle,
   `stop`, `restore`, and `load` of another checkpoint and back on each, each
   rank's weights then equal to a disk load's; under traffic, a `stop` and a
-  `load` refused on either, with no request ended.
+  `load` refused on either, with no request ended;
+- DeepSeek-V4-Flash, DP attention + EP on 16 DP ranks across two nodes
+  (`--all2all-backend rccl`, `ATOM_MONO_ENABLE=0`): a first start and a
+  restart map every rank from its node's daemon, each rank's weights equal
+  to a disk load's; `load` of another checkpoint and back, written by both
+  nodes' daemons; `stop`, then a `load`; a `load` of a directory one node
+  lacks (refused); a node's daemon killed while the servers were stopped;
+  `ATOM_PRELOAD` on one node only (the launch fails, saying so). No request
+  was part of these runs: on the machines used that launch answers only its
+  first request, with the cache or without.
 
 Not run on this version: the acceptance rate of a drafter mapped from the
 daemon; a `restore` that has to write (the daemon's own rewrite after a
@@ -37,7 +46,8 @@ Not refused, and not run with the cache: prefill or decode context
 parallelism, mixed prefill-decode scheduling, several API server processes
 (`--api-server-count`), the gRPC port, data parallelism without expert
 parallelism, online-quantized checkpoints, and mono kernels serving with
-EPLB.
+EPLB. Of a launch across nodes, one layout was run (above); not run: tensor
+parallelism inside a DP rank, a drafter, and more than two nodes.
 
 ## Switching it on
 
@@ -74,7 +84,8 @@ A launch goes without the cache, with a warning, and loads from disk:
 
 - with `--fake-eplb`, pipeline parallelism, sequence parallelism
   (`--sequence-parallel-size` above 1), streaming online quantization
-  (`ATOM_ONLINE_QUANT_STREAMING=1`), multi-node DP or TP, or a custom runner
+  (`ATOM_ONLINE_QUANT_STREAMING=1`), tensor parallelism across nodes, EPLB
+  or a KV connector with data parallelism across nodes, or a custom runner
   (`ATOM_PRELOAD=daemon` fails instead; a daemon already on those GPUs stays
   until it is stopped by hand);
 - when the server is its container's PID 1, whose exit stops the container and
@@ -161,7 +172,8 @@ Answers of the three POSTs:
 | 500 | as 400 | Failed after it began. `stopped` / `server_not_resumed` say which servers serve nothing until another `load` (but for a daemon that went meanwhile: see below). |
 
 A 400 has only `success` and `message` when no daemon holds the server's
-weights, and for a `load` without `model_path`.
+weights, for a `load` without `model_path`, and for a launch across nodes
+for a `restore`, and for a `load` once its servers serve nothing more.
 
 Three cases to know:
 
@@ -317,6 +329,48 @@ A request that reaches a stopped P/D server waits, as on any server (see
 KV of a request until its decode server has read it, and refuses a `stop` or
 a `load` until then.
 
+## Data parallelism across nodes
+
+A launch whose DP ranks are on several nodes
+([distributed guide](distributed_guide.md), multi-node data parallelism and
+wide expert parallelism) has a daemon on each node, for the ranks that node
+runs. Each node's launch finds, starts or replaces its own, as a launch on
+one node does, and a restart maps each node's weights from its daemon.
+
+- Set `ATOM_PRELOAD` alike on every node. Every node's launch uses a daemon
+  or none does: a launch where only some do fails as its ranks load, and says
+  so (the main process of a node that goes without says why). For that, the
+  ranks of every launch across nodes, with the cache or without, agree once
+  on their process group before they load.
+- A daemon's ranks build their shards in the parallel groups of their own
+  node, told each rank's place in the launch's groups (see
+  [Known limits](#known-limits)). A server takes a daemon's weights only if
+  that daemon's rank was at the place the server's own rank is at.
+- A daemon of such a launch serves that launch alone, as with [EPLB](#eplb):
+  another launch on its GPUs fails, saying so; one that comes while the
+  launch before is still going waits for it. A node's daemon cannot always
+  tell the two apart, so the one that fails may wait up to a minute first.
+- The routes are those of the launch's API server, on its coordinator (the
+  node of DP rank 0). A `load` has every node's daemon write the checkpoint:
+  each gets ready with the servers serving on; once all are ready the
+  servers stop, on every node; every daemon writes; and the servers go on
+  once all have. `model_path` names a directory on every node.
+- If a node cannot get ready, the `load` is refused and every server serves
+  on (answered once every node's daemon has let go of it; a daemon waits up
+  to 10 minutes for the other nodes to get ready). If a node's write fails,
+  the servers stay stopped (status 500) until a `load` has that node write:
+  of either checkpoint, as after any failed write. Nothing else puts them to
+  use meanwhile.
+- A node's daemon that has gone is found by the next `load`. If the servers
+  are stopped then, they serve nothing more (`/health` answers 503): restart
+  the launch.
+- `stop` stops the servers on every node. A `restore` is refused: it would
+  reach the coordinator's daemon alone. A `load` of the checkpoint held puts
+  stopped servers to use again.
+- With EPLB, or with a KV connector, such a launch goes without the cache.
+- `status` says what the coordinator's daemon holds, and whether the
+  launch's servers are stopped.
+
 ## Requests
 
 - A server ends the requests it has when the weights stop: for a `stop`, for
@@ -401,6 +455,8 @@ come by itself:
   decode server hold the same weights;
 - the cache under pipeline parallelism and with streaming online
   quantization;
+- for a launch across nodes: `restore`, EPLB, a KV connector, and tensor
+  parallelism across nodes;
 - other ways to treat the requests a server has at a `load` than ending
   them;
 - one writer of served weights: an RL runner (`atom/rollout`) writes the
@@ -453,6 +509,15 @@ come by itself:
 - **One container.** A daemon and the servers that use it run in one
   container: its sockets are in that container's `/tmp`, and it is stopped by
   process id.
+- **Groups that span nodes.** The daemon of a launch across nodes has the
+  ranks of its own node only. Building and loading a model there may read
+  each rank's place in a parallel group that spans the nodes (world, DP, EP)
+  and the group's size. A model that uses such a group's process group (for
+  its size, or a collective) fails in the daemon, and its launch loads from
+  disk at every start: run it without `ATOM_PRELOAD`. GLM-4 MoE, GLM-5-Next
+  and Qwen3-Next read the EP group's process group when they are built.
+  Nothing else is checked: a group's list of ranks and torch's default
+  process group are the node's own in the daemon.
 - **Two launches seconds apart.** A daemon is seen once it holds its GPUs. A
   second launch on the same GPUs that starts before that starts a daemon of
   its own, and one of the two launches then gets no daemon's weights (it

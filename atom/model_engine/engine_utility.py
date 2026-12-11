@@ -26,6 +26,7 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
 )
 from atom.model_engine.sequence import BlockTable, SequenceStatus
+from atom.model_loader.weight_cache.relay import node_load
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -51,6 +52,9 @@ RESUME_GENERATION_CMD = "resume_generation"
 # runners map its weights (weight_cache.session.serve_notices).
 WEIGHTS_STOPPED_CMD = "weights_stopped"
 WEIGHTS_IN_USE_CMD = "weights_in_use"
+# A launch across nodes: its `load`, for the daemon of this engine's node
+# (weight_cache.session._load_across, relay.node_load).
+WEIGHTS_NODE_CMD = "weights_node"
 # Commands refused while a drain is active (`scheduler.admission_closed` /
 # `CoreManager._drain_lock`). `pause_generation(mode="drain")` is exempted so
 # `CoreManager.drained()` can poll until every engine finishes.
@@ -240,6 +244,7 @@ class EngineUtilityHandler:
         RESUME_GENERATION_CMD: "_handle_resume_generation",
         WEIGHTS_STOPPED_CMD: "_handle_weights_stopped",
         WEIGHTS_IN_USE_CMD: "_handle_weights_in_use",
+        WEIGHTS_NODE_CMD: "_handle_weights_node",
     }
 
     def __init__(
@@ -1214,6 +1219,22 @@ class EngineUtilityHandler:
             )
         if "error" not in reply:
             self.engine.resume_generation()
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_weights_node(self, args: dict) -> dict:
+        """A `load` of a launch across nodes, as its coordinator asks it of
+        every engine: the first engine of each other node has that node's
+        daemon take its part (`relay.node_load`), and answers at once, while
+        it serves. The answer's ``result``: what that daemon has said so far;
+        None from an engine that asks none."""
+        said = node_load(
+            self.engine.scheduler.config,
+            args["do"],
+            args.get("model"),
+            bool(args.get("ok")),
+        )
+        reply = {"cmd": WEIGHTS_NODE_CMD, "result": said}
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 

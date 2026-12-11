@@ -54,15 +54,20 @@ def raise_default_group_timeout(seconds: int) -> None:
         distributed_c10d.default_pg_nccl_timeout = max(nccl, floor)
 
 
-def raise_timeout_if_dp_spans_nodes(parallel_config) -> None:
-    """Apply ATOM_MULTINODE_PG_TIMEOUT_S when the DP group has ranks on other nodes.
+def dp_spans_nodes(parallel_config) -> bool:
+    """Whether the DP group has ranks on other nodes.
 
     Read from the topology, the group's ranks against the ranks this node runs,
     so every rank of a group agrees. ParallelConfig.is_multinode_dp also reads
     data_parallel_rank, which in a worker is its own global rank, so it would
     match ranks 1.. of a single-node group.
     """
-    if parallel_config.data_parallel_size_local < parallel_config.data_parallel_size:
+    return parallel_config.data_parallel_size_local < parallel_config.data_parallel_size
+
+
+def raise_timeout_if_dp_spans_nodes(parallel_config) -> None:
+    """Apply ATOM_MULTINODE_PG_TIMEOUT_S when the DP group has ranks on other nodes."""
+    if dp_spans_nodes(parallel_config):
         raise_default_group_timeout(envs.ATOM_MULTINODE_PG_TIMEOUT_S)
 
 

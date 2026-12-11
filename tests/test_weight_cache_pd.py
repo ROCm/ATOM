@@ -203,6 +203,7 @@ def _daemon(monkeypatch, **launches):
     Returns it and what each was told, in order."""
     server = object.__new__(transport._Server)
     server._lock, server.stopped = threading.Lock(), False
+    server._stops_itself = None
     server.users, server.holders, server.keys = {}, {}, {}
     server.launches = {
         name: {
@@ -275,6 +276,8 @@ def test_a_launch_tells_its_daemon_that_its_engines_have_a_kv_connector(monkeypa
     for name, value in {
         "_session": None,
         "_kv_connector": False,
+        "_across": False,
+        "_tell": None,
         "_control": "the daemon",
         "unsupported": lambda config: [],
         "record_launch": lambda model, kwargs: "1_1.0",
@@ -347,6 +350,7 @@ def test_a_launch_that_refused_a_stop_serves_on_when_its_daemon_goes(
     for name, value in {
         "_control": "the daemon",
         "_stopped": False,
+        "_unfollowed": True,
         "_lost": None,
         "_recv": recv,
         "_send": lambda conn, said: None,
@@ -358,6 +362,7 @@ def test_a_launch_that_refused_a_stop_serves_on_when_its_daemon_goes(
     if serves_on:
         assert told[-1] == (WEIGHTS_IN_USE_CMD, False)
         assert session.lost() is None and not session._stopped
+        assert not session._unfollowed
     else:  # it serves nothing more
         assert (WEIGHTS_IN_USE_CMD, False) not in told
         assert session.lost() == session._ENDED_BY_LOSS and session._stopped
