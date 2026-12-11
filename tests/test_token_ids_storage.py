@@ -134,13 +134,14 @@ def test_a_block_and_the_slice_it_is_compared_against_share_a_type():
     """`BlockManager` hashes slices of `seq.token_ids`, and confirms a hash
     hit by comparing the indexed block's int32 bytes (`Block.token_bytes`) with
     a fresh slice's `tobytes()`. Both sides come from the same `array("i")`;
-    a list or another typecode would pack differently, so the hit would be
-    rejected and the prefix recomputed, silently."""
+    another typecode (e.g. `array("q")`) packs to different bytes, so the hit
+    would be rejected and the prefix recomputed, silently."""
     seq = _seq(range(8))
     published = seq.token_ids[0:4]
     fresh = seq.token_ids[0:4]
     assert published == fresh
-    assert published != list(fresh)  # control: the mismatch is real
+    # control: the bytes the hit check compares really differ for another typecode
+    assert published.tobytes() != array.array("q", fresh).tobytes()
 
 
 # --- the two boundaries that refuse the wrong type -----------------------
