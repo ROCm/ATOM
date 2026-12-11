@@ -36,9 +36,9 @@ Example::
                  from, with the settings `chunk_tokens`, `load_pool_mib`,
                  `save_pool_mib`, `startup_timeout_ms`, `lookup_timeout_ms`
                  and `save_abandon_timeout_s`. A mode refuses the other's
-                 settings: `namespace`, `group`, `fetch`, `placement` and
-                 `session_migrate_margin` are the pool's; the ones above are
-                 the offload's.
+                 settings: `namespace`, `group`, `fetch`, `store`,
+                 `placement` and `session_migrate_margin` are the pool's;
+                 the ones above are the offload's.
 `placement`      below a share ratio of 1, where fresh content goes. "private"
                  (default): the private part first; content it is about to
                  lose moves into UMBP's part, where other ranks can load it.
@@ -71,7 +71,14 @@ CONNECTOR = "umbp_pool"
 # The backend share_ratio=0 runs as (registered with `internal_to`).
 OFFLOAD_CONNECTOR = "umbp_offload"
 # Settings that only the shared pool (share_ratio > 0) has a meaning for.
-_POOL_ONLY = ("namespace", "group", "fetch", "placement", "session_migrate_margin")
+_POOL_ONLY = (
+    "namespace",
+    "group",
+    "fetch",
+    "store",
+    "placement",
+    "session_migrate_margin",
+)
 # The offload's own settings (`atom.kv_transfer.offload.umbp_store.config`);
 # `address` is both modes'. Listed here so that importing this module does not
 # pull in the offload package.
