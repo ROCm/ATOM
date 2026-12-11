@@ -28,6 +28,7 @@ from conftest import atom_config_double
 from torch import nn
 
 from atom.model_engine.collective_rpc import WeightReloadRefused
+from atom.rollout.capabilities import CapabilityProviderMixin
 from atom.rollout.weight_updater import WeightUpdaterMixin
 from atom.utils.selector import Family
 
@@ -35,6 +36,7 @@ HIDDEN = 8
 INTERMEDIATE = 4
 EXPERTS = 2
 FP8 = torch.float8_e4m3fn
+E8M0 = torch.float8_e8m0fnu
 
 
 class _Experts(nn.Module):
@@ -87,6 +89,20 @@ class _Experts(nn.Module):
         )
 
 
+class _MXFP8Experts(_Experts):
+    """MXFP8 experts: one-byte E8M0 scales holding each expert as a block of
+    rows, (experts * rows, padded K // 32), as the shuffled layout does."""
+
+    def __init__(self):
+        super().__init__()
+        for name, rows in (
+            ("w13_weight_scale", 2 * INTERMEDIATE),
+            ("w2_weight_scale", HIDDEN),
+        ):
+            scale = torch.zeros(EXPERTS * rows, 8, dtype=torch.uint8).view(E8M0)
+            setattr(self, name, nn.Parameter(scale, requires_grad=False))
+
+
 def _model(experts):
     """One MoE layer, with the expert mapping `make_expert_params_mapping` builds."""
     mlp = nn.Module()
@@ -113,7 +129,7 @@ def _model(experts):
 
 
 def _updater(model):
-    class _Updater(WeightUpdaterMixin):
+    class _Updater(CapabilityProviderMixin, WeightUpdaterMixin):
         device = torch.device("cpu")
         label = "test"
         rank = 0
@@ -123,6 +139,10 @@ def _updater(model):
 
         def clear_kv_cache(self):
             pass
+
+        def _rdma_receive_refusal(self):
+            # RDMAWeightReceiverMixin's, for an engine without DP or PP.
+            return self._reload_refusal()
 
     updater = _Updater()
     updater._init_weight_updater()
@@ -371,6 +391,30 @@ def test_a_full_sync_still_misses_an_expert_nobody_sent(relaid):
         updater.update_weights(tensors, require_full=True)
 
 
+# ── MXFP8 experts: one-byte scales, a block of rows per expert ────────────
+
+
+def test_an_mxfp8_full_sync_counts_each_experts_block_of_scale_rows(relaid):
+    """A requantized expert rewrites its block of rows of the scale, so the
+    scale is whole once every expert is, not once every row is."""
+    model = _model(_MXFP8Experts())
+    updater = _updater(model)
+    updater._checkpoint_param_names = frozenset(n for n, _ in model.named_parameters())
+
+    updater.update_weights(_trainer_tensors(), require_full=True)
+
+
+def test_e8m0_expert_scales_leave_the_model_reloadable():
+    """No sender sends the scales and a one-byte parameter is not written as
+    sent: the MoE's requantizer rewrites them, so they do not refuse the sync."""
+    updater = _updater(_model(_MXFP8Experts()))
+
+    assert updater._unreloadable_params() == []
+    report = updater.get_worker_capabilities()
+    assert {"weight_reload", "fp8_weight_update"} <= set(report["features"])
+    assert report["unavailable"] == {}
+
+
 # ── the real FusedMoE: a sync writes what the load wrote ──────────────────
 
 TP_SIZE, TP_RANK = 2, 1
@@ -576,3 +620,150 @@ def test_a_layer_whose_w2_scales_span_tp_is_refused_before_any_write(
 
     for got, want in zip(_fp8_state(layer), before):
         assert torch.equal(got, want)
+
+
+def _mxfp8_layer(real, *, intermediate, w13_scale, w2_scale, device="meta"):
+    """A FusedMoE that holds its experts as MXFP8, with the scale shapes the
+    arch's shuffle left."""
+    moe = real.moe
+    layer = object.__new__(moe.FusedMoE)
+    nn.Module.__init__(layer)
+    method = object.__new__(moe.Fp8MoEMethod)
+    method.quant_type = moe.QuantType.per_1x32
+    method.need_normalize_e4m3fn_to_e4m3fnuz = False
+    layer.quant_method = method
+    layer.intermediate_size_per_partition = intermediate
+    layer.expert_layout = SimpleNamespace(num_fused_shared_experts=0)
+    layer.shared_expert_staging = None
+    layer.moe_parallel_config = SimpleNamespace(tp_size=2, tp_rank=0, use_ep=False)
+    layer.expert_map = None
+    layer.num_redundant_experts = 0
+    layer._online_w2_scales_span_tp = False
+    for name, shape in (
+        ("w13_weight", (EXPERTS, 2 * intermediate, REAL_HIDDEN)),
+        ("w2_weight", (EXPERTS, REAL_HIDDEN, intermediate)),
+        ("w13_weight_scale", w13_scale),
+        ("w2_weight_scale", w2_scale),
+    ):
+        if name.endswith("_scale"):
+            tensor = torch.zeros(shape, dtype=torch.uint8, device=device).view(E8M0)
+        else:
+            tensor = torch.zeros(shape, dtype=torch.uint8, device=device).view(FP8)
+        setattr(layer, name, nn.Parameter(tensor, requires_grad=False))
+    method.quant_dtype = FP8
+    return layer
+
+
+# gfx950's shuffle: (experts * rows, K // 32 padded to 8).
+_W13_ROWS, _W2_ROWS = EXPERTS * 2 * 64, EXPERTS * REAL_HIDDEN
+
+
+@pytest.mark.parametrize(
+    "intermediate, w13_scale, w2_scale, syncable",
+    [
+        (64, (_W13_ROWS, 8), (_W2_ROWS, 8), True),
+        (64, (EXPERTS, 4, 256), (EXPERTS, 8, 64), False),
+        (64, (_W13_ROWS, 4), (_W2_ROWS, 2), False),
+        (48, (EXPERTS * 96, 8), (_W2_ROWS, 8), False),
+    ],
+    ids=["rows-per-expert", "n32k4-3d", "unpadded", "w2-columns-straddle-blocks"],
+)
+def test_mxfp8_experts_sync_only_where_each_expert_is_a_block_of_scale_rows(
+    real, intermediate, w13_scale, w2_scale, syncable
+):
+    """The relayout rewrites one expert's block of scale rows; a scale laid out
+    otherwise, or a w2 whose rank-local columns end mid-block, is refused
+    before the sync writes anything."""
+    layer = _mxfp8_layer(
+        real, intermediate=intermediate, w13_scale=w13_scale, w2_scale=w2_scale
+    )
+    refusal = _updater(_model(layer))._reload_refusal()
+
+    assert layer.requantizes_synced_experts() is syncable
+    if syncable:
+        assert refusal is None
+    else:
+        assert "full-precision write cannot" in refusal
+
+
+def _coded_mxfp8_quant(weight, *, online_quant_type, online_quant_dtype):
+    """MXFP8 quantization in torch whose E8M0 codes name the shard: every
+    1x32 block of a shard filled with v gets the code v."""
+    rows, cols = weight.shape
+    code = int(weight.float().mean())
+    q = torch.zeros(rows, cols, dtype=torch.uint8).view(online_quant_dtype)
+    return q, torch.full((rows, cols // 32), code, dtype=torch.uint8)
+
+
+_LOCAL = 64
+_SHARDS = {"w1": 10, "w3": 20, "w2": 30}
+
+
+def _shard(name, expert_id):
+    shape = (REAL_HIDDEN, _LOCAL) if name == "w2" else (_LOCAL, REAL_HIDDEN)
+    return torch.full(shape, float(_SHARDS[name] + expert_id), dtype=torch.bfloat16)
+
+
+def _codes(scale):
+    return scale.detach().view(torch.uint8)
+
+
+def test_a_synced_mxfp8_expert_scale_lands_in_its_block_of_rows(real, monkeypatch):
+    """The shuffled MXFP8 scale holds each expert as a block of rows,
+    (experts * rows, K // 32 padded to 8); a sync writes an expert's row-major
+    scale there, which its relayout then shuffles in place. Written at
+    `scale[expert_id]`, a row of another expert's block, it corrupts both."""
+    layer = _mxfp8_layer(
+        real,
+        intermediate=_LOCAL,
+        w13_scale=(EXPERTS * 2 * _LOCAL, 8),
+        w2_scale=(EXPERTS * REAL_HIDDEN, 8),
+        device="cpu",
+    )
+    monkeypatch.setattr(real.moe, "quant_weight_online", _coded_mxfp8_quant)
+
+    for e in range(EXPERTS):
+        for name in ("w1", "w3"):
+            layer.requantize_expert_shard(
+                layer.w13_weight, _shard(name, e), name, e, rank_local=True
+            )
+        layer.requantize_expert_shard(
+            layer.w2_weight, _shard("w2", e), "w2", e, rank_local=True
+        )
+
+    w13, w2 = _codes(layer.w13_weight_scale), _codes(layer.w2_weight_scale)
+    k13, k2 = REAL_HIDDEN // 32, _LOCAL // 32
+    for e in range(EXPERTS):
+        gate = slice(e * 2 * _LOCAL, e * 2 * _LOCAL + _LOCAL)
+        up = slice(gate.stop, gate.stop + _LOCAL)
+        down = slice(e * REAL_HIDDEN, (e + 1) * REAL_HIDDEN)
+        assert w13[gate, :k13].eq(10 + e).all() and w13[up, :k13].eq(20 + e).all()
+        assert w2[down, :k2].eq(30 + e).all()
+    assert w13[:, k13:].eq(0).all() and w2[:, k2:].eq(0).all(), "the padding moved"
+
+
+def test_the_load_writes_an_mxfp8_expert_scale_into_the_experts_own_slice(
+    real, monkeypatch
+):
+    """Before the layout the load's scale is per expert, (experts, rows,
+    K // 32), and the load writes each shard's scale into its expert's slice."""
+    layer = _mxfp8_layer(
+        real,
+        intermediate=_LOCAL,
+        w13_scale=(EXPERTS, 2 * _LOCAL, REAL_HIDDEN // 32),
+        w2_scale=(EXPERTS, REAL_HIDDEN, _LOCAL // 32),
+        device="cpu",
+    )
+    monkeypatch.setattr(real.moe, "quant_weight_online", _coded_mxfp8_quant)
+    per_1x32 = real.moe.QuantType.per_1x32
+
+    for e in range(EXPERTS):
+        for name in ("w1", "w3", "w2"):
+            real.moe.FusedMoE._write_online_quant_shard(
+                layer, e, name, _shard(name, e), per_1x32, FP8
+            )
+
+    w13, w2 = _codes(layer.w13_weight_scale), _codes(layer.w2_weight_scale)
+    for e in range(EXPERTS):
+        assert w13[e, :_LOCAL].eq(10 + e).all() and w13[e, _LOCAL:].eq(20 + e).all()
+        assert w2[e].eq(30 + e).all()

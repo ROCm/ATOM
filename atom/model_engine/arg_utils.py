@@ -128,13 +128,17 @@ def _is_offload_connector(cfg: object) -> bool:
 
     Resolved by name or alias, in any case, as the factory resolves it when it
     builds the connector; a name it does not know is not an offload tier here
-    (building it fails later, with the factory's error).
+    (building it fails later, with the factory's error). A config whose backend
+    resolves differently by setting (`umbp_pool` at `share_ratio` 0) is read
+    through that resolution, and its error, a setting the resolved backend
+    refuses, is raised here rather than taken for "no offload tier".
     """
     name = cfg.get("kv_connector") if isinstance(cfg, dict) else None
     try:
         canonical = KVConnectorFactory.canonical_name(name)
     except ValueError:
         return False
+    canonical = KVConnectorFactory.resolve_backend(canonical, cfg)
     return KVConnectorFactory.is_offload_backend(canonical)
 
 
@@ -486,8 +490,9 @@ class EngineArgs:
             "the lowest combined in-flight token load (prompt tokens + "
             "per-request token-equivalent, tunable via ATOM_DP_LB_REQ_EQUIV). "
             "'share_cache': with an offload tier every rank shares "
-            "(mooncake_store, lmcache_mp) or a pool the ranks share "
-            "(umbp_pool), route by what the request will compute on each rank "
+            "(mooncake_store, lmcache_mp, umbp_pool with share_ratio=0 on one "
+            "node) or a pool the ranks share (umbp_pool with share_ratio "
+            "above 0), route by what the request will compute on each rank "
             "(prompt minus the prefix any rank already put in the tier): the "
             "least reported prefill backlog plus that work plus "
             "ATOM_DP_LB_REQ_EQUIV per in-flight request "
