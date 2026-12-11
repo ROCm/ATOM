@@ -54,7 +54,12 @@ from atom.models.deepseek_v4_dspark import (
     DSparkMarkovHead,
     _DSparkInner,
 )
-from atom.models.dspark_draft import DSparkDraftModel, VocabShard, concat_row_shards
+from atom.models.dspark_draft import (
+    ConcatRows,
+    DSparkDraftModel,
+    VocabShard,
+    concat_row_shards,
+)
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
@@ -420,6 +425,17 @@ class DeepseekV41DSpark(DSparkDraftModel):
                 )
             except MonoUnsupported as why:
                 logger.warning("V4.1 DSpark: peer embedding off: %s", why)
+        self._noise_row = self.read_noise_row()
+        self._embedding_bound = True
+
+    def read_noise_row(self) -> torch.Tensor:
+        """The noise token's embedding row, read the way `_bind_embedding`
+        resolved: through the peer embedding where one was bound (the owner
+        rank's shard, no collective), else a sharded table's masked lookup
+        summed over the TP group, else the table's own lookup. Read again
+        once the weights were written in place (`post_load`, mono's
+        `refresh_pending_noise_rows`)."""
+        embed = self.embed
         ids = torch.full(
             (1,),
             self.config.dspark_noise_token_id,
@@ -430,15 +446,65 @@ class DeepseekV41DSpark(DSparkDraftModel):
             row = self._embed_peer(
                 ids, embed.weight.new_empty(1, embed.weight.shape[1])
             )
-        elif sharded:
+        elif isinstance(embed, VocabParallelEmbedding) and embed.tp_size > 1:
             row = masked_embedding(
                 ids, embed.weight, embed.vocab_start_idx, embed.vocab_end_idx
             )
             dist.all_reduce(row, group=get_tp_group().device_group)
         else:
             row = embed(ids)
-        self._noise_row = row.flatten()
-        self._embedding_bound = True
+        return row.flatten()
+
+    def built_copy(self, name: str, kind):
+        """The copy ``name`` first use made of the weights (a ``kind``), None
+        where it is not built. Any other value is one `rebuild_weight_copies`
+        no longer recognises and would leave as it was: an error."""
+        copy = self.__dict__.get(name)
+        if copy is None:
+            return None
+        if not isinstance(copy, kind):
+            raise TypeError(
+                f"draft.{name}: {type(copy).__name__}, not the {kind.__name__} "
+                "a write of the weights makes again; it would stay as it was"
+            )
+        return copy
+
+    def rebuild_weight_copies(self) -> list[str]:
+        """The fused context KV and the stacked KV-tail norms, where first use
+        built them, made again from the weights in the same memory (a captured
+        graph reads them there); -> those made again. Called once the weights
+        were written in place (`post_load`, mono's `refresh_model_copies`),
+        under inference mode: built inside a forward, they take in-place
+        writes only there."""
+        done = []
+        fused = self.built_copy("_context_kv_fused", ConcatRows)
+        if fused is not None:
+            fresh = concat_row_shards([a.wkv_shard for a in self.context_layers])
+            if fresh is None:
+                raise RuntimeError(
+                    "draft._context_kv_fused: fused on first use, but "
+                    "concat_row_shards fuses nothing now"
+                )
+            fused.weight.copy_(fresh.weight)
+            fused.weight_scale.copy_(fresh.weight_scale)
+            done.append("_context_kv_fused")
+        tail = self.built_copy("_draft_kv_tail", tuple)
+        if tail is not None:
+            norms = [a.kv_norm.weight for a in self.context_layers]
+            tail[0].copy_(torch.stack(norms))
+            done.append("_draft_kv_tail")
+        return done
+
+    @torch.inference_mode()
+    def post_load(self) -> None:
+        """What the draft made of the weights on first use, made again in the
+        same memory each time a weight cache daemon has written other values
+        (`run_post_load_hooks`): the fused context KV and the stacked KV-tail
+        norms (`rebuild_weight_copies`), and the noise row. Nothing of it is
+        built at a load."""
+        self.rebuild_weight_copies()
+        if self._noise_row is not None:
+            self._noise_row.copy_(self.read_noise_row())
 
     def target_aux_capture_spec(self, layer_ids, hidden_size, _target_layers=None):
         # Published taps (37, 38, 39) have no Engram. A block pre-hook at an

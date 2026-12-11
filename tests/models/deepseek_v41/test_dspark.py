@@ -49,10 +49,11 @@ def _draft_sharing(embed, noise_token_id=2):
     return draft
 
 
-def _sharded_embedding(fill, dtype):
+def _sharded_embedding(fill, dtype, VocabParallelEmbedding=None):
     """A rank's `VocabParallelEmbedding` (rows 2 and 3 of 4 over TP 2) whose
     module forward -- the custom all-reduce -- must never run."""
-    from atom.model_ops.embed_head import VocabParallelEmbedding
+    if VocabParallelEmbedding is None:
+        from atom.model_ops.embed_head import VocabParallelEmbedding
 
     embed = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
     torch.nn.Module.__init__(embed)
@@ -388,6 +389,7 @@ def cpu_draft():
             dspark=load("atom.models.deepseek_v41.dspark"),
             embed_head=load("atom.model_ops.embed_head"),
             forward_context=load("atom.utils.forward_context"),
+            weight_refresh=load("atom.models.deepseek_v41.mono.weight_refresh"),
         )
 
 
@@ -668,3 +670,177 @@ def test_the_fused_prologue_reads_a_local_table_only(cpu_draft, case):
     model = _prologue_model(**case)
     assert cls._fused_prologue_ok(model) == (not case)
     assert not cls._fused_prologue_ok(SimpleNamespace(embed=None, head=object()))
+
+
+def _draft_of_two_stages(dspark, embed):
+    """A draft as far as its first-use copies read it: two stages' KV shards
+    and norms, and the target's embedding."""
+    draft = dspark.DeepseekV41DSpark.__new__(dspark.DeepseekV41DSpark)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(dspark_noise_token_id=2)
+    draft.rope = SimpleNamespace(rope_dim=8)
+    draft.mtp = []
+    for _ in range(2):
+        norm = dspark.RMSNorm.__new__(dspark.RMSNorm)
+        torch.nn.Module.__init__(norm)
+        norm.weight = torch.nn.Parameter(torch.ones(32), requires_grad=False)
+        norm.eps = 1e-6
+        shard = SimpleNamespace(
+            native_a8_group_rows=1,
+            input_size=4,
+            output_size=32,
+            runs_bf16=False,
+            bias=None,
+            weight=torch.ones(32, 4),
+            weight_scale=torch.ones(32, 1),
+        )
+        attn = SimpleNamespace(wkv_shard=shard, kv_norm=norm)
+        draft.mtp.append(SimpleNamespace(attn=attn))
+    draft.share_with_target(SimpleNamespace(embed=embed, head=torch.nn.Identity()))
+    return draft
+
+
+def test_post_load_makes_the_first_use_copies_again_where_they_are(
+    cpu_draft, monkeypatch
+):
+    """After a weight cache daemon's write (`run_post_load_hooks`): the fused
+    context KV, the stacked KV-tail norms and the noise row are the same
+    tensors, which captured graphs read, with the weights' new values. At a
+    load, before first use, the hook builds and reads nothing."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    embed = torch.nn.Embedding.from_pretrained(torch.ones(4, 8))
+    lookup = Mock(wraps=embed.forward)
+    monkeypatch.setattr(embed, "forward", lookup)
+    draft = _draft_of_two_stages(cpu_draft.dspark, embed)
+
+    draft.post_load()
+    assert not {"_context_kv_fused", "_draft_kv_tail"} & set(draft.__dict__)
+    assert draft._noise_row is None and not draft._embedding_bound
+    lookup.assert_not_called()
+
+    with torch.inference_mode():  # first use is inside a forward
+        fused = draft._context_kv_fusion()
+        tail = draft._draft_kv_tail_fusion()
+        row = draft._noise_embedding()
+    copies = (fused.weight, fused.weight_scale, tail[0], row)
+    for value in (3.0, 5.0):  # written in place, as a daemon's load writes
+        embed.weight.data.fill_(value)
+        for attn in draft.context_layers:
+            attn.wkv_shard.weight.fill_(value)
+            attn.wkv_shard.weight_scale.fill_(value + 1)
+            attn.kv_norm.weight.data.fill_(value + 2)
+        draft.post_load()
+        assert draft._context_kv_fusion() is fused
+        assert draft._draft_kv_tail_fusion() is tail
+        assert draft._noise_embedding() is row
+        for copy, new in zip(copies, (value, value + 1, value + 2, value)):
+            assert torch.equal(copy, torch.full_like(copy, new))
+
+
+def test_post_load_refuses_a_copy_it_would_leave_as_it_was(cpu_draft, monkeypatch):
+    """A fused context KV whose shards fuse no more, or a copy of another type
+    than first use builds, would stay the old weights': an error, no skip."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    embed = torch.nn.Embedding.from_pretrained(torch.ones(4, 8))
+    draft = _draft_of_two_stages(cpu_draft.dspark, embed)
+    with torch.inference_mode():
+        fused = draft._context_kv_fusion()
+    shard = draft.context_layers[0].wkv_shard
+    shard.runs_bf16 = True
+    with pytest.raises(RuntimeError, match="fuses nothing now"):
+        draft.post_load()
+    shard.runs_bf16 = False
+    draft._context_kv_fused = tuple(fused)
+    with pytest.raises(TypeError, match="_context_kv_fused: tuple, not the ConcatRows"):
+        draft.post_load()
+
+
+def test_monos_weight_update_makes_the_copies_again_through_the_draft(
+    cpu_draft, monkeypatch
+):
+    """Mono's in-place weight update (`weight_refresh.refresh_model_copies`,
+    then `refresh_pending_noise_rows` on the next step's host side) makes a
+    built draft's copies again by the draft's own rebuild: the same tensors
+    hold the new values and the report names them; the noise row waits for
+    the next step. What the rebuild would leave as it was is an error there
+    too."""
+    refresh = cpu_draft.weight_refresh
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    embed = torch.nn.Embedding.from_pretrained(torch.ones(4, 8))
+    draft = _draft_of_two_stages(cpu_draft.dspark, embed)
+    # Before first use: nothing is built, so nothing is made again or marked.
+    assert refresh.refresh_model_copies(None, draft) == ()
+    assert refresh.refresh_pending_noise_rows() == 0
+
+    with torch.inference_mode():  # first use is inside a forward
+        fused = draft._context_kv_fusion()
+        tail = draft._draft_kv_tail_fusion()
+        row = draft._noise_embedding()
+    embed.weight.data.fill_(3.0)
+    for attn in draft.context_layers:
+        attn.wkv_shard.weight.fill_(3.0)
+        attn.wkv_shard.weight_scale.fill_(4.0)
+        attn.kv_norm.weight.data.fill_(5.0)
+    assert refresh.refresh_model_copies(None, draft) == (
+        "draft._context_kv_fused",
+        "draft._draft_kv_tail",
+        "draft._noise_row (next step)",
+    )
+    assert draft._context_kv_fusion() is fused
+    assert draft._draft_kv_tail_fusion() is tail
+    for copy, new in ((fused.weight, 3.0), (fused.weight_scale, 4.0), (tail[0], 5.0)):
+        assert torch.equal(copy, torch.full_like(copy, new))
+    # The row's source may lie in another rank's shard: the update only marks
+    # it, and the next step's host side reads it again.
+    assert torch.equal(row, torch.ones_like(row))
+    assert refresh.refresh_pending_noise_rows() == 1
+    assert draft._noise_embedding() is row
+    assert torch.equal(row, torch.full_like(row, 3.0))
+    assert refresh.refresh_pending_noise_rows() == 0
+
+    shard = draft.context_layers[0].wkv_shard
+    shard.runs_bf16 = True
+    with pytest.raises(RuntimeError, match="fuses nothing now"):
+        refresh.refresh_model_copies(None, draft)
+    shard.runs_bf16 = False
+    draft._context_kv_fused = tuple(fused)
+    with pytest.raises(TypeError, match="_context_kv_fused: tuple, not the ConcatRows"):
+        refresh.refresh_model_copies(None, draft)
+
+
+@pytest.mark.parametrize("peer", [True, False])
+def test_post_load_reads_a_sharded_noise_row_again_the_way_it_was_bound(
+    cpu_draft, monkeypatch, peer
+):
+    """Through the peer embedding where one was bound, else the masked lookup
+    summed over the TP group; never the module's forward (its custom
+    all-reduce)."""
+    dspark = cpu_draft.dspark
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    tp = SimpleNamespace(cpu_group=object(), device_group=object())
+    monkeypatch.setattr(dspark, "get_tp_group", lambda: tp)
+    embed = _sharded_embedding(
+        4.0, torch.bfloat16, cpu_draft.embed_head.VocabParallelEmbedding
+    )
+    reads = []
+
+    def read(ids, out):
+        reads.append("peer")
+        return out.copy_(embed.weight[ids - 2])
+
+    bind = Mock(return_value=read)
+    if not peer:
+        bind = Mock(side_effect=dspark.MonoUnsupported("no IPC"))
+    monkeypatch.setattr(dspark, "shared_peer_embedding", bind)
+    monkeypatch.setattr(
+        dspark, "masked_embedding", lambda ids, w, start, end: w[ids - start].clone()
+    )
+    monkeypatch.setattr(dspark.dist, "all_reduce", lambda t, group: reads.append(group))
+    draft = _draft_of_two_stages(dspark, embed)
+    with torch.inference_mode():
+        row = draft._noise_embedding()
+    embed.weight.data.fill_(9.0)
+    draft.post_load()
+    assert draft._noise_embedding() is row
+    assert torch.equal(row, torch.full_like(row, 9.0))
+    assert reads == (["peer"] * 2 if peer else [tp.device_group] * 2)

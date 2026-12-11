@@ -18,15 +18,41 @@ Checked on (MI355X, compile and graphs on):
   replaces it); with `ATOM_MONO_ENABLE=0` also `load` of another checkpoint
   and back, `stop`, and `restore` under load; the daemon killed while the
   servers were stopped, and while a `restore` held them;
-- DeepSeek-V4.1-Flash, TP4 with DSpark: restart, `stop`, `restore` (a `load`
-  is refused).
+- DeepSeek-V4-Flash, TP4 with its MTP drafter, `ATOM_MONO_ENABLE=0`: `load`
+  of a second checkpoint and back, the drafter written with the model (the
+  second checkpoint was the first with rows exchanged in three of its MTP
+  weights). After each `load` the storages the daemon holds equal those of
+  a daemon that read that checkpoint itself, and a `restore` finds nothing
+  to write. A new launch on the loaded checkpoint maps the model and the
+  drafter from the daemon, and the draft's acceptance rate after the `load`
+  is that launch's;
+- DeepSeek-V4.1-Flash, TP4 with DSpark: restart, `stop`, `restore` (at the
+  default `ATOM_MONO_ENABLE`, where a `load` is refused); with
+  `ATOM_MONO_ENABLE=0` also `load` of a second checkpoint and back, the
+  drafter written with the model and the post-load hooks run after the
+  write (the second checkpoint was the first with experts, hyper-connection
+  weights and embedding rows of the model exchanged, and the draft's
+  context K/V projections and norms: its draft is wrong on purpose). After
+  each `load` the storages the daemon holds equal those of a daemon that
+  read that checkpoint itself, and a `restore` finds nothing to write. A
+  server started on the second checkpoint and loaded to the first accepts
+  drafts as one started on the first, and does not with the DSpark hook
+  skipped. With the cache the acceptance rate is that of a launch without
+  it, within the spread between launches. With a DSpark calibration
+  profile, a `load` of a checkpoint with another `config.json` is refused
+  before any server stops.
 
-Not run on this version: the acceptance rate of a drafter mapped from the
-daemon; a `restore` that has to write (the daemon's own rewrite after a
-launch was killed is the same write); a `stop` on a server with a KV
-connector. Other models and settings are
-untested. The server's log says when a daemon's weights cannot be used, and
-why.
+Not run on this version: a `load` with DeepSeek-V4's DSpark, or with the MTP
+drafter of another model than DeepSeek-V4-Flash; one for a launch with a
+drafter and EPLB; one whose write of the drafter fails part way, then
+`restore`; the refusals for a launch whose drafter is a checkpoint of its
+own and for a server that read its checkpoint's drafter from disk; the
+DSpark hook's read of the noise row where no peer embedding is bound (an
+all-reduce over the TP group); the refusal of a `load` with mono kernels
+on; a `restore` that has to write (the daemon's own rewrite after a launch
+was killed is the same write); a `stop` on a server with a KV connector.
+Other models and settings are untested. The server's log says when a
+daemon's weights cannot be used, and why.
 
 Not refused, and not run with the cache: prefill or decode context
 parallelism, mixed prefill-decode scheduling, several API server processes
@@ -58,12 +84,19 @@ The daemon holds what a model's load leaves, and the servers map it:
 - What a module computes from weight values in its post-load processing.
 
 What a server reads from the checkpoint itself, or makes of the weights
-later, is its own as without the cache: DeepSeek-V4.1's Engram tables, which
-its attention backend reads when it is built, what a DSpark draft makes on
-first use (DeepSeek-V4.1's, MiniMax-M3.1's), and what a module's post-load
-hook makes once the weights are final (MiniMax-M3's QKV chain). Such a
-server restarts on the daemon's weights and takes no `load` (see
-[`load`](#load)).
+later, is its own as without the cache, and a `load` writes none of it (see
+[`load`](#load)):
+
+- what a module makes of the weights itself, once they are final or on
+  first use. Its post-load hook (`post_load`), if it has one, runs after the
+  load and again after each write, the model's and the drafter's: a hook
+  makes what its module keeps again in the same memory, where the graphs
+  captured since read it (DeepSeek-V4.1's DSpark draft: its fused context
+  KV, stacked norms and noise row);
+- the copies mono kernels keep of the weights: a server on which they may
+  serve takes no `load`;
+- tables an attention backend reads when it is built (DeepSeek-V4.1's Engram
+  tables): they stay as read at launch.
 
 A launch goes without the cache, with a warning, and loads from disk:
 
@@ -178,7 +211,9 @@ Three cases to know:
 - A `restore` whose undo fails on a server and whose rewrite is then refused
   is a 500 too: the weights are not known to be as their load left them, so
   the servers stay stopped until a `load` has written a checkpoint (also the
-  one held), or a restart (a restart only, for a launch with a drafter).
+  one held), or a restart (a restart only, for a server that takes no other
+  weights and for a launch whose drafter is a checkpoint of its own: see
+  [`load`](#load)).
 
 Answers of `status`:
 
@@ -200,9 +235,17 @@ Answers of `status`:
    The model's weights are never there twice; a group takes memory of its own
    only for what loading reshapes. The servers are stopped for the whole
    write. With `ATOM_DISABLE_MMAP=true` the write reads the checkpoint with
-   `read()` instead of mapping it, and they stay stopped longer.
-4. The servers go on with the new weights, and the next launch of that
-   checkpoint finds them.
+   `read()` instead of mapping it, and they stay stopped longer. A drafter
+   the daemon holds is built before the servers stop, and written last and
+   whole: loaded beside the one held, then copied over it.
+4. The servers run their modules' post-load hooks again and go on with the
+   new weights, and the next launch of that checkpoint finds them.
+
+A drafter inside the model's checkpoint (MTP, a DSpark draft inside it)
+follows the `load`: the daemon writes the one it holds from the new
+checkpoint. One that is a checkpoint of its own (`--draft-model`: an Eagle3
+head, a DSpark draft apart from the model) is not written in this version:
+its launch takes no other checkpoint (below).
 
 The daemon and its writing processes keep the configuration they started
 with, whatever checkpoint is loaded: of the new directory they read
@@ -212,7 +255,8 @@ its own checkpoint's (`--trust-remote-code`).
 
 A `load` of the checkpoint the daemon holds writes nothing. It has stopped
 servers serve again. After a `restore` that failed as above it writes that
-checkpoint whole instead (refused for a launch with a drafter).
+checkpoint whole instead (refused for a server that takes no other weights,
+and for a launch whose drafter is a checkpoint of its own).
 
 A server that cannot go on after a load stays stopped; `load` says so, and a
 `load` of the same checkpoint has it try again.
@@ -244,27 +288,44 @@ A `load` is refused:
   creates tensors outside the model, or whose load creates an object that two
   groups of modules hold (a group is written by itself), and for dummy
   weights (`--load_dummy`);
-- when a GPU has too little free memory for the largest group of modules;
+- when a GPU has too little free memory for the largest group of modules, or
+  for a drafter the daemon holds (see [Known limits](#known-limits));
 - while the daemon, or a server that has the weights, is still starting;
 - for a server started with mono kernels on (`ATOM_MONO_ENABLE`, the
   default): they may keep copies of the weights. Start the servers with
   `ATOM_MONO_ENABLE=0` to use `load`;
-- for a server whose attention backend keeps tables it read from the
-  checkpoint, which a `load` would leave as they are (DeepSeek-V4.1's Engram
-  tables). So DeepSeek-V4.1 takes no `load` in this version;
-- for a server whose model has a post-load hook (`post_load`): what it makes
-  of the weights once they are final, in the serving process, a `load` would
-  leave as it is (MiniMax-M3's QKV chain keeps a scale of its weights so);
-- for a launch with a drafter (speculative decoding): a drafter's weights
-  are not written in this version, whether the daemon holds them or a server
-  loaded them from disk itself. Such a launch restarts on the daemon's
-  weights and takes `stop` and `restore`. A `restore` that finds a
-  drafter's weights changed is refused, and the servers serve on as they
-  are; after one whose servers could not undo their changes (a 500, see
-  above) no `load` writes either: start the servers again.
+- for a launch whose drafter is a checkpoint of its own (`--draft-model`: an
+  Eagle3 head, a DSpark draft apart from the model): its weights are not
+  written in this version, whether the daemon holds them or a server loaded
+  them from disk itself. Such a launch restarts on the daemon's weights and
+  takes `stop` and `restore`. A `restore` that finds that drafter's weights
+  changed is refused, and the servers serve on as they are; after one whose
+  servers could not undo their changes (a 500, see above) no `load` writes
+  either: start the servers again;
+- for a server that loaded a drafter from the model's checkpoint from disk
+  itself (the daemon could not cache it, or the server could not use the
+  daemon's): a `load` writes the one the daemon holds, and would leave this
+  one. Like every server that takes no other weights it takes no `restore`
+  that has to write either, though that write is of the checkpoint its
+  drafter came from;
+- for a drafter whose load creates tensors outside its model, or that the
+  daemon cannot build for the checkpoint, or builds otherwise than the one
+  it holds. The daemon builds it before any server stops, with the options
+  it was started with: the [cache key](#cache-key) has no `--dspark-config`,
+  so a server started later with other DSpark options is not asked. A
+  DSpark calibration profile given to the launch that started the daemon,
+  for one, matches only a checkpoint whose `config.json` and shard index
+  are the files it was measured on.
 
 A server that takes no other weights still takes a `stop`, a `load` of the
 checkpoint held, and a `restore` that writes nothing.
+
+Tables an attention backend reads from the checkpoint when it is built,
+outside the weights (DeepSeek-V4.1's Engram tables), stay as read at launch:
+a `load` neither reads them again nor compares their values (their names,
+shapes and dtypes are compared with every other tensor's, as above). A
+checkpoint whose tables hold other values is not supported by `load`: start
+the servers on it instead.
 
 A server with a KV connector (P/D, an offload tier) takes no `stop` either:
 the requests it would end are not told to the node it exchanges KV with, and
@@ -318,10 +379,15 @@ moved, a write that should not have happened):
 4. The groups of modules that hold a storage that still differs are written
    again from the checkpoint held, in place, as a `load` writes (everything,
    if a server could not undo; and if that write is refused, the servers stay
-   stopped): the requests end first, as for a `load`. If nothing differs,
-   nothing is written and no request ends. A write of only some groups is
-   refused when the files of the checkpoint held have changed since its
-   load: `load` it instead.
+   stopped): the requests end first, as for a `load`. A drafter from the
+   model's checkpoint that the daemon holds is written whole when one of its
+   storages differs (for one that is a checkpoint of its own the `restore`
+   is refused, see [`load`](#load)); it is built before the servers stop for
+   a write of some of the model's groups too, on every GPU, since another
+   GPU's may differ, so that write asks its memory as well. If nothing
+   differs, nothing is written and no request ends. A write of only some
+   groups is refused when the files of the checkpoint held have changed
+   since its load: `load` it instead.
 
 It answers what was undone (`undone`), how many storages differed
 (`storages_differed`) and how many bytes were written (`bytes_rewritten`).
@@ -341,8 +407,8 @@ With EPLB the servers move the expert weights they map.
   way when the launch went, the daemon gives its weights to no launch: the
   next one replaces it.
 - After a `load` the servers start EPLB again from the placement a load
-  leaves. A `load` of the checkpoint held changes nothing and keeps the
-  placement.
+  leaves, then run their modules' post-load hooks. A `load` of the checkpoint
+  held changes nothing and keeps the placement.
 
 ## Not in this version
 
@@ -350,12 +416,8 @@ Each is refused or goes without the cache today, as said above, and is to
 come by itself:
 
 - `load` with mono kernels on;
-- `load` for a launch with a drafter (its weights written too, and what a
-  draft makes of them on first use made again);
-- `load` for DeepSeek-V4.1 (its Engram tables held by the daemon and written
-  by a `load`);
-- `load` for a model with a post-load hook (the hook run again, and its
-  graphs captured again, after the write);
+- `load` for a launch whose drafter is a checkpoint of its own (its weights
+  written too);
 - `stop` and `load` with a KV connector;
 - the cache under pipeline parallelism and with streaming online
   quantization;
@@ -363,7 +425,12 @@ come by itself:
   them;
 - one writer of served weights: an RL runner (`atom/rollout`) writes the
   tensors a trainer sends into its own weights, and goes without the cache;
-  a `load` is the daemon's, from a checkpoint, for every server on it.
+  a `load` is the daemon's, from a checkpoint, for every server on it;
+- one hook for weights written in place: a `load` runs the modules'
+  `post_load` hooks, the RL runner's sync their `after_weight_update()`
+  (the copies mono kernels keep). The two say the same thing of a module
+  and are to become one; until then that sync does not make a DSpark
+  draft's first-use copies again where mono kernels do not serve.
 
 ## Known limits
 
@@ -379,11 +446,16 @@ come by itself:
   takes memory of its own only for what loading reshapes; the rest is
   written where it is held. Before any server stops, each GPU must have free
   that much for the modules that load together first, twice that much for
-  the largest group, and 2 GiB. On DeepSeek-V4-Flash, the one model it was
-  looked at on, that is 2.10 GiB, and a writing process allocated up to
-  2.97 GiB of its own (the log of a `load` says both figures). A GPU with
-  less free than the write takes passes the check and fails in the write,
-  as above.
+  the largest group, and 2 GiB. A drafter the daemon holds is built first
+  and loads whole once the groups are written: with it in memory the GPU
+  must still have free what the groups take or, if that is more, as much
+  again as building it took, and 2 GiB. The log of a `load` says what was
+  asked, of the memory free before the drafter was built, and the most a
+  writing process allocated: on DeepSeek-V4-Flash without a drafter 2.10 GiB
+  asked and 2.97 GiB allocated, with its MTP drafter 3.74 GiB and 3.81 GiB,
+  on DeepSeek-V4.1-Flash with its DSpark draft 6.68 GiB and 4.73 GiB. A GPU
+  with less free than the write takes passes the check and fails in the
+  write, as above.
 - **What shows only while it is written.** A checkpoint whose load leaves
   another value in a host tensor or a plain attribute of a module that the
   first load set too, changes other globals than the held one's did or an
@@ -400,9 +472,20 @@ come by itself:
   `GET /model_weight/status` (`stopped`, `server_not_resumed`). Only once the
   daemon has gone while they are stopped does `/health` answer 503.
 - **Copies made after the load.** A copy of a weight that a module makes
-  later, in a forward, stays the old checkpoint's, and nothing detects it.
-  The ones known refuse a `load` (above); other models' modules have not been
-  looked through.
+  itself, in its post-load hook or later in a forward, is the module's to
+  make again in that hook, in the same memory. Nothing checks it: a copy
+  with no hook, or one a hook puts in new memory, stays the old checkpoint's
+  for the graphs captured before the write. Mono kernels' copies refuse a
+  `load` (above). Two are known not to do this yet: MiniMax-M3's QKV chain
+  hook binds a new scale at each run, and MiniMax-M3.1's DSpark draft keeps
+  copies of the model's context K/V weights and norm with no hook. Neither
+  launch gets a `load` today (a MiniMax-M3 launch does not come to map a
+  daemon's weights, its log says why; that DSpark draft is a checkpoint of
+  its own), and nothing else refuses one once that changes: they need this
+  first. Other models' modules have not been looked through.
+- **Tables read at launch.** A `load` of a checkpoint whose Engram tables
+  hold other values (DeepSeek-V4.1) is not detected: the servers go on with
+  the tables they read at launch.
 - **Tokenizer and templates.** The tokenizer, chat template and generation
   config stay those of the checkpoint the server started with.
 - **No authentication**, as on ATOM's other routes: whoever reaches the port

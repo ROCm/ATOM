@@ -729,7 +729,7 @@ class Drafter(abc.ABC):
         # so they are decided separately (here and in attach_to_target) rather
         # than by one method probe.
         spec = self.speculative_config
-        standalone_ckpt = spec.method == "eagle3" or spec.use_dspark_with_draft()
+        standalone_ckpt = spec.standalone_checkpoint()
         return load_model(
             self.model,
             spec.model if standalone_ckpt else self.config.model,

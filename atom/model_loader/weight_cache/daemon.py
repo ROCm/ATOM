@@ -175,6 +175,11 @@ def _launch(held, model: str):
     run to make one, a `load` taking only one whose config.json says the
     same."""
     config = copy.deepcopy(held.config)
+    spec = config.speculative_config
+    if spec is not None and spec.model == config.model:
+        # The launch gave its drafter no path of its own: the same arguments
+        # on this checkpoint name it there too (the key says which).
+        spec.model = model
     config.model = model
     if unsupported(config):
         raise ValueError(
@@ -345,9 +350,11 @@ def _load(held, model, server, gpus, keys, loaders, only=None, said=None) -> lis
     if again and only is not None and new != keys:
         # Some groups from these files beside the others' old values.
         return ["the checkpoint it holds changed on disk"]
-    if new != keys and held.config.speculative_config:
-        # Said before anything is started for it: a load writes no drafter.
-        return ["this daemon's launch has a drafter: it takes no other checkpoint"]
+    spec = held.config.speculative_config
+    if new != keys and spec and spec.standalone_checkpoint():
+        # Said before anything is started for it: a load does not write it.
+        why = "this daemon's launch has a drafter from a checkpoint of its own"
+        return [f"{why}: it takes no other checkpoint"]
     # Other files than the ones loaded: whether they are the same model's.
     why = _differs(held, model, server.model, keys) if new != keys else []
     if why:
@@ -591,29 +598,103 @@ class _Groups:
         self._lap("write")
 
 
+def _same_state_left(what: str, unshippable, unwritten, same_globals: bool) -> None:
+    """What a write must find once ``what`` is loaded, the model and its
+    drafter alike: nothing the daemon cannot hold (``unshippable``), every
+    parameter the held load wrote written (``unwritten``: those that were
+    not), the globals that load changed. Raises what it finds otherwise."""
+    why = list(unshippable) + sorted(f"{n}: not written" for n in unwritten)
+    if not same_globals:
+        why.append("other globals")
+    if why:
+        raise RuntimeError(
+            f"loading {what} leaves other state than the held: {why[:8]}"
+        )
+
+
 class _HeldLoad:
     """get_model's loader for a `load`: build on meta, and write the
     checkpoint into the storages the daemon's rank holds (``held``: their
     payload), a group of modules at a time (_Groups), once the main process
     says the servers are stopped. So the model's weights are never there
-    twice. A drafter's are not written: a write that would have to (all of
-    the checkpoint held again, or storages of the drafter's) is refused.
+    twice; its drafter's, which is built before the servers stop and loads
+    whole once the model is written, are until they are written
+    (`_write_draft`).
     ``only``: write just the groups these storages lie in (the main process
     says which, once it has every rank's); ``wrote``: what was written then."""
+
+    DRAFT = "<drafter>"  # among the groups: the drafter the daemon holds
 
     def __init__(self, rank: int, held: dict, conn, only=None):
         self.rank, self.held, self.conn = rank, held, conn
         self.only, self.wrote = only, None
 
+    def _held_draft(self, config, device):
+        """The drafter this write may have to write: the one the daemon holds
+        (its storages, how to rebuild its tensors). None: it holds none (a
+        server that read the checkpoint's from disk says so itself,
+        `client.disk_drafter_refusal`), or the drafter is a checkpoint of its
+        own, which no write writes: one that would have to is refused."""
+        draft, spec = self.held["draft"], config.speculative_config
+        theirs = set()
+        if draft:
+            process = draft["process"]
+            theirs = set(draft["export"]["storages"]) | set(process["storages"])
+        writes = self.only is None or self.only & theirs
+        if spec and spec.standalone_checkpoint():
+            if writes:
+                raise RuntimeError(
+                    "its drafter is a checkpoint of its own, whose weights a "
+                    "load does not write"
+                )
+            return None
+        if not draft:
+            return None
+        if writes and (process["storages"] or process["host"]):
+            raise RuntimeError("loading its drafter creates tensors outside the model")
+        make, _ = _maker(draft["export"], device)
+        return SimpleNamespace(theirs=theirs, make=make)
+
+    def _built_draft(self, config, device, target):
+        """This write's drafter, built as the daemon's rank built its own (its
+        target still on meta), and the bytes that took on the device. What
+        constructing it refuses, and another structure than the held one's,
+        are said before any server stops."""
+        held = self.held["draft"]
+        before = torch.cuda.memory_allocated(device)
+        try:
+            drafter = _build_draft(config, device, target, self.rank)
+        except Exception as e:
+            raise RuntimeError(f"its drafter cannot be built: {e!r}") from e
+        built = exported_structure(structure(drafter.model), held["export"])
+        why = _diff_key(held["structure"], built)
+        if why:
+            raise RuntimeError(
+                f"it builds another drafter than the one held: {why[:8]}"
+            )
+        return drafter, torch.cuda.memory_allocated(device) - before
+
+    def _write_draft(self, config, drafter, make) -> int:
+        """Load ``drafter`` (built before the servers stopped) as the daemon's
+        rank loaded its own, whole and after the model, and write it where
+        that holds it. Returns the bytes written."""
+        draft = self.held["draft"]
+        try:
+            rec = _load_draft(config, drafter)
+        except Exception as e:
+            raise RuntimeError(f"its drafter could not be loaded: {e!r}") from e
+        _same_state_left(
+            "its drafter",
+            rec.export["unshippable"],
+            set(draft["loaded"]) - set(rec.loaded),
+            rec.process["changes"] == draft["process"]["changes"],
+        )
+        return refill(rec.model, draft["export"]["plan"], make)
+
     def __call__(self, config, model_class, device):
         held, label = self.held, worker_process_name(config, self.rank)
         if config.load_dummy:  # a whole load fills them before processing, this after
             raise RuntimeError("its weights are dummies (--load_dummy)")
-        theirs = set(held["draft"]["export"]["storages"]) if held["draft"] else set()
-        if config.speculative_config and (self.only is None or self.only & theirs):
-            raise RuntimeError(
-                "its launch has a drafter, whose weights a load does not write"
-            )
         self.key = compute_key(config, self.rank)
         export, process = held["export"], held["process"]
         with params_on_meta():
@@ -625,6 +706,7 @@ class _HeldLoad:
             raise RuntimeError("its modules combine each other's weights at load")
         if process["storages"] or process["host"]:
             raise RuntimeError("loading it creates tensors outside the model")
+        draft = self._held_draft(config, device)
         make, _ = _maker(export, device)
         root = local_model_dir(config.model)
         # Said before any server stops: a load that reads nothing, or not every
@@ -644,14 +726,20 @@ class _HeldLoad:
                 "an object its load creates is held from several groups of "
                 f"modules: {split[:8]}"
             )
-        # A group's own memory twice, for what its processing makes of it.
+        drafter, beside = None, 0
+        if draft:
+            drafter, beside = self._built_draft(config, device, model)
+        # A group's own memory twice, for what its processing makes of it. The
+        # drafter is in memory by now and loads whole once the groups are
+        # written: as much again for that, if it is more. Both figures count
+        # the drafter: what was free before it was built, what is asked of it.
         own = list(map(groups.own_bytes, groups.order()))
-        need = own[0] + 2 * max(own) + (2 << 30)
-        free = torch.cuda.mem_get_info(device)[0]
-        if free < need:
+        asked = beside + max(own[0] + 2 * max(own), beside) + (2 << 30)
+        free = beside + torch.cuda.mem_get_info(device)[0]
+        if free < asked:
             raise RuntimeError(
-                f"{free / (1 << 30):.0f} GiB free on its GPU, and its largest group "
-                f"of modules takes about {need / (1 << 30):.0f} GiB to load"
+                f"{free / (1 << 30):.2f} GiB free on its GPU, and its largest group "
+                f"of modules or drafter takes about {asked / (1 << 30):.2f} GiB to load"
             )
         needs = None
         if self.only is None:
@@ -660,6 +748,8 @@ class _HeldLoad:
             wi.read_ahead(root)
         else:
             needs = groups.needed(self.only)
+            if draft and self.only & draft.theirs:
+                needs.append(self.DRAFT)
         states = [process_snapshot(config)]
         self.conn.send((None, needs))  # ready
         chosen = self.conn.recv()  # the go: the servers are stopped
@@ -673,18 +763,22 @@ class _HeldLoad:
             groups.write(groups.REST)
         states.append(process_snapshot(config))
         changed = process_export(states)
-        why = _leftover_meta(model) + changed["unshippable"]
         # What the held load wrote and this one did not keeps the old values.
         lacks = set(held["loaded"]) - loaded
-        why += sorted(f"{n}: not written" for n in lacks if groups.of(n) is not None)
-        # Some groups' loads leave only some of what the whole load does.
-        if chosen is None and changed["changes"] != process["changes"]:
-            why.append("other globals")
-        if why:
-            raise RuntimeError(
-                f"loading it leaves other state than the held: {why[:8]}"
-            )
+        _same_state_left(
+            "it",
+            _leftover_meta(model) + changed["unshippable"],
+            (n for n in lacks if groups.of(n) is not None),
+            # Some groups' loads leave only some of what the whole load does.
+            chosen is not None or changed["changes"] == process["changes"],
+        )
         peak = torch.cuda.max_memory_allocated(device)
+        # Every rank its drafter, if one's differs: its load may be collective.
+        if draft and (chosen is None or self.DRAFT in chosen):
+            groups.written += self._write_draft(config, drafter, draft.make)
+            peak = max(peak, torch.cuda.max_memory_allocated(device))
+            if self.wrote is not None:
+                self.wrote |= set(held["draft"]["export"]["storages"])
         torch.cuda.synchronize(device)
         took = ", ".join(f"{k} {s:.1f}s" for k, s in groups.seconds.items())
         logger.info(
@@ -692,8 +786,8 @@ class _HeldLoad:
             f"weights the daemon holds in {time.perf_counter() - t0:.1f}s ({took}), "
             f"{sum(k != groups.REST for k in groups.order())} module(s) by "
             "themselves, with at most "
-            f"{peak / (1 << 30):.2f} GiB of its own ({need / (1 << 30):.2f} GiB "
-            "free asked)"
+            f"{peak / (1 << 30):.2f} GiB of its own "
+            f"({asked / (1 << 30):.2f} GiB free asked)"
         )
         return model
 
@@ -832,7 +926,14 @@ class _DaemonLoad:
             lambda model: load_weights(model, config),
         )
         if config.speculative_config:
-            self.draft = _load_draft(config, device, self.rec.model, self.rank)
+            try:
+                drafter = _build_draft(config, device, self.rec.model, self.rank)
+                self.draft = _load_draft(config, drafter)
+            except Exception as e:  # noqa: BLE001 - only the drafter goes uncached
+                logger.warning(
+                    f"{_TAG} {worker_process_name(config, self.rank)}: the drafter "
+                    f"is not cached ({e!r}); servers load it from disk"
+                )
         return self.rec.model
 
 
@@ -842,8 +943,9 @@ def _init_env(config, rank: int):
     return init_model_env(config, rank, device_communicators=False)
 
 
-def _load_draft(config, device, target, rank: int) -> SimpleNamespace | None:
-    """The drafter's load; None: servers load it from disk."""
+def _build_draft(config, device, target, rank: int):
+    """The drafter of ``target``, built as ModelRunner builds it, without its
+    weights."""
     # What building and attaching a drafter reads from its runner, as
     # ModelRunner sets it.
     rope = getattr(get_hf_text_config(config.hf_config), "rope_parameters", None)
@@ -858,21 +960,15 @@ def _load_draft(config, device, target, rank: int) -> SimpleNamespace | None:
             is_pd_producer=kv_config_has_producer(config.kv_transfer_config or {})
         ),
     )
-    drafters = []
+    return construct_drafter(config, device, runner)
 
-    def build():
-        drafters.append(construct_drafter(config, device, runner))
-        return drafters[0].model
 
-    try:
-        rec = _load_and_export(config, build, lambda _: drafters[0].load_weights())
-    except Exception as e:  # noqa: BLE001 - only the drafter goes uncached
-        logger.warning(
-            f"{_TAG} {worker_process_name(config, rank)}: the drafter is not cached "
-            f"({e!r}); servers load it from disk"
-        )
-        return None
-    rec.drafter = drafters[0]
+def _load_draft(config, drafter) -> SimpleNamespace:
+    """A built drafter's load, and what it changed."""
+    rec = _load_and_export(
+        config, lambda: drafter.model, lambda _: drafter.load_weights()
+    )
+    rec.drafter = drafter
     return rec
 
 
