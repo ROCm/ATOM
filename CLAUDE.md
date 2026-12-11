@@ -164,7 +164,8 @@ Key entry points:
   deployment runs in its `build_plan.py` (MiniMax-M3, `M3Plan`; DeepSeek-V4.1 and
   Kimi-K3, both wrapped after load through
   `models.registry.mono_decode_installers`; V4.1's per-step cell decisions live in
-  `deepseek_v41/mono/{index,attention,moe}_plan.py`, each called by both the
+  `atom/mono/dsa_indexer/plan.py` (the indexer's, shared with the standalone
+  indexer) and `deepseek_v41/mono/{attention,moe}_plan.py`, each called by both the
   kernel and its CPU I3 test; its dual-copy regions in `numa_plan.py`; every
   build key a runner deploys in `build_plan.py` (`StepPlan`, made from the
   loaded model or from the HF config, so a harness builds the runner's keys;

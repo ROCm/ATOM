@@ -44,13 +44,13 @@ def _abi(key: build.IndexerBuild):
     return build.ABI
 
 
-# filed under the sources ``build.SOURCES`` hashes (``atom/mono`` and the FP4
-# cache addressing) and the variables they read (``ATOM_MONO_POLL_SLEEP_UNITS``:
+# filed under the sources ``build.SOURCES`` hashes (``build.SOURCE_PATHS``:
+# ``atom/mono`` and the FP4 cache addressing) and the variables they read (``ATOM_MONO_POLL_SLEEP_UNITS``:
 # ``polling.py`` bakes it into the kernels' ``s_sleep``)
 KERNELS = AotKernels(
     what="V4.1 Mono indexer",
     name="atom_v41_mono_indexer",
-    sources=(str(_ATOM / "mono"), str(_ATOM / "model_ops/indexer/layout.py")),
+    sources=tuple(str(_ATOM / path) for path in build.SOURCE_PATHS),
     env=("ROCM_PATH", polling_env.ENV),
     entry_key=entry_key,
     build=_build,

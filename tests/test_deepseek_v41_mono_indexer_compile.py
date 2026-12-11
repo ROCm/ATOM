@@ -5,7 +5,8 @@
 
 Compiled in a child process as the background build compiles them
 (``aot_preload._spawn_build``: compile only, for a named gfx950 target, no GPU
-needed), so the CPU lane runs these too."""
+needed). Needs aiter and FlyDSL (skipped where they are not installed, as in
+the CPU CI lane)."""
 
 import importlib.util
 import json

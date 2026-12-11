@@ -3,8 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Each row's TP work as the step's metadata launch writes it (the one decision
 the indexer kernel reads: ``tp_work.row_work``) against the host reference
-(``tp_plan.reference_work``), on the CPU: the launch runs under Triton's
-interpreter in a child process."""
+(``tp_plan.reference_work``), with no GPU: the launch runs under Triton's
+interpreter in a child process. Needs Triton (skipped where it is not
+installed, as in the CPU CI lane)."""
 
 import importlib.util
 import json

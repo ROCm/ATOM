@@ -20,7 +20,6 @@ import torch
 from atom.models.deepseek_v41.mono.indexer_plan import KeyPlan
 from atom.mono.dsa_indexer import build
 from atom.mono.dsa_indexer import plan as ip
-from atom.mono.dsa_indexer import tp_plan as tp
 from atom.mono.runtime.uncached import uncached_bytes
 
 
@@ -28,23 +27,16 @@ class IndexerWorkspace:
     def __init__(self, model, plan: KeyPlan):
         rows, width = plan.rows, plan.bound_max
         self.rows = rows
-        key = build.IndexerBuild(
-            rows, width, world=tp.kernel_world(plan.world, rows, width)
-        )
         dev = torch.device("cuda", torch.cuda.current_device())
-        self.scratch = uncached_bytes(build.scratch_bytes(key), dev)
-        self.local_scratch = (
-            uncached_bytes(build.scratch_bytes(build.reindex_build(key)), dev)
-            if plan.local
-            else None
-        )
-        self.full_scratch = (
-            uncached_bytes(
-                build.scratch_bytes(build.full_build(key, plan.full_ratio)), dev
-            )
-            if plan.full_ratio is not None
-            else None
-        )
+
+        def scratch(kind):
+            # the widest step's build of ``kind``, as the indexer keys it
+            return uncached_bytes(build.scratch_bytes(plan.kind_key(kind, rows)), dev)
+
+        kinds = plan.kinds()
+        self.scratch = scratch("indexer")
+        self.local_scratch = scratch("reindex") if "reindex" in kinds else None
+        self.full_scratch = scratch("full") if "full" in kinds else None
         self.ilog = torch.empty(rows, width, device=dev, dtype=torch.float32)
         self.ibmax = torch.empty(
             rows, ip.blocks(width), device=dev, dtype=torch.float32

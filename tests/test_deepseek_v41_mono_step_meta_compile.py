@@ -3,12 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The step-metadata Triton kernel (``metadata._step_meta_kernel``: the
 standalone indexer's, the layer runner's and the draft block's launches)
-compiled for gfx950 on the CPU, no GPU:
-what only the compiler refuses (a ``@triton.jit`` body reading a module
-global that is not a ``tl.constexpr``) fails here, where the interpreter
-tests accept it. Each launch is captured from its wrapper with CPU tensors and
-compiled from those arguments, so the signature and constexprs are the
-wrapper's own."""
+compiled for gfx950 with no GPU: what only the compiler refuses (a
+``@triton.jit`` body reading a module global that is not a ``tl.constexpr``)
+fails here, where the interpreter tests accept it. Each launch is captured from
+its wrapper with CPU tensors and compiled from those arguments, so the
+signature and constexprs are the wrapper's own. Needs Triton with its HIP
+backend (skipped where it is not installed, as in the CPU CI lane)."""
 
 import importlib.util
 from types import SimpleNamespace

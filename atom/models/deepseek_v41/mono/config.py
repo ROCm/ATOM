@@ -169,7 +169,7 @@ def atom_refusal(atom_config) -> str | None:
             keys <= ATTENTION_KEYS_MAX,
             f"{keys} attention keys a token > {ATTENTION_KEYS_MAX}",
         ),
-        # the indexer kernels' constants (``index_plan``)
+        # the indexer kernels' constants (``atom/mono/dsa_indexer/plan.py``)
         (
             (
                 hf.index_topk,
@@ -182,7 +182,7 @@ def atom_refusal(atom_config) -> str | None:
             "indexer shape",
         ),
         # the candidate producer ranks its blocks over every column, so its
-        # ratio's FULL rows never split over the ranks (``index_plan.splits``)
+        # ratio's FULL rows never split over the ranks (``dsa_indexer.plan.splits``)
         (
             hf.candidate_source_layer_id < 0
             or not ip.splits(

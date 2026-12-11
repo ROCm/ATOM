@@ -26,7 +26,8 @@ from atom.mono.runtime.abi import KernelAbi
 # and every AOT entry's (``indexer_aot``): the mono framework (``polling.py``
 # with the poll spacing its environment sets) and the FP4 cache addressing
 # (``fp4.py`` reads ``fp4_cache_byte`` / ``fp4_scale_byte`` from it)
-SOURCES = source_digest("mono", "model_ops/indexer/layout.py")
+SOURCE_PATHS = ("mono", "model_ops/indexer/layout.py")
+SOURCES = source_digest(*SOURCE_PATHS)
 
 MAX_LEGACY_TOKENS = 64
 MAX_TOKENS = BLOCKS

@@ -10,6 +10,7 @@ that does not start, the keys a plan's widths take, the AOT entry's key, and
 import pickle
 import subprocess
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +18,9 @@ import torch
 
 from atom.models.deepseek_v41.mono import indexer_aot as v41
 from atom.models.deepseek_v41.mono.indexer_plan import KeyPlan
+from atom.mono import polling, polling_env
 from atom.mono.dsa_indexer import build
+from atom.mono.plan import build_key
 from atom.mono.runtime import aot_preload as aot
 from atom.mono.runtime import step_kernels
 
@@ -191,11 +194,44 @@ def test_compiled_here_reads_the_compiled_artifact():
 
 
 def test_entry_key_carries_the_sources():
-    # the poll spacing and the FP4 cache addressing are in build.SOURCES:
-    # an entry built under another value is another entry
     key = PLAN.key(8)
     assert v41.entry_key(key)[1] == build.SOURCES
     assert v41.entry_key(key) != v41.entry_key(PLAN.key(16))
+    # the AOT cache declares the same files the digest hashes
+    assert [Path(p).relative_to(v41._ATOM).as_posix() for p in v41.KERNELS.sources] == [
+        Path(p).as_posix() for p in build.SOURCE_PATHS
+    ]
+
+
+def _digest():
+    """``build.SOURCES`` computed afresh (``source_digest`` is cached)."""
+    return build_key.source_digest.__wrapped__(*build.SOURCE_PATHS)
+
+
+def test_sources_change_with_the_poll_spacing(monkeypatch):
+    # ATOM_MONO_POLL_SLEEP_UNITS is baked into the kernels' s_sleep: an entry
+    # built under another value must be another entry
+    assert _digest() == build.SOURCES
+    other = 2 if polling.POLL_SLEEP_UNITS != 2 else 3
+    tag = f"poll_sleep_units={polling_env.units(str(other))}".encode()
+    monkeypatch.setattr(polling, "CACHE_TAG", tag)
+    assert _digest() != build.SOURCES
+
+
+def test_sources_change_with_the_fp4_cache_layout(monkeypatch):
+    # the FP4 index cache addressing lives outside atom/mono
+    # (model_ops/indexer/layout.py): an edit there must change the entry
+    read = Path.read_bytes
+
+    def edited(path):
+        data = read(path)
+        if path.as_posix().endswith("model_ops/indexer/layout.py"):
+            return data + b"\n# edited\n"
+        return data
+
+    assert _digest() == build.SOURCES
+    monkeypatch.setattr(Path, "read_bytes", edited)
+    assert _digest() != build.SOURCES
 
 
 def test_the_kernels_reach_the_build_process():
