@@ -194,6 +194,8 @@ def cache_cls():
         "CpuGpuBuffer": CpuGpuBuffer,
         "FP4_MFMA": FP4_MFMA,
         "IndexUnits": IndexUnits,
+        # The GPU-only HIP kernel build of an FP8 cache; no device here.
+        "warm_up_hip": lambda device: None,
     }
     # The quantized cache uses the production CPU view helper; load it without
     # importing the GPU writers in the same module.
