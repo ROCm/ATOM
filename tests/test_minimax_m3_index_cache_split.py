@@ -245,6 +245,19 @@ def test_checkpoint_eviction_counts_each_class():
     assert store.lookup(1) < 0 and _counts(pool) == [1, 1, 2, 2]
 
 
+def test_class_eviction_keeps_images_of_no_short_class():
+    pool, store = _checkpoint_store()
+    for prefix in (1, 2):  # image 1: classes 0, 1; image 2: classes 2, 3
+        assert store.begin_store(prefix, src_slot=0) is not None
+        store.complete_inflight()
+    pool.allocate(pool.pop(2))  # class 2's last free unit
+    assert _counts(pool) == [1, 1, 0, 1]
+    # image 1 is older but frees nothing of class 2: image 2 goes, 1 stays
+    assert store.ensure_free_units(1, class_need=[0, 0, 1, 0])
+    assert store.lookup(1) >= 0 and store.lookup(2) < 0
+    assert _counts(pool) == [1, 1, 1, 2]
+
+
 def test_split_index_is_no_part_of_a_checkpoint_unit():
     # a split index field holds this rank's pages at `p // P`, so an image keeps
     # to the other fields (and the draft window skips the split regions)
@@ -279,6 +292,60 @@ def _split_manager(monkeypatch, num_blocks, prefix_caching=False):
             kv_block_residue_classes=P,
         )
     )
+
+
+def test_one_class_takes_no_class_path(monkeypatch, seq_factory):
+    # flag off, every per-block and per-step entry keeps main's path
+    bm = BlockManager(
+        MockConfig(num_kvcache_blocks=16, kv_cache_block_size=4, max_model_len=256)
+    )
+
+    def no_class(*args, **kwargs):
+        raise AssertionError("a class path ran with one class")
+
+    for name in ("_class_need", "_classes_have_room"):
+        monkeypatch.setattr(bm, name, no_class)
+    monkeypatch.setattr(bm.kv, "_take_free_in_class", no_class)
+    seq = seq_factory(list(range(3, 9)))
+    assert bm.can_allocate(seq) >= 0
+    bm.allocate(seq)
+    for _ in range(4):
+        seq.append_token(5)
+        assert bm.can_append(seq)
+        bm.may_append(seq)
+    assert len(seq.block_table) == 3
+    bm.deallocate(seq)
+
+
+def test_pd_growth_reserve_counts_each_class(monkeypatch, seq_factory):
+    # `pd_admission`'s growth reserve: the pool's total can cover it while the
+    # class the next decode blocks come from cannot, so that one defers too
+    from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
+    from atom.sampling_params import SamplingParams
+
+    def admits(class3_spent):
+        bm = _split_manager(monkeypatch, 16)
+        for _ in range(class3_spent):
+            bm.kv.allocate(bm.kv.pop(3))
+        policy = PdAdmissionController(
+            None,
+            1024,
+            SimpleNamespace(pd_receive_block_offset=lambda seq, n, cached: 0),
+            bm,
+            reserve_tokens=4,
+        )
+        params = SamplingParams(max_tokens=100)
+        running = seq_factory(list(range(3, 15)), sampling_params=params)
+        bm.allocate(running)  # positions 0-2; grows into position 3: class 3
+        candidate = seq_factory(list(range(20, 32)), sampling_params=params)
+        probe = SimpleNamespace(num_cached_blocks=0, num_new_blocks=3)
+        # 13 - 3 free past the candidate's prompt, 2 reserved: the total holds
+        assert bm.kv.num_free - 3 - 2 >= 0
+        ok, _ = policy.check(candidate, probe, running=[running])
+        return ok, policy.deferred["free_kv"]
+
+    assert admits(class3_spent=2) == (True, 0)  # class 3: 2 free, 2 reserved
+    assert admits(class3_spent=3) == (False, 1)  # class 3: 1 free, 2 reserved
 
 
 def test_flag_off_pops_without_a_position(monkeypatch, seq_factory):

@@ -427,7 +427,19 @@ class PageUnitCheckpointStore:
         Which checkpoints those are does not change the answer, only how soon
         the loop reaches it, so a future `_next_victim` cannot move this gate.
         """
-        short = [] if class_need is None else self._class_shortfall(class_need)
+        if class_need is None:  # one class: the total is the whole question
+            if count <= self.pool.num_free:
+                return True
+            protected = (
+                self.lookup(protected_hash) if protected_hash is not None else -1
+            )
+            shortfall = count - self.pool.num_free
+            for checkpoint_id in self._evictable(protected):
+                shortfall -= len(self.records[checkpoint_id].unit_ids)
+                if shortfall <= 0:
+                    return True
+            return False
+        short = self._class_shortfall(class_need)
         if count <= self.pool.num_free and not any(short):
             return True
         protected = self.lookup(protected_hash) if protected_hash is not None else -1
@@ -436,7 +448,7 @@ class PageUnitCheckpointStore:
         for checkpoint_id in self._evictable(protected):
             unit_ids = self.records[checkpoint_id].unit_ids
             shortfall -= len(unit_ids)
-            for unit_id in unit_ids if modulus else ():
+            for unit_id in unit_ids:
                 short[unit_id % modulus] -= 1
             if shortfall <= 0 and all(s <= 0 for s in short):
                 return True
@@ -446,17 +458,27 @@ class PageUnitCheckpointStore:
         self, count: int, class_need: list[int] | None = None
     ) -> bool:
         """`_ensure_free_total`, then, for a split index cache's `class_need`
-        (see `has_available_units`), checkpoints spent least recently used
-        first until every residue class holds its need. Refused before
-        anything is spent when the eligible set cannot reach both."""
-        if class_need is not None and not self.has_available_units(
-            count, class_need=class_need
-        ):
+        (see `has_available_units`), until every residue class holds its need:
+        the least recently used checkpoint holding a unit of a class still
+        short, so one that would free none of what is missing is kept.
+        Refused before anything is spent when the eligible set cannot reach
+        both."""
+        if class_need is None:
+            return self._ensure_free_total(count)
+        if not self.has_available_units(count, class_need=class_need):
             return False
         if not self._ensure_free_total(count):
             return False
-        while class_need is not None and any(self._class_shortfall(class_need)):
-            victim = self._next_victim()
+        modulus = len(class_need)
+        while any(short := self._class_shortfall(class_need)):
+            victim = next(
+                (
+                    cid
+                    for cid in self._evictable()
+                    if any(short[u % modulus] for u in self.records[cid].unit_ids)
+                ),
+                -1,
+            )
             if victim < 0:
                 return False
             self._evict(victim)

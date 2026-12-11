@@ -305,7 +305,10 @@ class BlockManager:
         # Blocks placed by residue class (`Config.kv_block_residue_classes`):
         # the block for table position `b` is taken from the class `b % P`
         # (`_fresh_block`), and admission asks each class for its share
-        # (`_classes_have_room`). 1: one class, any block for any position.
+        # (`_classes_have_room`). 1: one class, any block for any position, and
+        # every entry below takes main's path without a class in sight
+        # (`_fresh_block`, `_has_page_units`, `_ensure_page_units`,
+        # `can_append`): that path runs per block and per running sequence.
         self.residue_classes = config.kv_block_residue_classes
         # The compressed KV blocks. Same class the sliding window uses for its
         # own index space — hash eviction has to happen at the same moment in
@@ -745,15 +748,18 @@ class BlockManager:
         or a skipped decode, not this.
         """
         if self.residue_classes == 1:
-            position = None
-        elif position is None:
-            raise AssertionError("a split index cache places a block by position")
-        span = None if position is None else (position, position + 1)
-        if not self._ensure_page_units(1, span=span):
-            raise AssertionError("No PAGE unit available for a fresh KV block")
-        # Only ATOM's `BlockPool` places by residue (`make_block_pool` refuses a
-        # connector's pool under a split); `KVBlockPool.pop` takes nothing.
-        block_id = self.kv.pop() if position is None else self.kv.pop(position)
+            # A connector's pool (`KVBlockPool.pop`) takes no position.
+            if not self._ensure_page_units(1):
+                raise AssertionError("No PAGE unit available for a fresh KV block")
+            block_id = self.kv.pop()
+        else:
+            # Only ATOM's `BlockPool` places by residue (`make_block_pool`
+            # refuses a connector's pool under a split).
+            if position is None:
+                raise AssertionError("a split index cache places a block by position")
+            if not self._ensure_page_units(1, span=(position, position + 1)):
+                raise AssertionError("No PAGE unit available for a fresh KV block")
+            block_id = self.kv.pop(position)
         self.kv.allocate(block_id)
         return block_id
 
@@ -835,6 +841,12 @@ class BlockManager:
     ) -> bool:
         """Whether `count` PAGE units can be had. `span` is the half-open range
         of table positions they are for (`_classes_have_room`)."""
+        if self.residue_classes == 1:
+            if self.paged_state_checkpoints is None:
+                return self.kv.has_free(count)
+            return self.paged_state_checkpoints.has_available_units(
+                count, protected_hash=protected_checkpoint_hash
+            )
         need = self._class_need(count, span)
         if self.paged_state_checkpoints is None:
             return self.kv.has_free(count) and self._classes_have_room(need)
@@ -846,6 +858,10 @@ class BlockManager:
     def _ensure_page_units(
         self, count: int, *, span: tuple[int, int] | None = None
     ) -> bool:
+        if self.residue_classes == 1:
+            if self.paged_state_checkpoints is None:
+                return self.kv.has_free(count)
+            return self.paged_state_checkpoints.ensure_free_units(count)
         need = self._class_need(count, span)
         if self.paged_state_checkpoints is None:
             return self.kv.has_free(count) and self._classes_have_room(need)
@@ -853,7 +869,8 @@ class BlockManager:
 
     def _class_need(self, count: int, span: tuple[int, int] | None) -> list[int] | None:
         """Free blocks each residue class of a split index cache must give
-        `count` blocks for table positions `span`; None without a split.
+        `count` blocks for table positions `span`; None when there are none to
+        give. Only asked with more than one class.
 
         A block at position `b` comes from class `b % P` (`_fresh_block`), and a
         prefix hit claims a cached block that is already of its position's
@@ -863,7 +880,7 @@ class BlockManager:
         hold `count`, the most any allocation of `count` blocks could ask of one.
         """
         splits = self.residue_classes
-        if splits == 1 or count <= 0:
+        if count <= 0:
             return None
         if span is None:
             return [count] * splits
@@ -884,9 +901,25 @@ class BlockManager:
             self.kv.num_free_in_class(residue) >= n for residue, n in enumerate(need)
         )
 
-    def _admission_span(self, seq: Sequence) -> tuple[int, int]:
+    def classes_hold(self, demands) -> bool:
+        """Whether every residue class holds what `demands` ask of it together:
+        `(count, span)` pairs, each counted as `_class_need` counts it. True
+        with one class, where a total check is the whole answer."""
+        if self.residue_classes == 1:
+            return True
+        totals = [0] * self.residue_classes
+        for count, span in demands:
+            need = self._class_need(count, span)
+            if need is not None:
+                totals = [t + n for t, n in zip(totals, need)]
+        return self._classes_have_room(totals)
+
+    def _admission_span(self, seq: Sequence) -> tuple[int, int] | None:
         """The table positions an admission of `seq` may draw blocks for: its
-        prompt and the draft lookahead `allocate` takes right after it."""
+        prompt and the draft lookahead `allocate` takes right after it. None
+        with one class, which asks no positions."""
+        if self.residue_classes == 1:
+            return None
         return (
             0,
             self.num_pool_blocks(len(seq)) + self.draft_lookahead_blocks(len(seq)),
@@ -2242,8 +2275,13 @@ class BlockManager:
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
         self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
-        for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
-            seq.block_table.append(self._fresh_block(len(seq.block_table)))
+        table, fresh = seq.block_table, self._fresh_block
+        if self.residue_classes == 1:
+            for _ in range(len(table), self.num_pool_blocks(len(seq))):
+                table.append(fresh())
+        else:  # each block of its position's class
+            for position in range(len(table), self.num_pool_blocks(len(seq))):
+                table.append(fresh(position))
         seq.num_cached_tokens = num_cached_blocks * hbs
 
         # Per-request cache: claim this seq's slot indices from the
@@ -4196,6 +4234,12 @@ class BlockManager:
         `append_blocks_needed` free units, of the table positions they are for
         (a split index cache's per-class room, `_classes_have_room`)."""
         needed = self.append_blocks_needed(seq, num_new_tokens, lookahead)
+        if self.residue_classes == 1:
+            # `_has_page_units(needed)`, inline: asked per running sequence per
+            # step, at main's call depth.
+            if self.paged_state_checkpoints is None:
+                return self.kv.has_free(needed)
+            return self.paged_state_checkpoints.has_available_units(needed)
         current = len(seq.block_table)
         return self._has_page_units(needed, span=(current, current + needed))
 

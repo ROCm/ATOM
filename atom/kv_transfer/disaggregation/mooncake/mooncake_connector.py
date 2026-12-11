@@ -3857,9 +3857,12 @@ class MooncakeConnector(KVConnectorBase):
         num_regions = len(self.kv_caches_base_addr)
         plan = self._block_plan(request_data, len(consumer_base_addrs), req_id)
         cmap = plan.cmap
-        # Regions whose consumer holds only its part of the blocks: written
-        # directly, block `b` only to rank `b % splits`, at page `b // splits`.
-        # They never ride staging or landing, which address `base + b * bpb`.
+        # Regions whose consumer holds only its part of the blocks: block `b`
+        # goes only to rank `b % splits`, at page `b // splits`. A staging
+        # producer stages them in their own plan (`_make_split_page_plan`),
+        # written to those pages; they never ride landing, which addresses
+        # `base + b * bpb`. Without staging they are written directly
+        # (`_write_split_regions`).
         split_regions = {
             region_idx: tuple(consumer_splits[cmap[region_idx]])
             for region_idx in range(num_regions)

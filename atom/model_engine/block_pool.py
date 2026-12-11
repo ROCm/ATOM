@@ -178,10 +178,24 @@ class BlockPool(KVBlockPool):
         self._cached_by_class: list[OrderedDict[int, float]] = [
             OrderedDict() for _ in range(residue_classes)
         ]
+        # Class 0's containers, which are the whole pool's with one class: the
+        # per-block paths (`pop`, `allocate`, `free`) read them straight then,
+        # at main's cost. Every container is only ever changed in place.
+        self._vacant = self._vacant_by_class[0]
+        self._cached = self._cached_by_class[0]
+        self._protected = self._protected_by_class[0]
+        # Built from the heaps' own int objects, not fresh ones from `ids`: a
+        # membership test of a popped id then matches by identity, which the
+        # per-block `pop` / `free` paths feel (main builds it from its heap).
+        vacant_ids = (
+            self._vacant_by_class[0]
+            if residue_classes == 1
+            else [b for heap in self._vacant_by_class for b in heap]
+        )
         self._free: set[int] = (
-            _ResidueCountingSet(ids, residue_classes)
+            _ResidueCountingSet(vacant_ids, residue_classes)
             if residue_classes > 1
-            else set(ids)
+            else set(vacant_ids)
         )
         self._used: set[int] = set()
         # Raw PAGE units reserved by multi-unit objects such as state checkpoints.
@@ -362,7 +376,8 @@ class BlockPool(KVBlockPool):
             container.clear()
         self._reused.clear()
         modulus = self.residue_classes
-        self._vacant_by_class = [[] for _ in range(modulus)]
+        for vacant in self._vacant_by_class:
+            vacant.clear()
         for block_id in sorted(self._free):  # ascending: each is a heap
             self._vacant_by_class[block_id % modulus].append(block_id)
 
@@ -375,7 +390,13 @@ class BlockPool(KVBlockPool):
         callers that count evictions must not count those.
         """
         block = self.blocks[block_id]
-        self._protected_by_class[block_id % self.residue_classes].pop(block_id, None)
+        modulus = self.residue_classes
+        protected = (
+            self._protected
+            if modulus == 1
+            else self._protected_by_class[block_id % modulus]
+        )
+        protected.pop(block_id, None)
         self._reused.discard(block_id)
         dropped = False
         if block.hash != -1 and self._hash_to_block_id.get(block.hash) == block_id:
@@ -396,11 +417,25 @@ class BlockPool(KVBlockPool):
         block taken without a position (a raw unit) keeps every class's share
         of the pool.
         """
-        if self.residue_classes == 1:
-            return self._take_free_in_class(0)
-        return self._take_free_in_class(
-            max(range(self.residue_classes), key=self.num_free_in_class)
-        )
+        if self.residue_classes > 1:
+            return self._take_free_in_class(
+                max(range(self.residue_classes), key=self.num_free_in_class)
+            )
+        # One class: `_take_free_in_class(0)`, without the class lookups.
+        free, blocks = self._free, self.blocks
+        vacant = self._vacant
+        while vacant:
+            block_id = heappop(vacant)
+            if block_id in free and blocks[block_id].hash == -1:
+                free.discard(block_id)
+                return block_id
+        for container in (self._cached, self._protected):
+            while container:
+                block_id, _ = container.popitem(last=False)
+                if block_id in free and blocks[block_id].hash != -1:
+                    free.discard(block_id)
+                    return block_id
+        return -1
 
     def _take_free_in_class(self, residue: int) -> int:
         """Next free id with ``id % residue_classes == residue``, or -1.
@@ -440,10 +475,10 @@ class BlockPool(KVBlockPool):
         ``residue_classes`` (a split index cache keeps a block on rank
         ``id % P``, and the block for position ``b`` must live on rank
         ``b % P``). Without it, any class: a raw unit has no position."""
-        if residue is not None and self.residue_classes > 1:
-            block_id = self._take_free_in_class(residue % self.residue_classes)
-        else:
+        if residue is None or self.residue_classes == 1:
             block_id = self._take_free()
+        else:
+            block_id = self._take_free_in_class(residue % self.residue_classes)
         if block_id < 0:
             raise AssertionError("No free blocks available")
         return block_id
@@ -457,7 +492,12 @@ class BlockPool(KVBlockPool):
         leftover entry is only a wasted pop.
         """
         self._free.discard(block_id)
-        residue = block_id % self.residue_classes
+        modulus = self.residue_classes
+        if modulus == 1:
+            self._cached.pop(block_id, None)
+            self._protected.pop(block_id, None)
+            return
+        residue = block_id % modulus
         self._cached_by_class[residue].pop(block_id, None)
         self._protected_by_class[residue].pop(block_id, None)
 
@@ -503,6 +543,20 @@ class BlockPool(KVBlockPool):
         self._used.remove(block_id)
         self._free.add(block_id)
         modulus = self.residue_classes
+        if modulus == 1:  # main's path: the one class's containers
+            if block.hash != -1:
+                released = monotonic() if self.stamp_release else 0.0
+                if block_id in self._reused:
+                    self._protected[block_id] = released
+                    self._trim_protected()
+                else:
+                    self._cached[block_id] = released
+                return
+            vacant = self._vacant
+            heappush(vacant, block_id)
+            if len(vacant) > 2 * self.num_blocks + 2:
+                self._rebuild_vacant(0)
+            return
         residue = block_id % modulus
         if block.hash != -1:
             released = monotonic() if self.stamp_release else 0.0
@@ -514,15 +568,22 @@ class BlockPool(KVBlockPool):
             return
         vacant = self._vacant_by_class[residue]
         heappush(vacant, block_id)
-        # Stale entries are skipped, not removed, so the heap can outgrow the
-        # class under churn. Rebuilding costs one pass over the free set and
-        # buys at least the class's share of `num_blocks` pushes.
         if len(vacant) > 2 * (self.num_blocks // modulus) + 2:
-            blocks = self.blocks
-            vacant[:] = [
-                b for b in self._free if b % modulus == residue and blocks[b].hash == -1
-            ]
-            heapify(vacant)
+            self._rebuild_vacant(residue)
+
+    def _rebuild_vacant(self, residue: int) -> None:
+        """Rebuild class `residue`'s vacant heap from the free set, in place.
+
+        Stale entries are skipped, not removed, so a heap can outgrow its class
+        under churn. Rebuilding costs one pass over the free set and buys at
+        least the class's share of `num_blocks` pushes.
+        """
+        modulus, blocks = self.residue_classes, self.blocks
+        vacant = self._vacant_by_class[residue]
+        vacant[:] = [
+            b for b in self._free if b % modulus == residue and blocks[b].hash == -1
+        ]
+        heapify(vacant)
 
     def _trim_protected(self) -> None:
         # Bound protection so new prefixes can compete for cache space. The
