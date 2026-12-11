@@ -2176,6 +2176,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_REFRESH_LOCAL_PREFIX": lambda: (
         os.getenv("ATOM_POOL_REFRESH_LOCAL_PREFIX", "1") == "1"
     ),
+    # A pool is asked for a request's prefix once (`_fetch_shared_prefix`), on
+    # the request's first walk, which with ATOM_PREFILL_ORDER=cached_first is
+    # the tick it arrives. A request that then waits longer than the pool keeps
+    # free blocks finds the copy evicted at admission and recomputes it. With
+    # this set, admission asks again for a request last asked this many seconds
+    # ago or longer (only what is missing locally is copied). 0 asks once.
+    "ATOM_POOL_COPY_REASK_S": lambda: _finite_float_env(
+        "ATOM_POOL_COPY_REASK_S", 0.0, allow_zero=True
+    ),
+    # 0: the cached_first ordering probe starts no copy, so a request deep in
+    # the queue does not pull its prefix in long before it can run; the early
+    # copy (the first waiting requests) and admission start it. 1 as before.
+    "ATOM_POOL_ORDER_PROBE_COPIES": lambda: (
+        os.getenv("ATOM_POOL_ORDER_PROBE_COPIES", "1") == "1"
+    ),
+    # Share of the pool's blocks the copies of requests still waiting may hold
+    # (in flight, or landed and not yet admitted) before the early copy starts
+    # no more; the ordering probe then starts none either. A burst whose
+    # prefixes are more than the pool otherwise has its copies evict each
+    # other (and what was local). 0: no bound.
+    "ATOM_POOL_COPY_BUDGET": lambda: _finite_float_env(
+        "ATOM_POOL_COPY_BUDGET", 0.0, allow_zero=True
+    ),
+    # Waiting requests the early pool copy looks at
+    # (`_early_copy_shared_prefixes`). With a small pool (P on PP2) the
+    # prefixes of 64 waiting requests are more than it holds, and their copies
+    # evict each other before the requests run.
+    "ATOM_POOL_EARLY_COPY_SCAN": lambda: _int_env("ATOM_POOL_EARLY_COPY_SCAN", 64),
+    # 1: those are the ones that arrived first, not the first ones of
+    # `waiting`. cached_first ranks a request by its local hit, so one whose
+    # prefix only another pool holds sits at the back until it is copied in;
+    # in arrival order it is copied in turn, then ranks by the hit that landed.
+    "ATOM_POOL_EARLY_COPY_FIFO": lambda: (
+        os.getenv("ATOM_POOL_EARLY_COPY_FIFO", "0") == "1"
+    ),
     # Default on (0 turns it off). Offload load wait, the doorbell part
     # (`atom/kv_transfer/offload/load_wait.py`): each step of the
     # single-engine and DP loops runs the early tier load ahead of schedule()

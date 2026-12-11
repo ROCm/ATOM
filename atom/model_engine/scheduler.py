@@ -1221,6 +1221,8 @@ class Scheduler:
         # (`_early_copy_shared_prefixes`), and whether the group holds its
         # prefill for a rank whose waiting requests are all mid-copy.
         self._early_pool_copy = envs.ATOM_POOL_EARLY_COPY
+        self._early_copy_scan = max(0, envs.ATOM_POOL_EARLY_COPY_SCAN)
+        self._early_copy_fifo = envs.ATOM_POOL_EARLY_COPY_FIFO
         # How long a pass with nothing to run anywhere in the group waits for
         # this rank's copies in flight (`_await_arriving_copies`); 0 = never.
         self._pool_copy_wait_s = max(0, envs.ATOM_POOL_COPY_WAIT_MS) / 1000.0
@@ -3048,6 +3050,7 @@ class Scheduler:
 
             # Its prefix is still being copied in from another rank's pool:
             # admitting it now would recompute what is about to land.
+            self.block_manager.rearm_shared_prefix(seq)
             if self.block_manager.shared_prefix_pending(
                 seq
             ) and not self._land_copy_in_pass(seq):
@@ -4164,7 +4167,17 @@ class Scheduler:
             )
             return (2, max(0, seq.num_prompt_tokens - cached), pos)
 
-        ordered = [seq for _, seq in sorted(enumerate(self.waiting), key=key)]
+        # ATOM_POOL_ORDER_PROBE_COPIES=0: ranking a request must not pull its
+        # prefix in from other pools; it may be far from running.
+        # A budget for the copies (ATOM_POOL_COPY_BUDGET) implies it: the probe
+        # asks for every waiting request, whatever the pool can keep.
+        bm.copies_suppressed = (
+            not envs.ATOM_POOL_ORDER_PROBE_COPIES or envs.ATOM_POOL_COPY_BUDGET > 0
+        )
+        try:
+            ordered = [seq for _, seq in sorted(enumerate(self.waiting), key=key)]
+        finally:
+            bm.copies_suppressed = False
         self.waiting.clear()
         self.waiting.extend(ordered)
 
@@ -5085,6 +5098,16 @@ class Scheduler:
     # copies in flight.
     _ARRIVING_MAX_TICKS = 8
 
+    def _early_copy_window(self):
+        """The waiting requests the early pool copy looks at: the first
+        `ATOM_POOL_EARLY_COPY_SCAN` of `waiting`, or with
+        `ATOM_POOL_EARLY_COPY_FIFO` the ones that arrived first."""
+        if self._early_copy_fifo:
+            return sorted(self.waiting, key=lambda seq: seq.arrive_time)[
+                : self._early_copy_scan
+            ]
+        return itertools.islice(self.waiting, 0, self._early_copy_scan)
+
     def _early_copy_shared_prefixes(self) -> int:
         """Start copying in the prefixes other ranks' pools hold for waiting
         requests, on any tick (HOLD or FIRE). Returns how many copies started.
@@ -5109,12 +5132,22 @@ class Scheduler:
             or not bm.copies_shared_prefixes
         ):
             return 0
+        # ATOM_POOL_COPY_BUDGET: a copy is free blocks, and the next copies
+        # evict it. So no more are started than the pool can keep until their
+        # requests run: the blocks given to waiting requests' copies are
+        # bounded, and the requests past the bound are copied in as those
+        # ahead of them are admitted (or by admission itself).
+        budget = bm.shared_copy_budget
+        backlog = bm.shared_copy_backlog(self.waiting) if budget else 0
         started = 0
-        for seq in itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN):
+        for seq in self._early_copy_window():
             if seq.status != SequenceStatus.WAITING:
                 continue
+            if budget and backlog >= budget:
+                break
             if bm.start_shared_prefix_copy(seq):
                 started += 1
+                backlog += bm.shared_copy_blocks(seq) if budget else 0
                 if started >= self._EARLY_COPY_PER_TICK:
                     break
         return started
@@ -5153,7 +5186,7 @@ class Scheduler:
         return self._wait_in_pass(
             [
                 seq
-                for seq in itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN)
+                for seq in self._early_copy_window()
                 if seq.status == SequenceStatus.WAITING
                 and seq.id not in waited
                 and bm.shared_prefix_in_flight(seq)

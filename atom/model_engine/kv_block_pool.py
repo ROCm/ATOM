@@ -217,6 +217,10 @@ class KVBlockPool(ABC):
         """Whether a background copy for `owner` is still in flight."""
         return False
 
+    def fetch_size(self, owner: Hashable) -> int:
+        """How many blocks `owner`'s background copy in flight was given."""
+        return 0
+
     def wait_fetch(self, owner: Hashable, timeout_s: float) -> bool:
         """Wait at most `timeout_s` for `owner`'s background copy to finish.
         True once none is in flight for it: landed or failed, either way
