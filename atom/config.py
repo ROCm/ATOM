@@ -2319,6 +2319,19 @@ def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
     return None
 
 
+def kv_transfer_instance_nonce(kv_transfer_config: Any) -> str:
+    """A random id for a server instance whose P/D connector is MoRIIO with
+    ``moriio_backend`` ``fabric`` (`multi`'s P/D sub-connector included); ""
+    for any other transfer config."""
+    from atom.kv_transfer.disaggregation.factory import moriio_fabric_config
+
+    if moriio_fabric_config(kv_transfer_config) is None:
+        return ""
+    import uuid
+
+    return uuid.uuid4().hex
+
+
 @dataclass
 class Config:
     model: str
@@ -2502,6 +2515,16 @@ class Config:
     torch_dtype: torch.dtype = field(init=False)
     speculative_config: SpeculativeConfig | None = None
     kv_transfer_config: dict = field(default_factory=dict)
+    # One random id per server instance running a MoRIIO fabric connector
+    # (`kv_transfer_instance_nonce`), drawn where the config is built. Every
+    # engine core and worker, a TP rank on another node included, gets it with
+    # the pickled config. A producer moving full SLOT regions stamps it into
+    # each request's transfer params and refuses a push asked for under
+    # another instance's id: a restarted producer reuses request ids. Not a
+    # compile factor.
+    kv_transfer_instance_nonce: str = field(
+        default="", init=False, repr=False, compare=False
+    )
     offload_min_load_tokens: int | None = field(default=None, init=False)
     # A frontend's own stable form of its speculative config, which the offload
     # PAGE namespace hashes in place of `speculative_config`: only the frontend
@@ -3172,6 +3195,10 @@ class Config:
                 import ast
 
                 self.kv_transfer_config = ast.literal_eval(self.kv_transfer_config)
+        if not self.kv_transfer_instance_nonce:
+            self.kv_transfer_instance_nonce = kv_transfer_instance_nonce(
+                self.kv_transfer_config
+            )
         if (
             isinstance(self.kv_transfer_config, dict)
             and str(self.kv_transfer_config.get("kv_connector", "")).strip().casefold()

@@ -75,7 +75,7 @@ from atom.observability import tracing
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import StructuredRequest, is_structured
 from atom.utils import envs, get_hf_text_config
-from atom.utils.selector import attn_family
+from atom.utils.selector import Family, attn_family
 
 if TYPE_CHECKING:
     from atom.model_engine.prefill_delayer import PrefillDelayer
@@ -107,7 +107,9 @@ def defers_output(config, family=None) -> bool:
     the first sampled token, and deferring makes it decode once more to surface
     that token, so the consumer applies T0 to a state that already has it. A
     paged write lands at T0's own position, so only a recurrent state notices.
-    `family` is the config's `attn_family`, resolved here when not given.
+    Nor for a DeepSeek-V4 producer on MoRIIO fabric, whose push reads the live
+    state slot that extra decode would write. `family` is the config's
+    `attn_family`, resolved here when not given.
     """
     if getattr(config, "pipeline_parallel_size", 1) > 1:
         return False
@@ -117,7 +119,20 @@ def defers_output(config, family=None) -> bool:
         return False
     if family is None:
         family = attn_family(get_hf_text_config(config.hf_config))
-    return not family.has_recurrent_state
+    if family.has_recurrent_state:
+        return False
+    # DeepSeek-V4 over MoRIIO fabric pushes the full SLOT straight from the
+    # request's live state slot: one more decode after the KV-ready event
+    # would write into it while the push reads it.
+    return not (family == Family.V4 and _moriio_fabric_producer(config))
+
+
+def _moriio_fabric_producer(config) -> bool:
+    """Whether this producer's P/D connector is MoRIIO with moriio_backend
+    fabric (`multi`'s P/D sub-connector included)."""
+    from atom.kv_transfer.disaggregation.factory import moriio_fabric_config
+
+    return moriio_fabric_config(getattr(config, "kv_transfer_config", None)) is not None
 
 
 class ChunkKind(enum.Enum):

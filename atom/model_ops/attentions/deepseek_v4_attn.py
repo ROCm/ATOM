@@ -161,11 +161,25 @@ from atom.utils.tbo import NUM_TBO_UBATCHES, UBatchSlice
 logger = logging.getLogger("atom")
 
 
+def _moriio_fabric(kv_transfer_config: dict | None) -> bool:
+    """MoRIIO over the scale-up fabric (``moriio_backend`` ``fabric``).
+
+    It moves every PAGE region by its semantic role and a request's full SLOT
+    with them (`MoRIIOConnector._register_pages_and_slots`), so it needs no
+    compressor staging and takes the FP4 indexer's two PAGE pools as they are.
+    """
+    from atom.kv_transfer.disaggregation.factory import moriio_fabric_config
+
+    return moriio_fabric_config(kv_transfer_config) is not None
+
+
 def _uses_pd_staging(kv_transfer_config: dict | None) -> bool:
     """Whether this transfer topology needs compressor-only P/D staging."""
 
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
+    if _moriio_fabric(kv_transfer_config):
+        return False
     return KVConnectorFactory.topology_uses_pd_staging(kv_transfer_config)
 
 
@@ -188,9 +202,11 @@ def _validate_fp4_indexer_transfer(kv_transfer_config: dict) -> None:
         for child in kv_transfer_config.get("connectors", []):
             _validate_fp4_indexer_transfer(child)
     elif name != "mooncake" and _uses_pd_staging(kv_transfer_config):
+        # MoRIIO with moriio_backend fabric needs no staging (`_uses_pd_staging`).
         raise NotImplementedError(
-            "DeepSeek-V4 FP4 index PD transfer requires Mooncake; "
-            f"{name} does not consume the V4 PAGE/SLOT transfer regions"
+            "DeepSeek-V4 FP4 index PD transfer requires Mooncake or MoRIIO with "
+            f"moriio_backend fabric; {name} does not consume the V4 PAGE/SLOT "
+            "transfer regions"
         )
 
 
@@ -1663,8 +1679,25 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         `cp_gather_indexer_k_quant_cache`, not the sparse-attn kernel. What one
         of its blocks holds is `_indexer_fields`; the axes in front of it are
         layer-major, so each per-CSA slice `pool[pos]` is contiguous.
+
+        Under ``moriio_backend`` ``fabric`` the peer imports these PAGE pools,
+        so they are allocated in fabric-exportable memory, from the MemPool
+        the planes come from (`KVConnectorFactory.per_request_state_pool`).
         """
         del buf
+        config = getattr(self.model_runner, "config", None)
+        transfer_config = getattr(config, "kv_transfer_config", None)
+        if _moriio_fabric(transfer_config):
+            from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+            context = KVConnectorFactory.per_request_state_pool(config)
+            if context is not None:
+                with context:
+                    return self._allocate_indexer_pools(blocks)
+        return self._allocate_indexer_pools(blocks)
+
+    def _allocate_indexer_pools(self, blocks: int) -> dict[str, torch.Tensor]:
+        """The body of `allocate_kv_cache_tensors`: the CSA indexer pools."""
         self.num_blocks = blocks * self.block_ratio
         runner = self.model_runner
         device = runner.device
