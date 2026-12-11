@@ -63,6 +63,8 @@ class AtomRolloutWorker(BaseWorker):
             assert_supported_r3(
                 replay_mode=r3_cfg.replay_mode,
                 generation_backend=str(policy.get("generation_backend", "") or ""),
+                # this worker always drives the FIFO AtomEngine
+                atom_transport="fifo",
             )
         self._r3 = R3Manager(r3_cfg)
         self._log.info("AtomRolloutWorker: engine ready for %s", model_name)

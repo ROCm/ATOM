@@ -959,6 +959,7 @@ class AtomRLConfig:
         assert_supported_r3(
             replay_mode=self.moe.r3.replay_mode,
             generation_backend=self.policy.generation_backend,
+            atom_transport=self.policy.generation.atom_cfg.transport,
         )
 
     @classmethod

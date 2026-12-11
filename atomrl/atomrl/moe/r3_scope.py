@@ -4,8 +4,8 @@
 
 """Production R3 is hard-assignment expert ids from a vLLM or ATOM rollout.
 
-``assert_supported_r3`` fail-closes any other rollout backend and
-``replay_mode=distribution``.
+``assert_supported_r3`` fail-closes any other rollout backend, an ATOM rollout
+off the Ray transport and ``replay_mode=distribution``.
 Do not import this from ``atomrl.moe`` inside ``atomrl.core.config`` — import
 this module directly so config load does not cycle through ``R3Manager``.
 """
@@ -16,6 +16,7 @@ from typing import Any
 
 # vLLM needs the MILES patch; ATOM returns them with enable_return_routed_experts.
 SUPPORTED_R3_GENERATION_BACKENDS = ("vllm", "atom")
+SUPPORTED_R3_ATOM_TRANSPORT = "ray_http"
 SUPPORTED_R3_REPLAY_MODE = "hard_assignment"
 
 
@@ -50,10 +51,23 @@ def r3_fields_from_config(config: Any) -> tuple[bool, str, str]:
     return enabled, replay_mode, generation_backend
 
 
-def assert_supported_r3(*, replay_mode: str, generation_backend: str) -> None:
-    """Raise unless this enabled R3 job is vLLM or ATOM hard-assignment.
+def atom_transport_from_config(config: Any) -> str:
+    """``policy.generation.atom_cfg.transport`` from a config tree."""
+    return str(
+        _nested(config, "policy", "generation", "atom_cfg", "transport", default="")
+        or "fifo"
+    )
 
-    Call only when ``moe.r3.enabled`` (or equivalent) is already true.
+
+def assert_supported_r3(
+    *, replay_mode: str, generation_backend: str, atom_transport: str
+) -> None:
+    """Raise unless this enabled R3 job is vLLM or ATOM hard-assignment, and an
+    ATOM rollout runs on the Ray transport.
+
+    ``atom_transport`` is the transport the ATOM rollout runs on; it is read
+    only when ``generation_backend`` is ATOM. Call only when
+    ``moe.r3.enabled`` (or equivalent) is already true.
     """
     backend = (generation_backend or "").strip().lower()
     mode = (replay_mode or "").strip().lower()
@@ -61,6 +75,14 @@ def assert_supported_r3(*, replay_mode: str, generation_backend: str) -> None:
         raise RuntimeError(
             "moe.r3.enabled=true requires policy.generation_backend in "
             f"{SUPPORTED_R3_GENERATION_BACKENDS}; got {generation_backend!r}."
+        )
+    transport = (atom_transport or "").strip().lower()
+    if backend == "atom" and transport != SUPPORTED_R3_ATOM_TRANSPORT:
+        raise RuntimeError(
+            "moe.r3.enabled=true with an ATOM rollout requires "
+            f"policy.generation.atom_cfg.transport={SUPPORTED_R3_ATOM_TRANSPORT}; "
+            f"got {atom_transport!r}. Only the Ray ATOM rollout turns on "
+            "enable_return_routed_experts; the FIFO AtomEngine returns no routes."
         )
     if mode != SUPPORTED_R3_REPLAY_MODE:
         raise RuntimeError(

@@ -37,7 +37,11 @@ from atomrl.insight.api.stages import (
     STAGE_UPDATE_ACTOR,
     STAGE_UPDATE_WEIGHTS,
 )
-from atomrl.moe.r3_scope import assert_supported_r3, r3_fields_from_config
+from atomrl.moe.r3_scope import (
+    assert_supported_r3,
+    atom_transport_from_config,
+    r3_fields_from_config,
+)
 from atomrl.utils.checkpoint import (
     checkpoint_rank_phases,
     create_checkpoint_control_group,
@@ -357,6 +361,7 @@ class AtomActorWorker(BaseWorker):
                         )
                         or ""
                     ),
+                    atom_transport=atom_transport_from_config(self.config),
                 )
             return {
                 "tensor_model_parallel_size": meg_cfg.get("tensor_model_parallel_size")
