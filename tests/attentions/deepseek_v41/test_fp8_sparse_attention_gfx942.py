@@ -51,9 +51,9 @@ def hip_gfx942(modules):
 def _gfx942():
     if not torch.cuda.is_available():
         return False
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx() == "gfx942"
+    return get_gfx_runtime() == "gfx942"
 
 
 gfx942 = pytest.mark.skipif(not _gfx942(), reason="gfx942 GPU required")
@@ -245,7 +245,7 @@ def test_warm_up_only_on_gfx942_with_the_switch(
 ):
     calls = []
     monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", switch)
-    monkeypatch.setattr(fp8_sparse_attention, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(fp8_sparse_attention, "get_gfx_runtime", lambda: gfx)
     monkeypatch.setattr(hip, "warm_up", calls.append)
     fp8_sparse_attention.warm_up_hip("cuda:0")
     assert calls == (["cuda:0"] if builds else [])
@@ -258,7 +258,7 @@ def test_other_gfx_keeps_triton_without_building(
         raise AssertionError("asked the gfx942 kernel off gfx942")
 
     monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", "1")
-    monkeypatch.setattr(fp8_sparse_attention, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(fp8_sparse_attention, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(hip, "applies", must_not_build)
     assert not fp8_sparse_attention.hip_applies(*_cpu_call())
 
