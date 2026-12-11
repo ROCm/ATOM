@@ -142,6 +142,144 @@ def test_builder_passes_match_dense(monkeypatch, world, local, mode, stable):
     torch.testing.assert_close(picked(actual), picked(expected), rtol=0, atol=0)
 
 
+@needs_gpu
+@pytest.mark.skipif(
+    not score.dense_hip_supported(HEADS, DIM), reason="HIP fp8_mqa_logits (gfx950)"
+)
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("prefix", ["", "ubatch_0_"])
+@pytest.mark.parametrize(
+    "min_keys,sampled_keys,key_capacity",
+    [
+        (0, 0, 800),
+        (0, 1 << 30, 800),
+        (600, 600, 800),  # dense step: Triton for the 513-key pass, HIP for 769
+        (600, 600, 1300),  # the same in one pass
+        (1 << 30, 1 << 30, 800),  # no request wide enough: the step stays packed
+    ],
+)
+@pytest.mark.parametrize("topk", [64, 512])
+def test_dense_hip_passes_match_dense(
+    monkeypatch, local, prefix, min_keys, sampled_keys, key_capacity, topk
+):
+    """ATOM_DSA_PREFILL_DENSE_HIP: the same two requests as above, in one or two
+    passes. A step whose widest request reaches the key threshold scores each
+    request's rows densely -- HIP or Triton logits, sampled or per-row top-k,
+    picked per request by the key thresholds -- and a narrower step packed;
+    both select what dense scoring of every key selects, in request-local ids
+    or the gathered run's."""
+    monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
+    monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS", str(min_keys))
+    monkeypatch.setenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", str(sampled_keys))
+    torch.manual_seed(3043)
+    count = len(VISIBLE)
+    q = torch.randn(count, HEADS, DIM, device="cuda", dtype=torch.float32).to(FP8)
+    w = torch.rand(count, HEADS, device="cuda", dtype=torch.float32)
+    keys = torch.randn(1282, DIM, device="cuda", dtype=torch.bfloat16)
+    table = torch.randperm(2 * 13, device="cuda").to(torch.int32).view(2, 13)
+    starts = torch.tensor([0] * 4 + [513] * 3, device="cuda", dtype=torch.int32)
+    vis = torch.tensor(VISIBLE, device="cuda", dtype=torch.int32)
+    cache, dense, expected = _expected(
+        q, w, keys, table, starts, vis, topk, False, local
+    )
+    plane = LogitsWorkspace(1536, "cuda")  # 2 rows of 769 keys a band: 2+ bands
+    storage = torch.full((plane.capacity + 34,), float("nan"), device="cuda")
+    plane._logits = storage[17:-17]
+    key_ws = ConcatKeyWorkspace(key_capacity, DIM, FP8, "cuda")
+    builder, var = _builder(0, 1, prefix, plane, key_ws)
+    builder.index_n_heads = HEADS
+    builder.model_runner.config = SimpleNamespace(
+        hf_config=SimpleNamespace(index_head_dim=DIM)
+    )
+    rows = _rows(builder, var, table, starts, False, prefix)
+    step_dense = 769 >= min_keys  # the step's widest request
+    if key_capacity < 1282:  # a pass a request
+        planned = [((0, 4, 0, 513),), ((4, 7, 0, 769),)] if step_dense else [(), ()]
+    else:
+        planned = [((0, 4, 0, 513), (4, 7, 513, 1282))] if step_dense else [()]
+    assert [p.requests for p in rows.passes] == planned
+    actual = torch.full((count, topk), -99, dtype=torch.int32, device="cuda")
+    calls = []
+    real = score._score_concat_passes
+
+    def record(*a):
+        calls.append(a)
+        real(*a)
+
+    monkeypatch.setattr(score, "_score_concat_passes", record)
+    score.score_topk(
+        q, w, IndexCache(cache, None, BLOCK), rows,
+        topk=topk, stable=False, out=actual, request_local=local,
+    )  # fmt: skip
+    assert bool(calls) != step_dense  # the packed path ran only on a packed step
+    assert torch.isnan(storage[:17]).all() and torch.isnan(storage[-17:]).all()
+    base = starts[:, None] if local else 0
+
+    def picked(ids):  # HIP and Triton logits may differ in the last bit
+        values = dense.gather(1, (ids + base).clamp_min(0).long())
+        return values.masked_fill(ids < 0, -float("inf")).sort(1).values
+
+    assert torch.equal((actual >= 0).sum(1), vis.clamp_max(topk).long())
+    torch.testing.assert_close(picked(actual), picked(expected), rtol=1e-5, atol=1e-6)
+    # Stable top-k keeps the packed path (the dense one is not stable).
+    monkeypatch.setattr(score, "_score_concat_passes", real)
+    stable = torch.full((count, topk), -99, dtype=torch.int32, device="cuda")
+    score.score_topk(
+        q, w, IndexCache(cache, None, BLOCK), rows,
+        topk=topk, stable=True, out=stable, request_local=local,
+    )  # fmt: skip
+    _, _, expected_stable = _expected(q, w, keys, table, starts, vis, topk, True, local)
+    torch.testing.assert_close(stable, expected_stable, rtol=0, atol=0)
+
+
+@needs_gpu
+@pytest.mark.skipif(
+    not score.dense_hip_supported(HEADS, DIM), reason="HIP fp8_mqa_logits (gfx950)"
+)
+def test_dense_hip_check_logs_full_recall(monkeypatch, caplog):
+    """ATOM_DSA_PREFILL_DENSE_HIP_CHECK rescores on the packed path and logs the
+    dense selection's recall of it; the dense result is what is returned."""
+    for name, value in (("", "1"), ("_MIN_KEYS", "0"), ("_CHECK", "1")):
+        monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP" + name, value)
+    monkeypatch.setenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", "0")
+    torch.manual_seed(7)
+    q = torch.randn(7, HEADS, DIM, device="cuda", dtype=torch.float32).to(FP8)
+    w = torch.rand(7, HEADS, device="cuda", dtype=torch.float32)
+    keys = torch.randn(1282, DIM, device="cuda", dtype=torch.bfloat16)
+    table = torch.randperm(26, device="cuda").to(torch.int32).view(2, 13)
+    starts = torch.tensor([0] * 4 + [513] * 3, device="cuda", dtype=torch.int32)
+    vis = torch.tensor(VISIBLE, device="cuda", dtype=torch.int32)
+    cache, _, _ = _expected(q, w, keys, table, starts, vis, 64, True, True)
+    plane = LogitsWorkspace(1536, "cuda")
+    builder, var = _builder(0, 1, "", plane, ConcatKeyWorkspace(800, DIM, FP8, "cuda"))
+    builder.index_n_heads = HEADS
+    builder.model_runner.config = SimpleNamespace(
+        hf_config=SimpleNamespace(index_head_dim=DIM)
+    )
+    rows = _rows(builder, var, table, starts, False, "")
+    out = torch.full((7, 64), -99, dtype=torch.int32, device="cuda")
+    with caplog.at_level("INFO", logger="atom"):
+        score.score_topk(q, w, IndexCache(cache, None, BLOCK), rows, topk=64, out=out)
+    line = [
+        r.getMessage() for r in caplog.records if "DSA dense check" in r.getMessage()
+    ]
+    assert len(line) == 1 and "rows=7" in line[0] and "counts_equal=True" in line[0]
+    assert "min=1.000000" in line[0]  # random keys: no near ties at k=64
+
+
+@needs_gpu
+def test_dense_hip_flag_off_plans_packed(monkeypatch):
+    """Off (the default) the plan carries no requests: the packed path runs."""
+    monkeypatch.delenv("ATOM_DSA_PREFILL_DENSE_HIP", raising=False)
+    plane = LogitsWorkspace(1536, "cuda")
+    key_ws = ConcatKeyWorkspace(800, DIM, FP8, "cuda")
+    builder, var = _builder(0, 1, "", plane, key_ws)
+    table = torch.arange(26, device="cuda", dtype=torch.int32).view(2, 13)
+    starts = torch.tensor([0] * 4 + [513] * 3, device="cuda", dtype=torch.int32)
+    rows = _rows(builder, var, table, starts, False, "")
+    assert all(p.requests == () for p in rows.passes)
+
+
 @pytest.fixture(scope="module")
 def dcp_process_group():
     import torch.distributed as dist

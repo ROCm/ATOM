@@ -14,6 +14,7 @@ from atom.model_ops.indexer.workspace import (
     aligned_spans,
     concat_passes,
     dcp_gather_index,
+    dense_band_rows,
 )
 
 
@@ -93,3 +94,62 @@ def test_passes_refuse_a_request_past_the_key_workspace():
         concat_passes(
             cu, np.array([0, 10, 410]), ends, np.zeros(2, np.int32), 300, 4096
         )
+
+
+@pytest.mark.parametrize("key_capacity", [10**6, 700, 300])
+def test_dense_passes_list_each_requests_rows_and_pass_local_keys(key_capacity):
+    """ATOM_DSA_PREFILL_DENSE_HIP: every request with rows, in order, its rows
+    in the step and its keys relative to its pass; the packed plan unchanged."""
+    rows, keys, plane = [5, 0, 9, 3, 12], [300, 120, 260, 30, 290], 1024
+    row_cu = np.array([0, *itertools.accumulate(rows)])
+    key_cu = np.array([0, *itertools.accumulate(keys)])
+    ends = np.concatenate([np.arange(k - r, k) + 1 for r, k in zip(rows, keys)])
+    args = (row_cu, key_cu, ends)
+    packed = concat_passes(*args, np.zeros(29, np.int32), key_capacity, plane)
+    dense = concat_passes(
+        *args, np.zeros(29, np.int32), key_capacity, plane, dense=True
+    )
+    assert [p[:12] for p in dense] == [p[:12] for p in packed]
+    assert all(p.requests == () for p in packed)
+    listed = [req for p in dense for req in p.requests]
+    expect = [
+        (row_cu[r], row_cu[r + 1], key_cu[r], key_cu[r + 1])
+        for r in range(len(rows))
+        if rows[r]
+    ]
+    assert [(a, b) for a, b, _, _ in listed] == [(a, b) for a, b, _, _ in expect]
+    for p in dense:
+        for (a, b, c0, c1), r in zip(
+            p.requests, [r for r in range(p.first, p.end) if rows[r]]
+        ):
+            assert (c0 + p.key_base, c1 + p.key_base) == (key_cu[r], key_cu[r + 1])
+            assert 0 <= c0 < c1 <= p.keys
+            assert ends[a:b].max() <= c1 - c0  # a row sees only its request's keys
+
+
+def test_dense_passes_refuse_a_split_over_ranks():
+    cu = np.array([0, 2])
+    with pytest.raises(ValueError, match="dense indexer passes"):
+        concat_passes(
+            cu, np.array([0, 9]), np.array([8, 9], np.int32),
+            np.zeros(2, np.int32), 100, 4096, 0, 2, dense=True,
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "rows,keys,capacity,band",
+    [
+        (8192, 485_000, 384 << 20, 800),  # 830 fit, whole 32-row tiles
+        (8192, 1 << 20, 384 << 20, 384),
+        (100, 1000, 1 << 20, 100),  # the request in one band
+        (8192, 3000, 1 << 14, 5),  # fewer than a tile fit: as many as fit
+    ],
+)
+def test_dense_band_rows(rows, keys, capacity, band):
+    got = dense_band_rows(rows, keys, capacity)
+    assert got == band and got * keys <= capacity
+
+
+def test_dense_band_rows_refuses_a_row_wider_than_the_plane():
+    with pytest.raises(ValueError, match="does not fit"):
+        dense_band_rows(4, 5000, 4096)
