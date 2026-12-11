@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 // gfx942 sparse attention over MXFP8 CSA / SWA planes and int32 CSR row lists (fp8_sparse_attention_gfx942.py):
 //
 // Keys: a plane pair per source, data [rows, 512] e4m3fnuz and scale [rows, 16] e8m0 (one code per 32 dims, the rope
