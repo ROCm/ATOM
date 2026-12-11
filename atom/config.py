@@ -2990,6 +2990,12 @@ class Config:
         # Under Ulysses SP, `mega` selects SP MegaMoE (sp_mega_moe.py) instead.
         if self.moe_backend != "mega" or self.sequence_parallel_size > 1:
             return
+        # Prefill TBO launches run exclusive (`tbo_exclusive`); decode TBO's
+        # graph replays cannot.
+        if self.enable_tbo_decode:
+            raise ValueError(
+                "moe_backend='mega' does not support decode TBO (--enable-tbo all)"
+            )
         if not self.enable_expert_parallel:
             # Pure TP runs the same kernel in its TP mode.
             if (
@@ -3005,13 +3011,6 @@ class Config:
                     "--sequence-parallel-size needs TP >= 2 without PP, DP, "
                     "DP attention or PCP"
                 )
-            # Prefill TBO launches run exclusive (`tbo_exclusive`); decode
-            # TBO's graph replays cannot.
-            if self.enable_tbo_decode:
-                raise ValueError(
-                    "moe_backend='mega' on pure TP does not support decode TBO "
-                    "(--enable-tbo all)"
-                )
             # The shuffled shared-expert copies are derived once, at load.
             if self.weight_sync_runner:
                 raise ValueError(
@@ -3026,6 +3025,14 @@ class Config:
                     "--enable-rapidserve"
                 )
             return
+        # Every MegaMoE call passes AITER the EP group's max rows, which only
+        # native ATOM's forward context publishes: plugin bridges do not all
+        # report token rows (some report a prefill's request count).
+        if is_plugin_mode():
+            raise ValueError(
+                "moe_backend='mega' with expert parallelism is unsupported in "
+                "plugin mode"
+            )
         if self.moe_all2all_backend == "rccl":
             raise ValueError(
                 "moe_backend='mega' owns its MoRI transport and cannot use the "

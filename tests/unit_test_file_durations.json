@@ -485,7 +485,6 @@
  "tests/test_local_model_dir.py": 0.06,
  "tests/test_lower_hit_to_chunk.py": 0.17,
  "tests/test_m3_offload_codec.py": 4.47,
- "tests/test_mega_decode_capacity.py": 0.0,
  "tests/test_merge_attn_states.py": 0.02,
  "tests/test_mha_kv_pool.py": 1.18,
  "tests/test_mha_landing.py": 3.35,

@@ -892,7 +892,7 @@ traffic and freezes. `ATOM_EPLB_DECODER_LAYERS=1` places all 40 layers
 - DP attention + EP over the same ranks (DEP8).
 - An all-to-all MoE backend: MoRI (`--all2all-backend high-throughput` or `low-latency`) or `--all2all-backend rccl`. On the DP gather path (`--all2all-backend none`, MoRI unavailable, or `ATOM_DISABLE_MORI_EP=1`) EPLB start-up refuses the flag with an error naming the supported backends. Do not set `ATOM_DISABLE_MORI_EP=1` on an EPLB D.
 - Mono decode is switched off under decode stats (`V4.1 mono decode off: EPLB decode statistics …` on every rank). Expected.
-- aiter main (≥ `ab1d4e690`, includes #9148): the 392-expert (384 + 8) EP8 layout must be a fused layout, otherwise the 128-row decode capacity stays off and D is slower.
+- aiter main (≥ `ab1d4e690`, includes #9148): the 392-expert (384 + 8) EP8 layout must be a fused layout; MegaMoE refuses a layout AITER does not fuse.
 - The DSpark draft MoE gets no redundant slots at the measured head `d520e6e9a` (a default-path change of #4178 for any `--enable-eplb`). #4178's current head `d471c537b` keeps them for a draft layer whose shared expert is fused [source, not measured].
 - Use it at c1280 and c2048 only. At c256-c768 (5-22 rows/rank) the redundant layout's own cost cancels the balance gain (c768, both without shared_in: x 186.1 with it vs 190.7 without); below c256 the warm-up is shorter than the arm point and the rebalance (~1.5 s migration) lands in the window.
 

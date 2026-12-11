@@ -570,14 +570,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fp8/fp4 MEGA_DISPATCH_WIRE; otherwise it is ignored and dispatch runs on
     # mori.
     "ATOM_MEGA_STAGE1_FUSED": lambda: (os.getenv("ATOM_MEGA_STAGE1_FUSED", "1") == "1"),
-    # Reuse a small MegaMoEV2 instance for native DP-unified small decode/
-    # verify/draft forwards on the supported EP8, 48-experts-per-rank layout. Set to 0
-    # to keep the configured max_num_batched_tokens capacity for every graph.
-    "ATOM_MEGA_DECODE_FAST_PATH": lambda: (
-        os.getenv("ATOM_MEGA_DECODE_FAST_PATH", "1") == "1"
-    ),
-    # Rows per rank of that small instance: 128, 256, 512 or 1024 (see docs).
-    "ATOM_MEGA_DECODE_MTPR": lambda: _int_env("ATOM_MEGA_DECODE_MTPR", 128),
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
     # experts: auto (the checkpoint's declared expert activation quant: a4w4
     # for MXFP4 activations, else a8w4), a8w4 (MXFP8 activations)

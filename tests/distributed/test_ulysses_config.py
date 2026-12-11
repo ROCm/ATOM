@@ -107,35 +107,52 @@ def test_tp_mega_moe_refuses_dp_attention():
         Config._init_moe_backend(config)
 
 
-def test_tp_mega_moe_takes_prefill_tbo():
-    # A prefill TBO step's micro-batches take the runtime in turn, each launch
-    # exclusive (`tbo_exclusive`).
-    Config._init_moe_backend(
-        atom_config_double(moe_backend="mega", tensor_parallel_size=4, enable_tbo=True)
-    )
-
-
 @pytest.mark.parametrize(
-    "override",
-    [
-        {"enable_tbo_decode": True},
-        {"weight_sync_runner": True},
-        {"enable_rapidserve": True},
-    ],
+    "override", [{"weight_sync_runner": True}, {"enable_rapidserve": True}]
 )
-def test_tp_mega_moe_refuses_decode_tbo_and_weight_sync_runners(override):
-    # Decode TBO would split graph replays, which cannot be made exclusive;
-    # the shuffled shared-expert copies are derived once, at load.
+def test_tp_mega_moe_refuses_weight_sync_runners(override):
+    # The shuffled shared-expert copies are derived once, at load.
     config = atom_config_double(moe_backend="mega", tensor_parallel_size=4, **override)
-    with pytest.raises(ValueError, match="pure TP does not support") as e:
+    with pytest.raises(ValueError, match="pure TP does not support"):
         Config._init_moe_backend(config)
-    if "enable_tbo_decode" in override:
-        # Decode TBO is `--enable-tbo all`; there is no --enable-tbo-decode flag.
-        assert "--enable-tbo all" in str(e.value)
     # SP keeps its own refusals (`_init_sequence_parallel`), EP is unaffected.
     for other in ({"sequence_parallel_size": 4}, {"enable_expert_parallel": True}):
         Config._init_moe_backend(
             atom_config_double(moe_backend="mega", **other, **override)
+        )
+
+
+@pytest.mark.parametrize(
+    "parallel", [{"tensor_parallel_size": 4}, {"enable_expert_parallel": True}]
+)
+def test_tp_and_ep_mega_moe_take_prefill_tbo_and_refuse_decode_tbo(parallel):
+    # A prefill TBO step's micro-batches take MegaMoE in turn, each launch
+    # exclusive (`tbo_exclusive`); decode TBO would split graph replays, which
+    # cannot be made exclusive. SP keeps its own refusals.
+    Config._init_moe_backend(
+        atom_config_double(moe_backend="mega", enable_tbo=True, **parallel)
+    )
+    config = atom_config_double(moe_backend="mega", enable_tbo_decode=True, **parallel)
+    with pytest.raises(ValueError, match="does not support decode TBO") as e:
+        Config._init_moe_backend(config)
+    # Decode TBO is `--enable-tbo all`; there is no --enable-tbo-decode flag.
+    assert "--enable-tbo all" in str(e.value)
+    Config._init_moe_backend(
+        atom_config_double(
+            moe_backend="mega", enable_tbo_decode=True, sequence_parallel_size=4
+        )
+    )
+
+
+def test_ep_mega_moe_is_refused_in_plugin_mode(monkeypatch):
+    # Every call passes AITER the EP group's max rows, which plugin bridges do
+    # not all publish.
+    import atom.config as config_mod
+
+    monkeypatch.setattr(config_mod, "is_plugin_mode", lambda: True)
+    with pytest.raises(ValueError, match="unsupported in plugin mode"):
+        Config._init_moe_backend(
+            atom_config_double(moe_backend="mega", enable_expert_parallel=True)
         )
 
 
