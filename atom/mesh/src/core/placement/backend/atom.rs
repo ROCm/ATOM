@@ -9,11 +9,12 @@ use uuid::Uuid;
 
 use super::super::planner::{idx2idx, Idx2Idx};
 use super::super::types::AdapterError;
-use super::{prefill_kv, BackendAdapter, PairCtx, PdFlow, PdProfile};
+use super::{prefill_kv, BackendAdapter, PairCtx, PdFlow, PdProfile, PushPairPolicy};
 use crate::config::types::AtomPdRankMappingPolicy;
 use crate::core::{Worker, WorkerRegistry};
 
-/// Router kill switch for early handoff; anything but "0" (or unset) keeps it on.
+/// Router kill switch for early handoff; anything but "0" (or unset) keeps it on
+/// (a reading older than `config::env`'s, kept as it is).
 pub const EARLY_HANDOFF_ENV: &str = "ATOMESH_ATOM_PD_EARLY_HANDOFF";
 
 /// The early-handoff wire contract version this router speaks.
@@ -302,6 +303,7 @@ impl BackendAdapter for AtomAdapter {
         PdProfile {
             flow: PdFlow::PullAfterPrefill,
             owns_worker_request_id: false,
+            push: PushPairPolicy::ABORT,
         }
     }
 

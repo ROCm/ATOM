@@ -26,22 +26,21 @@
 //!     would wait for KV that never comes;
 //!   - a decode that fails, and a client that goes away, abort decode and
 //!     *release* prefill: it runs to its one token and ends there (bounded by
-//!     [`RELEASED_PREFILL_DEADLINE`]). Aborting a prefill whose KV decode may
-//!     already be pulling parks one of the producer's Mooncake sender tasks
-//!     until `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (vLLM's `record_send_reqs`
-//!     drops the aborted transfer without waking the pull waiting on it); a
-//!     burst of such aborts parks all of them, and every later pull from that
-//!     prefill waits behind them. `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL=1`
-//!     aborts instead.
-//! - `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default): a streamed decode
-//!   that has not answered that long after its prefill finished is aborted and
-//!   the request fails, rather than waiting for KV indefinitely. A non-streamed
-//!   decode answers only with its whole reply, so the limit does not apply to
-//!   it (it would cut a long generation, not a stalled KV transfer).
+//!     `RELEASED_PREFILL_DEADLINE`), or abort it, as the vLLM Mooncake pair
+//!     policy says (`VllmAdapter`'s `PushPairPolicy`, read from
+//!     `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL` when the router is built, and
+//!     followed by the HTTP P/D router too; `vllm::MOONCAKE_PAIR_POLICY` says
+//!     why release is the default).
+//! - The policy's KV wait limit (`ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS`, off
+//!   by default): a streamed decode that has not answered that long after its
+//!   prefill finished is aborted and the request fails, rather than waiting
+//!   for KV indefinitely. A non-streamed decode answers only with its whole
+//!   reply, so the limit does not apply to it (it would cut a long
+//!   generation, not a stalled KV transfer).
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -57,7 +56,7 @@ use super::{ProtoErrorRole, ProtoStreamSource};
 use crate::core::placement::backend::vllm::{
     decode_kv_transfer_params, downcast, prefill_kv_transfer_params, VllmAdapter,
 };
-use crate::core::placement::backend::BackendAdapter;
+use crate::core::placement::backend::{BackendAdapter, RELEASED_PREFILL_DEADLINE};
 use crate::core::{Worker, WorkerLoadGuard};
 use crate::routers::prepare::generation_payload::GenerationPayload;
 use crate::routers::token_handle::engine_error::EngineError;
@@ -160,51 +159,6 @@ async fn vllm_client(
     }
 }
 
-/// How long a released prefill may take to end on its own before it is aborted.
-pub(crate) const RELEASED_PREFILL_DEADLINE: Duration = Duration::from_secs(1800);
-
-fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false)
-}
-
-/// Whether a prefill the pair no longer needs is aborted rather than left to
-/// finish (`ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL`; see the module docs).
-fn abort_released_prefill() -> bool {
-    static ABORT: OnceLock<bool> = OnceLock::new();
-    *ABORT.get_or_init(|| env_flag("ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL"))
-}
-
-/// How long decode may take to answer after its prefill finished
-/// (`ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS`, whole seconds; 0 or unset: no limit).
-fn kv_wait_timeout() -> Option<Duration> {
-    static TIMEOUT: OnceLock<Option<Duration>> = OnceLock::new();
-    *TIMEOUT.get_or_init(|| {
-        parse_kv_wait_timeout(
-            std::env::var("ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS")
-                .ok()
-                .as_deref(),
-        )
-    })
-}
-
-/// A value that is not a whole number of seconds (`10s`, `1.5`) is refused
-/// with a warning and leaves the limit off, rather than off in silence.
-fn parse_kv_wait_timeout(value: Option<&str>) -> Option<Duration> {
-    let value = value.map(str::trim).filter(|v| !v.is_empty())?;
-    match value.parse::<u64>() {
-        Ok(0) => None,
-        Ok(secs) => Some(Duration::from_secs(secs)),
-        Err(_) => {
-            warn!(
-                "ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS={value:?} is not a whole number of seconds; no KV wait limit is set"
-            );
-            None
-        }
-    }
-}
-
 /// How a prefill leg ended: `Ok` once it finished by the length cap.
 type PrefillOutcome = Result<(), EngineError>;
 
@@ -219,7 +173,7 @@ struct PrefillTask {
     /// The leg ended by the length cap: nothing is left to watch.
     finished: bool,
     /// Abort rather than release an unfinished leg on drop
-    /// (`ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL`).
+    /// (`PushPairPolicy::abort_released_prefill`).
     abort_on_release: bool,
 }
 
@@ -363,24 +317,6 @@ fn transport_note(status: &tonic::Status) -> &'static str {
     }
 }
 
-/// How a pair is sent, from the router's environment (see the module docs).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PairSettings {
-    /// `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS`.
-    pub kv_wait: Option<Duration>,
-    /// `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL`.
-    pub abort_released_prefill: bool,
-}
-
-impl PairSettings {
-    fn from_env() -> Self {
-        Self {
-            kv_wait: kv_wait_timeout(),
-            abort_released_prefill: abort_released_prefill(),
-        }
-    }
-}
-
 /// Refuses, as the client's error (400), a request for several completions
 /// (`n` > 1): a pair's decode output is read as one choice, so the others
 /// would be mixed into it or lost. (`best_of` > 1 is refused before, on the
@@ -394,7 +330,8 @@ fn require_one_completion(payload: &GenerationPayload) -> Result<(), EngineError
     }
 }
 
-/// Send a vLLM Mooncake P/D pair (see the module docs).
+/// Send a vLLM Mooncake P/D pair as `adapter`'s pair policy says (see the
+/// module docs).
 pub(crate) async fn dispatch_vllm_mooncake(
     adapter: &VllmAdapter,
     prefill: &Arc<dyn Worker>,
@@ -402,26 +339,8 @@ pub(crate) async fn dispatch_vllm_mooncake(
     payload: &GenerationPayload,
     prefill_load: Option<WorkerLoadGuard>,
 ) -> Result<TokenHandle, EngineError> {
-    dispatch_vllm_mooncake_with(
-        adapter,
-        prefill,
-        decode,
-        payload,
-        prefill_load,
-        PairSettings::from_env(),
-    )
-    .await
-}
-
-pub(crate) async fn dispatch_vllm_mooncake_with(
-    adapter: &VllmAdapter,
-    prefill: &Arc<dyn Worker>,
-    decode: &Arc<dyn Worker>,
-    payload: &GenerationPayload,
-    prefill_load: Option<WorkerLoadGuard>,
-    settings: PairSettings,
-) -> Result<TokenHandle, EngineError> {
     require_one_completion(payload)?;
+    let policy = adapter.profile().push;
     let ctx = adapter
         .prepare_pair(prefill.as_ref(), decode.as_ref())
         .map_err(|e| {
@@ -456,7 +375,7 @@ pub(crate) async fn dispatch_vllm_mooncake_with(
         prefill.url().to_string(),
         prefill_load,
         payload.request_id.clone(),
-        settings.abort_released_prefill,
+        policy.abort_released_prefill,
     );
     let mut decode_call = VllmCall::new(decode_client, decode_req);
     // Armed once prefill finished, when a KV wait timeout is set.
@@ -488,7 +407,7 @@ pub(crate) async fn dispatch_vllm_mooncake_with(
                         // Only a streamed decode answers (sends its headers)
                         // once its KV is in: a non-streamed one answers with
                         // its whole reply, so the limit would cut generation.
-                        if let Some(timeout) = settings.kv_wait.filter(|_| payload.stream) {
+                        if let Some(timeout) = policy.kv_wait.filter(|_| payload.stream) {
                             kv_wait.as_mut().reset(tokio::time::Instant::now() + timeout);
                             kv_wait_armed = true;
                         }
@@ -513,7 +432,7 @@ pub(crate) async fn dispatch_vllm_mooncake_with(
                 return Err(EngineError::DecodeError(format!(
                     "decode {} did not answer within {:?} after its prefill finished (KV transfer {})",
                     decode.url(),
-                    settings.kv_wait.unwrap_or_default(),
+                    policy.kv_wait.unwrap_or_default(),
                     pair.transfer_id
                 )));
             }
