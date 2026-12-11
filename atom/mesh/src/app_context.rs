@@ -17,7 +17,7 @@ use crate::{
         model_profile::{ModelProfile, ModelProfiles},
         prepare_pool::PrepareHandle,
         steps::WorkflowEngines,
-        JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
+        JobQueue, LoadMonitor, Worker, WorkerRegistry, WorkerService,
     },
     kv_events::KvEventMonitor,
     kv_storage::StorageSources,
@@ -36,6 +36,9 @@ use crate::{
     tokenizer::registry::TokenizerRegistry,
     tool_parser::ParserFactory as ToolParserFactory,
 };
+
+/// See [`AppContext::set_worker_admission`].
+pub(crate) type WorkerAdmission = Arc<dyn Fn(&dyn Worker) -> Result<(), String> + Send + Sync>;
 
 /// Error type for AppContext builder
 #[derive(Debug)]
@@ -62,6 +65,10 @@ pub struct AppContext {
     pub(crate) chat_controls: Arc<RwLock<HashMap<String, ChatControls>>>,
     /// Each model's profile, which registration admits and removal forgets.
     pub(crate) model_profiles: Arc<ModelProfiles>,
+    /// The router's check of a worker it can serve, set when the router is
+    /// built (`GrpcPDRouter::new`, which checks the workers registered by
+    /// then): registration refuses a later worker it rejects.
+    worker_admission: Arc<RwLock<Option<WorkerAdmission>>>,
     /// `router_config`'s tokenization byte limits.
     pub(crate) tokenize_limits: TokenizeLimits,
     pub reasoning_parser_factory: Option<ReasoningParserFactory>,
@@ -142,6 +149,20 @@ impl AppContext {
         let bridge = self.atom_bridge_runtime.as_ref();
         let name = bridge.map_or(source, |b| b.served_model_name.as_str());
         Some((name, source))
+    }
+
+    /// From now on, registration refuses a worker `admit` rejects, with its
+    /// reason.
+    pub(crate) fn set_worker_admission(&self, admit: WorkerAdmission) {
+        *self.worker_admission.write() = Some(admit);
+    }
+
+    /// Whether the router can serve `worker` ([`Self::set_worker_admission`]).
+    pub(crate) fn admit_worker(&self, worker: &dyn Worker) -> Result<(), String> {
+        match self.worker_admission.read().as_ref() {
+            Some(admit) => admit(worker),
+            None => Ok(()),
+        }
     }
 
     /// `model`'s profile, if its first worker advertised one.
@@ -352,6 +373,7 @@ impl AppContextBuilder {
                 .ok_or(AppContextBuildError("tokenizer_registry"))?,
             chat_controls: Default::default(),
             model_profiles: Default::default(),
+            worker_admission: Default::default(),
             tokenize_limits,
             reasoning_parser_factory: self.reasoning_parser_factory,
             tool_parser_factory: self.tool_parser_factory,

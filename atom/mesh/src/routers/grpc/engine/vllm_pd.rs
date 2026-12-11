@@ -149,18 +149,11 @@ async fn vllm_client(
 ) -> Result<VllmEngineClient, EngineError> {
     match get_grpc_client_from_worker(worker).await {
         Ok(GrpcClient::Vllm(client)) => Ok(client),
-        // The router refuses such workers at startup (`GrpcPDRouter::new`).
-        Ok(GrpcClient::Sglang(_) | GrpcClient::Atom(_)) => {
-            let message = format!(
-                "{role} worker {} is not a vLLM gRPC worker, but the router routes vLLM P/D (--backend vllm)",
-                worker.url()
-            );
-            Err(if role == "decode" {
-                EngineError::DecodeError(message)
-            } else {
-                EngineError::Prefill(message)
-            })
-        }
+        // Not reached: the router admits only vLLM workers under vLLM pairing
+        // (`GrpcPDRouter::new`, and registration after it).
+        Ok(GrpcClient::Sglang(_) | GrpcClient::Atom(_)) => Err(EngineError::RequestBuildFailed(
+            format!("{role} worker {} is not a vLLM gRPC worker", worker.url()),
+        )),
         Err(_) => Err(EngineError::ConnectionAcquireFailed(
             worker.url().to_string(),
         )),

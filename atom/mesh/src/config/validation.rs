@@ -517,17 +517,17 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Native vLLM P/D over gRPC (`grpc://` workers) cannot place a request
-    /// on a DP rank.
-    fn validate_vllm_grpc(config: &RouterConfig) -> ConfigResult<()> {
-        if !matches!(config.connection_mode, ConnectionMode::Grpc { .. }) {
-            return Ok(());
-        }
-        if config.backend == BackendType::Vllm && config.dp_aware {
+    /// Native vLLM P/D over gRPC (`grpc://` workers) cannot place a prefill on
+    /// a DP rank, so `--dp-aware` is refused there. vLLM gRPC routing without
+    /// P/D keeps it: a request run on another rank is only balanced worse.
+    fn validate_vllm_grpc_pd(config: &RouterConfig) -> ConfigResult<()> {
+        let grpc_pd = matches!(config.connection_mode, ConnectionMode::Grpc { .. })
+            && config.mode.is_pd_mode();
+        if grpc_pd && config.backend == BackendType::Vllm && config.dp_aware {
             return Err(ConfigError::IncompatibleConfig {
-                reason: "--dp-aware with --backend vllm over gRPC is not supported: \
+                reason: "--dp-aware with --backend vllm P/D over gRPC is not supported: \
                          smg-grpc-servicer 0.5.5 ignores GenerateRequest.data_parallel_rank, \
-                         so a request cannot be placed on a DP rank; run one vLLM server per \
+                         so a prefill cannot be placed on a DP rank; run one vLLM server per \
                          prefill DP rank (external load balancing) and leave decode DP to \
                          vLLM's internal load balancer"
                     .to_string(),
@@ -590,7 +590,7 @@ impl ConfigValidator {
                 });
             }
         }
-        Self::validate_vllm_grpc(config)?;
+        Self::validate_vllm_grpc_pd(config)?;
         {
             if let PolicyConfig::PowerOfTwo { .. } = &config.policy {
                 let worker_count = config.mode.worker_count();
@@ -762,7 +762,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vllm_over_grpc_is_refused_with_dp_aware() {
+    fn vllm_pd_over_grpc_is_refused_with_dp_aware() {
         let valid = RouterConfig {
             backend: BackendType::Vllm,
             connection_mode: ConnectionMode::Grpc { port: None },
@@ -785,6 +785,17 @@ mod tests {
         sglang.backend = BackendType::Sglang;
         sglang.dp_aware = true;
         assert!(ConfigValidator::validate_compatibility(&sglang).is_ok());
+        // So does vLLM gRPC routing without P/D.
+        let regular = RouterConfig {
+            backend: BackendType::Vllm,
+            connection_mode: ConnectionMode::Grpc { port: None },
+            mode: RoutingMode::Regular {
+                worker_urls: vec!["grpc://w:50051".into()],
+            },
+            dp_aware: true,
+            ..Default::default()
+        };
+        assert!(ConfigValidator::validate_compatibility(&regular).is_ok());
     }
     use crate::core::ConnectionMode;
 

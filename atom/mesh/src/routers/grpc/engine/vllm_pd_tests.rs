@@ -14,26 +14,31 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+use crate::config::{BackendType, RouterConfig};
 use crate::core::placement::backend::vllm::{
-    fetch_vllm_prefill_info, inject_prefill, PrefillTransport, VllmAdapter,
+    fetch_vllm_prefill_info, inject_prefill, VllmAdapter, VllmPrefillInfo,
 };
 use crate::core::placement::PlacementPlan;
 use crate::core::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerType};
+use crate::policies::RoundRobinPolicy;
 use crate::protocols::common::StringOrArray;
+use crate::protocols::generate::GenerateRequest as GenerateBody;
 use crate::routers::grpc::engine::payload_to_proto::to_vllm_prefill_leg;
 use crate::routers::grpc::engine::vllm_engine::proto::{
     self, generate_response,
     vllm_engine_server::{VllmEngine, VllmEngineServer},
 };
 use crate::routers::grpc::engine::vllm_engine::{is_transport_failure, VllmEngineClient};
-use crate::routers::grpc::engine::{DispatchContext, GrpcEngine, PlanLoads};
+use crate::routers::grpc::engine::{DispatchContext, GrpcEngine, PairMode, PlanLoads};
+use crate::routers::grpc::pd_router::GrpcPDRouter;
 use crate::routers::prepare::generation_payload::{
     GenerationPayload, LogprobConfig, SamplingParams, StopConfig,
 };
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk};
 use crate::routers::token_handle::token_handle::TokenHandle;
-use crate::tokenizer::MockTokenizer;
+use crate::routers::{test_mocks, RouterTrait};
+use crate::tokenizer::{MockTokenizer, TokenizerRegistry};
 
 // ---------------------------------------------------------------- mock worker
 
@@ -311,6 +316,7 @@ fn grpc_worker(url: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
             .worker_type(worker_type)
             .connection_mode(ConnectionMode::Grpc { port: None })
             .runtime_type(RuntimeType::Vllm)
+            .model_id("m")
             .build(),
     )
 }
@@ -328,11 +334,19 @@ fn decode_worker(mock: &Mock) -> Arc<dyn Worker> {
     grpc_worker(&mock.url, WorkerType::Decode)
 }
 
+/// `prefills`' prefill info, read as the gRPC router reads it.
+async fn grpc_prefill_info(prefills: &[Arc<dyn Worker>]) -> Arc<VllmPrefillInfo> {
+    let client = reqwest::Client::new();
+    Arc::new(
+        fetch_vllm_prefill_info(prefills, &client, false)
+            .await
+            .unwrap(),
+    )
+}
+
 async fn engine_for(prefills: &[Arc<dyn Worker>]) -> GrpcEngine {
-    let info = fetch_vllm_prefill_info(prefills, &reqwest::Client::new(), PrefillTransport::Grpc)
-        .await
-        .unwrap();
-    GrpcEngine::new().with_vllm_mooncake(Arc::new(VllmAdapter::new(Arc::new(info))))
+    let adapter = VllmAdapter::new(grpc_prefill_info(prefills).await);
+    GrpcEngine::with_pairs(PairMode::VllmMooncake(Arc::new(adapter)))
 }
 
 fn pair(prefill: &Arc<dyn Worker>, decode: &Arc<dyn Worker>) -> PlacementPlan {
@@ -721,27 +735,6 @@ async fn decode_rank_servers_each_take_their_own_pairs() {
     }
 }
 
-/// Without `--backend vllm` (no vLLM pairing), a vLLM pair -- a worker added
-/// through `/workers` after the startup check -- is refused, not sent to both
-/// workers whole with SGLang's bootstrap fields.
-#[tokio::test]
-async fn vllm_pair_without_vllm_pairing_is_refused() {
-    let p = spawn_mock(Behavior::Hang).await;
-    let d = spawn_mock(Behavior::Hang).await;
-    let (pw, dw) = (prefill_worker(&p, 1), decode_worker(&d));
-    let (engine, plan, mut payload) = (GrpcEngine::new(), pair(&pw, &dw), payload(false));
-    let dispatched = dispatch(&engine, &plan, &mut payload);
-    let refused = tokio::time::timeout(Duration::from_secs(5), dispatched)
-        .await
-        .expect("the pair was sent to the workers instead of refused");
-    match refused {
-        Err(EngineError::RequestBuildFailed(m)) => assert!(m.contains("--backend vllm"), "{m}"),
-        Err(other) => panic!("expected a refusal, got {other:?}"),
-        Ok(_) => panic!("a vLLM pair must be refused without vLLM pairing"),
-    }
-    assert_eq!((p.request_count(), d.request_count()), (0, 0));
-}
-
 /// `dispatch_vllm_mooncake_with` for one pair, the KV wait limit given.
 async fn dispatch_with_kv_wait(
     prefill: &Arc<dyn Worker>,
@@ -749,14 +742,7 @@ async fn dispatch_with_kv_wait(
     stream: bool,
     kv_wait: Duration,
 ) -> Result<TokenHandle, EngineError> {
-    let info = fetch_vllm_prefill_info(
-        std::slice::from_ref(prefill),
-        &reqwest::Client::new(),
-        PrefillTransport::Grpc,
-    )
-    .await
-    .unwrap();
-    let adapter = VllmAdapter::new(Arc::new(info));
+    let adapter = VllmAdapter::new(grpc_prefill_info(std::slice::from_ref(prefill)).await);
     let settings = super::PairSettings {
         kv_wait: Some(kv_wait),
         abort_released_prefill: false,
@@ -851,7 +837,7 @@ async fn multi_rank_prefill_behind_one_grpc_endpoint_is_refused() {
     let bport = spawn_bootstrap(&ranks).await;
     let pw = prefill_worker(&p, bport);
     let client = reqwest::Client::new();
-    let error = fetch_vllm_prefill_info(std::slice::from_ref(&pw), &client, PrefillTransport::Grpc)
+    let error = fetch_vllm_prefill_info(std::slice::from_ref(&pw), &client, false)
         .await
         .unwrap_err();
     assert!(error.contains("data_parallel_rank"), "{error}");
@@ -859,7 +845,7 @@ async fn multi_rank_prefill_behind_one_grpc_endpoint_is_refused() {
         error.contains("one vLLM server per prefill DP rank"),
         "{error}"
     );
-    let info = fetch_vllm_prefill_info(std::slice::from_ref(&pw), &client, PrefillTransport::Http)
+    let info = fetch_vllm_prefill_info(std::slice::from_ref(&pw), &client, true)
         .await
         .unwrap();
     assert_eq!(info.engine_ids[pw.url()].len(), 4);
@@ -1258,4 +1244,115 @@ async fn single_vllm_stream_complete_carries_the_whole_output() {
         }
         other => panic!("expected Complete, got {other:?}"),
     }
+}
+
+// ------------------------------------------------------------ router wiring
+
+/// The gRPC P/D router of model "m" over `workers`, with `backend`, as
+/// `GrpcPDRouter::new` builds it.
+async fn router_over(
+    backend: BackendType,
+    workers: &[Arc<dyn Worker>],
+) -> (
+    Result<GrpcPDRouter, String>,
+    Arc<crate::app_context::AppContext>,
+) {
+    let config = RouterConfig {
+        backend,
+        ..Default::default()
+    };
+    let context = test_mocks::app_context::app_context_with_router_config(config);
+    let id = TokenizerRegistry::generate_id();
+    let tokenizer = || async { Ok(test_mocks::tokenizer()) };
+    let loaded = context.tokenizer_registry.load(&id, "m", "mock", tokenizer);
+    loaded.await.unwrap();
+    for worker in workers {
+        context.worker_registry.register(worker.clone());
+    }
+    let round_robin = Arc::new(RoundRobinPolicy::new());
+    context.policy_registry.set_prefill_policy(round_robin);
+    (GrpcPDRouter::new(&context).await, context)
+}
+
+fn refusal(router: Result<GrpcPDRouter, String>) -> String {
+    match router {
+        Ok(_) => panic!("the router was built"),
+        Err(error) => error,
+    }
+}
+
+/// `--backend vllm` with gRPC vLLM workers: the router reads the prefill's
+/// bootstrap `/query` and sends a pair down the Mooncake path, prefill and
+/// decode each with their `kv_transfer_params`.
+#[tokio::test]
+async fn backend_vllm_router_sends_grpc_vllm_pairs_as_mooncake_pairs() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Decode {
+        tokens: vec![5, 6],
+        delay_ms: 0,
+        then_hang: false,
+    })
+    .await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let workers = [prefill_worker(&p, bport), decode_worker(&d)];
+    let (router, _) = router_over(BackendType::Vllm, &workers).await;
+    let router = router.expect("a vLLM gRPC P/D router");
+
+    let body = json!({"input_ids": [11, 12, 13], "sampling_params": {"max_new_tokens": 8}});
+    let body: GenerateBody = serde_json::from_value(body).unwrap();
+    let response = router.route_generate(None, &body, Some("m")).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let (prefill, decode) = (p.request(0), d.request(0));
+    assert_eq!(kv(&prefill)["do_remote_decode"], true);
+    assert_eq!(kv(&decode)["do_remote_prefill"], true);
+    assert_eq!(kv(&decode)["remote_engine_id"], "eng-p");
+    assert_eq!(kv(&decode)["transfer_id"], kv(&prefill)["transfer_id"]);
+}
+
+/// A vLLM gRPC worker without `--backend vllm` is refused: when the router
+/// is built, and when it registers later.
+#[tokio::test]
+async fn vllm_worker_without_backend_vllm_is_refused() {
+    let p = spawn_mock(Behavior::Hang).await;
+    let d = spawn_mock(Behavior::Hang).await;
+    let workers = [prefill_worker(&p, 1), decode_worker(&d)];
+    let error = refusal(router_over(BackendType::Sglang, &workers).await.0);
+    assert!(error.contains("only with --backend vllm"), "{error}");
+
+    let (router, context) = router_over(BackendType::Sglang, &[]).await;
+    router.expect("a router without workers");
+    let late = context.admit_worker(workers[1].as_ref()).unwrap_err();
+    assert!(late.contains("only with --backend vllm"), "{late}");
+}
+
+/// A non-vLLM gRPC worker under `--backend vllm` is refused: when the router
+/// is built, and when it registers later.
+#[tokio::test]
+async fn non_vllm_worker_under_backend_vllm_is_refused() {
+    let p = spawn_mock(Behavior::Hang).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let sglang_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc { port: None })
+            .runtime_type(RuntimeType::Sglang)
+            .model_id("m")
+            .build(),
+    );
+    let prefill = prefill_worker(&p, bport);
+    let workers = [prefill.clone(), sglang_decode.clone()];
+    let error = refusal(router_over(BackendType::Vllm, &workers).await.0);
+    assert!(
+        error.contains("routes vLLM P/D (--backend vllm)"),
+        "{error}"
+    );
+
+    let (router, context) = router_over(BackendType::Vllm, &[prefill]).await;
+    router.expect("a router of one vLLM prefill");
+    let late = context.admit_worker(sglang_decode.as_ref()).unwrap_err();
+    assert!(late.contains("routes vLLM P/D (--backend vllm)"), "{late}");
 }
