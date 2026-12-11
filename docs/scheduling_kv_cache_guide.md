@@ -112,6 +112,36 @@ def _passed_delay(self, now: float) -> bool:
 
 A new prefill is scheduled only when the earliest waiting request has waited longer than `delay_factor * last_prompt_latency`, or when there are no running decode requests.
 
+### Short requests first (opt-in)
+
+By default a prefill step goes to a rank's requests in arrival order: the next
+chunks of the long prompts in progress, then the waiting queue. Under a mixed
+load a short request then waits a step for every long prompt ahead of it.
+
+`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) reorders one rank's requests inside
+a step the group has already agreed on; the delayer's decision, the cost target
+and the long-prefill cap are untouched. The order is:
+
+1. a preemption victim, and a request passed over
+   `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` times (the starvation bound, 0 = none);
+2. the requests with at most `N` new tokens left after prefix reuse;
+3. the long prompts, on the `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens of the
+   step held for those already in progress plus what the short requests left.
+
+Arrival order holds inside each group and nothing overtakes a request that
+cannot be admitted now. A step counts against a request only when it scheduled
+prefill and passed that request over. The order is not applied with a KV
+connector.
+
+The skip bound trades the short requests' first token against the long
+prompts': a long prompt that reaches it goes ahead of the short ones for good,
+so under a sustained mixed load a small bound returns the long prompts to
+arrival order. `docs/environment_variables.md` lists these switches and the
+other opt-in admission controls (`ATOM_PREFILL_COST_CEIL`,
+`ATOM_PREFILL_LONG_CAP_BUSY`, `ATOM_PREFILL_DECODE_INTERVAL_BUSY`) and
+`ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank
+that already holds its prompt's confirmed prefix.
+
 ### Preemption
 
 When a decode step cannot extend a sequence's KV cache, the scheduler scans the running queue from the tail for a preemptable request. Connector-pinned requests are skipped. If no queued victim can release space, the current decode may preempt itself. With mixed scheduling, a settled waiting KV owner is considered before a running victim only when it arrived no earlier than that victim. Waiting owners are ordered by arrival time, with waiting-tail order breaking ties. If there is no running victim, the comparison uses the current decode before it preempts itself. In-flight transfers and protected waiting owners remain excluded. Mixed prefill admission and continuation preserve the decode page reservation; insufficient capacity skips their execution without blocking transfer completion or changing surviving requests' queue order.
