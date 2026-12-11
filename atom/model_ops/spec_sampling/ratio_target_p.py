@@ -169,6 +169,8 @@ def filter_floor(
     stats_block_v: int,
     logits_rows: torch.Tensor | None = None,
     tile_maxima: torch.Tensor | None = None,
+    *,
+    warmup: bool = False,
 ) -> None:
     """Each filtered draft row's floor, and its p's normalizer renormalized
     over the survivors.
@@ -201,6 +203,7 @@ def filter_floor(
             _FILTER_COUNT_MAX_K if filters.counts else 0,
             logits_rows,
             tile_maxima if stats_block_v == _FILTER_BLOCK_V else None,
+            warmup=warmup,
         )
 
 
@@ -212,6 +215,8 @@ def _ratio_target_p(
     top_ps: float | torch.Tensor | None,
     work: TargetPScratch,
     logits_rows: torch.Tensor | None = None,
+    *,
+    warmup: bool = False,
 ) -> bool:
     """Each draft row's p, and p_f where its request filters.
 
@@ -288,5 +293,6 @@ def _ratio_target_p(
         _RATIO_BLOCK_V,
         logits_rows,
         work.part_amax_val,
+        warmup=warmup,
     )
     return True

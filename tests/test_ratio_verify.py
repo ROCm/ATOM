@@ -46,6 +46,8 @@ from spec_lossless_reference import (
 )
 
 from atom.model_ops.sampler import SAMPLER_EPS
+from atom.model_ops.spec_sampling import ratio_verify as ratio_verify_ops
+from atom.model_ops.spec_sampling import sampling_filter_descent
 from atom.model_ops.spec_sampling.ratio_target_p import (
     _RATIO_BLOCK_V,
     _ratio_stats_kernel,
@@ -95,6 +97,44 @@ def test_no_verify_kernel_specializes_on_the_batch(kernel):
     assert all(p.do_not_specialize for p in params), [p.name for p in params]
 
 
+def test_weighted_pass_warmup_covers_both_gfx1250_warp_counts(monkeypatch):
+    width, vocab, q_width = 4, 3000, 8
+    monkeypatch.setattr(sampling_filter_descent, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setattr(sampling_filter_descent, "_GFX1250_WEIGH_VOCAB", vocab)
+    monkeypatch.setattr(sampling_filter_descent, "_GFX1250_WEIGH_MIN_ROWS", 2 * width)
+    monkeypatch.setattr(ratio_verify_ops, "warmup_forms", lambda *_: [(None, 0.95)])
+    scratch = ratio_verify_scratch(3, width, vocab, DEV)
+    cache = _ratio_filter_pass_kernel.device_caches[torch.cuda.current_device()][0]
+    saved = dict(cache)
+    cache.clear()
+    try:
+        warmup_ratio_verify(width, vocab, q_width, torch.bfloat16, scratch)
+        warmed = len(cache)
+        assert {kernel.metadata.num_warps for kernel in cache.values()} == {2, 4}
+        for batch_size in (1, 3):
+            rows = batch_size * width
+            logits = torch.randn(rows, vocab, dtype=torch.bfloat16, device=DEV)
+            drafts = torch.zeros(rows, dtype=torch.int32, device=DEV)
+            store = SparseQStore.allocate(rows, q_width, DEV)
+            store.meta.zero_()
+            verify(
+                **verify_batch(
+                    drafts,
+                    width,
+                    logits,
+                    torch.ones(batch_size, device=DEV),
+                    scratch=scratch,
+                ),
+                q=store,
+                top_ps=0.95,
+            )
+        torch.cuda.synchronize()
+        assert len(cache) == warmed
+    finally:
+        cache.clear()
+        cache.update(saved)
+
+
 def test_the_emitted_token_follows_p_across_vocab_tiles():
     """q != p, the drafts drawn from q: the first token follows p, and so does
     the second among the requests that reached it, whether it is the accepted
@@ -142,7 +182,8 @@ def test_a_residual_without_mass_falls_back_to_p():
     the replacement must still follow p rather than land on a fixed id."""
     torch.manual_seed(29)
     n = 30000
-    p = sparse(VOCAB, P)
+    # Binary fractions keep p and q equal after the GPU softmax.
+    p = sparse(VOCAB, {5: 0.5, _RATIO_BLOCK_V + 7: 0.25, VOCAB - 1: 0.25})
     drafts = torch.full((n,), 7, dtype=torch.int32, device=DEV)
     out, (accepted, _, _) = verify(
         **verify_batch(drafts, 1, p.log().expand(n, -1), torch.ones(n, device=DEV)),
@@ -231,8 +272,11 @@ def test_a_reused_scratch_verifies_exactly_what_a_fresh_one_does(dtype, filters)
     """Production reuses one scratch, holding whatever the last step left in
     it; no buffer of it, the filter's included, may be read before written."""
     torch.manual_seed(43)
-    batch_n, width, vocab = 48, 5, 3000
+    batch_n, width, vocab = 48, 5, VOCAB
     logits = torch.randn(batch_n * width, vocab, device=DEV).to(dtype)
+    # Filtered requests leave this tile with no target mass. Its residual
+    # winner must still be reset when the scratch contains old tile results.
+    logits[:, _RATIO_BLOCK_V : 2 * _RATIO_BLOCK_V] = float("-inf")
     q_rows = torch.softmax(torch.randn(batch_n * width, vocab, device=DEV), -1)
     drafts = torch.multinomial(q_rows, 1).view(-1).to(torch.int32)
     temps = torch.ones(batch_n, device=DEV)
