@@ -13,10 +13,14 @@ test_token_constraint_wiring.py.
 import threading
 import types
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+
+from atom.model_engine.kv_block import STATE_SLOT_CLASS
 
 eh = None  # bound against the CPU stand-ins by `_modules`
 load_module = None  # imports against the same stand-ins
@@ -704,6 +708,237 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
         # largest decode, within the bound.
         decode_tokens = [e[1] for e in forwards[1:]]
         assert decode_tokens == [ladder_max, bound // width * width]
+
+
+# ------------------------------------- PP + DP probes through prepare_model ---
+_PROBE_DP, _PROBE_SEQS, _PROBE_TOKENS = 8, 64, 4096
+
+
+def _fake_step_sync(monkeypatch, mr):
+    """Every DP peer schedules the same batch (the DP all-gather returns this
+    rank's row for each), before graph capture, and the head's step context
+    carries DP metadata."""
+
+    def all_gather(outputs, local, group=None):
+        for output in outputs:
+            output.copy_(local)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", all_gather)
+    monkeypatch.setattr(
+        mr,
+        "get_dp_group",
+        lambda: types.SimpleNamespace(world_size=_PROBE_DP, cpu_group=None),
+    )
+    monkeypatch.setattr(
+        mr, "get_forward_context", lambda: types.SimpleNamespace(context=None)
+    )
+    monkeypatch.setattr(
+        eh,
+        "get_forward_context",
+        lambda: types.SimpleNamespace(dp_metadata=object()),
+    )
+    monkeypatch.setattr(
+        load_module("atom.utils.region_graph").TokenGraph,
+        "captured_sizes",
+        staticmethod(lambda phase=None: ()),
+    )
+    for name in ("empty_cache", "reset_peak_memory_stats", "synchronize"):
+        monkeypatch.setattr(torch.cuda, name, lambda: None)
+
+
+def _bounded_head(bound):
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.dp_shards_vocab, head.dp_head_max_tokens = True, bound
+    return head
+
+
+def _probe_runner(mr, *, pp_size, spec_k, head, drafter):
+    """A DP8 runner on one PP stage (``head`` and ``drafter`` None on a stage
+    without them) whose `forward` is the real `prepare_model`, host staging
+    faked. Returns ``(runner, settled)``: each decode forward's batch and the
+    mode `ForwardMode.decide` settled for it (ladder [0], eager)."""
+    runner = mr.ModelRunner.__new__(mr.ModelRunner)
+    runner.config = types.SimpleNamespace(
+        model="test",
+        max_model_len=8192,
+        max_num_seqs=_PROBE_SEQS,
+        max_num_batched_tokens=_PROBE_TOKENS,
+        enable_dp_attention=True,
+        enable_mixed_prefill_decode=False,
+        enable_tbo=False,
+        enable_tbo_decode=False,
+        prefill_context_parallel_size=1,
+        parallel_config=types.SimpleNamespace(data_parallel_size=_PROBE_DP),
+        pipeline_parallel_size=pp_size,
+        speculative_config=(
+            types.SimpleNamespace(
+                num_speculative_tokens=spec_k,
+                use_dspark=lambda: bool(drafter and drafter.is_block_drafter),
+            )
+            if spec_k
+            else None
+        ),
+    )
+    if drafter is not None:
+        runner.drafter = drafter
+    runner.block_size, runner.label, runner.device = 16, "stage", "cpu"
+    runner.model = torch.nn.Sequential(
+        head if head is not None else torch.nn.Linear(2, 2)
+    )
+    runner.pool_plan = types.SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2})
+    runner.tokenID_processor = types.SimpleNamespace(
+        clean=lambda: None,
+        is_pd_producer=False,
+        prepare_input_ids=lambda batch, q, group, **kw: None,
+    )
+    runner.enforce_eager = True
+    runner.capture_sizes_np = np.asarray([0], dtype=np.int32)
+    runner.running_tokens_per_dp_rank = np.zeros(_PROBE_DP, dtype=np.int32)
+    runner.tbo_decode_graphs = False
+    runner.prepare_sample = lambda batch, group: (None, None, None, True, False)
+    runner.h2d_groups = {"token_inputs": Mock()}
+    runner.attn_metadata_builder = Mock(
+        step_needs_eager=Mock(return_value=False),
+        consumes_device_verdict=Mock(return_value=False),
+        settles_spec_status=Mock(return_value=False),
+        query_lengths=lambda batch, is_prefill, running_tokens: np.asarray(
+            batch.num_scheduled_tokens[: batch.total_seqs_num], np.int32
+        ),
+    )
+    modes, settled = [], []
+    runner.prepare_inputs = lambda batch, ids, *, forward_mode, **kw: modes.append(
+        forward_mode
+    )
+
+    def forward(batch):
+        if not batch.has_prefill:
+            runner.prepare_model(batch)
+            settled.append((batch, modes[-1]))
+
+    runner.forward = forward
+    return runner, settled
+
+
+def _assert_probes_settle(results, head, spec_k, bound):
+    """Every stage ran the same two DP probes; the maximum decode keeps its
+    full ``1 + spec_k`` span and settles above the bound (replicated head);
+    the at-bound probe settles within it, so `_can_use_dp_sharded_head` takes
+    the sharded path on every stage's settled mode."""
+    width = 1 + spec_k
+    at_bound = bound // width
+    for settled in results:
+        assert [(b.total_seqs_num_decode, m.max_seqlen_q) for b, m in settled] == [
+            (_PROBE_SEQS, width),
+            (at_bound, width),
+        ]
+        assert [b.num_spec_step for b, _ in settled] == [spec_k] * 2
+        (top, top_mode), (_, probe_mode) = settled
+        assert list(top.num_scheduled_tokens) == [width] * _PROBE_SEQS
+        if spec_k:
+            assert all(len(d) == spec_k for d in top.scheduled_spec_decode_tokens)
+        assert top_mode.running_tokens == _PROBE_SEQS * width > bound
+        assert not head._can_use_dp_sharded_head(top_mode)
+        assert probe_mode.running_tokens_are_unified and not probe_mode.is_prefill
+        assert probe_mode.running_tokens == at_bound * width <= bound
+        assert head._can_use_dp_sharded_head(probe_mode)
+
+
+@pytest.mark.parametrize("bound", [16, 18])
+def test_pp_dp_spec_warmup_probes_settle_through_prepare_model(monkeypatch, bound):
+    """Default warmup, PP2 x DP8 with MTP3: only the last stage holds the
+    head and the drafter. Both stages run as threads, the PP MAX is a real
+    all-reduce between them, and each stage's DP decode probes
+    (`dp_decode_probe_shapes`) go through the real `prepare_model` /
+    `ForwardMode.decide`. The stage without the drafter still schedules the
+    full draft span, and the at-bound probe is eligible for the sharded head
+    on both stages."""
+    mr = load_module("atom.model_engine.model_runner")
+    mp = load_module("atom.model_engine.mixed_profile")
+    pp = _ThreadDP(2)
+    monkeypatch.setattr(mp, "_pp_group", pp.group)
+    monkeypatch.setattr(torch.distributed, "all_reduce", pp.all_reduce)
+    _fake_step_sync(monkeypatch, mr)
+    spec_k, head = 3, _bounded_head(bound)
+
+    def stage_main(stage):
+        last = stage == 1
+        runner, settled = _probe_runner(
+            mr,
+            pp_size=2,
+            spec_k=spec_k,
+            head=head if last else None,
+            drafter=(
+                types.SimpleNamespace(
+                    mtp_k=spec_k, is_block_drafter=False, uses_confidence_schedule=False
+                )
+                if last
+                else None
+            ),
+        )
+        runner.warmup_model()
+        return settled
+
+    _assert_probes_settle(pp.run(stage_main), head, spec_k, bound)
+
+
+@pytest.mark.parametrize("pp_size, spec_k", [(2, 0), (1, 3)])
+def test_mixed_profile_dp_probes_settle_through_batch_and_prepare_model(
+    monkeypatch, pp_size, spec_k
+):
+    """Mixed memory profile: the DP decode probes it profiles
+    (`_profile_shapes`, from `dp_decode_probe_shapes`) built by the real
+    `_batch` and run by `_run_synthetic_sequence` through the real
+    `prepare_model`. PP2 x DP8 runs both stages as threads (the PP MAX a real
+    all-reduce); speculation is DSpark K=3 on one stage, since the config
+    refuses mixed speculative decoding with PP
+    (`Config._validate_mixed_prefill_decode`). The maximum decode keeps its
+    full draft span and lookahead pages; the at-bound probe is eligible for
+    the sharded head on every stage."""
+    mr = load_module("atom.model_engine.model_runner")
+    mp = load_module("atom.model_engine.mixed_profile")
+    pp = _ThreadDP(pp_size)
+    monkeypatch.setattr(mp, "_pp_group", pp.group)
+    monkeypatch.setattr(torch.distributed, "all_reduce", pp.all_reduce)
+    _fake_step_sync(monkeypatch, mr)
+    # 20 // width requests (20 x 1, 5 x 4) is no intermediate decode sample
+    # (multiples of 16 // width), so only the DP probe list covers it.
+    bound, head = 20, _bounded_head(20)
+
+    def stage_main(stage):
+        last = stage == pp_size - 1
+        runner, settled = _probe_runner(
+            mr,
+            pp_size=pp_size,
+            spec_k=spec_k,
+            head=head if last else None,
+            drafter=(
+                types.SimpleNamespace(
+                    mtp_k=spec_k,
+                    is_block_drafter=True,
+                    uses_confidence_schedule=False,
+                    verify_scheduler=None,
+                )
+                if spec_k and last
+                else None
+            ),
+        )
+        runner.config.enable_mixed_prefill_decode = True
+        profile = mp._profile_shapes(runner)
+        probes = mp.dp_decode_probe_shapes(runner)
+        assert len(probes) == 2 and set(probes) <= set(profile)
+        mp._run_synthetic_sequence(
+            runner, probes, lambda *a: None, long_context=False, pages=1 << 30
+        )
+        return settled
+
+    results = pp.run(stage_main)
+    _assert_probes_settle(results, head, spec_k, bound)
+    lookahead = mp.draft_kv_lookahead(spec_k, block_drafter=True)
+    for settled in results:
+        top = settled[0][0]
+        for context, table in zip(top.context_lens, top.block_tables):
+            assert len(table) * 16 >= context + lookahead
 
 
 @pytest.mark.parametrize(
