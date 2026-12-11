@@ -32,8 +32,10 @@ def build(ctas: int, clustered: bool):
 
     @flyc.jit
     def launch(
-        out: Int64, value: Int32, stream: fx.Stream = fx.Stream(None)
-    ):  # noqa: B008
+        out: Int64,
+        value: Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
         if clustered:
             kernel(
                 out, value, value_attrs=gemv_tdm.CLUSTER_LAUNCH["value_attrs"]
