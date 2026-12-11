@@ -743,9 +743,9 @@ def test_mixed_batch_keeps_a_middle_chunk_out_of_flight():
     assert list(Scheduler._pp_inflight_req_ids(batch)) == [2, 3, 4]
 
     sched = Scheduler(_pp_config())
-    sched._pp_inflight_token_block.add(1)  # held by its final-chunk batch
+    sched._inflight_token_block.add(1)  # held by its final-chunk batch
     sched.release_pp_inflight(batch)
-    assert 1 in sched._pp_inflight_token_block
+    assert 1 in sched._inflight_token_block
 
 
 def test_mixed_middle_chunk_completing_first_keeps_its_seq_blocked():
@@ -780,12 +780,12 @@ def test_mixed_middle_chunk_completing_first_keeps_its_seq_blocked():
     assert f is not None
 
     sched.release_pp_inflight(m)  # M completes before F
-    assert a.id in sched._pp_inflight_token_block
+    assert a.id in sched._inflight_token_block
     batch, _ = sched.schedule()
     assert a.id not in batch.req_ids
 
     sched.release_pp_inflight(f)
-    assert a.id not in sched._pp_inflight_token_block
+    assert a.id not in sched._inflight_token_block
 
 
 def test_multiple_seqs_partial_and_final():
