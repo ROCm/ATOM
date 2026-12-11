@@ -414,40 +414,15 @@ pub(crate) struct ProtoStreamSource {
     stream: ProtoStream,
     role: ProtoErrorRole,
     finished: bool,
-    /// vLLM: the output ids its stream chunks carried so far. A streamed vLLM
-    /// request's chunks are deltas and its `Complete` repeats only the last
-    /// one (smg-grpc-servicer `_complete_response`: "Rust accumulates"), so
-    /// the `Complete` is given the whole output and its count here.
-    vllm_streamed: Option<Vec<u32>>,
 }
 
 impl ProtoStreamSource {
     pub(crate) fn new(stream: ProtoStream, role: ProtoErrorRole) -> Self {
-        let vllm_streamed = matches!(stream, ProtoStream::Vllm(_)).then(Vec::new);
         Self {
             stream,
             role,
             finished: false,
-            vllm_streamed,
         }
-    }
-
-    /// A vLLM `Complete` after streamed chunks: the output the chunks carried,
-    /// and its length as the completion count. One without chunks (a request
-    /// that did not stream) already carries its whole output.
-    fn complete_vllm_stream(&self, mut chunk: TokenChunk) -> TokenChunk {
-        let Some(streamed) = self.vllm_streamed.as_ref().filter(|ids| !ids.is_empty()) else {
-            return chunk;
-        };
-        if let TokenChunk::Complete {
-            token_ids, usage, ..
-        } = &mut chunk
-        {
-            *token_ids = streamed.clone();
-            usage.completion_tokens = streamed.len() as u32;
-            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
-        }
-        chunk
     }
 
     fn classify_proto_error(&self, message: String) -> EngineError {
@@ -491,15 +466,13 @@ impl Stream for ProtoStreamSource {
                 }
                 Some(Ok(response)) => match response.into_response() {
                     ProtoResponseVariant::Chunk(chunk) => {
-                        if let Some(streamed) = self.vllm_streamed.as_mut() {
-                            streamed.extend_from_slice(chunk.token_ids());
-                        }
                         return Poll::Ready(Some(Ok(proto_to_chunk::proto_chunk_to_chunk(chunk))));
                     }
                     ProtoResponseVariant::Complete(complete) => {
                         self.finished = true;
-                        let chunk = proto_to_chunk::proto_complete_to_chunk(complete);
-                        return Poll::Ready(Some(Ok(self.complete_vllm_stream(chunk))));
+                        return Poll::Ready(Some(Ok(proto_to_chunk::proto_complete_to_chunk(
+                            complete,
+                        ))));
                     }
                     ProtoResponseVariant::Error(err) => {
                         self.finished = true;

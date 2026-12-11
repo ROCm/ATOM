@@ -77,13 +77,11 @@ impl ProtoGenerateRequest {
     }
 }
 
-// vLLM's messages carry 1.17.0's optional media / tensor messages inline
-// (`proto/smg/vllm_engine.proto`), unset on the text path; the variants are
-// moved once per stream message, as before.
-#[allow(clippy::large_enum_variant)]
+/// vLLM's messages carry 1.17.0's optional media / tensor messages inline
+/// (`proto/smg/vllm_engine.proto`): its variants are boxed, as SGLang's response is.
 pub enum ProtoGenerateResponse {
     Sglang(Box<sglang::GenerateResponse>),
-    Vllm(vllm::GenerateResponse),
+    Vllm(Box<vllm::GenerateResponse>),
 }
 
 impl ProtoGenerateResponse {
@@ -95,7 +93,9 @@ impl ProtoGenerateResponse {
                     ProtoResponseVariant::Chunk(ProtoGenerateStreamChunk::Sglang(chunk))
                 }
                 Some(sglang::generate_response::Response::Complete(complete)) => {
-                    ProtoResponseVariant::Complete(ProtoGenerateComplete::Sglang(complete))
+                    ProtoResponseVariant::Complete(ProtoGenerateComplete::Sglang(Box::new(
+                        complete,
+                    )))
                 }
                 Some(sglang::generate_response::Response::Error(error)) => {
                     ProtoResponseVariant::Error(ProtoGenerateError::Sglang(error))
@@ -107,7 +107,7 @@ impl ProtoGenerateResponse {
                     ProtoResponseVariant::Chunk(ProtoGenerateStreamChunk::Vllm(chunk))
                 }
                 Some(vllm::generate_response::Response::Complete(complete)) => {
-                    ProtoResponseVariant::Complete(ProtoGenerateComplete::Vllm(complete))
+                    ProtoResponseVariant::Complete(ProtoGenerateComplete::Vllm(Box::new(complete)))
                 }
                 // vLLM proto has no Error variant; errors flow via gRPC status.
                 None => ProtoResponseVariant::None,
@@ -116,10 +116,6 @@ impl ProtoGenerateResponse {
     }
 }
 
-// vLLM's messages carry 1.17.0's optional media / tensor messages inline
-// (`proto/smg/vllm_engine.proto`), unset on the text path; the variants are
-// moved once per stream message, as before.
-#[allow(clippy::large_enum_variant)]
 pub enum ProtoResponseVariant {
     Chunk(ProtoGenerateStreamChunk),
     Complete(ProtoGenerateComplete),
@@ -201,14 +197,12 @@ impl ProtoGenerateStreamChunk {
     }
 }
 
-// vLLM's messages carry 1.17.0's optional media / tensor messages inline
-// (`proto/smg/vllm_engine.proto`), unset on the text path; the variants are
-// moved once per stream message, as before.
-#[allow(clippy::large_enum_variant)]
+/// Both variants are boxed: vLLM's message is the larger, and SGLang's still
+/// far larger than a box.
 #[derive(Clone)]
 pub enum ProtoGenerateComplete {
-    Sglang(sglang::GenerateComplete),
-    Vllm(vllm::GenerateComplete),
+    Sglang(Box<sglang::GenerateComplete>),
+    Vllm(Box<vllm::GenerateComplete>),
 }
 
 impl ProtoGenerateComplete {
@@ -332,28 +326,65 @@ impl ProtoGenerateError {
 
 pub enum ProtoStream {
     Sglang(SglangStream),
-    Vllm(VllmStream),
+    Vllm(VllmGenerateStream),
 }
 
 impl ProtoStream {
+    pub fn vllm(stream: VllmStream) -> Self {
+        Self::Vllm(VllmGenerateStream {
+            stream,
+            streamed: Vec::new(),
+        })
+    }
+
     pub async fn next(&mut self) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
         match self {
             Self::Sglang(stream) => stream
                 .next()
                 .await
                 .map(|result| result.map(|r| ProtoGenerateResponse::Sglang(Box::new(r)))),
-            Self::Vllm(stream) => stream
-                .next()
-                .await
-                .map(|result| result.map(ProtoGenerateResponse::Vllm)),
+            Self::Vllm(stream) => stream.next().await,
         }
     }
 
     pub fn mark_completed(&mut self) {
         match self {
             Self::Sglang(stream) => stream.mark_completed(),
-            Self::Vllm(stream) => stream.mark_completed(),
+            Self::Vllm(stream) => stream.stream.mark_completed(),
         }
+    }
+}
+
+/// A vLLM generate stream. A streamed vLLM request's chunks are deltas, and
+/// its `Complete` repeats only the last one (smg-grpc-servicer
+/// `_complete_response`: "Rust accumulates"), so the `Complete` is given the
+/// whole output the chunks carried, and its count. One without chunks (a
+/// request that did not stream) already carries its whole output.
+pub struct VllmGenerateStream {
+    stream: VllmStream,
+    /// The output ids the stream's chunks carried so far.
+    streamed: Vec<u32>,
+}
+
+impl VllmGenerateStream {
+    async fn next(&mut self) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
+        let mut response = match self.stream.next().await? {
+            Ok(response) => response,
+            Err(status) => return Some(Err(status)),
+        };
+        match &mut response.response {
+            Some(vllm::generate_response::Response::Chunk(chunk)) => {
+                self.streamed.extend_from_slice(&chunk.token_ids);
+            }
+            Some(vllm::generate_response::Response::Complete(complete))
+                if !self.streamed.is_empty() =>
+            {
+                complete.output_ids = std::mem::take(&mut self.streamed);
+                complete.completion_tokens = complete.output_ids.len() as u32;
+            }
+            _ => {}
+        }
+        Some(Ok(ProtoGenerateResponse::Vllm(Box::new(response))))
     }
 }
 

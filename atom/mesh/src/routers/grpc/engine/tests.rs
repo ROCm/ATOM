@@ -241,7 +241,7 @@ mod b_proto_to_chunk {
     }
 
     fn wrap_complete(c: sglang_proto::GenerateComplete) -> ProtoGenerateComplete {
-        ProtoGenerateComplete::Sglang(c)
+        ProtoGenerateComplete::Sglang(Box::new(c))
     }
 
     fn wrap_chunk(c: sglang_proto::GenerateStreamChunk) -> ProtoGenerateStreamChunk {
@@ -414,7 +414,7 @@ mod b_proto_to_chunk {
             finish_reason: "stop".to_string(),
             ..Default::default()
         };
-        let chunk = proto_complete_to_chunk(ProtoGenerateComplete::Vllm(c));
+        let chunk = proto_complete_to_chunk(ProtoGenerateComplete::Vllm(Box::new(c)));
         match chunk {
             TokenChunk::Complete {
                 token_ids,

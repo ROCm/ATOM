@@ -313,7 +313,7 @@ async fn read_prefill(
             return;
         }
     };
-    let mut source = ProtoStreamSource::new(ProtoStream::Vllm(stream), ProtoErrorRole::Prefill);
+    let mut source = ProtoStreamSource::new(ProtoStream::vllm(stream), ProtoErrorRole::Prefill);
     let outcome = loop {
         match source.next().await {
             Some(Ok(TokenChunk::Partial { .. })) => continue,
@@ -513,7 +513,7 @@ pub(crate) async fn dispatch_vllm_mooncake_with(
         }
     };
 
-    let decode = ProtoStreamSource::new(ProtoStream::Vllm(decode_stream), ProtoErrorRole::Decode);
+    let decode = ProtoStreamSource::new(ProtoStream::vllm(decode_stream), ProtoErrorRole::Decode);
     let prefill = (!prefill_task.finished).then_some(prefill_task);
     Ok(TokenHandle::new(VllmPair {
         decode: Some(decode),
