@@ -260,12 +260,17 @@ class Block:
         self.block_id = block_id   # Unique integer ID
         self.ref_count = 0         # Number of sequences referencing this block
         self.hash = -1             # xxhash64 digest for prefix caching (-1 = unhashed)
-        self.token_ids = []        # Token IDs stored in this block
+        self.token_bytes = b""     # int32 bytes of the tokens this block holds
 ```
 
+The tokens are kept as `bytes`, not as an `array("i")`: the cyclic GC does not
+track a bytes object, so the per-block token record of a reused pool adds
+nothing to a gen-2 collection.
+
 Methods:
-- `update(hash, token_ids)` — Sets the block's hash and token content.
-- `reset()` — Sets `ref_count = 1`, `hash = -1`, `token_ids = []` (used on fresh allocation).
+- `update(hash, token_ids)` — Sets the block's hash and stores the tokens (an `array("i")` slice or its bytes) as int32 bytes (`pack_tokens`).
+- `reset()` — Sets `ref_count = 1`, `hash = -1`, `token_bytes = b""` (used on fresh allocation).
+- `token_ids` (property) — A fresh `array("i")` decoded from `token_bytes`, for readers that want token ids; hit checks compare `token_bytes` directly.
 
 ### BlockManager initialization
 
@@ -575,7 +580,7 @@ Blocks form a hash chain: each block's hash incorporates the previous block's ha
 1. **Hit:** claims the block ids that walk found (`kv.claim_many`), unless the index changed since. Otherwise it looks each block's hash up again (`kv.lookup(h)`, -1 on a miss).
 2. **Miss (or first miss in chain):** once a block misses, all later blocks miss too (the hash is chained). Fresh blocks come from the free list.
 
-Hash collisions: by default (`ATOM_PREFIX_FAST_WALK=1`) the walk compares tokens only on the last hit block (`kv.block(block_id).token_ids == token_ids`), and every block if that one differs. A collision on an interior block alone is not caught, and the request reuses another prompt's KV. `ATOM_PREFIX_FAST_WALK=0` compares every hit block's tokens.
+Hash collisions: by default (`ATOM_PREFIX_FAST_WALK=1`) the walk compares tokens only on the last hit block (`kv.block(block_id).token_bytes == token_ids.tobytes()`), and every block if that one differs. A collision on an interior block alone is not caught, and the request reuses another prompt's KV. `ATOM_PREFIX_FAST_WALK=0` compares every hit block's tokens.
 
 ### Reference counting
 
