@@ -62,18 +62,26 @@ def mixed_profile_shapes(
     ]
 
 
-def dp_decode_profile_shapes(decode_bs: int, width: int, head_max_tokens: int):
+def dp_decode_profile_shapes(
+    decode_bs: int, width: int, head_max_tokens: int, tbo_decode: bool = False
+):
     """DP-unified pure-decode probes: the maximum schedulable decode and, when
     the DP-sharded head's token bound sends that one to the replicated head,
     also the largest decode the sharded head still runs (its exchange buffers
     grow with the tokens, so that is the sharded head's peak).
 
     ``head_max_tokens`` is the bounded head's `ParallelLMHead.dp_head_max_tokens`
-    (0: no bounded sharded head, or one that never shards)."""
+    (0: no bounded sharded head, or one that never shards). ``tbo_decode``:
+    decode TBO pads an odd request count off the graph ladder up by one
+    (`ForwardMode.decide`), and these probes run before graph capture, so an
+    odd count would be padded past the bound; the probe is rounded down to an
+    even count instead."""
     if not decode_bs:
         return []
     shapes = [(0, decode_bs, width)]
     at_bound = head_max_tokens // width
+    if tbo_decode:
+        at_bound -= at_bound % 2
     if 0 < at_bound < decode_bs:
         shapes.append((0, at_bound, width))
     return shapes
@@ -244,7 +252,12 @@ def _dp_head_bound_shapes(runner):
     if runner.config.parallel_config.data_parallel_size <= 1:
         return []
     decode_bs, width = max_schedulable_decode(runner)
-    return dp_decode_profile_shapes(decode_bs, width, dp_head_probe_bound(runner))
+    return dp_decode_profile_shapes(
+        decode_bs,
+        width,
+        dp_head_probe_bound(runner),
+        tbo_decode=getattr(runner.config, "enable_tbo_decode", False),
+    )
 
 
 def _profile_shapes(runner):

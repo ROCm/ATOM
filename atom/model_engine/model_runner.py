@@ -1855,7 +1855,10 @@ class ModelRunner:
             # agreed over PP stages, which must all run the same forwards.
             max_bs, width = max_schedulable_decode(self)
             for _, decode_bs, _ in dp_decode_profile_shapes(
-                max_bs, width, dp_head_probe_bound(self)
+                max_bs,
+                width,
+                dp_head_probe_bound(self),
+                tbo_decode=getattr(self.config, "enable_tbo_decode", False),
             ):
                 decode_seqs = {}
                 for _ in range(decode_bs):

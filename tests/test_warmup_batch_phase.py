@@ -204,6 +204,80 @@ def test_default_warmup_runs_the_sharded_head_at_its_bound(
         assert b.total_tokens_num <= bound < decodes[0].total_tokens_num
 
 
+@pytest.mark.parametrize("tbo_decode", [False, True])
+@pytest.mark.parametrize("bound", [9, 16])
+def test_the_at_bound_probe_takes_the_sharded_head_as_prepare_model_settles_it(
+    runner_module, load, monkeypatch, tbo_decode, bound
+):
+    """The at-bound probe must run the sharded head after `prepare_model`
+    settles its shape (`ForwardMode.decide`, before graph capture: ladder
+    [0]). Decode TBO pads an odd off-ladder count up by one, so 9 requests
+    would run 10 tokens, above a bound of 9, on the replicated head; the probe
+    is the largest even count instead."""
+    eh = load("atom.model_ops.embed_head")
+    from atom.utils.region_graph import TokenGraph
+
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.dp_shards_vocab, head.dp_head_max_tokens = True, bound
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        max_model_len=128,
+        max_num_seqs=32,
+        max_num_batched_tokens=4096,
+        enable_dp_attention=True,
+        enable_mixed_prefill_decode=False,
+        enable_tbo_decode=tbo_decode,
+        prefill_context_parallel_size=1,
+        speculative_config=None,
+    )
+    runner.block_size, runner.label = 16, "test"
+    runner.model = torch.nn.Sequential(head)
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
+    seen = []
+    runner.forward = seen.append
+    monkeypatch.setattr(
+        runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=8)
+    )
+    monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        runner_module.torch.cuda, "reset_peak_memory_stats", lambda: None
+    )
+    runner.warmup_model()
+    _, max_decode, *probe = seen
+    expected = bound - bound % 2 if tbo_decode else bound
+    assert [b.total_seqs_num_decode for b in probe] == [expected]
+
+    monkeypatch.setattr(
+        TokenGraph, "captured_sizes", staticmethod(lambda phase=None: ())
+    )
+    monkeypatch.setattr(
+        eh,
+        "get_forward_context",
+        lambda: SimpleNamespace(dp_metadata=object()),
+    )
+
+    def sharded(batch):
+        mode = runner_module.ForwardMode.decide(
+            batch=batch,
+            dp_size=1,
+            dp_group=None,
+            enforce_eager=True,
+            step_needs_eager=False,
+            capture_sizes=np.asarray([0], dtype=np.int32),
+            is_block_drafter=False,
+            tbo_on=False,
+            local_tbo=(False, False, 0, 0),
+            max_seqlen_q=1,
+            running_tokens_per_dp_rank=np.zeros(1, dtype=np.int32),
+            tbo_decode=tbo_decode,
+        )
+        return head._can_use_dp_sharded_head(mode)
+
+    assert not sharded(max_decode)
+    assert sharded(probe[0])
+
+
 def test_a_stage_without_the_head_runs_the_last_stages_bound_probe(
     runner_module, load, monkeypatch
 ):

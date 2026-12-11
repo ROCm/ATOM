@@ -739,6 +739,27 @@ def test_dp_decode_profile_covers_the_sharded_head_at_its_bound(
         assert n_decode * q <= bound < decode_bs * width
 
 
+@pytest.mark.parametrize(
+    "decode_bs, width, bound, expected",
+    [
+        # Decode TBO pads an odd request count up by one before capture, so
+        # the probe is the largest even count within the bound.
+        (16, 1, 9, [(0, 16, 1), (0, 8, 1)]),
+        (16, 1, 8, [(0, 16, 1), (0, 8, 1)]),
+        (128, 7, 64, [(0, 128, 7), (0, 8, 7)]),
+        # One request is odd too: no even count fits, so no probe.
+        (16, 1, 1, [(0, 16, 1)]),
+    ],
+)
+def test_dp_decode_profile_probe_is_even_under_decode_tbo(
+    decode_bs, width, bound, expected
+):
+    shapes = dp_decode_profile_shapes(decode_bs, width, bound, tbo_decode=True)
+    assert shapes == expected
+    for _, n_decode, _ in shapes[1:]:
+        assert n_decode % 2 == 0
+
+
 def _lm_head(bound):
     """A `ParallelLMHead` (the loaded stand-in) holding token bound ``bound``."""
     from atom.model_ops.embed_head import ParallelLMHead
