@@ -189,7 +189,10 @@ fn function_schema<'a>(tools: &'a [Tool], name: &str) -> Option<&'a Value> {
 
 /// Deepest element nesting read; a deeper parameter is dropped, as vLLM drops it.
 const MAX_ELEMENT_DEPTH: usize = 128;
-/// The field a mixed element's own text goes under, beside its children.
+/// The field a mixed element's own text goes under, beside its children; `$` is
+/// prepended while a child already has that name. vLLM's MiniMax-M3 tool parser
+/// does the same (`MIXED_TEXT_FIELD` and `push_mixed_text_element` in
+/// `rust/src/parser/src/tool/minimax_m3.rs`), so both routers return one shape.
 const MIXED_TEXT_FIELD: &str = "$text";
 
 /// An element's value: its text, or its `(name, value)` children in order.
@@ -1060,6 +1063,50 @@ mod tests {
         assert_eq!(
             complete_args(&output, &[]).await,
             json!({"range": {"lo": "3"}})
+        );
+    }
+
+    /// An element holding both text and children keeps its text under `$text`,
+    /// as vLLM's `minimax_m3_mixed_content_is_preserved_as_text_field`.
+    #[tokio::test]
+    async fn mixed_content_keeps_its_text_under_a_reserved_field() {
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="convert">"#,
+            "<payload>text before ",
+            "<child>value",
+            "</child> text after",
+            "</payload>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(
+            complete_args(&output, &[]).await,
+            json!({"payload": {"child": "value", "$text": "text before  text after"}})
+        );
+    }
+
+    /// A child named `$text` pushes the mixed text to `$$text`, as vLLM's
+    /// `minimax_m3_mixed_text_field_avoids_child_name_collision`.
+    #[tokio::test]
+    async fn mixed_text_field_avoids_a_child_of_the_same_name() {
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="convert">"#,
+            "<payload>text",
+            "<$text>child text",
+            "</$text>",
+            "<child>value",
+            "</child>",
+            "</payload>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(
+            complete_args(&output, &[]).await,
+            json!({"payload": {"$text": "child text", "$$text": "text", "child": "value"}})
         );
     }
 
