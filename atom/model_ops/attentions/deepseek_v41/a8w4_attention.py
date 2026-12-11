@@ -7,29 +7,51 @@ from aiter.ops.mla_sparse_prefill import get_mla_sparse_prefill_v41_backend
 from atom.utils import envs
 
 
+def _a8w4_backend(device, q_shape, softmax_scale, q_dtype, **rope_metadata):
+    return get_mla_sparse_prefill_v41_backend(
+        device,
+        q_shape,
+        unified_kv_dtype=torch.uint8,
+        softmax_scale=softmax_scale,
+        q_dtype=q_dtype,
+        q_scale_dtype=torch.float8_e8m0fnu,
+        unified_kv_scale_dtype=torch.float8_e4m3fn,
+        kv_dtype=torch.float8_e4m3fn,
+        kv_scale_dtype=torch.float8_e8m0fnu,
+        layout="contiguous",
+        **rope_metadata,
+    )
+
+
 def supports_a8w4_attention(query, softmax_scale):
     """Query before Q preparation; AITER owns all native backend eligibility.
 
     Describe the contiguous quantized planes produced below, not the BF16
     input. AITER's public V4.1 capability API is a required dependency.
     """
-    mode = envs.ATOM_DSV41_A8W4_ATTN
-    if mode == "off":
+    if envs.ATOM_DSV41_A8W4_ATTN == "off":
         return False
+    shape = (query.shape[:-2].numel(), *query.shape[-2:])
     return (
-        get_mla_sparse_prefill_v41_backend(
-            query.device,
-            (query.shape[:-2].numel(), *query.shape[-2:]),
-            unified_kv_dtype=torch.uint8,
-            softmax_scale=softmax_scale,
-            q_dtype=torch.float8_e4m3fn,
-            q_scale_dtype=torch.float8_e8m0fnu,
-            unified_kv_scale_dtype=torch.float8_e4m3fn,
-            kv_dtype=torch.float8_e4m3fn,
-            kv_scale_dtype=torch.float8_e8m0fnu,
-            layout="contiguous",
-        )
+        _a8w4_backend(query.device, shape, softmax_scale, torch.float8_e4m3fn)
         is not None
+    )
+
+
+def supports_fused_a8w4_attention(device, q_shape, softmax_scale, rope):
+    """Check the raw-Q, quantized-output ASM interface."""
+    return (
+        envs.ATOM_DSV41_A8W4_ATTN != "off"
+        and _a8w4_backend(
+            device,
+            q_shape,
+            softmax_scale,
+            torch.bfloat16,
+            rope_dim=rope.rope_dim,
+            cos_dtype=rope.cos_cache.dtype,
+            sin_dtype=rope.sin_cache.dtype,
+        )
+        == "asm"
     )
 
 
@@ -49,9 +71,23 @@ def configured_a8w4_attention(config, device):
         if isinstance(device, int)
         else torch.device(device)
     )
-    query = torch.empty(
-        (1, model.num_attention_heads // tp, model.head_dim),
-        dtype=torch.bfloat16,
-        device=device,
+    heads = model.num_attention_heads // tp
+    shape = (1, heads, model.head_dim)
+    scale = model.head_dim**-0.5
+    if _a8w4_backend(device, shape, scale, torch.float8_e4m3fn) is not None:
+        return True
+    # Native V4.1 constructs contiguous BF16 RoPE tables. Match the
+    # fused output's eight-head grouping when checking the new ASM ABI.
+    return (
+        model.o_groups // tp * 8 == heads
+        and _a8w4_backend(
+            device,
+            shape,
+            scale,
+            torch.bfloat16,
+            rope_dim=model.qk_rope_head_dim,
+            cos_dtype=torch.bfloat16,
+            sin_dtype=torch.bfloat16,
+        )
+        == "asm"
     )
-    return supports_a8w4_attention(query, model.head_dim**-0.5)

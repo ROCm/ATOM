@@ -14,9 +14,11 @@ require_gpu_stack("aiter", reason="V4.1 device attention needs AITER")
 
 from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
     supports_a8w4_attention,
+    supports_fused_a8w4_attention,
 )
 from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
+    dequantize_rows,
     sparse_attn_v41_paged_2src,
 )
 from atom.model_ops.attentions.deepseek_v41.metadata import BatchStep, RequestSpan
@@ -44,11 +46,32 @@ def nvfp4(planes):
     return values * scale.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
 
 
-def make_case(heads, decode, ratio=2, *, cache_dtype="fp4"):
+def make_qk_norm(q_dim):
+    from atom.model_ops.layernorm import DualRMSNormMXFP8, RMSNorm
+    from atom.models.deepseek_v41.layers import native_quant_config
+
+    q_norm = RMSNorm(
+        q_dim, 1e-6, fused_quant=True, quant_config=native_quant_config()
+    ).cuda()
+    kv_norm = RMSNorm(512, 1e-6).cuda()
+    with torch.no_grad():
+        q_norm.weight.uniform_(0.5, 1.5)
+        kv_norm.weight.uniform_(0.5, 1.5)
+    return DualRMSNormMXFP8(q_norm, kv_norm, "layers.0.qk_norm")
+
+
+def make_case(
+    heads, decode, ratio=2, *, cache_dtype="fp4", legacy_only=True, tokens_per_request=2
+):
     if not torch.cuda.is_available():
         pytest.skip("GPU required")
-    query = torch.empty(1, 4, heads, 512, device="cuda", dtype=torch.bfloat16)
-    if cache_dtype == "fp4" and not supports_a8w4_attention(query, 512**-0.5):
+    rows = 2 * tokens_per_request
+    query = torch.empty(1, rows, heads, 512, device="cuda", dtype=torch.bfloat16)
+    if (
+        legacy_only
+        and cache_dtype == "fp4"
+        and not supports_a8w4_attention(query, 512**-0.5)
+    ):
         pytest.skip("This AITER/device combination has no A8W4 backend")
     torch.manual_seed(7407 + heads + ratio)
     geo = V41PoolGeometry(
@@ -59,11 +82,11 @@ def make_case(heads, decode, ratio=2, *, cache_dtype="fp4"):
         512,
         128,
         kv_dtype=cache_dtype,
-        speculative_tokens=3,
+        speculative_tokens=max(3, tokens_per_request - 1),
         layer_ratios=(0, 2),
         index_topk=4,
     )
-    cache = PagedAttentionCache(geo, 7, 4, "cuda", max_tokens=4)
+    cache = PagedAttentionCache(geo, 7, 4, "cuda", max_tokens=max(4, rows))
     data, scale = cache.main_view(0)
     raw = torch.randn(data.shape[0], 512, device="cuda", dtype=torch.bfloat16)
     packed, scales = (
@@ -78,16 +101,21 @@ def make_case(heads, decode, ratio=2, *, cache_dtype="fp4"):
     scale.copy_(scales.view(torch.uint8))
     tensor = lambda values: torch.tensor(values, dtype=torch.int32, device="cuda")
     step = BatchStep(
-        (RequestSpan(0, 10, 0, 2, 2), RequestSpan(1, 31, 2, 2, 0)),
-        tensor([10, 11, 31, 32]),
-        tensor([0, 2, 4]),
+        (
+            RequestSpan(0, 10, 0, tokens_per_request, 2),
+            RequestSpan(1, 31, tokens_per_request, tokens_per_request, 0),
+        ),
+        tensor(
+            [*range(10, 10 + tokens_per_request), *range(31, 31 + tokens_per_request)]
+        ),
+        tensor([0, tokens_per_request, rows]),
         tensor([2, 0]),
-        tensor([0, 0, 1, 1]),
+        tensor([0] * tokens_per_request + [1] * tokens_per_request),
         tensor([[2, 1, 0], [4, 3, 5]]),
-        scheduled_tokens=4,
-        max_q_len=2,
+        scheduled_tokens=rows,
+        max_q_len=tokens_per_request,
         is_prefill=not decode,
-        tentative=decode,
+        tentative=decode and tokens_per_request > 1,
         swa_replay_start=tensor([0, 0]),
         swa_cached_until=tensor([0, 0]),
     )
@@ -104,9 +132,9 @@ def make_case(heads, decode, ratio=2, *, cache_dtype="fp4"):
         cache=cache,
         step=step,
         spec=spec,
-        query=torch.randn(1, 4, heads, 512, device="cuda", dtype=torch.bfloat16),
-        kv=torch.randn(1, 4, 512, device="cuda", dtype=torch.bfloat16),
-        selected=tensor([[0, 1, 2, 3]] * 4),
+        query=torch.randn_like(query),
+        kv=torch.randn(1, rows, 512, device="cuda", dtype=torch.bfloat16),
+        selected=tensor([[0, 1, 2, 3]] * rows),
         rope=RotaryEmbedding(64, 128, base=10000).cuda(),
         sink=torch.linspace(-1, 1, heads, device="cuda"),
     )
@@ -189,6 +217,122 @@ def test_a8w4_matches_dequantized_attention(heads, decode, ratio, splits):
     output, inputs = run_case(case, splits)
     expected = reference(case, inputs)
     torch.testing.assert_close(output, expected, rtol=0.03, atol=0.02)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "decode,tokens_per_request",
+    [(False, 2), (True, 1), (True, 6)],
+    ids=["prefill", "decode", "verify"],
+)
+@pytest.mark.parametrize("norm_rope", [False, True], ids=["split-kv", "fused-kv"])
+def test_fused_a8w4_attention_matches_dequantized_attention(
+    single_rank, monkeypatch, decode, tokens_per_request, norm_rope
+):
+    from atom.models.deepseek_v41.attention import Attention
+
+    monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "auto")
+    case = make_case(
+        64, decode, legacy_only=False, tokens_per_request=tokens_per_request
+    )
+    shape = (case.query.shape[:-2].numel(), 64, 512)
+    if not supports_fused_a8w4_attention(
+        case.query.device, shape, 512**-0.5, case.rope
+    ):
+        pytest.skip("This AITER/device combination has no fused A8W4 attention")
+    oracle = make_case(
+        64, decode, legacy_only=False, tokens_per_request=tokens_per_request
+    )
+    q_lora = torch.randn(
+        *case.query.shape[:-2], 1280, dtype=torch.bfloat16, device=case.query.device
+    )
+    qk_norm = make_qk_norm(q_lora.shape[-1])
+
+    owner = SimpleNamespace(
+        spec=case.spec,
+        attn_sink=case.sink,
+        softmax_scale=512**-0.5,
+        heads=64,
+        groups=8,
+        head_dim=512,
+        wo_a=SimpleNamespace(runs_bf16=False),
+        index_stream=None,
+        compress_stream=None,
+        _fork_compress=lambda *args: False,
+        project_qkv=lambda q, kv: (q_lora, kv),
+        _use_fused_attention=lambda *args: False,
+        _fused_a8w4=True,
+        _norm_rope_a8w4=norm_rope,
+        qk_norm=qk_norm,
+        _fork_select=lambda *args, **kwargs: None,
+        wq_b=lambda *args, **kwargs: case.query.flatten(-2),
+        _project_quantized_out=lambda values, scales, *_: dequantize_rows(
+            values, scales
+        )
+        .flatten(1)
+        .unflatten(-1, (64, 512)),
+    )
+    for name in (
+        "_attend",
+        "_attend_fused_a8w4",
+        "_fused_output_buffers",
+        "_prepare_fused_attention",
+        "_prepare_fused_attention_live",
+        "_a8w4_fusions",
+    ):
+        setattr(owner, name, getattr(Attention, name).__get__(owner))
+    assert owner._a8w4_fusions(q_lora, case.cache, case.rope, None) == (True, norm_rope)
+
+    def forward():
+        case.step.begin_forward()
+        case.step.selected[0] = case.selected
+        return Attention.forward(
+            owner, q_lora, case.kv, case.cache, case.step, case.rope
+        )
+
+    def check(actual):
+        cache, step = oracle.cache, oracle.step
+        step.begin_forward()
+        step.selected[0] = oracle.selected
+        q8 = cache.query_fp8(case.query, a8w4=True)
+        cache.rotate_query(case.query.clone(), oracle.rope, step.positions, q8)
+        _, _, kv_normed = qk_norm(q_lora, case.kv)
+        source, _ = cache.rope_quant_window(
+            0, None, kv_normed, oracle.rope, step, a8w4=True
+        )
+        if decode:
+            source = cache.ring_view(0)
+        expected = reference(
+            oracle,
+            (
+                tuple(part.flatten(0, 1) for part in q8),
+                cache.main_view(oracle.spec.kv_owner),
+                source,
+                cache.attention_indices(oracle.spec, step, a8w4=True),
+            ),
+        )
+        oracle.rope(expected.unsqueeze(0), step.positions, inverse=True)
+        torch.testing.assert_close(actual, expected.float(), rtol=0.13, atol=0.0625)
+
+    raw_query = case.query.clone()
+    check(forward())
+    torch.testing.assert_close(case.query, raw_query, rtol=0, atol=0)
+    if decode:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = forward()
+        case.query.normal_()
+        case.kv.normal_()
+        graph.replay()
+        check(output)
+        if tokens_per_request > 1:
+            earlier = output[::tokens_per_request].clone()
+            case.kv[:, 1::tokens_per_request].neg_()
+            graph.replay()
+            check(output)
+            torch.testing.assert_close(
+                output[::tokens_per_request], earlier, rtol=0, atol=0
+            )
 
 
 @pytest.mark.parametrize("heads", [64, 128])
@@ -395,7 +539,9 @@ def test_native_token_graph_replays_different_request_counts(
 
     owner = SimpleNamespace(
         heads=heads,
+        groups=heads // 8,
         head_dim=512,
+        wo_a=SimpleNamespace(runs_bf16=False),
         spec=SimpleNamespace(
             layer_id=0,
             kv_owner=None,
@@ -409,6 +555,7 @@ def test_native_token_graph_replays_different_request_counts(
         index_stream=None,
         compress_stream=None,
         _use_fused_attention=lambda *a: False,
+        _a8w4_fusions=lambda *a: (False, False),
         _fork_compress=lambda *a, **k: False,
         project_qkv=lambda q, kv: (q, kv),
         qk_norm=lambda q, kv: (q, None, kv),
