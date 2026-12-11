@@ -47,13 +47,13 @@ _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
 # the GPU (``gpu_worker_env``).
 _HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
-# The size from which HIP copies pageable host memory to a GPU by registering
-# the caller's own pages rather than through its staging buffer, read once, as
-# a process opens the GPU (``pageable_copy_env``).
+# The size, in MiB, from which HIP copies between pageable host memory and a
+# GPU (either direction) by registering the caller's own pages rather than
+# through its staging buffer, read once, as a process opens the GPU
+# (``pageable_copy_env``).
 _PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
-# Larger than any tensor a loader copies, in either unit HIP has read the
-# variable in: MiB in ROCm 7.2 (4 TiB), KiB in later sources (4 GiB). vLLM's
-# ROCm platform sets the same value (vllm-project/vllm#56343).
+# 4 TiB: larger than any single copy. vLLM's ROCm platform sets the same value
+# (vllm-project/vllm#56343).
 _PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
 
 
@@ -85,14 +85,16 @@ def scoped_env(**values: str | None) -> Iterator[None]:
 def pageable_copy_env() -> dict[str, str]:
     """What a process that copies checkpoint weights to a GPU starts with,
     for ``scoped_env`` around its spawn (part of ``gpu_worker_env``; alone
-    around the weight cache daemon's rank processes).
+    around the weight cache daemon's rank processes; set in the launcher by
+    ``setup_sglang_plugin_process``).
 
-    ``GPU_PINNED_MIN_XFER_SIZE`` past any tensor's size unless the launcher
-    set it: HIP then copies pageable host memory to the GPU through its own
-    staging buffer (a CPU memcpy into ``hipHostMalloc`` memory, 1 MiB at a
-    time, then the GPU copy). At ROCm 7.2's default (1 MiB) a larger copy
-    registers the caller's pages with the driver instead and the GPU reads
-    them in place. A loader's pages are a safetensors file's mapping, private
+    ``GPU_PINNED_MIN_XFER_SIZE`` past any copy's size unless the launcher set
+    it: HIP then copies between pageable host memory and the GPU, in either
+    direction, through its own staging buffer (a CPU memcpy through
+    ``hipHostMalloc`` memory, 1 MiB at a time, and the GPU copy), for the
+    process's whole life, not only while it loads. At ROCm 7.2's default
+    (1 MiB; ``1`` restores it there) a larger copy registers the caller's
+    pages with the driver instead and the GPU reads or writes them in place. A loader's pages are a safetensors file's mapping, private
     and writable, registered one tensor at a time from 16 threads a rank. KFD
     faults a writable mapping's pages for write as it pins them, which breaks
     copy-on-write: every page is copied out of the page cache into anonymous
@@ -203,10 +205,14 @@ def setup_diffusion_worker_process(
 
 def setup_sglang_plugin_process(gpu_archs: str | None) -> None:
     """ATOM's SGLang plugin entry point (``register_plugin``), before SGLang
-    parses its server args: the arch list AITER's JIT reads (``GPU_ARCHS``);
-    None: as inherited."""
+    parses its server args and starts its workers, which inherit this
+    environment: the arch list AITER's JIT reads (``GPU_ARCHS``; None: as
+    inherited), and ``pageable_copy_env``, since ATOM's own ``load_model``
+    copies the weights there too
+    (``atom/plugin/sglang/models/base_model_wrapper.py``)."""
     if gpu_archs is not None:
         os.environ["GPU_ARCHS"] = gpu_archs
+    os.environ.update(pageable_copy_env())
 
 
 def set_compile_cache_dirs(*, inductor_cache: str, triton_cache: str) -> None:

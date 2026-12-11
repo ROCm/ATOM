@@ -4959,7 +4959,9 @@ def _write_threads(monkeypatch, daemon, write, dies=()):
     a rank its key as its Config): ``ready(needs)`` says it is ready and
     returns the groups to write once the servers are stopped; it returns the
     storages it wrote (None: all). ``dies``: the processes, by name, that
-    exit before they read anything."""
+    exit before they read anything. Returns ``GPU_PINNED_MIN_XFER_SIZE`` as
+    each process saw it at ``start()``, in start order."""
+    pinned_min_xfer = []
 
     class Key(dict):
         """A rank's key as its Config, with the rendezvous its entry reads."""
@@ -4975,6 +4977,7 @@ def _write_threads(monkeypatch, daemon, write, dies=()):
             self.name, self.target, self.args = name, target, (rank, Key(key), mine)
 
         def start(self):
+            pinned_min_xfer.append(os.environ.get("GPU_PINNED_MIN_XFER_SIZE"))
             if self.name in dies:
                 self.args[-1].close()
                 self.exitcode = 1
@@ -5013,11 +5016,13 @@ def _write_threads(monkeypatch, daemon, write, dies=()):
     monkeypatch.setattr(daemon.loader, "MOE_PREPARE_FINALIZE", True)
     ctx = SimpleNamespace(Pipe=multiprocessing.Pipe, Process=Process)
     monkeypatch.setattr(daemon.multiprocessing, "get_context", lambda kind: ctx)
+    return pinned_min_xfer
 
 
 def test_a_load_writes_with_the_servers_stopped_and_they_go_on_with_it(
     daemons, monkeypatch, tmp_path
 ):
+    monkeypatch.delenv("GPU_PINNED_MIN_XFER_SIZE", raising=False)
     views = {k: torch.zeros(4, dtype=torch.uint8) for k in (1, 2)}
     held = {"gpu_a": {"checkpoint": "c"}}
     d = daemons("lw", {"gpu_a": ({"key": {"checkpoint": "c"}}, views)}, keys=held)
@@ -5057,7 +5062,7 @@ def test_a_load_writes_with_the_servers_stopped_and_they_go_on_with_it(
         return only
 
     daemon = _daemon_module()
-    _write_threads(monkeypatch, daemon, write, died)
+    pinned_min_xfer = _write_threads(monkeypatch, daemon, write, died)
     key_of = lambda model: {"checkpoint": os.path.basename(model)}
     launch = lambda args, model: (None, [(0, key_of(model))], [key_of(model)])
     _laid_out(monkeypatch, daemon, launch)
@@ -5076,6 +5081,10 @@ def test_a_load_writes_with_the_servers_stopped_and_they_go_on_with_it(
     why = session.change_weights("load", at_d, said)
     assert why == ["WeightLoad0 exited with 1"] and not told
     assert not said["failed"] and not d.server._changing.locked()
+    # It started with staged pageable copies; the daemon's own environment
+    # is as it was.
+    assert pinned_min_xfer == [str(4 * 1024 * 1024)]
+    assert "GPU_PINNED_MIN_XFER_SIZE" not in os.environ
     del died[:]
     # A write process that cannot get ready: refused, and it serves on.
     fails.append("ready")

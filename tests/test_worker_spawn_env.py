@@ -18,7 +18,12 @@ from atom.diffusion.config import DiffusionConfig
 from atom.diffusion.engine import core_manager
 from atom.model_engine import tp_multinode
 from atom.model_engine.arg_utils import EngineArgs
-from atom.process_env import gpu_worker_env, pageable_copy_env, scoped_env
+from atom.process_env import (
+    gpu_worker_env,
+    pageable_copy_env,
+    scoped_env,
+    setup_sglang_plugin_process,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiter_stub import stubbed_aiter
@@ -81,15 +86,32 @@ def test_gpu_worker_env_keeps_the_launchers_value(monkeypatch):
 
 
 def test_pageable_copy_env_stages_every_pageable_copy():
-    # Past any tensor in MiB (ROCm 7.2) and in KiB (later HIP sources).
+    # HIP reads the threshold in MiB: 4 TiB, past any single copy.
     assert pageable_copy_env() == {XFER: XFER_NEVER}
-    assert int(XFER_NEVER) * 1024 >= 4 << 30
+    assert int(XFER_NEVER) << 20 == 4 << 40
 
 
 def test_pageable_copy_env_keeps_the_launchers_value(monkeypatch):
     monkeypatch.setenv(XFER, "1")
     assert pageable_copy_env() == {XFER: "1"}
     assert gpu_worker_env()[XFER] == "1"
+
+
+def test_sglang_plugin_stages_its_workers_pageable_copies(monkeypatch):
+    # The launcher's environment, which SGLang's workers inherit (the
+    # autouse fixture unsets XFER and puts it back afterwards).
+    monkeypatch.setenv("GPU_ARCHS", "")
+    setup_sglang_plugin_process(None)
+    assert os.environ[XFER] == XFER_NEVER
+    assert os.environ["GPU_ARCHS"] == ""
+
+
+def test_sglang_plugin_keeps_the_launchers_pageable_copy_value(monkeypatch):
+    monkeypatch.setenv(XFER, "1")
+    monkeypatch.setenv("GPU_ARCHS", "")
+    setup_sglang_plugin_process("gfx950")
+    assert os.environ[XFER] == "1"
+    assert os.environ["GPU_ARCHS"] == "gfx950"
 
 
 def test_gpu_worker_env_scoped_around_a_spawn(monkeypatch):
