@@ -601,6 +601,38 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
     assert sum("Memory budget:" in r.message for r in caplog.records) == 1
 
 
+def test_get_num_blocks_checks_the_connector_reserve_on_the_agreed_free(
+    monkeypatch, runner_module
+):
+    """`get_num_blocks` checks the connector reserve on the group-agreed
+    `free`: a rank with room of its own still raises when a peer is short,
+    so no rank raises alone while the others wait in the next collective."""
+    import sys
+
+    gib = 1 << 30
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    monkeypatch.setattr(
+        runner_module.KVConnectorFactory,
+        "kv_budget_reserve_bytes",
+        lambda config: 2 * gib,
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    pair = SimpleNamespace(world_size=2, cpu_group=None)
+    monkeypatch.setattr(runner_module, "get_tp_group", lambda: pair)
+    monkeypatch.setattr(runner_module, "get_pcp_group", lambda: pair)
+    # The peer has 1 GiB free, below the 2 GiB reserve; this rank has 100.
+    agreement = sys.modules[runner_module.agree_kv_budget.__module__]
+    monkeypatch.setattr(agreement, "group_min", lambda value, group: min(value, gib))
+    with pytest.raises(RuntimeError, match="KV connector"):
+        runner.get_num_blocks()
+
+
 _PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 _CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
 
