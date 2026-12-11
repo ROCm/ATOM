@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 import pytest
 import torch
@@ -40,3 +41,15 @@ def test_dequant_fp4_bf16_output_preserves_fp32_scale_gradient():
     out.backward(torch.tensor([[1.0, 1.0 / 256]], dtype=torch.bfloat16))
     # Each nibble is 6. The sum of the contributions needs more than BF16 precision.
     assert scale.grad.item() == 6 + 6 / 256
+
+
+@pytest.mark.parametrize("shape", [(0, 3, 16), (2, 0, 16), (2, 3, 0)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_dequant_fp4_empty_partition(shape, dtype):
+    packed = torch.empty(shape, dtype=torch.int8)
+    unpacked_width = shape[-1] * 2
+    scale = torch.empty((*shape[:-1], unpacked_width // 32), dtype=torch.float32)
+    actual = dequant_fp4_e2m1(packed, scale, out_dtype=dtype)
+    assert actual.shape == (*shape[:-1], unpacked_width)
+    assert actual.dtype == dtype
+    assert actual.device == packed.device
