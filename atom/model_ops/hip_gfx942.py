@@ -86,7 +86,7 @@ def hipcc_path():
 def _cache_dir():
     """The code objects' directory under ATOM's cache root (`~/.cache/atom`,
     as `atom.utils.backends.VLLM_CACHE_ROOT`), created private. A directory
-    that is not ours or that others can write is refused: its `.co` files are
+    that is not ours or that group or others can write is refused: its `.co` files are
     loaded into the process."""
     path = os.path.join(os.path.expanduser("~/.cache/atom"), "hip")
     os.makedirs(path, mode=0o700, exist_ok=True)
@@ -94,7 +94,7 @@ def _cache_dir():
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
         raise PermissionError(f"{path} is not a directory owned by this user")
     if st.st_mode & 0o022:
-        raise PermissionError(f"{path} is writable by other users")
+        raise PermissionError(f"{path} is writable by group or others")
     return path
 
 
@@ -109,8 +109,13 @@ def _code_object(src, flags):
         fd, tmp = tempfile.mkstemp(suffix=".co", dir=cache_dir)
         os.close(fd)
         cmd = [hipcc, "--genco", "--offload-arch=gfx942", "-O3", *flags, "-o", tmp, src]
-        subprocess.run(cmd, check=True, capture_output=True)
-        os.replace(tmp, co)
+        try:
+            subprocess.run(cmd, check=True, capture_output=True)
+            os.replace(tmp, co)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
     return co
 
 
