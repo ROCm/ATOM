@@ -583,6 +583,58 @@ async fn the_pipeline_keeps_a_selection_s_estimate_for_the_count_atom_reports() 
     assert_samples(&handle.render(), &lines);
 }
 
+/// A token stream nobody reads for a moment: h2 charges each unread DATA frame smaller
+/// than 256 bytes, which a token chunk is, against a budget of half the connection's
+/// window, and past it ends the connection for every request on it (GOAWAY
+/// too_many_data_frames). The client's window leaves room for them: with the 65,535
+/// bytes of an adaptive window the read below ends in that GOAWAY.
+#[tokio::test]
+async fn token_chunks_left_unread_for_a_moment_do_not_end_the_connection() {
+    const CHUNKS: u32 = 600;
+    let fake = Arc::new(FakeAtom {
+        hold: true,
+        ..Default::default()
+    });
+    let plan = single(atom_worker(&serve(fake.clone()).await));
+    // The engine's side: one-token chunks, each sent once the one before it has gone
+    // out, so each is a frame of its own; then the complete.
+    let sending = tokio::spawn(async move {
+        let call = loop {
+            let held = fake.held.lock().unwrap().take();
+            match held {
+                Some(call) => break call,
+                None => tokio::task::yield_now().await,
+            }
+        };
+        // Until the call is gone: a connection that ended closes its reply channel.
+        for id in 0..CHUNKS {
+            if call.send(Ok(chunk(&[id]))).await.is_err() {
+                return;
+            }
+        }
+        let _ = call.send(Ok(complete(&[], "eos"))).await;
+    });
+    let loads = PlanLoads::reserve(&plan, None);
+    let (engine, mut request) = (GrpcEngine::new(), payload(true));
+    let dispatched = engine.dispatch(&plan, loads, &mut request, context());
+    let handle = dispatched.await.unwrap();
+    // Nobody reads until every chunk is sent and has had time to arrive.
+    sending.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let read: Vec<_> = handle.collect().await;
+    let failed = read.iter().find_map(|item| item.as_ref().err());
+    assert!(failed.is_none(), "{failed:?}");
+    let ids: Vec<u32> = read
+        .into_iter()
+        .flat_map(|item| match item {
+            Ok(TokenChunk::Partial { token_ids, .. }) => token_ids,
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(ids, (0..CHUNKS).collect::<Vec<u32>>());
+}
+
 /// `complete`, answering sibling `index`.
 fn sibling(output_ids: &[u32], index: u32) -> GenerateResponse {
     let mut response = complete(output_ids, "eos");

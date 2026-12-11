@@ -1,10 +1,12 @@
-//! With `--kv-events`, the KV event stream of each worker rank is followed from its
-//! registration to its removal, at the endpoint the worker reports for the rank at
-//! `/kv_event_sources` (ROCm/ATOM#3275), and the rank reads meanwhile the store it
-//! reports offloading to.
+//! With `--kv-events`, the KV event stream of each worker registered by rank (and of a
+//! worker of one rank) is followed from its registration to its removal, at the endpoint
+//! the worker reports for the rank at `/kv_event_sources` (ROCm/ATOM#3275), and the rank
+//! reads meanwhile the store it reports offloading to. A worker of several ranks that is
+//! registered as one worker (its pool is left out of `--dp-aware-pools`, or the router is
+//! not DP-aware) has none of them followed: one worker follows one rank.
 
 use async_trait::async_trait;
-use tracing::warn;
+use tracing::{info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
@@ -15,8 +17,9 @@ use crate::{
     kv_events::source,
 };
 
-/// Follows every rank just registered, and predicts the prompts routed to every worker. A
-/// worker whose sources cannot be read still serves.
+/// Follows the rank of every worker just registered (none for a worker of several ranks
+/// registered as one), and predicts the prompts routed to every worker. A worker whose
+/// sources cannot be read still serves.
 pub struct FollowKvEventsStep;
 
 #[async_trait]
@@ -76,6 +79,17 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             let source = match worker.dp_rank().filter(|_| worker.is_dp_aware()) {
                 Some(rank) => sources.get_key_value(&(rank as u32)),
                 None if sources.len() == 1 => sources.first_key_value(),
+                // Not DP-aware under a DP-aware router: its pool is left out on purpose.
+                None if app_context.router_config.dp_aware => {
+                    info!(
+                        worker = worker.url(),
+                        ranks = sources.len(),
+                        "A worker kept as one worker (--dp-aware-pools leaves its pool out) \
+                         reports several ranks: one worker follows one rank's KV events, \
+                         so none of them is followed"
+                    );
+                    continue;
+                }
                 None => {
                     warn!(
                         worker = worker.url(),

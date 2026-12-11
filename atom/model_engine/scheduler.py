@@ -1012,11 +1012,10 @@ class Scheduler:
         state_runtime: StateRuntime = DEFAULT_STATE_RUNTIME,
         prefill_token_graphs: bool = False,
     ):
-        # The runners recorded prefill token graphs
-        # (`ModelRunner.prefill_token_graphs`), not merely configured them: a
-        # backend without `supports_token_graph` records none, and its decoding
-        # rank has no bucket to yield its decode to.
-        self.prefill_token_graphs = prefill_token_graphs
+        # Separate phases yield decode only for buckets the runners recorded.
+        self._yields_decode_to_group_prefill = (
+            prefill_token_graphs and not config.enable_mixed_prefill_decode
+        )
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self._unreserved_prefill_limits = PrefillLimits(self.max_num_batched_tokens)
@@ -1356,13 +1355,16 @@ class Scheduler:
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
 
-    def _group_prefill_tick(self, decision: PrefillDecision) -> bool:
-        """Whether some DP rank prefills this tick, from the delayer's reduce.
-        Only with token graphs recorded: without them a rank's decode beside a
-        peer's prefill costs that peer nothing it was not already paying."""
+    def _should_yield_decode_to_group_prefill(self, decision: PrefillDecision) -> bool:
+        """Whether a decode-only rank yields to a group prefill this tick.
+
+        Separate phases yield for a peer's prefill graph. Mixed scheduling
+        lets the rank decode alongside that peer and pads its rows to the
+        group's bucket when the step replays a prefill graph.
+        """
         # No delayer reports no prefillable rank.
         return bool(
-            self.prefill_token_graphs
+            self._yields_decode_to_group_prefill
             and decision.allow
             and decision.prefillable_ranks > 0
             and not self.prefill_delayer.is_local
@@ -2834,7 +2836,7 @@ class Scheduler:
         """
         # Prefixes other pools copied in since the last pass become hits now,
         # before any walk of this one.
-        self.block_manager.kv.poll_fetches()
+        self.block_manager.poll_shared_fetches()
         try:
             result = self._schedule()
         finally:
@@ -2925,6 +2927,7 @@ class Scheduler:
             running_decode_batch = max(0, running_decode_batch)
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
             found = None
+            queued_prefill_tokens = None
             if protects_decode or (
                 self._local_prefill_coalescing and not running_decode_batch
             ):
@@ -2941,11 +2944,14 @@ class Scheduler:
                 prefillable, pending_tokens, _, _ = found
             else:
                 prefillable = limits.tokens > 0 and self._can_admit_head_prefill()
-                pending_tokens = min(
+                # Retiring decodes free capacity without adding queued work.
+                # Only the fill target uses the budget left after reservation.
+                queued_prefill_tokens = min(
                     self._waiting_new_token_count()
                     + self._partial_prefill_remaining_tokens(),
-                    limits.tokens,
+                    self.max_num_batched_tokens,
                 )
+                pending_tokens = min(queued_prefill_tokens, limits.tokens)
             # DP prefill cost balancing: this rank's chunk cost rides the same
             # all_reduce, estimated only when this rank has prefill work. Not
             # skipped inside the decode-protection window: whether the delayer
@@ -2966,6 +2972,7 @@ class Scheduler:
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
+                queued_prefill_tokens=queued_prefill_tokens,
                 # decode-only: self.running also holds mid-chunked-prefill seqs,
                 # which are NOT decode load — counting them would defeat the
                 # coalescer's "no decode → fire" fast path.
@@ -3006,9 +3013,7 @@ class Scheduler:
         self._arrived_requests = 0
         delayer_allows = decision.allow
 
-        # Before the early return below: an idle rank keeps its peers' prefill
-        # company too.
-        group_prefill_tick = self._group_prefill_tick(decision)
+        yield_decode = self._should_yield_decode_to_group_prefill(decision)
 
         if self.cost_balance and delayer_allows and self.prefill_delayer is not None:
             self._balance_prefill_step(prefill_cost)
@@ -3648,10 +3653,7 @@ class Scheduler:
                 total_tokens_num_prefill,
             )
 
-        if group_prefill_tick:
-            # The group's prefill step, with no prefill of this rank's own: it
-            # keeps its peers company on an idle step rather than decode, so
-            # every rank's forward replays its token graph (`ForwardMode.decide`).
+        if yield_decode:
             return None
 
         # P/D demand was included before selecting these prefills, and admission
@@ -6679,8 +6681,9 @@ class Scheduler:
         # the KV that arrived from the producer.
         if kv_events:
             remote_hashes: list[int] = []
-            # An array, as the blocks' tokens are, which `event_encoder`
-            # writes (packed from `_PACK_MIN_TOKENS` tokens on).
+            # An `array("i")` built from each block's int32 bytes
+            # (`Block.token_bytes`), which `event_encoder` writes (packed
+            # from `_PACK_MIN_TOKENS` tokens on).
             remote_tokens = new_token_ids()
             parent_block_hash: int | None = None
             prev_hash: int | None = None
@@ -6701,7 +6704,7 @@ class Scheduler:
                     # undercount the offset by whole blocks.
                     first_remote_index = i
                 remote_hashes.append(blk.hash)
-                remote_tokens.extend(blk.token_ids)
+                remote_tokens.frombytes(blk.token_bytes)
                 prev_hash = blk.hash
             if remote_hashes:
                 # first_remote_index is always set when remote_hashes is
