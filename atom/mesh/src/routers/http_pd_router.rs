@@ -34,7 +34,8 @@ use crate::{
                     EC_TRANSFER_PARAMS,
                 },
                 sglang::SglangAdapter,
-                BackendAdapter, PairCtx, PdFlow, VllmPdAdapter,
+                BackendAdapter, PairCtx, PdFlow, PushPairPolicy, VllmPdAdapter,
+                RELEASED_PREFILL_DEADLINE,
             },
             planner::DefaultPlanner,
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
@@ -471,10 +472,18 @@ impl PrefillError {
 
 /// A prefill leg running beside its decode: the spawned task and the failure
 /// it reports. A successful P reports nothing, so it never interrupts D.
-/// Cancel prefill on dispatch errors; successful streams can detach its drain.
+/// Dropped while P still runs, the pair no longer needs P: P is aborted or
+/// released as the pair's [`PushPairPolicy`] says.
 struct PrefillTask {
     handle: Option<tokio::task::JoinHandle<()>>,
     failed: futures_util::future::Fuse<tokio::sync::oneshot::Receiver<PrefillError>>,
+    /// Resolves once P succeeded; taken by [`Self::succeeded`].
+    succeeded: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Dropped with the task, it releases P: P may run for at most
+    /// [`RELEASED_PREFILL_DEADLINE`] more.
+    _release: tokio::sync::oneshot::Sender<()>,
+    /// Abort P rather than release it when the task is dropped.
+    abort_on_release: bool,
 }
 
 impl PrefillTask {
@@ -484,27 +493,53 @@ impl PrefillTask {
     fn spawn(
         work: impl std::future::Future<Output = Result<(), PrefillError>> + Send + 'static,
         mut canceled: tokio::sync::watch::Receiver<bool>,
+        policy: PushPairPolicy,
     ) -> Self {
         let (failed_tx, failed) = tokio::sync::oneshot::channel();
+        let (succeeded_tx, succeeded) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
         let work = crate::observability::route_trace::carry(async move {
-            if let Err(error) = work.await {
-                let _ = failed_tx.send(error);
+            match work.await {
+                Ok(()) => {
+                    let _ = succeeded_tx.send(());
+                }
+                Err(error) => {
+                    let _ = failed_tx.send(error);
+                }
             }
         });
         let handle = tokio::spawn(async move {
+            let canceled = async {
+                if canceled.wait_for(|value| *value).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(work, canceled);
             tokio::select! {
                 biased;
-                _ = async {
-                    if canceled.wait_for(|value| *value).await.is_err() {
-                        std::future::pending::<()>().await;
+                _ = &mut canceled => return,
+                _ = &mut work => return,
+                _ = released => {},
+            }
+            // Released: P finishes on its own, within the deadline.
+            tokio::select! {
+                biased;
+                _ = &mut canceled => {},
+                done = tokio::time::timeout(RELEASED_PREFILL_DEADLINE, &mut work) => {
+                    if done.is_err() {
+                        warn!(
+                            "released prefill did not end within {RELEASED_PREFILL_DEADLINE:?}; aborting it"
+                        );
                     }
-                } => {},
-                _ = work => {},
+                }
             }
         });
         Self {
             handle: Some(handle),
             failed: futures_util::FutureExt::fuse(failed),
+            succeeded: Some(succeeded),
+            _release: release,
+            abort_on_release: policy.abort_released_prefill,
         }
     }
 
@@ -520,8 +555,23 @@ impl PrefillTask {
         }
     }
 
-    /// Lets P finish on its own (an HTTP prefill may still be draining) and
-    /// returns its failure, which never resolves if P succeeds.
+    /// Resolves once P succeeded; never, if it does not.
+    fn succeeded(&mut self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let succeeded = self.succeeded.take();
+        async move {
+            let succeeded = match succeeded {
+                Some(succeeded) => succeeded.await.is_ok(),
+                None => false,
+            };
+            if !succeeded {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Lets P finish on its own (an HTTP prefill may still be draining),
+    /// within [`RELEASED_PREFILL_DEADLINE`], and returns its failure, which
+    /// never resolves if P succeeds.
     fn detach(mut self) -> impl std::future::Future<Output = PrefillError> + Send + 'static {
         self.handle.take();
         let failed = std::mem::replace(&mut self.failed, futures_util::future::Fuse::terminated());
@@ -533,7 +583,7 @@ impl PrefillTask {
         }
     }
 
-    /// Waits briefly for P's drain, then drops (and aborts) the task.
+    /// Waits briefly for P's drain, then drops the task (see its `Drop`).
     async fn finish(mut self) {
         let Some(handle) = self.handle.as_mut() else {
             return;
@@ -547,11 +597,62 @@ impl PrefillTask {
 }
 
 impl Drop for PrefillTask {
+    /// Aborts P when the pair's policy says so; otherwise dropping `_release`
+    /// releases it.
     fn drop(&mut self) {
         if let Some(task) = &self.handle {
-            task.abort();
+            if self.abort_on_release {
+                task.abort();
+            }
         }
     }
+}
+
+/// `stream`, a streamed decode's body, ended with a 504 error frame when its
+/// first bytes have not come within `limit` of `prefill_done` resolving
+/// ([`PushPairPolicy::kv_wait`]): D's stream is dropped then, which aborts D.
+/// Its later bytes are not limited.
+fn limit_kv_wait<E: Send + 'static>(
+    stream: impl futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
+    prefill_done: impl std::future::Future<Output = ()> + Send + 'static,
+    limit: Duration,
+    decode_url: String,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send {
+    let mut stream = stream.boxed();
+    let first = async move {
+        let waited = async {
+            prefill_done.await;
+            tokio::time::sleep(limit).await;
+        };
+        let first = tokio::select! {
+            biased;
+            first = stream.next() => Some(first),
+            () = waited => None,
+        };
+        (first, stream)
+    };
+    futures_util::stream::once(first).flat_map(move |(first, stream)| match first {
+        Some(Some(item)) => futures_util::stream::once(std::future::ready(item))
+            .chain(stream)
+            .boxed(),
+        Some(None) => futures_util::stream::empty().boxed(),
+        None => {
+            warn!(
+                decode = %decode_url,
+                "vLLM decode did not answer within the KV wait timeout after its prefill finished; aborting decode"
+            );
+            drop(stream);
+            let message = format!(
+                "decode {decode_url} did not answer within {limit:?} after its prefill finished"
+            );
+            let event = error::sse_error_event(
+                StatusCode::GATEWAY_TIMEOUT,
+                "decode_kv_wait_timeout",
+                &message,
+            );
+            futures_util::stream::once(std::future::ready(Ok(event))).boxed()
+        }
+    })
 }
 
 /// `stream`, ended with P's error frame as soon as `failure` resolves; D's
@@ -1231,6 +1332,7 @@ impl PDRouter {
                         placement.clone(),
                         started,
                         correlation,
+                        profile.push,
                     )
                     .await
                 } else {
@@ -1252,7 +1354,9 @@ impl PDRouter {
     }
 
     /// vLLM dispatch for connectors that push KV (Mooncake, MoRI-IO WRITE): fire P
-    /// as a background task, stream D's response back to the client.
+    /// as a background task, stream D's response back to the client. A P the pair
+    /// no longer needs is aborted or released, and a streamed D's wait for its KV
+    /// limited, as `policy` says.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_vllm_push_internal(
         &self,
@@ -1263,6 +1367,7 @@ impl PDRouter {
         placement: Arc<ReservedPair>,
         _start_time: Instant,
         correlation_id: Option<String>,
+        policy: PushPairPolicy,
     ) -> Response {
         // Take the existing reservations before preparing or sending requests.
         // Streaming requests also count while waiting for response headers.
@@ -1278,6 +1383,23 @@ impl PDRouter {
             decode_url: decode.url(),
         }
         .emit();
+
+        // D request: client sees the streamed (or buffered) response from D. It is
+        // built before P is sent: a P whose D is never sent would only hold its KV.
+        let decode_post = match self
+            .build_worker_post_with_headers(
+                &self.client,
+                decode.as_ref(),
+                context.route,
+                decode_request_json,
+                headers,
+                false,
+            )
+            .await
+        {
+            Ok(req) => req,
+            Err(resp) => return resp,
+        };
 
         // Mooncake coordinates KV transfer out of band. Keep prefill owned until
         // decode succeeds, then allow its drain to complete independently.
@@ -1335,23 +1457,7 @@ impl PDRouter {
             }
             Ok(())
         };
-        let mut prefill_task = PrefillTask::spawn(work, placement.canceled.subscribe());
-
-        // D request: client sees the streamed (or buffered) response from D.
-        let decode_post = match self
-            .build_worker_post_with_headers(
-                &self.client,
-                decode.as_ref(),
-                context.route,
-                decode_request_json,
-                headers,
-                false,
-            )
-            .await
-        {
-            Ok(req) => req,
-            Err(resp) => return resp,
-        };
+        let mut prefill_task = PrefillTask::spawn(work, placement.canceled.subscribe(), policy);
         let decode_result = match prefill_task
             .race(self.send_worker(decode_post, decode.clone(), headers))
             .await
@@ -1394,7 +1500,16 @@ impl PDRouter {
         if context.is_stream {
             // P keeps draining on its own; its failure still ends D's stream.
             // Execution leases can cancel P through the reservation's signal.
-            let stream = abort_stream_on(res.bytes_stream(), prefill_task.detach());
+            let stream = res.bytes_stream();
+            let stream = match policy.kv_wait {
+                Some(limit) => {
+                    let prefill_done = prefill_task.succeeded();
+                    let decode_url = decode.url().to_string();
+                    limit_kv_wait(stream, prefill_done, limit, decode_url).left_stream()
+                }
+                None => stream.right_stream(),
+            };
+            let stream = abort_stream_on(stream, prefill_task.detach());
             self.create_streaming_response(
                 stream,
                 status,
@@ -3124,6 +3239,7 @@ mod tests {
                     placement,
                     Instant::now(),
                     None,
+                    crate::core::placement::backend::vllm::MOONCAKE_PAIR_POLICY,
                 )
                 .await;
             assert_eq!(
@@ -3135,12 +3251,16 @@ mod tests {
                 }
             );
             drop(response);
-            tokio::task::yield_now().await;
+            // A failed decode releases the slow prefill, which finishes on its own.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while prefill.load() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the prefill never finished");
             assert_eq!(prefill.circuit_breaker().total_failures(), 0);
-            assert_eq!(
-                prefill.circuit_breaker().total_successes(),
-                u64::from(!fail)
-            );
+            assert_eq!(prefill.circuit_breaker().total_successes(), 1);
             assert_eq!(decode.circuit_breaker().total_failures(), u64::from(fail));
             assert_eq!(decode.circuit_breaker().total_successes(), u64::from(!fail));
             assert_eq!(prefill.load(), 0);

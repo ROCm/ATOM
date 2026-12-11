@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::super::types::AdapterError;
-use super::{BackendAdapter, PairCtx, PdFlow, PdProfile};
+use super::{BackendAdapter, PairCtx, PdFlow, PdProfile, PushPairPolicy};
+use crate::config::env::env_flag;
 use crate::core::Worker;
 
 #[derive(Default)]
@@ -23,14 +25,74 @@ impl std::fmt::Debug for VllmPrefillInfo {
     }
 }
 
+/// `1` aborts a vLLM Mooncake prefill the pair no longer needs instead of
+/// releasing it ([`PushPairPolicy::abort_released_prefill`]).
+pub const ABORT_RELEASED_PREFILL_ENV: &str = "ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL";
+
+/// Whole seconds a streamed vLLM Mooncake decode may take to start answering
+/// after its prefill finished ([`PushPairPolicy::kv_wait`]); 0 or unset: no
+/// limit.
+pub const KV_WAIT_TIMEOUT_ENV: &str = "ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS";
+
+/// A vLLM Mooncake pair's default policy: release a prefill the pair no
+/// longer needs. Aborting one whose KV decode may already be pulling parks
+/// one of the producer's Mooncake sender tasks until
+/// `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (vLLM's `record_send_reqs` drops the
+/// aborted transfer without waking the pull waiting on it); a burst of such
+/// aborts parks all of them, and every later pull from that prefill waits
+/// behind them.
+pub const MOONCAKE_PAIR_POLICY: PushPairPolicy = PushPairPolicy {
+    abort_released_prefill: false,
+    kv_wait: None,
+};
+
+/// The vLLM Mooncake pair policy of the router's environment
+/// ([`ABORT_RELEASED_PREFILL_ENV`], [`KV_WAIT_TIMEOUT_ENV`]), read once, when
+/// a P/D router is built; HTTP and gRPC pairs follow it alike.
+pub fn mooncake_pair_policy_from_env() -> PushPairPolicy {
+    PushPairPolicy {
+        abort_released_prefill: env_flag(
+            ABORT_RELEASED_PREFILL_ENV,
+            MOONCAKE_PAIR_POLICY.abort_released_prefill,
+        ),
+        kv_wait: parse_kv_wait_timeout(std::env::var(KV_WAIT_TIMEOUT_ENV).ok().as_deref()),
+    }
+}
+
+/// A [`KV_WAIT_TIMEOUT_ENV`] value that is not a whole number of seconds
+/// (`10s`, `1.5`) is refused with a warning and leaves the limit off, rather
+/// than off in silence.
+pub(crate) fn parse_kv_wait_timeout(value: Option<&str>) -> Option<Duration> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty())?;
+    match value.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        Err(_) => {
+            warn!(
+                "{KV_WAIT_TIMEOUT_ENV}={value:?} is not a whole number of seconds; no KV wait limit is set"
+            );
+            None
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct VllmAdapter {
     pub prefill_info: Arc<VllmPrefillInfo>,
+    /// The pairs' policy, [`MOONCAKE_PAIR_POLICY`] unless set.
+    policy: PushPairPolicy,
 }
 
 impl VllmAdapter {
     pub fn new(prefill_info: Arc<VllmPrefillInfo>) -> Self {
-        Self { prefill_info }
+        Self {
+            prefill_info,
+            policy: MOONCAKE_PAIR_POLICY,
+        }
+    }
+
+    pub fn with_pair_policy(self, policy: PushPairPolicy) -> Self {
+        Self { policy, ..self }
     }
 }
 
@@ -246,6 +308,7 @@ impl BackendAdapter for VllmAdapter {
         PdProfile {
             flow: PdFlow::Push,
             owns_worker_request_id: false,
+            push: self.policy,
         }
     }
 
@@ -316,6 +379,24 @@ impl BackendAdapter for VllmAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` takes whole seconds; anything
+    /// else leaves the limit off (with a warning).
+    #[test]
+    fn kv_wait_timeout_takes_whole_seconds() {
+        let parse = parse_kv_wait_timeout;
+        assert_eq!(parse(Some(" 30 ")), Some(Duration::from_secs(30)));
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("10s"),
+            Some("1.5"),
+            Some("-1"),
+        ] {
+            assert_eq!(parse(off), None, "{off:?}");
+        }
+    }
 
     #[test]
     fn moriio_serves_one_prompt_in_any_form_and_refuses_several() {

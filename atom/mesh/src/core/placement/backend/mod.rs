@@ -6,6 +6,7 @@ pub mod vllm_moriio_write;
 
 use std::any::Any;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -38,6 +39,37 @@ pub struct PdProfile {
     /// `x-request-id`, replacing the caller's. vLLM's MoRI-IO connector reads
     /// peer addresses from request IDs, so a caller's ID must not reach it.
     pub owns_worker_request_id: bool,
+    /// What a [`PdFlow::Push`] pair does with a prefill it no longer needs.
+    pub push: PushPairPolicy,
+}
+
+/// How long a released prefill ([`PushPairPolicy`]) may take to end on its
+/// own before it is aborted.
+pub const RELEASED_PREFILL_DEADLINE: Duration = Duration::from_secs(1800);
+
+/// A [`PdFlow::Push`] pair's policy, the same over HTTP and gRPC. Once the
+/// pair no longer needs its prefill (decode failed, or the client went away)
+/// while the prefill still runs, the prefill is either aborted or released:
+/// left to finish its one token, within [`RELEASED_PREFILL_DEADLINE`]. A
+/// prefill whose decode was never sent is not started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PushPairPolicy {
+    /// Abort such a prefill rather than release it.
+    pub abort_released_prefill: bool,
+    /// How long a streamed decode may take to start answering after its
+    /// prefill finished before it is aborted and the request fails; `None`:
+    /// no limit. A non-streamed decode answers only with its whole reply, so
+    /// it is not limited.
+    pub kv_wait: Option<Duration>,
+}
+
+impl PushPairPolicy {
+    /// Abort, no KV wait limit: every adapter's but vLLM Mooncake's
+    /// ([`vllm::VllmAdapter`]).
+    pub const ABORT: Self = Self {
+        abort_released_prefill: true,
+        kv_wait: None,
+    };
 }
 
 pub trait BackendAdapter: Send + Sync {
@@ -108,7 +140,8 @@ pub enum VllmPdAdapter {
 }
 
 impl VllmPdAdapter {
-    /// Mooncake reads each of `prefill_workers`' bootstrap `/query` here;
+    /// Mooncake reads each of `prefill_workers`' bootstrap `/query`, and its
+    /// pair policy from the environment, here;
     /// `can_address_dp_rank` is the router's transport's capability
     /// ([`vllm::fetch_vllm_prefill_info`]).
     pub async fn build(
@@ -122,7 +155,9 @@ impl VllmPdAdapter {
                 let info =
                     vllm::fetch_vllm_prefill_info(prefill_workers, client, can_address_dp_rank)
                         .await?;
-                Self::Mooncake(Arc::new(vllm::VllmAdapter::new(Arc::new(info))))
+                let adapter = vllm::VllmAdapter::new(Arc::new(info))
+                    .with_pair_policy(vllm::mooncake_pair_policy_from_env());
+                Self::Mooncake(Arc::new(adapter))
             }
             VllmKvConnector::MoriioRead => {
                 Self::MoriioRead(Arc::new(vllm_moriio::VllmMoriioAdapter))

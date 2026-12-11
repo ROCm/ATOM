@@ -299,6 +299,24 @@ and distinct routable handshake/notify listeners. This mode uses static URLs,
 equal TP and DP=1; it does not query Mooncake bootstrap or implement ZMQ discovery.
 The default vLLM connector remains Mooncake.
 
+A vLLM Mooncake pair (`--backend vllm`, `http://` or `grpc://` workers) sends
+prefill and decode at once, and follows one pair policy, read when the router
+starts, over either transport:
+
+- Once the pair no longer needs a prefill that still runs (decode failed, or
+  the client went away), the router releases it by default: it finishes its
+  one token, within 30 minutes. Aborting a prefill whose KV decode may be
+  pulling holds one of vLLM's Mooncake sender tasks until
+  `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`, and a burst of such aborts stalls every
+  later pull from that prefill. `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL=1`
+  aborts it instead. A prefill whose decode request could not be built is not
+  sent.
+- `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default) fails a streamed
+  request whose decode has sent nothing that long after its prefill finished,
+  and aborts decode; a non-streamed decode answers only with its whole reply,
+  so it is not limited.
+- The variables are in `docs/environment_variables.md`.
+
 READ runs prefill non-streaming for one token, then validates and relays its
 `kv_transfer_params` to decode along with the original generation request. The
 worker contract is [vLLM 4fab5a0's explicit READ metadata](https://github.com/vllm-project/vllm/blob/4fab5a07475822c6eaa971dceb2e2220d0446808/vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_connector.py):
@@ -415,17 +433,14 @@ Workers are `vllm serve --grpc` with
   so nothing waits unread in HTTP/2 while decode pulls the KV. A prefill
   failure, at any time before decode completes, fails the request and aborts
   decode (`Abort` RPC). A decode failure or a client that goes away aborts
-  decode and lets prefill finish its one token: aborting a prefill whose KV
-  decode may be pulling holds one of vLLM's Mooncake sender tasks until
-  `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (`ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL=1`
-  aborts it anyway).
+  decode, and releases or aborts prefill as the vLLM Mooncake pair policy
+  above says.
 - Channels use smg-grpc-client 1.17.0's profile (no adaptive window; 256 KiB
   stream and 512 MiB connection windows, which size h2's small-DATA-frame
   budget), and each vLLM worker gets `ATOMESH_VLLM_GRPC_CONNECTIONS` (default
   4) connections, used in turn.
-- `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default) fails a streamed
-  pair whose decode has not answered that long after its prefill finished; a
-  non-streamed decode answers only with its whole reply, so it is not limited.
+- The policy's KV wait limit counts until decode answers (a vLLM servicer
+  sends its response headers with its first message).
 - The environment variables are in `docs/environment_variables.md`.
 - Each prefill DP rank must be its own server (external load balancing): a
   servicer up to 0.5.5 ignores `data_parallel_rank`, so a prefill whose `/query`

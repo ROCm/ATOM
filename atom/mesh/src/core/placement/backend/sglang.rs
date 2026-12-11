@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use super::super::types::AdapterError;
-use super::{BackendAdapter, PairCtx, PdFlow, PdProfile};
+use super::{BackendAdapter, PairCtx, PdFlow, PdProfile, PushPairPolicy};
 use crate::core::Worker;
 
 pub struct SglangAdapter;
@@ -34,6 +34,7 @@ impl BackendAdapter for SglangAdapter {
         PdProfile {
             flow: PdFlow::Dual,
             owns_worker_request_id: false,
+            push: PushPairPolicy::ABORT,
         }
     }
 

@@ -18,6 +18,7 @@ use crate::config::{BackendType, RouterConfig};
 use crate::core::placement::backend::vllm::{
     fetch_vllm_prefill_info, inject_prefill, VllmAdapter, VllmPrefillInfo,
 };
+use crate::core::placement::backend::PushPairPolicy;
 use crate::core::placement::PlacementPlan;
 use crate::core::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerType};
 use crate::policies::RoundRobinPolicy;
@@ -735,20 +736,21 @@ async fn decode_rank_servers_each_take_their_own_pairs() {
     }
 }
 
-/// `dispatch_vllm_mooncake_with` for one pair, the KV wait limit given.
+/// `dispatch_vllm_mooncake` for one pair, under a pair policy with the KV
+/// wait limit given.
 async fn dispatch_with_kv_wait(
     prefill: &Arc<dyn Worker>,
     decode: &Arc<dyn Worker>,
     stream: bool,
     kv_wait: Duration,
 ) -> Result<TokenHandle, EngineError> {
-    let adapter = VllmAdapter::new(grpc_prefill_info(std::slice::from_ref(prefill)).await);
-    let settings = super::PairSettings {
+    let policy = PushPairPolicy {
         kv_wait: Some(kv_wait),
         abort_released_prefill: false,
     };
-    super::dispatch_vllm_mooncake_with(&adapter, prefill, decode, &payload(stream), None, settings)
-        .await
+    let adapter = VllmAdapter::new(grpc_prefill_info(std::slice::from_ref(prefill)).await)
+        .with_pair_policy(policy);
+    super::dispatch_vllm_mooncake(&adapter, prefill, decode, &payload(stream), None).await
 }
 
 /// A streamed decode that has not answered within the KV wait limit after
@@ -803,24 +805,6 @@ async fn kv_wait_limit_does_not_cut_a_long_non_streamed_decode() {
         "{items:?}"
     );
     assert_eq!(d.abort_count(), 0);
-}
-
-/// `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` takes whole seconds; anything else
-/// leaves the limit off (with a warning).
-#[test]
-fn kv_wait_timeout_takes_whole_seconds() {
-    use super::parse_kv_wait_timeout as parse;
-    assert_eq!(parse(Some(" 30 ")), Some(Duration::from_secs(30)));
-    for off in [
-        None,
-        Some(""),
-        Some("0"),
-        Some("10s"),
-        Some("1.5"),
-        Some("-1"),
-    ] {
-        assert_eq!(parse(off), None, "{off:?}");
-    }
 }
 
 /// Ranks 0..3 behind one gRPC endpoint cannot be pinned (servicer 0.5.5
@@ -970,6 +954,35 @@ async fn decode_failure_fails_and_releases_the_running_prefill() {
     assert_eq!(pw.load(), 1, "the released prefill still runs");
     wait_until(|| pw.load() == 0).await;
     assert_eq!(p.abort_count(), 0, "a released prefill is not aborted");
+}
+
+/// Under a pair policy that aborts (`ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL=1`),
+/// a decode that fails aborts its running prefill instead.
+#[tokio::test]
+async fn decode_failure_aborts_the_running_prefill_when_the_policy_says_so() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 2000,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::DecodeStatus { delay_ms: 20 }).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    let policy = PushPairPolicy {
+        abort_released_prefill: true,
+        kv_wait: None,
+    };
+    let adapter = VllmAdapter::new(grpc_prefill_info(std::slice::from_ref(&pw)).await)
+        .with_pair_policy(policy);
+    let engine = GrpcEngine::with_pairs(PairMode::VllmMooncake(Arc::new(adapter)));
+
+    match dispatch(&engine, &pair(&pw, &dw), &mut payload(false)).await {
+        Err(EngineError::DecodeError(_)) => {}
+        Err(other) => panic!("expected DecodeError, got {other:?}"),
+        Ok(_) => panic!("decode failure must fail the dispatch"),
+    }
+    assert!(p.aborted("req-1").await, "the prefill must be aborted");
+    wait_until(|| pw.load() == 0).await;
 }
 
 /// The client going away mid-reply aborts decode and releases prefill.
