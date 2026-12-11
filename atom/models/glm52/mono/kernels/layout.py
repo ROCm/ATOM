@@ -311,8 +311,8 @@ def qkv_sample_tile_for(samples: int, with_indexer: bool, block_fp8: bool, heads
     """The input projection's sample tile a build uses: 8 only in the build it
     was measured in, at exactly 8 samples (two k3 requests) on block-FP8
     (128x128) attention with one attention head a wave (TP8) outside the
-    in-launch indexer, where one tile reads the weight once and measured
-    faster on MI355X; 6 everywhere else. At other widths an 8-sample tile
+    in-launch indexer, where one tile reads the weight once (measured as
+    part of the C2 runs); 6 everywhere else. At other widths an 8-sample tile
     would still read the weight twice (8+2 at 10 samples, 8+4 at 12); FP8 PTPC
     and BF16 attention, TP4 and DCP were not measured with it; and the
     in-launch indexer adds SAMPLE_TILE * 4608 words of LDS, where an 8-sample
