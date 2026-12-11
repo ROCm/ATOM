@@ -64,7 +64,15 @@ def _kernel():
     try:
         return hip_gfx942.load(_SRC, (_SPLIT,))
     except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
-        logger.warning("gfx942 HIP FP8-KV attention unavailable, keeping Triton: %s", e)
+        # hipcc's own message is in its stderr, which `CalledProcessError`
+        # does not print.
+        stderr = getattr(e, "stderr", None)
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace")
+        detail = f"\nhipcc stderr:\n{stderr.strip()}" if stderr else ""
+        logger.warning(
+            "gfx942 HIP FP8-KV attention unavailable, keeping Triton: %s%s", e, detail
+        )
         return None
 
 
