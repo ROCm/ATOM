@@ -2168,6 +2168,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_ORDER_PROBE_COPIES": lambda: (
         os.getenv("ATOM_POOL_ORDER_PROBE_COPIES", "1") == "1"
     ),
+    # Waiting requests the early pool copy looks at
+    # (`_early_copy_shared_prefixes`). With a small pool (P on PP2) the
+    # prefixes of 64 waiting requests are more than it holds, and their copies
+    # evict each other before the requests run.
+    "ATOM_POOL_EARLY_COPY_SCAN": lambda: _int_env("ATOM_POOL_EARLY_COPY_SCAN", 64),
+    # 1: those are the ones that arrived first, not the first ones of
+    # `waiting`. cached_first ranks a request by its local hit, so one whose
+    # prefix only another pool holds sits at the back until it is copied in;
+    # in arrival order it is copied in turn, then ranks by the hit that landed.
+    "ATOM_POOL_EARLY_COPY_FIFO": lambda: (
+        os.getenv("ATOM_POOL_EARLY_COPY_FIFO", "0") == "1"
+    ),
     # Default on (0 turns it off). Offload load wait, the doorbell part
     # (`atom/kv_transfer/offload/load_wait.py`): each step of the
     # single-engine and DP loops runs the early tier load ahead of schedule()
