@@ -134,7 +134,7 @@ _W2_MAX_PAD_COLS = 8
 
 
 # The eager MXFP4 decoder builds two int64 nibble indices per packed byte.
-_MXFP4_DECODE_CHUNK_BYTES = 1 << 20
+_MXFP4_DECODE_CHUNK_BYTES = 4 << 20
 _TP_MI308X = WeakKeyDictionary()
 
 
