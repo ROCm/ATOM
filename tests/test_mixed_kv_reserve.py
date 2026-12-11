@@ -420,6 +420,7 @@ def test_prefill_capture_preserves_primed_mixed_cache(
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.config = SimpleNamespace(disagg_is_decode=False)
     runner.attn_metadata_builder = SimpleNamespace(supports_token_graph=True)
+    runner._fv_ring = [{}]
     runner._record_tr_graphs = lambda: events.append("token")
     runner._record_prefill_req_graphs = lambda: events.append("request")
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
@@ -449,6 +450,7 @@ def test_capture_priming_does_not_replay_released_decode_buckets(
     # though the recordings were released. Exercise the real capture entry.
     runner.capture_sizes_np = np.asarray(previous_sizes, dtype=np.int32)
     runner.forward_vars = {}
+    runner._fv_ring = [runner.forward_vars]
     runner._tr_hybrid_active = lambda: False
     runner.start_capture_profiler = lambda: None
     monkeypatch.setattr(indexer_cp, "warmup_exchange", lambda *args: None)
@@ -525,6 +527,7 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         "positions": SimpleNamespace(gpu=torch.zeros(1), np=np.zeros(1)),
         "outputs": torch.zeros(1),
     }
+    runner._fv_ring = [runner.forward_vars]
     runner.model = lambda *args: torch.zeros(1)
     runner.use_mrope = runner.mark_trace = False
     runner.verify_head = None

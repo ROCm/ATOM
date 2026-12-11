@@ -142,6 +142,9 @@ def test_pp7_context_only_writes_current_aux_and_slots_without_padding(
         state, block
     )
     state.aux_for = lambda hidden: mods.drafter.Drafter.aux_for(state, hidden)
+    state._write_context = lambda *args: proposer.DSparkProposer._write_pooled_context(
+        state, *args
+    )
     mods.drafter.Drafter.arm_aux_capture(state, target)
     assert mods.drafter.Drafter.context_kv_only.fget(state)
     assert relay._send is None
