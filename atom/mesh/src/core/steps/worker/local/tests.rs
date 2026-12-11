@@ -447,7 +447,7 @@ async fn the_tokenizer_job_renders_with_the_label_template_without_a_flag() {
 /// Runs the worker removal workflow on `url`, as a RemoveWorker job does.
 async fn remove(ctx: &Arc<AppContext>, url: &str) {
     let engine = &ctx.workflow_engines.get().unwrap().worker_removal;
-    let data = super::create_worker_removal_workflow_data(url.into(), false, ctx.clone());
+    let data = super::create_worker_removal_workflow_data(url.into(), ctx.clone());
     let id = engine
         .start_workflow(WorkflowId::new("worker_removal"), data)
         .await
@@ -750,10 +750,12 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
     let info = get_dp_info(&url, None, Some(10)).await.unwrap();
     assert_eq!((info.dp_size, info.model_id.as_str()), (4, "atom-dp"));
 
-    let ctx = context();
-    register(&ctx, json!({ "url": url, "dp_aware": true }))
-        .await
-        .unwrap();
+    // The router's own setting decides whether a worker is registered as its DP ranks.
+    let ctx = context_with(RouterConfig {
+        dp_aware: true,
+        ..Default::default()
+    });
+    register(&ctx, json!({ "url": url })).await.unwrap();
     assert_eq!(ctx.worker_registry.get_all().len(), 4);
     let body: GenerateBody = serde_json::from_value(json!({ "input_ids": [7, 8, 9] })).unwrap();
     let tokenizer = MockTokenizer::new();
@@ -863,10 +865,13 @@ async fn each_rank_of_a_dp_aware_atom_grpc_worker_follows_its_own_stream() {
         "1": {"endpoint": "tcp://*:5558", "block_size": 16},
     });
     let url = serve_atom_with_sources("atom-kv-dp", 2, &sources.to_string()).await;
-    let ctx = kv_events_context();
-    register(&ctx, json!({ "url": url, "dp_aware": true }))
-        .await
-        .unwrap();
+    // The router's own setting registers the worker as its DP ranks.
+    let ctx = context_with(RouterConfig {
+        kv_events: true,
+        dp_aware: true,
+        ..Default::default()
+    });
+    register(&ctx, json!({ "url": url })).await.unwrap();
 
     let stream = |rank: u32| {
         let endpoint = format!("tcp://127.0.0.1:{}", 5557 + rank);

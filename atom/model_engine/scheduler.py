@@ -2927,6 +2927,7 @@ class Scheduler:
             running_decode_batch = max(0, running_decode_batch)
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
             found = None
+            queued_prefill_tokens = None
             if protects_decode or (
                 self._local_prefill_coalescing and not running_decode_batch
             ):
@@ -2943,11 +2944,14 @@ class Scheduler:
                 prefillable, pending_tokens, _, _ = found
             else:
                 prefillable = limits.tokens > 0 and self._can_admit_head_prefill()
-                pending_tokens = min(
+                # Retiring decodes free capacity without adding queued work.
+                # Only the fill target uses the budget left after reservation.
+                queued_prefill_tokens = min(
                     self._waiting_new_token_count()
                     + self._partial_prefill_remaining_tokens(),
-                    limits.tokens,
+                    self.max_num_batched_tokens,
                 )
+                pending_tokens = min(queued_prefill_tokens, limits.tokens)
             # DP prefill cost balancing: this rank's chunk cost rides the same
             # all_reduce, estimated only when this rank has prefill work. Not
             # skipped inside the decode-protection window: whether the delayer
@@ -2968,6 +2972,7 @@ class Scheduler:
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
+                queued_prefill_tokens=queued_prefill_tokens,
                 # decode-only: self.running also holds mid-chunked-prefill seqs,
                 # which are NOT decode load — counting them would defeat the
                 # coalescer's "no decode → fire" fast path.
@@ -6676,8 +6681,9 @@ class Scheduler:
         # the KV that arrived from the producer.
         if kv_events:
             remote_hashes: list[int] = []
-            # An array, as the blocks' tokens are, which `event_encoder`
-            # writes (packed from `_PACK_MIN_TOKENS` tokens on).
+            # An `array("i")` built from each block's int32 bytes
+            # (`Block.token_bytes`), which `event_encoder` writes (packed
+            # from `_PACK_MIN_TOKENS` tokens on).
             remote_tokens = new_token_ids()
             parent_block_hash: int | None = None
             prev_hash: int | None = None
@@ -6698,7 +6704,7 @@ class Scheduler:
                     # undercount the offset by whole blocks.
                     first_remote_index = i
                 remote_hashes.append(blk.hash)
-                remote_tokens.extend(blk.token_ids)
+                remote_tokens.frombytes(blk.token_bytes)
                 prev_hash = blk.hash
             if remote_hashes:
                 # first_remote_index is always set when remote_hashes is
