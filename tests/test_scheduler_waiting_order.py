@@ -283,6 +283,14 @@ class TestPartialReserveCount:
         # Its first chunk would be 32, but it would not finish in 48.
         assert sched._partial_reserve_tokens(BUDGET) == 0
 
+    def test_a_head_the_long_prefill_cap_would_cut_ends_the_count(self, seq_factory):
+        sched = _reserve_sched(200)
+        sched.long_prefill_token_threshold = 32
+        _partial_running(sched, seq_factory, 16, 64, 8)
+        # 64 fits the reserve, but admission would prefill only 32 of it: one
+        # more partial. The count stops there; the 8 behind it waits its turn.
+        assert sched._partial_reserve_tokens(BUDGET) == 16
+
     def test_a_head_with_a_tier_load_coming_is_not_counted(self, seq_factory):
         sched = _reserve_sched(200)
         a, _ = _partial_running(sched, seq_factory, 64, 40)

@@ -1860,8 +1860,9 @@ class Scheduler:
         to waiting requests (ATOM_SCHED_PARTIAL_RESERVE_TOKENS), so a long
         prefill does not hold short requests behind it until its last chunk:
         the whole prefill of the waiting heads, in order, while it fits the
-        reserve -- a head that would not finish in it ends the count, as it
-        would only become one more partial. Heads Phase 2 walks past this
+        reserve -- a head that would not finish in it, or that the long-prefill
+        cap would cut, ends the count, as it would only become one more
+        partial. Heads Phase 2 walks past this
         step (a tier load coming, a pending lookup or shared prefix, up to its
         bypass limit) are not counted; the count stops where admission's
         probe stops (an allocation refusal, the remote-KV slots, an in-flight
@@ -1902,7 +1903,10 @@ class Scheduler:
                 start = bm.replay_start(seq, resume, hit=True)
             # The whole prefill, not one long-prefill-capped chunk.
             tokens = max(0, seq.num_tokens - start)
-            if need + tokens > cap:
+            if (
+                need + tokens > cap
+                or self._new_prefill_tokens(seq, start, resume) < tokens
+            ):
                 break
             need += tokens
             slots -= 1
