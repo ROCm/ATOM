@@ -1,6 +1,43 @@
-# Kimi-K3 1P1D on MI455X (gfx1250): P = PP8 × TP1, D = DP8 EP8
+# Kimi-K3 1P1D on MI455X (gfx1250): P = PP8 × TP1, D = DP8 EP8 or DP16 EP16
 
 > [!NOTE]
+> **12-11: the wide D, DP16 EP16 on four trays (24 GPUs).** P is unchanged (PP8 on two trays). D is DP16 EP16 +
+> MegaMoE S1F over four trays: `D_DP=16 D_MBT=2048 D_GMU=0.86`, with P on FlyDSL prefill attention. See
+> [Launch](#launch) and [Per-point settings](#the-wide-d-dp16-ep16-24-gpus).
+> - **Trays:** C-rack vPOD 10. P on CT2 + CT3; D on CT7 / CT10 / CT4 / CT6.
+> - **Code:**
+>   - image `rocm/fw-bringup:gfx1250-atom-k3-20261203`;
+>   - ATOM `k3-455-dev` @ `b8c1d8886` plus the MoRIIO fabric transfer-slot fix of this recipe's commit. The fix matters
+>     only where P stages through transfer slots: c1024.
+>   - aiter `k3-455-dev` @ `84d82c1d0`;
+>   - `module_mla_*` and `module_deepgemm_opus` were rebuilt ([Software](#software)).
+> - **Method:** MLPerf Endpoints `4b385eb`, iteration budgets (c1024 6×613, c192 2×613, c112 / c96 / c64 / c32 1×613), false mode,
+>   with the client stopped once every window turn is done.
+> - **VR** is NVIDIA's Vera Rubin NVL72 (TRT-LLM + Dynamo) submission, mlcommons/endpoints_results `2026-11-C0`,
+>   `NVIDIA/1.0.0.kimi-k3.agentic_combined.2`, with the GPU count of each point's allocation.
+>
+> | point | run | interactivity | tok/s/GPU (24 GPUs) | TPOT p50 / p90 | TTFT p50 / p90 | window | VR: interactivity / tok/s/GPU (GPUs) |
+> |---|---|---|---|---|---|---|---|
+> | c1024 | `CT-D16-c1024c` | **33.2** | **1,034** | 14.6 / 18.8 ms | 6.05 / 8.74 s | 943 s (6×613) | 27.10 / 727 (32) |
+> | c192 | `CT-D16b-flydsl` (W2) | **92.33** | **501** | 8.91 / 11.09 ms | 0.76 / 1.13 s | 1,179 s (2×613) | 66.57 / 207 (48) |
+> | c112 | `CT-D16q-c112` | running | | | | 1×613 | no c112 point; C96 76.56 / 174 (32), C192 66.57 / 207 (48) |
+> | c96 | `CT-D16p-c96` | **114.4** | **296** | 7.41 / 9.06 ms | 0.55 / 0.79 s | 1,023 s (1×613) | 76.56 / 174 (32) |
+> | c64 | `CT-D16q-c64` | running | | | | 1×613 | 92.69 / 138 (32) |
+> | c32 | `CT-D16p-c32` | running | | | | 1×613 | no c32 point; C18 143.56 / 54 (32), C40 131.86 / 75 (48) |
+>
+> - Every run: 0 failed turns, GSM8K 0.9636-0.9666, multi-turn check 8/8.
+> - **Against VR:**
+>   - VR's windows are official (≥ 2,400 s); ours are iteration windows, whose contexts are shorter.
+>   - LLM-Booster #578 compared c192 against 73.7 / 339 on 32 GPUs.
+> - **Against DP8 on the same rack** (R1b, 16 GPUs, c192): 65.17 / 571. The wide D gives up 12% of tok/s/GPU for +42%
+>   interactivity.
+> - **c192 at DSpark k=5** gave 91.7 / 503, the same as k=4.
+> - **What bounds each point** (#578):
+>   - P bounds TTFT at c192 and c1024: its stages run at 95-100%.
+>   - Sticky sessions put 1.48× the mean in-flight context on the busiest rank (p50, c192).
+>   - At low concurrency D's step is mostly fixed cost: 20-24 ms at c96 with 2-4 requests a rank, against 22-30 ms at
+>     c192 with ~8. Glue kernels and gaps alone are ≈ 5 ms a step (#954).
+>
 > **12-10: c192 decode work on `k3-455-dev`** (this recipe's code + ROCm/aiter#9556). New c192 defaults in the script:
 > - **Decode fusions** (`K3_DECODE_FUSIONS`, default 1 at c192). AttnRes writes the attention input's FP8 + E8M0 scales
 >   itself; KDA's gated output norm and o_proj's quant run in the epilogue of the fused conv + ReplaySSM verify kernel;
@@ -90,6 +127,9 @@
 Decode (D) is one instance with DP attention and expert-parallel MoE over 8 GPUs, DP8 EP8 + MegaMoE, on the two other
 trays. The MoRIIO connector writes KV and KDA state from P to D over the UALink fabric (`moriio_backend: fabric`, write
 mode). The router is atomesh in PD mode.
+
+**The wide D (12-11):** the same P, and D as DP16 EP16 over 16 GPUs on four trays (`D_DP=16`): 24 GPUs on six trays,
+all in one vPOD.
 
 Measured results, **MLPerf Endpoints v1.0 method** (12-01, E17-05..08). See [Benchmark](#benchmark-mlperf-endpoints-agentic).
 - Iteration budgets: c1024 6×613, c192 2×613.
@@ -200,6 +240,20 @@ GSM8K 5-shot through the router: 0.966–0.968.
     python3 op_tests/test_mla_flydsl.py --mode ps1-asm --num-heads 96 --q-seq-len 5 -b 16 -c 4097 --num-iters 2 --num-warmup 1'
   ```
   Clear `/root/.cache/atom` afterwards.
+- **Rebuild the OPUS GEMM module too (12-11).**
+  - aiter builds `module_deepgemm_opus` once, with the kernel ids that the BF16 tuned CSVs named at build time. It does
+    not rebuild it when a CSV changes.
+  - The 1203 image's module predates `k3-455-dev`'s new BF16 rows (ROCm/aiter#9236 / #9556). On a fresh container, P
+    died capturing its prefill graphs: `opus_gemm_a16w16_launch: kid 454 is not compiled` (M 256, N 4480, K 7168: the
+    merged router + latent down GEMM of ROCm/ATOM#4209).
+  - Clear the module and launch that shape once, which rebuilds the module (~20 s):
+  ```bash
+  docker exec k3pd bash -c 'J=/app/aiter/aiter/jit && rm -f $J/module_deepgemm_opus.so $J/build/compiled_kids_opus.json \
+      $J/build/compiled_kids_opus.json.receipt && rm -rf $J/build/module_deepgemm_opus && cd /tmp && python3 -c "
+  import torch; from aiter.tuned_gemm import tgemm
+  x = torch.randn(256, 7168, dtype=torch.bfloat16, device=\"cuda\"); w = torch.randn(4480, 7168, dtype=torch.bfloat16, device=\"cuda\")
+  tgemm.mm(x, w); torch.cuda.synchronize(); print(\"OPUS OK\")"'
+  ```
 - **Model.** `Kimi-K3` and the DSpark draft `Kimi-K3-DSpark` (Inferact), mounted at `/models/Kimi-K3` and
   `/models/Kimi-K3-DSpark` (on the e15 trays: `/mnt/data/k3/Kimi-K3`, `/mnt/data/gyu/Kimi-K3-DSpark`).
   c192 (and `DSPARK_DRAFT=radixark` at any point) takes `RadixArk/Kimi-K3-DSpark` at the approved revision instead,
@@ -217,6 +271,8 @@ GSM8K 5-shot through the router: 0.966–0.968.
 
 ## Host preparation (all four trays)
 
+The wide D has six trays; everything below applies to all six.
+
 - **Same vPOD.** All four trays must be in the same UALink vPOD, with the fabric ACTIVE.
 - **One boot batch, one driver load.** Power-cycle the four trays in one batch, then load the driver on all four at
   the same moment, before anyone starts a GPU job:
@@ -227,6 +283,9 @@ GSM8K 5-shot through the router: 0.966–0.968.
   - P on 07 + 09 (rebooted together) answered fine, then both went down at the first P -> D write to 05 / 06 (older
     boots), twice;
   - with all four rebooted together and loaded at the same moment, every run worked.
+  - One exception so far (12-11, C-rack vPOD 10, the wide D): one of the six trays had loaded `amdgpu` a second time,
+    3.5 h after the others. Its owner accepted the risk; the UALink write tests on all 15 pairs passed, and the day's
+    wide-D deployments ran without a tray fault. That is one data point, not a reason to drop the rule.
 - **Check the trays before every run:** `bootbatch.sh <the trays>` (455-CI tools) fails if their boots are more than
   30 min or their `amdgpu` loads more than 60 min apart, a tray loaded `amdgpu` more than once, or the trays differ in
   vPOD or driver mode. K3 runs at native GPU voltage; a different voltage offset is only noted, and runs compare only at
@@ -291,13 +350,18 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 
 ```bash
 #!/bin/bash
-# k3pd_server.sh <P|D> <0|4>
+# k3pd_server.sh <P|D> <0|4|8|12>
 #   P 0 | P 4: PP stages 0-3 | 4-7 of the prefill instance. P0 serves the API on :8000.
 #   D 0 | D 4: DP ranks 0-3 | 4-7 of the decode instance. D0 serves the API on :8000.
+#   D 8 | D 12: DP ranks 8-11 | 12-15, the wide D only (D_DP=16 on four trays)
 # Environment knobs:
 #   POINT   c1024 | c512 | c192 (default c512): picks the per-point settings below
+#   D_DP    D's DP (and EP) size: 8 (default, two trays) | 16 (the wide D, four trays, first ranks 0 / 4 / 8 / 12)
 #   D_SEQS  max-num-seqs per D DP rank (default 80 at c1024, else 64; 96 ran D out of KV at c1024, LLM-Booster #864)
-#   D_GMU   D's --gpu-memory-utilization (default 0.93)
+#   D_GMU   D's --gpu-memory-utilization (default 0.93). With D_MBT=2048 take 0.86: the budget does not count the
+#              CUDA-graph pool (#893), and DP8 at 0.92 with 64 graphs ran out of memory in graph capture (#578, 12-11)
+#   D_MBT   D's --max-num-batched-tokens (default 16384; 2048 on the wide D). MegaMoE sizes its arena by it (#893);
+#              a decode step runs at most max-num-seqs x (k+1) rows a rank (400 at c1024), well below 2048
 #   P_GMU   P's --gpu-memory-utilization (default 0.88). Every PP stage takes the scheduler's block count, and the
 #              stage holding the draft charges the most per block. The RadixArk draft adds 1.31 MB a block on P's
 #              last stage (590 KB -> 1.53 MB), so P keeps ~2.5x fewer blocks for its prefix cache (LLM-Booster #888)
@@ -348,8 +412,9 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   P_MAILBOX  fabric (default: the in-tray mailbox plus the fabric hop, #813 F) | tray (the cross-tray hop on NCCL)
 #              | off (every hop on NCCL, as before #3948)
 #   P_SPLIT    PP layer split (default 12,13,13,13,12,11,11,8, #813)
-#   P_PREFILL_ATTN  asm (default: the ASM FP8 prefill attention) | flydsl (gyu's FlyDSL FP8 path: faster, but a
-#              prefill that hits a cached prefix comes out wrong on k3-455-dev as of 12-01, LLM-Booster #273)
+#   P_PREFILL_ATTN  asm (default: the ASM FP8 prefill attention) | flydsl (gyu's FlyDSL FP8 path, faster). A prefill
+#              that hits a cached prefix came out wrong on k3-455-dev as of 12-01 (LLM-Booster #273); aiter k3-455-dev
+#              has the fixes since (ROCm/aiter#8982 + #8993, in 84d82c1d0), and the 12-11 wide-D runs use flydsl
 #   DSPARK_K   draft tokens on both ends (default 4; at c192 k=4 with MLA row packing beat k=5 / 6 / 7: 59.9 vs 56.7 /
 #              53.4 / 50.5, LLM-Booster #888); DSPARK_CONFIG: JSON for --dspark-config (default none)
 #   DSPARK_DRAFT  radixark (default at c192: RadixArk/Kimi-K3-DSpark @ 3c5bac30, GQA with a KV pool of its own, trained
@@ -362,7 +427,7 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #              ATOM_DSPARK_GQA_FP8_Q=1 also casts its q to fp8. Set both alike on P and D: the first P/D transfer refuses a mix
 #   IFNAME  data-plane NIC that reaches the other trays (enp4s0np0 on the G13 / E15 trays)
 set -euo pipefail
-ROLE=${1:?usage: k3pd_server.sh <P|D> <0|4>} FIRST=${2:?usage: k3pd_server.sh <P|D> <0|4>}
+ROLE=${1:?usage: k3pd_server.sh <P|D> <0|4|8|12>} FIRST=${2:?usage: k3pd_server.sh <P|D> <0|4|8|12>}
 P0=<P0_IP> P1=<P1_IP> D0=<D0_IP>     # data-plane IPs: P's two trays and D's first tray
 POINT=${POINT:-c512}
 IF=${IFNAME:-enp4s0np0}
@@ -473,6 +538,8 @@ P)
     "${PEAGER[@]}" --max-num-seqs 256 --gpu-memory-utilization "${P_GMU:-0.88}" --attn-prefill-chunk-size 32768 \
     --max-num-batched-tokens "$MBT" "${SPEC[@]}" --kv-transfer-config "$KV" ;;
 D)
+  DP=${D_DP:-8}
+  [ "$FIRST" -lt "$DP" ] || { echo "D first rank $FIRST >= D_DP $DP" >&2; exit 2; }
   SEQS=${D_SEQS:-$([ "$POINT" = c1024 ] && echo 80 || echo 64)}
   # MegaMoE over mori v2, FP4 dispatch and combine wire (the #712 DP8 EP8 launch)
   export ATOM_MORI_V2=1 ATOM_MORI_V2_FUSED=1 MEGA_DISPATCH=flydsl ATOM_MEGA_STAGE1_FUSED=1 ATOM_MEGA_STAGE2_FUSED=1 \
@@ -500,13 +567,13 @@ D)
   # DP must not run eager: an idle rank's dummy step runs an M=0 GEMM. --enable-dp-attention is required,
   # or the MoE runs with EP=1.
   exec python3 -m atom.entrypoints.openai_server "${COMMON[@]}" \
-    -tp 1 --data-parallel-size 8 --data-parallel-size-local 4 --data-parallel-rank "$FIRST" \
+    -tp 1 --data-parallel-size "$DP" --data-parallel-size-local 4 --data-parallel-rank "$FIRST" \
     --data-parallel-master-ip "$D0" --data-parallel-master-port 29500 --data-parallel-base-port 29700 \
     --enable-expert-parallel --enable-dp-attention \
     --cudagraph-mode FULL --max-num-seqs "$SEQS" --cudagraph-capture-sizes "[$(seq -s, 1 "$SEQS")]" \
-    --gpu-memory-utilization "${D_GMU:-0.93}" --max-num-batched-tokens 16384 "${SPEC[@]}" "${DX[@]}" \
+    --gpu-memory-utilization "${D_GMU:-0.93}" --max-num-batched-tokens "${D_MBT:-16384}" "${SPEC[@]}" "${DX[@]}" \
     --kv-transfer-config "$KV" ;;
-*) echo "usage: k3pd_server.sh <P|D> <0|4>" >&2; exit 2 ;;
+*) echo "usage: k3pd_server.sh <P|D> <0|4|8|12>" >&2; exit 2 ;;
 esac
 ```
 
@@ -523,6 +590,29 @@ ssh <P0> "docker exec -d -e POINT=$PT k3pd bash -c 'bash /root/.cache/k3pd_serve
 ssh <P1> "docker exec -d -e POINT=$PT k3pd bash -c 'bash /root/.cache/k3pd_server.sh P 4 > /root/.cache/logs/P.log 2>&1'"
 until curl -sf -m 5 http://<P0_IP>:8000/health && curl -sf -m 5 http://<D0_IP>:8000/health; do sleep 30; done
 ```
+
+**The wide D (DP16 EP16, 24 GPUs).** P is the same; D takes four trays, ranks 0 / 4 / 8 / 12. Every tray gets the same
+environment (P ignores the D knobs and D the P ones). [Per-point settings](#the-wide-d-dp16-ep16-24-gpus) explains
+the values:
+
+```bash
+PT=c192   # c1024 | c192 | c112 | c96 | c64 | c32
+WD="-e D_DP=16 -e D_MBT=2048 -e D_GMU=0.86 -e P_PREFILL_ATTN=flydsl"
+case $PT in
+  c1024) WD="$WD -e POINT=c1024 -e D_LOSSLESS=1 -e K3_DECODE_FUSIONS=1" ;;   # P transfer slots 128: needs the fabric fix below
+  *)     WD="$WD -e POINT=c192 -e D_SEQS=32" ;;   # c112, c96, c64 and c32 run c192's settings
+esac
+i=0; for t in <D0> <D1> <D2> <D3>; do
+  ssh $t "docker exec -d $WD k3pd bash -c 'bash /root/.cache/k3pd_server.sh D $((4 * i)) > /root/.cache/logs/D.log 2>&1'"
+  i=$((i + 1))
+done
+ssh <P0> "docker exec -d $WD k3pd bash -c 'bash /root/.cache/k3pd_server.sh P 0 > /root/.cache/logs/P.log 2>&1'"
+ssh <P1> "docker exec -d $WD k3pd bash -c 'bash /root/.cache/k3pd_server.sh P 4 > /root/.cache/logs/P.log 2>&1'"
+```
+
+- D2 and D3 need only `<D0_IP>` (the DP master); the script's `D0=` line is the same on every tray.
+- **Startup time.** ~11 min at c1024: the Inferact draft's 80 graphs are captured in 79 s. ~14 min at c192: the
+  RadixArk draft's 32 graphs take 287 s. Trays with a cold JIT cache take a few minutes more.
 
 - **Startup time.** Expect about 7–12 minutes to `/health` 200: weight load, then warmup and KV allocation, then
   graph capture on D. It takes longer after a cache wipe.
@@ -603,7 +693,7 @@ to official ones.
 - **Warmup:** no performance-dataset samples. The salt is `blake2b(repeat_id)` + `blake2b(conversation_id)`,
   independent of seeds, so a dataset warmup replays the measured prompts and leaves their prefixes in P's cache.
   Warm the servers with other prompts, or not at all.
-- **Report per point:** `system_tps` (÷ 16 for tok/s/GPU), `e2e_avg_interactivity`, `tps_per_user` (1000 / TPOT p90),
+- **Report per point:** `system_tps` (÷ 16 for tok/s/GPU, ÷ 24 with the wide D), `e2e_avg_interactivity`, `tps_per_user` (1000 / TPOT p90),
   TTFT p90, the window length, and the inline accuracy score.
 - **The stop flag changes the number a little.**
   - In the client (`4b385eb`, `metrics_table.TrackedBlock`), the window's duration runs to the completion of the last
@@ -669,7 +759,7 @@ report_dir: <results>/k3pd-c1024
 ```bash
 cd <client>/endpoints && ulimit -n 524288
 UV_FROZEN=1 uv run inference-endpoint benchmark from-config --config <results>/k3pd-c1024.yaml --mode perf
-cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
+cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU (24 with the wide D)
 ```
 
 ## Per-point settings
@@ -705,14 +795,55 @@ removes most of the bubble, and gyu's prefill stack on the FlyDSL path measured 
 fixed. TTFT p50 at c192 / c512 came down from 1.7–2.0 s to 0.99 / 1.54 s. The store with 1600 images keeps
 the prefix hit up over a long run instead of trading KV for images.
 
+### The wide D (DP16 EP16, 24 GPUs)
+
+The 12-11 runs set these on top of `POINT`'s settings above. c112, c96, c64 and c32 run `POINT=c192`.
+
+| | c1024 | c192 and below (c192, c112, c96, c64, c32) |
+|---|---|---|
+| `POINT` | c1024 | c192 |
+| D DP / EP size (`D_DP`) | 16 | 16 |
+| D `--max-num-batched-tokens` (`D_MBT`) | 2048 | 2048 |
+| D `--gpu-memory-utilization` (`D_GMU`) | 0.86 | 0.86 |
+| D max-num-seqs per DP rank (`D_SEQS`) | 80 (default) | 32 |
+| D lossless speculative sampling (`D_LOSSLESS`) | on (#893: +13% at c1024 on DP8) | on (default) |
+| P KDA transfer slots / write thread (`P_TRANSFER_SLOTS`, `P_WRITE_THREAD`) | 128 / off (default; needs the fabric fix below) | 0 / on (default) |
+| P FP8 prefill attention (`P_PREFILL_ATTN`) | flydsl | flydsl |
+| decode fusions (`K3_DECODE_FUSIONS`) | on | on (default) |
+| DSpark draft (`DSPARK_DRAFT`) | inferact (default) | radixark (default) |
+| DSpark draft tokens (`DSPARK_K`) | 4 | 4 (k=5 at c192: the same, #578) |
+
+- `K3_DECODE_FUSIONS` defaults to on only at c192, so set `K3_DECODE_FUSIONS=1` at c1024. Of its four switches,
+  `AITER_S1F_DECODE_DISPATCH` does nothing at EP16: its table (`s1f_ctl._S1F_DECODE_DISPATCH`) has one key, Kimi-K3 at
+  EP8 (top-k 16, hidden 3584, 112 experts a rank); an EP16 rank has 56.
+- `D_SEQS=32` at c192 and below: c192 spreads ~12 users over a rank, and fewer graphs start D faster (with the
+  RadixArk draft, graph capture takes ~9 s a graph).
+- **P's transfer slots need the MoRIIO fabric fix** (`atom/kv_transfer/disaggregation/moriio/moriio_connector.py`,
+  in this recipe's code since 12-11). On `k3-455-dev` @ `b8c1d8886`, the fabric registration did not set
+  `_has_transfer_slots`.
+  - So a push from a transfer slot did not wait for the copy that fills it, and D received the KDA state of the
+    slot's previous request.
+  - With c1024's 128 slots, GSM8K was 0.1403: replies solved a few-shot example, or continued another conversation.
+    The one-request checks passed, and the 64-way probe's turn-1 acceptance was 0.270.
+  - With the fix, the same settings give 0.9666 (turn 1: 0.480). Points that run `P_TRANSFER_SLOTS=0` (c192 and below)
+    never staged through the slots.
+- **The slots cost c1024 ~1.9 s of TTFT on the wide D.**
+  - A transfer slot is filled by a copy that rides the next micro-batch down the pipeline, and each stage pushes only
+    once its own copy has landed.
+  - At c1024 a P stage takes ~0.2 s per 16K-token chunk, so the copy reaches stage 7 ~1.6 s after the prefill ends.
+    P's push wait, p50 per stage: 4, 372, 721, 965, 1,159, 1,319, 1,450, 1,642 ms.
+  - D's wait for the push was 1.94 s p50 (`ATOM_REQUEST_LOG`, D0's ranks), against 132 ms at c192 without slots.
+  - The slots exist for DP8, whose D is full at c1024: 640 seats for 1,024 users (#632). The wide D peaked at 538 of
+    1,280 seats, so `P_TRANSFER_SLOTS=0 P_WRITE_THREAD=1` may serve c1024 better there. That A/B is still to run.
+
 ## Ports
 
 | what | where |
 |---|---|
 | P API / D API / router | `<P0>:8000` / `<D0>:8000` / router host `:8100` |
 | P sockets (multi-node PP, from master port 29500) | 29600–29633: engine sockets on `<P0>`, stage channels on each stage's tray; TCPStore 29700 on `<P0>` |
-| D sockets (multi-node DP, from master port 29500) | 29600–29623 on `<D0>`; TCPStore 29700 on `<D0>` |
-| MoRIIO side channels | P stage s: `6301 + s` on its own tray; D DP rank r: `6301 + r` on its own tray |
+| D sockets (multi-node DP, from master port 29500) | 29600–29623 on `<D0>` (29600–29647 with the wide D: 3 a rank); TCPStore 29700 on `<D0>` |
+| MoRIIO side channels | P stage s: `6301 + s` on its own tray; D DP rank r: `6301 + r` on its own tray (up to 6316 with the wide D) |
 
 - P and D sit on different trays, so equal port numbers do not collide.
 - If they ever share a tray, move one instance's ports and its `handshake_port` out of the other's range.
@@ -796,4 +927,5 @@ After a code change, clear at least `/root/.cache/atom` before the restart: a st
   aiter otherwise builds a Gluon all-reduce whose IPC cannot cross trays. DP8 EP8 and PP8 × TP1 do not hit this.
 - **The old warmup leaked prefixes.** A dataset warmup replays the measured prompts whatever its seeds (the salt does
   not depend on them), so warm with other prompts ([Benchmark](#benchmark-mlperf-endpoints-agentic)).
-- **32 GPUs** (2P1D, D = DP16 EP16) is not covered here.
+- **24 GPUs, the wide D** (1P1D, D = DP16 EP16 on four trays) is covered since 12-11 (`D_DP=16`). **32 GPUs** (2P1D,
+  D = DP16 EP16) is not.
