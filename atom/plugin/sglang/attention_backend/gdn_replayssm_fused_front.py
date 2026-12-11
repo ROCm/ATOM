@@ -1,5 +1,12 @@
-# SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copyright (c) 2024, Tri Dao.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+# The conv body is adapted from atom/model_ops/mamba_ops/causal_conv1d.py
+# (Apache-2.0, itself adapted from https://github.com/Dao-AILab/causal-conv1d) and
+# the gating from atom/model_ops/attention_gdn.py (MIT, Copyright (C) 2024-2025,
+# Advanced Micro Devices, Inc.).
 """Fused front of the SGLang GDN verify step: conv, SiLU, q/k/v split and gating.
 
 Reached only through SGLangGatedDeltaNet's opt-in path

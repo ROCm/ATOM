@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The fused GDN verify front matches the two-launch conv + gating path.
 
 Front cases compare the five outputs of `_spec_conv_qkv` with and without the
