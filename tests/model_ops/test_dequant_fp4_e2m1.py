@@ -31,3 +31,12 @@ def test_dequant_fp4_odd_block_and_scale_gradient():
     )
     out.sum().backward()
     torch.testing.assert_close(scale.grad, torch.tensor([[[3.0, 9.0]]]))
+
+
+def test_dequant_fp4_bf16_output_preserves_fp32_scale_gradient():
+    packed = torch.tensor([[0x77]], dtype=torch.int8)
+    scale = torch.ones(1, 1, requires_grad=True)
+    out = dequant_fp4_e2m1(packed, scale, fp4_block_size=2)
+    out.backward(torch.tensor([[1.0, 1.0 / 256]], dtype=torch.bfloat16))
+    # Each nibble is 6. The sum of the contributions needs more than BF16 precision.
+    assert scale.grad.item() == 6 + 6 / 256

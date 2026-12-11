@@ -109,7 +109,11 @@ def dequant_fp4_e2m1(
     table = _FP4_BYTE_PAIRS.to(packed.device, non_blocking=True)
     indices = packed.view(torch.uint8).reshape(-1).to(torch.int32)
     pairs = torch.index_select(table, 0, indices)
-    blocks = pairs.view(torch.bfloat16).float().reshape(*scale.shape, fp4_block_size)
+    blocks = pairs.view(torch.bfloat16).reshape(*scale.shape, fp4_block_size)
+    # For BF16 checkpoint loading, store the FP32 product back into the pair buffer.
+    # Keep FP32 intermediates for other output types and scale gradients.
+    if out_dtype != torch.bfloat16 or scale.requires_grad:
+        blocks = blocks.float()
     blocks.mul_(scale.float().unsqueeze(-1))
     return blocks.reshape(*prefix, out_dim, in_dim).to(out_dtype)
 
