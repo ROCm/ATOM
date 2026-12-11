@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """gfx942 HIP kernels built with hipcc on first use and launched on torch's stream."""
 
 import ctypes
@@ -46,7 +48,9 @@ class Hip:
                 f"{what} failed: {rc} ({self.lib.hipGetErrorString(rc).decode()})"
             )
 
-    def launch(self, fn, grid, args):
+    def launch(self, fn, grid, block, args):
+        """1-D launch on torch's current stream; `block` must be the kernel's
+        __launch_bounds__ and `grid` sized for it."""
         size = ctypes.c_size_t(ctypes.sizeof(args))
         extra = (ctypes.c_void_p * 5)(
             1,
@@ -62,7 +66,7 @@ class Hip:
                 grid,
                 1,
                 1,
-                256,
+                block,
                 1,
                 1,
                 0,

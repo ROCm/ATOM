@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """gfx942 HIP sparse attention over MXFP8 planes (off: ATOM_DSV41_FP8_KV_HIP=0).
 
 The Triton split launches of `sparse_attn_v41_paged_2src_fp8kv` (decode)
@@ -53,6 +55,8 @@ class _Args(ctypes.Structure):
 
 
 _SPLIT = "mxfp8_sparse_attn_split_gfx942"
+# Threads a CTA; must equal __launch_bounds__ in fp8_sparse_attention_gfx942.hip.
+_BLOCK = 256
 
 
 @cache
@@ -152,7 +156,7 @@ def _launch(name, query, pool, lists, softmax_scale, num_splits, part_acc, part_
         heads,
         num_splits,
     )
-    hip.launch(fns[name], (tokens * num_splits + 1) // 2, args)
+    hip.launch(fns[name], (tokens * num_splits + 1) // 2, _BLOCK, args)
 
 
 def split_partials(
