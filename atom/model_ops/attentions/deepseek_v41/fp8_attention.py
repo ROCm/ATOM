@@ -12,7 +12,10 @@ from aiter.ops.fused_norm_rope_attn_rope_cast import (
     fused_norm_rope_attn_rope_cast,
     is_fused_norm_rope_attn_rope_cast_supported,
 )
-from aiter.ops.mla_sparse_prefill import mla_sparse_prefill_v41
+from aiter.ops.mla_sparse_prefill import (
+    _asm_sparse_prefill_v41,
+    mla_sparse_prefill_v41,
+)
 
 from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src_reference
@@ -123,6 +126,62 @@ def fused_sparse_attn_v41_paged_2src(
         num_splits=0,
     )
     return output, output_scale
+
+
+@mark_trace
+def sparse_attn_v41_a8w4_qo(
+    query,
+    pool,
+    kv_indices_prefix,
+    kv_indptr_prefix,
+    kv,
+    kv_indices_extend,
+    kv_indptr_extend,
+    attn_sink,
+    softmax_scale,
+    *,
+    rope,
+    positions,
+    out,
+    out_scale,
+):
+    """A8W4 attention with Q/O RoPE and quantization fused in one ASM launch:
+    `fused_sparse_attn_v41_paged_2src`'s call and output contract over the
+    NVFP4 CSA pool.
+
+    Args:
+      query:     unrotated BF16 `[T, H, D]` Q; RoPE is applied in-kernel.
+      pool:      NVFP4 CSA planes `(data [rows, D // 2], scale [rows, D // 16])`.
+      kv:        MXFP8 SWA pair, as in `sparse_attn_v41_paged_2src`.
+      rope:      the layer's RoPE tables.
+      positions: int64 row positions (the first T are used).
+      out / out_scale: the caller's MXFP8 planes, viewable as `[T, H, D]` fp8
+        and `[T, H, D // 32]` E8M0; the inverse-RoPE'd output is written in
+        place and returned.
+    """
+    rows, heads, dim = query.shape
+    positions = positions.flatten()
+    if positions.numel() != rows:
+        positions = positions[:rows]
+    values = out.view(rows, heads, dim)
+    scales = out_scale.view(rows, heads, dim // 32)
+    _asm_sparse_prefill_v41(
+        query,
+        rope.cos_cache,
+        rope.sin_cache,
+        positions,
+        *_split(pool, dim, torch.float8_e4m3fn),
+        *_split(kv, dim),
+        kv_indptr_prefix,
+        kv_indices_prefix,
+        kv_indptr_extend,
+        kv_indices_extend,
+        attn_sink,
+        softmax_scale,
+        out=values,
+        out_scale=scales.view(torch.uint8),
+    )
+    return out, out_scale
 
 
 def dequantize_rows(values, scales):

@@ -25,11 +25,12 @@ from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
 from torch import nn
 
 from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
-    supports_a8w4_attention,
+    a8w4_attention_backend,
 )
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     fused_attention_available,
     fused_sparse_attn_v41_paged_2src,
+    sparse_attn_v41_a8w4_qo,
     sparse_attn_v41_paged_2src,
 )
 from atom.model_ops.attentions.deepseek_v41.packed_attention import (
@@ -537,8 +538,14 @@ class Attention(nn.Module):
         return self._fused_attention_support
 
     def _use_a8w4_attention(self, query, cache):
-        """The choice precedes RoPE: Q8 production does not rotate BF16 Q."""
-        return cache.packed and supports_a8w4_attention(query, self.softmax_scale)
+        """A8W4's AITER backend for this query, or None; the choice precedes
+        RoPE, and `forward` makes it once. "asm" rotates and quantizes BF16 Q
+        in the attention kernel and emits the MXFP8 `wo_a` input itself; "opus"
+        reads MXFP8 Q and returns BF16 rows for `_project_out`.
+        """
+        if not cache.packed:
+            return None
+        return a8w4_attention_backend(query, self.softmax_scale, self.wo_a.runs_bf16)
 
     def _fused_output_buffers(self, rows, device):
         """Allocate the MXFP8 planes owned by the caller's captured graph."""
@@ -632,17 +639,21 @@ class Attention(nn.Module):
         query = self.wq_b(qr, x_scale=qr_scale).unflatten(
             -1, (self.heads, self.head_dim)
         )
+        # Chosen here, once; every later step of the forward is told.
+        backend = None if fused else self._use_a8w4_attention(query, cache)
         prepared = (
             None
             if fused
-            else self._prepare_attention(query, kv_normed, cache, step, rope, queries)
+            else self._prepare_attention(
+                query, kv_normed, cache, step, rope, queries, backend
+            )
         )
         # A forked compressor was already waited at the scorer; it is named
         # too because a TR recording holds every forked stream until it is
         # joined -- with or without a forked scorer (`ATOM_DSV41_SIDE_STREAMS`
         # 1 forks the compressor alone).
         join_stream(self.index_stream, self.compress_stream)
-        if fused:
+        if fused or backend == "asm":
             x_fp8, x_scale = self._fused_output_buffers(
                 query.shape[:-2].numel(), query.device
             )
@@ -651,6 +662,7 @@ class Attention(nn.Module):
                 cache,
                 step,
                 queries,
+                prepared,
                 rope=rope,
                 fused=True,
                 out=x_fp8,
@@ -693,7 +705,7 @@ class Attention(nn.Module):
         )
         step.attention_inputs = False, None, source, window
 
-    def _prepare_attention(self, query, kv_normed, cache, step, rope, queries):
+    def _prepare_attention(self, query, kv_normed, cache, step, rope, queries, backend):
         """Capture fixed-shape preparation; stage variable sources live.
 
         A token bucket fixes ordinary BF16/fallback Q and current-KV buffers.
@@ -704,26 +716,35 @@ class Attention(nn.Module):
             not step.decode
             and (cache.kv_fp8 or (cache.packed and envs.ATOM_DSV41_A8W4_ATTN != "off"))
         ):
-            # FP4 auto eligibility can change with live query dimensions.
-            # Query inside the live region, never in the captured caller too.
-            self._prepare_attention_live(query, kv_normed, cache, step, rope, queries)
+            self._prepare_attention_live(
+                query, kv_normed, cache, step, rope, queries, backend
+            )
             return None
-        a8w4 = self._use_a8w4_attention(query, cache)
         return self._attention_inputs(
-            query, kv_normed, cache, step, rope, queries, a8w4=a8w4
+            query, kv_normed, cache, step, rope, queries, backend
         )
 
     @eager_region(live=_live_rows)
-    def _prepare_attention_live(self, query, kv_normed, cache, step, rope, queries):
+    def _prepare_attention_live(
+        self, query, kv_normed, cache, step, rope, queries, backend
+    ):
         """Keep request-dependent source addresses on the live step."""
         if not step.requests:
             return
-        a8w4 = self._use_a8w4_attention(query, cache)
         step.attention_inputs = self._attention_inputs(
-            query, kv_normed, cache, step, rope, queries, a8w4=a8w4
+            query, kv_normed, cache, step, rope, queries, backend
         )
 
-    def _attention_inputs(self, query, kv_normed, cache, step, rope, queries, *, a8w4):
+    def _attention_inputs(self, query, kv_normed, cache, step, rope, queries, backend):
+        """`backend` is `forward`'s `_use_a8w4_attention`; the prepared tuple
+        carries whether A8W4 runs."""
+        if backend == "asm":
+            # The attention kernel rotates and quantizes BF16 Q itself.
+            kv, window_kv = cache.rope_quant_window(
+                self.spec.layer_id, None, kv_normed, rope, step, a8w4=True
+            )
+            return True, None, kv, window_kv
+        a8w4 = backend is not None
         query_fp8 = cache.query_fp8(query, a8w4=a8w4)
         if queries is None:
             kv, window_kv = cache.rope_quant_window(
@@ -753,8 +774,9 @@ class Attention(nn.Module):
         """Consume live sources in one of two output modes.
 
         `fused=True` writes inverse-rotated MXFP8 into the caller's `out` and
-        `out_scale` graph buffers and returns None. Otherwise return BF16
-        attention for `_project_out`.
+        `out_scale` graph buffers and returns None: through the fused kernel,
+        or, where the prepared sources are A8W4's, AITER's fused Q/O ASM
+        kernel. Otherwise return BF16 attention for `_project_out`.
         """
         if fused:
             assert out is not None and out_scale is not None
@@ -781,7 +803,10 @@ class Attention(nn.Module):
             pool = (pool, cache.ring_view(self.spec.layer_id))
         kwargs = {"out": flat_query}
         if fused:
-            attend = fused_sparse_attn_v41_paged_2src
+            # A8W4 here is only the fused Q/O ASM contract: BF16 Q in, MXFP8 O out.
+            attend = (
+                sparse_attn_v41_a8w4_qo if a8w4 else fused_sparse_attn_v41_paged_2src
+            )
             attending = flat_query
             kwargs = {
                 "rope": rope,
