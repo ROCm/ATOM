@@ -196,6 +196,9 @@ def test_what_decides_fused_moe_communication_is_in_the_key(tmp_path, monkeypatc
         # Whether loading realigns a fused norm's quantization.
         "ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION",
         "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
+        # Which layers EPLB places, so which take redundant expert slots.
+        "ATOM_EPLB_DECODER_LAYERS",
+        "ATOM_EPLB_DECODE_STATS",
     ],
 )
 def test_a_backend_switch_loading_goes_by_is_in_the_key(tmp_path, monkeypatch, name):

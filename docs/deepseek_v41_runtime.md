@@ -164,10 +164,16 @@ under decoder bounded replay it places only layers before `decoder_start`
 (0..19 on V4.1-Flash), whose prefills run every row. Later layers keep the
 ordinary EP expert layout, without redundant slots, remapping, load recording
 or migration. Without decoder bounded replay, EPLB places all target MoE
-layers. V4.1 mono decode serves EPLB without redundant experts: the placement
+layers. With `ATOM_EPLB_DECODE_STATS=1` (EPLB on decode load) and
+`ATOM_EPLB_DECODER_LAYERS=1` it places every target MoE layer under decoder
+bounded replay too: on decode load every row runs every layer.
+V4.1 mono decode serves EPLB without redundant experts: the placement
 is then a permutation of the experts over the ranks' slots, which the mono
 router takes on as its gate rows in slot order (`mono/eplb_gate.py`, reordered
-on each layer's commit). With redundant experts it refuses EPLB. Plugin
+on each layer's commit). With redundant experts it refuses EPLB. With
+`ATOM_EPLB_DECODE_STATS=1` it refuses EPLB at any number of redundant experts,
+since the mono MoE routes in its kernel and records no expert load: mono
+decode is off, and with `ATOM_DSV41_MONO_HI=1` the server fails to start. Plugin
 execution is no longer among them: V4.1
 runs on the vLLM plugin backend, described in
 [the plugin backend guide](vllm_plugin_backend_guide.md). `lmcache_mp` offloads PAGE units. With
