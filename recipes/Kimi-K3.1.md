@@ -62,6 +62,7 @@ TP4 cannot hold the resident checkpoint; use TP8.
 
 ```bash
 export AITER_LOG_LEVEL=WARNING
+export OMP_NUM_THREADS=4
 
 python -m atom.entrypoints.openai_server \
   --model /data/Kimi-K3.1-Pro --trust-remote-code -tp 8 \
@@ -70,6 +71,13 @@ python -m atom.entrypoints.openai_server \
   --max-model-len 131072 --max-num-seqs 64 --block-size 128
 ```
 
+- `OMP_NUM_THREADS=4`: each TP worker is bound to its GPU's NUMA node
+  (`ATOM_NUMA_BIND=1`, the default) but keeps torch's default OpenMP team,
+  one thread per physical core of the host, so the ranks sharing a node
+  oversubscribe its CPUs. Every pinned host copy then waits on that team: an
+  upload past `upload_numpy`'s 512 KB limit took 31-41 ms with 8 ranks at
+  once on MI355X, 0.05-0.6 ms with 4 threads a rank (0.5-16 MB). The
+  DeepSeek-V4.1 recipes set the same.
 - Mono decode is on by default (`ATOM_MONO_ENABLE=1`; set it to 0 to run
   the original decode path). It serves decode steps of up to 64 rows, a plain
   decode or a speculative verify (16-row token groups past 16): the 69 KDA
