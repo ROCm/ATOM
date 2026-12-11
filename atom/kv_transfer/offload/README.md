@@ -733,6 +733,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
+| `mooncake_store.session_migrate_margin` | unset | With DP session affinity, lets a session move off its owner once the owner holds `max(1, margin × mean)` requests above the per-rank mean and another rank is as far below it; the new rank loads the session's history from the Store. Unset keeps sessions pinned. Needs one shared pool (refused with `pools` on distinct masters) and a role that both saves and loads (`offload` / `kv_both`; ignored otherwise). Must be >= 0. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
 
 `OFFLOAD_COPY_WORKERS`, `OFFLOAD_LOAD_WORKERS`, `OFFLOAD_MIN_LOAD_TOKENS`,

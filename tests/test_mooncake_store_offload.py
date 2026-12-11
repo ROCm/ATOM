@@ -521,6 +521,30 @@ def test_a_session_migrate_margin_needs_one_shared_pool():
         pool_sharing({**two, "mooncake_store.session_migrate_margin": 0.2})
 
 
+@pytest.mark.parametrize(
+    "role, moves",
+    [
+        (None, True),  # kv_role defaults to offload
+        ("offload", True),
+        ("kv_both", True),
+        ("kv_producer", False),  # saves only: the new rank would not load
+        ("kv_consumer", False),  # loads only: the owner never saved the history
+    ],
+)
+def test_a_session_migrate_margin_needs_a_role_that_saves_and_loads(role, moves):
+    """As `offload_tier`: only a role that both saves and loads offers routing
+    a pool to move sessions over."""
+    from atom.kv_transfer.offload.mooncake_store.config import pool_sharing
+
+    kvc = _extra(session_migrate_margin=0.2)
+    if role is not None:
+        kvc["kv_role"] = role
+    sharing = pool_sharing(kvc)
+    assert (sharing is not None) is moves
+    if moves:
+        assert sharing == {"loads": True, "session_migrate_margin": 0.2}
+
+
 def test_config_falls_back_to_the_top_level_dict_and_resolves_the_host(monkeypatch):
     monkeypatch.setenv("ATOM_HOST_IP", "10.9.9.9")
     cfg = parse_mooncake_store_config(

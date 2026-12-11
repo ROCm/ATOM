@@ -197,7 +197,8 @@ def parse_mooncake_store_config(
 def pool_sharing(kv_transfer_config: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """What DP routing may count on (`KVConnectorFactory.pool_sharing`): every
     rank loads from the one Store, so a session may move off a crowded owner
-    once a margin is set. None without one, which leaves routing as it was.
+    once a margin is set. None without one, or when the role does not both
+    save and load (as `offload_tier`), which leaves routing as it was.
 
     Raises:
         ValueError: A margin with per-NIC pools on distinct masters, where a
@@ -205,7 +206,8 @@ def pool_sharing(kv_transfer_config: Mapping[str, Any] | None) -> dict[str, Any]
     """
     cfg = parse_mooncake_store_config(kv_transfer_config)
     margin = cfg.session_migrate_margin
-    if margin is None:
+    role = (kv_transfer_config or {}).get("kv_role", "offload")
+    if margin is None or role not in ("offload", "kv_both"):
         return None
     if len(cfg.store_masters()) > 1:
         raise ValueError(
