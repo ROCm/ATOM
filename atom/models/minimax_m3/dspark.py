@@ -53,6 +53,7 @@ Checkpoint layout (``<draft>/dspark``, MXFP8 [1, 32] linears, BF16 rest):
 The draft ships no embedding or LM head; both are the target's.
 """
 
+import logging
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -81,7 +82,7 @@ from atom.model_ops.layernorm import (
     GemmaRMSNorm,
     fused_allreduce_gemma_rms_norm_mxfp8_served,
 )
-from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
+from atom.model_ops.linear import QKVParallelLinear, RowParallelLinear
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
     PAGES_PER_SPARSE_BLOCK,
@@ -89,7 +90,9 @@ from atom.model_ops.minimax_m3.sparse_attn import (
     to_page16_shuffle,
 )
 from atom.model_ops.triton_fused_qkv_norm_rope_cache import (
+    multi_layer_kv_write,
     triton_fused_norm_rope_cache,
+    triton_multi_layer_kv_norm_rope_cache,
 )
 from atom.models.dspark_draft import (
     AllocationCap,
@@ -106,6 +109,8 @@ from atom.models.minimax_m3.model import MiniMaxM3MLP
 from atom.spec_decode.dspark_proposer import stage_anchor_row
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+
+logger = logging.getLogger("atom")
 
 if TYPE_CHECKING:
     from atom.config import Config
@@ -655,14 +660,11 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self.hidden_size = config.hidden_size
         self.vocab_size = int(config.vocab_size)
 
-        # Replicated: the aux hidden states arrive replicated, and the
-        # checkpoint keeps this projection BF16 (an ignored layer).
-        self.fc = ReplicatedLinear(
-            self.hidden_size * len(config.dspark_target_layer_ids),
-            self.hidden_size,
-            bias=False,
-            quant_config=None,
-            prefix="fc",
+        # The checkpoint keeps this projection BF16 (an ignored layer). Its
+        # 5 x hidden input makes it the draft's largest weight, so under TP
+        # each rank holds its output columns (`build_context_fc`).
+        self.fc = self.build_context_fc(
+            self.hidden_size * len(config.dspark_target_layer_ids), self.hidden_size
         )
         self.hidden_norm = GemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         self.layers = nn.ModuleList(
@@ -709,6 +711,11 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._bt16 = None
         # `_context_kv_weight`, built on first use (after the weights load)
         self._ctx_kv = None
+        # `_fused_ctx_rope`'s (layer 0's k_cache, one-launch write or None),
+        # built on the first eager call after the pool binds. It holds a copy
+        # of the k_norm weights: like `_ctx_kv`, an in-place weight reload
+        # after it is not seen
+        self._ctx_rope = None
         # `build_block_metadata`'s buffers and launch widths: keyed by T (the
         # window is fixed), allocated on its first call.
         self._meta_key = None
@@ -774,13 +781,16 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             return super().write_context_kv(
                 taps, positions, slot_mapping, pcp_num_tokens
             )
+        self._write_context_tail(
+            self.context_fc_out(taps), kv_weight, positions, slot_mapping
+        )
+
+    def _write_context_tail(self, full, kv_weight, positions, slot_mapping) -> None:
+        """Past the fc: the normed context quantized once, one K/V GEMM for
+        every layer, then every layer's k_norm / RoPE / cache write."""
         weight, scale, group_rows, _ = kv_weight
         norm = self.hidden_norm
-        xq, xs, _ = gemma_rmsnorm_mxfp8(
-            linear_out(self.fc(self.concat_taps(taps))),
-            norm.weight,
-            norm.variance_epsilon,
-        )
+        xq, xs, _ = gemma_rmsnorm_mxfp8(full, norm.weight, norm.variance_epsilon)
         kv = native_quant_linear(
             xq,
             weight,
@@ -789,13 +799,69 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             weight_group_rows=group_rows,
             weight_preshuffled=weight.is_shuffled,
         )
-        for i, layer in enumerate(self.context_layers):
-            attn = layer.self_attn
+        attns = [layer.self_attn for layer in self.context_layers]
+        if self._fused_ctx_rope(kv, positions, slot_mapping, attns):
+            return
+        for i, attn in enumerate(attns):
             k = kv[:, (2 * i) * attn.kv_size : (2 * i + 1) * attn.kv_size]
             v = kv[:, (2 * i + 1) * attn.kv_size : (2 * i + 2) * attn.kv_size]
             attn._norm_rope_write(
                 k, k, v, 0, positions, slot_mapping, attn._bound_cache()
             )
+
+    def release_kv_pool_refs(self) -> None:
+        """Drop the one-launch plan: it holds views of the KV pool, which a
+        sleep must free (`MemoryManagerMixin._release_kv_cache`). The first
+        context write after wake rebuilds it on the new pool."""
+        self._ctx_rope = None
+
+    def _fused_ctx_rope(self, kv, positions, slot_mapping, attns) -> bool:
+        """`triton_multi_layer_kv_norm_rope_cache` where every context layer
+        has the same RoPE, norm eps and head layout (they are built alike) and
+        their caches are one pool's, evenly spaced; False where the per-layer
+        writes serve. The launch is decided once per bound pool."""
+        key = attns[0].kv.k_cache
+        if self._ctx_rope is None or self._ctx_rope[0] is not key:
+            if torch.cuda.is_current_stream_capturing():
+                # built only eagerly: a recording would put it in its private pool
+                return False
+            self._ctx_rope = (key, self._build_ctx_rope(attns))
+        plan = self._ctx_rope[1]
+        if plan is None:
+            return False
+        triton_multi_layer_kv_norm_rope_cache(kv, positions, slot_mapping, plan)
+        return True
+
+    @staticmethod
+    def _build_ctx_rope(attns):
+        a0, r0 = attns[0], attns[0].rotary_emb
+        # both writers normalise K with the q_norm eps
+        alike = all(
+            a.num_kv_heads == a0.num_kv_heads
+            and a.head_dim == a0.head_dim
+            and a.kv_cache_dtype == a0.kv_cache_dtype
+            and a.q_norm.variance_epsilon == a0.q_norm.variance_epsilon
+            and a.rotary_emb.rotary_dim == r0.rotary_dim
+            and torch.equal(a.rotary_emb.cos_cache, r0.cos_cache)
+            and torch.equal(a.rotary_emb.sin_cache, r0.sin_cache)
+            for a in attns
+        )
+        plan = None
+        if alike:
+            plan = multi_layer_kv_write(
+                [a._bound_cache() for a in attns],
+                torch.stack([a.k_norm.weight.data for a in attns]),
+                r0.cos_cache.squeeze(-2).squeeze(-2),
+                r0.sin_cache.squeeze(-2).squeeze(-2),
+                r0.rotary_dim,
+                a0.q_norm.variance_epsilon,
+                a0.kv_cache_dtype,
+            )
+        logger.info(
+            "MiniMax-M3 DSpark context K/V cache write: %s",
+            "one launch for all layers" if plan else "per layer",
+        )
+        return plan
 
     # ---- drafting entry points (called by the proposer) --------------------
 
