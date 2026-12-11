@@ -292,6 +292,18 @@ def test_failed_build_warns_and_keeps_triton(
     assert "keeping Triton" in caplog.text
 
 
+def test_failed_build_logs_hipcc_stderr(
+    hip, hip_gfx942, monkeypatch, caplog, fresh_kernel
+):
+    def fail(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, ["hipcc"], stderr=b"error: bad flag")
+
+    monkeypatch.setattr(hip_gfx942, "load", fail)
+    with caplog.at_level(logging.WARNING):
+        assert hip._kernel() is None
+    assert "error: bad flag" in caplog.text
+
+
 def test_capture_never_builds(hip, hip_gfx942, monkeypatch, fresh_kernel):
     def built_in_capture(*args, **kwargs):
         raise AssertionError("hipcc ran inside a graph capture")
