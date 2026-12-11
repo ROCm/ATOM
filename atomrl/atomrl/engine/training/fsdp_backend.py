@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -231,8 +232,8 @@ def _load_hf_model(
 ) -> nn.Module:
     """Load a HuggingFace causal LM with gradient checkpointing.
 
-    All ranks load the full model from disk to ensure identical weights
-    before FSDP2 sharding. Model files on /dev/shm make this fast.
+    The caller selects CPU or meta construction. Distributed FSDP2 consumers
+    subsequently distribute the source state after sharding.
     """
     import torch.distributed as dist
     from transformers import AutoModelForCausalLM
@@ -454,8 +455,11 @@ def _apply_fsdp2_sharding(
     """
     import torch.distributed as dist
 
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    local_device = torch.device(f"cuda:{local_rank}")
+    local_device = (
+        torch.device("cuda", torch.cuda.current_device())
+        if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
 
     if not dist.is_initialized():
         # No process group: no sharding, but the model still has to live on the
@@ -465,11 +469,11 @@ def _apply_fsdp2_sharding(
 
     rank = dist.get_rank()
 
-    model.to(local_device)
-
     strategy = fsdp_config.get("strategy", "full_shard").lower()
-
+    if strategy not in ("full_shard", "replicate"):
+        raise ValueError(f"Unknown FSDP strategy: {strategy}")
     if strategy == "replicate":
+        model.to(local_device)
         from torch.distributed._composable.replicate import replicate
 
         replicate(
@@ -482,6 +486,18 @@ def _apply_fsdp2_sharding(
         return model
 
     from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from atomrl.engine.training.fsdp_initialization import (
+        check_state_dict_api,
+        load_full_state,
+        validate_model_layout,
+    )
+
+    check_state_dict_api()
+    validate_model_layout(model)
+    full_state = model.state_dict() if rank == 0 else {}
+    mesh = init_device_mesh("cuda", (dist.get_world_size(),))
 
     from atomrl.engine.training.fsdp_chunk_cat_fallback import (
         install_chunk_cat_fallback,
@@ -503,22 +519,46 @@ def _apply_fsdp2_sharding(
 
         offload_policy = CPUOffloadPolicy(pin_memory=True)
 
+    # Prefer architecture-declared blocks; retain explicit ModuleLists for
+    # custom draft models and TinyLM. Shared embeddings remain owned by root.
+    block_names = set(getattr(model, "_no_split_modules", None) or ())
+    blocks = {id(m): m for m in model.modules() if type(m).__name__ in block_names}
+    if not blocks:
+        for module in model.modules():
+            for attr in ("layers", "blocks"):
+                children = getattr(module, attr, None)
+                if isinstance(children, nn.ModuleList):
+                    blocks.update((id(child), child) for child in children)
+    owners = {}
+    for _, param in model.named_parameters(remove_duplicate=False):
+        owners[id(param)] = owners.get(id(param), 0) + 1
     for module in model.modules():
-        if hasattr(module, "layers") and isinstance(module.layers, nn.ModuleList):
-            for layer in module.layers:
-                fully_shard(
-                    layer,
-                    mp_policy=mp_policy,
-                    reshard_after_forward=reshard,
-                    offload_policy=offload_policy,
-                )
+        if isinstance(module, nn.Embedding) and owners[id(module.weight)] == 1:
+            blocks[id(module)] = module
+    blocks.pop(id(model), None)
+    if not blocks:
+        logger.warning(
+            "No FSDP blocks found; root parameter group determines initialization peak."
+        )
+    for module in reversed(list(blocks.values())):
+        fully_shard(
+            module,
+            mesh=mesh,
+            mp_policy=mp_policy,
+            reshard_after_forward=reshard,
+            offload_policy=offload_policy,
+        )
 
     fully_shard(
         model,
+        mesh=mesh,
         mp_policy=mp_policy,
         reshard_after_forward=reshard,
         offload_policy=offload_policy,
     )
+
+    load_full_state(model, full_state, cpu_offload=offload_policy is not None)
+    model._atomrl_cpu_offload_policy = offload_policy is not None
 
     logger.info(
         "[rank %d] FSDP2 full_shard applied (fp8_reduce=%s, offload=%s)",
@@ -614,6 +654,24 @@ class FSDP2Backend:
     ) -> nn.Module:
         """Apply Lumen FP8/norm optimizations before FSDP2 wrapping."""
         return _apply_lumen_fp8(model, quant_config or {})
+
+    @staticmethod
+    def build_sharded_model(
+        model_name: str,
+        config: dict[str, Any] | None,
+        fsdp_config: dict[str, Any] | None,
+        quant_config: dict[str, Any] | None = None,
+        model_transform: Callable[[nn.Module], nn.Module] | None = None,
+    ) -> nn.Module:
+        """Construct, transform and initialize a model for a FSDP2 consumer."""
+        from atomrl.engine.training.fsdp_initialization import hf_init_context
+
+        with hf_init_context(model_name, config or {}, fsdp_config):
+            model = FSDP2Backend.build_model(model_name, config)
+            model = FSDP2Backend.apply_lumen_optimizations(model, quant_config)
+            if model_transform is not None:
+                model = model_transform(model)
+        return FSDP2Backend.apply_fsdp2(model, fsdp_config)
 
     @staticmethod
     def apply_fsdp2(model: nn.Module, fsdp_config: dict[str, Any] | None) -> nn.Module:

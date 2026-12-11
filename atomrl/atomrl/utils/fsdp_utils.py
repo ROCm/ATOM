@@ -30,12 +30,9 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from torch import nn
-
-
-def _get_device_id() -> int:
-    local_rank = int(__import__("os").environ.get("LOCAL_RANK", 0))
-    return local_rank
+from torch.distributed.tensor import DTensor, Shard
 
 
 # Adapted from verl (https://github.com/verl-project/verl)
@@ -53,8 +50,7 @@ def offload_fsdp_model_to_cpu(model: nn.Module, empty_cache: bool = True) -> Non
 @torch.no_grad()
 def load_fsdp_model_to_gpu(model: nn.Module) -> None:
     """Move an FSDP2-wrapped model back to GPU."""
-    device = _get_device_id()
-    model.to(device)
+    model.to(torch.device("cuda", torch.cuda.current_device()))
 
 
 # Adapted from verl (https://github.com/verl-project/verl)
@@ -119,6 +115,103 @@ def fsdp2_clip_grad_norm_(
         parameters = list(parameters)
     grads = [p.grad for p in parameters if p.grad is not None]
     total_norm = _get_total_norm(grads, norm_type, error_if_nonfinite, foreach)
-    total_norm = total_norm.to(_get_device_id(), non_blocking=True)
+    device = torch.device("cuda", torch.cuda.current_device())
+    total_norm = total_norm.to(device, non_blocking=True)
     _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach)
     return total_norm
+
+
+def _row_slice(rows: int, rank: int, world_size: int) -> slice:
+    rows_per_rank = (rows + world_size - 1) // world_size
+    return slice(min(rank * rows_per_rank, rows), min((rank + 1) * rows_per_rank, rows))
+
+
+def _local_parameter_rows(key: str, target: DTensor) -> slice:
+    if (
+        not isinstance(target, DTensor)
+        or target.device_mesh.ndim != 1
+        or target.placements != (Shard(0),)
+    ):
+        raise ValueError(f"Expected an FSDP2 parameter with one Shard(0): {key}")
+    mesh = target.device_mesh
+    return _row_slice(target.size(0), mesh.get_local_rank(), mesh.size())
+
+
+@torch.no_grad()
+def _materialize_local_parameter(
+    key: str, target: DTensor, local: torch.Tensor, device: torch.device
+) -> nn.Parameter:
+    local_shape = target.to_local().shape
+    if local.shape != local_shape:
+        raise ValueError(
+            f"Local shard shape mismatch for {key}: {local.shape} != {local_shape}"
+        )
+    # Use the existing DTensor layout. Unlike from_local(), empty_like() keeps
+    # CPU storage on a GPU mesh when FSDP2 manages parameter offload.
+    sharded = torch.empty_like(target, device=device)
+    sharded.to_local().copy_(local)
+    return nn.Parameter(sharded, requires_grad=target.requires_grad)
+
+
+def restore_offloaded_model_weights(
+    model: nn.Module, full_state: dict[str, torch.Tensor]
+) -> None:
+    """Restore a full CPU checkpoint into CPU shards and the existing GPU buffers."""
+    from torch.distributed.checkpoint.state_dict import (
+        get_model_state_dict,
+        set_model_state_dict,
+    )
+
+    sharded_state = full_state.copy()
+    for name, target in get_model_state_dict(model).items():
+        if not isinstance(target, DTensor) or name not in full_state:
+            continue
+        source = full_state[name]
+        if source.shape != target.shape:
+            raise ValueError(
+                f"Checkpoint shape mismatch for {name}: {source.shape} != {target.shape}"
+            )
+        rows = _local_parameter_rows(name, target)
+        sharded_state[name] = _materialize_local_parameter(
+            name, target, source[rows], target.device
+        )
+    # Copy into the existing parameters so the optimizer keeps the same references.
+    set_model_state_dict(model, sharded_state)
+
+
+@torch.no_grad()
+def _clip_cpu_sharded_grad_norm_(
+    model: nn.Module, max_norm: float, device: torch.device, group: dist.ProcessGroup
+) -> torch.Tensor:
+    grads = [
+        param.grad.to_local() for param in model.parameters() if param.grad is not None
+    ]
+    # Use the same scalar dtype even when one rank has no gradients (or only
+    # BF16 gradients). Otherwise NCCL would receive mismatched tensor dtypes.
+    norms = [torch.linalg.vector_norm(grad, dtype=torch.float32) for grad in grads]
+    local_norm = (
+        torch.linalg.vector_norm(torch.stack(norms))
+        if norms
+        else torch.tensor(0.0, dtype=torch.float32)
+    )
+    # The gradients live on CPU, but their mesh's process group uses the GPU.
+    total_norm = local_norm.to(device).square_()
+    dist.all_reduce(total_norm, group=group)
+    total_norm.sqrt_()
+    if grads:
+        clip_coef = (max_norm / (total_norm.cpu() + 1e-6)).clamp_(max=1.0)
+        torch._foreach_mul_(grads, clip_coef)
+    return total_norm
+
+
+def clip_fsdp_model_grad_norm_(model: nn.Module, max_norm: float) -> torch.Tensor:
+    """Clip a model, including CPU shards owned by a GPU FSDP2 mesh."""
+    if getattr(model, "_atomrl_cpu_offload_policy", False):
+        return _clip_cpu_sharded_grad_norm_(
+            model,
+            max_norm,
+            torch.device("cuda", torch.cuda.current_device()),
+            dist.group.WORLD,
+        )
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+    return norm.full_tensor() if isinstance(norm, DTensor) else norm
