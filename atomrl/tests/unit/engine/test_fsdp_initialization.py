@@ -142,3 +142,20 @@ def test_cpu_checkpoint_restore_preserves_optimizer_parameters(tmp_path, rank):
         torch.testing.assert_close(model.counter, torch.tensor([7.0]))
     finally:
         dist.destroy_process_group()
+
+
+def test_async_optimizer_reload_keeps_cpu_parameter_state_on_cpu():
+    from atomrl.trainer.async_trainer import AsyncRLTrainer
+
+    param = torch.nn.Parameter(torch.ones(3))
+    optimizer = torch.optim.AdamW([param], lr=0.1)
+    param.grad = torch.ones_like(param)
+    optimizer.step()
+    trainer = AsyncRLTrainer.__new__(AsyncRLTrainer)
+    trainer._optimizer = optimizer
+    trainer._device = torch.device("cuda")
+    trainer._reload_optimizer_to_gpu()
+    assert all(value.device.type == "cpu" for value in optimizer.state[param].values())
+    before = param.detach().clone()
+    optimizer.step()
+    assert not torch.equal(param, before)

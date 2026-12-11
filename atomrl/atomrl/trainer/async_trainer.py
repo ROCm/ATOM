@@ -46,7 +46,7 @@ from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
 from atomrl.trainer.message_queue import AsyncMessageQueue, SampleItem
 from atomrl.trainer.weight_sync import FilesystemWeightSync
-from atomrl.utils.fsdp_utils import clip_fsdp_model_grad_norm_
+from atomrl.utils.fsdp_utils import clip_fsdp_model_grad_norm_, load_fsdp_optimizer
 from atomrl.utils.metrics import MetricsTracker
 
 logger = logging.getLogger(__name__)
@@ -644,14 +644,13 @@ class AsyncRLTrainer:
         logger.debug("Optimizer offloaded to CPU")
 
     def _reload_optimizer_to_gpu(self) -> None:
-        """Move optimizer state tensors back to GPU."""
+        """Restore optimizer state to its parameters' devices before training."""
         if self._optimizer is None:
             return
-        for state in self._optimizer.state.values():
-            for k, v in state.items():
-                if isinstance(v, torch.Tensor) and not v.is_cuda:
-                    state[k] = v.to(self._device)
-        logger.debug("Optimizer reloaded to GPU")
+        # CPUOffloadPolicy parameters stay on CPU between forward/backward
+        # calls, so their optimizer state must remain there as well.
+        load_fsdp_optimizer(self._optimizer, self._device)
+        logger.debug("Optimizer restored to parameter devices")
 
     def _generate_rollout_batch(
         self, step: int, num_generations: int, dataset_idx: int

@@ -237,6 +237,12 @@ def run_consumers(path, device):
             norm = clip_fsdp_model_grad_norm_(model, 0.5)
             assert torch.isfinite(norm)
             optimizer.step()
+            if role == "async":
+                if dist.get_rank() == 0:
+                    owner._offload_optimizer_to_cpu()
+                    owner._reload_optimizer_to_gpu()
+                # A second update exercises the state restored after rollout.
+                optimizer.step()
             for param, state in optimizer.state.items():
                 assert state["exp_avg"].device == param.device
             optimizer.zero_grad(set_to_none=True)
