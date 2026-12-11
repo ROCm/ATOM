@@ -268,7 +268,12 @@ class RouterNorm:
     (ATOM_M3_NORM_ROUTER_FUSION): ``normed`` (the MoE's input) and
     ``residual_out`` are unwritten until the router launch, which runs the norm
     itself (aiter ``flydsl_moe_norm_router_topk``) or, where it does not take
-    it, has `run_plain` write them first."""
+    it, has `run_plain` write them first.
+
+    ``mxfp8`` (E4M3 ``[rows, K]``, E8M0 ``[rows, K/32]``): the norm kernel's MXFP8
+    copy of ``normed`` is wanted too (the shared expert's input when it runs
+    inside MegaMoE, ATOM_M3_MEGA_FUSED_SHARED): the fused launch writes it
+    (``mxfp8_out``), or `run_plain` keeps the norm kernel's own."""
 
     x: torch.Tensor
     residual: torch.Tensor
@@ -278,24 +283,31 @@ class RouterNorm:
     residual_out: torch.Tensor
     fused: bool = False
     done: bool = False
+    mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def run_plain(self) -> None:
         """The norm as its own launch (aiter ``fused_qk_rmsnorm_group_quant``,
-        the TP 1 norm's: same bytes), its MXFP8 copy discarded."""
+        the TP 1 norm's: same bytes), its MXFP8 copy into ``mxfp8`` or
+        discarded."""
         from atom.model_ops.layernorm import gemma_rms_norm_bf16_and_mxfp8_into
 
         x = self.x
+        if self.mxfp8 is not None:
+            q8, s8 = self.mxfp8
+        else:
+            q8 = torch.empty(x.shape, dtype=dtypes.fp8, device=x.device)
+            s8 = torch.empty(
+                (x.shape[0], x.shape[1] // 32),
+                dtype=torch.float8_e8m0fnu,
+                device=x.device,
+            )
         gemma_rms_norm_bf16_and_mxfp8_into(
             x,
             self.residual,
             self.weight,
             self.eps,
-            torch.empty(x.shape, dtype=dtypes.fp8, device=x.device),
-            torch.empty(
-                (x.shape[0], x.shape[1] // 32),
-                dtype=torch.float8_e8m0fnu,
-                device=x.device,
-            ),
+            q8,
+            s8,
             self.normed,
             self.residual_out,
         )
@@ -340,6 +352,17 @@ def _norm_router_ops():
     except ImportError:
         return None
     return flydsl_moe_norm_router_topk, norm_router_supported
+
+
+@cache
+def _norm_router_writes_mxfp8() -> bool:
+    """Whether aiter's fused norm + router launch can also write the normalized
+    rows' MXFP8 copy (``flydsl_moe_norm_router_topk(mxfp8_out=)``). One that
+    cannot leaves a `RouterNorm` asking for it to the norm kernel (`run_plain`)."""
+    import inspect
+
+    ops = _norm_router_ops()
+    return ops is not None and "mxfp8_out" in inspect.signature(ops[0]).parameters
 
 
 @dataclass
@@ -5986,6 +6009,9 @@ class FusedMoE(torch.nn.Module):
                 # DP 1: the router may also write quant rows / group counts,
                 # which the fused launch does not
                 or get_dp_group().world_size == 1
+                # the shared expert's MXFP8 input asked for, from an aiter whose
+                # fused launch cannot write it: the norm kernel writes it
+                or (router_norm.mxfp8 is not None and not _norm_router_writes_mxfp8())
             ):
                 router_norm.run_plain()
                 router_norm = None
@@ -6040,6 +6066,12 @@ class FusedMoE(torch.nn.Module):
                 need_renorm=self.renormalize,
                 routed_scaling_factor=1.0,
                 num_valid_rows=pass_scheduled_tokens_gpu(rows),
+                # the norm kernel's MXFP8 copy of these rows, from the same launch
+                **(
+                    {"mxfp8_out": router_norm.mxfp8}
+                    if router_norm.mxfp8 is not None
+                    else {}
+                ),
             )
             router_norm.fused = True
             router_norm.done = True

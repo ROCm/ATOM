@@ -1488,11 +1488,18 @@ class MiniMaxM3MoE(nn.Module):
           launch, runs the norm kernel first (`RouterNorm.run_plain`).
 
         Steps the routed-first dual stream does not serve run the two-launch
-        path."""
+        path.
+
+        With ATOM_M3_MEGA_FUSED_SHARED serving the call there is no second
+        stream to run the norm kernel for the shared expert's MXFP8 input: the
+        router launch writes that copy too (`_fused_shared_norm_moe`)."""
         shape = hidden_states.shape
         x = hidden_states.view(-1, shape[-1])
         res = residual.view(-1, shape[-1])
         weight = weight.detach()  # the layer norm's Parameter (as its `.data`)
+        if _fused_shared_serves(self, x):
+            out, residual_out = self._fused_shared_norm_moe(x, res, weight, eps)
+            return out.view(shape), residual_out.view(shape)
         if not _module_dispatch_ops._dual_stream_is_active(self, x.shape[0]):
             q8 = torch.empty(x.shape, dtype=dtypes.fp8, device=x.device)
             s8 = torch.empty(
@@ -1563,6 +1570,51 @@ class MiniMaxM3MoE(nn.Module):
         )
         launched[0].record_stream(current_stream)
         return output.view(shape), residual_out.view(shape)
+
+    def _fused_shared_norm_moe(
+        self,
+        x: torch.Tensor,
+        res: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`norm_moe_forward` with the shared expert inside MegaMoE
+        (ATOM_M3_NORM_ROUTER_FUSION + ATOM_M3_MEGA_FUSED_SHARED), one stream:
+        the router launch runs the post-attention norm and writes, besides the
+        MoE input and the residual out, the norm kernel's MXFP8 copy of the
+        normalized rows (`RouterNorm.mxfp8`), which MegaMoE's stage-1 kernel
+        reads as the shared expert's input; where aiter does not take the
+        norm in that launch, the norm kernel runs first and writes all of them
+        (`RouterNorm.run_plain`). The same bytes as the norm kernel followed by
+        `_fused_shared_forward` on its outputs, one launch fewer."""
+        normed, residual_out = torch.empty_like(x), torch.empty_like(x)
+        q8 = torch.empty(x.shape, dtype=dtypes.fp8, device=x.device)
+        s8 = torch.empty(
+            (x.shape[0], x.shape[1] // 32),
+            dtype=torch.float8_e8m0fnu,
+            device=x.device,
+        )
+        router_norm = RouterNorm(
+            x, res, weight, eps, normed, residual_out, mxfp8=(q8, s8)
+        )
+        with moe_router_norm(router_norm):
+            output = self._fused_shared_forward(normed, (q8, s8))
+        if not router_norm.done:
+            raise RuntimeError(
+                f"{self.prefix}: the post-attention norm left to the router launch "
+                "was not run (no router launch took it)"
+            )
+        _log_once(
+            f"norm_router_fsh_{router_norm.fused}",
+            "MiniMax-M3 MoE: with the shared expert inside MegaMoE, the post-attention "
+            "norm and its MXFP8 copy (the shared expert's input) run "
+            + (
+                "in the router's launch (ATOM_M3_NORM_ROUTER_FUSION)"
+                if router_norm.fused
+                else f"as their own launch before the router ({x.shape[0]} rows)"
+            ),
+        )
+        return output, residual_out
 
     def forward(
         self,

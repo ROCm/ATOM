@@ -6,7 +6,10 @@
 MoE's router launch (`RouterNorm`, `moe_router_norm`) is taken by
 `forward_impl_fused_router` for the MoE input it writes, run in aiter's fused
 norm + router launch where aiter serves it, else as its own launch before the
-router; never twice, never for another tensor. Launches are stubbed (CPU).
+router; never twice, never for another tensor. A norm that also asks for its
+MXFP8 copy (the shared expert's input under ATOM_M3_MEGA_FUSED_SHARED) gets it
+from the fused launch (``mxfp8_out``), or from the norm kernel where aiter's
+launch cannot write it. Launches are stubbed (CPU).
 """
 
 from types import SimpleNamespace
@@ -132,6 +135,113 @@ def test_dp_1_keeps_the_norm_its_own_launch(launches, monkeypatch):
     with moe_ops.moe_router_norm(norm):
         FusedMoE.forward_impl_fused_router(moe, norm.normed, w)
     assert [e[0] for e in log] == ["norm", "router"] and not norm.fused
+
+
+def _mxfp8_buffers():
+    return (
+        torch.empty(ROWS, K, dtype=torch.float8_e4m3fn),
+        torch.empty(ROWS, K // 32, dtype=torch.float8_e8m0fnu),
+    )
+
+
+@pytest.fixture
+def fused_kwargs(launches, monkeypatch):
+    """The fused launch's keyword arguments, recorded per launch; aiter's fused
+    launch takes ``mxfp8_out`` unless a test says otherwise."""
+    log, served = launches
+    seen = []
+    real = moe_ops._norm_router_ops()[0]
+
+    def fused(*args, **kw):
+        seen.append(kw)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(
+        moe_ops, "_norm_router_ops", lambda: (fused, lambda m, k, s: served["on"])
+    )
+    monkeypatch.setattr(moe_ops, "_norm_router_writes_mxfp8", lambda: True)
+    return log, seen
+
+
+def test_the_shared_experts_mxfp8_copy_rides_the_fused_launch(fused_kwargs):
+    """ATOM_M3_MEGA_FUSED_SHARED: the norm's MXFP8 copy (the shared expert's input)
+    is written by the same launch, into the buffers the block handed over."""
+    log, seen = fused_kwargs
+    norm = _norm()
+    norm.mxfp8 = _mxfp8_buffers()
+    moe, w = _moe(), torch.zeros(128, K, dtype=torch.bfloat16)
+    with moe_ops.moe_router_norm(norm):
+        FusedMoE.forward_impl_fused_router(moe, norm.normed, w)
+    assert [e[0] for e in log] == ["norm+router"] and norm.fused and norm.done
+    (kw,) = seen
+    q8, s8 = kw["mxfp8_out"]
+    assert q8 is norm.mxfp8[0] and s8 is norm.mxfp8[1]
+
+
+def test_no_copy_asked_keeps_the_fused_launch_as_before(fused_kwargs):
+    _log, seen = fused_kwargs
+    norm = _norm()
+    moe, w = _moe(), torch.zeros(128, K, dtype=torch.bfloat16)
+    with moe_ops.moe_router_norm(norm):
+        FusedMoE.forward_impl_fused_router(moe, norm.normed, w)
+    (kw,) = seen
+    assert "mxfp8_out" not in kw, "the launch without the copy is unchanged"
+
+
+def test_an_aiter_without_the_copy_runs_the_norm_kernel_first(
+    fused_kwargs, monkeypatch
+):
+    """The norm kernel writes the MXFP8 copy itself (`run_plain`): same bytes,
+    the norm its own launch again."""
+    log, seen = fused_kwargs
+    monkeypatch.setattr(moe_ops, "_norm_router_writes_mxfp8", lambda: False)
+    norm = _norm()
+    norm.mxfp8 = _mxfp8_buffers()
+    moe, w = _moe(), torch.zeros(128, K, dtype=torch.bfloat16)
+    with moe_ops.moe_router_norm(norm):
+        FusedMoE.forward_impl_fused_router(moe, norm.normed, w)
+    assert [e[0] for e in log] == ["norm", "router"] and not seen
+    assert norm.done and not norm.fused
+
+
+def test_run_plain_keeps_the_norm_kernels_copy_where_asked(monkeypatch):
+    """`run_plain` hands the norm kernel the asked-for MXFP8 buffers (else
+    scratch it drops)."""
+    import sys
+    import types
+
+    calls = []
+    fake = types.ModuleType("atom.model_ops.layernorm")
+    fake.gemma_rms_norm_bf16_and_mxfp8_into = lambda *a: calls.append(a)
+    monkeypatch.setitem(sys.modules, "atom.model_ops.layernorm", fake)
+    norm = _norm()
+    norm.mxfp8 = _mxfp8_buffers()
+    moe_ops.RouterNorm.run_plain(norm)
+    (args,) = calls
+    assert args[4] is norm.mxfp8[0] and args[5] is norm.mxfp8[1]
+    assert args[6] is norm.normed and args[7] is norm.residual_out and norm.done
+    calls.clear()
+    plain = _norm()
+    moe_ops.RouterNorm.run_plain(plain)
+    (args,) = calls
+    assert args[4].shape == (ROWS, K) and args[5].shape == (ROWS, K // 32)
+
+
+def test_the_copy_is_asked_of_aiter_only_where_its_launch_takes_it(monkeypatch):
+    def with_copy(*a, mxfp8_out=None, **kw):
+        pass
+
+    def without_copy(*a, **kw):
+        pass
+
+    for fn, want in ((with_copy, True), (without_copy, False)):
+        monkeypatch.setattr(moe_ops, "_norm_router_ops", lambda fn=fn: (fn, None))
+        moe_ops._norm_router_writes_mxfp8.cache_clear()
+        assert moe_ops._norm_router_writes_mxfp8() is want
+    monkeypatch.setattr(moe_ops, "_norm_router_ops", lambda: None)
+    moe_ops._norm_router_writes_mxfp8.cache_clear()
+    assert moe_ops._norm_router_writes_mxfp8() is False
+    moe_ops._norm_router_writes_mxfp8.cache_clear()
 
 
 def test_another_tensor_or_a_second_launch_does_not_take_it(launches):
