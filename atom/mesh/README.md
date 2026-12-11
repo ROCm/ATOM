@@ -299,16 +299,26 @@ and distinct routable handshake/notify listeners. This mode uses static URLs;
 it does not query Mooncake bootstrap or implement ZMQ discovery. The default
 vLLM connector remains Mooncake.
 
-**Not yet validated on hardware, refused for now:** a prefill DP pool, a DP
-pool spanning nodes, and different P/D TP sizes. The router can address them
-(the rules below), but none has run against vLLM's MoRIIOConnector yet, so
-config validation refuses them at startup and READ refuses producer metadata
-with `remote_dp_size` above 1. Each refusal is lifted when a hardware run
-covers it. The addressing follows vLLM commit
+**Supported topologies.** Prefill DP 1, decode a DP pool on one node, and equal
+P/D TP: the shapes run on hardware so far.
+
+**Refused until a hardware run covers them:** a prefill DP pool, a DP pool
+spanning nodes, and different P/D TP sizes. The router can address them (the
+rules below), but none has run against vLLM's MoRIIOConnector yet. Config
+validation refuses them at startup when `--vllm-moriio-peers` declares them, and
+READ refuses producer metadata with `remote_dp_size` above 1. Each refusal is
+lifted when a hardware run covers it.
+
+**Not checked:** READ without `--vllm-moriio-peers` cannot see decode's TP or
+whether a pool spans nodes (a pool spanning nodes through the workers' own
+serve config is invisible to the router too), so such a pair is sent
+unchecked. Give `--vllm-moriio-peers` for READ to have its topology checked.
+
+The addressing follows vLLM commit
 [9c1d45c](https://github.com/vllm-project/vllm/commit/9c1d45c); an older
 connector ignores `is_request_leader` and `remote_hosts`.
 
-Prefill may run a DP pool (for example DEP4) behind one API server: vLLM's
+Once its refusal is lifted, prefill may run a DP pool (for example DEP4) behind one API server: vLLM's
 internal load balancer picks the rank and the producer reports it
 (`remote_dp_rank`, `remote_dp_size`, `remote_dp_size_local`), which the router
 relays. The pool must sit on one node: vLLM's READ consumer handshakes every
@@ -316,11 +326,11 @@ prefill rank at `remote_host` with global-rank ports, so metadata with
 `remote_dp_size_local` below `remote_dp_size` (a pool spanning nodes, or
 per-rank external-LB servers) fails with `502 invalid_kv_transfer_params`.
 `remote_dp_size_local` 0 is vLLM's unset value and means `remote_dp_size`
-(one node), so it is accepted. P and D TP
-sizes may differ when one is a multiple of the other (P DEP4 -> D TP8,
-P TP4 -> D DEP4); decode may use any DP pool, including one spanning nodes.
+(one node), so it is accepted. Once lifted too, P and D TP sizes may differ
+when one is a multiple of the other (P DEP4 -> D TP8, P TP4 -> D DEP4), and
+decode may use a DP pool spanning nodes.
 `--vllm-moriio-peers` is optional for READ; when given, it must describe every
-worker and is used only to check these rules at startup and against each
+worker and is used only to check the topology at startup and against each
 producer's metadata.
 
 READ runs prefill non-streaming for one token, then validates and relays its
@@ -359,7 +369,8 @@ atomesh launch --backend vllm --pd-disaggregation \
   --vllm-moriio-peers '[{"url":"http://p:8000","host":"p","handshake_port":6300,"notify_port":6400,"tp_size":1,"dp_size":1},{"url":"http://d:8000","host":"d","handshake_port":6308,"notify_port":6408,"tp_size":1,"dp_size":4}]'
 ```
 
-Decode DEP8 over two 4-GPU nodes and prefill DEP4:
+The per-node form, for when the refusals are lifted (refused at startup today):
+decode DEP8 over two 4-GPU nodes and prefill DEP4:
 
 ```sh
   --vllm-moriio-peers '[
@@ -374,8 +385,9 @@ For a worker described by one entry without `dp_size_local`/`dp_start_rank`
 (the original single-node form) the router sends no `remote_hosts`, so a
 `remote_hosts`/`remote_dp_size_local` pair in the peer's vLLM
 `kv_connector_extra_config` still applies. A pool that spans nodes must be
-described by one entry per node (or by that serve config); a single entry for
-it would address every rank on its one host.
+described by one entry per node; a single entry for it would address every
+rank on its one host, and a pool spanning nodes only through the serve config
+is not visible to the router's checks.
 vLLM addresses rank `r` of a pool at `hosts[r / dp_size_local]`, port
 `base + (r % dp_size_local) * tp_size + tp_rank`, with one base port pair for
 all nodes. Every node entry of a worker must therefore declare the same ports,
@@ -384,9 +396,9 @@ blocks that cover `0..dp_size` exactly once. Per-rank HTTP servers (vLLM
 external DP load balancing) are rejected: vLLM's connector addresses peers by
 global DP rank.
 
-Both workers must use `read_mode: false` and an empty `proxy_ip`. P and D TP
-sizes may differ when one is a multiple of the other. With prefill DP>1 the
-router picks the prefill rank round-robin, sends the prefill leg
+Both workers must use `read_mode: false` and an empty `proxy_ip`. Once their
+refusals are lifted, P and D TP sizes may differ when one is a multiple of the
+other, and with prefill DP>1 the router picks the prefill rank round-robin, sends the prefill leg
 `X-data-parallel-rank: <global rank>` (so the prefill URL must be an API server
 fronting the whole pool), and names that rank in decode's `remote_dp_rank`.
 Decode keeps its native internal DP load balancing and gets
