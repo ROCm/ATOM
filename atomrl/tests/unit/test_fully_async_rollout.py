@@ -386,6 +386,7 @@ def test_ray_backend_sends_a_group_to_the_least_loaded_replica_and_filters_it(
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(calculate_log_probs=True)
             ),
+            max_total_sequence_length=64,
         )
     )
     trainer._ray_sampling_params = lambda want_lp: {"max_tokens": 4}

@@ -47,11 +47,13 @@ from atomrl.engine.training.bridges.gpt import (
     non_expert_hf_to_megatron,
 )
 from atomrl.engine.training.megatron_base_engine import (
+    _ON_POLICY_STATS,
     MegatronBaseEngine,
     _accum_sc,
     check_main_params_match_model,
     force_gloo_dp_zero_gather,
     moe_dispatcher_kwargs,
+    on_policy_metrics,
 )
 from atomrl.engine.training.model_registry import (
     MODEL_REGISTRY,
@@ -61,6 +63,66 @@ from atomrl.engine.training.model_registry import (
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
+
+
+def _te_attention_backend(ec) -> str | None:
+    """Megatron's attention_backend for TransformerEngine, None for its auto
+    (``te_attention_backend`` unset or ``auto``).
+
+    On ROCm, TE's auto takes flash_attn's backend whenever that package is
+    installed, which runs Qwen3-30B-A3B's packed causal attention at about half
+    the speed of TE's own fused attention (fwd + bwd 2.60 vs 1.33 ms per 8192
+    tokens on MI355X), so the release configs set ``fused``.
+    """
+    name = ec.get("te_attention_backend")
+    return None if name in (None, "auto") else name
+
+
+def _te_attention_kwargs(ec, spec) -> dict:
+    """TransformerConfig kwargs for ``te_attention_backend``. A model family
+    that builds its own TransformerConfig (``spec.build_config``) does not
+    take them, so the option is refused there rather than dropped."""
+    name = _te_attention_backend(ec)
+    if not name:
+        return {}
+    if spec.build_config is not None:
+        raise ValueError(
+            f"te_attention_backend: {spec.name} builds its own TransformerConfig "
+            "and does not take it; leave it unset."
+        )
+    from megatron.core.transformer.enums import AttnBackend
+
+    return {"attention_backend": AttnBackend[name]}
+
+
+def _freeze_moe_router(module: torch.nn.Module) -> None:
+    """Keep every MoE router at its initial weights (NeMo-RL's GRPO default).
+
+    Called before the DDP wrap, so a frozen router gets no grad buffer and no
+    optimizer state; the weight export still sends it.
+    """
+    frozen = [p for n, p in module.named_parameters() if ".mlp.router." in n]
+    if not frozen:
+        raise ValueError("freeze_moe_router: the model has no MoE router")
+    for p in frozen:
+        p.requires_grad_(False)
+
+
+def _allow_rocm_te_recipes() -> None:
+    """Let Megatron's FP8 extra-state unpickler load ROCm TE's recipe objects.
+
+    megatron-core's SafeUnpickler lists NVIDIA TE's recipe classes. The pinned
+    ROCm TE's ``Format`` holds ``_FormatHelperFP8`` and ``_FormatMaxVals``
+    instead, and it adds ``MXFP4BlockScaling``, so any FP8 module's extra state
+    -- read on every weight export, e.g. Qwen3-30B-A3B's grouped experts -- was
+    refused.
+    """
+    from megatron.core.safe_globals import SafeUnpickler
+    from transformer_engine.common import recipe
+
+    rocm_te = ("_FormatHelperFP8", "_FormatMaxVals", "MXFP4BlockScaling")
+    extra = {(recipe.__name__, name) for name in rocm_te}
+    SafeUnpickler._SAFE_CLASSES = SafeUnpickler._SAFE_CLASSES | extra
 
 
 def _mem_diag_on() -> bool:
@@ -474,6 +536,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             if self._r3_enabled:
                 moe_kwargs["moe_enable_routing_replay"] = True
 
+        attn_kwargs = _te_attention_kwargs(ec, self._spec)
+
         recompute_kwargs: dict = {}
         rc_gran = ec.get("recompute_granularity") or None
         if rc_gran:
@@ -549,6 +613,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 ),
                 **moe_kwargs,
                 **recompute_kwargs,
+                **attn_kwargs,
             )
 
         if self._spec.build_layer_spec is not None:
@@ -639,6 +704,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 self.model_name,
             )
             hf_state = load_hf_safetensors(self.model_name)
+            self._record_export_sizes(hf_state)
             if self._is_moe:
                 meg_state = self._shard_hf_for_moe(model, hf_state)
             elif tp == 1 and pp == 1:
@@ -662,6 +728,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         if fp8_kwargs:
             self._check_fp8_usable(fp8_kwargs, tfcfg)
+            _allow_rocm_te_recipes()
             if str(fp8_kwargs.get("fp8_recipe", "")).lower() == "blockwise":
                 self._check_te_supports_blockwise()
             if self._rank() == 0:
@@ -739,6 +806,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             average_in_collective=True,
             bucket_size=(int(_bucket) if _bucket else None),
         )
+        if bool(ec.get("freeze_moe_router", False)):
+            _freeze_moe_router(self.module)
         self._ddp = DDP(config=tfcfg, ddp_config=ddp_cfg, module=self.module)
 
         opt_kwargs = {}
@@ -788,7 +857,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         wd = float(oc.get("weight_decay", 0.1))
         self.lr_scheduler = OptimizerParamScheduler(
             self.optimizer,
-            init_lr=0.0,
+            init_lr=float(oc.get("lr_warmup_init", 0.0)),
             max_lr=base_lr,
             min_lr=base_lr,
             lr_warmup_steps=warmup,
@@ -1755,11 +1824,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             torch.tensor(local_offsets, dtype=torch.int32, device=tokens.device)
             * self._cp
         )
-        full_lens = [
-            (local_offsets[i + 1] - local_offsets[i]) * self._cp
-            for i in range(len(ids_list))
-        ]
-        mx = max(full_lens) if full_lens else 0
+        mx = self._packed_max_seqlen(local_offsets, self._cp)
         psp = PackedSeqParams(
             cu_seqlens_q=cu,
             cu_seqlens_kv=cu,
@@ -2054,6 +2119,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
         loss_agg_mode = _cfg("loss_agg_mode", "token-mean")
         global_batch_size = meta.get("global_batch_size") or batch.batch_size * dp
         sc = ScoreCentering.from_algo_config(algo_cfg_full)
+        # Entropy for the skipped old-log-prob pass; not reconstructed under CP.
+        want_entropy = bool(_cfg("force_on_policy_ratio", False)) and self._cp == 1
         t = batch.tensors
         seqs = t["input_ids"]
         am = t.get("attention_mask")
@@ -2099,6 +2166,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     "rc_kl_sum": 0.0,
                     "rc_kl_tok": 0.0,
                     "sc": {},
+                    **dict.fromkeys(_ON_POLICY_STATS, 0.0),
                 }
                 for k, (r, start, _L) in enumerate(mb["rows"]):
                     ids_k = mb["ids_list"][k]
@@ -2117,6 +2185,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     if head_lp is not None:
                         head_lp = head_lp.unsqueeze(0)
                     token_lp = token_lp.view(1, -1)
+                    token_ent = None
+                    if want_entropy:
+                        local = logits[
+                            layouts[k]["local_start"] : layouts[k]["local_end"]
+                        ]
+                        token_ent = self._row_entropy_nograd(
+                            local[:-1], mb["ids_list"][k][1:]
+                        )
                     loss, stats = self._row_policy_loss(
                         t,
                         r,
@@ -2130,6 +2206,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                         global_batch_size,
                         head_lp=head_lp,
                         sc=sc,
+                        token_ent=token_ent,
+                        in_loss_is=meta.get("in_loss_rollout_is"),
                     )
                     if loss is None:
                         continue
@@ -2141,6 +2219,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     agg["ppo_kl_tok"] += stats["ppo_kl_tok"]
                     agg["rc_kl_sum"] += stats["rc_kl_sum"]
                     agg["rc_kl_tok"] += stats["rc_kl_tok"]
+                    for key in _ON_POLICY_STATS:
+                        agg[key] += stats[key]
                 if bin_loss is None:
                     bin_loss = logits.sum() * 0.0
                 # Megatron's two-value loss contract applies ``*cp/num_mb``.
@@ -2195,6 +2275,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         # Aggregate metrics on the last stage (where losses were computed).
         loss_accum = ppo_kl_sum = ppo_kl_tok = rc_kl_sum = rc_kl_tok = 0.0
+        on_policy_sums = dict.fromkeys(_ON_POLICY_STATS, 0.0)
         n_rows = 0
         sc_acc: dict[str, float] = {}
         for agg in losses:
@@ -2205,6 +2286,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             ppo_kl_tok += agg["ppo_kl_tok"]
             rc_kl_sum += agg["rc_kl_sum"]
             rc_kl_tok += agg["rc_kl_tok"]
+            for key in _ON_POLICY_STATS:
+                on_policy_sums[key] += agg[key]
         metrics = {
             "loss": loss_accum / max(1, n_rows),
             "lr": lr,
@@ -2217,6 +2300,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok
         metrics.update(sc_acc)
+        metrics.update(on_policy_metrics(on_policy_sums))
 
         from atomrl.engine.training.megatron_base_engine import _GAP_ROWS, _gap_dump_dir
 

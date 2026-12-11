@@ -309,7 +309,8 @@ def test_ray_backend_attaches_ids_and_reports_stats(monkeypatch, recorder) -> No
         policy=SimpleNamespace(
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(calculate_log_probs=False)
-            )
+            ),
+            max_total_sequence_length=64,
         )
     )
     trainer._ray_sampling_params = lambda want_lp: {}
@@ -366,7 +367,8 @@ def test_ray_backend_adds_nothing_with_insight_off(monkeypatch) -> None:
         policy=SimpleNamespace(
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(calculate_log_probs=False)
-            )
+            ),
+            max_total_sequence_length=64,
         )
     )
     trainer._ray_sampling_params = lambda want_lp: {}

@@ -59,6 +59,8 @@ class OptimizerConfig:
     lr_scheduler_type: str = "cosine"
     lr_warmup_steps: int = 10
     lr_warmup_steps_ratio: float = 0.0
+    # PolicyConfig.lr_warmup_init; read by megatron_native only.
+    lr_warmup_init: float = 0.0
     total_training_steps: int = 1000
     min_lr_ratio: float = 0.0
     num_cycles: float = 0.5
@@ -169,6 +171,11 @@ class RayControllerConfig:
 
     enabled: bool = False
     fuse_actor_ref: bool = False
+    # Reference log-probs from the actors themselves: each keeps its shard of
+    # the initial weights on the GPU and swaps them in for a forward through the
+    # policy's own model, layout and packed log-prob path, as NeMo-RL does (it
+    # keeps them on the host). No reference workers start. megatron_native only.
+    ref_in_actor: bool = False
     actor: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
     ref: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
     rollout: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
@@ -230,6 +237,9 @@ class MegatronConfig:
     moe_shared_expert_intermediate_size: int | None = None
     moe_aux_loss_coeff: float = 0.0  # 0 keeps RL loss unchanged
     moe_router_bias_update_rate: float | None = None
+    # Keep the router at its initial weights (NeMo-RL's GRPO default).
+    # megatron_native only; other backends refuse it.
+    freeze_moe_router: bool = False
     moe_token_dispatcher_type: str = "alltoall"
     # Flex dispatcher backend when ``moe_token_dispatcher_type`` is ``flex``.
     # ``mori`` matches Megatron-LM ``ENABLE_MORI=true``
@@ -250,6 +260,11 @@ class MegatronConfig:
     # Long-sequence memory: flash attention (O(L) vs local O(L^2)) + memory-efficient
     # chunked/fused token log-prob. Both default off (unchanged smoke behavior).
     attention_backend: str = "unfused"  # "flash" | "unfused"
+    # Megatron native: TransformerEngine's attention backend, as Megatron's
+    # attention_backend (auto | flash | fused | unfused). None or auto: TE's own
+    # choice, on ROCm flash_attn's backend when that package is installed; the
+    # release configs set fused.
+    te_attention_backend: str | None = None
     use_packed_sequences: bool = (
         True  # varlen flash packing; disable for incompatible ROCm kernels
     )
@@ -421,6 +436,13 @@ class PolicyConfig:
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     max_total_sequence_length: int = 4096
     max_response_length: int = 20480
+    # Prompt tokens the rollout keeps; longer prompts are truncated. 0 keeps the
+    # old cap, min(max_total_sequence_length // 2, 1024). When set, a prompt that
+    # fills max_total_sequence_length is left out of the loss, as NeMo-RL does.
+    # RLTrainer's Ray ray_http and HF rollouts apply it (HF only below
+    # max_total_sequence_length); its fifo and non-Ray vLLM / ATOM rollouts,
+    # AsyncRLTrainer and OPDTrainer refuse it.
+    max_prompt_length: int = 0
     train_global_batch_size: int = 64
     # Number of *prompt* sequences sampled per generation round for DAPO dynamic
     # sampling (verl: data.gen_batch_size). 0 = same as the number of prompts
@@ -434,6 +456,9 @@ class PolicyConfig:
     optimizer_type: str = "adamw"
     learning_rate: float = 1e-6
     lr_warmup_steps: int = 10
+    # Learning rate the warmup starts from (NeMo-RL's lr_warmup_init). With 0
+    # the first update is a no-op. megatron_native only; other backends refuse it.
+    lr_warmup_init: float = 0.0
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
     sgd_momentum: float = 0.0
@@ -703,7 +728,10 @@ class AlgorithmConfig:
     distillation: DistillationConfig = field(default_factory=DistillationConfig)
     # KL controller settings (verl/trainer/ppo/core_algos.py L193-212)
     kl_ctrl_type: str = "fixed"  # "fixed" | "adaptive"
-    kl_penalty: str = "kl"  # kl, abs, mse, k3, k3+, etc.
+    # KL estimator. The KL in the reward (use_kl_in_reward) takes kl, abs, mse,
+    # k3, k3+, ...; the reference KL in the loss (kl_coeff > 0, every backend)
+    # takes kl / k1, mse / k2 or low_var_kl / k3, checked at setup.
+    kl_penalty: str = "kl"
     kl_target: float = 0.01  # target KL for adaptive controller
     kl_horizon: int = 10000  # horizon for adaptive controller
     use_kl_in_reward: bool = (
@@ -724,6 +752,38 @@ class AlgorithmConfig:
     # Score centering; lives under ``algorithm`` so workers get it through
     # ``meta["algo_config"]`` with no extra plumbing.
     score_centering: ScoreCenteringConfig = field(default_factory=ScoreCenteringConfig)
+
+    # Use the training forward's own log-probs, detached, as the old log-probs
+    # and skip the separate old-log-prob forward (NeMo-RL's
+    # force_on_policy_ratio). Exact because the Ray path makes one optimizer
+    # step per batch, so the old policy is the one being trained. Ray path and
+    # megatron_native only; the non-Ray path refuses it at setup. Rollout IS
+    # stays, formed in the loss from exp(detached training logp - rollout logp)
+    # as NeMo-RL does, so it needs policy.generation.vllm_cfg.calculate_log_probs;
+    # refused are rollout_is_batch_normalize, rollout RS, bypass_mode and
+    # rollout_correction.enabled, which need the old log-probs before training
+    # or the whole batch's weights at once.
+    force_on_policy_ratio: bool = False
+
+    @property
+    def reference_kl_coeff(self) -> float:
+        """The configured algorithm's ``kl_coeff``, the weight of the reference
+        KL its loss adds: GRPO, DAPO and PPO carry one, OPD and SpecDistill add
+        none."""
+        name = str(self.name).lower()
+        carries = {
+            AlgorithmName.GRPO.value: self.grpo,
+            AlgorithmName.DAPO.value: self.dapo,
+            AlgorithmName.PPO.value: self.ppo,
+        }
+        if name in carries:
+            return float(carries[name].kl_coeff)
+        if name in (AlgorithmName.OPD.value, AlgorithmName.SPEC_DISTILL.value):
+            return 0.0
+        raise ValueError(
+            f"algorithm.name={self.name!r} is not one of "
+            f"{sorted([*carries, AlgorithmName.OPD.value, AlgorithmName.SPEC_DISTILL.value])}"
+        )
 
 
 @dataclass
@@ -837,11 +897,8 @@ class MoEConfig:
 
 @dataclass
 class RewardConfig:
-    type: str = "function"
-    function: str = "math_reward"
     dataset: str = ""
     dataset_split: str = "train"
-    model_name: str | None = None
     # verl alignment: verl's dataloader shuffles the training prompts with a
     # torch.Generator seeded by ``data.seed`` (RandomSampler). Lumen historically
     # read prompts sequentially, which fed a *different* prompt set per step and
@@ -850,6 +907,12 @@ class RewardConfig:
     # back to the top-level ``config.seed``.
     shuffle: bool = True
     shuffle_seed: int | None = None
+    # The REWARD_REGISTRY scorer every trainer scores math rollouts with
+    # (score_math_responses): "dapo" (math_reward.compute_score, string match on
+    # the last Answer: line or \boxed{}, +-1) or "hf_math_verify" (NeMo-RL's
+    # symbolic Math-Verify check, 1 / 0) in ``num_workers`` spawned processes.
+    scorer: str = "dapo"
+    num_workers: int = 8
 
 
 @dataclass
