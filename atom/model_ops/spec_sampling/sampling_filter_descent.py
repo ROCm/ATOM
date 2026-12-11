@@ -226,6 +226,7 @@ def _ratio_filter_pass_kernel(
     K_PER_ROW: tl.constexpr,
     P_PER_ROW: tl.constexpr,
     WEIGH: tl.constexpr,
+    PACK_COUNTS: tl.constexpr,
     COUNTED: tl.constexpr,
 ):
     """One (draft row, vocab split) of filter pass ``filter_pass``: count, and
@@ -284,8 +285,14 @@ def _ratio_filter_pass_kernel(
         if WEIGH:
             # Each lane keeps its own bins, summed once after the loop: a
             # cross-lane sum per tile costs more than the binning.
-            lane_counts = tl.zeros((BLOCK_V, BINS), dtype=tl.int32)
-            lane_masses = tl.zeros((BLOCK_V, BINS), dtype=tl.float32)
+            if PACK_COUNTS:
+                # Lay out tokens along the contiguous axis. Four integer
+                # counts share each word to reduce the accumulator footprint.
+                lane_counts = tl.zeros((BINS // 4, BLOCK_V), dtype=tl.uint32)
+                lane_masses = tl.zeros((BINS, BLOCK_V), dtype=tl.float32)
+            else:
+                lane_counts = tl.zeros((BLOCK_V, BINS), dtype=tl.int32)
+                lane_masses = tl.zeros((BLOCK_V, BINS), dtype=tl.float32)
         else:
             counts = tl.zeros((BINS,), dtype=tl.int32)
         n_tiles = tl.cdiv(vocab_size, BLOCK_V)
@@ -307,16 +314,37 @@ def _ratio_filter_pass_kernel(
             if WEIGH:
                 # Every row of the launch weighs (a branch on its own top-p
                 # costs more than it saves); a row without one ignores it.
-                hit = tl.where(under, digit, BINS)[:, None] == bins[None, :]
-                lane_counts += hit.to(tl.int32)
+                if PACK_COUNTS:
+                    hit = tl.where(under, digit, BINS)[None, :] == bins[:, None]
+                    group = tl.where(under, digit >> 2, BINS)
+                    step = tl.full((BLOCK_V,), 1, tl.uint32) << ((digit & 3) << 3)
+                    lane_counts += tl.where(
+                        group[None, :] == tl.arange(0, BINS // 4)[:, None],
+                        step[None, :],
+                        0,
+                    )
+                else:
+                    hit = tl.where(under, digit, BINS)[:, None] == bins[None, :]
+                    lane_counts += hit.to(tl.int32)
                 x = tl.where(x >= float("-inf"), x, float("-inf"))
                 p = tl.exp(x / temp - row_max) * inv_z
-                lane_masses += tl.where(hit, p[:, None], 0.0)
+                if PACK_COUNTS:
+                    lane_masses += tl.where(hit, p[None, :], 0.0)
+                else:
+                    lane_masses += tl.where(hit, p[:, None], 0.0)
             else:
                 counts += tl.histogram(digit, BINS, mask=under)
         if WEIGH:
-            counts = tl.sum(lane_counts, axis=0)
-            masses = tl.sum(lane_masses, axis=0)
+            if PACK_COUNTS:
+                byte_shift = (tl.arange(0, 4) * 8)[None, :, None]
+                unpacked = ((lane_counts[:, None, :] >> byte_shift) & 255).reshape(
+                    BINS, BLOCK_V
+                )
+                counts = tl.sum(unpacked.to(tl.int32), axis=1)
+                masses = tl.sum(lane_masses, axis=1)
+            else:
+                counts = tl.sum(lane_counts, axis=0)
+                masses = tl.sum(lane_masses, axis=0)
         else:
             masses = tl.zeros((BINS,), dtype=tl.float32)
         part = (filter_pass % 2 * num_tokens + row).to(tl.int64)
@@ -678,6 +706,7 @@ def descend_floor(
     # the mass down.
     top_byte = key_bits == 2 * _FILTER_LAST_BITS and not weigh
     block_v = _FILTER_WEIGH_BLOCK_V if weigh else _FILTER_BLOCK_V
+    pass_tiles_per_split = triton.cdiv(triton.cdiv(vocab_size, block_v), _FILTER_SPLIT)
     pass_warps = (_FILTER_WEIGH_WARPS if weigh else 8,)
     if (
         weigh
@@ -709,10 +738,14 @@ def descend_floor(
                 search_steps,
                 SAMPLER_EPS,
                 filter_pass,
-                triton.cdiv(triton.cdiv(vocab_size, block_v), _FILTER_SPLIT),
+                pass_tiles_per_split,
                 BLOCK_V=block_v,
                 **layout,
                 WEIGH=weigh,
+                # A counter is incremented at most once per tile, so each
+                # packed byte is exact while a split visits at most 255 tiles.
+                PACK_COUNTS=num_warps == _GFX1250_WEIGH_WARPS
+                and pass_tiles_per_split <= 255,
                 num_warps=num_warps,
             )
     # The last count: one program per tile for a small batch, so a row's
