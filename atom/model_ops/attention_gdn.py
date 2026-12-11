@@ -24,6 +24,8 @@ from atom.utils import envs
 from atom.utils.forward_context import ForwardContext, get_forward_context
 
 
+# atom/plugin/sglang/attention_backend/gdn_replayssm_fused_front.py copies this
+# gating; repeat fixes there.
 @triton.jit
 def fused_gdn_gating_kernel(
     g,

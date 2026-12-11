@@ -51,6 +51,9 @@ from atom.utils.forward_context import (
 
 logger = logging.getLogger(__name__)
 
+# Read once at import: changing the flag needs a server restart.
+_REPLAYSSM_FUSED_FRONT = envs.ATOM_SGLANG_REPLAYSSM_FUSED_FRONT
+
 
 def _align_flydsl_decode_slots(index: torch.Tensor, batch: int) -> torch.Tensor:
     """Contiguous int32 prefix of length ``batch`` for FlyDSL decode.
@@ -661,6 +664,7 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             conv_weights=conv_weights,
             bs=bs,
             draft_token_num=draft_token_num,
+            replayssm_fused_front=_REPLAYSSM_FUSED_FRONT,
         )
         buf_k, buf_u, buf_g, flush_arrivals, write_pos, flush_wait = prepare_layer(
             self.layer_num,
@@ -835,6 +839,7 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
         conv_weights: torch.Tensor,
         bs: int,
         draft_token_num: int,
+        replayssm_fused_front: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Conv + gate for one verify window. q/k/v are `[1, tokens, heads, dim]`."""
         num_k_heads = self.num_k_heads // self.tp_size
@@ -843,6 +848,38 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
         conv_phys = self._spec_conv_window_phys(
             layer_cache.intermediate_conv_window[0], draft_token_num
         )
+        if (
+            replayssm_fused_front
+            and self.tp_size == 2
+            and (num_k_heads, num_v_heads) == (8, 24)
+            and (self.head_k_dim, self.head_v_dim) == (128, 128)
+            and self.conv1d.bias is None
+            and self.activation in (True, "silu", "swish")
+        ):
+            from atom.plugin.sglang.attention_backend.gdn_replayssm_fused_front import (
+                fused_replayssm_verify_front,
+            )
+
+            front = fused_replayssm_verify_front(
+                mixed_blocks=mixed_blocks,
+                a_blocks=a_blocks,
+                b_blocks=b_blocks,
+                conv_weights=conv_weights,
+                conv_states=conv_states,
+                cache_indices=cache_indices.view(bs, 1),
+                conv_window_phys=conv_phys,
+                slot_table=self._spec_conv_slot_table(bs, mixed_blocks.device),
+                accepted_tokens=self._spec_conv_accepted(bs, mixed_blocks.device),
+                cu_seqlens=self._spec_cu_seqlens(
+                    bs, draft_token_num, mixed_blocks.device
+                ),
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                batch_size=bs,
+                draft_token_num=draft_token_num,
+            )
+            if front is not None:
+                return front
         # One wide-window spec call. It reads the history from the live conv
         # state and writes [history2..historyM, draft1..draftN] -- exactly the
         # physical row behind SGLang's dedup view, so every per-step window
