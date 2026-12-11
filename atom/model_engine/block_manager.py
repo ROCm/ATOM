@@ -23,7 +23,7 @@ from atom.distributed.kv_events import (
     KVCacheEvent,
 )
 from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
-from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.model_engine.kv_block import STATE_SLOT_CLASS, TOKEN_ITEMSIZE
 from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
@@ -906,6 +906,36 @@ class BlockManager:
         hbs = self.hash_block_size
         return seq.token_ids[i * hbs : (i + 1) * hbs]
 
+    def _hash_run(
+        self, seq: Sequence, start: int, end: int, parent: int, known=()
+    ) -> tuple[list[int], list[bytes]]:
+        """`(hashes, token bytes)` of hash blocks `[start, end)` of `seq`,
+        chained from `parent` (block `start - 1`'s hash, or the seed).
+
+        Hashes `known` (the seq's prompt chain) names are taken from it; the
+        rest are hashed here, a run in one pass (`chained_block_hashes`, the
+        same digests as `compute_hash` block by block). The bytes are what each
+        block keeps (`Block.token_bytes`), sliced off one copy of the run: an
+        untracked object per block where an `array` slice was a tracked one.
+        """
+        if end <= start:
+            return [], []
+        hbs = self.hash_block_size
+        tokens = seq.token_ids
+        if end - start == 1:  # a decode step's block: one slice serves both
+            block = tokens[start * hbs : end * hbs]
+            if start < len(known):
+                return [known[start]], [block.tobytes()]
+            return [self.compute_hash(block, parent)], [block.tobytes()]
+        named = min(max(len(known), start), end)
+        hashes = list(known[start:named])
+        if named < end:
+            prev = hashes[-1] if hashes else parent
+            hashes += chained_block_hashes(tokens, hbs, named, end, prev)
+        step = hbs * TOKEN_ITEMSIZE
+        raw = tokens[start * hbs : end * hbs].tobytes()
+        return hashes, [raw[o : o + step] for o in range(0, len(hashes) * step, step)]
+
     def _replay_hit(self, seq: Sequence, compressed_hit: int, hit: int) -> int:
         """`hit` widened to `compressed_hit` when replaying is cheaper.
 
@@ -1540,8 +1570,8 @@ class BlockManager:
             for i in range(self._n_hash_blocks(seq) - 1):
                 h = self._block_hash(seq, prompt, i, h)
                 block_id = self.kv.lookup(h)
-                if block_id == -1 or self.kv.block(block_id).token_ids != (
-                    self._hash_block_tokens(seq, i)
+                if block_id == -1 or self.kv.block(block_id).token_bytes != (
+                    self._hash_block_tokens(seq, i).tobytes()
                 ):
                     break
                 hashes.append(h)
@@ -1689,11 +1719,14 @@ class BlockManager:
             ids += new_ids[:miss]
             break
         last = len(ids) - 1
-        if last >= 0 and self.kv.block(ids[last]).token_ids != (
-            self._hash_block_tokens(seq, last)
+        if last >= 0 and self.kv.block(ids[last]).token_bytes != (
+            self._hash_block_tokens(seq, last).tobytes()
         ):
             for i, block_id in enumerate(ids):
-                if self.kv.block(block_id).token_ids != self._hash_block_tokens(seq, i):
+                if (
+                    self.kv.block(block_id).token_bytes
+                    != self._hash_block_tokens(seq, i).tobytes()
+                ):
                     del hashes[i:], ids[i:]
                     break
         return hashes, ids
@@ -1991,8 +2024,8 @@ class BlockManager:
         for i in range(hbm_blocks):
             h = self._block_hash(seq, prompt, i, h)
             block_id = self.kv.lookup(h)
-            if block_id < 0 or self.kv.block(block_id).token_ids != (
-                self._hash_block_tokens(seq, i)
+            if block_id < 0 or self.kv.block(block_id).token_bytes != (
+                self._hash_block_tokens(seq, i).tobytes()
             ):
                 logger.debug(
                     "[JOINT-RETREAT] seq %s: HBM hit block %d of %d is gone",
@@ -2793,12 +2826,19 @@ class BlockManager:
         known = known[1] if known and known[0] == seq.cache_seed else ()
         if 0 < start <= len(known) and known[start - 1] != h:
             known = ()
-        for i in range(start, end):
-            token_ids = self._hash_block_tokens(seq, i)
-            h = known[i] if i < len(known) else self.compute_hash(token_ids, h)
-            self.kv.publish(seq.block_table[i], h, token_ids)
-            if record:
-                store_run_hashes.append(h)
+        if end - start == 1 and start >= len(known):
+            # A decode step's block, inline: one slice hashed and kept.
+            block = seq.token_ids[start * hbs : end * hbs]
+            h = self.compute_hash(block, h)
+            self.kv.publish(seq.block_table[start], h, block.tobytes())
+            store_run_hashes.append(h)
+        elif end > start:
+            hashes, tokens = self._hash_run(seq, start, end, h, known)
+            table, publish = seq.block_table, self.kv.publish
+            for i, run_hash, token_bytes in zip(range(start, end), hashes, tokens):
+                publish(table[i], run_hash, token_bytes)
+            h = hashes[-1]
+            store_run_hashes = hashes
         if record and store_run_hashes:
             self._event_log.append(
                 _make_block_stored(
@@ -3802,7 +3842,7 @@ class BlockManager:
 
             if canonical_id != -1:
                 canonical = self.kv.block(canonical_id)
-                if canonical.token_ids != token_ids:
+                if canonical.token_bytes != token_ids.tobytes():
                     logger.warning(
                         "Hash collision while publishing offload prefix: "
                         "seq=%s block=%d canonical=%d",
@@ -3831,9 +3871,9 @@ class BlockManager:
                     else:
                         run = _make_block_stored(
                             [block_hash],
-                            # A copy: the block keeps `token_ids` itself, and
-                            # the run grows its array in place.
-                            token_ids[:],
+                            # The run grows this fresh slice in place: the
+                            # block keeps its own bytes (`Block.token_bytes`).
+                            token_ids,
                             parent_hash if parent_hash != -1 else None,
                             hbs,
                             token_offset=i * hbs,
@@ -3875,22 +3915,21 @@ class BlockManager:
         if h is None:
             return 0
 
-        for i in range(start, num_full):
-            token_ids = self._hash_block_tokens(seq, i)
-            h = self.compute_hash(token_ids, h)
+        hashes, tokens = self._hash_run(seq, start, num_full, h)
+        for i, h, token_bytes in zip(range(start, num_full), hashes, tokens):
             block_id = seq.block_table[i]
             block = self.kv.block(block_id)
             indexed_block_id = self.kv.lookup(h)
             if indexed_block_id == -1:
-                self.kv.publish(block_id, h, token_ids)
+                self.kv.publish(block_id, h, token_bytes)
             else:
                 indexed_block = self.kv.block(indexed_block_id)
-                if indexed_block.token_ids != token_ids:
+                if indexed_block.token_bytes != token_bytes:
                     raise RuntimeError(
                         "Hash collision while registering received prefix: "
                         f"seq={seq.id} block={block_id} indexed={indexed_block_id}"
                     )
-                block.update(h, token_ids)
+                block.update(h, token_bytes)
 
         seq.num_hashed_tokens = max(seq.num_hashed_tokens, num_full * hbs)
         # The decode consumer has no local prefill postprocess to publish these
@@ -3982,7 +4021,7 @@ class BlockManager:
             if block_id < 0:
                 break
             block = self.kv.block(block_id)
-            if block.hash != block_hash or block.token_ids != token_ids:
+            if block.hash != block_hash or block.token_bytes != token_ids.tobytes():
                 break
             self.kv.claim(block_id)
             claimed.append(block_id)
