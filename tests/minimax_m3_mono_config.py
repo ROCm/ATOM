@@ -28,6 +28,7 @@ def atom_config(**overrides):
         "index_cache_dtype": "fp8",
         "kv_cache_block_size": 128,
         "max_model_len": 32768,
+        "kv_block_residue_classes": 1,
         "enable_tbo": False,
         "enable_tbo_decode": False,
         "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),

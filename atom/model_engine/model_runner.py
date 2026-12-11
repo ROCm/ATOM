@@ -2645,6 +2645,13 @@ class ModelRunner:
             torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN)
             num_kvcache_blocks = int(t.item())
             plan = plan.with_paged_entries(num_kvcache_blocks)
+        # Blocks placed by residue class (`Config.kv_block_residue_classes`)
+        # keep the count a multiple of the classes, so every class holds as
+        # many and a split index cache is `blocks / P` whole pages a rank.
+        residue_classes = config.kv_block_residue_classes
+        if num_kvcache_blocks % residue_classes:
+            num_kvcache_blocks -= num_kvcache_blocks % residue_classes
+            plan = plan.with_paged_entries(num_kvcache_blocks)
 
         block_bytes = plan.entry_bytes[plan.paged_class]
         # The whole plan travels to the engine process; BlockManager, the
@@ -2694,7 +2701,8 @@ class ModelRunner:
             f"extra_reserve={extra_reserve / (1 << 30):.2f}GB, "
             f"available_for_kv={available_for_kv / (1 << 30):.2f}GB, "
             f"block_bytes={block_bytes}, "
-            f"num_kvcache_blocks={num_kvcache_blocks}"
+            f"num_kvcache_blocks={num_kvcache_blocks}, "
+            f"kv_block_residue_classes={residue_classes}"
         )
         # Concurrent-capacity table: at each context-length percentage of
         # max_model_len, how many requests can simultaneously hold their

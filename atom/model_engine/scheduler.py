@@ -56,7 +56,7 @@ from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
 from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import SERVER_ABORT_REASON, RequestOutput
 from atom.model_engine.sequence import (
     Replay,
     Sequence,
@@ -1054,6 +1054,12 @@ class Scheduler:
             kv_connector=self.kv_connector,
         )
         self.stages_state_on_finish = self.block_manager.num_state_transfer_slots > 0
+        if config.kv_block_residue_classes > 1:
+            # Blocks placed by residue class hold a split index cache, whose
+            # ranks cannot run the prefill indexer: a KV change is refused
+            # rather than preempting what runs, and no prompt is prefilled here
+            # (`_local_prefill_refusal`).
+            self.can_recompute_prompts = False
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.config = config
@@ -3162,6 +3168,19 @@ class Scheduler:
             )
             if remote_ready_for_decode is None:
                 continue
+            if not remote_ready_for_decode:
+                refusal = self._local_prefill_refusal(seq)
+                if refusal is not None:
+                    # A server abort is not logged where the request is
+                    # returned (`EngineCoreMgr`), so it is logged here.
+                    logger.warning(
+                        "seq %s (%d output tokens) ended: %s",
+                        seq.id,
+                        seq.num_completion_tokens,
+                        refusal,
+                    )
+                    self._finish_rejected_waiting(seq, reason=refusal)
+                    continue
 
             offload_resume = self._is_offload_prefill_resume(seq)
             # Side-effect free: the lookup is detached only after `allocate`
@@ -3699,10 +3718,8 @@ class Scheduler:
                 continue
             blocked_by_pinned_save = False
             preempted_current = False
-            while not self.block_manager._has_page_units(
-                self.block_manager.append_blocks_needed(
-                    seq, num_new_tokens, self.draft_lookahead
-                )
+            while not self.block_manager.can_append(
+                seq, num_new_tokens, self.draft_lookahead
             ):
                 if self._preempt_one_running(seq):
                     continue
@@ -3953,6 +3970,30 @@ class Scheduler:
             seq.num_forwards += 1
 
     # -- Remote KV / offload admission helpers ------------------------------
+    def _local_prefill_refusal(self, seq: Sequence) -> str | None:
+        """Why `seq` cannot be prefilled on this engine, or None.
+
+        An engine that cannot recompute a prompt (`can_recompute_prompts`)
+        admits only a request whose KV a producer sends. One that would
+        prefill here -- preempted, its transfer failed, or never routed
+        through a producer -- is finished with this reason instead of taking
+        the engine down at its forward.
+
+        A server abort (`SERVER_ABORT_REASON`): a preempted request has already
+        streamed part of its output, and ending it as an ordinary finish would
+        hand the client a completion cut short with no error. The client is
+        answered 503 (an error frame on a stream) and can retry it whole.
+        """
+        if self.can_recompute_prompts:
+            return None
+        if (seq.kv_transfer_params or {}).get("do_remote_prefill"):
+            return None
+        return (
+            f"{SERVER_ABORT_REASON}this engine cannot recompute a prompt "
+            "(can_recompute_prompts): a preempted request or a failed KV "
+            "transfer is not prefilled here; retry it"
+        )
+
     def _resolve_waiting_remote_kv(
         self, seq: Sequence, skipped_waiting_requests: deque[Sequence]
     ) -> bool | None:
@@ -4300,7 +4341,7 @@ class Scheduler:
         )
         if keep is None:
             return True
-        return bm.lower_hit_to_receive(probe, keep)
+        return bm.lower_hit_to_receive(probe, keep, seq)
 
     def _admission_probe(
         self, seq: Sequence
@@ -7545,10 +7586,8 @@ class DecodeScheduler(Scheduler):
                 # logger.warning("decode state: waiting=%d prefill_waiting=%d prefill_done=%d running=%d free_blocks=%d",
                 #     len(self.waiting), len(self.prefill_waiting), len(self.prefill_done),
                 #     len(self.running), self.block_manager.kv.num_free)
-                while not self.block_manager._has_page_units(
-                    self.block_manager.append_blocks_needed(
-                        seq, self.mtp_k + 1, self.draft_lookahead
-                    )
+                while not self.block_manager.can_append(
+                    seq, self.mtp_k + 1, self.draft_lookahead
                 ):
                     logger.warning("Cannot allocate")
                     if self.running:

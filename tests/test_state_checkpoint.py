@@ -5261,7 +5261,7 @@ class TestAdmissionHold:
         )
         commits = []
         monkeypatch.setattr(bm, "_joint_kv_boundary", lambda *a: decision)
-        monkeypatch.setattr(bm, "_fit_joint", lambda d, probe: d)
+        monkeypatch.setattr(bm, "_fit_joint", lambda d, probe, span=None: d)
         monkeypatch.setattr(
             bm, "_commit_joint_boundary", lambda seq, d: commits.append(d)
         )
@@ -5385,7 +5385,9 @@ class TestAdmissionHold:
         bm = _paged_bm()
         commits = self._joint(bm, monkeypatch)
         monkeypatch.setattr(
-            bm, "_fit_joint", lambda d, probe: bm._no_joint("partial_chunk_no_room")
+            bm,
+            "_fit_joint",
+            lambda d, probe, span=None: bm._no_joint("partial_chunk_no_room"),
         )
         monkeypatch.setattr(bm.paged_state_checkpoints, "contains", lambda h: h == 2)
         bm.state_offload.note_stored(77)

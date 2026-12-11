@@ -89,6 +89,7 @@ def _published() -> tuple[dict[str, bytes], str]:
         offload_min_load_tokens=8192,
         state_rebuild=None,
         state_transfer_slots=0,
+        kv_block_residue_classes=1,
         kv_events_config=SimpleNamespace(enable=True),
     )
 

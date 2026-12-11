@@ -212,8 +212,16 @@ class PdAdmissionController:
             demand = probe.num_new_blocks - self._block_manager.draft_lookahead_blocks(
                 len(seq)
             )
-            reserve = self._growth_reserve(seq, num_blocks, running)
-            if self._block_manager.kv.num_free - demand < reserve:
+            growth = self._growth_spans(seq, num_blocks, running)
+            reserve = sum(count for count, _ in growth)
+            # A split index cache draws each block from its position's class
+            # (`Config.kv_block_residue_classes`): the total can hold while one
+            # class runs dry, and that class's next decode block preempts.
+            if self._block_manager.kv.num_free - demand < reserve or (
+                not self._block_manager.classes_hold(
+                    [(demand, (0, num_blocks)), *growth]
+                )
+            ):
                 hit.append("free_kv")
         if not hit:
             return True, plan
@@ -229,8 +237,10 @@ class PdAdmissionController:
                 self.deferred[reason] += 1
         return False, plan
 
-    def _growth_reserve(self, seq, num_blocks, running) -> int:
-        """Blocks `seq` and every admitted request need to grow by the reserve.
+    def _growth_spans(self, seq, num_blocks, running) -> list[tuple[int, tuple]]:
+        """Blocks `seq` and every admitted request need to grow by the reserve,
+        as `(count, table positions)` per request; their counts sum to the
+        reserve.
 
         An admitted request is pending or running, counted once: a ready one
         can already be RUNNING. A cancelled receive drains without decoding. A
@@ -243,10 +253,14 @@ class PdAdmissionController:
                 growing.setdefault(entry.sequence.id, entry.sequence)
         # `seq` will hold just its prompt's `num_blocks`; `check` left its
         # draft lookahead to this reserve.
-        reserve = self._growth_blocks(seq, num_blocks)
-        for admitted in growing.values():
-            reserve += self._growth_blocks(admitted, len(admitted.block_table))
-        return reserve
+        spans = []
+        for request, held in (
+            (seq, num_blocks),
+            *((s, len(s.block_table)) for s in growing.values()),
+        ):
+            count = self._growth_blocks(request, held)
+            spans.append((count, (held, held + count)))
+        return spans
 
     def _growth_blocks(self, seq, held: int) -> int:
         # Past the blocks `seq` holds, which can lead its length by a draft

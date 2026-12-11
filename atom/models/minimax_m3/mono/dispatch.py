@@ -78,6 +78,12 @@ def _config_refusal(atom_config) -> str | None:
             _dspark_mode_supported(atom_config),
             "DSpark confidence schedule / ragged",
         ),
+        # mono writes and scores the index cache by KV slot and page; a cache
+        # ATOM_M3_INDEX_CACHE_SPLIT splits across the ranks is addressed otherwise
+        (
+            atom_config.kv_block_residue_classes == 1,
+            "index cache split across TP ranks (ATOM_M3_INDEX_CACHE_SPLIT)",
+        ),
     ]
     return first_refusal(checks)
 

@@ -126,6 +126,7 @@ def standalone(max_bytes, *, reserve_tokens=None, free_blocks=0):
         num_pool_blocks=lambda tokens: tokens,
         draft_lookahead_blocks=lambda tokens: 0,
         kv=SimpleNamespace(lookup=lambda h: -1, num_free=free_blocks),
+        classes_hold=lambda demands: True,  # one class
     )
     return PdAdmissionController(
         max_bytes, 1024, connector, block_manager, reserve_tokens=reserve_tokens
@@ -322,7 +323,12 @@ def test_decode_reserve_counts_each_growing_request_once():
     candidate = SizedSeq(id=4, block_table=[4])
     # READY is pending and already RUNNING: counted once. CANCELLED drains
     # without decoding. NEARLY_DONE may emit one more token.
-    reserve = policy._growth_reserve(candidate, len(candidate), [ready, nearly_done])
+    reserve = sum(
+        c
+        for c, _ in policy._growth_spans(
+            candidate, len(candidate), [ready, nearly_done]
+        )
+    )
     assert reserve == 4 + 1 + 4
 
 
@@ -336,7 +342,10 @@ def test_decode_reserve_starts_from_the_blocks_a_request_holds():
     spent = SizedSeq(id=3, block_table=[9, 10, 11], num_tokens=1, max_tokens=1)
     candidate = SizedSeq(id=4, block_table=[12])
     running = [ahead, lagging, spent]
-    assert policy._growth_reserve(candidate, len(candidate), running) == 2 + 5 + 0 + 4
+    assert (
+        sum(c for c, _ in policy._growth_spans(candidate, len(candidate), running))
+        == 2 + 5 + 0 + 4
+    )
 
 
 @pytest.mark.parametrize(
