@@ -3261,29 +3261,32 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 row_cu, get_pcp_rank(), get_pcp_world_size(), len(row_ends)
             )
         committed = "cu_seqlens_k" if has_cached else "cu_seqlens_q"
+        key_cu = var[prefix + committed].np[: bs + 1]
         name = f"{prefix}index_logits_offsets"
         passes = concat_passes(
             row_cu,
-            var[prefix + committed].np[: bs + 1],
+            key_cu,
             row_ends,
             var[name].np,
             self.index_prefill_key_workspace.capacity,
             self.index_logits_workspace.capacity,
             self.dcp_rank,
             self.dcp_world_size,
-            dense=self._dense_prefill_scored(pcp_split),
-            dense_min_keys=envs.ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS,
+            dense=self._dense_prefill_scored(pcp_split, key_cu),
         )
         group.set_counts({name: len(row_ends)})
         return passes
 
-    def _dense_prefill_scored(self, pcp_split: bool) -> bool:
+    def _dense_prefill_scored(self, pcp_split: bool, key_cu) -> bool:
         """Whether this FP8 prefill's passes are planned for dense HIP scoring
         (`ATOM_DSA_PREFILL_DENSE_HIP`): only with every row on this rank (no
-        DCP, no PCP split) and an indexer shape the HIP kernel serves; then
-        each pass whose widest request has `ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS`
-        keys (`concat_passes`). The score side still falls back (stable top-k)."""
+        DCP, no PCP split), a request of `ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS`
+        keys (a step of short requests keeps its few packed bands rather than a
+        launch pair per request) and an indexer shape the HIP kernel serves.
+        The score side still falls back per step (stable top-k)."""
         if not envs.ATOM_DSA_PREFILL_DENSE_HIP or pcp_split or self.dcp_world_size != 1:
+            return False
+        if np.diff(key_cu).max(initial=0) < envs.ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS:
             return False
         from atom.model_ops.indexer import score
 

@@ -127,26 +127,6 @@ def test_dense_passes_list_each_requests_rows_and_pass_local_keys(key_capacity):
             assert ends[a:b].max() <= c1 - c0  # a row sees only its request's keys
 
 
-@pytest.mark.parametrize(
-    "min_keys,dense_passes", [(0, 3), (281, 2), (291, 1), (300, 1), (301, 0)]
-)
-def test_dense_passes_need_a_request_of_min_keys(min_keys, dense_passes):
-    """A pass is listed dense only when its widest request has `min_keys` keys:
-    a pass of short requests keeps its packed bands, not a launch per request."""
-    rows, keys = [5, 0, 9, 3, 12], [300, 120, 260, 30, 290]
-    row_cu = np.array([0, *itertools.accumulate(rows)])
-    key_cu = np.array([0, *itertools.accumulate(keys)])
-    ends = np.concatenate([np.arange(k - r, k) + 1 for r, k in zip(rows, keys)])
-    args = (row_cu, key_cu, ends, np.zeros(29, np.int32), 300, 1024)
-    every = concat_passes(*args, dense=True)  # passes: [300], [120], [260, 30], [290]
-    gated = concat_passes(*args, dense=True, dense_min_keys=min_keys)
-    assert [p[:12] for p in gated] == [p[:12] for p in every]
-    for p, q in zip(gated, every):
-        wide = q.requests and max(c1 - c0 for *_, c0, c1 in q.requests) >= min_keys
-        assert p.requests == (q.requests if wide else ())
-    assert sum(bool(p.requests) for p in gated) == dense_passes
-
-
 def test_dense_passes_refuse_a_split_over_ranks():
     cu = np.array([0, 2])
     with pytest.raises(ValueError, match="dense indexer passes"):

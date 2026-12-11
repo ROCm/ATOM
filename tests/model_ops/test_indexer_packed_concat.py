@@ -153,9 +153,9 @@ def test_builder_passes_match_dense(monkeypatch, world, local, mode, stable):
     [
         (0, 0, 800),
         (0, 1 << 30, 800),
-        (600, 600, 800),  # the 513-key pass packed, the 769-key one dense
-        (600, 600, 1300),  # one dense pass: Triton for 513 keys, HIP for 769
-        (1 << 30, 1 << 30, 800),  # no pass wide enough: all packed
+        (600, 600, 800),  # dense step: Triton for the 513-key pass, HIP for 769
+        (600, 600, 1300),  # the same in one pass
+        (1 << 30, 1 << 30, 800),  # no request wide enough: the step stays packed
     ],
 )
 @pytest.mark.parametrize("topk", [64, 512])
@@ -163,11 +163,11 @@ def test_dense_hip_passes_match_dense(
     monkeypatch, local, prefix, min_keys, sampled_keys, key_capacity, topk
 ):
     """ATOM_DSA_PREFILL_DENSE_HIP: the same two requests as above, in one or two
-    passes. A pass whose widest request reaches the key threshold scores each
+    passes. A step whose widest request reaches the key threshold scores each
     request's rows densely -- HIP or Triton logits, sampled or per-row top-k,
-    picked per request by the key thresholds -- and a narrower pass packed; both
-    select what dense scoring of every key selects, in request-local ids or the
-    gathered run's."""
+    picked per request by the key thresholds -- and a narrower step packed;
+    both select what dense scoring of every key selects, in request-local ids
+    or the gathered run's."""
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS", str(min_keys))
     monkeypatch.setenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", str(sampled_keys))
@@ -192,27 +192,26 @@ def test_dense_hip_passes_match_dense(
         hf_config=SimpleNamespace(index_head_dim=DIM)
     )
     rows = _rows(builder, var, table, starts, False, prefix)
+    step_dense = 769 >= min_keys  # the step's widest request
     if key_capacity < 1282:  # a pass a request
-        planned = [((0, 4, 0, 513),), ((4, 7, 0, 769),)]
+        planned = [((0, 4, 0, 513),), ((4, 7, 0, 769),)] if step_dense else [(), ()]
     else:
-        planned = [((0, 4, 0, 513), (4, 7, 513, 1282))]
-    wide = [max(c1 - c0 for *_, c0, c1 in reqs) >= min_keys for reqs in planned]
-    planned = [reqs if w else () for reqs, w in zip(planned, wide)]
+        planned = [((0, 4, 0, 513), (4, 7, 513, 1282))] if step_dense else [()]
     assert [p.requests for p in rows.passes] == planned
     actual = torch.full((count, topk), -99, dtype=torch.int32, device="cuda")
-    packed = []
-    real = score._score_concat_pass
+    calls = []
+    real = score._score_concat_passes
 
     def record(*a):
-        packed.append(a[4])
+        calls.append(a)
         real(*a)
 
-    monkeypatch.setattr(score, "_score_concat_pass", record)
+    monkeypatch.setattr(score, "_score_concat_passes", record)
     score.score_topk(
         q, w, IndexCache(cache, None, BLOCK), rows,
         topk=topk, stable=False, out=actual, request_local=local,
     )  # fmt: skip
-    assert packed == [p for p in rows.passes if not p.requests]
+    assert bool(calls) != step_dense  # the packed path ran only on a packed step
     assert torch.isnan(storage[:17]).all() and torch.isnan(storage[-17:]).all()
     base = starts[:, None] if local else 0
 
@@ -223,6 +222,7 @@ def test_dense_hip_passes_match_dense(
     assert torch.equal((actual >= 0).sum(1), vis.clamp_max(topk).long())
     torch.testing.assert_close(picked(actual), picked(expected), rtol=1e-5, atol=1e-6)
     # Stable top-k keeps the packed path (the dense one is not stable).
+    monkeypatch.setattr(score, "_score_concat_passes", real)
     stable = torch.full((count, topk), -99, dtype=torch.int32, device="cuda")
     score.score_topk(
         q, w, IndexCache(cache, None, BLOCK), rows,

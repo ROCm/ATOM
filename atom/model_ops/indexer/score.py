@@ -290,51 +290,48 @@ def _score_paged(
 def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
     """Packed FP8 prefill rows a pass at a time: keys gathered, this rank's rows
     scored band by band, selections all-gathered. Ids are request-local."""
-    for p in rows.passes:
-        _score_concat_pass(query, weights, cache, rows, p, topk, stable, out)
-
-
-def _score_concat_pass(query, weights, cache, rows, p, topk, stable, out):
-    """Pass `p` of `_score_concat_passes`."""
     keys, scores = rows.concat, rows.workspace.packed_logits()
-    lo, hi = p.lo, p.hi
-    if not p.stride:
-        return  # no rows in the pass, alike on every DCP rank
-    k_fp8, k_scale = _gather_pass_keys(cache, keys, p)
-    # Each row's key range within the pass; PCP padding (start 0, no
-    # keys) stays empty.
-    starts = (keys.row_starts[lo:hi] - p.key_base).clamp_min_(0)
-    ends = starts + rows.row_ends[lo:hi]
-    for first, end in p.bands:
-        span, local = slice(first, end), slice(first - lo, end - lo)
-        offsets = rows.packed_offsets[span]
-        fp8_mqa_logits(
-            Q=query[span],
-            KV=k_fp8,
-            kv_scales=k_scale,
-            weights=weights[span],
-            cu_starts=starts[local],
-            cu_ends=ends[local],
-            clean_logits=False,
-            out=scores,
-            out_offsets=offsets,
-        )
-        # V4.1's packed consumer: a row's ids local to its offset.
-        top_k_per_row_decode(
-            scores,
-            1,
-            rows.row_ends[span],
-            out[span],
-            end - first,
-            0,
-            1,
-            k=topk,
-            stable=stable,
-            row_starts=offsets,
-            plane_width=rows.width,
-        )
-    if p.world > 1:
-        _all_gather_slot(out[p.row_base :], p.stride, p.rank, p.world, get_dcp_group())
+    for p in rows.passes:
+        lo, hi = p.lo, p.hi
+        if not p.stride:
+            continue  # no rows in the pass, alike on every DCP rank
+        k_fp8, k_scale = _gather_pass_keys(cache, keys, p)
+        # Each row's key range within the pass; PCP padding (start 0, no
+        # keys) stays empty.
+        starts = (keys.row_starts[lo:hi] - p.key_base).clamp_min_(0)
+        ends = starts + rows.row_ends[lo:hi]
+        for first, end in p.bands:
+            span, local = slice(first, end), slice(first - lo, end - lo)
+            offsets = rows.packed_offsets[span]
+            fp8_mqa_logits(
+                Q=query[span],
+                KV=k_fp8,
+                kv_scales=k_scale,
+                weights=weights[span],
+                cu_starts=starts[local],
+                cu_ends=ends[local],
+                clean_logits=False,
+                out=scores,
+                out_offsets=offsets,
+            )
+            # V4.1's packed consumer: a row's ids local to its offset.
+            top_k_per_row_decode(
+                scores,
+                1,
+                rows.row_ends[span],
+                out[span],
+                end - first,
+                0,
+                1,
+                k=topk,
+                stable=stable,
+                row_starts=offsets,
+                plane_width=rows.width,
+            )
+        if p.world > 1:
+            _all_gather_slot(
+                out[p.row_base :], p.stride, p.rank, p.world, get_dcp_group()
+            )
 
 
 def dense_hip_supported(heads, head_dim) -> bool:
@@ -353,11 +350,12 @@ def _sampled_takes(rows, keys, k, device) -> bool:
 
 
 def _dense_eligible(query, weights, rows):
-    """Some pass planned dense (`ConcatPass.requests`), in the HIP kernel's
-    form."""
+    """Planned dense (`ConcatPass.requests`) and in the HIP kernel's form."""
+    passes = rows.passes
     return (
-        rows.passes
-        and any(p.requests for p in rows.passes)
+        passes
+        and all(p.requests or p.lo == p.hi for p in passes)
+        and any(p.requests for p in passes)
         and not isinstance(query, tuple)
         and query.dtype == dtypes.fp8
         and weights.dtype == torch.float32
@@ -371,9 +369,8 @@ def _score_concat_passes_dense(query, weights, cache, rows, topk, out) -> bool:
     """`ATOM_DSA_PREFILL_DENSE_HIP`: each request's rows scored into a dense
     `[rows, keys]` view of the plane -- the HIP kernel on long requests, the
     Triton/Gluon one on short ones -- then a per-row top-k over it (the sampled
-    selector on wide rows). A pass planned without requests (only short ones)
-    is scored packed. Ids are request-local, as the packed path leaves them.
-    False (nothing done) when no pass was planned dense."""
+    selector on wide rows). Ids are request-local, as the packed path leaves
+    them. False (nothing done) when the step was not planned dense."""
     if not _dense_eligible(query, weights, rows):
         return False
     min_keys = envs.ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS
@@ -388,7 +385,6 @@ def _score_concat_passes_dense(query, weights, cache, rows, topk, out) -> bool:
     )
     for p in rows.passes:
         if not p.requests:
-            _score_concat_pass(query, weights, cache, rows, p, topk, False, out)
             continue
         k_fp8, k_scale = _gather_pass_keys(cache, rows.concat, p)
         k_scale = k_scale.view(-1)
