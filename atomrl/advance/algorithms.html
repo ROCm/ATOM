@@ -304,7 +304,7 @@
 <ul class="simple">
 <li><p><strong>GAE-Lambda</strong> — <code class="docutils literal notranslate"><span class="pre">_gae_returns</span></code> constructs token-level advantages and returns using <code class="docutils literal notranslate"><span class="pre">algorithm.ppo.gae_lambda</span></code> and <code class="docutils literal notranslate"><span class="pre">discount</span></code>.</p></li>
 <li><p><strong>Value loss</strong> — <code class="docutils literal notranslate"><span class="pre">value_loss</span></code> clips value deltas similar to the policy ratio clip.</p></li>
-<li><p><strong>Entropy bonus</strong> — although not always logged separately, KL and entropy-style regularizers use <code class="docutils literal notranslate"><span class="pre">kl_penalty</span></code> / <code class="docutils literal notranslate"><span class="pre">entropy_bonus</span></code> helpers in related code paths.</p></li>
+<li><p><strong>Entropy bonus</strong> — although not always logged separately, KL and entropy-style regularizers use <code class="docutils literal notranslate"><span class="pre">reference_kl_loss</span></code> / <code class="docutils literal notranslate"><span class="pre">entropy_bonus</span></code> helpers in related code paths.</p></li>
 </ul>
 <p>PPO requires <code class="docutils literal notranslate"><span class="pre">values</span></code>, <code class="docutils literal notranslate"><span class="pre">attention_mask</span></code>, and compatible <code class="docutils literal notranslate"><span class="pre">rewards</span></code> tensors on the batch.</p>
 </section>
@@ -327,8 +327,8 @@
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">value_loss</span></code></p></td>
 <td><p>Clipped critic regression</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kl_penalty</span></code></p></td>
-<td><p>Reference KL penalty <code class="docutils literal notranslate"><span class="pre">mean(ref_logp</span> <span class="pre">-</span> <span class="pre">logp)</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">reference_kl_loss</span></code></p></td>
+<td><p>Reference KL in the loss as NeMo-RL forms it (k1, k2 or k3), reduced like the policy loss</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">entropy_bonus</span></code></p></td>
 <td><p>Sampling entropy surrogate from token log-probs</p></td>
@@ -336,6 +336,19 @@
 </tbody>
 </table>
 </div>
+</section>
+<section id="kl-to-the-reference-policy">
+<h2>KL to the reference policy<a class="headerlink" href="#kl-to-the-reference-policy" title="Link to this heading">¶</a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">algorithm.kl_penalty</span></code> names the KL estimator for two different places:</p>
+<ul class="simple">
+<li><p><strong>In the reward</strong> (<code class="docutils literal notranslate"><span class="pre">algorithm.use_kl_in_reward</span></code>): the KL is subtracted from the token rewards
+before the advantages; it takes <code class="docutils literal notranslate"><span class="pre">kl</span></code>, <code class="docutils literal notranslate"><span class="pre">abs</span></code>, <code class="docutils literal notranslate"><span class="pre">mse</span></code>, <code class="docutils literal notranslate"><span class="pre">k3</span></code>, <code class="docutils literal notranslate"><span class="pre">k3+</span></code> and the other estimators of
+<code class="docutils literal notranslate"><span class="pre">atomrl/algorithms/kl_controller.py</span></code>.</p></li>
+<li><p><strong>In the loss</strong> (<code class="docutils literal notranslate"><span class="pre">algorithm.&lt;name&gt;.kl_coeff</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>, every training backend): <code class="docutils literal notranslate"><span class="pre">kl_coeff</span></code> times
+<code class="docutils literal notranslate"><span class="pre">reference_kl_loss</span></code> is added to the policy loss, reduced as the policy loss is. It takes
+<code class="docutils literal notranslate"><span class="pre">kl</span></code> / <code class="docutils literal notranslate"><span class="pre">k1</span></code>, <code class="docutils literal notranslate"><span class="pre">mse</span></code> / <code class="docutils literal notranslate"><span class="pre">k2</span></code> and <code class="docutils literal notranslate"><span class="pre">low_var_kl</span></code> / <code class="docutils literal notranslate"><span class="pre">k3</span></code> only; any other value is refused at
+setup, before a model loads. NeMo-RL’s GRPO uses <code class="docutils literal notranslate"><span class="pre">k3</span></code>.</p></li>
+</ul>
 </section>
 <section id="choosing-an-rl-algorithm">
 <h2>Choosing an RL algorithm<a class="headerlink" href="#choosing-an-rl-algorithm" title="Link to this heading">¶</a></h2>
@@ -439,6 +452,7 @@
 <li><a class="reference internal" href="#dapo">DAPO</a></li>
 <li><a class="reference internal" href="#ppo">PPO</a></li>
 <li><a class="reference internal" href="#loss-functions-reference">Loss functions reference</a></li>
+<li><a class="reference internal" href="#kl-to-the-reference-policy">KL to the reference policy</a></li>
 <li><a class="reference internal" href="#choosing-an-rl-algorithm">Choosing an RL algorithm</a></li>
 <li><a class="reference internal" href="#sddd-speculative-decoding-draft-distillation">SDDD (Speculative Decoding Draft Distillation)</a></li>
 </ul>
