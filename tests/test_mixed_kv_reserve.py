@@ -19,8 +19,8 @@ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_profile import (
     _batch,
-    _dp_head_max_tokens,
     dp_decode_profile_shapes,
+    dp_head_max_tokens,
     mixed_profile_intermediate_shapes,
     mixed_profile_shapes,
 )
@@ -241,7 +241,7 @@ def test_cache_priming_pool_limit_is_agreed_before_forward(
 @pytest.mark.parametrize("max_seqs", [1, 4])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_budget_and_serving_prime_the_same_sequence(
-    monkeypatch, width, max_seqs, enabled
+    monkeypatch, runner_module, width, max_seqs, enabled
 ):
     from atom.model_engine import mixed_profile
 
@@ -739,27 +739,76 @@ def test_dp_decode_profile_covers_the_sharded_head_at_its_bound(
         assert n_decode * q <= bound < decode_bs * width
 
 
-def test_dp_head_bound_comes_from_the_models_heads():
-    class _Head(torch.nn.Module):
-        def __init__(self, bound):
-            super().__init__()
-            self.dp_head_max_tokens = bound
+def _lm_head(bound):
+    """A `ParallelLMHead` (the loaded stand-in) holding token bound ``bound``."""
+    from atom.model_ops.embed_head import ParallelLMHead
 
-    model = torch.nn.Sequential(torch.nn.Linear(2, 2), _Head(None), _Head(0), _Head(64))
-    assert _dp_head_max_tokens(model) == 64
-    assert _dp_head_max_tokens(torch.nn.Linear(2, 2)) == 0
+    head = ParallelLMHead.__new__(ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.dp_head_max_tokens = bound
+    return head
+
+
+def test_dp_head_bound_comes_from_the_models_heads(runner_module):
+    class _NotAHead(torch.nn.Module):
+        # Only `ParallelLMHead`s are read, whatever else carries the name.
+        dp_head_max_tokens = 4096
+
+    model = torch.nn.Sequential(
+        torch.nn.Linear(2, 2), _lm_head(None), _lm_head(0), _lm_head(64), _NotAHead()
+    )
+    assert dp_head_max_tokens(model) == 64
+    assert dp_head_max_tokens(torch.nn.Linear(2, 2)) == 0
     # Unbounded (None: argmax, `=0`, uncalibrated) needs no at-bound probe.
-    assert _dp_head_max_tokens(torch.nn.Sequential(_Head(None))) == 0
+    assert dp_head_max_tokens(torch.nn.Sequential(_lm_head(None))) == 0
     # Measured 0: the sharded head never runs, so nothing to probe either.
-    assert _dp_head_max_tokens(torch.nn.Sequential(_Head(None), _Head(0))) == 0
+    assert dp_head_max_tokens(torch.nn.Sequential(_lm_head(None), _lm_head(0))) == 0
+
+
+@pytest.mark.parametrize(
+    "drafter_k, spec_k, producer, expected",
+    [
+        # No speculation: one token per request, max_num_seqs binds.
+        (None, None, False, (64, 1)),
+        # The drafter's verify width.
+        (6, 6, False, (64, 7)),
+        # A PP stage without the drafter: the speculative config's width.
+        (None, 3, False, (64, 4)),
+        # A P/D producer never verifies: q=1 though it keeps its drafter.
+        (6, 6, True, (64, 1)),
+        (None, 3, True, (64, 1)),
+    ],
+)
+def test_max_schedulable_decode_is_the_schedulers(
+    drafter_k, spec_k, producer, expected
+):
+    """One helper gives the largest decode a rank can schedule to the DP
+    decode warmup, the mixed profile and the lm_head calibration ladder."""
+    from atom.model_engine.mixed_budget import max_schedulable_decode
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_num_seqs=64,
+            max_num_batched_tokens=4096,
+            speculative_config=(
+                None
+                if spec_k is None
+                else SimpleNamespace(num_speculative_tokens=spec_k)
+            ),
+        ),
+        tokenID_processor=SimpleNamespace(is_pd_producer=producer),
+    )
+    if drafter_k is not None:
+        runner.drafter = SimpleNamespace(mtp_k=drafter_k)
+    assert max_schedulable_decode(runner) == expected
+    # A tight token budget binds at the full width (224 // 7 = 32 requests).
+    runner.config.max_num_batched_tokens = 224
+    assert max_schedulable_decode(runner) == (min(64, 224 // expected[1]), expected[1])
 
 
 @pytest.mark.parametrize("dp_size", [1, 8])
-def test_sharded_head_bound_probe_is_profiled_not_primed(dp_size):
+def test_sharded_head_bound_probe_is_profiled_not_primed(runner_module, dp_size):
     from atom.model_engine import mixed_profile
-
-    class _Head(torch.nn.Module):
-        dp_head_max_tokens = 64
 
     runner = SimpleNamespace(
         config=SimpleNamespace(
@@ -771,7 +820,7 @@ def test_sharded_head_bound_probe_is_profiled_not_primed(dp_size):
         ),
         warmup_max_tokens=lambda: 16384,
         drafter=SimpleNamespace(mtp_k=6),
-        model=torch.nn.Sequential(_Head()),
+        model=torch.nn.Sequential(_lm_head(64)),
     )
     prime = mixed_profile._prime_shapes(runner)
     profile = mixed_profile._profile_shapes(runner)

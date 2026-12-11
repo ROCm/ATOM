@@ -38,6 +38,7 @@ def test_warmup_batch_is_a_prefill(
     runner.label = "test"
     runner.tokenID_processor = SimpleNamespace(clean=lambda: None)
     runner.warmup_max_tokens = lambda: warmup_tokens
+    runner.model = torch.nn.Module()
     seen = []
     runner.forward = seen.append
     monkeypatch.setattr(
@@ -96,6 +97,7 @@ def test_dp_decode_warmup_independent_of_mixed(
         ),
     )
     runner.block_size, runner.label = 16, "test"
+    runner.model = torch.nn.Module()
     seen, events = [], []
     runner.tokenID_processor = SimpleNamespace(
         clean=lambda: events.append("clean"), is_pd_producer=producer
@@ -131,6 +133,75 @@ def test_dp_decode_warmup_independent_of_mixed(
             )
         else:
             assert batch.scheduled_spec_decode_tokens is None
+
+
+@pytest.mark.parametrize(
+    "bound, mtp_k, expected",
+    [
+        # Uncalibrated / unbounded: the maximum decode already runs sharded.
+        (None, 0, [(64, 1)]),
+        # Measured 0: the sharded head never runs; nothing more to warm.
+        (0, 0, [(64, 1)]),
+        # allgather-like bound 16: the maximum (64 tokens) runs replicated, so
+        # the largest sharded decode, 16 x 1, is warmed as well.
+        (16, 0, [(64, 1), (16, 1)]),
+        # MTP3 (width 4): 64 x 4 replicated, 4 x 4 = 16 tokens sharded.
+        (16, 3, [(64, 4), (4, 4)]),
+        # The maximum is within the bound: it is the sharded head's peak.
+        (256, 3, [(64, 4)]),
+    ],
+)
+def test_default_warmup_runs_the_sharded_head_at_its_bound(
+    runner_module, load, monkeypatch, bound, mtp_k, expected
+):
+    """Mixed off, KV is sized from `warmup_model`'s peak alone. When the
+    largest decode is above the DP-sharded head's token bound it takes the
+    replicated head, so warmup also runs the largest decode the sharded head
+    still takes: its exchange buffers then count before KV sizing."""
+    eh = load("atom.model_ops.embed_head")
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.dp_head_max_tokens = bound
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        max_model_len=128,
+        max_num_seqs=64,
+        max_num_batched_tokens=4096,
+        enable_dp_attention=True,
+        enable_mixed_prefill_decode=False,
+        prefill_context_parallel_size=1,
+        speculative_config=(
+            SimpleNamespace(use_dspark=lambda: False, num_speculative_tokens=mtp_k)
+            if mtp_k
+            else None
+        ),
+    )
+    if mtp_k:
+        runner.drafter = SimpleNamespace(mtp_k=mtp_k, is_block_drafter=False)
+    runner.block_size, runner.label = 16, "test"
+    runner.model = torch.nn.Sequential(torch.nn.Linear(2, 2), head)
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
+    seen = []
+    runner.forward = seen.append
+    monkeypatch.setattr(
+        runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=8)
+    )
+    monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        runner_module.torch.cuda, "reset_peak_memory_stats", lambda: None
+    )
+    runner.warmup_model()
+    prefill, *decodes = seen
+    assert prefill.has_prefill
+    assert [
+        (b.total_seqs_num_decode, b.total_tokens_num // b.total_seqs_num_decode)
+        for b in decodes
+    ] == expected
+    for b in decodes:
+        assert not b.has_prefill and b.is_dummy_run
+    # The extra decode is the sharded head's: within its token bound.
+    for b in decodes[1:]:
+        assert b.total_tokens_num <= bound < decodes[0].total_tokens_num
 
 
 def test_every_stage_warms_up_on_the_rows_the_last_stage_does(

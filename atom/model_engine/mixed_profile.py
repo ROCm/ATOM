@@ -15,7 +15,7 @@ from atom.model_engine.block_manager import draft_kv_lookahead
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_budget import (
     decode_seats,
-    max_schedulable_decode_bs,
+    max_schedulable_decode,
     prefill_floor,
 )
 from atom.model_engine.scheduler import ScheduledBatch
@@ -79,12 +79,17 @@ def dp_decode_profile_shapes(decode_bs: int, width: int, head_max_tokens: int):
     return shapes
 
 
-def _dp_head_max_tokens(model) -> int:
-    """The largest DP-sharded head token bound in ``model`` (0: none). An
-    unbounded head (None) needs no at-bound probe: the maximum decode already
-    takes it. The warmup calibration has set the bound by now (it runs before
-    the memory profile, `ModelRunner._maybe_warmup`)."""
-    bounds = (getattr(m, "dp_head_max_tokens", None) for m in model.modules())
+def dp_head_max_tokens(model) -> int:
+    """The largest DP-sharded head token bound of ``model``'s `ParallelLMHead`s
+    (0: none). An unbounded head (None) needs no at-bound probe: the maximum
+    decode already takes it. The warmup calibration has set the bound by now
+    (`ModelRunner._maybe_warmup` runs it before `warmup_model` and the memory
+    profile)."""
+    from atom.model_ops.embed_head import ParallelLMHead
+
+    bounds = (
+        m.dp_head_max_tokens for m in model.modules() if isinstance(m, ParallelLMHead)
+    )
     return max((b for b in bounds if b is not None), default=0)
 
 
@@ -201,15 +206,13 @@ def _prime_shapes(runner):
         # Cover DP-unified pure decode at its maximum schedulable row count,
         # charging each request its complete scheduled draft span. This also
         # profiles the DP-sharded head when its own eligibility checks pass.
-        decode_bs = max_schedulable_decode_bs(
-            runner.config.max_num_seqs, runner.config.max_num_batched_tokens, width
-        )
+        decode_bs, decode_width = max_schedulable_decode(runner)
         if decode_bs:
-            shapes.append((0, decode_bs, width))
+            shapes.append((0, decode_bs, decode_width))
     return shapes
 
 
-def _dp_head_bound_shapes(runner, width):
+def _dp_head_bound_shapes(runner):
     """DP-unified decode probes including the sharded head at its token bound.
 
     Memory profiling only: when the maximum decode is above the DP-sharded
@@ -218,10 +221,8 @@ def _dp_head_bound_shapes(runner, width):
     measured before KV sizing. Serving-cache priming does not replay it."""
     if runner.config.parallel_config.data_parallel_size <= 1:
         return []
-    decode_bs = max_schedulable_decode_bs(
-        runner.config.max_num_seqs, runner.config.max_num_batched_tokens, width
-    )
-    return dp_decode_profile_shapes(decode_bs, width, _dp_head_max_tokens(runner.model))
+    decode_bs, width = max_schedulable_decode(runner)
+    return dp_decode_profile_shapes(decode_bs, width, dp_head_max_tokens(runner.model))
 
 
 def _profile_shapes(runner):
@@ -242,7 +243,7 @@ def _profile_shapes(runner):
                 *_prime_shapes(runner),
                 *intermediate,
                 *decode,
-                *_dp_head_bound_shapes(runner, width),
+                *_dp_head_bound_shapes(runner),
             ]
         )
     )

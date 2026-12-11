@@ -65,8 +65,13 @@ from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
-from atom.model_engine.mixed_budget import max_schedulable_decode_bs
+from atom.model_engine.mixed_budget import (
+    max_schedulable_decode,
+    max_schedulable_decode_bs,
+)
 from atom.model_engine.mixed_profile import (
+    dp_decode_profile_shapes,
+    dp_head_max_tokens,
     profile_mixed_memory,
     warmup_mixed_cache,
 )
@@ -1366,23 +1371,17 @@ class ModelRunner:
         profile (`profile_mixed_memory`) and graph capture all take the head
         path the bound picks. Every DP rank runs it, in the same module order,
         with the same ladder (the config's largest decode per rank)."""
-        heads = list(
-            {
-                id(m): m
-                for m in self.model.modules()
-                if getattr(m, "dp_head_calibrate", False)
-            }.values()
-        )
+        from atom.model_ops.embed_head import ParallelLMHead, dp_lm_head_ladder
+
+        heads = [
+            m
+            for m in self.model.modules()
+            if isinstance(m, ParallelLMHead) and m.dp_head_calibrate
+        ]
         if not heads:
             return
-        from atom.model_ops.embed_head import dp_lm_head_ladder
-
-        drafter = getattr(self, "drafter", None)
-        width = 1 + (drafter.mtp_k if drafter is not None else 0)
-        max_decode = width * max_schedulable_decode_bs(
-            self.config.max_num_seqs, self.config.max_num_batched_tokens, width
-        )
-        ladder = dp_lm_head_ladder(max_decode)
+        decode_bs, width = max_schedulable_decode(self)
+        ladder = dp_lm_head_ladder(decode_bs * width)
         for head in heads:
             start = time.perf_counter()
             bound, table = head.calibrate_dp_head(ladder)
@@ -1848,15 +1847,15 @@ class ModelRunner:
             # prefill, with ordinary DP as well as DP attention. Profile it
             # before KV sizing, including when mixed is off.
             # Dummy attention needs no KV pool; the head and sampler still run.
-            width = 1 + (
-                spec_config.num_speculative_tokens
-                if spec_config and not self.tokenID_processor.is_pd_producer
-                else 0
-            )
-            decode_bs = max_schedulable_decode_bs(
-                self.config.max_num_seqs, self.config.max_num_batched_tokens, width
-            )
-            if decode_bs:
+            # When the largest decode is above the DP-sharded head's token
+            # bound it takes the replicated head, so the largest decode the
+            # sharded head still runs is warmed too: its exchange buffers then
+            # count in the peak KV sizing reads. The bound is set by now
+            # (`_calibrate_dp_lm_heads` runs first, `_maybe_warmup`).
+            max_bs, width = max_schedulable_decode(self)
+            for _, decode_bs, _ in dp_decode_profile_shapes(
+                max_bs, width, dp_head_max_tokens(self.model)
+            ):
                 decode_seqs = {}
                 for _ in range(decode_bs):
                     seq = Sequence([0] * (width + 1), block_size=self.block_size)
