@@ -15,7 +15,7 @@ use tonic::{Request, Response as RpcResponse};
 use super::*;
 use crate::atom_engine::grpc::atom_engine_server::{AtomEngine, AtomEngineServer};
 use crate::atom_engine::grpc::{
-    prepare_structured_output_response::Response as Prepared, AbortRequest, AbortResponse,
+    prepare_structured_output_response::Response as Derived, AbortRequest, AbortResponse,
     GenerateError, GenerateRequest, GetModelInfoRequest, GetModelInfoResponse,
     GetServerInfoRequest, GetServerInfoResponse, HealthCheckRequest, HealthCheckResponse,
     PrepareStructuredOutputRequest, PrepareStructuredOutputResponse,
@@ -40,8 +40,9 @@ struct Call {
 }
 
 /// Hands each Session call to the test, answers GetServerInfo with its
-/// `kv_transfer_info` and `server_info`, PrepareStructuredOutput with `derived()` and
-/// Generate with one Complete per sibling; serves no other RPC.
+/// `kv_transfer_info` and `server_info`, PrepareStructuredOutput with `derived()`, or as
+/// `refusal` and `hold` say, and Generate with one Complete per sibling; serves no other
+/// RPC.
 struct FakeAtom {
     calls: mpsc::UnboundedSender<Call>,
     kv_transfer_info: String,
@@ -142,11 +143,11 @@ impl AtomEngine for FakeAtom {
             hold.notified().await;
         }
         let response = match self.refusal.lock().clone() {
-            Some(message) => Prepared::Error(GenerateError {
+            Some(message) => Derived::Error(GenerateError {
                 message,
                 http_status: 400,
             }),
-            None => Prepared::Sampling(derived()),
+            None => Derived::Sampling(derived()),
         };
         Ok(RpcResponse::new(PrepareStructuredOutputResponse {
             response: Some(response),

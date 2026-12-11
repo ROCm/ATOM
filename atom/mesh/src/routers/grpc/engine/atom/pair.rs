@@ -289,7 +289,8 @@ impl AtomPairs {
 }
 
 /// `work` beside a prefill that answered early and still runs (`end`): P failing first
-/// ends it with P's error, and leaving then drops `end`, which hangs up on P.
+/// ends it with P's error. `run()`, returning that error, drops the `PrefillEnd`, which
+/// hangs up on P.
 async fn while_prefilling<T>(
     end: Option<&mut PrefillEnd>,
     work: impl Future<Output = Result<T, EngineError>>,
