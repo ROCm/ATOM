@@ -308,6 +308,18 @@ claim itself (`_connector_send_finished`) rather than trusting each backend to
 re-derive "this will never send". Nothing else could: `send_finished` is driven
 by a completion report that is not coming.
 
+A send that will never complete is reported too. A Mooncake producer rank
+reports a legacy (non-chunked) TP-TP transfer in `finished_sending` once every
+consumer was served, and also once none will be: after a write of it failed
+(decode aborts that request), or when no consumer asked for it within
+`unpulled_source_timeout_s` (300 s by default, in the producer's
+`kv_transfer_config`; 0 waits for ever). Never while a write request for it is
+queued or running, and a write request that still comes afterwards is refused
+before it reads a page (`MooncakeConnector._retire_unpulled_sources`). Without
+it a request whose decode leg was cancelled before decode asked kept its pages
+and state slot for good. The chunked path ends the same way through
+`pd_source_safe` (`ChunkedPrefill.source_safe`).
+
 > **Scope:** completion reports name a *request*, not a connector, so two send
 > sub-connectors would be indistinguishable in `finished_sending` and the first
 > report would retire both claims. `_build_subconnectors` therefore refuses more
@@ -332,7 +344,8 @@ computed in 64-token steps saves `[0,64)` and `[64,128)` during prefill, then
 
 `_reconcile_stalled_deferred_saves` abandons a save whose report never arrives,
 then re-asks `should_defer_free`: if the send still claims the source, the
-blocks stay put and `finished_sending` remains their only releaser. The abandon
+blocks stay put and `finished_sending` remains their only releaser (a Mooncake
+producer sends it for a source no consumer will read as well, see above). The abandon
 happens once (`seq._save_abandoned`); the release attempt repeats every
 interval, so a late report still collects the blocks.
 

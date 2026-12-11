@@ -21,6 +21,27 @@ publishes its own completed KV; Decode waits for every stage, and source blocks
 remain pinned until all TP/PP readers finish. Existing topology/layout limits
 still apply. See [the implementation and CPU verification notes](../docs/pd_chunked_kv_transfer_zh.md).
 
+## A prefill whose decode never comes
+
+A finished prefill keeps its KV pages and its state slot until decode has read
+them. When the decode request is gone before it asks (its client or the router
+cancelled it), nothing reads them, and enough such requests leave a prefill rank
+no state slot to admit with. The producer therefore gives a source back when no
+consumer has asked for it for `unpulled_source_timeout_s` seconds (default
+`300`; `0` waits for ever), and at once when a write of it failed. Set it in the
+producer's Mooncake `--kv-transfer-config`:
+
+```json
+"unpulled_source_timeout_s": 60
+```
+
+A decode that asks after that is refused and fails its request, so keep it
+above the longest time a request may wait on the decode side before its KV is
+pulled. `atom:requests_deferred_free` on the prefill counts the finished
+requests still waiting. This covers whole-prompt (non-chunked) transfers at
+PP=1; a chunked transfer gives its source back 60 s after it finished with no
+reader left.
+
 ## Decode admission
 
 Mooncake reserves D's destination KV blocks before P writes them, so a backlog

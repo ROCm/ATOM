@@ -1791,6 +1791,22 @@ def test_a_transfer_failing_before_any_write_skips_the_hold(monkeypatch, case):
     assert not _decode_holds(monkeypatch, conn._send_write_done)
 
 
+@pytest.mark.parametrize("case", [None, *_PRE_WRITE_FAILURES])
+def test_a_transfer_says_whether_its_write_completed(case):
+    # The write listener gives a saved prefill's source back once a write of
+    # it failed (`_legacy_write_ended`), so it has to hear of every failure.
+    conn = _make_transfer_connector(
+        {"block_ids": [3], "slot_index": 3, "swa_block_ids": [3]}, []
+    )
+    conn._send_write_done = MagicMock()
+    _slot_write(conn, 0)
+    request = _stateful_write_request()
+    if case is not None:
+        _PRE_WRITE_FAILURES[case](conn, request)
+
+    assert (conn._execute_transfer(request) is True) == (case is None)
+
+
 def test_a_transfer_failing_after_a_posted_write_keeps_the_hold(monkeypatch):
     conn = _make_transfer_connector(
         {"block_ids": [3], "slot_index": 3, "swa_block_ids": [3]}, []
