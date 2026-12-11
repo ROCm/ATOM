@@ -18,7 +18,14 @@ import torch.nn.functional as F
 
 
 def _reference_attention(
-    q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, bias=None
+    q,
+    k,
+    v,
+    dropout_p=0.0,
+    softmax_scale=None,
+    causal=False,
+    bias=None,
+    backend_type="auto",
 ):
     """(B, T, H, D) attention with an additive (B, H, Sq, Sk) bias."""
     assert dropout_p == 0.0 and not causal
@@ -160,3 +167,37 @@ def test_bias_is_built_on_the_query_device(load_hf_patch):
     for mask in (torch.ones(5, 7, dtype=torch.bool), torch.zeros(5, 7)):
         bias = hf_patch.keep_mask_to_bias(q, k, mask)
         assert bias.device == q.device and bias.shape == (2, 2, 5, 7)
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["plain", "mask_fallback"])
+@pytest.mark.parametrize(
+    "env, backend",
+    [(None, "auto"), ("triton", "aiter_triton")],
+    ids=["unset", "triton"],
+)
+def test_lumen_attn_backend_reaches_both_routes(
+    load_hf_patch, monkeypatch, fallback, env, backend
+):
+    seen = []
+
+    def attention(q, k, v, **kwargs):
+        seen.append(kwargs["backend_type"])
+        return _reference_attention(q, k, v, **kwargs)
+
+    module = load_hf_patch(attention)
+    if env is None:
+        monkeypatch.delenv("LUMEN_ATTN_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("LUMEN_ATTN_BACKEND", env)
+    (module.patch_sdpa_mask_fallback if fallback else module.patch_sdpa)()
+    try:
+        q, k, v = _qkv()
+        F.scaled_dot_product_attention(q, k, v)
+        # a per-sample keep-mask takes one launch per batch on the fallback route
+        mask = torch.rand(2, 1, 5, 7, generator=torch.Generator().manual_seed(0)) > 0.3
+        mask[..., 0] = True
+        F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    finally:
+        module.uninstall_sdpa_patch()
+    assert len(seen) == (3 if fallback else 2)
+    assert set(seen) == {backend}
