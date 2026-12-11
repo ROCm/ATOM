@@ -334,6 +334,10 @@ class ParallelLMHead(VocabParallelEmbedding):
     # may take its argmax ids instead (``verify_head``); a head whose logits
     # are not (more than this projection) says False
     logits_are_head = True
+    # its forward reaches `ParallelLMHead.forward`'s DP-sharded dispatch
+    # (`_can_use_dp_sharded_head`); a head whose own forward never does says
+    # False, so it gets no token bound and warmup does not calibrate it
+    dp_sharded_dispatch = True
 
     def __init__(
         self,
@@ -360,12 +364,16 @@ class ParallelLMHead(VocabParallelEmbedding):
         )
         self.dp_head_mode = envs.ATOM_DP_LM_HEAD_MODE
         # Tokens per rank up to which a unified decode runs the sharded head;
-        # None is unbounded (argmax, a head that does not shard, `=0`, or not
-        # calibrated yet), 0 never shards. Unset env: `calibrate_dp_head`
+        # None is unbounded (argmax, a head that does not shard or bypasses the
+        # dispatch, `=0`, or not calibrated yet), 0 never shards. Unset env: `calibrate_dp_head`
         # measures it at warmup (`dp_head_calibrate`); a set value overrides.
         self.dp_head_max_tokens: int | None = None
         self.dp_head_calibrate = False
-        if self.dp_shards_vocab and self.dp_head_mode in DP_LM_HEAD_BOUNDED_MODES:
+        if (
+            self.dp_shards_vocab
+            and self.dp_sharded_dispatch
+            and self.dp_head_mode in DP_LM_HEAD_BOUNDED_MODES
+        ):
             bound = envs.ATOM_DP_LM_HEAD_MAX_TOKENS
             if bound is None:
                 self.dp_head_calibrate = True

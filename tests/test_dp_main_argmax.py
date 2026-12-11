@@ -332,6 +332,26 @@ def test_head_without_dp_shards_has_no_bound(monkeypatch):
     assert head.dp_head_max_tokens is None and not head.dp_head_calibrate
 
 
+@pytest.mark.parametrize("bound", [None, 64])
+def test_head_that_bypasses_the_dispatch_has_no_bound(monkeypatch, bound):
+    """A head whose own forward never takes the DP-sharded dispatch
+    (`dp_sharded_dispatch = False`, e.g. MuseSparkLMHead) gets no bound and is
+    not calibrated at warmup, even where the vocab would shard over DP."""
+    from atom.models.muse_spark import MuseSparkLMHead
+
+    _set_head_envs(monkeypatch, "all2all", bound)
+    monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(
+        eh, "get_dp_group", lambda: types.SimpleNamespace(world_size=DP)
+    )
+    assert MuseSparkLMHead.dp_sharded_dispatch is False
+    head = MuseSparkLMHead.__new__(MuseSparkLMHead)
+    head.tp_size, head.num_embeddings = 1, DP * VSHARD
+    head._init_dp_head()
+    assert head.dp_shards_vocab
+    assert head.dp_head_max_tokens is None and not head.dp_head_calibrate
+
+
 @pytest.mark.parametrize("running_tokens", [63, 64, 65, 96, 630])
 def test_head_threshold_verdict_is_dp_consistent(monkeypatch, running_tokens):
     """Every DP rank of one step reaches the same verdict, whatever its own row
