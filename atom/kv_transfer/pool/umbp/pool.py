@@ -282,6 +282,15 @@ class UmbpL1Pool(KVBlockPool):
         self._pass = 0
         self.fetches_indexed = 0
         self.fetches_indexed_same_pass = 0
+        # What `fetch_async` cost its caller's thread, over every ask: how many
+        # there were and how many of them copied nothing, the time asking what
+        # other pools hold and the time getting blocks to copy into, and the
+        # whole time of the asks that copied nothing.
+        self.copy_asks = 0
+        self.copy_asks_empty = 0
+        self.ask_probe_seconds = 0.0
+        self.ask_grant_seconds = 0.0
+        self.ask_empty_seconds = 0.0
         self._executor = None
         # Bumped by `clear_index`: a copy started before a clear (a weight
         # update, a cache reset) must not be indexed after it.
@@ -335,6 +344,15 @@ class UmbpL1Pool(KVBlockPool):
             "blocks_free_reusable": self.num_reusable_free,
             "blocks_indexed": self.num_indexed,
             "blocks_fetched": self.blocks_fetched,
+        }
+
+    def copy_ask_stats(self) -> dict[str, float]:
+        return {
+            "asks": self.copy_asks,
+            "asks_empty": self.copy_asks_empty,
+            "probe_seconds": self.ask_probe_seconds,
+            "grant_seconds": self.ask_grant_seconds,
+            "empty_seconds": self.ask_empty_seconds,
         }
 
     # ------------------------------- index --------------------------------- #
@@ -654,6 +672,7 @@ class UmbpL1Pool(KVBlockPool):
                 max(n, 0),
             )
         if n <= 0:
+            self._count_copy_ask(asked, probed, time.perf_counter(), copies=False)
             return False
         ids = [self.pop() for _ in range(n)]
         for block_id in ids:
@@ -676,7 +695,22 @@ class UmbpL1Pool(KVBlockPool):
             # last copies it evicts to its store first).
             (submitted - asked, submitted - probed),
         )
+        self._count_copy_ask(asked, probed, submitted, copies=True)
         return True
+
+    def _count_copy_ask(
+        self, asked: float, probed: float, done: float, *, copies: bool
+    ) -> None:
+        """One `fetch_async` ask in the counters `copy_ask_stats` reports: it
+        began at `asked`, had the other pools' answer at `probed` and returned
+        to its caller at `done`, with a copy on its way or (`copies` false)
+        with nothing to copy or no block to copy into."""
+        self.copy_asks += 1
+        self.ask_probe_seconds += probed - asked
+        self.ask_grant_seconds += done - probed
+        if not copies:
+            self.copy_asks_empty += 1
+            self.ask_empty_seconds += done - asked
 
     def fetch_pending(self, owner: Hashable) -> bool:
         self._check_fetch_state()
@@ -1560,6 +1594,9 @@ class UmbpBlockPool(KVBlockPool):
 
     def fetch_size(self, owner: Hashable) -> int:
         return self.umbp.fetch_size(owner)
+
+    def copy_ask_stats(self) -> dict[str, float]:
+        return self.umbp.copy_ask_stats()
 
     def wait_fetch(self, owner: Hashable, timeout_s: float) -> bool:
         return self.umbp.wait_fetch(owner, timeout_s)

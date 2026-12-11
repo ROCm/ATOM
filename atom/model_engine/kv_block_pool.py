@@ -221,6 +221,14 @@ class KVBlockPool(ABC):
         """How many blocks `owner`'s background copy in flight was given."""
         return 0
 
+    def copy_ask_stats(self) -> dict[str, float]:
+        """What `fetch_async` cost its caller's thread so far, cumulative:
+        `asks` and those that copied nothing (`asks_empty`), the seconds spent
+        asking what other pools hold (`probe_seconds`) and getting blocks to
+        copy into (`grant_seconds`), and the seconds of the asks that copied
+        nothing (`empty_seconds`). Empty for a pool that never copies."""
+        return {}
+
     def wait_fetch(self, owner: Hashable, timeout_s: float) -> bool:
         """Wait at most `timeout_s` for `owner`'s background copy to finish.
         True once none is in flight for it: landed or failed, either way

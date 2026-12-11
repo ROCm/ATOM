@@ -561,3 +561,78 @@ def test_budget_keeps_the_ordering_probe_from_starting_copies(
     sched._order_waiting(0.0)
 
     assert seen == [True, True, True] and bm.copies_suppressed is False
+
+
+# The pass times beside the engine-status line.
+
+
+def _ask_stats(asks, empty, probe, grant, empty_seconds):
+    return {
+        "asks": asks,
+        "asks_empty": empty,
+        "probe_seconds": probe,
+        "grant_seconds": grant,
+        "empty_seconds": empty_seconds,
+    }
+
+
+def test_pass_times_line_reports_the_window_and_starts_the_next(
+    monkeypatch, seq_factory, caplog
+):
+    sched, _, _, _ = _make(monkeypatch, seq_factory, n=2)
+    kv = sched.block_manager.kv
+    asks = _ask_stats(5, 3, 0.010, 0.040, 0.006)
+    monkeypatch.setattr(kv, "copy_ask_stats", lambda: dict(asks), raising=False)
+    sched.schedule()
+    sched.schedule()
+    times = sched._pass_times
+    assert times.passes == 2
+    assert times.total >= times.early_copy + times.copy_landing + times.order > 0
+
+    with caplog.at_level("INFO"):
+        sched._log_pass_times(busy=True)
+
+    assert "Scheduling passes since last report: 2, " in caplog.text
+    assert (
+        "pool copy asks: 5 (3 copied nothing), probe 10.0 ms, "
+        "block grant 40.0 ms (6.0 ms in the asks that copied nothing)"
+    ) in caplog.text
+    assert times.passes == 0 and times.total == 0.0
+
+    # The next line counts from this one.
+    asks.update(_ask_stats(7, 4, 0.013, 0.045, 0.008))
+    sched.schedule()
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        sched._log_pass_times(busy=True)
+    assert "Scheduling passes since last report: 1, " in caplog.text
+    assert "pool copy asks: 2 (1 copied nothing), probe 3.0 ms" in caplog.text
+
+
+def test_pass_times_line_is_silent_without_a_copying_pool_or_an_order(
+    monkeypatch, seq_factory, caplog
+):
+    sched, _, _, _ = _make(monkeypatch, seq_factory, n=1)
+    sched.schedule()
+
+    with caplog.at_level("INFO"):
+        # The local pool reports no asks, and the queue is first come.
+        sched._log_pass_times(busy=True)
+
+    assert "Scheduling passes" not in caplog.text
+    assert sched._pass_times.passes == 0
+
+
+def test_pass_times_line_is_silent_for_an_idle_window(monkeypatch, seq_factory, caplog):
+    sched, _, _, _ = _make(monkeypatch, seq_factory, n=1)
+    kv = sched.block_manager.kv
+    asks = _ask_stats(5, 3, 0.010, 0.040, 0.006)
+    monkeypatch.setattr(kv, "copy_ask_stats", lambda: dict(asks), raising=False)
+    sched._log_pass_times(busy=True)
+    sched.schedule()
+
+    with caplog.at_level("INFO"):
+        # Nothing running or waiting, and no ask since the last line.
+        sched._log_pass_times(busy=False)
+
+    assert "Scheduling passes" not in caplog.text

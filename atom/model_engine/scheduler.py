@@ -863,6 +863,30 @@ class ScheduledBatchOutput:
         return self._req_id_to_idx.get(req_id)
 
 
+class PassTimes:
+    """Wall time `Scheduler.schedule` spent on its thread over the passes of
+    one engine-status window: in all, and in the sections that grow with the
+    waiting queue or wait on the pool's server."""
+
+    __slots__ = ("admission", "copy_landing", "early_copy", "order", "passes", "total")
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.passes = 0
+        # The whole of `schedule`, the sections below included.
+        self.total = 0.0
+        # `_order_waiting`.
+        self.order = 0.0
+        # `_early_copy_shared_prefixes`: the asks it makes of the pool.
+        self.early_copy = 0.0
+        # `_land_arriving_copies`: the wait for copies in flight.
+        self.copy_landing = 0.0
+        # Phase 2, with the asks and the waits admission itself makes.
+        self.admission = 0.0
+
+
 class Scheduler:
     """Manages the lifecycle of inference requests through prefill and decode.
 
@@ -1067,6 +1091,10 @@ class Scheduler:
         )
         # Sizing decisions by outcome, reported beside the engine-status line.
         self._dynamic_chunking_counts: Counter[str] = Counter()
+        # Where the passes since the last engine-status line spent their time,
+        # reported beside it, and the pool's copy-ask counters as of that line.
+        self._pass_times = PassTimes()
+        self._copy_asks_reported: dict[str, float] = {}
         if self._calibrating and self._calibration_arms_collapsed():
             # The two sweep arms are the same aligned size, so the fit can
             # never see MIN_CALIBRATION_CHUNK_SIZES distinct chunks. Give up
@@ -1977,6 +2005,47 @@ class Scheduler:
         )
         if self._dynamic_chunking_counts:
             self._log_dynamic_chunking_counts()
+        self._log_pass_times(busy=bool(num_running_reqs or num_waiting_reqs))
+
+    def _log_pass_times(self, busy: bool) -> None:
+        """Beside the engine-status line: the wall time the scheduling passes
+        since the last one took on this thread, by section, and what the
+        pool's copy asks (`KVBlockPool.fetch_async`) cost it in that window.
+        The asks are made inside the sections (the early ones, and admission's
+        own), so their time is part of those and not beside them.
+
+        Only for a rank that orders its queue or whose pool copies from
+        others, and not for a window with no request and no ask."""
+        times = self._pass_times
+        asks = self.block_manager.kv.copy_ask_stats()
+        before = self._copy_asks_reported
+        window = {k: v - before.get(k, 0) for k, v in asks.items()}
+        self._copy_asks_reported = asks
+        passes = times.passes
+        if (
+            passes
+            and (asks or self._prefill_order == "cached_first")
+            and (busy or window.get("asks"))
+        ):
+            line = (
+                f"Scheduling passes since last report: {passes}, "
+                f"{times.total * 1e3:.1f} ms in all: "
+                f"order {times.order * 1e3:.1f} ms, "
+                f"early copy asks {times.early_copy * 1e3:.1f} ms, "
+                f"copy landing wait {times.copy_landing * 1e3:.1f} ms, "
+                f"admission {times.admission * 1e3:.1f} ms"
+            )
+            if asks:
+                line += (
+                    f" | pool copy asks: {window['asks']} "
+                    f"({window['asks_empty']} copied nothing), "
+                    f"probe {window['probe_seconds'] * 1e3:.1f} ms, "
+                    f"block grant {window['grant_seconds'] * 1e3:.1f} ms "
+                    f"({window['empty_seconds'] * 1e3:.1f} ms in the asks "
+                    f"that copied nothing)"
+                )
+            logger.info(line)
+        times.reset()
 
     def heartbeat_throughput(self, now: float) -> None:
         """Close the throughput window on time while the engine sits idle."""
@@ -2720,6 +2789,7 @@ class Scheduler:
         as long as it fires, and nothing would fail — the log would just go
         quiet, which is indistinguishable from an idle engine.
         """
+        started = time.perf_counter()
         # Prefixes other pools copied in since the last pass become hits now,
         # before any walk of this one.
         self.block_manager.kv.poll_fetches()
@@ -2734,6 +2804,9 @@ class Scheduler:
         # Here for the same reason as the tick: what this pass decided about
         # blocks reaches the pool's backend once, whichever return was taken.
         self.block_manager.kv.flush()
+        times = self._pass_times
+        times.passes += 1
+        times.total += time.perf_counter() - started
         self._record_throughput(num_prompt_tokens=_prompt_tokens_of(result))
         return result
 
@@ -2787,8 +2860,11 @@ class Scheduler:
                     limits.num_decodes, limits.reserved_decode_blocks
                 )
             )
+        times = self._pass_times
+        section_started = time.perf_counter()
         if self._prefill_order == "cached_first" and len(self.waiting) > 1:
             self._order_waiting(time.time())
+        times.order += time.perf_counter() - section_started
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
         # Start tier loads for waiting requests whose lookup answered, on this
@@ -2804,10 +2880,14 @@ class Scheduler:
             self._early_load_tier_prefixes()
         # The same for prefixes another rank's pool holds: the copy starts now,
         # not at the FIRE that would otherwise be spent starting it.
+        section_started = time.perf_counter()
         self._early_copy_shared_prefixes()
+        early_copies_asked = time.perf_counter()
+        times.early_copy += early_copies_asked - section_started
         # And lands, within a few milliseconds: before the delayer's probe, so
         # the request it is for counts as the prefill work it now is.
         self._land_arriving_copies()
+        times.copy_landing += time.perf_counter() - early_copies_asked
 
         # Whether this rank told the delayer, this tick, that all it has
         # waiting is mid-copy (`_await_arriving_copies`).
@@ -2973,6 +3053,7 @@ class Scheduler:
                 num_scheduled_tokens.append(chunk)
 
         # ---- Phase 2: new requests from waiting ----
+        section_started = time.perf_counter()
         prefix_waiters: deque[Sequence] = deque()
         prefix_bypass_left = self._prefix_bypass_limit()
         # Early-loading requests held in `prefix_waiters` (they keep their place
@@ -3468,6 +3549,7 @@ class Scheduler:
             # leaves the next sizing drawing the same arm.
             self._commit_calibration_arm()
             self._inflight_prefix_wait.pop(seq.id, None)
+        times.admission += time.perf_counter() - section_started
 
         # Admission is complete; decode spends the pages protected above.
         self.block_manager.reserved_decode_blocks = 0

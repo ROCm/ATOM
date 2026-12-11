@@ -834,6 +834,35 @@ class TestBackgroundFetch:
         assert not b.fetch_async("s", [7, 8], lambda i: toks(i))
         assert not b.fetch_pending("s") and b.num_used == 0
 
+    def test_every_ask_is_counted_with_the_time_it_took_the_caller(self, pools):
+        a, b = pools
+        assert b.copy_ask_stats() == {
+            "asks": 0,
+            "asks_empty": 0,
+            "probe_seconds": 0.0,
+            "grant_seconds": 0.0,
+            "empty_seconds": 0.0,
+        }
+        # Nothing held elsewhere: an ask all the same, and timed.
+        assert not b.fetch_async("s", [7, 8], lambda i: toks(i))
+        empty = b.copy_ask_stats()
+        assert (empty["asks"], empty["asks_empty"]) == (1, 1)
+        assert empty["probe_seconds"] > 0 and empty["grant_seconds"] >= 0
+        assert empty["empty_seconds"] == pytest.approx(
+            empty["probe_seconds"] + empty["grant_seconds"]
+        )
+        cache(a, [1, 2])
+        assert b.fetch_async("s", [1, 2], lambda i: toks(i))
+        stats = b.copy_ask_stats()
+        assert (stats["asks"], stats["asks_empty"]) == (2, 1)
+        assert stats["probe_seconds"] > empty["probe_seconds"]
+        assert stats["grant_seconds"] > empty["grant_seconds"]
+        assert stats["empty_seconds"] == empty["empty_seconds"]
+        # One in flight for the owner already: not an ask of the pool's server.
+        assert b.fetch_async("s", [1, 2], lambda i: toks(i))
+        assert b.copy_ask_stats()["asks"] == 2
+        self.wait(b, "s")
+
     def test_a_copy_of_what_landed_meanwhile_is_dropped(self, pools):
         a, b = pools
         cache(a, [1])
