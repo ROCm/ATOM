@@ -263,6 +263,8 @@ class UmbpL1Pool(KVBlockPool):
         self.blocks_fetched = 0
         self.bytes_fetched = 0
         self.fetch_seconds = 0.0
+        # `fetch_async` asks that failed (the index probe's RPC), each a miss.
+        self.probe_failures = 0
         # owner -> (future, block ids, hashes, tokens_of, start, generation,
         # issued pass, asking duration) of a copy into held blocks (`fetch_async`).
         self._fetches: dict = {}
@@ -595,7 +597,23 @@ class UmbpL1Pool(KVBlockPool):
             return False
         asked = time.perf_counter()
         keys = [_key(h) for h in hashes]
-        *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        try:
+            *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        except RuntimeError as exc:
+            # The probe reads the index and moves no data, so a failed one
+            # (an RPC deadline under load) leaves nothing in doubt: the request
+            # takes what is local, as if other pools held none of it. Raising
+            # here would end the engine from the scheduler's copy paths.
+            self.probe_failures += 1
+            logger.warning(
+                "UMBP pool %s: request %s: asking other pools failed (%s); "
+                "no copy (%d failed asks so far)",
+                self.pool_id,
+                owner,
+                exc,
+                self.probe_failures,
+            )
+            return False
         room = self.num_free - len(self._stash) - len(self._granted)
         n = min(available, room)
         if n > 0:

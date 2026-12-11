@@ -54,6 +54,7 @@ class FakeL1:
         self.fetch_keeps = None
         # Set to make every copy into held slots raise.
         self.fail_fetch_into = False
+        self.fail_probe = False
         self.pools = {}
         self.holders = {}  # (group, key) -> [(pool_id, slot)]
         self.copies = []  # (src pool, src slot, dst pool, dst slot)
@@ -190,6 +191,8 @@ class FakeL1:
     def fetch(self, pool_id, keys, dst_slots=(), probe_only=False):
         pool = self.pools[pool_id]
         if probe_only:
+            if self.fail_probe:
+                raise RuntimeError("UMBP L1 RPC failed: Deadline Exceeded")
             available = 0
             for key in keys:
                 if key not in pool["index"] and self._source(pool_id, key) is None:
@@ -859,6 +862,20 @@ class TestBackgroundFetch:
         self.wait(b, "s")
         assert b.lookup(1) == -1 and b.lookup(2) == -1
         assert b.num_used == 0 and b.blocks_fetched == 0
+
+    def test_a_failed_ask_is_a_miss_and_the_next_one_copies(self, pools):
+        a, b = pools
+        if not isinstance(b._client, FakeL1):
+            pytest.skip("the model is what fails an ask on demand")
+        cache(a, [1, 2])
+        b._client.fail_probe = True
+        assert not b.fetch_async("s", [1, 2], lambda i: toks(i))
+        assert not b.fetch_pending("s") and b.num_used == 0
+        assert b.probe_failures == 1
+        b._client.fail_probe = False
+        assert b.fetch_async("s", [1, 2], lambda i: toks(i))
+        self.wait(b, "s")
+        assert b.lookup(1) != -1 and b.lookup(2) != -1
 
     def test_a_copy_started_before_a_clear_is_not_indexed(self, pools):
         a, b = pools
