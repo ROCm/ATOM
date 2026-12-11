@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tracing::{debug, info};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
-use crate::core::model_rendering::RENDERING_LABELS;
+use crate::core::model_profile::PROFILE_LABELS;
 use crate::core::{
     steps::workflow_data::WorkerUpdateWorkflowData, BasicWorkerBuilder, HealthConfig, Worker,
 };
@@ -42,10 +42,10 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             workers_to_update.len()
         );
 
-        // A worker's rendering labels are fixed while it is registered (`ModelRendering`).
+        // A worker's profile labels are fixed while it is registered (`ModelProfile`).
         for worker in workers_to_update.iter() {
             let labels = &worker.metadata().labels;
-            let changed = RENDERING_LABELS.iter().find(|label| {
+            let changed = PROFILE_LABELS.iter().find(|label| {
                 let new_value = request.labels.as_ref().and_then(|new| new.get(**label));
                 new_value.is_some_and(|value| labels.get(**label) != Some(value))
             });

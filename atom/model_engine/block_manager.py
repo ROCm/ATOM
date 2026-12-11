@@ -23,7 +23,7 @@ from atom.distributed.kv_events import (
     KVCacheEvent,
 )
 from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
-from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.model_engine.kv_block import STATE_SLOT_CLASS, TOKEN_ITEMSIZE
 from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
@@ -320,6 +320,9 @@ class BlockManager:
         self._shared_prefix_asked: WeakKeyDictionary[Sequence, int] = (
             WeakKeyDictionary()
         )
+        # The background copies to tell the event stream of once they land:
+        # by owner, the sequence, the first block it asked for and its chain.
+        self._shared_fetches: dict[Any, tuple[Sequence, int, list[int]]] = {}
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
         # state). The backing tensor is pre-allocated by ModelRunner and
@@ -902,6 +905,36 @@ class BlockManager:
     def _hash_block_tokens(self, seq: Sequence, i: int) -> array.array:
         hbs = self.hash_block_size
         return seq.token_ids[i * hbs : (i + 1) * hbs]
+
+    def _hash_run(
+        self, seq: Sequence, start: int, end: int, parent: int, known=()
+    ) -> tuple[list[int], list[bytes]]:
+        """`(hashes, token bytes)` of hash blocks `[start, end)` of `seq`,
+        chained from `parent` (block `start - 1`'s hash, or the seed).
+
+        Hashes `known` (the seq's prompt chain) names are taken from it; the
+        rest are hashed here, a run in one pass (`chained_block_hashes`, the
+        same digests as `compute_hash` block by block). The bytes are what each
+        block keeps (`Block.token_bytes`), sliced off one copy of the run: an
+        untracked object per block where an `array` slice was a tracked one.
+        """
+        if end <= start:
+            return [], []
+        hbs = self.hash_block_size
+        tokens = seq.token_ids
+        if end - start == 1:  # a decode step's block: one slice serves both
+            block = tokens[start * hbs : end * hbs]
+            if start < len(known):
+                return [known[start]], [block.tobytes()]
+            return [self.compute_hash(block, parent)], [block.tobytes()]
+        named = min(max(len(known), start), end)
+        hashes = list(known[start:named])
+        if named < end:
+            prev = hashes[-1] if hashes else parent
+            hashes += chained_block_hashes(tokens, hbs, named, end, prev)
+        step = hbs * TOKEN_ITEMSIZE
+        raw = tokens[start * hbs : end * hbs].tobytes()
+        return hashes, [raw[o : o + step] for o in range(0, len(hashes) * step, step)]
 
     def _replay_hit(self, seq: Sequence, compressed_hit: int, hit: int) -> int:
         """`hit` widened to `compressed_hit` when replaying is cheaper.
@@ -1537,8 +1570,8 @@ class BlockManager:
             for i in range(self._n_hash_blocks(seq) - 1):
                 h = self._block_hash(seq, prompt, i, h)
                 block_id = self.kv.lookup(h)
-                if block_id == -1 or self.kv.block(block_id).token_ids != (
-                    self._hash_block_tokens(seq, i)
+                if block_id == -1 or self.kv.block(block_id).token_bytes != (
+                    self._hash_block_tokens(seq, i).tobytes()
                 ):
                     break
                 hashes.append(h)
@@ -1575,9 +1608,45 @@ class BlockManager:
         if self.kv.async_fetch:
             # Copied in the background; the scheduler holds the sequence back
             # while it is in flight (`shared_prefix_pending`).
-            self.kv.fetch_async(seq.id, chain[local:], tokens_of)
+            started = self.kv.fetch_async(seq.id, chain[local:], tokens_of)
+            if started and self._events_enabled:
+                self._shared_fetches[seq.id] = (seq, local, chain)
             return
         self.kv.fetch(chain[local:], tokens_of)
+
+    def poll_shared_fetches(self) -> None:
+        """Index what finished background copies brought in, and report those
+        blocks to the event stream. A consumer of the events otherwise never
+        learns that this rank holds them, and cannot place the blocks the rank
+        then computes after them, whose parent it has not seen stored here."""
+        for owner, indexed in self.kv.poll_fetches():
+            entry = self._shared_fetches.pop(owner, None)
+            if entry is not None and indexed:
+                self._record_fetched(*entry, indexed)
+
+    def _record_fetched(
+        self, seq: Sequence, first: int, chain: list[int], indexed
+    ) -> None:
+        """One BlockStored for each run of blocks a copy from other pools
+        indexed in a row, as `hash_blocks` reports a forward's: `indexed` are
+        their positions past block `first` of `seq`'s `chain`, in order."""
+        hbs = self.hash_block_size
+        run: list[int] = []
+        for i in (*indexed, None):
+            if run and (i is None or i != run[-1] + 1):
+                start = first + run[0]
+                self.record_remote_store(
+                    block_hashes=[chain[first + j] for j in run],
+                    token_ids=list(
+                        seq.token_ids[start * hbs : (start + len(run)) * hbs]
+                    ),
+                    parent_block_hash=chain[start - 1] if start else None,
+                    token_offset=start * hbs,
+                    cache_seed=seq.cache_seed,
+                )
+                run = []
+            if i is not None:
+                run.append(i)
 
     def shared_prefix_pending(self, seq: Sequence) -> bool:
         """Whether `seq` should wait for its prefix to arrive from other pools.
@@ -1650,11 +1719,14 @@ class BlockManager:
             ids += new_ids[:miss]
             break
         last = len(ids) - 1
-        if last >= 0 and self.kv.block(ids[last]).token_ids != (
-            self._hash_block_tokens(seq, last)
+        if last >= 0 and self.kv.block(ids[last]).token_bytes != (
+            self._hash_block_tokens(seq, last).tobytes()
         ):
             for i, block_id in enumerate(ids):
-                if self.kv.block(block_id).token_ids != self._hash_block_tokens(seq, i):
+                if (
+                    self.kv.block(block_id).token_bytes
+                    != self._hash_block_tokens(seq, i).tobytes()
+                ):
                     del hashes[i:], ids[i:]
                     break
         return hashes, ids
@@ -1952,8 +2024,8 @@ class BlockManager:
         for i in range(hbm_blocks):
             h = self._block_hash(seq, prompt, i, h)
             block_id = self.kv.lookup(h)
-            if block_id < 0 or self.kv.block(block_id).token_ids != (
-                self._hash_block_tokens(seq, i)
+            if block_id < 0 or self.kv.block(block_id).token_bytes != (
+                self._hash_block_tokens(seq, i).tobytes()
             ):
                 logger.debug(
                     "[JOINT-RETREAT] seq %s: HBM hit block %d of %d is gone",
@@ -2754,12 +2826,19 @@ class BlockManager:
         known = known[1] if known and known[0] == seq.cache_seed else ()
         if 0 < start <= len(known) and known[start - 1] != h:
             known = ()
-        for i in range(start, end):
-            token_ids = self._hash_block_tokens(seq, i)
-            h = known[i] if i < len(known) else self.compute_hash(token_ids, h)
-            self.kv.publish(seq.block_table[i], h, token_ids)
-            if record:
-                store_run_hashes.append(h)
+        if end - start == 1 and start >= len(known):
+            # A decode step's block, inline: one slice hashed and kept.
+            block = seq.token_ids[start * hbs : end * hbs]
+            h = self.compute_hash(block, h)
+            self.kv.publish(seq.block_table[start], h, block.tobytes())
+            store_run_hashes.append(h)
+        elif end > start:
+            hashes, tokens = self._hash_run(seq, start, end, h, known)
+            table, publish = seq.block_table, self.kv.publish
+            for i, run_hash, token_bytes in zip(range(start, end), hashes, tokens):
+                publish(table[i], run_hash, token_bytes)
+            h = hashes[-1]
+            store_run_hashes = hashes
         if record and store_run_hashes:
             self._event_log.append(
                 _make_block_stored(
@@ -3763,7 +3842,7 @@ class BlockManager:
 
             if canonical_id != -1:
                 canonical = self.kv.block(canonical_id)
-                if canonical.token_ids != token_ids:
+                if canonical.token_bytes != token_ids.tobytes():
                     logger.warning(
                         "Hash collision while publishing offload prefix: "
                         "seq=%s block=%d canonical=%d",
@@ -3792,9 +3871,9 @@ class BlockManager:
                     else:
                         run = _make_block_stored(
                             [block_hash],
-                            # A copy: the block keeps `token_ids` itself, and
-                            # the run grows its array in place.
-                            token_ids[:],
+                            # The run grows this fresh slice in place: the
+                            # block keeps its own bytes (`Block.token_bytes`).
+                            token_ids,
                             parent_hash if parent_hash != -1 else None,
                             hbs,
                             token_offset=i * hbs,
@@ -3836,22 +3915,21 @@ class BlockManager:
         if h is None:
             return 0
 
-        for i in range(start, num_full):
-            token_ids = self._hash_block_tokens(seq, i)
-            h = self.compute_hash(token_ids, h)
+        hashes, tokens = self._hash_run(seq, start, num_full, h)
+        for i, h, token_bytes in zip(range(start, num_full), hashes, tokens):
             block_id = seq.block_table[i]
             block = self.kv.block(block_id)
             indexed_block_id = self.kv.lookup(h)
             if indexed_block_id == -1:
-                self.kv.publish(block_id, h, token_ids)
+                self.kv.publish(block_id, h, token_bytes)
             else:
                 indexed_block = self.kv.block(indexed_block_id)
-                if indexed_block.token_ids != token_ids:
+                if indexed_block.token_bytes != token_bytes:
                     raise RuntimeError(
                         "Hash collision while registering received prefix: "
                         f"seq={seq.id} block={block_id} indexed={indexed_block_id}"
                     )
-                block.update(h, token_ids)
+                block.update(h, token_bytes)
 
         seq.num_hashed_tokens = max(seq.num_hashed_tokens, num_full * hbs)
         # The decode consumer has no local prefill postprocess to publish these
@@ -3943,7 +4021,7 @@ class BlockManager:
             if block_id < 0:
                 break
             block = self.kv.block(block_id)
-            if block.hash != block_hash or block.token_ids != token_ids:
+            if block.hash != block_hash or block.token_bytes != token_ids.tobytes():
                 break
             self.kv.claim(block_id)
             claimed.append(block_id)
@@ -4171,8 +4249,10 @@ class BlockManager:
         """Emit a BlockStored for blocks received from a remote KV transfer
         producer (Mooncake/MoriIO decode side). Called by the KVConnector
         worker once the transfer completes so external KV-cache consumers
-        (LMCache, etc.) can track them. The KV now sits in this engine's HBM,
-        so the medium is GPU like any block computed here.
+        (LMCache, etc.) can track them, and for each run of blocks a copy from
+        the pools of this rank's share group indexed (`_record_fetched`). The
+        KV now sits in this engine's HBM, so the medium is GPU like any block
+        computed here.
 
         `token_offset` is the sequence position of the first remote block;
         `cache_seed` is the seq's (see `_make_block_stored`)."""

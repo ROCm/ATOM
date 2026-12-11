@@ -410,6 +410,120 @@ def _vllm_kv_transfer_config(config: Any) -> dict:
     return translated
 
 
+# vLLM online FP8 flags -> ATOM QuarkOnlineParser format strings
+# (`atom/quant_spec.py`). ATOM's online quantizer does not expose a per-tensor
+# FP8 target; per-token activation / per-channel weight (`ptpc_fp8`) is finer-
+# grained and runs through AITER's PTPC FP8 GEMM on every supported arch.
+# `fp8_per_block` is intentionally left unbridged until verified end-to-end on
+# CDNA (use `--additional-config '{"online_quant_config": {"global_quant_config":
+# "per_block_fp8", ...}}'` when block-scale online quantization is desired).
+_VLLM_ONLINE_FP8_FORMAT_MAP: dict[str, str] = {
+    "fp8": "ptpc_fp8",
+    "fp8_per_channel": "ptpc_fp8",
+    "fp8_per_tensor": "ptpc_fp8",
+}
+
+# Modules kept in checkpoint precision when bridging vLLM online FP8 flags:
+# embeddings/LM/vision towers, `mtp.*`-prefixed draft modules (e.g. Qwen3-Next,
+# Qwen3.5, DeepSeek-V4) plus `*.eh_proj` (DeepSeek/MiMo MTP embedding-hidden
+# projection; DeepSeek/GLM4 MTP draft transformer layers live under
+# `model.layers.<N>` and follow the main model unless excluded via
+# `additional_config["online_quant_config"]`), 3D depthwise conv1d and separate
+# GDN a/b/ba projections, and MoE router gates (`*.mlp.gate` /
+# `*.block_sparse_moe.gate`, scoped with a leading dot so MLP `gate_proj` and
+# `gate_up_proj` still quantize).
+_VLLM_ONLINE_FP8_DEFAULT_EXCLUDES: tuple[str, ...] = (
+    "lm_head",
+    "*embed_tokens*",
+    "*conv1d*",
+    "*in_proj_a*",
+    "*in_proj_b*",
+    "*in_proj_ba*",
+    "*.mlp.gate",
+    "*.mlp.shared_expert_gate",
+    "*.block_sparse_moe.gate",
+    "*.eh_proj",
+    "*mtp*",
+    "*visual*",
+    "*vision_tower*",
+    "*mm_projector*",
+    "*multi_modal_projector*",
+)
+
+
+def _has_checkpoint_quant_config(
+    vllm_model_config: Any, vllm_quant_config: Any
+) -> bool:
+    """True when the checkpoint itself is already quantized on disk."""
+    if getattr(vllm_quant_config, "is_checkpoint_fp8_serialized", False):
+        return True
+    hf_config = getattr(vllm_model_config, "hf_config", None)
+    for cfg in (
+        hf_config,
+        getattr(vllm_model_config, "hf_text_config", None),
+        getattr(hf_config, "text_config", None),
+    ):
+        if cfg is None:
+            continue
+        qcfg = (
+            cfg.get("quantization_config")
+            if isinstance(cfg, dict)
+            else getattr(cfg, "quantization_config", None)
+        )
+        if qcfg:
+            return True
+    return False
+
+
+def _vllm_online_quant_config(config: Any) -> dict[str, Any] | None:
+    """Translate vLLM's online FP8 settings into ATOM's ``online_quant_config``.
+
+    An explicit ``additional_config["online_quant_config"]`` always takes
+    precedence (including an explicit ``None`` to opt out). Pre-quantized
+    checkpoints are left alone so ATOM parses the checkpoint's own quantization
+    config. Otherwise, an unquantized float checkpoint launched with vLLM's
+    online FP8 flags (``--quantization fp8`` / ``fp8_per_channel`` /
+    ``fp8_per_tensor``) is bridged to ATOM's ``ptpc_fp8`` online quantizer
+    rather than silently staying in BF16.
+    """
+    additional_config = getattr(config, "additional_config", None) or {}
+    if "online_quant_config" in additional_config:
+        return additional_config["online_quant_config"]
+
+    vllm_model_config = getattr(config, "model_config", None)
+    quant_name = getattr(vllm_model_config, "quantization", None)
+    if not isinstance(quant_name, str):
+        return None
+    target_format = _VLLM_ONLINE_FP8_FORMAT_MAP.get(quant_name.strip().lower())
+    if target_format is None:
+        return None
+
+    vllm_quant_config = getattr(config, "quant_config", None)
+    if _has_checkpoint_quant_config(vllm_model_config, vllm_quant_config):
+        return None
+
+    excludes: list[str] = list(_VLLM_ONLINE_FP8_DEFAULT_EXCLUDES)
+    for attr_source in (
+        getattr(vllm_quant_config, "ignored_layers", None),
+        getattr(getattr(vllm_quant_config, "args", None), "ignore", None),
+    ):
+        if attr_source:
+            for layer in attr_source:
+                if layer not in excludes:
+                    excludes.append(layer)
+
+    logger.info(
+        "ATOM plugin: bridging vLLM --quantization %s on unquantized "
+        "checkpoint to ATOM online_quant_config (%s).",
+        quant_name,
+        target_format,
+    )
+    return {
+        "global_quant_config": target_format,
+        "exclude_layer": excludes,
+    }
+
+
 def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
     from atom.config import CompilationConfig, Config
 
@@ -531,9 +645,7 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         enable_tbo_decode=vllm_enable_dbo,
         plugin_config=plugin_config,
         speculative_config=atom_speculative_config,
-        online_quant_config=(getattr(config, "additional_config", None) or {}).get(
-            "online_quant_config"
-        ),
+        online_quant_config=_vllm_online_quant_config(config),
     )
 
 

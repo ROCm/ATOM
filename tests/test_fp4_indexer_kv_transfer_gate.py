@@ -58,6 +58,7 @@ def _fp4_builder(kv_transfer_config, *, hf_config=None):
             )
         ),
         kv_pool=object(),
+        kv_format=None,
         _indexer_fp4=True,
     )
 

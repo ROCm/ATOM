@@ -252,7 +252,7 @@ class BlockPool(KVBlockPool):
                 take(block_id)
                 used.add(block_id)
 
-    def publish(self, block_id: int, h: int, token_ids: array.array) -> None:
+    def publish(self, block_id: int, h: int, token_ids: array.array | bytes) -> None:
         """Index `block_id` under the content hash of the tokens it now holds.
         A different hash it was indexed under goes, as on eviction: indexed
         content never changes."""
@@ -285,7 +285,7 @@ class BlockPool(KVBlockPool):
         for block in self.blocks:
             if block.ref_count == 0:
                 block.hash = -1
-                block.token_ids = array.array("i")
+                block.token_bytes = b""
         # Every free block is vacant now, and which container an id is in is
         # only ever decided from its hash — so the split has to be redrawn
         # here rather than left to drift.
@@ -314,7 +314,7 @@ class BlockPool(KVBlockPool):
             if self._on_evict is not None:
                 self._on_evict(block.hash)
         block.hash = -1
-        block.token_ids = array.array("i")
+        block.token_bytes = b""
         return dropped
 
     # ---------------------------- allocation ------------------------------- #
@@ -554,7 +554,11 @@ class BlockPool(KVBlockPool):
         if source in self._reused:
             self._reused.discard(source)
             self._reused.add(destination)
-        dst.ref_count, dst.hash, dst.token_ids = src.ref_count, src.hash, src.token_ids
+        dst.ref_count, dst.hash, dst.token_bytes = (
+            src.ref_count,
+            src.hash,
+            src.token_bytes,
+        )
         if src.hash != -1 and self._hash_to_block_id.get(src.hash) == source:
             self._hash_to_block_id[src.hash] = destination
             self.index_version += 1
@@ -562,4 +566,4 @@ class BlockPool(KVBlockPool):
                 self._on_remap(src.hash)
         self._used.discard(source)
         self._used.add(destination)
-        src.ref_count, src.hash, src.token_ids = 0, -1, array.array("i")
+        src.ref_count, src.hash, src.token_bytes = 0, -1, b""

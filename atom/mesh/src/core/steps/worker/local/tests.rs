@@ -301,6 +301,58 @@ async fn an_atom_worker_registers_as_atom_with_its_model_info_labels() {
 }
 
 #[tokio::test]
+async fn an_atom_workers_parsers_come_from_its_model_info_unless_configured() {
+    // ATOM's own names, which atomesh maps to its parsers.
+    let info = GetModelInfoResponse {
+        tool_call_format: Some("qwen".into()),
+        reasoning_end_marker: Some("</think>".into()),
+        ..model_info("atom-parsers", "", "{}")
+    };
+    let labelled = serve_atom(info.clone()).await;
+    let configured = serve_atom(info).await;
+    let unformatted = serve_atom(model_info("atom-no-format", "", "{}")).await;
+    let ctx = context();
+    register(&ctx, json!({ "url": labelled })).await.unwrap();
+    register(&ctx, json!({ "url": configured, "tool_parser": "kimik2" }))
+        .await
+        .unwrap();
+    register(&ctx, json!({ "url": unformatted })).await.unwrap();
+
+    let think = Some("atom_markers:</think>");
+    let worker = ctx.worker_registry.get_by_url(&labelled).unwrap();
+    assert_eq!(worker.tool_parser(), Some("qwen_xml"));
+    assert_eq!(worker.reasoning_parser(), think);
+    let worker = ctx.worker_registry.get_by_url(&configured).unwrap();
+    assert_eq!(worker.tool_parser(), Some("kimik2"));
+    assert_eq!(worker.reasoning_parser(), think);
+    // No format: ATOM parses no tool calls, nor does atomesh by the model name.
+    let worker = ctx.worker_registry.get_by_url(&unformatted).unwrap();
+    assert_eq!(worker.tool_parser(), Some("passthrough"));
+}
+
+#[test]
+fn atom_format_names_map_to_atomeshs_parsers() {
+    use crate::routers::grpc::engine::atom::{reasoning_parser, tool_call_parser};
+    for (format, parser) in [
+        ("dsml_v41", Some("dsml_v41")),
+        ("kimi", Some("kimik2")),
+        ("qwen", Some("qwen_xml")),
+        ("minimax", Some("minimax")),
+        ("glm", None), // atomesh's model-name mapping tells GLM's dialects apart
+    ] {
+        assert_eq!(tool_call_parser(format), parser, "{format}");
+    }
+    let think = reasoning_parser("</think>");
+    assert_eq!(think.as_deref(), Some("atom_markers:</think>"));
+    let k3 = reasoning_parser("<|close|>think<|sep|>");
+    assert_eq!(k3.as_deref(), Some("kimi_k3"));
+    // A closer atomesh names no parser for is read from the marker itself, not by the
+    // model name, whose MiniMax-M2 parser never sees M3.1's `</mm:think>`.
+    let m3 = reasoning_parser("</mm:think>");
+    assert_eq!(m3.as_deref(), Some("atom_markers:</mm:think>"));
+}
+
+#[tokio::test]
 async fn an_atom_model_without_a_chat_template_answers_chats_with_501() {
     let info = GetModelInfoResponse {
         chat_template: None,
@@ -391,7 +443,7 @@ async fn the_tokenizer_job_renders_with_the_label_template_without_a_flag() {
 /// Runs the worker removal workflow on `url`, as a RemoveWorker job does.
 async fn remove(ctx: &Arc<AppContext>, url: &str) {
     let engine = &ctx.workflow_engines.get().unwrap().worker_removal;
-    let data = super::create_worker_removal_workflow_data(url.into(), false, ctx.clone());
+    let data = super::create_worker_removal_workflow_data(url.into(), ctx.clone());
     let id = engine
         .start_workflow(WorkflowId::new("worker_removal"), data)
         .await
@@ -694,10 +746,12 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
     let info = get_dp_info(&url, None, Some(10)).await.unwrap();
     assert_eq!((info.dp_size, info.model_id.as_str()), (4, "atom-dp"));
 
-    let ctx = context();
-    register(&ctx, json!({ "url": url, "dp_aware": true }))
-        .await
-        .unwrap();
+    // The router's own setting decides whether a worker is registered as its DP ranks.
+    let ctx = context_with(RouterConfig {
+        dp_aware: true,
+        ..Default::default()
+    });
+    register(&ctx, json!({ "url": url })).await.unwrap();
     assert_eq!(ctx.worker_registry.get_all().len(), 4);
     let body: GenerateBody = serde_json::from_value(json!({ "input_ids": [7, 8, 9] })).unwrap();
     let tokenizer = MockTokenizer::new();

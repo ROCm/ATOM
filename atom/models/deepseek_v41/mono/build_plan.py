@@ -17,6 +17,7 @@ the dual area) is ``with_scratch_placed``'s; memory stays the runner's."""
 import functools
 from dataclasses import dataclass, replace
 
+from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.model_ops.sampler import SAMPLER_EPS
 from atom.model_ops.verify_ids import DRAW_SEED
@@ -55,6 +56,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     tag_space_refusal,
 )
 from atom.models.deepseek_v41.mono.numa_plan import numa_table
+from atom.models.deepseek_v41.pool_geometry import build_v41_pool_geometry
 from atom.mono.lm_head import kernel as lk
 from atom.mono.lm_head.serves import SERVED_TPS
 from atom.mono.plan.layout import NUMA_PAGE
@@ -100,12 +102,10 @@ DRAFT_SHARD_TPS = (4, 8)
 # head (``DraftHeadBuild.gather_cols``)
 COLLAPSE_OUT_REQUESTS = {4: range(1, MAX_REQUESTS + 1), 8: range(1, MAX_REQUESTS + 1)}
 # the widths from which a step's seams stop folding a rank's columns
-# (``shard``), by TP size: at TP2 the sharded seam pays only while its
-# slices hand wqkv_a its x themselves (``AttnPreBuild.slice_x8``); past
-# those rows a rank's half of the columns saves less than the reduce-scatter
-# costs, so the replicated seams are faster. A TP size not here shards at
-# every width
-UNSHARDED_FROM = {2: k1.SLICE_X8_MAX_TOKENS + 1}
+# (``shard``), by TP size: TP2 from 13 rows, where a rank's half of the
+# columns saves less than the reduce-scatter costs. A TP size not here shards
+# at every width
+UNSHARDED_FROM = {2: 13}
 
 # the layers whose attention norm has other readers (the compressor, the indexer)
 FEEDS_INDEX = (AttentionMode.FULL, AttentionMode.REINDEX)
@@ -164,9 +164,10 @@ def _memoized(derive, plan: "StepPlan", *args):
 @dataclass(frozen=True)
 class LayerShape:
     """A layer as its builds are keyed: its attention (``mode``, ``ratio``),
-    whether it holds an indexer, a compressor and an Engram, and the ratio its
+    whether it holds an indexer, a compressor and an Engram, the ratio its
     compressor runs at in the launch (0: none, or one the launch does not
-    serve)."""
+    serve), and its indexer's kind (``kernels.layer.INDEX_KINDS``; "" without
+    one)."""
 
     layer_id: int
     mode: AttentionMode
@@ -175,6 +176,7 @@ class LayerShape:
     compresses: bool
     engram: bool
     compress_ratio: int
+    index_kind: str = ""
 
 
 @dataclass(frozen=True)
@@ -184,8 +186,9 @@ class Deploy:
     the pool and index plane, the context, the DSpark taps, whether a token
     parallel step's row gather has the custom all-gather, the check, timeline
     and debug builds, (the draft) whether its embedding is the peer gather,
-    and the speculative config's drafted tokens a request (0: no drafter; a
-    verify request is one row more)."""
+    the speculative config's drafted tokens a request (0: no drafter; a
+    verify request is one row more), and the pool's PAGE in tokens
+    (``kv_cache_block_size``: ``Config`` sets V4.1's to 128)."""
 
     tp: int
     dp: int = 1
@@ -202,6 +205,7 @@ class Deploy:
     debug: bool = False
     embed_peer: bool = False
     num_speculative_tokens: int = 0
+    block_size: int = 128
 
 
 @dataclass(frozen=True)
@@ -237,6 +241,13 @@ class StepPlan:
     embed_peer: bool
     # ratio -> (eps, k_eps) of the compressor builds (``CompressBuild``)
     compress_eps: tuple[tuple[int, tuple[float, float]], ...]
+    # the pool's layout the builds fix (``pool_layout``): its PAGE in tokens,
+    # a layer's window ring slots, the compressor's ring slots; and a step's
+    # PAGE tables' columns (``table_columns``)
+    page_tokens: int
+    ring_slots: int
+    compress_ring: int
+    table_cols: int
     diag_off: int = -1
     numa_start: int = -1
     # the step scratch's regions of every width, the debug records included,
@@ -265,6 +276,16 @@ class StepPlan:
         ``runner._gather_cols``). Its runner refuses on it as it binds."""
         ids = 1 + max((shape.layer_id for shape in self.layers), default=-1)
         return tag_space_refusal(ids, 1 + max(ids, len(self.layers)))
+
+    def pool_refusal(self, geometry: V41PoolGeometry) -> str | None:
+        """Why the cache's pool ``geometry`` is not the one this plan's builds
+        fix (``pool_layout``), None where it is. Its runner refuses on it as
+        it binds."""
+        built = (self.page_tokens, self.ring_slots, self.compress_ring)
+        got = pool_layout(geometry)
+        if got != built:
+            return f"pool (PAGE, ring, compress ring) {got}, the builds fix {built}"
+        return None
 
     @property
     def moe_dims(self) -> Dims:
@@ -440,25 +461,39 @@ class StepPlan:
         return out
 
     def kernels(self, s: int) -> tuple:
-        """Every build an s-row step runs: each layer's K1 and K2 (the
-        runner runs a layer as the two where its layer kernel does not serve
-        the step), the layer kernel builds (``fused_builds``) and the run
-        kernel over each where it runs one (``run_build``), or with K2 split
-        K2a and K2b; the column gathers, the compressor a ratio, and the
-        launches beside the layers that serve the step."""
+        """Every build an s-row step may launch: each layer's own
+        (``layer_launches``), the column gathers, the compressor a ratio, and
+        the launches beside the layers that serve the step. A build the step
+        never launches is not one: a layer kernel's K1 and K2 are code of its
+        launch, not builds of their own."""
         return _memoized(StepPlan._kernels_at, self, s)
 
+    def layer_launches(self, s: int, shape: LayerShape, key, post) -> tuple:
+        """The builds an s-row step may launch for a layer of K1 build
+        ``key`` and K2 build ``post``: where it ``fuses``, its layer kernel
+        build, or the run kernel over it where it runs one (``run_build``:
+        a run of one too, the runner's ``_runs``); where it does not, or a
+        step its launch's compressor is not built for (the runner's
+        ``_layer`` False), K1 then K2 -- with K2 split, K2a and K2b."""
+        out = []
+        if self.fuses(s, shape, key):
+            build = self.layer_build(s, key, shape, post=post)
+            run = self.run_build(build)
+            out.append(build if run is None else run)
+            if not shape.compress_ratio:
+                return tuple(out)
+        out.append(key)
+        out += self.post_key(s).halves() if self.split_k2 else (post,)
+        return tuple(out)
+
     def _kernels_at(self, s: int) -> tuple:
-        keys = [*self.layer_keys(s)]
-        posts = self.stage_post_keys(s)
-        if self.split_k2:
-            keys += self.post_key(s).halves()
-        else:
-            keys += posts
-            for post in dict.fromkeys(posts):
-                fused = self.fused_builds(s, post=post).values()
-                keys += fused
-                keys += [self.run_build(b) for b in fused]
+        keys = [
+            build
+            for shape, key, post in zip(
+                self.layers, self.layer_keys(s), self.stage_post_keys(s)
+            )
+            for build in self.layer_launches(s, shape, key, post)
+        ]
         keys += self.col_gathers(s).values()
         keys += [self.compress_key(s, ratio) for ratio, _ in self.compress_eps]
         keys += [
@@ -474,8 +509,10 @@ class StepPlan:
         if eps is None:
             return None
         return cp.CompressBuild(
-            rows=s, ratio=ratio, eps=eps[0], k_eps=eps[1], kv_fp8=self.kv_fp8
-        )
+            rows=s, ratio=ratio, eps=eps[0], k_eps=eps[1], kv_fp8=self.kv_fp8,
+            page_rows=self.page_tokens // ratio, ring=self.compress_ring,
+            table_cols=self.table_cols,
+        )  # fmt: skip
 
     def lm_head_key(self, s: int) -> lk.LmHeadBuild | None:
         """The final norm and LM head's build at s rows, None where it does
@@ -523,7 +560,7 @@ class StepPlan:
         builds = (
             build
             for post in dict.fromkeys(self.stage_post_keys(s))
-            for build in self.fused_builds(s, post=post).values()
+            for build in self.fused_builds(s, post=post)
         )
         if all(kl.engram_host_build(build) is None for build in builds):
             return None
@@ -571,40 +608,46 @@ class StepPlan:
         (``fused_builds``: an indexing or compressing one places its flags
         past a plain one's)."""
         posts = set(self.stage_post_keys(s, False))
-        fused = [b for p in posts for b in self.fused_builds(s, False, p).values()]
+        fused = [b for p in posts for b in self.fused_builds(s, False, p)]
         return (
             k1.scratch_layout(s),
             *(k2.scratch_layout(post) for post in posts),
             *(layout for build in fused for layout in kl.scratch_layouts(build)),
         )
 
-    def fused_builds(self, s: int, numa: bool = True, post=None) -> dict:
-        """The layer kernel builds an s-row step runs over K2 build ``post``
-        (default ``post_key``), keyed (K1 key, the compressor's ratio): one a
-        distinct layer of that K2 (``stage_post_keys``) that fuses
-        (``fuses``). ``numa`` False: before the step's dual table. Empty
+    def fused_builds(self, s: int, numa: bool = True, post=None) -> tuple:
+        """The distinct layer kernel builds an s-row step runs over K2 build
+        ``post`` (default ``post_key``), in layer order: each layer of that
+        K2 (``stage_post_keys``) that fuses (``fuses``) its
+        ``layer_build``. ``numa`` False: before the step's dual table. Empty
         where the layer kernel does not serve the step: K1 then K2 (the
         runner's ``_layer`` finds no build)."""
         if not self.layer_serves(s):
-            return {}
+            return ()
         post = self.post_key(s, numa) if post is None else post
-        return {
-            (key, shape.compress_ratio): self.layer_build(
-                s, key, numa, shape.compress_ratio, post
+        return tuple(
+            dict.fromkeys(
+                self.layer_build(s, key, shape, numa, post)
+                for shape, key, stage_post in zip(
+                    self.layers, self.layer_keys(s, numa), self.stage_post_keys(s, numa)
+                )
+                if stage_post == post and self.fuses(s, shape, key)
             )
-            for shape, key, stage_post in zip(
-                self.layers, self.layer_keys(s, numa), self.stage_post_keys(s, numa)
-            )
-            if stage_post == post and self.fuses(s, shape, key)
-        }
+        )
 
-    def layer_build(self, s: int, pre, numa: bool = True, ratio: int = 0, post=None):
+    def layer_build(self, s: int, pre, shape: LayerShape, numa: bool = True, post=None):
         """The layer kernel over K1 build ``pre`` and K2 build ``post``
-        (default ``post_key``) at s rows: K2's build with the indexer where K1
-        feeds one, else without; ``ratio``: a compressing layer's compressor
-        in the launch (``LayerBuild.compress_ratio``)."""
+        (default ``post_key``) at s rows of layer ``shape``: K2's build with
+        the indexer of the layer's kind where K1 feeds one, else without; a
+        compressing layer's compressor in the launch at its
+        ``compress_ratio`` (``LayerBuild.compress_ratio``)."""
         post = self.post_key(s, numa) if post is None else post
-        if not pre.feeds_index:
+        ratio = shape.compress_ratio
+        kind, page_rows, cols = "", 0, 0
+        if pre.feeds_index:
+            kind, page_rows = shape.index_kind, self.page_tokens // shape.ratio
+            cols = self.table_cols
+        else:
             post = replace(post, index_bound_max=0, index_fp4=False, index_mfma=False)
         if self.attn_mla_rowgroup(s, post, compresses=ratio > 0):
             post = replace(post, attn_mla_rowgroup=True)
@@ -614,11 +657,16 @@ class StepPlan:
             host = self.engram_hosts(s) and (
                 pre.embed_in or not (pre.fold or pre.feeds_index)
             )
-            return kl.LayerBuild(pre=pre, post=post, engram_host=host)
+            return kl.LayerBuild(
+                pre=pre, post=post, engram_host=host, index_kind=kind,
+                index_page_rows=page_rows, table_cols=cols,
+            )  # fmt: skip
         eps, k_eps = dict(self.compress_eps)[ratio]
         return kl.LayerBuild(
             pre=pre, post=post, compress_ratio=ratio, compress_eps=eps,
-            compress_k_eps=k_eps,
+            compress_k_eps=k_eps, compress_page_rows=self.page_tokens // ratio,
+            compress_ring=self.compress_ring, index_kind=kind,
+            index_page_rows=page_rows, table_cols=cols,
         )  # fmt: skip
 
     def run_build(self, build: kl.LayerBuild) -> lr.RunBuild | None:
@@ -683,6 +731,7 @@ class StepPlan:
             attn_sel=self.attn_sel,
             block_rows=self.block_rows,
             experts_mega=self.experts_mega(s),
+            ring_slots=self.ring_slots,
         )
         return self.dp_attention(s, post)
 
@@ -765,12 +814,12 @@ class StepPlan:
             *(
                 kl.scratch_bytes(b)
                 for post in posts
-                for b in self.fused_builds(s, False, post).values()
+                for b in self.fused_builds(s, False, post)
             ),
             *(
                 lr.run_scratch_bytes(r)
                 for post in posts
-                for b in self.fused_builds(s, False, post).values()
+                for b in self.fused_builds(s, False, post)
                 if (r := self.run_build(b)) is not None
             ),
         )
@@ -821,17 +870,56 @@ def _shape(spec, indexes, compressor, engram, served) -> LayerShape:
         compresses=compresses,
         engram=engram,
         compress_ratio=served.get(spec.layer_id, 0) if compresses else 0,
+        index_kind=index_kind(spec) if indexes else "",
     )
+
+
+def index_kind(spec) -> str:
+    """A selecting layer's indexer kind (``kernels.layer.INDEX_KINDS``): a
+    REINDEX layer's over its candidates, the candidate producer's, else a
+    FULL layer's."""
+    if spec.candidate_source is not None:
+        return kl.INDEX_REINDEX
+    return kl.INDEX_PRODUCER if spec.produces_candidates else kl.INDEX_FULL
+
+
+def pool_layout(geometry: V41PoolGeometry) -> tuple[int, int, int]:
+    """What of the pool ``geometry`` the builds fix: (its PAGE in tokens, a
+    layer's window ring slots, the compressor's ring slots)."""
+    return geometry.block_size, geometry.ring_slots, geometry.compress_ring_slots
+
+
+def deploy_pool(config, deploy: Deploy) -> tuple[int, int, int]:
+    """``pool_layout`` of the pool ``deploy`` lays out for the text
+    ``config`` (``build_v41_pool_geometry``, the pool's one authority)."""
+    return pool_layout(
+        build_v41_pool_geometry(
+            config,
+            deploy.block_size,
+            kv_dtype="fp8" if deploy.kv_fp8 else "bf16",
+            speculative_tokens=deploy.num_speculative_tokens,
+            index_fp4=deploy.index_fp4,
+            index_layout=deploy.index_layout if deploy.index_fp4 else None,
+        )
+    )
+
+
+def table_columns(deploy: Deploy) -> int:
+    """A step's PAGE tables' columns, their row stride: the context's PAGEs
+    (the attention builder's ``block_table_cols``, every ``block_tables``
+    buffer's width)."""
+    return -(-deploy.max_model_len // deploy.block_size)
 
 
 def _target(shapes, eps, deploy: Deploy, config) -> StepPlan:
     """The target's plan of its ``shapes``, its compressor builds' ``eps``
     (ratio -> (eps, k_eps)), on ``deploy``, the launches beside its layers
     from its text ``config`` (``_target_side_keys``)."""
-    return _target_side_keys(_target_layers(shapes, eps, deploy), deploy, config)
+    plan = _target_layers(shapes, eps, deploy, deploy_pool(config, deploy))
+    return _target_side_keys(plan, deploy, config)
 
 
-def _target_layers(shapes, eps, deploy: Deploy) -> StepPlan:
+def _target_layers(shapes, eps, deploy: Deploy, pool) -> StepPlan:
     tp, dp = deploy.tp, deploy.dp
     max_rows = widest_step(dp, deploy.ep_on, deploy.mega)
     index_fp4 = deploy.index_fp4
@@ -866,6 +954,10 @@ def _target_layers(shapes, eps, deploy: Deploy) -> StepPlan:
         block_rows=0,
         embed_peer=deploy.embed_peer,
         compress_eps=tuple(sorted(eps.items())),
+        page_tokens=pool[0],
+        ring_slots=pool[1],
+        compress_ring=pool[2],
+        table_cols=table_columns(deploy),
     )
     # DP attention gathers no rows: a rank's step is its own; without the
     # custom all-gather a token-parallel step's row gather cannot be captured
@@ -954,11 +1046,12 @@ def _draft(shapes, width, experts, topk, deploy: Deploy, config) -> StepPlan:
     window and its whole block, no indexer, no compressor, no check or
     timeline build, on ``deploy``; its head from its text ``config``
     (``_draft_head_keys``)."""
-    plan = _draft_stages(shapes, width, experts, topk, deploy)
+    pool = deploy_pool(config, deploy)
+    plan = _draft_stages(shapes, width, experts, topk, deploy, pool)
     return replace(plan, draft_head_keys=_draft_head_keys(plan, config))
 
 
-def _draft_stages(shapes, width, experts, topk, deploy: Deploy) -> StepPlan:
+def _draft_stages(shapes, width, experts, topk, deploy: Deploy, pool) -> StepPlan:
     tp, dp = deploy.tp, deploy.dp
     max_rows = widest_step(dp, deploy.ep_on, deploy.mega, width)
     return StepPlan(
@@ -990,6 +1083,10 @@ def _draft_stages(shapes, width, experts, topk, deploy: Deploy) -> StepPlan:
         block_rows=width,
         embed_peer=deploy.embed_peer,
         compress_eps=(),
+        page_tokens=pool[0],
+        ring_slots=pool[1],
+        compress_ring=pool[2],
+        table_cols=table_columns(deploy),
     )
 
 

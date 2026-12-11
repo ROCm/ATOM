@@ -1,0 +1,368 @@
+name: ATOMesh Release Package
+
+# Builds the atomesh wheel and publishes it as a GitHub Release, beside ATOM's
+# own (atom-release.yaml) and under tags of its own:
+#
+#   atomesh-v0.2.0                    a release, the version in atom/mesh/Cargo.toml
+#   atomesh-v0.2.0.dev202612070701    a build of any commit, published as a
+#                                     pre-release (the commit's minute, UTC)
+#
+# The wheel is for the images of other servers, vLLM's and SGLang's, where a
+# recipe installs the router with pip into the serving image itself. So it is
+# the `atomesh` executable and nothing else (maturin's `bin` kind): no Python
+# module, no dependency, and installing it changes no other package there.
+#
+# One wheel, atomesh-<version>-py3-none-manylinux_2_34_x86_64.whl. The
+# executable is the release build of atom/mesh the ATOM images run, with the
+# same profile and nothing tuned to the build machine, less the `python`
+# feature: the token bridge of ATOM standalone, whose pyo3 would link the
+# libpython of one CPython (router_features.py). Without it the executable
+# runs beside any Python, or none, on glibc 2.34 or later (Ubuntu 22.04's is
+# 2.35).
+#
+# Nothing here needs a GPU or a self-hosted runner. Before the wheel is
+# uploaded it is checked (check_wheel.py), installed in clean images and routed
+# through (smoke.sh), and run where there is no Python at all.
+#
+# A published version is never replaced: recipes pin the wheel by its sha256.
+#
+# Install, where <tag> is atomesh-v<version>:
+#
+#   pip install atomesh==<version> --no-index \
+#     --find-links https://github.com/ROCm/ATOM/releases/expanded_assets/<tag>
+
+on:
+  workflow_call:
+    inputs:
+      release_type:
+        type: string
+        required: false
+        default: 'none'
+      commit:
+        type: string
+        required: false
+        default: ''
+      draft:
+        type: boolean
+        required: false
+        default: false
+
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: "none = build and check the wheel only. dev = publish this commit as a pre-release, <version>.dev<commit minute>. release = publish the version in atom/mesh/Cargo.toml."
+        type: choice
+        required: false
+        default: 'none'
+        options:
+          - none
+          - dev
+          - release
+      commit:
+        description: 'Branch, tag or full sha to build (empty: the ref this run is started from)'
+        required: false
+        default: ''
+      draft:
+        description: 'Create the GitHub Release as a draft'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atomesh-release-${{ inputs.commit || github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The Rust the ATOM images build atomesh with (RUST_VERSION in docker/);
+  # tests/test_release_atomesh.py holds the three equal.
+  RUST_VERSION: "1.94.0"
+  MATURIN_VERSION: "1.16.0"
+  # The oldest glibc the executable may need: Ubuntu 22.04's is 2.35.
+  MANYLINUX: "2_34"
+  # Where the wheel is built. Its Python runs maturin; the wheel is for any.
+  BUILD_IMAGE: python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+  # Clean images the wheel is installed and routed through in: the CPythons
+  # of the ATOM and SGLang images (3.12) and of vLLM's (3.14).
+  SMOKE_IMAGES: >-
+    python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+    python:3.14-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d
+  # No Python at all, and the oldest glibc the wheel is for.
+  BARE_IMAGE: ubuntu:22.04@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11
+
+jobs:
+  authorize:
+    # Publishing is a maintainer's act, as it is for ATOM's own release.
+    name: Authorize manual run
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Authorize manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
+            --jq '.user.permissions.admin or .user.permissions.maintain')"
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
+            exit 1
+          fi
+
+  plan:
+    name: Resolve the commit, the version and the dependencies
+    needs: [authorize]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      # Two checkouts: the scripts of this workflow's own ref, and the commit
+      # to build, which may be one from before a script changed.
+      - name: Checkout the release scripts
+        uses: actions/checkout@v4
+        with:
+          path: tooling
+
+      - name: Checkout the commit to build
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          path: src
+
+      - name: Resolve the version
+        id: resolve
+        env:
+          RELEASE_TYPE: ${{ inputs.release_type || 'none' }}
+        run: |
+          set -euo pipefail
+          sha="$(git -C src rev-parse HEAD)"
+          git -C src ls-remote --tags origin 'refs/tags/atomesh-v*' \
+            | sed -e 's|.*refs/tags/||' -e 's|\^{}$||' | sort -u > atomesh-tags.txt
+          python3 tooling/.github/scripts/atomesh_release/resolve_version.py \
+            --release-type "${RELEASE_TYPE}" \
+            --cargo-toml src/atom/mesh/Cargo.toml \
+            --commit-epoch "$(git -C src log -1 --format=%ct)" \
+            --tags-file atomesh-tags.txt | tee -a "${GITHUB_OUTPUT}"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+          # A commit from before the router-only build stops here, not after
+          # twenty minutes of compiling.
+          python3 tooling/.github/scripts/atomesh_release/router_features.py src/atom/mesh/Cargo.toml
+          echo "Building ${sha}" >> "${GITHUB_STEP_SUMMARY}"
+
+      # The wheel is built from one Cargo.lock: the commit's where it tracks
+      # one, else a resolution made here and published with the wheel.
+      - name: Resolve the dependencies once
+        run: |
+          set -euo pipefail
+          mkdir lock
+          if ! git -C src ls-files --error-unmatch atom/mesh/Cargo.lock >/dev/null 2>&1; then
+            rustup toolchain install "${RUST_VERSION}" --profile minimal --no-self-update
+            cargo "+${RUST_VERSION}" generate-lockfile --manifest-path src/atom/mesh/Cargo.toml
+          fi
+          cp src/atom/mesh/Cargo.lock lock/Cargo.lock
+          sha256sum lock/Cargo.lock
+
+      - name: Upload the lockfile
+        uses: actions/upload-artifact@v4
+        with:
+          name: atomesh-lock-${{ github.run_id }}-${{ github.run_attempt }}
+          path: lock/Cargo.lock
+          if-no-files-found: error
+          retention-days: 14
+
+  build:
+    name: Build and check the wheel
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      ATOMESH_VERSION: ${{ needs.plan.outputs.version }}
+      ATOMESH_COMMIT: ${{ needs.plan.outputs.sha }}
+      SCRIPTS: tooling/.github/scripts/atomesh_release
+    steps:
+      - name: Checkout the release scripts
+        uses: actions/checkout@v4
+        with:
+          path: tooling
+
+      - name: Checkout the commit to build
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: src
+
+      - name: Download the lockfile
+        uses: actions/download-artifact@v4
+        with:
+          name: atomesh-lock-${{ github.run_id }}-${{ github.run_attempt }}
+          path: lock
+
+      - name: Build the wheel
+        run: |
+          set -euo pipefail
+          mkdir dist
+          docker run --rm --ulimit nofile=65536:65536 \
+            -e ATOMESH_VERSION -e ATOMESH_COMMIT -e BUILD_IMAGE \
+            -e RUST_VERSION -e MATURIN_VERSION -e MANYLINUX \
+            -v "${PWD}/src:/src:ro" \
+            -v "${PWD}/lock:/lock:ro" \
+            -v "${PWD}/dist:/out" \
+            -v "${PWD}/${SCRIPTS}:/scripts:ro" \
+            "${BUILD_IMAGE}" bash /scripts/build_wheel.sh
+
+      - name: Check the wheel
+        run: |
+          set -euo pipefail
+          python3 "${SCRIPTS}/check_wheel.py" \
+            --version "${ATOMESH_VERSION}" --commit "${ATOMESH_COMMIT}" dist/*.whl
+
+      # As bare as an image gets: one CPython, no network, nothing else
+      # installed. The same wheel in each.
+      - name: Install the wheel and route through it
+        run: |
+          set -euo pipefail
+          for image in ${SMOKE_IMAGES}; do
+            echo "::group::${image}"
+            docker run --rm --network=none \
+              -v "${PWD}/dist:/wheels:ro" \
+              -v "${PWD}/${SCRIPTS}:/scripts:ro" \
+              "${image}" bash /scripts/smoke.sh /wheels "${ATOMESH_VERSION}" "${ATOMESH_COMMIT}"
+            echo "::endgroup::"
+          done
+
+      # The executable needs no Python: it starts where none is installed, on
+      # the oldest glibc the wheel's tag allows.
+      - name: Run the executable where there is no Python
+        run: |
+          set -euo pipefail
+          mkdir bare
+          python3 -m zipfile -e dist/*.whl bare
+          chmod +x "bare/atomesh-${ATOMESH_VERSION}.data/scripts/atomesh"
+          docker run --rm --network=none \
+            -v "${PWD}/bare/atomesh-${ATOMESH_VERSION}.data/scripts:/atomesh:ro" \
+            "${BARE_IMAGE}" sh -c '! command -v python3 && /atomesh/atomesh --version && /atomesh/atomesh launch --help >/dev/null'
+
+      - name: Upload the wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: atomesh-whl-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/*.whl
+            dist/build.json
+            dist/*.Cargo.lock
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build summary
+        if: always()
+        run: |
+          {
+            echo "## atomesh ${ATOMESH_VERSION}"
+            echo "- **Commit**: ${ATOMESH_COMMIT}"
+            echo "- **Build image**: ${BUILD_IMAGE}"
+            echo "- **Wheel**:"
+            (cd dist 2>/dev/null && sha256sum -- *.whl 2>/dev/null | sed 's/^/  - /') || echo "  - (build failed)"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  publish:
+    name: Publish the release
+    needs: [plan, build]
+    # Nothing is published unless it was asked for.
+    if: ${{ needs.plan.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      SHA: ${{ needs.plan.outputs.sha }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      DRAFT: ${{ inputs.draft || false }}
+    steps:
+      - name: Download the wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: atomesh-whl-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release
+
+      - name: Check what is published
+        run: |
+          set -euo pipefail
+          wheel="atomesh-${VERSION}-py3-none-manylinux_${MANYLINUX}_x86_64.whl"
+          found="$(find release -name '*.whl' -printf '%f\n')"
+          if [ "${found}" != "${wheel}" ]; then
+            echo "::error::Expected the one wheel ${wheel}, found: ${found:-none}"
+            exit 1
+          fi
+          (cd release && sha256sum -- "${wheel}" "atomesh-${VERSION}.Cargo.lock" > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Refuse to replace a published version
+        run: |
+          set -euo pipefail
+          # Recipes pin the wheel by its sha256; a second build of the same
+          # version would not have it.
+          if gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" >/dev/null 2>&1 \
+              || gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "::error::${TAG} already exists. A published atomesh version is never replaced: bump atom/mesh/Cargo.toml, or build another commit."
+            exit 1
+          fi
+
+      - name: Write the release notes
+        run: |
+          set -euo pipefail
+          {
+            echo "atomesh ${VERSION}: the ATOMesh router as a pip wheel, for the images of ATOM, vLLM and SGLang."
+            echo
+            echo '```bash'
+            echo "pip install atomesh==${VERSION} --no-index \\"
+            echo "  --find-links https://github.com/${GH_REPO}/releases/expanded_assets/${TAG}"
+            echo "atomesh --version"
+            echo '```'
+            echo
+            echo "- The wheel is the \`atomesh\` executable alone. It has no Python dependency, so installing it changes no other package."
+            echo "- One wheel for every Python 3: the executable links no libpython. Linux x86_64, glibc ${MANYLINUX/_/.} or later."
+            echo "- It is the router. ATOM standalone (\`USE_ATOMESH_ENTRYPOINTS=1\`) is built with ATOM, not shipped here."
+            echo "- Commit: ${SHA}"
+            echo "- Built with $(jq -r '.rustc' release/build.json), $(jq -r '.maturin' release/build.json), features \`$(jq -r '.features' release/build.json)\`, from \`atomesh-${VERSION}.Cargo.lock\` ($(jq -r '.cargo_lock_source' release/build.json))."
+            echo
+            echo '```'
+            cat release/SHA256SUMS
+            echo '```'
+          } > notes.md
+          cat notes.md
+
+      - name: Create the release and upload the wheel
+        run: |
+          set -euo pipefail
+          flags=(--latest=false)   # "Latest" stays ATOM's own release
+          if [ "${PRERELEASE}" = "true" ]; then flags+=(--prerelease); fi
+          if [ "${DRAFT}" = "true" ]; then flags+=(--draft); fi
+          gh release create "${TAG}" \
+            --target "${SHA}" \
+            --title "ATOMesh ${VERSION}" \
+            --notes-file notes.md \
+            "${flags[@]}" \
+            release/*.whl release/SHA256SUMS "release/atomesh-${VERSION}.Cargo.lock" release/build.json
+
+      - name: Release summary
+        if: always()
+        run: |
+          {
+            echo "## ATOMesh release"
+            echo "- **Tag**: ${TAG}"
+            echo "- **Commit**: ${SHA}"
+            echo '```'
+            cat release/SHA256SUMS 2>/dev/null || echo "(no wheel)"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"

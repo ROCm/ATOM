@@ -281,7 +281,9 @@ jobs:
           # the runner host, whose python is whatever the host image ships,
           # and subprocess.run(capture_output=...) needs 3.7. The python below
           # only normalises a string, so it works on any python3.
-          DESCRIBE=$(git describe --tags --long --dirty)
+          # ATOM's tags only: the repository also carries atomesh's
+          # (atomesh-v*, atomesh-release.yaml), which are not ATOM versions.
+          DESCRIBE=$(git describe --tags --long --dirty --match 'v[0-9]*')
           VERSIONS=$(ROCM_VER="${ROCM_VER}" DATE_STAMP="${DATE_STAMP}" DESCRIBE="${DESCRIBE}" python3 - <<'PYEOF'
           import os, re
 

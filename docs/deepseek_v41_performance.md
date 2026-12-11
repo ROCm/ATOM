@@ -86,8 +86,21 @@ RoPE support; ATOM caches its answer per layer for that metadata.
 FP4PTPC, BF16 projections and other ineligible FP8 layers retain explicit
 query quantization and AITER's `mla_sparse_prefill_v41`
 (`fp8_attention.sparse_attn_v41_paged_2src`) over the same pool and window,
-prefill and decode alike. These paths describe the ordinary attention
-forward; eligible Mono decode has its own execution path.
+prefill and decode alike.
+
+Where AITER's MXFP8 sparse attention does not serve the device (gfx942 today;
+AITER's `get_mla_sparse_prefill_v41_backend` decides, through
+`fp8_attention.native_fp8_attention_on`), the cache hands out no MXFP8 query
+and these layers attend with the BF16 query over the same MXFP8 planes
+(`fp8_attention.sparse_attn_v41_paged_2src_bf16`). Split-KV launches and graph
+capture use a Triton kernel that decodes the MXFP8 rows in registers. A
+full-width prefill decodes the rows it names once into bounded BF16 scratch
+and runs V4's BF16 sparse attention; past the bound it takes the in-register
+kernel. The SGLang bridge still refuses FP8 KV on such a device. FP8 KV stays
+opt-in.
+
+These paths describe the ordinary attention forward; eligible Mono decode has
+its own execution path.
 
 The index writer stores scales as FP32 in preshuffled tiles. Global owner
 regions share block IDs while keeping separate index planes. FP32 compressor
