@@ -253,7 +253,8 @@ def _score_paged(
             scores, span, out[span], offsets, rows.row_ends[span]
         ):
             # Packed: a row's logits start at its offset; the top-k is told
-            # the plane width the rows stand for, so it picks as that would.
+            # the plane width the rows stand for and bounded by it, so it
+            # picks the kernel the unpacked plane would.
             top_k_per_row_decode(
                 scores,
                 1,
@@ -266,6 +267,7 @@ def _score_paged(
                 stable=stable,
                 row_starts=offsets,
                 plane_width=rows.width,
+                max_row_len=rows.width,
             )
 
 
@@ -296,7 +298,8 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
                 out=scores,
                 out_offsets=offsets,
             )
-            # V4.1's packed consumer: a row's ids local to its offset.
+            # V4.1's packed consumer: a row's ids local to its offset. The
+            # width is the longest row, so it bounds every row.
             top_k_per_row_decode(
                 scores,
                 1,
@@ -309,6 +312,7 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
                 stable=stable,
                 row_starts=offsets,
                 plane_width=rows.width,
+                max_row_len=rows.width,
             )
         if p.world > 1:
             _all_gather_slot(
