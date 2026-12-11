@@ -31,15 +31,28 @@ from types import SimpleNamespace
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster
-from flydsl.expr.typing import Int32, Int64
+from flydsl.expr.typing import Int32, Int64, T
 
 from atom.models.kimi_k3.mono.kernels.stages import gemv_gfx1250
 from atom.models.kimi_k3.mono.kernels.stages import gemv_tdm_gfx1250 as gemv_tdm
+from atom.models.kimi_k3.mono.kernels.stages import k2_dp_route_gfx1250 as dp_route
 from atom.models.kimi_k3.mono.kernels.stages.gemv_layout import tdm_lds_words
 from atom.models.kimi_k3.mono.sources import SOURCES
-from atom.mono.device.ops import rsrc, traced
+from atom.mono.device.ops import (
+    CM_DEV,
+    bf_hi,
+    bf_lo,
+    butterfly,
+    hw_rsq,
+    ld_dev,
+    ld_i32,
+    rsrc,
+    st_dev,
+    traced,
+    uniform,
+)
 from atom.mono.plan.architecture import GFX1250
 from atom.mono.runtime.abi import KernelAbi
 from atom.utils import envs
@@ -49,6 +62,7 @@ LATENT = 3584
 EXPERTS = 896
 THREADS = 256
 WAVES = 8
+WAVE_SIZE = GFX1250.wave_size
 ROWS = 16
 # Token rows one TDM pipeline holds: four M16 tiles by default, the widest
 # ``gemv_tdm.project`` is measured for. 80 (five) still fits its LDS with both
@@ -83,6 +97,22 @@ DP_FRONT_ABI = KernelAbi(
     ("x", "router_weight", "latent_weight", "router_logits", "latent", "rows")
 )
 DP_UP_ABI = KernelAbi(("x", "up_weight", "routed", "rows"))
+DP_HEAD_ABI = KernelAbi(
+    (
+        "x",
+        "router_weight",
+        "latent_weight",
+        "router_logits",
+        "latent",
+        "bias",
+        "topk_ids",
+        "topk_weights",
+        "valid_rows",
+        "flags",
+        "epochs",
+        "rows",
+    )
+)
 
 
 @dataclass(frozen=True)
@@ -170,11 +200,25 @@ def _group_rows(group_rows: int | None) -> int:
 
 @traced
 def _project_groups(
-    lds, x, k, rows, w, w_rows, row0, out, out_rows, lane, wave, tid, group_rows
+    lds,
+    x,
+    k,
+    rows,
+    w,
+    w_rows,
+    row0,
+    out,
+    out_rows,
+    lane,
+    wave,
+    tid,
+    group_rows,
+    out_cache_policy=0,
 ):
     """``out[r, row0 : row0 + 32] = bf16(x[r] @ w[row0 : row0 + 32]^T)`` for
     every step row ``r < rows``, ``group_rows`` rows a pipeline. ``out`` is
-    row-major with ``out_rows`` bf16 a row."""
+    row-major with ``out_rows`` bf16 a row, stored at ``out_cache_policy``
+    (``CM_DEV`` where other CTAs of the launch read it)."""
 
     task = tid // (ROWS * 8)
     local_token = tid % (ROWS * 8) // 8
@@ -223,6 +267,7 @@ def _project_groups(
                     .bitcast(fx.Int32)[0],
                     rsrc(out),
                     ((first + token) * out_rows + row0 + task * ROWS) // 2 + row_pair,
+                    cache_modifier=out_cache_policy,
                 )
         # The cluster's next group multicasts its first token slab into every
         # CTA's LDS, ``red`` included: no CTA may still be reading it.
@@ -365,3 +410,497 @@ def build_dp_up(group_rows: int | None = None) -> DpProjectionKernel:
 
     DP_UP_ABI.check(kernel, launch)
     return DpProjectionKernel(name, launch, (UP_CTAS,), (THREADS,), DP_UP_ABI)
+
+
+def _head_lds(group_rows: int):
+    """The front's LDS (``_overlay_lds``) with the routing waves' scratch
+    overlaying it too: the routing starts past the GEMV's last read and its
+    cluster's last barrier."""
+
+    slab, depth = _tdm_shape(group_rows)
+    words = sum(tdm_lds_words(group_rows, TASKS, depth=depth, slab=slab))
+
+    @fx.struct
+    class GemvLds:
+        gemv: fx.Array[fx.Int32, words, 16]
+
+    @fx.struct
+    class RedLds:
+        red: fx.Array[fx.Float32, TASKS * (group_rows // ROWS) * ACCUMULATOR_WORDS, 16]
+
+    @fx.struct
+    class RouteLds:
+        route: fx.Array[fx.Float32, WAVES * dp_route.ROUTE_WORDS, 16]
+
+    @fx.union
+    class HeadLds:
+        gemv: GemvLds
+        red: RedLds
+        route: RouteLds
+
+    return HeadLds
+
+
+@traced
+def _route_rows(
+    router_logits,
+    bias,
+    topk_ids,
+    topk_weights,
+    valid_rows,
+    flags,
+    epochs,
+    rows,
+    pair,
+    tid,
+    lane,
+    wave,
+    red,
+    stage=2,
+):
+    """A router CTA's part past its logits: its flag, the other router CTAs'
+    (every row's logits then stored, at device scope), then the routing of
+    rows ``pair + ROUTER_PAIRS (wave + WAVES i)``, a wave a row.
+
+    The launch's epoch is the CTA's count of launches so far plus one: every
+    router CTA counts the same launches, so they agree without the host."""
+    if const_expr(stage != 0):
+        _route_flags_then_rows(
+            router_logits,
+            bias,
+            topk_ids,
+            topk_weights,
+            valid_rows,
+            flags,
+            epochs,
+            rows,
+            pair,
+            tid,
+            lane,
+            wave,
+            red,
+            stage,
+        )
+
+
+@traced
+def _route_flags_then_rows(
+    router_logits,
+    bias,
+    topk_ids,
+    topk_weights,
+    valid_rows,
+    flags,
+    epochs,
+    rows,
+    pair,
+    tid,
+    lane,
+    wave,
+    red,
+    stage,
+):
+    if pair < ROUTER_PAIRS:
+        epoch = ld_i32(epochs, pair) + 1
+        # the barrier waits out every wave's logits stores before the flag
+        gpu.barrier()
+        if tid == 0:
+            st_dev(epoch, flags, pair)
+            bo.buffer_store(epoch, rsrc(epochs), pair)
+        if tid < ROUTER_PAIRS:
+            flag = fx.Int32(ld_dev(flags, tid))
+            while flag != epoch:
+                rocdl.s_sleep(1)
+                flag = fx.Int32(ld_dev(flags, tid))
+        gpu.barrier()
+        if const_expr(stage == 2):
+            valid = uniform(ld_i32(valid_rows, 0))
+            first = pair + ROUTER_PAIRS * uniform(wave)
+            stride = ROUTER_PAIRS * WAVES
+            count = fx.max((rows - first + (stride - 1)) // stride, fx.Int32(0))
+            for i in range(fx.Int32(0), count):
+                dp_route.emit_dp_route(
+                    router_logits,
+                    bias,
+                    topk_ids,
+                    topk_weights,
+                    first + i * stride,
+                    valid,
+                    lane,
+                    red + uniform(wave) * dp_route.ROUTE_WORDS,
+                )
+
+
+def build_dp_head(group_rows: int | None = None, stage: int = 2) -> DpProjectionKernel:
+    """``build_dp_front`` and the step's routing in one launch: the front as
+    there (its outputs stored at device scope), then the router CTAs route
+    every row from the logits (``k2_dp_route_gfx1250``: bit for bit D's
+    production ``biased_grouped_topk``) into ``topk_ids`` / ``topk_weights``
+    ([rows, 16] i32 / f32). ``bias``: the router's FP32 correction bias.
+    ``valid_rows``: the device's count of real rows (pad rows route to -1).
+    ``flags`` / ``epochs``: ``ROUTER_PAIRS`` i32 each, zeroed once, shared by
+    every head launch on the device (they run in stream order)."""
+
+    group_rows = _group_rows(group_rows)
+    head_lds = _head_lds(group_rows)
+    if stage not in (0, 1, 2):
+        raise ValueError(f"head stage {stage}: 0 (front only), 1 (+ flags) or 2")
+    name = f"k3_k2_dp_gfx1250_head_g{group_rows}" + ("" if stage == 2 else f"_s{stage}")
+    sources = SOURCES
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(
+        x: Int64,
+        router_weight: Int64,
+        latent_weight: Int64,
+        router_logits: Int64,
+        latent: Int64,
+        bias: Int64,
+        topk_ids: Int64,
+        topk_weights: Int64,
+        valid_rows: Int64,
+        flags: Int64,
+        epochs: Int64,
+        rows: Int32,
+    ):
+        _ = sources
+        tid, lane, wave = _wave_lane()
+        pair = fx.Int32(fx.block_idx.x)
+        is_router = pair < ROUTER_PAIRS
+        w = is_router.select(router_weight, latent_weight)
+        out = is_router.select(router_logits, latent)
+        w_rows = is_router.select(fx.Int32(EXPERTS), fx.Int32(LATENT))
+        row0 = is_router.select(pair, pair - ROUTER_PAIRS) * (TASKS * ROWS)
+        union = fx.SharedAllocator().allocate(head_lds)
+        lds = SimpleNamespace(gemv=union.gemv.peek().gemv, red=union.red.peek().red)
+        _project_groups(
+            lds,
+            x,
+            HIDDEN,
+            rows,
+            w,
+            w_rows,
+            row0,
+            out,
+            w_rows,
+            lane,
+            wave,
+            tid,
+            group_rows,
+            out_cache_policy=CM_DEV,
+        )
+        _route_rows(
+            router_logits,
+            bias,
+            topk_ids,
+            topk_weights,
+            valid_rows,
+            flags,
+            epochs,
+            rows,
+            pair,
+            tid,
+            lane,
+            wave,
+            union.route.peek().route.ptr,
+            stage,
+        )
+
+    @flyc.jit
+    def launch(
+        x: Int64,
+        router_weight: Int64,
+        latent_weight: Int64,
+        router_logits: Int64,
+        latent: Int64,
+        bias: Int64,
+        topk_ids: Int64,
+        topk_weights: Int64,
+        valid_rows: Int64,
+        flags: Int64,
+        epochs: Int64,
+        rows: Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        _ = sources
+        kernel(
+            x,
+            router_weight,
+            latent_weight,
+            router_logits,
+            latent,
+            bias,
+            topk_ids,
+            topk_weights,
+            valid_rows,
+            flags,
+            epochs,
+            rows,
+            value_attrs=gemv_tdm.CLUSTER_LAUNCH["value_attrs"],
+        ).launch(
+            grid=(FRONT_CTAS,),
+            block=(THREADS,),
+            stream=stream,
+            cluster=gemv_tdm.CLUSTER_LAUNCH["cluster"],
+        )
+
+    DP_HEAD_ABI.check(kernel, launch)
+    return DpProjectionKernel(name, launch, (FRONT_CTAS,), (THREADS,), DP_HEAD_ABI)
+
+
+DP_NORM_UP_ABI = KernelAbi(
+    ("x", "norm_weight", "up_weight", "normed", "routed", "flags", "epochs", "rows")
+)
+# The routed norm's threads: two 8-element runs a thread, 256 apart, the
+# order AITER's rmsnorm2d_fwd reduces a 3584-wide row in (k2_tail_gfx1250).
+NORM_RUN = 8
+NORM_THREADS = LATENT // (2 * NORM_RUN)
+
+
+def _norm_bf16_run(pointer, element):
+    """Eight bf16 from ``element`` (16 B aligned) as fp32."""
+    words = fx.Vector(
+        bo.buffer_load(rsrc(pointer), element // 2, vec_width=4, dtype=T.i32)
+    )
+    values = []
+    for w in range(4):
+        word = fx.Int32(words[w])
+        values += [bf_lo(word), bf_hi(word)]
+    return values
+
+
+@traced
+def _norm_row(x, norm_weight, normed, token, tid, lane, wave, squares, eps):
+    """``normed[token] = rmsnorm2d_fwd(x[token], norm_weight, eps)`` in bf16,
+    stored at device scope: AITER's arithmetic as ``k2_tail_gfx1250`` keeps it
+    (each thread's two runs squared and summed in order, the waves'
+    butterflies 1 .. 16, the eight wave sums pairwise, the mean as the sum
+    times ``v_rcp_f32`` of the width, ``eps`` added in f64, ``v_rsq_f32``, and
+    ``(x * (w + 0)) * rstd`` rounded at each product)."""
+    from atom.models.kimi_k3.mono.kernels.stages.k2_tail_gfx1250 import (
+        _normalize,
+        _rcp,
+    )
+
+    live = tid < NORM_THREADS
+    base = (tid % WAVE_SIZE) * NORM_RUN + (tid // WAVE_SIZE) * (
+        2 * NORM_RUN * WAVE_SIZE
+    )
+    base = live.select(base, fx.Int32(0))
+    values = []
+    for run in range_constexpr(2):
+        values += _norm_bf16_run(
+            x, token * LATENT + base + run * (NORM_RUN * WAVE_SIZE)
+        )
+    square = values[0] * values[0]
+    for value in values[1:]:
+        square = square + value * value
+    total = live.select(square, fx.Float32(0.0))
+    total = butterfly(total, (1, 2, 4, 8, 16), architecture=GFX1250)
+    if lane == 0:
+        fx.ptr_store(total, squares + wave)
+    gpu.barrier()
+    sums = [fx.ptr_load(squares + w) for w in range_constexpr(WAVES)]
+    pairs = [sums[2 * i] + sums[2 * i + 1] for i in range_constexpr(WAVES // 2)]
+    quads = [pairs[2 * i] + pairs[2 * i + 1] for i in range_constexpr(WAVES // 4)]
+    total = quads[0] + quads[1]
+    mean = fx.Float32(
+        fx.Float64(total * _rcp(fx.Float32(float(LATENT)))) + fx.Float64(eps)
+    )
+    rstd = hw_rsq(mean)
+    if live:
+        for run in range_constexpr(2):
+            at = base + run * (NORM_RUN * WAVE_SIZE)
+            gains = _norm_bf16_run(norm_weight, at)
+            out = [
+                _normalize(v, g, rstd)
+                for v, g in zip(values[run * NORM_RUN : (run + 1) * NORM_RUN], gains)
+            ]
+            words = (
+                fx.Vector.from_elements(out, fx.Float32)
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)
+            )
+            bo.buffer_store(
+                words, rsrc(normed), (token * LATENT + at) // 2, cache_modifier=CM_DEV
+            )
+
+
+@traced
+def _norm_and_wait(
+    x, norm_weight, normed, flags, epochs, rows, bid, tid, lane, wave, squares, eps
+):
+    """The GEMV's prologue: CTA ``bid`` normalizes row ``bid`` (if a step
+    row), publishes its flag, and waits for every step row's."""
+    epoch = ld_i32(epochs, bid) + 1
+    if bid < rows:
+        _norm_row(x, norm_weight, normed, bid, tid, lane, wave, squares, eps)
+    # the barrier waits out every wave's normed stores before the flag
+    gpu.barrier()
+    if tid == 0:
+        st_dev(epoch, flags, bid)
+        bo.buffer_store(epoch, rsrc(epochs), bid)
+    if tid < rows:
+        flag = fx.Int32(ld_dev(flags, tid))
+        while flag != epoch:
+            rocdl.s_sleep(1)
+            flag = fx.Int32(ld_dev(flags, tid))
+    gpu.barrier()
+
+
+@traced
+def _store_group(lds, accumulators, out, out_rows, row0, valid, tid, lane, wave, tiles):
+    """A one-group GEMV's outputs, as ``_project_groups`` stores them."""
+    task = tid // (ROWS * 8)
+    local_token = tid % (ROWS * 8) // 8
+    row_pair = tid % 8
+    gpu.barrier()
+    for tile in range_constexpr(tiles):
+        for index in range_constexpr(TASKS):
+            gemv_gfx1250.store_accumulator(
+                accumulators[index][tile],
+                lds.red.ptr + (TASKS * tile + index) * ACCUMULATOR_WORDS,
+                wave,
+                lane,
+            )
+    gpu.barrier()
+    for tile in range_constexpr(tiles):
+        token = tile * ROWS + local_token
+        if token < valid:
+            slot = lds.red.ptr + (TASKS * tile + task) * ACCUMULATOR_WORDS
+            low = gemv_gfx1250.row_sum(slot, 2 * row_pair, local_token, WAVES)
+            high = gemv_gfx1250.row_sum(slot, 2 * row_pair + 1, local_token, WAVES)
+            bo.buffer_store(
+                fx.Vector.from_elements([low, high], fx.Float32)
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)[0],
+                rsrc(out),
+                (token * out_rows + row0 + task * ROWS) // 2 + row_pair,
+            )
+
+
+def norm_up_rows(group_rows: int) -> int:
+    """The widest step a ``group_rows`` norm-up build serves: one group."""
+    return _group_rows(group_rows)
+
+
+def build_dp_norm_up(group_rows: int, eps: float) -> DpProjectionKernel:
+    """The routed norm and the latent up-projection of a step's rows in one
+    launch, bit for bit AITER's ``rmsnorm2d_fwd`` followed by ``build_dp_up``:
+    while the first up-weight slabs stream in, CTA ``b < rows`` normalizes
+    combine row ``b`` of ``x`` into ``normed`` (bf16 [rows, 3584] scratch),
+    every CTA waits for every row's flag, then the up GEMV of
+    ``build_dp_up`` reads ``normed`` into ``routed``. One group: a step of at
+    most ``group_rows`` rows. ``flags`` / ``epochs``: ``UP_CTAS`` i32 each,
+    zeroed once, shared by every norm-up launch on the device."""
+
+    group_rows = _group_rows(group_rows)
+    overlay_lds = _overlay_lds(group_rows)
+    slab, depth = _tdm_shape(group_rows)
+    tiles = group_rows // ROWS
+    tag = f"{eps:.0e}".replace("-", "m").replace("+", "")
+    name = f"k3_k2_dp_gfx1250_norm_up_g{group_rows}_e{tag}"
+    sources = SOURCES
+    if group_rows > UP_CTAS:
+        raise ValueError(
+            f"norm-up: CTA b normalizes row b; {group_rows} rows > {UP_CTAS} CTAs"
+        )
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(
+        x: Int64,
+        norm_weight: Int64,
+        up_weight: Int64,
+        normed: Int64,
+        routed: Int64,
+        flags: Int64,
+        epochs: Int64,
+        rows: Int32,
+    ):
+        _ = sources
+        tid, lane, wave = _wave_lane()
+        bid = fx.Int32(fx.block_idx.x)
+        row0 = bid * (TASKS * ROWS)
+        union = fx.SharedAllocator().allocate(overlay_lds)
+        lds = SimpleNamespace(gemv=union.gemv.peek().gemv, red=union.red.peek().red)
+
+        def prologue():
+            # the token slabs' LDS (``red`` overlays it) holds no copy yet
+            _norm_and_wait(
+                x,
+                norm_weight,
+                normed,
+                flags,
+                epochs,
+                rows,
+                bid,
+                tid,
+                lane,
+                wave,
+                lds.red.ptr,
+                eps,
+            )
+
+        accumulators = gemv_tdm.project(
+            lds.gemv.ptr,
+            normed,
+            LATENT,
+            group_rows,
+            up_weight,
+            fx.Int32(HIDDEN),
+            LATENT,
+            [row0, row0 + ROWS],
+            lane,
+            wave,
+            depth=depth,
+            prologue=prologue,
+            x_cache_policy=CM_DEV,
+            valid=fx.min(rows, fx.Int32(group_rows)),
+            slab_cols=slab,
+            weight_cache_policy=_KEEP_WEIGHTS,
+        )
+        _store_group(
+            lds,
+            accumulators,
+            routed,
+            HIDDEN,
+            row0,
+            fx.min(rows, fx.Int32(group_rows)),
+            tid,
+            lane,
+            wave,
+            tiles,
+        )
+
+    @flyc.jit
+    def launch(
+        x: Int64,
+        norm_weight: Int64,
+        up_weight: Int64,
+        normed: Int64,
+        routed: Int64,
+        flags: Int64,
+        epochs: Int64,
+        rows: Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        _ = sources
+        kernel(
+            x,
+            norm_weight,
+            up_weight,
+            normed,
+            routed,
+            flags,
+            epochs,
+            rows,
+            value_attrs=gemv_tdm.CLUSTER_LAUNCH["value_attrs"],
+        ).launch(
+            grid=(UP_CTAS,),
+            block=(THREADS,),
+            stream=stream,
+            cluster=gemv_tdm.CLUSTER_LAUNCH["cluster"],
+        )
+
+    DP_NORM_UP_ABI.check(kernel, launch)
+    return DpProjectionKernel(name, launch, (UP_CTAS,), (THREADS,), DP_NORM_UP_ABI)
