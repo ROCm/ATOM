@@ -399,59 +399,36 @@ def _sparse_attn_v4_paged_2src_csa_kernel(
 
 
 @triton.jit
-def _sparse_attn_v4_paged_2src_csa_split_kernel(
-    q_ptr,  # [N, H, D]
+def _csa_split_chunk(
+    q,
+    h_mask,
+    d_offs,
     unified_kv_ptr,
-    kv_indices_prefix_ptr,
-    kv_indptr_prefix_ptr,
     kv_ptr,
+    kv_indices_prefix_ptr,
     kv_indices_extend_ptr,
-    kv_indptr_extend_ptr,
-    part_acc_ptr,  # [N, S, H, D] fp32, unnormalized
-    part_ml_ptr,  # [N, S, H, 2] fp32: running max (log2 units) and sum
-    q_stride_t: tl.constexpr,
-    q_stride_h: tl.constexpr,
-    q_stride_d: tl.constexpr,
+    p_start,
+    e_start,
+    p_len,
+    e_len,
+    s,
+    qk_scale: tl.constexpr,
     pkv_stride_n: tl.constexpr,
     pkv_stride_d: tl.constexpr,
     ekv_stride_n: tl.constexpr,
     ekv_stride_d: tl.constexpr,
-    H: tl.constexpr,
-    softmax_scale: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    FULL_TILES: tl.constexpr,
 ):
-    # Split-KV form of the CSA kernel for few-token steps: each program takes
-    # one of NUM_SPLITS chunks of a token's keys (prefix then extend).
-    t = tl.program_id(0)
-    pid_h = tl.program_id(1)
-    s = tl.program_id(2)
-
-    h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
-    d_offs = tl.arange(0, BLOCK_D)
-    h_mask = h_offs < H
-    q = tl.load(
-        q_ptr
-        + t * q_stride_t
-        + h_offs[:, None] * q_stride_h
-        + d_offs[None, :] * q_stride_d,
-        mask=h_mask[:, None],
-        other=0.0,
-    )
-
     neg_large = -3.4028234663852886e38
-    qk_scale = softmax_scale * 1.4426950408889634
     m_i = tl.full((BLOCK_H,), neg_large, dtype=tl.float32)
     l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_H, BLOCK_D), dtype=tl.float32)
     k_offs = tl.arange(0, BLOCK_K)
 
-    p_start = tl.load(kv_indptr_prefix_ptr + t)
-    p_len = tl.load(kv_indptr_prefix_ptr + t + 1) - p_start
-    e_start = tl.load(kv_indptr_extend_ptr + t)
-    e_len = tl.load(kv_indptr_extend_ptr + t + 1) - e_start
     total = p_len + e_len
     chunk = tl.cdiv(tl.cdiv(total, NUM_SPLITS), BLOCK_K) * BLOCK_K
     lo = s * chunk
@@ -461,7 +438,7 @@ def _sparse_attn_v4_paged_2src_csa_split_kernel(
     p_hi = tl.minimum(hi, p_len)
     for k_start in tl.range(lo, p_hi, BLOCK_K):
         k_pos = k_start + k_offs
-        valid = k_pos < p_hi
+        valid = tl.full((BLOCK_K,), True, tl.int1) if FULL_TILES else k_pos < p_hi
         slot = tl.load(kv_indices_prefix_ptr + p_start + k_pos, mask=valid, other=0)
         kv = tl.load(
             unified_kv_ptr
@@ -486,7 +463,7 @@ def _sparse_attn_v4_paged_2src_csa_split_kernel(
     e_hi = hi - p_len
     for e_k_start in tl.range(e_lo, e_hi, BLOCK_K):
         k_pos = e_k_start + k_offs
-        valid = k_pos < e_hi
+        valid = tl.full((BLOCK_K,), True, tl.int1) if FULL_TILES else k_pos < e_hi
         slot = tl.load(kv_indices_extend_ptr + e_start + k_pos, mask=valid, other=0)
         kv = tl.load(
             kv_ptr + slot[:, None] * ekv_stride_n + d_offs[None, :] * ekv_stride_d,
@@ -504,6 +481,110 @@ def _sparse_attn_v4_paged_2src_csa_split_kernel(
         acc = acc * alpha[:, None] + tl.dot(p.to(kv.dtype), kv)
         m_i = m_new
 
+    return acc, m_i, l_i
+
+
+@triton.jit
+def _sparse_attn_v4_paged_2src_csa_split_kernel(
+    q_ptr,  # [N, H, D]
+    unified_kv_ptr,
+    kv_indices_prefix_ptr,
+    kv_indptr_prefix_ptr,
+    kv_ptr,
+    kv_indices_extend_ptr,
+    kv_indptr_extend_ptr,
+    part_acc_ptr,  # [N, S, H, D] fp32, unnormalized
+    part_ml_ptr,  # [N, S, H, 2] fp32: running max (log2 units) and sum
+    q_stride_t: tl.constexpr,
+    q_stride_h: tl.constexpr,
+    q_stride_d: tl.constexpr,
+    pkv_stride_n: tl.constexpr,
+    pkv_stride_d: tl.constexpr,
+    ekv_stride_n: tl.constexpr,
+    ekv_stride_d: tl.constexpr,
+    H: tl.constexpr,
+    softmax_scale: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    EXPECT_PREFIX: tl.constexpr = 0,
+    EXPECT_EXTEND: tl.constexpr = 0,
+):
+    # Split-KV form of the CSA kernel for few-token steps: each program takes
+    # one of NUM_SPLITS chunks of a token's keys (prefix then extend).
+    t = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    s = tl.program_id(2)
+
+    h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    d_offs = tl.arange(0, BLOCK_D)
+    h_mask = h_offs < H
+    q = tl.load(
+        q_ptr
+        + t * q_stride_t
+        + h_offs[:, None] * q_stride_h
+        + d_offs[None, :] * q_stride_d,
+        mask=h_mask[:, None],
+        other=0.0,
+    )
+
+    qk_scale: tl.constexpr = softmax_scale * 1.4426950408889634
+    p_start = tl.load(kv_indptr_prefix_ptr + t)
+    p_len = tl.load(kv_indptr_prefix_ptr + t + 1) - p_start
+    e_start = tl.load(kv_indptr_extend_ptr + t)
+    e_len = tl.load(kv_indptr_extend_ptr + t + 1) - e_start
+    tl.static_assert(EXPECT_PREFIX % BLOCK_K == 0 and EXPECT_EXTEND % BLOCK_K == 0)
+    if (EXPECT_PREFIX > 0) & (p_len == EXPECT_PREFIX) & (e_len == EXPECT_EXTEND):
+        acc, m_i, l_i = _csa_split_chunk(
+            q,
+            h_mask,
+            d_offs,
+            unified_kv_ptr,
+            kv_ptr,
+            kv_indices_prefix_ptr,
+            kv_indices_extend_ptr,
+            p_start,
+            e_start,
+            EXPECT_PREFIX,
+            EXPECT_EXTEND,
+            s,
+            qk_scale,
+            pkv_stride_n,
+            pkv_stride_d,
+            ekv_stride_n,
+            ekv_stride_d,
+            NUM_SPLITS,
+            BLOCK_H,
+            BLOCK_D,
+            BLOCK_K,
+            True,
+        )
+    else:
+        acc, m_i, l_i = _csa_split_chunk(
+            q,
+            h_mask,
+            d_offs,
+            unified_kv_ptr,
+            kv_ptr,
+            kv_indices_prefix_ptr,
+            kv_indices_extend_ptr,
+            p_start,
+            e_start,
+            p_len,
+            e_len,
+            s,
+            qk_scale,
+            pkv_stride_n,
+            pkv_stride_d,
+            ekv_stride_n,
+            ekv_stride_d,
+            NUM_SPLITS,
+            BLOCK_H,
+            BLOCK_D,
+            BLOCK_K,
+            False,
+        )
     row = (t * NUM_SPLITS + s) * H + h_offs
     tl.store(
         part_acc_ptr + row[:, None] * BLOCK_D + d_offs[None, :],
@@ -658,6 +739,7 @@ def _sparse_attn_v4_paged_2src_triton(
     # shapes, including HCA and non-512 V4 variants, use the generic kernel.
     use_csa_fast_kernel = has_prefix and avg_prefix_len > 16 and D == 512 and full_d
     num_splits = 1
+    config = None
     if use_csa_fast_kernel:
         config = (
             split_config(q, kv_indices_prefix.numel(), kv_indices_extend.numel())
@@ -670,6 +752,14 @@ def _sparse_attn_v4_paged_2src_triton(
         else:
             num_splits, num_warps = config
     if num_splits > 1:
+        # Capacity selects the specialization. Each program checks the two live
+        # CSR lengths before using complete tiles, including for padded graphs.
+        use_full_tiles = (
+            config is not None
+            and q.dtype == torch.bfloat16
+            and kv_indices_prefix.numel() == T * 512
+            and kv_indices_extend.numel() == T * 128
+        )
         head_blocks = triton.cdiv(H, block_h)
         part_acc = torch.empty(
             (T * num_splits * H, block_d), device=q.device, dtype=torch.float32
@@ -700,6 +790,8 @@ def _sparse_attn_v4_paged_2src_triton(
             BLOCK_H=block_h,
             BLOCK_D=block_d,
             BLOCK_K=_SPLIT_BLOCK_K,
+            EXPECT_PREFIX=512 if use_full_tiles else 0,
+            EXPECT_EXTEND=128 if use_full_tiles else 0,
             num_warps=num_warps,
             num_stages=num_stages,
         )
