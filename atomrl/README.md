@@ -38,7 +38,7 @@ for rollout and [Lumen](Lumen) for training.
 | Training | FSDP2, Megatron-Core (TP / EP / DP / PP / CP, sequence parallelism), LoRA |
 | Rollout | ATOM, vLLM; colocated or on dedicated GPUs and nodes |
 | Scheduling | Synchronous, one-step off-policy, fully async with partial rollout |
-| Weight sync | CUDA IPC on one node; RCCL over RDMA across nodes |
+| Weight sync | CUDA IPC on one node; RCCL over RDMA across nodes; MORI pull (`weight_sync.backend: mori_pull`, [docs](atomrl-docs/docs/source/advance/mori_pull.md)) |
 | Quantization | FP8 rollout (blockwise W8A8), FP8 KV cache, FP8 training (hybrid E4M3/E5M2), MXFP8 / MXFP4 inference; TIS / MIS rollout correction |
 | MoE | R3 routing replay, fused routing with aux loss, expert parallelism |
 | Kernels and communication | [AITER](https://github.com/ROCm/aiter) (ASM / FlyDSL / HIP / Triton), [MORI](https://github.com/ROCm/mori), [Mooncake](https://github.com/kvcache-ai/Mooncake) |

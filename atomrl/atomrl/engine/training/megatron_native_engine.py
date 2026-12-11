@@ -32,7 +32,7 @@ from atomrl.core.protocol import DataProto
 # side effect; resolution order is defined there, not here.
 from atomrl.engine.training import model_specs  # noqa: F401
 from atomrl.engine.training.base_engine import EngineRegistry
-from atomrl.engine.training.bridges import dsv4
+from atomrl.engine.training.bridges import dsv3, dsv4
 from atomrl.engine.training.bridges.core import (
     expert_local_index,
     load_hf_safetensors,
@@ -299,23 +299,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
         """Capabilities of the resolved family, or the defaults pre-``initialize``."""
         return self._spec.caps if self._spec is not None else ModelCaps()
 
-    def initialize(self) -> None:
+    def _init_parallel(self, **mpu_kwargs) -> None:
+        """Parallel sizes from ``engine_config``, Megatron's process groups and RNG.
+
+        ``mpu_kwargs`` go to ``initialize_model_parallel``; the offline weight-map
+        probe passes ``create_gloo_process_groups=False``.
+        """
         from megatron.core import parallel_state as mpu
-        from megatron.core.models.gpt.gpt_layer_specs import (
-            get_gpt_decoder_block_spec,
-            get_gpt_layer_with_transformer_engine_spec,
-        )
-        from megatron.core.models.gpt.gpt_model import GPTModel
         from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-        from megatron.core.transformer.transformer_config import TransformerConfig
-
-        from atomrl.engine.training.megatron_te_gemm_compat import (
-            install as install_te_gemm_compat,
-        )
-
-        # No-op unless megatron-core and TransformerEngine disagree about the
-        # general_gemm signature, which the MoE router path would otherwise hit.
-        install_te_gemm_compat()
 
         ec = self.engine_config
         tp = int(ec.get("tensor_model_parallel_size", 1))
@@ -348,6 +339,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 context_parallel_size=cp,
                 expert_model_parallel_size=ep,
                 expert_tensor_parallel_size=etp,
+                **mpu_kwargs,
             )
         model_parallel_cuda_manual_seed(seed)
 
@@ -356,6 +348,22 @@ class MegatronNativeEngine(MegatronBaseEngine):
         self._is_first_stage = mpu.is_pipeline_first_stage()
         self._is_last_stage = mpu.is_pipeline_last_stage()
 
+    def build_model(self):
+        """This rank's ``GPTModel`` from the HF config, before any weights (CPU init).
+
+        Needs ``_init_parallel`` first. Sets ``_spec``, ``_dims`` and ``_tfcfg``.
+        """
+        from megatron.core import parallel_state as mpu
+        from megatron.core.models.gpt.gpt_layer_specs import (
+            get_gpt_decoder_block_spec,
+            get_gpt_layer_with_transformer_engine_spec,
+        )
+        from megatron.core.models.gpt.gpt_model import GPTModel
+        from megatron.core.transformer.transformer_config import TransformerConfig
+
+        ec = self.engine_config
+        tp, pp, cp, ep, etp = self._tp, self._pp, self._cp, self._ep, self._etp
+        sp = self._sp
         # ---- HF config -> Qwen3 dims / TransformerConfig (TE-compatible) ----
         cfg_path = os.path.join(self.model_name, "config.json")
         with open(cfg_path) as fh:
@@ -586,6 +594,38 @@ class MegatronNativeEngine(MegatronBaseEngine):
             # vocab-parallel log-prob; that optimization is phase 2a-optional.)
             parallel_output=False,
         )
+        self._tfcfg = tfcfg
+        self._built_fp8_kwargs = fp8_kwargs
+        return model
+
+    def hf_state_for_rank(self, model, hf_state) -> dict:
+        """This rank's Megatron state dict from full HF weights (``build_model``'s model)."""
+        if self._is_moe:
+            return self._shard_hf_for_moe(model, hf_state)
+        if self._tp == 1 and self._pp == 1:
+            return hf_to_megatron(hf_state, self._dims, te=True)
+        # TP/PP>1: each rank keeps only its model-parallel shard. For TP the
+        # tensor is sliced along the sharded axis; for PP only this stage's
+        # layers are kept (the local key's global layer index comes from the
+        # ShardedTensor's global_offset). See ``_shard_hf_for_mp``.
+        return self._shard_hf_for_mp(model, hf_state)
+
+    def initialize(self) -> None:
+        from atomrl.engine.training.megatron_te_gemm_compat import (
+            install as install_te_gemm_compat,
+        )
+
+        # No-op unless megatron-core and TransformerEngine disagree about the
+        # general_gemm signature, which the MoE router path would otherwise hit.
+        install_te_gemm_compat()
+
+        self._init_parallel()
+        model = self.build_model()
+        ec = self.engine_config
+        tfcfg = self._tfcfg
+        tp, pp, cp, ep, etp = self._tp, self._pp, self._cp, self._ep, self._etp
+        num_experts = self._num_experts
+        fp8_kwargs = self._built_fp8_kwargs
 
         if not self._caps.supports_hf_bridge:
             # DSv4 weights come from a torch_dist checkpoint converted offline
@@ -632,16 +672,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 self.model_name,
             )
             hf_state = load_hf_safetensors(self.model_name)
-            if self._is_moe:
-                meg_state = self._shard_hf_for_moe(model, hf_state)
-            elif tp == 1 and pp == 1:
-                meg_state = hf_to_megatron(hf_state, self._dims, te=True)
-            else:
-                # TP/PP>1: each rank keeps only its model-parallel shard. For TP the
-                # tensor is sliced along the sharded axis; for PP only this stage's
-                # layers are kept (the local key's global layer index comes from the
-                # ShardedTensor's global_offset). See ``_shard_hf_for_mp``.
-                meg_state = self._shard_hf_for_mp(model, hf_state)
+            meg_state = self.hf_state_for_rank(model, hf_state)
             del hf_state
             missing = model.load_state_dict(meg_state, strict=False)
             real_missing = [k for k in missing.missing_keys if "_extra_state" not in k]
@@ -870,16 +901,22 @@ class MegatronNativeEngine(MegatronBaseEngine):
         """Build this rank's MoE Megatron state dict from full HF weights.
 
         Non-expert params (embedding, attention, norms, router, output) are TP/PP
-        sharded exactly like the dense path (plain ShardedTensor ``global_slice``;
-        MoE has no dense-MLP fused ``fc1`` factory). Expert params are selected by
-        Expert-Parallel rank -- each EP rank owns ``E / ep`` consecutive global
-        experts -- and, when Expert-Tensor-Parallel (ETP) > 1, additionally sliced:
-        ``linear_fc1`` (fused gate;up) column-parallel, ``linear_fc2`` row-parallel.
-        Handles both grouped-GEMM (``experts.linear_fc{1,2}.weight{e}``) and
-        sequential (``experts.local_experts.{e}.linear_fc{1,2}.weight``) naming.
+        sharded like the dense path: plain ShardedTensor ``global_slice``, and the
+        ``ShardedTensorFactory`` of a fused SwiGLU ``fc1`` (DeepSeek-V3's dense
+        layers and shared experts) sliced as gate and up separately. Expert params
+        are selected by Expert-Parallel rank -- each EP rank owns ``E / ep``
+        consecutive global experts -- and, when Expert-Tensor-Parallel (ETP) > 1,
+        additionally sliced: ``linear_fc1`` (fused gate;up) column-parallel,
+        ``linear_fc2`` row-parallel. Handles both grouped-GEMM
+        (``experts.linear_fc{1,2}.weight{e}``) and sequential
+        (``experts.local_experts.{e}.linear_fc{1,2}.weight``) naming. The noaux_tc
+        router bias is a buffer, so it is loaded from the buffers, in fp32.
         """
         from megatron.core import parallel_state as mpu
-        from megatron.core.dist_checkpointing.mapping import ShardedTensor
+        from megatron.core.dist_checkpointing.mapping import (
+            ShardedTensor,
+            ShardedTensorFactory,
+        )
 
         d = self._dims
         ep = mpu.get_expert_model_parallel_world_size()
@@ -887,6 +924,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         etp = mpu.get_expert_tensor_parallel_world_size()
         etp_rank = mpu.get_expert_tensor_parallel_rank()
         tp = mpu.get_tensor_model_parallel_world_size()
+        tp_rank = mpu.get_tensor_model_parallel_rank()
         num_local = d.num_experts // ep
         if num_local * ep != d.num_experts:
             raise RuntimeError(
@@ -894,7 +932,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
             )
         moe_ffn = d.moe_ffn
 
-        non_expert_full = non_expert_hf_to_megatron(hf_state, d)
+        if isinstance(d, dsv3.DSV3Dims):
+            non_expert_full = dsv3.hf_to_megatron(hf_state, d, routed_experts=False)
+        else:
+            non_expert_full = non_expert_hf_to_megatron(hf_state, d)
         ssd = model.sharded_state_dict()
         offset = _pp_layer_offset(model)
 
@@ -940,10 +981,23 @@ class MegatronNativeEngine(MegatronBaseEngine):
             full = non_expert_full[gkey]
             if tp > 1:
                 st = ssd.get(name)
-                if isinstance(st, ShardedTensor):
+                if isinstance(st, ShardedTensorFactory):
+                    assert name.endswith(
+                        "linear_fc1.weight"
+                    ), f"unexpected factory: {name}"
+                    half = full.shape[0] // 2
+                    shard = half // tp
+                    lo, hi = tp_rank * shard, (tp_rank + 1) * shard
+                    full = torch.cat([full[:half][lo:hi], full[half:][lo:hi]], dim=0)
+                elif isinstance(st, ShardedTensor):
                     sl = st.global_slice()[st.prepend_axis_num :]
                     full = full[sl]
             local_sd[name] = full.contiguous().to(torch.bfloat16)
+        for name, buf in model.named_buffers():
+            if name.endswith("mlp.router.expert_bias"):
+                gkey = _to_global_key(name, offset)
+                if gkey in non_expert_full:
+                    local_sd[name] = non_expert_full[gkey].to(buf.dtype).contiguous()
         del non_expert_full
         return local_sd
 

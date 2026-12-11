@@ -12,6 +12,7 @@ from pathlib import Path
 from atomrl.insight.api.stages import TIMING_TO_STAGE
 from atomrl.insight.core.semconv import (
     BACKEND_IPC,
+    BACKEND_MORI_PULL,
     BACKEND_RDMA,
     BACKEND_SHARED_FOLDER,
     PHASES,
@@ -53,6 +54,11 @@ RDMA = {
     "timing/weight_sync_rdma_recv_load_weights_s": 0.8,
     "timing/weight_sync_rdma_recv_verify_s": 0.1,
     "timing/weight_sync_rdma_recv_finalize_s": 0.0,
+}
+MORI_PULL = {
+    "timing/weight_sync_mori_pull_s": 0.2,
+    "timing/weight_sync_mori_pull_transfer_s": 0.17,
+    "weight_sync/backend_mori_pull": 1.0,
 }
 SHARED_FOLDER = {
     "timing/weight_sync_export_s": 9.0,
@@ -96,6 +102,13 @@ def test_shared_folder_keys() -> None:
     assert mapped["fields"] == {"bytes": 6.1e10}
 
 
+def test_mori_pull_keys() -> None:
+    mapped = map_weight_sync(MORI_PULL)
+    assert mapped["backend"] == BACKEND_MORI_PULL
+    assert mapped["phases"] == {"transfer": 0.17}
+    assert mapped["raw"] == {"timing/weight_sync_mori_pull_s": 0.2}
+
+
 def test_other_metrics_are_ignored() -> None:
     assert map_weight_sync({"loss": 1.0})["raw"] == {}
     assert set(PHASES) >= {"gather", "pack", "transfer", "install", "verify"}
@@ -105,7 +118,13 @@ def test_the_trainer_emits_no_unlisted_weight_sync_literal() -> None:
     """A new literal key in the trainer must be mapped here or listed as raw."""
     source = Path(rl_trainer.__file__).read_text(encoding="utf-8")
     literals = set(re.findall(r'"((?:timing/|mem/)?weight_sync[\w/]*)"', source))
-    known = set(IPC) | set(RDMA) | set(SHARED_FOLDER) | {"timing/weight_sync_s"}
+    known = (
+        set(IPC)
+        | set(RDMA)
+        | set(SHARED_FOLDER)
+        | set(MORI_PULL)
+        | {"timing/weight_sync_s"}
+    )
     known_prefixes = (
         "timing/weight_sync_sender_",
         "timing/weight_sync_recv_",

@@ -43,6 +43,11 @@ correct for it.
   a single node this is GPU P2P, so set `weight_sync.rdma.require_rdma: false`;
   set `weight_sync.rdma.interface` and `weight_sync.rdma.hca` to the node's NIC
   and HCA either way. A sync of Qwen3-30B-A3B (61 GB in BF16) takes about 2 s.
+- Or weight sync over MORI pull (`weight_sync.backend: mori_pull`), where each rollout
+  rank reads what it needs straight from the trainer ranks; about 0.2 s for the same
+  model on 2 nodes. It needs a Megatron-native trainer and a MORI build with
+  `mori.pull`; see [MORI pull weight sync](mori_pull.md). It has not been run with
+  the fully async or one-step off-policy modes.
 
 Setups that cannot overlap are rejected when training starts: both switches
 on, no separate rollout pool, a sleeping rollout, and for fully async also
