@@ -1356,3 +1356,31 @@ async fn non_vllm_worker_under_backend_vllm_is_refused() {
     let late = context.admit_worker(sglang_decode.as_ref()).unwrap_err();
     assert!(late.contains("routes vLLM P/D (--backend vllm)"), "{late}");
 }
+
+/// A request for several completions (`n` > 1) is refused with a 400 before
+/// either leg is sent: decode's output is read as one choice.
+#[tokio::test]
+async fn several_completions_are_refused_before_dispatch() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Decode {
+        tokens: vec![5, 6],
+        delay_ms: 0,
+        then_hang: false,
+    })
+    .await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let workers = [prefill_worker(&p, bport), decode_worker(&d)];
+    let (router, _) = router_over(BackendType::Vllm, &workers).await;
+    let router = router.expect("a vLLM gRPC P/D router");
+
+    let sampling = json!({"max_new_tokens": 8, "n": 2});
+    let body = json!({"input_ids": [11, 12, 13], "sampling_params": sampling});
+    let body: GenerateBody = serde_json::from_value(body).unwrap();
+    let response = router.route_generate(None, &body, Some("m")).await;
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+    assert_eq!((p.request_count(), d.request_count()), (0, 0));
+}

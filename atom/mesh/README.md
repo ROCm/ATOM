@@ -434,6 +434,8 @@ Workers are `vllm serve --grpc` with
   (`--data-parallel-external-lb`), each a `--decode` worker. `vllm serve --grpc`
   runs one frontend process per server, so at high concurrency one frontend for
   many decode ranks admits requests late; one server per decode rank avoids that.
+- A request for several completions (`n` > 1) is refused with a 400: decode's
+  output is read as one choice.
 - `--backend vllm` is required for vLLM gRPC workers in P/D mode.
 - The vLLM protocol is `proto/smg/vllm_engine.proto` (smg-grpc-client 1.17.0's),
   compiled in-process; SGLang workers keep smg-grpc-client 1.0.0.
