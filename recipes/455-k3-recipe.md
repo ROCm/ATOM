@@ -11,7 +11,7 @@
 >     only where P stages through transfer slots: c1024.
 >   - aiter `k3-455-dev` @ `84d82c1d0`;
 >   - `module_mla_*` and `module_deepgemm_opus` were rebuilt ([Software](#software)).
-> - **Method:** MLPerf Endpoints `4b385eb`, iteration budgets (c1024 6×613, c192 2×613, c112 / c96 / c64 / c32 1×613), false mode,
+> - **Method:** MLPerf Endpoints `4b385eb`, iteration budgets (c1024 6×613, c192 2×613, c96 / c32 1×613), false mode,
 >   with the client stopped once every window turn is done.
 > - **VR** is NVIDIA's Vera Rubin NVL72 (TRT-LLM + Dynamo) submission, mlcommons/endpoints_results `2026-11-C0`,
 >   `NVIDIA/1.0.0.kimi-k3.agentic_combined.2`, with the GPU count of each point's allocation.
@@ -20,9 +20,7 @@
 > |---|---|---|---|---|---|---|---|
 > | c1024 | `CT-D16-c1024c` | **33.2** | **1,034** | 14.6 / 18.8 ms | 6.05 / 8.74 s | 943 s (6×613) | 27.10 / 727 (32) |
 > | c192 | `CT-D16b-flydsl` (W2) | **92.33** | **501** | 8.91 / 11.09 ms | 0.76 / 1.13 s | 1,179 s (2×613) | 66.57 / 207 (48) |
-> | c112 | `CT-D16q-c112` | running | | | | 1×613 | no c112 point; C96 76.56 / 174 (32), C192 66.57 / 207 (48) |
 > | c96 | `CT-D16p-c96` | **114.4** | **296** | 7.41 / 9.06 ms | 0.55 / 0.79 s | 1,023 s (1×613) | 76.56 / 174 (32) |
-> | c64 | `CT-D16q-c64` | running | | | | 1×613 | 92.69 / 138 (32) |
 > | c32 | `CT-D16p-c32` | **139.6** | **122** | 6.13 / 7.45 ms | 0.43 / 0.65 s | 2,975 s (1×613) | no c32 point; C18 143.56 / 54 (32), C40 131.86 / 75 (48); ~136 interpolated |
 >
 > - Every run: 0 failed turns, GSM8K 0.9636-0.9666, multi-turn check 8/8.
@@ -596,11 +594,11 @@ environment (P ignores the D knobs and D the P ones). [Per-point settings](#the-
 the values:
 
 ```bash
-PT=c192   # c1024 | c192 | c112 | c96 | c64 | c32
+PT=c192   # c1024 | c192 | c96 | c32 (any lower concurrency runs c192's settings)
 WD="-e D_DP=16 -e D_MBT=2048 -e D_GMU=0.86 -e P_PREFILL_ATTN=flydsl"
 case $PT in
   c1024) WD="$WD -e POINT=c1024 -e D_LOSSLESS=1 -e K3_DECODE_FUSIONS=1" ;;   # P transfer slots 128: needs the fabric fix below
-  *)     WD="$WD -e POINT=c192 -e D_SEQS=32" ;;   # c112, c96, c64 and c32 run c192's settings
+  *)     WD="$WD -e POINT=c192 -e D_SEQS=32" ;;
 esac
 i=0; for t in <D0> <D1> <D2> <D3>; do
   ssh $t "docker exec -d $WD k3pd bash -c 'bash /root/.cache/k3pd_server.sh D $((4 * i)) > /root/.cache/logs/D.log 2>&1'"
@@ -797,9 +795,9 @@ the prefix hit up over a long run instead of trading KV for images.
 
 ### The wide D (DP16 EP16, 24 GPUs)
 
-The 12-11 runs set these on top of `POINT`'s settings above. c112, c96, c64 and c32 run `POINT=c192`.
+The 12-11 runs set these on top of `POINT`'s settings above. c96 and c32 run `POINT=c192`.
 
-| | c1024 | c192 and below (c192, c112, c96, c64, c32) |
+| | c1024 | c192 and below (c192, c96, c32) |
 |---|---|---|
 | `POINT` | c1024 | c192 |
 | D DP / EP size (`D_DP`) | 16 | 16 |
