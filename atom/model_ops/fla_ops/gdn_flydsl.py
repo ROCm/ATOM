@@ -225,6 +225,7 @@ def prefill(
     state_indices=None,
     has_initial_state=None,
     snapshot_layout="kv",
+    use_qk_l2norm_in_kernel=True,
 ):
     """Return token-major output, FP32 final KV state and optional BF16 h.
 
@@ -240,7 +241,9 @@ def prefill(
         raise ValueError("Unsupported AITER FlyDSL prefill shape/metadata")
     _log_dispatch("prefill K1-K5 (ATOM K6)")
     schedule, chunks = metadata
-    q, k = l2norm_fwd(q.contiguous()), l2norm_fwd(k.contiguous())
+    q, k = q.contiguous(), k.contiguous()
+    if use_qk_l2norm_in_kernel:
+        q, k = l2norm_fwd(q), l2norm_fwd(k)
     w, u, gc = ops()[1](
         k=k,
         v=v.contiguous(),

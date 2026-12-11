@@ -201,6 +201,21 @@ def _flydsl_prefill_metadata(
     return metadata
 
 
+def _prefill_front_metadata(
+    query_start_loc: torch.Tensor, forward_batch: Any
+) -> object | None:
+    """Build once per eager batch, outside all GDN layer forwards."""
+    if not envs.ATOM_ENABLE_GDN_PREFILL_FRONT:
+        return None
+    if query_start_loc.is_cuda and torch.cuda.is_current_stream_capturing():
+        return None
+    lengths = _host_prefill_lengths(forward_batch, query_start_loc.shape[0] - 1)
+    # No per-layer D2H fallback: absent scheduler host lengths retain Triton.
+    from atom.model_ops.fla_ops.gdn_prefill_front import build_front_metadata
+
+    return build_front_metadata(query_start_loc, lengths)
+
+
 def _track_mamba_radix_slots(forward_batch: Any, layer_id: int) -> None:
     """Decode-side mamba track after Native GDN compute.
 
@@ -1224,6 +1239,9 @@ class SGLangGDNForwardContext:
                 non_spec_state_indices_i64=idx_i64,
                 non_spec_state_indices_in_i64=idx_i64,
                 flydsl_prefill_metadata=_flydsl_prefill_metadata(
+                    query_start_loc, forward_batch
+                ),
+                prefill_front_metadata=_prefill_front_metadata(
                     query_start_loc, forward_batch
                 ),
                 # SGLangGatedDeltaNet snapshots radix-cache states out of `h`.
