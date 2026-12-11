@@ -30,6 +30,7 @@ def atom_config(**overrides):
         "max_model_len": 32768,
         "enable_tbo": False,
         "enable_tbo_decode": False,
+        "enable_return_routed_experts": False,
         "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
         "speculative_config": None,
         "compilation_config": SimpleNamespace(cudagraph_mode=CudagraphMode(False)),

@@ -3763,6 +3763,7 @@ def test_tp_cross_generation_reports_do_not_clear_or_commit_until_matched():
     boundary_hash = boundary.slot_save_spec.boundary_block_hash
     aggregator = KVOutputAggregator(world_size=2)
     host = Scheduler.__new__(Scheduler)
+    host._return_routed_experts = False
     host._early_load = EarlyLoadState()
     host.kv_connector = sched
     host.deferred_free_blocks = {}
@@ -3858,6 +3859,7 @@ def test_collapsed_sidecar_and_save_completion_clears_page_inflight():
     sched._save_inflight["723"] = {prior_operation}
     boundary_operation = sched.build_connector_meta().requests[0].save_operation
     host = Scheduler.__new__(Scheduler)
+    host._return_routed_experts = False
     host._early_load = EarlyLoadState()
     host.kv_connector = sched
     host.deferred_free_blocks = {}
@@ -3950,6 +3952,7 @@ def test_aborted_parked_load_defers_owned_resources_until_terminal(
 
     host = Scheduler.__new__(Scheduler)
 
+    host._return_routed_experts = False
     host._early_load = EarlyLoadState()
     host._inflight_prefix_wait = {}
     host.kv_connector = _Connector()
@@ -4021,6 +4024,7 @@ def test_aborted_parked_load_consumes_already_queued_terminal(queued_field):
 
     host = Scheduler.__new__(Scheduler)
 
+    host._return_routed_experts = False
     host._early_load = EarlyLoadState()
     host._inflight_prefix_wait = {}
     host.kv_connector = _Connector()
@@ -4097,6 +4101,7 @@ def test_abort_cleans_load_whose_terminal_was_already_consumed(
 
     host = Scheduler.__new__(Scheduler)
 
+    host._return_routed_experts = False
     host._early_load = EarlyLoadState()
     host._inflight_prefix_wait = {}
     host.kv_connector = _Connector()
@@ -4150,6 +4155,7 @@ def test_consume_failed_remote_kv_does_not_repeat_terminal_callback():
 
     host = Scheduler.__new__(Scheduler)
 
+    host._return_routed_experts = False
     host._early_load = EarlyLoadState()
     host.kv_connector = _Connector()
     host.failed_recving_kv_req_ids = [seq.id]
@@ -4288,6 +4294,7 @@ def test_tp_partial_sidecar_completion_never_commits():
     save_operation = meta.requests[0].save_operation
     boundary_hash = meta.requests[0].slot_save_spec.boundary_block_hash
     host = Scheduler.__new__(Scheduler)
+    host._return_routed_experts = False
     host._early_load = EarlyLoadState()
     host.kv_connector = sched
     host.deferred_free_blocks = {}
@@ -4349,6 +4356,7 @@ def test_tp_sidecar_failure_prevents_commit_after_all_workers_terminal():
     save_operation = meta.requests[0].save_operation
     boundary_hash = meta.requests[0].slot_save_spec.boundary_block_hash
     host = Scheduler.__new__(Scheduler)
+    host._return_routed_experts = False
     host._early_load = EarlyLoadState()
     host.kv_connector = sched
     host.deferred_free_blocks = {}
@@ -5304,6 +5312,7 @@ def test_chunked_prefill_save_uses_computed_frontier_and_serializes_inflight(
     pending_send = {str(seq.id)}
     freed = []
     engine_sched = Scheduler.__new__(Scheduler)
+    engine_sched._return_routed_experts = False
     engine_sched._early_load = EarlyLoadState()
     engine_sched.deferred_free_blocks = {seq.id: seq}
     engine_sched.block_manager = SimpleNamespace(deallocate=freed.append)
@@ -5408,6 +5417,7 @@ def test_finished_saving_releases_deferred_free_with_string_req_id():
 
     sched = Scheduler.__new__(Scheduler)
 
+    sched._return_routed_experts = False
     sched._early_load = EarlyLoadState()
     sched.block_manager = _BlockManager()
     sched.kv_connector = _Connector()
@@ -5439,6 +5449,7 @@ def test_producer_waits_for_send_and_final_save(send_first):
 
     host = Scheduler.__new__(Scheduler)
 
+    host._return_routed_experts = False
     host._early_load = EarlyLoadState()
     host.kv_connector = Connector()
     freed = []
@@ -5458,6 +5469,7 @@ def test_producer_waits_for_send_and_final_save(send_first):
 
 def test_finished_recv_matches_string_req_id():
     sched = Scheduler.__new__(Scheduler)
+    sched._return_routed_experts = False
     sched._early_load = EarlyLoadState()
     sched.finished_recving_kv_req_ids = ["123"]
     # kv_events disabled: skip the remote-store recording path so this test

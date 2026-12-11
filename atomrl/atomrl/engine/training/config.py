@@ -630,8 +630,9 @@ class QuantizationConfig:
 
 @dataclass
 class R3Config:
-    # Production R3 is vLLM + hard_assignment only. ``assert_supported_r3``
-    # fail-closes ATOM backends and replay_mode=distribution.
+    # R3 (``enabled`` or ``rollout_replay``) is hard_assignment from a vLLM
+    # rollout or a Ray (ray_http) ATOM rollout; ``assert_supported_r3``
+    # fail-closes every other backend, transport and replay_mode.
     enabled: bool = False
     record_router_logits: bool = False
     replay_mode: str = "hard_assignment"
@@ -952,13 +953,14 @@ class AtomRLConfig:
         # single source of truth in ``r3_scope`` (imported directly, not via
         # ``atomrl.moe``, to avoid cycling through ``R3Manager``). Runs on
         # ``OmegaConf.to_object`` too, so ``from_yaml`` needs no extra check.
-        if not self.moe.r3.enabled:
+        if not (self.moe.r3.enabled or self.moe.r3.rollout_replay):
             return
         from atomrl.moe.r3_scope import assert_supported_r3
 
         assert_supported_r3(
             replay_mode=self.moe.r3.replay_mode,
             generation_backend=self.policy.generation_backend,
+            atom_transport=self.policy.generation.atom_cfg.transport,
         )
 
     @classmethod

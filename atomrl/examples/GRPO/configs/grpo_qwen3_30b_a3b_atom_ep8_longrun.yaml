@@ -125,7 +125,7 @@ quantization:
 
 moe:
   r3:
-    # ATOM + R3 is fail-closed; vLLM hard_assignment is the production path.
+    # Off here; true replays the expert ids ATOM returns (hard_assignment).
     enabled: false
     record_router_logits: false
     replay_mode: hard_assignment

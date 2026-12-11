@@ -6,7 +6,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 if TYPE_CHECKING:
     from atom.distributed.pcp_utils import PcpBalGroup
@@ -120,6 +120,11 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
     #: The builder holding the per-request state when this one does not: a
     #: draft's, set by `ModelRunner` once every builder exists.
     state_owner = None
+
+    # Every forward's `attn_metadata.slot_mapping` holds one KV slot per token
+    # the step runs, graph capture included. Routed-expert capture indexes by
+    # it, so `enable_return_routed_experts` refuses a builder that does not.
+    supplies_token_slots: ClassVar[bool] = False
 
     @abstractmethod
     def __init__(self, block_size: int) -> None:
