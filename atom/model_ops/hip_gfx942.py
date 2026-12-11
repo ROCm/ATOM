@@ -79,6 +79,10 @@ class Hip:
         )
 
 
+def hipcc_path():
+    return os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "bin", "hipcc")
+
+
 def _cache_dir():
     """The code objects' directory under ATOM's cache root (`~/.cache/atom`,
     as `atom.utils.backends.VLLM_CACHE_ROOT`), created private. A directory
@@ -101,7 +105,7 @@ def _code_object(src, flags):
     name = os.path.splitext(os.path.basename(src))[0]
     co = os.path.join(cache_dir, f"{name}_{digest}.co")
     if not os.path.exists(co):
-        hipcc = os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "bin", "hipcc")
+        hipcc = hipcc_path()
         fd, tmp = tempfile.mkstemp(suffix=".co", dir=cache_dir)
         os.close(fd)
         cmd = [hipcc, "--genco", "--offload-arch=gfx942", "-O3", *flags, "-o", tmp, src]
