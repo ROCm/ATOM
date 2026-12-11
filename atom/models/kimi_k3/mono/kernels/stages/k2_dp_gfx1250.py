@@ -904,3 +904,350 @@ def build_dp_norm_up(group_rows: int, eps: float) -> DpProjectionKernel:
 
     DP_NORM_UP_ABI.check(kernel, launch)
     return DpProjectionKernel(name, launch, (UP_CTAS,), (THREADS,), DP_NORM_UP_ABI)
+
+
+# -- Wide K2-DP: four tasks a CTA, K split over a CTA pair of the TDM cluster --
+#
+# At c192's 64-128 rows the TDM GEMV moves every token row of every slab
+# through each CTA's LDS for only 32 weight rows (two tasks), so a CTA's LDS
+# traffic is (rows + 32) / 32 times its weight bytes, and it, not HBM, sets the
+# time (hot weights are no faster than cold ones). Four tasks (64 weight rows)
+# a CTA halve the token traffic per weight byte; splitting K in two over a
+# CTA pair keeps the CTA count. The pair (cluster ranks 2 p and 2 p + 1)
+# exchanges its cross-wave sums at cluster scope: each CTA finishes two of the
+# four tasks.
+WIDE_TASKS = 4
+WIDE_COPY_TASKS = 2
+WIDE_ROWS = WIDE_TASKS * ROWS
+WIDE_SPLIT = 2
+WIDE_SLAB = gemv_tdm.SLAB // 2
+WIDE_DEPTH = 4
+# buffer cache policy scope field SCOPE_SE: the TDM cluster's shader engine
+CM_CLUSTER = 8
+WIDE_FRONT_CTAS = (EXPERTS + LATENT) // WIDE_ROWS * WIDE_SPLIT
+WIDE_UP_CTAS = HIDDEN // WIDE_ROWS * WIDE_SPLIT
+assert WIDE_FRONT_CTAS % 4 == 0 and WIDE_UP_CTAS % 4 == 0
+assert EXPERTS % WIDE_ROWS == 0 and LATENT % WIDE_ROWS == 0
+# a CTA's hand-over: two f32 a thread a token tile
+WIDE_SCRATCH_WORDS_PER_TILE = 2 * THREADS
+
+DP_WIDE_FRONT_ABI = KernelAbi(
+    (
+        "x",
+        "router_weight",
+        "latent_weight",
+        "router_logits",
+        "latent",
+        "scratch",
+        "rows",
+    )
+)
+DP_WIDE_UP_ABI = KernelAbi(("x", "up_weight", "routed", "scratch", "rows"))
+
+
+def wide_scratch_words(group_rows: int) -> int:
+    """i32 words of the pair hand-over scratch a wide launch of ``group_rows``
+    needs: ``WIDE_SCRATCH_WORDS_PER_TILE`` a token tile a CTA."""
+    return (
+        max(WIDE_FRONT_CTAS, WIDE_UP_CTAS)
+        * (group_rows // ROWS)
+        * WIDE_SCRATCH_WORDS_PER_TILE
+    )
+
+
+def _wide_lds(group_rows: int, depth: int):
+    words = sum(tdm_lds_words(group_rows, WIDE_TASKS, depth=depth, slab=WIDE_SLAB))
+    if 4 * words > GFX1250.max_workgroup_lds_bytes:
+        raise ValueError(
+            f"wide K2-DP: {group_rows} rows at depth {depth} need {4 * words} B of LDS"
+        )
+
+    @fx.struct
+    class GemvLds:
+        gemv: fx.Array[fx.Int32, words, 16]
+
+    @fx.struct
+    class RedLds:
+        red: fx.Array[
+            fx.Float32, WIDE_TASKS * (group_rows // ROWS) * ACCUMULATOR_WORDS, 16
+        ]
+
+    @fx.union
+    class WideLds:
+        gemv: GemvLds
+        red: RedLds
+
+    return WideLds
+
+
+@traced
+def _wide_project(
+    lds,
+    x,
+    k_full,
+    rows,
+    w,
+    w_rows,
+    row0,
+    out,
+    out_rows,
+    scratch,
+    bid,
+    lane,
+    wave,
+    tid,
+    group_rows,
+    depth,
+    token_mask,
+):
+    """``out[r, row0 : row0 + 64] = bf16(x[r] @ w[row0 : row0 + 64]^T)`` for
+    the step's rows, this CTA multiplying its half of K (cluster rank parity)
+    and finishing two of the four tasks with its partner's sums."""
+    from flydsl.expr.rocdl import cluster as hw_cluster
+
+    rank = gemv_tdm._uniform(rocdl.cluster_workgroup_id_x())
+    half = rank & 1
+    kc = k_full // WIDE_SPLIT
+    tiles = group_rows // ROWS
+    valid = fx.min(rows, fx.Int32(group_rows))
+    mask = (fx.Int32(5) << half) if token_mask else fx.Int32(0)
+    accumulators = gemv_tdm.project(
+        lds.gemv.ptr,
+        x + fx.Int64(half) * fx.Int64(kc * 2),
+        k_full,
+        group_rows,
+        w + fx.Int64(half) * fx.Int64(kc * 2),
+        w_rows,
+        kc,
+        [row0 + ROWS * t for t in range(WIDE_TASKS)],
+        lane,
+        wave,
+        depth=depth,
+        valid=valid,
+        slab_cols=WIDE_SLAB,
+        weight_cache_policy=_KEEP_WEIGHTS,
+        copy_tasks=WIDE_COPY_TASKS,
+        w_stride=k_full,
+        token_mask=mask,
+    )
+    gpu.barrier()
+    for tile in range_constexpr(tiles):
+        for index in range_constexpr(WIDE_TASKS):
+            gemv_gfx1250.store_accumulator(
+                accumulators[index][tile],
+                lds.red.ptr + (WIDE_TASKS * tile + index) * ACCUMULATOR_WORDS,
+                wave,
+                lane,
+            )
+    gpu.barrier()
+    pair_task = tid // (ROWS * 8)
+    local_token = tid % (ROWS * 8) // 8
+    row_pair = tid % 8
+    # hand the partner the tasks it finishes: the low half finishes tasks 0-1,
+    # the high half tasks 2-3
+    given = 2 * (1 - half) + pair_task
+    for tile in range_constexpr(tiles):
+        slot = lds.red.ptr + (WIDE_TASKS * tile + given) * ACCUMULATOR_WORDS
+        low = gemv_gfx1250.row_sum(slot, 2 * row_pair, local_token, WAVES)
+        high = gemv_gfx1250.row_sum(slot, 2 * row_pair + 1, local_token, WAVES)
+        bo.buffer_store(
+            fx.Vector.from_elements([low, high], fx.Float32),
+            rsrc(scratch),
+            ((bid * tiles + tile) * THREADS + tid) * 2,
+            cache_modifier=CM_CLUSTER,
+        )
+    rocdl.s_wait_storecnt(0)
+    hw_cluster.cluster_barrier()
+    kept = 2 * half + pair_task
+    partner = bid ^ 1
+    for tile in range_constexpr(tiles):
+        token = tile * ROWS + local_token
+        slot = lds.red.ptr + (WIDE_TASKS * tile + kept) * ACCUMULATOR_WORDS
+        low = gemv_gfx1250.row_sum(slot, 2 * row_pair, local_token, WAVES)
+        high = gemv_gfx1250.row_sum(slot, 2 * row_pair + 1, local_token, WAVES)
+        theirs = fx.Vector(
+            bo.buffer_load(
+                rsrc(scratch),
+                ((partner * tiles + tile) * THREADS + tid) * 2,
+                vec_width=2,
+                dtype=T.f32,
+                cache_modifier=CM_CLUSTER,
+            )
+        )
+        if token < valid:
+            bo.buffer_store(
+                fx.Vector.from_elements(
+                    [low + fx.Float32(theirs[0]), high + fx.Float32(theirs[1])],
+                    fx.Float32,
+                )
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)[0],
+                rsrc(out),
+                (token * out_rows + row0 + kept * ROWS) // 2 + row_pair,
+            )
+
+
+def _wide_group_rows(group_rows: int) -> int:
+    if group_rows not in (64, 80, 96, 112, 128):
+        raise ValueError(f"wide K2-DP group rows {group_rows}")
+    return group_rows
+
+
+def build_dp_front_wide(
+    group_rows: int, depth: int = WIDE_DEPTH, token_mask: bool = False
+) -> DpProjectionKernel:
+    """``build_dp_front``'s outputs from ``WIDE_FRONT_CTAS`` CTAs of four tasks,
+    K split over each CTA pair (``_wide_project``); one group of up to
+    ``group_rows`` rows. ``scratch``: ``wide_scratch_words(group_rows)`` i32.
+    ``token_mask``: the pair sharing a K half multicasts its token slabs."""
+
+    group_rows = _wide_group_rows(group_rows)
+    wide_lds = _wide_lds(group_rows, depth)
+    name = f"k3_k2_dp_gfx1250_front_wide_g{group_rows}_d{depth}" + (
+        "_mc" if token_mask else ""
+    )
+    sources = SOURCES
+    router_groups = EXPERTS // WIDE_ROWS
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(
+        x: Int64,
+        router_weight: Int64,
+        latent_weight: Int64,
+        router_logits: Int64,
+        latent: Int64,
+        scratch: Int64,
+        rows: Int32,
+    ):
+        _ = sources
+        tid, lane, wave = _wave_lane()
+        bid = fx.Int32(fx.block_idx.x)
+        row_group = bid // WIDE_SPLIT
+        is_router = row_group < router_groups
+        w = is_router.select(router_weight, latent_weight)
+        out = is_router.select(router_logits, latent)
+        w_rows = is_router.select(fx.Int32(EXPERTS), fx.Int32(LATENT))
+        row0 = is_router.select(row_group, row_group - router_groups) * WIDE_ROWS
+        union = fx.SharedAllocator().allocate(wide_lds)
+        lds = SimpleNamespace(gemv=union.gemv.peek().gemv, red=union.red.peek().red)
+        _wide_project(
+            lds,
+            x,
+            HIDDEN,
+            rows,
+            w,
+            w_rows,
+            row0,
+            out,
+            w_rows,
+            scratch,
+            bid,
+            lane,
+            wave,
+            tid,
+            group_rows,
+            depth,
+            token_mask,
+        )
+
+    @flyc.jit
+    def launch(
+        x: Int64,
+        router_weight: Int64,
+        latent_weight: Int64,
+        router_logits: Int64,
+        latent: Int64,
+        scratch: Int64,
+        rows: Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        _ = sources
+        kernel(
+            x,
+            router_weight,
+            latent_weight,
+            router_logits,
+            latent,
+            scratch,
+            rows,
+            value_attrs=gemv_tdm.CLUSTER_LAUNCH["value_attrs"],
+        ).launch(
+            grid=(WIDE_FRONT_CTAS,),
+            block=(THREADS,),
+            stream=stream,
+            cluster=gemv_tdm.CLUSTER_LAUNCH["cluster"],
+        )
+
+    DP_WIDE_FRONT_ABI.check(kernel, launch)
+    return DpProjectionKernel(
+        name, launch, (WIDE_FRONT_CTAS,), (THREADS,), DP_WIDE_FRONT_ABI
+    )
+
+
+def build_dp_up_wide(
+    group_rows: int, depth: int = WIDE_DEPTH, token_mask: bool = False
+) -> DpProjectionKernel:
+    """``build_dp_up``'s outputs from ``WIDE_UP_CTAS`` CTAs of four tasks, K
+    split over each CTA pair (``_wide_project``)."""
+
+    group_rows = _wide_group_rows(group_rows)
+    wide_lds = _wide_lds(group_rows, depth)
+    name = f"k3_k2_dp_gfx1250_up_wide_g{group_rows}_d{depth}" + (
+        "_mc" if token_mask else ""
+    )
+    sources = SOURCES
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(x: Int64, up_weight: Int64, routed: Int64, scratch: Int64, rows: Int32):
+        _ = sources
+        tid, lane, wave = _wave_lane()
+        bid = fx.Int32(fx.block_idx.x)
+        row0 = bid // WIDE_SPLIT * WIDE_ROWS
+        union = fx.SharedAllocator().allocate(wide_lds)
+        lds = SimpleNamespace(gemv=union.gemv.peek().gemv, red=union.red.peek().red)
+        _wide_project(
+            lds,
+            x,
+            LATENT,
+            rows,
+            up_weight,
+            fx.Int32(HIDDEN),
+            row0,
+            routed,
+            HIDDEN,
+            scratch,
+            bid,
+            lane,
+            wave,
+            tid,
+            group_rows,
+            depth,
+            token_mask,
+        )
+
+    @flyc.jit
+    def launch(
+        x: Int64,
+        up_weight: Int64,
+        routed: Int64,
+        scratch: Int64,
+        rows: Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        _ = sources
+        kernel(
+            x,
+            up_weight,
+            routed,
+            scratch,
+            rows,
+            value_attrs=gemv_tdm.CLUSTER_LAUNCH["value_attrs"],
+        ).launch(
+            grid=(WIDE_UP_CTAS,),
+            block=(THREADS,),
+            stream=stream,
+            cluster=gemv_tdm.CLUSTER_LAUNCH["cluster"],
+        )
+
+    DP_WIDE_UP_ABI.check(kernel, launch)
+    return DpProjectionKernel(name, launch, (WIDE_UP_CTAS,), (THREADS,), DP_WIDE_UP_ABI)
