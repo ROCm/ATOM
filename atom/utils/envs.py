@@ -2153,6 +2153,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_REFRESH_LOCAL_PREFIX": lambda: (
         os.getenv("ATOM_POOL_REFRESH_LOCAL_PREFIX", "1") == "1"
     ),
+    # A pool is asked for a request's prefix once (`_fetch_shared_prefix`), on
+    # the request's first walk, which with ATOM_PREFILL_ORDER=cached_first is
+    # the tick it arrives. A request that then waits longer than the pool keeps
+    # free blocks finds the copy evicted at admission and recomputes it. With
+    # this set, admission asks again for a request last asked this many seconds
+    # ago or longer (only what is missing locally is copied). 0 asks once.
+    "ATOM_POOL_COPY_REASK_S": lambda: _finite_float_env(
+        "ATOM_POOL_COPY_REASK_S", 0.0, allow_zero=True
+    ),
+    # 0: the cached_first ordering probe starts no copy, so a request deep in
+    # the queue does not pull its prefix in long before it can run; the early
+    # copy (the first waiting requests) and admission start it. 1 as before.
+    "ATOM_POOL_ORDER_PROBE_COPIES": lambda: (
+        os.getenv("ATOM_POOL_ORDER_PROBE_COPIES", "1") == "1"
+    ),
     # Default on (0 turns it off). Offload load wait, the doorbell part
     # (`atom/kv_transfer/offload/load_wait.py`): each step of the
     # single-engine and DP loops runs the early tier load ahead of schedule()
