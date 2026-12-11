@@ -75,10 +75,16 @@ def _is_full_indexer_layer(layer) -> bool:
 
 
 def _refresh_quantizes_q(layer) -> bool:
-    """Whether the layer's own forward hands its indexer the FP8 q latent, so
-    ``_refresh_indexer`` does too (``_refresh_q_fp8``). Read once, when the
-    layer's ``_GlmLayerOp`` is built, from the decisions the model made at
-    init rather than derived again:
+    """Whether ``_refresh_indexer`` hands the layer's indexer the FP8 q latent
+    (``_refresh_q_fp8``): True only where the input norm emits 128-group FP8,
+    that is on block-FP8 (128x128) attention, where the refresh reproduces the
+    layer's own forward. Everywhere else the refresh hands the indexer BF16 q
+    with no scale. On FP8 PTPC attention that differs from the forward, which
+    hands the indexer per-token FP8 q and its scale; main's refresh does the
+    same today, and an attention-owned helper the refresh and the forward
+    share is left to a follow-up. Read once, when the layer's
+    ``_GlmLayerOp`` is built, from the decisions the model made at init rather
+    than derived again:
 
     - ``Indexer.quantized_q``: the attention's fused q_a norm quantizes q for
       wq_b (``DeepseekV2MLAAttention.__init__``), here in FP8;

@@ -374,7 +374,7 @@ def build_glm5_monokernel(
     # The input projection is processed ``qkv_sample_tile`` samples at a time.
     # Besides keeping the MFMA N dimension dense, this caps its normalized
     # BF16 activation tile at 12 KiB a sample: 72 KiB at the 6-sample tile,
-    # 96 KiB at S=8's 8-sample tile.  Later stages either
+    # 96 KiB at S=8's 8-sample tile (block-FP8 at TP8).  Later stages either
     # consume a smaller tensor or use the FP8 representation and therefore fit
     # all samples at once.
     #
@@ -388,9 +388,12 @@ def build_glm5_monokernel(
     # columns and each one's K chunks accumulate in the same order either way.
     # The row-major BF16 weight is 32 MB: S=8 reads it once, staging the tile
     # before the prefetch to stay in registers. The tile is 6, and 8 only at
-    # exactly S=8 outside the in-launch indexer builds, the one width where 8
-    # reads the weight once and was measured (``qkv_sample_tile_for``).
-    qkv_sample_tile = qkv_sample_tile_for(S, with_indexer)
+    # exactly S=8 on block-FP8 attention at TP8 outside the in-launch indexer
+    # builds, the one build where 8 reads the weight once and was measured
+    # (``qkv_sample_tile_for``).
+    qkv_sample_tile = qkv_sample_tile_for(
+        S, with_indexer, attention_weight is AttentionWeight.FP8_BLOCK128, H
+    )
     SAMPLE_TILE = qkv_sample_tile_rows(S, attention_bf16_rows, qkv_sample_tile)
     QA_NKC = HIDDEN // 64
     QA_UNITS = QA_NKC // (attention_k_chunks_per_unit * WAVES)

@@ -1477,44 +1477,66 @@ def test_glm_down_index_form_follows_units_a_wave():
 
 
 def test_glm_qkv_prefetch_first_within_its_vgpr_budget():
-    """The input projection's tile is 6 samples, 8 only at exactly 8 rows
-    outside the in-launch indexer; at the tile a build uses, it issues its
-    weights before the input norm up to that many samples, unless the weights
-    and the held x exceed ``QKV_PREFETCH_FIRST_VGPRS`` (the BF16-row attention
-    from six samples)."""
-    served = (1, 2, 4, 5, 6, 8, 10, 12)
-    assert [glm_layout.qkv_sample_tile_for(s, False) for s in served] == [
-        6,
-        6,
-        6,
-        6,
-        6,
-        8,
-        6,
-        6,
-    ]
-    assert {glm_layout.qkv_sample_tile_for(s, True) for s in range(1, 13)} == {6}
-    # 10 and 12 rows keep main's 6+4 / 6+6 tiles.
-    for samples in (10, 12):
-        tile = glm_layout.qkv_sample_tile_for(samples, False)
-        assert glm_layout.qkv_sample_tile_rows(samples, False, tile) == 6
+    """The input projection's tile is 6 samples, 8 only in the build it was
+    measured in: exactly 8 rows on block-FP8 attention at TP8 outside the
+    in-launch indexer. Every other attention format (FP8 PTPC, BF16), TP4 and
+    the in-launch indexer keep main's 6. At the tile a build uses, it issues
+    its weights before the input norm up to that many samples, unless the
+    weights and the held x exceed ``QKV_PREFETCH_FIRST_VGPRS`` (the BF16
+    attention from six samples)."""
+    tp8 = glm5_tp_config(8).local_heads
+    tp4 = glm5_tp_config(4).local_heads
+    assert tp8 == glm_layout.WAVES != tp4
+    block_fp8 = AttentionWeight.FP8_BLOCK128
 
-    def first(samples, bf16_rows, with_indexer=False):
-        tile = glm_layout.qkv_sample_tile_for(samples, with_indexer)
-        return glm_layout.qkv_prefetch_first(
-            samples, bf16_rows, 1 if bf16_rows else 2, tile
+    def tile(samples, attention, heads, with_indexer=False):
+        return glm_layout.qkv_sample_tile_for(
+            samples, with_indexer, attention is block_fp8, heads
         )
 
-    assert [s for s in range(1, 13) if first(s, False)] == [1, 2, 3, 4, 5, 6, 8]
-    assert [s for s in range(1, 13) if first(s, False, with_indexer=True)] == [
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
+    builds = [
+        (samples, attention, heads, with_indexer)
+        for samples in range(1, 13)
+        for attention in AttentionWeight
+        for heads in (tp8, tp4)
+        for with_indexer in (False, True)
     ]
-    assert [s for s in range(1, 13) if first(s, True)] == [1, 2, 3, 4, 5]
+    assert {tile(*build) for build in builds} == {6, 8}
+    assert [build for build in builds if tile(*build) == 8] == [
+        (8, block_fp8, tp8, False)
+    ]
+    # 10 and 12 rows keep main's 6+4 / 6+6 tiles.
+    for samples in (10, 12):
+        assert (
+            glm_layout.qkv_sample_tile_rows(
+                samples, False, tile(samples, block_fp8, tp8)
+            )
+            == 6
+        )
+
+    def first(samples, attention, heads=tp8, with_indexer=False):
+        bf16_rows = attention is AttentionWeight.BF16_ABSORB_FP8
+        bf16 = bf16_rows or attention is AttentionWeight.BF16
+        k_chunks = 1 if bf16 else 2
+        return glm_layout.qkv_prefetch_first(
+            samples,
+            bf16_rows,
+            k_chunks,
+            tile(samples, attention, heads, with_indexer),
+        )
+
+    six = [1, 2, 3, 4, 5, 6]
+    assert [s for s in range(1, 13) if first(s, block_fp8)] == six + [8]
+    assert [s for s in range(1, 13) if first(s, block_fp8, tp4)] == six
+    assert [
+        s for s in range(1, 13) if first(s, block_fp8, with_indexer=True)
+    ] == six
+    for heads in (tp8, tp4):
+        assert [
+            s for s in range(1, 13) if first(s, AttentionWeight.FP8_PTPC, heads)
+        ] == six
+    for attention in (AttentionWeight.BF16, AttentionWeight.BF16_ABSORB_FP8):
+        assert [s for s in range(1, 13) if first(s, attention)] == [1, 2, 3, 4, 5]
     budget = glm_layout.QKV_PREFETCH_FIRST_VGPRS
     assert glm_layout.qkv_prefetch_vgprs(5, True, 1, 6) <= budget
     assert glm_layout.qkv_prefetch_vgprs(6, True, 1, 6) > budget
@@ -1554,7 +1576,12 @@ def _glm_work_words(
     bf16_rows = attention is AttentionWeight.BF16_ABSORB_FP8
     ptpc = attention is AttentionWeight.FP8_PTPC
     if sample_tile is None:
-        tile = glm_layout.qkv_sample_tile_for(samples, with_indexer)
+        tile = glm_layout.qkv_sample_tile_for(
+            samples,
+            with_indexer,
+            attention is AttentionWeight.FP8_BLOCK128,
+            cfg.local_heads,
+        )
         sample_tile = glm_layout.qkv_sample_tile_rows(samples, bf16_rows, tile)
     return glm_layout.lds_arena(
         samples,
@@ -1575,8 +1602,9 @@ def _glm_work_words(
 
 
 def test_glm_lds_arena_fits_every_served_build():
-    """The 8-sample input-projection tile and TP8's 64-key split tiles at 8
-    rows fit the static LDS budget in every build mono serves: TP8 and TP4 on
+    """The input-projection tile each build takes (8 samples on block-FP8
+    attention at TP8, 6 elsewhere) and TP8's 64-key split tiles at 8 rows fit
+    the static LDS budget in every build mono serves: TP8 and TP4 on
     the external indexer at every attention format, and the TP4 in-launch
     indexer (FP8 PTPC, CP on and off), at every launch width the kernel takes
     (1-12 samples)."""

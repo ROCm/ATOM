@@ -231,8 +231,9 @@ class Glm5MonoKernel:
         # off: the shared-expert hoist (-0.94% at S=12), the head-group merge
         # (-2.47% at S=12, -0.21% at S=6), a 6-sample qkv_a tile against the
         # 4-sample one (-1.81% at S=6, -0.87% at S=12), and an 8-sample tile
-        # at exactly S=8 outside the in-launch indexer, where it reads the
-        # weight once (``qkv_sample_tile_for``), all bit-exact against the
+        # at exactly S=8 on block-FP8 attention at TP8 outside the in-launch
+        # indexer, where it reads the weight once (``qkv_sample_tile_for``;
+        # the one build it was measured in), all bit-exact against the
         # schedule they replace. Deduplicating the routed MoE measured 7.5% /
         # 2.7% SLOWER and prefetching more than one `ug` sample measured flat,
         # so neither is here at all.

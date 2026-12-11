@@ -251,7 +251,8 @@ DOWN_VECTOR_INDEX_UNITS = 32
 QKV_PREFETCH_FIRST_VGPRS = 160
 
 # Samples the input projection takes a tile (``qkv_sample_tile_for``): 6,
-# and 8 at exactly 8 rows outside the in-launch indexer builds.
+# and 8 at exactly 8 rows on block-FP8 attention at TP8 outside the in-launch
+# indexer builds.
 QKV_SAMPLE_TILE = 6
 QKV_SAMPLE_TILE_8_ROWS = 8
 
@@ -306,16 +307,19 @@ def qkv_sample_tile_rows(samples: int, attention_bf16_rows: bool, qkv_sample_til
     return samples if attention_bf16_rows and samples <= 8 else min(samples, qkv_sample_tile)
 
 
-def qkv_sample_tile_for(samples: int, with_indexer: bool) -> int:
-    """The input projection's sample tile a build uses: 8 only at exactly 8
-    samples (two k3 requests), where one tile reads the weight once and
-    measured faster on MI355X; 6 at every other width, where an 8-sample tile
-    would still read it twice (8+2 at 10 samples, 8+4 at 12) and was not
-    measured. The in-launch indexer builds (TP4) keep 6 at 8 samples too: the
-    indexer adds SAMPLE_TILE * 4608 words of LDS, and an 8-sample tile there
-    exceeds ``LDS_BUDGET_WORDS``."""
+def qkv_sample_tile_for(samples: int, with_indexer: bool, block_fp8: bool, heads: int) -> int:
+    """The input projection's sample tile a build uses: 8 only in the build it
+    was measured in, at exactly 8 samples (two k3 requests) on block-FP8
+    (128x128) attention with one attention head a wave (TP8) outside the
+    in-launch indexer, where one tile reads the weight once and measured
+    faster on MI355X; 6 everywhere else. At other widths an 8-sample tile
+    would still read the weight twice (8+2 at 10 samples, 8+4 at 12); FP8 PTPC
+    and BF16 attention, TP4 and DCP were not measured with it; and the
+    in-launch indexer adds SAMPLE_TILE * 4608 words of LDS, where an 8-sample
+    tile exceeds ``LDS_BUDGET_WORDS``."""
 
-    return QKV_SAMPLE_TILE_8_ROWS if samples == 8 and not with_indexer else QKV_SAMPLE_TILE
+    measured = samples == 8 and block_fp8 and heads == WAVES and not with_indexer
+    return QKV_SAMPLE_TILE_8_ROWS if measured else QKV_SAMPLE_TILE
 
 
 def qkv_prefetch_vgprs(
