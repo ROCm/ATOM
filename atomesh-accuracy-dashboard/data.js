@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796993488567,
+  "lastUpdate": 1796995467190,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -6818,6 +6818,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8893,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48780045043 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612101503 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1744 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "wanzhenchn@gmail.com",
+            "name": "wanzhenchn",
+            "username": "wanzhenchn"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6bf75b6883288d5e54d9d422199d8fddef16d28f",
+          "message": "fix(mesh): the ATOM gRPC client's flow-control windows are fixed, not adaptive (#4367)\n\nThe mesh-side item of wuhuikx/LLM-Booster#903 (GOAWAY\n`too_many_data_frames`) for the ATOM gRPC client. #4285 changes the vLLM\nclient for the same reason; this is the ATOM one.\n\n## What\n\n`AtomClient::connect` asked for a 16 MiB stream window and a 32 MiB\nconnection window, and turned the adaptive window on. With the versions\na build resolves (tonic 0.14, hyper 1.13 and h2 0.4.21 on 2026-12-11;\nthe repository tracks no lock file) that gives a connection which ends\nafter a few token chunks:\n\n| Step | Where | Effect |\n|---|---|---|\n| tonic sets the two sizes, then `adaptive_window` | tonic\n`transport/channel/service/connection.rs` | |\n| hyper's `adaptive_window(true)` puts both sizes back to 65,535 bytes |\nhyper `client/conn/http2.rs` (its doc: \"Enabling this will override the\nlimits set in `initial_stream_window_size` and\n`initial_connection_window_size`\") | the 16 and 32 MiB never applied |\n| h2 keeps a budget of half the connection's target window for DATA\nframes under 256 bytes | h2 `proto/connection.rs`\n`DataFrameBudget::Auto`, `proto/streams/counts.rs` | at 65,535 bytes the\nbudget is 32 KiB, some 128 small frames on all streams of the connection\ntogether |\n| past the budget h2 ends the connection | h2 `proto/streams/streams.rs`\n| GOAWAY `too_many_data_frames` (ENHANCE_YOUR_CALM); every request on\nthe connection fails with RESOURCE_EXHAUSTED |\n\nWhat spends the budget, each small frame the bytes it is short of 256:\n\n| Frame | Charged | Given back |\n|---|---|---|\n| Held unread by the router | when it arrives | when it is read |\n| Arriving on a stream the router has already reset: a request it\ncancelled (a client that left), a health check or GetServerInfo that\ntimed out; h2 remembers a reset for 5 s | when it arrives | never, up to\nh2 0.4.21 (hyperium/h2#1015); hyperium/h2#1016, merged after 0.4.21,\nstops charging these frames |\n| Of 256 bytes or more | | its excess over 256 comes back to the budget\n|\n\nA token chunk is a small frame. So on main two things end a connection,\nand with it every request on it: a router that falls behind for a moment\nunder load, and, with no backlog at all, about 130 chunks arriving for\nrequests that were cancelled, over the connection's whole life. The\nadaptive window grows only when one ping round trip carries two thirds\nof the window (43,690 bytes at the start; hyper `proto/h2/ping.rs`),\nwhich token chunks do not, so the budget stays where it starts.\n\n## Seen under load\n\nThe InferenceX sweep of the DeepSeek-V4.1-Flash ATOM P/D recipe over\ngRPC hit this (SemiAnalysisAI/InferenceX run 48245557757: AToMesh built\nfrom main `798e0a571`, one Generate call a request, each point run\nonce):\n\n| Concurrency | Pair attempts the router logged as failed with\n`GoAway(b\"too_many_data_frames\", ENHANCE_YOUR_CALM, Library)` | The\npoint's result |\n|---|---|---|\n| 256, 512 | 0 | |\n| 768 | 77, in one burst | |\n| 2048 | 980, in three bursts on the decode connection (86, 115, 779);\nthe decode engine logs the GOAWAY at the same three times | 287,392\ntok/s a GPU and a mean TTFT of 47.0 s, against 669,543 and 3.3 s for the\nsame recipe over HTTP on the same image (run 48041195050) |\n\nAt 2048 the TTFT median of the five minutes before the first GOAWAY was\n1.2 s; from the next interval to the end of the run the mean of each\nfive minutes was 35 to 64 s.\n\n## Fix\n\nThe adaptive window is off. The stream window stays 16 MiB, as it was\nmeant to be: the Session carries every request of an instance on one\nstream, in messages of any size. The connection window is 512 MiB, which\nmakes the budget about a million small frames.\n\nWhy 512 MiB: the window is sized for a whole instance's token streams\nleft unread for seconds, and for what cancelled requests leave behind\nover a connection's life. The second half of that basis lasts until a\nbuild resolves an h2 release with hyperium/h2#1016; the first half does\nnot change, so the size stays. 1024 streams at up to 250 chunks a second\neach are 256,000 frames a second.\n\n| Connection window | Small frames its budget allows | Lasts, at 256,000\nframes/s unread |\n|---|---|---|\n| 65,535 B (the adaptive start) | about 128 | 0.5 ms |\n| 32 MiB (what main asked for) | about 65,000 | 0.25 s |\n| 128 MiB | about 260,000 | 1 s |\n| 512 MiB | about 1,000,000 | 4 s |\n\nToo small a window fails every request on the connection; too large a\none only raises a bound. The bound is for each connection: at most this\nmuch payload unread, or about half of it (256 MiB) in h2's bookkeeping\nwhere the frames are small. Nothing is allocated for it. An instance has\none such connection, one for each `url@rank` worker with `--dp-aware`,\nand the Session's own with `--atom-grpc-session`.\n\n## What it does not cure\n\nWith h2 up to 0.4.21 the frames that arrive for cancelled requests are\nnever given back (hyperium/h2#1015, \"Small DATA frame budget is never\nrefunded for small frames discarded on locally reset streams\"), so a\nconnection that carries nothing but token chunks still ends once about a\nmillion of them have arrived for requests that were cancelled. That is\nfar away (some 130 on main), and any frame of 256 bytes or more pays\ninto the budget: the Session's step messages do, as soon as a step\ncarries a few dozen sequences. hyperium/h2#1016, merged on 2026-11-26\nafter 0.4.21, stops charging those frames: once a build resolves a\nrelease with it, only frames left unread spend the budget. Removing the\nlimit altogether takes h2's `data_frame_budget` setting, which hyper and\ntonic do not pass through.\n\nWith h2 before 0.4.19 the budget does not follow the connection window,\nand this change would not move it; a build resolves 0.4.21 (2026-12-11).\n\n## Test\n\n`token_chunks_left_unread_for_a_moment_do_not_end_the_connection`: 600\none-token chunks, each sent once the one before it has gone out so that\neach is a frame of its own, all sent before anything is read, then read\nto the end.\n\n| Client settings | Result |\n|---|---|\n| main's (adaptive window on) | fails on the assertion that the read saw\nno error: `Some(Transport(Status { code: ResourceExhausted, message: \"h2\nprotocol error: error reading a body from connection\", source:\nSome(hyper::Error(Body, Error { kind: GoAway(b\"too_many_data_frames\",\nENHANCE_YOUR_CALM, Library) })) }))` |\n| this PR's | passes: all 600 chunks and the complete are read |\n\n## Not in this PR\n\n- The other two gRPC clients. On main the SGLang and vLLM clients are\nsmg-grpc-client's and still turn the adaptive window on; #4285 changes\nthe vLLM one.\n- More than one connection to an instance (#4285 opens four to a vLLM\nworker): the Session is one stream by design.\n- No GPU run: the change is the client's connection settings, and the\nfailure it removes is reproduced by the test.\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T20:11:59+08:00",
+          "tree_id": "b91fed8dfc40e7f3e558906f899fc09cf542a9dd",
+          "url": "https://github.com/ROCm/ATOM/commit/6bf75b6883288d5e54d9d422199d8fddef16d28f"
+        },
+        "date": 1796995466433,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.953,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48780111806 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612101503 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.953 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8961,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48780111806 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612101503 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1562 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8961,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48780111806 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612101503 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1615 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
