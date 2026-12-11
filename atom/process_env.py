@@ -85,8 +85,8 @@ def scoped_env(**values: str | None) -> Iterator[None]:
 def pageable_copy_env() -> dict[str, str]:
     """What a process that copies checkpoint weights to a GPU starts with,
     for ``scoped_env`` around its spawn (part of ``gpu_worker_env``; alone
-    around the weight cache daemon's rank processes; set in the launcher by
-    ``setup_sglang_plugin_process``).
+    around the weight cache daemon's rank processes). Under the vLLM and
+    SGLang plugins the host sets the same value itself.
 
     ``GPU_PINNED_MIN_XFER_SIZE`` past any copy's size unless the launcher set
     it: HIP then copies between pageable host memory and the GPU, in either
@@ -94,8 +94,9 @@ def pageable_copy_env() -> dict[str, str]:
     ``hipHostMalloc`` memory, 1 MiB at a time, and the GPU copy), for the
     process's whole life, not only while it loads. At ROCm 7.2's default
     (1 MiB; ``1`` restores it there) a larger copy registers the caller's
-    pages with the driver instead and the GPU reads or writes them in place. A loader's pages are a safetensors file's mapping, private
-    and writable, registered one tensor at a time from 16 threads a rank. KFD
+    pages with the driver instead and the GPU reads or writes them in place.
+    A loader's pages are a safetensors file's mapping, private and
+    writable, registered one tensor at a time from 16 threads a rank. KFD
     faults a writable mapping's pages for write as it pins them, which breaks
     copy-on-write: every page is copied out of the page cache into anonymous
     memory during the pin (ROCm/rocm-systems#15545), about doubling the host
@@ -205,14 +206,10 @@ def setup_diffusion_worker_process(
 
 def setup_sglang_plugin_process(gpu_archs: str | None) -> None:
     """ATOM's SGLang plugin entry point (``register_plugin``), before SGLang
-    parses its server args and starts its workers, which inherit this
-    environment: the arch list AITER's JIT reads (``GPU_ARCHS``; None: as
-    inherited), and ``pageable_copy_env``, since ATOM's own ``load_model``
-    copies the weights there too
-    (``atom/plugin/sglang/models/base_model_wrapper.py``)."""
+    parses its server args: the arch list AITER's JIT reads (``GPU_ARCHS``);
+    None: as inherited."""
     if gpu_archs is not None:
         os.environ["GPU_ARCHS"] = gpu_archs
-    os.environ.update(pageable_copy_env())
 
 
 def set_compile_cache_dirs(*, inductor_cache: str, triton_cache: str) -> None:
