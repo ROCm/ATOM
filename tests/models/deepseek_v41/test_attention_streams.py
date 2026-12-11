@@ -251,6 +251,7 @@ def test_forward_orders_window_and_side_stream_joins(
         log.append("norm/window"),
         (None, None),
     )[1]
+    instance._decode_q_window_enabled = False
     instance._use_fused_attention = lambda *a: fused
     instance._fused_output_buffers = MethodType(
         Attention._fused_output_buffers, instance
