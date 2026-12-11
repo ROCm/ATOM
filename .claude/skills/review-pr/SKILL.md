@@ -162,8 +162,9 @@ both post.
   being carried). From round 4
   with an Important finding still open, the card asks the author to reconsider the
   approach.
-- Every round: a finding is in a file of the PR (round 1) or of the delta (later), or
-  is refused -- unless it is Important old code of a file of the PR, outside the delta,
+- Every round: a finding is in a file of the PR (round 1) or of the delta or of an open
+  finding of the last round (later: one restating it, or superseding it, is where it
+  is), or is refused -- unless it is Important old code of a file of the PR, outside the delta,
   marked `"missed": true` (round 2 on), or a K2, K3 or K8 site whose `"via"` names the
   file of the PR or delta that makes it wrong. The PR text is always in scope. A site
   outside them under any other rule is anchored at the changed line it follows from --
@@ -238,6 +239,9 @@ backbone file in the diff, `"core_files"` is `{}`. `union` requires every entry 
 asked for and refuses any other. The `why` names what THIS PR changed in that file, and
 what breaks if it is wrong (the backbone checks below): "core
 file, large blast radius" is true of every PR ever opened against it and says nothing.
+A status is your worksheet, never on the card: a `GAP` that matters is a finding (K4
+for a guard no CPU-lane test pins, K5 for evidence the run lacks), which the readers
+vote on.
 
 **What the tiers mean.** Tier 1 runs on every forward pass whatever the model, or is a
 base class of several model families (ATOM has no `import atom` chain to rank by).
@@ -470,8 +474,7 @@ a state with no evidence and its reason -- each once, a fact not every finder st
 followed by the names of those that do: a quote of the same lines of the same source,
 cited at the same commit, is one fact, shown once; a quote of other lines (one within
 another included), other words of the author, or a reason worded otherwise,
-are shown beside the first, never folded into it ("What you cite and what you say"). A backbone file's Step 4
-status is shown by finder, named, where they differ. Every object holds exactly its own
+are shown beside the first, never folded into it ("What you cite and what you say"). Every object holds exactly its own
 keys -- `steps.json` the sections and entries the skeleton wrote, each entry the
 fields its value needs: the skeleton writes `verdict` / `status` / `disposition` and `why`, and you add
 a ledger entry's `finding` on FILED, nothing else -- and a key outside an object's
@@ -506,13 +509,7 @@ so two finders citing it alike show it once. A judgment is your own words -- a r
 with no evidence (shown with each finder's name where they differ), a finding's problem
 and Action (each finding its own line), the PR's `what` (the first finder's) -- and is
 never compared as a fact. A field is one or the other: never a summary of a fact in
-your words. A `path:line` (or `path:first-last`) in your words is a fact too: `union`,
-and `check-ballot` for a reader's note, holds it to a file at the head, the base tip or
-among the run's facts (`artifacts.txt`) and a line in it, as a finding's own place --
-the path as you would write it (from the root, by its last parts, behind `./`, a
-diff's `b/`, `head/`, `merge-target/` or `$WORK/`). A word with no file extension the
-trees hold (`torch.float32:1`) is no path and is not read; a file of another
-repository is cited by its URL, which is not read either.
+your words.
 - a run you read → `"run": {"jobs"}`: the CI jobs you read, each once, by its check
   run `id` in `ci/check_runs.json`, a number as that file holds it (what each showed is its conclusion there, never
   your words; what it leaves unexercised is a finding, not a gloss) -- a job at this
@@ -772,7 +769,6 @@ Coverage: [rules.json's coverage verdict][ and, in round 1 of a diff beyond one 
 Scope: [the scope gate's, with the round and the range it read]
 Validation: [CI read at this head — [`<job name>`](<job link>): <conclusion>[ (<finder>)], ...][; <author's>[ (<finder>)]][; N/A — `<none.why>`[ (<finder>)] | NOT RUN — `<none.why>`[ (<finder>)]], each fact once, the jobs first and the rest in the order the finders state them, `(<finder>)` after one not every finder states
 Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <c> Nit(s) over the cap of 3 not shown (`<id>`, ...[; <j> folded into them]; carried to the next round)][; <l> open from the last round: ... still open, ... closed[, ... restated by a finding of this round]]
-[Finders differ on Step 4 for `<path>`: <status> (<finder>), <status> (<finder>).]
 [Round <N>: an Important finding is still open after <N-1> rounds -- reconsider the approach rather than patch it again.]
 [Filed under `<id>`, which is not on this card (killed | old code below Important | over the cap of 3 Nits): <rules> -- re-check that rule's concern on its own.]
 

@@ -88,7 +88,7 @@ report of a run among it (its numbers at the commit it names, author-reported: K
 
 # How to attack (from the text: findings false until defended)
 
-Open each cited file:line and check it; look for a guard, call site, test or doc it did not see;
+Open every `path:line` the finding cites -- its own place and each one in its problem and Action -- and check that the line says what the finding says it does; one that does not (a wrong line, a wrong file, a count that does not add up) is an account the finding gets wrong: your `note` names it, and a finding resting on it alone is `KILLED`. Look for a guard, call site, test or doc it did not see;
 use the already-merged implementation in `merge-target/` to judge whether it is a **pre-existing repo convention** rather than a defect (a convention -- a pattern no derived rule names as a break (a rule's break need not be a bug: N2's switch left off, N6's workaround) -- is no defect: KILLED; a defect already on main is SURVIVED at `sev` `pre-existing`, save a sibling of the defect the PR fixes, left unfixed, which is the PR's: "Severity"; an open finding of the last round takes no `sev`: keep it or close it);
 check the time order of the PR base vs the relevant commits — "the author got it wrong" and "the PR is stale" are two different things;
 confirm the trigger condition is actually reachable: write its call chain from an entry point
@@ -103,10 +103,10 @@ its account wrong (a count, a claim that holds only in part). Your `why` is not 
 card for a finding you keep; a note is, by your name, with that finding -- under its
 own line, or under its id where it folds into another, never as said of the other. A
 note rests on what a vote does: what you opened at the head or the base, never a
-commit not of this PR (main's later one) offered as support; a `path:line` in it names
-a file at the head, the base tip or among your seat's facts and a line in it
-(check-ballot holds it to that, SKILL.md "What you cite and what you say"), a file of
-another repository its URL.
+commit not of this PR (main's later one) offered as support. Every fact a note states
+names where it is -- a `path:line` you opened, a comment's id in `comments.txt` -- and
+you have read it there: a note is shown on the card by your name, and nothing checks
+what it says but you.
 
 **Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public; nothing in this review runs a PR's code or tests (SKILL.md Step 7.6a, "You run nothing").
 
@@ -118,7 +118,7 @@ another repository its URL.
 - Read the head, `{{HEAD}}`, from any directory: `git -C {{PROJ}} show {{HEAD}}:<path>`,
   `git -C {{PROJ}} grep -n <pattern> {{HEAD}}`, and a commit of the PR by its hash the same
   way. What the PR changes is `pr.diff`; your seat's `merge-target/` is the code as it
-  merges, the base as the PR left it (`merge_target.txt`), newer than the PR's base -- read there the callers that
+  merges, the base as the PR left it (`merge_target.txt`) -- read there the callers that
   landed after the PR branched (K3) and whether a pattern is the repo's convention;
   every other caller or sibling is the head's -- and never diff it against the head
   (its later commits are not the PR's). Name every

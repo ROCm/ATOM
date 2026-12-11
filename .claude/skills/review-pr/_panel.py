@@ -81,7 +81,7 @@ next stage to read.
 each once, and reads each once: one whose card.json or steps.json is unreadable or
 incomplete is dropped, and then union exits red and writes nothing, so the gate has no
 union to decide from; so does any rejected line. It writes union.jsonl and
-panel.json (the finders' names, what FILED rules name, and where the finders differ); the gate trusts neither: it makes both again from the finders
+panel.json (the finders' names and what FILED rules name); the gate trusts neither: it makes both again from the finders
 panel.json names (collect, the code union runs) and refuses unless they, and every
 seat's copy of union.jsonl, are those bytes. A line of prior.jsonl that is not an
 object with a text id is refused, never skipped. Each kept finding gets the id
@@ -134,6 +134,12 @@ import stat
 import subprocess
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _rules_data  # the rules, one record per id: a carried finding's class is one
+
+# Every rule id there is: a carried finding's class (carried_problem), which need not be
+# derived for this round's diff.
+RULE_IDS = frozenset(r["id"] for r in _rules_data.RULES)
 SEVERITY = {"red": "🔴", "warn": "⚠️", "nit": "📝", "pre-existing": "📝 Pre-existing:"}
 # Least to most severe.
 RANK = ("pre-existing", "nit", "warn", "red")
@@ -295,11 +301,6 @@ def git(root, *args, stdin=None):
         err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
         raise GitError(f"git {args[0]} failed: {err[0] if err else proc.returncode}")
     return proc.stdout
-
-
-def line_count(data):
-    """How many lines `data` (bytes) holds, a last one with no newline counted."""
-    return data.count(b"\n") + (not (data.endswith(b"\n") or not data))
 
 
 def read_bytes(path, name=None):
@@ -472,9 +473,13 @@ def carried_problem(row):
     for k, allowed in (("side", SIDES), ("sev", SEVERITY), ("basis", BASES)):
         if row[k] not in allowed:
             return f"{k} {row[k]!r} is not one of {', '.join(allowed)}"
+    if row["class"] not in RULE_IDS:
+        return f"class {row['class']!r} is no rule"
     line = row["line"]
     if line is not None and (type(line) is not int or line < 1):
         return f"line {line!r} is neither a line number nor null"
+    if row["file"] in PR_TEXT and (line is not None or row["side"] != "head"):
+        return "the PR text is the head's, with no line"
     if type(row.get("shown", True)) is not bool:
         return f"shown {row['shown']!r} is not true or false"
     raised = row.get("raised", [])
@@ -605,7 +610,6 @@ class Round:
 
     def __init__(self, work):
         work = pathlib.Path(work)
-        self.work = work
         self.kept, self.facts, self.meta = (
             read_json(work / n) for n in (SCOPE, RULES, META)
         )
@@ -706,7 +710,7 @@ class Round:
         rows = [row for _, row in lines]
         distinct(rows, PRIOR)
         self.prior = {r["id"]: r for r in rows}
-        self.seen, self.listed = {}, {}
+        self.seen = {}
 
     def site(self, path, side):
         """The line count of `path` in `side`'s tree, or None where it is no file. A
@@ -722,57 +726,25 @@ class Round:
                 blob = git(self.root, "cat-file", "blob", f"{self.trees[side]}:{path}")
             except (GitError, UnicodeEncodeError):
                 blob = None
-            self.seen[key] = None if blob is None else line_count(blob)
+            if blob is None:
+                self.seen[key] = None
+            else:
+                ends = blob.endswith(b"\n") or not blob
+                self.seen[key] = blob.count(b"\n") + (not ends)
         return self.seen[key]
-
-    def listing(self, side):
-        """Every file path of `side`'s tree, read once."""
-        if side not in self.listed:
-            out = git(self.root, "ls-tree", "-r", "--name-only", "-z", self.trees[side])
-            self.listed[side] = out.decode("utf-8", "surrogateescape").split("\0")
-        return self.listed[side]
-
-    def cited(self, path):
-        """The places a path cited in prose names, as (lines of, a file) thunks, or None
-        where it is no file path at all. The path is read as prose writes one: from the
-        repository's root or by its last parts, behind any prefix (`./`, a diff's `b/`,
-        a seat's `head/` or `merge-target/`, an absolute path): the longest of its tails
-        naming a file at the head, the base tip or among the run's facts (ARTIFACTS)
-        decides. None of them naming one, it is a path only where its extension is one
-        the trees hold -- else it is a word (`torch.float32`), not a citation."""
-        parts = [p for p in path.split("/") if p not in ("", ".")]
-        facts = set(
-            read_bytes(self.work / ARTIFACTS).decode("utf-8", "replace").split()
-        )
-        for k in range(len(parts)):
-            tail = "/".join(parts[k:])
-            places = [
-                (lambda p=p, side=side: self.site(p, side))
-                for side in SIDES
-                for p in self.listing(side)
-                if p == tail or p.endswith("/" + tail)
-            ]
-            places += [
-                (lambda f=f: line_count(read_bytes(self.work / f)))
-                for f in facts
-                if f == tail or f.endswith("/" + tail)
-            ]
-            if places:
-                return places
-        if "exts" not in self.listed:
-            paths = (p for s in SIDES for p in self.listing(s) if "." in p)
-            self.listed["exts"] = {p.rsplit(".", 1)[-1].lower() for p in paths}
-        ext = parts[-1].rsplit(".", 1)[-1].lower() if parts else ""
-        return [] if ext in self.listed["exts"] else None
 
 
 def out_of_scope(finding, rnd):
     """Why a finding is outside this round's files, or []: the PR's files in round 1,
-    the delta's later (None when unknown: no check)."""
+    the delta's later, with the files the last round's open findings are in -- a
+    finding restating one (a verified one superseding it) is where it is (None when
+    unknown: no check)."""
     # `missed` is old code an earlier round missed: it lifts the delta, never the PR's
     # files, which every earlier round's scope was drawn from.
     missed = finding.get("missed") is True
     delta = rnd.delta if not missed else None
+    if delta is not None:
+        delta = [*delta, *(f["file"] for f in rnd.prior.values())]
     scope = delta if delta is not None else rnd.files
     where = finding["file"]
     if scope is None or where in scope or where in PR_TEXT:
@@ -802,39 +774,6 @@ def place_problem(where, side, line, rnd):
     if line is not None and not 1 <= line <= rnd.site(where, side):
         return [f"line {line} is not a line of {where} at the {side}"]
     return []
-
-
-# A `path:line` or `path:first-last` prose cites: a path whose last part has a
-# letter-led extension, not inside a word or a URL (CITED_URL is taken out first).
-CITED = re.compile(
-    r"(?<![\w.\-/$])((?:[\w.\-$]*/)*[\w\-]+(?:\.[\w\-]+)*\.[A-Za-z]\w*):(\d+)(?:-(\d+))?(?!\d)"
-)
-CITED_URL = re.compile(r"https?://\S+")
-
-
-def cited_problem(words, rnd):
-    """Why a `path:line` the text `words` cites is no line the run holds, or '': the
-    path names a file at the head, the base tip or among the run's facts (Round.cited,
-    as prose writes a path) and its line, or its range, lies within one of them. A word
-    that is no path (`torch.float32:1`) is not read; a file of another repository is
-    cited by its URL, which is not read either."""
-    if not isinstance(words, str):
-        return ""
-    for m in CITED.finditer(CITED_URL.sub(" ", words)):
-        path, first = m.group(1), int(m.group(2))
-        last = int(m.group(3) or first)
-        places = rnd.cited(path)
-        if places is None:
-            continue
-        if not places:
-            return (
-                f"cites {m.group(0)}, but {path} names no file at the head, the base tip "
-                "or among the run's facts (a file of another repository is cited by its "
-                "URL)"
-            )
-        if not any(1 <= first <= last <= (lines() or 0) for lines in places):
-            return f"cites {m.group(0)}, past the end of every file {path} names"
-    return ""
 
 
 def raised_problem(raised_by, rnd):
@@ -889,9 +828,6 @@ def problems(finding, rnd):
     else:
         bad += place_problem(where, side, line, rnd)
     bad += raised_problem(finding.get("raised_by"), rnd)
-    for k in ("problem", "action"):
-        why = cited_problem(finding[k], rnd)
-        bad += [f"{k} {why}"] if why else []
     if type(missed) is not bool:
         bad.append("missed is not true or false")
     elif missed and (sev not in IMPORTANT or rnd.number < 2):
@@ -913,14 +849,7 @@ def card_problem(card, rnd):
     if why:
         return f"{CARD} {why}"
     why = validation_problem(card.get("validation"), rnd)
-    if why:
-        return f"{CARD} `validation`: {why}"
-    none = card["validation"].get("none")
-    for where, words in (("what", card["what"]), ("why", (none or {}).get("why"))):
-        why = cited_problem(words, rnd)
-        if why:
-            return f"{CARD} `{where}` {why}"
-    return ""
+    return f"{CARD} `validation`: {why}" if why else ""
 
 
 # The Validation line's states with no evidence (SKILL.md Step 7.6a): N/A, nothing to
@@ -1610,21 +1539,6 @@ def seat_dir(work, name):
     return d
 
 
-def differences(dirs, steps_of, rnd):
-    """Where the finders' records of one fact disagree, by finder name: each backbone
-    file's Step 4 status ({path: {name: status}}, the paths they differ on). It is a
-    fact of the run, not of one finder: the card shows every finder's when they differ,
-    never the first one's alone. (The Validation line names a finder beside each fact
-    not every finder states: validation_line.)"""
-    names = [d.name for d in dirs]
-    core = {}
-    for path in rnd.backbone:
-        said = {n: s["core_files"][path]["status"] for n, s in zip(names, steps_of)}
-        if len(set(said.values())) > 1:
-            core[path] = said
-    return {"core_files": core}
-
-
 def collect(work, dirs, rnd):
     """(union rows, panel.json, every finder's card) as `union` makes them from the
     finders' directories (`dirs`, finder_dirs of their names): the one computation
@@ -1632,7 +1546,7 @@ def collect(work, dirs, rnd):
     finder it drops and every line or rule it rejects: each is the finder's to finish
     (`check` names them first), and a card made around one would claim what nobody
     checked."""
-    dropped, rows, cards, steps_of, filed = [], [], [], [], {}
+    dropped, rows, cards, filed = [], [], [], {}
     for k, finder in enumerate(dirs, 1):
         try:
             card, steps, found, bad = take_finder(work, finder, k, rnd)
@@ -1643,7 +1557,6 @@ def collect(work, dirs, rnd):
             where = f"line {b['line']}" if "line" in b else f"rule {b['rule']}"
             dropped.append(f"finder {finder.name} {where}: {'; '.join(b['why'])}")
         cards.append(card)
-        steps_of.append(steps)
         rows += found
         # Each FILED rule by the finding it is filed under (its id is that line's), so
         # the gate can say when that finding is killed and takes the rule's concern off.
@@ -1657,11 +1570,7 @@ def collect(work, dirs, rnd):
         raise PanelError("; ".join(dropped))
     rows += [prior_item(f) for f in rnd.prior.values()]
     distinct(rows, UNION)
-    panel = {
-        "finders": [d.name for d in dirs],
-        "filed": filed,
-        "differ": differences(dirs, steps_of, rnd),
-    }
+    panel = {"finders": [d.name for d in dirs], "filed": filed}
     return rows, panel, cards
 
 
@@ -1734,7 +1643,7 @@ def check_ballot(work, name):
     d = seat_dir(work, name)
     clear(pathlib.Path(work), GATE_OUT)
     ids = {r["id"]: r for _, r in jsonl(d / UNION) if isinstance(r, dict) and "id" in r}
-    votes, void = ballot(d / BALLOT, ids, Round(work))
+    votes, void = ballot(d / BALLOT, ids)
     if ids and not votes and not void:
         void = [f"{name}: no {BALLOT} voting on {len(ids)} finding(s)"]
     for line in void:
@@ -1796,10 +1705,9 @@ def seat(work, name):
     return d
 
 
-def ballot(path, ids, rnd):
+def ballot(path, ids):
     """({finding id: row}, [void lines]) of one seat; `ids` maps each finding of the
-    union to its row, and a note's cited lines are held to the round's trees (rnd,
-    cited_problem). A ballot with any void line (a malformed row, a finding voted on
+    union to its row. A ballot with any void line (a malformed row, a finding voted on
     twice, a finding not voted on) or that cannot be read is no ballot at all: the seat
     did not vote (prompts/refuter.md)."""
     seat_name = path.parent.name
@@ -1812,9 +1720,6 @@ def ballot(path, ids, rnd):
     rows, void, count = {}, [], collections.Counter()
     for n, row in lines:
         why = ballot_problem(row, ids)
-        if not why and row.get("note") is not None:
-            cited = cited_problem(row["note"], rnd)
-            why = f"note {cited}" if cited else ""
         if why:
             void.append(f"{seat_name}:{n}: {why}")
             continue
@@ -2122,9 +2027,6 @@ def panel_notes(panel, rnd, rows, sat, quorum, cut, still):
         if said["superseded"]:
             line += f", {said['superseded']} restated by a finding of this round"
     notes = [line]
-    for path, said_by in panel["differ"]["core_files"].items():
-        each = ", ".join(f"{status} ({name})" for name, status in said_by.items())
-        notes.append(f"Finders differ on Step 4 for {code(path)}: {each}.")
     if rnd.number >= ROUND_CAP and any(f.get("sev") in IMPORTANT for f in still):
         notes.append(
             f"Round {rnd.number}: an Important finding is still open after "
@@ -2241,7 +2143,7 @@ def vote(work):
     ids = {f["id"]: f for f in found}
     votes, void = {}, []
     for name in sat:
-        votes[name], bad = ballot(work / SEATS / name / BALLOT, ids, rnd)
+        votes[name], bad = ballot(work / SEATS / name / BALLOT, ids)
         void += bad
         if ids and not votes[name] and not bad:
             void.append(f"{name}: no {BALLOT} voting on {len(ids)} finding(s)")
@@ -2506,11 +2408,6 @@ def main(argv):
     | check <work> <finder> | union <work> [finder...] | seat <work> <seat>
     | check-ballot <work> <seat> | gate <work>.
     A finder is one of FINDERS by name, a seat by the name `seat` gave it."""
-    # SKILL.md has the operator run this file directly: the version is said here, as
-    # fetch.sh and render.sh say it, before an older Python fails deep inside a step.
-    if sys.version_info < (3, 10):  # noqa: UP036 -- run by an operator's python3
-        print("review-pr needs Python 3.10 or later", file=sys.stderr)
-        return 1
     # A refusal may quote what a finder wrote, a path no encoding holds among it: it is
     # printed escaped, never a traceback in its place.
     for stream in (sys.stdout, sys.stderr):

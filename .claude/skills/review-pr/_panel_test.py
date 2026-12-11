@@ -134,7 +134,13 @@ def check_runs(head):
 
 @pytest.fixture
 def work(tmp_path):
-    repo, w = tmp_path / "repo", tmp_path / "work"
+    return make_work(tmp_path)
+
+
+def make_work(root):
+    """A run fetch.sh made, under `root`: its repository and its WORK (the fixture's,
+    or a later round's of the same PR)."""
+    repo, w = root / "repo", root / "work"
     repo.mkdir()
     w.mkdir()
     git(repo, "init", "-q")
@@ -1379,7 +1385,6 @@ def test_union_takes_every_finder_the_run_holds_by_name(work):
     assert json.loads((work / "panel.json").read_text()) == {
         "finders": ["finder-a", "finder-b"],
         "filed": {},
-        "differ": {"core_files": {}},
     }
 
 
@@ -2608,6 +2613,20 @@ def test_an_open_finding_never_folds_under_another_open_one(work):
     assert "restated by a finding of this round" not in panel_line(work)
 
 
+def test_a_verified_restatement_outside_the_delta_supersedes_its_open_finding(work):
+    """The last round's open finding sits in a file this round's delta does not touch:
+    a verified finding restating it there is in scope, and supersedes it."""
+    scope(work, 2, delta=["b.py"], prior=[dict(PRIOR[0], sev="nit", basis="inferred")])
+    rows = [finding("a.py", 1, "warn", "K3")]
+    st = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    assert union(work, [finder(work, "finder-a", rows, step=st)]) == 0
+    votes = [("r1.1.1", "SURVIVED"), ("r2.1.1", "SURVIVED", {"duplicate_of": "r1.1.1"})]
+    seat(work, "v1", votes)
+    seat(work, "v2", votes)
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["carry"]["open"]] == ["r2.1.1"]
+
+
 def test_findings_joined_through_dropped_old_code_are_posted_once(work):
     """Old code the readers rank below Important is dropped, never a host, but the
     findings joined through it are still one defect: posted once."""
@@ -2945,9 +2964,10 @@ def test_a_carried_comment_shows_on_the_still_open_line_with_a_repeats(work):
 
 
 def test_finders_who_differ_on_a_fact_are_each_shown(work):
-    """The Validation line and a backbone file's Step 4 status are facts of the run:
-    where the finders' records of them differ, the card shows each one's, named, never
-    the first finder's alone."""
+    """The Validation line is facts of the run: where the finders' records of them
+    differ, the card shows each one's, named, never the first finder's alone. A Step 4
+    status is a finder's worksheet, never on the card: a GAP that matters is a
+    finding the readers vote on."""
     tier(work, "a.py", "TIER1")
     gap = steps(set(), backbone=["a.py"])
     gap["core_files"]["a.py"] = {"status": "GAP", "why": "no test reaches it"}
@@ -2961,10 +2981,7 @@ def test_finders_who_differ_on_a_fact_are_each_shown(work):
         f"Validation: {RUN_LINE} (finder-b); "
         "N/A — `no runtime surface changed` (finder-a)\n"
     ) in text
-    assert (
-        "Finders differ on Step 4 for `a.py`: COVERED (finder-a), GAP (finder-b)."
-        in text
-    )
+    assert "Step 4" not in text and "GAP" not in text
 
 
 def add_job(work, i, name):
@@ -3286,14 +3303,6 @@ def test_a_prior_line_that_is_not_an_open_finding_is_refused(work, line, capsys)
     assert gate(work) == 1 and nothing_to_post(work)
 
 
-def test_an_older_python_is_told_the_version_before_any_step(work, monkeypatch, capsys):
-    """SKILL.md has the operator run _panel.py directly: an older Python is told the
-    version it needs, not a TypeError deep inside a step."""
-    monkeypatch.setattr(_panel.sys, "version_info", (3, 6, 9))
-    assert _panel.main(["union", str(work)]) == 1
-    assert "Python 3.10 or later" in capsys.readouterr().err
-
-
 @pytest.mark.parametrize(
     "field, value",
     [
@@ -3304,6 +3313,7 @@ def test_an_older_python_is_told_the_version_before_any_step(work, monkeypatch, 
         ("file", 7),
         ("class", None),
         ("problem", ""),
+        ("class", "ZZ"),
     ],
 )
 def test_a_carried_finding_with_a_field_no_finding_holds_is_refused(
@@ -3316,48 +3326,14 @@ def test_a_carried_finding_with_a_field_no_finding_holds_is_refused(
     assert "prior.jsonl: line 1" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(
-    "problem, why",
-    [
-        ("a.py:1 drops the guard.", ""),
-        ("a.py:1-2 drops it.", ""),
-        ("see https://github.com/ROCm/aiter/blob/main/op.py:3 too.", ""),
-        ("a.py:9999 drops the guard.", "past the end of every file a.py names"),
-        ("a.py:2-1 drops it.", "past the end of every file a.py names"),
-        ("gone.py:3 drops it.", "gone.py names no file at the head, the base tip"),
-        ("./a.py:1, b/a.py:1 and merge-target/a.py:1 drop it.", ""),
-        ("/tmp/w/head/a.py:1 and $WORK/head/a.py:1 drop it.", ""),
-        ("wrong/a.py:9999 drops it.", "past the end of every file wrong/a.py names"),
-        ("torch.float32:1, np.float16:2 and x.y:1 are words, 12:30 a time.", ""),
-        ("pr.diff:1 says so.", ""),
-        ("$WORK/pr.diff:1 and head/pr.diff:1 say so.", ""),
-        ("pr.diff:9 says so.", "past the end of every file pr.diff names"),
-    ],
-)
-def test_a_line_a_finding_cites_in_its_words_is_one_the_run_holds(work, problem, why):
-    """A `path:line` in a finding's words is a fact like its own place: the path names
-    a file at the head or the base tip, the line lies in it. A file of another
-    repository is cited by its URL, which is not read."""
-    rnd = _panel.Round(work)
-    got = _panel.problems(finding("a.py", 1, "warn", "K3", problem=problem), rnd)
-    assert (why in " ".join(got)) if why else got == []
-
-
-def test_a_note_citing_no_line_the_run_holds_voids_the_ballot(work, capsys):
-    """A reader's note is shown on the card, so its cited lines are held as a
-    finding's are: one past the end of its file is no vote."""
-    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
-    seat(work, "v1", [("r1.1.1", "SURVIVED", {"note": "a.py:9999 is the real site"})])
-    assert "past the end of every file a.py names" in ballot_not_taken(work, capsys)
-
-
-def test_a_card_whose_what_cites_no_line_the_run_holds_is_refused(work, capsys):
-    """The card's `what` is shown on the card: a line it cites is held as a finding's."""
-    d = finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])
-    card = dict(CARD, what="Moves the gate at a.py:9999 to load time.")
-    (d / "card.json").write_text(json.dumps(card), encoding="utf-8")
-    assert union(work, [d]) == 1
-    assert "past the end of every file a.py names" in capsys.readouterr().out
+@pytest.mark.parametrize("line, side", [(3, "head"), (None, "base")])
+def test_a_carried_pr_text_finding_with_a_line_or_base_side_is_refused(
+    work, line, side, capsys
+):
+    """The PR text is the head's and has no line, carried as when first filed."""
+    scope(work, 2, prior=[dict(PRIOR[0], file="PR body", line=line, side=side)])
+    assert union(work, [finder(work, "finder-a", [])]) == 1
+    assert "the PR text is the head's" in capsys.readouterr().out
 
 
 def test_a_long_author_quote_is_shown_cut_and_checked_whole(work):
@@ -3449,6 +3425,39 @@ def test_a_nit_the_cap_cuts_is_carried_to_the_next_round(work):
     # The next round lists one still open, and says the last card did not show it.
     line = _panel.still_line(dict(v["carry"]["open"][-1], notes=[]))
     assert "(not shown last round: over the cap of Nits)" in line
+
+
+def test_cut_nits_carried_are_listed_the_next_round_once_the_shown_ones_close(
+    work, tmp_path
+):
+    """Round 1 finds 5 Nits and shows 3; its block carries all 5. Round 2, from that
+    block: the 3 shown ones are fixed and closed, the 2 cut ones still hold -- the card
+    lists them still open, saying the last card did not show them, and they keep the
+    review at NEEDS WORK."""
+    rows = [finding(f"n{i}.py", 1, "nit", "K2") for i in range(5)]
+    union(work, [finder(work, "finder-a", rows)])
+    seat(work, "v1", [(f"r1.1.{i}", "SURVIVED") for i in range(1, 6)])
+    gate(work)
+    carried = verdict(work)["carry"]["open"]
+    shown = [f["id"] for f in carried if f["shown"]]
+    cut = [f["id"] for f in carried if not f["shown"]]
+    assert len(shown) == 3 and len(cut) == 2
+    (tmp_path / "round2").mkdir()
+    work = make_work(tmp_path / "round2")
+    scope(work, 2, prior=carried)
+    priors = {i: "fixed" for i in shown} | {i: "still_open" for i in cut}
+    union(work, [finder(work, "finder-a", [], step=steps(set(), priors=priors))])
+    votes = [(i, "KILLED") for i in shown] + [(i, "SURVIVED") for i in cut]
+    seat(work, "v1", votes)
+    assert gate(work) == 0
+    v = verdict(work)
+    assert v["verdict"] == "needs_work"
+    text = card(work)
+    for i in cut:
+        line = next(x for x in text.splitlines() if f"[`{i}`]" in x)
+        assert "(not shown last round: over the cap of Nits)" in line
+    assert sorted(f["id"] for f in v["carry"]["open"]) == sorted(cut)
+    assert all(f["shown"] for f in v["carry"]["open"])
 
 
 def test_pre_existing_never_decides_the_verdict_and_nits_are_capped(work):
