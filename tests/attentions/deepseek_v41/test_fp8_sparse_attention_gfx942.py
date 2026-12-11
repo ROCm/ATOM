@@ -249,7 +249,7 @@ def test_warm_up_only_on_gfx942_with_the_switch(
 ):
     calls = []
     monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", switch)
-    monkeypatch.setattr(fp8_sparse_attention, "get_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(fp8_sparse_attention, "_is_gfx942", lambda: gfx == "gfx942")
     monkeypatch.setattr(hip, "warm_up", calls.append)
     fp8_sparse_attention.warm_up_hip("cuda:0")
     assert calls == (["cuda:0"] if builds else [])
@@ -262,7 +262,7 @@ def test_other_gfx_keeps_triton_without_building(
         raise AssertionError("asked the gfx942 kernel off gfx942")
 
     monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", "1")
-    monkeypatch.setattr(fp8_sparse_attention, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fp8_sparse_attention, "_is_gfx942", lambda: False)
     monkeypatch.setattr(hip, "applies", must_not_build)
     assert not fp8_sparse_attention.hip_applies(*_cpu_call())
 
@@ -354,6 +354,18 @@ def test_code_object_built_once_per_source_and_flags(
     assert len(builds) == 3
 
 
+def test_failed_build_leaves_no_temp_file(hip_gfx942, monkeypatch, tmp_path, home):
+    def hipcc(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd, stderr=b"boom")
+
+    src = tmp_path / "k.hip"
+    src.write_text("// v1")
+    monkeypatch.setattr(hip_gfx942.subprocess, "run", hipcc)
+    with pytest.raises(subprocess.CalledProcessError):
+        hip_gfx942._code_object(str(src), ())
+    assert os.listdir(hip_gfx942._cache_dir()) == []
+
+
 def test_cache_dir_is_private(hip_gfx942, home):
     path = hip_gfx942._cache_dir()
     assert path == str(home / ".cache" / "atom" / "hip")
@@ -362,7 +374,7 @@ def test_cache_dir_is_private(hip_gfx942, home):
 
 def test_cache_dir_writable_by_others_is_refused(hip_gfx942, home):
     os.chmod(hip_gfx942._cache_dir(), 0o777)
-    with pytest.raises(PermissionError, match="writable by other users"):
+    with pytest.raises(PermissionError, match="writable by group or others"):
         hip_gfx942._cache_dir()
 
 

@@ -9,6 +9,8 @@ online softmax, split-KV policy, split combine and sink. No scratch, no host
 reads.
 """
 
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
@@ -188,9 +190,16 @@ def _mxfp8_2src_kernel(
         tl.store(part_ml_ptr + row * 2 + 1, l_i, mask=h_mask)
 
 
+@cache
+def _is_gfx942():
+    # The live GPU's arch; an older AITER's get_gfx_runtime reads files, too
+    # slow for a per-call dispatch check.
+    return get_gfx_runtime() == "gfx942"
+
+
 def warm_up_hip(device):
     """Build the gfx942 HIP kernel for `device` now, before any graph capture."""
-    if envs.ATOM_DSV41_FP8_KV_HIP and get_gfx_runtime() == "gfx942":
+    if envs.ATOM_DSV41_FP8_KV_HIP and _is_gfx942():
         _hip.warm_up(device)
 
 
@@ -211,7 +220,7 @@ def hip_applies(
         envs.ATOM_DSV41_FP8_KV_HIP
         and query.shape[0] >= _HIP_MIN_TOKENS
         and all(t.dtype == torch.int32 and t.is_contiguous() for t in lists)
-        and get_gfx_runtime() == "gfx942"
+        and _is_gfx942()
         and _hip.applies(
             query,
             tuple(plane.view(torch.uint8) for plane in pool),
