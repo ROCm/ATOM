@@ -430,6 +430,10 @@ def test_glm_announces_samples_once_on_rank_zero(monkeypatch):
     monkeypatch.setattr(module, "bf16_vector", lambda tensor, *_args: tensor)
     monkeypatch.setattr(module, "layer_weights", lambda *_args, **_kwargs: object())
     monkeypatch.setattr(module, "_GlmLayerOp", lambda *_args, **_kwargs: FakeOwned())
+    # `_build` reads the indexer-q quant decision from each layer before it
+    # makes the op; these layers carry only `layer_idx`, so that decision is
+    # stubbed rather than derived from attention fields they do not have.
+    monkeypatch.setattr(module, "_refresh_quantizes_q", lambda _layer: False)
     monkeypatch.setattr(
         module, "tp_uniform_local_validation", lambda *_args, **_kwargs: None
     )

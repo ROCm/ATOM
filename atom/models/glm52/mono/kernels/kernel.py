@@ -271,8 +271,6 @@ def build_glm5_monokernel(
     dn_shared_hoist: bool = True,
     split_head_merge: bool = True,
     ug_prefetch: int = 1,
-    # None: the width's measured tile (``qkv_sample_tile_for``).
-    qkv_sample_tile: int | None = None,
 ):
     """Return the ``@flyc.jit`` launcher for one rank's whole layer.
 
@@ -392,8 +390,7 @@ def build_glm5_monokernel(
     # before the prefetch to stay in registers. The tile is 6, and 8 only at
     # exactly S=8 outside the in-launch indexer builds, the one width where 8
     # reads the weight once and was measured (``qkv_sample_tile_for``).
-    if qkv_sample_tile is None:
-        qkv_sample_tile = qkv_sample_tile_for(S, with_indexer)
+    qkv_sample_tile = qkv_sample_tile_for(S, with_indexer)
     SAMPLE_TILE = qkv_sample_tile_rows(S, attention_bf16_rows, qkv_sample_tile)
     QA_NKC = HIDDEN // 64
     QA_UNITS = QA_NKC // (attention_k_chunks_per_unit * WAVES)
