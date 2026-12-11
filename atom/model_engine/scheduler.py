@@ -825,6 +825,10 @@ class Scheduler:
         # lets schedule() skip the running-queue scan on pure-decode steps, and
         # `_record_prefill_supply` adds the admittable waiting seqs to it.
         self._partial_prefill_count: int = 0
+        self._flush_prefill_first_token: bool = (
+            os.environ.get("ATOM_FLUSH_PREFILL_FIRST_TOKEN", "0") == "1"
+        )
+        self._flush_prefill_token: bool = False
         self._schedule_tick: int = 0
 
         self._num_parked_remote_kv: int = 0
@@ -2177,6 +2181,10 @@ class Scheduler:
             prefill_cost = 0.0
         self._arrived_requests = 0
         delayer_allows = decision.allow
+        if self._flush_prefill_token:
+            self._flush_prefill_token = False
+            if self.prefill_delayer is None and len(self.running) > self._partial_prefill_count:
+                delayer_allows = False
 
         # Before the early return below: an idle rank keeps its peers' prefill
         # company too.
@@ -2806,6 +2814,12 @@ class Scheduler:
             if envs.ATOM_MIXED_STEP:
                 # The decode batch rides this step (atom/model_engine/mixed_step.py).
                 self._attach_mixed_decode(prefill_batch, scheduled_seqs)
+            if (
+                self._flush_prefill_first_token
+                and self.prefill_delayer is None
+                and prefill_batch.final_prefill_requests() > 0
+            ):
+                self._flush_prefill_token = True
             return (prefill_batch, scheduled_seqs)
 
         if self.dummy_prefill:

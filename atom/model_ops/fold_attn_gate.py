@@ -63,13 +63,17 @@ def reduce_split_oneshot_gate_mx32_gluon(
     SPEC: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     N32K4: gl.constexpr,  # num_rows >= 32: the n32k4 scale layout, pad rows to 32 hold 0x7F
+    D_SPLIT: gl.constexpr = 1,
 ):
     """aiter reduce_segments_split_oneshot_gluon (gate epilogue, no rows / out scale / fp8 out),
     line for line up to the gated bf16 result, then the 1x32 MXFP8 quant of it."""
     token = gl.program_id(0)
     head = gl.program_id(1)
+    d_chunk = gl.program_id(2) if D_SPLIT > 1 else 0
+    D_SUB: gl.constexpr = D // D_SPLIT
+    d_off = d_chunk * D_SUB
 
-    VEC: gl.constexpr = D // (32 * NUM_WARPS)
+    VEC: gl.constexpr = D_SUB // (32 * NUM_WARPS)
     BLK: gl.constexpr = gl.BlockedLayout([SB, VEC], [1, 32], [1, NUM_WARPS], [1, 0])
     L_S: gl.constexpr = gl.SliceLayout(1, BLK)
     L_D: gl.constexpr = gl.SliceLayout(0, BLK)
@@ -81,7 +85,8 @@ def reduce_split_oneshot_gate_mx32_gluon(
     NSPEC: gl.constexpr = SPEC // HALF
     # the [D] row as [D // 32 groups, 32]: VEC consecutive elements a lane, 32 // VEC lanes a
     # group, VEC groups a warp (the same element -> lane / register map as L_D)
-    G: gl.constexpr = D // 32
+    G_TOTAL: gl.constexpr = D // 32
+    G: gl.constexpr = D_SUB // 32
     L1: gl.constexpr = gl.BlockedLayout([VEC], [32], [NUM_WARPS], [0])
     L2: gl.constexpr = gl.BlockedLayout([1, VEC], [VEC, 32 // VEC], [NUM_WARPS, 1], [1, 0])
 
@@ -92,22 +97,22 @@ def reduce_split_oneshot_gate_mx32_gluon(
     else:
         tiles_per_segment = (seq_len + S * TILE_SIZE - 1) // (S * TILE_SIZE)
 
-    offs_d = gl.arange(0, D, layout=L_D)
+    offs_d = gl.arange(0, D_SUB, layout=L_D)
     offs_s = gl.arange(0, SB, layout=L_S)
     offs_all = gl.arange(0, S, layout=STAT)
     stat_off = token * (H * S) + head * S
-    o_base = segm_output_ptr + token.to(gl.int64) * (H * S * D) + head * (S * D)
+    o_base = segm_output_ptr + token.to(gl.int64) * (H * S * D) + head * (S * D) + d_off
     m_base = segm_max_ptr + stat_off
     e_base = segm_expsum_ptr + stat_off
 
-    gate = gl.load(gate_ptr + token.to(gl.int64) * gate_stride_0 + head * D + offs_d)
+    gate = gl.load(gate_ptr + token.to(gl.int64) * gate_stride_0 + head * D + d_off + offs_d)
     o_smem = gl.allocate_shared_memory(
-        segm_output_ptr.dtype.element_ty, [2, HALF, D], SMEM2
+        segm_output_ptr.dtype.element_ty, [2, HALF, D_SUB], SMEM2
     )
     m_smem = gl.allocate_shared_memory(segm_max_ptr.dtype.element_ty, [2, HALF], SMEM1)
     if NSPEC > 0:
         o_spec = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            o_base, [S, D], [D, 1], [HALF, D], SMEM2
+            o_base, [S, D_SUB], [D, 1], [HALF, D_SUB], SMEM2
         )
         m_spec = gl.amd.gfx1250.tdm.make_tensor_descriptor(
             m_base, [S], [1], [HALF], SMEM1
@@ -123,7 +128,7 @@ def reduce_split_oneshot_gate_mx32_gluon(
     num_segments = gl.minimum((seq_len + span - 1) // span, S)
     num_steps = (num_segments + SB - 1) // SB
     o_live = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        o_base, [num_segments, D], [D, 1], [HALF, D], SMEM2
+        o_base, [num_segments, D_SUB], [D, 1], [HALF, D_SUB], SMEM2
     )
     m_live = gl.amd.gfx1250.tdm.make_tensor_descriptor(
         m_base, [num_segments], [1], [HALF], SMEM1
@@ -144,9 +149,9 @@ def reduce_split_oneshot_gate_mx32_gluon(
     overall_max = gl.max(segm_max, axis=0)
     overall_expsum = gl.sum(segm_expsum * gl.exp2(segm_max - overall_max), axis=0)
 
-    o_steps = o_smem.reinterpret(shape=[NG, SB, D], layout=SMEM2)
+    o_steps = o_smem.reinterpret(shape=[NG, SB, D_SUB], layout=SMEM2)
     m_steps = m_smem.reinterpret(shape=[NG, SB], layout=SMEM1)
-    acc = gl.zeros([D], gl.float32, layout=L_D)
+    acc = gl.zeros([D_SUB], gl.float32, layout=L_D)
     for c in range((num_segments + CHUNK - 1) // CHUNK):
         if c > 0:
             if NUM_WARPS > 1:
@@ -186,14 +191,14 @@ def reduce_split_oneshot_gate_mx32_gluon(
     v = gl.minimum(gl.maximum(y * inv[:, None], -448.0), 448.0)
     qv = v.to(gl.float8e4nv)
 
-    KG: gl.constexpr = H * G
+    KG: gl.constexpr = H * G_TOTAL
     offs_g = gl.arange(0, G, layout=gl.SliceLayout(1, L2))
     offs_c = gl.arange(0, 32, layout=gl.SliceLayout(0, L2))
     row = token.to(gl.int64)
     gl.store(
-        q_out_ptr + row * (H * D) + head * D + offs_g[:, None] * 32 + offs_c[None, :], qv
+        q_out_ptr + row * (H * D) + head * D + d_off + offs_g[:, None] * 32 + offs_c[None, :], qv
     )
-    gi = head * G + offs_g
+    gi = head * G_TOTAL + d_chunk * G + offs_g
     if N32K4:
         # (m // 32) * K + (g // 4) * 128 + (m % 32) * 4 + g % 4, K = KG * 32 (mxfp8_1x32)
         s_col = (gi // 4) * 128 + gi % 4
@@ -317,11 +322,24 @@ def _hook_globals(G):
                 chunk, spec, warps = UA._GFX12_SPLIT_REDUCE_ONESHOT_CONFIG
             chunk = max(sb, min(chunk, NUM_SEGMENTS) // sb * sb)
             D = params.head_size_v
-            if D % (32 * warps) == 0 and (D // (32 * warps)) * warps == D // 32:
+            _dsplit_env = int(os.environ.get("ATOM_ATTN_REDUCE_DSPLIT", "0") or 0)
+            d_split = 1
+            if (
+                _dsplit_env in (2, 4)
+                and D == 256
+                and params.num_tokens * params.num_query_heads <= 128
+            ):
+                d_split = _dsplit_env
+                warps = 2 if d_split == 4 else warps
+            d_sub = D // d_split
+            if d_sub % (32 * warps) == 0 and (d_sub // (32 * warps)) * warps == d_sub // 32:
                 if params.num_tokens:
-                    reduce_split_oneshot_gate_mx32_gluon[
-                        (params.num_tokens, params.num_query_heads)
-                    ](
+                    _grid = (
+                        (params.num_tokens, params.num_query_heads, d_split)
+                        if d_split > 1
+                        else (params.num_tokens, params.num_query_heads)
+                    )
+                    reduce_split_oneshot_gate_mx32_gluon[_grid](
                         req.q,
                         req.s,
                         segm_output,
@@ -343,6 +361,7 @@ def _hook_globals(G):
                         SPEC=min(spec, chunk) // sb * sb,
                         NUM_WARPS=warps,
                         N32K4=params.num_tokens >= 32,
+                        D_SPLIT=d_split,
                         num_warps=warps,
                     )
                 req.applied = True

@@ -270,6 +270,210 @@ def render_probe_prompt(
         return None
 
 
+
+_FAST_QWEN36_TEMPLATE = os.environ.get("ATOM_FAST_QWEN36_TEMPLATE", "0") == "1"
+_QWEN36_TEMPLATE_SHA256 = "e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259"
+_QWEN36_TEMPLATE_MATCH_CACHE: dict[int, bool] = {}
+_QWEN36_ALLOWED_KWARGS = frozenset(
+    {"tokenize", "add_generation_prompt", "tools", "enable_thinking", "preserve_thinking", "add_vision_id"}
+)
+_QWEN36_TOOLS_SUFFIX = (
+    "\n</tools>"
+    "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+    "<tool_call>\n<function=example_function_name>\n"
+    "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+    "<parameter=example_parameter_2>\nThis is the value for the second parameter\n"
+    "that can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n"
+    "<IMPORTANT>\nReminder:\n"
+    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+    "- Required parameters MUST be specified\n"
+    "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+    "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+    "</IMPORTANT>"
+)
+
+
+def _is_qwen36_template(tokenizer: Any) -> bool:
+    tmpl = getattr(tokenizer, "chat_template", None)
+    if not isinstance(tmpl, str):
+        return False
+    tid = id(tmpl)
+    hit = _QWEN36_TEMPLATE_MATCH_CACHE.get(tid)
+    if hit is not None:
+        return hit
+    import hashlib
+    hit = hashlib.sha256(tmpl.encode()).hexdigest() == _QWEN36_TEMPLATE_SHA256
+    if len(_QWEN36_TEMPLATE_MATCH_CACHE) > 32:
+        _QWEN36_TEMPLATE_MATCH_CACHE.clear()
+    _QWEN36_TEMPLATE_MATCH_CACHE[tid] = hit
+    return hit
+
+
+def _render_qwen36_fast(
+    messages: list[dict],
+    *,
+    tools: list[dict] | None = None,
+    add_generation_prompt: bool = True,
+    enable_thinking: Any = None,
+    preserve_thinking: Any = None,
+    add_vision_id: bool = False,
+) -> str | None:
+    """Exact pure-Python equivalent of Qwen3.6 chat_template.jinja.
+
+    Returns None on any unusual/multimodal/error input so the caller falls back
+    to Jinja2 without altering error messages or edge-case behavior.
+    """
+    if not messages:
+        return None
+    n = len(messages)
+    # Only handle plain string / None / text-list contents on fast path; fall back on multimodal
+    def _extract_content(c: Any) -> str | None:
+        if isinstance(c, str):
+            return c
+        if c is None:
+            return ""
+        if isinstance(c, (list, tuple)):
+            parts = []
+            for item in c:
+                if not isinstance(item, dict):
+                    return None
+                if "image" in item or "image_url" in item or item.get("type") in ("image", "video") or "video" in item:
+                    return None
+                if "text" in item:
+                    t = item["text"]
+                    parts.append(t if isinstance(t, str) else str(t))
+                else:
+                    return None
+            return "".join(parts)
+        return None
+
+    # Find last_query_index (scan from end for non-tool_response user message)
+    multi_step_tool = True
+    last_query_index = n - 1
+    for i in range(n - 1, -1, -1):
+        m = messages[i]
+        if m.get("role") == "user":
+            c = _extract_content(m.get("content"))
+            if c is None:
+                return None
+            cs = c.strip()
+            if not (cs.startswith("<tool_response>") and cs.endswith("</tool_response>")):
+                multi_step_tool = False
+                last_query_index = i
+                break
+    if multi_step_tool:
+        return None
+
+    out: list[str] = []
+    append = out.append
+    first_role = messages[0].get("role")
+
+    if tools and not isinstance(tools, dict):
+        append("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>")
+        for tool in tools:
+            append("\n")
+            append(json.dumps(tool, ensure_ascii=False))
+        append(_QWEN36_TOOLS_SUFFIX)
+        if first_role == "system":
+            sc = _extract_content(messages[0].get("content"))
+            if sc is None:
+                return None
+            sc = sc.strip()
+            if sc:
+                append("\n\n")
+                append(sc)
+        append("<|im_end|>\n")
+    elif first_role == "system":
+        sc = _extract_content(messages[0].get("content"))
+        if sc is None:
+            return None
+        append("<|im_start|>system\n")
+        append(sc.strip())
+        append("<|im_end|>\n")
+
+    keep_all_think = preserve_thinking is True
+    for i, m in enumerate(messages):
+        role = m.get("role")
+        raw_c = _extract_content(m.get("content"))
+        if raw_c is None:
+            return None
+        content = raw_c.strip()
+        if role == "system":
+            if i != 0:
+                return None
+        elif role == "user":
+            append("<|im_start|>user\n")
+            append(content)
+            append("<|im_end|>\n")
+        elif role == "assistant":
+            rc = m.get("reasoning_content")
+            if isinstance(rc, str):
+                reasoning_content = rc.strip()
+            else:
+                if "</think>" in content:
+                    reasoning_content = content.split("</think>")[0].rstrip("\n").split("<think>")[-1].lstrip("\n").strip()
+                    content = content.split("</think>")[-1].lstrip("\n")
+                else:
+                    reasoning_content = ""
+            if keep_all_think or i > last_query_index:
+                append("<|im_start|>assistant\n<think>\n")
+                append(reasoning_content)
+                append("\n</think>\n\n")
+                append(content)
+            else:
+                append("<|im_start|>assistant\n")
+                append(content)
+            tcs = m.get("tool_calls")
+            if tcs and not isinstance(tcs, dict):
+                for j, tc in enumerate(tcs):
+                    if isinstance(tc, dict) and "function" in tc:
+                        tc = tc["function"]
+                    if not isinstance(tc, dict) or "name" not in tc:
+                        return None
+                    name = tc["name"]
+                    if j == 0:
+                        if content.strip():
+                            append("\n\n<tool_call>\n<function=")
+                        else:
+                            append("<tool_call>\n<function=")
+                    else:
+                        append("\n<tool_call>\n<function=")
+                    append(name)
+                    append(">\n")
+                    if "arguments" in tc and tc["arguments"] is not None:
+                        args = tc["arguments"]
+                        if not isinstance(args, dict):
+                            return None
+                        for ak, av in args.items():
+                            append("<parameter=")
+                            append(ak)
+                            append(">\n")
+                            if isinstance(av, str):
+                                append(av)
+                            else:
+                                append(json.dumps(av, ensure_ascii=False))
+                            append("\n</parameter>\n")
+                    append("</function>\n</tool_call>")
+            append("<|im_end|>\n")
+        elif role == "tool":
+            if i > 0 and messages[i - 1].get("role") != "tool":
+                append("<|im_start|>user")
+            append("\n<tool_response>\n")
+            append(content)
+            append("\n</tool_response>")
+            if i == n - 1 or messages[i + 1].get("role") != "tool":
+                append("<|im_end|>\n")
+        else:
+            return None
+
+    if add_generation_prompt:
+        append("<|im_start|>assistant\n")
+        if enable_thinking is False:
+            append("<think>\n\n</think>\n\n")
+        else:
+            append("<think>\n")
+    return "".join(out)
+
 def apply_chat_template(
     tokenizer: Any,
     custom_encoder: MessageEncoderAdapter | None,
@@ -309,4 +513,19 @@ def apply_chat_template(
     kwargs["add_generation_prompt"] = True
     if tools:
         kwargs["tools"] = tools
+    if (
+        _FAST_QWEN36_TEMPLATE
+        and _is_qwen36_template(tokenizer)
+        and _QWEN36_ALLOWED_KWARGS.issuperset(kwargs)
+    ):
+        fast = _render_qwen36_fast(
+            messages,
+            tools=tools,
+            add_generation_prompt=bool(kwargs.get("add_generation_prompt", True)),
+            enable_thinking=kwargs.get("enable_thinking"),
+            preserve_thinking=kwargs.get("preserve_thinking"),
+            add_vision_id=bool(kwargs.get("add_vision_id", False)),
+        )
+        if fast is not None:
+            return fast
     return tokenizer.apply_chat_template(messages, **kwargs)
