@@ -1528,9 +1528,7 @@ def test_glm_qkv_prefetch_first_within_its_vgpr_budget():
     six = [1, 2, 3, 4, 5, 6]
     assert [s for s in range(1, 13) if first(s, block_fp8)] == six + [8]
     assert [s for s in range(1, 13) if first(s, block_fp8, tp4)] == six
-    assert [
-        s for s in range(1, 13) if first(s, block_fp8, with_indexer=True)
-    ] == six
+    assert [s for s in range(1, 13) if first(s, block_fp8, with_indexer=True)] == six
     for heads in (tp8, tp4):
         assert [
             s for s in range(1, 13) if first(s, AttentionWeight.FP8_PTPC, heads)
