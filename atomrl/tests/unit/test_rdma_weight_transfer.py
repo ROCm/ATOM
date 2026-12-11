@@ -283,7 +283,7 @@ def _serve_buckets(monkeypatch, weights, version=7):
 def test_receive_stream_loads_fsdp2_fused_experts_through_the_router(monkeypatch):
     from atomrl.engine.inference.vllm_moe_weight_sync import FusedMoEWeightRouter
 
-    from tests.atomrl.test_moe_weight_sync import FakeModel, _fused_payload
+    from tests.integration.test_moe_weight_sync import FakeModel, _fused_payload
 
     torch.manual_seed(0)
     model = FakeModel()
@@ -321,7 +321,7 @@ def test_receive_stream_loads_fsdp2_fused_experts_through_the_router(monkeypatch
 
 
 def test_receive_stream_without_a_router_rejects_dropped_fused_experts(monkeypatch):
-    from tests.atomrl.test_moe_weight_sync import FakeModel, _fused_payload
+    from tests.integration.test_moe_weight_sync import FakeModel, _fused_payload
 
     model = FakeModel()
     _serve_buckets(monkeypatch, _fused_payload(model))
@@ -356,6 +356,20 @@ def test_reload_verification_ignores_generated_scales_and_static_router_table():
         expected | {"model.layers.0.ffn.shared_experts.bias"},
         loaded,
     ) == ["model.layers.0.ffn.shared_experts.bias"]
+
+
+def test_reload_verification_counts_experts_reported_above_routed_experts():
+    # vLLM 0.31 keeps FusedMoE's buffers in a nested RoutedExperts, and its
+    # loader reports them under the FusedMoE's own name.
+    nested = "model.layers.0.mlp.experts.routed_experts.w13_weight"
+
+    assert (
+        rdma._missing_reloadable_names(
+            {nested}, {"model.layers.0.mlp.experts.w13_weight"}
+        )
+        == []
+    )
+    assert rdma._missing_reloadable_names({nested}, set()) == [nested]
 
 
 @pytest.mark.parametrize(

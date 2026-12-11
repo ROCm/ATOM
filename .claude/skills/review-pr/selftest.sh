@@ -376,6 +376,46 @@ _skillcode='diff --git a/.claude/skills/review-pr/triage.py b/.claude/skills/rev
 '
 t "a skills-only diff derives no rules" "$(_fams2 "$_skillcode")" "infra-only"
 
+# J1 (process-env-write), the iron rule: product code under atom/ must not leave the process
+# environment changed. The first positive is the real instance, hi_contract.py's unrestored
+# setdefault that leaked FLYDSL_GPU_ARCH into the M3 mono tests. Every write form counts;
+# reads, comparisons, comments, tests/, process_env.py itself (home of the allowed
+# forms) and atom/plugin/ (it runs in a host engine's process, which ATOM does not own) do
+# not.
+_envw() {  # <path> <added line> -> J1 when derived, - otherwise
+  printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,1 +1,2 @@\n+%s\n' \
+    "$1" "$1" "$1" "$1" "$2" | python3 -c '
+import sys; sys.path.insert(0, sys.argv[1]); import triage
+fams = triage.derive(triage.parse(sys.stdin.read()))
+print("J1" if any("J1" in rr.split() for _, rr in fams) else "-")' "$S"
+}
+_hi=atom/models/deepseek_v41/mono/hi_contract.py
+t "the real leak (hi_contract setdefault) derives J1" \
+  "$(_envw "$_hi" '    os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")')" "J1"
+t "every environment write form derives J1" \
+  "$(for l in 'os.environ["AITER_LOG_LEVEL"] = "WARNING"' 'os.environ |= extra' \
+       'os.environ.update(env)' 'os.environ.pop("MASTER_PORT", None)' 'os.environ.clear()' \
+       'del os.environ["X"]' 'os.putenv("X", "1")' 'os.unsetenv("X")' \
+       'os.environ["PATH"] += ":/x"' 'os.environ[names[0]] = v'; do
+       _envw atom/model_engine/model_runner.py "    $l"; done | sort | uniq -c | tr -s ' ')" " 10 J1"
+t "reads, comparisons, comments, tests, process_env.py and plugin code do not" \
+  "$(_envw atom/config.py 'x = os.environ.get("ATOM_X")'
+     _envw atom/config.py 'if os.environ["X"] == "1":'
+     _envw atom/config.py 'cache[os.environ["K"]] = v'
+     _envw atom/config.py 'f(os.environ["A"], x[0]=1)'
+     _envw atom/config.py '    # os.environ.setdefault("ARCH", "gfx950")'
+     _envw atom/config.py 'subprocess.run(cmd, env={**os.environ, "X": "1"})'
+     _envw tests/test_x.py 'os.environ["X"] = "1"'
+     _envw atom/process_env.py '        os.environ[k] = v'
+     _envw atom/plugin/vllm/deepseek_v4_cudagraph_patch.py '        os.environ[BREAKABLE_ENV] = "0"')" \
+  "$(printf -- '-\n-\n-\n-\n-\n-\n-\n-\n-')"
+t "a J1 diff expands the J1 body" \
+  "$(d=$(mktemp -d)
+     printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,1 +1,2 @@\n+    os.environ.setdefault("ARCH", "gfx950")\n' \
+       "$_hi" "$_hi" "$_hi" "$_hi" > "$d/pr.diff"
+     python3 "$S/triage.py" rules "$d/pr.diff" > "$d/rules.txt" 2>/dev/null
+     python3 "$S/triage.py" expand "$d/rules.txt" "$S/rules.md" 2>/dev/null | grep -c '^\*\*J1 — ')" "1"
+
 # A diff too large for one pass must SAY so, above the findings. Seven consecutive reviews
 # of ATOM#2762 (47 files / 16.6k added) each reported five findings -- the same count a
 # 385-line PR gets. The number saturates, so five reads as "these are the problems" when

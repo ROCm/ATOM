@@ -1,6 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
 # Copyright 2024 Bytedance Ltd. and/or its affiliates
 # Copyright 2022 EleutherAI and the HuggingFace Inc. team. All rights reserved.
-# Copyright 2026 Advanced Micro Devices, Inc.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://github.com/verl-project/verl/blob/8357f1e0a7ce4c06dc970c2c637d49b33815f5cc/verl/utils/reward_score/math_dapo.py
+
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -209,23 +215,19 @@ def dapo_math_reward(
 def _verl_compute_score(
     data_source, solution_str, ground_truth, extra_info=None, **kwargs
 ):
-    """verl-compatible per-sample scoring."""
-    try:
-        from math_verify import parse, verify
-    except ImportError:
-        return 0.0
+    """verl-compatible per-sample scoring by the one Math-Verify check
+    (registered as ``hf_math_verify``), which is verl's own math_verify scorer
+    too. It runs in ``compute_math_verify_reward``'s spawned processes, since
+    verl may call this from a worker thread, where Math-Verify cannot time
+    out; without math_verify it raises."""
+    from atomrl.rewards.math_verify_reward import compute_math_verify_reward
 
-    try:
-        answer = parse(solution_str)
-        expected = parse(ground_truth)
-        return 1.0 if verify(answer, expected) else 0.0
-    # Optional per-sample parser/scorer failures yield zero reward.
-    except Exception:  # noqa: BLE001 -- boundary
-        return 0.0
+    rewards, _ = compute_math_verify_reward([solution_str], [ground_truth])
+    return float(rewards[0])
 
 
 def _atomrl_batch_reward(batch: DataProto, **kwargs) -> torch.Tensor:
-    """Reward function compatible with ``RewardWorker``'s function-based interface.
+    """Batch reward over the decoded responses and their ground truths.
 
     Expects ``batch.meta`` to contain:
       - ``responses``: list[str] — decoded model outputs

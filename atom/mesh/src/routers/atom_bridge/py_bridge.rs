@@ -24,7 +24,7 @@ use crate::{
     core::placement::types::PlacementPlan,
     protocols::common::StringOrArray,
     routers::{
-        grpc::engine::Dispatcher,
+        grpc::engine::{DispatchContext, Dispatcher, PlanLoads},
         prepare::generation_payload::GenerationPayload,
         token_handle::{engine_error::EngineError, token_handle::TokenHandle},
     },
@@ -111,29 +111,11 @@ impl BridgeRequest {
                 payload.stream && payload.sampling.n > 1,
                 "streaming with n > 1 is not supported by the ATOM Rust frontend yet",
             ),
-            (
-                payload.logprob.return_logprob || payload.logprob.logprob_start_len >= 0,
-                "logprobs are not supported by the ATOM Rust frontend yet",
-            ),
-            (
-                payload
-                    .stop
-                    .stop_token_ids
-                    .as_ref()
-                    .is_some_and(|ids| !ids.is_empty()),
-                "stop_token_ids is not supported by the ATOM engine",
-            ),
-            (
-                payload.tool_constraints.is_some(),
-                "tool_choice that constrains the output is not supported by the ATOM Rust \
-                 frontend yet",
-            ),
-            (
-                payload.return_hidden_states,
-                "return_hidden_states is not supported by the ATOM engine",
-            ),
         ];
-        if let Some((_, reason)) = refused.iter().find(|(refuse, _)| *refuse) {
+        let frontend = refused
+            .into_iter()
+            .find_map(|(refuse, why)| refuse.then_some(why));
+        if let Some(reason) = frontend.or_else(|| super::unserved(payload)) {
             return Err(reason.to_string());
         }
         let stop = match &payload.stop.stop {
@@ -219,7 +201,9 @@ impl Dispatcher for BridgeDispatcher {
     async fn dispatch(
         &self,
         _placement: &PlacementPlan,
+        loads: PlanLoads,
         payload: &mut GenerationPayload,
+        _ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
         let started_at = std::time::Instant::now();
         let request = BridgeRequest::from_payload(payload, &RequestExtras::current())
@@ -244,14 +228,15 @@ impl Dispatcher for BridgeDispatcher {
             })??;
 
         debug!(key, %request_id, prompt_tokens, siblings, "Submitted to the token bridge");
-        Ok(TokenHandle::new(SeqEventSource::new(
+        let handle = TokenHandle::new(SeqEventSource::new(
             events,
             admission,
             request_id,
             prompt_tokens,
             siblings,
             started_at,
-        )))
+        ));
+        Ok(loads.held_by(handle))
     }
 }
 

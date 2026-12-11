@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """GLM-5.3 k-pool state contracts (CPU plus ROCm-only kernel cases)."""
 
@@ -7,14 +9,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 from atom.utils import forward_context
 
-GLM5 = pytest.importorskip(
-    "atom.models.glm5_next",
-    reason="the GLM-5.3 model imports the AITER runtime",
-    exc_type=ImportError,
-)
+# the GLM-5.3 model imports the AITER runtime
+GLM5 = gpu_stack_import("atom.models.glm5_next")
 from atom.model_ops.attentions.aiter_mla import decode_row_ends
 from atom.model_ops.glm5_next import indexer as KPOOL_INDEXER
 from atom.model_ops.glm5_next import speculative as SPEC
@@ -39,6 +39,7 @@ def test_unpooled_nope_preserves_normalized_keys_query_scales_and_output_buffer(
     indexer.use_nope_cache_fusion = False
     indexer.external_k_weights = False
     indexer._indexer_bf16 = False
+    indexer._indexer_opus = False
     indexer.rotary_emb = None  # NoPE must work without rotary tables.
     indexer._empty_rope_cache = torch.empty(0)
     indexer._weights_scale = 0.125

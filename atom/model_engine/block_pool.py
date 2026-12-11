@@ -7,6 +7,7 @@ from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from itertools import islice
+from time import monotonic
 
 from atom.model_engine.kv_block import Block
 from atom.model_engine.kv_block_pool import KVBlockPool
@@ -57,6 +58,12 @@ class BlockPool(KVBlockPool):
     One queue for both would evict a cached block while a vacant one waited
     behind it, purely on release order.
 
+    Both cached containers map a block to the `monotonic()` time it was
+    released, so the PAGE checkpoint store can weigh the next cached block
+    against its coldest image (`next_reusable_release`) instead of always
+    spending the cached block first. Only that store reads the time, so it is
+    taken only once a store is attached (`stamp_release`); otherwise it is 0.
+
     `_cached` is an insertion-ordered mapping rather than a queue because
     `claim` takes a *named* block off the free list on every prefix hit: left
     in place, its entry would put the block back at its old position when it is
@@ -87,7 +94,8 @@ class BlockPool(KVBlockPool):
             raise ValueError("protected_ratio must be between 0 and 1")
         self.cache_policy = cache_policy
         self.protected_ratio = protected_ratio
-        self._protected: OrderedDict[int, None] = OrderedDict()
+        self.stamp_release = False
+        self._protected: OrderedDict[int, float] = OrderedDict()
         self._reused: set[int] = set()
         # `max_blocks` is how far `extend` may go, and so how many Block
         # objects exist. It is the pool's share of a fixed plane rather than
@@ -116,7 +124,7 @@ class BlockPool(KVBlockPool):
         # presence in a container — is what makes an id free. `pop` skips the
         # stale entries.
         self._vacant: list[int] = list(range(self._first_block, num_blocks))
-        self._cached: OrderedDict[int, None] = OrderedDict()
+        self._cached: OrderedDict[int, float] = OrderedDict()
         self._free: set[int] = set(self._vacant)
         self._used: set[int] = set()
         # Raw PAGE units reserved by multi-unit objects such as state checkpoints.
@@ -176,6 +184,24 @@ class BlockPool(KVBlockPool):
         """
         return len(self._cached) + len(self._protected)
 
+    def next_reusable_release(self) -> float | None:
+        """Release time of the cached block `_take_free` spends next, or None.
+
+        Vacant blocks go before it, so this is what the first allocation past
+        the vacant ones destroys. Stale entries are skipped, as `_take_free`
+        skips them.
+        """
+        cached = self._cached
+        if cached:  # the usual answer: the front entry is live
+            block_id = next(iter(cached))
+            if block_id in self._free and self.blocks[block_id].hash != -1:
+                return cached[block_id]
+        for container in (cached, self._protected):
+            for block_id, released in container.items():
+                if block_id in self._free and self.blocks[block_id].hash != -1:
+                    return released
+        return None
+
     def eviction_stats(self) -> dict[str, int]:
         """Content this pool destroyed, and the headroom it has left.
 
@@ -226,7 +252,7 @@ class BlockPool(KVBlockPool):
                 take(block_id)
                 used.add(block_id)
 
-    def publish(self, block_id: int, h: int, token_ids: array.array) -> None:
+    def publish(self, block_id: int, h: int, token_ids: array.array | bytes) -> None:
         """Index `block_id` under the content hash of the tokens it now holds.
         A different hash it was indexed under goes, as on eviction: indexed
         content never changes."""
@@ -259,7 +285,7 @@ class BlockPool(KVBlockPool):
         for block in self.blocks:
             if block.ref_count == 0:
                 block.hash = -1
-                block.token_ids = array.array("i")
+                block.token_bytes = b""
         # Every free block is vacant now, and which container an id is in is
         # only ever decided from its hash — so the split has to be redrawn
         # here rather than left to drift.
@@ -288,7 +314,7 @@ class BlockPool(KVBlockPool):
             if self._on_evict is not None:
                 self._on_evict(block.hash)
         block.hash = -1
-        block.token_ids = array.array("i")
+        block.token_bytes = b""
         return dropped
 
     # ---------------------------- allocation ------------------------------- #
@@ -379,11 +405,12 @@ class BlockPool(KVBlockPool):
         self._used.remove(block_id)
         self._free.add(block_id)
         if block.hash != -1:
+            released = monotonic() if self.stamp_release else 0.0
             if block_id in self._reused:
-                self._protected[block_id] = None
+                self._protected[block_id] = released
                 self._trim_protected()
             else:
-                self._cached[block_id] = None
+                self._cached[block_id] = released
             return
         heappush(self._vacant, block_id)
         # Stale entries are skipped, not removed, so the heap can outgrow the
@@ -397,9 +424,9 @@ class BlockPool(KVBlockPool):
         # Bound protection so new prefixes can compete for cache space.
         limit = int(self.num_usable_blocks * self.protected_ratio)
         while len(self._protected) > limit:
-            block_id, _ = self._protected.popitem(last=False)
+            block_id, released = self._protected.popitem(last=False)
             self._reused.discard(block_id)
-            self._cached[block_id] = None
+            self._cached[block_id] = released
 
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None:
         """Reserve arbitrary PAGE-sized units for raw storage."""
@@ -527,7 +554,11 @@ class BlockPool(KVBlockPool):
         if source in self._reused:
             self._reused.discard(source)
             self._reused.add(destination)
-        dst.ref_count, dst.hash, dst.token_ids = src.ref_count, src.hash, src.token_ids
+        dst.ref_count, dst.hash, dst.token_bytes = (
+            src.ref_count,
+            src.hash,
+            src.token_bytes,
+        )
         if src.hash != -1 and self._hash_to_block_id.get(src.hash) == source:
             self._hash_to_block_id[src.hash] = destination
             self.index_version += 1
@@ -535,4 +566,4 @@ class BlockPool(KVBlockPool):
                 self._on_remap(src.hash)
         self._used.discard(source)
         self._used.add(destination)
-        src.ref_count, src.hash, src.token_ids = 0, -1, array.array("i")
+        src.ref_count, src.hash, src.token_bytes = 0, -1, b""

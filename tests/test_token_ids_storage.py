@@ -37,7 +37,7 @@ import numpy as np
 import pytest
 from conftest import MockConfig
 
-from atom.distributed.kv_events import MEDIUM_GPU, BlockStored
+from atom.distributed.kv_events import BlockStored, event_encoder
 from atom.entrypoints.openai.serving_chat import build_chat_response
 from atom.entrypoints.openai.serving_completion import build_completion_response
 from atom.model_engine.block_manager import BlockManager, _make_block_stored
@@ -131,25 +131,29 @@ def test_compute_hash_does_not_depend_on_its_argument_type():
 
 
 def test_a_block_and_the_slice_it_is_compared_against_share_a_type():
-    """`BlockManager` publishes a slice of `seq.token_ids` into a block, then
-    compares a fresh slice against it to confirm a cache hit. Two types there
-    means the hit is rejected and the prefix is recomputed, silently."""
+    """`BlockManager` hashes slices of `seq.token_ids`, and confirms a hash
+    hit by comparing the indexed block's int32 bytes (`Block.token_bytes`) with
+    a fresh slice's `tobytes()`. Both sides come from the same `array("i")`;
+    another typecode (e.g. `array("q")`) packs to different bytes, so the hit
+    would be rejected and the prefix recomputed, silently."""
     seq = _seq(range(8))
     published = seq.token_ids[0:4]
     fresh = seq.token_ids[0:4]
     assert published == fresh
-    assert published != list(fresh)  # control: the mismatch is real
+    # control: the bytes the hit check compares really differ for another typecode
+    assert published.tobytes() != array.array("q", fresh).tobytes()
 
 
 # --- the two boundaries that refuse the wrong type -----------------------
 
 
 def test_a_block_refuses_to_store_a_list():
-    """`Block.token_ids` is what a hash hit is verified against, and the pool
-    holds one per block -- 94602 of them on a V4-Flash-DSpark tp1. A list costs
-    twice: the verify always reads as a collision, and the collector walks one
-    slot per token on every gen-2 pass, 207.7ms of stop-the-world against 5.6
-    at that pool size (`/app/logs_claude/o27_branch_gc_heap.py`)."""
+    """`Block.update` packs the tokens into the int32 bytes a hash hit is
+    verified against (`Block.token_bytes`), and the pool keeps one such record
+    per block. A list would cost twice: it packs to nothing comparable, so every
+    verify would read as a collision, and as a stored container the collector
+    would walk one slot per token on every gen-2 pass. `update` accepts only an
+    `array("i")` or its bytes."""
     block = Block(0)
     block.update(7, new_token_ids([1, 2, 3]))
     assert block.token_ids == new_token_ids([1, 2, 3])
@@ -165,37 +169,33 @@ def test_a_block_refuses_to_store_a_list():
     assert len({len(gc.get_referents(new_token_ids(range(n)))) for n in (3, 300)}) == 1
 
 
-def test_a_kv_event_refuses_to_carry_an_array():
+def test_a_kv_event_carries_an_array_through_the_event_encoder():
     """`BlockStored` is msgpack-encoded, and `KVEventPublisher.publish` counts
-    encode errors rather than raising -- so an array reaches the wire as
-    nothing at all."""
+    encode errors rather than raising -- so an array a plain encoder cannot
+    encode would reach the wire as nothing at all. The publisher's encoder
+    (`event_encoder`) writes it as the array a list would be."""
     tokens = [1, 2, 3]
-    event = _make_block_stored([100], tokens, None, block_size=4)
-    assert msgspec.msgpack.Encoder().encode(event)
+    as_list = _make_block_stored([100], tokens, None, block_size=4)
+    as_array = _make_block_stored([100], new_token_ids(tokens), None, block_size=4)
+    encoder = event_encoder()
+    decode = msgspec.msgpack.Decoder(BlockStored).decode
+    assert decode(encoder.encode(as_array)) == decode(encoder.encode(as_list))
+    assert decode(encoder.encode(as_array)).token_ids == tokens
 
-    with pytest.raises(AssertionError, match="must be a list"):
-        _make_block_stored([100], new_token_ids(tokens), None, block_size=4)
-
-    # Control: the encoder is what the assert is standing in front of.
+    # Control: why the publisher does not use a plain encoder.
     with pytest.raises(TypeError, match="array"):
-        msgspec.msgpack.Encoder().encode(
-            BlockStored(
-                block_hashes=[100],
-                parent_block_hash=None,
-                token_ids=new_token_ids(tokens),
-                block_size=4,
-                lora_id=None,
-                medium=MEDIUM_GPU,
-                lora_name=None,
-            )
-        )
+        msgspec.msgpack.Encoder().encode(as_array)
+    # Anything else the hook is asked for is still an encode error.
+    with pytest.raises((TypeError, NotImplementedError)):
+        encoder.encode({"x": object()})
 
 
 def test_every_event_a_publish_path_emits_reaches_the_wire(seq_factory):
     """The boundary assert only fires on a path a test actually walks.
 
-    `publish_loaded_prefix` is the one BlockStored site fed straight from
-    `_hash_block_tokens`, and it emits nothing unless KV events are on -- so
+    `publish_loaded_prefix` reports a load's blocks with their tokens as the
+    `array("i")` the sequence keeps, and it emits nothing unless KV events are
+    on -- so
     the suite drove it for its return value and never looked at what it put in
     the log. Encoding the whole batch is what makes the type load-bearing.
     """
@@ -221,7 +221,7 @@ def test_every_event_a_publish_path_emits_reaches_the_wire(seq_factory):
 
     stored = [e for e in bm._event_log if isinstance(e, BlockStored)]
     assert len(stored) >= 2, "a publish path emitted nothing; nothing was checked"
-    encoder = msgspec.msgpack.Encoder()
+    encoder = event_encoder()
     for event in bm._event_log:
         assert encoder.encode(event)
 

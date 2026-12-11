@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Tests for atom/model_engine/block_manager.py — public API only
 
+import array
 import logging
 import sys
 from types import SimpleNamespace
 
 import pytest
-from conftest import MockConfig
+from conftest import MockConfig, _MockHFConfig
 
 from atom.model_engine import block_manager as bm_module
 from atom.model_engine import state_offload as so
@@ -923,6 +924,16 @@ class TestRegisterReceivedPrefix:
             return compute_hash(token_ids, prefix)
 
         monkeypatch.setattr(bm, "compute_hash", tracked_compute_hash)
+        # A run of blocks is hashed in bulk: record its blocks' tokens.
+        bulk = bm_module.chained_block_hashes
+
+        def bulk_spy(tokens, hbs, start, end, prev):
+            computed_token_groups.extend(
+                list(tokens[i * hbs : (i + 1) * hbs]) for i in range(start, end)
+            )
+            return bulk(tokens, hbs, start, end, prev)
+
+        monkeypatch.setattr(bm_module, "chained_block_hashes", bulk_spy)
 
         assert bm.register_received_prefix(received) == 2
         assert received.num_cached_tokens == 16
@@ -934,6 +945,110 @@ class TestRegisterReceivedPrefix:
         assert all(
             bm.kv.block(block_id).hash != -1 for block_id in received.block_table[2:]
         )
+
+    @staticmethod
+    def _indexed_prefix(bm, seq_factory, tokens):
+        """`tokens` hashed into the index by a finished request, then released:
+        its blocks stay indexed, holding their tokens. Returns their hashes."""
+        first = seq_factory(tokens)
+        bm.allocate(first)
+        bm.hash_blocks(first, first.num_prompt_tokens)
+        hashes = [bm.kv.block(block_id).hash for block_id in first.block_table]
+        bm.deallocate(first)
+        assert -1 not in hashes
+        return hashes
+
+    def test_already_indexed_equal_bytes_annotates_the_received_block(
+        self, block_manager_prefix, seq_factory
+    ):
+        """A received block whose hash is already indexed with the same tokens
+        is a second copy, not a collision: no raise, the index keeps its
+        canonical block, and the received block carries the hash."""
+        bm = block_manager_prefix
+        tokens = list(range(1, 9))
+        hashes = self._indexed_prefix(bm, seq_factory, tokens)
+        indexed = [bm.kv.lookup(h) for h in hashes]
+        received = seq_factory(tokens)
+        bm.allocate(received)
+        assert not set(received.block_table) & set(indexed)
+
+        assert bm.register_received_prefix(received) == 2
+        assert [bm.kv.block(b).hash for b in received.block_table] == hashes
+        assert [bm.kv.lookup(h) for h in hashes] == indexed
+
+    def test_already_indexed_differing_bytes_raises(
+        self, block_manager_prefix, seq_factory
+    ):
+        """The same hash indexed over other tokens is a collision: refused."""
+        bm = block_manager_prefix
+        tokens = list(range(1, 9))
+        hashes = self._indexed_prefix(bm, seq_factory, tokens)
+        _corrupt_indexed_block(bm, hashes[0])
+        received = seq_factory(tokens)
+        bm.allocate(received)
+
+        with pytest.raises(RuntimeError, match="Hash collision"):
+            bm.register_received_prefix(received)
+
+
+def _corrupt_indexed_block(bm, block_hash):
+    """Leave `block_hash` indexed over other tokens, as a 64-bit hash collision
+    would: the hit paths must compare the block's bytes, not trust the hash."""
+    block = bm.kv.block(bm.kv.lookup(block_hash))
+    block.update(block_hash, array.array("i", [7] * len(block.token_ids)))
+    assert bm.kv.lookup(block_hash) == block.block_id
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "register_received_prefix",
+        "acquire_offload_prefix",
+        "publish_loaded_prefix",
+        "retreat_joint_to_hbm",
+    ],
+)
+@pytest.mark.parametrize("corrupt", [False, True], ids=["intact", "corrupted"])
+def test_hash_hit_paths_compare_the_indexed_bytes(path, corrupt, seq_factory):
+    """Each path that resolves a block through the hash index checks the block's
+    int32 bytes against the request's tokens: an intact hit is taken, a hit
+    whose bytes differ is refused."""
+    bm = BlockManager(
+        MockConfig(
+            num_kvcache_blocks=16, kv_cache_block_size=4, enable_prefix_caching=True
+        )
+    )
+    tokens = list(range(1, 9))
+    hashes = TestRegisterReceivedPrefix._indexed_prefix(bm, seq_factory, tokens)
+    if corrupt:
+        _corrupt_indexed_block(bm, hashes[0])
+
+    if path == "register_received_prefix":
+        seq = seq_factory(tokens)
+        bm.allocate(seq)
+        if corrupt:
+            with pytest.raises(RuntimeError, match="Hash collision"):
+                bm.register_received_prefix(seq)
+        else:
+            assert bm.register_received_prefix(seq) == 2
+    elif path == "acquire_offload_prefix":
+        seq = seq_factory(tokens)
+        _, available, claimed = bm.acquire_offload_prefix(seq, 0, 8)
+        assert available == (0 if corrupt else 8)
+        assert len(claimed) == (0 if corrupt else 2)
+    elif path == "publish_loaded_prefix":
+        seq = seq_factory(tokens)
+        bm.allocate(seq)
+        assert bm.publish_loaded_prefix(seq, start_token=0, end_token=8) == (
+            0 if corrupt else 8
+        )
+    else:
+        seq = seq_factory(tokens + [100, 101, 102, 103])
+        bm.allocate(seq)
+        seq.offload_joint.hbm_hit_tokens = 4
+        assert bm.retreat_joint_to_hbm(seq) is (not corrupt)
+        if not corrupt:
+            assert seq.block_table[0] == bm.kv.lookup(hashes[0])
 
 
 # ── state_offload disabled by default ─────────────────────────────────────
@@ -960,6 +1075,7 @@ _OFFLOAD_KVC = {
 def _bm_with_state_tier(monkeypatch, kv_transfer_config):
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=kv_transfer_config,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -1018,6 +1134,7 @@ def test_pipeline_parallelism_hosts_the_state_tier(monkeypatch):
     PP here left K3 under PP with no CPU state and so no joint LMCache hit."""
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=_OFFLOAD_KVC,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -1037,6 +1154,7 @@ def test_qwen_keeps_no_state_tier_under_pipeline_parallelism(monkeypatch):
     monkeypatch.setattr(offcfg, "select_offload_layout", lambda _config: "qwen")
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=_OFFLOAD_KVC,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -1073,6 +1191,7 @@ def test_the_index_cap_counts_images_not_slots(monkeypatch):
     spec = PagedStateCheckpointSpec(1 << 19, 3 << 19, "cap-test", image_bytes=1 << 20)
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=_OFFLOAD_KVC,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -1101,6 +1220,7 @@ def test_pp_stages_split_the_state_budget_by_image(monkeypatch):
     ).for_pipeline("pp2-joint:cap-test", 4, 3 << 20)
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=_OFFLOAD_KVC,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -1375,6 +1495,7 @@ class TestJointChunkProbeIsGated:
     def _bm(self, kv_transfer_config):
         cfg = MockConfig(
             enable_prefix_caching=True,
+            hf_config=_MockHFConfig(model_type="kimi_linear"),
             kv_transfer_config=kv_transfer_config,
             pool_entries={"state": 4},
             pool_entries_per_req={"state": 1},

@@ -57,8 +57,6 @@ controller:
       max_colocate_count: 1
 
 reward:
-  type: function
-  function: math_reward
   dataset: nvidia/OpenMathInstruct-2
 
 checkpointing:

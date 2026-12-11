@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The sampled DSpark Markov op (`dspark_markov_sample`): each row stores the
 top of ``softmax((base + bias) / T)`` -- ids, renormalized probabilities, and
 the slot of the id it drew -- at its own row block, nowhere else, and draws
@@ -11,14 +13,12 @@ bias. The properties that hold for every coin are asserted exactly.
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-# The CPU unit job has neither aiter nor triton; both imports stay below this
-# guard. The kernel tests need a GPU and say so one by one.
-pytest.importorskip("aiter", reason="the samplers are AITER/Triton ops")
-
-requires_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="ROCm GPU required"
-)
+# The CPU unit job has neither aiter nor triton, and the samplers' modules
+# bind AITER kernels at import, which a host without a GPU cannot: every
+# import of them stays below this guard.
+require_gpu_stack(reason="the samplers are AITER/Triton ops")
 
 import triton
 from spec_lossless_reference import (
@@ -70,7 +70,6 @@ def test_the_sampled_op_checks_its_tables_as_the_greedy_one_does():
         dspark_markov_sample(base, prev, w1[:-1], w2, _ids(rows, "cpu"), *rest)
 
 
-@requires_gpu
 def test_each_row_writes_its_q_at_its_own_block_and_nowhere_else():
     rows, vocab, rank, t, width = 6, 3000, 64, 4, 64
     base, prev, w1, w2 = tables(rows, vocab, rank)
@@ -91,7 +90,6 @@ def test_each_row_writes_its_q_at_its_own_block_and_nowhere_else():
     assert ((out >= 0) & (out < vocab)).all()
 
 
-@requires_gpu
 @pytest.mark.parametrize("rows", [1, 32])
 def test_at_temperature_zero_it_drafts_what_the_argmax_kernel_drafts(rows):
     """The flag-on draft at T=0 is the flag-off draft, chained position by
@@ -114,7 +112,6 @@ def test_at_temperature_zero_it_drafts_what_the_argmax_kernel_drafts(rows):
         drawn, ref = ids, ref_ids
 
 
-@requires_gpu
 def test_a_greedy_row_on_a_tie_publishes_the_delta_its_id_came_from():
     """softmax(s / EPS) on an exact tie is 1/2 per tied id, but the id is the
     lowest of them, not a draw; the accept rule must see the delta."""
@@ -134,7 +131,6 @@ def test_a_greedy_row_on_a_tie_publishes_the_delta_its_id_came_from():
         assert ids.tolist() == [low] and probs.tolist() == [1.0] and xslot == 0
 
 
-@requires_gpu
 @pytest.mark.parametrize("temperature", [SAMPLER_EPS, 1.0], ids=["greedy", "sampled"])
 def test_a_row_without_a_destination_drafts_the_argmax_and_writes_nothing(
     temperature,
@@ -156,7 +152,6 @@ def test_a_row_without_a_destination_drafts_the_argmax_and_writes_nothing(
     assert all((t == -7).all() for t in store)
 
 
-@requires_gpu
 def test_an_oversized_scratch_drafts_exactly_what_an_exact_one_does():
     rows, vocab, rank, width = 24, 3000, 64, 100
     base, prev, w1, w2 = tables(rows, vocab, rank)
@@ -175,7 +170,6 @@ def test_an_oversized_scratch_drafts_exactly_what_an_exact_one_does():
         assert torch.equal(a, b)
 
 
-@requires_gpu
 def test_the_drafts_combine_without_1_over_z_keeps_the_max_and_argmax():
     """The sampled draft reads only the row max and the raw argmax (its q is
     normalized over the stored entries), so it combines without the sum: the
@@ -216,7 +210,6 @@ def test_the_drafts_combine_without_1_over_z_keeps_the_max_and_argmax():
     assert torch.equal(full_argmax, argmax_only)
 
 
-@requires_gpu
 @pytest.mark.parametrize("width", [1, 7, 1024, 4096, 163840])
 def test_the_store_holds_exactly_the_top_of_q_at_any_width(width):
     """At the real vocab, K from one entry to all of V, with and without the
@@ -245,7 +238,6 @@ def test_the_store_holds_exactly_the_top_of_q_at_any_width(width):
             assert store.meta[r, 0].item() == min(limit, reach)
 
 
-@requires_gpu
 @pytest.mark.parametrize("width", [7, 1024, 20000])
 def test_every_stored_row_is_strictly_ascending(width):
     """The `SparseQStore` contract the residual race's binary search relies
@@ -269,7 +261,6 @@ def test_every_stored_row_is_strictly_ascending(width):
         assert (ids[1:] > ids[:-1]).all(), f"row {r} is not strictly ascending"
 
 
-@requires_gpu
 def test_a_draft_top_k_of_one_stores_and_drafts_the_lowest_id_max():
     rows, vocab, rank = 4, 3000, 32
     base = torch.randn(rows, vocab, device=DEV).to(torch.bfloat16)
@@ -290,7 +281,6 @@ def test_a_draft_top_k_of_one_stores_and_drafts_the_lowest_id_max():
     assert store.probs[:, 0].tolist() == [1.0] * rows
 
 
-@requires_gpu
 def test_heavy_ties_and_non_finite_rows_store_what_was_counted():
     """At K >= V the store is every id within reach, however many tie on a
     level or at a tile's edge; a row with no finite max stores the delta on
@@ -326,7 +316,6 @@ def test_heavy_ties_and_non_finite_rows_store_what_was_counted():
     assert ids.numel() == int(((s[5][finite].max() - s[5][finite]) <= 19).sum())
 
 
-@requires_gpu
 def test_two_runs_and_a_graph_replay_store_and_draft_bit_for_bit_alike():
     """What keeps TP ranks in agreement: no atomics anywhere, so the same key
     stores and drafts the same bits, eager or replayed."""
@@ -384,7 +373,6 @@ def test_two_runs_and_a_graph_replay_store_and_draft_bit_for_bit_alike():
         assert torch.equal(a, b) and torch.equal(a, c)
 
 
-@requires_gpu
 @pytest.mark.parametrize("width", [7, 48])
 def test_sampled_ids_follow_the_q_they_publish(width):
     """Chi-square of the drafted ids against the stored probabilities, which
@@ -410,7 +398,6 @@ def test_sampled_ids_follow_the_q_they_publish(width):
     assert chi2 < dof + 6 * (2 * dof) ** 0.5, (chi2, dof)
 
 
-@requires_gpu
 def test_the_draws_depend_on_the_key_alone():
     """TP ranks run this independently and must draft the same ids."""
     rows, vocab, rank = 64, 1000, 32
@@ -426,7 +413,6 @@ def test_the_draws_depend_on_the_key_alone():
     assert not torch.equal(results[0], results[2])
 
 
-@requires_gpu
 def test_rows_past_two_gib_of_elements_are_addressed_correctly():
     """A `[2 * 512 * 16, V]` store at K = V passes 2**31 elements; so does the
     base logits' row stride at large batch. Both must be int64 in the kernel."""
@@ -460,7 +446,6 @@ def test_rows_past_two_gib_of_elements_are_addressed_correctly():
     torch.testing.assert_close(probs, ref_q[0, ids.long()], rtol=1e-3, atol=1e-7)
 
 
-@requires_gpu
 def test_unsupported_weights_raise_rather_than_drafting_off_the_global_rng():
     rows, vocab, rank = 4, 64, 16
     base, prev, w1, w2 = tables(rows, vocab, rank)
@@ -480,7 +465,6 @@ def test_unsupported_weights_raise_rather_than_drafting_off_the_global_rng():
         )
 
 
-@requires_gpu
 def test_the_block_sampler_chains_the_op_through_its_bound_buffers():
     """K3's sampled block, Kimi-K3's `sample_block`: position k
     drafts from x_{k-1} into row base + k, with the per-row inputs sliced to
@@ -536,7 +520,6 @@ def test_the_block_sampler_chains_the_op_through_its_bound_buffers():
         assert torch.equal(a, b)
 
 
-@requires_gpu
 def test_the_greedy_block_ignores_the_bound_sampling():
     """K3's ``greedy`` block, the second pass an armed drafter declares:
     the argmax chain whatever ``draft_sampling`` holds, and no q written."""

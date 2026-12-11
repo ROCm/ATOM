@@ -119,6 +119,11 @@ class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
         runner = self._single.runner
         return runner if runner.precheck(batch, fc) else None
 
+    def settle_outputs(self, deferred: bool) -> None:
+        runner = self._single.runner
+        if runner is not None:
+            runner.settle_outputs(deferred)
+
     @property
     def single_runner(self):
         return self._single.runner

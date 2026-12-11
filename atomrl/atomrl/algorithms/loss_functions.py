@@ -1,17 +1,26 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2024 Bytedance Ltd. and/or its affiliates
+# Copyright 2022 The HuggingFace Team. All rights reserved.
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://github.com/verl-project/verl/blob/8357f1e0a7ce4c06dc970c2c637d49b33815f5cc/verl/trainer/ppo/core_algos.py
 
 """Shared PyTorch loss helpers for policy optimization algorithms."""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from atomrl.algorithms.kl_controller import kl_penalty_forward
+from atomrl.core.types import AlgorithmName
 from atomrl.utils.torch_functional import masked_sum
 
 logger = logging.getLogger(__name__)
@@ -22,10 +31,12 @@ __all__ = [
     "entropy_bonus",
     "gmpo_loss",
     "hidden_state_loss",
-    "kl_penalty",
     "opd_kl_divergence",
     "policy_gradient_loss",
     "reduce_reported_loss",
+    "reference_kl_kind",
+    "reference_kl_loss",
+    "reference_kl_tokens",
     "sft_loss",
     "value_loss",
 ]
@@ -351,28 +362,126 @@ def value_loss(
     return vf.mean()
 
 
-def kl_penalty(
-    logprobs: Tensor, ref_logprobs: Tensor, *, mask: Tensor | None = None
-) -> Tensor:
-    """Token-level KL penalty ``mean(ref_logp - logp)`` (non-negative when ref is teacher).
+_REFERENCE_KL_TYPES = {"kl": "k1", "k1": "k1", "mse": "k2", "k2": "k2"}
+_REFERENCE_KL_TYPES.update({"low_var_kl": "k3", "k3": "k3"})
 
-    This matches the common RLHF surrogate ``KL(pi || pi_ref)`` Monte Carlo estimate
-    along the sampled trajectory.
 
-    Args:
-        logprobs: Log-probs under the trainable policy.
-        ref_logprobs: Log-probs under the reference policy.
-        mask: Optional mask for valid tokens.
+def reference_kl_kind(kl_type: str) -> str:
+    """The estimator, k1, k2 or k3, that ``algorithm.kl_penalty`` names for the
+    reference KL in the loss. The KL in the reward (``use_kl_in_reward``) takes
+    more of them (``abs``, ``k3+``, ...), which the loss refuses."""
+    kind = _REFERENCE_KL_TYPES.get(kl_type)
+    if kind is None:
+        raise ValueError(
+            f"algorithm.kl_penalty={kl_type!r}: the reference KL in the loss "
+            f"supports {sorted(_REFERENCE_KL_TYPES)}"
+        )
+    return kind
 
-    Returns:
-        Scalar KL penalty tensor.
+
+def reference_kl_tokens(logprobs: Tensor, ref_logprobs: Tensor, kl_type: str) -> Tensor:
+    """Per-token KL(pi || pi_ref) as NeMo-RL's GRPO adds it to the loss.
+
+    The estimate is ``kl_controller.kl_penalty_forward``'s (``kl_type`` is
+    ``algorithm.kl_penalty``: k1, k2 or k3) of the log-ratio clamped at 20, and
+    the weighted estimate is clamped at 10, as NeMo-RL does for every
+    estimator. The samples come from the policy being optimized, so it is
+    weighted by ``exp(logp - logp.detach())``: 1 in value, and the
+    score-function gradient ``kl * grad(logp)`` in the backward. Where a clamp
+    binds, nothing passes a gradient; ``kl_penalty_forward``'s own k3 clamp
+    leaves the product on the bound, where ``torch.clamp`` would pass one.
     """
-    kl = ref_logprobs - logprobs
-    if mask is not None:
-        w = mask.to(dtype=kl.dtype)
-        denom = torch.clamp(w.sum(), min=1.0)
-        return (kl * w).sum() / denom
-    return kl.mean()
+    kind = reference_kl_kind(kl_type)
+    logr = ref_logprobs - logprobs
+    clamped = logr.clamp(min=-20.0, max=20.0)
+    weight = torch.exp(logprobs - logprobs.detach())
+    weight = torch.where(logr == clamped, weight, weight.detach())
+    kl = weight * kl_penalty_forward(torch.zeros_like(clamped), clamped, kind)
+    return torch.where(kl.abs() < 10.0, kl, kl.detach().clamp(min=-10.0, max=10.0))
+
+
+def reference_kl_loss(
+    logprobs: Tensor,
+    ref_logprobs: Tensor,
+    *,
+    mask: Tensor | None,
+    kl_type: str,
+    loss_agg_mode: str = "token-mean",
+    dp_size: int = 1,
+    batch_num_tokens: int | None = None,
+    global_batch_size: int | None = None,
+) -> Tensor:
+    """:func:`reference_kl_tokens` reduced exactly as the policy loss is, so a
+    row's KL is normalized by the same global token count as its PG term."""
+    kl = reference_kl_tokens(logprobs, ref_logprobs, kl_type)
+    loss_mask = mask.to(dtype=kl.dtype) if mask is not None else torch.ones_like(kl)
+    return agg_loss(
+        kl,
+        loss_mask,
+        loss_agg_mode,
+        dp_size=dp_size,
+        batch_num_tokens=batch_num_tokens,
+        global_batch_size=global_batch_size,
+    )
+
+
+class ReferenceKL(NamedTuple):
+    """The reference KL term of an algorithm's loss: ``coeff * value``."""
+
+    coeff: float
+    value: Tensor
+    kl_type: str
+
+
+def reference_kl_penalty(
+    algo_name: str,
+    cfg: Callable[[str, Any], Any],
+    logprobs: Tensor,
+    ref_logprobs: Tensor | None,
+    *,
+    mask: Tensor | None,
+    loss_agg_mode: str = "token-mean",
+    dp_size: int = 1,
+    batch_num_tokens: int | None = None,
+    global_batch_size: int | None = None,
+    row_mean: bool = False,
+) -> ReferenceKL | None:
+    """The reference KL that ``algo_name``'s loss adds, or None without a
+    positive ``kl_coeff`` or reference log-probs.
+
+    ``cfg(name, default)`` gives the algorithm's ``kl_coeff`` and
+    ``kl_penalty``. The KL is reduced as that algorithm's policy loss is:
+    GRPO's by ``loss_agg_mode`` over the global batch, DAPO's as a token mean
+    over the global batch or, for its sequence-level and GMPO losses
+    (``row_mean``, which only DAPOAlgorithm forms), as the mean over every
+    local row of its token mean, an empty row counting as zero as it does in
+    those losses, any other's (``policy_gradient_loss``) as a local token
+    mean. Every loss site calls this, so the choice is made here once."""
+    coeff = float(cfg("kl_coeff", 0.0))
+    if coeff <= 0.0 or ref_logprobs is None:
+        return None
+    kl_type = str(cfg("kl_penalty", "kl"))
+    name = str(algo_name).lower()
+    if name == AlgorithmName.DAPO.value and row_mean:
+        kl = reference_kl_tokens(logprobs, ref_logprobs, kl_type)
+        w = mask.to(dtype=kl.dtype) if mask is not None else torch.ones_like(kl)
+        value = ((kl * w).sum(dim=-1) / w.sum(dim=-1).clamp(min=1.0)).mean()
+        return ReferenceKL(coeff, value, kl_type)
+    if name == AlgorithmName.GRPO.value:
+        reduction = {
+            "loss_agg_mode": loss_agg_mode,
+            "dp_size": dp_size,
+            "batch_num_tokens": batch_num_tokens,
+            "global_batch_size": global_batch_size,
+        }
+    elif name == AlgorithmName.DAPO.value:
+        reduction = {"dp_size": dp_size, "batch_num_tokens": batch_num_tokens}
+    else:
+        reduction = {}
+    value = reference_kl_loss(
+        logprobs, ref_logprobs, mask=mask, kl_type=kl_type, **reduction
+    )
+    return ReferenceKL(coeff, value, kl_type)
 
 
 def opd_kl_divergence(
@@ -386,7 +495,7 @@ def opd_kl_divergence(
 ) -> Tensor:
     """Full-vocabulary KL divergence for On-Policy Distillation.
 
-    Unlike :func:`kl_penalty` which operates on sampled-token log-probs, this
+    Unlike :func:`reference_kl_tokens` which operates on sampled-token log-probs, this
     computes the exact KL over the entire vocabulary at each token position.
 
     Args:

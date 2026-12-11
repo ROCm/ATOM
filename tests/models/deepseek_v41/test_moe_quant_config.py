@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Model-owned MoE quantization, including engine online overrides."""
 
 from unittest.mock import Mock
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="the quant types are AITER enums")
+require_gpu_stack("aiter", reason="the quant types are AITER enums")
 
 from aiter import QuantType
 

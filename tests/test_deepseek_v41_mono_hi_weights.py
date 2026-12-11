@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``hi_weights``: the hi packs from the tensors ATOM loaded equal the packs from the checkpoint, byte for byte.
 
 A synthetic layer in the checkpoint's form is packed for TP2, TP4 and TP8 rank 1 the checkpoint's way (``layer_impl.pack``:
@@ -12,9 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("flydsl")
-shuffle = pytest.importorskip("aiter.ops.shuffle")
+shuffle = require_gpu_stack("flydsl", "aiter.ops.shuffle")
 
 RANK = 1  # (a rank past the first, at every TP size)
 
