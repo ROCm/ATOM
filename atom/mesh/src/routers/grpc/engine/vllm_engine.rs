@@ -174,7 +174,8 @@ fn parse_connections(value: Option<&str>) -> usize {
 }
 
 /// `endpoint` (`grpc://`, `grpcs://`, `http://` or `https://`) with
-/// smg-grpc-client 1.17.0's transport profile.
+/// smg-grpc-client 1.17.0's transport profile: the one channel profile of the
+/// vLLM and the ATOM gRPC clients (`atom::AtomClient::connect`).
 ///
 /// tonic applies `http2_adaptive_window` after the window setters, and hyper
 /// resets both windows to 65,535 when it is on: smg-grpc-client 1.0.0's
