@@ -162,14 +162,29 @@ python -m atom.entrypoints.openai_server \
   | point | `--max-num-seqs` | `--num-speculative-tokens` | `ATOM_PREFILL_DECODE_INTERVAL` | busy interval | other |
   |---|---:|---:|---:|---:|---|
   | C1 | 1 | 7 | 0 | - | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
+  | C4 | 2 | 7 | 0 | - | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
+  | C8 | 6 | 5 | 32 | - | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
   | C12 | 7 | 5 | 32 | - | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
+  | C16 | 8 | 5 | 32 | - | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
+  | C24 | 10 | 5 | 24 | - | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
   | C32 | 20 | 5 | 32 | 24 | `AITER_REUSE_IDENTICAL_COMM_GROUPS=0` |
   | C48 | 42 | 5 | 24 | 16 | |
   | C64 | 64 | 3 | 24 | 16 | `--gpu-memory-utilization 0.93` |
 
+  Draft length: per-token step time puts K7 first at batch 1 and K5 first
+  from batch 7, so C1 and C4 run K7 and C8 to C48 K5; C64 runs K3 at 64
+  sequences. C56 at K3 was measured and rejected (below the C48 to C64 line).
+
   `AITER_REUSE_IDENTICAL_COMM_GROUPS=1` lets the DCP and EP groups reuse the TP
   group's communicators (about 8.6 GiB a rank left for KV); C48 and C64 were
   measured with it, the other points without.
+- TTFT: each point's 90th-percentile TTFT stays under the InferenceX cap
+  (1.2x the looser of MI355X vLLM and SGLang at that concurrency):
+
+  | point | C1 | C4 | C8 | C16 | C24 | C32 | C48 | C64 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | measured, s | 2.07 | 1.12 | 1.40 | 3.72 | 11.66 | 8.17 | 3.40 | 18.27 |
+  | cap, s | 2.95 | 2.18 | 2.50 | 7.27 | 15.22 | 19.0 | 12.89 | 24.93 |
 - KV offload: LMCache MP server with a 1600 GB L1 (`--chunk-size 1024`,
   `--supported-transfer-mode lmcache_driven`). On ROCm start the server with
   `LMCACHE_ROCM_HOST_EVENT_WAIT=1` (LMCache/LMCache#7063): without it the
@@ -187,3 +202,11 @@ merged):
 | `ATOM_SCHED_RETAIN_WAITING_PREFIX=1`, `ATOM_SCHED_ANCHOR_TIER_CHUNK=1`, `ATOM_SCHED_SAVE_PENDING_CKPT=1`, `ATOM_SCHED_DROP_SUPERSEDED_CKPT=1` | prefix and prompt-end checkpoint retention; without them the agentic warm-up gets ~1% prefix hits (ROCm/ATOM#4372) |
 | `ATOM_DCP_FP4_PREFILL_PLANE=1`, `ATOM_TORCH_CAP_HEADROOM_GIB=6` | memory plan for `--gpu-memory-utilization 0.92`: the DCP FP4 prefill indexer plane held for the server's life, torch's allocator capped 6 GiB short of the device (ROCm/ATOM#4375) |
 | `ATOM_OFFLOAD_ASYNC_PREFILL_SAVE=1` (C48 and C64 only) | LMCache save without interprocess event destroys on the step path (ROCm/ATOM#4366) |
+| `AITER_CONFIG_GEMM_BF16_OVERLAY` (C48 and C64 only) | tuned decode BF16 GEMM rows (ROCm/aiter#9562, ROCm/aiter#9181) |
+
+Kimi-K3.1 changes in flight that need no switch (on once merged):
+ROCm/ATOM#4365 (fused KDA decode in two waves, launched lean),
+ROCm/ATOM#4403 (DSpark window-ring draft prep in a few launches),
+ROCm/ATOM#4418 (row tail keeps the residual on each rank's rows),
+ROCm/ATOM#4419 (row tail's routed experts without the device row count),
+ROCm/ATOM#4323 (MLA prefill host prep).
