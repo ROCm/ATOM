@@ -2,7 +2,10 @@
 
 The judgement standard `SKILL.md` applies, written by the ATOM maintainers (ROCm/ATOM
 #2871). Only its section 3 is kept, under its own number; K6 (`_rules_data.py`) and
-`REVIEW.md` point at its §3.4. Where it and `rule-catalog.md` differ, the lens wins.
+`REVIEW.md` point at its §3.4. Where it and `rule-catalog.md` differ, the lens wins;
+where it and SKILL.md or a rule body (`rules_expanded.txt`) differ, they win. It says
+what to look for; whether and how a finding is filed -- class, severity, basis,
+evidence -- is SKILL.md's (Steps 5-7.6a).
 
 ## 3. The maintainer's lens
 
@@ -81,9 +84,10 @@ the step is held to one threshold (the maintainer's rule; `_rules_data.py` K6 po
 here): a per-call host cost on a default path (eager, prefill, a decode the
 graph does not replay, the feature flag off) is a finding when its estimated
 per-step total -- per-call cost × calls per step, per-layer work × layers -- is
-about 1 µs or more; ns-level work is not raised. Unmeasured, ask for one same-node
-A/B rather than assert a cost. Past that threshold, none of these is weighed
-against whether it is "worth it":
+about 1 µs or more; ns-level work is not raised. The finding is the added work shown
+at its line, the estimate beside it (K6); a cost with no added work shown is only a
+question asking for one same-node A/B. None of these -- memory and D2H syncs at any
+size, host time past that threshold -- is weighed against whether it is "worth it":
 - D2H syncs: `.cpu()`, `.item()`, `.tolist()`, Python reads of GPU tensors in the
   step (#286, #1142 "be careful with every .item()").
 - Per-step allocation or construction: `torch.zeros` / `fill(-1)` / `np.array` /
@@ -108,7 +112,8 @@ against whether it is "worth it":
 - A perf claim must come from measuring that exact change: kernel timing through
   `aiter.test_common.run_perftest`, e2e through the repo benchmark scripts, both
   arms on the same tree. A copied bench keeps its own `cuda.Event` timer. A
-  number in the PR that you cannot trace to output is `[unverified]`; a faster
+  number in the PR that you cannot trace to output or to the author's report of a run
+  is `[unverified]`; a faster
   shape you suggest is measured or labelled unmeasured.
 
 ### 3.5 Hardcoded dtype, arch and constants
@@ -246,6 +251,7 @@ against whether it is "worth it":
   (#752); duplicated paragraphs; docs tables that render (#2535).
 - No function-local imports (#2678); `ruff check` and `black --check` clean on
   every changed file — CI's reviewdog uses `diff_context`, so pre-existing
-  violations in a touched hunk fail the PR.
+  violations in a touched hunk fail the PR (CI's check, not a review finding:
+  REVIEW.md).
 - Process: title carries the area tag (#1046 `[atom-vllm]`), one feature per PR
   (#17), out-of-scope work taken out (#2582 "Please take out of this PR").

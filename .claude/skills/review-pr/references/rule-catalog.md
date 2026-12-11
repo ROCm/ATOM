@@ -1,11 +1,16 @@
 # ATOM PR rule catalog
 
-The team checklist behind `review-pr`. The maintainer's lens (`maintainer-lens.md`
-section 3) takes precedence where the two differ. Rule codes (A1, B3, ...) are internal labels — never put them in the
-posted review.
+The team checklist behind `review-pr`: where to look. Where it and SKILL.md or a rule
+body (`rules_expanded.txt`) differ, they win. It decides nothing a review files -- the class (a rule `rules.txt` derives; K11 for a defect no other names), the
+severity and the basis are SKILL.md's (Steps 7 and 7.6a), a file's tier is triage's
+(its tier lists below are older and differ), and a code a rule here has
+that `_rules_data.py` does not is no class. The maintainer's lens (`maintainer-lens.md`
+section 3) takes precedence where the two differ. Rule codes (A1, B3, ...) are internal
+labels — never put them in a finding's text.
 
-Severity labels: **[blocker]** wrong output, crash, OOM, hang; **[should fix]**
-real but bounded; **[note]** worth saying, not worth holding the PR for.
+Labels: **[blocker]** wrong output, crash, OOM, hang; **[should fix]** real but
+bounded; **[note]** worth saying, not worth holding the PR for -- how bad such a defect
+tends to be, never the severity a finding is posted at.
 
 **Blocker gate — before calling anything a blocker, write down the concrete
 input that triggers it**: the shape / scale / dtype / arch / value that makes it
@@ -38,7 +43,7 @@ Contents
 | touches cudagraph / capture | B3 |
 | touches a plugin (vLLM / SGLang / RTP) interface | E2 |
 | changes config / tuning | A2, A3 |
-| fixes a bug | A1 sibling variant, HK3 regression test, root cause explained? |
+| fixes a bug | A1 sibling variant, a regression test, root cause explained? |
 | touches FP8 / quantization | C1, C2 |
 | transforms weights / adds a weight attr | F1 |
 | adds async / multi-stream / weight prep | G1, G1b |
@@ -76,8 +81,7 @@ Snapshot of the most-changed backbone files (2025–2026; recount with
 
 When a Tier 1 file changes:
 - List every changed function and grep its callers at the head, the whole tree (`git
-  grep -n '<name>(' <headRefOid>`). A caller the PR does not mention is a finding to
-  trace.
+  grep -n '<name>(' <headRefOid>`). A caller the PR does not mention is one to trace.
 - For `deepseek_v2.py`: is the changed method overridden in a subclass? If not,
   every DSv2/V3/V3-0324/Kimi is affected even when the PR says "Kimi-only".
 - Does anything new sit in the cudagraph-captured region (B3)?
@@ -276,13 +280,14 @@ A clean description is cheap to produce; when the diff changes code, run these.
 
 1. **Hallucinated symbols.** Grep every symbol new to the diff (function, kwarg,
    enum, attribute, import) against its real definition in aiter / ATOM / torch.
-   One you cannot find is a defect until shown real.
+   One you show absent from a module the clone holds is a defect; one of a repo the
+   clone does not hold is evidence to ask for (SKILL.md Step 6).
 2. **Twin divergence.** Compare mirrored code (fwd/bwd, v2/v3, prefill/decode,
    per-arch) field by field: one side int64 the other int32, one masked the
    other not.
 3. **Claims and numbers.** Does the code enforce what the description or a
-   comment says? Trace the most impressive number to its output; a number you
-   cannot trace is `[unverified]`.
+   comment says? Trace the most impressive number to its output or the author's
+   report of a run; a number you cannot trace is `[unverified]`.
 4. **Safety theater.** Is each new guard reachable (its call chain from an entry point,
    subclass overrides included), can it fire, does an
    `except: pass` swallow a real error?
@@ -312,4 +317,5 @@ closely.
   spills.
 
 Last, before writing: **is there any correctness risk, resource hazard or edge
-case in this diff that nothing above caught?** If yes, add it.
+case in this diff that nothing above caught?** If yes, file it as SKILL.md Step 7.5
+says.

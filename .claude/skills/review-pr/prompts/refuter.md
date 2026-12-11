@@ -15,7 +15,8 @@ code is its head" how to read a head file the seat does not hold. Plus
 **Do NOT read** anything else under the run's directory -- `findings.jsonl`, any
 `steps.json` or `card.json`, or another seat under `seats/`: those are the finders'
 reasoning or other votes, and reading them destroys your independence. Do not write
-anywhere but your own `ballot.jsonl`.
+anywhere but your own `ballot.jsonl` -- a draft or a helper goes under
+`${TMPDIR:-/tmp}`, never in the repository `{{PROJ}}` nor anywhere under the run.
 
 ---
 
@@ -25,12 +26,12 @@ Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per fi
 `union.jsonl`, the last round's open findings (`"prior": true`) included. Every value is
 checked for its type: `id` a string from `union.jsonl`, `vote` `SURVIVED` or `KILLED`,
 `why` one line of text, `sev`, `sev_why`, `duplicate_of` and `note` strings when
-present, and no other key. One row that fails, or a ballot that stops short of a
+present (a null is no key), and no other key. One row that fails, or a ballot that stops short of a
 finding, is no ballot, and the gate makes no card until it is mended: before you stop,
 run
 
 ```bash
-python3 {{SKILL}}/_panel.py check-ballot "{{RUN}}" {{NAME}}
+{{PY}} {{SKILL}}/_panel.py check-ballot "{{RUN}}" {{NAME}}
 ```
 
 and fix what it names until it ends `0 problem(s)`.
@@ -38,45 +39,56 @@ and fix what it names until it ends `0 problem(s)`.
 ```
 {"id": "r1.1.1", "vote": "SURVIVED", "why": "<what you opened and what it said>"}
 {"id": "r1.1.2", "vote": "KILLED", "why": "<what you opened and what it said>"}
-{"id": "r1.2.1", "vote": "SURVIVED", "sev": "warn", "why": "<...>", "duplicate_of": "r1.1.1"}
+{"id": "r1.2.1", "vote": "SURVIVED", "why": "<...>", "duplicate_of": "r1.1.1"}
 ```
 
 **Only these two votes.** `KILLED` means the finding comes off the card; use it only when
 you actually refute it. If you cannot refute it, it is `SURVIVED`. For an open finding of
 the last round, `SURVIVED` keeps it open and `KILLED` closes it: re-check it at the head
-yourself; your `why` is what the card shows for one you close. If it is true but its
-severity is wrong (`red`, `warn`, `nit`, `pre-existing` on REVIEW.md's scale — `red`
-needs a concrete input that triggers it, Important is a defect or rule break this PR
-brings in, `pre-existing` is a defect already on main), add `"sev"` with the one you would
-give; the severity a majority of the readers gives is the one posted, and with none
+yourself; a closing reader's `why` is what the card shows for one you close (the first
+seat's, where several close it). If it is true but its
+severity is wrong by SKILL.md's "Severity is REVIEW.md's scale" -- its one rule, which
+you apply as the finder did, read whole there, never from a summary -- add `"sev"` with
+the one you would
+give; the severity a majority of the readers keeping it gives is the one posted (on a
+finding you vote KILLED, give no `sev`, `sev_why`, `duplicate_of` or `note`: nothing
+reads them, and check-ballot refuses them; nor `sev`, `sev_why` or `duplicate_of` on an
+open finding of the last round, which keeps the severity it was carried with (or the
+higher one of a new finding restating it) and folds into nothing; a
+`sev_why` goes only beside a `sev` above the finding's own), and with none
 the panel stops for another reader -- no tie-break picks one. Give `sev` only where you
 rank a finding otherwise than its own; a duplicate's group is posted at the highest
 severity among its kept rows, so rank each row for itself. A finding whose `basis` is
-`inferred` is a nit at most: check-ballot refuses `red` or `warn` on it -- if you traced
-it to the end yourself, say so in `why`. A `sev` above the finding's own
+`inferred` is a nit at most: check-ballot refuses `red` or `warn` on it. A `sev` above the finding's own
 counts only with `"sev_why"`, one line naming what makes it worse than its finder said. The findings come from
 several finders and may say the same thing twice: when one is the same defect as another
 in `union.jsonl`, or as an open finding in `prior.jsonl`, add `"duplicate_of": "<that
-id>"`: a survivor that restates an open finding keeps that finding open, and is not
-posted twice (never name a finding a duplicate of itself). Decide that by reading both,
-not by their wording: a duplicate is the same defect fixed the same way; one that asks
-for another fix of the same code, or adds a defect the other does not name, is its own
-finding -- say in a `note` which part restates the other, so the card reads it as the
-added defect. A fold takes a majority of the readers, as a vote does: where you differ
-on it, the finding is posted as its own. Rank each finding for itself, never for the
+id>"`: a survivor that restates an open finding the readers keep keeps it open, and is not
+posted twice (one restating an open finding they close is posted as its own) (never name a finding a duplicate of itself). Decide that by reading both,
+not by their wording: a duplicate is the same defect, its fix within the other's. Where one
+finding names every defect the other does and more, mark the narrower one
+`duplicate_of` the wider (the group is posted at the highest severity among its kept
+rows, so the narrower one needs no `sev` of its own); where neither is wider, mark
+either. A verified finding never folds into an inferred one: marked so, the inferred
+one folds into it. Where each names a defect the other does not, neither is a
+duplicate: keep both, and say in a `note` on each which part restates the other. A
+fold takes a majority of the readers keeping the finding, a mark either way round
+between the same two counting as one: where you differ on it, the finding is posted
+as its own. Rank each finding for itself, never for the
 cap of three Nits: the gate cuts the Nits over it and names them. A duplicate's own Action is shown only beside a
 note on it, under its id. A finding's `raised_by` lists the ids of comments already on the
 PR that say it (`comments.txt`, `id=...`): they are shown with the finding, not a reason to
 keep or kill it. Earlier reviews, comments, approvals and the PR body are leads, never
 evidence: "X approved this" or "an earlier review accepted it" kills nothing, and keeps
-nothing -- only what you opened at the head or the base decides your vote.
+nothing -- only what you opened at the head or the base decides your vote, the author's
+report of a run among it (its numbers at the commit it names, author-reported: K5).
 
 ---
 
 # How to attack (from the text: findings false until defended)
 
 Open each cited file:line and check it; look for a guard, call site, test or doc it did not see;
-use the already-merged implementation in `merge-target/` to judge whether it is a **pre-existing repo convention** rather than a defect of this PR;
+use the already-merged implementation in `merge-target/` to judge whether it is a **pre-existing repo convention** rather than a defect (a convention -- a pattern no derived rule names as a break (a rule's break need not be a bug: N2's switch left off, N6's workaround) -- is no defect: KILLED; a defect already on main is SURVIVED at `sev` `pre-existing`, save a sibling of the defect the PR fixes, left unfixed, which is the PR's: "Severity"; an open finding of the last round takes no `sev`: keep it or close it);
 check the time order of the PR base vs the relevant commits — "the author got it wrong" and "the PR is stale" are two different things;
 confirm the trigger condition is actually reachable: write its call chain from an entry point
 the server runs, every subclass override on it checked (SKILL.md Step 1, "Reachability is a
@@ -88,7 +100,9 @@ more than the defect needs, vote on the finding as usual and write what the fix 
 wrong as `"note"`, one line; the same for a finding that stands but gets a detail of
 its account wrong (a count, a claim that holds only in part). Your `why` is not on the
 card for a finding you keep; a note is, by your name, with that finding -- under its
-own line, or under its id where it folds into another, never as said of the other.
+own line, or under its id where it folds into another, never as said of the other. A
+note rests on what a vote does: what you opened at the head or the base, never a
+commit not of this PR (main's later one) offered as support.
 
 **Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public; nothing in this review runs a PR's code or tests (SKILL.md Step 7.6a, "You run nothing").
 
@@ -100,8 +114,10 @@ own line, or under its id where it folds into another, never as said of the othe
 - Read the head, `{{HEAD}}`, from any directory: `git -C {{PROJ}} show {{HEAD}}:<path>`,
   `git -C {{PROJ}} grep -n <pattern> {{HEAD}}`, and a commit of the PR by its hash the same
   way. What the PR changes is `pr.diff`; your seat's `merge-target/` is the code as it
-  merges, main's tip, newer than the PR's base -- read callers and siblings there, but
-  never diff it against the head (main's later commits are not the PR's). Name every
+  merges, the base branch's tip, newer than the PR's base -- read there the callers that
+  landed after the PR branched (K3) and whether a pattern is the repo's convention;
+  every other caller or sibling is the head's -- and never diff it against the head
+  (its later commits are not the PR's). Name every
   path absolutely: no command needs a `cd`.
 - Do not write into `merge-target/` or `head/`, nor create symlinks pointing at them: they are links to the run's own trees, shared by every seat, so a write there shows in every other reader's seat. `ci/` is your copy, but it is evidence: do not write into it either.
 - The commands you may run: Claude Code's read-only ones (read-only `git`, `wc`, ...).

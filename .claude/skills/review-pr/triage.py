@@ -145,13 +145,9 @@ def coverage_of(files):
         over.append(f"{nf} files (p90 across 40 merged ATOM PRs is 11)")
     if na > BIG_ADDED:
         over.append(f"{na} non-test added lines (p90 across 40 merged ATOM PRs is 519)")
-    return False, (
-        "BEYOND ONE PASS -- " + "; ".join(over) + ". Findings below are a "
-        "sample, not a sweep: re-reviews of a diff this size return a similar count each "
-        "time without converging. Recommend splitting along the seams the diff already "
-        "has -- a reader cannot tell a complete review from a partial one by reading it. "
-        "The findings below are to fix either way; the split is advice."
-    )
+    # The facts alone: the advice to split is the card's to give, in the round that
+    # asks for it (_panel.Round.asks_split), never on a later round's LGTM.
+    return False, "BEYOND ONE PASS -- " + "; ".join(over) + "."
 
 
 # The path types a family counts (_atom_triage.kind's `type`).
@@ -332,7 +328,7 @@ FAMILIES = (
     # Family K (_rules_data K): REVIEW.md's checklist, asked of every PR that changes
     # anything but prose (a tests-only one too); a prose-only PR gets TEXT_ONLY's rows
     # instead (derive). Whether each check applies is the reviewer's.
-    Family("review-md", "K1 K2 K3 K4 K5 K6 K7 K8 K9 K10", types=EVERY),
+    Family("review-md", "K1 K2 K3 K4 K5 K6 K7 K8 K9 K10 K11", types=EVERY),
 )
 
 

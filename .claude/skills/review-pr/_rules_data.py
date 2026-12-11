@@ -72,7 +72,7 @@ _"The change is incomplete without a matching update in another repo or file."_
         "key": "F",
         "heading": "### F — Resource Duplication",
         "intro": """\
-_"The change pins the same data twice without freeing the original."_
+_"The change keeps memory it never frees."_
 
 """,
     },
@@ -128,7 +128,7 @@ wrong answer, read out of bounds, or fail silently the way A-through-I's 🔴 fi
 violates how ATOM is meant to be built — a structural convention `atom-patterns/SKILL.md`
 already states — and several rules here enforce exactly what that skill already says rather
 than something inferred from a bug. Nobody should "upgrade" one of these to `🔴` later: if a
-finding under this header asserts a wrong computed value, it belongs in A-I, not here.
+finding under this header asserts a wrong computed value, it is filed as SKILL.md Step 7 says, not here.
 
 """,
     },
@@ -183,7 +183,7 @@ commit message, and main ran no CI on that commit.
     {
         "id": "K2",
         "category": "K",
-        "title": "Text outside the diff that the diff makes false** ⚠️ (📝 when it changes nothing a user does)",
+        "title": "Text the diff makes false, in it or outside it** ⚠️ (📝 when it changes nothing a user does)",
         "body": """\
 For every name, default, flag, env var, refusal or supported configuration the diff
 changes or removes, run `git grep -n -w <name> <head>` over the whole tree -- `CLAUDE.md`,
@@ -191,7 +191,7 @@ changes or removes, run `git grep -n -w <name> <head>` over the whole tree -- `C
 docstrings of files the PR does not touch -- then READ every hit that is not code, and the
 comment around every code hit. A sentence that is now false is the finding; one that only
 mentions the name is not. A false default, refusal or remedy a user would follow is ⚠️.
-→ `⚠️ [stale file]:[line] (outside this diff) says "[quote]", but [changed file]:[line] now [behaviour] — reword it to "[proposal]"`
+→ `⚠️ [stale file]:[line] says "[quote]", but [changed file]:[line] now [behaviour] — reword it to "[proposal]"`
 
 """,
     },
@@ -223,7 +223,9 @@ in `tests/` but not `tests/plugin/` (`.github/scripts/run_unit_tests.sh` ignores
 behind a module-level `importorskip` of aiter/triton/flydsl, building its state through the
 real constructor or handshake rather than setting a private field. For each field a new
 guard reads, name the production line that writes it (`git grep -n '<field> =' <head>`);
-none, or a constant in every build, means the guard is dead or decided at load.
+none, or a constant in every build, means the guard is dead or decided at load. A test
+the PR adds holds to the same lane, and passes alone and in any order (no reliance on a
+module another test imported).
 → `⚠️ [file]:[line] [guard] — no CPU-lane test fails without it; add one in [CPU-lane file] that goes through [real writer]`
 
 """,
@@ -239,38 +241,47 @@ Read, do not run. The head's CI evidence is in `$WORK/ci/`, fetched before the r
 and conclusion, and
 `ci/failed-<id>.log` the end of each failed run's failed-step log. A run's conclusion is the
 workflow's: one whose every job was skipped concludes `success`, so read the job that would
-run the test; a skipped job, or a run whose `headSha` is not the head, is no evidence for
-this head. A run still in progress is no evidence either way: say so. An `action_required` run (awaiting a
+run the test; a skipped job is no evidence, and a run whose `headSha` is not the head is
+evidence for this head only where the commits since touch nothing it measures (REVIEW.md;
+show it from `range_diff.txt` or `git diff`). A run still in progress is no evidence either way. An `action_required` run (awaiting a
 maintainer's approval) or a `startup_failure` run (it never started) has no log by
-design: report it as not run, naming its conclusion, never as a failed fetch. Only a
-`failure` or `timed_out` run whose log is missing or holds a gh error text is a failed
-fetch: say it is unread.
+design: it is not run, naming its conclusion, never a failed fetch. Only a `failure`
+or `timed_out` run whose log is missing or holds a gh error text is a failed fetch: it
+is unread. Say each in this ruling's `why`; where a check needed that run, it is a
+finding asking for it (SKILL.md Step 5).
 For each test the PR adds or relies on, confirm from the logs that it ran (not skipped)
-where a log shows it; where none does, say the run is unread rather than assume it passed.
-A new test file must also pass alone and in any
-order (no reliance on a module another test imported). GPU numbers, accuracy runs and
+where a log shows it; a green job has no log in the run, and its record is what there
+is: it shows the job passed, and whether a given test in it runs is read from the code
+-- its lane and no module-level skip, K4's check -- never a run to ask for (say which
+you read in this ruling's `why`). A test the CPU lane skips by design, or one that
+passes only after another ran, is K4's. GPU numbers, accuracy runs and
 benchmarks the PR posts are the author's report, not a run you read: cite them as
 author-reported, at the SHA they name, and check that SHA is the head, or that
 `git diff <their-sha> <head>` does not touch the path they measure.
-→ `⚠️ [test] did not run in [job] at [head] ([skip reason]) — load it under the CPU-lane stub so it runs`
+→ `⚠️ [test] did not run in [job] at [head] ([why]) — show a run of it at this head`
 
 """,
     },
     {
         "id": "K6",
         "category": "K",
-        "title": "Host cost on the default path** ⚠️",
+        "title": "Cost on the default path: host time, memory or a device sync** ⚠️",
         "body": """\
 List the functions the diff changes that run every step or every layer with the feature
-off, and their call sites. Estimate the per-step total (per-call cost × calls per step,
-per-layer work × layers): `references/maintainer-lens.md` §3.4 sets the bar (about 1 µs
-per step) and the shapes that pass it -- per-call imports, `triton.cdiv` /
-`next_power_of_2` on the host, kwargs dicts built per layer, capability queries asked
-every step, an expensive gate term before a cheap one. Unmeasured, ask for one same-node
-A/B rather than assert a cost.
+off, their call sites, and the memory the diff keeps. Memory held beyond need (a weight
+kept beside its transformed copy, a buffer outside the KV budget) and a D2H sync
+(`.cpu()`, `.item()`, `.tolist()`) on the default path are breaks at any size
+(`references/maintainer-lens.md` §3.4), and so is a cache that grows unbounded (F2
+names it too: K6 at the tie); running out of memory at an input you name is K11's. Host time is the work the diff adds there, shown at its line (verified, ⚠️):
+per-call imports, `triton.cdiv` / `next_power_of_2` on the host, kwargs dicts built per
+layer, capability queries asked every step, an expensive gate term before a cheap one
+-- the shapes §3.4 names against its bar (about 1 µs per step; work estimated below it
+is not raised). A per-step figure is an estimate beside it (per-call cost × calls per
+step), never the claim: where no added work is shown at a line and the only claim is a
+cost you estimated, it is an inferred nit asking for one same-node A/B.
 Real example: ATOM#3723 ran `triton.cdiv` and `triton.next_power_of_2` on the host every
 draft step, about 7 µs a step, found only in a later round.
-→ `⚠️ [file]:[line] runs [work] every [step/layer] on the default path (~[x] µs/step) — decide it once at [init/bind]`
+→ `⚠️ [file]:[line] [runs [work] every [step/layer] (about [x] µs/step, estimated) / keeps [memory] / syncs [D2H]] on the default path — [decide it once at init/bind / free it / drop the sync]`
 
 """,
     },
@@ -285,8 +296,8 @@ block manager, IO processor, common layer, connector base, a drafter in
 -n -w <field> <head>`. Read only by one opt-in mode, model or flag: it belongs in that
 feature's module behind a generic hook (registry, strategy, admission list). Same for a
 `getattr`/`hasattr` default only a test fake needs (`git grep -n <field> <head> --
-tests`): the code reads the field plainly and the stand-in carries it (REVIEW.md K7, an
-Important). (aiter probed or its dispatch rule copied is K9.)
+tests`): the code reads the field plainly and the stand-in carries it (REVIEW.md K7).
+(aiter probed or its dispatch rule copied is K9.)
 → `⚠️ [file]:[line] adds [field/branch] to shared [class] for [mode] only — move it to [module] behind [hook]`
 
 """,
@@ -352,6 +363,26 @@ speculative width and the HF architecture.
 """,
     },
     {
+        "id": "K11",
+        "category": "K",
+        "title": "The code is wrong: wrong output, a crash, a hang, OOM or lost data** 🔴/⚠️",
+        "body": """\
+A defect: the code gives a wrong result, raises, hangs, runs out of memory or loses
+data, shown at its line -- one this PR brings in 🔴 at an input you name (the 🔴 gate,
+SKILL.md Step 5), ⚠️ with no such input; one already on main `pre-existing`, save
+a sibling of the defect this PR fixes, left unfixed ("Severity", SKILL.md Step 7.6a). Where a narrower derived rule names the same
+defect, "Severity" (SKILL.md Step 7.6a) picks which of the two it is filed under. The
+questions of SKILL.md Steps 4-6 and `references/rule-catalog.md` (int32 offsets at
+production scale, a variable bound on some branches only, a fake op's dtype or shape,
+a non-contiguous kernel input, a captured branch that replays wrong, a twin half
+adapted, a symbol that does not exist) are where such defects are found.
+→ `🔴/⚠️ [file]:[line] [what the code does] — at [input] it [wrong output / crash / hang / OOM / lost data] — [fix]`
+
+---
+
+""",
+    },
+    {
         "id": "A1",
         "category": "A",
         "title": "Sibling function/kernel not fixed** ⚠️ (🔴 if Tier-1/2 backbone)",
@@ -360,7 +391,7 @@ Fix changes address calc, bounds check, or data layout: scan same file for varia
 Real example (aiter#3841): strided q_nope fix on decode kernel; `_prefill_opt` in same file had same bug.
 Real example (ATOM#1091, `atom/model_ops/moe.py`, fixed `5663a664`): `expert_data` narrowed to actual shard size with remainder zeroed — a trailing partial rank (e.g. `tp=4, D=10`) no longer hits a `copy_()` shape mismatch; the same PR also removed a redundant `all_reduce` in `Mxfp4MoEMethod.apply` ("other `apply()` methods don't reduce internally... reduction now happens once") — a second, distinct defect (duplicate collective → silently wrong numeric result), single occurrence so far, worth checking for alongside the shard-remainder bug.
 Real example (ATOM#2607, valarLip, `COMMENTED`): "Incomplete fix (same allocation pattern remains): `atom/models/glm5_next.py:748` — `Glm5NextIndexer.forward` (non-kpool branch) still calls `sparse_attn_indexer_impl` without `indexer_logits_ws`... `atom/plugin/vllm/attention/layer_sparse_mla.py:466` and the SGLang plugin... still allocate a `[num_decode_tokens, max_model_len]` fp32 plane per layer — the same unbounded pattern this PR chunks natively." Here the "sibling" is a cross-plugin-backend copy, not a same-file variant — confirms the backend-directory scan above.
-→ `⚠️ same bug may exist in [variant] — check function family in this file`
+→ `⚠️ [variant] at [file]:[line] has the bug [fixed function] is fixed for — apply the same fix there`
 
 """,
     },
@@ -391,7 +422,7 @@ kernel is built specifically for gfx950's LDS budget and the runner always asks 
 FP4 MFMA — the activation condition was broader than the validated scope, and an unsupported
 arch reached compile/launch instead of being refused. Same shape as the vLLM citation above;
 flagged here as real but unmerged evidence, not a landed/live-on-`main` instance.
-→ `⚠️ activation condition enables [X] but only [Y] was tested`
+→ `⚠️ activation condition enables [X] but only [Y] was tested — narrow it to [Y], or test [X]`
 
 """,
     },
@@ -449,7 +480,7 @@ short prefill / chunked prefill with small `max_q` → misclassified as decode �
 Use explicit phase flag from batch metadata (`is_prefill`, `attn_metadata.is_prefill`).
 Real example (ATOM#1372): vLLM plugin used `max_q` heuristic; zejunchen: "short prefill wrongly treated as DECODE."
 Real example (ATOM#2320, `atom/model_ops/fused_moe/mori_prepare_finalize.py`, fixed `7acd75755`): same shape outside attention — the MoRI all2all path picked its kernel/transport off `internode` inferred from `world_size <= 8` (a GPUs-per-node assumption, not a measurement); a 2-nodes×4-GPUs job reads as intra-node and selects kernels that assume P2P mappings across a boundary that has none. Fixed by routing `internode` through `all2all_manager.internode`, a real topology probe, instead of the size proxy — the removed comment says it plainly: "`internode` must come from a real topology probe. It used to be inferred from `world_size <= 8`." Confirms B2's defect shape (semantic state classified by a numeric threshold instead of an explicit flag/probe) is not attention-specific.
-→ `⚠️ phase classified by [proxy] — chunked/short prefill may be misclassified`
+→ `⚠️ [file]:[line] classifies the phase by [proxy]; [input: a chunked or short prefill] lands in the wrong phase — classify by [the real field]`
 
 """,
     },
@@ -513,7 +544,7 @@ Real example (ATOM#755, fixed `954a66f8c`): Qwen3-Next MTP's `fc` was constructe
         "title": "Dtype hardcoded without checking actual tensor** ⚠️",
         "body": """\
 Fixed `bf16`, `fp8_e8m0`, or similar in an attention backend, norm, or scale path that handles multiple configs.
-FP self-check first: search the unchanged lines of this file for the same hardcoded dtype — if it already appears pre-existing on the same path, this is not a new violation (do not fire as new). Fire only when the hardcode is newly introduced, or the path newly handles more than one dtype/config.
+FP self-check first: search the unchanged lines of this file for the same hardcoded dtype — if it already appears on the same path and the PR does not make the path handle more than one dtype/config, it is no violation of this PR's: the hardcode already on main is a defect filed at its own line at `sev` `pre-existing` (SKILL.md Step 7.6a) where Step 1a's scope takes it, else in the `Q7.5` answer -- never as new.
 Real examples: ATOM#1423 valarLip: "not always bf16"; ATOM#1458 valarLip: "hard code to fp8_e8m0?"
 → `⚠️ dtype hardcoded to [type] — should derive from actual tensor/config dtype`
 
@@ -635,7 +666,7 @@ to mine, no rule to write — noted here so the next pass does not re-mine an em
 New `from aiter import X`, new kwargs on aiter calls: PR links an aiter PR?
 New kwargs may require an aiter version not yet released.
 Real example (ATOM#1494): `emit_bf16=True` kwarg added → needed aiter PR first.
-→ `⚠️ new aiter usage — corresponding aiter PR not mentioned`
+→ `⚠️ new aiter usage — corresponding aiter PR not mentioned; link it`
 
 """,
     },
@@ -646,7 +677,7 @@ Real example (ATOM#1494): `emit_bf16=True` kwarg added → needed aiter PR first
         "body": """\
 PR changes KV layout, function signature, or data structure that `deepseek_v4_bridge.py` / `sglang_bridge.py` read directly.
 Real example (ATOM#1423): paged-SWA layout changed; bridge still used old layout.
-→ `⚠️ [structure] changed — plugin bridge sync needed`
+→ `⚠️ [structure] changed — update the plugin bridge [file] to match`
 
 """,
     },
@@ -697,7 +728,7 @@ not the thing these closures are about. The trigger is a
 (no call into `aiter.<fn>`/`from aiter import`) and implements a kernel primitive,
 OR a new `ATOM_*` env-var that switches between ATOM-side kernel variants for a
 choice aiter itself could make.
-→ `⚠️ new [file] implements a production kernel/dispatch with no aiter counterpart linked — confirm this doesn't duplicate (or belong in) aiter, per #2465/#1104/#2510/#1593`
+→ `⚠️ new [file] implements a production kernel/dispatch with no aiter counterpart linked — link its aiter PR, or move it to aiter, per #2465/#1104/#2510/#1593`
 
 ---
 
@@ -761,7 +792,7 @@ A new `.item()`, `.tolist()`, boolean-tensor indexing, or blocking `.to("cpu")` 
 Trigger: a new `.item()`, `.tolist()`, or `.to("cpu")` without `non_blocking=True` added inside `atom/model_engine/model_runner.py` or a model's `forward()`.
 Grounded in: `model_runner.py`'s `tokenIDProcessor` class (`send_to_cpu_async`/`recv_async_output`, ~line 206-298) already hand-manages `non_blocking=True` transfers for logprobs and rejected/bonus-token counts specifically to avoid forcing a sync — the hazard is real and already worked around ad hoc for existing code; a new unguarded `.item()`/`.tolist()` elsewhere in the same hot path defeats that work.
 Source: vLLM `.agents/skills/pr-checklist/SKILL.md` §1.5 (sync-check); detection method from TensorRT-LLM `.claude/skills/perf-torch-sync-free/SKILL.md` (`torch.cuda.set_sync_debug_mode`). Borrowed, not ATOM-native — no ATOM PR citation yet for this specific rule.
-→ `⚠️ [call] forces a CPU/GPU sync in [function] — confirm with torch.cuda.set_sync_debug_mode('error'), or move it off the hot path`
+→ `⚠️ [call] forces a CPU/GPU sync in [function] on the decode loop — move it off the hot path`
 
 ---
 
@@ -1029,7 +1060,7 @@ no tile dimension to run past. The rule exists so a future edit that turns one o
 scalar loads into a tiled one doesn't lose the mask silently.
 Trigger: `tl.load(`/`tl.store(` on a `+` line with no `mask=` kwarg, or a `tl.load(` with
 `mask=` but no `other=`.
-→ `⚠️ [call] has no bounds mask ([or: no other= fallback]) — confirm the index range cannot exceed the tensor, or add mask=/other=`
+→ `⚠️ [call] at [file]:[line] has no bounds mask ([or: no other= fallback]); at [index range] it reads past [tensor] — add mask=/other=`
 
 """,
     },
@@ -1047,7 +1078,7 @@ shape family and carried forward, with no autotune sweep re-deriving it as new s
 (block sizes, head counts) are added.
 Trigger: `num_warps=`/`num_stages=`/`num_ctas=` set in added lines, inside a file that
 also defines or calls a Triton kernel.
-→ `⚠️ num_warps/num_stages set from [heuristic/literal] — confirm this was re-tuned for the new shape, not carried over from the shape it was picked for`
+→ `⚠️ num_warps/num_stages set from [heuristic/literal] picked for [old shape], with no tuning for [new shape] shown — show the sweep for the new shape, or retune`
 
 """,
     },
@@ -1082,7 +1113,7 @@ defect commit was found for this specific failure (a launch grid's axis order di
 with the `tl.program_id(axis)` the kernel reads it back with — including a swizzled grid
 where the swizzle axis and the `program_id` axis it's applied to don't agree).
 Trigger: `grid = lambda` or `tl.program_id` on an added line.
-→ `⚠️ program_id(axis=[n]) — confirm this matches the grid's own axis order (and the swizzle axis, if the grid is swizzled) — no ATOM instance found for this specific rule, carried from aiter`
+→ `⚠️ program_id(axis=[n]) at [file]:[line] reads the grid's axis [m] (or the swizzle's) — make them agree` (no ATOM instance found for this rule; carried from aiter)
 
 ---
 
@@ -1093,14 +1124,14 @@ Trigger: `grid = lambda` or `tl.program_id` on an added line.
         "category": "Housekeeping",
         "title": "Temp script",
         "trigger": "A file the PR adds that reads as a one-off (a local run, a benchmark or probe script, scratch output)",
-        "flag": "`⚠️ [file] looks temporary — remove before merge`",
+        "flag": "`⚠️ [file] is a one-off ([what shows it]) — remove before merge`",
     },
     {
         "id": "HK2",
         "category": "Housekeeping",
         "title": "Unrelated files",
         "trigger": "Files with no connection to PR purpose",
-        "flag": "`⚠️ [file] appears unrelated`",
+        "flag": "`⚠️ [file] has no connection to [the PR's purpose] — move it to its own PR`",
     },
     {
         "id": "HK4",

@@ -17,6 +17,10 @@ T="${1:?$USAGE}"
 RUN="$(CDPATH='' cd -- "${2:?$USAGE}" && pwd -P)"
 NAME="${3:?$USAGE}"
 HERE="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# The skill's Python is 3.10 or later; the prompt names that interpreter ({{PY}}), so an
+# agent whose own `python3` is older runs the one checked here.
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || {
+  echo "review-pr needs Python 3.10 or later as python3" >&2; exit 1; }
 case "$T" in
   refuter|finder) ;;
   *) echo "$USAGE" >&2; exit 1 ;;
@@ -59,6 +63,8 @@ vals={
  'PR':     str(d.get('number') or ''),
  # The head the review reads, as git names it: `git -C {{PROJ}} show {{HEAD}}:<path>`.
  'HEAD':   str(d.get('headRefOid') or ''),
+ # The interpreter checked above: the one every command of the prompt runs.
+ 'PY':     sys.executable,
  'RUN':    R,
  'WORK':   os.environ['DIR'] if os.environ['T'] == 'refuter' else R,
  'PROJ':   P,

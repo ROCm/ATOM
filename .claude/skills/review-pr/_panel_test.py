@@ -66,23 +66,14 @@ def steps(classes, backbone=(), priors=None):
         },
         "answers": {q: f"answer {q}" for q in _panel.ANSWERS},
         "diagnostic": {c: f"check {c}: opened x.py, clean" for c in _panel.CHECKS},
-        "core_files": {
-            p: {"status": "COVERED", "why": "read whole", "at": at(p)} for p in backbone
-        },
+        "core_files": {p: {"status": "COVERED", "why": "read whole"} for p in backbone},
         "ledger": {r: ruling(r in classes) for r in RULES},
     }
 
 
-def at(path="a.py", line=1):
-    """The place a CLEAR or a COVERED read, as steps.json names it."""
-    return {"file": path, "side": "head", "line": line}
-
-
 def ruling(fired):
-    """A ledger entry: FIRE, or CLEAR at the place it read."""
-    if fired:
-        return {"verdict": "FIRE", "why": "looked at a.py"}
-    return {"verdict": "CLEAR", "why": "looked at a.py", "at": at()}
+    """A ledger entry: FIRE, or CLEAR."""
+    return {"verdict": "FIRE" if fired else "CLEAR", "why": "looked at a.py"}
 
 
 # An inline comment already on the PR, by its GitHub id, as review_comments.json holds it.
@@ -104,6 +95,14 @@ REVIEW_ROW = {
     "user": "valarLip",
     "body": "x",
     "url": "https://github.com/x/y/pull/7#pullrequestreview-1",
+}
+# The PR's author, and a review of their own reporting a run at a commit.
+AUTHOR_LOGIN = "the-author"
+AUTHOR_ROW = {
+    "node_id": "PRR_2",
+    "user": AUTHOR_LOGIN,
+    "body": "Rerun at abc1234:\nGSM8K 0.96",
+    "url": "https://github.com/x/y/pull/7#pullrequestreview-2",
 }
 
 
@@ -161,12 +160,13 @@ def work(tmp_path):
         "number": 7,
         "title": "fix: x",
         "body": BODY,
+        "author": {"login": AUTHOR_LOGIN},
         "headRefOid": head,
         "baseRefOid": base,
         "comments": [],
     }
     (w / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    write_rows(w / _panel.REVIEWS, [dict(REVIEW_ROW)])
+    write_rows(w / _panel.REVIEWS, [dict(REVIEW_ROW), dict(AUTHOR_ROW)])
     tiers = {f: "TIER3" for f in [*FILES, "main_only.py"]}
     facts = {"coverage": "1 files / 9 added lines", "rules": RULES, "tiers": tiers}
     (w / "rules.json").write_text(json.dumps(facts), encoding="utf-8")
@@ -523,7 +523,7 @@ AUTHOR_LINE = "author-reported, {at} — `GSM8K 0.95 at the head.`, in the PR bo
             f"{RUN_LINE}; "
             + AUTHOR_LINE.format(at="at `<head12>` (a commit of this PR)"),
         ),
-        ({"author": AUTHOR}, AUTHOR_LINE.format(at="commit not stated")),
+        ({"author": AUTHOR}, AUTHOR_LINE.format(at="no commit cited")),
         (
             {"author": dict(AUTHOR, sha="<base>")},
             AUTHOR_LINE.format(
@@ -552,6 +552,9 @@ def test_the_validation_line_is_rendered_from_the_runs_facts(work, validation, l
         named = validation["author"]["sha"]
         named = shas[named][:9] if named in shas else named
         validation = dict(validation, author=[dict(validation["author"], sha=named)])
+        # The body names the commit it reports a run at, as the author wrote it.
+        meta["body"] = f"{BODY}\nRan at {named}."
+        (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     for mark, full in shas.items():
         line = line.replace(mark[:-1] + "12>", full[:12])
     one(work, finding("a.py", 1, "warn", "K3"), card=dict(CARD, validation=validation))
@@ -590,14 +593,135 @@ def test_the_authors_numbers_are_quoted_from_where_they_said_them(work, author, 
 
 def test_a_quote_over_lines_and_from_a_review_is_taken(work):
     """A quote may span several whole lines of the source (any run of whitespace is
-    one space); one from a review names it by its id, and the card links its author."""
+    one space); one from a review of the author's names it by its id, and the card
+    links it."""
     rnd = _panel.Round(work)
     over_lines = dict(AUTHOR, numbers="MI355X: GSM8K 0.95 at the head.")
     assert _panel.validation_problem({"author": [over_lines]}, rnd) == ""
-    review = dict(AUTHOR, numbers="x", where="PRR_1")
+    review = dict(AUTHOR, sha="abc1234", numbers="GSM8K 0.96", where="PRR_2")
     assert _panel.validation_problem({"author": [review]}, rnd) == ""
     line = validation_of(work, {"author": [review]})
-    assert f"in [`valarLip`]({REVIEW_ROW['url']})'s comment" in line
+    assert f"in [`{AUTHOR_LOGIN}`]({AUTHOR_ROW['url']})'s review or comment" in line
+
+
+@pytest.mark.parametrize("login", [None, "ghost"])
+def test_a_deleted_authors_comments_are_no_ones_and_the_body_stays_theirs(work, login):
+    """A deleted account is no one's: GitHub names none (or `ghost`) for the PR's
+    author and for every deleted commenter alike, so no comment is shown to be the
+    author's -- a report there is refused -- while the PR body stays theirs."""
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    meta["author"] = None if login is None else {"login": login}
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    rows = [dict(REVIEW_ROW), dict(AUTHOR_ROW, user=login)]
+    write_rows(work / _panel.REVIEWS, rows)
+    rnd = _panel.Round(work)
+    review = dict(AUTHOR, sha="abc1234", numbers="GSM8K 0.96", where="PRR_2")
+    assert "neither" in _panel.validation_problem({"author": [review]}, rnd)
+    assert _panel.validation_problem({"author": [AUTHOR]}, rnd) == ""
+
+
+@pytest.mark.parametrize(
+    "report, why",
+    [
+        (
+            dict(AUTHOR, numbers="x", where="PRR_1"),
+            "review or comment of the PR's author",
+        ),
+        (dict(AUTHOR, sha="abc12345"), "is not a commit PR body names"),
+        (
+            dict(AUTHOR, sha="1234567", numbers="GSM8K 0.96", where="PRR_2"),
+            "is not a commit PRR_2 names",
+        ),
+    ],
+    ids=["another-reviewer", "body-names-no-commit", "another-commit"],
+)
+def test_an_author_report_is_the_authors_at_the_commit_they_named(work, report, why):
+    """ "author-reported" is the PR's author's: a report quoted from another reviewer's
+    or a bot's comment is refused, and so is a commit the cited source never names --
+    the card would state it as the author's."""
+    assert why in _panel.validation_problem({"author": [report]}, _panel.Round(work))
+
+
+def test_words_the_author_quotes_from_another_are_not_theirs(work):
+    """A `>` line of the author's own review is another's words: no author report."""
+    reviews = [dict(REVIEW_ROW), dict(AUTHOR_ROW, body="> GSM8K 0.12 on my box\nOld.")]
+    write_rows(work / _panel.REVIEWS, reviews)
+    quoted = dict(AUTHOR, numbers="> GSM8K 0.12 on my box", where="PRR_2")
+    why = _panel.validation_problem({"author": [quoted]}, _panel.Round(work))
+    assert "is not the author's words" in why
+
+
+@pytest.mark.parametrize(
+    "body, quote, ok",
+    [
+        (
+            "Mine: fine.\n- > GSM8K 0.12 on reviewer box",
+            "- > GSM8K 0.12 on reviewer box",
+            False,
+        ),
+        ("<blockquote>\nGSM8K 0.12\n</blockquote>", "GSM8K 0.12", False),
+        (
+            "> reviewer: GSM8K 0.12\nGSM8K 0.13 on my box too",
+            "GSM8K 0.13 on my box too",
+            False,
+        ),
+        (
+            "GSM8K 0.95 base\n> no, 0.12\nGSM8K 0.96 head",
+            "GSM8K 0.95 base GSM8K 0.96 head",
+            False,
+        ),
+        ("> theirs\n\nGSM8K 0.96 mine", "GSM8K 0.96 mine", True),
+        ("```\n> GSM8K 0.95\n```", "> GSM8K 0.95", True),
+    ],
+    ids=[
+        "list-quote",
+        "html-quote",
+        "lazy-line",
+        "bridge",
+        "after-blank",
+        "code-block",
+    ],
+)
+def test_only_the_authors_own_lines_are_their_words(work, body, quote, ok):
+    """A markdown quote is another's words wherever it sits -- in a list item, in an
+    HTML blockquote, on the lines that continue it -- and no quote spans across one;
+    the author's own lines after a blank line, and their own output in a code block,
+    are theirs."""
+    meta = json.loads((work / "pr_meta.json").read_text())
+    (work / "pr_meta.json").write_text(json.dumps(dict(meta, body=body)), "utf-8")
+    why = _panel.validation_problem(
+        {"author": [dict(AUTHOR, numbers=quote)]}, _panel.Round(work)
+    )
+    assert (why == "") is ok, why
+
+
+def test_a_commit_is_a_whole_hash_never_part_of_a_number(work):
+    meta = json.loads((work / "pr_meta.json").read_text())
+    body = "Throughput 12345678 tok/s\nGSM8K 0.95 at the head."
+    (work / "pr_meta.json").write_text(json.dumps(dict(meta, body=body)), "utf-8")
+    report = dict(AUTHOR, sha="1234567")
+    why = _panel.validation_problem({"author": [report]}, _panel.Round(work))
+    assert "is not a commit PR body names" in why
+
+
+def test_a_commit_the_run_does_not_hold_is_one_in_any_case(work):
+    meta = json.loads((work / "pr_meta.json").read_text())
+    body = f"{BODY}\nRan at ABCDEF1."
+    (work / "pr_meta.json").write_text(json.dumps(dict(meta, body=body)), "utf-8")
+    line = validation_of(
+        work,
+        {"author": [dict(AUTHOR, sha="ABCDEF1")]},
+        {"author": [dict(AUTHOR, sha="abcdef1")]},
+    )
+    assert line.count("author-reported") == 1 and "`abcdef1`" in line
+
+
+def test_a_commit_the_author_wrote_in_capitals_is_cited(work):
+    meta = json.loads((work / "pr_meta.json").read_text())
+    meta["body"] = f"{BODY}\nRan at {meta['headRefOid'][:9].upper()}."
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    report = dict(AUTHOR, sha=meta["headRefOid"][:9])
+    assert _panel.validation_problem({"author": [report]}, _panel.Round(work)) == ""
 
 
 def test_a_finder_stating_a_report_twice_states_it_once(work):
@@ -607,30 +731,13 @@ def test_a_finder_stating_a_report_twice_states_it_once(work):
     assert line.endswith("in the PR body (finder-a)")
 
 
-def test_a_clear_on_a_fact_reads_the_run_once(work, monkeypatch):
-    """The gate reads every file it decides from once: two rulings resting on the same
-    fact of the run read artifacts.txt and that fact once."""
-    s = steps({"K3"})
-    for r, fact in (("K4", "pr.diff"), ("K8", "pr.diff"), ("K2", "pr_meta.json")):
-        s["ledger"][r]["at"] = {"file": fact, "side": "run", "line": None}
-    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")], step=s)])
-    reads, real = [], _panel.read_bytes
-    monkeypatch.setattr(
-        _panel, "read_bytes", lambda p, *a: reads.append(p.name) or real(p, *a)
-    )
-    _panel.take_finder(work, work / "finder-a", 1, _panel.Round(work))
-    # pr_meta.json is one Round reads for itself: a ruling on it shares that read.
-    for name in ("artifacts.txt", "pr.diff", "pr_meta.json"):
-        assert reads.count(name) == 1, name
-
-
 def test_every_report_of_the_authors_is_cited_and_shown(work):
     """The author may report runs in several places (the PR body, a comment at the
     head): a finder cites each, and the card shows each, once."""
-    at_head = dict(AUTHOR, numbers="x", where="PRR_1")
+    at_head = dict(AUTHOR, sha="abc1234", numbers="GSM8K 0.96", where="PRR_2")
     line = validation_of(work, {"author": [AUTHOR, at_head]})
     assert line.count("author-reported") == 2
-    assert "in the PR body" in line and "'s comment" in line
+    assert "in the PR body" in line and "'s review or comment" in line
 
 
 def test_a_quote_within_another_of_the_same_source_is_one_fact(work):
@@ -641,7 +748,7 @@ def test_a_quote_within_another_of_the_same_source_is_one_fact(work):
     line = validation_of(work, {"author": [AUTHOR]}, {"author": [longer]})
     assert line == "Validation: " + AUTHOR_LINE.replace(
         "`GSM8K 0.95 at the head.`", "`MI355X: GSM8K 0.95 at the head.`"
-    ).format(at="commit not stated")
+    ).format(at="no commit cited")
 
 
 def test_finders_quoting_the_same_words_are_one_fact(work):
@@ -649,7 +756,7 @@ def test_finders_quoting_the_same_words_are_one_fact(work):
     beside it -- the quote is the author's, so whitespace aside it cannot differ."""
     spaced = dict(AUTHOR, numbers="GSM8K   0.95 at the head.")
     line = validation_of(work, {"author": [AUTHOR]}, {"author": [spaced]})
-    assert line == "Validation: " + AUTHOR_LINE.format(at="commit not stated")
+    assert line == "Validation: " + AUTHOR_LINE.format(at="no commit cited")
 
 
 def test_the_base_tip_not_merged_into_the_head_is_the_bases(work):
@@ -993,63 +1100,6 @@ def test_a_finding_of_a_class_the_ledger_did_not_fire_is_refused(work, verdict):
     assert rejected == [{"line": 1, "why": ["class K3 is not FIRE in the ledger"]}]
 
 
-@pytest.mark.parametrize(
-    "place, why",
-    [
-        (None, "ledger['K4'] lacks at"),
-        ({"file": "a.py", "side": "head"}, "at is not {file, side, line}"),
-        (at("nowhere.py"), "nowhere.py is not a file at the head"),
-        (at("a.py", 999), "line 999 is not a line of a.py at the head"),
-        (dict(at(), side="left"), "side is not head, base or run"),
-        (at("union.jsonl", None) | {"side": "run"}, "not a fact of the run"),
-        (at("pr.diff", 99) | {"side": "run"}, "line 99 is not a line of pr.diff"),
-    ],
-    ids=[
-        "none",
-        "no-line",
-        "no-file",
-        "no-line-there",
-        "no-side",
-        "no-fact",
-        "fact-line",
-    ],
-)
-def test_a_clear_names_the_place_it_read(work, place, why, capsys):
-    """A CLEAR is a claim about code: it names the place it read (`at`), held to the
-    rule a finding's place is (place_problem), so "an earlier review approved it" is
-    no ruling -- an earlier review is a lead, never evidence."""
-    s = steps({"K3"})
-    s["ledger"]["K4"] = {"verdict": "CLEAR", "why": "valarLip approved this"}
-    if place is not None:
-        s["ledger"]["K4"]["at"] = place
-    a = finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")], step=s)
-    assert union(work, [a]) == 1
-    assert why in capsys.readouterr().out
-
-
-def test_a_clear_resting_on_the_runs_record_names_that_fact(work):
-    """A CLEAR whose evidence is the run's record -- the CI jobs, a comment -- names
-    that fact of the run (side `run`, a file artifacts.txt lists), not a line of code
-    it did not read."""
-    s = steps({"K3"})
-    s["ledger"]["K4"]["at"] = {"file": "pr.diff", "side": "run", "line": 1}
-    d = finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")], step=s)
-    assert union(work, [d]) == 0
-
-
-def test_a_covered_backbone_file_names_a_place_in_that_file(work, capsys):
-    """A backbone file's COVERED names the place in it the finder read: a place in
-    another file is no reading of this one."""
-    tier(work, "a.py", "TIER1")
-    s = steps(set(), backbone=["a.py"])
-    s["core_files"]["a.py"]["at"] = at("b.py")
-    assert union(work, [finder(work, "finder-a", [], step=s)]) == 1
-    assert "core_files['a.py'] at is not in a.py" in capsys.readouterr().out
-    s["core_files"]["a.py"]["at"] = at("a.py")
-    (work / "finder-a" / "steps.json").write_text(json.dumps(s))
-    assert union(work) == 0
-
-
 def test_round_one_takes_the_prs_files_or_a_site_its_via_names(work):
     rows = [
         finding("a.py", 1, "warn", "K4"),
@@ -1242,6 +1292,9 @@ def test_a_readers_prompt_is_named_by_its_seat(work):
     assert prompt.returncode == 0, prompt.stderr
     assert "verifier **reader-2**" in prompt.stdout and "reader-9" not in prompt.stdout
     assert f'check-ballot "{work}" reader-2' in prompt.stdout
+    # The command names the interpreter render.sh checked, never the agent's own python3.
+    command = next(x for x in prompt.stdout.splitlines() if "check-ballot" in x)
+    assert command.startswith("/") and "{{" not in prompt.stdout
     # The repository under review is the one fetch.sh recorded, not the skill's own;
     # the skill's text is the checkout running.
     root = json.loads((work / "scope.json").read_text())["root"]
@@ -1586,11 +1639,11 @@ def test_many_long_posted_findings_past_the_budget_are_withheld(work, capsys):
 
 
 def test_a_still_open_red_prior_blocks_as_an_important_finding(work):
-    """A red open finding counts as Important: never a block with 0 Important. The
-    seats' severity does not regrade it: it stays as that round carried it."""
+    """A red open finding counts as Important: never a block with 0 Important. It
+    stays as that round carried it."""
     scope(work, 2, prior=PRIOR[1:])
     no_findings(work, {"r1.1.2": "fixed"})
-    seat(work, "v1", [("r1.1.2", "SURVIVED", {"sev": "nit"})])
+    seat(work, "v1", [("r1.1.2", "SURVIVED")])
     gate(work)
     v = verdict(work)
     assert v["verdict"] == "block"
@@ -1599,16 +1652,68 @@ def test_a_still_open_red_prior_blocks_as_an_important_finding(work):
     assert _panel.carried(card(work))["open"][0]["sev"] == "red"
 
 
-def test_the_seats_severity_does_not_raise_an_open_finding_either(work):
-    """Only a new finding folded into it raises an open finding's severity: a seat's
-    `sev` on the open finding itself is no regrade, up or down."""
+@pytest.mark.parametrize(
+    "row, why",
+    [
+        (("r1.1.1", "SURVIVED", {"sev": "red", "sev_why": "x"}), "sev on an open"),
+        (("r1.1.1", "SURVIVED", {"duplicate_of": "r2.1.1"}), "duplicate_of on an open"),
+        (("r2.1.1", "KILLED", {"sev": "red", "sev_why": "x"}), "sev on a KILLED row"),
+        (("r2.1.1", "KILLED", {"duplicate_of": "r1.1.1"}), "duplicate_of on a KILLED"),
+        (("r2.1.1", "KILLED", {"note": "x"}), "note on a KILLED row"),
+        (("r2.1.1", "SURVIVED", {"sev_why": "x"}), "sev_why is read beside a sev"),
+        (("r2.1.1", "SURVIVED", {"sev": "nit", "sev_why": "x"}), "sev_why is read"),
+    ],
+    ids=[
+        "prior-sev",
+        "prior-fold",
+        "killed-sev",
+        "killed-fold",
+        "killed-note",
+        "why-no-sev",
+        "why-no-raise",
+    ],
+)
+def test_a_ballot_row_holds_only_what_its_vote_reads(work, row, why, capsys):
+    """A key nothing reads is refused, never dropped unseen: an open finding of the
+    last round keeps the severity it was carried with and folds into nothing, and a
+    finding a seat kills is given no severity, fold or note."""
     scope(work, 2, prior=PRIOR[:1])
-    no_findings(work, {"r1.1.1": "still_open"})
-    seat(work, "v1", [("r1.1.1", "SURVIVED", {"sev": "red"})])
-    gate(work)
-    v = verdict(work)
-    assert v["verdict"] == "needs_work"
-    assert [f["sev"] for f in v["carry"]["open"]] == ["warn"]
+    step = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    rows = [finding("a.py", 1, "warn", "K3")]
+    union(work, [finder(work, "finder-a", rows, step=step)])
+    other = [("r2.1.1", "SURVIVED"), ("r1.1.1", "SURVIVED")]
+    votes = [row] + [v for v in other if v[0] != row[0]]
+    seat(work, "v1", votes)
+    out = panel_cli("check-ballot", work, "v1")
+    assert out.returncode == 1 and why in out.stdout
+
+
+def test_a_null_key_is_no_key_on_any_row(work):
+    """A null is no key: a KILLED row holding `"sev": null` is the vote alone."""
+    union(work, [finder(work, "finder-a", ONE)])
+    nulls = {"sev": None, "duplicate_of": None, "note": None}
+    seat(work, "v1", [("r1.1.1", "KILLED", nulls)])
+    assert panel_cli("check-ballot", work, "v1").returncode == 0
+
+
+def test_a_verified_finding_never_folds_into_an_inferred_one(work):
+    """A group is shown as its host: a verified red folded into an inferred nit would
+    post "(inferred: to check)" as Important. The mark still says they are one, so the
+    verified one hosts the group and the inferred one folds into it."""
+    rows = [
+        finding("a.py", 1, "nit", "K3", basis="inferred"),
+        finding("b.py", 2, "red", "K3"),
+    ]
+    union(work, [finder(work, "finder-a", rows)])
+    seat(
+        work,
+        "v1",
+        [("r1.1.1", "SURVIVED"), ("r1.1.2", "SURVIVED", {"duplicate_of": "r1.1.1"})],
+    )
+    assert gate(work) == 0
+    sevs = {f["id"]: f["sev"] for f in verdict(work)["findings"]}
+    assert sevs == {"r1.1.2": "red"}
+    assert "(inferred: to check)" not in card(work).split("↳")[0]
 
 
 def test_a_still_open_pre_existing_finding_never_decides_the_verdict(work):
@@ -1677,22 +1782,6 @@ def test_the_first_closing_seats_why_is_the_one_shown(work):
     assert "second closer" not in card(work)
 
 
-def test_an_open_finding_folds_into_nothing(work):
-    """A majority marking the red open finding a duplicate of a new warn finding moves
-    neither: the new one keeps its own severity, the open one stays open as itself."""
-    scope(work, 2, prior=PRIOR[1:])
-    step = steps({"K3"}, priors={"r1.1.2": "fixed"})
-    rows = [finding("a.py", 1, "warn", "K3")]
-    union(work, [finder(work, "finder-a", rows, step=step)])
-    dup = {"duplicate_of": "r2.1.1"}
-    seat(work, "v1", [("r2.1.1", "SURVIVED"), ("r1.1.2", "SURVIVED", dup)])
-    gate(work)
-    assert [(f["id"], f["sev"]) for f in verdict(work)["findings"]] == [
-        ("r2.1.1", "warn")
-    ]
-    assert [f["id"] for f in _panel.carried(card(work))["open"]] == ["r2.1.1", "r1.1.2"]
-
-
 def test_a_delta_round_takes_only_the_delta_or_what_is_marked(work):
     scope(work, 2, delta=["a.py"], prior=PRIOR[:1])
     rows = [
@@ -1755,11 +1844,7 @@ def test_a_killed_restatement_of_a_closed_prior_carries_nothing(work):
     step = steps({"K3"}, priors={"r1.1.1": "fixed"})
     rows = [finding("a.py", 1, "warn", "K3")]
     union(work, [finder(work, "finder-a", rows, step=step)])
-    seat(
-        work,
-        "v1",
-        [("r2.1.1", "KILLED", {"duplicate_of": "r1.1.1"}), ("r1.1.1", "KILLED")],
-    )
+    seat(work, "v1", [("r2.1.1", "KILLED"), ("r1.1.1", "KILLED")])
     gate(work)
     assert _panel.carried(card(work))["open"] == []
 
@@ -1973,12 +2058,23 @@ def beyond_one_pass(work):
 def test_a_split_is_asked_once_by_the_first_review(work):
     """The split is asked by round 1 alone: a later round holds the author to what the
     first review found, so a big PR whose findings are fixed is LGTM, never a new ask
-    to split -- the same diff with a Nit in round 1 was NEEDS WORK."""
+    to split -- the same diff with a Nit in round 1 was NEEDS WORK. The Coverage line
+    says the same: the advice to split is round 1's alone."""
     beyond_one_pass(work)
     scope(work, 2, prior=PRIOR[:1])
     no_findings(work, {"r1.1.1": "fixed"})
     seat(work, "v1", [("r1.1.1", "KILLED")])
     assert gate(work) == 0 and verdict(work)["verdict"] == "lgtm"
+    assert "Recommend splitting" not in card(work)
+
+
+def test_the_first_review_of_a_big_diff_advises_a_split_beside_its_findings(work):
+    beyond_one_pass(work)
+    union(work, [finder(work, "finder-a", ONE)])
+    seat(work, "v1", KEPT)
+    assert gate(work) == 0 and verdict(work)["verdict"] == "needs_work"
+    assert "Recommend splitting" in verdict(work)["coverage"]
+    assert "the split is advice" in verdict(work)["coverage"]
 
 
 def test_a_pre_existing_finding_is_counted_apart_and_never_nothing_to_fix(work):
@@ -2099,13 +2195,11 @@ def test_a_rule_filed_under_a_duplicate_of_a_capped_nit_is_named(work):
 
 
 def test_a_killed_finding_marked_a_duplicate_keeps_its_filed_line(work):
-    """K8 FILED under r1.1.2, which every seat KILLs while marking it a duplicate of
-    the posted r1.1.1: killed findings fold into nothing, so r1.1.2 is off the card as
-    itself, killed, and K8's concern is named."""
+    """K8 FILED under r1.1.2, which every seat KILLs: a killed finding folds into
+    nothing, so r1.1.2 is off the card as itself, killed, and K8's concern is named."""
     rows = [finding("a.py", 1, "warn", "K3"), finding("b.py", 1, "warn", "K3")]
     union(work, [finder(work, "finder-a", rows, step=filed(2))])
-    dup = {"duplicate_of": "r1.1.1"}
-    seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.2", "KILLED", dup)])
+    seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.2", "KILLED")])
     gate(work)
     assert "Filed under `r1.1.2`, which is not on this card (killed): K8" in card(work)
     tally = json.loads((work / "panel_tally.json").read_text())
@@ -2138,6 +2232,20 @@ def test_a_rule_filed_under_a_posted_finding_adds_no_line(work):
     seat(work, "v1", [("r1.1.1", "SURVIVED")])
     gate(work)
     assert "Filed under" not in card(work)
+
+
+def test_a_severity_is_decided_by_those_who_keep_the_finding(work):
+    """A seat that killed a finding gives it no severity: of three keeping it, two
+    giving warn decide it, whatever the fourth seat voted -- and another reader
+    settles a tie of those keeping it, as the gate's word says."""
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
+    seat(work, "v1", [("r1.1.1", "SURVIVED")])
+    seat(work, "v2", [("r1.1.1", "SURVIVED", {"sev": "nit"})])
+    seat(work, "v3", [("r1.1.1", "KILLED")])
+    assert gate(work) == 1
+    seat(work, "v4", [("r1.1.1", "SURVIVED")])
+    assert gate(work) == 0
+    assert [f["sev"] for f in verdict(work)["findings"]] == ["warn"]
 
 
 @pytest.mark.parametrize("other", ["nit", "pre-existing"])
@@ -2207,7 +2315,9 @@ def test_a_finding_folds_only_when_its_own_outcome_is_posted(work, own, outcome,
     votes = {}
     for name, vote in zip(("v1", "v2", "v3"), own):
         votes[name] = [("r1.1.1", "SURVIVED")]
-        votes[name] += [("r1.2.1", vote, dup)] if vote else []
+        # A seat marks a fold only on a finding it keeps (a KILLED row is the vote).
+        mark = dup if vote == "SURVIVED" else {}
+        votes[name] += [("r1.2.1", vote, mark)] if vote else []
     three(work, votes)
     tally = json.loads((work / "panel_tally.json").read_text())
     assert {d["id"]: d["outcome"] for d in tally["decided"]}["r1.2.1"] == outcome
@@ -2248,6 +2358,52 @@ def test_one_mark_is_not_enough_to_fold(work):
         },
     )
     assert len(verdict(work)["findings"]) == 2
+
+
+def test_two_findings_marked_one_either_way_round_fold_once(work):
+    """Two finders file one defect, and each reader marks it the same defect -- one
+    marking the first a duplicate of the second, the other the second of the first.
+    Which of two alike findings hosts the group is arbitrary, so the marks are one vote
+    that they are one: the defect is posted once, under the one more readers named,
+    else the first."""
+    a = finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])
+    b = finder(work, "finder-b", [finding("a.py", 2, "warn", "K3")])
+    union(work, [a, b])
+    seat(
+        work,
+        "v1",
+        [("r1.1.1", "SURVIVED", {"duplicate_of": "r1.2.1"}), ("r1.2.1", "SURVIVED")],
+    )
+    seat(
+        work,
+        "v2",
+        [("r1.1.1", "SURVIVED"), ("r1.2.1", "SURVIVED", {"duplicate_of": "r1.1.1"})],
+    )
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r1.1.1"]
+    assert "↳ also `r1.2.1` at `a.py:2`" in card(work)
+
+
+def test_a_verified_finding_hosts_an_inferred_one_marked_one_either_way(work):
+    """Marked one either way round, a verified finding and an inferred one fold under
+    the verified one: a verified finding never folds into an inferred one."""
+    a = finder(work, "finder-a", [finding("a.py", 1, "nit", "K3", basis="inferred")])
+    b = finder(work, "finder-b", [finding("a.py", 2, "warn", "K3")])
+    union(work, [a, b])
+    seat(
+        work,
+        "v1",
+        [("r1.1.1", "SURVIVED"), ("r1.2.1", "SURVIVED", {"duplicate_of": "r1.1.1"})],
+    )
+    seat(
+        work,
+        "v2",
+        [("r1.1.1", "SURVIVED", {"duplicate_of": "r1.2.1"}), ("r1.2.1", "SURVIVED")],
+    )
+    assert gate(work) == 0
+    assert [(f["id"], f["sev"]) for f in verdict(work)["findings"]] == [
+        ("r1.2.1", "warn")
+    ]
 
 
 def test_a_duplicate_cycle_keeps_one(work):
@@ -2475,6 +2631,26 @@ def test_a_finding_restating_a_comment_names_that_comment_never_an_invented_one(
     gate(work)
     assert f"(also raised by {COPILOT}) [`r1.1.1`]" in card(work)
     assert "@copilot" not in card(work)
+
+
+def test_a_deleted_accounts_comment_is_cited_by_its_id_under_githubs_name(work):
+    """GitHub returns a deleted account's comment with no author; comments.txt heads it
+    by GitHub's name for that account, and a finding restating it cites its id."""
+    ghost = {
+        "id": 777,
+        "user": None,
+        "body": "b.py is wrong",
+        "html_url": "https://github.com/x/y/pull/7#discussion_r777",
+    }
+    (work / _panel.INLINE).write_text(json.dumps([*INLINE_ROWS, ghost]), "utf-8")
+    rows = [finding("a.py", 1, "warn", "K3", raised_by=["777"])]
+    assert union(work, [finder(work, "finder-a", rows)]) == 0
+    seat(work, "v1", [("r1.1.1", "SURVIVED")])
+    gate(work)
+    assert (
+        "(also raised by [`ghost`](https://github.com/x/y/pull/7#discussion_r777))"
+        in (card(work))
+    )
 
 
 def test_a_group_carries_every_comment_its_findings_restate(work):
@@ -2919,7 +3095,9 @@ def test_pre_existing_never_decides_the_verdict_and_nits_are_capped(work):
     assert v["review"] == (
         "Review: ⚠️ NEEDS WORK — 0 Important, 3 Nit; 1 pre-existing, not this PR's"
     )
-    assert "2 Nit(s) over the cap of 3 not shown" in panel_line(work)
+    line = panel_line(work)
+    assert "6 found, 4 posted, 0 killed" in line
+    assert "2 Nit(s) over the cap of 3 not shown" in line
     assert "📝 Pre-existing: `p.py:1`" in card(work)
 
 
@@ -3348,12 +3526,10 @@ def test_the_by_hand_chain_from_two_finders_to_the_card(tmp_path):
         s = json.loads((d / "steps.json").read_text())
         for key in ("answers", "diagnostic"):
             s[key] = {k: f"{key} {k}: opened atom/a.py" for k in s[key]}
-        for path, entry in s["core_files"].items():
-            entry.update(status="COVERED", why="read whole", at=at(path))
+        for entry in s["core_files"].values():
+            entry.update(status="COVERED", why="read whole")
         for r in s["ledger"]:
             s["ledger"][r] = ruling(rows and r == rule)
-            if s["ledger"][r]["verdict"] == "CLEAR":
-                s["ledger"][r]["at"] = at("atom/a.py")
         (d / "steps.json").write_text(json.dumps(s), encoding="utf-8")
         # A product file changed: triage requires runtime evidence, and none is read.
         v = {"none": {"kind": "NOT RUN", "why": "no CI run at this head"}}

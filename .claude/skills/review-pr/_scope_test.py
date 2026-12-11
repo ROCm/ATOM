@@ -932,3 +932,12 @@ def test_inline_comments_are_every_one_whole_by_author_and_id(tmp_path):
     assert _scope.main(["inline", str(tmp_path)]) == 0
     (tmp_path / "review_comments.json").write_text("{x", encoding="utf-8")
     assert _scope.main(["inline", str(tmp_path)]) == 3
+
+
+def test_a_deleted_accounts_comment_is_headed_by_githubs_name_for_it():
+    """GitHub returns a deleted account's review or comment with no author: comments.txt
+    heads it by the name GitHub shows for it, the one the card links it by."""
+    inline = [{"id": 5, "user": None, "body": "gone", "path": "a.py"}]
+    assert _scope.inline_lines(inline)[0] == "[INLINE ghost id=5] a.py:"
+    top = [{"id": "IC_9", "author": None, "body": "gone"}]
+    assert _scope.top_level_lines([], top)[0] == "[COMMENT ghost id=IC_9]"

@@ -64,6 +64,8 @@ case "\$1 \$2" in
       # Every job at the head, in one call: a gpu job skipped (its workflow concluded
       # success) and a unit job that failed.
       "--slurp repos/x/y/commits/$HEAD/check-runs?per_page=100")
+        # NOJOBS: GitHub refuses the head's jobs.
+        [ -z "\${NOJOBS:-}" ] || exit 1
         echo '[{"total_count":2,"check_runs":[{"name":"gpu tests","head_sha":"$HEAD","status":"completed","conclusion":"skipped"},{"name":"unit tests","head_sha":"$HEAD","status":"completed","conclusion":"failure"}]}]' ;;
       *) echo "\$*" >> "$T/refused"; exit 1 ;;
     esac ;;
@@ -155,6 +157,20 @@ check "every file the fetch wrote is listed, the GraphQL pages of the reviews am
   "$(grep -c ' reviews_graphql.json' "$W2/artifacts.txt")" "1"
 check "and both finders' directories hold the skeleton" \
   "$([ -s "$W2/finder-a/steps.json" ] && [ -s "$W2/finder-b/steps.json" ] && echo yes || echo no)" "yes"
+# _panel.FETCHED, what artifacts requires, is what fetch.sh writes into every run.
+missing=$(python3 -c '
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import _panel
+print(" ".join(n for n in _panel.FETCHED if not (pathlib.Path(sys.argv[2]) / n).is_file()))' "$S" "$W2")
+check "every fact the panel requires of a fetch is one fetch.sh wrote" "$missing" ""
+# A fetch whose head's jobs GitHub refuses has not finished: no run a finder could cite.
+W4="$T/nojobs"; mkdir -p "$W4"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W4" NOJOBS=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out8" 2>&1 || rc=$?
+check "a fetch whose CI jobs could not be listed fails, and is not marked finished" \
+  "$([ "$rc" -ne 0 ] && [ ! -e "$W4/artifacts.txt" ] && grep -q 'jobs could not be listed' "$T/out8" && echo yes || echo no)" "yes"
+git -C "$P" worktree remove --force --force "$W4/merge-target" > /dev/null 2>&1
 # A fetch cut short (here: GitHub refuses the reviews, after the run was marked and its
 # metadata written) leaves a run no later step takes, and fetch.sh says so on a retry.
 W3="$T/cut"; mkdir -p "$W3"

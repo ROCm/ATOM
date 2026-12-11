@@ -432,16 +432,17 @@ def validation(files):
     if not required:
         lines.append(
             "validation not applicable: no runtime surface changed "
-            f"({', '.join(kinds)}); a static-only review is complete here, not deficient"
+            f"({', '.join(kinds)}); a static-only review is complete here, not deficient "
+            "(an author's report of a run is still cited, SKILL.md Step 7.6a)"
         )
     else:
         lines.append(
             f"validation REQUIRED: {blocker or 'this review runs nothing'}. Read the CI runs at "
             "this head (K5) and name what ran; numbers the PR posts are author-reported, "
             "at the SHA they name, not a run you read; else report the gap. A "
-            "missing test target is a finding about the PR only if the changed path is "
-            "EXECUTED at run time: this triage counts every build and product path "
-            "(_atom_triage.kind) as runtime surface, and a tuned-config table, a tuner input "
-            "CSV or a codegen manifest is read and looked up, never executed. Establish which."
+            "missing test target is the Validation line's NOT RUN, its why saying whether "
+            "the changed path is EXECUTED at run time: this triage counts every build and "
+            "product path (_atom_triage.kind) as runtime surface, and a tuned-config table, "
+            "a tuner input CSV or a codegen manifest is read and looked up, never executed."
         )
     return facts, lines

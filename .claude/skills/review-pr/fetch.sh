@@ -8,6 +8,9 @@
 
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # merge_base_diff, attr_source, applies_check, ...
+# The skill's Python is 3.10 or later: said here, before anything is written.
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || {
+  echo "review-pr needs Python 3.10 or later as python3" >&2; exit 1; }
 
 # Per-invocation scratch dir, so two reviews running at once never share a pr.diff. The
 # caller may make it and name it (REVIEW_WORK, an empty directory it just made: SKILL.md
@@ -160,13 +163,15 @@ for run in json.load(open(sys.argv[1])):
       gh run view "$id" --repo "$REPO" --log-failed 2>&1 | tail -c 200000 > "$WORK/ci/failed-$id.log" || true
     done
 else
-  rm -f "$WORK/ci/runs.json"
-  echo "note: the head's CI runs could not be listed; ci/ is empty" >&2
+  # A fetch without the head's CI is no fetch that finished: every run a finder cites
+  # would be refused, and the card could only say NOT RUN of a PR that ran.
+  echo "the head's CI runs could not be listed (gh above says why): fetch again" >&2
+  exit 1
 fi
 gh api --paginate --slurp "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
-  > "$WORK/ci/check_runs.json" 2>/dev/null || {
-  rm -f "$WORK/ci/check_runs.json"
-  echo "note: the head's jobs could not be listed; no ci/check_runs.json" >&2
+  > "$WORK/ci/check_runs.json" || {
+  echo "the head's jobs could not be listed (gh above says why): fetch again" >&2
+  exit 1
 }
 
 # Whether this PR needs runtime evidence at all, and what could carry it: validation.txt and

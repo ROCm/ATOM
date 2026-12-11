@@ -686,7 +686,7 @@ def top_level_lines(reviews_rows, comments):
     for kind, login, rid, row in said:
         body = (row.get("body") or "").strip()
         if body:
-            out.append(f"[{kind} {login or ''} id={rid or ''}]")
+            out.append(f"[{kind} {login or _panel.GHOST} id={rid or ''}]")
             out += [f"  {x}" for x in body.splitlines()]
     return out
 
@@ -715,7 +715,7 @@ def inline_lines(comments):
         if not body:
             continue
         line = c.get("line") or c.get("original_line") or ""
-        who = f"{user.get('login', '')} id={c.get('id', '')}"
+        who = f"{user.get('login') or _panel.GHOST} id={c.get('id', '')}"
         out.append(f"[INLINE {who}] {c.get('path', '')}:{line}")
         out += [f"  {x}" for x in body.splitlines()]
     return out

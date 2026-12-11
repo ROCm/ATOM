@@ -11,7 +11,7 @@ name), or why there is none; nothing here runs one. `findings.jsonl` is one obje
 finding:
 
     {"file": "atom/x.py", "side": "head", "line": 12, "sev": "warn", "class": "K3",
-     "problem": "...", "action": "Author must ...",
+     "basis": "verified", "problem": "...", "action": "Author must ...",
      "refutation": "what was opened to kill it, and what it said",
      "missed": true, "via": "atom/y.py"}
 
@@ -20,10 +20,10 @@ leaves it out of union.jsonl, so no reader sees it.
 
 `side` names the tree the line is in: the PR's head, or -- for a K3 caller the base
 gained, which no line of the diff shows, and for nothing else -- the base tip.
-`steps.json` holds Steps 1a, 2, 4, 5 and 6 as data: {"priors": {open id: {"disposition":
+`steps.json` holds Steps 1a, 2, 4, 5, 6 and 7.5 as data: {"priors": {open id: {"disposition":
 fixed|still_open|withdrawn, "why"}}, "answers": {"Q1".."Q5", "Q7.5"}, "diagnostic":
 {"1".."6"}, "core_files": {path: {"status", "why"}}, "ledger": {rule id:
-{"verdict": FIRE|FILED|CLEAR|N/A, "why", "finding"?}}}: FILED is a rule that
+{"verdict": FIRE|FILED|CLEAR|N/A|UNCHECKED, "why", "finding"?}}}: FILED is a rule that
 applies whose defect is filed under another class, `finding` that finding's line in
 the same finder's findings.jsonl. `priors` holds exactly the ids of prior.jsonl, the
 last round's open findings: `why` is the evidence a fixed one is fixed, the reason one
@@ -42,16 +42,14 @@ K3 or K8 site, its `via` names one; a later round also takes old code of the PR'
 marked `missed` (outside the delta, never outside the PR).
 A finding needs its class ruled FIRE, a ledger FIRE an accepted finding of that
 class, and a ledger FILED the line of an accepted finding in its `finding`; a ledger
-CLEAR, and a backbone file's COVERED, the place it read (`at`, held to the rule a
-finding's place is: place_problem); a ledger UNCHECKED is a check the finder did not
-finish. Union never reads a field of a line it rejected, and stops on any rejection --
+UNCHECKED is a check the finder did not finish. Union never reads a field of a line it rejected, and stops on any rejection --
 a rejected line, a FIRE or FILED with no accepted finding, an UNCHECKED rule -- naming
 each, writing nothing: what nobody checked is the operator's to finish, never a
 verdict on the card. `core_files` holds an entry for each backbone file (TIER1 or
 TIER2 in rules.json `tiers`, triage.py's alone: no finder restates a tier). Every
 object a model writes holds exactly its keys (keys_problem): steps.json the sections
-and entries the skeleton wrote, a ledger entry's `finding` only on FILED and `at` only
-on CLEAR, a finding line, a ballot row and card.json their own fields; a key nothing
+and entries the skeleton wrote, a ledger entry's `finding` only on FILED, a finding
+line, a ballot row and card.json their own fields; a key nothing
 reads is refused, never dropped unseen.
 Nothing here parses text: the files are read with json.loads and git answers which
 files exist; the hidden block of a posted review is the text after its one fixed
@@ -88,7 +86,7 @@ panel.json names (collect, the code union runs) and refuses unless they, and eve
 seat's copy of union.jsonl, are those bytes. A line of prior.jsonl that is not an
 object with a text id is refused, never skipped. Each kept finding gets the id
 `r<round>.<finder>.<line>`, the finder's number its place among the finders union took
-(FINDERS' order); nothing is merged here. Each open finding of the last round joins the
+(the order union was given them, FINDERS' by default); nothing is merged here. Each open finding of the last round joins the
 union too, as it was carried (`"prior": true`). Nothing of a finder's reasoning
 (`refutation`, steps.json) is in the union. `seat` makes a verifier's own directory
 with only what a verifier reads. Each verifier writes `ballot.jsonl`, one {"id", "vote":
@@ -99,10 +97,11 @@ be read, is no ballot at all, and the gate takes no card without it.
 `gate <work>` takes every seat under WORK/seats (union wipes them), reads every file it
 decides from once, in one invocation, and decides from those bytes; any error ends in
 not_run. A finding is posted on a majority of the seats SURVIVED, at the severity a
-majority of the seats gave; killed on a majority KILLED; otherwise -- the vote or its
-severity short of a majority -- undecided, and the gate stops (NO MAJORITY: seat
-another reader). A finding a majority marks `duplicate_of` another folds into it only
-when that one is posted; the group takes the highest of its survivors' severities. An
+majority of those SURVIVED votes gave (kept_quorum); killed on a majority KILLED;
+otherwise -- the vote, or its severity among those keeping it, short of a majority --
+undecided, and the gate stops (NO MAJORITY: seat another reader). A finding a majority
+of its SURVIVED votes marks `duplicate_of` another folds into it only when that one is
+posted; the group takes the highest of its survivors' severities. An
 open finding
 of the last round is decided by the same vote: still open on a majority SURVIVED, at
 the severity it was carried with; closed on a majority KILLED, the card naming it with
@@ -146,8 +145,8 @@ TEXT = ("file", "sev", "class", "problem", "action")
 OPTIONAL_TEXT = ("via",)
 SIDES = ("head", "base")
 # What a finding rests on: `verified`, traced to the code or the run at its place, or
-# `inferred`, a plausible mechanism or an estimate it asks the author to check -- never
-# Important (SKILL.md Step 7.6a, "Severity").
+# `inferred`, nothing shown at its line (an estimate, an intent) it asks the author
+# about -- never Important (SKILL.md Step 7.6a, "Severity").
 BASES = ("verified", "inferred")
 INFERRED_IS_NO_IMPORTANT = (
     "an inferred finding is never Important: show the break at its place "
@@ -205,7 +204,11 @@ REQUIREMENT = "validation_requirement.json"
 INLINE = "review_comments.json"
 # The PR's reviews, one row each, as _scope.rows_from_graphql maps GraphQL's pages.
 REVIEWS = "reviews.jsonl"
-# The CI jobs at the head, GitHub's check-runs pages as returned (fetch.sh), when fetched.
+# The login GitHub shows for a deleted account, whose reviews and comments the API
+# returns with no author: comments.txt heads them by it, and `raised_by` cites them.
+GHOST = "ghost"
+# The CI jobs at the head, GitHub's check-runs pages as returned (fetch.sh): in every
+# run, a fetch that could not list them failing (FETCHED).
 CHECK_RUNS = "ci/check_runs.json"
 SEATS = "seats"
 # What each stage writes, the last stage's first; a stage deletes its own and every
@@ -305,22 +308,20 @@ def read_bytes(path, name=None):
     return data
 
 
-def read_json(path, reader=None):
-    """The JSON of `path`, read with `reader` (Round's, which reads each file once), or
-    read_bytes."""
+def read_json(path):
     try:
-        return json.loads((reader or read_bytes)(path).decode("utf-8"))
+        return json.loads(read_bytes(path).decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         # RecursionError: nesting deeper than json.loads parses is no JSON a run uses.
         raise PanelError(f"{pathlib.Path(path).name}: {exc}") from exc
 
 
-def jsonl(path, reader=None):
-    """[(line number, object or None)] of a JSON-lines file, read with `reader`, or
-    read_bytes; None for a bad line, one that is no UTF-8 among them: the bytes are
-    split at each newline before any is decoded, so a bad line costs that line alone."""
+def jsonl(path):
+    """[(line number, object or None)] of a JSON-lines file; None for a bad line, one
+    that is no UTF-8 among them: the bytes are split at each newline before any is
+    decoded, so a bad line costs that line alone."""
     rows = []
-    for n, raw in enumerate((reader or read_bytes)(path).split(b"\n"), 1):
+    for n, raw in enumerate(read_bytes(path).split(b"\n"), 1):
         if not raw.strip():
             continue
         try:
@@ -467,7 +468,8 @@ def comments_of(reviews, meta, inline):
     heads it): {id: {"login", "url", "body"}} -- a review of reviews.jsonl (`node_id`,
     `user`, `url`: GraphQL's, the one record of the reviews), a comment of
     pr_meta.json (`id`, `author.login`, `url`), an inline comment of
-    review_comments.json (`id`, `user.login`, `html_url`), bots' among them. A
+    review_comments.json (`id`, `user.login`, `html_url`), bots' among them, and a
+    deleted account's by GitHub's name for it (GHOST). A
     finding's `raised_by` names one of these ids, the card showing its author and link
     from here; an author's numbers quote one's `body` (Round.said)."""
     out = {}
@@ -485,16 +487,19 @@ def comments_of(reviews, meta, inline):
             login = (c.get("user") or {}).get("login")
             out[str(c["id"])] = (login, c.get("html_url"), c.get("body"))
     return {
-        k: {"login": login, "url": url, "body": body if isinstance(body, str) else ""}
+        k: {
+            "login": login if text(login) else GHOST,
+            "url": url,
+            "body": body if isinstance(body, str) else "",
+        }
         for k, (login, url, body) in out.items()
-        if text(login)
     }
 
 
 def jobs_at(pages, head):
     """The CI jobs at `head` that finished, by GitHub's check run id: {id: {"name",
-    "conclusion", "url"}}, from ci/check_runs.json's pages as GitHub returned them;
-    {} when the run fetched none. A Validation line's run names these ids, and the card
+    "conclusion", "url"}}, from ci/check_runs.json's pages as GitHub returned them
+    (every run holds them). A Validation line's run names these ids, and the card
     shows each job's name, conclusion and link from here."""
     out = {}
     for page in pages if isinstance(pages, list) else ():
@@ -551,12 +556,9 @@ class Round:
     scope.json names."""
 
     def __init__(self, work):
-        work = self.work = pathlib.Path(work)
-        # Every file of the run this round reads, each read once (read): the facts it
-        # holds and those a ruling rests on (fact_lines) alike.
-        self.bytes, self.listed = {}, None
+        work = pathlib.Path(work)
         self.kept, self.facts, self.meta = (
-            read_json(work / n, self.read) for n in (SCOPE, RULES, META)
+            read_json(work / n) for n in (SCOPE, RULES, META)
         )
         try:
             self.number = self.kept["round"]["round"]
@@ -614,30 +616,36 @@ class Round:
         self.files = None if files is None else list(files)
         self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
         # What a finding or a Validation line references by id, as the run holds it.
-        reviews = [r for _, r in jsonl(work / REVIEWS, self.read)]
-        said = comments_of(reviews, self.meta, read_json(work / INLINE, self.read))
+        reviews = [r for _, r in jsonl(work / REVIEWS)]
+        said = comments_of(reviews, self.meta, read_json(work / INLINE))
         # A comment as a finding cites it (`raised_by`) and the card shows it: its
         # author and link, never its text, which rides in no block.
         self.comments = {
             k: {"login": c["login"], "url": c["url"]} for k, c in said.items()
         }
-        # What the author said where, by the name a Validation's `where` gives it: the
-        # PR body, or a review or comment by its id; an author's numbers quote one.
+        # What the PR's author said where, by the name a Validation's `where` gives it:
+        # the PR body, or a review or comment of the author's own by its id -- an
+        # "author-reported" number is the author's, never another reviewer's or a bot's.
+        # A deleted account is no one's (GHOST): no comment is shown to be a deleted
+        # author's, whose body alone stays theirs.
         body = self.meta.get("body")
-        self.said = {k: c["body"] for k, c in said.items()}
-        self.said["PR body"] = body if isinstance(body, str) else ""
-        runs = work / CHECK_RUNS
-        pages = read_json(runs, self.read) if os.path.lexists(runs) else []
-        self.jobs = jobs_at(pages, self.trees["head"])
+        author = (self.meta.get("author") or {}).get("login")
+        self.said = {
+            k: own_words(c["body"])
+            for k, c in said.items()
+            if text(author) and author != GHOST and c["login"] == author
+        }
+        self.said["PR body"] = own_words(body if isinstance(body, str) else "")
+        self.jobs = jobs_at(read_json(work / CHECK_RUNS), self.trees["head"])
         # Whether triage requires runtime evidence (validation.txt says why): the one
         # fact that tells the Validation line's N/A from its NOT RUN.
-        requirement = read_json(work / REQUIREMENT, self.read)
+        requirement = read_json(work / REQUIREMENT)
         self.required = (
             requirement.get("required") if isinstance(requirement, dict) else None
         )
         if type(self.required) is not bool:
             raise PanelError(f"{REQUIREMENT}: required is not true or false")
-        lines = jsonl(work / PRIOR, self.read)
+        lines = jsonl(work / PRIOR)
         bad = [n for n, row in lines if row is None or not text(row.get("id"))]
         if bad:
             raise PanelError(f"{PRIOR}: line(s) {bad} are not a finding with an id")
@@ -645,26 +653,6 @@ class Round:
         distinct(rows, PRIOR)
         self.prior = {r["id"]: r for r in rows}
         self.seen = {}
-
-    def fact_lines(self, name):
-        """The line count of the run's fact `name` (one artifacts.txt names), or None
-        where it is none: a place a ruling may rest on when its evidence is the run's
-        record, not the code."""
-        if self.listed is None:
-            self.listed = self.read(self.work / ARTIFACTS).decode("utf-8").split()[1:]
-        if name not in self.listed:
-            return None
-        body = self.read(self.work / name)
-        return body.count(b"\n") + (not (body.endswith(b"\n") or not body))
-
-    def read(self, path):
-        """The bytes of a file of the run (read_bytes), read once a round: every reader
-        of this round, its facts and the rulings resting on them, shares the one read.
-        """
-        key = pathlib.Path(path)
-        if key not in self.bytes:
-            self.bytes[key] = read_bytes(key)
-        return self.bytes[key]
 
     def site(self, path, side):
         """The line count of `path` in `side`'s tree, or None where it is no file. A
@@ -711,9 +699,7 @@ def out_of_scope(finding, rnd):
 def place_problem(where, side, line, rnd):
     """Why `where` (a path, or the PR text), `side` and `line` are no place the run
     holds, as a list: a file at that side's tree and a line of it (or null), or the PR
-    text, the head's, with no line. A finding's place and a ruling's `at` in the code
-    are checked by this one rule (a ruling's `at` in the run's own facts by
-    run_place_problem)."""
+    text, the head's, with no line."""
     if not isinstance(side, str) or side not in SIDES:
         return ["side is not head or base"]
     if line is not None and type(line) is not int:
@@ -807,8 +793,9 @@ def card_problem(card, rnd):
 # The Validation line's states with no evidence (SKILL.md Step 7.6a): N/A, nothing to
 # validate; NOT RUN, evidence the PR needs and nobody ran.
 NO_EVIDENCE = ("N/A", "NOT RUN")
-# The commit an author names: a git object name, or `unstated` when they name none.
-SHA = re.compile(r"[0-9a-f]{7,40}")
+# The commit an author names: a git object name, in either case, or `unstated` when
+# they name none.
+SHA = re.compile(r"[0-9a-fA-F]{7,40}")
 # The parts of a card's `validation`, each with exactly its fields, every one a line but
 # a run's `jobs`: the CI jobs it read, by GitHub's check run id (ci/check_runs.json).
 VALIDATION_PARTS = {
@@ -880,15 +867,22 @@ def validation_problem(v, rnd):
 
 
 def author_problem(a, rnd):
-    """Why one report of the author's is not cited where they said it, or '': a commit
-    name or `unstated`, a source the run holds, and whole lines of it, quoted."""
+    """Why one report of the author's is not cited where they said it, or '': the PR
+    body or a review or comment of the PR's author (Round.said), whole lines of it,
+    quoted, and the commit as the source names it, or `unstated` where it names none."""
     if a["sha"] != "unstated" and not SHA.fullmatch(a["sha"]):
         return f'author\'s "sha" {a["sha"]!r} is no commit name nor "unstated"'
     said = rnd.said.get(a["where"])
     if said is None:
         return (
             f'author\'s "where" {a["where"]!r} is neither "PR body" nor the id of a '
-            "review or comment on the PR (comments.txt `id=...`)"
+            "review or comment of the PR's author (comments.txt `id=...`)"
+        )
+    named = re.search(rf"(?<![0-9a-f]){a['sha']}(?![0-9a-f])", said, re.IGNORECASE)
+    if a["sha"] != "unstated" and not named:
+        return (
+            f'author\'s "sha" {a["sha"]!r} is not a commit {a["where"]} names: give the '
+            'commit as the author wrote it there, or "unstated"'
         )
     if quote_span(one_spaced(a["numbers"]), said) is None:
         return (
@@ -897,6 +891,34 @@ def author_problem(a, rnd):
             "line breaks as one space)"
         )
     return ""
+
+
+def own_words(text):
+    """`text` with every line it quotes from another put out of reach: a markdown quote
+    (a `>` line, in a list item or indented too, and the lines that continue it up to a
+    blank line) and an HTML `<blockquote>`, never a line of a fenced code block (the
+    author's own output). A quoted line becomes QUOTED, which no quote matches and no
+    quote spans (quote_span): the words of the one who wrote it, never another's."""
+    out, fence, quoting, html = [], False, False, False
+    for line in text.splitlines():
+        bare = line.strip()
+        if bare.startswith(("```", "~~~")):
+            fence, quoting = not fence, False
+        elif not fence:
+            html = html or "<blockquote" in bare.lower()
+            quoting = bool(bare) and (quoting or bool(QUOTE_MARK.match(line)))
+            if html or quoting:
+                html = html and "</blockquote" not in bare.lower()
+                out.append(QUOTED)
+                continue
+        out.append(line)
+    return "\n".join(out)
+
+
+# A markdown quote line: `>` after any indent or list marker.
+QUOTE_MARK = re.compile(r"\s*(?:[-*+]\s+|\d+[.)]\s+)*>")
+# What a quoted line becomes in the author's words: a line no quote holds.
+QUOTED = "\x00"
 
 
 def one_spaced(words):
@@ -939,7 +961,8 @@ def commit_status(rnd, sha):
         return sha, ""
     full = resolve_commit(rnd.root, sha)
     if full is None:
-        return sha, "a commit the run does not hold"
+        # As git would name it, in its case: one commit however the author cased it.
+        return sha.lower(), "a commit the run does not hold"
     # The base first: its tip need not be merged into the head, and is still the base.
     if is_ancestor(rnd.root, full, rnd.trees["base"]):
         return full[:12], "a commit of the base, not of this PR"
@@ -965,7 +988,9 @@ def validation_facts(v, rnd):
         facts[("job", j)] = f"{link(job['name'], job['url'])}: {job['conclusion']}"
     for a in v.get("author", ()):
         name, what = commit_status(rnd, a["sha"])
-        at = f"at {code(name)} ({what})" if what else "commit not stated"
+        # What the finders cited, never a word on what the source holds: "no commit
+        # cited", not "not stated" -- a source may name one a finder left uncited.
+        at = f"at {code(name)} ({what})" if what else "no commit cited"
         quote = one_spaced(a["numbers"])
         span = quote_span(quote, rnd.said[a["where"]])
         said = f"author-reported, {at} — {code(quote)}, {said_where(a['where'], rnd)}"
@@ -982,7 +1007,7 @@ def said_where(where, rnd):
     if where == "PR body":
         return "in the PR body"
     ref = rnd.comments[where]
-    return f"in {link(ref['login'], ref['url'])}'s comment"
+    return f"in {link(ref['login'], ref['url'])}'s review or comment"
 
 
 def link(label, url):
@@ -1053,11 +1078,10 @@ def validation_line(finders, rnd):
     return "; ".join(parts)
 
 
-def entries(steps, key, names, shape, keys_of=None):
+def entries(steps, key, names, shape, optional=None):
     """Problems of one section of steps.json: an object holding exactly `names`, each
     value of `shape` -- a text, or an object of its enum fields, a `why`, the keys
-    `keys_of(value)` says it needs and may hold ((required, optional)), and nothing
-    else."""
+    `optional(value)` allows, and nothing else."""
     section = steps.get(key)
     if not isinstance(section, dict):
         return [f"{key} is not an object"]
@@ -1085,70 +1109,11 @@ def entries(steps, key, names, shape, keys_of=None):
         if not text(value.get("why")):
             bad.append(f"{key}[{name!r}] why is not one line")
             continue
-        needs, may = keys_of(value) if keys_of else ((), ())
-        keys = keys_problem(value, ("why", *shape, *needs), may)
+        extra = optional(value) if optional else ()
+        keys = keys_problem(value, ("why", *shape), extra)
         if keys:
             bad.append(f"{key}[{name!r}] {keys}")
     return bad
-
-
-# What a ruling that looked and found nothing points at: the place it read (`at`), so a
-# CLEAR or a COVERED is a claim about code anyone can open, never about what someone
-# else said (an earlier review, an approval: leads, never evidence; SKILL.md Step 1).
-AT = ("file", "side", "line")
-
-
-def at_problems(steps, rnd):
-    """Each ledger CLEAR's and each backbone COVERED's `at`: {file, side, line}, a place
-    the run holds -- in the code (place_problem, the rule a finding's place is held
-    to), or, side `run`, in the run's own facts (run_place_problem); a COVERED's in the
-    file it rules on, so always in the code."""
-    rulings = [
-        (f"ledger[{r!r}]", v, None)
-        for r, v in (steps.get("ledger") or {}).items()
-        if isinstance(v, dict) and v.get("verdict") == "CLEAR"
-    ] + [
-        (f"core_files[{p!r}]", v, p)
-        for p, v in (steps.get("core_files") or {}).items()
-        if isinstance(v, dict) and v.get("status") == "COVERED"
-    ]
-    bad = []
-    for name, value, path in rulings:
-        at = value.get("at")
-        if not isinstance(at, dict) or keys_problem(at, AT):
-            bad.append(f"{name} at is not {{{', '.join(AT)}}}, the place it read")
-            continue
-        if not isinstance(at["file"], str):
-            bad.append(f"{name} at file is not a path")
-            continue
-        if path is not None and at["file"] != path:
-            bad.append(f"{name} at is not in {path}, the file it rules on")
-            continue
-        if at["side"] not in (*SIDES, RUN_SIDE):
-            where = [f"side is not {', '.join(SIDES)} or {RUN_SIDE}"]
-        elif at["side"] == RUN_SIDE:
-            where = run_place_problem(at["file"], at["line"], rnd)
-        else:
-            where = place_problem(at["file"], at["side"], at["line"], rnd)
-        bad += [f"{name} at: {w}" for w in where]
-    return bad
-
-
-# The side of a place in the run's own facts (artifacts.txt): what a CLEAR rests on
-# when its evidence is the run's record -- a CI job (ci/check_runs.json), a comment
-# (comments.txt) -- not a line of the code.
-RUN_SIDE = "run"
-
-
-def run_place_problem(name, line, rnd):
-    """Why `name` and `line` are no place in the run's facts, as a list: a fact fetch.sh
-    wrote (artifacts.txt names it) and a line of it, or null."""
-    lines = rnd.fact_lines(name)
-    if lines is None:
-        return [f"{name} is not a fact of the run (artifacts.txt)"]
-    if line is not None and (type(line) is not int or not 1 <= line <= lines):
-        return [f"line {line!r} is not a line of {name}"]
-    return []
 
 
 def step_problems(steps, rnd):
@@ -1156,9 +1121,7 @@ def step_problems(steps, rnd):
     answer, a check, a backbone file or a derived rule without its entry. A backbone
     file's tier is triage.py's alone (rules.json `tiers`); its entry holds what the
     finder found, not the tier again. It holds exactly the sections and entries the
-    skeleton wrote, each entry its own keys: only a FILED verdict names a `finding`,
-    and a CLEAR verdict or a COVERED file names the place it read (`at`: at_problems).
-    """
+    skeleton wrote, each entry its own keys: only a FILED verdict names a `finding`."""
     if not isinstance(steps, dict):
         return [f"{STEPS} is not an object"]
     sections = keys_problem(steps, STEP_SECTIONS)
@@ -1166,23 +1129,14 @@ def step_problems(steps, rnd):
     bad += entries(steps, "priors", list(rnd.prior), {"disposition": DISPOSITIONS})
     bad += entries(steps, "answers", ANSWERS, None)
     bad += entries(steps, "diagnostic", CHECKS, None)
-    bad += entries(
-        steps,
-        "core_files",
-        rnd.backbone,
-        {"status": STATUSES},
-        lambda v: (("at",), ()) if v["status"] == "COVERED" else ((), ()),
-    )
-    bad += entries(
+    bad += entries(steps, "core_files", rnd.backbone, {"status": STATUSES})
+    return bad + entries(
         steps,
         "ledger",
         rnd.rules,
         {"verdict": LEDGER},
-        lambda v: {"FILED": ((), ("finding",)), "CLEAR": (("at",), ())}.get(
-            v["verdict"], ((), ())
-        ),
+        lambda v: ("finding",) if v["verdict"] == "FILED" else (),
     )
-    return bad + at_problems(steps, rnd)
 
 
 def read_finder(finder, work, rnd):
@@ -1359,9 +1313,23 @@ def review_line(posted, still, asks_split):
     return verdict, f"Review: {line}"
 
 
-def coverage(facts):
-    """The Coverage line from rules.json, which triage.py writes, or None."""
-    return f"Coverage: {facts['coverage']}" if facts.get("coverage") else None
+def coverage(rnd):
+    """The Coverage line from rules.json, which triage.py writes, or None; with the
+    advice to split in the round that asks for it (Round.asks_split) alone, so the line
+    and the verdict say the same thing every round."""
+    words = rnd.facts.get("coverage")
+    if not words:
+        return None
+    return f"Coverage: {words}" + (f" {SPLIT_ADVICE}" if rnd.asks_split else "")
+
+
+# What the first review of a diff beyond one pass says beside its findings.
+SPLIT_ADVICE = (
+    "Findings below are a sample, not a sweep: re-reviews of a diff this size return a "
+    "similar count each time without converging. Recommend splitting along the seams "
+    "the diff already has -- a reader cannot tell a complete review from a partial one "
+    "by reading it. The findings below are to fix either way; the split is advice."
+)
 
 
 def validation_of(cards, panel, rnd):
@@ -1384,7 +1352,7 @@ def verdict_of(rnd, finders, findings, priors, notes, carry):
         "review": review,
         # One sentence of what the PR does: the first finder's words (SKILL.md 7.6a).
         "what": code(cards[0]["what"]),
-        "coverage": coverage(rnd.facts),
+        "coverage": coverage(rnd),
         "scope": rnd.kept.get("line"),
         "validation": validation_of(cards, panel, rnd),
         "notes": list(notes),
@@ -1649,7 +1617,8 @@ def check_ballot(work, name):
     ballot in the seat `name`, through the code the gate runs. 0 when the ballot votes
     on every finding of the seat's union, each row a vote. A ballot is checked before
     the gate, so it deletes the gate's outputs first, as seat does: a ballot written
-    after a card never leaves that card to post. It writes nothing."""
+    after a card never leaves that card to post. Beside that deletion it writes
+    nothing."""
     d = seat_dir(work, name)
     clear(pathlib.Path(work), GATE_OUT)
     ids = {r["id"]: r for _, r in jsonl(d / UNION) if isinstance(r, dict) and "id" in r}
@@ -1781,7 +1750,32 @@ def ballot_problem(row, ids):
         return "note is not one line of text"
     if dup is not None and (not isinstance(dup, str) or dup not in ids):
         return f"duplicate_of {dup!r} is not another finding"
-    return ""
+    return row_keys_unread(row, ids[fid])
+
+
+def row_keys_unread(row, finding):
+    """Why a ballot row holds a key its vote leaves unread, or '': a KILLED row is the
+    vote and its why alone (a severity, a fold or a note on a finding it removes is
+    read by nothing); a SURVIVED row on an open finding of the last round adds a note
+    at most (its severity is the one it was carried with, and it folds into nothing).
+    A `sev_why` is read beside a raise alone. A key nothing reads is refused, never
+    dropped unseen; a null is no key, here as everywhere a row is read."""
+    if row["vote"] == "KILLED":
+        extra, what = BALLOT_KEYS[1], "a KILLED row"
+    elif finding.get("prior"):
+        extra, what = (
+            "sev",
+            "sev_why",
+            "duplicate_of",
+        ), "an open finding of the last round"
+    else:
+        sev = row.get("sev")
+        raised = sev in RANK and RANK.index(sev) > RANK.index(finding["sev"])
+        if row.get("sev_why") is not None and not raised:
+            return "sev_why is read beside a sev above the finding's own alone"
+        return ""
+    held = [k for k in extra if row.get(k) is not None]
+    return f"{held[0]} on {what} is read by nothing" if held else ""
 
 
 def majority(values, quorum):
@@ -1790,18 +1784,25 @@ def majority(values, quorum):
     return top[0][0] if top and top[0][1] >= quorum else None
 
 
-def severity_of(finding, alive, quorum):
-    """The severity a majority of the seats gave among the SURVIVED votes (a vote
-    without one keeps the finder's), else None: a severity is decided like the vote,
-    never by a tie-break. A vote raising it over the finder's counts only with its
-    reason (`sev_why`): a severity no one argued up stays where it was found."""
+def severity_of(finding, alive):
+    """The severity a majority of the SURVIVED votes gave (a vote without one keeps the
+    finder's), else None: a severity is decided by those who keep the finding -- a seat
+    that killed it gives none -- and never by a tie-break. A vote raising it over the
+    finder's counts only with its reason (`sev_why`): a severity no one argued up stays
+    where it was found."""
 
     def given(b):
         sev = b.get("sev") or finding["sev"]
         raised = RANK.index(sev) > RANK.index(finding["sev"])
         return finding["sev"] if raised and not b.get("sev_why") else sev
 
-    return majority([given(b) for b in alive], quorum)
+    return majority([given(b) for b in alive], kept_quorum(alive))
+
+
+def kept_quorum(alive):
+    """How many of the SURVIVED votes decide what is said of a finding they keep -- its
+    severity, the finding it duplicates: a majority of them."""
+    return len(alive) // 2 + 1
 
 
 def canonical(fid, dups, up):
@@ -1822,12 +1823,51 @@ def own_outcome(f, cast, quorum):
     alive = [b for b in cast if b["vote"] == "SURVIVED"]
     if len(alive) >= quorum and f.get("prior"):
         return "posted", f["sev"]
-    sev = severity_of(f, alive, quorum) if len(alive) >= quorum else None
+    sev = severity_of(f, alive) if len(alive) >= quorum else None
     if sev:
         return "posted", sev
     if len(cast) - len(alive) >= quorum:
         return "killed", f["sev"]
     return "undecided", f["sev"]
+
+
+def joined_host(fid, votes, basis, order, prior=frozenset()):
+    """The finding `fid` folds into where a majority of the readers keeping it mark it
+    and one other finding the same defect -- either way round, a mark on either row --
+    but name no host by a majority; or None. Which of two alike findings hosts the
+    group is arbitrary, so the marks are one vote that they are one. The host is the
+    one that can be (an open finding of the last round, which folds into nothing; a
+    verified one, never folded into an inferred one), else the one more readers
+    named, else the first: `fid` folds only where the other is it."""
+    keeping = [r for r in votes.values() if r.get(fid, {}).get("vote") == "SURVIVED"]
+
+    def marks(rows, src, dst):
+        row = rows.get(src, {})
+        return row.get("vote") == "SURVIVED" and row.get("duplicate_of") == dst
+
+    together = collections.Counter()
+    for rows in keeping:
+        together.update(
+            {
+                g
+                for g in rows
+                if g != fid and (marks(rows, fid, g) or marks(rows, g, fid))
+            }
+        )
+    joined = [g for g, n in together.items() if n >= kept_quorum(keeping)]
+    if len(joined) != 1:
+        return None
+    other = joined[0]
+
+    def standing(host, guest):
+        return (
+            host in prior,
+            basis.get(host) != "inferred",
+            sum(marks(rows, guest, host) for rows in keeping),
+            -order.get(host, len(order)),
+        )
+
+    return other if standing(other, fid) > standing(fid, other) else None
 
 
 def decide(found, votes, quorum):
@@ -1846,9 +1886,19 @@ def decide(found, votes, quorum):
     }
     own = {f["id"]: own_outcome(f, cast[f["id"]], quorum) for f in found}
     dups = {}
+    basis = {f["id"]: f.get("basis") for f in found}
+    order = {f["id"]: i for i, f in enumerate(found)}
     for f in found:
-        target = majority([b.get("duplicate_of") for b in cast[f["id"]]], quorum)
-        if target and not f.get("prior"):
+        alive = [b for b in cast[f["id"]] if b["vote"] == "SURVIVED"]
+        target = majority([b.get("duplicate_of") for b in alive], kept_quorum(alive))
+        if target is None and not f.get("prior"):
+            prior = {g["id"] for g in found if g.get("prior")}
+            target = joined_host(f["id"], votes, basis, order, prior)
+        # A verified finding never folds into an inferred one: the group is shown as
+        # its host, and an inferred host would carry the verified one's severity --
+        # Important on a line marked "to check". It is posted as its own.
+        shown_weaker = basis.get(target) == "inferred" and f.get("basis") != "inferred"
+        if target and target != f["id"] and not f.get("prior") and not shown_weaker:
             dups[f["id"]] = target
     # What stands to fold into: a finding its own votes post, or one of the last round
     # still open (PRIOR_OUTCOME: posted, open).
@@ -1924,11 +1974,12 @@ def panel_notes(panel, rnd, rows, sat, quorum, cut, still):
         line += "; no verifier seat: nothing to vote on"
     if len(sat) == 1:
         line += " (one reader: no severity was checked by a second)"
-    line += f"; {len(new)} found, {said['posted']} posted, {said['killed']} killed"
-    # A duplicate is counted where the card shows it: under a finding on the card, or
-    # cut with the Nit it folded into.
+    # A finding is counted where the card shows it: a Nit the cap cuts is no posted
+    # one, and a duplicate cut with the Nit it folded into is no folded one.
     hidden = sum(len(f.get("folded", ())) for f in cut)
+    said["posted"] -= len(cut)
     said["duplicate"] -= hidden
+    line += f"; {len(new)} found, {said['posted']} posted, {said['killed']} killed"
     for outcome, words in (
         ("duplicate", "folded into another"),
         ("repeat", "restated a finding still open"),
@@ -2272,10 +2323,12 @@ def facts_of(work):
 
 # Every fact fetch.sh writes into every run, whatever the PR (SKILL.md Step 1, "The
 # run's facts"): what the steps and the agents read. Those it writes only for some PRs
-# -- ci/ (when GitHub lists the head's jobs), pr_issue.json, range_diff.txt -- are not
-# here; facts_of lists whatever there is.
+# -- a failed run's log, pr_issue.json, range_diff.txt -- are not here; facts_of lists
+# whatever there is. _livefetch_test.sh holds this list to what fetch.sh writes.
 FETCHED = (
     META,
+    "ci/runs.json",
+    CHECK_RUNS,
     REVIEWS,
     INLINE,
     "comments.txt",
