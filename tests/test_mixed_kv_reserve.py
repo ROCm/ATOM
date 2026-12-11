@@ -19,6 +19,8 @@ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_profile import (
     _batch,
+    dp_decode_profile_shapes,
+    dp_head_max_tokens,
     mixed_profile_intermediate_shapes,
     mixed_profile_shapes,
 )
@@ -126,7 +128,9 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
         pool_plan=SimpleNamespace(paged_entries=54513),
         warmup_max_tokens=lambda: 16384,
         gpu_forward_metrics=object(),
-        tokenID_processor=SimpleNamespace(clean=lambda: events.append("clean")),
+        tokenID_processor=SimpleNamespace(
+            clean=lambda: events.append("clean"), is_pd_producer=False
+        ),
         attn_metadata_builder=SimpleNamespace(reset_cache_after_capture=reset),
     )
     runner._dynamic_chunking = DynamicChunkingWorker(runner)
@@ -214,6 +218,7 @@ def test_cache_priming_pool_limit_is_agreed_before_forward(
         ),
         pool_plan=SimpleNamespace(paged_entries=local_pages),
         warmup_max_tokens=lambda: 16384,
+        tokenID_processor=SimpleNamespace(is_pd_producer=False),
         forward=Mock(side_effect=AssertionError("unexpected forward")),
     )
     monkeypatch.setattr(mixed_profile, "_batch", lambda *a, **kw: (None, 200))
@@ -239,7 +244,7 @@ def test_cache_priming_pool_limit_is_agreed_before_forward(
 @pytest.mark.parametrize("max_seqs", [1, 4])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_budget_and_serving_prime_the_same_sequence(
-    monkeypatch, width, max_seqs, enabled
+    monkeypatch, runner_module, width, max_seqs, enabled
 ):
     from atom.model_engine import mixed_profile
 
@@ -294,7 +299,9 @@ def test_budget_and_serving_prime_the_same_sequence(
             max_num_seqs=max_seqs,
             max_num_batched_tokens=64,
             max_model_len=16384,
+            enable_tbo_decode=False,
             parallel_config=SimpleNamespace(data_parallel_size=2),
+            pipeline_parallel_size=1,
             speculative_config=SimpleNamespace(use_dspark=lambda: True),
         ),
         max_bs=max_seqs,
@@ -302,13 +309,14 @@ def test_budget_and_serving_prime_the_same_sequence(
         pool_plan=SimpleNamespace(paged_entries=1024),
         warmup_max_tokens=lambda: 64,
         gpu_forward_metrics=None,
-        tokenID_processor=SimpleNamespace(clean=clean),
+        tokenID_processor=SimpleNamespace(clean=clean, is_pd_producer=False),
         attn_metadata_builder=SimpleNamespace(
             temporary_profile_cache=temporary_pool,
             reset_cache_after_capture=lambda: None,
         ),
         drafter=SimpleNamespace(mtp_k=width - 1, verify_scheduler=None),
         forward=forward,
+        model=torch.nn.Module(),
     )
     runner._dynamic_chunking = DynamicChunkingWorker(runner)
     monkeypatch.setattr(mixed_profile, "_batch", batch)
@@ -705,6 +713,206 @@ def test_intermediate_profile_has_bounded_schedulable_shapes(
         assert shapes[-1] == (16128, 32, 8)
 
 
+@pytest.mark.parametrize(
+    "decode_bs, width, bound, expected",
+    [
+        (0, 7, 64, []),
+        # No sharded head, or unbounded: only the maximum.
+        (128, 7, 0, [(0, 128, 7)]),
+        # DEP8 MTP6 all2all: the maximum (896 tokens) runs the replicated head,
+        # so add the largest sharded decode, 9 x 7 = 63 <= 64 tokens.
+        (128, 7, 64, [(0, 128, 7), (0, 9, 7)]),
+        # allgather's 12: one 7-token request is its largest sharded decode.
+        (128, 7, 12, [(0, 128, 7), (0, 1, 7)]),
+        # The maximum itself is within the bound: it already runs sharded.
+        (9, 7, 64, [(0, 9, 7)]),
+        (64, 1, 64, [(0, 64, 1)]),
+        (65, 1, 64, [(0, 65, 1), (0, 64, 1)]),
+        # Even one request is above the bound: no decode runs sharded.
+        (128, 7, 6, [(0, 128, 7)]),
+    ],
+)
+def test_dp_decode_profile_covers_the_sharded_head_at_its_bound(
+    decode_bs, width, bound, expected
+):
+    """The mixed profile also runs the largest decode the DP-sharded head still
+    takes when the maximum decode is above its token bound, so its exchange
+    buffers are measured before KV sizing."""
+    shapes = dp_decode_profile_shapes(decode_bs, width, bound)
+    assert shapes == expected
+    for _, n_decode, q in shapes[1:]:
+        assert n_decode * q <= bound < decode_bs * width
+
+
+@pytest.mark.parametrize(
+    "decode_bs, width, bound, expected",
+    [
+        # Decode TBO pads an odd request count up by one before capture, so
+        # the probe is the largest even count within the bound.
+        (16, 1, 9, [(0, 16, 1), (0, 8, 1)]),
+        (16, 1, 8, [(0, 16, 1), (0, 8, 1)]),
+        (128, 7, 64, [(0, 128, 7), (0, 8, 7)]),
+        # One request is odd too: no even count fits, so no probe.
+        (16, 1, 1, [(0, 16, 1)]),
+    ],
+)
+def test_dp_decode_profile_probe_is_even_under_decode_tbo(
+    decode_bs, width, bound, expected
+):
+    shapes = dp_decode_profile_shapes(decode_bs, width, bound, tbo_decode=True)
+    assert shapes == expected
+    for _, n_decode, _ in shapes[1:]:
+        assert n_decode % 2 == 0
+
+
+def _lm_head(bound):
+    """A `ParallelLMHead` (the loaded stand-in) holding token bound ``bound``."""
+    from atom.model_ops.embed_head import ParallelLMHead
+
+    head = ParallelLMHead.__new__(ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.dp_head_max_tokens = bound
+    return head
+
+
+def test_dp_head_bound_comes_from_the_models_heads(runner_module):
+    class _NotAHead(torch.nn.Module):
+        # Only `ParallelLMHead`s are read, whatever else carries the name.
+        dp_head_max_tokens = 4096
+
+    model = torch.nn.Sequential(
+        torch.nn.Linear(2, 2), _lm_head(None), _lm_head(0), _lm_head(64), _NotAHead()
+    )
+    assert dp_head_max_tokens(model) == 64
+    assert dp_head_max_tokens(torch.nn.Linear(2, 2)) == 0
+    # Unbounded (None: argmax, `=0`, uncalibrated) needs no at-bound probe.
+    assert dp_head_max_tokens(torch.nn.Sequential(_lm_head(None))) == 0
+    # Measured 0: the sharded head never runs, so nothing to probe either.
+    assert dp_head_max_tokens(torch.nn.Sequential(_lm_head(None), _lm_head(0))) == 0
+
+
+@pytest.mark.parametrize(
+    "drafter_k, spec_k, producer, expected",
+    [
+        # No speculation: one token per request, max_num_seqs binds.
+        (None, None, False, (64, 1)),
+        # The drafter's verify width.
+        (6, 6, False, (64, 7)),
+        # A PP stage without the drafter: the speculative config's width.
+        (None, 3, False, (64, 4)),
+        # A P/D producer never verifies: q=1 though it keeps its drafter.
+        (6, 6, True, (64, 1)),
+        (None, 3, True, (64, 1)),
+    ],
+)
+def test_max_schedulable_decode_is_the_schedulers(
+    drafter_k, spec_k, producer, expected
+):
+    """One helper gives the largest decode a rank can schedule to the DP
+    decode warmup, the mixed profile and the lm_head calibration ladder."""
+    from atom.model_engine.mixed_budget import max_schedulable_decode
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_num_seqs=64,
+            max_num_batched_tokens=4096,
+            speculative_config=(
+                None
+                if spec_k is None
+                else SimpleNamespace(num_speculative_tokens=spec_k)
+            ),
+        ),
+        tokenID_processor=SimpleNamespace(is_pd_producer=producer),
+    )
+    if drafter_k is not None:
+        runner.drafter = SimpleNamespace(mtp_k=drafter_k)
+    assert max_schedulable_decode(runner) == expected
+    # A tight token budget binds at the full width (224 // 7 = 32 requests).
+    runner.config.max_num_batched_tokens = 224
+    assert max_schedulable_decode(runner) == (min(64, 224 // expected[1]), expected[1])
+
+
+@pytest.mark.parametrize("dp_size", [1, 8])
+def test_sharded_head_bound_probe_is_profiled_not_primed(runner_module, dp_size):
+    from atom.model_engine import mixed_profile
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_num_seqs=512,
+            max_num_batched_tokens=16384,
+            max_model_len=8192,
+            parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+            pipeline_parallel_size=1,
+            enable_tbo_decode=False,
+            speculative_config=None,
+        ),
+        warmup_max_tokens=lambda: 16384,
+        drafter=SimpleNamespace(mtp_k=6),
+        tokenID_processor=SimpleNamespace(is_pd_producer=False),
+        model=torch.nn.Sequential(_lm_head(64)),
+    )
+    prime = mixed_profile._prime_shapes(runner)
+    profile = mixed_profile._profile_shapes(runner)
+    assert len(profile) == len(set(profile))
+    assert set(prime) <= set(profile)
+    at_bound = (0, 64 // 7, 7)
+    assert at_bound not in prime
+    assert (at_bound in profile) == (dp_size > 1)
+
+
+@pytest.mark.parametrize("holds_head", [False, True])
+def test_mixed_profile_runs_the_pp_agreed_bound_probe_on_every_stage(
+    runner_module, monkeypatch, holds_head
+):
+    """Mixed scheduling with PP and DP: only the last stage holds the head,
+    but the stages pass activations on, so every stage's mixed profile must
+    run the same DP decode probes. A stage without the head takes the last
+    stage's bound (64) from the PP MAX, so it runs the at-bound probe too;
+    its own bound (0) would skip it and leave the stages on different
+    forwards."""
+    from atom.model_engine import mixed_profile
+
+    reduced = []
+
+    def pp_max(t, op=None, group=None):
+        reduced.append((group, op))
+        t.copy_(torch.maximum(t, torch.tensor([64])))
+
+    monkeypatch.setattr(
+        mixed_profile, "_pp_group", lambda: SimpleNamespace(device_group="pp")
+    )
+    monkeypatch.setattr(mixed_profile.torch.distributed, "all_reduce", pp_max)
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_num_seqs=512,
+            max_num_batched_tokens=16384,
+            max_model_len=8192,
+            parallel_config=SimpleNamespace(data_parallel_size=8),
+            pipeline_parallel_size=2,
+            enable_tbo_decode=False,
+            speculative_config=SimpleNamespace(
+                num_speculative_tokens=6, use_dspark=lambda: False
+            ),
+        ),
+        device="cpu",
+        warmup_max_tokens=lambda: 16384,
+        tokenID_processor=SimpleNamespace(is_pd_producer=False),
+        model=torch.nn.Sequential(
+            _lm_head(64) if holds_head else torch.nn.Linear(2, 2)
+        ),
+    )
+    if holds_head:
+        runner.drafter = SimpleNamespace(mtp_k=6)
+    profile = mixed_profile._profile_shapes(runner)
+    assert (0, 512, 7) in profile and (0, 64 // 7, 7) in profile
+    assert reduced == [("pp", torch.distributed.ReduceOp.MAX)]
+    # The default (mixed-off) warmup runs this same list: one owner.
+    assert mixed_profile.dp_decode_probe_shapes(runner) == [
+        (0, 512, 7),
+        (0, 64 // 7, 7),
+    ]
+
+
 def test_million_token_profile_does_not_materialize_history(monkeypatch):
     from atom.model_engine import mixed_profile
 
@@ -1052,7 +1260,9 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
             SimpleNamespace(use_dspark=lambda: True) if confidence else None
         ),
         enable_dp_attention=dp_attention,
+        enable_tbo_decode=False,
         parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        pipeline_parallel_size=1,
     )
     memory = {"allocated": 80, "reserved": 80, "peak": 85, "reserved_peak": 85}
     observed = []
@@ -1154,7 +1364,8 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         warmup_max_tokens=lambda: token_budget,
         pool_plan=SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2}),
         attn_metadata_builder=SimpleNamespace(temporary_profile_cache=temporary_pool),
-        tokenID_processor=SimpleNamespace(clean=lambda: None),
+        tokenID_processor=SimpleNamespace(clean=lambda: None, is_pd_producer=False),
+        model=torch.nn.Module(),
     )
     if confidence:
         runner.drafter = SimpleNamespace(mtp_k=7, verify_scheduler=verify)

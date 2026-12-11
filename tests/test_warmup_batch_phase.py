@@ -32,12 +32,16 @@ def test_warmup_batch_is_a_prefill(
         max_num_seqs=256,
         max_num_batched_tokens=warmup_tokens,
         enable_dp_attention=True,
+        enable_tbo_decode=False,
+        parallel_config=SimpleNamespace(data_parallel_size=2),
+        pipeline_parallel_size=1,
         speculative_config=None,
     )
     runner.block_size = 16
     runner.label = "test"
-    runner.tokenID_processor = SimpleNamespace(clean=lambda: None)
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
     runner.warmup_max_tokens = lambda: warmup_tokens
+    runner.model = torch.nn.Module()
     seen = []
     runner.forward = seen.append
     monkeypatch.setattr(
@@ -89,6 +93,9 @@ def test_dp_decode_warmup_independent_of_mixed(
         enable_mixed_prefill_decode=mixed,
         max_num_batched_tokens=tokens,
         prefill_context_parallel_size=1,
+        enable_tbo_decode=False,
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        pipeline_parallel_size=1,
         speculative_config=(
             SimpleNamespace(use_dspark=lambda: True, num_speculative_tokens=width - 1)
             if width > 1
@@ -96,6 +103,7 @@ def test_dp_decode_warmup_independent_of_mixed(
         ),
     )
     runner.block_size, runner.label = 16, "test"
+    runner.model = torch.nn.Module()
     seen, events = [], []
     runner.tokenID_processor = SimpleNamespace(
         clean=lambda: events.append("clean"), is_pd_producer=producer
@@ -131,6 +139,202 @@ def test_dp_decode_warmup_independent_of_mixed(
             )
         else:
             assert batch.scheduled_spec_decode_tokens is None
+
+
+@pytest.mark.parametrize(
+    "bound, mtp_k, expected",
+    [
+        # Uncalibrated / unbounded: the maximum decode already runs sharded.
+        (None, 0, [(64, 1)]),
+        # Measured 0: the sharded head never runs; nothing more to warm.
+        (0, 0, [(64, 1)]),
+        # allgather-like bound 16: the maximum (64 tokens) runs replicated, so
+        # the largest sharded decode, 16 x 1, is warmed as well.
+        (16, 0, [(64, 1), (16, 1)]),
+        # MTP3 (width 4): 64 x 4 replicated, 4 x 4 = 16 tokens sharded.
+        (16, 3, [(64, 4), (4, 4)]),
+        # The maximum is within the bound: it is the sharded head's peak.
+        (256, 3, [(64, 4)]),
+    ],
+)
+def test_default_warmup_runs_the_sharded_head_at_its_bound(
+    runner_module, load, monkeypatch, bound, mtp_k, expected
+):
+    """Mixed off, KV is sized from `warmup_model`'s peak alone. When the
+    largest decode is above the DP-sharded head's token bound it takes the
+    replicated head, so warmup also runs the largest decode the sharded head
+    still takes: its exchange buffers then count before KV sizing."""
+    eh = load("atom.model_ops.embed_head")
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.dp_head_max_tokens = bound
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        max_model_len=128,
+        max_num_seqs=64,
+        max_num_batched_tokens=4096,
+        enable_dp_attention=True,
+        enable_mixed_prefill_decode=False,
+        enable_tbo_decode=False,
+        prefill_context_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+        pipeline_parallel_size=1,
+        speculative_config=(
+            SimpleNamespace(use_dspark=lambda: False, num_speculative_tokens=mtp_k)
+            if mtp_k
+            else None
+        ),
+    )
+    if mtp_k:
+        runner.drafter = SimpleNamespace(mtp_k=mtp_k, is_block_drafter=False)
+    runner.block_size, runner.label = 16, "test"
+    runner.model = torch.nn.Sequential(torch.nn.Linear(2, 2), head)
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
+    seen = []
+    runner.forward = seen.append
+    monkeypatch.setattr(
+        runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=8)
+    )
+    monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        runner_module.torch.cuda, "reset_peak_memory_stats", lambda: None
+    )
+    runner.warmup_model()
+    prefill, *decodes = seen
+    assert prefill.has_prefill
+    assert [
+        (b.total_seqs_num_decode, b.total_tokens_num // b.total_seqs_num_decode)
+        for b in decodes
+    ] == expected
+    for b in decodes:
+        assert not b.has_prefill and b.is_dummy_run
+    # The extra decode is the sharded head's: within its token bound.
+    for b in decodes[1:]:
+        assert b.total_tokens_num <= bound < decodes[0].total_tokens_num
+
+
+@pytest.mark.parametrize("tbo_decode", [False, True])
+@pytest.mark.parametrize("bound", [9, 16])
+def test_the_at_bound_probe_takes_the_sharded_head_as_prepare_model_settles_it(
+    runner_module, load, monkeypatch, tbo_decode, bound
+):
+    """The at-bound probe must run the sharded head after `prepare_model`
+    settles its shape (`ForwardMode.decide`, before graph capture: ladder
+    [0]). Decode TBO pads an odd off-ladder count up by one, so 9 requests
+    would run 10 tokens, above a bound of 9, on the replicated head; the probe
+    is the largest even count instead."""
+    eh = load("atom.model_ops.embed_head")
+    from atom.utils.region_graph import TokenGraph
+
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.dp_shards_vocab, head.dp_head_max_tokens = True, bound
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        max_model_len=128,
+        max_num_seqs=32,
+        max_num_batched_tokens=4096,
+        enable_dp_attention=True,
+        enable_mixed_prefill_decode=False,
+        enable_tbo_decode=tbo_decode,
+        prefill_context_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+        pipeline_parallel_size=1,
+        speculative_config=None,
+    )
+    runner.block_size, runner.label = 16, "test"
+    runner.model = torch.nn.Sequential(head)
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
+    seen = []
+    runner.forward = seen.append
+    monkeypatch.setattr(
+        runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=8)
+    )
+    monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        runner_module.torch.cuda, "reset_peak_memory_stats", lambda: None
+    )
+    runner.warmup_model()
+    _, max_decode, *probe = seen
+    expected = bound - bound % 2 if tbo_decode else bound
+    assert [b.total_seqs_num_decode for b in probe] == [expected]
+
+    monkeypatch.setattr(
+        TokenGraph, "captured_sizes", staticmethod(lambda phase=None: ())
+    )
+    monkeypatch.setattr(
+        eh,
+        "get_forward_context",
+        lambda: SimpleNamespace(dp_metadata=object()),
+    )
+
+    def sharded(batch):
+        mode = runner_module.ForwardMode.decide(
+            batch=batch,
+            dp_size=1,
+            dp_group=None,
+            enforce_eager=True,
+            step_needs_eager=False,
+            capture_sizes=np.asarray([0], dtype=np.int32),
+            is_block_drafter=False,
+            tbo_on=False,
+            local_tbo=(False, False, 0, 0),
+            max_seqlen_q=1,
+            running_tokens_per_dp_rank=np.zeros(1, dtype=np.int32),
+            tbo_decode=tbo_decode,
+        )
+        return head._can_use_dp_sharded_head(mode)
+
+    assert not sharded(max_decode)
+    assert sharded(probe[0])
+
+
+def test_a_stage_without_the_head_runs_the_last_stages_bound_probe(
+    runner_module, load, monkeypatch
+):
+    """Under PP only the last stage holds the head, but the stages pass
+    activations on, so every stage must run the same warmup forwards. A stage
+    without the head takes the last stage's bound from a MAX over the PP
+    group and runs the at-bound probe too."""
+    mixed_profile = load("atom.model_engine.mixed_profile")
+    reduced = []
+
+    def pp_max(t, op=None, group=None):
+        reduced.append((group, op))
+        t.copy_(torch.maximum(t, torch.tensor([16])))
+
+    monkeypatch.setattr(
+        mixed_profile, "_pp_group", lambda: SimpleNamespace(device_group="pp")
+    )
+    monkeypatch.setattr(mixed_profile.torch.distributed, "all_reduce", pp_max)
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        max_model_len=128,
+        max_num_seqs=64,
+        max_num_batched_tokens=4096,
+        enable_dp_attention=True,
+        enable_mixed_prefill_decode=False,
+        enable_tbo_decode=False,
+        prefill_context_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+        pipeline_parallel_size=2,
+        speculative_config=None,
+    )
+    runner.block_size, runner.label, runner.device = 16, "stage0", "cpu"
+    runner.model = torch.nn.Sequential(torch.nn.Linear(2, 2))  # no lm_head here
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
+    seen = []
+    runner.forward = seen.append
+    monkeypatch.setattr(
+        runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=8)
+    )
+    monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        runner_module.torch.cuda, "reset_peak_memory_stats", lambda: None
+    )
+    runner.warmup_model()
+    assert [b.total_tokens_num for b in seen[1:]] == [64, 16]
+    assert reduced == [("pp", torch.distributed.ReduceOp.MAX)]
 
 
 def test_every_stage_warms_up_on_the_rows_the_last_stage_does(
