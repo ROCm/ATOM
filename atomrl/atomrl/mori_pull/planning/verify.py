@@ -16,7 +16,8 @@ from mori.pull.torch.views import apply_view
 def verify_plan(plan, src: dict, ranks, single: dict | None, world: int) -> dict:
     """Execute every rollout rank's reads locally from the trainers' real tensors; each
     parameter must equal what vLLM's own loader put there (``single`` for one rank,
-    else ``ranks``' real dumps), permuted ones after their view."""
+    else ``ranks``' real dumps), permuted ones after their view and casts after
+    rounding out of their source dtype."""
     res = {
         "params": 0,
         "equal": 0,
@@ -27,26 +28,38 @@ def verify_plan(plan, src: dict, ranks, single: dict | None, world: int) -> dict
         "views_equal": 0,
     }
     dst_col = plan.col("dst_rank")
+    staged = {
+        n: getattr(torch, v["cast_from"])
+        for n, v in plan.meta["views"].items()
+        if "cast_from" in v
+    }
     for d in range(int(plan.meta["n_dst"])):
         ref = single if ranks is None else ranks.real_params(d % world)
         mine = [
             plan.dst_names[q]
             for q in sorted(set(plan.col("dst_param")[dst_col == d].tolist()))
         ]
-        got = {n: torch.zeros_like(ref[n]) for n in mine}
+        got = {
+            n: torch.zeros(
+                ref[n].shape, dtype=staged.get(n, ref[n].dtype), device=ref[n].device
+            )
+            for n in mine
+        }
         written = apply_plan(plan, d, src, got)
         for n in mine:
             res["params"] += 1
             view = plan.meta["views"].get(n)
+            pad = int((view or {}).get("padded", 0))
+            nbytes = (got[n].numel() - pad) * got[n].element_size()
             if view is not None:
                 res["views"] += 1
-                got[n] = apply_view(view, got[n].view(-1), torch.empty_like(got[n]))
+                got[n] = apply_view(view, got[n].view(-1), torch.empty_like(ref[n]))
             if torch.equal(got[n], ref[n]):
                 res["views_equal"] += view is not None
                 res["equal"] += 1
             else:
                 res["mismatch"].append((d, n))
-            if written.get(n, 0) != ref[n].numel() * ref[n].element_size():
+            if written.get(n, 0) != nbytes:
                 res["coverage_short"].append((d, n, written.get(n, 0)))
         derived = [
             (n, v)

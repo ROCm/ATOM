@@ -24,6 +24,9 @@ from atomrl.mori_pull.derive.source_map import SourceMap
 __all__ = ["correspond"]
 
 _ELEM = {"bfloat16": 2, "float16": 2, "float32": 4, "uint8": 1, "float8_e4m3fn": 1}
+# A rollout parameter of one of these dtypes may hold a trainer parameter of another:
+# its loader rounds with ``copy_``, and the reader does the same out of a staging slot.
+_CASTABLE = frozenset({"bfloat16", "float16", "float32"})
 
 
 def correspond(
@@ -38,7 +41,9 @@ def correspond(
 
     Only unit-step runs are joined (slice copies); 2-D runs are joined row by row and
     the resulting copies merged back into rectangles. Anything else, and any element
-    no source holds, is listed in ``report`` instead.
+    no source holds, is listed in ``report`` instead. A parameter whose sources all
+    share one floating dtype other than its own is a cast (``report["casts"]``, its
+    source dtype): its copies are in source elements, read into a staging slot.
     """
     if src.meta.get("checkpoint") != dst.meta.get("checkpoint"):
         raise ValueError("source maps were built from different checkpoints")
@@ -75,6 +80,7 @@ def correspond(
     out = {k: [] for k in ("dst", "dst_off", "src", "src_off", "n", "elem")}
     missing: dict[str, int] = {}
     unsupported_dst, dtype_mismatch, unsupported_dtype = [], [], []
+    casts: dict[str, str] = {}
     for di, name in enumerate(names):
         p = dst.params[name]
         if p.dtype not in _ELEM:
@@ -84,7 +90,8 @@ def correspond(
         if r is None:
             unsupported_dst.append(name)
             continue
-        esize = _ELEM[p.dtype]
+        first = len(out["dst"])
+        src_dtypes: set[str] = set()
         for off, ln, a, st in zip(
             r.param_offset.tolist(),
             r.length.tolist(),
@@ -101,17 +108,23 @@ def correspond(
                 lo, hi = max(a, ckpt0_l[i]), min(b, end_l[i])
                 if lo < hi:
                     si = sparam_l[i]
-                    if src.params[src_names[si]].dtype != p.dtype:
-                        dtype_mismatch.append(name)
+                    src_dtypes.add(src.params[src_names[si]].dtype)
                     out["dst"].append(di), out["dst_off"].append(off + lo - a)
                     out["src"].append(si), out["src_off"].append(
                         soff_l[i] + lo - ckpt0_l[i]
                     )
-                    out["n"].append(hi - lo), out["elem"].append(esize)
+                    out["n"].append(hi - lo), out["elem"].append(_ELEM[p.dtype])
                     covered += hi - lo
                 i += 1
             if covered != ln:
                 missing[name] = missing.get(name, 0) + ln - covered
+        if src_dtypes - {p.dtype}:
+            s = next(iter(src_dtypes)) if len(src_dtypes) == 1 else None
+            if s in _CASTABLE and p.dtype in _CASTABLE:
+                casts[name] = s
+                out["elem"][first:] = [_ELEM[s]] * (len(out["elem"]) - first)
+            else:
+                dtype_mismatch.append(name)
     t = {k: torch.tensor(v, dtype=torch.int64) for k, v in out.items()}
     copies = Copies(
         names,
@@ -134,6 +147,7 @@ def correspond(
         "unsupported_src": sorted(set(unsupported_src)),
         "unsupported_dst": sorted(set(unsupported_dst)),
         "dtype_mismatch": sorted(set(dtype_mismatch)),
+        "casts": casts,
         "unsupported_dtype": sorted(unsupported_dtype),
         "overlapping_src_runs": dup,
     }

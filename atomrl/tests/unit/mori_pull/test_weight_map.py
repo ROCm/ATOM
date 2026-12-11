@@ -204,6 +204,103 @@ def test_group_members_are_checked_in_full(deviate):
     assert classes[names[1]] == ("changed" if deviate else "view")
 
 
+def _pad_halves(t: torch.Tensor, pad: int) -> torch.Tensor:
+    """vLLM's AITER MoE ``w13`` without EP: each half of ``[gate; up]`` padded with
+    ``pad`` zero rows the loader never writes."""
+    h = t.shape[0] // 2
+    out = torch.zeros(2 * (h + pad), t.shape[1], dtype=t.dtype)
+    out[:h] = t[:h]
+    out[h + pad : 2 * h + pad] = t[h:]
+    return out
+
+
+def _shuffle(t: torch.Tensor) -> torch.Tensor:
+    """4x4 tiles, tile-major: tiles straddle the padding."""
+    r, c = t.shape
+    return t.view(r // 4, 4, c // 4, 4).permute(0, 2, 1, 3).contiguous().view(r, c)
+
+
+@pytest.mark.parametrize("deviate", [False, True])
+def test_padded_layers_are_views_of_their_written_elements(deviate):
+    """The final stage is the padded loader stage shuffled, with the padding zeroed.
+    The written elements fix the view, which must map padding onto padding."""
+    index = _index(5000)
+    names = [f"model.layers.{i}.mlp.gate_up_proj.weight" for i in range(2)]
+
+    def load(hf):
+        out = _rollout(hf)
+        for n in names:
+            out[n] = _pad_halves(out[n], 2)
+        return out
+
+    def post(loader):
+        final = dict(loader)
+        for n in names:
+            final[n] = _shuffle(loader[n])
+        if deviate:  # swap two written elements of layer 1: still all valid ids
+            f = final[names[1]].view(-1)
+            f[0], f[1] = f[1].clone(), f[0].clone()
+        return final
+
+    def run(k):
+        loader = load(index.id_state(k))
+        return {"loader": loader, "final": post(loader)}
+
+    maps, classes = capture(index, run, compare=("loader", "final"), log=lambda s: None)
+    views = maps["loader"].meta["views"]
+    assert classes[names[0]] == "view"
+    assert views[names[0]]["padded"] == 2 * 2 * D.hidden
+    assert classes[names[1]] == ("changed" if deviate else "view")
+
+    torch.manual_seed(0)
+    hf = {t.name: torch.randn(t.shape).to(torch.bfloat16) for t in index.tensors}
+    real = load(hf)
+    want = post(real)
+    for n, view in views.items():
+        got = apply_view(view, real[n].reshape(-1))
+        assert torch.equal(got.view(want[n].shape), want[n]), n
+
+
+def test_views_with_holes_are_bijections():
+    """Holes (-1) take whatever the view fitted on the other elements gives them, which
+    must make it a bijection."""
+    from atomrl.mori_pull.derive.source_map import factor_view
+
+    assert factor_view(torch.tensor([0, 1, -1, 3, 4, -1])) == {
+        "sizes": [6],
+        "strides": [1],
+        "offset": 0,
+        "padded": 2,
+    }
+    assert factor_view(torch.tensor([0, 1, 4, -1, 2, 3, 6, -1])) == {
+        "sizes": [2, 2, 2],
+        "strides": [2, 4, 1],
+        "offset": 0,
+        "padded": 2,
+    }
+    # 0 1 _ _ 2 3: no strided view puts 2 and 3 there
+    assert factor_view(torch.tensor([0, 1, -1, -1, 2, 3])) is None
+
+
+def test_padded_view_whose_row_boundaries_fall_in_holes():
+    """AITER's ``shuffle_weight`` of a ``w2`` [E, H, I] whose last 32-column block is
+    padding: every row of the K blocks ends in holes, so no step break shows where."""
+    from atomrl.mori_pull.derive.source_map import factor_view
+
+    e, h, i = 2, 32, 128
+    ids = torch.arange(e * h * i).view(e, h, i)
+    ids[:, :, 96:] = -1
+    perm = ids.view(e, h // 16, 16, i // 32, 4, 8).permute(0, 1, 3, 4, 2, 5)
+    perm = perm.reshape(-1)
+    view = factor_view(perm)
+    assert view is not None and view["padded"] == e * h * 32
+    full = torch.arange(perm.numel()).as_strided(
+        view["sizes"], view["strides"], view["offset"]
+    )
+    held = perm >= 0
+    assert torch.equal(full.reshape(-1)[held], perm[held])
+
+
 def _mla_split(w: torch.Tensor, heads: int = 2, nope: int = 2, v: int = 2):
     """vLLM MLA's post-processing: ``W_UK_T [N,P,L]``, ``W_UV [N,L,V]`` as views of
     ``kv_b_proj [N*(P+V), L]`` (here a down_proj stands in for it)."""

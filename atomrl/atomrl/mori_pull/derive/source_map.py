@@ -29,6 +29,7 @@ import bisect
 import hashlib
 import itertools
 import json
+import math
 import os
 import struct
 from collections.abc import Callable, Iterator, Mapping
@@ -588,7 +589,15 @@ def factor_view(perm: torch.Tensor) -> dict | None:
     Greedy, innermost first: the longest prefix stepping by a constant is one dimension;
     every row of that length must step the same way, and the rows' starts are the next
     level up. AITER's 30B-A3B ``w13`` comes out as sizes ``[12288, 256, 16, 8]``.
+
+    ``-1`` entries are holes: final elements the loader never wrote (vLLM pads AITER
+    MoE weights to an aligned intermediate size and zeroes the padding). The view is
+    then fitted on the other entries and must still be a bijection, so it maps the
+    holes exactly onto the elements the loader left unwritten; ``"padded"`` counts
+    them.
     """
+    if bool((perm < 0).any()):
+        return _factor_padded_view(perm)
     sizes: list[int] = []
     strides: list[int] = []
     cur = perm
@@ -612,6 +621,64 @@ def factor_view(perm: torch.Tensor) -> dict | None:
         "strides": strides,
         "offset": int(cur[0]) if cur.numel() else 0,
     }
+
+
+def _row_starts(cur: torch.Tensor, r: int, d: int) -> torch.Tensor | None:
+    """Each length-``r`` row's start if its known elements step by ``d`` from it (``-1``
+    for a row of holes), else None."""
+    rows = cur.view(-1, r)
+    held = rows >= 0
+    has = held.any(1)
+    j = held.to(torch.uint8).argmax(1)
+    start = rows[torch.arange(rows.shape[0]), j] - j * d
+    want = start[:, None] + torch.arange(r) * d
+    if bool((has & (start < 0)).any()) or not torch.equal(rows[held], want[held]):
+        return None
+    return torch.where(has, start, -1)
+
+
+def _factor_padded_view(perm: torch.Tensor) -> dict | None:
+    """``factor_view`` of a ``perm`` with ``-1`` holes. A row boundary inside holes shows
+    no break in the step, so each level's row length is the longest that divides every
+    known break and leaves every row stepping evenly."""
+    n = perm.numel()
+    sizes: list[int] = []
+    strides: list[int] = []
+    cur = perm
+    while cur.numel() > 1:
+        both = (cur[1:] >= 0) & (cur[:-1] >= 0)
+        steps = cur[1:] - cur[:-1]
+        known = torch.nonzero(both).squeeze(1)
+        if not known.numel():
+            return None
+        d = int(steps[known[0]])
+        if d < 0:
+            return None
+        g = cur.numel()
+        for i in torch.nonzero(both & (steps != d)).squeeze(1).tolist():
+            g = math.gcd(g, i + 1)
+        small = [r for r in range(1, math.isqrt(g) + 1) if g % r == 0]
+        for r in sorted({*small, *(g // r for r in small)}, reverse=True):
+            start = _row_starts(cur, r, d) if r > 1 else None
+            if start is not None:
+                break
+        else:
+            return None
+        sizes.insert(0, r)
+        strides.insert(0, d)
+        cur = start
+    if not cur.numel() or int(cur[0]) < 0:
+        return None
+    view = {"sizes": sizes, "strides": strides, "offset": int(cur[0])}
+    if view["offset"] + sum((s - 1) * t for s, t in zip(sizes, strides)) >= n:
+        return None
+    full = torch.arange(n).as_strided(sizes, strides, view["offset"]).reshape(-1)
+    held = perm >= 0
+    if not torch.equal(full[held], perm[held]) or bool(
+        (torch.bincount(full, minlength=n) != 1).any()
+    ):
+        return None
+    return {**view, "padded": int((~held).sum())}
 
 
 class _ParamDecoder:
@@ -947,20 +1014,40 @@ class _Views:
 
     @staticmethod
     def _derive(dec: _ParamDecoder, final: dict, passes) -> torch.Tensor | None:
+        """``perm`` with ``final[i] == loader[perm[i]]`` over the written elements and
+        ``-1`` where neither stage wrote (padding), or None."""
         loader, lw = dec.assemble(passes)
         moved, fw = dec.assemble(passes, final)
-        if lw is not None or fw is not None:
+        if lw is None and fw is None:
+            return permutation_of(loader, moved)
+        lpos = torch.nonzero(lw if lw is not None else loader >= 0).squeeze(1)
+        fpos = torch.nonzero(fw if fw is not None else moved >= 0).squeeze(1)
+        sub = permutation_of(loader[lpos], moved[fpos])
+        if sub is None:
             return None
-        return permutation_of(loader, moved)
+        perm = torch.full_like(loader, -1)
+        perm[fpos] = lpos[sub]
+        return perm
 
     @staticmethod
     def _check(dec: _ParamDecoder, final: dict, view: dict, passes) -> bool:
         """Whether every byte of ``dec``'s final stage is its loader stage moved by
-        ``view``, on every pass. A pass missing from ``final`` was unchanged."""
+        ``view``, on every pass. A pass missing from ``final`` was unchanged. With a
+        padded view only the written elements are compared, and the written masks
+        (the ones pass) must move by ``view`` too."""
+        keep = None
+        if view.get("padded"):
+            ones = dec.obs[None].bytes()
+            keep = (final[None].bytes() if None in final else ones) == 1
+            if not torch.equal(apply_view(view, ones == 1), keep):
+                return False
         for k in passes:
             loader = dec.obs[k].bytes()
             want = final[k].bytes() if k in final else loader
-            if not torch.equal(apply_view(view, loader), want):
+            got = apply_view(view, loader)
+            if keep is not None:
+                got, want = got[keep], want[keep]
+            if not torch.equal(got, want):
                 return False
         return True
 

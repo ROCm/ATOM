@@ -120,6 +120,12 @@ class CpuVllm:
             model = initialize_model(
                 vllm_config=self.cfg, model_config=self.cfg.model_config
             )
+        if keep_loader_stage:
+            # Id passes: elements the loader leaves unwritten (vLLM's AITER MoE
+            # padding) must read as 0, not as whatever torch.empty's memory held.
+            with torch.no_grad():
+                for p in model.parameters():
+                    p.zero_()
         model.load_weights(weights(model) if callable(weights) else weights)
         loader = (
             {n: p.detach().clone() for n, p in model.named_parameters()}

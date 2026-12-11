@@ -12,7 +12,7 @@ from atomrl.mori_pull.derive.source_map import (
     CheckpointTensor,
     capture,
 )
-from atomrl.mori_pull.planning.builder import _require_full_coverage
+from atomrl.mori_pull.planning.builder import _add_casts, _require_full_coverage
 from atomrl.mori_pull.planning.verify import verify_plan
 from mori.pull.plan.plan import plan_rounds
 
@@ -101,3 +101,54 @@ def test_lossy_loader_that_still_reads_as_ids_is_refused():
     assert clamped.params["w"].valid
     with pytest.raises(RuntimeError, match="not unit-step runs"):
         _require_full_coverage(correspond(trainer, clamped).report, [0])
+
+
+def _fp32_columns(hf):
+    return {n: t.float() for n, t in _columns(hf).items()}
+
+
+def test_float32_trainer_into_bfloat16_rollout_is_a_cast():
+    rollout = _map(_whole)
+    copies = correspond(_map(_fp32_columns), rollout)
+    report = copies.report
+    assert report["casts"] == {"w": "float32"} and not report["dtype_mismatch"]
+    assert set(copies.elem.tolist()) == {4}
+    _require_full_coverage(report, [0])
+
+    plan = plan_rounds(copies, 2, 1, 1024, 1024, holders={"w@0": [0], "w@1": [1]})
+    plan.meta["views"], plan.meta["not_synced"] = {}, []
+    _add_casts(plan.meta["views"], report["casts"], rollout.params)
+    assert plan.meta["views"]["w"] == {
+        "sizes": [24],
+        "strides": [1],
+        "offset": 0,
+        "cast_from": "float32",
+        "cast_to": "bfloat16",
+    }
+    torch.manual_seed(0)
+    real = torch.randn(4, 6)
+    src = {0: {"w@0": real[:, :3].contiguous()}, 1: {"w@1": real[:, 3:].contiguous()}}
+    # vLLM's loader rounds the float32 tensor into its bfloat16 parameter with copy_.
+    ref = {"w": torch.empty(4, 6, dtype=torch.bfloat16).copy_(real)}
+    res = verify_plan(plan, src, None, ref, world=1)
+    assert res["equal"] == 1 and not res["mismatch"] and not res["coverage_short"]
+
+
+def test_cast_keeps_the_rollout_params_own_view():
+    views = {"w": {"sizes": [6, 4], "strides": [1, 6], "offset": 0}}
+    _add_casts(views, {"w": "float32"}, _map(_whole).params)
+    assert views["w"] == {
+        "sizes": [6, 4],
+        "strides": [1, 6],
+        "offset": 0,
+        "cast_from": "float32",
+        "cast_to": "bfloat16",
+    }
+
+
+def test_sources_of_two_dtypes_are_refused():
+    mixed = _map(lambda hf: {**_columns(hf), "w@0": _fp32_columns(hf)["w@0"]})
+    report = correspond(mixed, _map(_whole)).report
+    assert report["dtype_mismatch"] == ["w"] and not report["casts"]
+    with pytest.raises(RuntimeError, match="dtype differs from its trainer source"):
+        _require_full_coverage(report, [0])

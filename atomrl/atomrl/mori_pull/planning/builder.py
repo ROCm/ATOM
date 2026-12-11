@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 from collections.abc import Sequence
@@ -82,6 +83,16 @@ def _view_summary(m) -> list[dict]:
         {"name": n, **{k: v for k, v in view.items() if k != "perm"}}
         for n, view in list(views.items())[:8]
     ]
+
+
+def _add_casts(views: dict, casts: dict[str, str], params) -> None:
+    """Make each cast (rollout param -> its sources' dtype) a view the reader stages:
+    read in the source dtype into a slot and placed with ``copy_``, through the
+    param's own view or, unpermuted, the identity."""
+    for n, s in casts.items():
+        p = params[n]
+        identity = {"sizes": [math.prod(p.shape)], "strides": [1], "offset": 0}
+        views[n] = {**views.get(n, identity), "cast_from": s, "cast_to": p.dtype}
 
 
 def _require_full_coverage(report: dict, ranks: list[int]) -> None:
@@ -221,6 +232,8 @@ def build_plan(
             synced = sorted(g["ckpt"].params)
             classes, views = {n: "identity" for n in synced}, {}
             copies = correspond(tmap, g["ckpt"], synced)
+            if copies.report["casts"]:
+                copies.report["dtype_mismatch"] += sorted(copies.report["casts"])
             short = copies.report["missing_elements"]
             if short:
                 raise RuntimeError(
@@ -265,6 +278,13 @@ def build_plan(
             **{n: views[n] for n in synced if classes[n] == "view"},
             **derived,
         }
+        _add_casts(plan.meta["views"], copies.report["casts"], g["map"].params)
+        if copies.report["casts"]:
+            casts = sorted(copies.report["casts"].items())
+            _log(
+                f"plan group ranks {g['ranks']}: {len(casts)} casts, e.g. {casts[:2]}",
+                t0,
+            )
         plan.meta["not_synced"] = sorted(set(classes) - set(synced) - set(derived))
         plans.append((plan, copies))
         _log(f"plan group ranks {g['ranks']}: {copies.report['copies']} copies", t0)
