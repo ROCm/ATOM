@@ -162,9 +162,12 @@ both post.
   being carried). From round 4
   with an Important finding still open, the card asks the author to reconsider the
   approach.
-- Every round: a finding is in a file of the PR (round 1) or of the delta or of an open
-  finding of the last round (later: one restating it, or superseding it, is where it
-  is), or is refused -- unless it is Important old code of a file of the PR, outside the delta,
+- Every round: a finding is in a file of the PR (round 1) or of the delta (later), or is
+  refused -- unless it restates, or supersedes, an open finding of the last round at
+  its file (or, a K2, K3 or K8 site, at the file its `"via"` names): union lets it through, and the gate keeps it only where the readers join it
+  to that one (still open or closed: a right restatement of one they close stands as
+  its own), else it is off the card as outside the delta, whatever its severity --
+  or unless it is Important old code of a file of the PR, outside the delta,
   marked `"missed": true` (round 2 on), or a K2, K3 or K8 site whose `"via"` names the
   file of the PR or delta that makes it wrong. The PR text is always in scope. A site
   outside them under any other rule is anchored at the changed line it follows from --
@@ -658,19 +661,17 @@ reader-<k>` renders it, the reader named by its seat. Each writes `ballot.jsonl`
 seat, one `{"id", "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it
 ranks the severity otherwise (`"sev_why"` with it, to rank it higher), `"duplicate_of":
 "<id>"` when the finding repeats another one (never itself) or an open finding in
-`prior.jsonl`, and `"note"` when the finding stands but gets something wrong -- its
-Action (a fix that breaks a sibling path or asks too much), or a detail of its account
-(a count, a claim that holds only in part), or which part of it restates another
-finding it is no duplicate of; a `why` is not on the card for a finding
-kept (the card shows a note, by seat, with the finding it was written on and beside
-that finding's Action: under its own line, which shows the Action; or, when it folds
-into another, under its id on that one's line, after its Action; or under a still-open
-line, after the Action the last round's block carried -- never as said of another
-finding). A ballot votes on every finding, each row holding those keys and no other,
-and none its vote leaves unread: a KILLED row is `id`, `vote` and `why` alone, and a
-row on an open finding of the last round adds a `note` at most (its severity is the one
-it was carried with, or a higher one of a new finding restating it, and it folds only
-under a verified finding restating an inferred one); a `sev_why` goes only beside a `sev` above the finding's own, and a verified
+`prior.jsonl`. No reader's words are on the card: one seat's words are no panel's, so
+a `why` is its vote's record (`panel_tally.json`), and the card shows a kept finding
+in its finder's words alone. A reader keeps a finding only where every fact its
+problem and its Action state holds where the reader opened it: one that gets
+something wrong -- its Action (a fix that breaks a sibling path or asks too much), or
+a detail of its account (a count, a claim that holds only in part) -- is KILLED, its
+`why` naming what and where. A ballot votes on every finding, each row holding those
+keys and no other, and none its vote leaves unread: a KILLED row, and a SURVIVED row
+on an open finding of the last round, is `id`, `vote` and `why` alone (its severity is
+the one it was carried with, or a higher one of a new finding restating it, and it
+folds only under a verified finding restating an inferred one); a `sev_why` goes only beside a `sev` above the finding's own, and a verified
 finding never folds into an inferred one (marked so, the inferred one folds into it,
 an open one of the last round included, which it then supersedes); a reader checks
 it before it
@@ -683,7 +684,9 @@ each finding: posted, or killed. What is said of a posted finding -- its severit
 finding it folds into -- a majority of the seats that kept it decides (a seat that
 killed it says nothing of it): a fold is a decision too, so short of such a majority
 marking it a duplicate, a finding is posted as its own, never folded on one reader's
-word. Marks either way round between the same two findings are one vote that they
+word -- save one outside the delta that an open finding of the last round alone put in
+scope (Step 1a): short of such a majority joining it to that one, still open or closed,
+it is off the card, outside the delta. Marks either way round between the same two findings are one vote that they
 are one defect (which of two alike findings is the duplicate is arbitrary), and the
 findings so joined, however the marks chain, are one group posted once: hosted by
 a verified one (never folded into an inferred one), else an open finding of the
@@ -768,26 +771,19 @@ Review: [✅ LGTM — 0 Important, 0 Nit[, nothing to fix | <pre>] | ⚠️ NEED
 Coverage: [rules.json's coverage verdict][ and, in round 1 of a diff beyond one pass, the advice to split]
 Scope: [the scope gate's, with the round and the range it read]
 Validation: [CI read at this head — [`<job name>`](<job link>): <conclusion>[ (<finder>)], ...][; <author's>[ (<finder>)]][; N/A — `<none.why>`[ (<finder>)] | NOT RUN — `<none.why>`[ (<finder>)]], each fact once, the jobs first and the rest in the order the finders state them, `(<finder>)` after one not every finder states
-Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <c> Nit(s) over the cap of 3 not shown (`<id>`, ...[; <j> folded into them]; carried to the next round)][; <l> open from the last round: ... still open, ... closed[, ... restated by a finding of this round]]
+Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <x> outside the delta, restating no open finding][, <c> Nit(s) over the cap of 3 not shown (`<id>`, ...[; <j> folded into them]; carried to the next round)][; <l> open from the last round: ... still open, ... closed[, ... restated by a finding of this round]]
 [Round <N>: an Important finding is still open after <N-1> rounds -- reconsider the approach rather than patch it again.]
-[Filed under `<id>`, which is not on this card (killed | old code below Important | over the cap of 3 Nits): <rules> -- re-check that rule's concern on its own.]
+[Filed under `<id>`, which is not on this card (killed | old code below Important | outside the delta, restating no open finding | over the cap of 3 Nits): <rules> -- re-check that rule's concern on its own.]
 
 🔴 `file:line`[ (base tip)][ (inferred: to check)] `[problem]` `[action]`[ (old code, missed in an earlier round)][ (also raised by [`<login>`](<comment link>), ... -- every comment it and its folds restate)] [`r<round>.<k>.<n>`]
-  [↳ <seat> notes: `<its note>`]
-  [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's]
-    [↳ its action: `<that finding's action>`
-    ↳ <seat> notes: `<that finding's note>`]]
+  [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's]]
 
 **Still open from an earlier round:**
-⚠️ `file:line`[ (base tip)][ (inferred: to check)] `[problem, as that round carried it]`[ (also raised by [`<login>`](<comment link>), ... -- as carried, and a repeat's)] [`<its id>`]
-  [↳ its action: `<its action, as that round carried it>`
-  ↳ <seat> notes: `<its note>`]
-  [↳ also `<id of a new finding restating it>`[ at `<its file:line>`]
-    [↳ its action: `<that finding's action>`
-    ↳ <seat> notes: `<that finding's note>`]]
+⚠️ `file:line`[ (base tip)][ (inferred: to check)][ (not shown last round: over the cap of Nits)] `[problem, as that round carried it]`[ (also raised by [`<login>`](<comment link>), ... -- as carried, and a repeat's)] [`<its id>`]
+  [↳ also `<id of a new finding restating it>`[ at `<its file:line>`]]
 
 **Closed this round:**
-🔴 `file:line`[ (base tip)][ (inferred: to check)] `[problem, as that round carried it]`[ (also raised by ..., as carried)] [`<its id>`] — `[the closing reader's why]`
+🔴 `file:line`[ (base tip)][ (inferred: to check)] `[problem, as that round carried it]`[ (also raised by ..., as carried)] [`<its id>`]
 
 <!-- review-pr:{the hidden block: the round, the head, the findings still open} -->
 ```
@@ -799,7 +795,7 @@ pre-existing findings are posted (and then no "nothing to fix"). A finding's id 
 `r<round>.<k>.<n>`: `<k>` the finder's place among the finders union
 took, in the order `union` was given them (`finder-a` 1, `finder-b` 2 as Step 7.7 runs it), `<n>` the finding's line in that
 finder's `findings.jsonl`. A Nit the cap cuts is off the card whole, with what folded
-into it and any reader's word on it, but not lost: the block carries it, marked not
+into it, but not lost: the block carries it, marked not
 shown, and the next round's readers re-check it like any open finding; still open,
 it is listed with the others (no cap on those), saying the last card did not show
 it. The Panel line names its id.

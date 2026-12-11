@@ -39,7 +39,10 @@ this PR, rules.json), `file` a path of that tree, or the PR text. A finding is i
 when its file is one of the PR's (round 1: scope.json `files`, git's list) or of the
 delta (later rounds), or, for a K2,
 K3 or K8 site, its `via` names one; a later round also takes old code of the PR's files
-marked `missed` (outside the delta, never outside the PR).
+marked `missed` (outside the delta, never outside the PR), and lets through one at the
+file of an open finding of the last round, which the gate keeps only where the readers
+join it to that one, still open or closed (lent_by, decide: a restatement, or a
+verified one superseding it).
 A finding needs its class ruled FIRE, a ledger FIRE an accepted finding of that
 class, and a ledger FILED the line of an accepted finding in its `finding`; a ledger
 UNCHECKED is a check the finder did not finish. Union never reads a field of a line it rejected, and stops on any rejection --
@@ -90,7 +93,7 @@ object with a text id is refused, never skipped. Each kept finding gets the id
 union too, as it was carried (`"prior": true`). Nothing of a finder's reasoning
 (`refutation`, steps.json) is in the union. `seat` makes a verifier's own directory
 with only what a verifier reads. Each verifier writes `ballot.jsonl`, one {"id", "vote":
-SURVIVED|KILLED, "why", "sev"?, "sev_why"?, "duplicate_of"?, "note"?} a finding;
+SURVIVED|KILLED, "why", "sev"?, "sev_why"?, "duplicate_of"?} a finding;
 a ballot with any line that is no vote, that stops short of a finding, or that cannot
 be read, is no ballot at all, and the gate takes no card without it.
 
@@ -104,14 +107,15 @@ of its SURVIVED votes marks `duplicate_of` another folds into it only when that 
 posted; the group takes the highest of its survivors' severities. An
 open finding
 of the last round is decided by the same vote: still open on a majority SURVIVED, at
-the severity it was carried with; closed on a majority KILLED, the card naming it with
-the first closing vote's `why`; short of a majority, undecided, as a new one. A new
+the severity it was carried with; closed on a majority KILLED, the card naming it;
+short of a majority, undecided, as a new one. No reader's words are on the card (a
+vote's `why` is its record in panel_tally.json): one seat's words are no panel's. A new
 finding that would be posted but restates one still open is a repeat: that one is
 carried, not posted again, at the highest of its own severity and the repeats'. Ids
 are unique: `union` and `gate` refuse a union in which two findings share one. A
 finding is shown where decide places it (shown_as): itself, or under the finding it
 folded into, whose line says what the group says beside it (annotate: the comments any
-of them restates, each reader's word on its Action); each list on the card is most
+of them restates, each fold's place); each list on the card is most
 severe first, and the Nit cap cuts a Nit whole, with what folded into it. The card
 lists the open ones apart from the new findings, counted in the Review line by their
 severity, and the hidden block holds them for the next round. The verdict is one the
@@ -134,12 +138,6 @@ import stat
 import subprocess
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _rules_data  # the rules, one record per id: a carried finding's class is one
-
-# Every rule id there is: a carried finding's class (carried_problem), which need not be
-# derived for this round's diff.
-RULE_IDS = frozenset(r["id"] for r in _rules_data.RULES)
 SEVERITY = {"red": "🔴", "warn": "⚠️", "nit": "📝", "pre-existing": "📝 Pre-existing:"}
 # Least to most severe.
 RANK = ("pre-existing", "nit", "warn", "red")
@@ -252,6 +250,9 @@ PRIOR_OUTCOME = {"posted": "open", "killed": "closed", "undecided": "undecided"}
 # The outcome an open finding of the last round stays open under: carried, folded
 # into, and repeated, alike. An undecided one stops the gate (NO MAJORITY).
 STANDING = ("open",)
+# Why a later round's finding only the last round's open findings put in scope
+# (lent_by) is off the card when it restates none of them (decide).
+OUTSIDE_DELTA = "outside the delta, restating no open finding"
 BALLOT = "ballot.jsonl"
 # The hidden block the next round reads with json.loads (_scope.py): an HTML comment
 # GitHub does not render, the last thing in the posted review.
@@ -442,8 +443,8 @@ def short(value, limit):
 
 def carried_fields(finding, shown=None):
     """The fields of a finding the hidden block carries, its problem and Action cut to
-    CARRY_PROBLEM characters (the Action is what a reader's note on it, later, is read
-    beside: notes_lines); `raised` (annotate) only where it names a comment (it rides
+    CARRY_PROBLEM characters (the next round's readers vote on both); `raised`
+    (annotate) only where it names a comment (it rides
     in every later review's body); `shown`, whether this card shows it, where given."""
     keep = {k: finding.get(k) for k in CARRIED if k != "raised" or finding.get(k)}
     if shown is not None:
@@ -459,7 +460,8 @@ def carried_problem(row):
     or '': exactly CARRIED's keys (`raised` only where it names a comment, `shown`
     where the gate that carried it wrote one), each value
     one a finding holds -- text, an enum, a line or none -- and an inferred one never
-    Important. The one check of a carried finding: a block that holds one that fails
+    Important. Its class is text, read by no step: the rule it named may since have
+    been removed (a rule id is never reused, _rules_data). The one check of a carried finding: a block that holds one that fails
     is no block (_scope.block), and prior.jsonl holding one is refused (Round)."""
     if not isinstance(row, dict):
         return "not an object"
@@ -473,8 +475,6 @@ def carried_problem(row):
     for k, allowed in (("side", SIDES), ("sev", SEVERITY), ("basis", BASES)):
         if row[k] not in allowed:
             return f"{k} {row[k]!r} is not one of {', '.join(allowed)}"
-    if row["class"] not in RULE_IDS:
-        return f"class {row['class']!r} is no rule"
     line = row["line"]
     if line is not None and (type(line) is not int or line < 1):
         return f"line {line!r} is neither a line number nor null"
@@ -734,28 +734,48 @@ class Round:
         return self.seen[key]
 
 
+def at_files(finding, files):
+    """Whether a finding is at one of `files`: its own file, the PR text, or, for a K2,
+    K3 or K8 site, the file its `via` names."""
+    where = finding["file"]
+    if where in files or where in PR_TEXT:
+        return True
+    return finding["class"] in OUTSIDE and finding.get("via") in files
+
+
+def lent_by(finding, rnd):
+    """The ids of the last round's open findings that alone put a new finding of a
+    later round in scope: none where the delta holds it (or, `missed`, the PR's files),
+    else each open one it is at the file of (at_files). Such a finding is let through
+    union, and stands only where the readers join it to one of those (decide): one
+    restating it, or a verified one superseding it, is where it is; anything else
+    there is outside the delta."""
+    if finding.get("prior") or finding.get("missed") is True or rnd.delta is None:
+        return frozenset()
+    if at_files(finding, rnd.delta):
+        return frozenset()
+    return frozenset(
+        p["id"] for p in rnd.prior.values() if at_files(finding, [p["file"]])
+    )
+
+
 def out_of_scope(finding, rnd):
     """Why a finding is outside this round's files, or []: the PR's files in round 1,
-    the delta's later, with the files the last round's open findings are in -- a
-    finding restating one (a verified one superseding it) is where it is (None when
-    unknown: no check)."""
+    the delta's later (None when unknown: no check); one the last round's open findings
+    alone put in scope (lent_by) is decided by the vote."""
     # `missed` is old code an earlier round missed: it lifts the delta, never the PR's
     # files, which every earlier round's scope was drawn from.
     missed = finding.get("missed") is True
     delta = rnd.delta if not missed else None
-    if delta is not None:
-        delta = [*delta, *(f["file"] for f in rnd.prior.values())]
     scope = delta if delta is not None else rnd.files
-    where = finding["file"]
-    if scope is None or where in scope or where in PR_TEXT:
+    if scope is None or at_files(finding, scope) or lent_by(finding, rnd):
         return []
+    where = finding["file"]
     span = "this round's delta" if delta is not None else "the PR's files"
     if finding["class"] not in OUTSIDE:
         old = "; old code is `missed`" if delta is not None else ""
         return [f"{where} is outside {span}{old}"]
-    if finding.get("via") not in scope:
-        return [f"{where} is outside {span}; `via` names none of them"]
-    return []
+    return [f"{where} is outside {span}; `via` names none of them"]
 
 
 def place_problem(where, side, line, rnd):
@@ -1235,7 +1255,7 @@ def finding_line(finding):
     if finding.get("missed"):
         out += " (old code, missed in an earlier round)"
     out += raised(finding) + f" [{code(finding['id'])}]"
-    return out + notes_lines(finding) + folded_lines(finding)
+    return out + folded_lines(finding)
 
 
 def shown_anchor(finding):
@@ -1274,27 +1294,21 @@ def anchor_of(finding):
 def folded_lines(finding):
     """Under a finding, each finding folded into it (a duplicate of it, or a repeat of
     an open one) by its id: the readers judged it the same defect, so all it can add is
-    another place, named when it differs from this finding's, and what a reader said
-    of its own Action, under its id, with that Action (notes_lines): a note is about the
-    Action of the finding it was written on, never the one it folds into."""
+    another place, named when it differs from this finding's."""
     here = anchor_of(finding)
     return "".join(
         f"\n  ↳ also {code(f['id'])}"
         + (f" at {code(anchor_of(f))}" if anchor_of(f) != here else "")
-        + notes_lines(f, indent="    ", action_shown=False)
         for f in finding.get("folded", ())
     )
 
 
-def annotate(finding, folds, comments, notes):
+def annotate(finding, folds, comments):
     """`finding` as the card shows it and the hidden block carries it: with the
-    findings folded into it (`folds`: id and place each), `raised` -- every comment
+    findings folded into it (`folds`: id and place each) and `raised` -- every comment
     already on the PR it or a fold restates, by `raised_by` id, its author and link as
     the run holds them (`comments`), with each open finding's own, its or a fold's, as
-    its block carried them -- and `notes`, each reader's word on what the finding it was written on gets
-    wrong, its account or its Action (`notes`: {id: [(seat, note)]}), this finding's
-    and each fold's apart.
-    The one place a finding's company on the card is decided: finding_line, still_line
+    its block carried them. The one place a finding's company on the card is decided: finding_line, still_line
     and carried_fields read only this. An open finding's fields are as its block holds
     them, each read as its type allows (a `raised` that is no list carries nothing)."""
     refs = []
@@ -1306,17 +1320,9 @@ def annotate(finding, folds, comments, notes):
                 refs.append(ref)
     out = {k: v for k, v in finding.items() if k != "raised_by"}
     out["folded"] = [
-        {
-            "id": f.get("id"),
-            "file": f.get("file"),
-            "line": f.get("line"),
-            "action": f.get("action"),
-            "notes": notes.get(f.get("id"), []),
-        }
-        for f in folds
+        {"id": f.get("id"), "file": f.get("file"), "line": f.get("line")} for f in folds
     ]
     out["raised"] = refs
-    out["notes"] = notes.get(finding.get("id"), [])
     return out
 
 
@@ -1378,8 +1384,8 @@ def validation_of(cards, panel, rnd):
 
 def verdict_of(rnd, finders, findings, priors, notes, carry):
     """The verdict as data: everything the card and the posted review show. `finders`
-    is (every finder's card, panel.json); `priors` (still open, [(closed, why)]) of the
-    last round's open findings."""
+    is (every finder's card, panel.json); `priors` (still open, closed) of the last
+    round's open findings."""
     cards, panel = finders
     still, closed = priors
     verdict, review = review_line(findings, still, rnd.asks_split)
@@ -1396,7 +1402,7 @@ def verdict_of(rnd, finders, findings, priors, notes, carry):
         "notes": list(notes),
         "findings": [dict(f, text=finding_line(f)) for f in findings],
         "still_open": [still_line(f) for f in still],
-        "closed": [f"{still_line(f)} — {code(why)}" for f, why in closed],
+        "closed": [still_line(f) for f in closed],
         "carry": carry,
     }
 
@@ -1431,24 +1437,7 @@ def still_line(prior):
     sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
     problem = code(short(str(prior.get("problem")), CARRY_PROBLEM))
     out = f"{sev} {anchor} {problem}{raised(prior)} [{code(str(prior['id']))}]"
-    return out + notes_lines(prior, action_shown=False) + folded_lines(prior)
-
-
-def notes_lines(finding, indent="  ", action_shown=True):
-    """Each reader's word on what `finding` gets wrong, its account or its Action
-    (annotate), by seat, one level under the line that names it (`indent`): its card
-    line, or its id under the finding it folded into. A note is read beside the Action
-    it may be about: where that line does not show the Action (`action_shown` False: a
-    fold's id, a still-open line), the Action is shown first, as the finding or its
-    block holds it, cut to CARRY_PROBLEM."""
-    notes = finding.get("notes", ())
-    action = finding.get("action")
-    out = ""
-    if notes and not action_shown and isinstance(action, str):
-        out = f"\n{indent}↳ its action: {code(short(action, CARRY_PROBLEM))}"
-    return out + "".join(
-        f"\n{indent}↳ {seat_name} notes: {code(note)}" for seat_name, note in notes
-    )
+    return out + folded_lines(prior)
 
 
 STILL_OPEN = "**Still open from an earlier round:**"
@@ -1736,17 +1725,15 @@ def ballot(path, ids):
 
 BALLOT_KEYS = (
     ("id", "vote", "why"),
-    ("sev", "sev_why", "duplicate_of", "note"),
+    ("sev", "sev_why", "duplicate_of"),
 )
 
 
 def ballot_problem(row, ids):
     """Why one ballot row is no vote, or ''; every value's type is checked first.
     `ids` maps each finding of the union to its row. A reference is to another finding
-    of the union (`duplicate_of`). A word on what a kept finding gets wrong (`note`:
-    its account or its Action) is shown where the vote puts the finding -- under the
-    finding a duplicate folds into, under an open one of the last round (annotate) --
-    whatever the row itself marks."""
+    of the union (`duplicate_of`). No word of a reader's is on the card: one seat's
+    words are no panel's, so a vote's `why` is its record (panel_tally.json) alone."""
     if not isinstance(row, dict):
         return "not a JSON object"
     why = keys_problem(row, *BALLOT_KEYS)
@@ -1767,8 +1754,6 @@ def ballot_problem(row, ids):
         return f"sev {sev!r}: {INFERRED_IS_NO_IMPORTANT}"
     if row.get("sev_why") is not None and not text(row["sev_why"]):
         return "sev_why is not one line of text"
-    if row.get("note") is not None and not text(row["note"]):
-        return "note is not one line of text"
     if dup is not None and (not isinstance(dup, str) or dup not in ids):
         return f"duplicate_of {dup!r} is not another finding"
     return row_keys_unread(row, ids[fid])
@@ -1776,9 +1761,9 @@ def ballot_problem(row, ids):
 
 def row_keys_unread(row, finding):
     """Why a ballot row holds a key its vote leaves unread, or '': a KILLED row is the
-    vote and its why alone (a severity, a fold or a note on a finding it removes is
-    read by nothing); a SURVIVED row on an open finding of the last round adds a note
-    at most (its severity is the one it was carried with, and it folds into nothing).
+    vote and its why alone (a severity or a fold of a finding it removes is read by
+    nothing), and so is a SURVIVED row on an open finding of the last round (its
+    severity is the one it was carried with, and it folds into nothing).
     A `sev_why` is read beside a raise alone. A key nothing reads is refused, never
     dropped unseen; a null is no key, here as everywhere a row is read."""
     if row["vote"] == "KILLED":
@@ -1826,28 +1811,26 @@ def kept_quorum(alive):
     return len(alive) // 2 + 1
 
 
-def fold_hosts(up, votes, dropped=frozenset()):
-    """{id: the finding it is shown under} for the findings that stand (`up`, in the
-    union's order). Two are one defect where a majority of the seats keeping either
-    marks them so, a mark either way round between them counting alike: which of two
-    alike findings is the duplicate is arbitrary. The findings so joined, however the
-    marks chain, are one group, shown under one host -- a verified one (a verified
-    finding never folds into an inferred one), else an open finding of the last
-    round, else the one more readers named as a host of the group's members, else the
-    first. An open finding of the last round under a host of this round is superseded:
-    a verified finding of this round restates what it only inferred. Under another
-    open one (marks chained through this round's findings can join two) it stays
-    open, folded into nothing. A `dropped` finding (old code ranked below
-    Important) joins its group, never hosting it nor folding into it."""
+def marks(seat, guest, host):
+    """Whether a seat's ballot keeps `guest` as a duplicate of `host`."""
+    row = seat.get(guest, {})
+    return row.get("vote") == "SURVIVED" and row.get("duplicate_of") == host
+
+
+def fold_groups(up, votes, own=frozenset()):
+    """The findings that stand (`up`, in the union's order) as groups of ids, each one
+    defect, in that order. Two are one defect where a majority of the seats keeping
+    either marks them so, a mark either way round between them counting alike: which
+    of two alike findings is the duplicate is arbitrary. A pair holding a finding of
+    `own` is joined only by a majority of the seats keeping that one (decide: a
+    candidate restates an open finding only on its own readers' word). The findings so
+    joined, however the marks chain, are one group."""
     ids = [f["id"] for f in up]
     rows = list(votes.values())
 
-    def marks(seat, guest, host):
-        row = seat.get(guest, {})
-        return row.get("vote") == "SURVIVED" and row.get("duplicate_of") == host
-
     def joined(a, b):
-        for one in (a, b):
+        sides = [one for one in (a, b) if one in own] or (a, b)
+        for one in sides:
             keeping = [s for s in rows if s.get(one, {}).get("vote") == "SURVIVED"]
             said = sum(marks(s, a, b) or marks(s, b, a) for s in keeping)
             if keeping and said >= kept_quorum(keeping):
@@ -1865,29 +1848,45 @@ def fold_hosts(up, votes, dropped=frozenset()):
         for b in ids[n + 1 :]:
             if joined(a, b):
                 group[root(b)] = root(a)
+    return list({root(i): [j for j in ids if root(j) == root(i)] for i in ids}.values())
+
+
+def fold_hosts(up, votes, groups, apart=frozenset()):
+    """{id: the finding it is shown under} for the findings that stand (`up`, in the
+    union's order), by their groups (fold_groups): each shown under one host -- a
+    verified one (a verified finding never folds into an inferred one), else an open
+    finding of the last round, else the one more readers named as a host of the
+    group's members, else the first. An open finding of the last round under a host of
+    this round is superseded: a verified finding of this round restates what it only
+    inferred. Under another open one (marks chained through this round's findings can
+    join two) it stays open, folded into nothing. A finding `apart` (decide: old code
+    below Important, or outside the delta) joins its group, never hosting it nor
+    folding into it: it is a guest of the group's host, whose severity it still raises.
+    Returns ({id: host} of the folded ones, {id: host} of the guests)."""
+    ids = [f["id"] for f in up]
+    rows = list(votes.values())
     found = {f["id"]: f for f in up}
 
     def verified(i):
         return found[i].get("basis") != "inferred"
 
-    hosts = {}
-    for members in {
-        root(i): [j for j in ids if root(j) == root(i)] for i in ids
-    }.values():
+    hosts, guests = {}, {}
+    for group in groups:
 
-        def standing(i, members=members):
-            named = sum(any(marks(s, g, i) for g in members) for s in rows)
+        def standing(i, group=group):
+            named = sum(any(marks(s, g, i) for g in group) for s in rows)
             return (verified(i), bool(found[i].get("prior")), named, -ids.index(i))
 
-        members = [j for j in members if j not in dropped]
+        members = [j for j in group if j not in apart]
         if not members:
             continue
         host = max(members, key=standing)
+        guests |= {i: host for i in group if i in apart}
         for i in members:
             # An open finding folds only under one of this round, which supersedes it.
             if i != host and not (found[i].get("prior") and found[host].get("prior")):
                 hosts[i] = host
-    return hosts
+    return hosts, guests
 
 
 def own_outcome(f, cast, quorum):
@@ -1905,15 +1904,19 @@ def own_outcome(f, cast, quorum):
     return "undecided", f["sev"]
 
 
-def decide(found, votes, quorum):
+def decide(found, votes, quorum, lent):
     """([(finding, outcome, cast)], {id: the id the card shows it as}) of the new
     findings and
     the open ones of the last round (`prior`). A new one is posted | killed | undecided
-    | duplicate | repeat | dropped: a finding folds only where its own votes post it, and
-    only into the host of its group (fold_hosts) -- a posted finding (a duplicate) or an
-    open finding of the last round still open (a repeat of it); a killed or undecided
-    one stays so; the host takes the highest severity among its own and the folded
-    survivors'. An open one of the last round is
+    | duplicate | repeat | dropped | outside: a finding folds only where its own votes
+    post it, and only into the host of its group (fold_hosts) -- a posted finding (a
+    duplicate) or an open finding of the last round still open (a repeat of it); a
+    killed or undecided one stays so; the host takes the highest severity among its
+    own and the folded survivors'. One the open findings of `lent` ({id: their ids},
+    lent_by) alone put in scope is outside unless the readers join it to one of them,
+    still open or closed (fold_groups); a guest of a group, dropped or outside, raises
+    its host's severity though it is not shown under it. An open
+    one of the last round is
     open | closed | undecided (PRIOR_OUTCOME) | superseded (kept, but folded under a
     host of this round, which carries it on): one still open is carried at the
     severity prior.jsonl carried it with, or a higher one folded into it."""
@@ -1924,17 +1927,31 @@ def decide(found, votes, quorum):
     # What folds: a finding its own votes post, or one of the last round still open
     # (PRIOR_OUTCOME: posted, open); a killed or undecided one stays so.
     up = [f for f in found if own[f["id"]][0] == "posted"]
-    # Old code ranked below Important is dropped: it joins its group, never hosts it.
+    groups = fold_groups(up, votes)
+    # Old code ranked below Important is dropped, and a finding only the last round's
+    # open findings put in scope (lent_by) is outside the delta unless the readers
+    # join it to one of them -- still open or closed alike: a right restatement of
+    # one they close stands as its own. Each joins its group, never hosts it.
     dropped = {
         f["id"] for f in up if f.get("missed") and own[f["id"]][1] not in IMPORTANT
     }
+    joinable = {f["id"] for f in up}.union(*(lent.get(f["id"], ()) for f in up))
+    candidates = {f["id"] for f in up if lent.get(f["id"])}
+    restating = fold_groups(
+        [f for f in found if f["id"] in joinable], votes, candidates
+    )
+    outside = {
+        i for g in restating for i in g if lent.get(i) and not lent[i].intersection(g)
+    }
     # The finding each is shown under: its group's host, or itself.
-    into = {f["id"]: f["id"] for f in found} | fold_hosts(up, votes, dropped)
-    # The severities of the findings that stand, by the finding each folds into.
+    into = {f["id"]: f["id"] for f in found}
+    hosts, guests = fold_hosts(up, votes, groups, dropped | outside)
+    into |= hosts
+    # The severities of the findings that stand, by the host of each one's group: a
+    # guest's too, though it is not shown under it.
     group = collections.defaultdict(list)
-    for f in up:
-        if into[f["id"]] != f["id"]:
-            group[into[f["id"]]].append(own[f["id"]][1])
+    for fid, host in (hosts | guests).items():
+        group[host].append(own[fid][1])
     final = {}
     for f in found:
         outcome, sev = own[f["id"]]
@@ -1944,8 +1961,14 @@ def decide(found, votes, quorum):
                 outcome = "superseded"
         if into[f["id"]] == f["id"] and outcome in ("posted", *STANDING):
             sev = max([sev, *group[f["id"]]], key=RANK.index)
+            # An inferred finding is never Important, whatever its group: only a
+            # guest (never a host) can be a verified one above it.
+            if f.get("basis") == "inferred" and sev in IMPORTANT:
+                sev = "nit"
         if outcome == "posted" and f["missed"] and sev not in IMPORTANT:
             outcome = "dropped"
+        if outcome == "posted" and f["id"] in outside:
+            outcome = "outside"
         final[f["id"]] = (outcome, sev)
     out, shown_as = [], {}
     for f in found:
@@ -2012,6 +2035,7 @@ def panel_notes(panel, rnd, rows, sat, quorum, cut, still):
         ("duplicate", "folded into another"),
         ("repeat", "restated a finding still open"),
         ("dropped", "old code below Important"),
+        ("outside", OUTSIDE_DELTA),
     ):
         line += f", {said[outcome]} {words}" if said[outcome] else ""
     if cut:
@@ -2041,13 +2065,14 @@ def panel_notes(panel, rnd, rows, sat, quorum, cut, still):
 OFF_CARD = {
     "killed": "killed",
     "dropped": "old code below Important",
+    "outside": OUTSIDE_DELTA,
     "posted": f"over the cap of {MAX_NITS} Nits",
 }
 
 
 def filed_off_card(panel, rows, shown_as, shown):
     """A card line for each finding a rule was ruled FILED under (panel.json `filed`)
-    that the card does not show -- killed, dropped, or cut by the Nit cap:
+    that the card does not show -- killed, dropped, outside, or cut by the Nit cap:
     that rule's concern would otherwise leave the card unsaid. A finding is on the card
     as decide's `shown_as` places it: itself, or the finding it folded into, so one
     folded into a finding that is off the card is off it too, for that one's reason."""
@@ -2065,17 +2090,16 @@ def filed_off_card(panel, rows, shown_as, shown):
 
 
 def priors_after(rnd, rows):
-    """(still open, [(closed, why)]) of the last round's open findings, each as that
-    round's block carried it, by id: an open one is still open, at the severity
-    the vote left it (decide); a closed one carries the `why` of the first seat that
-    voted it KILLED."""
+    """(still open, closed) of the last round's open findings, each as that round's
+    block carried it, by id: an open one is still open, at the severity the vote left
+    it (decide). A closed one is shown alone: why a seat voted it KILLED is that seat's
+    words, no panel's (panel_tally.json holds them)."""
     still, closed = [], []
-    for f, out, cast in sorted(rows, key=lambda r: r[0]["id"]):
+    for f, out, _ in sorted(rows, key=lambda r: r[0]["id"]):
         if out in STANDING:
             still.append(dict(rnd.prior[f["id"]], sev=f["sev"]))
         elif out == "closed":
-            why = next(b["why"] for b in cast if b["vote"] == "KILLED")
-            closed.append((rnd.prior[f["id"]], why))
+            closed.append(rnd.prior[f["id"]])
     return still, closed
 
 
@@ -2153,7 +2177,8 @@ def vote(work):
         # seats that remain, whose verdict would stand in for a panel that never sat.
         raise PanelError("BALLOT NOT TAKEN: " + "; ".join(void))
     quorum = len(sat) // 2 + 1
-    rows, shown_as = decide(found, votes, quorum)
+    lent = {f["id"]: lent_by(f, rnd) for f in found}
+    rows, shown_as = decide(found, votes, quorum, lent)
     # Every fold -- a duplicate into a posted finding, a repeat into one still open --
     # names the folded one and its place under the finding it folds into (folded_lines).
     folded = collections.defaultdict(list)
@@ -2162,20 +2187,7 @@ def vote(work):
             folded[shown_as[f["id"]]].append(f)
 
     def shown(f):
-        # Each reader's word on what this finding, and each folded into it, gets wrong,
-        # by seat, across every seat (where a finding lands is the vote's): a note is
-        # shown with the finding it was written on, never lost with the row, and never
-        # under another finding's Action.
-        group = [f["id"], *(x["id"] for x in folded[f["id"]])]
-        notes = {
-            fid: [
-                (name, votes[name][fid]["note"])
-                for name in sat
-                if fid in votes[name] and votes[name][fid].get("note")
-            ]
-            for fid in group
-        }
-        return annotate(f, folded[f["id"]], rnd.comments, notes)
+        return annotate(f, folded[f["id"]], rnd.comments)
 
     decided = [
         {"id": f["id"], "outcome": o, "shown_as": shown_as[f["id"]], "votes": c}
@@ -2195,7 +2207,7 @@ def vote(work):
     posted, cut = cap_nits(candidates)
     still, closed = priors_after(rnd, rows)
     still = by_severity(shown(f) for f in still)
-    closed = by_severity(closed, of=lambda c: c[0])
+    closed = by_severity(closed)
     notes = panel_notes(panel, rnd, rows, sat, quorum, cut, still)
     notes += filed_off_card(panel, rows, shown_as, {f["id"] for f in posted + still})
     carry = {

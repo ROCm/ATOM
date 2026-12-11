@@ -75,39 +75,25 @@ REPO_URL="https://github.com/$REPO"
 # Full metadata. The reviews are not here: GraphQL's pages are their one record
 # (pr_reviews, reviews.jsonl), with the link `gh pr view` does not give.
 gh pr view "$PR" --repo "$REPO" \
-  --json title,body,number,labels,files,author,comments,baseRefName,baseRefOid,headRefOid,state,mergedAt,mergeCommit \
+  --json title,body,number,labels,files,author,comments,baseRefName,baseRefOid,headRefOid,state \
   > "$WORK/pr_meta.json"
 
 # The reviews (reviews.jsonl) and the inline comments (review_comments.json): pr_reviews.
 pr_reviews
 
-# The base branch, by name, for the API path of its tip.
-BASE_REF=$(json_at "$WORK/pr_meta.json" baseRefName)
-BASE_REF_PATH=$(python3 -c \
-  'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
-  "$BASE_REF")
-
-# Current base branch tip. PR metadata's base OID can remain the historical merge base after
-# main advances, so it is not sufficient for stale merge-simulation detection. A merged
-# PR's base is often a deleted branch whose tip lookup 404s: then the recorded base OID,
-# historical, so staleness cannot be judged from it -- said, and it beats no run.
-if ! gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha \
-     > "$WORK/base_head.txt" 2>/dev/null || [ ! -s "$WORK/base_head.txt" ]; then
-  json_at "$WORK/pr_meta.json" baseRefOid > "$WORK/base_head.txt" 2>/dev/null || true
-  # grep, not `[ -s ]`: a missing baseRefOid prints an empty line, and "\n" is not empty.
-  grep -qE '^[0-9a-f]{7,40}$' "$WORK/base_head.txt" || {
-    echo "no base commit for PR #$PR: branch '$BASE_REF' has no tip and the metadata" >&2
-    echo "  carries no baseRefOid; nothing downstream could be trusted" >&2; exit 1; }
-  echo "NOTE: '$BASE_REF' has no tip (deleted/renamed); using recorded base" >&2
-  echo "  $(cat "$WORK/base_head.txt") -- historical, so staleness cannot be judged" >&2
-fi
-# The merge target is the base as the PR left it (merge_target): a merged or closed PR's
-# base tip holds what came after it, which no review of it may read. base_head.txt holds
-# it, the one commit every later step names as the base.
-TARGET=$(merge_target "$(cat "$WORK/base_head.txt")") || {
-  echo "no merge target for PR #$PR: $(json_at "$WORK/pr_meta.json" state), and the commit" >&2
-  echo "  it merged into or was closed against could not be read; nothing downstream could" >&2
-  echo "  be trusted" >&2; exit 1; }
+# The merge target is the base as the PR left it (merge_target): an open PR's base
+# branch tip; a merged or closed PR's base tip holds what came after it, which no review
+# of it may read, and is never asked for. base_head.txt holds the target, written once,
+# the one commit every later step names as the base.
+TARGET=$(merge_target) || {
+  state=$(json_at "$WORK/pr_meta.json" state)
+  case "$state" in
+    MERGED) what="the commit it merged into" ;;
+    CLOSED) what="the base it was closed against" ;;
+    *) what="its base branch's tip, or a recorded base" ;;
+  esac
+  echo "no merge target for PR #$PR ($state): $what could not be read; nothing" >&2
+  echo "  downstream could be trusted" >&2; exit 1; }
 echo "${TARGET%% *}" > "$WORK/base_head.txt"
 TARGET_KIND=${TARGET#* }
 

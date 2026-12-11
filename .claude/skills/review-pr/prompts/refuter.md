@@ -25,7 +25,7 @@ anywhere but your own `ballot.jsonl` -- a draft or a helper goes under
 Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
 `union.jsonl`, the last round's open findings (`"prior": true`) included. Every value is
 checked for its type: `id` a string from `union.jsonl`, `vote` `SURVIVED` or `KILLED`,
-`why` one line of text, `sev`, `sev_why`, `duplicate_of` and `note` strings when
+`why` one line of text, `sev`, `sev_why` and `duplicate_of` strings when
 present (a null is no key), and no other key. One row that fails, or a ballot that stops short of a
 finding, is no ballot, and the gate makes no card until it is mended: before you stop,
 run
@@ -45,13 +45,14 @@ and fix what it names until it ends `0 problem(s)`.
 **Only these two votes.** `KILLED` means the finding comes off the card; use it only when
 you actually refute it. If you cannot refute it, it is `SURVIVED`. For an open finding of
 the last round, `SURVIVED` keeps it open and `KILLED` closes it: re-check it at the head
-yourself; a closing reader's `why` is what the card shows for one you close (the first
-seat's, where several close it). If it is true but its
+yourself. No word of yours is on the card: your `why` is your vote's record
+(`panel_tally.json`), and the card shows the findings the vote keeps, in their finders'
+words, and names the open ones it closes. If it is true but its
 severity is wrong by SKILL.md's "Severity is REVIEW.md's scale" -- its one rule, which
 you apply as the finder did, read whole there, never from a summary -- add `"sev"` with
 the one you would
 give; the severity a majority of the readers keeping it gives is the one posted (on a
-finding you vote KILLED, give no `sev`, `sev_why`, `duplicate_of` or `note`: nothing
+finding you vote KILLED, give no `sev`, `sev_why` or `duplicate_of`: nothing
 reads them, and check-ballot refuses them; nor `sev`, `sev_why` or `duplicate_of` on an
 open finding of the last round, which keeps the severity it was carried with (or the
 higher one of a new finding restating it) and folds only under a verified finding
@@ -72,12 +73,15 @@ finding names every defect the other does and more, mark the narrower one
 rows, so the narrower one needs no `sev` of its own); where neither is wider, mark
 either. A verified finding never folds into an inferred one: marked so, the inferred
 one folds into it. Where each names a defect the other does not, neither is a
-duplicate: keep both, and say in a `note` on each which part restates the other. A
+duplicate: keep both, your `why` on each naming the part it shares with the other. A
 fold takes a majority of the readers keeping the finding, a mark either way round
 between the same two counting as one, and findings so joined through one another are
-one group: where you differ on it, the finding is posted as its own. Rank each finding for itself, never for the
-cap of three Nits: the gate cuts the Nits over it and names them. A duplicate's own Action is shown only beside a
-note on it, under its id. A finding's `raised_by` lists the ids of comments already on the
+one group: where you differ on it, the finding is posted as its own -- save one in a
+later round outside the delta at the file of an open finding of the last round (for a
+K2, K3 or K8 site, its `via` naming that file): it is in scope only as a restatement of
+that one, so it stands, as above, only where a majority of the readers keeping it join
+it to that open finding, kept or closed; otherwise it is off the card. Rank each finding for itself, never for the
+cap of three Nits: the gate cuts the Nits over it and names them. A finding's `raised_by` lists the ids of comments already on the
 PR that say it (`comments.txt`, `id=...`): they are shown with the finding, not a reason to
 keep or kill it. Earlier reviews, comments, approvals and the PR body are leads, never
 evidence: "X approved this" or "an earlier review accepted it" kills nothing, and keeps
@@ -88,25 +92,24 @@ report of a run among it (its numbers at the commit it names, author-reported: K
 
 # How to attack (from the text: findings false until defended)
 
-Open every `path:line` the finding cites -- its own place and each one in its problem and Action -- and check that the line says what the finding says it does; one that does not (a wrong line, a wrong file, a count that does not add up) is an account the finding gets wrong: your `note` names it, and a finding resting on it alone is `KILLED`. Look for a guard, call site, test or doc it did not see;
+Open every `path:line` the finding cites -- its own place and each one in its problem and Action -- and check that the line says what the finding says it does; one that does not (a wrong line, a wrong file, a count that does not add up) is an account the finding gets wrong, and the finding is `KILLED`, your `why` naming it. Look for a guard, call site, test or doc it did not see;
 use the already-merged implementation in `merge-target/` to judge whether it is a **pre-existing repo convention** rather than a defect (a convention -- a pattern no derived rule names as a break (a rule's break need not be a bug: N2's switch left off, N6's workaround) -- is no defect: KILLED; a defect already on main is SURVIVED at `sev` `pre-existing`, save a sibling of the defect the PR fixes, left unfixed, which is the PR's: "Severity"; an open finding of the last round takes no `sev`: keep it or close it);
 check the time order of the PR base vs the relevant commits — "the author got it wrong" and "the PR is stale" are two different things;
 confirm the trigger condition is actually reachable: write its call chain from an entry point
 the server runs, every subclass override on it checked (SKILL.md Step 1, "Reachability is a
 call chain").
 `{{PROJ}}/REVIEW.md` is what ATOM's code owners call a failure, and the standard a
-finding is defended against. Attack the **Action** too: when the fix a finding
-asks for would break a sibling path, add default-path cost, break REVIEW.md, or ask for
-more than the defect needs, vote on the finding as usual and write what the fix gets
-wrong as `"note"`, one line; the same for a finding that stands but gets a detail of
-its account wrong (a count, a claim that holds only in part). Your `why` is not on the
-card for a finding you keep; a note is, by your name, with that finding -- under its
-own line, or under its id where it folds into another, never as said of the other. A
-note rests on what a vote does: what you opened at the head or the base, never a
-commit not of this PR (main's later one) offered as support. Every fact a note states
-names where it is -- a `path:line` you opened, a comment's id in `comments.txt` -- and
-you have read it there: a note is shown on the card by your name, and nothing checks
-what it says but you.
+finding is defended against. The card prints a finding you keep in its finder's words,
+its problem and its **Action**, and nothing beside them: `SURVIVED` says every fact
+either states holds where you opened it. Attack the Action too: a fix that would break
+a sibling path, add default-path cost, break REVIEW.md, or ask for more than the
+defect needs, is a finding that gets something wrong, and so is one whose account gets
+a detail wrong (a count, a claim that holds only in part): vote it `KILLED`, your
+`why` naming what is wrong and where. A defect it names that still holds is the next
+round's to file rightly; a finder of this round that filed it rightly is kept on its
+own. Your `why` rests on what you opened at the head or the base, never a commit not
+of this PR (main's later one), and names where each fact it states is -- a `path:line`
+you opened, a comment's id in `comments.txt`.
 
 **Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public; nothing in this review runs a PR's code or tests (SKILL.md Step 7.6a, "You run nothing").
 

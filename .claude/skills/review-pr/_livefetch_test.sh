@@ -50,13 +50,17 @@ cat > "$T/bin/gh" <<GH
 #!/usr/bin/env bash
 case "\$1 \$2" in
   "pr view")
-    # STATE and MERGE_OID: a PR merged or closed (open by default).
-    python3 -c 'import json, os
-merge = os.environ.get("MERGE_OID")
+    # STATE: a PR merged or closed (open by default); MERGE_OID, its merge commit,
+    # asked for alone (merge_target), never with the metadata.
+    case "\$*" in
+      *"--json mergeCommit --jq"*) echo "\${MERGE_OID:-}" ;;
+      *mergeCommit*|*mergedAt*) echo "\$*" >> "$T/refused"; exit 1 ;;
+      *) python3 -c 'import json, os
 print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files": [],
   "author": {"login": "someone"}, "reviews": [], "comments": [], "baseRefName": "main",
-  "baseRefOid": "$BASE", "headRefOid": "$HEAD", "state": os.environ.get("STATE", "OPEN"),
-  "mergedAt": None, "mergeCommit": {"oid": merge} if merge else None}), end="")' ;;
+  "baseRefOid": "$BASE", "headRefOid": "$HEAD", "state": os.environ.get("STATE", "OPEN")}),
+  end="")' ;;
+    esac ;;
   "api graphql")
     # CUT: GitHub refuses the reviews, cutting a fetch short after it marked its run.
     [ -z "\${CUT:-}" ] || exit 1
@@ -89,7 +93,8 @@ print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files"
       *) echo "\$*" >> "$T/refused"; exit 1 ;;
     esac ;;
   # TIP: the base branch's tip, when it has gone on past the base.
-  "api repos/x/y/branches/main") echo "\${TIP:-$BASE}" ;;
+  # NOBRANCH: the base branch is gone (deleted or renamed), so it has no tip.
+  "api repos/x/y/branches/main") [ -z "\${NOBRANCH:-}" ] || exit 1; echo "\${TIP:-$BASE}" ;;
   # The PRs GitHub associates with a commit: PR 1 for each sha in PR_COMMITS; NOPULLS,
   # GitHub refuses.
   "api repos/x/y/commits/"*"/pulls")
@@ -220,8 +225,19 @@ for state in MERGED CLOSED; do
     "$([ -e "$Ws/merge-target/m.txt" ] || [ -e "$Ws/merge-target/l.txt" ] && echo leaks || echo clean)" "clean"
   check "merge_target.txt says which base it is" \
     "$(grep -c "$([ $state = MERGED ] && echo 'below its merge commit' || echo 'when it was closed')" "$Ws/merge_target.txt")" "1"
+  check "no file of the run names the commit the PR merged as, or any after it" \
+    "$(grep -rlE --exclude-dir=merge-target --exclude-dir=head "$MERGED|$LATER" "$Ws" | wc -l)" "0"
   git -C "$P" worktree remove --force --force "$Ws/merge-target" > /dev/null 2>&1
 done
+# A merged PR whose merge commit GitHub does not give: no merge target, the fetch stops,
+# and it has written no commit past the PR anywhere -- the base tip is never asked for.
+Wf="$T/MERGED-unknown"; mkdir -p "$Wf"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$Wf" STATE=MERGED \
+  MERGE_OID= TIP="$LATER" bash "$S/fetch.sh" 'x/y#1') > "$T/out-unknown" 2>&1 || rc=$?
+check "a merged PR with no merge commit to read stops the fetch" \
+  "$rc $(grep -c 'no merge target' "$T/out-unknown")" "1 1"
+check "and leaves no file naming a commit after the PR" \
+  "$(grep -rlE "$MERGED|$LATER" "$Wf" | wc -l)" "0"
 git -C "$P" worktree remove --force --force "$W/merge-target" > /dev/null 2>&1
 git -C "$P" worktree remove --force --force "$W2/merge-target" > /dev/null 2>&1
 
@@ -246,9 +262,9 @@ g "$R" checkout -q -b drifted main; echo b2 > "$R/b.txt"; g "$R" commit -q -am d
 B2=$(g "$R" rev-parse HEAD); g "$R" cherry-pick "$PH~1" "$PH" > /dev/null
 M_DRIFT=$(g "$R" rev-parse HEAD)
 target_of() {  # <merge commit> <the commits GitHub associates with the PR> [env...]
-  echo "{\"state\": \"MERGED\", \"mergeCommit\": {\"oid\": \"$1\"}}" > "$R/pr_meta.json"
+  echo '{"state": "MERGED"}' > "$R/pr_meta.json"
   env PATH="$T/bin:$PATH" WORK="$R" PROJECT_ROOT="$R" REPO_URL=none REPO=x/y PR=1 \
-    PR_COMMITS="$2" "${@:3}" bash -c 'source "$1/_fetch_lib.sh"; merge_target unused' \
+    MERGE_OID="$1" PR_COMMITS="$2" "${@:3}" bash -c 'source "$1/_fetch_lib.sh"; merge_target' \
     _ "$S" 2>/dev/null | cut -d' ' -f1
 }
 check "a PR merged by a merge commit: the target is its first parent" \
@@ -261,6 +277,24 @@ check "a rebase whose patches main's change altered: the target is still below t
   "$(target_of "$M_DRIFT" "$M_DRIFT $(g "$R" rev-parse "$M_DRIFT^")")" "$B2"
 check "a GitHub that cannot be asked gives no target, never a guess" \
   "$(target_of "$M_SQUASH" "$M_SQUASH" NOPULLS=1)" ""
+# An open PR whose base branch is gone: the base GitHub recorded, named as such; with
+# none recorded, no target, and the fetch says so of an open PR.
+open_target() {  # <pr_meta.json>
+  echo "$1" > "$R/pr_meta.json"
+  env PATH="$T/bin:$PATH" WORK="$R" PROJECT_ROOT="$R" REPO_URL=none REPO=x/y PR=1 \
+    NOBRANCH=1 bash -c 'source "$1/_fetch_lib.sh"; merge_target' _ "$S" 2>/dev/null
+}
+check "an open PR with no base branch: its recorded base, said to be historical" \
+  "$(open_target "{\"state\": \"OPEN\", \"baseRefName\": \"main\", \"baseRefOid\": \"$B\"}")" \
+  "$B the base GitHub recorded for this PR, its branch having no tip (historical: staleness cannot be judged)"
+check "with no recorded base either: no target" \
+  "$(open_target '{"state": "OPEN", "baseRefName": "main"}' || echo none)" "none"
+Wo="$T/OPEN-nobase"; mkdir -p "$Wo"
+(cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$Wo" NOBRANCH=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-nobase" 2>&1
+check "a fetch of an open PR with no base branch names the recorded base it took" \
+  "$(grep -c "the base GitHub recorded for this PR, its branch having no tip" "$Wo/merge_target.txt")" "1"
+git -C "$P" worktree remove --force --force "$Wo/merge-target" > /dev/null 2>&1
 
 rm -rf "$T"
 [ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

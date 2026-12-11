@@ -63,20 +63,45 @@ of_this_pr() {  # reads REPO PR; <sha>
   grep -qx "$PR" <<<"$prs"
 }
 
+# An open PR's base branch tip. PR metadata's base OID can remain the historical merge
+# base after main advances, so it is not sufficient for stale merge-simulation
+# detection. A base branch whose tip lookup fails (deleted or renamed): the recorded base
+# OID, historical, so staleness cannot be judged from it -- said, and it beats no run.
+# Prints the commit, a space, and which one it is, as merge_target does.
+base_tip() {  # reads WORK REPO PR
+  local ref path tip
+  ref=$(json_at "$WORK/pr_meta.json" baseRefName)
+  path=$(python3 -c \
+    'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$ref")
+  tip=$(gh api "repos/$REPO/branches/$path" --jq .commit.sha 2>/dev/null) || tip=
+  if [ -n "$tip" ]; then
+    echo "$tip the base branch's tip"; return 0
+  fi
+  tip=$(json_at "$WORK/pr_meta.json" baseRefOid)
+  grep -qE '^[0-9a-f]{7,40}$' <<<"$tip" || {
+    echo "no base commit for PR #$PR: branch '$ref' has no tip and the metadata" >&2
+    echo "  carries no baseRefOid" >&2; return 1; }
+  echo "NOTE: '$ref' has no tip (deleted/renamed); using recorded base $tip" >&2
+  echo "$tip the base GitHub recorded for this PR, its branch having no tip (historical: staleness cannot be judged)"
+}
+
 # The merge target: the base as the PR left it, so nothing after the PR leaks into the
-# review. An open PR merges into its base branch's tip (<tip>). A merged one merged into
+# review. An open PR merges into its base branch's tip (base_tip). A merged one merged into
 # the base just below its own commits: a merge commit's first parent; for a squash or
 # rebase merge (one parent), the first commit down the base line GitHub does not
 # associate with this PR (the squash commit is one such, a rebase one per PR commit:
 # no comparison of patches, which a change on main near a PR hunk alters). A closed one
 # is the base GitHub last recorded for it (baseRefOid), never updated after the close.
+# The merge commit is asked of GitHub here and held nowhere: it came after the PR, and
+# no file of the run names it (pr_meta.json asks for neither it nor mergedAt).
 # Prints the commit, a space, and which one it is; fails when it cannot be known.
-merge_target() {  # reads WORK PROJECT_ROOT REPO_URL REPO PR; <tip>
-  local tip=$1 state merge at rc
+merge_target() {  # reads WORK PROJECT_ROOT REPO_URL REPO PR
+  local state merge at rc
   state=$(json_at "$WORK/pr_meta.json" state)
   case "$state" in
     MERGED)
-      merge=$(json_at "$WORK/pr_meta.json" mergeCommit oid)
+      merge=$(gh pr view "$PR" --repo "$REPO" --json mergeCommit --jq '.mergeCommit.oid // empty') \
+        || return 1
       has_commit "$merge" || return 1
       at=$(git -C "$PROJECT_ROOT" rev-parse --verify -q "${merge}^1") || return 1
       if ! git -C "$PROJECT_ROOT" rev-parse --verify -q "${merge}^2" >/dev/null; then
@@ -86,13 +111,13 @@ merge_target() {  # reads WORK PROJECT_ROOT REPO_URL REPO PR; <tip>
           at=$(git -C "$PROJECT_ROOT" rev-parse --verify -q "${at}^1") || return 1
         done
       fi
-      echo "$at the base as this PR merged, below its merge commit $merge" ;;
+      echo "$at the base as this PR merged, below its merge commit" ;;
     CLOSED)
       at=$(json_at "$WORK/pr_meta.json" baseRefOid)
       has_commit "$at" || return 1
       echo "$at the base GitHub recorded for this PR when it was closed" ;;
     *)
-      echo "$tip the base branch's tip" ;;
+      base_tip ;;
   esac
 }
 

@@ -7,6 +7,8 @@ bodies of the rules derived for a PR into its review.
 CATEGORIES holds each heading and the text before its first rule (`intro`); RULES each
 rule: `id`, `category` (a CATEGORIES key), `title` (its heading line after
 `**<id> — `) and `body`, or for a housekeeping row `title`, `trigger` and `flag`.
+A rule may be removed, but its id is never given to another rule: a review's hidden
+block carries the class of each finding still open, by id, into the PR's later rounds.
 """
 
 CATEGORIES = [
