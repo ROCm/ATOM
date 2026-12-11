@@ -265,6 +265,7 @@ def _forward_layer(
             pcp_merge=pcp_merge,
             dp_logical_ratio=dp_repeat,
             use_all2all_kernels=all2all,
+            dwdp=False,
         ),
         "global_num_experts": 384,
         "expert_map": None,

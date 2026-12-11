@@ -7,6 +7,7 @@ import copy
 import hashlib
 import logging
 import multiprocessing
+import multiprocessing.connection
 import multiprocessing.shared_memory
 import os
 import pickle
@@ -376,6 +377,10 @@ class CoreManager:
         self.label = label
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
+        # A DWDP engine reads its peers' expert weights every layer, so one
+        # engine's death stops them all. Read with a default: managers are also
+        # built from bare stand-in configs.
+        self._stop_all_on_rank_death = bool(getattr(config, "enable_dwdp", False))
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
             local_engine_count if global_engine_count is None else global_engine_count
@@ -802,6 +807,7 @@ class CoreManager:
                     )
                     output_thread.start()
                     self.output_threads.append(output_thread)
+                self._start_rank_death_watch()
 
             finally:
                 # A worker node reaches this `finally` via its normal early
@@ -920,11 +926,10 @@ class CoreManager:
                         )
                         continue
                     if request_type == EngineCoreRequestType.SHUTDOWN:
-                        self._engine_failed.set()
                         logger.debug(
                             f"{self.label} (DP {dp_rank}): output thread receive SHUTDOWN request"
                         )
-                        self._shutdown_engine_core_rank(dp_rank)
+                        self._on_engine_rank_dead(dp_rank)
                         break
                     elif request_type == EngineCoreRequestType.STREAM:
                         stream_outputs = data  # List of (seq_id, RequestOutput) tuples
@@ -2767,6 +2772,43 @@ class CoreManager:
                 logger.debug(
                     f"{self.label}: Error sending shutdown to DP rank {dp_rank}: {e}"
                 )
+
+    def _on_engine_rank_dead(self, dp_rank: int) -> None:
+        """Mark the manager unhealthy, then stop the dead rank -- or, under
+        DWDP, every rank, since the survivors hold the dead one's experts."""
+        self._engine_failed.set()
+        if not self._stop_all_on_rank_death:
+            self._shutdown_engine_core_rank(dp_rank)
+            return
+        logger.error(
+            f"{self.label}: DP rank {dp_rank} died; --enable-dwdp stops every "
+            f"engine, as each reads the others' experts"
+        )
+        for rank in range(len(self.input_sockets)):
+            self._shutdown_engine_core_rank(rank)
+
+    def _start_rank_death_watch(self) -> None:
+        """Under DWDP, also catch an EngineCore that dies without sending
+        SHUTDOWN (e.g. SIGKILL) by waiting on the processes themselves."""
+        if not self._stop_all_on_rank_death:
+            return
+        sentinels = {
+            proc.sentinel: rank
+            for rank, proc in enumerate(self.engine_core_processes)
+            if proc is not None
+        }
+        if not sentinels:
+            return
+
+        def watch():
+            try:
+                ready = multiprocessing.connection.wait(list(sentinels))
+            except (OSError, ValueError):  # handles closed by close()
+                return
+            if not self._closed:
+                self._on_engine_rank_dead(sentinels[ready[0]])
+
+        Thread(target=watch, name=f"{self.label}-rank-death", daemon=True).start()
 
     def get_output(self) -> list[Sequence]:
         seqs = self.outputs_queue.get()

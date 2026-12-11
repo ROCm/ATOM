@@ -122,8 +122,15 @@ def defers_output(config, family=None) -> bool:
     consumer. Opt-in because, on DeepSeek-V4.1-Flash P/D with a Mooncake
     Store at c2048, it cut the producer's Store hits and throughput.
     `family` is the config's `attn_family`, resolved here when not given.
+
+    Not under DWDP: a deferred prefill token surfaces only in the next
+    forward, so a request ending at prefill would wait a forward for it and,
+    with nothing else to run, pay a whole decode forward -- under DWDP one
+    more pull of every peer's experts.
     """
     if getattr(config, "pipeline_parallel_size", 1) > 1:
+        return False
+    if getattr(config, "enable_dwdp", False):
         return False
     if not kv_config_has_producer(getattr(config, "kv_transfer_config", {}) or {}):
         return True

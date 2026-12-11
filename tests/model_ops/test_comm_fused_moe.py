@@ -970,6 +970,7 @@ def _recording_fused_moe(monkeypatch, atom_modules, *, dp_world):
             pcp_merge=False,
             dp_logical_ratio=1,
             use_all2all_kernels=True,
+            dwdp=False,
         ),
         "global_num_experts": 16,
         "expert_map": None,

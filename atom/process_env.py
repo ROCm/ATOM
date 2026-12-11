@@ -47,6 +47,9 @@ _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
 # the GPU (``gpu_worker_env``).
 _HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+# Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
+# copy, read once, as a process opens the GPU (``gpu_worker_env``).
+_SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
 
 
 def _apply(values: Mapping[str, str | None]) -> None:
@@ -74,7 +77,7 @@ def scoped_env(**values: str | None) -> Iterator[None]:
         _apply(before)
 
 
-def gpu_worker_env() -> dict[str, str]:
+def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
@@ -91,8 +94,17 @@ def gpu_worker_env() -> dict[str, str]:
     ``atom/model_ops/engram/host_memory.py``). Nothing migrates GTT pages.
     The thunk allocates them on one GPU, not on the NUMA node of the GPU that
     reads them, and they count against TTM's limit (half the RAM); a launcher
-    that wants userptr memory sets the variable itself."""
-    return {_HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0")}
+    that wants userptr memory sets the variable itself.
+
+    Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
+    launcher set it: with the driver's per-pair recommended engine, a GPU
+    pulling experts from several peers can put two of the pulls on one SDMA
+    engine; ROCr's own round-robin spreads them. Only GPU-to-GPU copies are
+    affected."""
+    env = {_HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0")}
+    if dwdp:
+        env[_SDMA_ENGINE_ENV] = os.environ.get(_SDMA_ENGINE_ENV, "0")
+    return env
 
 
 def setup_api_server_metrics() -> None:

@@ -48,6 +48,19 @@ def pcp_group_size_of(config) -> int:
     )
 
 
+def forward_dp_size(config) -> int:
+    """DP ranks one forward runs together: 1 under DWDP, whose engines never
+    wait on a peer, else every DP rank. Read with defaults, like the above."""
+    if getattr(config, "enable_dwdp", False):
+        return 1
+    return int(getattr(config.parallel_config, "data_parallel_size", 1) or 1)
+
+
+def dp_lockstep(config) -> bool:
+    """Whether the DP engines step together, one collective every step."""
+    return forward_dp_size(config) > 1
+
+
 @dataclass(frozen=True)
 class WorkerCapabilities:
     """One rank's view of itself."""

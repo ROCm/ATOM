@@ -80,6 +80,7 @@ def _bare_manager(cls, **kwargs):
             keep_finished_outputs=kwargs.get("keep_finished_outputs", False),
             asyncio_mode=kwargs.get("asyncio_mode", False),
             kv_events_config=KVEventsConfig(),
+            enable_dwdp=kwargs.get("enable_dwdp", False),
         ),
         label=cls.__name__,
         local_engine_count=kwargs.get("local_engine_count", 2),
@@ -206,6 +207,72 @@ class OutputThreadStateTest(unittest.TestCase):
         self.assertEqual(mgr._rank_reqs, [0] * 4)
         self.assertEqual(mgr._rank_tokens, [0] * 4)
         self.assertEqual(mgr.local_engine_count, 4)
+
+
+class RankDeathTest(unittest.TestCase):
+    """One engine's death stops only that engine -- except under DWDP, where
+    every engine reads the others' experts and all of them must stop."""
+
+    def _manager(self, enable_dwdp):
+        mgr = _bare_manager(CoreManager, local_engine_count=4, enable_dwdp=enable_dwdp)
+        self.addCleanup(mgr.ctx.term)
+        mgr.input_sockets = [object()] * 4
+        stopped = []
+        mgr._shutdown_engine_core_rank = stopped.append
+        return mgr, stopped
+
+    def _send_shutdown_from_rank(self, mgr, rank):
+        url = f"inproc://rank-death-{uuid.uuid4().hex}"
+        receiver = mgr.ctx.socket(zmq.PULL)
+        receiver.bind(url)
+        sender = mgr.ctx.socket(zmq.PUSH)
+        sender.connect(url)
+        thread = mgr._create_output_thread(rank, receiver, url + "-shutdown")
+        thread.start()
+        try:
+            sender.send(pickle.dumps((EngineCoreRequestType.SHUTDOWN, None)))
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+        finally:
+            sender.close(linger=0)
+
+    def test_a_rank_that_reports_its_death_stops_every_rank_only_under_dwdp(self):
+        for enable_dwdp, expected in ((False, [2]), (True, [0, 1, 2, 3])):
+            mgr, stopped = self._manager(enable_dwdp)
+            self._send_shutdown_from_rank(mgr, 2)
+            self.assertFalse(mgr.is_healthy())
+            self.assertEqual(stopped, expected)
+
+    def test_a_killed_engine_process_stops_every_rank_under_dwdp(self):
+        # SIGKILL leaves no SHUTDOWN frame; only the process exit says so.
+        import multiprocessing
+        import time
+
+        ctx = multiprocessing.get_context("spawn")
+        procs = [ctx.Process(target=time.sleep, args=(60,)) for _ in range(4)]
+        for proc in procs:
+            proc.start()
+        self.addCleanup(lambda: [p.kill() or p.join() for p in procs])
+        mgr, stopped = self._manager(enable_dwdp=True)
+        mgr.engine_core_processes = procs
+        mgr._start_rank_death_watch()
+        self.assertTrue(mgr.is_healthy())
+        procs[2].kill()
+        deadline = time.monotonic() + 10
+        while len(stopped) < 4 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(mgr.is_healthy())
+        self.assertEqual(stopped, [0, 1, 2, 3])
+
+    def test_without_dwdp_no_process_watch_is_started(self):
+        import threading
+
+        mgr, _ = self._manager(enable_dwdp=False)
+        mgr.engine_core_processes = [SimpleNamespace(sentinel=None)]
+        mgr._start_rank_death_watch()
+        self.assertFalse(
+            [t for t in threading.enumerate() if t.name.endswith("-rank-death")]
+        )
 
 
 class SharedInitialiserIsTheOnlyPathTest(unittest.TestCase):

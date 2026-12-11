@@ -2457,6 +2457,12 @@ def _aiter_has_tp_small_moe() -> bool:
     return all(hasattr(MegaMoeTP, name) for name in entries)
 
 
+# Below this per-forward token budget a DWDP forward cannot hide the pull of
+# the peers' experts (12-08, M3.1-Flash on MI355X: 32K prompts at MNBT 32K left
+# 0.36 s of waiting per forward, MNBT 64K under 25 ms).
+DWDP_MIN_BATCHED_TOKENS = 65536
+
+
 @dataclass
 class Config:
     model: str
@@ -2625,6 +2631,10 @@ class Config:
     dp_logical_size: int = 0
     master_addr: str = "127.0.0.1"
     enable_dp_attention: bool = False
+    # Distributed Weight Data Parallelism: the DP engines (TP 1, pure DP) run
+    # every step on their own, with no cross-rank collective in the forward.
+    # See `_init_dwdp`.
+    enable_dwdp: bool = False
     # DP request-routing strategy used by CoreManager to pick an engine rank:
     # "round_robin" | "least_requests" (default) | "least_tokens" |
     # "prefix_spread". Only has an effect when more than one DP engine rank is
@@ -2902,6 +2912,124 @@ class Config:
                 }
             )
         )
+
+    def _init_dwdp(self) -> None:
+        """Validate DWDP: pure-DP engines (TP 1, no DP attention, no EP) that
+        each run a whole forward alone on one node, as a P/D prefill instance
+        (aggregated only with ATOM_DWDP_AGGREGATED). Called from
+        `prepare_config`, once the DP topology is final."""
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            disaggregated_kv_role,
+        )
+
+        pc = self.parallel_config
+        dp = pc.data_parallel_size
+        local = pc.data_parallel_size_local
+        spec = self.speculative_config
+        role = disaggregated_kv_role(self)
+        # A P/D producer's DSpark drafter only writes the draft's context KV
+        # for the consumer: it never proposes, so it issues no DP collective.
+        dspark_producer = (
+            spec is not None and role == "kv_producer" and spec.use_dspark()
+        )
+        checks = (
+            (dp < 2, f"--data-parallel-size {dp}: DWDP needs at least 2 engines"),
+            (self.tensor_parallel_size != 1, "--tensor-parallel-size must be 1"),
+            (self.enable_dp_attention, "--enable-dp-attention is not supported"),
+            (self.enable_expert_parallel, "expert parallelism is not supported"),
+            (self.pipeline_parallel_size != 1, "pipeline parallelism is not supported"),
+            (
+                self.prefill_context_parallel_size != 1
+                or self.decode_context_parallel_size != 1
+                or self.sequence_parallel_size != 1,
+                "PCP / DCP / SP are not supported",
+            ),
+            (
+                spec is not None and not dspark_producer,
+                (
+                    "speculative decoding is supported only as a P/D kv_producer "
+                    "with a DSpark drafter"
+                ),
+            ),
+            (
+                dspark_producer and self.dspark.draft_window_state,
+                "--dspark-config draft_window_state is not supported",
+            ),
+            (self.eplb_enable, "EPLB is not supported"),
+            (self.enable_tbo or self.enable_tbo_decode, "TBO is not supported"),
+            (self.moe_backend == "mega", "--moe-backend mega is not supported"),
+            (self.enable_mixed_prefill_decode, "mixed prefill/decode is not supported"),
+            (
+                local != dp,
+                (
+                    "DWDP runs on one node: --data-parallel-size-local must equal "
+                    "--data-parallel-size"
+                ),
+            ),
+            (role == "kv_consumer", "a P/D decode instance cannot run DWDP"),
+            (
+                role != "kv_producer" and not envs.ATOM_DWDP_AGGREGATED,
+                (
+                    "DWDP serves P/D prefill (kv_role kv_producer): aggregated, "
+                    "every decode step pulls every peer's experts; set "
+                    "ATOM_DWDP_AGGREGATED=1 to run it anyway"
+                ),
+            ),
+            (
+                envs.ATOM_USE_TRITON_MOE or envs.ATOM_USE_TRITON_MOE_A4W4,
+                (
+                    "ATOM_USE_TRITON_MOE / ATOM_USE_TRITON_MOE_A4W4 read their own "
+                    "expert layouts, which the staged expert table does not replace"
+                ),
+            ),
+            (self.enable_rapidserve, "RapidServe is not supported"),
+            (self.dp_logical_size > 0, "simulated DP is not supported"),
+            (self.weight_sync_runner, "the weight-sync runner is not supported"),
+            (is_plugin_mode(), "plugin mode is not supported"),
+            (
+                not self.enforce_eager,
+                (
+                    "--enforce-eager is required: the expert prefetch is not "
+                    "captured in CUDA graphs"
+                ),
+            ),
+            (
+                "expandable_segments:True"
+                in os.environ.get("PYTORCH_HIP_ALLOC_CONF", "")
+                + os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""),
+                "expandable segments cannot be shared over CUDA IPC",
+            ),
+            (
+                envs.ATOM_DP_LM_HEAD_MODE == "argmax",
+                "ATOM_DP_LM_HEAD_MODE=argmax shards the LM head across DP",
+            ),
+            (
+                self.dp_share_cache_lockstep,
+                "--dp-share-cache-lockstep models engines that step together",
+            ),
+        )
+        for bad, reason in checks:
+            if bad:
+                raise ValueError(f"--enable-dwdp: {reason}.")
+        if envs.ATOM_DP_DISPATCH_DEPTH > 0:
+            logger.warning(
+                "--enable-dwdp: ATOM_DP_DISPATCH_DEPTH paces dispatch for "
+                "lockstep DP engines; it has no use here."
+            )
+        if self.max_num_batched_tokens < DWDP_MIN_BATCHED_TOKENS:
+            logger.warning(
+                "--enable-dwdp: --max-num-batched-tokens %d; every forward pulls "
+                "every peer's experts once, which a forward of fewer than about "
+                "%d tokens does not hide.",
+                self.max_num_batched_tokens,
+                DWDP_MIN_BATCHED_TOKENS,
+            )
+        # The workers default it to 0 (`process_env.gpu_worker_env`).
+        if os.environ.get("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0") != "0":
+            logger.warning(
+                "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "
+                "pulls from several peers may share an SDMA engine."
+            )
 
     def _init_sequence_parallel(self) -> None:
         """Validate Ulysses SP, which runs over AITER's PCP process group."""
