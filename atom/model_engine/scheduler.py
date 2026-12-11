@@ -1354,6 +1354,11 @@ class Scheduler:
         # (seq id, prompt tokens reused) of requests `share_cache` routing placed
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
+        # Prefill budget a running chunked prefill leaves to waiting requests
+        # (`_partial_reserve_tokens`); 0 = off.
+        self._partial_reserve = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
+        # Shortest-first admission (`_order_waiting_shortest_first`); 0 = FIFO.
+        self._shortest_first_age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
 
     def _should_yield_decode_to_group_prefill(self, decision: PrefillDecision) -> bool:
         """Whether a decode-only rank yields to a group prefill this tick.
@@ -1849,6 +1854,126 @@ class Scheduler:
                 cost += self._chunk_cost(start, k)
                 tokens += k
         return cost
+
+    def _partial_reserve_tokens(self, budget: int) -> int:
+        """Tokens of this step's prefill `budget` running chunked prefills leave
+        to waiting requests (ATOM_SCHED_PARTIAL_RESERVE_TOKENS), so a long
+        prefill does not hold short requests behind it until its last chunk:
+        the whole prefill of the waiting heads, in order, while it fits the
+        reserve -- a head that would not finish in it, or that the long-prefill
+        cap would cut (a tier resume is never cut), ends the count, as it would
+        only become one more partial. Heads Phase 2 walks past this step are
+        not counted: one held at the P/D admission gate, and, up to its bypass
+        limit, one with a tier load coming or a pending lookup or shared
+        prefix. The count stops where admission's probe stops (an allocation
+        refusal, the remote-KV slots, an in-flight prefix wait). 0 when off,
+        when no slot is free, or when the partials would be left less than one
+        aligned chunk unit. Probes without recording."""
+        cap = self._partial_reserve
+        slots = self.max_num_seqs - len(self.running)
+        if cap <= 0 or slots <= 0 or not self.waiting:
+            return 0
+        need = 0
+        bm = self.block_manager
+        bypass = self._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
+        admission_ready = getattr(self.kv_connector, "admission_ready", None)
+        for seq in self._waiting_prefills():
+            if slots <= 0:
+                break
+            if callable(admission_ready) and not admission_ready(seq):
+                continue  # P/D: waits for D's pages, Phase 2 passes it
+            tier_waiter = self._tier_waiter_resume(seq)
+            if tier_waiter is not None:
+                resume, start = tier_waiter
+            else:
+                if bm.shared_prefix_pending(seq) or self._head_waits_on_tier_lookup(
+                    seq
+                ):
+                    bypass -= 1
+                    if bypass < 0:
+                        break
+                    continue
+                cached_blocks = bm.can_allocate_memoized(seq)
+                if cached_blocks < 0 or slots <= self._num_parked_remote_kv:
+                    break
+                resume = cached_blocks * bm.hash_block_size
+                if seq.offload_joint.kv_prefix_tokens > resume:
+                    continue  # Phase 2 loads it from the tier first
+                if self._local_prefill_coalescing and self._waits_for_inflight_prefix(
+                    seq, resume
+                ):
+                    break
+                start = bm.replay_start(seq, resume, hit=True)
+            # The whole prefill, not one long-prefill-capped chunk.
+            tokens = max(0, seq.num_tokens - start)
+            if need + tokens > cap or (
+                tier_waiter is None  # Phase 2 resumes a tier load uncapped
+                and self._new_prefill_tokens(seq, start, resume) < tokens
+            ):
+                break
+            need += tokens
+            slots -= 1
+        reserve = need
+        # A partial's chunk is floored onto the grid: less room starves it.
+        if budget - reserve < self._chunk_alignment():
+            return 0
+        return reserve
+
+    # How far into `waiting` shortest-first ordering looks; the rest keeps its order.
+    _SHORTEST_FIRST_DEPTH = 64
+
+    def _order_waiting_shortest_first(self) -> None:
+        """Reorder the head of `waiting` shortest prefill first
+        (ATOM_SCHED_SHORTEST_FIRST_AGE_S).
+
+        Four groups, in this order, each keeping its queue order: requests
+        that own blocks (a tier resume: moving them back would hold their
+        blocks longer), requests that have waited at least the age cap or
+        carry no arrival stamp (so no request starves), the rest by the
+        prefill tokens they would compute -- the prompt past the memoised HBM
+        prefix probe, or the whole prompt when the probe refuses --, then
+        requests parked for a remote/tier load, behind as Phase 2 left them.
+        Only the first `_SHORTEST_FIRST_DEPTH` entries are ordered. Admission
+        rules are unchanged.
+        """
+        age = self._shortest_first_age_s
+        if age <= 0 or len(self.waiting) < 2:
+            return
+        depth = min(len(self.waiting), self._SHORTEST_FIRST_DEPTH)
+        head = list(itertools.islice(self.waiting, depth))
+        now = time.time()
+        owned, aged, rest, loading = [], [], [], []
+        for seq in head:
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                loading.append(seq)
+            elif seq.block_table:
+                owned.append(seq)
+            elif seq.arrive_time <= 0 or now - seq.arrive_time >= age:
+                aged.append(seq)
+            else:
+                rest.append(seq)
+
+        def new_tokens(seq: Sequence) -> int:
+            if seq.status == SequenceStatus.ABORTED:
+                return 0
+            cached_blocks = self.block_manager.can_allocate_memoized(seq)
+            if cached_blocks < 0:
+                return seq.num_tokens
+            return max(
+                0, seq.num_tokens - cached_blocks * self.block_manager.hash_block_size
+            )
+
+        ordered = (
+            owned
+            + aged
+            + (sorted(rest, key=new_tokens) if len(rest) > 1 else rest)
+            + loading
+        )
+        if ordered == head:
+            return
+        for _ in range(depth):
+            self.waiting.popleft()
+        self.waiting.extendleft(reversed(ordered))
 
     def _balance_prefill_step(self, own: float) -> None:
         """Set this prefill step's cost target from every DP rank's chunk cost.
@@ -2886,6 +3011,8 @@ class Scheduler:
         )
         if self.enable_mixed_prefill_decode:
             self.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
+        # Before the remote-KV pass, so a settled resume still moves ahead.
+        self._order_waiting_shortest_first()
         self._prioritize_ready_remote_kv_requests()
         self._park_ready_offload_partial_prefills()
         # Reclaim aborted heads even when decode protection vetoes Phase 2.
@@ -3001,6 +3128,9 @@ class Scheduler:
                 # the partials in waiting_requests: the backlog flag counts
                 # only the fresh requests beyond them
                 partial_requests=self._partial_prefill_count,
+                # the busy decode interval's queue (partials and requests a
+                # drain holds back not counted)
+                queued_requests=admittable_waiting,
                 # read by the delayer's initial ramp only
                 free_slots=free_slots,
                 probe=functools.partial(self._prefill_probe, limits, found),
@@ -3033,7 +3163,18 @@ class Scheduler:
         # Phase 2 in lockstep. Inside that, skip the running-queue scan entirely
         # when no seq is mid-prefill — the common steady-state decode case —
         # using the counter maintained by postprocess / preempt / finished-removal.
+        # Phase 2's first prefill-delay check, taken here so Phase 1 reserves
+        # nothing for a Phase 2 that admits nobody. Not repeated: `_passed_delay`
+        # restarts the prompt-latency clock.
+        delay_passed = delayer_allows and (
+            self.delay_factor <= 0 or self._passed_delay(time.time())
+        )
         if delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0:
+            # Partials leave the reserve of the budget to Phase 2's waiting
+            # requests (ATOM_SCHED_PARTIAL_RESERVE_TOKENS).
+            partial_budget = prefill_budget - (
+                self._partial_reserve_tokens(prefill_budget) if delay_passed else 0
+            )
             for seq in self.running:
                 if num_seqs_prefill >= self.max_num_seqs:
                     break
@@ -3049,7 +3190,7 @@ class Scheduler:
                     resume,
                     num_batched_tokens,
                     cap_from=max(resume, seq.replay_until),
-                    budget=prefill_budget,
+                    budget=partial_budget,
                 )
                 if chunk:
                     self._resume_prefill(seq, start, hit=False)
@@ -3069,14 +3210,20 @@ class Scheduler:
         # Early-loading requests held in `prefix_waiters` (they keep their place
         # but bound nothing: they are not waiting on a lookup).
         early_waiting = 0
+        delay_checked = False  # the first check is `delay_passed`, above
         while (
             delayer_allows
-            and (self.delay_factor <= 0 or self._passed_delay(time.time()))
+            and (
+                (self.delay_factor <= 0 or self._passed_delay(time.time()))
+                if delay_checked
+                else delay_passed
+            )
             and self.waiting
             and num_seqs_prefill < self.max_num_seqs
             and num_batched_tokens < prefill_budget
             and self._tick_cost < self._tick_cost_limit
         ):
+            delay_checked = True
             if len(prefix_waiters) > early_waiting:
                 # A lookup waiter is parked, so each further head spends the
                 # bypass budget -- except an early load in flight, which is
