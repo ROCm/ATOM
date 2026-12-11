@@ -736,9 +736,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel serves the shape; anything else keeps the packed path. Off: the
     # packed path everywhere, as before.
     "ATOM_DSA_PREFILL_DENSE_HIP": lambda: _flag_env("ATOM_DSA_PREFILL_DENSE_HIP", "0"),
-    # Under ATOM_DSA_PREFILL_DENSE_HIP: a request with fewer keys than this is
-    # scored by the Triton/Gluon kernel into the dense view instead (the HIP
-    # kernel loses on small shapes), with the per-row prefill top-k.
+    # Under ATOM_DSA_PREFILL_DENSE_HIP: a pass whose widest request has fewer
+    # keys than this keeps the packed path (a few bands, not two launches per
+    # request); in a dense pass, a request with fewer keys is scored by the
+    # Triton/Gluon kernel into the dense view (the HIP kernel loses on small
+    # shapes).
     "ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS": lambda: int(
         os.getenv("ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS", "16384")
     ),

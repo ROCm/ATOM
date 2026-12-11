@@ -149,16 +149,25 @@ def test_builder_passes_match_dense(monkeypatch, world, local, mode, stable):
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("prefix", ["", "ubatch_0_"])
 @pytest.mark.parametrize(
-    "min_keys,sampled_keys", [(0, 0), (0, 1 << 30), (1 << 30, 1 << 30), (600, 600)]
+    "min_keys,sampled_keys,key_capacity",
+    [
+        (0, 0, 800),
+        (0, 1 << 30, 800),
+        (600, 600, 800),  # the 513-key pass packed, the 769-key one dense
+        (600, 600, 1300),  # one dense pass: Triton for 513 keys, HIP for 769
+        (1 << 30, 1 << 30, 800),  # no pass wide enough: all packed
+    ],
 )
 @pytest.mark.parametrize("topk", [64, 512])
 def test_dense_hip_passes_match_dense(
-    monkeypatch, local, prefix, min_keys, sampled_keys, topk
+    monkeypatch, local, prefix, min_keys, sampled_keys, key_capacity, topk
 ):
-    """ATOM_DSA_PREFILL_DENSE_HIP: the same two requests and passes as above,
-    each request's rows scored densely -- HIP or Triton logits, sampled or
-    per-row top-k, picked per request by the key thresholds -- select what dense
-    scoring of every key selects, in request-local ids or the gathered run's."""
+    """ATOM_DSA_PREFILL_DENSE_HIP: the same two requests as above, in one or two
+    passes. A pass whose widest request reaches the key threshold scores each
+    request's rows densely -- HIP or Triton logits, sampled or per-row top-k,
+    picked per request by the key thresholds -- and a narrower pass packed; both
+    select what dense scoring of every key selects, in request-local ids or the
+    gathered run's."""
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS", str(min_keys))
     monkeypatch.setenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", str(sampled_keys))
@@ -176,23 +185,34 @@ def test_dense_hip_passes_match_dense(
     plane = LogitsWorkspace(1536, "cuda")  # 2 rows of 769 keys a band: 2+ bands
     storage = torch.full((plane.capacity + 34,), float("nan"), device="cuda")
     plane._logits = storage[17:-17]
-    key_ws = ConcatKeyWorkspace(800, DIM, FP8, "cuda")
+    key_ws = ConcatKeyWorkspace(key_capacity, DIM, FP8, "cuda")
     builder, var = _builder(0, 1, prefix, plane, key_ws)
     builder.index_n_heads = HEADS
     builder.model_runner.config = SimpleNamespace(
         hf_config=SimpleNamespace(index_head_dim=DIM)
     )
     rows = _rows(builder, var, table, starts, False, prefix)
-    assert [p.requests for p in rows.passes] == [((0, 4, 0, 513),), ((4, 7, 0, 769),)]
+    if key_capacity < 1282:  # a pass a request
+        planned = [((0, 4, 0, 513),), ((4, 7, 0, 769),)]
+    else:
+        planned = [((0, 4, 0, 513), (4, 7, 513, 1282))]
+    wide = [max(c1 - c0 for *_, c0, c1 in reqs) >= min_keys for reqs in planned]
+    planned = [reqs if w else () for reqs, w in zip(planned, wide)]
+    assert [p.requests for p in rows.passes] == planned
     actual = torch.full((count, topk), -99, dtype=torch.int32, device="cuda")
-    calls = []
-    real = score._score_concat_passes
-    monkeypatch.setattr(score, "_score_concat_passes", lambda *a: calls.append(a))
+    packed = []
+    real = score._score_concat_pass
+
+    def record(*a):
+        packed.append(a[4])
+        real(*a)
+
+    monkeypatch.setattr(score, "_score_concat_pass", record)
     score.score_topk(
         q, w, IndexCache(cache, None, BLOCK), rows,
         topk=topk, stable=False, out=actual, request_local=local,
     )  # fmt: skip
-    assert not calls  # the packed path did not run
+    assert packed == [p for p in rows.passes if not p.requests]
     assert torch.isnan(storage[:17]).all() and torch.isnan(storage[-17:]).all()
     base = starts[:, None] if local else 0
 
@@ -203,7 +223,6 @@ def test_dense_hip_passes_match_dense(
     assert torch.equal((actual >= 0).sum(1), vis.clamp_max(topk).long())
     torch.testing.assert_close(picked(actual), picked(expected), rtol=1e-5, atol=1e-6)
     # Stable top-k keeps the packed path (the dense one is not stable).
-    monkeypatch.setattr(score, "_score_concat_passes", real)
     stable = torch.full((count, topk), -99, dtype=torch.int32, device="cuda")
     score.score_topk(
         q, w, IndexCache(cache, None, BLOCK), rows,

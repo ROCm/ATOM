@@ -3272,6 +3272,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self.dcp_rank,
             self.dcp_world_size,
             dense=self._dense_prefill_scored(pcp_split),
+            dense_min_keys=envs.ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS,
         )
         group.set_counts({name: len(row_ends)})
         return passes
@@ -3279,8 +3280,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _dense_prefill_scored(self, pcp_split: bool) -> bool:
         """Whether this FP8 prefill's passes are planned for dense HIP scoring
         (`ATOM_DSA_PREFILL_DENSE_HIP`): only with every row on this rank (no
-        DCP, no PCP split) and an indexer shape the HIP kernel serves. The
-        score side still falls back per pass (stable top-k)."""
+        DCP, no PCP split) and an indexer shape the HIP kernel serves; then
+        each pass whose widest request has `ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS`
+        keys (`concat_passes`). The score side still falls back (stable top-k)."""
         if not envs.ATOM_DSA_PREFILL_DENSE_HIP or pcp_split or self.dcp_world_size != 1:
             return False
         from atom.model_ops.indexer import score

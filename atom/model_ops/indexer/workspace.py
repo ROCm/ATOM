@@ -164,13 +164,16 @@ def concat_passes(
     rank=0,
     world=1,
     dense=False,
+    dense_min_keys=0,
 ):
     """Consecutive requests whose keys (`key_cu`) fit `key_capacity`, their rows
     (`row_cu`) split over the `world` ranks; this rank's packed into bands of
     `plane_capacity`, offsets into `offsets`. Every DCP rank plans alike.
     `dense` (one rank only) also lists each pass's requests
-    (`ConcatPass.requests`) for dense scoring; the packed plan is made either
-    way, the fallback."""
+    (`ConcatPass.requests`) for dense scoring, in a pass whose widest request
+    has `dense_min_keys` keys or more: a pass of short requests only keeps its
+    few packed bands, not a launch pair per request. The packed plan is made
+    either way, the fallback."""
     if dense and world != 1:
         raise ValueError("dense indexer passes need every row on one rank")
     passes, first, requests = [], 0, len(key_cu) - 1
@@ -201,6 +204,8 @@ def concat_passes(
                 for r in range(first, end)
                 if row_cu[r + 1] > row_cu[r]
             )
+            if max((c1 - c0 for _, _, c0, c1 in members), default=0) < dense_min_keys:
+                members = ()
         passes.append(
             ConcatPass(
                 first,
