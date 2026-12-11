@@ -307,3 +307,24 @@ def test_a_moriio_receive_keeps_no_prefix():
     assert offset(SimpleNamespace(is_producer=True), receive, 17, 12) is None
     receive.kv_transfer_params["do_remote_prefill"] = False
     assert offset(SimpleNamespace(is_producer=False), receive, 17, 12) is None
+
+
+def test_a_moriio_incremental_push_receive_keeps_its_prefix():
+    # ATOM_MORIIO_INCREMENTAL_PUSH, write mode: the push skips the blocks D
+    # holds, so the receive keeps the hit (at most all blocks but the last);
+    # a model with per-request state, or the switch off, still keeps none.
+    with atom_under_stubs() as load:
+        moriio = load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
+    offset = moriio.MoRIIOConnectorScheduler.pd_receive_block_offset
+    params = {"do_remote_prefill": True}
+    receive = SimpleNamespace(kv_transfer_params=params, has_per_req_cache=False)
+    skips = SimpleNamespace(is_producer=False, _push_skips_held=True)
+    assert offset(skips, receive, 17, 12) == 12
+    assert offset(skips, receive, 17, 17) == 16
+    assert offset(skips, receive, 17, 0) == 0
+    stateful = SimpleNamespace(kv_transfer_params=params, has_per_req_cache=True)
+    assert offset(skips, stateful, 17, 12) == 0
+    off = SimpleNamespace(is_producer=False, _push_skips_held=False)
+    assert offset(off, receive, 17, 12) == 0
+    producer = SimpleNamespace(is_producer=True, _push_skips_held=True)
+    assert offset(producer, receive, 17, 12) is None
