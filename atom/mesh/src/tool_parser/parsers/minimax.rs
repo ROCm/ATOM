@@ -42,6 +42,8 @@ pub struct MiniMaxParser {
     current_tool_id: i32,
     streamed_args_for_tool: Vec<String>,
     current_function_name: String,
+    /// The parameter schema of the call being streamed.
+    current_schema: Option<Value>,
     in_tool_call: bool,
     function_name_sent: bool,
     tool_call_start_token: &'static str,
@@ -68,6 +70,7 @@ impl MiniMaxParser {
             current_tool_id: -1,
             streamed_args_for_tool: Vec::new(),
             current_function_name: String::new(),
+            current_schema: None,
             in_tool_call: false,
             function_name_sent: false,
             tool_call_start_token: "]<]minimax[>[<tool_call>",
@@ -96,36 +99,28 @@ impl MiniMaxParser {
         serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
     }
 
-    fn decode_xml_entities(text: &str) -> String {
-        text.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&amp;", "&")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-    }
-
-    /// `value_str` as the first of `types` it reads as, in vLLM's order (null,
+    /// `text` as the first of `types` it reads as, in vLLM's order (null,
     /// integer, number, boolean, object, array, string); inferred when none fits.
-    fn coerce_parameter(value_str: &str, types: &[&str]) -> Value {
-        let decoded = Self::decode_xml_entities(value_str);
+    /// Entities stay as written: M3's chat template renders values unescaped, and
+    /// vLLM decodes none.
+    fn coerce_parameter(text: &str, types: &[&str]) -> Value {
         let coerced = [
             "null", "integer", "number", "boolean", "object", "array", "string",
         ]
         .into_iter()
         .filter(|t| types.contains(t))
         .find_map(|t| match t {
-            "null" => decoded
+            "null" => text
                 .trim()
                 .eq_ignore_ascii_case("null")
                 .then_some(Value::Null),
-            _ => helpers::coerce_by_schema_type(&decoded, Some(t)),
+            _ => helpers::coerce_by_schema_type(text, Some(t)),
         });
         coerced.unwrap_or_else(|| {
-            if decoded.starts_with('{') || decoded.starts_with('[') {
-                serde_json::from_str::<Value>(&decoded)
-                    .unwrap_or_else(|_| Self::parse_value(&decoded))
+            if text.starts_with('{') || text.starts_with('[') {
+                serde_json::from_str::<Value>(text).unwrap_or_else(|_| Self::parse_value(text))
             } else {
-                Self::parse_value(&decoded)
+                Self::parse_value(text)
             }
         })
     }
@@ -189,7 +184,10 @@ fn function_schema<'a>(tools: &'a [Tool], name: &str) -> Option<&'a Value> {
 
 /// Deepest element nesting read; a deeper parameter is dropped, as vLLM drops it.
 const MAX_ELEMENT_DEPTH: usize = 128;
-/// The field a mixed element's own text goes under, beside its children.
+/// The field a mixed element's own text goes under, beside its children; `$` is
+/// prepended while a child already has that name. vLLM's MiniMax-M3 tool parser
+/// does the same (`MIXED_TEXT_FIELD` and `push_mixed_text_element` in
+/// `rust/src/parser/src/tool/minimax_m3.rs`), so both routers return one shape.
 const MIXED_TEXT_FIELD: &str = "$text";
 
 /// An element's value: its text, or its `(name, value)` children in order.
@@ -496,6 +494,7 @@ impl ToolParser for MiniMaxParser {
 
                 self.current_function_name.clone_from(&function_name);
                 self.function_name_sent = true;
+                self.current_schema = function_schema(tools, &function_name).cloned();
 
                 if self.current_tool_id == -1 {
                     self.current_tool_id = 0;
@@ -523,7 +522,7 @@ impl ToolParser for MiniMaxParser {
             let Some(invoke_end) = self.buffer.find(self.invoke_end_token) else {
                 break;
             };
-            let schema = function_schema(tools, &self.current_function_name);
+            let schema = self.current_schema.as_ref();
             let args = Value::Object(Self::parse_parameters(&self.buffer[..invoke_end], schema));
             let tool_id = self.current_tool_id as usize;
             let args_json = args.to_string();
@@ -555,6 +554,16 @@ impl ToolParser for MiniMaxParser {
     }
 
     fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
+        // A stream cut before `</invoke>`: the parameters that closed, as
+        // `parse_complete` reads the same text.
+        if self.function_name_sent && self.current_tool_id >= 0 {
+            let args = Self::parse_parameters(&self.buffer, self.current_schema.as_ref());
+            return Some(vec![ToolCallItem {
+                tool_index: self.current_tool_id as usize,
+                name: None,
+                parameters: Value::Object(args).to_string(),
+            }]);
+        }
         helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
     }
 
@@ -564,6 +573,7 @@ impl ToolParser for MiniMaxParser {
         self.current_tool_id = -1;
         self.streamed_args_for_tool.clear();
         self.current_function_name.clear();
+        self.current_schema = None;
         self.in_tool_call = false;
         self.function_name_sent = false;
     }
@@ -1014,6 +1024,48 @@ mod tests {
         assert_eq!(args, json!({"note": "<b>bold</b> text"}));
     }
 
+    /// An entity stays as written, top-level and nested: M3 renders values unescaped.
+    #[tokio::test]
+    async fn an_entity_in_a_value_stays_as_written() {
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="create_order">"#,
+            "<note>a &amp;&amp; b &lt;p&gt;",
+            "</note>",
+            "<address>",
+            "<zip>&quot;x&quot;",
+            "</zip>",
+            "</address>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(
+            complete_args(&output, &order_tools()).await,
+            json!({"note": "a &amp;&amp; b &lt;p&gt;", "address": {"zip": "&quot;x&quot;"}})
+        );
+    }
+
+    /// A stream cut before `</invoke>` flushes the parameters that closed, as
+    /// `parse_complete` reads the same text.
+    #[tokio::test]
+    async fn a_stream_cut_mid_invoke_flushes_its_closed_parameters() {
+        let tools = order_tools();
+        let output = order_output();
+        let cut = &output[..output.find("<sku>pen").unwrap()];
+        let mut parser = MiniMaxParser::new();
+        let result = parser.parse_incremental(cut, &tools).await.unwrap();
+        assert!(result.calls.iter().all(|call| call.parameters.is_empty()));
+        let flushed = parser.get_unstreamed_tool_args().unwrap();
+        let args: serde_json::Value = serde_json::from_str(&flushed[0].parameters).unwrap();
+        assert_eq!(args, json!({"user_id": 42}));
+        assert_eq!(complete_args(cut, &tools).await, args);
+        // Once the invoke closes there is nothing left to flush.
+        let mut parser = MiniMaxParser::new();
+        parser.parse_incremental(&output, &tools).await.unwrap();
+        assert!(parser.get_unstreamed_tool_args().is_none());
+    }
+
     /// Types come from `anyOf`/`oneOf`/`allOf` too, as vLLM's
     /// `extract_types_from_schema` reads them.
     #[tokio::test]
@@ -1060,6 +1112,86 @@ mod tests {
         assert_eq!(
             complete_args(&output, &[]).await,
             json!({"range": {"lo": "3"}})
+        );
+    }
+
+    /// A tool call MiniMax-M3.1-Flash generated, captured raw from `/v1/completions`
+    /// (no server-side parser): every tag carries the namespace token, and nested
+    /// list items arrive as repeated `<item>` elements.
+    #[tokio::test]
+    async fn a_captured_m3_tool_call_with_nested_lists_parses_by_schema() {
+        let output = r#"]<]minimax[>[<tool_call>
+]<]minimax[>[<invoke name="create_tasks">]<]minimax[>[<project>atlas]<]minimax[>[</project>]<]minimax[>[<tasks>]<]minimax[>[<item>]<]minimax[>[<title>fix login]<]minimax[>[</title>]<]minimax[>[<priority>1]<]minimax[>[</priority>]<]minimax[>[<tags>]<]minimax[>[<item>auth]<]minimax[>[</item>]<]minimax[>[<item>bug]<]minimax[>[</item>]<]minimax[>[</tags>]<]minimax[>[</item>]<]minimax[>[<item>]<]minimax[>[<title>write docs]<]minimax[>[</title>]<]minimax[>[<priority>3]<]minimax[>[</priority>]<]minimax[>[<tags>]<]minimax[>[<item>docs]<]minimax[>[</item>]<]minimax[>[</tags>]<]minimax[>[</item>]<]minimax[>[</tasks>]<]minimax[>[</invoke>
+]<]minimax[>[</tool_call>"#;
+        let tools = vec![Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "create_tasks".to_string(),
+                description: None,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "project": {"type": "string"},
+                        "tasks": {"type": "array", "items": {"type": "object", "properties": {
+                            "title": {"type": "string"},
+                            "priority": {"type": "integer"},
+                            "tags": {"type": "array", "items": {"type": "string"}}
+                        }}}
+                    }
+                }),
+                strict: None,
+            },
+        }];
+        assert_eq!(
+            complete_args(output, &tools).await,
+            json!({"project": "atlas", "tasks": [
+                {"title": "fix login", "priority": 1, "tags": ["auth", "bug"]},
+                {"title": "write docs", "priority": 3, "tags": ["docs"]}
+            ]})
+        );
+    }
+
+    /// An element holding both text and children keeps its text under `$text`,
+    /// as vLLM's `minimax_m3_mixed_content_is_preserved_as_text_field`.
+    #[tokio::test]
+    async fn mixed_content_keeps_its_text_under_a_reserved_field() {
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="convert">"#,
+            "<payload>text before ",
+            "<child>value",
+            "</child> text after",
+            "</payload>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(
+            complete_args(&output, &[]).await,
+            json!({"payload": {"child": "value", "$text": "text before  text after"}})
+        );
+    }
+
+    /// A child named `$text` pushes the mixed text to `$$text`, as vLLM's
+    /// `minimax_m3_mixed_text_field_avoids_child_name_collision`.
+    #[tokio::test]
+    async fn mixed_text_field_avoids_a_child_of_the_same_name() {
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="convert">"#,
+            "<payload>text",
+            "<$text>child text",
+            "</$text>",
+            "<child>value",
+            "</child>",
+            "</payload>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(
+            complete_args(&output, &[]).await,
+            json!({"payload": {"$text": "child text", "$$text": "text", "child": "value"}})
         );
     }
 
