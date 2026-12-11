@@ -71,7 +71,7 @@ from atom.model_engine.mixed_budget import (
 )
 from atom.model_engine.mixed_profile import (
     dp_decode_profile_shapes,
-    dp_head_max_tokens,
+    dp_head_probe_bound,
     profile_mixed_memory,
     warmup_mixed_cache,
 )
@@ -1851,10 +1851,11 @@ class ModelRunner:
             # bound it takes the replicated head, so the largest decode the
             # sharded head still runs is warmed too: its exchange buffers then
             # count in the peak KV sizing reads. The bound is set by now
-            # (`_calibrate_dp_lm_heads` runs first, `_maybe_warmup`).
+            # (`_calibrate_dp_lm_heads` runs first, `_maybe_warmup`), and
+            # agreed over PP stages, which must all run the same forwards.
             max_bs, width = max_schedulable_decode(self)
             for _, decode_bs, _ in dp_decode_profile_shapes(
-                max_bs, width, dp_head_max_tokens(self.model)
+                max_bs, width, dp_head_probe_bound(self)
             ):
                 decode_seqs = {}
                 for _ in range(decode_bs):

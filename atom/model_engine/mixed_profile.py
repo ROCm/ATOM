@@ -93,6 +93,28 @@ def dp_head_max_tokens(model) -> int:
     return max((b for b in bounds if b is not None), default=0)
 
 
+def _pp_group():
+    from aiter.dist.parallel_state import get_pp_group
+
+    return get_pp_group()
+
+
+def dp_head_probe_bound(runner) -> int:
+    """`dp_head_max_tokens` agreed over the PP stages, for the DP decode
+    probes of the warmup and the mixed profile. Only the last stage holds the
+    head, but every stage runs the same forwards (they pass activations on),
+    so a stage without it takes the last stage's bound (a MAX all-reduce over
+    the PP group; collective: every stage calls it at the same point)."""
+    bound = dp_head_max_tokens(runner.model)
+    if getattr(runner.config, "pipeline_parallel_size", 1) <= 1:
+        return bound
+    t = torch.tensor([bound], dtype=torch.int64, device=runner.device)
+    torch.distributed.all_reduce(
+        t, op=torch.distributed.ReduceOp.MAX, group=_pp_group().device_group
+    )
+    return int(t.item())
+
+
 def _profile_spec_tokens(runner):
     drafter = getattr(runner, "drafter", None)
     return 0 if drafter is None else drafter.mtp_k
@@ -222,7 +244,7 @@ def _dp_head_bound_shapes(runner):
     if runner.config.parallel_config.data_parallel_size <= 1:
         return []
     decode_bs, width = max_schedulable_decode(runner)
-    return dp_decode_profile_shapes(decode_bs, width, dp_head_max_tokens(runner.model))
+    return dp_decode_profile_shapes(decode_bs, width, dp_head_probe_bound(runner))
 
 
 def _profile_shapes(runner):

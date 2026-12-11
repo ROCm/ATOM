@@ -204,6 +204,52 @@ def test_default_warmup_runs_the_sharded_head_at_its_bound(
         assert b.total_tokens_num <= bound < decodes[0].total_tokens_num
 
 
+def test_a_stage_without_the_head_runs_the_last_stages_bound_probe(
+    runner_module, load, monkeypatch
+):
+    """Under PP only the last stage holds the head, but the stages pass
+    activations on, so every stage must run the same warmup forwards. A stage
+    without the head takes the last stage's bound from a MAX over the PP
+    group and runs the at-bound probe too."""
+    mixed_profile = load("atom.model_engine.mixed_profile")
+    reduced = []
+
+    def pp_max(t, op=None, group=None):
+        reduced.append((group, op))
+        t.copy_(torch.maximum(t, torch.tensor([16])))
+
+    monkeypatch.setattr(
+        mixed_profile, "_pp_group", lambda: SimpleNamespace(device_group="pp")
+    )
+    monkeypatch.setattr(mixed_profile.torch.distributed, "all_reduce", pp_max)
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        max_model_len=128,
+        max_num_seqs=64,
+        max_num_batched_tokens=4096,
+        enable_dp_attention=True,
+        enable_mixed_prefill_decode=False,
+        prefill_context_parallel_size=1,
+        pipeline_parallel_size=2,
+        speculative_config=None,
+    )
+    runner.block_size, runner.label, runner.device = 16, "stage0", "cpu"
+    runner.model = torch.nn.Sequential(torch.nn.Linear(2, 2))  # no lm_head here
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
+    seen = []
+    runner.forward = seen.append
+    monkeypatch.setattr(
+        runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=8)
+    )
+    monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        runner_module.torch.cuda, "reset_peak_memory_stats", lambda: None
+    )
+    runner.warmup_model()
+    assert [b.total_tokens_num for b in seen[1:]] == [64, 16]
+    assert reduced == [("pp", torch.distributed.ReduceOp.MAX)]
+
+
 def test_every_stage_warms_up_on_the_rows_the_last_stage_does(
     runner_module, monkeypatch
 ):
