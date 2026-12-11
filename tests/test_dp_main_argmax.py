@@ -10,6 +10,7 @@ test_dp_main_argmax_init.py, the sampler bypass in
 test_token_constraint_wiring.py.
 """
 
+import threading
 import types
 
 import pytest
@@ -17,13 +18,15 @@ import torch
 from aiter_stub import atom_without_aiter
 
 eh = None  # bound against the CPU stand-ins by `_modules`
+load_module = None  # imports against the same stand-ins
 
 
 @pytest.fixture(scope="module", autouse=True)
 def _modules():
-    global eh
+    global eh, load_module
     with atom_without_aiter() as load:
         eh = load("atom.model_ops.embed_head")
+        load_module = load
         yield
 
 
@@ -526,6 +529,176 @@ def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
     ]
 
 
+class _ThreadDP:
+    """DP ranks as threads: `torch.distributed.all_reduce` over every rank's
+    tensor (MAX or SUM), each rank its own `get_dp_group()`."""
+
+    def __init__(self, size):
+        self.size = size
+        self.local = threading.local()
+        self.barrier = threading.Barrier(size, timeout=20)
+        self.slots = [None] * size
+
+    def group(self):
+        return self.local.group
+
+    def all_reduce(self, t, op=None, group=None):
+        self.slots[group.rank] = t.clone()
+        self.barrier.wait()
+        stacked = torch.stack(self.slots)
+        is_max = op == torch.distributed.ReduceOp.MAX
+        out = stacked.amax(0) if is_max else stacked.sum(0)
+        self.barrier.wait()
+        t.copy_(out)
+
+    def run(self, fn):
+        """``fn(rank)`` on every rank at once -> each rank's result."""
+        results, errors = [None] * self.size, []
+
+        def worker(rank):
+            self.local.group = types.SimpleNamespace(
+                world_size=self.size,
+                rank_in_group=rank,
+                device_group=types.SimpleNamespace(rank=rank),
+            )
+            try:
+                results[rank] = fn(rank)
+            except BaseException as e:  # noqa: BLE001 - re-raised below
+                errors.append(e)
+                self.barrier.abort()
+
+        threads = [threading.Thread(target=worker, args=(r,)) for r in range(self.size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise errors[0]
+        return results
+
+
+# Made-up per-rank us at ``m`` tokens per rank, replicated flat at 100: rank 0
+# alone would shard through 24 tokens, rank 1 only through 16. The DP-max
+# table (sharded 6m) gives 16 on every rank.
+_SHARDED_US = (4.0, 6.0)
+
+
+@pytest.mark.parametrize("env_bound", [None, 24])
+@pytest.mark.parametrize("mtp_k, ladder_max", [(0, 32), (3, 96)])
+def test_maybe_warmup_calibrates_dp_heads_before_warmup(
+    monkeypatch, env_bound, mtp_k, ladder_max
+):
+    """The real `_maybe_warmup` path on 2 DP ranks (GPU timing and the DP
+    all-reduce faked): calibration runs before `warmup_model`, only for the
+    `ParallelLMHead` that takes the DP-sharded dispatch and has no env bound,
+    with the ladder capped at the largest decode a rank can schedule (32 x 1
+    tokens without a drafter; 96 // 4 = 24 x 4 with MTP3), and every rank
+    ends with the same bound from the DP-reduced timings. Warmup's decodes
+    then see that bound, the sharded head's at-bound probe included."""
+    mr = load_module("atom.model_engine.model_runner")
+    dp = _ThreadDP(2)
+    _set_head_envs(monkeypatch, "all2all", env_bound)
+    monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(eh, "get_dp_group", dp.group)
+    monkeypatch.setattr(mr, "get_dp_group", dp.group)
+    monkeypatch.setattr(
+        mr, "get_tp_group", lambda: types.SimpleNamespace(rank_in_group=0)
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", dp.all_reduce)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(mr.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(mr.torch.cuda, "reset_peak_memory_stats", lambda: None)
+
+    def fake_time(fn, x, align, warmup, iters, rounds):
+        align()  # the real per-round DP alignment, a collective
+        if fn.__name__ == "replicated":
+            return 100.0
+        return _SHARDED_US[dp.group().rank_in_group] * x.shape[0]
+
+    monkeypatch.setattr(eh, "_time_us", fake_time)
+
+    class _BypassHead(eh.ParallelLMHead):
+        dp_sharded_dispatch = False  # e.g. MuseSparkLMHead
+
+    def new_head(cls):
+        head = cls.__new__(cls)
+        torch.nn.Module.__init__(head)
+        head.tp_size, head.num_embeddings = 1, DP * VSHARD
+        head.weight = torch.nn.Parameter(torch.zeros(8, 4), False)
+        head.bias = None
+        head._dp_sharded_logits = lambda x, mode, max_rows=None: x
+        head.local_logits = lambda x, out=None: x
+        head._init_dp_head()
+        return head
+
+    def rank_main(rank):
+        events = []
+        head, bypass = new_head(eh.ParallelLMHead), new_head(_BypassHead)
+        for h, name in ((head, "head"), (bypass, "bypass")):
+            real = h.calibrate_dp_head
+
+            def calibrate(ladder, _real=real, _name=name, **kw):
+                events.append(("calibrate", _name, list(ladder)))
+                return _real(ladder, **kw)
+
+            h.calibrate_dp_head = calibrate
+        runner = mr.ModelRunner.__new__(mr.ModelRunner)
+        runner.config = types.SimpleNamespace(
+            model="test",
+            max_model_len=128,
+            max_num_seqs=32,
+            max_num_batched_tokens=96,
+            enable_dp_attention=True,
+            enable_mixed_prefill_decode=False,
+            prefill_context_parallel_size=1,
+            speculative_config=(
+                types.SimpleNamespace(
+                    use_dspark=lambda: False, num_speculative_tokens=mtp_k
+                )
+                if mtp_k
+                else None
+            ),
+        )
+        if mtp_k:
+            runner.drafter = types.SimpleNamespace(mtp_k=mtp_k, is_block_drafter=False)
+        runner.block_size, runner.label = 16, f"rank{rank}"
+        runner.model = torch.nn.Sequential(head, bypass)
+        runner.tokenID_processor = types.SimpleNamespace(
+            clean=lambda: None, is_pd_producer=False
+        )
+        runner.forward = lambda batch: events.append(
+            (
+                "forward",
+                batch.total_tokens_num if not batch.has_prefill else None,
+                head.dp_head_max_tokens,
+            )
+        )
+        runner._maybe_warmup()
+        return events, head.dp_head_max_tokens, bypass.dp_head_max_tokens
+
+    results = dp.run(rank_main)
+    width = 1 + mtp_k
+    ladder = eh.dp_lm_head_ladder(ladder_max)
+    assert ladder[-1] == ladder_max
+    bound = 16 if env_bound is None else env_bound
+    for events, head_bound, bypass_bound in results:
+        assert head_bound == bound and bypass_bound is None
+        forwards = [e for e in events if e[0] == "forward"]
+        if env_bound is None:
+            # Calibrated once, the dispatch-taking head only, before any
+            # warmup forward, with the capped ladder.
+            assert events[0] == ("calibrate", "head", ladder)
+            assert [e for e in events if e[0] == "calibrate"] == [events[0]]
+        else:
+            assert all(e[0] == "forward" for e in events)
+        # Every warmup forward already sees the final bound.
+        assert {e[2] for e in forwards} == {bound}
+        # Prefill, the maximum decode (replicated), then the sharded head's
+        # largest decode, within the bound.
+        decode_tokens = [e[1] for e in forwards[1:]]
+        assert decode_tokens == [ladder_max, bound // width * width]
+
+
 @pytest.mark.parametrize(
     "raw, expected",
     [
@@ -540,8 +713,9 @@ def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
     ],
 )
 def test_dp_lm_head_max_tokens_env(monkeypatch, raw, expected):
-    """Unset (or unparsable / negative) is None, each mode's own default; 0
-    keeps every unified decode sharded."""
+    """Unset (or unparsable / negative) is None: warmup measures the bound
+    (`calibrate_dp_head`). A set value overrides that; 0 keeps every unified
+    decode sharded."""
     from atom.utils import envs
 
     if raw is None:
