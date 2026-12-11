@@ -12,6 +12,7 @@ what the waiting heads would compute, capped.
 """
 
 import time
+import types
 from unittest import mock
 
 from conftest import MockConfig
@@ -290,6 +291,23 @@ class TestPartialReserveCount:
         # 64 fits the reserve, but admission would prefill only 32 of it: one
         # more partial. The count stops there; the 8 behind it waits its turn.
         assert sched._partial_reserve_tokens(BUDGET) == 16
+
+    def test_the_long_prefill_cap_does_not_cut_a_tier_resume(self, seq_factory):
+        sched = _reserve_sched(200)
+        sched.long_prefill_token_threshold = 32
+        a, _ = _partial_running(sched, seq_factory, 64, 8)
+        sched._tier_waiter_resume = lambda seq: (0, 0) if seq is a else None
+        # Phase 2 prefills a tier resume whole, so all 64 count.
+        assert sched._partial_reserve_tokens(BUDGET) == 72
+
+    def test_a_head_at_the_pd_admission_gate_is_not_counted(self, seq_factory):
+        sched = _reserve_sched(200)
+        a, _ = _partial_running(sched, seq_factory, 64, 40)
+        sched.kv_connector = types.SimpleNamespace(
+            admission_ready=lambda s: s is not a, lookup_would_defer=lambda s: False
+        )
+        # D has not reserved its pages: Phase 2 passes it, so does the count.
+        assert sched._partial_reserve_tokens(BUDGET) == 40
 
     def test_a_head_with_a_tier_load_coming_is_not_counted(self, seq_factory):
         sched = _reserve_sched(200)

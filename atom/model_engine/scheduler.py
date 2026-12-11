@@ -1861,14 +1861,14 @@ class Scheduler:
         prefill does not hold short requests behind it until its last chunk:
         the whole prefill of the waiting heads, in order, while it fits the
         reserve -- a head that would not finish in it, or that the long-prefill
-        cap would cut, ends the count, as it would only become one more
-        partial. Heads Phase 2 walks past this
-        step (a tier load coming, a pending lookup or shared prefix, up to its
-        bypass limit) are not counted; the count stops where admission's
-        probe stops (an allocation refusal, the remote-KV slots, an in-flight
-        prefix wait). 0 when off, when no slot is free, or when the partials
-        would be left less than one aligned chunk unit. Probes without
-        recording."""
+        cap would cut (a tier resume is never cut), ends the count, as it would
+        only become one more partial. Heads Phase 2 walks past this step are
+        not counted: one held at the P/D admission gate, and, up to its bypass
+        limit, one with a tier load coming or a pending lookup or shared
+        prefix. The count stops where admission's probe stops (an allocation
+        refusal, the remote-KV slots, an in-flight prefix wait). 0 when off,
+        when no slot is free, or when the partials would be left less than one
+        aligned chunk unit. Probes without recording."""
         cap = self._partial_reserve
         slots = self.max_num_seqs - len(self.running)
         if cap <= 0 or slots <= 0 or not self.waiting:
@@ -1876,9 +1876,12 @@ class Scheduler:
         need = 0
         bm = self.block_manager
         bypass = self._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
+        admission_ready = getattr(self.kv_connector, "admission_ready", None)
         for seq in self._waiting_prefills():
             if slots <= 0:
                 break
+            if callable(admission_ready) and not admission_ready(seq):
+                continue  # P/D: waits for D's pages, Phase 2 passes it
             tier_waiter = self._tier_waiter_resume(seq)
             if tier_waiter is not None:
                 resume, start = tier_waiter
@@ -1903,9 +1906,9 @@ class Scheduler:
                 start = bm.replay_start(seq, resume, hit=True)
             # The whole prefill, not one long-prefill-capped chunk.
             tokens = max(0, seq.num_tokens - start)
-            if (
-                need + tokens > cap
-                or self._new_prefill_tokens(seq, start, resume) < tokens
+            if need + tokens > cap or (
+                tier_waiter is None  # Phase 2 resumes a tier load uncapped
+                and self._new_prefill_tokens(seq, start, resume) < tokens
             ):
                 break
             need += tokens
