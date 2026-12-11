@@ -537,12 +537,7 @@ impl ConfigValidator {
                 && config.addresses_dp_ranks(&WorkerType::Prefill {
                     bootstrap_port: None,
                 });
-            // The planner of the router that runs: the gRPC one maps ranks whatever the backend.
-            let maps_ranks = match config.connection_mode {
-                ConnectionMode::Grpc { .. } => config.grpc_prefill_on_decode_rank(),
-                ConnectionMode::Http => config.prefill_on_decode_rank(),
-            };
-            if maps_ranks && !pd_ranks {
+            if config.prefill_on_decode_rank() && !pd_ranks {
                 return Err(ConfigError::IncompatibleConfig {
                     reason: "--atom-pd-rank-mapping-policy idx2idx maps a prefill rank to a \
                              decode rank: --dp-aware-pools must name prefill and decode"

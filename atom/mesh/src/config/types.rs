@@ -838,24 +838,20 @@ impl RouterConfig {
         })
     }
 
-    /// Whether the HTTP PD router's and ext-proc's planners select decode first and
-    /// prefill on the decode's DP rank: the ATOM backend with idx2idx rank mapping.
+    /// Whether the planner of the router that runs selects decode first and prefill on
+    /// the decode's DP rank. Over HTTP (the PD router and ext-proc): the ATOM backend with
+    /// idx2idx rank mapping. Over gRPC: idx2idx rank mapping alone, as the gRPC PD router
+    /// detects each worker's runtime instead of reading `--backend`; `AtomPairs` then
+    /// moves an ATOM pair's prefill to that rank.
     pub fn prefill_on_decode_rank(&self) -> bool {
-        matches!(self.backend, BackendType::Atom)
-            && matches!(
-                self.atom_pd_rank_mapping_policy,
-                AtomPdRankMappingPolicy::Idx2Idx
-            )
-    }
-
-    /// The same for the gRPC PD router: idx2idx rank mapping alone, as gRPC detects each
-    /// worker's runtime instead of reading `--backend`. `AtomPairs` then moves an ATOM
-    /// pair's prefill to that rank.
-    pub fn grpc_prefill_on_decode_rank(&self) -> bool {
-        matches!(
+        let idx2idx = matches!(
             self.atom_pd_rank_mapping_policy,
             AtomPdRankMappingPolicy::Idx2Idx
-        )
+        );
+        match self.connection_mode {
+            ConnectionMode::Grpc { .. } => idx2idx,
+            ConnectionMode::Http => idx2idx && matches!(self.backend, BackendType::Atom),
+        }
     }
 
     /// Whether the HTTP PD router dispatches an ATOM relay's decode leg
@@ -914,8 +910,11 @@ impl RouterConfig {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_atom_with_idx2idx_plans_prefill_on_the_decode_rank() {
+    /// `prefill_on_decode_rank` under `connection_mode`, for every backend and rank mapping.
+    fn plans_prefill_on_the_decode_rank(
+        connection_mode: ConnectionMode,
+    ) -> Vec<(BackendType, AtomPdRankMappingPolicy, bool)> {
+        let mut plans = Vec::new();
         for backend in [BackendType::Sglang, BackendType::Vllm, BackendType::Atom] {
             for mapping in [
                 AtomPdRankMappingPolicy::None,
@@ -924,22 +923,32 @@ mod tests {
                 let config = RouterConfig {
                     backend,
                     atom_pd_rank_mapping_policy: mapping,
+                    connection_mode: connection_mode.clone(),
                     ..Default::default()
                 };
-                assert_eq!(
-                    config.prefill_on_decode_rank(),
-                    matches!(
-                        (backend, mapping),
-                        (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
-                    ),
-                    "{backend:?} {mapping}"
-                );
-                assert_eq!(
-                    config.grpc_prefill_on_decode_rank(),
-                    mapping == AtomPdRankMappingPolicy::Idx2Idx,
-                    "gRPC {backend:?} {mapping}"
-                );
+                plans.push((backend, mapping, config.prefill_on_decode_rank()));
             }
+        }
+        plans
+    }
+
+    #[test]
+    fn over_http_only_atom_with_idx2idx_plans_prefill_on_the_decode_rank() {
+        for (backend, mapping, plans) in plans_prefill_on_the_decode_rank(ConnectionMode::Http) {
+            let atom_idx2idx = matches!(
+                (backend, mapping),
+                (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
+            );
+            assert_eq!(plans, atom_idx2idx, "{backend:?} {mapping}");
+        }
+    }
+
+    #[test]
+    fn over_grpc_idx2idx_plans_prefill_on_the_decode_rank_for_every_backend() {
+        let grpc = ConnectionMode::Grpc { port: None };
+        for (backend, mapping, plans) in plans_prefill_on_the_decode_rank(grpc) {
+            let idx2idx = mapping == AtomPdRankMappingPolicy::Idx2Idx;
+            assert_eq!(plans, idx2idx, "{backend:?} {mapping}");
         }
     }
 
