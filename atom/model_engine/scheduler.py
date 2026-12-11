@@ -970,6 +970,14 @@ class ScheduledBatchOutput:
         return self._req_id_to_idx.get(req_id)
 
 
+def _long_prefill_cap(sched) -> int:
+    """`sched`'s per-request prefill clamp this tick: `long_prefill_token_threshold`,
+    or 0 (none) when the tick lifted it (`Scheduler._decide_long_prefill_lift`)."""
+    if getattr(sched, "_lpt_lifted", False):
+        return 0
+    return sched.long_prefill_token_threshold
+
+
 class Scheduler:
     """Manages the lifecycle of inference requests through prefill and decode.
 
@@ -1040,6 +1048,15 @@ class Scheduler:
         # steps, tokens, own cost, target, steps shrunk
         self._balance_stats = [0, 0, 0.0, 0.0, 0]
         self.long_prefill_token_threshold = config.long_prefill_token_threshold
+        # ATOM_LONG_PREFILL_LIFT_WHEN_ALONE: the clamp exists so other prefills
+        # can share a step with a long one. When the long one is this rank's
+        # only admittable prefill work, the clamp only leaves budget idle (under
+        # DP attention the step is gated by the fullest rank anyway), so the
+        # tick lifts it (`_lpt_lifted`, decided once per tick in `_schedule` and
+        # cleared when `schedule` returns).
+        self._lpt_lift_when_alone = envs.ATOM_LONG_PREFILL_LIFT_WHEN_ALONE
+        self._lpt_lifted = False
+        self._lpt_lift_stats = [0, 0]  # ticks with prefill work, ticks lifted
         self.max_model_len = config.max_model_len
         self.bos_token_id = config.bos_token_id
         self.eos_token_id = config.eos_token_id
@@ -1648,6 +1665,77 @@ class Scheduler:
             self._resume_start_after_tier_load(seq, cached),
         )
 
+    def _decide_long_prefill_lift(self) -> None:
+        """Lift the long-prefill clamp for this tick when at most one prefill
+        exists on this rank that this tick could run: nobody can use the budget
+        the clamp would hold back.
+
+        Counted: the running partials Phase 1 resumes (not one held for its
+        state checkpoint), the failed remote receives still parked for their
+        local-prefill fallback (Phase 2 resolves those), and the waiting
+        requests Phase 2 could admit (`_lift_competitors`)."""
+        self._lpt_lifted = False
+        if not self._lpt_lift_when_alone or self.long_prefill_token_threshold <= 0:
+            return
+        work = self._partial_prefill_count
+        if work and self._checkpoint_holds:
+            work = sum(
+                1
+                for seq in self.running
+                if seq.is_partial_prefill and seq.id not in self._checkpoint_holds
+            )
+        work += len(self.failed_recving_kv_req_ids)
+        if work <= 1:
+            work += self._lift_competitors(2 - work)
+        if work == 0:
+            return
+        st = self._lpt_lift_stats
+        st[0] += 1
+        if work == 1:
+            st[1] += 1
+            self._lpt_lifted = True
+        if st[0] % 1000 == 0:
+            logger.info(
+                "long-prefill lift: %d of %d ticks with prefill work ran "
+                "unclamped (threshold %d tokens)",
+                st[1],
+                st[0],
+                self.long_prefill_token_threshold,
+            )
+
+    def _lift_competitors(self, limit: int) -> int:
+        """Waiting requests, up to `limit` and the free running slots, Phase 2
+        could admit this tick: none Phase 2 walks past for an in-flight tier
+        lookup (bounded by `_prefix_bypass_limit`, where Phase 2 stops), and,
+        without a KV connector, none from the first that cannot allocate its
+        blocks on (Phase 2 stops there; a tier resume owns its blocks). With a
+        connector, Phase 2 first skips a request its admission gate holds back,
+        so a refusal proves nothing about the requests behind it: it counts as
+        a competitor. Side-effect free: the gate is never queried, and a request
+        it holds back still counts, which only keeps the clamp."""
+        limit = min(limit, self.max_num_seqs - len(self.running))
+        if limit <= 0:
+            return 0
+        lookup_skips = self._prefix_bypass_limit()
+        found = 0
+        for seq in self._waiting_prefills():
+            if self._head_waits_on_tier_lookup(seq):
+                lookup_skips -= 1
+                if lookup_skips < 0:
+                    break
+                continue
+            if (
+                self._tier_waiter_resume(seq) is None
+                and self.block_manager.can_allocate_memoized(seq) < 0
+            ):
+                if self.kv_connector is None:
+                    break
+                return limit  # inconclusive behind an admission gate
+            found += 1
+            if found >= limit:
+                break
+        return found
+
     def _new_prefill_tokens(
         self, seq: Sequence, cached_tokens: int, resume: int | None = None
     ) -> int:
@@ -1659,9 +1747,9 @@ class Scheduler:
         if (
             not self._requires_atomic_prefill(seq)
             and self.enable_chunked_prefill
-            and 0 < self.long_prefill_token_threshold < seq.num_tokens - resume
+            and 0 < _long_prefill_cap(self) < seq.num_tokens - resume
         ):
-            remaining = self.long_prefill_token_threshold + resume - cached_tokens
+            remaining = _long_prefill_cap(self) + resume - cached_tokens
         return remaining
 
     def _resume_prefill(self, seq: Sequence, start: int, *, hit: bool) -> None:
@@ -1817,11 +1905,9 @@ class Scheduler:
                 remaining = seq.num_tokens - seq.num_cached_tokens
                 # A continued replay's rows below its `until` ride on top.
                 cap_from = max(seq.num_cached_tokens, seq.replay_until)
-                if 0 < self.long_prefill_token_threshold < seq.num_tokens - cap_from:
+                if 0 < _long_prefill_cap(self) < seq.num_tokens - cap_from:
                     remaining = (
-                        self.long_prefill_token_threshold
-                        + cap_from
-                        - seq.num_cached_tokens
+                        _long_prefill_cap(self) + cap_from - seq.num_cached_tokens
                     )
                 k = min(remaining, token_cap - tokens)
                 if k <= 0:
@@ -1906,8 +1992,8 @@ class Scheduler:
         the in-flight decodes' share."""
         cap_from = resume if cap_from is None else cap_from
         remaining = seq.num_tokens - start
-        if 0 < self.long_prefill_token_threshold < seq.num_tokens - cap_from:
-            remaining = self.long_prefill_token_threshold + cap_from - start
+        if 0 < _long_prefill_cap(self) < seq.num_tokens - cap_from:
+            remaining = _long_prefill_cap(self) + cap_from - start
         chunk = self._chunked_prefill_size(
             remaining,
             self._prefill_room(batched_tokens, start, budget),
@@ -2841,6 +2927,8 @@ class Scheduler:
             result = self._schedule()
         finally:
             self.block_manager.reserved_decode_blocks = 0
+            # The long-prefill lift is this pass's decision only.
+            self._lpt_lifted = False
         if self.pd_admission is not None and result is not None:
             batch, seqs = result
             if not batch.is_dummy_run:
@@ -2901,6 +2989,7 @@ class Scheduler:
                     limits.num_decodes, limits.reserved_decode_blocks
                 )
             )
+        self._decide_long_prefill_lift()
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
         # Start tier loads for waiting requests whose lookup answered, on this
