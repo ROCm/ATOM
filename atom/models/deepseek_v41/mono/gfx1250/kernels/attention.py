@@ -137,9 +137,9 @@ def expf(x):
     return F32(hx.intrin(F32.ir_type, "llvm.amdgcn.exp2.f32", [x * F32(1.4426950408889634)]))
 
 
-def ld_op(row, kb, l):
+def ld_op(row, kb, l, nt=False):
     p = row + i64(kb) + i64((l // 16) * 16)
-    parts = [hx.gload(p + i64(c * 32), I32, 4) for c in range(4)]
+    parts = [hx.gload(p + i64(c * 32), I32, 4, nt=nt) for c in range(4)]
     return fx.Vector.from_elements([parts[c][e] for c in range(4) for e in range(4)], I32)
 
 
@@ -1335,7 +1335,7 @@ def stage_E(c):
 
         def fb(i):
             kb = i * 128
-            return ld_op(brow, kb, l), hx.gload(c["woa_s"] + i64(((n0 + l % 16) // 32) * (KWOA // 32) + (kq * 1024 + kb) // 32), I32, align=4)
+            return ld_op(brow, kb, l, nt=True), hx.gload(c["woa_s"] + i64(((n0 + l % 16) // 32) * (KWOA // 32) + (kq * 1024 + kb) // 32), I32, align=4)
 
         acc = mx_loop(8, fa, fb)
         yp = c["ypart"] + i64(b * T * 32) * 4
@@ -1402,7 +1402,7 @@ def stage_F_cluster(c):
 
             def fb(i):
                 kb = i * 128
-                return ld_op(brow, kb, l), hx.gload(c["wob_s"] + i64(((n0 + l % 16) // 32) * (NWOA // 32) + (kq * KQB + kb) // 32), I32, align=4)
+                return ld_op(brow, kb, l, nt=True), hx.gload(c["wob_s"] + i64(((n0 + l % 16) // 32) * (NWOA // 32) + (kq * KQB + kb) // 32), I32, align=4)
 
             acc = mx_loop(NSB, fa, fb)
             for i in range_constexpr(8):
@@ -1510,7 +1510,7 @@ def stage_F3(c):
         kq = w % 4
         n0 = b * OWC + nt * 16
         brow = c["wob"] + i64((n0 + l % 16) * NWOA + kq * KQB)
-        Bw = [ld_op(brow, s * 128, l) for s in range(NSB)]
+        Bw = [ld_op(brow, s * 128, l, nt=True) for s in range(NSB)]
         Bs = [hx.gload(c["wob_s"] + i64(((n0 + l % 16) // 32) * (NWOA // 32) + (kq * KQB + s * 128) // 32), I32, align=4)
               for s in range(NSB)]
         hx.wait_flags(c["eflag"], NEF, c["etag"], w, l, 8)
@@ -1656,7 +1656,7 @@ def stage_E4(c):
         kq = w % 4
         n0 = g * GROUP_ROWS + tt * 32 + nt * 16
         brow = c["woa"] + i64((n0 + l % 16) * KWOA + kq * 1024)
-        Bw = [ld_op(brow, s * 128, l) for s in range(8)]
+        Bw = [ld_op(brow, s * 128, l, nt=True) for s in range(8)]
         Bs = [hx.gload(c["woa_s"] + i64(((n0 + l % 16) // 32) * (KWOA // 32) + (kq * 1024 + s * 128) // 32), I32, align=4)
               for s in range(8)]
         if fx.const_expr(c["NDF"] % CL != 0):
