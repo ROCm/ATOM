@@ -1759,8 +1759,17 @@ def _asymmetric_dcp(conn, request):
     request.update(src_block_ids=[3, 4, 5, 6], consumer_dcp_size=4)
 
 
+def _unhashable_transfer_id(conn, request):
+    # The write listener leaves such a request to its transfer, whose lookup
+    # (the real one here) raises on the id.
+    del conn._wait_for_prefill_data
+    conn._completed_prefills_cv = threading.Condition(conn._completed_prefills_lock)
+    request.update(transfer_id=[7])
+
+
 _PRE_WRITE_FAILURES = {
     "missing-final-slot": lambda conn, request: request.update(src_slot_index=-1),
+    "unhashable-transfer-id": _unhashable_transfer_id,
     "prefill-data-timeout": lambda conn, request: setattr(
         conn, "_wait_for_prefill_data", lambda _transfer_id: None
     ),
@@ -1789,6 +1798,22 @@ def test_a_transfer_failing_before_any_write_skips_the_hold(monkeypatch, case):
 
     engine.batch_transfer_sync_write.assert_not_called()
     assert not _decode_holds(monkeypatch, conn._send_write_done)
+
+
+@pytest.mark.parametrize("case", [None, *_PRE_WRITE_FAILURES])
+def test_a_transfer_says_whether_its_write_completed(case):
+    # The write listener gives a saved prefill's source back once a write of
+    # it failed (`_legacy_write_ended`), so it has to hear of every failure.
+    conn = _make_transfer_connector(
+        {"block_ids": [3], "slot_index": 3, "swa_block_ids": [3]}, []
+    )
+    conn._send_write_done = MagicMock()
+    _slot_write(conn, 0)
+    request = _stateful_write_request()
+    if case is not None:
+        _PRE_WRITE_FAILURES[case](conn, request)
+
+    assert (conn._execute_transfer(request) is True) == (case is None)
 
 
 def test_a_transfer_failing_after_a_posted_write_keeps_the_hold(monkeypatch):

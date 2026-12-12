@@ -334,6 +334,16 @@ def test_child_sends_the_same_bytes_readys_and_write_done(
     assert_same(child, inproc)
 
 
+@pytest.mark.parametrize("child", [False, True])
+@pytest.mark.parametrize("fault", [None, "deadline_first", "rdma"])
+def test_a_transfer_says_whether_its_write_completed(child, fault, monkeypatch):
+    # The send process's listener gives a source back on a failed write as the
+    # stage's does, so its transfer has to pass the stage's answer on.
+    h = Harness(SINGLE, 1)
+    prepare(h, monkeypatch, child=child, fault=fault)
+    assert (h.c._execute_transfer(h.req) is True) == (fault is None)
+
+
 @pytest.mark.parametrize("stage", [SINGLE, LAST])
 @pytest.mark.parametrize(
     "fault, wrote",
