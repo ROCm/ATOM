@@ -1,0 +1,62 @@
+# DeepSeek-V4.1-Flash TP4 (c4 server), 2026-12-12: server hung in the first decode steps of GSM8K.
+# No exception in server_tp4.log (the guide's Traceback/Error grep finds nothing), so this is the window
+# from 'server ready' to the last engine line, the log tail, and a summary of py-spy dumps taken at the hang.
+# Times are container UTC (+8 h = Beijing). Full server_tp4.log (427 lines) and hang_tp4_pyspy.txt stay on e15-06.
+----- server_tp4.log lines 277-359 ('Request N arrived' lines collapsed) -----
+[atom 05:18:02] Starting server on 0.0.0.0:8000 (loop=uvloop)...
+INFO:     Started server process [29]
+INFO:     Waiting for application startup.
+[atom 05:18:02] Server started successfully and ready to accept requests
+[atom 05:18:02] [gc] thresholds (700, 10, 10) -> (20000, 50, 50)
+[atom 05:18:02] [gc] TP1: froze 1087996 objects (375 already frozen)
+[atom 05:18:02] [gc] TP3: froze 1087499 objects (375 already frozen)
+[atom 05:18:02] [gc] api_server: froze 795051 objects (375 already frozen)
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+[atom 05:18:38] Request 0 arrived, input tokens: 845, pending requests: 1
+  ... (5 more Request-arrived lines)
+[atom 05:18:38] Request 6 arrived, input tokens: 1075, pending requests: 7
+[atom 05:18:38] Scheduled prefill batch: 1 reqs, 845 new tokens (done: [0], new: [845]), req_ids: (0,)
+[atom 05:18:38] Request 7 arrived, input tokens: 1025, pending requests: 8
+  ... (55 more Request-arrived lines)
+[atom 05:18:38] Request 63 arrived, input tokens: 926, pending requests: 64
+[atom 05:18:49] DSpark draft KV tail: FUSED (3 stages x 512, rope 64)
+[atom 05:18:49] DSpark draft KV tail: FUSED (3 stages x 512, rope 64)
+[atom 05:18:49] DSpark draft KV tail: FUSED (3 stages x 512, rope 64)
+[atom 05:18:49] DSpark draft KV tail: FUSED (3 stages x 512, rope 64)
+[atom 05:18:50] Engine 000: Avg prompt throughput: 45.8 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 1 reqs, Waiting: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 0.0%
+[atom 05:18:50] Scheduled prefill batch: 16 reqs, 16320 new tokens (done: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], new: [1051, 852, 938, 1082, 1098, 1075, 1025, 853, 1109, 1004, 1259, 1328, 1182, 1131, 821, 512]), req_ids: (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+[atom 05:18:50] Scheduled prefill batch: 17 reqs, 16301 new tokens (done: [512, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], new: [479, 878, 848, 1113, 1197, 965, 977, 897, 1025, 1131, 1220, 853, 1119, 1098, 946, 1043, 512]), req_ids: (16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32)
+[atom 05:19:02] [gc] api_server: generations [0] reclaimed objects since startup ((30626, 3375, 499) -> (33542, 3375, 499)). This process builds reference cycles, so raising its ATOM_GC_THRESHOLD would defer real work rather than nothing. See atom:gc_collected_total.
+----- no engine output after 05:18:50; lm_eval stopped by wait_infer_drain.sh (rc=1) at 05:22:06 -----
+----- last lines (lines 360-427: 64 'Client disconnected' at 05:22:06, then the c4 bench's first requests) -----
+[atom 05:22:06] Client disconnected (non-stream), aborting request chatcmpl-8067bbf9f00740238f9a6f650c94b4cf
+[atom 05:22:06] Client disconnected (non-stream), aborting request chatcmpl-fe167907735a4a4d892ef4421e01753b
+  ...
+[atom 05:22:06] Client disconnected (non-stream), aborting request chatcmpl-0360ba24ab5a4ad4b21289c830d9100f
+[atom 05:22:15] Request 64 arrived, input tokens: 1516, pending requests: 1
+[atom 05:22:15] Request 65 arrived, input tokens: 2395, pending requests: 2
+[atom 05:22:15] Request 67 arrived, input tokens: 30903, pending requests: 4
+[atom 05:22:15] Request 66 arrived, input tokens: 30919, pending requests: 4
+----- hang_tp4_pyspy.txt (05:22:25 UTC), summarized from 202 lines -----
+Sat Dec 12 05:22:25 AM UTC 2026
+rocm-smi:
+GPU[0]		: GPU use (%): 100
+GPU[1]		: GPU use (%): 100
+GPU[2]		: GPU use (%): 100
+GPU[3]		: GPU use (%): 100
+EngineCore (pid 466) MainThread idle: Queue.get <- AsyncIOProcManager.call_func (async_proc.py:996) <- EngineCore._process_engine_step_inner (engine_core.py:828)
+TP0..TP3 (pids 717-720) MainThread active, identical stack in all four ranks; TP0:
+Thread 717 (active): "MainThread"
+    Event.synchronize (torch/cuda/streams.py:254)
+    D2HQueue.receive (output_transfer.py:80)
+    tokenIDProcessor.recv_spec_status (model_runner.py:441)
+    tokenIDProcessor.take_deferred_spec_status (model_runner.py:466)
+    ModelRunner.forward (model_runner.py:4587)
+    with_eplb_forward_monitor.<locals>.wrapper (atom/model_ops/eplb.py:2971)
+    context_decorator.<locals>.decorate_context (torch/utils/_contextlib.py:124)
+    _profile_runner_stage.<locals>.wrapped (model_runner.py:949)
+    AsyncIOProc.busy_loop (async_proc.py:327)
+    AsyncIOProc.__init__ (async_proc.py:228)
+    BaseProcess.run (multiprocessing/process.py:108)
+    ... (BaseProcess.run / spawn frames)
