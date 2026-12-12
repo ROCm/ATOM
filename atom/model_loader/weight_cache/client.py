@@ -63,6 +63,8 @@ from atom.utils import worker_process_name
 _draft: list | None = None
 # What that daemon's process holds on the GPU beside the weights it maps here.
 _load_extra = 0
+# Why a `load` would leave this process's drafter (disk_drafter_refusal).
+_disk_drafter: str | None = None
 # The connection this process's model came over, open while it lives.
 _daemon: socket.socket | None = None
 
@@ -106,6 +108,14 @@ def _follow_experts(sock: socket.socket, model: nn.Module, placement: dict) -> N
     experts = _Experts(sock, model, placement)
     add_eplb_move_listener(experts.moving, experts.moved)
     set_eplb_start_placement(experts.placement)
+
+
+def disk_drafter_refusal() -> str | None:
+    """Why this process could not go on once its daemon's weights are another
+    checkpoint's, as far as its drafter goes (None: it could): a `load`
+    writes the drafter the daemon holds, not one from the model's checkpoint
+    that this process read from disk."""
+    return _disk_drafter
 
 
 def daemon_load_extra() -> int:
@@ -458,8 +468,9 @@ def load_from_cache(config, model_class, device, *, rank: int) -> nn.Module | No
 def load_drafter_from_cache(config, device, runner, target, *, rank: int):
     """The drafter with its own weights from the daemon the model came from;
     None: load it from disk (a drafter is small, so one the cache cannot give
-    does not fail the launch). All ranks take the same one."""
-    global _draft
+    does not fail the launch; one from the model's checkpoint then takes no
+    `load`, `disk_drafter_refusal`). All ranks take the same one."""
+    global _draft, _disk_drafter
     taken, _draft = _draft, None
     if taken is None:
         return None  # the model is not from a daemon (on any rank)
@@ -496,6 +507,11 @@ def load_drafter_from_cache(config, device, runner, target, *, rank: int):
     except _Unfit as e:
         if built is not None:
             built.drop()
+        if not config.speculative_config.standalone_checkpoint():
+            _disk_drafter = (
+                "its drafter comes from the model's checkpoint and was loaded "
+                "from disk here: a load leaves it"
+            )
         logger.warning(
             f"{_TAG} {me.label}: this server loads its drafter from disk, the "
             f"daemon's cannot be used here:\n  {_detail(e.reasons)}"

@@ -9,8 +9,10 @@ A weight update (the rollout sync, ``weight_updater``) rewrites the model's
 parameters IN PLACE, so a captured graph and a mono pointer table keep their
 addresses. (A weight-cache daemon's ``load`` stays refused under mono:
 ``ModelRunner.other_weights_refusal`` refuses it whenever ``ATOM_MONO_ENABLE``
-is set, and its ``weights_changed()`` calls none of the hooks below.) A V4.1
-mono launch reads each weight one of these ways:
+is set, and its ``weights_changed()`` runs the modules' ``post_load`` hooks,
+not ``after_weight_update()``: of what is below, only the DSpark draft's own
+rebuild of its copies.) A V4.1 mono launch reads each weight one of these
+ways:
 
 - **in place**: the pointer lies in a parameter's storage (a kernel reads the
   parameter as ATOM keeps it, a dtype converted in registers): the update is
@@ -321,36 +323,19 @@ class DerivedWeights:
 _PENDING_NOISE_ROWS: weakref.WeakSet = weakref.WeakSet()
 
 
-def _built_copy(owner, name: str, kind, what: str):
-    """``owner``'s copy ``name`` where it has been built (a ``kind``), None
-    where it has not (absent, or None: not built at load). Any other value is
-    a copy this module no longer recognises, which an update would leave
-    stale: an error, not a skip."""
-    copy = owner.__dict__.get(name)
-    if copy is None or copy is False:
-        return None
-    if not isinstance(copy, kind):
-        raise TypeError(
-            f"{what}: {type(copy).__name__}, not the {kind.__name__} this "
-            f"refresh re-derives; an update would leave it as it was"
-        )
-    return copy
-
-
 @torch.inference_mode()
 def refresh_model_copies(model, draft) -> tuple[str, ...]:
     """ATOM's own copies of V4.1's weights re-derived in place, each where it
     has been built (its address kept: a captured graph reads it), as ATOM
     derives it at load: every block's ``hc_{attn,ffn}_fn_packed``
     (``pack_mhc_fn``) and Engram ``gate_weight`` (``EngramOp``, q * k in f32),
-    and the DSpark draft's fused context KV (``_context_kv_fused``,
-    ``concat_row_shards``) and stacked KV-tail norms (``_draft_kv_tail``); its
-    noise row (``_noise_row``) is only marked, re-read on the next step
-    (``refresh_pending_noise_rows``: its source may lie in another rank's
-    shard). Local to this rank: no collective, no wait on another rank. Under
-    inference mode: a copy built inside a forward (the draft's) is an
-    inference tensor, which takes in-place writes only there. -> the copies
-    refreshed or marked."""
+    and the DSpark draft's fused context KV and stacked KV-tail norms (the
+    draft's own ``rebuild_weight_copies``); its noise row (``_noise_row``) is
+    only marked, re-read on the next step (``refresh_pending_noise_rows``: its
+    source may lie in another rank's shard). Local to this rank: no
+    collective, no wait on another rank. Under inference mode: a copy built
+    inside a forward (the draft's) is an inference tensor, which takes
+    in-place writes only there. -> the copies refreshed or marked."""
     from atom.model_ops.deepseek_v41.mhc_pre_delayed import pack_mhc_fn
     from atom.model_ops.engram.device.layer import EngramOp
 
@@ -377,26 +362,8 @@ def refresh_model_copies(model, draft) -> tuple[str, ...]:
                     done.append(f"{name}.hc_{sub}_fn_packed")
     if draft is None:
         return tuple(done)
-    from atom.models.dspark_draft import ConcatRows, concat_row_shards
-
-    fused = _built_copy(
-        draft, "_context_kv_fused", ConcatRows, "draft._context_kv_fused"
-    )
-    if fused is not None:
-        fresh = concat_row_shards([a.wkv_shard for a in draft.context_layers])
-        if fresh is None:
-            raise RuntimeError(
-                "draft._context_kv_fused: fused at load, but concat_row_shards "
-                "fuses nothing now"
-            )
-        fused.weight.copy_(fresh.weight)
-        fused.weight_scale.copy_(fresh.weight_scale)
-        done.append("draft._context_kv_fused")
-    tail = _built_copy(draft, "_draft_kv_tail", tuple, "draft._draft_kv_tail")
-    if tail is not None:
-        tail[0].copy_(torch.stack([a.kv_norm.weight for a in draft.context_layers]))
-        done.append("draft._draft_kv_tail")
-    if _built_copy(draft, "_noise_row", torch.Tensor, "draft._noise_row") is not None:
+    done += [f"draft.{name}" for name in draft.rebuild_weight_copies()]
+    if draft.built_copy("_noise_row", torch.Tensor) is not None:
         _PENDING_NOISE_ROWS.add(draft)
         done.append("draft._noise_row (next step)")
     return tuple(done)
@@ -404,7 +371,9 @@ def refresh_model_copies(model, draft) -> tuple[str, ...]:
 
 def refresh_pending_noise_rows() -> int:
     """Re-read in place the noise row of every draft an update marked
-    (``refresh_model_copies``), as DSpark binds it (``_noise_row``); called on
+    (``refresh_model_copies``), as DSpark binds it (the draft's
+    ``read_noise_row``: through its peer embedding where it bound one, else a
+    vocab-parallel table's masked lookup summed over the TP group); called on
     a step's host side, before its draft: ``HiRound.service`` (every step of a
     hi deployment) and ``MonoDraftModel.write_context_kv`` (every step whose
     context write is not the round's). A step runs only once the engine heard
@@ -423,38 +392,8 @@ def refresh_pending_noise_rows() -> int:
             _PENDING_NOISE_ROWS.discard(draft)
             row = draft.__dict__.get("_noise_row")
             if row is not None:  # (None: unbound since, rebound on its next draft step)
-                row.copy_(_noise_row(draft).flatten())
+                row.copy_(draft.read_noise_row())
     if torch.cuda.is_available():
         # once an update: the row is read on whatever stream the draft runs on
         torch.cuda.synchronize()
     return len(drafts)
-
-
-def _noise_row(draft) -> torch.Tensor:
-    """The noise token's embedding row as DSpark binds it (``_bind_embedding``):
-    through its peer embedding where it bound one (the owner rank's shard, one
-    launch, no collective), else a vocab-parallel table's masked lookup summed
-    over the TP group (the owner's row and zeros: its bits), else the module's
-    lookup."""
-    from atom.model_ops.embed_head import VocabParallelEmbedding, masked_embedding
-
-    embed = draft.embed
-    ids = torch.full(
-        (1,),
-        draft.config.dspark_noise_token_id,
-        dtype=torch.long,
-        device=embed.weight.device,
-    )
-    peer = draft.__dict__.get("_embed_peer")
-    if peer is not None:
-        return peer(ids, embed.weight.new_empty(1, embed.weight.shape[1]))
-    if isinstance(embed, VocabParallelEmbedding) and embed.tp_size > 1:
-        import torch.distributed as dist
-        from aiter.dist.parallel_state import get_tp_group
-
-        row = masked_embedding(
-            ids, embed.weight, embed.vocab_start_idx, embed.vocab_end_idx
-        )
-        dist.all_reduce(row, group=get_tp_group().device_group)
-        return row
-    return embed(ids)

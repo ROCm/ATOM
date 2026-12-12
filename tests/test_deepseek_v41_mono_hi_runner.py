@@ -511,13 +511,18 @@ class _Stage(nn.Module):
 
 
 class _DSpark(nn.Module):
-    """The DSpark draft's copies, built: the fused context KV, the stacked KV-tail norms, the noise row."""
+    """The DSpark draft's copies, built: the fused context KV, the stacked KV-tail norms, the noise row. Their
+    rebuild and the row's read are ``DeepseekV41DSpark``'s own, bound here."""
 
-    def __init__(self) -> None:
+    def __init__(self, load) -> None:
         super().__init__()
         self.stages = nn.ModuleList(_Stage(s) for s in range(3))
         self.embed = nn.Embedding(16, 8)
+        self._embed_peer = None  # (no peer embedding bound: the table's own lookup)
         self.config = SimpleNamespace(dspark_noise_token_id=5)
+        real = load("atom.models.deepseek_v41.dspark").DeepseekV41DSpark
+        for name in ("built_copy", "rebuild_weight_copies", "read_noise_row"):
+            object.__setattr__(self, name, types.MethodType(getattr(real, name), self))
         from atom.models.dspark_draft import concat_row_shards
 
         self._context_kv_fused = concat_row_shards(
@@ -557,7 +562,7 @@ def test_atoms_copies_follow_an_update_in_place(hi_load, monkeypatch):
     op.k_weight = nn.Parameter(torch.full((4, 8), 3.0, dtype=BF16), False)
     op.gate_weight = op.q_weight.float() * op.k_weight.float()
     block.engram = op
-    model, draft = nn.ModuleList([block]), _DSpark()
+    model, draft = nn.ModuleList([block]), _DSpark(hi_load)
     copies = [block.hc_attn_fn_packed, op.gate_weight, *draft._context_kv_fused[:2], draft._draft_kv_tail[0],
               draft._noise_row]  # fmt: skip
     addresses = [t.data_ptr() for t in copies]
@@ -595,11 +600,11 @@ def test_a_copy_of_another_type_is_an_error_not_a_skip(hi_load):
     refresh = hi_load(
         "atom.models.deepseek_v41.mono.weight_refresh"
     ).refresh_model_copies
-    draft = _DSpark()
+    draft = _DSpark(hi_load)
     draft._context_kv_fused = tuple(draft._context_kv_fused)
     with pytest.raises(TypeError, match="_context_kv_fused"):
         refresh(None, draft)
-    draft = _DSpark()
+    draft = _DSpark(hi_load)
     draft._context_kv_fused = None  # (not fused at load: nothing to refresh)
     draft._noise_row = None  # (not bound yet)
     assert refresh(None, draft) == ("draft._draft_kv_tail",)

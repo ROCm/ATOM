@@ -793,22 +793,20 @@ def _leftover_meta(model: nn.Module) -> list[str]:
     return left
 
 
-def has_post_load(mod: nn.Module) -> bool:
-    """Whether a module has a ``post_load`` hook (`run_post_load_hooks`): what
-    it makes of its weights there is the serving process's own."""
-    return callable(getattr(type(mod), "post_load", None))
-
-
 def run_post_load_hooks(model: nn.Module) -> int:
-    """Each module's ``post_load()``, once its weights are final, in the serving
-    process only: after a checkpoint load (``ModelRunner._build_and_load_model``)
-    and after a weight-cache hit (the client), which never re-runs
-    ``process_weights_after_loading``. Never inside the daemon's load: its
-    process changes would be exported to every client."""
+    """Each module's ``post_load()``, where its class has one, once its weights
+    are final, in the serving process only: after a checkpoint load
+    (``ModelRunner._build_and_load_model``) and after a weight-cache hit (the
+    client), which never re-runs ``process_weights_after_loading``; and each
+    time a weight cache daemon has written other values into them
+    (``ModelRunner.weights_changed``). So a hook makes what it keeps of the
+    weights again in the same memory: graphs captured since read it there.
+    Never inside the daemon's load: its process changes would be exported to
+    every client."""
     n = 0
     # children first: a parent's hook sees what its children's hooks decided
     for mod in reversed(list(model.modules())):
-        if has_post_load(mod):
+        if callable(getattr(type(mod), "post_load", None)):
             mod.post_load()
             n += 1
     return n

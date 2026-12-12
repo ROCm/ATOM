@@ -861,6 +861,8 @@ def test_a_sync_of_the_draft_rebuilds_through_the_v41_draft_wrapper(dispatch_mod
     import torch
 
     draft = _block_model()
+    # (a DSpark draft that has built none of its own copies of the weights)
+    draft.rebuild_weight_copies, draft.built_copy = list, lambda name, kind: None
     derived = dispatch_module.DerivedWeights(models=(draft,))
     packed = (draft.block.w.detach().t() * 2).contiguous()
     derived.register(
