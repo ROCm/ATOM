@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import torch
+from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
 from torch import nn
 
 from atom.plugin.sglang.models.kv_cache_utils import is_fp8_kv_cache_dtype
@@ -196,13 +197,6 @@ class SGLangDeepseekMLAAttention(nn.Module):
             mla_absorbed_bmm,
             mla_v_up_proj,
         )
-
-        try:
-            from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
-        except ImportError:
-            from sglang.srt.layers.attention.nsa.utils import (
-                nsa_use_prefill_cp as dsa_use_prefill_cp,
-            )
 
         q = self._project_q(q_input, q_scale)
         k_nope = kv_c_normed.unsqueeze(1)

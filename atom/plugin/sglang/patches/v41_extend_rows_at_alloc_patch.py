@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""DeepSeek-V4.1 on the ATOM plugin, SGLang 0.5.22: copy an EXTEND's PAGE
+"""DeepSeek-V4.1 on the ATOM plugin, SGLang 0.5.23: copy an EXTEND's PAGE
 rows to the host right after SGLang allocated them.
 
 ``ScheduleBatch.prepare_for_extend`` calls ``alloc_for_extend(self)``, which
@@ -18,7 +18,7 @@ match (a MIXED batch, one that never ran), so no code stays alive for the
 switch alone. Shape guard: ``schedule_batch.alloc_for_extend(batch)``
 returning ``(out_cache_loc, req_pool_indices_device, req_pool_indices_cpu)``;
 anything else keeps the read-back and logs why (the plugin runs on SGLang
-0.5.22 only: `sglang_version_guard` refuses any other at launch, before this
+0.5.23 only: `sglang_version_guard` refuses any other at launch, before this
 installs). With radix cache on the copy is
 taken too: it holds a hit's prefix pages, which the allocation writes into the
 row with the extend's own, and a radix checkpoint of one of its rows after the

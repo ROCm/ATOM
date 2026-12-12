@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.22: a sampled verify of
+"""DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.23: a sampled verify of
 a greedy draft (``SGLANG_DSPARK_USE_GREEDY_DRAFT=1``) accepts by the target's
 own top-p draw, as native ATOM's DSpark verify does.
 
@@ -40,11 +40,11 @@ temperature / top-p per request, never under graph capture. Everything else
 (sampled drafts, mixed batches, top-k / min-p, temperature-only requests)
 runs SGLang's function.
 
-Shape guard: the source shape of ``accept_draft_tokens`` this reads (its
-greedy-draft one-hot branch and its greedy accept rule); where it differs,
-SGLang's function stays and one line logs why. The plugin runs on SGLang
-0.5.22 only (`sglang_version_guard` refuses any other at launch, before this
-installs).
+Shape guard: the source shape of ``accept_draft_tokens`` and of ``_draft_probs``
+(the one-hot draft distribution of a greedy draft) this reads, and of the
+greedy accept rule; where it differs, SGLang's function stays and one line
+logs why. The plugin runs on SGLang 0.5.23 only (`sglang_version_guard` refuses
+any other at launch, before this installs).
 """
 
 from __future__ import annotations
@@ -66,11 +66,15 @@ _MARK = "_atom_v41_draw_verify"
 # rule, a batch with a greedy row mixes the two.
 _ACCEPT_NEEDLES = (
     "all_greedy = sampling_info is None or sampling_info.is_all_greedy",
-    "if draft_block.greedy_draft:",
-    "draft_probs.scatter_(-1, draft_tokens.unsqueeze(-1), 1.0)",
     "if not sampling_info.is_any_greedy:",
     "AcceptSampling.execute(",
     "SelectMixedAccept.execute(",
+)
+# SGLang 0.5.23 builds the one-hot draft distribution in ``_draft_probs``, which
+# ``accept_draft_tokens`` calls for the sampling accept.
+_DRAFT_PROBS_NEEDLES = (
+    "if draft_block.greedy_draft:",
+    "draft_probs.scatter_(-1, draft_tokens.unsqueeze(-1), 1.0)",
 )
 _GREEDY_NEEDLES = (
     "compute_dflash_correct_drafts_and_bonus(",
@@ -88,6 +92,14 @@ def _upstream_shape_error(dspark_verify, dspark_accept) -> str | None:
         return "accept_draft_tokens has no source"
     if missing:
         return f"accept_draft_tokens no longer reads {missing}"
+    draft_probs = getattr(dspark_verify, "_draft_probs", None)
+    if draft_probs is None:
+        return "dspark_verify._draft_probs is missing"
+    missing = missing_source_needles(draft_probs, _DRAFT_PROBS_NEEDLES)
+    if missing is None:
+        return "_draft_probs has no source"
+    if missing:
+        return f"_draft_probs no longer builds the one-hot draft {missing}"
     for name in ("compute_dflash_correct_drafts_and_bonus", "CapCorrectLen"):
         if not hasattr(dspark_accept, name):
             return f"dspark_accept lacks {name}"
@@ -190,6 +202,7 @@ def make_draw_accept(original, dspark_accept):
         cutoff_layout=None,
         fused_argmax=False,
         block_verification=False,
+        rejection_noise=None,
     ):
         if not takes_draw_verify(
             candidates=candidates,
@@ -209,6 +222,7 @@ def make_draw_accept(original, dspark_accept):
                 cutoff_layout=cutoff_layout,
                 fused_argmax=fused_argmax,
                 block_verification=block_verification,
+                rejection_noise=rejection_noise,
             )
         return draw_accept(
             candidates=candidates,

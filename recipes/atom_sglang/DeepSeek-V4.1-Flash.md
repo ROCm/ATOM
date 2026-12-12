@@ -2,7 +2,7 @@
 
 This recipe serves DeepSeek-V4.1-Flash (FP4 PTPC checkpoint) through the ATOM SGLang plugin, without speculative
 decoding or with DSpark (below), with SGLang's radix cache and decode CUDA graphs (SGLang's overlap scheduler stays
-on, its default). The configuration below is TP4 on MI308X with SGLang 0.5.22.
+on, its default). The configuration below is TP4 on MI308X with SGLang 0.5.23.
 
 SGLang keeps the server, scheduler, page allocation and sampling. ATOM owns the model, its weights, the CSA2 KV pool
 (which replaces SGLang's DeepSeek-V4 pool) and the attention kernels; the plugin translates each SGLang batch into
@@ -37,10 +37,18 @@ python3 -m sglang.launch_server \
     --model-loader-extra-config '{"online_quant_config": {"layer_quant_config": {"*.ffn.experts*": "ptpc_fp8"}}}'
 ```
 
+Serving needs the `deepseek-recipe` package: SGLang 0.5.23 imports it for the DeepSeek-V4 / V4.1 chat encoding and
+pins `deepseek-recipe==0.2.0` in the `runtime_base` extras. The ATOM SGLang images install it, because the image build
+installs the `runtime_common` extras and `runtime_common` includes `sglang[runtime_base]`. If you install SGLang with
+`--no-deps` and skip the extras, run `pip install deepseek-recipe==0.2.0`.
+
 The plugin refuses, before loading weights:
 
-- an SGLang other than 0.5.22 (an exact match on `sglang.__version__`, so `0.5.22.post1` is refused too),
-  before the plugin's DeepSeek-V4.1 rewiring of SGLang: that rewiring is written against 0.5.22 and has no fallback;
+- an SGLang other than 0.5.23 (an exact match on `sglang.__version__`, so `0.5.23.post1` is refused too),
+  before the plugin's DeepSeek-V4.1 rewiring of SGLang: that rewiring has no fallback for another SGLang. The
+  no-speculation recipe above was run on 0.5.23 (GSM8K 3-shot 0.9151 on MI308X). The DSpark patches are written
+  against 0.5.23's source; each one checks the source shape it replaces and degrades to SGLang's own path with one
+  WARNING line when that shape differs;
 - the FP4PTPC checkpoint without the `--model-loader-extra-config` above;
 - `--chunked-prefill-size -1` (unchunked prefill): SGLang would admit a first prompt whole, past the step size the
   plugin's metadata buffers hold;
@@ -163,8 +171,8 @@ buckets (`ATOM_TOKEN_GRAPH_SIZES` up to the chunk size; 256 to 3072 tokens by de
 smallest bucket that holds it and replays the recording; a larger step runs eagerly. A radix hit step pads on the rows
 ATOM runs (its new rows plus 128 replay rows per hit). Without decode CUDA graphs no prefill token graphs are recorded
 (one log line says so). With DSpark they are recorded only under decoder SWA bounded replay (the default). SGLang
-0.5.22 ranks its deprecated `--disable-cuda-graph` below an explicit `--cuda-graph-backend-decode`: to run without
-decode graphs, replace `--cuda-graph-backend-decode full` with `disabled`.
+To run without decode graphs, replace `--cuda-graph-backend-decode full` with `disabled`; do not add the deprecated
+`--disable-cuda-graph` flag.
 
 With or without graphs, ATOM then runs one eager prefill at the chunk budget (`--chunked-prefill-size`, at most the
 builder's budget; split over two sequences under DSpark), as native ATOM's start-up warm-up does, on the graph-capture

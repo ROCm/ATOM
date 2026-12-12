@@ -1,12 +1,8 @@
-"""ROCm workarounds for Flash on SGLang 0.5.20.
+"""ROCm workarounds for Flash on SGLang 0.5.23.
 
 Ling's #2385 owns the Qwen4Exp MTP adapter (draft rewrite, QSA bridge,
-NextN wrapper). These patches stay in the plugin and only cover shapes
-that break on this ROCm stack after the 0.5.20 upgrade:
-- HIP ``sgl_kernel`` tree-build and greedy-verify segfault on Flash's
-  topk=1 chain. Divert only after a Qwen4Exp model is recognized.
-  R1, DSV4, and GLM stay on ``sgl_kernel``; their topk=1 MTP already
-  completes there.
+NextN wrapper). This patch stays in the plugin and only covers a shape
+that breaks on this ROCm stack:
 - gfx950 BF16 hipBLASLt solutions added for Flash raise
   ``HIPBLAS_STATUS_INTERNAL_ERROR`` on the first prefill. Those shapes
   used to miss the tuned table and run the torch GEMM this accuracy job
@@ -20,25 +16,22 @@ import logging
 
 logger = logging.getLogger("atom")
 
-# Set when this process loads Qwen4Exp. Kernel wrappers read it per call so
-# a non-Flash server never leaves sgl_kernel.
-_qwen4_exp_hip = False
+# Set when this process loads Qwen4Exp. The hipBLASLt bypass reads it per call
+# so a non-Flash server keeps its tuned rows.
+_qwen4_exp_loaded = False
 
 
 def note_qwen4_exp_loaded() -> None:
-    """Enable the Flash-only HIP tree/verify divert."""
-    global _qwen4_exp_hip
-    if _qwen4_exp_hip:
+    """Mark this process as serving Qwen4Exp."""
+    global _qwen4_exp_loaded
+    if _qwen4_exp_loaded:
         return
-    _qwen4_exp_hip = True
-    logger.info(
-        "Qwen4Exp HIP topk=1 tree build and greedy verify use Triton; "
-        "other models stay on sgl_kernel"
-    )
+    _qwen4_exp_loaded = True
+    logger.info("Qwen4Exp loaded; Flash-only ROCm workarounds are active")
 
 
 def note_qwen4_exp_from_identity(*labels: object) -> None:
-    """Arm the HIP divert from the model being loaded.
+    """Mark Qwen4Exp from the model being loaded.
 
     ``#2427`` wraps ``is_qwen_qsa`` later and returns False for Qwen4Exp
     without calling the inner hook, so this cannot live only there.
@@ -48,90 +41,6 @@ def note_qwen4_exp_from_identity(*labels: object) -> None:
         if "Qwen4Exp" in text or text.startswith("qwen4_exp"):
             note_qwen4_exp_loaded()
             return
-
-
-def _hip_topk1_tree_builder(original, triton_impl, bitpack_mode: int):
-    """Route HIP topk=1 tree builds to Triton."""
-
-    def sgl_build_tree_kernel_efficient(*args, **kwargs):
-        topk = (
-            kwargs["topk"] if "topk" in kwargs else args[8] if len(args) > 8 else None
-        )
-        mode = (
-            kwargs["tree_mask_mode"]
-            if "tree_mask_mode" in kwargs
-            else (args[11] if len(args) > 11 else 0)
-        )
-        if _qwen4_exp_hip and topk == 1 and int(mode) != bitpack_mode:
-            return triton_impl(*args, **kwargs)
-        return original(*args, **kwargs)
-
-    return sgl_build_tree_kernel_efficient
-
-
-def _hip_verify_tree_greedy(original, triton_impl):
-    """Route Qwen4Exp HIP greedy verify to Triton; leave every other model."""
-
-    def verify_tree_greedy_func(
-        predicts,
-        accept_index,
-        accept_token_num,
-        candidates,
-        retrieve_index,
-        retrieve_next_token,
-        retrieve_next_sibling,
-        target_predict,
-        topk: int = -1,
-    ):
-        if not _qwen4_exp_hip:
-            return original(
-                predicts,
-                accept_index,
-                accept_token_num,
-                candidates,
-                retrieve_index,
-                retrieve_next_token,
-                retrieve_next_sibling,
-                target_predict,
-                topk,
-            )
-        del topk
-        triton_impl(
-            predicts=predicts,
-            accept_index=accept_index,
-            accept_token_num=accept_token_num,
-            candidates=candidates,
-            retrieve_index=retrieve_index,
-            retrieve_next_token=retrieve_next_token,
-            retrieve_next_sibling=retrieve_next_sibling,
-            target_predict=target_predict,
-        )
-        return predicts, accept_index, accept_token_num
-
-    return verify_tree_greedy_func
-
-
-def _patch_hip_topk1_tree_kernel() -> None:
-    try:
-        import sglang.srt.speculative.eagle_utils as eagle_utils  # noqa: PLR0402
-    except Exception:  # noqa: BLE001 - SGLang tree builder is optional
-        return
-    if not getattr(eagle_utils, "_is_hip", False):
-        return
-    if getattr(eagle_utils, "_atom_hip_topk1_tree_triton", False):
-        return
-    eagle_utils.sgl_build_tree_kernel_efficient = _hip_topk1_tree_builder(
-        eagle_utils.sgl_build_tree_kernel_efficient,
-        eagle_utils.sgl_build_tree_kernel_triton,
-        int(eagle_utils.TreeMaskMode.QLEN_ONLY_BITPACKING),
-    )
-    eagle_utils._atom_hip_topk1_tree_triton = True
-    if not getattr(eagle_utils, "_atom_hip_verify_tree_triton", False):
-        eagle_utils.verify_tree_greedy_func = _hip_verify_tree_greedy(
-            eagle_utils.verify_tree_greedy_func,
-            eagle_utils.verify_tree_greedy_triton,
-        )
-        eagle_utils._atom_hip_verify_tree_triton = True
 
 
 def bf16_config_avoiding_gfx950_hipblaslt(config, *, qwen4: bool, gfx: str):
@@ -183,7 +92,7 @@ def _install_gfx950_bf16_hipblaslt_bypass() -> None:
     def get_GEMM_A16W16_config(*args, **kwargs):
         config = original(*args, **kwargs)
         replaced = bf16_config_avoiding_gfx950_hipblaslt(
-            config, qwen4=_qwen4_exp_hip, gfx=_live_gfx()
+            config, qwen4=_qwen4_exp_loaded, gfx=_live_gfx()
         )
         if replaced is not config and not getattr(
             tuned_gemm, "_atom_qwen4_gfx950_hipblaslt_logged", False
@@ -202,5 +111,4 @@ def _install_gfx950_bf16_hipblaslt_bypass() -> None:
 def apply_qwen4_exp_rocm_patch() -> None:
     """Install Flash ROCm workarounds that stay outside atom core."""
 
-    _patch_hip_topk1_tree_kernel()
     _install_gfx950_bf16_hipblaslt_bypass()

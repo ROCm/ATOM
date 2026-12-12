@@ -2,7 +2,7 @@
 """Exact top-p pivots for SGLang's ``top_p_renorm_probs_triton`` without a
 full-vocabulary sort and without a host synchronisation.
 
-SGLang 0.5.22 (ROCm) renormalises a ``[R, V]`` fp32 probability table for
+SGLang 0.5.23 (ROCm) renormalises a ``[R, V]`` fp32 probability table for
 top-p as
 
     sorted = torch.sort(probs, -1).values          # ascending

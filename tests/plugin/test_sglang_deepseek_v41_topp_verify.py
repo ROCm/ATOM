@@ -6,7 +6,7 @@ target probabilities with PyTorch's exact pivot and no vocabulary sort
 CPU tests: the scan-chunk formula, the branch predicate, delegation, the
 adaptive guard, the registry switches, install only with the sampled draft,
 idempotent install and the version / source guards. GPU tests (skipped
-without a GPU and SGLang 0.5.22's renorm kernels):
+without a GPU and SGLang 0.5.23's renorm kernels):
 the patched build is bitwise SGLang's on adversarial tables -- ties at the
 cut, flat and uniform rows, top_p = 1, tiny top_p, mixed per-request top_p
 and temperature, thresholds placed on PyTorch's own cdf values and one ulp
@@ -320,7 +320,7 @@ def test_guards_accept_the_supported_runtime():
     import sglang
 
     if sglang.__version__ not in SUPPORTED_SGLANG_VERSIONS:
-        pytest.skip("not SGLang 0.5.22")
+        pytest.skip("not SGLang 0.5.23")
     if (torch.__version__, torch.version.git_version) not in patch.PINNED_TORCH_BUILDS:
         pytest.skip("not the pinned PyTorch build")
     if not getattr(mods[0].build_speculative_verify_target_probs, patch._MARK, False):

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""DeepSeek-V4.1 on the ATOM plugin, SGLang 0.5.22: record the target's
+"""DeepSeek-V4.1 on the ATOM plugin, SGLang 0.5.23: record the target's
 prefill token graphs once SGLang has captured every graph of its own, and
 warm the eager prefill path up before the first request.
 
@@ -19,7 +19,7 @@ Switches (`deepseek_v41_envs`), each on by default and each read on its own
 when SGLang's graphs are done: ``ATOM_SGLANG_V41_PREFILL_TOKEN_GRAPHS`` and
 ``ATOM_SGLANG_V41_PREFILL_WARMUP``. Shape guard:
 ``Scheduler.init_all_cuda_graphs(self)``; anything else keeps prefills eager
-and logs why. The plugin runs on SGLang 0.5.22 only (`sglang_version_guard`
+and logs why. The plugin runs on SGLang 0.5.23 only (`sglang_version_guard`
 refuses any other at launch, before this installs).
 """
 

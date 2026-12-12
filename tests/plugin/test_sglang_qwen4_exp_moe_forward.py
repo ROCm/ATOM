@@ -293,6 +293,9 @@ def test_gpu_sglang_moe_forward_and_padded_graph(monkeypatch, mode, tp):
         runner._replay_graph_key = SimpleNamespace(size=4)
         runner._replay_attn_backend = lambda: None
         runner._resolve_shared_read_ends = lambda *_: None
+        # SGLang 0.5.23 enters ``get_model().override(...)`` here, which needs
+        # a published runtime context the one-MoE harness does not have.
+        runner.model_context = nullcontext
 
         def replay(_key, _batch):
             graph.replay()

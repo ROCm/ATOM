@@ -16,30 +16,17 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from aiter import QuantType, dtypes, get_hip_quant
-
-from atom.model_ops.base_attention import Attention
-from atom.model_ops.utils import dynamic_per_batched_tensor_quant
-from atom.models.deepseek_v2 import (
-    _fuse_rmsnorm_quant,
-    _mxfp4_activation_quant_layout,
-)
-from atom.models.utils import maybe_prefix
-from atom.plugin.sglang.models.kv_cache_utils import is_fp8_kv_cache_dtype
-
-try:
-    from sglang.srt.model_executor.runner_utils import get_is_capture_mode
-except ImportError:
-    try:
-        from sglang.srt.model_executor.runner import get_is_capture_mode
-    except ImportError:
-        from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
 from aiter.ops.triton.batched_gemm_afp4wfp4_pre_quant import (
     batched_gemm_a16wfp4,
 )
 from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
+from sglang.kernels.ops.attention.mla_qk_prep import (
+    concat_and_cast_mha_k_triton,
+)
 from sglang.srt.layers.quantization.rocm_mxfp4_utils import (
     batched_gemm_afp4wfp4_pre_quant,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import (
     _is_cpu,
     _is_cpu_amx_available,
@@ -50,6 +37,15 @@ from sglang.srt.models.deepseek_common.utils import (
     _use_aiter_gfx95,
     awq_dequantize_func,
 )
+
+from atom.model_ops.base_attention import Attention
+from atom.model_ops.utils import dynamic_per_batched_tensor_quant
+from atom.models.deepseek_v2 import (
+    _fuse_rmsnorm_quant,
+    _mxfp4_activation_quant_layout,
+)
+from atom.models.utils import maybe_prefix
+from atom.plugin.sglang.models.kv_cache_utils import is_fp8_kv_cache_dtype
 
 try:
     from aiter.ops.triton.gemm_afp4wfp4 import gemm_afp4wfp4
@@ -283,10 +279,7 @@ def init_sgl_attrs(
     kv_cache_dtype: str = "bf16",
 ) -> None:
     """Initialise sglang-only attributes on DeepseekV2MLAAttention."""
-    try:
-        from sglang.srt.configs.model_config import is_deepseek_dsa
-    except ImportError:
-        from sglang.srt.configs.model_config import is_deepseek_nsa as is_deepseek_dsa
+    from sglang.srt.configs.model_config import is_deepseek_dsa
 
     attn.use_nsa = is_deepseek_dsa(config)
     attn.use_deep_gemm_bmm = False
@@ -486,20 +479,7 @@ def _concat_mha_k_for_non_absorbed(
         attn.qk_nope_head_dim + attn.qk_rope_head_dim,
     )
 
-    try:
-        from sglang.kernels.ops.attention.utils import concat_and_cast_mha_k_triton
-    except ImportError as exc:
-        logger.warning(
-            "Unable to import concat_and_cast_mha_k_triton; "
-            "falling back to torch native non-absorbed K concat: %s",
-            exc,
-        )
-    else:
-        concat_and_cast_mha_k_triton(k, k_nope, k_pe)
-        return k
-
-    k[..., : attn.qk_nope_head_dim] = k_nope
-    k[..., attn.qk_nope_head_dim :] = k_pe
+    concat_and_cast_mha_k_triton(k, k_nope, k_pe)
     return k
 
 

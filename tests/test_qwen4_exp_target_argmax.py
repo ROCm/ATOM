@@ -142,7 +142,7 @@ def registered_hook(external_caller, monkeypatch):
         ),
     )
     monkeypatch.setattr(patch, "_registered", False)
-    monkeypatch.setattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_hip", False)
+    monkeypatch.setattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_loaded", False)
     patch.register_qwen4_exp_target_argmax()
     assert len(records[patch._TARGET]) == 1
     registry._patched.add(patch._TARGET)
@@ -202,7 +202,7 @@ def test_registration_precedes_model_recognition_and_is_idempotent(
 )
 def test_hook_falls_back_without_selector(registered_hook, monkeypatch, reason):
     original, _namespace, _registry, hook, verify, batch, output = registered_hook
-    monkeypatch.setattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_hip", True)
+    monkeypatch.setattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_loaded", True)
 
     def unexpected(*args, **kwargs):
         raise AssertionError("fallback must not call AITER")
@@ -392,7 +392,7 @@ def test_changed_source_does_not_satisfy_pin(external_caller, tmp_path):
 
 def test_registered_arch_and_selector_are_resolved_once(registered_hook, monkeypatch):
     original, _, _, hook, verify, batch, output = registered_hook
-    monkeypatch.setattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_hip", True)
+    monkeypatch.setattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_loaded", True)
     queries, selected = [], []
 
     def arch():
@@ -423,7 +423,7 @@ def test_registered_arch_and_selector_are_resolved_once(registered_hook, monkeyp
 
 def test_registered_unsupported_arch_uses_original_body(registered_hook, monkeypatch):
     original, _, _, hook, verify, batch, output = registered_hook
-    monkeypatch.setattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_hip", True)
+    monkeypatch.setattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_loaded", True)
     queries = []
 
     def arch():
