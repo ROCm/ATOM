@@ -34,6 +34,7 @@ class _Recorder:
 
 def _engine(align):
     e = object.__new__(MegatronBaseEngine)
+    e._vocab_size = None  # set by initialize()
     e._packed_token_align = lambda: align
     return e
 

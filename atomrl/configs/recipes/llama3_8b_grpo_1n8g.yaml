@@ -38,8 +38,6 @@ quantization:
     clip: 1.5
 
 reward:
-  type: function
-  function: math_reward
   dataset: nvidia/OpenMathInstruct-2
 
 checkpointing:

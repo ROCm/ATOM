@@ -340,11 +340,8 @@ impl JobQueue {
                     .get()
                     .ok_or_else(|| "Workflow engines not initialized".to_string())?;
 
-                let workflow_data = create_worker_removal_workflow_data(
-                    url.to_string(),
-                    context.router_config.dp_aware,
-                    Arc::clone(context),
-                );
+                let workflow_data =
+                    create_worker_removal_workflow_data(url.to_string(), Arc::clone(context));
 
                 let instance_id = engines
                     .worker_removal
@@ -438,7 +435,8 @@ impl JobQueue {
                         health_failure_threshold: router_config.health_check.failure_threshold,
                         disable_health_check: router_config.health_check.disable_health_check,
                         max_connection_attempts: router_config.health_check.success_threshold * 10,
-                        dp_aware: router_config.dp_aware,
+                        // Decided for the worker's pool where its workflow starts.
+                        dp_aware: false,
                     };
 
                     let job = Job::AddWorker {

@@ -648,7 +648,13 @@ class StepPlan:
             kind, page_rows = shape.index_kind, self.page_tokens // shape.ratio
             cols = self.table_cols
         else:
-            post = replace(post, index_bound_max=0, index_fp4=False, index_mfma=False)
+            post = replace(
+                post,
+                index_bound_max=0,
+                index_fp4=False,
+                index_mfma=False,
+                layout_index_bound=post.index_bound_max,
+            )
         if self.attn_mla_rowgroup(s, post, compresses=ratio > 0):
             post = replace(post, attn_mla_rowgroup=True)
         if not ratio:

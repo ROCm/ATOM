@@ -12,8 +12,9 @@ loss, optimizer, scheduler, and data-parallel helpers.
 from __future__ import annotations
 
 import logging
+import math
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -21,14 +22,21 @@ import torch.distributed as dist
 
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
-    kl_penalty,
     policy_gradient_loss,
     reduce_reported_loss,
+    reference_kl_penalty,
+    reference_kl_tokens,
 )
+from atomrl.algorithms.rollout_correction import (
+    fill_unreported_log_probs,
+    rollout_is_weights,
+)
+from atomrl.algorithms.score_centering import NO_SCORE_CENTERING, ScoreCentering
 from atomrl.core.protocol import DataProto
 from atomrl.core.types import AlgorithmName
 from atomrl.engine.training.base_engine import BaseEngine
 from atomrl.engine.training.bridges.gpt import GPTDims
+from atomrl.engine.training.packing import selected_log_probs
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
@@ -103,40 +111,157 @@ def _gap_dump_dir() -> str | None:
         return None
 
 
-class _FusedTokenLogProb(torch.autograd.Function):
-    """Memory-efficient per-token log-prob: ``log p(target) = logit_target - logsumexp``.
+def _accum_sc(acc: dict[str, float], sc_stats: dict[str, float]) -> None:
+    """Sum one row's score-centering token sums (``sc/*_sum``, ``sc_tok``); a row's
+    ``stats["sc"]``, empty when score centering is off."""
+    for key, val in sc_stats.items():
+        acc[key] = acc.get(key, 0.0) + val
 
-    Retains a single ``[L, V]`` softmax buffer for backward instead of the
-    several ``[L, V]`` tensors that ``log_softmax(logits).gather(...)`` keeps
-    alive (the full log_softmax output plus its gradient). Values/gradients are
-    exact. Backward uses ``grad_logits = (onehot(target) - softmax) * grad_lp``.
+
+# Sum / token-count pairs that ``_row_policy_loss`` adds: under
+# force_on_policy_ratio what the skipped old-log-prob pass would report, the
+# in-loss importance weights, and the response positions those weights found
+# unreported (their share, and the mean log-prob filled in, which is ~0 for a
+# token that really was certain); with a reference policy its KL. Returned as
+# pairs because the controller averages each key over workers, which keeps
+# sum / count exact.
+_ROW_STAT_NAMES = ("tmpe", "ent", "ris", "refkl", "unrep", "unreplp")
+_ON_POLICY_STATS = tuple(f"{n}_{p}" for n in _ROW_STAT_NAMES for p in ("sum", "tok"))
+
+
+def on_policy_metrics(sums: dict[str, float]) -> dict[str, float]:
+    out = {}
+    for name in _ROW_STAT_NAMES:
+        if sums.get(f"{name}_tok", 0.0) > 0:
+            out[f"{name}_sum"] = sums[f"{name}_sum"]
+            out[f"{name}_tok"] = sums[f"{name}_tok"]
+    return out
+
+
+def force_gloo_dp_zero_gather(optimizer) -> None:
+    """Make Megatron's dp_zero optimizer-state gather use gloo (CPU), not RCCL.
+
+    ``sharded_param_state_dp_zero`` hard-codes ``use_gloo_comm=False``. On RCCL
+    2.27.7 a world-size-7 ``torch.distributed.gather`` delivers only the first
+    half of each non-root rank's tensor once it is >= ~256 MiB
+    (ROCm/rocm-systems#16018), which saved checkpoints with zeroed main params and
+    Adam moments.
+
+    Every engine that saves ``dp_zero_gather_scatter`` optimizer state must call
+    this, and :func:`check_main_params_match_model` after loading it.
+
+    A workaround: remove it once the RCCL in the image carries the #16018 fix, or
+    once ROCm/Megatron-LM exposes ``use_gloo_comm`` to the dist-checkpoint save so
+    it can be set there instead of patched onto the optimizer.
     """
+    for o in getattr(optimizer, "chained_optimizers", [optimizer]):
+        # use_distributed_optimizer=false builds no dp_zero state and has no such
+        # method; Megatron's chained save path skips those optimizers too.
+        orig = getattr(o, "get_parameter_state_dp_zero", None)
+        if orig is None or getattr(orig, "_atomrl_gloo", False):
+            continue
 
-    @staticmethod
-    def forward(ctx, logits, target):
-        logits = logits.float()
-        m = logits.max(dim=-1, keepdim=True).values  # [L,1]
-        shifted = logits.sub(m)  # new [L,V]
-        exp = shifted.exp_()  # in-place -> exp
-        Z = exp.sum(dim=-1, keepdim=True)  # [L,1]
-        softmax = exp.div_(Z)  # in-place -> softmax
-        logZ = Z.log_().add_(m)  # logsumexp [L,1]
-        tgt_logit = logits.gather(-1, target.unsqueeze(-1))  # [L,1]
-        log_prob = (tgt_logit - logZ).squeeze(-1)  # [L]
-        ctx.save_for_backward(softmax, target)
-        return log_prob
+        def _gloo(*args, _orig=orig, **kwargs):
+            kwargs["use_gloo_comm"] = True
+            return _orig(*args, **kwargs)
 
-    @staticmethod
-    def backward(ctx, grad_lp):
-        softmax, target = ctx.saved_tensors  # softmax [L,V]
-        grad = softmax.neg_()  # -softmax (reuse buffer)
-        grad.scatter_add_(-1, target.unsqueeze(-1), torch.ones_like(grad[:, :1]))
-        grad.mul_(grad_lp.unsqueeze(-1))
-        return grad, None
+        _gloo._atomrl_gloo = True
+        o.get_parameter_state_dp_zero = _gloo
+
+
+def check_main_params_match_model(
+    optimizer, rank: int, tag: str, rtol: float = 1e-2
+) -> None:
+    """Raise if the optimizer's fp32 main param shards disagree with the bf16 model
+    params (they must match to bf16 rounding, ~4e-3 relative). A mismatch means the
+    optimizer state was not restored, and the next step would copy it into the model.
+
+    Either every rank raises or none does. The half-gather zeroes non-root ranks only,
+    so raising locally would leave the healthy ranks in the caller's barrier until the
+    collective watchdog fires, which buries the real error in a timeout.
+    """
+    worst, n, unchecked = 0.0, 0, 0
+    for o in getattr(optimizer, "chained_optimizers", [optimizer]):
+        mgs = getattr(o, "model_float16_groups", None)
+        sgs = getattr(o, "shard_fp32_from_float16_groups", None)
+        if mgs is None or sgs is None:
+            continue  # not a Megatron distributed optimizer: nothing to compare
+        for mg, sg in zip(mgs, sgs):
+            for mp, sp in zip(mg, sg):
+                r = o._get_model_param_range_map(mp)["param"]
+                m = mp.detach().reshape(-1)[r.start : r.end].float()
+                if m.numel() == 0:
+                    continue
+                if sp is None:
+                    # use_precision_aware_optimizer -- which optimizer_cpu_offload
+                    # turns on -- keeps the master weights in the optimizer (in
+                    # pinned host memory when offloaded), not in this list.
+                    sp = o._get_main_param_and_optimizer_states(mp).get("param")
+                if sp is None or sp.numel() != m.numel():
+                    unchecked += 1
+                    continue
+                s = sp.detach().reshape(-1).float().to(m.device)
+                rel = float((m - s).abs().max() / (m.abs().max() + 1e-12))
+                # A NaN shard is corrupt, but max() drops it (nan > x is False)
+                # and so would the rtol test, so it would read as matching.
+                worst = math.inf if math.isnan(rel) else max(worst, rel)
+                n += 1
+
+    # A shard that could not be compared is unverified, and one matching shard does
+    # not vouch for it: a wrong-shaped master is exactly what a broken layout leaves.
+    local_unreadable = unchecked > 0
+    local_bad = worst > rtol
+    any_unreadable, any_bad = local_unreadable, local_bad
+    if dist.is_initialized():
+        # Both failures go through the one collective, so a rank that fails either
+        # way cannot leave the others waiting in it.
+        flags = torch.tensor(
+            [float(local_unreadable), float(local_bad)],
+            device=("cuda" if dist.get_backend() == "nccl" else "cpu"),
+        )
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        any_unreadable, any_bad = bool(flags[0].item()), bool(flags[1].item())
+    remedy = (
+        "Checkpoints saved through the RCCL gather (before force_gloo_dp_zero_gather, "
+        "ROCm/rocm-systems#16018) can carry zeroed optimizer state: resume from one "
+        "saved since, or restart from the HF weights."
+    )
+    if local_unreadable:
+        raise RuntimeError(
+            f"rank {rank}: could not compare {unchecked} of {unchecked + n} main "
+            f"param shards with the model {tag} (missing or wrong-shaped masters), "
+            f"so the checkpoint's optimizer state is unverified. {remedy}"
+        )
+    if local_bad:
+        raise RuntimeError(
+            f"rank {rank}: optimizer main params do not match the model {tag} "
+            f"(max relative diff {worst:.3e} over {n} shards); the checkpoint's "
+            f"optimizer state is corrupt. {remedy}"
+        )
+    if any_bad or any_unreadable:
+        raise RuntimeError(
+            f"rank {rank}: the checkpoint's optimizer state failed the {tag} check "
+            f"on another rank; this rank's {n} shards match (max relative diff "
+            f"{worst:.3e}). {remedy}"
+        )
+    logger.info(
+        "rank %d: main params match the model %s (max rel diff %.2e, %d shards)",
+        rank,
+        tag,
+        worst,
+        n,
+    )
 
 
 class MegatronBaseEngine(BaseEngine):
     """Shared implementation for concrete Megatron-Core engines."""
+
+    # Set by snapshot_reference_weights; overlap_param_gather by a subclass.
+    _reference_weights: dict[str, torch.Tensor] | None = None
+    _overlap_param_gather: bool = False
+
+    def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
+        return self._recorded_export_tensor_bytes(keep_fp32)
 
     def __init__(
         self, model_config, engine_config, optimizer_config, model_name: str = ""
@@ -212,8 +337,11 @@ class MegatronBaseEngine(BaseEngine):
         return
 
     # ------------------------------------------------------------------
-    def _forward_logits(self, ids: torch.Tensor, model=None) -> torch.Tensor:
-        """Run the model on a single unpadded sequence -> logits [L, V] (float).
+    def _forward_logits(
+        self, ids: torch.Tensor, model=None, upcast: bool = True
+    ) -> torch.Tensor:
+        """Run the model on a single unpadded sequence -> logits [L, V] (float, or the
+        model dtype with ``upcast=False``).
 
         ``model`` defaults to the unwrapped GPTModel (eval); pass ``self._ddp``
         during training so DDP grad hooks fire and grads land in the buffer.
@@ -224,14 +352,19 @@ class MegatronBaseEngine(BaseEngine):
         pos = torch.arange(L, device=ids.device).view(1, L)
         out = m(input_ids=inp, position_ids=pos, attention_mask=None)
         logits = out.logits if hasattr(out, "logits") else out
-        return logits.view(L, -1).float()
+        logits = logits.view(L, -1)
+        return logits.float() if upcast else logits
 
     def _forward_logits_packed(
-        self, ids_list, model=None
+        self,
+        ids_list,
+        model=None,
+        upcast: bool = True,
     ) -> tuple[torch.Tensor, list[int]]:
         """Packed varlen forward: concat ``ids_list`` (per-sequence 1D token tensors)
         into one [1,T] stream and run a single GPTModel forward with thd
-        ``PackedSeqParams``. Returns ``(logits [T,V] float, offsets)`` where
+        ``PackedSeqParams``. Returns ``(logits [T,V], offsets)`` (float, or the model
+        dtype with ``upcast=False``) where
         ``offsets[i]:offsets[i+1]`` slices sequence ``i``'s logits.
 
         Rotary is applied per-segment by Megatron's thd path (via cu_seqlens);
@@ -291,7 +424,8 @@ class MegatronBaseEngine(BaseEngine):
         )
         logits = out.logits if hasattr(out, "logits") else out
         # Drop the pad bin's rows: callers index by `offsets`, which covers real tokens only.
-        return logits.view(T + pad, -1)[:T].float(), offsets
+        logits = logits.view(T + pad, -1)[:T]
+        return (logits.float() if upcast else logits), offsets
 
     def _packed_token_align(self) -> int:
         """Token-count divisibility this packed forward must satisfy; 1 = no padding.
@@ -350,30 +484,47 @@ class MegatronBaseEngine(BaseEngine):
 
     # ---- memory-efficient log-prob helpers ----
     def _token_logprob_train(
-        self, logits: torch.Tensor, targets: torch.Tensor
-    ) -> torch.Tensor:
-        """Per-token log-prob with grad. Uses the fused single-buffer CE (optionally
-        chunked over the sequence) when ``log_probs_chunk_size>0``; otherwise the
-        original ``log_softmax(...).gather(...)`` path (kept for the smoke config)."""
-        cs = self._logprob_chunk_size
-        if cs and cs > 0:
-            outs = []
-            for s in range(0, logits.shape[0], cs):
-                outs.append(
-                    _FusedTokenLogProb.apply(logits[s : s + cs], targets[s : s + cs])
-                )
-            return torch.cat(outs, dim=0)
-        lp = torch.log_softmax(logits, dim=-1)
-        return lp.gather(-1, targets.view(-1, 1)).squeeze(-1)
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        *,
+        extra_ids: torch.Tensor | None = None,
+        temperature: float = 1.0,
+        chunk_rows: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Per-token log-prob ``[L]`` (fp32) with grad, of ``softmax(logits / T)``,
+        plus the log-probs ``[L, k]`` at ``extra_ids`` (score centering's sampler
+        head) under the same log-sum-exp per row, or ``None`` without them.
+
+        Takes the model's bf16 logits directly: the op upcasts one row chunk at a
+        time (``chunk_rows``, else ``log_probs_chunk_size``) and saves only the input
+        for backward, so no fp32 ``[L, V]`` copy or softmax is kept.
+        """
+        if chunk_rows is None:
+            cs = self._logprob_chunk_size
+            chunk_rows = cs if cs and cs > 0 else max(1, logits.shape[0])
+        ids = targets.view(-1, 1)
+        if extra_ids is not None:
+            ids = torch.cat([ids.long(), extra_ids.long()], dim=1)
+        out = selected_log_probs(
+            logits,
+            ids,
+            temperature=temperature,
+            chunk_rows=chunk_rows,
+            vocab_size=self._vocab_size,
+        )
+        return out[:, 0], (out[:, 1:] if extra_ids is not None else None)
 
     def _logprob_entropy_nograd(
         self,
         logits: torch.Tensor,
         targets: torch.Tensor,
         want_entropy: bool,
+        temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """No-grad per-token log-prob (+ optional entropy), chunked over the
-        sequence to bound the ``[chunk, V]`` softmax memory."""
+        """No-grad per-token log-prob (+ optional entropy) of ``softmax(logits / T)``,
+        chunked over the sequence. Takes the model's bf16 logits: each ``[chunk, V]``
+        slice is upcast to fp32 and temperature-scaled here, so no full fp32 copy."""
         cs = (
             self._logprob_chunk_size
             if (self._logprob_chunk_size and self._logprob_chunk_size > 0)
@@ -382,7 +533,9 @@ class MegatronBaseEngine(BaseEngine):
         cs = max(1, cs)
         lps, ents = [], []
         for s in range(0, logits.shape[0], cs):
-            lg = logits[s : s + cs]
+            lg = logits[s : s + cs].float()
+            if temperature != 1.0:
+                lg = lg / temperature
             lsm = torch.log_softmax(lg, dim=-1)
             lps.append(lsm.gather(-1, targets[s : s + cs].view(-1, 1)).squeeze(-1))
             if want_entropy:
@@ -403,12 +556,30 @@ class MegatronBaseEngine(BaseEngine):
         dp,
         loss_agg_mode,
         global_batch_size,
+        head_lp=None,
+        sc: ScoreCentering = NO_SCORE_CENTERING,
+        token_ent=None,
+        in_loss_is=None,
     ):
         """DAPO/PG loss + PPO-KL metrics for one sequence, given its (grad-carrying)
         per-token log-prob ``token_lp`` [1, Lm]. Returns ``(loss_tensor|None, stats|None)``.
-        Shared by the packed and per-row training paths."""
+        Shared by the packed and per-row training paths.
+
+        ``sc`` applies score centering to that loss (a no-op when disabled);
+        ``head_lp`` [1, Lm, k] are then the trainer log-probs at the sampler's head
+        ids (the ``extra_ids`` of :meth:`_token_logprob_train`).
+
+        With ``force_on_policy_ratio`` the old log-probs are ``token_lp``
+        detached, so this forward also reports what the skipped old-log-prob
+        pass would have: NeMo-RL's token_mult_prob_error against the rollout and,
+        given the no-grad ``token_ent`` aligned with ``token_lp``, the entropy.
+        ``in_loss_is`` (the rollout-correction settings) then forms the
+        importance weights from them as well, as NeMo-RL does. Positions the
+        rollout never reported take the detached log-probs first, as the
+        trainer-side correction does (``fill_unreported_log_probs``)."""
         Lm = token_lp.shape[-1]
         dev = token_lp.device
+        force_on_policy = bool(cfg_fn("force_on_policy_ratio", False))
 
         def _col(name, shift):
             x = t.get(name)
@@ -418,8 +589,8 @@ class MegatronBaseEngine(BaseEngine):
             s0 = start + (1 if shift else 0)
             return x[s0:].reshape(1, -1)
 
-        old_lp = _col("old_log_probs", shift=False)
-        if old_lp is None:
+        old_lp = None if force_on_policy else _col("old_log_probs", shift=False)
+        if old_lp is None and not force_on_policy:
             return None, None
         # Trainer masks are normally width S-1 and already aligned to log-prob
         # columns. Preserve compatibility with token-indexed width-S masks.
@@ -438,57 +609,106 @@ class MegatronBaseEngine(BaseEngine):
         ref_lp0 = _col("ref_log_probs", shift=False)
         rlp0 = _col("rollout_log_probs", shift=False)
 
-        cand = [token_lp, old_lp, adv]
-        for v in (resp_mask, ris, ref_lp0, rlp0):
+        q_head0 = sc.q_head(t, r, start, dev)
+
+        cand = [token_lp, adv]
+        for v in (old_lp, resp_mask, ris, ref_lp0, rlp0):
             if v is not None:
                 cand.append(v)
+        for v in (head_lp, q_head0):
+            if v is not None:
+                cand.append(v[..., 0])
         Le = min(v.shape[-1] for v in cand)
         token_lp = token_lp[..., :Le]
-        old_lp = old_lp[..., :Le]
+        old_lp = token_lp.detach() if force_on_policy else old_lp[..., :Le]
         adv = adv[..., :Le]
         mask = resp_mask[..., :Le].float() if resp_mask is not None else None
         ris = ris[..., :Le] if ris is not None else None
         ref_lp = ref_lp0[..., :Le] if ref_lp0 is not None else None
         rlp = rlp0[..., :Le] if rlp0 is not None else None
+        rlp_reported = rlp
+        unreported = None
+        if force_on_policy and in_loss_is and rlp is not None and q_head0 is None:
+            rlp, unreported = fill_unreported_log_probs(
+                rlp, old_lp, mask if mask is not None else torch.ones_like(old_lp)
+            )
+        if force_on_policy and in_loss_is:
+            if rlp is None:
+                raise RuntimeError(
+                    "rollout IS in the loss needs the batch's rollout_log_probs, "
+                    "which this training batch does not carry"
+                )
+            ris, _ = rollout_is_weights(
+                old_lp - rlp,
+                mask if mask is not None else torch.ones_like(old_lp),
+                in_loss_is["rollout_is"],
+                in_loss_is["rollout_is_threshold"],
+                in_loss_is.get("rollout_is_seq_reduction", "sum"),
+            )
 
-        if algo_name == AlgorithmName.DAPO.value:
-            loss = asymmetric_clip_loss(
-                token_lp,
-                old_lp,
-                adv,
-                float(cfg_fn("clip_ratio_low", 0.2)),
-                float(cfg_fn("clip_ratio_high", 0.28)),
-                mask=mask,
-                clip_ratio_c=float(cfg_fn("clip_ratio_c", 0.0)),
-                batch_num_tokens=bnt,
-                dp_size=dp,
-                rollout_is_weights=ris,
-            )
-        elif algo_name == AlgorithmName.GRPO.value:
-            loss = asymmetric_clip_loss(
+        def clip_loss():
+            if algo_name == AlgorithmName.DAPO.value:
+                return asymmetric_clip_loss(
+                    token_lp,
+                    old_lp,
+                    adv,
+                    float(cfg_fn("clip_ratio_low", 0.2)),
+                    float(cfg_fn("clip_ratio_high", 0.28)),
+                    mask=mask,
+                    clip_ratio_c=float(cfg_fn("clip_ratio_c", 0.0)),
+                    batch_num_tokens=bnt,
+                    dp_size=dp,
+                    rollout_is_weights=ris,
+                )
+            if algo_name == AlgorithmName.GRPO.value:
+                return asymmetric_clip_loss(
+                    token_lp,
+                    old_lp,
+                    adv,
+                    float(cfg_fn("clip_ratio", 0.2)),
+                    float(cfg_fn("clip_ratio_high", 0.28)),
+                    mask=mask,
+                    batch_num_tokens=bnt,
+                    dp_size=dp,
+                    loss_agg_mode=loss_agg_mode,
+                    global_batch_size=global_batch_size,
+                    rollout_is_weights=ris,
+                )
+            return policy_gradient_loss(
                 token_lp,
                 old_lp,
                 adv,
                 float(cfg_fn("clip_ratio", 0.2)),
-                float(cfg_fn("clip_ratio_high", 0.28)),
-                mask=mask,
-                batch_num_tokens=bnt,
-                dp_size=dp,
-                loss_agg_mode=loss_agg_mode,
-                global_batch_size=global_batch_size,
-                rollout_is_weights=ris,
-            )
-        else:
-            loss = policy_gradient_loss(
-                token_lp,
-                old_lp,
-                adv,
-                float(cfg_fn("clip_ratio", 0.2)),
                 mask=mask,
             )
-        kl_c = float(cfg_fn("kl_coeff", 0.0))
-        if kl_c > 0.0 and ref_lp is not None:
-            loss = loss + kl_c * kl_penalty(token_lp, ref_lp, mask=mask)
+
+        loss, sc_stats = sc.policy_loss(
+            clip_loss,
+            algo_name=algo_name,
+            token_lp=token_lp,
+            head_lp=head_lp[:, :Le] if head_lp is not None else None,
+            q_y=rlp,
+            q_head=q_head0[:, :Le] if q_head0 is not None else None,
+            advantages=adv,
+            mask=mask,
+            loss_agg_mode=loss_agg_mode,
+            dp_size=dp,
+            batch_num_tokens=bnt,
+            global_batch_size=global_batch_size,
+        )
+        ref_kl = reference_kl_penalty(
+            algo_name,
+            cfg_fn,
+            token_lp,
+            ref_lp,
+            mask=mask,
+            loss_agg_mode=loss_agg_mode,
+            dp_size=dp,
+            batch_num_tokens=bnt,
+            global_batch_size=global_batch_size,
+        )
+        if ref_kl is not None:
+            loss = loss + ref_kl.coeff * ref_kl.value
 
         stats = {
             "loss": float(loss.detach()),
@@ -496,19 +716,126 @@ class MegatronBaseEngine(BaseEngine):
             "ppo_kl_tok": 0.0,
             "rc_kl_sum": 0.0,
             "rc_kl_tok": 0.0,
+            "sc": sc_stats,
+            **dict.fromkeys(_ON_POLICY_STATS, 0.0),
         }
         if mask is not None:
             with torch.no_grad():
                 tok = float(mask.sum())
                 stats["ppo_kl_sum"] = float(((old_lp - token_lp) * mask).sum())
                 stats["ppo_kl_tok"] = tok
+                if ref_kl is not None:
+                    kl_tok = reference_kl_tokens(
+                        token_lp.detach(), ref_lp, ref_kl.kl_type
+                    )
+                    stats["refkl_sum"] = float((kl_tok * mask).sum())
+                    stats["refkl_tok"] = tok
+                if force_on_policy and ris is not None:
+                    stats["ris_sum"] = float((ris * mask).sum())
+                    stats["ris_tok"] = tok
                 if rlp is not None:
                     stats["rc_kl_sum"] = float(((rlp - token_lp) * mask).sum())
                     stats["rc_kl_tok"] = tok
+                if force_on_policy and rlp is not None:
+                    # NeMo-RL's definition reads the rollout as reported: an
+                    # exact 0.0 the fill took for a gap may be a real mismatch.
+                    gap = (rlp_reported.float() - token_lp.float()).abs()
+                    stats["tmpe_sum"] = float(torch.exp(gap[mask > 0]).sum())
+                    stats["tmpe_tok"] = tok
+                if unreported is not None:
+                    filled = unreported.float()
+                    stats["unrep_sum"] = float(filled.sum())
+                    stats["unrep_tok"] = tok
+                    stats["unreplp_sum"] = float((old_lp.float() * filled).sum())
+                    stats["unreplp_tok"] = stats["unrep_sum"]
+                if force_on_policy and token_ent is not None:
+                    ent = token_ent[..., :Le].to(dev).float()
+                    stats["ent_sum"] = float((ent * mask).sum())
+                    stats["ent_tok"] = tok
         return loss, stats
+
+    def _row_entropy_nograd(self, logits, targets, temperature: float = 1.0):
+        """No-grad entropy [1, L] of ``softmax(logits / T)`` for one row, for the
+        metrics that the old-log-prob pass reports and ``force_on_policy_ratio``
+        skips."""
+        with torch.no_grad():
+            _, ent = self._logprob_entropy_nograd(
+                logits.detach(), targets, True, temperature
+            )
+        return ent.view(1, -1)
+
+    # ---- frozen reference policy held by the actor ----
+    def snapshot_reference_weights(self) -> None:
+        """Keep this rank's current weights, on the GPU, as the reference policy.
+
+        Taken before the first update (and before a checkpoint resume), so the
+        reference is the initial model. Refuses ``overlap_param_gather`` here,
+        at setup, rather than at the first reference forward after a rollout."""
+        self._refuse_overlap_param_gather()
+        with torch.no_grad():
+            self._reference_weights = {
+                name: t.detach().clone() for name, t in self._reference_tensors()
+            }
+
+    def _reference_tensors(self):
+        """What the reference policy keeps: every parameter, and the router's
+        expert bias, a buffer that ``moe_router_enable_expert_bias`` updates
+        every step and the top-k reads."""
+        yield from self.module.named_parameters()
+        for name, buf in self.module.named_buffers():
+            if name.endswith("mlp.router.expert_bias"):
+                yield name, buf
+
+    @contextmanager
+    def reference_weights(self):
+        """Run the enclosed forwards with the reference weights in the model.
+
+        The weights are exchanged in place, so parameter storage (and the DDP
+        buffers it is a view of) never moves, and they are exchanged back on the
+        way out, bit for bit."""
+        if self._reference_weights is None:
+            raise RuntimeError(
+                "snapshot_reference_weights() must run before a reference forward."
+            )
+        self._refuse_overlap_param_gather()
+        self._swap_reference_weights()
+        try:
+            yield
+        finally:
+            self._swap_reference_weights()
+
+    def _refuse_overlap_param_gather(self) -> None:
+        if self._overlap_param_gather:
+            raise NotImplementedError(
+                "a reference forward needs the updated weights gathered first; "
+                "overlap_param_gather defers that into the next forward"
+            )
+
+    @torch.no_grad()
+    def _swap_reference_weights(self) -> None:
+        for name, t in self._reference_tensors():
+            ref = self._reference_weights[name]
+            cur = t.data.clone()
+            t.data.copy_(ref)
+            ref.copy_(cur)
+
+    # ---- TE's cached FP8 weight copies ----
+    def _requantize_fp8_weights(self) -> None:
+        """Have every TE layer cast its FP8 weight afresh on its next forward,
+        through megatron-core's ``MegatronModule.set_is_first_microbatch`` (a
+        no-op unless the config quantizes).
+
+        Under FP8 training TE keeps each layer's FP8 weight (and its transpose)
+        across forwards and casts it again only while the layer's
+        ``is_first_microbatch`` is set. Megatron's pipeline schedules set it on
+        every call; the loops here do not, so without this every forward after
+        the first -- the reference policy's, and each update's after an
+        optimizer step -- would read the first forward's weights."""
+        self.module.set_is_first_microbatch()
 
     # ---- engine-level compute_log_probs (actor delegates here) ----
     def engine_compute_log_probs(self, batch: DataProto) -> DataProto:
+        self._requantize_fp8_weights()
         seqs = batch["input_ids"]
         B, S = seqs.shape
         am = batch.tensors.get("attention_mask")
@@ -523,7 +850,10 @@ class MegatronBaseEngine(BaseEngine):
 
         def _emit(r, start, L, seg_logits, ids_row):
             tok_lp, ent = self._logprob_entropy_nograd(
-                seg_logits[:-1], ids_row[1:], want_ent
+                seg_logits[:-1],
+                ids_row[1:],
+                want_ent,
+                temperature=temperature,
             )  # [L-1]
             lp_out[r, start : start + L - 1] = tok_lp.cpu()
             if want_ent and ent is not None:
@@ -547,10 +877,12 @@ class MegatronBaseEngine(BaseEngine):
                         )
                         for j in bin_rows
                     ]
+                    # Model-dtype logits; _emit upcasts per chunk and applies temperature.
                     logits_packed, offsets = self._forward_logits_packed(
-                        ids_list, model=self.module
+                        ids_list,
+                        model=self.module,
+                        upcast=False,
                     )
-                    logits_packed = logits_packed / temperature
                     for k, j in enumerate(bin_rows):
                         r, start, L = rows[j]
                         _emit(
@@ -563,7 +895,7 @@ class MegatronBaseEngine(BaseEngine):
             else:
                 for r, start, L in rows:
                     ids = seqs[r, start : start + L].to("cuda")
-                    logits = self._forward_logits(ids) / temperature  # [L,V]
+                    logits = self._forward_logits(ids, upcast=False)  # [L,V]
                     _emit(r, start, L, logits, ids)
         tensors = {"log_probs": lp_out, "input_ids": batch["input_ids"]}
         if want_ent:
@@ -572,6 +904,7 @@ class MegatronBaseEngine(BaseEngine):
 
     # ---- engine-level DAPO/GRPO/SFT update (actor delegates here) ----
     def engine_update_policy(self, batch: DataProto) -> dict[str, float]:
+        self._requantize_fp8_weights()
         if batch.batch_size == 0:
             return {"loss": 0.0, "lr": self._cur_lr(), "grad_norm": 0.0}
         meta = dict(batch.meta)
@@ -608,6 +941,10 @@ class MegatronBaseEngine(BaseEngine):
         rc_kl_sum = 0.0
         rc_kl_tok = 0.0
         n_rows = 0
+        sc = ScoreCentering.from_algo_config(algo_cfg_full)
+        sc_acc: dict[str, float] = {}
+        force_on_policy = bool(_cfg("force_on_policy_ratio", False))
+        on_policy_sums = dict.fromkeys(_ON_POLICY_STATS, 0.0)
 
         def _accum(stats):
             nonlocal loss_accum, ppo_kl_sum, ppo_kl_tok, rc_kl_sum, rc_kl_tok, n_rows
@@ -617,6 +954,22 @@ class MegatronBaseEngine(BaseEngine):
             ppo_kl_tok += stats["ppo_kl_tok"]
             rc_kl_sum += stats["rc_kl_sum"]
             rc_kl_tok += stats["rc_kl_tok"]
+            _accum_sc(sc_acc, stats["sc"])
+            for key in _ON_POLICY_STATS:
+                on_policy_sums[key] += stats[key]
+
+        def _row_lp(seg_logits, ids_row, r, start):
+            """(token_lp [1, L-1], head_lp [1, L-1, k] | None) for one row."""
+            tok, head = self._token_logprob_train(
+                seg_logits,
+                ids_row,
+                extra_ids=sc.head_ids(
+                    t, r, start, seg_logits.shape[0], seg_logits.device
+                ),
+                temperature=temperature,
+                chunk_rows=sc.chunk_rows,
+            )
+            return tok.view(1, -1), (head.unsqueeze(0) if head is not None else None)
 
         # Collect valid (non-empty) rows.
         rows = []
@@ -634,17 +987,23 @@ class MegatronBaseEngine(BaseEngine):
                     seqs[rows[j][0], rows[j][1] : rows[j][1] + rows[j][2]].to("cuda")
                     for j in bin_rows
                 ]
+                # Model-dtype [T,V] logits: the log-prob op upcasts per row chunk and
+                # applies temperature, so no full fp32 copy (12 GiB at T=21.5K) exists.
                 logits_packed, offsets = self._forward_logits_packed(
-                    ids_list, model=self._ddp
+                    ids_list,
+                    model=self._ddp,
+                    upcast=False,
                 )
-                logits_packed = logits_packed / temperature  # [T,V] (grad)
                 bin_loss = None
                 for k, j in enumerate(bin_rows):
                     r, start, _L = rows[j]
                     seg = logits_packed[offsets[k] : offsets[k + 1]]  # [L,V]
-                    token_lp = self._token_logprob_train(
-                        seg[:-1], ids_list[k][1:]
-                    ).view(1, -1)
+                    token_lp, head_lp = _row_lp(seg[:-1], ids_list[k][1:], r, start)
+                    token_ent = (
+                        self._row_entropy_nograd(seg[:-1], ids_list[k][1:], temperature)
+                        if force_on_policy
+                        else None
+                    )
                     loss, stats = self._row_policy_loss(
                         t,
                         r,
@@ -656,6 +1015,10 @@ class MegatronBaseEngine(BaseEngine):
                         dp,
                         loss_agg_mode,
                         global_batch_size,
+                        head_lp=head_lp,
+                        sc=sc,
+                        token_ent=token_ent,
+                        in_loss_is=meta.get("in_loss_rollout_is"),
                     )
                     if loss is None:
                         continue
@@ -667,12 +1030,15 @@ class MegatronBaseEngine(BaseEngine):
             # ---- per-sequence forward (original path) ----
             for r, start, L in rows:
                 ids = seqs[r, start : start + L].to("cuda")
-                logits = (
-                    self._forward_logits(ids, model=self._ddp) / temperature
+                logits = self._forward_logits(
+                    ids, model=self._ddp, upcast=False
                 )  # [L,V] (grad)
-                token_lp = self._token_logprob_train(logits[:-1], ids[1:]).view(
-                    1, -1
-                )  # [1,L-1]
+                token_lp, head_lp = _row_lp(logits[:-1], ids[1:], r, start)  # [1,L-1]
+                token_ent = (
+                    self._row_entropy_nograd(logits[:-1], ids[1:], temperature)
+                    if force_on_policy
+                    else None
+                )
                 loss, stats = self._row_policy_loss(
                     t,
                     r,
@@ -684,6 +1050,10 @@ class MegatronBaseEngine(BaseEngine):
                     dp,
                     loss_agg_mode,
                     global_batch_size,
+                    head_lp=head_lp,
+                    sc=sc,
+                    token_ent=token_ent,
+                    in_loss_is=meta.get("in_loss_rollout_is"),
                 )
                 if loss is None:
                     continue
@@ -706,6 +1076,8 @@ class MegatronBaseEngine(BaseEngine):
         if rc_kl_tok > 0:
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok
+        metrics.update(sc_acc)
+        metrics.update(on_policy_metrics(on_policy_sums))
         return metrics
 
     def _engine_update_sft(self, batch: DataProto) -> dict[str, float]:
