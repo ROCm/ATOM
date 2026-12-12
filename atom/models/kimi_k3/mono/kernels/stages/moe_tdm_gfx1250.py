@@ -54,7 +54,10 @@ from atom.models.kimi_k3.mono.sources import SOURCES
 from atom.mono.device import queue as task_queue
 from atom.mono.device.ops import (
     CM_DEV,
+    ballot,
+    lanes_below,
     ld_dev,
+    popcount,
     readlane,
     rsrc,
     st_dev,
@@ -215,7 +218,51 @@ def _union(
             where = fx.ptr_load(start + fx.ptr_load(slot + expert)) + taken
             fx.ptr_store(fx.Int32(at), lds["picks"] + where)
     gpu.barrier()
+    if const_expr(split is not None):
+        _route_order(ids, routes, count, slot, start, lds["picks"], split, lane, wave,
+                     threads, cache_modifier)  # fmt: skip
+        gpu.barrier()
     return union
+
+
+@traced
+def _route_order(ids, routes, count, slot, start, picks, split, lane, wave, threads,
+                 cache_modifier):  # fmt: skip
+    """An expert split over several union entries takes its picks in route
+    order: the atomic placement orders an expert's picks differently on every
+    CTA, which a whole-expert run may ignore but a split may not -- each CTA
+    must cut the same picks into the same entries. A wave an expert in turn;
+    only the experts past ``split`` picks are rewritten (a ballot a 32 routes,
+    their slots by the lanes below), which is rare."""
+    waves = threads // GFX1250.wave_size
+    for turn in range(fx.Int32(0), fx.Int32((EXPERTS + waves - 1) // waves), unroll=1):
+        expert = turn * waves + wave
+        n = (expert < EXPERTS).select(
+            fx.ptr_load(count + fx.min(expert, EXPERTS - 1)), fx.Int32(0)
+        )
+        if n > split:
+            base = fx.ptr_load(start + fx.ptr_load(slot + expert))
+            placed = fx.Int32(0)
+            for chunk in range(
+                fx.Int32(0),
+                fx.Int32((routes + GFX1250.wave_size - 1) // GFX1250.wave_size),
+                unroll=1,
+            ):
+                route = chunk * GFX1250.wave_size + lane
+                picked = fx.Int32(
+                    bo.buffer_load(
+                        rsrc(ids),
+                        fx.min(route, routes - 1),
+                        vec_width=1,
+                        dtype=T.i32,
+                        cache_modifier=cache_modifier,
+                    )
+                )
+                mine = (route < routes) & (picked == expert)
+                bal = ballot(mine)
+                if mine:
+                    fx.ptr_store(route, picks + base + placed + lanes_below(bal, lane))
+                placed = placed + popcount(bal)
 
 
 @traced

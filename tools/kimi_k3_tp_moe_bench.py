@@ -76,6 +76,9 @@ def main():
         help="serve expert half 0 or 1 only (build_moe's group mask; EP2 x TP8)",
     )
     parser.add_argument("--ring", type=int, default=None)
+    parser.add_argument(
+        "--max-pick-tiles", type=int, default=None, help="build_moe's max_pick_tiles"
+    )
     parser.add_argument("--resident", type=int, default=None)
     parser.add_argument(
         "--experts",
@@ -93,7 +96,13 @@ def main():
     half = EXPERTS // 2
     group = None if args.group is None else (args.group * half, half)
     kernels = {
-        rows: moe.build_moe(rows, group=group, ring=args.ring, resident=args.resident)
+        rows: moe.build_moe(
+            rows,
+            group=group,
+            ring=args.ring,
+            resident=args.resident,
+            max_pick_tiles=args.max_pick_tiles,
+        )
         for rows in rows_list
     }
     compile_kernels([(k.launcher, k.abi) for k in kernels.values()])
