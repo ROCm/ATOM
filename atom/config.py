@@ -4242,6 +4242,13 @@ class Config:
         if self.sequence_parallel_size > 1:
             # SP and PCP use the same rank dimension but different head shapes.
             factors.append(("sp", self.sequence_parallel_size))
+        if (
+            self.pipeline_parallel_size > 1
+            and envs.ATOM_PP_CUDAGRAPH
+            and not self.enforce_eager
+        ):
+            # Resident PP aux hooks must not reuse an eager allocation trace.
+            factors.append("pp_prefill_token_graph")
         # MiniMax-M3 indexer-only CP changes the FUSED QKV OUTPUT WIDTH: index_q
         # is this rank's one head under TP and all `sparse_num_index_heads` of
         # them under CP (minimax_m3/model.py, linear.py), so the traced graph and the
