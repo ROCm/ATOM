@@ -173,6 +173,8 @@ def _fused_compress_attn_kernel(
     address stability; eager prefill: tight `n_compress`). Inactive rows
     are sentinel-marked (position == -1) and bail before any load /
     store / scatter."""
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    rms_eps = tl.cast(rms_eps, tl.float32)
     pid = tl.program_id(0)
     # a constexpr gate outside, a runtime condition inside: not one `and`
     if WRITE_RING:  # noqa: SIM102

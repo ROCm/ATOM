@@ -102,6 +102,8 @@ def layer_norm_fwd_kernel(
     IS_RMS_NORM: tl.constexpr,
 ):
     # Map the program id to the starting row of X and Y it should compute.
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row_start = tl.program_id(0) * ROWS_PER_BLOCK
     group = tl.program_id(1)
 

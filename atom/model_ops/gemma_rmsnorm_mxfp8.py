@@ -41,6 +41,8 @@ def _gemma_rmsnorm_mxfp8_kernel(
     GP: tl.constexpr,  # G rounded up to a power of two
     HAS_RES: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0).to(tl.int64)
     groups = tl.arange(0, GP)
     offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]

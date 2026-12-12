@@ -107,6 +107,8 @@ def _hc_pre_kernel(
     """Program (N tile, stream, row). The stream's NK (four or five) K chunks
     are unrolled so every weight and activation load is issued before any
     arithmetic."""
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     tl.static_assert(H == NK * BK)
     pid_n = tl.program_id(0)
     s = tl.program_id(1)
@@ -431,6 +433,8 @@ def _hc_combine_norm_kernel(
     COMBINE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0).to(tl.int64)
     s = tl.program_id(1)
     cols = tl.arange(0, BLOCK)
@@ -484,6 +488,8 @@ def _hc_combine_norm_rows_kernel(
     BB: tl.constexpr,
 ):
     """`_hc_combine_norm_kernel` over RB rows of one stream, no masked lanes."""
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     rows = tl.program_id(0) * RB + tl.arange(0, RB)
     s = tl.program_id(1)
     rmask = (rows < M)[:, None]
