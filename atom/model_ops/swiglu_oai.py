@@ -77,6 +77,25 @@ def _swiglu_oai_kernel(
 
 
 @triton.jit
+def swiglu_oai_mxfp8_groups(gate, up, alpha, beta, limit, has_limit: tl.constexpr):
+    """[groups, 32] FP32 gate and up -> SwiGLU-OAI, its BF16 store boundary, then
+    native group32 MXFP8: (e4m3 values, e8m0 codes). Shared with tp1_swiglu's
+    w4-scale kernel."""
+    alpha = tl.cast(alpha, tl.float32)
+    beta = tl.cast(beta, tl.float32)
+    limit = tl.cast(limit, tl.float32)
+    if has_limit:
+        gate = tl.minimum(gate, limit)
+        up = tl.minimum(tl.maximum(up, -limit), limit)
+
+    # The split path stores BF16 here and quantize_fp8 reloads it as FP32.
+    # Preserve that rounding point before using the same group32 primitive.
+    activated = (gate * tl.sigmoid(alpha * gate) * (up + beta)).to(tl.bfloat16)
+    quantized, scale_code, _ = fp8_groups(activated.to(tl.float32))
+    return quantized, scale_code
+
+
+@triton.jit
 def _swiglu_oai_mxfp8_kernel(
     gate_up_ptr,
     out_ptr,
@@ -92,10 +111,6 @@ def _swiglu_oai_mxfp8_kernel(
     BLOCK_GROUPS: tl.constexpr,
 ):
     """SwiGLU-OAI, its BF16 store boundary, then native group32 MXFP8."""
-    alpha = tl.cast(alpha, tl.float32)
-    beta = tl.cast(beta, tl.float32)
-    limit = tl.cast(limit, tl.float32)
-
     row = tl.program_id(0)
     groups = tl.program_id(1) * BLOCK_GROUPS + tl.arange(0, BLOCK_GROUPS)
     cols = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
@@ -108,14 +123,9 @@ def _swiglu_oai_mxfp8_kernel(
     up = tl.load(
         gate_up_ptr + row * stride_gm + n_inter + cols, mask=mask, other=0.0
     ).to(tl.float32)
-    if has_limit:
-        gate = tl.minimum(gate, limit)
-        up = tl.minimum(tl.maximum(up, -limit), limit)
-
-    # The split path stores BF16 here and quantize_fp8 reloads it as FP32.
-    # Preserve that rounding point before using the same group32 primitive.
-    activated = (gate * tl.sigmoid(alpha * gate) * (up + beta)).to(tl.bfloat16)
-    quantized, scale_code, _ = fp8_groups(activated.to(tl.float32))
+    quantized, scale_code = swiglu_oai_mxfp8_groups(
+        gate, up, alpha, beta, limit, has_limit
+    )
     tl.store(out_ptr + row * stride_om + cols, quantized, mask=mask)
     tl.store(
         scale_ptr + row * stride_sm + groups,

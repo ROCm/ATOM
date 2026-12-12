@@ -8,6 +8,7 @@ where the model imports; on a gfx950 GPU with the ops (ATOM's Triton / Gluon
 build), each op against the generic path it replaces, byte for byte."""
 
 import logging
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +32,7 @@ _PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 def _deployment(**over):
     cfg = {
         "tensor_parallel_size": 1,
+        "hf_config": SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"]),
         "kv_transfer_config": _PRODUCER,
         "dp": 1,
         "enable_dp_attention": False,
@@ -51,6 +53,7 @@ def _deployment(**over):
         ({"kv_transfer_config": {}}, False),  # a server that decodes
         ({"kv_transfer_config": dict(_PRODUCER, kv_role="kv_consumer")}, False),
         ({"kv_transfer_config": {"kv_connector": "lmcache_offload"}}, False),  # offload
+        ({"hf_config": SimpleNamespace(architectures=["LlamaForCausalLM"])}, False),
     ],
 )
 def test_path_needs_the_switch_a_tp1_producer_and_the_ops(ops, monkeypatch, over, want):
@@ -125,22 +128,117 @@ def test_linear_supported_takes_native_mxfp8_1x32_only(monkeypatch, attrs, ok):
 def test_fake_impls_give_the_real_shapes():
     m, h = 300, 6144
     x = torch.empty(m, h, dtype=torch.bfloat16, device="meta")
-    res_out, xq, xs = T._norm_mxfp8_fake(x, x, x, None, 1e-6)
+    res_out, xq, xs = T._norm_mxfp8_fake(x, x, x, None, 1e-6, 9856)
     assert res_out.shape == (m, h) and xq.dtype == _FP8
-    assert xs.shape == (m, h // 32) and xs.dtype == torch.uint8
-    outs = T._norm_moe_input_fake(x, x, None, 1e-6)
+    assert xs.shape == (512, h // 32) and xs.dtype == torch.uint8
+    outs = T._norm_moe_input_fake(x, x, None, 1e-6, 6144)
     assert [(tuple(t.shape), t.dtype) for t in outs] == [
         ((m, h), torch.bfloat16),
         ((m, h), torch.bfloat16),
         ((m, h), _FP8),
-        ((m, h // 32), torch.uint8),
+        ((512, h // 32), torch.uint8),
     ]
     assert T._materialize_fake(x, x).shape == (m, h)
     w = torch.empty(9856, h, dtype=_FP8, device="meta")
-    assert T._linear_q_fake(xq, xs, w, None).shape == (m, 9856)
-    assert T._linear_bf16_fake(x, w, None).shape == (m, 9856)
+    assert T._linear_q_fake(xq, xs, w, None, None).shape == (m, 9856)
+    assert T._linear_bf16_fake(x, w, None, None).shape == (m, 9856)
     assert T._mlp_fake(xq, xs, "x").shape == (m, h)
     assert [t.shape for t in T._moe_ffn_fake(x, xq, xs, None, "x")] == [(m, h)] * 2
+
+
+def _w4_index(rows: int, k: int) -> torch.Tensor:
+    """Byte position of scale (row, group) in aiter's ``shuffle_scale`` (the
+    w4 layout), from the 8-wave
+    GEMM reader's formula (aiter ScalePreshuffledS2R)."""
+    r = torch.arange(rows).view(-1, 1)
+    g = torch.arange(k // 32).view(1, -1)
+    rb, rr, kb, gg = r // 32, r % 32, g // 8, g % 8
+    return (
+        (rb * (k // 256) + kb) * 256
+        + ((gg % 4) * 16 + rr % 16) * 4
+        + (gg // 4) * 2
+        + rr // 16
+    )
+
+
+@pytest.mark.parametrize("rows,k", [(1, 3072), (37, 6144), (256, 8192), (1000, 12288)])
+def test_aiter_shuffle_scale_follows_the_reader_formula(rows, k):
+    """The weight scales' w4 copy (linear.py: aiter's ``shuffle_scale``)."""
+    shuffle_scale = pytest.importorskip("aiter.ops.shuffle").shuffle_scale
+    scale = torch.randint(0, 255, (rows, k // 32), dtype=torch.uint8)
+    w4 = shuffle_scale(scale.view(torch.float8_e8m0fnu)).view(-1).view(torch.uint8)
+    assert w4.numel() == T.scale_rows(rows) * k // 32
+    assert torch.equal(w4[_w4_index(rows, k).view(-1)], scale.view(-1))
+    # rows past `rows` (up to the 256 padding) read the neutral exponent 127
+    pad = torch.ones(w4.numel(), dtype=torch.bool)
+    pad[_w4_index(rows, k).view(-1)] = False
+    assert bool((w4[pad] == 127).all())
+
+
+@pytest.mark.parametrize("m,want", [(1, 256), (256, 256), (257, 512), (8192, 8192)])
+def test_scale_rows_pad_to_256(m, want):
+    assert T.scale_rows(m) == want
+
+
+def test_psc_layout_needs_aiters_8wave_answer_1024_rows_and_k_256(monkeypatch):
+    reads = {(8192, 9856, 6144), (1000, 9856, 6144)}
+    monkeypatch.setattr(T, "_aiter_reads_preshuffled", lambda *shape: shape in reads)
+    assert T.psc_layout(8192, 9856, 6144)
+    assert not T.psc_layout(8192, 6144, 6144)  # aiter runs it row-major
+    assert not T.psc_layout(1000, 9856, 6144)  # below 1024 rows
+    reads |= {(8192, 9856, 6000), (8192, 9850, 6144)}
+    assert not T.psc_layout(8192, 9856, 6000)  # K not a multiple of 256
+    assert not T.psc_layout(8192, 9850, 6144)  # N not a multiple of 32
+
+
+@pytest.mark.parametrize("kernel", ["flydsl_mxfp8_8w_256x256x128_F8_F8_B16_1x4", None])
+def test_psc_layout_asks_aiters_query(monkeypatch, kernel):
+    """Whether the GEMM reads pre-shuffled scales is aiter's answer
+    (`mxscale_bpreshuffle_8wave_kernel`, ROCm/aiter#9353), not a reading of its
+    tuned table here."""
+    asked = []
+    op = SimpleNamespace(
+        mxscale_bpreshuffle_8wave_kernel=lambda *shape: asked.append(shape) or kernel
+    )
+    monkeypatch.setitem(sys.modules, "aiter.ops.gemm_op_a8w8", op)
+    T._aiter_reads_preshuffled.cache_clear()
+    try:
+        assert T.psc_layout(8192, 9856, 6144) is (kernel is not None)
+        assert asked == [(8192, 9856, 6144)]
+    finally:
+        T._aiter_reads_preshuffled.cache_clear()
+
+
+@pytest.mark.parametrize("psc", [True, False])
+@pytest.mark.parametrize("m", [1, 33, 3001, 8191])
+def test_the_mxfp8_gemm_is_aiters_public_one(monkeypatch, m, psc):
+    """Both layouts run aiter's public `gemm_a8w8_blockscale_bpreshuffle` on the
+    producer's [m, k] activation: pre-shuffled (`scales_preshuffled`), the 1-D
+    scales of `scale_rows(m)` rows and `weight_scale_w4`; row-major, the first m
+    scale rows and `weight_scale`."""
+    n, k = 9856, 256
+    seen = {}
+
+    def gemm(xq, w, xs, ws, dtype, scales_preshuffled):
+        seen.update(xq=xq, xs=xs, ws=ws, dtype=dtype)
+        seen["scales_pre"] = scales_preshuffled
+        return torch.empty((xq.shape[0], w.shape[0]), dtype=dtype)
+
+    monkeypatch.setitem(
+        sys.modules, "aiter", SimpleNamespace(gemm_a8w8_blockscale_bpreshuffle=gemm)
+    )
+    monkeypatch.setattr(T, "_aiter_reads_preshuffled", lambda *shape: psc)
+    monkeypatch.setattr(T, "_PSC_MIN_M", 1)
+    xq, xs = T._empty_mxfp8(m, k, "cpu")
+    ws, w4 = torch.empty(n, k // 32, dtype=torch.uint8), torch.empty(n * k // 32)
+    y = T.gemm_mxfp8(xq, xs, torch.empty(n, k, dtype=_FP8), ws, w4)
+    assert y.shape == (m, n) and seen["xq"] is xq
+    assert seen["dtype"] == torch.bfloat16
+    assert seen["scales_pre"] is psc
+    if psc:
+        assert seen["xs"].shape == (T.scale_rows(m) * k // 32,) and seen["ws"] is w4
+    else:
+        assert seen["xs"].shape == (m, k // 32) and seen["ws"] is ws
 
 
 @pytest.fixture(scope="module")
@@ -184,10 +282,10 @@ def _fake_ops(monkeypatch, seen):
 
         monkeypatch.setattr(T, name, op)
 
-    rec("linear_bf16", lambda x, w, ws: x.new_full((x.shape[0], w.shape[0]), 1.0))
-    rec("linear_q", lambda xq, xs, w, ws: xq.new_full((xq.shape[0], w.shape[0]), 1.0))
-    rec("norm_mxfp8", lambda x, s, res, w, eps: (res + 1, res, res))
-    rec("norm_moe_input", lambda x, res, w, eps: (x, res + 2, x, x))
+    rec("linear_bf16", lambda x, w, *_: x.new_full((x.shape[0], w.shape[0]), 1.0))
+    rec("linear_q", lambda xq, xs, w, *_: xq.new_full((xq.shape[0], w.shape[0]), 1.0))
+    rec("norm_mxfp8", lambda x, s, res, w, eps, n: (res + 1, res, res))
+    rec("norm_moe_input", lambda x, res, w, eps, n: (x, res + 2, x, x))
     rec("moe_ffn", lambda x, q8, s8, logits, name: (x + 3, x + 4))
     rec("mlp", lambda q8, s8, name: q8 + 5)
     rec("materialize", lambda r, s: r * 2 + s)
@@ -197,7 +295,8 @@ def _moe_layer(defer: bool):
     """A MoE layer of hidden 8 and 4 q columns, as `_forward_tp1` reads it."""
 
     def linear(n, k):
-        return SimpleNamespace(weight=SimpleNamespace(shape=(n, k)), weight_scale=None)
+        weight = SimpleNamespace(shape=(n, k))
+        return SimpleNamespace(weight=weight, weight_scale=None, weight_scale_w4=None)
 
     norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
     return SimpleNamespace(
@@ -210,7 +309,10 @@ def _moe_layer(defer: bool):
         input_layernorm=norm,
         post_attention_layernorm=norm,
         is_moe_layer=True,
-        block_sparse_moe=SimpleNamespace(gate=lambda x: x),
+        block_sparse_moe=SimpleNamespace(
+            gate=lambda x: x,
+            shared_experts=SimpleNamespace(gate_up_proj=linear(16, 8)),
+        ),
         tp1_defer=defer,
         tp1_ffn_name="model.layers.1.tp1_ffn",
     )
@@ -241,6 +343,37 @@ def test_a_moe_layer_hands_on_its_pair_or_folds_it(model, monkeypatch, defer):
     else:
         assert torch.equal(out, torch.full((3, 8), 13.0))
     assert torch.equal(residual, torch.full((3, 8), 3.0))
+    # each norm writes its scales in the layout of the GEMM it feeds (its N)
+    args_of = dict(seen)
+    assert args_of["norm_mxfp8"][5] == 12  # qkv_proj
+    assert args_of["norm_moe_input"][4] == 16  # the shared expert's gate_up
+
+
+def test_a_dense_layer_quantizes_for_its_qkv_then_its_gate_up(model, monkeypatch):
+    seen = []
+    _fake_ops(monkeypatch, seen)
+    layer = _moe_layer(False)
+    layer.is_moe_layer = False
+    layer.mlp = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=SimpleNamespace(shape=(24, 8)))
+    )
+    out, residual = model.MiniMaxM3DecoderLayer._forward_tp1(
+        layer, None, torch.zeros(3, 8), torch.zeros(3, 8), False
+    )
+    assert [n for n, _ in seen] == [
+        "norm_mxfp8",
+        "linear_q",
+        "linear_bf16",
+        "norm_mxfp8",
+        "mlp",
+    ]
+    norms = [args for name, args in seen if name == "norm_mxfp8"]
+    # the input norm feeds qkv_proj (N 12), the post norm the dense gate_up (N 24)
+    assert [args[5] for args in norms] == [12, 24]
+    assert norms[1][1] is None  # no shared expert's output to add
+    # residual 0 -> 1 -> 2 through the two norms; the MLP gets q8 1, gives 1 + 5
+    assert torch.equal(residual, torch.full((3, 8), 2.0))
+    assert torch.equal(out, torch.full((3, 8), 6.0))
 
 
 def test_dspark_taps_fold_a_deferred_pair(model, monkeypatch):
@@ -301,8 +434,21 @@ def _generic_norm(h, residual):
     return norm, norm(h, residual)
 
 
+def _row_scales(xs, m, k, n_out) -> torch.Tensor:
+    """Rows < m of e8m0 bytes in the layout `psc_layout` names for an [m, k]
+    input of an n_out-row weight, row-major (the 256-row padding is unset)."""
+    if not T.psc_layout(m, n_out, k):
+        return xs[:m]
+    return xs.view(-1)[_w4_index(m, k).to(xs.device)]
+
+
+def _scales_equal(xs, ref, m, n_out) -> bool:
+    """``xs`` as `_row_scales` reads it == `quantize_fp8`'s row-major ``ref``."""
+    return _bytes_equal(_row_scales(xs, m, ref.shape[1] * 32, n_out), ref)
+
+
 @gpu
-@pytest.mark.parametrize("m", _MS)
+@pytest.mark.parametrize("m", _MS + (8191, 16384))
 def test_norms_equal_add_rmsnorm_then_quantize_fp8(dev, m):
     from atom.model_ops.blockscale import quantize_fp8
 
@@ -312,14 +458,15 @@ def test_norms_equal_add_rmsnorm_then_quantize_fp8(dev, m):
         hin = x if shared is None else x * 2 + shared
         norm, (normed, res_out) = _generic_norm(hin, res)
         q, qs = quantize_fp8(normed)
-        got = T.norm_mxfp8(x, shared, res, norm.weight, norm.variance_epsilon)
-        assert _bytes_equal(got[0], res_out)
-        assert _bytes_equal(got[1], q) and _bytes_equal(got[2], qs)
-    got = T.norm_moe_input(x, res, norm.weight, norm.variance_epsilon)
+        for n_out in (9856, 24576):  # qkv, a dense gate_up
+            got = T.norm_mxfp8(x, shared, res, norm.weight, 1e-6, n_out)
+            assert _bytes_equal(got[0], res_out) and _bytes_equal(got[1], q)
+            assert _scales_equal(got[2], qs, m, n_out)
+    normed, res_out, q8, s8 = T.norm_moe_input(x, res, norm.weight, 1e-6, 6144)
     norm_ref, res_ref = norm(x, res)
     q, qs = quantize_fp8(norm_ref)
-    for a, b in zip(got, (norm_ref, res_ref, q, qs)):
-        assert _bytes_equal(a, b)
+    assert _bytes_equal(normed, norm_ref) and _bytes_equal(res_out, res_ref)
+    assert _bytes_equal(q8, q) and _scales_equal(s8, qs, m, 6144)
     assert _bytes_equal(T.materialize(x, s), x * 2 + s)
 
 
@@ -446,13 +593,23 @@ def test_triton_mx8_quant_w4_equals_quantize_fp8_shuffled(dev, m):
 
 
 def _mxfp8_weight(n, k, seed, dev):
-    from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_weight
+    """A preshuffled MXFP8 1x32 weight as LinearBase holds it: (weight, the
+    GEMM's weight scale, its shuffle_scale_w4 copy)."""
+    from aiter.ops.shuffle import (
+        shuffle_mxfp8_bpreshuffle_scale,
+        shuffle_scale,
+        shuffle_weight,
+    )
 
     g = torch.Generator(device=dev).manual_seed(seed)
     w = (torch.randn(n, k, device=dev, generator=g) * 0.5).to(_FP8)
     codes = torch.randint(118, 125, (n, k // 32), device=dev, generator=g)
     ws = codes.to(torch.uint8).view(torch.float8_e8m0fnu)
-    return shuffle_weight(w, layout=(16, 16)), shuffle_mxfp8_bpreshuffle_scale(ws)
+    return (
+        shuffle_weight(w, layout=(16, 16)),
+        shuffle_mxfp8_bpreshuffle_scale(ws),
+        shuffle_scale(ws).view(-1),
+    )
 
 
 # qkv, o_proj, shared gate_up, shared down, dense gate_up, dense down
@@ -460,24 +617,86 @@ _LINEARS = [(9856, 6144), (6144, 8192), (6144, 6144), (6144, 3072), (24576, 6144
 
 
 @gpu
+def test_the_qkv_gemm_takes_the_preshuffled_path():
+    """On aiter's MiniMax-M3 table qkv's rows from 1024 are the unsplit 8-wave
+    kernel and o_proj's never are, so the tests below run the preshuffled GEMM;
+    a table that stops giving it fails here rather than passing row-major."""
+    for m in (1024, 3001, 8192, 16384):
+        assert T.psc_layout(m, 9856, 6144), m
+        assert not T.psc_layout(m, 6144, 8192), m
+
+
+@gpu
 @pytest.mark.parametrize("n,k", _LINEARS + [(6144, 12288)])
 def test_linears_equal_native_quant_linear(dev, n, k):
-    from atom.model_ops.blockscale import native_quant_linear, quantize_fp8
+    """Row-major scales and, where aiter's row is the 8-wave kernel, preshuffled
+    ones (ragged M included): the generic linear's bytes."""
+    from atom.model_ops.blockscale import native_quant_linear
 
-    w, ws = _mxfp8_weight(n, k, n + k, dev)
-    for m in (1000, 3001, 8192):
+    w, ws, ws_w4 = _mxfp8_weight(n, k, n + k, dev)
+    for m in (1000, 1024, 3001, 8191, 8192, 16384):
         x = _acts(m, k, m, dev)
         want = native_quant_linear(
             x, w, ws, weight_group_rows=1, weight_preshuffled=True
         )
-        assert _bytes_equal(T.linear_bf16(x, w, ws), want)
-        xq, xs = quantize_fp8(x)
-        assert _bytes_equal(T.linear_q(xq, xs.view(torch.uint8), w, ws), want)
+        assert _bytes_equal(T.linear_bf16(x, w, ws, ws_w4), want), m
+        xq, xs = T.quant_mxfp8(x, n)
+        assert _bytes_equal(T.linear_q(xq, xs, w, ws, ws_w4), want), m
+
+
+@gpu
+def test_a_tp1_layer_keeps_w4_weight_scales_of_its_linears_row_major_ones(
+    dev, monkeypatch, model
+):
+    """In the loader's order, the decoder layer before its linears: the tp1
+    layer gives each of its linears `weight_scale_w4`, `shuffle_scale` of the
+    loaded row-major scales, which `LinearBase.process_weights_after_loading`
+    then shuffles in place for the group32 GEMM. A layer off the path gives
+    none."""
+    from aiter import dtypes
+    from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_scale
+    from torch import nn
+
+    import atom.model_ops.linear as linear_mod
+
+    n, k = 256, 512
+    g = torch.Generator(device=dev).manual_seed(0)
+    codes = torch.randint(100, 140, (n, k // 32), device=dev, generator=g)
+    scale = codes.to(torch.uint8).view(torch.float8_e8m0fnu)
+    buffers = {}
+    layer = SimpleNamespace(
+        weight=nn.Parameter(
+            torch.zeros(n, k, dtype=_FP8, device=dev), requires_grad=False
+        ),
+        weight_scale=nn.Parameter(scale.clone(), requires_grad=False),
+        native_a8_group_rows=1,
+        runs_bf16=False,
+        quant_type=None,
+        params_dtype=dtypes.fp8,
+        needs_preshuffled_weight=True,
+        register_buffer=lambda name, t, persistent=True: buffers.update({name: t}),
+    )
+    off = SimpleNamespace(tp1=False, tp1_linears=(layer,))
+    model.MiniMaxM3DecoderLayer.process_weights_after_loading(off)
+    assert not buffers
+    tp1 = SimpleNamespace(tp1=True, tp1_linears=(layer,))
+    model.MiniMaxM3DecoderLayer.process_weights_after_loading(tp1)
+    # The weight's own shuffle is not what is under test.
+    monkeypatch.setattr(linear_mod, "shuffle_weights", lambda *a, **k: None)
+    linear_mod.LinearBase.process_weights_after_loading(layer)
+    assert torch.equal(
+        buffers["weight_scale_w4"].view(torch.uint8),
+        shuffle_scale(scale).view(-1).view(torch.uint8),
+    )
+    assert torch.equal(
+        layer.weight_scale.data.view(torch.uint8),
+        shuffle_mxfp8_bpreshuffle_scale(scale).view(torch.uint8),
+    )
 
 
 @gpu
 @pytest.mark.parametrize("inter", [3072, 12288])
-@pytest.mark.parametrize("m", (37, 1000, 8192))
+@pytest.mark.parametrize("m", (37, 1000, 3001, 8192))
 def test_mlp_equals_the_generic_mlp(dev, inter, m):
     from atom.model_ops.blockscale import native_quant_linear, quantize_fp8
     from atom.model_ops.swiglu_oai import swiglu_oai_split
@@ -485,8 +704,10 @@ def test_mlp_equals_the_generic_mlp(dev, inter, m):
     h = 6144
 
     def lin(n, k, seed):
-        weight, weight_scale = _mxfp8_weight(n, k, seed, dev)
-        return SimpleNamespace(weight=weight, weight_scale=weight_scale)
+        weight, weight_scale, weight_scale_w4 = _mxfp8_weight(n, k, seed, dev)
+        return SimpleNamespace(
+            weight=weight, weight_scale=weight_scale, weight_scale_w4=weight_scale_w4
+        )
 
     gu, dn = lin(2 * inter, h, inter), lin(h, inter, inter + 1)
     mlp = SimpleNamespace(
@@ -509,8 +730,16 @@ def test_mlp_equals_the_generic_mlp(dev, inter, m):
 
     act = swiglu_oai_split(linear(x, gu), alpha=1.702, beta=1.0, limit=7.0)
     want = linear(act, dn)
-    q8, s8 = quantize_fp8(x)
-    assert _bytes_equal(T.mlp_forward(mlp, q8, s8.view(torch.uint8)), want)
+    q8, s8 = T.quant_mxfp8(x, 2 * inter)
+    assert _bytes_equal(T.mlp_forward(mlp, q8, s8), want)
+    if m >= 1024:  # the SwiGLU's w4 scales, as the down GEMM reads them
+        from atom.model_ops.minimax_m3.tp1_swiglu import swiglu_oai_mxfp8_w4
+
+        y, s = swiglu_oai_mxfp8_w4(linear(x, gu), 1.702, 1.0, 7.0)
+        q, qs = quantize_fp8(act)
+        assert _bytes_equal(y, q)
+        rows = _w4_index(m, inter).view(-1).to(dev)
+        assert _bytes_equal(s.view(-1)[rows], qs.view(torch.uint8).view(-1))
 
 
 @gpu
@@ -519,16 +748,17 @@ def test_the_ops_compile_to_the_eager_bytes(dev):
     the eager bytes."""
     h = 6144
     norm, _ = _generic_norm(_acts(8, h, 0, dev), _acts(8, h, 1, dev))
-    w, ws = _mxfp8_weight(9856, h, 7, dev)
+    w, ws, ws_w4 = _mxfp8_weight(9856, h, 7, dev)
 
     def chain(x, shared, res):
-        res, xq, xs = T.norm_mxfp8(x, shared, res, norm.weight, 1e-6)
-        y = T.linear_q(xq, xs, w, ws)[:, :h]
-        normed, res, q8, s8 = T.norm_moe_input(y, res, norm.weight, 1e-6)
+        res, xq, xs = T.norm_mxfp8(x, shared, res, norm.weight, 1e-6, 9856)
+        y = T.linear_q(xq, xs, w, ws, ws_w4)[:, :h]
+        normed, res, q8, s8 = T.norm_moe_input(y, res, norm.weight, 1e-6, 6144)
         return T.materialize(normed, res), q8, s8
 
     compiled = torch.compile(chain, dynamic=True, fullgraph=True)
-    for m in (1000, 3001):
+    for m in (1000, 3001, 8192):
         args = [_acts(m, h, seed, dev) for seed in (4, 5, 6)]
-        for a, b in zip(compiled(*args), chain(*args)):
-            assert _bytes_equal(a, b)
+        (out_c, q_c, s_c), (out_e, q_e, s_e) = compiled(*args), chain(*args)
+        assert _bytes_equal(out_c, out_e) and _bytes_equal(q_c, q_e)
+        assert _bytes_equal(*(_row_scales(s, m, h, 6144) for s in (s_c, s_e)))

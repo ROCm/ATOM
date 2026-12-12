@@ -2,10 +2,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The cache key: the checkpoint and the drafter's, the model's HF config, the
-shard a rank holds, the quantization config, and the launch options and
-environment variables listed here as changing what loading produces. Nothing
-else is looked at: after a change to loading code, or to a setting that is
-not listed, stop the daemon by hand
+shard a rank holds, the quantization config, the launch options and
+environment variables listed here as changing what loading produces, and what
+the architecture's own function adds (``models.registry.weight_cache_key_factors``).
+Nothing else is looked at: after a change to loading code, or to a setting that
+is not listed, stop the daemon by hand
 (``python -m atom.model_loader.weight_cache shutdown``)."""
 
 from __future__ import annotations
@@ -210,7 +211,25 @@ def compute_key(config, rank: int) -> dict:
         "quant": quant.compute_hash() if quant else None,
         "options": {k: _setting(config, k) for k in _CONFIG_FIELDS},
         "env": {k: os.environ.get(k) for k in _ENV_VARS},
+        "model": _model_factors(config),
     }
+
+
+def _model_factors(config):
+    """The architecture's own key factors: the function
+    ``models.registry.weight_cache_key_factors`` names for it, called with
+    ``config``; None for an architecture without one. Called in a launch's main
+    process, where preload.py keeps the GPU runtime out: such a function reads
+    the config, not the GPU."""
+    from atom.models.registry import weight_cache_key_factors
+
+    architectures = getattr(config.hf_config, "architectures", None)
+    qualname = weight_cache_key_factors.get(architectures[0]) if architectures else None
+    if qualname is None:
+        return None
+    from atom.utils import resolve_obj_by_qualname
+
+    return resolve_obj_by_qualname(qualname)(config)
 
 
 def _diff_key(
