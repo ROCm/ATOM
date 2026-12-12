@@ -457,6 +457,11 @@ impl SessionAffinityPolicy {
         // A rebalance whose pick is the bound worker is no move: the session
         // stays, charged as a hit.
         if bound == Some(selected) {
+            // A hit weighs nothing: the decision record lists no candidates of a
+            // selection that moved nothing.
+            if let Some(sink) = info.candidates {
+                sink.take();
+            }
             return self.hit(key, selected, prompt);
         }
         self.table.bind(

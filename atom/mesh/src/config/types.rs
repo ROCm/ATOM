@@ -185,6 +185,49 @@ pub struct RouterConfig {
     pub tool_call_parser: Option<String>,
     #[serde(default)]
     pub tokenizer_cache: TokenizerCacheConfig,
+    /// The decision record of the HTTP routers; off without a directory.
+    #[serde(default)]
+    pub decision_record: DecisionRecordConfig,
+}
+
+/// Default `--decision-record-max-seconds`.
+pub const DEFAULT_DECISION_RECORD_MAX_SECONDS: u64 = 3600;
+/// Default `--decision-record-max-bytes`.
+pub const DEFAULT_DECISION_RECORD_MAX_BYTES: u64 = 4 << 30;
+/// Default `--decision-record-max-candidates`.
+pub const DEFAULT_DECISION_RECORD_MAX_CANDIDATES: usize = 16;
+
+/// What the decision record captures (`docs/decision_record.md`), and the three
+/// limits at which it stops.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DecisionRecordConfig {
+    /// Where the `decisions-*.ndjson` files go; unset, nothing is captured.
+    pub dir: Option<String>,
+    /// Fraction of sessions captured, 0 to 1.
+    pub sample_rate: f64,
+    /// Seconds after its first row at which the capture stops.
+    pub max_seconds: u64,
+    /// Bytes written after which the capture stops.
+    pub max_bytes: u64,
+    /// Tokenizes a captured request whose policies route without tokens, for its
+    /// block hashes alone.
+    pub tokenize: bool,
+    /// The most candidates a decision row lists; 0 lists however many there are.
+    pub max_candidates: usize,
+}
+
+impl Default for DecisionRecordConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            sample_rate: 1.0,
+            max_seconds: DEFAULT_DECISION_RECORD_MAX_SECONDS,
+            max_bytes: DEFAULT_DECISION_RECORD_MAX_BYTES,
+            tokenize: false,
+            max_candidates: DEFAULT_DECISION_RECORD_MAX_CANDIDATES,
+        }
+    }
 }
 
 /// Default `--prepare-queue-timeout-ms`.
@@ -736,6 +779,7 @@ impl Default for RouterConfig {
             reasoning_parser: None,
             tool_call_parser: None,
             tokenizer_cache: TokenizerCacheConfig::default(),
+            decision_record: DecisionRecordConfig::default(),
         }
     }
 }

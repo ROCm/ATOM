@@ -25,9 +25,11 @@ use crate::{
             planner::DefaultPlanner,
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
         },
-        prepare_pool::{JobContext, PrepareHandle},
+        prepare_pool::{JobContext, PrepareError, PrepareHandle},
         ConnectionMode, Worker, WorkerRegistry, WorkerType,
     },
+    kv_index::block_hashes,
+    observability::decision_record::{self, Capture, HashScheme, PromptBlocks},
     policies::{LoadBalancingPolicy, PolicyRegistry},
     protocols::chat::ChatCompletionRequest,
     routers::{
@@ -63,6 +65,9 @@ enum Tokens {
 /// once. A request names its own model, so no more than this many are kept.
 static UNTOKENIZED_MODELS: LazyLock<DashSet<String>> = LazyLock::new(DashSet::new);
 const MAX_UNTOKENIZED_MODELS: usize = 64;
+
+/// Why the decision record could not tokenize a request, each reason warned of once.
+static UNRECORDED: LazyLock<DashSet<&'static str>> = LazyLock::new(DashSet::new);
 
 /// Counts a request that `cache_aware` places by its text, as the router cannot tokenize it.
 fn untokenized(model: Option<&str>, error: &IngressError) {
@@ -507,17 +512,16 @@ impl InferenceEnvelope {
                 routed: None,
             })
         };
+        let capture = decision_record::current();
         app.prepare_pool
             .submit(deadline, move |ctx| -> Result<Self, IngressError> {
                 let mut request = parse()?;
                 if let Some(routing) = routing {
                     let metadata = request.metadata.clone();
-                    request.routed = Some(routing.prepare_from(
-                        &request.parsed,
-                        &request.body,
-                        metadata,
-                        ctx,
-                    )?);
+                    let (parsed, body) = (&request.parsed, &request.body);
+                    let routed = routing.prepare_from(parsed, body, metadata, ctx)?;
+                    routing.record_blocks(capture.as_ref(), body, &routed);
+                    request.routed = Some(routed);
                     request.dp_rank_body = routing.dp_rank_body(&request.metadata, &request.body);
                 }
                 Ok(request)
@@ -561,15 +565,13 @@ impl InferenceEnvelope {
             return Ok((self, (metadata, None)));
         }
         let routing = routing.clone();
+        let capture = decision_record::current();
         self.prepare(pool, move |request, ctx| {
             let media_count = request.metadata.media_count;
-            routing.prepare_text_and_tokens(
-                &request.parsed,
-                &request.body,
-                media_count,
-                tokens,
-                ctx,
-            )
+            let (parsed, body) = (&request.parsed, &request.body);
+            let routed = routing.prepare_text_and_tokens(parsed, body, media_count, tokens, ctx)?;
+            routing.record_blocks(capture.as_ref(), body, &routed);
+            Ok(routed)
         })
         .await
     }
@@ -669,6 +671,8 @@ pub struct IngressRouting {
     /// ([`RoutingChat::front`]); vLLM and SGLang get only the in-place digests.
     front_media_digest: bool,
     prefill_on_decode_rank: bool,
+    /// Whether the decision record tokenizes a request its policies do not.
+    record_tokenize: bool,
 }
 
 impl IngressRouting {
@@ -682,6 +686,7 @@ impl IngressRouting {
             tokenize_limits: app.tokenize_limits,
             front_media_digest: app.router_config.backend == crate::config::BackendType::Atom,
             prefill_on_decode_rank: app.router_config.prefill_on_decode_rank(),
+            record_tokenize: app.router_config.decision_record.tokenize,
         }
     }
 
@@ -801,6 +806,86 @@ impl IngressRouting {
         Ok((metadata, tokens))
     }
 
+    /// Leaves the decision record of a captured request the block hashes of its
+    /// prompt: of the tokens its policies route by, hashed where they are prepared and
+    /// not where a worker is selected. Where the router follows KV events they are the
+    /// hashes its index matches the prompt with. A request with media has none: an
+    /// engine keys its blocks by the media too.
+    ///
+    /// With `--decision-record-tokenize` a request whose policies have no tokens is
+    /// tokenized as the index's policies would have it, for these hashes alone, on
+    /// the record's own threads: this job hands them the request's `body` and goes
+    /// on, and `routed`, which the policies read, stays as it is. The request
+    /// neither waits for these tokens nor fails with them.
+    fn record_blocks(
+        &self,
+        capture: Option<&Arc<Capture>>,
+        body: &Bytes,
+        routed: &RoutingPreparation,
+    ) {
+        let (metadata, tokens) = routed;
+        let Some(capture) = capture.filter(|_| !metadata.carries_media()) else {
+            return;
+        };
+        let model = metadata.model.as_deref();
+        match tokens {
+            Some(tokens) => capture.set_blocks(tokens.len(), self.blocks(capture, model, tokens)),
+            None if self.record_tokenize => {
+                let (routing, route, body) = (self.clone(), metadata.route, body.clone());
+                let model = metadata.model.clone();
+                capture.tokenize_aside(move |capture| {
+                    let tokens = routing.record_tokens(route, &body);
+                    let tokens = tokens.inspect_err(|error| {
+                        if UNRECORDED.insert(error.code) {
+                            warn!(
+                                model,
+                                reason = error.code,
+                                error = %error.message,
+                                "The decision record has no block hashes of requests the router cannot tokenize"
+                            );
+                        }
+                    });
+                    let tokens = tokens.ok()?;
+                    let blocks = routing.blocks(capture, model.as_deref(), &tokens);
+                    Some((tokens.len(), blocks))
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// The tokens of the request `body` of `route` as the policies that match the KV
+    /// event index would have them, for the decision record alone. Not on a
+    /// preparation thread, and under no request's deadline.
+    fn record_tokens(&self, route: &str, body: &[u8]) -> Result<Vec<u32>, IngressError> {
+        let parsed = ParsedInference::parse(route, body).map_err(IngressError::invalid)?;
+        let (metadata, chat) = parsed.routing_metadata(0, false);
+        self.tokens_while(&parsed, body, chat.as_ref(), &metadata, true, &|| Ok(()))
+    }
+
+    /// The hashes of the blocks of `tokens`, a prompt of `model`, for the decision
+    /// record of `capture`.
+    fn blocks(&self, capture: &Capture, model: Option<&str>, tokens: &[u32]) -> PromptBlocks {
+        // The index matches tokens encoded with the special tokens, as the engines' are.
+        let matched = self.requirements(model).1 != Tokens::Needed { wanted: false };
+        let hash = match capture.kv_events().filter(|_| matched) {
+            Some(index) => {
+                let pool = match self.pd {
+                    true => WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                    false => WorkerType::Regular,
+                };
+                HashScheme {
+                    scheme: decision_record::ENGINE_SCHEME,
+                    block: index.block_size(model, pool.as_str()),
+                }
+            }
+            None => decision_record::ROUTER_HASH,
+        };
+        PromptBlocks::new(hash, block_hashes(tokens, hash.block))
+    }
+
     /// The rank-agnostic body when a DP-aware worker serving this request
     /// receives `data_parallel_rank`. A body that cannot carry a rank fails at
     /// forwarding, and only if a DP-aware worker is selected.
@@ -912,7 +997,21 @@ impl IngressRouting {
         ctx: &JobContext,
         add_special_tokens: bool,
     ) -> Result<Vec<u32>, IngressError> {
-        ctx.check()?;
+        let check = || ctx.check();
+        self.tokens_while(parsed, body, routed, metadata, add_special_tokens, &check)
+    }
+
+    /// [`Self::tokens`] for as long as `check` lets the work go on.
+    fn tokens_while(
+        &self,
+        parsed: &ParsedInference,
+        body: &[u8],
+        routed: Option<&RoutingChat>,
+        metadata: &InferenceMetadata,
+        add_special_tokens: bool,
+        check: &dyn Fn() -> Result<(), PrepareError>,
+    ) -> Result<Vec<u32>, IngressError> {
+        check()?;
         if let Some(ids) = parsed.input_tokens().map_err(IngressError::invalid)? {
             return Ok(ids);
         }
@@ -941,7 +1040,7 @@ impl IngressRouting {
         if metadata.text.len() > limit {
             return Err(IngressError::tokenizer_input_too_large());
         }
-        ctx.check()?;
+        check()?;
         let template_started = Instant::now();
         let prompt = if let Some(chat) = parsed.chat() {
             let mut prompt = self.render_chat(&entry, chat, body, routed)?;
@@ -954,7 +1053,7 @@ impl IngressRouting {
         };
         metrics::histogram!("mesh_prepare_stage_seconds", "stage" => "template")
             .record(template_started.elapsed().as_secs_f64());
-        ctx.check()?;
+        check()?;
         if prompt.len() > limit {
             return Err(IngressError::tokenizer_input_too_large());
         }

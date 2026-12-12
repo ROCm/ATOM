@@ -10,6 +10,7 @@ use std::{borrow::Cow, sync::Arc, time::Duration};
 use metrics::{counter, gauge, histogram};
 
 use super::schema::{intern_string, labels as metrics_labels, names, status_code_to_cow};
+use crate::policies::MissTokens;
 
 /// Public metrics recording facade used by business paths.
 ///
@@ -207,6 +208,26 @@ impl MeshMetrics {
         let model = intern_string(model_id);
         histogram!(
             names::ROUTER_TTFT_SECONDS,
+            "router_type" => router_type,
+            "backend_type" => backend_type,
+            "model" => model,
+            "endpoint" => endpoint
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    /// Record the part of a time to first token that passed before the request's
+    /// first dispatch to a worker, under the labels of that time to first token.
+    pub fn record_router_dispatch_wait(
+        router_type: &'static str,
+        backend_type: &'static str,
+        model_id: &str,
+        endpoint: &'static str,
+        duration: Duration,
+    ) {
+        let model = intern_string(model_id);
+        histogram!(
+            names::ROUTER_DISPATCH_WAIT_SECONDS,
             "router_type" => router_type,
             "backend_type" => backend_type,
             "model" => model,
@@ -542,6 +563,20 @@ impl MeshMetrics {
         if prompt > 0 {
             histogram!(names::ROUTE_CACHE_ESTIMATE_ERROR_RATIO, "pool" => pool)
                 .record((estimated as f64 - actual as f64) / prompt as f64);
+        }
+    }
+
+    /// Count the prompt tokens the device cache of the worker a request was sent to
+    /// lacked, each under its reason.
+    pub fn record_route_miss_tokens(pool: &'static str, miss: &MissTokens) {
+        for (reason, count) in [
+            (metrics_labels::MISS_NOT_PICKED, miss.not_picked),
+            (metrics_labels::MISS_STORE, miss.store),
+            (metrics_labels::MISS_UNCACHED, miss.uncached),
+            (metrics_labels::MISS_UNKNOWN, miss.unknown),
+        ] {
+            counter!(names::ROUTE_MISS_TOKENS_TOTAL, "pool" => pool, "reason" => reason)
+                .increment(count);
         }
     }
 

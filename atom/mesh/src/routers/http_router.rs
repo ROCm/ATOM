@@ -23,6 +23,7 @@ use crate::{
         UNKNOWN_MODEL_ID,
     },
     observability::{
+        decision_record,
         events::{self, Event},
         metrics::{metrics_labels, MeshMetrics},
     },
@@ -478,16 +479,18 @@ impl RouterTrait for Router {
         let endpoint = route_to_endpoint(metadata.route);
         let attempts = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
-            |_| async {
-                let response = self
-                    .send_inference_once(&request, &descriptor, &planner, policy.clone())
-                    .await;
-                MeshMetrics::record_router_upstream_response(
-                    metrics_labels::ROUTER_HTTP,
-                    response.status().as_u16(),
-                    extract_error_code_from_response(&response),
-                );
-                response
+            |attempt| {
+                decision_record::attempt(attempt, async {
+                    let response = self
+                        .send_inference_once(&request, &descriptor, &planner, policy.clone())
+                        .await;
+                    MeshMetrics::record_router_upstream_response(
+                        metrics_labels::ROUTER_HTTP,
+                        response.status().as_u16(),
+                        extract_error_code_from_response(&response),
+                    );
+                    response
+                })
             },
             |response, _| should_retry_inference(metadata.route, response),
             |delay, attempt| {

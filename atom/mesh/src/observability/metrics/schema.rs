@@ -217,6 +217,10 @@ pub mod labels {
     pub const CACHE_CACHED: &str = "cached";
     pub const CACHE_ESTIMATED: &str = "estimated";
     pub const CACHE_ACTUAL: &str = "actual";
+    pub const MISS_NOT_PICKED: &str = "not_picked";
+    pub const MISS_STORE: &str = "store";
+    pub const MISS_UNCACHED: &str = "uncached";
+    pub const MISS_UNKNOWN: &str = "unknown";
 
     // Token types
     pub const TOKEN_INPUT: &str = "input";
@@ -258,6 +262,7 @@ pub mod names {
     pub const ROUTER_STAGE_DURATION_SECONDS: &str = "mesh_router_stage_duration_seconds";
     pub const ROUTER_UPSTREAM_RESPONSES_TOTAL: &str = "mesh_router_upstream_responses_total";
     pub const ROUTER_TTFT_SECONDS: &str = "mesh_router_ttft_seconds";
+    pub const ROUTER_DISPATCH_WAIT_SECONDS: &str = "mesh_router_dispatch_wait_seconds";
     pub const ROUTER_TPOT_SECONDS: &str = "mesh_router_tpot_seconds";
     pub const ROUTER_TOKENS_TOTAL: &str = "mesh_router_tokens_total";
     pub const ROUTER_GENERATION_DURATION_SECONDS: &str = "mesh_router_generation_duration_seconds";
@@ -284,8 +289,10 @@ pub mod names {
     pub const ROUTE_CACHE_TOKENS_TOTAL: &str = "mesh_route_cache_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_TOKENS_TOTAL: &str = "mesh_route_cache_estimate_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_ERROR_RATIO: &str = "mesh_route_cache_estimate_error_ratio";
+    pub const ROUTE_MISS_TOKENS_TOTAL: &str = "mesh_route_miss_tokens_total";
     pub const KV_EVENTS_DROPPED_PREDICTIONS_TOTAL: &str =
         "mesh_kv_events_dropped_predictions_total";
+    pub const DECISION_RECORD_ROWS_TOTAL: &str = "mesh_decision_record_rows_total";
 
     pub const WORKER_CB_STATE: &str = "mesh_worker_cb_state";
     pub const WORKER_CB_TRANSITIONS_TOTAL: &str = "mesh_worker_cb_transitions_total";
@@ -401,6 +408,12 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::ROUTER_TTFT_SECONDS,
         kind: MetricKind::Histogram,
         help: "Time to first generated output by router_type, backend_type, model, endpoint; HTTP measures ingress to first generated SSE payload",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::ROUTER_DISPATCH_WAIT_SECONDS,
+        kind: MetricKind::Histogram,
+        help: "Of the requests in mesh_router_ttft_seconds, with its labels: ingress to the first dispatch to a worker (HTTP routers)",
         status: MetricStatus::Active,
     },
     MetricSpec {
@@ -542,9 +555,21 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         status: MetricStatus::Active,
     },
     MetricSpec {
+        name: names::ROUTE_MISS_TOKENS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Prompt tokens the device cache of the worker a request was sent to lacked, as the KV event index has it, by pool (regular/prefill), reason (not_picked/store/uncached/unknown) (HTTP routers)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
         name: names::KV_EVENTS_DROPPED_PREDICTIONS_TOTAL,
         kind: MetricKind::Counter,
         help: "Routed prompts left out of the KV index's predictions as its writer was behind, by model, pool",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::DECISION_RECORD_ROWS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Decision and end rows of the decision record by result (written, or dropped as its queue was full), and requests recorded without the chain --decision-record-tokenize asked for (untokenized)",
         status: MetricStatus::Active,
     },
     MetricSpec {
@@ -651,8 +676,16 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     },
 ];
 
-/// Buckets for routing histograms whose values are not durations.
+/// Buckets for routing histograms that the duration buckets do not fit.
 pub(crate) const ROUTE_HISTOGRAM_BUCKETS: &[(&str, &[f64])] = &[
+    // Seconds, from well below a millisecond: what a request waits where nothing queues.
+    (
+        names::ROUTER_DISPATCH_WAIT_SECONDS,
+        &[
+            0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+            2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
+        ],
+    ),
     (
         names::ROUTE_PREFIX_MATCH_RATIO,
         &[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0],

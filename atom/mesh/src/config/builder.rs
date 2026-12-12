@@ -1,7 +1,8 @@
 use super::{
-    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, EncodeConfig,
-    FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
-    RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig, VllmKvConnector,
+    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, DecisionRecordConfig,
+    EncodeConfig, FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig,
+    PreparePoolConfig, RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig,
+    VllmKvConnector,
 };
 use crate::core::ConnectionMode;
 
@@ -20,6 +21,11 @@ impl RouterConfigBuilder {
 
     pub fn fastokens(mut self, config: FastokensConfig) -> Self {
         self.config.fastokens = config;
+        self
+    }
+
+    pub fn decision_record(mut self, config: DecisionRecordConfig) -> Self {
+        self.config.decision_record = config;
         self
     }
 
