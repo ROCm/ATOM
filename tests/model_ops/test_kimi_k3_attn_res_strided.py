@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """apply_attn_res must read a strided slice of a block bank exactly as its copy."""
 
@@ -96,25 +97,39 @@ def test_offset_slices_match_their_copies(tokens):
         _assert_bitwise(_call(inputs, view, 2, True, True), want)
 
 
+@pytest.mark.parametrize("backend", ["triton", "aiter"])
 @torch.inference_mode()
-def test_the_kernel_reads_the_bank_in_place(monkeypatch):
-    # The launch gets the slice itself, not a copy of it.
-    kernel = attention_residual._attn_res_fused_kernel
+def test_dispatch_passes_bank_view_without_copy(monkeypatch, backend):
+    if backend == "aiter" and attention_residual.arch_info.get_arch() != "gfx1250":
+        pytest.skip("AITER Gluon TDM attn-res needs gfx1250")
+    monkeypatch.setattr(attention_residual, "_USE_AITER_ATTN_RES", backend == "aiter")
     launched = []
+    inline_kernel = attention_residual._attn_res_fused_kernel
+    gate = attention_residual.attn_res_gate
+    x = _inputs(16, 20261032)
+    view = x["bank"][:, :3]
 
-    class Recorder:
+    class RecordingKernel:
         def __getitem__(self, grid):
             def launch(br, *args, **kwargs):
-                launched.append((br.data_ptr(), br.stride()))
-                return kernel[grid](br, *args, **kwargs)
+                launched.append(("triton", br.data_ptr(), br.stride()))
+                return inline_kernel[grid](br, *args, **kwargs)
 
             return launch
 
-    monkeypatch.setattr(attention_residual, "_attn_res_fused_kernel", Recorder())
-    x = _inputs(16, 20261032)
-    view = x["bank"][:, :3]
+    def record_gate(prefix, block_residual, *args, **kwargs):
+        assert kwargs["backend"] == "arch"
+        assert block_residual.shape == view.shape
+        launched.append(("aiter", block_residual.data_ptr(), block_residual.stride()))
+        return gate(prefix, block_residual, *args, **kwargs)
+
+    monkeypatch.setattr(attention_residual, "_attn_res_fused_kernel", RecordingKernel())
+    monkeypatch.setattr(attention_residual, "attn_res_gate", record_gate)
     _call(x, view, 2, True, False)
-    assert launched == [(view.data_ptr(), view.stride())]
+    assert launched == [(backend, view.data_ptr(), view.stride())]
+    launched.clear()
+    _call(x, x["bank"], 2, True, False, 3)
+    assert launched == [(backend, view.data_ptr(), view.stride())]
 
 
 @pytest.mark.parametrize(
@@ -127,11 +142,16 @@ def test_the_kernel_reads_the_bank_in_place(monkeypatch):
     ],
 )
 @torch.inference_mode()
-def test_close_block_matches_copy_and_replays(tokens, adds, quant, record_property):
+def test_close_block_matches_copy_and_replays(
+    tokens, adds, quant, record_property, monkeypatch
+):
     from torch._inductor import metrics
 
     from atom.model_ops.kimi_k3.attention_residual import apply_attn_res
 
+    # Closing stays on the inline kernel. Compare its fused bank store against
+    # the same reduction's explicit copy, independent of AITER's reduction order.
+    monkeypatch.setattr(attention_residual, "_USE_AITER_ATTN_RES", False)
     torch.cuda.reset_peak_memory_stats()
     x = _inputs(tokens, 20261124 + tokens)
     storage = torch.full(
