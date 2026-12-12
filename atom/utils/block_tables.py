@@ -425,9 +425,11 @@ class TrackedBlockTableState(BlockTableState):
         a stage's group must publish before any other stage or publish of this
         table. A whole-prefix stage that breaks the first rule still uploads
         the host as it stands at publish time and only skips its record; a
-        stage that fixed its rows at stage time (a plan, or nothing to send)
-        cannot, so its publish raises `PublicationError` instead of leaving
-        stale page ids on the destination.
+        tracked stage whose plan was fixed at stage time (rows to send, or
+        none found) cannot, so its publish raises `PublicationError` instead
+        of leaving stale page ids on the destination. A stage of an unchanged
+        table (same revision and count as its last publish) uploads and checks
+        nothing.
         """
         if count <= self.plain_rows and self.gpu_tracked is None:
             if self.counting:
@@ -495,7 +497,7 @@ class TrackedBlockTableState(BlockTableState):
                 if self.revision != key[0]:
                     if plan is not None or not dirty:
                         # The rows and width sent were fixed at stage time (a
-                        # plan, or nothing to send): rows changed since are
+                        # plan, or none found): rows changed since are
                         # missing or cut short on the destination, which no
                         # later step would notice.
                         raise PublicationError(
