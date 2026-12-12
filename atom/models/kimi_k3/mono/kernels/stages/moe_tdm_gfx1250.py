@@ -109,14 +109,26 @@ def _out_cm(fused):
 
 @traced
 def _union(
-    ids, rows, tid, lane, wave, lds, threads=THREADS, cache_modifier=0, group=None
+    ids,
+    rows,
+    tid,
+    lane,
+    wave,
+    lds,
+    threads=THREADS,
+    cache_modifier=0,
+    group=None,
+    split=None,
 ):
     """The step's ascending expert union and its picks, in LDS: ``slot[e]``
     an expert's union index, ``expert[u]``, ``start[u]``/``count[u]`` its run
     in ``picks`` (token * TOPK + k). Returns the union size. ``group``: (first
     expert, count) -- routes to any other expert are not this launch's (an
     expert-parallel group of a TP-sliced MoE): they join no union and no
-    pick."""
+    pick. ``split``: an expert with more picks than that takes several union
+    entries of at most ``split`` picks each, consecutive in ``picks`` (each a
+    task of its own, its weights streamed again), so no entry needs more M
+    tiles than ``split`` picks; ``slot[e]`` is its first entry."""
     routes = rows * TOPK
     count, slot, start = lds["count"], lds["slot"], lds["start"]
     # The routes' loads go out first, their latency under the zeroing.
@@ -160,7 +172,10 @@ def _union(
             fx.ptr_load(count + fx.min(expert, EXPERTS - 1)), fx.Int32(0)
         )
         counted.append(n)
-        present = present + (n > 0).select(fx.Int32(1), fx.Int32(0))
+        if const_expr(split is None):
+            present = present + (n > 0).select(fx.Int32(1), fx.Int32(0))
+        else:
+            present = present + (n + (split - 1)) // split
         picks = picks + n
     union_base, union = _block_exclusive_scan32(
         present, lane, wave, lds["scan"], threads // GFX1250.wave_size
@@ -171,13 +186,27 @@ def _union(
     )
     for index in range_constexpr(per):
         expert = first + index
-        if (expert < EXPERTS) & (counted[index] > 0):
-            fx.ptr_store(union_base, slot + expert)
-            fx.ptr_store(expert, lds["expert"] + union_base)
-            fx.ptr_store(pick_base, start + union_base)
-            fx.ptr_store(counted[index], lds["picks_n"] + union_base)
-        union_base = union_base + (counted[index] > 0).select(fx.Int32(1), fx.Int32(0))
-        pick_base = pick_base + counted[index]
+        n = counted[index]
+        if const_expr(split is None):
+            if (expert < EXPERTS) & (n > 0):
+                fx.ptr_store(union_base, slot + expert)
+                fx.ptr_store(expert, lds["expert"] + union_base)
+                fx.ptr_store(pick_base, start + union_base)
+                fx.ptr_store(n, lds["picks_n"] + union_base)
+            union_base = union_base + (n > 0).select(fx.Int32(1), fx.Int32(0))
+        else:
+            entries = (n + (split - 1)) // split
+            if (expert < EXPERTS) & (n > 0):
+                fx.ptr_store(union_base, slot + expert)
+                for entry in range(fx.Int32(0), entries, unroll=1):
+                    fx.ptr_store(expert, lds["expert"] + union_base + entry)
+                    fx.ptr_store(pick_base + entry * split, start + union_base + entry)
+                    fx.ptr_store(
+                        fx.min(n - entry * split, fx.Int32(split)),
+                        lds["picks_n"] + union_base + entry,
+                    )
+            union_base = union_base + entries
+        pick_base = pick_base + n
     gpu.barrier()
     for index in range_constexpr(len(rank)):
         at = tid + index * threads
@@ -916,21 +945,31 @@ def _down_share(union, bid, ups, up_units=UP_UNITS):
     return first, last - first, late_first, late_last - late_first
 
 
-def moe_lds_bytes(rows: int, ring: int = RING, resident: int = LATENT // K_TILE) -> int:
+def moe_lds_bytes(
+    rows: int,
+    ring: int = RING,
+    resident: int = LATENT // K_TILE,
+    slots: int | None = None,
+) -> int:
     """The fused MoE's LDS at ``rows`` with a ``ring``-item weight ring and
-    each token's first ``resident`` latent K tiles."""
+    each token's first ``resident`` latent K tiles; ``slots``: its union
+    entries at most (default one an expert)."""
+    if slots is None:
+        slots = min(rows * TOPK, EXPERTS)
     return 4 * (
         ring * (SLOT_BYTES // 4 + SCALE_WORDS)
         + rows * (resident * (STEPS * 16 + 1) + LATENT_SCALES // 4)
         + UP_WAVES * GFX1250.wave_size * 8
         + 2 * EXPERTS
-        + 3 * min(rows * TOPK, EXPERTS)
+        + 3 * slots
         + rows * TOPK
         + WAVES
     )
 
 
-def _moe_fit(rows: int, ring: int | None, resident: int | None) -> tuple[int, int]:
+def _moe_fit(
+    rows: int, ring: int | None, resident: int | None, slots: int | None = None
+) -> tuple[int, int]:
     """The ring and resident latent K tiles a ``rows`` fused MoE runs: four
     items, as many of every token's latent K tiles as then fit (all seven to
     48 rows, five at 56..64), the rest read from global memory; a ring of
@@ -942,13 +981,13 @@ def _moe_fit(rows: int, ring: int | None, resident: int | None) -> tuple[int, in
         raise ValueError(f"the fused MoE serves 1.. rows, got {rows}")
     for r in (ring,) if ring else (RING,):
         for k in (resident,) if resident else range(k_tiles, 3, -1):
-            if moe_lds_bytes(rows, r, k) <= GFX1250.max_workgroup_lds_bytes:
+            if moe_lds_bytes(rows, r, k, slots) <= GFX1250.max_workgroup_lds_bytes:
                 return r, k
     if ring is None and resident is None:
         wider = [(RING, k) for k in (3, 2, 1)]
         wider += [(3, k) for k in range(k_tiles, 0, -1)]
         for r, k in wider:
-            if moe_lds_bytes(rows, r, k) <= GFX1250.max_workgroup_lds_bytes:
+            if moe_lds_bytes(rows, r, k, slots) <= GFX1250.max_workgroup_lds_bytes:
                 return r, k
     raise ValueError(f"the fused MoE's {rows}-row LDS does not fit")
 
@@ -964,6 +1003,7 @@ def build_moe(
     wide: bool | None = None,
     zero_pad: bool | None = None,
     group: tuple[int, int] | None = None,
+    max_pick_tiles: int | None = None,
 ) -> MoeKernel:
     """The routed experts of ``rows`` tokens in one resident 256-CTA launch,
     with no grid barrier and no queue: every CTA works out the same static,
@@ -1006,7 +1046,15 @@ def build_moe(
     an expert-parallel split of a TP-sliced MoE; the weights' planes then hold
     that group alone, the caller passing each plane's base ``first`` experts
     back so global ids address them. Their ``grouped`` rows are this launch's;
-    the other routes' rows are left as they were."""
+    the other routes' rows are left as they were.
+
+    ``max_pick_tiles``: the M tiles (16 picks each) a task's accumulators hold
+    at most, whatever ``rows``. Without it they are sized for every token
+    (``ceil(rows / 16)`` tiles, a register file's worth past 128 rows); with
+    it, past ``16 * max_pick_tiles`` rows an expert with more picks than that
+    takes several union entries (``_union``'s ``split``). For a DP step's
+    gathered tokens, most of them pad rows or other ranks' few routes an
+    expert."""
     if rolled is None:
         rolled = envs.ATOM_KIMI_MONO_ROLLED_MOE
     if wide is None:
@@ -1017,17 +1065,25 @@ def build_moe(
     zero_pad = bool(zero_pad)
     halves = 2 if wide else 1
     routes = rows * TOPK
+    tiles = (rows + 15) // 16
+    split = None
+    if max_pick_tiles is not None and tiles > max_pick_tiles:
+        tiles = max_pick_tiles
+        split = 16 * max_pick_tiles
+    # union entries at most: one an expert, and an extra one a split's worth
+    # of picks past the first
+    slots = min(routes, EXPERTS + (0 if split is None else routes // split))
     # Past 48 rows every token's latent and a ring of four do not fit: a
     # token's last K tiles are read from global memory (L2), the ring kept.
-    ring, resident = _moe_fit(rows, ring, resident)
+    ring, resident = _moe_fit(rows, ring, resident, slots)
     latq_words = resident * (STEPS * 16 + 1)
-    slots = min(routes, EXPERTS)
-    tiles = (rows + 15) // 16
     blocks = UP_BLOCKS
     k_tiles = LATENT // K_TILE
     # A CTA's gate/up tasks at most: 8 to 32 rows (a 512-expert union), 14 at
     # the whole 896.
-    task_lanes = (min(routes, EXPERTS) * blocks + 255) // 256
+    task_lanes = (slots * blocks + 255) // 256
+    if task_lanes > 16:
+        raise ValueError(f"{slots} union entries: more than 16 tasks a CTA")
     ring_words = ring * SLOT_BYTES // 4
 
     @fx.struct
@@ -1054,6 +1110,7 @@ def build_moe(
         + ("_rl" if rolled else "")
         + ("_profile" if profile else "")
         + ("" if group is None else f"_e{group[0]}x{group[1]}")
+        + ("" if split is None else f"_t{max_pick_tiles}")
     )
     sources = SOURCES
 
@@ -1147,6 +1204,7 @@ def build_moe(
                 lds,
                 cache_modifier=_out_cm(fused),
                 group=group,
+                split=split,
             )
         )
         tasks = union * blocks

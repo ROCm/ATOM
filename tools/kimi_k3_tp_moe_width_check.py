@@ -15,6 +15,7 @@ tokens gathered from every rank), with and without an expert group mask.
 Weights and activations are random bytes with unit E8M0 scales.
 
     python3 tools/kimi_k3_tp_moe_width_check.py --tokens 64,80,96,128 --group 0
+    python3 tools/kimi_k3_tp_moe_width_check.py --tokens 160,320 --max-pick-tiles 3 --hot 120
 """
 
 import argparse
@@ -31,6 +32,18 @@ def main():
         "--group", type=int, default=None, help="serve expert half 0 or 1 only"
     )
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument(
+        "--max-pick-tiles",
+        type=int,
+        default=None,
+        help="build_moe's max_pick_tiles (3: hot experts split past 48 picks)",
+    )
+    parser.add_argument(
+        "--hot",
+        type=int,
+        default=0,
+        help="route that many first tokens' first pick to expert 5 (a hot expert)",
+    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     torch.cuda.set_device(0)
@@ -75,13 +88,19 @@ def main():
     ok = True
     for tokens in (int(t) for t in args.tokens.split(",")):
         half = tokens // 2
-        whole, part = (
-            moe.build_moe(tokens, group=group),
-            moe.build_moe(half, group=group),
-        )
+        cap = args.max_pick_tiles
+        whole = moe.build_moe(tokens, group=group, max_pick_tiles=cap)
+        part = moe.build_moe(half, group=group, max_pick_tiles=cap)
         compile_kernels([(whole.launcher, whole.abi), (part.launcher, part.abi)])
         ids = torch.rand(tokens, EXPERTS, device=dev, generator=g).topk(TOPK, 1)
         ids = ids.indices.to(torch.int32).contiguous()
+        if args.hot:
+            # a hot expert: these tokens' first pick becomes expert 5, a token
+            # that had 5 elsewhere takes its old first pick there instead
+            hot = ids[: args.hot]
+            had = hot == 5
+            hot[had] = hot[:, :1].expand_as(hot)[had]
+            hot[:, 0] = 5
         latent = torch.randint(
             -(2**31), 2**31 - 1, (tokens, LATENT // 8), dtype=torch.int32, device=dev,
             generator=g,

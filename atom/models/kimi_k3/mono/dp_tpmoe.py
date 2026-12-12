@@ -61,6 +61,8 @@ SLICE = MOE_INTER // TP_SLICE_RANKS
 # pads every rank to the group's widest).
 MAX_RANK_ROWS = 20
 MX_BLOCK = 32
+# The fused MoE's M tiles a task at most (``build_moe``'s ``max_pick_tiles``).
+MAX_PICK_TILES = 3
 # One expert's slice planes, in bytes: gate | up FP4, their E8M0, down FP4,
 # its E8M0 (the fused MoE's w13, w13s, w2, w2s).
 PLANE_BYTES = (
@@ -421,7 +423,9 @@ class TpMoeSection:
                 rows,
                 ex.build_row_pack(rows),
                 ex.build_row_gather(ranks, rows, bank_rows=MAX_RANK_ROWS),
-                self.moe.build_moe(tokens, group=group),
+                # a task's M tiles capped: past 48 tokens a hot expert's picks
+                # split into several union entries instead
+                self.moe.build_moe(tokens, group=group, max_pick_tiles=MAX_PICK_TILES),
                 ex.build_scatter_reduce(ranks, rows, group, bank_rows=MAX_RANK_ROWS),
             )
             i32 = {"dtype": torch.int32, "device": self.device}
