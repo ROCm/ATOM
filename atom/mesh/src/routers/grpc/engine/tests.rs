@@ -241,7 +241,7 @@ mod b_proto_to_chunk {
     }
 
     fn wrap_complete(c: sglang_proto::GenerateComplete) -> ProtoGenerateComplete {
-        ProtoGenerateComplete::Sglang(c)
+        ProtoGenerateComplete::Sglang(Box::new(c))
     }
 
     fn wrap_chunk(c: sglang_proto::GenerateStreamChunk) -> ProtoGenerateStreamChunk {
@@ -409,12 +409,12 @@ mod b_proto_to_chunk {
 
     #[test]
     fn test_vllm_complete_to_chunk_parallel_to_sglang() {
-        let c = mesh_grpc::vllm_proto::GenerateComplete {
+        let c = crate::routers::grpc::engine::vllm_engine::proto::GenerateComplete {
             output_ids: vec![7, 8],
             finish_reason: "stop".to_string(),
             ..Default::default()
         };
-        let chunk = proto_complete_to_chunk(ProtoGenerateComplete::Vllm(c));
+        let chunk = proto_complete_to_chunk(ProtoGenerateComplete::Vllm(Box::new(c)));
         match chunk {
             TokenChunk::Complete {
                 token_ids,
@@ -430,7 +430,7 @@ mod b_proto_to_chunk {
 
     #[test]
     fn test_vllm_chunk_to_chunk_parallel_to_sglang() {
-        let c = mesh_grpc::vllm_proto::GenerateStreamChunk {
+        let c = crate::routers::grpc::engine::vllm_engine::proto::GenerateStreamChunk {
             token_ids: vec![42],
             ..Default::default()
         };

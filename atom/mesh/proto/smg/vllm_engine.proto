@@ -1,0 +1,584 @@
+syntax = "proto3";
+
+package vllm.grpc.engine;
+
+import "common.proto";
+
+// Service definition for vLLM engine communication
+// This protocol is designed for efficient binary communication between
+// the Rust router and vLLM Python engine (AsyncLLM).
+service VllmEngine {
+  // Submit a generation request (supports streaming)
+  rpc Generate(GenerateRequest) returns (stream GenerateResponse);
+
+  // Submit an embedding request
+  rpc Embed(EmbedRequest) returns (EmbedResponse);
+
+  // Health check
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+
+  // Invalidate the local KV prefix cache without preempting requests.
+  rpc FlushCache(smg.grpc.common.FlushCacheRequest) returns (smg.grpc.common.FlushCacheResponse);
+
+  // Start the engine's profiler (configured at its launch) on every rank
+  rpc StartProfile(smg.grpc.common.StartProfileRequest) returns (smg.grpc.common.ProfileResponse);
+
+  // Stop the profiler and export its traces
+  rpc StopProfile(smg.grpc.common.StopProfileRequest) returns (smg.grpc.common.ProfileResponse);
+
+  // Abort a running request
+  rpc Abort(AbortRequest) returns (AbortResponse);
+
+  // Get model information
+  rpc GetModelInfo(GetModelInfoRequest) returns (GetModelInfoResponse);
+
+  // Get server information
+  rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
+
+  // Get scheduler load metrics. The gateway's fallback: a servicer that
+  // pushes its load on the KV-event stream (KvEventBatch.load) is not polled
+  // while those records flow.
+  rpc GetLoads(GetLoadsRequest) returns (GetLoadsResponse);
+
+  // Get tokenizer artifacts for remote construction
+  rpc GetTokenizer(smg.grpc.common.GetTokenizerRequest) returns (stream smg.grpc.common.GetTokenizerChunk);
+
+  // Subscribe to KV cache events (server-streaming)
+  rpc SubscribeKvEvents(smg.grpc.common.SubscribeKvEventsRequest)
+      returns (stream smg.grpc.common.KvEventBatch);
+}
+
+// =====================
+// Common Types
+// =====================
+
+// Sampling parameters for text generation
+message SamplingParams {
+  optional float temperature = 1;
+  float top_p = 2;
+  uint32 top_k = 3;
+  float min_p = 4;
+  float frequency_penalty = 5;
+  float presence_penalty = 6;
+  float repetition_penalty = 7;
+
+  optional uint32 max_tokens = 8;
+  uint32 min_tokens = 9;
+
+  repeated string stop = 10;
+  repeated uint32 stop_token_ids = 11;
+
+  bool skip_special_tokens = 12;
+  bool spaces_between_special_tokens = 13;
+  bool ignore_eos = 14;
+
+  uint32 n = 15;  // Number of parallel samples
+
+  // Logprobs configuration
+  optional int32 logprobs = 22;  // Number of log probabilities per output token (-1 for all)
+  optional int32 prompt_logprobs = 23;  // Number of log probabilities per prompt token (-1 for all)
+
+  // Additional vLLM fields
+  optional int32 seed = 24;  // Random seed for reproducibility
+  bool include_stop_str_in_output = 25;  // Whether to include stop strings in output
+  map<int32, float> logit_bias = 26;  // Token ID to bias mapping (-100 to 100)
+  optional int32 truncate_prompt_tokens = 27;  // Prompt truncation (-1 for model max)
+  // The constraint starts at the first generated token whatever reasoning
+  // parser the engine runs: the gateway led it with the model's thought and
+  // its close for a worker whose grammar starts there, so an engine that holds
+  // a grammar back until its reasoning parser has seen the close starts this
+  // one at once (vLLM: the request's `reasoning_ended`). Unset for a
+  // constraint the gateway did not shape, which starts where the engine does.
+  bool grammar_from_first_token = 28;
+
+  // Structured outputs (one of) - matches vLLM's StructuredOutputsParams
+  oneof constraint {
+    string json_schema = 16;  // JSON schema for structured output
+    string regex = 17;  // Regex pattern
+    string grammar = 18;  // Grammar/EBNF for structured output
+    string structural_tag = 19;  // Structural tag (e.g., Harmony models)
+    bool json_object = 20;  // Force JSON object output
+    ChoiceConstraint choice = 21;  // List of allowed choices
+  }
+}
+
+// Choice constraint for structured outputs
+message ChoiceConstraint {
+  repeated string choices = 1;
+}
+
+// Pre-tokenized input from Rust router
+message TokenizedInput {
+  string original_text = 1;  // For reference/debugging
+  repeated uint32 input_ids = 2;  // Actual token IDs to process
+}
+
+// A typed tensor descriptor. The raw bytes live in exactly one payload
+// transport; shape and dtype describe how the receiver interprets them.
+message TensorData {
+  repeated uint32 shape = 2;   // Dimension sizes
+  string dtype = 3;            // "float32", "bfloat16", "float16", "int64", "uint32"
+
+  oneof payload {
+    // Current path: raw little-endian bytes carried in the gRPC message
+    // (field 1, formerly `bytes data`, kept for wire compatibility).
+    bytes inline = 1;
+    // Same-host CPU shared memory path; preferred for large payloads when
+    // SMG and the vLLM worker share /dev/shm.
+    smg.grpc.common.ShmHandle shm = 4;
+    // Cross-node or non-shared-memory transport (e.g. NIXL). Not implemented.
+    smg.grpc.common.RemoteTensorHandle remote = 5;
+  }
+}
+
+message PlaceholderRange {
+  uint32 offset = 1;
+  uint32 length = 2;
+}
+
+// Multimodal inputs for vision/audio models
+message MultimodalInputs {
+  // Reserved: field 1 was image_data (raw bytes), removed in favor of
+  // preprocessed pixel_values.
+  reserved 1;
+
+  // Preprocessed pixel values tensor
+  TensorData pixel_values = 2;
+
+  // Model-specific tensors (image_grid_thw, aspect_ratios, etc.)
+  map<string, TensorData> model_specific_tensors = 3;
+
+  // Image token ID used for placeholder expansion
+  optional uint32 im_token_id = 4;
+
+  // Placeholder offsets: where each image's tokens are in input_ids
+  repeated PlaceholderRange mm_placeholders = 5;
+
+  // Per-image blake3 hex hashes for encoder output caching
+  repeated string mm_hashes = 6;
+
+  // Tensor keys whose first dimension is per-image (batched).
+  // Keys not listed here are shared across all images.
+  repeated string batched_keys = 7;
+
+  // Tensor keys that need flat slicing: maps tensor name → sizes tensor name.
+  // e.g. {"pixel_values": "patches_per_image"} means pixel_values should be
+  // split per-item using sizes from the patches_per_image tensor.
+  map<string, string> flat_keys = 8;
+
+  // Tensor keys that should remain on CPU (not transferred to GPU).
+  // Maps to vLLM's MultiModalFieldConfig keep_on_cpu flag.
+  repeated string keep_on_cpu_keys = 9;
+
+  // Input modality (image/video). The servicer routes video to vLLM's video
+  // modality (`pixel_values_videos` / `video_grid_thw`) and expands the video
+  // placeholder token instead of the image one. Unset (0) is treated as image.
+  smg.grpc.common.Modality modality = 10;
+
+  // Wire key for the primary encoder tensor carried in `pixel_values`: the
+  // model's forward kwarg when it is not the HF-conventional `pixel_values`
+  // (DeepSeek-V4.1 takes `patches`). Absent = pixel_values. `batched_keys`
+  // and `flat_keys` name the tensor by this key.
+  optional string encoder_input_key = 11;
+}
+
+// One media item the worker fetches and processes itself. `url` is forwarded
+// verbatim from the API request: `http(s)://`, `data:<mime>;base64,...`, or
+// `file://`. The worker's MediaConnector applies --allowed-media-domains /
+// --allowed-local-media-path / VLLM_*_FETCH_TIMEOUT.
+message MediaRef {
+  smg.grpc.common.Modality modality = 1;  // IMAGE | VIDEO
+  string url = 2;
+}
+
+// Media references in prompt (media-part) order. `tokenized.input_ids` carries
+// exactly one UNEXPANDED placeholder anchor per item; the worker's processor
+// expands it.
+message MediaRefs {
+  repeated MediaRef items = 1;
+}
+
+// =====================
+// Generate Request
+// =====================
+
+message GenerateRequest {
+  string request_id = 1;
+
+  // Prompt input
+  oneof input {
+    TokenizedInput tokenized = 2;
+    string text = 3;
+  }
+
+  // Generation parameters (includes logprobs config)
+  SamplingParams sampling_params = 4;
+
+  // Streaming
+  bool stream = 5;
+
+  // KV transfer parameters for PD disaggregation (Mooncake)
+  // Decode worker uses this to fetch KV cache from prefill worker
+  // Deprecated: use kv_transfer_params_json instead
+  KvTransferParams kv_transfer_params = 6;
+
+  // Optional multimodal data (images for vision models)
+  MultimodalInputs mm_inputs = 7;
+
+  // Further preprocessed batches when one request carries several modalities
+  // (an image batch in mm_inputs and a video batch here, say). Each batch has
+  // its own modality, tensors, placeholders and hashes.
+  repeated MultimodalInputs extra_mm_inputs = 11;
+
+  // Opaque EC connector request parameters for encoder disaggregation.
+  optional string ec_transfer_params_json = 12;
+
+  // Connector KV-transfer params as a JSON object, passed verbatim to the
+  // engine (e.g. NIXL's do_remote_prefill/remote_block_ids/remote_host/...).
+  // Preferred over the legacy typed kv_transfer_params field.
+  optional string kv_transfer_params_json = 8;
+
+  // DP rank to pin this request to; unset lets the engine balance internally
+  optional int32 data_parallel_rank = 9;
+
+  // Set only when the router skipped multimodal processing. Mutually
+  // exclusive with mm_inputs; requires `tokenized` input.
+  MediaRefs media_refs = 10;
+}
+
+// KV cache transfer parameters for Mooncake PD disaggregation
+// Deprecated: use kv_transfer_params_json on GenerateRequest/GenerateComplete
+message KvTransferParams {
+  string remote_host = 1;  // Prefill worker's side-channel host
+  uint32 remote_port = 2;  // Prefill worker's side-channel port
+}
+
+// =====================
+// Logprobs Types
+// =====================
+
+// Output logprobs - matches SGLang structure for code reuse
+message OutputLogProbs {
+  repeated float token_logprobs = 1;   // Logprob for each output token
+  repeated uint32 token_ids = 2;       // Token ID for each position
+  repeated TopLogProbs top_logprobs = 3; // Top-k alternatives per position
+}
+
+// Input (prompt) logprobs - first token has no logprob (None)
+message InputLogProbs {
+  repeated InputTokenLogProb token_logprobs = 1;  // Logprob per prompt token
+  repeated uint32 token_ids = 2;                  // Prompt token IDs
+  repeated TopLogProbs top_logprobs = 3;          // Top-k alternatives per position
+}
+
+// Wrapper for optional logprob (first prompt token has no logprob)
+message InputTokenLogProb {
+  optional float value = 1;
+}
+
+message TopLogProbs {
+  repeated float values = 1;           // Logprob values for top-k tokens
+  repeated uint32 token_ids = 2;       // Token IDs for top-k tokens
+}
+
+// =====================
+// Generate Response
+// =====================
+
+message GenerateResponse {
+  oneof response {
+    GenerateStreamChunk chunk = 1;     // For streaming
+    GenerateComplete complete = 2;     // For final/non-streaming
+  }
+}
+
+message GenerateStreamChunk {
+  repeated uint32 token_ids = 1;       // Incremental tokens
+  uint32 prompt_tokens = 2;
+  uint32 completion_tokens = 3;
+  uint32 cached_tokens = 4;
+
+  // Logprobs support
+  OutputLogProbs output_logprobs = 5;
+  InputLogProbs input_logprobs = 6;  // Only in first chunk
+
+  // Index for n>1 support (0-indexed, identifies which of n outputs this belongs to)
+  uint32 index = 7;
+}
+
+message GenerateComplete {
+  repeated uint32 output_ids = 1;      // All output tokens
+  string finish_reason = 2;            // "stop", "length", "abort", "error"
+  uint32 prompt_tokens = 3;
+  uint32 completion_tokens = 4;
+  uint32 cached_tokens = 5;
+
+  // Logprobs support
+  OutputLogProbs output_logprobs = 6;
+  InputLogProbs input_logprobs = 7;
+
+  // Index for n>1 support (0-indexed, identifies which of n outputs this belongs to)
+  uint32 index = 8;
+
+  // KV transfer parameters returned by prefill worker (Mooncake PD)
+  // Contains prefill's side-channel address for decode to fetch KV cache
+  // Deprecated: use kv_transfer_params_json instead
+  KvTransferParams kv_transfer_params = 9;
+
+  // Matched stop information (for stop sequences)
+  oneof matched_stop {
+    uint32 matched_token_id = 10;
+    string matched_stop_str = 11;
+  }
+
+  // Connector KV-transfer params returned by the engine, as a JSON object
+  // (e.g. NIXL's handoff for the decode worker). Forwarded verbatim by the router.
+  optional string kv_transfer_params_json = 12;
+
+  uint32 spec_accepted_tokens = 13;
+  uint32 spec_draft_tokens = 14;
+
+  // Identity of worker-processed media, returned by the prefill side so the
+  // decode side can be served without pixels: the expanded prompt ids plus one
+  // pixel-less MultimodalInputs per modality (hashes, placeholders, grid
+  // tensors). Absent on non-PD requests and from older servicers.
+  MediaIdentity media_identity = 15;
+
+  // Encoder completion handles and placeholder metadata, including token-less E replies.
+  optional string ec_transfer_params_json = 16;
+}
+
+// What the prefill worker learned about the media it processed, in the shape
+// the decode side already accepts from a router-preprocessed request.
+message MediaIdentity {
+  repeated uint32 prompt_token_ids = 1;
+  MultimodalInputs mm_inputs = 2;
+  repeated MultimodalInputs extra_mm_inputs = 3;
+}
+
+// =====================
+// Embedding Request
+// =====================
+
+message EmbedRequest {
+  string request_id = 1;
+  TokenizedInput tokenized = 2;
+}
+
+message EmbedResponse {
+  repeated float embedding = 1;
+  uint32 prompt_tokens = 2;
+  uint32 embedding_dim = 3;
+}
+
+// =====================
+// Management Operations
+// =====================
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  bool healthy = 1;
+  string message = 2;
+}
+
+message AbortRequest {
+  repeated string request_ids = 1;
+}
+
+message AbortResponse {
+}
+
+// =====================
+// Model and Server Info
+// =====================
+
+message GetModelInfoRequest {}
+
+message GetModelInfoResponse {
+  string model_path = 1;
+  bool is_generation = 2;
+  uint32 max_context_length = 3;
+  uint32 vocab_size = 4;
+  bool supports_vision = 5;
+  string served_model_name = 6;
+  string tokenizer_path = 7;
+  string model_type = 8;
+  repeated string architectures = 9;
+  repeated int32 eos_token_ids = 10;
+  int32 pad_token_id = 11;
+  int32 bos_token_id = 12;
+  int32 max_req_input_len = 13;
+  string default_sampling_params_json = 14;
+}
+
+message GetServerInfoRequest {}
+
+message GetServerInfoResponse {
+  uint32 active_requests = 1;
+  bool is_paused = 2;
+  double last_receive_timestamp = 3;
+  double uptime_seconds = 4;
+  string server_type = 5;  // "vllm-grpc"
+
+  // KV transfer config (for PD disaggregation)
+  string kv_connector = 6;  // "MooncakeConnector", "NixlConnector", "" if not configured
+  string kv_role = 7;       // "kv_producer", "kv_consumer", "kv_both", "" if not configured
+  string kv_engine_id = 8;  // kv_transfer_config.engine_id, "" if not configured
+
+  int32 data_parallel_size = 9;  // parallel_config.data_parallel_size (1 when DP is off)
+
+  // This worker's /dev/shm tmpfs identity (<boot_id>:<st_dev>), advertised so
+  // the router can verify a shared /dev/shm before using the SHM tensor
+  // transport under `auto`. Empty when it can't be determined.
+  string shm_namespace_id = 10;
+
+  // PD pairing protocol: what a prefill and a decode must agree on for a KV
+  // handoff to work. These mirror the factors vLLM's NIXL compatibility hash
+  // is built from, so the router can keep incompatible workers apart before the
+  // engines reject each other at handshake.
+  string kv_cache_dtype = 11;     // cache_config.cache_dtype ("auto", "fp8", ...)
+  int32 block_size = 12;          // cache_config.block_size (0 until the engine resolves it)
+  string attention_backend = 13;  // attention_config.backend name, "" when auto-selected
+  string model_dtype = 14;        // model_config.dtype ("torch.bfloat16", ...)
+  // Operator-set PD pairing protocol, read from the SMG_PAIRING_PROTOCOL
+  // environment variable of the engine process; "" when unset. A prefill and
+  // a decode that both carry one can pair only when the values are equal.
+  string pairing_protocol = 15;
+
+  // Worker-side multimodal processing backend: "" (off, or not a multimodal
+  // model), "inprocess", or "redis". Non-empty iff this worker accepts
+  // `media_refs`. Flattened into the `mm_processor` worker label.
+  string mm_processor = 16;
+
+  // Comma-separated URL schemes the worker will fetch, e.g. "http,https,data"
+  // or "http,https,data,file" (file only with --allowed-local-media-path).
+  // Flattened into the `mm_media_ref_schemes` worker label.
+  string mm_media_ref_schemes = 17;
+
+  // Where the worker's mm_processor setting came from: "flag" (the launcher's
+  // --mm-processor), "env" (SMG_VLLM_MM_PROCESSOR) or "default"; "" when
+  // mm_processor is empty. Flattened into the `mm_processor_source` label.
+  string mm_processor_source = 18;
+
+  // Whether the engine rescales and normalizes pixels on device
+  // (`mm_device_do_normalize`, where the model supports it). It then takes
+  // the pixels' own `uint8` bytes and would normalize anything else twice.
+  // Flattened into the `mm_device_do_normalize` worker label.
+  bool mm_device_do_normalize = 19;
+
+  // The scheduler's running window (`--max-num-seqs`): how many requests the
+  // engine runs at once. Flattened into the `max_num_seqs` worker label, the
+  // bound the router's PD admission gate claims decode rooms against and its
+  // fleet capacity accounting sums; 0 when unknown leaves both as they were.
+  int32 max_num_seqs = 20;
+
+  // The engine's own per-prompt media limits (vLLM's resolved
+  // `--limit-mm-per-prompt`) for the modalities a router request can carry,
+  // as sorted `<modality>=<count>` pairs: "image=8,video=2". Empty when the
+  // engine has none (a text model). Flattened into the `mm_item_limits`
+  // worker label, which the router's own media pipeline holds requests to.
+  string mm_item_limits = 21;
+
+  // Multimodal encoder input dtype, without the torch. prefix (e.g. bfloat16).
+  // Uses the model dtype, matching TokenSpeed; empty when unknown.
+  // Flattened into the worker label used to cast multimodal input tensors.
+  string multimodal_encoder_dtype = 22;
+
+  // The engine's reasoning parser (`--reasoning-parser`, as the structured
+  // outputs config carries it: "glm45", "deepseek_r1", ...); "" when it runs
+  // none. Flattened into the `engine_reasoning_parser` worker label, a name of
+  // its own: `reasoning_parser` is the per-model parser override the router
+  // reads off a worker's labels and validates against its own registry at
+  // registration, and the engine's parser names are the engine's, not the
+  // router's.
+  string engine_reasoning_parser = 23;
+
+  // Where the engine starts applying a request's grammar (structured outputs)
+  // on a prompt that ends inside the model's thinking block:
+  // "after_reasoning" when its structured-output manager waits until the
+  // reasoning parser has seen the thought's end (a reasoning parser is set and
+  // `enable_in_reasoning` is off), "first_token" when the grammar runs from the
+  // first generated token; "" when the engine's config does not say.
+  // Flattened into the `constrained_decoding_start` worker label, which shapes
+  // the router's forced tool-call grammar: the bare calls behind a reasoning
+  // parser's gate (the call is forced right there, as the engine's own server
+  // does), the thought and then the calls from the first token.
+  string constrained_decoding_start = 24;
+
+  // The engine's encoder budget in feature tokens: the most one media item
+  // may carry and still be scheduled (vLLM: the lesser of its encoder compute
+  // budget and its encoder cache size, the "budget of N tokens" of its
+  // encoder-cache start-up line; its own front end refuses an item above it).
+  // 0 when unknown, or not a multimodal model. Flattened into the
+  // `mm_encoder_budget` worker label, which the router's own media pipeline
+  // holds each item to; the worker-side pipeline takes the same number from
+  // its launcher.
+  int32 mm_encoder_budget = 25;
+
+  // The vocabulary of structural-tag nodes the engine's grammar compiler
+  // takes: "older" when the xgrammar installed beside the engine predates the
+  // `optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release
+  // with them) and refuses a tag that carries one at compile time; "" for a
+  // current one, another backend, or nothing known. Flattened into the
+  // `structural_tag_vocabulary` worker label, by which the router spells such
+  // a worker's structural tags without `optional`, `plus` and `star`, the same
+  // language; a `token` node stays as derived, so a table that writes
+  // single-token markers still meets the older compiler's refusal.
+  string structural_tag_vocabulary = 26;
+  bool supports_ec_transfer = 27;
+  // Mooncake consumer entry point for each DP rank; each entry discovers its TP shards.
+  repeated string ec_zmq_addrs = 28;
+  // E/P must agree on the connector and advertise complementary roles.
+  string ec_connector = 29;
+  string ec_role = 30;
+}
+
+// =====================
+// Load Metrics
+// =====================
+
+message GetLoadsRequest {
+  // Optional: filter to a specific DP rank.
+  optional int32 dp_rank = 1;
+
+  // Sections to include (e.g. "core"). vLLM currently emits only core metrics.
+  repeated string include = 2;
+}
+
+message GetLoadsResponse {
+  // ISO 8601 timestamp.
+  string timestamp = 1;
+
+  // vLLM version.
+  string version = 2;
+
+  // Number of DP ranks reported.
+  int32 dp_rank_count = 3;
+
+  // Per-DP-rank load metrics.
+  repeated SchedulerLoad loads = 4;
+}
+
+// Per-DP-rank scheduler load snapshot. vLLM populates the fields it can read
+// cheaply from the engine's scheduler stats; unset fields are 0.
+message SchedulerLoad {
+  int32 dp_rank = 1;
+  int32 num_running_reqs = 2;
+  int32 num_waiting_reqs = 3;
+  int32 num_total_reqs = 4;
+  int32 num_used_tokens = 5;
+  int32 max_total_num_tokens = 6;
+  // KV-cache utilization in [0,1) (vLLM SchedulerStats.kv_cache_usage).
+  double token_usage = 7;
+  double gen_throughput = 8;
+  double cache_hit_rate = 9;
+  double utilization = 10;
+  int32 max_running_requests = 11;
+  // Queued token-work: prompt tokens of waiting requests not served from the
+  // prefix cache. The servicer estimates it from the requests it forwarded
+  // that the engine has not started (same semantics as the SGLang field).
+  int32 num_waiting_uncached_tokens = 12;
+  // Computed input tokens per active prefill second; absent if unknown or stale.
+  optional double prefill_throughput = 13;
+}

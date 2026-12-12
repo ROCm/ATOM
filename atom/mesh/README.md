@@ -299,6 +299,24 @@ and distinct routable handshake/notify listeners. This mode uses static URLs,
 equal TP and DP=1; it does not query Mooncake bootstrap or implement ZMQ discovery.
 The default vLLM connector remains Mooncake.
 
+A vLLM Mooncake pair (`--backend vllm`, `http://` or `grpc://` workers) sends
+prefill and decode at once, and follows one pair policy, read when the router
+starts, over either transport:
+
+- Once the pair no longer needs a prefill that still runs (decode failed, or
+  the client went away), the router releases it by default: it finishes its
+  one token, within 30 minutes. Aborting a prefill whose KV decode may be
+  pulling holds one of vLLM's Mooncake sender tasks until
+  `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`, and a burst of such aborts stalls every
+  later pull from that prefill. `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL=1`
+  aborts it instead. A prefill whose decode request could not be built is not
+  sent.
+- `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default) fails a streamed
+  request whose decode has sent nothing that long after its prefill finished,
+  and aborts decode; a non-streamed decode answers only with its whole reply,
+  so it is not limited.
+- The variables are in `docs/environment_variables.md`.
+
 READ runs prefill non-streaming for one token, then validates and relays its
 `kv_transfer_params` to decode along with the original generation request. The
 worker contract is [vLLM 4fab5a0's explicit READ metadata](https://github.com/vllm-project/vllm/blob/4fab5a07475822c6eaa971dceb2e2220d0446808/vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_connector.py):
@@ -393,6 +411,49 @@ serves and its Session refuses. Over a Session, atomesh also hashes each prompt'
 block chain for an instance that asks for it: one started with
 `ATOM_GRPC_ROUTER_PREFIX_HASH=1`, which is off by default and for an instance whose gRPC
 port only atomesh can reach (see `docs/environment_variables.md`).
+
+#### vLLM gRPC P/D (Mooncake)
+
+Workers are `vllm serve --grpc` with
+`smg-grpc-servicer` (0.5.4 or later carries `kv_transfer_params_json`):
+
+```bash
+./target/release/atomesh launch --backend vllm --pd-disaggregation \
+  --prefill grpc://p0:50051 8998 --prefill grpc://p1:50051 8999 \
+  --decode grpc://d:50051 \
+  --tokenizer-path /path/to/tokenizer.json --reasoning-parser ... --tool-call-parser ...
+```
+
+- The router reads each prefill's DP ranks and engine ids from its Mooncake
+  bootstrap `/query` (host of the worker URL, the given bootstrap port, default
+  8998) at startup, as in HTTP mode, and sends both legs at once: prefill
+  `{do_remote_decode, transfer_id}`, one token, not streamed, length-capped;
+  decode `{do_remote_prefill, remote_bootstrap_addr, remote_engine_id, transfer_id}`.
+- The prefill leg runs in a task of its own that reads its reply as it comes,
+  so nothing waits unread in HTTP/2 while decode pulls the KV. A prefill
+  failure, at any time before decode completes, fails the request and aborts
+  decode (`Abort` RPC). A decode failure or a client that goes away aborts
+  decode, and releases or aborts prefill as the vLLM Mooncake pair policy
+  above says.
+- Channels use smg-grpc-client 1.17.0's profile (no adaptive window; 256 KiB
+  stream and 512 MiB connection windows, which size h2's small-DATA-frame
+  budget), and each vLLM worker gets `ATOMESH_VLLM_GRPC_CONNECTIONS` (default
+  4) connections, used in turn.
+- The policy's KV wait limit counts until decode answers (a vLLM servicer
+  sends its response headers with its first message).
+- The environment variables are in `docs/environment_variables.md`.
+- Each prefill DP rank must be its own server (external load balancing): a
+  servicer up to 0.5.5 ignores `data_parallel_rank`, so a prefill whose `/query`
+  lists several ranks fails startup, and `--dp-aware` is refused. Decode is either
+  one server (vLLM's internal DP load balancer) or one server per decode DP rank
+  (`--data-parallel-external-lb`), each a `--decode` worker. `vllm serve --grpc`
+  runs one frontend process per server, so at high concurrency one frontend for
+  many decode ranks admits requests late; one server per decode rank avoids that.
+- A request for several completions (`n` > 1) is refused with a 400: decode's
+  output is read as one choice.
+- `--backend vllm` is required for vLLM gRPC workers in P/D mode.
+- The vLLM protocol is `proto/smg/vllm_engine.proto` (smg-grpc-client 1.17.0's),
+  compiled in-process; SGLang workers keep smg-grpc-client 1.0.0.
 
 ## Architecture
 

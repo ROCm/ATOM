@@ -677,62 +677,22 @@ async fn a_model_without_a_rendering_keeps_its_tokenizer_when_its_last_worker_le
     );
 }
 
-/// A vLLM pair's dual dispatch ends P's load and prefill charge at P's Complete, while D's
-/// call has not even opened.
+/// Once a gRPC P/D router without `--backend vllm` is built, registration refuses a vLLM
+/// prefill (`/workers`), which that router could only pair by SGLang's bootstrap, rather
+/// than leaving each of its requests to fail.
 #[tokio::test]
-async fn a_vllm_pair_s_prefill_load_ends_at_p_s_complete() {
-    use crate::core::{worker::ConnectionMode, BasicWorkerBuilder, Worker, WorkerType};
-
-    let worker = |url: String, worker_type| -> Arc<dyn Worker> {
-        let builder = BasicWorkerBuilder::new(url)
-            .worker_type(worker_type)
-            .connection_mode(ConnectionMode::Grpc { port: None })
-            .runtime_type(RuntimeType::Vllm);
-        Arc::new(builder.build())
-    };
-    let server = |completes| {
-        let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm { completes });
-        serve(Server::builder().add_service(service))
-    };
-    let prefill = worker(
-        server(true).await,
-        WorkerType::Prefill {
-            bootstrap_port: None,
-        },
-    );
-    let decode = worker(server(false).await, WorkerType::Decode);
-    let plan = PlacementPlan::Pair {
-        prefill: prefill.clone(),
-        decode: decode.clone(),
-        prefill_policy: "rr",
-        decode_policy: "rr",
-        prefill_tokens: 7,
-    };
-    let body: GenerateBody = serde_json::from_value(json!({ "input_ids": [7, 8, 9] })).unwrap();
-    let mut payload = build_generate_payload("r".into(), &body, None, vec![7, 8, 9]);
-    let tokenizer = MockTokenizer::new();
-    let dispatch = DispatchContext {
-        tokenizer: &tokenizer,
-        headers: None,
-    };
-    let loads = PlanLoads::reserve(&plan, None);
-    assert_eq!((prefill.load(), prefill.prefill_tokens()), (1, 7));
-    let engine = GrpcEngine::new();
-    let dispatching = engine.dispatch(&plan, loads, &mut payload, dispatch);
-    tokio::pin!(dispatching);
-    let released = async {
-        while prefill.load() > 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::select! {
-        _ = &mut dispatching => panic!("D's call never opens"),
-        released = tokio::time::timeout(Duration::from_secs(5), released) => {
-            released.expect("P's load ends at its Complete");
-        }
-    }
-    assert_eq!((prefill.load(), prefill.prefill_tokens()), (0, 0));
-    assert_eq!(decode.load(), 1);
+async fn a_late_vllm_prefill_is_refused_by_a_router_without_vllm_pairing() {
+    let ctx = context();
+    crate::routers::grpc::pd_router::GrpcPDRouter::new(&ctx)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm::default());
+    let url = serve(Server::builder().add_service(service)).await;
+    let prefill = json!({ "url": url, "worker_type": "prefill", "bootstrap_port": 8998 });
+    let error = register(&ctx, prefill).await.unwrap_err();
+    assert!(error.contains("only with --backend vllm"), "{error}");
+    assert!(ctx.worker_registry.get_by_url(&url).is_none());
 }
 
 #[tokio::test]

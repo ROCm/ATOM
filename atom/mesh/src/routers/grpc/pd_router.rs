@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use axum::{http::HeaderMap, response::Response};
 use tracing::debug;
 
-use super::engine::{atom::pair::AtomPairs, GrpcEngine};
+use super::engine::{atom::pair::AtomPairs, GrpcEngine, PairMode};
 use super::{
     completion_adapter::{
         completion_to_generate_for, wrap_generate_response_as_completion,
@@ -16,10 +16,10 @@ use super::{
 };
 use crate::{
     app_context::AppContext,
-    config::types::RetryConfig,
+    config::types::{BackendType, RetryConfig},
     core::{
-        is_retryable_status, ConnectionMode, RetryExecutor, WorkerRegistry, WorkerType,
-        UNKNOWN_MODEL_ID,
+        is_retryable_status, placement::backend::VllmPdAdapter, ConnectionMode, RetryExecutor,
+        RuntimeType, Worker, WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID,
     },
     observability::metrics::{metrics_labels, MeshMetrics},
     protocols::{
@@ -40,6 +40,31 @@ pub struct GrpcPDRouter {
     retry_config: RetryConfig,
 }
 
+/// Whether a gRPC P/D router whose pairs are vLLM Mooncake pairs
+/// (`vllm_mooncake`, `--backend vllm`) or not can pair `worker`: a vLLM worker
+/// only under `--backend vllm`, and only vLLM workers there. Checked for the
+/// workers present when the router is built and for each registered after.
+fn admit_pd_worker(vllm_mooncake: bool, worker: &dyn Worker) -> Result<(), String> {
+    if !matches!(
+        worker.worker_type(),
+        WorkerType::Prefill { .. } | WorkerType::Decode
+    ) {
+        return Ok(());
+    }
+    let runtime = &worker.metadata().runtime_type;
+    match (vllm_mooncake, *runtime == RuntimeType::Vllm) {
+        (false, true) => Err(format!(
+            "{} is a vLLM gRPC worker, but the router routes vLLM P/D only with --backend vllm",
+            worker.url()
+        )),
+        (true, false) => Err(format!(
+            "{} is a {runtime} gRPC worker, but the router routes vLLM P/D (--backend vllm)",
+            worker.url()
+        )),
+        _ => Ok(()),
+    }
+}
+
 impl GrpcPDRouter {
     pub async fn new(ctx: &Arc<AppContext>) -> Result<Self, String> {
         if ctx.reasoning_parser_factory.is_none() {
@@ -50,15 +75,14 @@ impl GrpcPDRouter {
         }
 
         let worker_registry = ctx.worker_registry.clone();
-        let mapping = ctx.router_config.atom_pd_rank_mapping_policy;
+        let pairs = Self::pair_mode(ctx).await?;
         let pipeline = Pipeline::new_pd(
             worker_registry.clone(),
             ctx.policy_registry.clone(),
             ctx.router_config.prefill_on_decode_rank(),
         );
         let pipeline = {
-            let pairs = AtomPairs::new(worker_registry.clone(), mapping);
-            let engine = GrpcEngine::with_atom_pairs(pairs);
+            let engine = GrpcEngine::with_pairs(pairs);
             let sessions = (ctx.router_config.atom_grpc_session).then(|| worker_registry.clone());
             pipeline.with_engine(engine.with_atom_session(sessions))
         };
@@ -69,6 +93,46 @@ impl GrpcPDRouter {
             app_context: ctx.clone(),
             retry_config: ctx.router_config.effective_retry_config(),
         })
+    }
+
+    /// How the router's pairs are sent, decided here, once: with `--backend
+    /// vllm`, as vLLM Mooncake pairs, through the vLLM adapter the HTTP P/D
+    /// router builds (each prefill's DP ranks and engine ids, read from its
+    /// bootstrap `/query`; a gRPC worker has no HTTP server, but the bootstrap
+    /// server is the KV connector's own); otherwise ATOM pairs through
+    /// `AtomPairs` and SGLang pairs by bootstrap. The workers registered by
+    /// now, and every one registered later, must be ones the mode can pair
+    /// ([`admit_pd_worker`]).
+    async fn pair_mode(ctx: &Arc<AppContext>) -> Result<PairMode, String> {
+        let config = &ctx.router_config;
+        let vllm_mooncake = config.backend == BackendType::Vllm;
+        let registry = &ctx.worker_registry;
+        let workers = [
+            registry.get_prefill_workers(),
+            registry.get_decode_workers(),
+        ]
+        .concat();
+        for worker in &workers {
+            admit_pd_worker(vllm_mooncake, worker.as_ref())?;
+        }
+        let pairs = if vllm_mooncake {
+            // smg-grpc-servicer 0.5.5 ignores `GenerateRequest.data_parallel_rank`.
+            let can_address_dp_rank = false;
+            let prefills = registry.get_prefill_workers();
+            match VllmPdAdapter::build(config, &prefills, &ctx.client, can_address_dp_rank).await? {
+                VllmPdAdapter::Mooncake(adapter) => PairMode::VllmMooncake(adapter),
+                VllmPdAdapter::MoriioRead(_) | VllmPdAdapter::MoriioWrite(_) => {
+                    return Err("vLLM P/D over gRPC runs the Mooncake connector only".to_string());
+                }
+            }
+        } else {
+            let mapping = config.atom_pd_rank_mapping_policy;
+            PairMode::AtomPairs(Arc::new(AtomPairs::new(registry.clone(), mapping)))
+        };
+        ctx.set_worker_admission(Arc::new(move |worker: &dyn Worker| {
+            admit_pd_worker(vllm_mooncake, worker)
+        }));
+        Ok(pairs)
     }
 
     async fn route_generate_impl(

@@ -199,19 +199,13 @@ const STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 
 impl AtomClient {
-    /// Connects with keepalive and fixed flow-control windows; `grpc://` is read as
-    /// `http://`.
+    /// Connects over a channel with the vLLM client's transport profile
+    /// ([`configured_endpoint`](super::vllm_engine::configured_endpoint): keepalive,
+    /// a connect timeout, no adaptive window), with this client's own fixed windows:
+    /// an instance's Session carries every request on one stream (`STREAM_WINDOW`).
+    /// `grpc://` is read as `http://`.
     pub async fn connect(url: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let endpoint = match url.strip_prefix("grpc://") {
-            Some(addr) => format!("http://{addr}"),
-            None => url.to_string(),
-        };
-        let channel = Channel::from_shared(endpoint)?
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .keep_alive_timeout(Duration::from_secs(10))
-            .keep_alive_while_idle(true)
-            .tcp_keepalive(Some(Duration::from_secs(60)))
-            .tcp_nodelay(true)
+        let channel = super::vllm_engine::configured_endpoint(url)?
             .initial_stream_window_size(Some(STREAM_WINDOW))
             .initial_connection_window_size(Some(CONNECTION_WINDOW))
             .connect()

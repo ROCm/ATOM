@@ -1,7 +1,9 @@
 //! Backend-specific proto adapters. Single place where `GenerationPayload`
 //! crosses the boundary into `mesh_grpc::*`.
 
-use mesh_grpc::{sglang_proto, vllm_proto};
+use mesh_grpc::sglang_proto;
+
+use super::vllm_engine::proto as vllm_proto;
 
 use crate::protocols::common::StringOrArray;
 use crate::routers::prepare::generation_payload::{GenerationPayload, PdMetadata};
@@ -38,7 +40,55 @@ pub fn to_vllm_proto(payload: &GenerationPayload) -> vllm_proto::GenerateRequest
         )),
         sampling_params: Some(build_vllm_sampling_params(payload)),
         stream: payload.stream,
+        ..Default::default()
     }
+}
+
+/// The prefill leg of a vLLM Mooncake P/D pair: `kv_transfer_params` (the
+/// prefill side's, `vllm::prefill_kv_transfer_params`) and the edits the HTTP
+/// path makes to every vLLM prefill body (`vllm::inject_prefill`): one token,
+/// not streamed, and a length-capped finish (`min_tokens=1`, `ignore_eos`, no
+/// stop strings or stop ids). The producer hands its blocks to decode only
+/// when the prefill finishes FINISHED_LENGTH_CAPPED.
+pub fn to_vllm_prefill_leg(
+    payload: &GenerationPayload,
+    kv_transfer_params: &serde_json::Value,
+    data_parallel_rank: Option<usize>,
+) -> vllm_proto::GenerateRequest {
+    let mut req = to_vllm_pd_leg(payload, kv_transfer_params, data_parallel_rank);
+    req.stream = false;
+    if let Some(params) = req.sampling_params.as_mut() {
+        params.max_tokens = Some(1);
+        params.min_tokens = 1;
+        params.ignore_eos = true;
+        params.stop.clear();
+        params.stop_token_ids.clear();
+    }
+    req
+}
+
+/// The decode leg of a vLLM Mooncake P/D pair: the request as the client sent
+/// it, with decode's `kv_transfer_params` (`vllm::decode_kv_transfer_params`).
+pub fn to_vllm_decode_leg(
+    payload: &GenerationPayload,
+    kv_transfer_params: &serde_json::Value,
+    data_parallel_rank: Option<usize>,
+) -> vllm_proto::GenerateRequest {
+    to_vllm_pd_leg(payload, kv_transfer_params, data_parallel_rank)
+}
+
+/// `data_parallel_rank` is sent where the HTTP path sends
+/// `X-data-parallel-rank`. smg-grpc-servicer 0.5.5 does not know the field
+/// and ignores it, so nothing relies on it (see `vllm::fetch_vllm_prefill_info`).
+fn to_vllm_pd_leg(
+    payload: &GenerationPayload,
+    kv_transfer_params: &serde_json::Value,
+    data_parallel_rank: Option<usize>,
+) -> vllm_proto::GenerateRequest {
+    let mut req = to_vllm_proto(payload);
+    req.kv_transfer_params_json = Some(kv_transfer_params.to_string());
+    req.data_parallel_rank = data_parallel_rank.map(|rank| rank as i32);
+    req
 }
 
 fn build_sglang_sampling_params(payload: &GenerationPayload) -> sglang_proto::SamplingParams {

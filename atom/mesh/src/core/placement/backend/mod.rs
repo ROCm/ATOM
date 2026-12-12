@@ -5,10 +5,13 @@ pub mod vllm_moriio;
 pub mod vllm_moriio_write;
 
 use std::any::Any;
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use super::types::AdapterError;
+use crate::config::{RouterConfig, VllmKvConnector};
 use crate::core::Worker;
 
 pub type PairCtx = Box<dyn Any + Send + Sync>;
@@ -36,6 +39,37 @@ pub struct PdProfile {
     /// `x-request-id`, replacing the caller's. vLLM's MoRI-IO connector reads
     /// peer addresses from request IDs, so a caller's ID must not reach it.
     pub owns_worker_request_id: bool,
+    /// What a [`PdFlow::Push`] pair does with a prefill it no longer needs.
+    pub push: PushPairPolicy,
+}
+
+/// How long a released prefill ([`PushPairPolicy`]) may take to end on its
+/// own before it is aborted.
+pub const RELEASED_PREFILL_DEADLINE: Duration = Duration::from_secs(1800);
+
+/// A [`PdFlow::Push`] pair's policy, the same over HTTP and gRPC. Once the
+/// pair no longer needs its prefill (decode failed, or the client went away)
+/// while the prefill still runs, the prefill is either aborted or released:
+/// left to finish its one token, within [`RELEASED_PREFILL_DEADLINE`]. A
+/// prefill whose decode was never sent is not started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PushPairPolicy {
+    /// Abort such a prefill rather than release it.
+    pub abort_released_prefill: bool,
+    /// How long a streamed decode may take to start answering after its
+    /// prefill finished before it is aborted and the request fails; `None`:
+    /// no limit. A non-streamed decode answers only with its whole reply, so
+    /// it is not limited.
+    pub kv_wait: Option<Duration>,
+}
+
+impl PushPairPolicy {
+    /// Abort, no KV wait limit: every adapter's but vLLM Mooncake's
+    /// ([`vllm::VllmAdapter`]).
+    pub const ABORT: Self = Self {
+        abort_released_prefill: true,
+        kv_wait: None,
+    };
 }
 
 pub trait BackendAdapter: Send + Sync {
@@ -93,6 +127,53 @@ pub trait BackendAdapter: Send + Sync {
     /// Adds E's `ec_transfer_params` to the body P receives.
     fn inject_encode_output(&self, _body: &mut Value, _params: Value) -> Result<(), AdapterError> {
         Ok(())
+    }
+}
+
+/// The vLLM P/D adapter of the router's `--vllm-kv-connector`, built once
+/// when a P/D router is: the HTTP router runs any of them, the gRPC router
+/// Mooncake's (validation refuses MoRI-IO over gRPC).
+pub enum VllmPdAdapter {
+    Mooncake(Arc<vllm::VllmAdapter>),
+    MoriioRead(Arc<vllm_moriio::VllmMoriioAdapter>),
+    MoriioWrite(Arc<vllm_moriio_write::VllmMoriioWriteAdapter>),
+}
+
+impl VllmPdAdapter {
+    /// Mooncake reads each of `prefill_workers`' bootstrap `/query`, and its
+    /// pair policy from the environment, here;
+    /// `can_address_dp_rank` is the router's transport's capability
+    /// ([`vllm::fetch_vllm_prefill_info`]).
+    pub async fn build(
+        config: &RouterConfig,
+        prefill_workers: &[Arc<dyn Worker>],
+        client: &reqwest::Client,
+        can_address_dp_rank: bool,
+    ) -> Result<Self, String> {
+        Ok(match config.vllm_kv_connector {
+            VllmKvConnector::Mooncake => {
+                let info =
+                    vllm::fetch_vllm_prefill_info(prefill_workers, client, can_address_dp_rank)
+                        .await?;
+                let adapter = vllm::VllmAdapter::new(Arc::new(info))
+                    .with_pair_policy(vllm::mooncake_pair_policy_from_env());
+                Self::Mooncake(Arc::new(adapter))
+            }
+            VllmKvConnector::MoriioRead => {
+                Self::MoriioRead(Arc::new(vllm_moriio::VllmMoriioAdapter))
+            }
+            VllmKvConnector::MoriioWrite => Self::MoriioWrite(Arc::new(
+                vllm_moriio_write::VllmMoriioWriteAdapter::new(config.vllm_moriio_peers.clone()),
+            )),
+        })
+    }
+
+    pub fn into_dyn(self) -> Arc<dyn BackendAdapter> {
+        match self {
+            Self::Mooncake(adapter) => adapter,
+            Self::MoriioRead(adapter) => adapter,
+            Self::MoriioWrite(adapter) => adapter,
+        }
     }
 }
 

@@ -1,9 +1,12 @@
-//! gRPC engine: the only subtree that imports `mesh_grpc::*`.
+//! gRPC engine: the only subtree that imports `mesh_grpc::*` (SGLang) and
+//! the vLLM engine protocol (`vllm_engine`).
 
 pub(crate) mod atom;
 pub mod payload_to_proto;
 pub mod proto_stream_wrapper;
 pub mod proto_to_chunk;
+pub mod vllm_engine;
+mod vllm_pd;
 pub mod worker_client_cache;
 
 pub(crate) mod pd_stream_merge;
@@ -17,6 +20,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use http::HeaderMap;
 
+use crate::core::placement::backend::vllm::VllmAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard};
 use crate::routers::grpc::engine::proto_stream_wrapper::{
@@ -208,10 +212,24 @@ impl Dispatcher for GrpcEngine {
     }
 }
 
+/// How the engine sends a P/D pair, decided once, when the router is built
+/// (`GrpcPDRouter::new`), which also admits only workers the mode can pair.
+#[derive(Clone, Default)]
+pub(crate) enum PairMode {
+    /// SGLang pairs by bootstrap dual dispatch; an ATOM pair fails (the
+    /// single-worker router's engine).
+    #[default]
+    SglangBootstrap,
+    /// ATOM pairs through `AtomPairs`, SGLang pairs by bootstrap dual dispatch.
+    AtomPairs(Arc<atom::pair::AtomPairs>),
+    /// vLLM Mooncake pairs (`--backend vllm`), as `vllm_pd` sends them, with
+    /// the pair context of the HTTP path's adapter.
+    VllmMooncake(Arc<VllmAdapter>),
+}
+
 #[derive(Clone, Default)]
 pub struct GrpcEngine {
-    /// Runs ATOM pairs; without it, an ATOM pair fails.
-    atom_pairs: Option<Arc<atom::pair::AtomPairs>>,
+    pairs: PairMode,
     /// How each ATOM request is sent, alone or as a pair's leg.
     atom_calls: atom::AtomCalls,
 }
@@ -221,12 +239,18 @@ impl GrpcEngine {
         Self::default()
     }
 
-    /// Runs ATOM pairs through `pairs`, SGLang and vLLM pairs through the dual dispatch.
-    pub(crate) fn with_atom_pairs(pairs: atom::pair::AtomPairs) -> Self {
+    /// Sends P/D pairs as `pairs` says.
+    pub(crate) fn with_pairs(pairs: PairMode) -> Self {
         Self {
-            atom_pairs: Some(Arc::new(pairs)),
+            pairs,
             ..Self::default()
         }
+    }
+
+    /// Runs ATOM pairs through `pairs`, SGLang pairs through the dual dispatch.
+    #[cfg(test)]
+    pub(crate) fn with_atom_pairs(pairs: atom::pair::AtomPairs) -> Self {
+        Self::with_pairs(PairMode::AtomPairs(Arc::new(pairs)))
     }
 
     /// With `workers`, an ATOM request goes over its instance's Session rather than a
@@ -254,9 +278,9 @@ impl GrpcEngine {
         ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
         let atom_pair = atom::pair::atom_pair(placement);
-        let loads = match (&self.atom_pairs, atom_pair, loads) {
+        let loads = match (&self.pairs, atom_pair, loads) {
             (
-                Some(pairs),
+                PairMode::AtomPairs(pairs),
                 Some([prefill, decode]),
                 PlanLoads::Pair {
                     prefill: p,
@@ -270,14 +294,26 @@ impl GrpcEngine {
             (_, _, loads) => loads,
         };
         let (prefill_load, loads) = loads.take_prefill();
-        let handle = match placement {
-            PlacementPlan::Single { worker, .. } => {
+        let handle = match (placement, &self.pairs) {
+            (PlacementPlan::Single { worker, .. }, _) => {
                 self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
                     .await
             }
-            PlacementPlan::Pair {
-                prefill, decode, ..
-            } => {
+            (
+                PlacementPlan::Pair {
+                    prefill, decode, ..
+                },
+                PairMode::VllmMooncake(adapter),
+            ) => {
+                vllm_pd::dispatch_vllm_mooncake(adapter, prefill, decode, payload, prefill_load)
+                    .await
+            }
+            (
+                PlacementPlan::Pair {
+                    prefill, decode, ..
+                },
+                _,
+            ) => {
                 // ATOM pairs run through `AtomPairs`; here both legs would run one request whole.
                 if prefill.is_atom() || decode.is_atom() {
                     let runtime = |worker: &Arc<dyn Worker>| worker.metadata().runtime_type.clone();
