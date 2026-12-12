@@ -19,7 +19,7 @@ import uuid
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import msgpack
 import msgspec
@@ -85,6 +85,17 @@ if _MORIIO_AVAILABLE:
     )
 
 logger = logging.getLogger("atom")
+
+
+class _WriteAsk(NamedTuple):
+    """One WRITE_REQ of a consumer's receive: the push of one producer stage."""
+
+    req_id: ReqId
+    stage: int
+    host: str
+    port: int
+    payload: bytes
+
 
 # Bytes the verify digests widen to int64 at a time. The digests' memory is
 # bounded by this, not by the request: a whole-request widening (8 bytes a
@@ -423,8 +434,17 @@ class MoRIIOConnector(KVConnectorBase):
         # Consumer: this step's write requests and an event after every forward
         # already queued. One of those may still be writing a block the
         # scheduler has just freed and handed to one of these requests, so the
-        # producer is asked to push only once the event has completed.
+        # producer is asked to push only once the event has completed. The asks
+        # are prepared at their step and sent by the ask thread the moment the
+        # event completes (`_ask_after`); checked at engine steps instead they
+        # went out one step (~20 ms) late. ATOM_MORIIO_VERIFY keeps them on the
+        # worker thread (`_gated_writes`): it digests each destination before
+        # its push, which must wait for the event too.
         self._gated_writes: deque[tuple[Any, list[tuple[ReqId, ReqMeta]]]] = deque()
+        self._ask_queue: queue.SimpleQueue[tuple[Any, list[_WriteAsk]] | None] = (
+            queue.SimpleQueue()
+        )
+        self._ask_thread: threading.Thread | None = None
 
         # Serial WRITE mode, consumer side: requests waiting on the producer's
         # report with the push deadline each one sent, and the reports the
@@ -1113,8 +1133,19 @@ class MoRIIOConnector(KVConnectorBase):
                     gated = time.monotonic()
                     for req_id in metadata.reqs_to_recv:
                         self._write_timeline[req_id] = [gated, 0.0, 0.0]
-                self._gated_writes.append((event, list(metadata.reqs_to_recv.items())))
-                self._request_gated_writes()
+                if self._verify_kv:
+                    self._gated_writes.append(
+                        (event, list(metadata.reqs_to_recv.items()))
+                    )
+                    self._request_gated_writes()
+                else:
+                    asks = [
+                        ask
+                        for req_id, meta in metadata.reqs_to_recv.items()
+                        for ask in self._prepare_write(req_id, meta)
+                    ]
+                    if asks:
+                        self._ask_after(event, asks)
             return
 
         for req_id, meta in metadata.reqs_to_recv.items():
@@ -1697,15 +1728,109 @@ class MoRIIOConnector(KVConnectorBase):
         return event.query()
 
     def _request_write(self, req_id: ReqId, meta: ReqMeta) -> None:
-        """Ask the producer to push this request's KV into our blocks.
+        """Ask the producer to push this request's KV into our blocks, now.
 
         The consumer half of serial WRITE mode. The producer has already run
         the prefill and holds the source blocks until it reports back, so all
         that is left is to tell it where to write.
         """
+        asks = self._prepare_write(req_id, meta)
+        unsent = self._send_write_asks(asks)
+        if asks and len(unsent) == len(asks):
+            self._unask(req_id, meta)
+            return
+        # The stages asked will push into our blocks, so wait for them; a
+        # stage not asked counts as a failed report.
+        for ask in unsent:
+            self._record_write_report(ask.req_id, False, stage=ask.stage)
+
+    def _unask(self, req_id: ReqId, meta: ReqMeta) -> None:
+        """Fail a receive none of whose producer stages could be asked: no
+        push can land, so nothing is held. On the worker thread."""
+        self._awaiting_write.pop(req_id, None)
+        with self._write_reports_lock:
+            self._write_reports_expected.pop(req_id, None)
+            self._write_report_counts.pop(req_id, None)
+        if self.use_fabric:
+            self._verify_page_dst.pop(req_id, None)
+            self._verify_page_kept.pop(req_id, None)
+        self._verify_rows.pop(req_id, None)
+        self._verify_before.pop(req_id, None)
+        self._verify_kept.pop(req_id, None)
+        self._verify_state_before.pop(req_id, None)
+        self._fail_before_transfer(req_id, meta)
+
+    def _ask_after(self, event: Any, asks: list[_WriteAsk]) -> None:
+        """Send ``asks`` from the ask thread once ``event`` has completed."""
+        if self._ask_thread is None:
+            self._ask_thread = threading.Thread(
+                target=self._ask_loop, name="moriio-write-ask", daemon=True
+            )
+            self._ask_thread.start()
+        self._ask_queue.put((event, asks))
+
+    def _ask_loop(self) -> None:
+        """The ask thread: each step's asks, in step order, once the forwards
+        queued before them have finished. The wait releases the GIL."""
+        while True:
+            item = self._ask_queue.get()
+            if item is None:
+                return
+            event, asks = item
+            try:
+                event.synchronize()
+            except Exception:
+                # Pushing now could land in a block a forward still uses.
+                logger.exception(
+                    "moriio: waiting for the forwards before %d push asks failed; "
+                    "failing their receives",
+                    len(asks),
+                )
+                for ask in asks:
+                    self._record_write_report(ask.req_id, False, stage=ask.stage)
+                continue
+            # Off the worker thread a receive cannot be failed at once, so a
+            # stage not asked reports a failed push: the receive fails through
+            # its report, after the hold.
+            for ask in self._send_write_asks(asks):
+                self._record_write_report(ask.req_id, False, stage=ask.stage)
+
+    def _send_write_asks(self, asks: list[_WriteAsk]) -> list[_WriteAsk]:
+        """Send the asks and return the ones that could not be sent.
+
+        Any thread: the wrapper serializes the sends. The receives are already
+        awaited (`_prepare_write`).
+        """
+        unsent = []
+        for ask in asks:
+            try:
+                self.moriio_wrapper.send_message(
+                    [MoRIIOConstants.WRITE_REQ, ask.payload], ask.host, ask.port
+                )
+            except Exception:
+                logger.exception(
+                    "req %s: could not ask producer stage %d at %s:%d to push KV",
+                    ask.req_id,
+                    ask.stage,
+                    ask.host,
+                    ask.port,
+                )
+                unsent.append(ask)
+        if self._transfer_stats:
+            sent = time.monotonic()
+            for req_id in dict.fromkeys(ask.req_id for ask in asks):
+                timeline = self._write_timeline.get(req_id)
+                if timeline is not None:
+                    timeline[1] = sent
+        return unsent
+
+    def _prepare_write(self, req_id: ReqId, meta: ReqMeta) -> list[_WriteAsk]:
+        """The asks for this receive's push, one per producer stage, with the
+        receive awaiting their reports; none when it fails here (the producer
+        is told, `_fail_before_transfer`). On the worker thread."""
         if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
-            return
+            return []
         kept = self._kept_prefix_blocks(meta)
         kept_ids = [int(b) for b in meta.local_block_ids[:kept]]
         try:
@@ -1720,7 +1845,7 @@ class MoRIIOConnector(KVConnectorBase):
         except ValueError as error:
             logger.error("%s", error)
             self._fail_before_transfer(req_id, meta)
-            return
+            return []
         src_slot = int(getattr(meta, "remote_slot_index", -1))
         dst_slot = int(getattr(meta, "local_slot_index", -1))
         remote_tp_size = int(meta.tp_size or 0) or self.tp_size
@@ -1739,7 +1864,7 @@ class MoRIIOConnector(KVConnectorBase):
                     dst_slot,
                 )
                 self._fail_before_transfer(req_id, meta)
-                return
+                return []
         elif self._state_tensors and (src_slot < 0 or dst_slot < 0):
             # The KV alone would land, and decode would resume the recurrent
             # state from whatever its slot last held.
@@ -1751,7 +1876,7 @@ class MoRIIOConnector(KVConnectorBase):
                 dst_slot,
             )
             self._fail_before_transfer(req_id, meta)
-            return
+            return []
 
         if self._verify_kv and self.use_fabric:
             self._verify_page_dst[req_id] = dst
@@ -1788,7 +1913,7 @@ class MoRIIOConnector(KVConnectorBase):
         except ValueError as error:
             logger.error("req %s: %s", req_id, error)
             self._fail_before_transfer(req_id, meta)
-            return
+            return []
         # The producer starts no push after this. Wall clock, so P and D clocks
         # must agree to well within ATOM_PD_FAILED_WRITE_HOLD_S.
         deadline = time.time() + self._write_timeout_s
@@ -1806,50 +1931,24 @@ class MoRIIOConnector(KVConnectorBase):
             "src_slot_index": src_slot,
             "dst_slot_index": dst_slot,
         }
+        payload = msgpack.dumps(request)
+        asks = [
+            _WriteAsk(
+                req_id,
+                stage,
+                *self._producer_stage_address(
+                    meta, stage, stages, remote_tp_rank, remote_tp_size
+                ),
+                payload,
+            )
+            for stage in range(stages)
+        ]
         if stages > 1:
             with self._write_reports_lock:
                 self._write_reports_expected[req_id] = stages
-        unasked = []
-        for stage in range(stages):
-            host, port = self._producer_stage_address(
-                meta, stage, stages, remote_tp_rank, remote_tp_size
-            )
-            try:
-                self.moriio_wrapper.send_message(
-                    [MoRIIOConstants.WRITE_REQ, msgpack.dumps(request)], host, port
-                )
-            except Exception:
-                logger.exception(
-                    "req %s: could not ask producer stage %d at %s:%d to push KV",
-                    req_id,
-                    stage,
-                    host,
-                    port,
-                )
-                unasked.append(stage)
-        sent = stages - len(unasked)
-        if sent:
-            # The stages asked will push into our blocks, so wait for them; a
-            # stage not asked counts as a failed report.
-            for stage in unasked:
-                self._record_write_report(req_id, False, stage=stage)
-        else:
-            # Same reasoning as the read path: this runs on the busy_loop.
-            with self._write_reports_lock:
-                self._write_reports_expected.pop(req_id, None)
-                self._write_report_counts.pop(req_id, None)
-            if self.use_fabric:
-                self._verify_page_dst.pop(req_id, None)
-                self._verify_page_kept.pop(req_id, None)
-            self._verify_rows.pop(req_id, None)
-            self._verify_before.pop(req_id, None)
-            self._verify_kept.pop(req_id, None)
-            self._verify_state_before.pop(req_id, None)
-            self._fail_before_transfer(req_id, meta)
-            return
+        # Awaited before any ask goes out, so every report finds it.
         self._awaiting_write[req_id] = (deadline, meta)
-        if self._transfer_stats and req_id in self._write_timeline:
-            self._write_timeline[req_id][1] = time.monotonic()
+        return asks
 
     def merge_contiguous_blocks(
         self,
