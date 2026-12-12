@@ -3,8 +3,8 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig,
-        RoutingMode, TokenizerCacheConfig,
+        EncodeConfig, HealthCheckConfig, LeastLoadOrder, MetricsConfig, PolicyConfig, RetryConfig,
+        RouterConfig, RoutingMode, TokenizerCacheConfig,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -281,6 +281,13 @@ pub struct CliArgs {
     /// --dp-sticky-rebalance-factor before the session moves
     #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
     pub dp_sticky_rebalance_slack: u64,
+
+    /// What least_load compares first: `tokens` (the prompt tokens charged to a
+    /// worker's decode plus the request-equivalent per in-flight request, the
+    /// engine's least_tokens) or `requests` (in-flight requests, then those tokens,
+    /// the engine's least_requests: the DP ranks of one decode engine step together)
+    #[arg(long, default_value_t = LeastLoadOrder::Tokens, help_heading = "Routing Policy")]
+    pub least_load_order: LeastLoadOrder,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -645,6 +652,7 @@ impl CliArgs {
             },
             "least_load" => PolicyConfig::LeastLoad {
                 request_token_equivalent: self.agentic_request_token_equivalent,
+                order: self.least_load_order,
             },
             _ => PolicyConfig::RoundRobin,
         }
@@ -1209,6 +1217,39 @@ mod tests {
         let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
         assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
     }
+
+    #[test]
+    fn cli_gives_least_load_its_order() {
+        let flags = "atomesh --pd-disaggregation --decode-policy least_load";
+        let args = Cli::try_parse_from(flags.split_whitespace())
+            .expect("least_load is a decode policy")
+            .router_args;
+        let parsed = args.parse_policy(args.decode_policy.as_deref().unwrap());
+        assert!(matches!(
+            parsed,
+            PolicyConfig::LeastLoad {
+                order: LeastLoadOrder::Tokens,
+                ..
+            }
+        ));
+
+        let flags = format!("{flags} --least-load-order requests");
+        let args = Cli::try_parse_from(flags.split_whitespace())
+            .expect("requests is an order")
+            .router_args;
+        let parsed = args.parse_policy(args.decode_policy.as_deref().unwrap());
+        assert!(matches!(
+            parsed,
+            PolicyConfig::LeastLoad {
+                order: LeastLoadOrder::Requests,
+                ..
+            }
+        ));
+
+        let flags =
+            "atomesh --pd-disaggregation --decode-policy least_load --least-load-order rows";
+        assert!(Cli::try_parse_from(flags.split_whitespace()).is_err());
+    }
 }
 
 impl Default for CliArgs {
@@ -1232,6 +1273,7 @@ impl Default for CliArgs {
             agentic_request_token_equivalent: crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
+            least_load_order: LeastLoadOrder::Tokens,
             dp_aware: false,
             kv_events: false,
             mooncake_admin_port: 9003,
