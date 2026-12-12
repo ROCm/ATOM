@@ -1,5 +1,5 @@
 #!/bin/bash
-RANK0=4 MASTER=10.190.224.242
+RANK0=4 MASTER=<NODE0_IP>
 # 455-CI 2026-11-18 Kimi-K3 server: gyu's /home/gyu/k3opt/mainmain/k3_mainmain_server.sh (2026-11-18 08:21) verbatim
 # (DCP 8, no DSpark, FlyDSL PS1 MLA, RCCL-only all-reduce, max 32 seqs, no prefix caching), minus its ATOM/aiter SHA
 # checks: 455-CI runs the image's main. Needs RANK0 and MASTER.
