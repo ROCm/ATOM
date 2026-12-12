@@ -1335,6 +1335,107 @@ mod tests {
         assert_eq!(cached, [Some(0), Some(0), None, Some(10), Some(8)]);
     }
 
+    /// A store declared to the router, a vLLM engine's, answers for the workers it names as
+    /// a reported one does: by the blocks of the prompt it holds under the engine's keys,
+    /// past what each worker's device cache holds. A worker it does not name keeps what
+    /// its device holds.
+    #[tokio::test]
+    async fn a_declared_store_answers_for_the_workers_it_names() {
+        use std::{
+            collections::HashMap,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::{
+            extract::{Query, State},
+            routing::get,
+            Json, Router,
+        };
+        use serde_json::{json, Map, Value};
+
+        use crate::kv_storage::{KeyRule, StorageBackend, StorageSourceConfig, VllmBlockRule};
+
+        // A master's admin service that holds the first 5 keys it is asked for in a request,
+        // and counts its requests.
+        let answer = |State(asked): State<Arc<AtomicUsize>>,
+                      Query(query): Query<HashMap<String, String>>| async move {
+            asked.fetch_add(1, Ordering::Relaxed);
+            let state = |(i, key): (usize, &str)| {
+                let replicas = match i < 5 {
+                    true => json!({"ok": true, "values": [{}]}),
+                    false => json!({"ok": false, "error": "OBJECT_NOT_FOUND"}),
+                };
+                (key.to_string(), replicas)
+            };
+            let data: Map<String, Value> =
+                query["keys"].split(',').enumerate().map(state).collect();
+            Json(json!({"success": true, "data": data}))
+        };
+        let asked = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = format!("http://{}", listener.local_addr().unwrap());
+        let service = Router::new()
+            .route("/batch_query_keys", get(answer))
+            .with_state(asked.clone());
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        let urls = [
+            "http://d:8000",
+            "http://n:8000",
+            "http://r:8000",
+            "http://h:8000",
+            "http://e:8000",
+        ];
+        // A monitor that reads a store of blocks of 2 tokens, declared for `readers`.
+        let reading = |readers: &[&str]| {
+            let stores = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
+            stores.declare(&StorageSourceConfig {
+                id: "p-store".into(),
+                model: "model".into(),
+                backend: StorageBackend::MooncakeAdmin(vec![admin.clone()]),
+                key_rule: KeyRule::VllmBlock(VllmBlockRule {
+                    key_prefix: "model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
+                    hash: Default::default(),
+                    seed: "0".into(),
+                    hash_block_tokens: 2,
+                    block_tokens: 2,
+                    lookahead_tokens: 0,
+                }),
+                readers: readers.iter().map(|reader| reader.to_string()).collect(),
+            });
+            for url in urls {
+                stores.join(url, "model");
+            }
+            let monitor = KvEventMonitor::start().unwrap();
+            monitor.read_stores(Arc::new(stores), 1.0);
+            monitor
+        };
+        let decode = BasicWorkerBuilder::new(urls[0]).worker_type(WorkerType::Decode);
+        let encode = BasicWorkerBuilder::new(urls[4]).worker_type(WorkerType::Encode);
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(decode.build()),
+            Arc::new(BasicWorkerBuilder::new(urls[1]).build()),
+            Arc::new(BasicWorkerBuilder::new(urls[2]).build()),
+            Arc::new(BasicWorkerBuilder::new(urls[3]).build()),
+            Arc::new(encode.build()),
+        ];
+        // The store names all five and holds the first 5 of the prompt's 6 blocks of 2
+        // tokens. The worker with nothing on its device loads 10 tokens, the one that holds
+        // 8 the 2 past them; the decode and encode workers and the one the index does not
+        // know are not asked for. The store is asked once.
+        let prompt: Vec<u32> = (0..13).collect();
+        let device = [Some(0), None, Some(0), Some(8), Some(0)];
+        let monitor = reading(&urls);
+        let cached = monitor.cached_tokens(&prompt, &workers, &device).await;
+        assert_eq!(cached, [Some(0), None, Some(10), Some(10), Some(0)]);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+
+        // A store that names the first of the two alone answers for it alone: the other,
+        // which the index knows, keeps what its device holds.
+        let monitor = reading(&[urls[2]]);
+        let cached = monitor.cached_tokens(&prompt, &workers, &device).await;
+        assert_eq!(cached, [Some(0), None, Some(10), Some(8), Some(0)]);
+    }
+
     #[test]
     fn a_message_is_a_batch_of_the_rank_or_dropped() {
         let payload = Bytes::from(encode(&format!("[1.0, {CLEAR}, 1]")));
