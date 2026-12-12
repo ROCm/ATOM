@@ -658,6 +658,17 @@ before it computes it. A rank with `fetch` off copies nothing in, but its pool
 still publishes its blocks, and the other ranks of its group copy from it. A
 rank with a `share_ratio` below 1 keeps some blocks private, and its events do
 not say which.
+An ATOMesh router counts for a rank with `fetch` on what its group holds, and
+at `--kv-share-weight` above 0 scores it by that. It counts the blocks of a
+rank with `fetch` off for the other ranks of its group, and none of the blocks
+of a rank with a `share_ratio` below 1.
+The report carries no identity of the UMBP server itself, so a router takes one
+server a node and `address`: engines on one node that reach different servers
+at the same `address` (separate containers on the host network, each with its
+own server at the same socket path) must set different `group`s, or the router
+reads them as one share group. With `fabric` it takes the ranks that report one
+`group` as one share group, on whichever trays: fabrics that do not peer must
+use different `group`s.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
