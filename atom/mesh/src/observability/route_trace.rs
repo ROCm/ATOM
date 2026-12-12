@@ -7,7 +7,8 @@
 //! instead of the placement API. Work spawned off the request task, such as the
 //! detached Mooncake prefill, takes the trace and the request span along with
 //! [`carry`]. The HTTP routers run each request's attempts in [`estimated`],
-//! whatever the sample rate.
+//! whatever the sample rate; the gRPC routers each attempt's plan and dispatch,
+//! which read the estimate there ([`estimate`]) for the engine's answer to come.
 
 use std::{
     cell::{Cell, RefCell},
@@ -140,6 +141,25 @@ pub(crate) async fn estimated<F: Future>(attempts: F) -> (F::Output, Option<f64>
             (output, estimate.map(|estimate| estimate.hit_ratio))
         })
         .await
+}
+
+/// The hit ratio the latest selection expects where the prompt is computed, read while
+/// the attempt runs in [`estimated`]: None outside it, without an estimate, or once the
+/// request was sent to another worker ([`record_dispatch`]).
+pub(crate) fn estimate() -> Option<f64> {
+    let peek =
+        |estimate: &RefCell<Option<Estimate>>| estimate.borrow().as_ref().map(|e| e.hit_ratio);
+    ESTIMATE.try_with(peek).ok().flatten()
+}
+
+/// Records the cached tokens the engine reports for a prompt of `prompt` tokens that
+/// `pool` computed, and compares them with the hit ratio the routing expected there.
+pub(crate) fn reconcile(pool: &'static str, estimate: Option<f64>, prompt: u64, cached: u64) {
+    MeshMetrics::record_route_cache_tokens(pool, prompt, cached);
+    if let Some(ratio) = estimate {
+        let estimated = (ratio * prompt as f64).round() as u64;
+        MeshMetrics::record_route_cache_estimate(pool, prompt, estimated, cached);
+    }
 }
 
 fn computes_prompt(pool: &'static str) -> bool {
@@ -364,6 +384,45 @@ mod tests {
         // Outside `estimated` there is nothing to keep.
         record_estimate("regular", Some(&regular), Some(0.5));
         record_dispatch("regular", &regular);
+    }
+
+    #[tokio::test]
+    async fn the_estimate_is_read_while_the_attempt_runs_and_reconciled_with_the_engine_s_count() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        // Outside an attempt, and before a selection, there is none to read.
+        assert_eq!(estimate(), None);
+        let (read, taken) = estimated(async {
+            let before = estimate();
+            record_estimate("prefill", Some(&prefill_rank(0)), Some(0.5));
+            record_dispatch("prefill", &prefill_rank(0));
+            // Read, not taken: the attempt still ends with it.
+            let kept = estimate();
+            reconcile("prefill", kept, 100, 40);
+            (before, kept)
+        })
+        .await;
+        assert_eq!((read, taken), ((None, Some(0.5)), Some(0.5)));
+        let ((), remapped) = estimated(async {
+            record_estimate("prefill", Some(&prefill_rank(0)), Some(0.5));
+            record_dispatch("prefill", &prefill_rank(1));
+            // The request went to another rank: its count is recorded without an estimate.
+            reconcile("prefill", estimate(), 10, 0);
+        })
+        .await;
+        assert_eq!(remapped, None);
+
+        let rendered = handle.render();
+        for line in [
+            r#"mesh_route_cache_tokens_total{pool="prefill",kind="prompt"} 110"#,
+            r#"mesh_route_cache_tokens_total{pool="prefill",kind="cached"} 40"#,
+            r#"mesh_route_cache_estimate_tokens_total{pool="prefill",kind="prompt"} 100"#,
+            r#"mesh_route_cache_estimate_tokens_total{pool="prefill",kind="estimated"} 50"#,
+            r#"mesh_route_cache_estimate_tokens_total{pool="prefill",kind="actual"} 40"#,
+        ] {
+            assert!(rendered.contains(line), "missing {line} in\n{rendered}");
+        }
     }
 
     #[tokio::test]

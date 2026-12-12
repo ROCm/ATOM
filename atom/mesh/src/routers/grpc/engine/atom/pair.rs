@@ -31,6 +31,8 @@ use crate::core::placement::backend::BackendAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
 use crate::observability::events::{Event, RequestPDSentEvent};
+use crate::observability::metrics::metrics_labels;
+use crate::observability::route_trace;
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
 use crate::routers::grpc::engine::DispatchContext;
 use crate::routers::prepare::generation_payload::GenerationPayload;
@@ -360,10 +362,15 @@ struct PrefillEnd {
 impl PrefillEnd {
     fn follow(mut rest: super::Responses, load: WorkerLoadGuard) -> Self {
         let (tx, rx) = oneshot::channel();
+        // Read here, in the request's attempt: the task below is outside it.
+        let estimate = route_trace::estimate();
         let following = tokio::spawn(async move {
             let _load = load;
-            if let Err(error) = prefill_complete(&mut rest).await {
-                let _ = tx.send(error);
+            match prefill_complete(&mut rest).await {
+                Ok(complete) => reconcile_prefill(estimate, &complete),
+                Err(error) => {
+                    let _ = tx.send(error);
+                }
             }
         });
         Self {
@@ -420,6 +427,9 @@ async fn start_prefill(
     client: &AtomClient,
     request: GenerateRequest,
 ) -> Result<PrefillAnswer, EngineError> {
+    // P's request goes out, to the rank the mapping gave it: counted, and logged for a
+    // sampled request, as the HTTP P/D router does before it sends.
+    route_trace::record_dispatch(metrics_labels::WORKER_PREFILL, prefill);
     let mut stream = calls
         .start(prefill, client, request)
         .await
@@ -430,7 +440,10 @@ async fn start_prefill(
     loop {
         match stream.next().await {
             Some(Ok(GenerateResponse { response })) => match response {
-                Some(Response::Complete(complete)) => return Ok(PrefillAnswer::Done(complete)),
+                Some(Response::Complete(complete)) => {
+                    reconcile_prefill(route_trace::estimate(), &complete);
+                    return Ok(PrefillAnswer::Done(complete));
+                }
                 Some(Response::Error(error)) => return Err(http_error(error)),
                 Some(Response::Chunk(chunk)) if chunk.kv_transfer_params_json.is_some() => {
                     return Ok(PrefillAnswer::Early(chunk.kv_transfer_params_json, stream));
@@ -452,8 +465,22 @@ async fn run_prefill(
 ) -> Result<GenerateComplete, EngineError> {
     match start_prefill(calls, prefill, client, request).await? {
         PrefillAnswer::Done(complete) => Ok(complete),
-        PrefillAnswer::Early(_, mut rest) => prefill_complete(&mut rest).await,
+        PrefillAnswer::Early(_, mut rest) => {
+            let complete = prefill_complete(&mut rest).await?;
+            reconcile_prefill(route_trace::estimate(), &complete);
+            Ok(complete)
+        }
     }
+}
+
+/// What P reused of the prompt, as its Complete reports it, against the hit ratio its
+/// selection expected. `estimate` is read while the request's attempt runs
+/// (`route_trace::estimate`): the task that follows an early-handoff prefill to its
+/// end is outside it.
+fn reconcile_prefill(estimate: Option<f64>, complete: &GenerateComplete) {
+    let (prompt, cached) = (complete.prompt_tokens, complete.cached_tokens);
+    let pool = metrics_labels::WORKER_PREFILL;
+    route_trace::reconcile(pool, estimate, prompt.into(), cached.into());
 }
 
 /// The rest of P's call: its Complete, or how it failed.
@@ -478,6 +505,8 @@ async fn open_decode(
     request: GenerateRequest,
 ) -> Result<AtomStream, EngineError> {
     let streamed = request.stream;
+    // D's request goes out: a decode never sent, its prefill having failed, is not counted.
+    route_trace::record_dispatch(metrics_labels::WORKER_DECODE, decode);
     let opened = match calls.start(decode, client, request).await {
         Ok(responses) => AtomStream::start(responses, streamed).await,
         Err(e) => Err(e),
