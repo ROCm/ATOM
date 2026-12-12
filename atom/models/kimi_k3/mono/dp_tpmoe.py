@@ -329,10 +329,20 @@ def reslice_block(block) -> TpMoePlanes | None:
             logger.info("Kimi-K3 DP TP-sliced MoE off: %s", why)
             reslice_block._logged = True
         return None
+    if getattr(experts, "_mega_w1", None) is not None:
+        # the raw planes are gone (an earlier post-processing built MegaMoE's)
+        logger.warning("Kimi-K3 DP TP-sliced MoE off: MegaMoE released the raw planes")
+        return None
     ep = get_ep_group()
-    layout = TpMoeLayout(int(ep.world_size), int(ep.rank_in_group))
-    group_pg = _group_process_groups(list(ep.ranks), layout)
-    return reslice_experts(experts, layout, group_pg)
+    try:
+        layout = TpMoeLayout(int(ep.world_size), int(ep.rank_in_group))
+        group_pg = _group_process_groups(list(ep.ranks), layout)
+        # Its checks run before the all-to-all, on shapes every rank shares:
+        # a refusal leaves every rank on MegaMoE together.
+        return reslice_experts(experts, layout, group_pg)
+    except TpMoeUnsupported as error:
+        logger.warning("Kimi-K3 DP TP-sliced MoE off for %s: %s", block.prefix, error)
+        return None
 
 
 @dataclass
