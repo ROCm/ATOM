@@ -601,3 +601,151 @@ def test_mxfp4_source_with_hidden_padding_or_bias_is_refused(hidden_pad, bias):
     )
     with pytest.raises(NotImplementedError, match="hidden padding or expert bias"):
         FusedMoE._online_quant(layer)
+
+
+def test_batched_w2_global_scale_keeps_finite_peak_next_to_nan(monkeypatch):
+    if not torch.cuda.is_available() or dtypes.fp8 != torch.float8_e4m3fnuz:
+        pytest.skip("requires a GPU with E4M3FNUZ weights")
+    experts, hidden, inter = 9, 64, 64
+    device = torch.device("cuda")
+    # Each byte encodes +1 in both nibbles. The right half of a row
+    # can still determine its full-row scale when the left block is NaN.
+    packed = torch.full(
+        (experts, hidden, inter // 2), 0x22, dtype=torch.uint8, device=device
+    ).view(dtypes.fp4x2)
+    scales = torch.full(
+        (experts, hidden, inter // 32), 127, dtype=torch.uint8, device=device
+    )
+    scales[:, ::2, 0] = 255
+    scales[:, ::2, 1] = 132
+    monkeypatch.setattr(torch, "get_default_dtype", lambda: torch.bfloat16)
+    gate = packed.view(torch.uint8).repeat(1, 2, 1).view(dtypes.fp4x2)
+    gate_scales = torch.full_like(scales.repeat(1, 2, 1), 127)
+    layer = SimpleNamespace(
+        local_num_experts=experts,
+        intermediate_size_per_partition=inter,
+        w13_weight=torch.empty(
+            experts, 2 * inter, hidden, device=device, dtype=dtypes.fp8
+        ),
+        w13_weight_scale=torch.empty(experts, 2 * inter, device=device),
+        w2_weight=torch.empty(experts, hidden, inter, device=device, dtype=dtypes.fp8),
+        w2_weight_scale=torch.empty(experts, hidden, device=device),
+    )
+    group = object()
+    calls = []
+
+    def reduce_peer(tensor, op, group):
+        calls.append((tensor.numel(), op, group))
+        # Peer ranks also rely on this shard to contribute its finite peak.
+        assert (tensor.view(-1, hidden)[:, ::2] == 32).all()
+        assert (tensor.view(-1, hidden)[:, 1::2] == 1).all()
+        # The other shard contains only +4.
+        tensor.copy_(torch.fmax(tensor, torch.full_like(tensor, 4)))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce_peer)
+    FusedMoE._online_quant_row_local_batched(
+        layer,
+        gate,
+        packed,
+        gate_scales,
+        scales,
+        QuantType.per_1x32,
+        dtypes.fp4x2,
+        QuantType.per_Token,
+        dtypes.fp8,
+        w2_scale_group=group,
+    )
+    assert calls == [
+        (bs * hidden, torch.distributed.ReduceOp.MAX, group) for bs in (8, 1)
+    ]
+    local = dequant_moe_weight_online(packed, scales, QuantType.per_1x32, dtypes.fp4x2)
+    full = torch.cat((local, torch.full_like(local, 4)), dim=1)
+    q, s = quant_weight_online(full, QuantType.per_Token, dtypes.fp8)
+    assert torch.equal(
+        layer.w2_weight.view(torch.uint8),
+        q[:, :inter].reshape_as(layer.w2_weight).view(torch.uint8),
+    )
+    assert torch.equal(layer.w2_weight_scale, s.reshape_as(layer.w2_weight_scale))
+
+
+@pytest.mark.parametrize("local_cus,peer_cus", [(80, 80), (80, 304), (304, 80)])
+def test_w2_scale_collective_agrees_with_peer(monkeypatch, local_cus, peer_cus):
+    class Group:
+        cpu_group = object()
+        device = torch.device("cuda:0")
+
+    group = Group()
+    props = SimpleNamespace(gcnArchName="gfx942", multi_processor_count=local_cus)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    votes = []
+
+    def agree(supported, group):
+        assert group is Group.cpu_group
+        votes.append(supported)
+        return supported and peer_cus == 80
+
+    monkeypatch.setattr(moe_mod, "group_agree", agree)
+    for _ in range(2):
+        assert moe_mod._all_tp_ranks_mi308x(group) == (local_cus == peer_cus == 80)
+    assert votes == [int(local_cus == 80)]
+
+
+def test_bounded_mxfp4_decode_matches_eager_across_experts(monkeypatch):
+    generator = torch.Generator().manual_seed(4415)
+    packed = torch.randint(256, (2, 7, 64), dtype=torch.uint8, generator=generator)
+    scales = torch.randint(256, (2, 7, 4), dtype=torch.uint8, generator=generator)
+    scales[1, 2, 0] = 255
+    source = packed.view(dtypes.fp4x2)
+    reference = dequant_moe_weight_online(
+        source, scales, QuantType.per_1x32, dtypes.fp4x2
+    )
+    calls = []
+
+    def decode(weight, *args):
+        calls.append(weight.numel())
+        return dequant_weight_online(weight, *args)
+
+    monkeypatch.setattr(moe_mod, "_MXFP4_DECODE_CHUNK_BYTES", 3 * 64)
+    monkeypatch.setattr(moe_mod, "dequant_weight_online", decode)
+    actual = moe_mod._dequant_mxfp4_bounded(source, scales)
+    assert calls == [192, 192, 192, 192, 128]
+    assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+
+
+def test_row_max_batch_decodes_mxfp8_as_eight_bit_values(monkeypatch):
+    # MXFP8 shares the 1x32 scale layout with MXFP4. Its bytes each hold one value.
+    inter, hidden = 32, 64
+    dtype = torch.float8_e4m3fnuz
+    gate = torch.full((1, 2 * inter, hidden), 2.0).to(dtype)
+    down = torch.full((1, hidden, inter), 3.0).to(dtype)
+    gate_scale = torch.full((1, 2 * inter, hidden // 32), 128, dtype=torch.uint8)
+    down_scale = torch.full((1, hidden, inter // 32), 129, dtype=torch.uint8)
+    layer = SimpleNamespace(
+        local_num_experts=1,
+        intermediate_size_per_partition=inter,
+        w13_weight=torch.empty(gate.shape),
+        w2_weight=torch.empty(down.shape),
+        w13_weight_scale=torch.empty(gate.shape[:2]),
+        w2_weight_scale=torch.empty(down.shape[:2]),
+    )
+    monkeypatch.setattr(moe_mod, "_MXFP4_DECODE_CHUNK_BYTES", 16)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        moe_mod,
+        "quant_weight_online",
+        lambda x, **kwargs: (x, x.new_ones((x.shape[0], 1))),
+    )
+    FusedMoE._online_quant_row_local_batched(
+        layer,
+        gate,
+        down,
+        gate_scale,
+        down_scale,
+        QuantType.per_1x32,
+        dtype,
+        QuantType.per_Token,
+        dtype,
+        w2_scale_group=object(),
+    )
+    assert (layer.w13_weight == 4).all()
+    assert (layer.w2_weight == 12).all()
