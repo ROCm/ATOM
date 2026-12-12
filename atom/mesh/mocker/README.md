@@ -489,9 +489,622 @@ engines:
 | `--backend` | `sglang` | The engine the workers stand for in a P/D pair: `sglang`, `vllm` or `atom` |
 | `--pd-role` | none | The workers' part in a pair, `prefill` or `decode`, which an ATOM server states at `/kv_transfer_info` |
 
+### Metrics
+
+A worker in cache mode serves `GET /metrics`: what its units did, under the names and
+labels an ATOM engine exports (`docs/metrics_guide.md`), so that a run on virtual workers
+is read by the tools that read a run on engines.
+
+| Series | Labels | |
+|--------|--------|---|
+| `atom:prefix_cache_requests_total` | | Requests the worker's units started to serve |
+| `atom:prefix_cache_full_tokens_total` | | Their prompt tokens |
+| `atom:prefix_cache_cached_tokens_total` | | Of those, the tokens a unit held in its own device tier |
+| `atom:prefix_cache_offload_tokens_total` | | Of those, the tokens a unit loaded: from another unit of its group or from the lower tier |
+| `atom:request_queue_time_seconds` | `dp_rank`, `engine_role` | Histogram: a request's time in the engine's queue as the engine measures it, from its sight of the prompt, when the request is read, to the first step scheduled for it: the wait for a slot, the restore, and the wait for its share of a step. Of a decode unit: the wait for the prefill unit, the hand-off and a slot |
+| `atom:prefill_request_gpu_forward_seconds` | `dp_rank`, `pp_rank`, `tp_rank`, `engine_role` | Histogram: from that step's start to the end of the request's prefill, of a request a step prefilled |
+| `atom:scheduler_requests` | `dp_rank`, `engine_role`, `state` | Requests of a unit that wait for a slot (`waiting`) and that have one (`running`) |
+| `atom:dp_queued_prefill_tokens` | `rank` | Prompt tokens the running requests of a unit have yet to prefill |
+
+The counters are the worker's, without labels, as an engine's are; the others are per DP
+rank. `engine_role` is `default`, `pp_rank` and `tp_rank` are 0, and the histograms have
+ATOM's latency buckets. Without a calibration table a request takes no time: its queue
+time is 0 and it has no prefill time. Not exported, as the workers do not model them:
+`atom:gpu_forward_seconds`, the `waiting_kv` state, `atom:scheduler_kv_cache_blocks`.
+
+## Trace replay
+
+The commands above answer one fixture over and over. To see what a routing policy does
+with a workload, play a trace of it against the router in front of virtual workers in
+cache mode: the router is the real binary with the flags of a deployment, the workers'
+caches hold what the router's own placement put there, and every request is timed by the
+service-time model. These commands do this:
+
+| Command | |
+|---------|---|
+| `trace-gen` | Writes a synthetic multi-turn trace from a preset, parameters and a seed |
+| `trace-import` | Writes a recording as a trace: `agentx` for the traces AgentX replays |
+| `trace-stat` | Prints what a trace holds: sessions, turns, prompt lengths, and the reuse it allows |
+| `replay` | Plays a trace against a router that is running, and leaves a run directory |
+| `scenario` | Starts the workers and the router itself, plays a trace once per policy, and leaves a run directory per policy |
+
+### Trace format
+
+A trace is JSON lines, gzipped if the file's name ends in `.gz`. The first line is the
+header, every other line one turn: one request of a session.
+
+```json
+{"trace":1,"vocab":32000,"source":{"generator":{"seed":0}}}
+{"session":"s00000","turn":0,"at_ms":45,"append":[{"shared":{"seed":4964578127960768432,"tokens":2048}},{"seed":5318871231328697294,"tokens":2159}],"output_tokens":247}
+{"session":"s00000","turn":1,"think_ms":919,"append":[{"seed":484296276284611356,"tokens":490}],"output_tokens":151}
+{"session":"s00000-a0","turn":0,"parent":"s00000","parent_turn":1,"think_ms":300,"append":[[17,4,2301]],"output_tokens":64}
+{"session":"s00000","turn":2,"think_ms":6977,"keep":4500,"append":[{"seed":6062982156884567054,"tokens":527}],"output_tokens":254}
+```
+
+| Header key | |
+|------------|---|
+| `trace` | The format's version, 1 |
+| `vocab` | The token ids of a seeded run are below this |
+| `source` | What made the trace: the generator's parameters with its seed, or an importer's source; optional |
+
+| Turn key | |
+|----------|---|
+| `session` | The session's name, visible ASCII. Sent as `x-session-id` and `x-dynamo-session-id` |
+| `turn` | 0 for the session's first turn; a session's turns are in order |
+| `parent`, `parent_turn` | On the first turn of a sub-agent session: the session that spawns it, earlier in the file, and the turn of it that does so. Sent as `x-dynamo-parent-session-id` with every request of the sub-agent |
+| `beside` | With `parent`, `true`: the session begins when the parent's turn is sent, not when it is answered |
+| `join_turn` | With `parent`: the parent's turn that waits for the session to end, when it is not the turn after `parent_turn` |
+| `detached` | With `parent`, `true`: no turn of the parent waits for the session |
+| `at_ms` | Milliseconds from the start of the trace to the turn's start. On the first turn of a session without a parent it is when the session arrives. On any other turn it holds in an open loop only |
+| `think_ms` | Milliseconds from the end of what the turn follows to its start |
+| `after` | Turns of other sessions of the same tree that have their answers before the turn leaves: a list of `["<session>", <turn>]` |
+| `keep` | Tokens the prompt keeps of the context it starts from; all of them when absent |
+| `append` | The tokens the prompt adds to what it keeps: a list of parts, each an array of token ids, a run `{"seed": s, "tokens": n}`, a range of runs `{"seed": s, "first": a, "count": c, "tokens": n}`, or one of these as what every play shares, `{"shared": part}` |
+| `output_tokens` | Tokens of the answer the turn asks for |
+
+A turn does not repeat its session's context. Its prompt is the first `keep` tokens of the
+context it starts from, followed by what it appends. That context is the prompt of the
+turn before it followed by the answer that turn got from the worker: of the session's own
+last turn, or, for the first turn of a sub-agent, of its parent's turn `parent_turn`. A
+session without a parent starts from nothing. So `keep` absent goes on with the whole
+conversation, `keep` equal to the length of the last prompt drops the answer (a client
+that sends a recorded answer instead of the engine's appends it), and a smaller `keep`
+cuts the context back, as a compaction does.
+
+A run `{"seed": s, "tokens": n}` stands for `n` token ids that are a function of the seed:
+the splitmix64 sequence that starts at state `s`, each number modulo `vocab`. Two prompts
+that start with the same run share that prefix, which is how a trace states a system
+prompt, or a block of a recorded trace whose text is not known, without carrying it.
+
+A range of runs `{"seed": s, "first": a, "count": c, "tokens": n}` stands for `c` runs of
+`n` ids each: the runs `a`, `a + 1`, and so on of the family `s`. Run `k` of a family is
+the run whose seed is the first splitmix64 number of the state `s XOR k *
+0xd6e8feb86659fd93` (the product modulo 2^64), so it is the same wherever it stands in
+the trace. This is how an import states a recording that knows a prompt as a list of
+block numbers: two prompts share the blocks that both name.
+
+A part `{"shared": part}` has the ids of the part it holds, and has them in every play
+of the trace: a replay that plays a session again (`replay`, "Repeating the trace")
+gives every other run ids of the play's own. It is how a trace states what a second
+client of the same kind would send again, a system prompt, apart from what it would not.
+`trace-gen` marks the system prefix and the tenants' prefixes so, and an import the
+blocks a recording declares as its tool definitions and system prompt.
+
+What orders the turns of a trace:
+
+- A turn follows the turn before it in its session: it leaves its `think_ms` after
+  that turn has its answer.
+- A session that a turn spawns begins when that turn has its answer, and its first turn
+  leaves `think_ms` later. With `beside` it begins when the turn is sent, and starts
+  from the turn's prompt, which has no answer yet.
+- The parent's next turn waits for the sessions that the turn before it spawned, and its
+  `think_ms` counts from the end of the last of them. A session can name a later turn
+  of its parent to wait for it instead (`join_turn`), or have none wait (`detached`):
+  it then runs beside its parent's turns. A session is played to its end with every
+  session it spawned either way.
+- A turn does not leave before the turns it names in `after` have their answers, or
+  will get none because their session ended before them or is not played. No time is
+  added to that. It keeps sessions that run beside each other in an order, as that of
+  a recording, when the answers take longer than they did there. A trace in which two
+  turns would wait for each other is refused.
+
+Nothing else orders the turns of a trace; when each leaves is the pace of the replay
+(see `replay`).
+
+### `trace-gen`
+
+```bash
+./target/debug/atomesh-mocker trace-gen --preset agentic --set seed=7 --set sessions=128 \
+  --out agentic.jsonl.gz
+```
+
+It prints the trace's SHA-256, which is `sha256sum` of the file written without `.gz`.
+The same preset and `--set` values give the same bytes on every host.
+
+Sessions without a parent arrive by a Poisson process. Each belongs to a tenant, picked
+by a Zipf law. Its first prompt is the system prefix all sessions share, its tenant's own
+prefix, and new tokens of its own; each later turn follows a think time and adds new
+tokens to the context, which so grows by them and by the answers. Sub-agents are spawned
+by a turn of a session without a parent and start from that session's context.
+
+| Parameter | Default | |
+|-----------|---------|---|
+| `seed` | 0 | Another seed gives another trace of the same kind |
+| `vocab` | 32000 | Token ids are below this |
+| `sessions` | 64 | Sessions without a parent |
+| `session_rate` | 4.0 | Those sessions arriving per second; 0 for all at the start |
+| `system_tokens` | 2048 | Tokens of the prefix every such session starts with |
+| `tenants` | 8 | Tenants; 0 for none |
+| `tenant_zipf` | 1.1 | A tenant's weight is its rank to the power of minus this |
+| `tenant_tokens` | 512 | Tokens of a tenant's own prefix |
+| `turns` | [6, 14] | Turns of a session |
+| `first_turn_tokens` | [1024, 6144] | New tokens of a session's first turn |
+| `turn_tokens` | [128, 1536] | New tokens of each later turn |
+| `output_tokens` | [32, 256] | Tokens of a turn's answer |
+| `think_ms` | 2000 | The mean think time, in milliseconds; the times are exponential |
+| `subagent_share` | 0 | Of all sessions, the share that are sub-agents |
+| `subagent_turns` | [2, 5] | Turns of a sub-agent |
+| `hot_share` | 0 | The share of the sessions without a parent that are hot |
+| `hot_scale` | 1 | A hot session's turns add this many times the new tokens |
+
+A range is `[least, most]`, drawn uniformly. The presets are these parameters with:
+
+| Preset | Changes | What it is for |
+|--------|---------|----------------|
+| `agentic` | `subagent_share` 0.2 | Multi-turn sessions over shared prefixes, a fifth of them sub-agents: session affinity and cache awareness |
+| `burst` | 256 sessions, all at the start, on one prefix of 8192 tokens, without tenants; 1 or 2 short turns | Many new sessions at once on one prefix: when to stay with the unit that holds it and when to spread |
+| `hot` | `hot_share` 0.1, `hot_scale` 16; 8 to 16 turns of shorter prompts, 4 tenants | A tenth of the sessions with prompts 16 times as long: whether a policy sees the load they put on a unit |
+| `churn` | 256 sessions at 8 a second, first turns of 4096 to 12288 tokens, 3 to 6 turns, 4 s to think, a prefix of 256 tokens | Over two million tokens of context no two sessions share, revisited after long think times: run it on units that hold less |
+| `no-reuse` | 512 sessions at 16 a second, one turn of 1024 to 8192 tokens, no prefix | Prompts with nothing in common: routing by load alone |
+
+### `trace-import`
+
+```bash
+./target/debug/atomesh-mocker trace-import agentx --input traces.jsonl \
+  --out cc-traces.jsonl.gz
+```
+
+`agentx` reads the traces AgentX replays (aiperf's `weka_trace` format): the
+`traces.jsonl` of a `semianalysisai/cc-traces-weka-*` dataset with one recording a line,
+a recording's own JSON file, or a directory of such files. A recording is the requests a
+coding agent made, with the sub-agents it spawned and theirs. It holds no text: a prompt
+is `in` tokens long and a list of block numbers (`hash_ids`), each a block of
+`block_size` tokens, and two prompts share a prefix where their lists start alike. The
+import keeps that, the times, and the sessions AgentX sends a recording as, so that a
+router sees of an import the sessions it sees of an AgentX run:
+
+- **Sessions.** Not every request of a recording is of its agent's own conversation:
+  there are calls with a prompt of their own (a title, a summary of a page), agents that
+  work beside it on a fork of its context, and the agent's other conversations. AgentX
+  tells them apart by the block numbers, and the import does the same, by the same
+  names (`agentx_chains.rs` states the rule and where aiperf has it). The recording's
+  own session is `<id>`. A session beside it is `<id>::aux:NNN` (one request to another
+  model, with a small prompt, or with a long prompt and a short answer),
+  `<id>::wg:GGG_MMM` (one of three or more agents forked from one request that ran
+  beside each other) or `<id>::fa:NNN` (any other). A sub-agent is
+  `<id>::sa:<agent_id>`, and its requests are split in the same way, into
+  `<id>::sa:<agent_id>:aux:NNN` and so on.
+- **Spawning and waiting.** Every session but the recording's own has that one as its
+  parent, as in AgentX. The last of its turns recorded before the session spawns it
+  (for a session that is not a sub-agent's: the last of them that had begun when the
+  session did, so that a recording whose requests are not listed in the order of their
+  times is imported too), `beside` if the session began before that turn had its answer. The first turn
+  recorded after the session that began no earlier than the session ended waits for it
+  (`join_turn`, where that is not the next turn); if there is none the session is
+  `detached`. A sub-agent ends `duration_ms` after its `t`, any other session with the
+  last of its requests.
+- **Order.** A turn comes `after` the last request of each other session that the
+  recording shows complete before it began: among the recording's own session and the
+  sessions beside it, and among the sessions of each sub-agent. AgentX holds its
+  requests back in the same way. What was one after the other in the recording is so
+  not sent at once when the answers take longer than they did there.
+- **Tokens.** A block is a run of the recording's own family, whose seed is the XXH3-64
+  of the recording's `id`: block number `k` is run `k`. Prompts so share exactly the
+  blocks the recording says they share, whichever sessions they are of, and nothing
+  with another recording (`hash_id_scope` `local`). A prompt shorter than its blocks
+  ends in a part of its last block; one that is longer ends in a run of its own.
+- `keep` is the whole blocks the prompt starts with in common with the prompt before it
+  in its session. It never reaches into the answer: the recording's next prompt goes on
+  with the recorded answer, not with the one a replay gets, as in an AgentX run. The
+  first turn of a session with a parent has `keep` 0: it starts from nothing, and what
+  it has of its parent's prompt is in the blocks both name.
+- `output_tokens` is the recorded `out`, and 1 where that is 0.
+- `think_ms` is the time from the end of what the turn follows to its start, and 0 when
+  it started before that end: for a session's first turn, the time from when the first
+  of the sessions began that its turn spawns and one turn waits for, as AgentX starts
+  those together, or, `beside`, from the sending of the turn that spawns it. A request
+  ends `api_time` after its `t`. No think time is longer than `--idle-gap-cap-s`.
+- `at_ms` is the recorded `t`, counted from the recording's earliest request.
+
+What an AgentX run does and a replay of the import does not:
+
+- AgentX keeps the recorded time between two requests of a session however long it is,
+  and as it replays cuts the time in which a whole tree of sessions has no request in
+  flight to 300 s (`--trace-idle-gap-cap-seconds`). The import cuts every think time to
+  `--idle-gap-cap-s` instead, and `after` keeps the order: a turn leaves at most the
+  cap after what it follows and comes after have ended, where AgentX may hold it longer
+  while other sessions of the tree are busy.
+- AgentX lets a turn that waits for sessions leave when they have ended and its own
+  recorded time after the turn before it has passed. The import states the time after
+  the last of what the turn follows, which is the same instant when every request
+  takes its recorded time.
+- The recorded model names, times to first token and content types are not kept.
+
+A run shaped like an AgentX run plays the import with as many lanes as AgentX has
+concurrency, each starting within its first recording and taking the next when one
+ends (`replay`, "Repeating the trace" and "Starting within the sessions"):
+
+```json
+"workload": {"trace": "cc-traces.jsonl.gz"},
+"driver": {"lanes": 2048, "duration_s": 3600, "repeat": true, "start": [0.25, 0.75],
+           "chains": false}
+```
+
+`chains` is off because the chains of such prompts are some 20 KB a request, which the
+driver would hash and write for every request of the run.
+
+It differs from AgentX's run in this: AgentX draws the point of a start over the times
+of all the sessions of a recording and goes on with each that was running at it, after
+a warm-up request of its own, where the replay draws it over the turns of the
+recording's own session and does not play the sessions that the turns before the point
+spawned; and after the warm-up requests AgentX sends ten more requests a lane before it measures,
+for which `driver.warmup_s` stands.
+
+| Flag | Default | |
+|------|---------|---|
+| `--input` | | A `.jsonl` file with a recording a line, a `.json` file, or a directory of such files, taken in the order of their names |
+| `--out` | | The trace to write; gzipped if it ends in `.gz` |
+| `--vocab` | 32000 | Token ids are below this |
+| `--idle-gap-cap-s` | 300 | Seconds no think time exceeds; AgentX runs with 300 for the time a session tree is idle (`--trace-idle-gap-cap-seconds`). 0 keeps the recorded times |
+| `--max-context` | none | Leave out the recordings with a request whose prompt and answer exceed this many tokens, as AgentX does for the context window of the model it runs against |
+| `--limit` | none | Take the first so many recordings |
+
+It prints the trace's SHA-256, how many recordings it took and left out, how many
+sessions are beside a recording's or a sub-agent's own (`side_sessions`) and how many
+sessions with a parent begin `beside` their turn, are waited for by a later turn than
+the next (`joined_later`) or by none (`detached`). The same input and flags give the
+same bytes; `trace-stat` prints what the trace holds.
+
+### `trace-stat`
+
+```bash
+./target/debug/atomesh-mocker trace-stat cc-traces.jsonl.gz --block-tokens 64
+```
+
+```
+sessions=9843 subagents=9450 turns=98827 subagent_turns=69918 (70.7%)
+prompt_tokens=21635381376 p50=142016 p90=549504 max=989824 subagent_prompt_tokens=14214585536 (65.7%)
+output_tokens=106474539 unbounded_cache_reuse=98.31% reused_tokens=21269380800 block_tokens=64
+```
+
+The numbers are read from the trace alone, by playing it without a router: the sessions
+without a parent one after the other, each to its end with the sessions it spawns. `p50`
+and `p90` are the prompt lengths that half and nine in ten of the turns do not exceed.
+`unbounded_cache_reuse` is the share of the prompt tokens a cache that drops nothing
+would reuse: of each prompt the whole blocks at its start that an earlier turn left, as
+its prompt or as its answer, without the block that holds the prompt's last token. A
+replay that sends the turns in this order reuses no more; the answers count as they do
+for `/generate`, where the next prompt goes on with the worker's own answer.
+
+What an earlier turn is: where every turn of a session without a parent and of the
+sessions it spawns has an `at_ms`, they count in the order of those times, no turn
+before what it follows. The requests of a recording so count as they were made, however
+an import groups them into sessions. Where a turn has no `at_ms`, a spawned session
+counts to its end before the turn that spawned it is followed by the next.
+
+### `replay`
+
+```bash
+./target/debug/atomesh-mocker replay --url http://127.0.0.1:30000 \
+  --trace agentic.jsonl.gz --lanes 16 --speedup 10 --block-tokens 16 \
+  --set scene=agentic --set policy=agentic --set model=virtual \
+  --scrape router=http://127.0.0.1:30000/metrics \
+  --scrape regular-0=http://127.0.0.1:30010/metrics \
+  --out runs/run_agentic_agentic
+```
+
+Every turn is a `POST /generate` with the prompt as `input_ids` and
+`sampling_params.max_new_tokens` of the turn's `output_tokens`. It carries
+`x-request-id`, which is `<session>.<turn>`, and the session headers of the table above.
+The answer's `output_ids` go into the session's next prompt, and `meta_info` gives the
+row's token counts. A request asks for a stream unless `--no-stream` is given: only a
+stream has a time to first token, the time to its first event.
+
+The pace decides when a turn leaves, beside the turn it follows:
+
+- Closed loop (`--lanes N`, the default): a lane takes the next session without a parent
+  that has arrived, in the order of their `at_ms`, and plays it and the sessions it
+  spawns to the end. A turn leaves its `think_ms` after what it follows has ended, and
+  not before the turns it comes `after` have their answers, so its arrival depends on
+  how fast the router and the workers answered. The sessions a session spawns run in
+  its lane beside each other, and beside it where no turn of it waits for them: more
+  requests than lanes can be in flight.
+- Open loop (`--open`): every session without a parent starts at its `at_ms`, however
+  many are in flight. A later turn that has an `at_ms` leaves then, or as soon after as
+  the turn it follows has ended; one without leaves its `think_ms` after that.
+
+`--speedup` divides the trace's think times and offsets. It does not change what the
+workers take over a request: with a speed-up alone the workers see the sessions of the
+trace so many times as fast, which is another workload, that of clients who think that
+much faster in front of engines that are no faster. Queues are longer, more requests
+are in flight, and a prompt comes back before the events of the turn before it have
+reached the router more often than in the trace's own time. A scenario can divide the
+workers' times as well (`driver.scale_service`): the run is then the trace's workload
+in less time, as far as the time the router and the driver take themselves is small
+against a request.
+
+**Repeating the trace** (`--repeat`, with `--duration-secs`). A benchmark of a
+deployment keeps its concurrency for as long as it runs. With `--repeat` a lane that
+finds every session taken plays the first one again, and so on, until the duration
+ends; with more lanes than sessions the lanes beyond the last session start that way.
+A play of a session after its first is of new sessions. Their names end in `~<play>`
+(`s00003~2`, and its sub-agent `s00003-a0~2`), so the router sees sessions it has not
+seen. And every run of their prompts that the trace does not mark as shared is drawn
+with the play's salt, the run's seed XOR the XXH3-64 of `<session>~<play>`, the session
+being the one without a parent. A later play so finds in the workers' caches what all
+plays share and nothing of the plays before it. AgentX gets the same with a marker of
+the play at the start of a session's first user message. A session whose next turn
+would leave after the duration keeps its lane to the end: the lane takes no other, so
+a run does not end in a burst of first turns.
+
+**Starting within the sessions** (`--start LEAST MOST`). A run in which every session
+starts at its first turn measures empty caches and short prompts first. With a start,
+each lane's first session begins at a point drawn uniformly between the two shares of
+the session (AgentX: 0.25 and 0.75): of its span in time where each of its turns has an
+`at_ms`, else of its turns by number. The turn before the point is sent first, with the
+prompt it has in the trace and for one token. This warm-up request leaves the prompt in
+a worker's cache as the session would have left it; the answers of the turns that were
+not sent are the client's own, as for a chat. When every lane has the answer to its
+warm-up request the sessions go on with their next turns, each after the share of its
+think time that was left at the point. The turns before the warm-up request are not
+sent, nor are the sessions that the turns up to it spawn. `--duration-secs` counts from
+the answers to the warm-up requests, and the run block's `warmup_s` is raised by the
+time to them, so that the readers of the run leave the warm-up requests out. `--seed`
+changes what is drawn. A session a lane takes later starts at its first turn.
+
+With `--chat <model>` a turn is a `POST /v1/chat/completions` instead, which the router
+renders and tokenizes itself, as for the clients of a deployment. Each token id is sent
+as a word, `w<id>`; the session's context is the conversation, what the client said as
+`user` messages and the answers as `assistant` messages; `max_tokens` is the turn's
+`output_tokens`, and a stream is asked to include its usage, which gives the row's token
+counts. The workers and the router need a tokenizer in which every such word is one
+token: `scenario` writes one (`chat::write_tokenizer`: a WordLevel vocabulary of the
+trace's ids, and a template that puts each message's role before its words), and the
+workers are started with it as `--tokenizer-path`. A worker answers a chat with its
+fixture's text, not with token ids, so the session's next prompt goes on with an answer
+the client makes up, a run of the turn's `output_tokens` ids seeded by the request's id:
+a unit reuses the prompt of the turn before, and computes the answer as part of the next
+prompt. A chat's `prompt_tokens` are the rendered prompt's: the words, a role for each
+message, `<s>` and the `assistant` that asks for the answer. `bench/chains.jsonl.gz` is
+not written for chats: the driver does not know the tokens the router renders.
+
+A turn that is not answered with status 200 and an answer ends its session: its later
+turns are not sent, nor are the sessions they would spawn; those it has spawned go on.
+The command then exits with an error that names the first such request.
+
+| Flag | Default | |
+|------|---------|---|
+| `--url` | | The router's base URL |
+| `--trace` | | The trace to play |
+| `--out` | | The run directory to leave; one that holds a run already is refused |
+| `--lanes` | 16 | Lanes of the closed loop |
+| `--open` | off | Play an open loop |
+| `--speedup` | 1 | Divides the trace's think times and start offsets |
+| `--no-stream` | off | Ask for plain responses; their rows have no `ttft_ms` |
+| `--duration-secs` | none | No turn leaves later than this after the start; the turns in flight are finished |
+| `--repeat` | off | When every session is taken, play the first again, as a new one, until the duration ends; needs `--duration-secs` |
+| `--start LEAST MOST` | none | Start each lane's first session within it, between these two shares of it, after a warm-up request |
+| `--seed` | 0 | The seed of what the replay draws: where the lanes start |
+| `--timeout-secs` | 600 | How long a request may take |
+| `--block-tokens` | none | Tokens per KV block of the workers; with it the run has `bench/chains.jsonl.gz` |
+| `--no-chains` | off | Do not write `bench/chains.jsonl.gz`, whatever `--block-tokens` says |
+| `--chat MODEL` | none | Send the turns as chats of this model, the workers' fixture's; not with `--block-tokens` |
+| `--scrape NAME=URL` | none | A `/metrics` endpoint to scrape over the run, into `metrics/NAME.prom.gz`; may be given more than once |
+| `--scrape-interval-ms` | 2000 | Milliseconds from one scrape to the next |
+| `--set KEY=VALUE` | | A key of config.md's run block. `scene`, `policy` and `model` are needed; `backend` is `mocker` and `warmup_s` 0 unless set |
+
+### Run directory
+
+`replay` and `scenario` leave a directory that a tool can read without the processes
+that made it:
+
+```
+run_<scene>_<policy>/
+  config.md                 what ran, and a fenced `run` block of `key: value` lines
+  bench/requests.jsonl      one row per request, as the client saw it
+  bench/chains.jsonl.gz     each request's chain of KV block hashes (run block: chains: on)
+  bench/trace.jsonl.gz      the trace that was played, whose header has what generated it
+  bench/command.txt         the command; of a scenario also the workers' and the router's
+  metrics/<name>.prom.gz    the scrapes of one /metrics endpoint each
+  router/route.log.gz       the router's log (scenario)
+  router/kv_event_sources.json  how the router followed each unit's KV events (scenario)
+  logs/                     the workers' output and fixture (scenario)
+```
+
+`router/kv_event_sources.json` is the router's `/kv_events/sources` when the last
+request has been answered, for a router that follows the units' KV events: for each
+unit whether the router's view of it is still `exact`, and how often the router lost
+batches it could not get again (`failed_replays`) and started its view of the unit anew
+(`resets`). A run with a view that is `partial` is one whose router placed requests on
+less than the units published.
+
+A row of `bench/requests.jsonl`:
+
+| Key | |
+|-----|---|
+| `request_id` | The id sent as `x-request-id`: `<session>.<turn>` |
+| `session`, `turn` | As in the trace; the sessions of a later play of a session are `<session>~<play>`. The first row of a session that started within it is its warm-up request, for one token |
+| `parent_session` | For a sub-agent's requests |
+| `t_start_ms` | Unix milliseconds when the request was sent |
+| `ttft_ms` | Milliseconds to the first event of a stream; absent for a plain response and for a request that failed before it |
+| `e2e_ms` | Milliseconds to the end of the response; absent for a request that failed |
+| `prompt_tokens`, `cached_tokens`, `output_tokens` | From the answer's `meta_info`; `cached_tokens` are the prompt tokens the worker reused |
+| `status` | The HTTP status; 0 when the request was not sent, when its response broke off, and when a response of status 200 ended without an answer (a stream that ends with an error, a chat without usage). Only an answered request has 200 |
+
+`bench/chains.jsonl.gz` has a first row `{"hash": {"scheme": "engine", "block": N}}` and a
+row `{"request_id", "blocks": {"after", "keep", "append"}}` per request: the hashes the
+router's KV index gives the full blocks of the prompt, as the first `keep` hashes of the
+chain of request `after` followed by `append`. The driver writes it when it knows the
+block size and the tokens it sends (`/generate`, not chats), unless it is told not to
+(`replay --no-chains`, `driver.chains` of a scenario): the file grows by the prompts'
+blocks, tens of megabytes for a run of long prompts, and a run whose router writes
+decision records has the chains in them. The run block says `chains: on` or
+`chains: off`, and the check of a run directory holds it to that: with `on` the file
+has the chain of every request of `bench/requests.jsonl`, with `off` it is not there.
+
+A file of `metrics/` holds a line `# scrape_ts_ms <unix ms>` before each scrape, then the
+text of the endpoint's `/metrics` as it came. The first scrape is from before the first
+request and the last from after the last, and `bench_start_utc` and `bench_end_utc` of
+the run block lie outside them, so the counters' increase over the bench counts every
+request. A target that does not answer leaves its stamp alone. Each scrape is a gzip
+member of its own: a run that is cut off keeps what it scraped.
+
+The run block has `scene`, `policy`, `backend`, `model`, `warmup_s`, `chains`,
+`bench_start_utc` and `bench_end_utc`, and from a scenario also `units` (as the router
+names them, `url` or `url@rank`), `kv_capacity_blocks`, `block_tokens`, `speedup`, and
+where they apply `scale_service`, `max_num_seqs`, `share_groups` and
+`lower_tier_blocks`.
+
+### `scenario`
+
+```bash
+./target/debug/atomesh-mocker scenario scenarios/agentic.json --out runs
+./target/debug/atomesh-mocker scenario scenarios/agentic.json --out runs --policy agentic
+```
+
+A scenario file names virtual workers, the router's flags for each policy to run, a
+workload and how to play it:
+
+```json
+{
+  "scene": "agentic",
+  "workers": {
+    "count": 2,
+    "dp_size": 2,
+    "kv_capacity_blocks": 8192,
+    "service_calibration": "../fixtures/service_calibration.json"
+  },
+  "router": {
+    "args": ["--disable-retries"],
+    "policies": [
+      {"name": "agentic", "args": ["--policy", "agentic", "--kv-events"]},
+      {"name": "round_robin", "args": ["--policy", "round_robin"]}
+    ]
+  },
+  "workload": {"preset": "agentic", "set": {"seed": 1}},
+  "driver": {"lanes": 16, "speedup": 10}
+}
+```
+
+For each policy, or for those given with `--policy`, the command:
+
+1. starts `atomesh-mocker virtual-workers` in cache mode and `atomesh launch` over them,
+   on free local ports, each a process of its own;
+2. waits until the router has every unit healthy and, when its flags have `--kv-events`,
+   until it follows every unit's KV events. A unit publishes with its first change, so
+   each unit is sent one block of its own before the trace, and the router's view of
+   every unit is exact when the first request leaves (not with a `kv_event_drop_rate`);
+3. plays the trace as `replay` does, scraping the router and every worker
+   (`router`, `regular-<n>`, or `prefill-<n>` and `decode-<n>` of P/D pairs);
+4. stops the router and the workers, leaves `<out>/run_<scene>_<policy>`, and prints
+   what the run did: `run=<dir> sent=686 failed=0 unsent=0 prompt_tokens=7816806
+   cached_tokens=7006704 reused=89.6% plays=64`, the tokens as the workers reported
+   them and the sessions without a parent that were begun.
+
+The trace is generated, or read, once, and every policy plays the same one; the command
+prints its SHA-256 first. It fails, with the reason, when a process ends before the run
+does, when a request is not answered, when the run directory lacks something its readers
+rely on, and when the run directory is there already. The directory of a failed run is
+left for a look, without `config.md` if the run did not get to its end. A run that is
+given up, because a process ended or the command was interrupted, sends no request more
+and writes no row more while its processes are stopped.
+
+The router's binary is `--atomesh`, else `$ATOMESH_BIN`, else the `atomesh` beside
+`atomesh-mocker`. Paths in a scenario file are relative to the file.
+
+| Key | Default | |
+|-----|---------|---|
+| `scene` | | The scene's name: a run is `run_<scene>_<policy>` |
+| `workers.count` | 2 | Virtual workers |
+| `workers.dp_size` | 1 | DP ranks of each worker, the units the router places requests on; above 1 the router is started with `--dp-aware` |
+| `workers.decode` | 0 | Decode workers. With them the run is of P/D pairs (see "P/D pairs"): `count` are the prefill workers, started as `--pd-role prefill` in a process of their own, the decode workers as `--pd-role decode` in another, and the router with `--pd-disaggregation`, `--prefill <url> <port>` for each prefill worker and `--decode <url>` for each decode worker |
+| `workers.backend` | `sglang` | The engine the workers stand for; `vllm` or `atom` with decode workers, and only then |
+| `workers.fixture` | built in | The fixture whose `model` the workers serve at the endpoint of the run's requests; without it `fixtures/http_regular_generate.json`, for chats `http_regular_chat.json`, for P/D pairs `http_pd_chat.json` |
+| `workers.block_tokens`, `.kv_capacity_blocks`, `.lower_capacity_blocks`, `.shared_group` | 16, 0, 0, false | As the flags of cache mode |
+| `workers.kv_events`, `.kv_event_delay_ms`, `.kv_event_drop_rate`, `.kv_event_seed` | true, 0, 0, 0 | As the flags of KV events |
+| `workers.service_calibration`, `.max_num_seqs`, `.max_num_batched_tokens`, `.parallelism` | none, 8, 2048, `virtual` | As the flags of the service-time model; without a table a request takes no time |
+| `workers.args` | [] | Further flags of `virtual-workers` |
+| `router.args` | [] | Flags of `atomesh launch` for every policy; `{run_dir}` in a flag is the run directory of the policy the router is started for |
+| `router.policies` | | The runs: for each a `name` and the `args` that make the policy (`{run_dir}` as above) |
+| `workload` | | `{"preset": name, "set": {parameter: value}}` for a generated trace, or `{"trace": file}` |
+| `driver.lanes` | 16 | Lanes of the closed loop; 0 plays an open loop |
+| `driver.speedup` | 1 | Divides the trace's think times and offsets |
+| `driver.scale_service` | false | With a speed-up, divide the workers' times by it too: the workers are started with a copy of the calibration table whose times are divided (`logs/service_calibration.json` of the run), and with the delay of the KV events divided, to the millisecond. Latencies of such a run are the trace's divided by the speed-up; the run block says `scale_service: true` |
+| `driver.stream` | true | Whether the requests ask for a stream |
+| `driver.chat` | false | Send the turns as chats, as `replay --chat`; P/D pairs are sent chats either way. The run's directory has the tokenizer in `logs/tokenizer/` |
+| `driver.chains` | true | Keep each request's chain of block hashes in `bench/chains.jsonl.gz`; `false` for a run that does not need them, as one whose router writes decision records. A chat has none either way |
+| `driver.duration_s` | 0 | Seconds after which no further turn is sent; 0 plays the whole trace |
+| `driver.repeat` | false | Play the sessions again when all are taken, as `replay --repeat`; needs `duration_s` |
+| `driver.start` | none | `[least, most]`: start each lane's first session within it, as `replay --start` |
+| `driver.seed` | 0 | The seed of what the replay draws |
+| `driver.warmup_s` | 0 | Seconds from the bench's start that the run's readers leave out; with `start`, from the answers to the warm-up requests |
+| `driver.scrape_interval_ms` | 2000 | Milliseconds from one scrape to the next |
+| `driver.timeout_s` | 600 | Seconds a request may take |
+
+The router is started with `--route-log-sample-rate 1.0`, and with `RUST_LOG` unset its
+log is filtered to the routing decisions and to warnings
+(`mesh=warn,mesh::route=info,mesh::middleware=info`), so `router/route.log.gz` has a
+`Selected worker` line for every request, in the span that names its `request_id`. A flag
+the scenario gives takes the place of the run's own. A router that writes files of its own
+for a run is pointed at the run directory with `{run_dir}`: `"--log-dir",
+"{run_dir}/router"` puts the router's log files into the run's `router/`.
+
+`router.args` are the flags of the deployment the run stands for. The files in
+`scenarios/` (agentic, burst, hot, churn, no-reuse, lossy-events, pd-agentic) have the queues of the
+P/D recipes (`--queue-size 16384`, `--prepare-queue-capacity 16384` and its timeouts).
+With the router's defaults, 100 requests waiting for admission and 10 per preparation
+thread, a burst of new sessions is answered `429 admission_full` or `503
+prepare_queue_full` in part, and the run fails.
+
+P/D pairs of the ATOM kind can have DP ranks (`workers.dp_size`), as ATOM engines do.
+Those of the vLLM kind are units with a URL of their own each: with DP ranks the router
+does not start, because it reads the host of a prefill server's bootstrap address from
+the unit's name, `url@rank` (`src/routers/http_pd_router.rs`, `fetch_vllm_prefill_info`).
+
+A run of P/D pairs names its policies with `--prefill-policy` and `--decode-policy`
+(`scenarios/pd-agentic.json`: 8 prefill and 8 decode workers of the vLLM kind, each a
+unit with a URL of its own). Its run block's `units` are the prefill workers, which
+compute the prompts. With `backend` `vllm` the client is told the decode server's reuse,
+all of the prompt but one token, so `cached_tokens` of `bench/requests.jsonl` and the
+`reused` the command prints say nothing of the placement: what the prefill units held is
+`atom:prefix_cache_cached_tokens_total` of `metrics/prefill-<n>.prom.gz`.
+
+The same trace, workers and flags do not give the same run twice: when a turn leaves
+depends on the times the processes took, and the router breaks ties between units at
+random.
+
+### Tests
+
+`cargo test` runs the driver against servers in the test process. The scenario tests
+start the real binaries, and so need the router's, which a build of the mocker does not
+make:
+
+```bash
+cargo build --bin atomesh                                              # from atom/mesh
+cargo test --manifest-path mocker/Cargo.toml --test scenario -- --ignored
+```
+
+They look for `atomesh` beside `atomesh-mocker` in the target directory, or at
+`$ATOMESH_BIN`.
+
 ## Commands
 
 ```bash
 ./target/debug/atomesh-mocker virtual-workers --help
 ./target/debug/atomesh-mocker benchmark-request --help
+./target/debug/atomesh-mocker trace-gen --help
+./target/debug/atomesh-mocker trace-import agentx --help
+./target/debug/atomesh-mocker trace-stat --help
+./target/debug/atomesh-mocker replay --help
+./target/debug/atomesh-mocker scenario --help
 ```

@@ -26,7 +26,10 @@ use tokio::{
 };
 use zeromq::ZmqResult;
 
-use super::kv_publisher::{self, KvEventConfig, KvPublisher};
+use super::{
+    kv_publisher::{self, KvEventConfig, KvPublisher},
+    metrics::EngineMetrics,
+};
 use crate::{
     cache_model::{self, BlockHash, CacheModel, Change, RequestId, UnitConfig},
     service_model::{self, Calibration, Fingerprint},
@@ -536,6 +539,8 @@ pub struct VirtualEngine {
     publishers: Vec<KvPublisher>,
     /// Each unit's work under the service-time model, by DP rank; none without the model.
     services: Vec<UnitService>,
+    /// What the units did, as the worker's `/metrics` states it.
+    metrics: Arc<EngineMetrics>,
     transfers: Mutex<Transfers>,
     next_rank: AtomicUsize,
 }
@@ -564,7 +569,7 @@ impl VirtualEngine {
             vec![unit; config.dp_size],
             lower_tiers.into_iter().collect(),
         );
-        let stats = vec![UnitStats::default(); config.dp_size];
+        let (units, stats) = (config.dp_size, vec![UnitStats::default(); config.dp_size]);
         let mut services = Vec::new();
         if let Some(ServiceConfig { table, serving }) = &config.service {
             table.check(serving)?;
@@ -587,6 +592,7 @@ impl VirtualEngine {
             state: Mutex::new((model, stats)),
             publishers: Vec::new(),
             services,
+            metrics: EngineMetrics::new(units),
             transfers: Mutex::default(),
             next_rank: AtomicUsize::new(0),
         })
@@ -642,6 +648,10 @@ impl VirtualEngine {
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    pub fn metrics(&self) -> &EngineMetrics {
+        &self.metrics
     }
 
     #[cfg(test)]
@@ -779,6 +789,7 @@ impl VirtualEngine {
         let (block, rank) = (self.config.block_tokens, self.unit(rank));
         let table = &self.config.service.as_ref().expect("a timed engine").table;
         let unit = &self.services[rank];
+        let mut serving = self.metrics.arrive(rank);
         let free_slot = || async {
             let slot = unit.slots.acquire().await;
             slot.expect("a unit's slots stay open")
@@ -794,6 +805,7 @@ impl VirtualEngine {
         if !matches!(leg, Leg::Decode(_)) {
             tokio::time::sleep_until(seen).await;
             _slot = Some(free_slot().await);
+            serving.admitted();
         }
         let reusable = prompt.saturating_sub(1) / block;
         let (holding, hit) = {
@@ -811,6 +823,7 @@ impl VirtualEngine {
         };
         let request = holding.request;
         let (cached, mut held) = (hit.blocks() * block, hit.blocks());
+        serving.reused(prompt, hit, block);
         // The request holds the blocks its first `computed` tokens fill.
         let mut hold = |computed: usize| {
             let filled = (computed / block).min(chain.len());
@@ -824,6 +837,7 @@ impl VirtualEngine {
         let mut received_tokens = 0;
         let scheduled = match leg {
             Leg::Decode(handoff) => {
+                serving.received();
                 // The request is read while the prefill unit computes the prompt.
                 let read = tokio::time::sleep_until(seen);
                 let (_, prefilled) = tokio::join!(read, handoff.prefilled);
@@ -835,6 +849,7 @@ impl VirtualEngine {
                 received_tokens = received(handoff.reuses_own, prompt, cached);
                 tokio::time::sleep(table.handoff(received_tokens)).await;
                 _slot = Some(free_slot().await);
+                serving.admitted();
                 hold(prompt);
                 let scheduled = Instant::now();
                 tokio::time::sleep(table.first_decode_step()).await;
@@ -850,7 +865,10 @@ impl VirtualEngine {
                     while let Some(progress) = prefilled.recv().await {
                         match progress {
                             Progress::Scheduled => scheduled = Instant::now(),
-                            Progress::Done(done) => hold(cached + done),
+                            Progress::Done(done) => {
+                                serving.stepped(done);
+                                hold(cached + done);
+                            }
                         }
                     }
                 }
@@ -880,13 +898,15 @@ impl VirtualEngine {
         let mut state = self.state.lock().unwrap();
         state.1[rank].count(prompt, cached, received_tokens);
         drop(state);
+        let queued = scheduled.duration_since(seen);
+        serving.served(queued, prefilled);
         Some(Served {
             rank,
             prompt_tokens: prompt,
             cached_tokens: cached,
             received_tokens,
             output_ids: tokens.get(prompt..).unwrap_or_default().to_vec(),
-            queued: scheduled.duration_since(seen),
+            queued,
             prefilled,
         })
     }
@@ -911,6 +931,13 @@ impl VirtualEngine {
         // The prefill's batch: the blocks the prompt fills, the block it ends too.
         let prompt_blocks = (prompt / block).min(chain.len());
         let (held, hit, mut changes) = model.start(rank, &chain[..reusable]);
+        let mut serving = self.metrics.arrive(rank);
+        serving.admitted();
+        serving.reused(prompt, hit, block);
+        if reuses_own.is_some() {
+            serving.received();
+        }
+        serving.served(Duration::ZERO, Duration::ZERO);
         changes.extend(model.extend(held, &chain[reusable..prompt_blocks]));
         self.publish(rank, &changes, tokens);
         // Then a batch for each block the answer fills, and one for what the unit evicts

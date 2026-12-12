@@ -18,7 +18,7 @@ use std::{
 };
 
 use axum::{
-    extract::{Json, Path, State},
+    extract::{DefaultBodyLimit, Json, Path, State},
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive},
@@ -27,6 +27,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -45,6 +46,10 @@ use super::{
 const UNMODELLED: &str = "cache mode: the tokens of the prompt are not known, so the \
     request cannot be modelled; send `input_ids` to /generate, or start the workers with \
     --tokenizer-path and name the fixture's model";
+
+/// The longest request body a worker takes, as the router by default: a prompt of a
+/// million token ids is 7 MB of JSON, more than the 2 MB a server takes unasked.
+const MAX_BODY_BYTES: usize = 512 << 20;
 
 /// How long a prefill worker lets a decode worker wait for the end of a prefill.
 const PREFILL_WAIT: Duration = Duration::from_secs(600);
@@ -176,9 +181,12 @@ impl VirtualWorker {
                 .route("/kv_event_sources", get(kv_event_sources_handler))
                 .route("/query", get(engine_ids_handler))
                 .route("/kv_transfer_info", get(kv_transfer_info_handler))
-                .route("/kv_transfer/{transfer}", get(prefilled_handler));
+                .route("/kv_transfer/{transfer}", get(prefilled_handler))
+                .route("/metrics", get(metrics_handler));
         }
-        let app = app.with_state(state);
+        let app = app
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .with_state(state);
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -324,6 +332,13 @@ async fn prefilled_handler(
     }
 }
 
+/// What the units of a worker in cache mode did, under the names of an ATOM engine's
+/// `/metrics`.
+async fn metrics_handler(State(state): State<VirtualWorkerState>) -> Response {
+    let metrics = state.engine.map(|engine| engine.metrics().render());
+    metrics.unwrap_or_default().into_response()
+}
+
 /// What each unit of a worker in cache mode served and holds, by DP rank.
 async fn cache_stats_handler(State(state): State<VirtualWorkerState>) -> Response {
     let stats = state.engine.map(|engine| engine.stats());
@@ -420,11 +435,16 @@ async fn replay(endpoint: &str, state: VirtualWorkerState, body: Value) -> Respo
             .into_response();
     };
 
+    // An OpenAI API ends a stream with the usage only if the request asks for it.
+    let asked = body.pointer("/stream_options/include_usage");
+    let usage = endpoint == "/generate" || asked.and_then(Value::as_bool) == Some(true);
     // A fixture is answered as it asks to be; in cache mode a request, as it asks itself.
     let (answering, streams) = match engine {
         Some(engine) => {
             let streams = body.get("stream").and_then(Value::as_bool);
-            match serve(&state, engine, endpoint, &body, arrived).await {
+            // The body is given up there: a unit can take minutes to get to a request,
+            // and a prompt of 100,000 ids is megabytes as parsed JSON.
+            match serve(&state, engine, endpoint, body, arrived).await {
                 Ok(serving) => (serving, streams.unwrap_or(false)),
                 Err((status, reason)) => {
                     return (status, Json(json!({"error": reason}))).into_response();
@@ -438,9 +458,6 @@ async fn replay(endpoint: &str, state: VirtualWorkerState, body: Value) -> Respo
         answered = chat_shape(answered, streams);
     }
     if streams {
-        // An OpenAI API ends a stream with the usage only if the request asks for it.
-        let asked = body.pointer("/stream_options/include_usage");
-        let usage = endpoint == "/generate" || asked.and_then(Value::as_bool) == Some(true);
         return streaming_response(answered, endpoint, answering, usage);
     }
 
@@ -534,9 +551,12 @@ async fn serve(
     state: &VirtualWorkerState,
     engine: &Arc<VirtualEngine>,
     endpoint: &str,
-    body: &Value,
+    body: Value,
     arrived: std::time::Instant,
 ) -> Result<Option<Serving>, (StatusCode, String)> {
+    // The body is read for what the request asks and then given up, before the prompt
+    // is tokenized and before the unit is waited for: as parsed JSON a token id of a
+    // prompt takes some twenty times the memory it takes as an id.
     let config = engine.config();
     let kv = body.get("kv_transfer_params");
     let kv = kv.filter(|kv| kv.is_object() && config.backend != Backend::Sglang);
@@ -544,15 +564,37 @@ async fn serve(
     let (prefills, decodes) = (flag("do_remote_decode"), flag("do_remote_prefill"));
     // An ATOM decode engine takes the prompt's ids from the hand-off when they come with it.
     let carried = kv.filter(|_| decodes && !prefills);
-    let prompt = match carried.and_then(|kv| ids(&kv["prompt_token_ids"])) {
-        Some(prompt) => Some(prompt),
-        None => match &state.tokens {
-            Some(tokens) => tokens.of(endpoint, body).await.map_err(|refused| {
+    let carried = carried.and_then(|kv| ids(&kv["prompt_token_ids"]));
+    let asked = [
+        "/max_tokens",
+        "/max_completion_tokens",
+        "/sampling_params/max_new_tokens",
+    ]
+    .iter()
+    .find_map(|at| body.pointer(at)?.as_u64());
+    let rank = body.get("data_parallel_rank").and_then(Value::as_u64);
+    let rank = rank.map(|rank| usize::try_from(rank).unwrap_or(usize::MAX));
+    let returns_ids = body.get("return_token_ids").and_then(Value::as_bool) == Some(true);
+    let (leg, mut says) = match kv {
+        Some(kv) if prefills => prefill_leg(state, config.backend, kv),
+        Some(kv) if decodes => decode_leg(state, config, kv),
+        _ => (Leg::Whole, Says::Own),
+    };
+    // What the router's tokenizer is given of the request, where its ids did not come.
+    let text = match (&carried, &state.tokens) {
+        (None, Some(_)) => Some(Bytes::from(serde_json::to_vec(&body).unwrap_or_default())),
+        _ => None,
+    };
+    drop(body);
+    let prompt = match (carried, &state.tokens, text) {
+        (Some(prompt), ..) => Some(prompt),
+        (None, Some(tokens), Some(text)) => {
+            tokens.of_bytes(endpoint, text).await.map_err(|refused| {
                 let status = StatusCode::from_u16(refused.status);
                 (status.unwrap_or(StatusCode::BAD_REQUEST), refused.reason)
-            })?,
-            None => None,
-        },
+            })?
+        }
+        _ => None,
     };
     let Some(prompt) = prompt else {
         // The router routes `/v1/responses` by its text: the fixture answers it. A request
@@ -563,13 +605,6 @@ async fn serve(
             _ => Err((StatusCode::UNPROCESSABLE_ENTITY, UNMODELLED.into())),
         };
     };
-    let asked = [
-        "/max_tokens",
-        "/max_completion_tokens",
-        "/sampling_params/max_new_tokens",
-    ]
-    .iter()
-    .find_map(|at| body.pointer(at)?.as_u64());
     // As an engine, a unit serves no prompt past its context and ends the answer where
     // the context does, whatever the request asks for: the answer's ids are allocated.
     let context = config.context_length;
@@ -583,21 +618,19 @@ async fn serve(
     let asked = asked.map(|asked| usize::try_from(asked).unwrap_or(usize::MAX));
     let tokens = asked.unwrap_or(config.output_tokens);
     let tokens = tokens.min(context - prompt.len());
-    let rank = body.get("data_parallel_rank").and_then(Value::as_u64);
-    let rank = rank.map(|rank| usize::try_from(rank).unwrap_or(usize::MAX));
     if let Some(rank) = rank.filter(|rank| *rank >= config.dp_size) {
         let ranks = config.dp_size;
         let unknown = format!("data_parallel_rank {rank}: the worker has {ranks} DP ranks");
         return Err((StatusCode::BAD_REQUEST, unknown));
     }
-    let (leg, says) = match kv {
-        Some(kv) if prefills => prefill_leg(state, config.backend, kv, body, &prompt),
-        Some(kv) if decodes => decode_leg(state, config, kv),
-        _ => (Leg::Whole, Says::Own),
-    };
     let output = answer(&prompt, tokens);
     let request = Request::of_tokens(&prompt, output, config.block_tokens);
     let request = request.spent(arrived.elapsed());
+    // The engine has the prompt in the request: the worker keeps its ids only for the
+    // hand-off that is to carry them.
+    if let Says::Handoff { prompt: ids, .. } = &mut says {
+        *ids = returns_ids.then_some(prompt);
+    }
     let answering = engine.run_request(rank, request, leg).await;
     let answering = answering.map_err(|reason| (StatusCode::BAD_GATEWAY, reason))?;
     Ok(Some(Serving { answering, says }))
@@ -606,13 +639,7 @@ async fn serve(
 /// The prefill leg of a pair, which the router caps at one token. A vLLM engine is told
 /// the id of the transfer by the router; an ATOM engine names it itself, in the hand-off
 /// it answers with, which the router passes on to the decode engine.
-fn prefill_leg(
-    state: &VirtualWorkerState,
-    backend: Backend,
-    kv: &Value,
-    body: &Value,
-    prompt: &[u32],
-) -> (Leg, Says) {
+fn prefill_leg(state: &VirtualWorkerState, backend: Backend, kv: &Value) -> (Leg, Says) {
     if backend != Backend::Atom {
         let transfer = kv["transfer_id"].as_str().map(str::to_string);
         return (Leg::Prefill { transfer }, Says::Own);
@@ -623,10 +650,10 @@ fn prefill_leg(
         "remote_engine_id": format!("http://{}", state.addr),
         "remote_host": state.addr.ip().to_string(), "remote_port": state.addr.port(),
         "tp_size": 1, "transfer_id": transfer});
-    let asked = body.get("return_token_ids").and_then(Value::as_bool) == Some(true);
+    // The prompt's ids, if the request asks for them, are added when they are known.
     let says = Says::Handoff {
         kv_transfer_params,
-        prompt: asked.then(|| prompt.to_vec()),
+        prompt: None,
     };
     let transfer = Some(transfer);
     (Leg::Prefill { transfer }, says)
@@ -789,6 +816,23 @@ mod tests {
 
     async fn get(url: &str, path: &str) -> (u16, Value) {
         answer_of(reqwest::Client::new().get(format!("{url}{path}"))).await
+    }
+
+    /// A worker takes a prompt of hundreds of thousands of tokens, whose request is
+    /// longer than the 2 MB a server takes unasked.
+    #[tokio::test]
+    async fn a_worker_takes_a_prompt_of_megabytes() {
+        let config = EngineConfig::default();
+        let mut worker =
+            VirtualWorker::new(fixture("http_regular_generate.json")).with_engine(config);
+        let url = worker.start().await.unwrap();
+        let prompt: Vec<u32> = (0..400_000).map(|id| 10_000 + id % 20_000).collect();
+        let request = json!({"input_ids": prompt, "sampling_params": {"max_new_tokens": 1}});
+        assert!(request.to_string().len() > 2 << 20);
+        let (status, answer) = post(&url, "/generate", &request).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["meta_info"]["prompt_tokens"], 400_000);
+        worker.stop().await;
     }
 
     /// A `/generate` request's `input_ids` are its prompt: the worker answers with the
