@@ -4344,6 +4344,7 @@ class FusedMoE(torch.nn.Module):
                 bf16,
                 online_quant_type=online_quant_type,
                 online_quant_dtype=online_quant_dtype,
+                source_quant_dtype=source_quant_dtype,
             )
             del bf16
             return quantized, quant_scale
@@ -4779,6 +4780,7 @@ class FusedMoE(torch.nn.Module):
                         weight,
                         online_quant_type,
                         online_quant_dtype,
+                        source_quant_dtype=source_quant_dtype,
                     )
             del w1_bf16, w3_bf16
 
@@ -4818,6 +4820,7 @@ class FusedMoE(torch.nn.Module):
                     w2_source,
                     online_quant_type,
                     online_quant_dtype,
+                    source_quant_dtype=source_quant_dtype,
                     w2_full_row=need_gather_w2,
                 )
             del w2_local, w2_source
@@ -5657,6 +5660,7 @@ class FusedMoE(torch.nn.Module):
         quant_type: QuantType,
         quant_dtype: torch.dtype,
         *,
+        source_quant_dtype: torch.dtype | None = None,
         w2_full_row: bool = False,
         synced: bool = False,
     ) -> None:
@@ -5674,6 +5678,7 @@ class FusedMoE(torch.nn.Module):
             weight.contiguous(),
             online_quant_type=quant_type,
             online_quant_dtype=quant_dtype,
+            source_quant_dtype=source_quant_dtype,
         )
         if shard_id in ("w1", "w3"):
             self._load_model_weight_or_group_weight_scale(

@@ -526,12 +526,14 @@ def test_per_expert_path_trims_the_source_intermediate_padding(monkeypatch):
             pass  # the stubbed loaders below take the quantized tensors
 
     monkeypatch.setattr(moe_mod, "Fp8MoEMethod", lambda *_a, **_k: Target())
-    quantized = []
-    monkeypatch.setattr(
-        moe_mod,
-        "quant_weight_online",
-        lambda w, **_k: quantized.append(w.clone()) or (w, None),
-    )
+    quantized, quant_kwargs = [], []
+
+    def record(w, **kwargs):
+        quantized.append(w.clone())
+        quant_kwargs.append(kwargs)
+        return w, None
+
+    monkeypatch.setattr(moe_mod, "quant_weight_online", record)
     monkeypatch.setattr(
         moe_mod, "get_tp_group", lambda: SimpleNamespace(all_gather=lambda x, dim: x)
     )
@@ -569,6 +571,8 @@ def test_per_expert_path_trims_the_source_intermediate_padding(monkeypatch):
     FusedMoE._online_quant(layer)
 
     assert len(quantized) == 3 * experts
+    # The MXFP4 source picks the exact power-of-two scale on E4M3FNUZ.
+    assert all(k["source_quant_dtype"] == dtypes.fp4x2 for k in quant_kwargs)
     for e in range(experts):
         full13 = dequant_weight_online(
             w13[e], w13_s[e], source.quant_type, source.quant_dtype
