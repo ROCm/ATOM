@@ -15,10 +15,10 @@ use tonic::{Request, Response as RpcResponse};
 use super::*;
 use crate::atom_engine::grpc::atom_engine_server::{AtomEngine, AtomEngineServer};
 use crate::atom_engine::grpc::{
-    prepare_structured_output_response::Response as Prepared, AbortRequest, AbortResponse,
-    GenerateRequest, GetModelInfoRequest, GetModelInfoResponse, GetServerInfoRequest,
-    GetServerInfoResponse, HealthCheckRequest, HealthCheckResponse, PrepareStructuredOutputRequest,
-    PrepareStructuredOutputResponse,
+    prepare_structured_output_response::Response as Derived, AbortRequest, AbortResponse,
+    GenerateError, GenerateRequest, GetModelInfoRequest, GetModelInfoResponse,
+    GetServerInfoRequest, GetServerInfoResponse, HealthCheckRequest, HealthCheckResponse,
+    PrepareStructuredOutputRequest, PrepareStructuredOutputResponse,
 };
 use crate::atom_engine::wire::PROTOCOL_VERSION;
 use crate::core::worker::{ConnectionMode, RuntimeType};
@@ -40,8 +40,9 @@ struct Call {
 }
 
 /// Hands each Session call to the test, answers GetServerInfo with its
-/// `kv_transfer_info` and `server_info`, PrepareStructuredOutput with `derived()` and
-/// Generate with one Complete per sibling; serves no other RPC.
+/// `kv_transfer_info` and `server_info`, PrepareStructuredOutput with `derived()`, or as
+/// `refusal` and `hold` say, and Generate with one Complete per sibling; serves no other
+/// RPC.
 struct FakeAtom {
     calls: mpsc::UnboundedSender<Call>,
     kv_transfer_info: String,
@@ -49,6 +50,10 @@ struct FakeAtom {
     server_info: Mutex<String>,
     /// What PrepareStructuredOutput was asked.
     asked: Mutex<Vec<PrepareStructuredOutputRequest>>,
+    /// Set, PrepareStructuredOutput refuses with this message and a 400.
+    refusal: Mutex<Option<String>>,
+    /// Set, PrepareStructuredOutput answers only once it is notified.
+    hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The Generate calls' requests.
     generated: Mutex<Vec<GenerateRequest>>,
 }
@@ -133,8 +138,19 @@ impl AtomEngine for FakeAtom {
         request: Request<PrepareStructuredOutputRequest>,
     ) -> Result<RpcResponse<PrepareStructuredOutputResponse>, Status> {
         self.asked.lock().push(request.into_inner());
+        let hold = self.hold.lock().clone();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
+        let response = match self.refusal.lock().clone() {
+            Some(message) => Derived::Error(GenerateError {
+                message,
+                http_status: 400,
+            }),
+            None => Derived::Sampling(derived()),
+        };
         Ok(RpcResponse::new(PrepareStructuredOutputResponse {
-            response: Some(Prepared::Sampling(derived())),
+            response: Some(response),
         }))
     }
 }
@@ -164,6 +180,8 @@ async fn serve(kv_transfer_info: &str) -> (String, Arc<FakeAtom>, mpsc::Unbounde
         kv_transfer_info: kv_transfer_info.to_string(),
         server_info: Mutex::new("{}".to_string()),
         asked: Mutex::default(),
+        refusal: Mutex::default(),
+        hold: Mutex::default(),
         generated: Mutex::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1686,6 +1704,372 @@ mod routed {
         };
         assert_eq!(max_tokens(&spec), Some(8));
         assert_eq!(spec.sampling, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn a_decode_leg_is_prepared_before_its_handoff_and_starts_without_asking_again() {
+        use crate::atom_engine::grpc::StructuredOutput;
+        use crate::routers::grpc::engine::atom::AtomCalls;
+
+        let (url, fake, mut calls) = serve("{}").await;
+        let decode = worker(&url, WorkerType::Decode);
+        let client = AtomClient::connect(&url).await.unwrap();
+        let over = AtomCalls::Session(Arc::new(AtomSessions::default()));
+        // What its pair gives the leg until the prefill hands off.
+        let before_handoff = r#"{"do_remote_prefill":true,"do_remote_decode":false}"#;
+        let request = GenerateRequest {
+            request_id: "r".into(),
+            prompt_token_ids: vec![1, 2],
+            structured_output: Some(StructuredOutput {
+                response_format_json: Some(r#"{"type":"json_object"}"#.into()),
+                ..Default::default()
+            }),
+            kv_transfer_params_json: Some(before_handoff.into()),
+            ..Default::default()
+        };
+
+        // Prepared while its prefill still runs: ATOM is asked now, with the leg's
+        // kv_transfer_params as they are.
+        let mut prepared = over.prepare(&client, request).await.unwrap();
+        let asked = fake.asked.lock().clone();
+        let [asked] = &asked[..] else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(
+            asked.kv_transfer_params_json.as_deref(),
+            Some(before_handoff)
+        );
+        assert!(prepared.request_mut().structured_output.is_none());
+
+        // The prefill has answered: the decode starts with what was prepared, its
+        // submit the first thing ATOM hears of it since.
+        prepared.request_mut().kv_transfer_params_json = Some(r#"{"transfer_id":"t"}"#.into());
+        let starting = prepared.start(&decode, &client);
+        let (mut call, started) = tokio::join!(accept(&mut calls, PROTOCOL_VERSION), starting);
+        assert!(started.is_ok());
+        let (spec, prompt, kv) = one_request(&mut call).await;
+        assert_eq!(fake.asked.lock().len(), 1);
+        assert_eq!((prompt, kv), (vec![1, 2], json!({"transfer_id": "t"})));
+        assert_eq!(spec.sampling, Some(prepared_sampling(asked)));
+    }
+
+    /// The sampling a Session submit carries for a request ATOM was `asked` to
+    /// prepare: the request's own, with the fields the fake derives.
+    fn prepared_sampling(asked: &PrepareStructuredOutputRequest) -> pb::SamplingParams {
+        let derived = derived();
+        pb::SamplingParams {
+            required_channel: derived.required_channel,
+            json_schema: derived.json_schema,
+            structured_tool_format: derived.structured_tool_format,
+            structured_reasoning_end: derived.structured_reasoning_end,
+            ..asked.sampling.clone().unwrap()
+        }
+    }
+
+    /// A router over the Session for a pair of `workers`.
+    async fn pair_router(workers: &[&Arc<dyn Worker>]) -> Arc<GrpcPDRouter> {
+        let context = test_mocks::app_context_with_hf_tokenizer("m");
+        let router = GrpcPDRouter::new(&over_sessions(context, workers)).await;
+        Arc::new(router.unwrap())
+    }
+
+    /// A chat with a response_format for `m` through `router`, under way: both legs
+    /// carry a StructuredOutput.
+    fn structured_chat_through(router: &Arc<GrpcPDRouter>) -> JoinHandle<HttpResponse> {
+        let format = json!({"type": "json_schema", "json_schema": {"name": "a", "schema": {}}});
+        let chat = json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "max_completion_tokens": 8, "response_format": format,
+        });
+        let chat: ChatCompletionRequest = serde_json::from_value(chat).unwrap();
+        let router = router.clone();
+        tokio::spawn(async move { router.route_chat(None, &chat, Some("m")).await })
+    }
+
+    /// That chat through a pair of `workers` over the Session. The router, and with it
+    /// the Sessions, lives as long as the request.
+    async fn structured_chat(workers: &[&Arc<dyn Worker>]) -> JoinHandle<HttpResponse> {
+        structured_chat_through(&pair_router(workers).await)
+    }
+
+    /// Waits until `fake` has been asked to prepare `n` requests.
+    async fn asked(fake: &FakeAtom, n: usize) {
+        let all = async {
+            while fake.asked.lock().len() < n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(HANG, all)
+            .await
+            .expect("the preparation was not asked");
+    }
+
+    /// Waits until `worker` carries no load.
+    async fn unloaded(worker: &Arc<dyn Worker>) {
+        let idle = async {
+            while worker.load() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(HANG, idle).await.expect("the worker stayed loaded");
+    }
+
+    /// P's Completion of `spec`, handing off `params`.
+    fn handed_off(spec: &pb::RequestSpec, params: &Json) -> Result<Frames, Status> {
+        let p_done = pb::Completion {
+            kv_transfer_params_output: Some(value(params).unwrap()),
+            ..completion(spec.seq_id, "max_tokens")
+        };
+        done(vec![(p_done, vec![5])])
+    }
+
+    /// A chat through a pair's relay over the Session, to its end. `held`: D's API
+    /// process answers the preparation only after P has completed.
+    async fn relayed_chat(held: bool) {
+        let (p_url, _, mut p_calls) = serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
+        let (d_url, d_fake, mut d_calls) = serve("{}").await;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        if held {
+            *d_fake.hold.lock() = Some(hold.clone());
+        }
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = structured_chat(&[&pw, &dw]).await;
+
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        let (p_spec, _, _) = one_request(&mut p_call).await;
+        // D is asked while P still prefills, for a P/D leg whose params are to come.
+        asked(&d_fake, 1).await;
+        let kv = d_fake.asked.lock()[0].kv_transfer_params_json.clone();
+        assert_eq!(
+            serde_json::from_str::<Json>(&kv.unwrap()).unwrap(),
+            json!({"do_remote_prefill": true, "do_remote_decode": false})
+        );
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+
+        let params = json!({"remote_host": "10.0.0.1"});
+        p_call.outbound.send(handed_off(&p_spec, &params)).unwrap();
+        if held {
+            // P's load ends at its Completion; D's submit waits for the preparation.
+            unloaded(&pw).await;
+            assert!(d_calls.try_recv().is_err());
+            hold.notify_one();
+        }
+        // D is submitted with what was prepared and P's params, and is not asked again.
+        let mut d_call = accept(&mut d_calls, PROTOCOL_VERSION).await;
+        let (d_spec, _, d_kv) = one_request(&mut d_call).await;
+        assert_eq!((pw.load(), dw.load()), (0, 1));
+        let enriched = json!({
+            "remote_host": "10.0.0.1", "remote_dp_size": 1, "remote_tp_size": 2,
+        });
+        assert_eq!(d_kv, enriched);
+        let asked = d_fake.asked.lock().clone();
+        let [asked] = &asked[..] else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(d_spec.sampling, Some(prepared_sampling(asked)));
+
+        let d_done = done(vec![(completion(d_spec.seq_id, "eos"), vec![21])]);
+        d_call.outbound.send(d_done).unwrap();
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_pairs_decode_is_prepared_while_prefill_runs_and_starts_with_what_was_prepared() {
+        relayed_chat(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_pairs_decode_waits_for_a_preparation_that_answers_after_prefill() {
+        relayed_chat(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_preparation_ends_the_pair_while_prefill_runs_and_hangs_up_on_it() {
+        let (p_url, _, mut p_calls) = serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
+        let (d_url, d_fake, mut d_calls) = serve("{}").await;
+        // D's API process refuses the preparation, once P has the request.
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *d_fake.hold.lock() = Some(hold.clone());
+        *d_fake.refusal.lock() = Some("no grammar on a P/D leg".into());
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        // The router outlives the request: P's Session is read after the answer, and a
+        // router dropped with its request closes the Session with the abort still unsent.
+        let router = pair_router(&[&pw, &dw]).await;
+        let request = structured_chat_through(&router);
+
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        let (p_spec, _, _) = one_request(&mut p_call).await;
+        asked(&d_fake, 1).await;
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+        hold.notify_one();
+
+        // The refusal is the pair's answer, with ATOM's status, while P still prefills:
+        // P's request is aborted and D was sent none.
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("no grammar on a P/D leg"), "{body}");
+        let message = next(&mut p_call).await;
+        assert!(
+            matches!(&message.body, Body::Abort(abort) if abort.seq_ids == [p_spec.seq_id]),
+            "{:?}",
+            message.body
+        );
+        assert!(d_calls.try_recv().is_err());
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_prefill_that_hands_nothing_off_ends_the_pair_without_waiting_for_decodes_preparation(
+    ) {
+        use crate::config::types::RetryConfig;
+
+        let (p_url, _, mut p_calls) = serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
+        let (d_url, d_fake, mut d_calls) = serve("{}").await;
+        // D's API process never answers a preparation.
+        *d_fake.hold.lock() = Some(Arc::new(tokio::sync::Notify::new()));
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = structured_chat(&[&pw, &dw]).await;
+
+        // P completes without kv_transfer_params: the HTTP router's 502, which the
+        // router retries. Every attempt ends at P's answer, its preparation unanswered.
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        for attempt in 1..=RetryConfig::default().max_retries as usize {
+            let (p_spec, _, _) = one_request(&mut p_call).await;
+            asked(&d_fake, attempt).await;
+            let p_done = done(vec![(completion(p_spec.seq_id, "max_tokens"), vec![5])]);
+            p_call.outbound.send(p_done).unwrap();
+        }
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert!(body.contains("missing kv_transfer_params"), "{body}");
+        assert!(d_calls.try_recv().is_err());
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_prefill_that_fails_ends_the_pair_without_waiting_for_decodes_preparation() {
+        let (p_url, _, mut p_calls) = serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
+        let (d_url, d_fake, _d_calls) = serve("{}").await;
+        // D's API process never answers the preparation.
+        *d_fake.hold.lock() = Some(Arc::new(tokio::sync::Notify::new()));
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = structured_chat(&[&pw, &dw]).await;
+
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        let (p_spec, _, _) = one_request(&mut p_call).await;
+        asked(&d_fake, 1).await;
+        let items = vec![pb::RejectedRequest {
+            seq_id: p_spec.seq_id,
+            reason: "prefill refused".into(),
+            code: Code::Invalid as i32,
+        }];
+        let rejected = frames(Body::Rejected(pb::Rejected { items }), Vec::new());
+        p_call.outbound.send(rejected).unwrap();
+
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("prefill refused"), "{body}");
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    /// A prefill instance that offers a v1 early handoff, and a decode instance that
+    /// accepts a chunked receive: a relay's prefill is asked to answer its handoff early.
+    const EARLY_PREFILL: &str =
+        r#"{"tp_size": 2, "kv_role": "kv_producer", "early_handoff": {"version": 1}}"#;
+    const CHUNKED_DECODE: &str = r#"{"kv_role": "kv_consumer", "chunked_receive": {"version": 1, "accepts": true, "tp_size": 2}}"#;
+
+    /// P's early answer over the Session: `params` for a request that has not ended.
+    fn early_handoff(seq_id: u64, params: &Json) -> Result<Frames, Status> {
+        let batch = pb::StreamBatch {
+            seq_ids: vec![seq_id],
+            token_counts: vec![0],
+            finished: vec![false],
+            num_cached_tokens: vec![0],
+            kv_transfer_params_outputs: HashMap::from([(0, value(params).unwrap())]),
+            ..Default::default()
+        };
+        frames(Body::Stream(batch), Vec::new())
+    }
+
+    #[tokio::test]
+    async fn an_early_handoff_pairs_decode_starts_once_prepared_while_prefill_still_runs() {
+        let (p_url, _, mut p_calls) = serve(EARLY_PREFILL).await;
+        let (d_url, d_fake, mut d_calls) = serve(CHUNKED_DECODE).await;
+        // D's API process answers the preparation only after P's handoff.
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *d_fake.hold.lock() = Some(hold.clone());
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = structured_chat(&[&pw, &dw]).await;
+
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        let (p_spec, _, p_kv) = one_request(&mut p_call).await;
+        assert_eq!(p_kv["early_handoff"], json!(true));
+        asked(&d_fake, 1).await;
+        let params = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        let handoff = early_handoff(p_spec.seq_id, &params);
+        p_call.outbound.send(handoff).unwrap();
+        // The handoff is in; D's submit waits for the preparation while P prefills.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(d_calls.try_recv().is_err());
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+        hold.notify_one();
+
+        // D is submitted with what was prepared and the handoff, P still loaded, and
+        // is not asked again.
+        let mut d_call = accept(&mut d_calls, PROTOCOL_VERSION).await;
+        let (d_spec, _, d_kv) = one_request(&mut d_call).await;
+        assert_eq!(d_kv["transfer_id"], json!("early-1"));
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+        let asked = d_fake.asked.lock().clone();
+        let [asked] = &asked[..] else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(d_spec.sampling, Some(prepared_sampling(asked)));
+
+        // P's end releases P alone; D's answer ends the pair.
+        let p_done = done(vec![(completion(p_spec.seq_id, "max_tokens"), vec![5])]);
+        p_call.outbound.send(p_done).unwrap();
+        unloaded(&pw).await;
+        assert_eq!(dw.load(), 1);
+        let d_done = done(vec![(completion(d_spec.seq_id, "eos"), vec![21])]);
+        d_call.outbound.send(d_done).unwrap();
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_prefill_failing_after_its_early_handoff_ends_a_pair_still_preparing_its_decode() {
+        let (p_url, _, mut p_calls) = serve(EARLY_PREFILL).await;
+        let (d_url, d_fake, mut d_calls) = serve(CHUNKED_DECODE).await;
+        // D's API process never answers the preparation.
+        *d_fake.hold.lock() = Some(Arc::new(tokio::sync::Notify::new()));
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = structured_chat(&[&pw, &dw]).await;
+
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        let (p_spec, _, _) = one_request(&mut p_call).await;
+        asked(&d_fake, 1).await;
+        let params = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        let handoff = early_handoff(p_spec.seq_id, &params);
+        p_call.outbound.send(handoff).unwrap();
+        // P fails after its handoff, with a status no retry follows.
+        let items = vec![pb::RejectedRequest {
+            seq_id: p_spec.seq_id,
+            reason: "prefill refused".into(),
+            code: Code::Invalid as i32,
+        }];
+        let rejected = frames(Body::Rejected(pb::Rejected { items }), Vec::new());
+        p_call.outbound.send(rejected).unwrap();
+
+        // P's error is the pair's answer, its decode's preparation still unanswered.
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("prefill refused"), "{body}");
+        assert!(d_calls.try_recv().is_err());
+        assert_eq!((pw.load(), dw.load()), (0, 0));
     }
 
     #[tokio::test]
