@@ -40,6 +40,11 @@ from atom.utils.decorators import mark_trace
 from .fp8_sparse_attention import _planes, sparse_attn_v41_paged_2src_fp8kv
 from .packed_rows import decode_rows
 
+try:
+    from aiter.ops.fused_norm_rope_attn_rope_cast import FusedAttentionTailPlan
+except ImportError:  # AITER builds predating ROCm/aiter#9115.
+    FusedAttentionTailPlan = None
+
 logger = logging.getLogger("atom")
 
 # Re-export the AITER predicate; the operator owns its capability rules.
@@ -344,6 +349,20 @@ def sparse_attn_v41_paged_2src_bf16(
     )
 
 
+def decode_tail_plan(step, ratio, query, pool, ring, prefix, pptr, extend, eptr):
+    """Share a plan across layers reading this step's CSR pair for the same ratio."""
+    # Older AITER wheels may expose the plan class without its eligibility API.
+    supports = getattr(FusedAttentionTailPlan, "is_supported", None)
+    if supports is None or not supports(query, pool, ring, prefix, extend):
+        return None
+    if step.tail_plans is None:
+        step.tail_plans = {}
+    if ratio not in step.tail_plans:
+        # The constructor records the update after fill_step_indptrs on this stream.
+        step.tail_plans[ratio] = FusedAttentionTailPlan(pptr, eptr)
+    return step.tail_plans[ratio]
+
+
 @mark_trace
 def fused_sparse_attn_v41_paged_2src(
     query,
@@ -360,15 +379,32 @@ def fused_sparse_attn_v41_paged_2src(
     positions,
     out=None,
     out_scale=None,
+    plan_context=None,
 ):
     """Raw BF16 Q to inverse-rotated MXFP8 output."""
     dim = query.shape[-1]
+    pool = _split(pool, dim)
+    kv = _split(kv, dim)
+    tail_plan = None
+    if plan_context is not None:
+        step, ratio = plan_context
+        tail_plan = decode_tail_plan(
+            step,
+            ratio,
+            query,
+            pool,
+            kv,
+            kv_indices_prefix,
+            kv_indptr_prefix,
+            kv_indices_extend,
+            kv_indptr_extend,
+        )
     output, output_scale, _ = fused_norm_rope_attn_rope_cast(
         query,
-        *_split(pool, dim),
+        *pool,
         kv_indices_prefix,
         kv_indptr_prefix,
-        *_split(kv, dim),
+        *kv,
         kv_indices_extend,
         kv_indptr_extend,
         attn_sink,
@@ -381,6 +417,7 @@ def fused_sparse_attn_v41_paged_2src(
         q_is_rotated=False,
         q_norm=False,
         num_splits=0,
+        **({"tail_plan": tail_plan} if tail_plan is not None else {}),
     )
     return output, output_scale
 

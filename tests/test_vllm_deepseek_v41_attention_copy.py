@@ -43,7 +43,9 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
-CORE_FORWARD_DIGEST = "b7e35cf68ab9b62a"
+# Native decode can share AITER tail plans on its step. The vLLM capture break
+# does not own those CSR buffers and continues to use ordinary fused dispatch.
+CORE_FORWARD_DIGEST = "87f17166b6f4525f"
 
 
 @pytest.fixture
@@ -690,12 +692,14 @@ def test_plugin_fused_region_writes_capture_buffers_and_orders_ring(
     plugin_attention, monkeypatch, decode, bounded
 ):
     events = []
-    hidden = torch.empty(1, 4, 32, dtype=torch.bfloat16)
-    q = torch.empty_like(hidden)
-    kv = torch.empty(1, 4, 4, dtype=torch.bfloat16)
-    q_scale = torch.empty(1, 4, 1, dtype=torch.uint8)
+    # Exercise the same H64 decode shape that uses a plan in native ATOM.
+    width, heads, dim = (264, 64, 512) if decode and not bounded else (4, 8, 4)
+    hidden = torch.empty(1, width, 32, dtype=torch.bfloat16)
+    q = torch.empty(1, width, heads * dim, dtype=torch.bfloat16)
+    kv = torch.empty(1, width, dim, dtype=torch.bfloat16)
+    q_scale = torch.empty(1, width, 1, dtype=torch.uint8)
     window = None if decode else object()
-    live = SimpleNamespace(decode=decode, requests=(object(),), width=4)
+    live = SimpleNamespace(decode=decode, requests=(object(),), width=width)
     frozen = SimpleNamespace(decode=not decode, requests=(), width=8)
     positions, rope = object(), object()
 
@@ -724,8 +728,8 @@ def test_plugin_fused_region_writes_capture_buffers_and_orders_ring(
         kv_fp8=True,
     )
     model = SimpleNamespace(
-        heads=8,
-        head_dim=4,
+        heads=heads,
+        head_dim=dim,
         spec=SimpleNamespace(layer_id=0, kv_owner=0),
         attn_sink=object(),
         softmax_scale=0.5,
@@ -736,7 +740,7 @@ def test_plugin_fused_region_writes_capture_buffers_and_orders_ring(
         wq_b=lambda q, **k: q,
     )
     queries = None
-    rows = 4
+    rows = width
     if bounded:
         rows = 2
         queries = SimpleNamespace(
@@ -744,12 +748,13 @@ def test_plugin_fused_region_writes_capture_buffers_and_orders_ring(
             take=lambda *xs: tuple(x[:, [1, 3]] for x in xs),
             indices=Mock(return_value=(4, 5, 6, 7)),
         )
-    values = torch.empty(rows, 1, 32, dtype=torch.float8_e4m3fn)
-    scales = torch.empty(rows, 1, 1, dtype=torch.uint8)
+    values = torch.empty(rows, heads // 8, dim * 8, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(rows, heads // 8, dim // 4, dtype=torch.uint8)
 
     def attend(query, pool, *args, **kwargs):
         events.append("attend")
-        assert query.shape == (rows, 8, 4) and query.dtype == torch.bfloat16
+        assert "plan_context" not in kwargs
+        assert query.shape == (rows, heads, dim) and query.dtype == torch.bfloat16
         assert pool is cache.main_view.return_value
         assert kwargs["out"] is values
         assert kwargs["out_scale"].data_ptr() == scales.data_ptr()
