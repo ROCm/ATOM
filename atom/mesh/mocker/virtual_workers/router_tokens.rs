@@ -122,6 +122,12 @@ impl RouterTokens {
     /// refuses it: it would not have come through one.
     pub async fn of(&self, path: &str, body: &Value) -> Result<Option<Vec<u32>>, Refused> {
         let body = Bytes::from(serde_json::to_vec(body).unwrap_or_default());
+        self.of_bytes(path, body).await
+    }
+
+    /// As [`Self::of`], for a request's body as it is sent: a caller that has the body
+    /// parsed need not keep that while the router's preparation has the request.
+    pub async fn of_bytes(&self, path: &str, body: Bytes) -> Result<Option<Vec<u32>>, Refused> {
         let tokens = routing_tokens(&self.app, path, body).await;
         tokens.map_err(|error| Refused {
             status: error.status.as_u16(),

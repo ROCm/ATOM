@@ -1,7 +1,12 @@
 use std::{path::PathBuf, time::Duration};
 
 use atomesh_mocker::{
+    run_dir::{self, ReplayArgs},
+    scenario::{self, ScenarioArgs},
     service_model::{Calibration, Fingerprint},
+    trace_gen::{self, TraceGenArgs},
+    trace_import::{self, TraceImportArgs},
+    trace_stat::{self, TraceStatArgs},
     virtual_workers::{engine::DEFAULT_CONTEXT_LENGTH, Backend, PdRole, StepGroup},
     EngineConfig, KvEventConfig, MockCase, ServiceConfig, VirtualRequestMode,
     VirtualRequestPipeline, VirtualRequestPipelineConfig, VirtualWorkerPool,
@@ -22,6 +27,16 @@ enum Command {
     BenchmarkRequest(BenchmarkRequestArgs),
     /// Run virtual backend workers in this process.
     VirtualWorkers(VirtualWorkersArgs),
+    /// Write a synthetic multi-turn trace for `replay`.
+    TraceGen(TraceGenArgs),
+    /// Write a recording, as the traces AgentX replays, as a trace for `replay`.
+    TraceImport(TraceImportArgs),
+    /// Print what a trace holds: sessions, turns, prompt lengths, the reuse it allows.
+    TraceStat(TraceStatArgs),
+    /// Play a trace against a router and leave the run directory.
+    Replay(ReplayArgs),
+    /// Run a scenario: virtual workers, the router and a trace, for each of its policies.
+    Scenario(ScenarioArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -331,6 +346,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.command {
         Command::BenchmarkRequest(args) => run_benchmark_request(args).await,
         Command::VirtualWorkers(args) => run_virtual_workers(args).await,
+        Command::TraceGen(args) => {
+            trace_gen::command(args).map_err(|error| -> Box<dyn std::error::Error> { error })
+        }
+        Command::TraceImport(args) => {
+            trace_import::command(args).map_err(|error| -> Box<dyn std::error::Error> { error })
+        }
+        Command::TraceStat(args) => {
+            trace_stat::command(args).map_err(|error| -> Box<dyn std::error::Error> { error })
+        }
+        Command::Replay(args) => {
+            let run = run_dir::command(args).await;
+            run.map_err(|error| -> Box<dyn std::error::Error> { error })
+        }
+        Command::Scenario(args) => {
+            let runs = scenario::command(args).await;
+            runs.map_err(|error| -> Box<dyn std::error::Error> { error })
+        }
     }
 }
 
