@@ -10,6 +10,7 @@ the same object hierarchy and skips the vision tower/projector tensors.
 
 import logging
 import weakref
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import ClassVar
 
@@ -653,7 +654,17 @@ class KimiSparseMoeBlock(nn.Module):
         fold prefix/routed/shared in FP32, then cast once and gather."""
         router_logits = self.gate(hidden_states)
         routed_input = self.routed_expert_down_proj(hidden_states)
-        routed_output = self.experts(routed_input, router_logits)
+        # Every row of an eager step is real when the host count says so: the
+        # routed experts then run without the device row count, on fused_moe's
+        # whole-batch paths (with the recipe's AITER_SITUV2_A4W4, one fused sort
+        # and no zeroing of masked rows).
+        forward = get_forward_context()
+        tokens = hidden_states.shape[0]
+        whole = (
+            forward.context is not None and forward.context.scheduled_tokens == tokens
+        )
+        with forward.use_pass_rows(tokens, None) if whole else nullcontext():
+            routed_output = self.experts(routed_input, router_logits)
         routed_output = self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
         shared_output = rows.scatter(self.shared_experts(hidden_states))
         # Match apply_attn_res's order without mutating the caller's prefix.

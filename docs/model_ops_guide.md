@@ -351,7 +351,10 @@ count (`pass_scheduled_tokens_gpu`): the MoE sort reads it as its row count, so
 a subset of the rows -- a PCP shard, gathered rows -- gets None and runs every
 row, unless it declares a pass of its own with its own count
 (`ForwardContext.use_pass_rows`, as V4.1's decoder does over a prefill's tails
-with `ReplayPlan.filled_gpu` / `finishing_gpu`). The rows travel in
+with `ReplayPlan.filled_gpu` / `finishing_gpu`). A pass whose rows are all real
+declares no count (None), and its consumers run every row on the whole-batch
+paths: the Kimi-K3 row tail does so for its routed experts on an eager step
+whose host count equals its rows. The rows travel in
 `RoutedRowsWire`, the method's `routed_rows_wire` -- the one format both the
 gathers and the MoRI v1 dispatch use: MXFP4 under `ATOM_MORI_FP4_DISPATCH`,
 MXFP8 where the experts take MXFP8 activations (FlyDSL `fused_moe`, the Triton

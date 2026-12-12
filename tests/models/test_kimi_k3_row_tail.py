@@ -729,3 +729,54 @@ def test_mono_fallback_uses_post_attention_reduction():
     )
     assert torch.equal(partial, normed + 1) and residual is prefix
     assert torch.equal(blocks, bank)
+
+
+@pytest.mark.parametrize(
+    "scheduled,count_seen", [(8197, False), (8190, True)], ids=["whole", "padded"]
+)
+def test_row_tail_experts_drop_the_row_count_on_whole_steps(
+    ranks, monkeypatch, scheduled, count_seen
+):
+    import sys
+
+    fc = sys.modules["atom.utils.forward_context"]
+    monkeypatch.setattr(kimi, "get_forward_context", fc.get_forward_context)
+    tokens = 8197
+
+    def on_rank(rank):
+        count = torch.tensor([scheduled], dtype=torch.int32)
+        context = fc.Context(
+            positions=None,
+            is_prefill=True,
+            scheduled_tokens=scheduled,
+            running_tokens=tokens,
+            scheduled_tokens_gpu=count,
+        )
+        # The rank threads' own forward contexts, as in one process per rank.
+        fc._forward_context_local.ctx = fc.ForwardContext(context=context)
+        seen = []
+        block = _block(_weights(), rank, [])
+        inner = block.experts.fn
+
+        def experts(x, logits):
+            context = fc.get_forward_context().context
+            seen.append(fc.pass_scheduled_tokens_gpu(x.shape[0]))
+            assert context.running_tokens == tokens
+            return inner(x, logits)
+
+        block.experts.fn = experts
+        rows = tp_rows.TpRowShard(tokens, WORLD, rank)
+        try:
+            block.row_sharded_moe(
+                torch.ones(tokens, HIDDEN).bfloat16(),
+                rows,
+                torch.zeros(rows.chunk, HIDDEN).bfloat16(),
+            )
+        finally:
+            fc._forward_context_local.ctx = None
+        restored = (
+            context.scheduled_tokens_gpu is count and context.running_tokens == tokens
+        )
+        return seen == [count if count_seen else None], restored
+
+    assert ranks(on_rank) == [(True, True)] * WORLD
