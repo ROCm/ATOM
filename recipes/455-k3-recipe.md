@@ -10,7 +10,9 @@
 >   - ATOM `k3-455-dev` @ `b8c1d8886` plus the MoRIIO fabric transfer-slot fix of this recipe's commit. The fix matters
 >     only where P stages through transfer slots: c1024.
 >   - aiter `k3-455-dev` @ `84d82c1d0`;
->   - `module_mla_*` and `module_deepgemm_opus` were rebuilt ([Software](#software)).
+>   - `module_mla_*` and `module_deepgemm_opus` were rebuilt ([Software](#software));
+>   - c64 (12-12) also ran ROCm/ATOM#4452 (D sends its push asks as soon as their step's forwards are done) and a router
+>     built from this ATOM's `atom/mesh` with `--atom-pd-concurrent` ([Router](#router)).
 > - **Method:** MLPerf Endpoints `4b385eb`, iteration budgets (c1024 6×613, c192 2×613, c96 / c32 1×613), false mode,
 >   with the client stopped once every window turn is done.
 > - **VR** is NVIDIA's Vera Rubin NVL72 (TRT-LLM + Dynamo) provisional submission of 11-22 (published 11-23 on
@@ -23,16 +25,22 @@
 > | c192 | `CT-D16b-flydsl` (W2) | **92.33** | **501** | 8.91 / 11.09 ms | 0.76 / 1.13 s | 1,179 s (2×613) | 73.57 / 338 |
 > | c112 | `CT-D16r-c112` | **111.7** | **311** | 7.58 / 9.27 ms | 0.55 / 0.81 s | 915 s (1×613) | 101.81 / 258 |
 > | c96 | `CT-D16p-c96` | 114.4 | **296** | 7.41 / 9.06 ms | 0.55 / 0.79 s | 1,023 s (1×613) | no c96; ~113 / ~233 between c64 and c112 |
-> | c64 | `CT-D16s-c64` (k=6) | 124.6 | **219** | 6.55 / 8.50 ms | 0.50 / 0.73 s | 1,505 s (1×613) | **135.78** / 182 |
-> | c32 | `CT-D16p-c32` | 139.6 | 122 | 6.13 / 7.45 ms | 0.43 / 0.65 s | 2,975 s (1×613) | **195.96** / 118 |
+> | c64 | `CT-D16t-c64` (k=6, #4452 + rebuilt router) | 125.3 | **219** | 6.49 / 8.4 ms | 0.49 / 0.73 s | 1,498 s (1×613) | **135.78** / 182 |
+> | c32 | `CT-D16s-c32` (k=6) | 140.5 | **124** | 5.81 / 7.5 ms | 0.44 / 0.66 s | 2,964 s (1×613) | **195.96** / 118 |
 >
 > - Every run: 0 failed turns, GSM8K 0.9636-0.9666, multi-turn check 8/8.
 > - **Against VR:**
 >   - VR's windows are official-length (≥ 2,400 s); ours are iteration windows, whose contexts are shorter.
 >   - Ahead at c192 and c112; level at c96; behind at c1024 (P is the bound with 8 prefill GPUs, against VR's 16)
->     and on c64 / c32's interactivity. At c64 our TPOT is lower than VR's (6.55 against 7.2 ms): the gap is TTFT
->     (0.50 against 0.28 s), as at c32 (0.43 against 0.17 s). VR's low-concurrency points prefill on TP8; ours
->     prefills one request through 8 PP stages one after another (~0.19 s), and the P -> D hand-off adds ~0.14 s.
+>     and on c64 / c32's interactivity.
+>   - **c64:** our decode time per turn is about VR's (3.16 s for 464 tokens); the gap is TTFT, 0.545 s mean
+>     against VR's ~0.3 s.
+>     - P prefills a typical turn (128 new tokens p50) through 8 stages at ~10 ms each, its weights read once a stage:
+>       ~100 ms before any queueing (P's own TTFT: 222 ms mean at c64).
+>     - The PD path (router, hand-off, D's first step) adds ~90 ms at idle.
+>     - VR's low-concurrency points prefill on TP8.
+>   - **c32:** VR decodes ~30% faster at 1-2 requests a D rank (2.26 against 2.94 s a turn), and its TTFT is 0.29 s
+>     lower. Even at zero TTFT ours would be ~162.
 > - **Against DP8 on the same rack** (R1b, 16 GPUs, c192): 65.17 / 571. The wide D gives up 12% of tok/s/GPU for +42%
 >   interactivity.
 > - **c192 at DSpark k=5** gave 91.7 / 503, the same as k=4.
@@ -41,6 +49,8 @@
 >   - Sticky sessions put 1.48× the mean in-flight context on the busiest rank (p50, c192).
 >   - At low concurrency D's step is mostly fixed cost: 20-24 ms at c96 with 2-4 requests a rank, against 22-30 ms at
 >     c192 with ~8. Glue kernels and gaps alone are ≈ 5 ms a step (#954).
+>   - At c64 (12-12 trace of dp0): 21.1 ms a step, 18.7 ms at no request a rank and 19.7 ms at four. MoE is 9.4 ms of
+>     it (stage 1, GEMM2, plan with the cross-rank wait, combine): latency across 16 ranks on 4 trays.
 >
 > **12-10: c192 decode work on `k3-455-dev`** (this recipe's code + ROCm/aiter#9556). New c192 defaults in the script:
 > - **Decode fusions** (`K3_DECODE_FUSIONS`, default 1 at c192). AttnRes writes the attention input's FP8 + E8M0 scales
@@ -600,11 +610,12 @@ environment (P ignores the D knobs and D the P ones). [Per-point settings](#the-
 the values:
 
 ```bash
-PT=c192   # c1024 | c192 | c96 | c32 (any lower concurrency runs c192's settings)
+PT=c192   # c1024 | c192 | c112 | c96 | c64 | c32 (any lower concurrency runs c192's settings)
 WD="-e D_DP=16 -e D_MBT=2048 -e D_GMU=0.86 -e P_PREFILL_ATTN=flydsl"
 case $PT in
-  c1024) WD="$WD -e POINT=c1024 -e D_LOSSLESS=1 -e K3_DECODE_FUSIONS=1" ;;   # P transfer slots 128: needs the fabric fix below
-  *)     WD="$WD -e POINT=c192 -e D_SEQS=32" ;;
+  c1024)   WD="$WD -e POINT=c1024 -e D_LOSSLESS=1 -e K3_DECODE_FUSIONS=1" ;;   # P transfer slots 128: needs the fabric fix below
+  c64|c32) WD="$WD -e POINT=c192 -e D_SEQS=32 -e DSPARK_K=6" ;;   # c64 also ran ATOM_PD_LATE_KV=1 with the rebuilt router
+  *)       WD="$WD -e POINT=c192 -e D_SEQS=32" ;;
 esac
 i=0; for t in <D0> <D1> <D2> <D3>; do
   ssh $t "docker exec -d $WD k3pd bash -c 'bash /root/.cache/k3pd_server.sh D $((4 * i)) > /root/.cache/logs/D.log 2>&1'"
@@ -632,7 +643,30 @@ ssh <P1> "docker exec -d $WD k3pd bash -c 'bash /root/.cache/k3pd_server.sh P 4 
 
 ## Router
 
-Run the router on any host that reaches both API servers, for example D's second tray:
+Run the router on any host that reaches both API servers, for example D's second tray.
+
+- **The image's router is old.** `/usr/local/bin/atomesh` in image 1203 is an Aug-20 build (0.1.0).
+  - It does not ask P to echo the prompt ids, so D renders and tokenizes every ~60K-token prompt again.
+  - It has no `--atom-pd-concurrent`.
+- **c64 (12-12) ran a build of this ATOM's `atom/mesh`** (atomesh 0.2.0):
+  - P echoes the prompt ids and D uses them.
+  - `--atom-pd-concurrent` opens D's leg while P prefills (D needs `ATOM_PD_LATE_KV=1`; a D without it answers 404,
+    and the router falls back to the serial relay).
+  - The new router rejects a message with empty `content` (400). The benchmark client's requests passed it (0 failed
+    turns).
+- **Building it** takes ~4 min in the serving container (cargo is in the image):
+
+```bash
+docker exec k3pd bash -c 'ulimit -n 524288; cd /app/ATOM/atom/mesh && CARGO_TARGET_DIR=/root/atomesh-target cargo build --release'
+docker cp k3pd:/root/atomesh-target/release/atomesh ./atomesh-$(docker exec k3pd git -c safe.directory='*' -C /app/ATOM rev-parse --short HEAD)
+# then, in the docker run below: -v $PWD/atomesh-<sha>:/zj/atomesh:ro --entrypoint /zj/atomesh instead of
+# --entrypoint atomesh, and --atom-pd-concurrent after --prometheus-port 29100;
+# and in the launch: WD="$WD -e ATOM_PD_LATE_KV=1" (D reads it; P ignores it)
+```
+
+- Without `ulimit -n`, cargo stops on "Too many open files".
+
+The image's router:
 
 ```bash
 docker run -d --name k3pd_router --network=host --ulimit nofile=1048576:1048576 \
@@ -815,13 +849,19 @@ The 12-11 runs set these on top of `POINT`'s settings above. c96 and c32 run `PO
 | P FP8 prefill attention (`P_PREFILL_ATTN`) | flydsl | flydsl |
 | decode fusions (`K3_DECODE_FUSIONS`) | on | on (default) |
 | DSpark draft (`DSPARK_DRAFT`) | inferact (default) | radixark (default) |
-| DSpark draft tokens (`DSPARK_K`) | 4 | 4 at c192 / c112 / c96 (k=5 at c192: the same, #578); 6 at c64 (3.37 tokens a forward against 3.10 at k=4: at 1-4 requests a rank D's step is mostly fixed cost) |
+| DSpark draft tokens (`DSPARK_K`) | 4 | 4 at c192 / c112 / c96 (k=5 at c192: the same, #578); 6 at c64 and c32 (3.37 tokens a forward against 3.10 at k=4: at 1-4 requests a rank D's step is mostly fixed cost). k=7, RadixArk's trained block size, gave 124.3 against 125.3 at c64: +1.6% tokens a forward, +3.7% step |
+| router | the image's atomesh | c64: atomesh built from this ATOM's `atom/mesh`, `--atom-pd-concurrent`, D `ATOM_PD_LATE_KV=1` ([Router](#router)) |
 
 - `K3_DECODE_FUSIONS` defaults to on only at c192, so set `K3_DECODE_FUSIONS=1` at c1024. Of its four switches,
   `AITER_S1F_DECODE_DISPATCH` does nothing at EP16: its table (`s1f_ctl._S1F_DECODE_DISPATCH`) has one key, Kimi-K3 at
   EP8 (top-k 16, hidden 3584, 112 experts a rank); an EP16 rank has 56.
 - `D_SEQS=32` at c192 and below: c192 spreads ~12 users over a rank, and fewer graphs start D faster (with the
   RadixArk draft, graph capture takes ~9 s a graph).
+- **c64 ran ROCm/ATOM#4452.** D's push asks go out as soon as their step's forwards are done instead of at the next
+  engine step: D's gate 20.8 → 15.9 ms mean, the whole hand-off 100 → 81 ms with the rebuilt router (#578).
+  - P's push write time still grows with the PP stage (stage 0 → 7: 3.3 → 42.3 ms mean at c64, for ~0.9 MB each);
+    the cause is open.
+  - k=7 at c64 is above; k=8 drafts past the draft's trained block (RoPE-extrapolated) and was not run.
 - **P's transfer slots need the MoRIIO fabric fix** (`atom/kv_transfer/disaggregation/moriio/moriio_connector.py`,
   in this recipe's code since 12-11). On `k3-455-dev` @ `b8c1d8886`, the fabric registration did not set
   `_has_transfer_slots`.
