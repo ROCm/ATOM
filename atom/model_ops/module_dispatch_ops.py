@@ -239,10 +239,12 @@ direct_register_custom_op(
 
 
 # K3 DP TP-sliced MoE (``atom.models.kimi_k3.mono.dp_tpmoe``): the block's
-# routed experts on its TP slices, one opaque op over the section's launches
-# (pack, row gather, fused MoE, scatter-reduce). Caller contract: the block's
+# routed experts, one opaque op that picks per call between the section's
+# launches on its TP slices (pack, row gather, fused MoE, scatter-reduce) and
+# the block's experts. Caller contract: the block's
 # ``dp_tpmoe_experts(routed_input, router_logits) -> routed rows`` and
-# ``moe_hidden_size`` for the fake shape.
+# ``moe_hidden_size`` for the fake shape. ``routed_input`` is declared mutated,
+# as the experts' own op (``moe_forward``) declares its input.
 
 
 def k3_dp_tpmoe(
@@ -261,7 +263,7 @@ def _k3_dp_tpmoe_fake(
 direct_register_custom_op(
     op_name="k3_dp_tpmoe",
     op_func=k3_dp_tpmoe,
-    mutates_args=(),
+    mutates_args=["routed_input"],
     fake_impl=_k3_dp_tpmoe_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
