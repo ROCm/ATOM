@@ -32,6 +32,7 @@ def test_warmup_batch_is_a_prefill(
         max_num_seqs=256,
         max_num_batched_tokens=warmup_tokens,
         enable_dp_attention=True,
+        enable_tbo=False,
         speculative_config=None,
     )
     runner.block_size = 16
@@ -87,6 +88,7 @@ def test_dp_decode_warmup_independent_of_mixed(
         max_num_seqs=4,
         enable_dp_attention=dp_attention,
         enable_mixed_prefill_decode=mixed,
+        enable_tbo=False,
         max_num_batched_tokens=tokens,
         prefill_context_parallel_size=1,
         speculative_config=(
