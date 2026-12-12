@@ -23,7 +23,7 @@ from test_lmcache_mp_async_lookup import CHUNK, _Adapter, _Client
 from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
 from atom.kv_transfer.offload.metadata import LoadSpec
 from atom.kv_transfer.offload.mp import lookup as mp_lookup
-from tests.lmcache_mp_support import bare_mp_scheduler
+from tests.lmcache_mp_support import bare_mp_scheduler, lookup_backend
 
 MIN_LOAD = 32
 
@@ -67,10 +67,10 @@ def _scheduler(monkeypatch, *, chunks=8, lookup_done=False):
     """An MP scheduler over the async-capable fake adapter."""
     adapter = _Adapter(_Client(chunks, lookup_done=lookup_done))
     client = mp_lookup._MPLookupClient(
-        adapter, config=_config(), timeout=1.0, poll_interval=0.01
+        lookup_backend(adapter), config=_config(), timeout=1.0, poll_interval=0.01
     )
     sched = bare_mp_scheduler()
-    sched._mp_adapter = adapter
+    sched._lookup_backend = client._backend
     ChunkedOffloadSchedulerBase.__init__(
         sched, _config(), chunk_size=CHUNK, lookup_client=client
     )

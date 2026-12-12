@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Scheduler-side LMCache MP lookups and their read-lock bookkeeping."""
+"""Scheduler-side LMCache MP lookups and their read-lock bookkeeping.
+
+The lookups go through the backend's `api.LookupBackend`: a ticket per lookup,
+acknowledged first (`LookupTicket.acked`), then answered (`poll_lookup`).
+"""
 
 from __future__ import annotations
 
@@ -16,18 +20,11 @@ from typing import Any
 
 from atom.kv_transfer.offload._offload_common import CACHE_SALT_TAG
 from atom.kv_transfer.offload.lookup_client import LookupClient
+from atom.kv_transfer.offload.mp import api
 from atom.kv_transfer.offload.mp.deployment import _mp_session_id
 from atom.kv_transfer.offload.mp.lookup_driver import _DRIVER_POLL_S, _LookupDriver
 
 logger = logging.getLogger("atom")
-
-_ASYNC_ADAPTER_ATTRS = (
-    "_client",
-    "_parallel",
-    "_create_key",
-    "_pending_lookups",
-    "_lookup_results",
-)
 
 # Status re-queries for a discarded lookup before its locks are left to the TTL.
 _ORPHAN_STATUS_RETRIES = 8
@@ -68,6 +65,8 @@ class _LookupState:
     hit: int | None = None
     retrieve_start: int | None = None
     retrieve_end: int | None = None
+    # The synchronous lookup's ticket, while it is unanswered.
+    ticket: Any = None
 
 
 class _MPLookupClient(LookupClient):
@@ -77,7 +76,7 @@ class _MPLookupClient(LookupClient):
 
     def __init__(
         self,
-        adapter: Any,
+        backend: api.LookupBackend,
         *,
         config: Any,
         timeout: float,
@@ -91,19 +90,23 @@ class _MPLookupClient(LookupClient):
         if not 0 < read_ttl_s < float("inf"):
             raise ValueError("lmcache.mp.read_ttl_seconds must be finite and > 0")
         # Every public method holds it. Reentrant: methods call one another,
-        # and a `_LockedAdapter` around `adapter` takes the same lock.
+        # and a `_LockedAdapter` around `backend` takes the same lock. Tickets
+        # are only touched under it too.
         self._lock = lock if lock is not None else threading.RLock()
-        self._adapter = adapter
+        self._backend = backend
         self._config = config
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._lookups: dict[str, _LookupState] = {}
-        # lookup_id -> [request_id, prompt length, phase, future]
+        # lookup_id -> [request_id, prompt length, phase, ticket]
         self._async: dict[str, list] = {}
+        # lookup_id -> `tier_cache_salt` offered before the lookup is sent;
+        # the backend keys the session by it from `submit_lookup` on.
+        self._salts: dict[str, str] = {}
         # Prompts of submitted lookups not yet consumed, to free their locks.
         self._async_tokens: dict[str, list[int]] = {}
-        # Answered async hits. Kept here, not only in the adapter's result
-        # cache, which `cleanup_lookup_result` clears by request ID.
+        # Answered async hits. Kept here, not only on the backend's ticket,
+        # which `cleanup` drops by session.
         self._async_hits: dict[str, int] = {}
         self._orphans: set[str] = set()
         # Failed status queries retried per discarded lookup.
@@ -122,17 +125,8 @@ class _MPLookupClient(LookupClient):
         self.driver_stats = {"sent": 0, "stale_released": 0}
         # False: no async lookup is queued or sent (`set_enabled`).
         self._enabled = True
-        # The non-blocking path drives LMCache's ATOM adapter through its
-        # internals (message-queue client and result caches). An adapter
-        # without them falls back to the synchronous lookup.
-        missing = [name for name in _ASYNC_ADAPTER_ATTRS if not hasattr(adapter, name)]
-        self._async_supported = not missing
-        if missing:
-            logger.warning(
-                "LMCache MP adapter %s lacks %s; tier lookups stay synchronous",
-                type(adapter).__name__,
-                ", ".join(missing),
-            )
+        # A backend whose `submit_lookup` may block is asked only at admission.
+        self._async_supported = bool(backend.static_caps.async_lookup)
         self._driver: _LookupDriver | None = None
         if driver_window is not None and self._async_supported:
             self._driver = _LookupDriver(self, driver_window)
@@ -250,7 +244,7 @@ class _MPLookupClient(LookupClient):
     # request still waits; `pump` advances it without blocking. Either way the
     # answered hit is kept in `_async_hits`, so the synchronous `lookup` that
     # later consumes it returns at once, and `discard` can still free its
-    # locks after the adapter's result cache was cleaned up.
+    # locks after the backend dropped its ticket.
 
     @_locked
     def submit(
@@ -271,36 +265,26 @@ class _MPLookupClient(LookupClient):
             or lookup_id in self._lookups
         ):
             return False
-        adapter = self._adapter
+        if len(token_ids) < int(self._backend.chunk_tokens):
+            return False
         request_id = _mp_session_id(self._config, lookup_id)
-        if (
-            request_id in adapter._pending_lookups
-            or request_id in adapter._lookup_results
-        ):
-            return False
-        chunk = int(adapter.lmcache_tokens_per_chunk)
-        aligned_end = (len(token_ids) // chunk) * chunk
-        if aligned_end == 0:
-            return False
-        key = adapter._create_key(
-            token_ids,
-            start=0,
-            end=aligned_end,
-            request_id=request_id,
-            worker_id=None,
+        ticket = self._backend.submit_lookup(
+            request_id, token_ids, salt=self._salts.pop(lookup_id, "")
         )
-        future = adapter._client.lookup(key, adapter._parallel.tp_size)
-        self._async[lookup_id] = [request_id, len(token_ids), "lookup", future]
+        if not ticket.fresh:
+            # Already outstanding for this session (sent another way).
+            return False
+        self._async[lookup_id] = [request_id, len(token_ids), "lookup", ticket]
         self._async_tokens[lookup_id] = token_ids
         return True
 
     def _salt_session(self, lookup_id: str, request_configs: dict | None) -> None:
-        """Have the adapter key `lookup_id`'s session by its prompt's media
-        (`tier_cache_salt`), until the session ends."""
+        """Key `lookup_id`'s session by its prompt's media (`tier_cache_salt`):
+        the backend takes it with the lookup and keeps it until the session
+        ends."""
         salt = (request_configs or {}).get(CACHE_SALT_TAG)
         if salt:
-            session = _mp_session_id(self._config, lookup_id)
-            self._adapter.salt_session(session, salt)
+            self._salts[lookup_id] = salt
 
     @_locked
     def set_enabled(self, enabled: bool) -> None:
@@ -349,23 +333,16 @@ class _MPLookupClient(LookupClient):
         """One non-blocking step of an async lookup. True once answered."""
 
         entry = self._async[lookup_id]
-        request_id, _, phase, future = entry
-        adapter = self._adapter
+        _, _, phase, ticket = entry
         if phase == "lookup":
-            if not future.query():
+            if not ticket.acked():
                 return False
-            future.result(timeout=0)
-            adapter._pending_lookups.add(request_id)
+            # Acked: the server may hold read locks for it from here on.
             entry[2] = phase = "status"
-            entry[3] = future = adapter._client.query_prefetch_status(request_id)
-        if not future.query():
+        hit = self._backend.poll_lookup(ticket)
+        if hit is None:
             return False
-        result = future.result(timeout=0)
-        if result is None:
-            entry[3] = adapter._client.query_prefetch_status(request_id)
-            return False
-        hit = int(result) * int(adapter.lmcache_tokens_per_chunk)
-        adapter._lookup_results[request_id] = hit
+        hit = int(hit)
         self._async_hits[lookup_id] = hit
         self._answered_at[lookup_id] = time.monotonic()
         del self._async[lookup_id]
@@ -432,11 +409,11 @@ class _MPLookupClient(LookupClient):
             self._status_retries.pop(lookup_id, None)
             return False
         # A failed re-query still counts as a try and keeps the lookup in
-        # flight: the next pump re-raises on the stale future and lands here
+        # flight: the next pump re-raises on the stale status query and lands here
         # again, so the bound above is what ends it, not the first failure.
         self._status_retries[lookup_id] = tries + 1
         try:
-            entry[3] = self._adapter._client.query_prefetch_status(entry[0])
+            self._backend.requery_lookup(entry[3])
         except Exception:
             logger.warning(
                 "LMCache MP: could not re-query discarded lookup %s (try %d/%d)",
@@ -468,9 +445,9 @@ class _MPLookupClient(LookupClient):
     def _forget_orphan(self, lookup_id: str) -> None:
         """Drop every record of a discarded lookup that failed or timed out.
 
-        Includes the adapter's pending/result entry, which `submit` checks:
-        left behind, it would leak and block a reused request ID. The read
-        locks themselves are left to the read TTL, as in
+        Includes the backend's ticket for the session, which `submit`
+        checks: left behind, it would leak and block a reused request ID. The
+        read locks themselves are left to the read TTL, as in
         `clear_lookup_status`.
         """
         self._orphans.discard(lookup_id)
@@ -479,13 +456,14 @@ class _MPLookupClient(LookupClient):
         self._async_tokens.pop(lookup_id, None)
         self._async_hits.pop(lookup_id, None)
         self._answered_at.pop(lookup_id, None)
+        self._salts.pop(lookup_id, None)
         self._try_cleanup_lookup_result(lookup_id)
         self._window_freed()
 
     def _try_cleanup_lookup_result(self, lookup_id: str) -> None:
-        """Clear the adapter's entry for `lookup_id`; never raises."""
+        """Clear the backend's ticket for `lookup_id`; never raises."""
         try:
-            self._adapter.cleanup_lookup_result(_mp_session_id(self._config, lookup_id))
+            self._backend.cleanup(_mp_session_id(self._config, lookup_id))
         except Exception:
             logger.warning(
                 "LMCache MP: cleaning up discarded lookup %s failed",
@@ -525,10 +503,8 @@ class _MPLookupClient(LookupClient):
             # needs it as a save floor (`pop_discarded_hits`).
             self._discarded_hits[lookup_id] = int(hit)
         if hit and token_ids is not None:
-            self._adapter.free_lookup_locks(
-                token_ids=token_ids, start=0, end=hit, request_id=request_id
-            )
-        self._adapter.cleanup_lookup_result(request_id)
+            self._backend.release_locks(request_id, token_ids, 0, hit)
+        self._backend.cleanup(request_id)
 
     @_locked
     def pop_discarded_hits(self) -> dict[str, int]:
@@ -541,6 +517,7 @@ class _MPLookupClient(LookupClient):
         """Forget an async lookup its request will never consume."""
 
         self._offered.pop(lookup_id, None)
+        self._salts.pop(lookup_id, None)
         if lookup_id in self._async:
             # Still in flight: its locks exist only once it answers.
             self._orphans.add(lookup_id)
@@ -599,21 +576,29 @@ class _MPLookupClient(LookupClient):
             self._async_tokens.pop(lookup_id, None)
             self._answered_at.pop(lookup_id, None)
             async_hit = self._async_hits.pop(lookup_id, None)
+            salt = self._salts.pop(lookup_id, "")
             state = _LookupState(token_ids=list(token_ids))
             self._lookups[lookup_id] = state
             if async_hit is not None:
                 state.hit = async_hit
                 self._window_freed()
                 return async_hit
+            if len(token_ids) < int(self._backend.chunk_tokens):
+                # Shorter than one chunk: nothing to ask.
+                state.hit = 0
+                return 0
             request_id = _mp_session_id(self._config, lookup_id)
-            self._adapter.maybe_submit_lookup_request(request_id, token_ids)
+            state.ticket = ticket = self._backend.submit_lookup(
+                request_id, token_ids, salt=salt
+            )
         deadline = time.monotonic() + self._timeout
         while True:
             with self._lock:
-                result = self._adapter.check_lookup_result(request_id)
+                result = self._backend.poll_lookup(ticket) if ticket.acked() else None
                 if result is not None:
                     hit = int(result)
                     state.hit = hit
+                    state.ticket = None
                     return hit
             if time.monotonic() >= deadline:
                 logger.warning(
@@ -621,9 +606,9 @@ class _MPLookupClient(LookupClient):
                     self._timeout,
                     lookup_id,
                 )
-                # The MP API has no cancel-prefetch call. Keep the adapter job
-                # intact so request_finished() can release locks if the result
-                # becomes available; eagerly cleaning it here would orphan the
+                # The MP API has no cancel-prefetch call. Keep the ticket so
+                # request_finished() can release locks if the result becomes
+                # available; eagerly cleaning it here would orphan the
                 # server-side lookup and its locks. `state.hit` stays None,
                 # which is what tells clear_lookup_status() the job is still
                 # outstanding.
@@ -665,11 +650,8 @@ class _MPLookupClient(LookupClient):
                 f"retrieve end {end} exceeds lookup hit {state.hit} for {lookup_id}"
             )
         if state is not None and state.hit is not None and start > 0:
-            self._adapter.free_lookup_locks(
-                token_ids=state.token_ids,
-                start=0,
-                end=min(start, state.hit),
-                request_id=request_id,
+            self._backend.release_locks(
+                request_id, state.token_ids, 0, min(start, state.hit)
             )
         if (
             state is not None
@@ -677,16 +659,11 @@ class _MPLookupClient(LookupClient):
             and end is not None
             and end < state.hit
         ):
-            self._adapter.free_lookup_locks(
-                token_ids=state.token_ids,
-                start=end,
-                end=state.hit,
-                request_id=request_id,
-            )
+            self._backend.release_locks(request_id, state.token_ids, end, state.hit)
         if state is not None:
             state.retrieve_start = start
             state.retrieve_end = end
-        self._adapter.cleanup_lookup_result(request_id)
+        self._backend.cleanup(request_id)
 
     @_locked
     def complete_retrieve(self, lookup_id: str, *, succeeded: bool) -> None:
@@ -697,7 +674,7 @@ class _MPLookupClient(LookupClient):
         # scheduler cannot distinguish a pre-submit failure; that rarer case is
         # left to request end_session/server TTL cleanup instead.
         self._lookups.pop(lookup_id, None)
-        self._adapter.cleanup_lookup_result(_mp_session_id(self._config, lookup_id))
+        self._backend.cleanup(_mp_session_id(self._config, lookup_id))
 
     @_locked
     def hit_tokens(self, lookup_id: str) -> int | None:
@@ -714,7 +691,10 @@ class _MPLookupClient(LookupClient):
         state = self._lookups.pop(lookup_id, None)
         request_id = _mp_session_id(self._config, lookup_id)
         if state is not None and state.hit is None:
-            result = self._adapter.check_lookup_result(request_id)
+            ticket = state.ticket
+            result = None
+            if ticket is not None and ticket.acked():
+                result = self._backend.poll_lookup(ticket)
             if result is None:
                 logger.warning(
                     "LMCache MP lookup for request %s is still pending during "
@@ -722,7 +702,7 @@ class _MPLookupClient(LookupClient):
                     "cleanup releases any eventual locks",
                     lookup_id,
                 )
-                self._adapter.cleanup_lookup_result(request_id)
+                self._backend.cleanup(request_id)
                 return
             state.hit = int(result)
         # Once retrieve has started, the transfer owns the remaining read
@@ -733,10 +713,5 @@ class _MPLookupClient(LookupClient):
             and state.hit
             and state.hit > 0
         ):
-            self._adapter.free_lookup_locks(
-                token_ids=state.token_ids,
-                start=0,
-                end=state.hit,
-                request_id=request_id,
-            )
-        self._adapter.cleanup_lookup_result(request_id)
+            self._backend.release_locks(request_id, state.token_ids, 0, state.hit)
+        self._backend.cleanup(request_id)

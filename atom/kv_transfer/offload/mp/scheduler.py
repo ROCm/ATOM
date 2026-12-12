@@ -26,9 +26,9 @@ from atom.kv_transfer.offload.chunked_scheduler import (
 )
 from atom.kv_transfer.offload.mp.deployment import (
     _extra_config,
-    _make_scheduler_adapter,
     _mp_session_id,
     _validate_mp_config,
+    make_lookup_backend,
 )
 from atom.kv_transfer.offload.mp.lookup import _DEFAULT_READ_TTL_S, _MPLookupClient
 from atom.kv_transfer.offload.mp.lookup_driver import _LockedAdapter
@@ -70,15 +70,15 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
             config.kv_cache_block_size,
             minimum=1,
         )
-        adapter = _make_scheduler_adapter(
+        backend = make_lookup_backend(
             config, checkpoint_spec=checkpoint_spec, images=images
         )
         lock = None
         driver_window = None
         if envs.OFFLOAD_MP_LOOKUP_THREAD:
-            # The driver thread and this one both call the adapter.
+            # The driver thread and this one both call the backend.
             lock = threading.RLock()
-            adapter = _LockedAdapter(adapter, lock)
+            backend = _LockedAdapter(backend, lock)
             driver_window = envs.OFFLOAD_MP_LOOKUP_WINDOW
         try:
             extra = _extra_config(config)
@@ -88,7 +88,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
                 extra.get("lmcache.mp.read_ttl_seconds", _DEFAULT_READ_TTL_S)
             )
             lookup_client = _MPLookupClient(
-                adapter,
+                backend,
                 config=config,
                 timeout=timeout,
                 poll_interval=poll_interval,
@@ -96,23 +96,21 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
                 driver_window=driver_window,
                 read_ttl_s=read_ttl_s,
             )
-            self._mp_adapter = adapter
+            self._lookup_backend = backend
             self._scheduler_deadline_s = (
                 _transfer_deadline_s(config) + _SCHEDULER_DEADLINE_MARGIN_S
             )
             self._transfer_seen_at: dict[Any, float] = {}
             super().__init__(
                 config,
-                chunk_size=int(adapter.lmcache_tokens_per_chunk),
+                chunk_size=int(backend.chunk_tokens),
                 lookup_client=lookup_client,
             )
         except Exception:
             close = getattr(locals().get("lookup_client"), "close", None)
             if callable(close):
                 close()
-            shutdown = getattr(adapter, "shutdown", None)
-            if callable(shutdown):
-                shutdown()
+            backend.close()
             raise
         # Under PP the frontier already advances at dispatch, and a stage's
         # forward is not the one the save fence follows; keep the next-step
@@ -490,7 +488,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
             # No save can follow now: the workers' copy of its tokens goes.
             self._token_shipper.drop(seq.id, seq)
             try:
-                self._mp_adapter.end_session(_mp_session_id(self._config, seq.id))
+                self._lookup_backend.end_session(_mp_session_id(self._config, seq.id))
             except Exception:
                 logger.warning(
                     "LMCache MP end_session failed for request %s",

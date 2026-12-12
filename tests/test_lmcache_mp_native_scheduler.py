@@ -18,7 +18,6 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
 from atom.kv_transfer.offload.mp import deployment, transfer
-from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp.connector import LMCacheMPConnectorScheduler
 from atom.kv_transfer.offload.mp.native_state_scheduler import (
     NativeStateLMCacheMPConnectorScheduler,
@@ -35,6 +34,7 @@ from atom.model_engine.page_unit_checkpoint import (
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Replay, Sequence, SequenceStatus, SequenceType
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+from tests.lmcache_mp_support import patch_scheduler_adapter
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
 
 
@@ -102,7 +102,7 @@ def make_scheduler(
         connections.append(checkpoint_spec)
         return adapter
 
-    monkeypatch.setattr(mp_scheduler, "_make_scheduler_adapter", connect)
+    patch_scheduler_adapter(monkeypatch, connect)
     config = with_min_load(
         SimpleNamespace(
             kv_cache_block_size=4,
@@ -694,9 +694,7 @@ def engine_scheduler(monkeypatch, *, adapter=None, role="offload", **overrides):
     monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
     monkeypatch.setenv("OFFLOAD_MIN_SAVE_TOKENS", "0")
     monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", "2")
-    monkeypatch.setattr(
-        mp_scheduler, "_make_scheduler_adapter", lambda _config, **kwargs: adapter
-    )
+    patch_scheduler_adapter(monkeypatch, lambda _config, **kwargs: adapter)
     config = MockConfig(
         num_kvcache_blocks=40,
         enable_prefix_caching=True,

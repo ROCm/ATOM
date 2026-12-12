@@ -15,8 +15,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from atom.kv_transfer.offload.mp import _lmcache_backend as lmc_backend
+from atom.kv_transfer.offload.mp import api, deployment, transfer_thread
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
-from atom.kv_transfer.offload.mp import transfer_thread
 from atom.kv_transfer.offload.mp import worker as mp_worker
 from atom.kv_transfer.offload.mp.token_shipping import (
     TokenShipper,
@@ -121,3 +122,62 @@ def shipped_tokens(req):
     meta = SimpleNamespace(requests=[copy.copy(req)])
     WorkerTokens().resolve(meta)
     return token_list(meta.requests[0].token_ids)
+
+
+def lookup_backend(adapter) -> lmc_backend.LMCacheLookupBackend:
+    """A fake LMCache scheduler adapter behind the in-repo backend, as
+    `make_lookup` would build it."""
+    return lmc_backend.LMCacheLookupBackend(adapter)
+
+
+def transfer_backend(
+    adapter,
+    *,
+    native_state=None,
+    native_layout=None,
+    tp_replicas: int = 1,
+    world_size: int = 1,
+) -> lmc_backend.LMCacheTransferBackend:
+    """A fake LMCache worker adapter behind the in-repo backend, as
+    `make_transfer` would build it. With ``native_layout`` (an
+    `api.StoreLayout`) it takes the PAGE blocks per chunk `register` would
+    derive from it, without registering."""
+    backend = lmc_backend.LMCacheTransferBackend(
+        adapter,
+        parallel=api.ParallelView(
+            world_size=world_size, worker_id=0, tp_size=world_size
+        ),
+        tp_replicas=tp_replicas,
+        native_state=native_state,
+    )
+    if native_layout is not None:
+        backend._blocks_per_chunk = lmc_backend._page_blocks_per_chunk(
+            native_layout, backend.chunk_tokens
+        )
+    return backend
+
+
+def patch_scheduler_adapter(monkeypatch, connect) -> None:
+    """Schedulers built in the test connect through ``connect(config,
+    **kwargs)``, which returns a fake LMCache scheduler adapter."""
+    monkeypatch.setattr(
+        mp_scheduler,
+        "make_lookup_backend",
+        lambda config, **kwargs: lookup_backend(connect(config, **kwargs)),
+    )
+
+
+def patch_worker_adapter(monkeypatch, connect) -> None:
+    """Workers built in the test connect through ``connect(config, rank,
+    **kwargs)``, which returns a fake LMCache worker adapter."""
+
+    def make(config, rank, *, tp_replicas, checkpoint_spec=None, images=True):
+        adapter = connect(config, rank, checkpoint_spec=checkpoint_spec, images=images)
+        return lmc_backend.LMCacheTransferBackend(
+            adapter,
+            parallel=deployment.parallel_view(config, rank),
+            tp_replicas=tp_replicas,
+            native_state=deployment._native_state(checkpoint_spec, images),
+        )
+
+    monkeypatch.setattr(deployment, "make_transfer_backend", make)
