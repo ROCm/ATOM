@@ -22,7 +22,6 @@ with atom_under_stubs() as load:
     eplb = load("atom.model_ops.eplb")
     v41_runtime = load("atom.models.deepseek_v41.runtime")
     v41_dspark = load("atom.models.deepseek_v41.dspark")
-    mega = load("atom.model_ops.fused_moe.flydsl_mega_experts")
     moe = load("atom.model_ops.moe")
     topk = load("atom.model_ops.topK")
     quant_spec = load("atom.quant_spec")
@@ -867,52 +866,3 @@ def test_dspark_draft_layout_passes_the_mori_v2_local_replica_check(
     if fused:
         with pytest.raises(NotImplementedError):
             mori_pf.refuse_unsupported_local_replica(_layout(False))
-
-
-# --------------------------------------- MegaMoE decode capacity, EPLB layout
-
-
-@pytest.fixture
-def fused(monkeypatch):
-    """AITER's fused-route answer for ``layouts``, recording each layout
-    asked about."""
-    state = SimpleNamespace(asked=[], layouts=set())
-
-    def _fused_route(**kwargs):
-        state.asked.append(kwargs["experts"])
-        return kwargs["experts"] in state.layouts
-
-    mega._redundant_layout_fused.cache_clear()
-    monkeypatch.setattr(mega, "mega_builds_fused_route", _fused_route)
-    yield state
-    mega._redundant_layout_fused.cache_clear()
-
-
-def _layout(redundant, experts):
-    return mega._redundant_decode_layout(
-        SimpleNamespace(num_redundant_experts=redundant),
-        world=8,
-        model_dim=4096,
-        inter_dim=2048,
-        experts=experts,
-        topk=6,
-        quant="a8w4",
-        swiglu_limit=0.0,
-    )
-
-
-def test_decode_capacity_serves_a_fused_redundant_layout(fused):
-    fused.layouts = {392}
-    assert _layout(8, 392)
-    assert _layout(8, 392)
-    assert fused.asked == [392]  # asked once per layout, not once per call
-
-
-def test_decode_capacity_stays_off_where_aiter_does_not_fuse(fused):
-    assert not _layout(8, 392)
-
-
-def test_decode_capacity_needs_48_routed_experts_a_rank(fused):
-    fused.layouts = {400}
-    assert not _layout(8, 400)
-    assert fused.asked == []

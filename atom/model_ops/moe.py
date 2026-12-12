@@ -2828,42 +2828,11 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         self.use_triton_decode = False
 
     def allows_concurrent_shared_stream(self, layer: torch.nn.Module) -> bool:
-        return self.shared_stream_allowed(
-            self.moe,
-            layer,
-            model_dim=self.hidden_size,
-            inter_dim=self.intermediate_size,
-        )
-
-    @classmethod
-    def shared_stream_allowed(
-        cls, moe: FusedMoEConfig, layer: torch.nn.Module, *, model_dim, inter_dim
-    ) -> bool:
-        """``allows_concurrent_shared_stream`` of the Mega method on ``layer``,
-        also for experts that switch to it when they quantize online.
-
-        MegaMoEV2's fused small- and large-input kernels keep every CTA
-        resident and wait on the peer ranks; a shared-expert kernel holding
-        CUs on one rank next to them deadlocks the group (EP4 V4.1-Flash hung
-        in decode-graph warm-up and serving). Its staged route does not wait
-        so, and a layout AITER does not fuse takes only that one. The layout
-        is the one ``MegaFusedExperts`` builds its instances for."""
-        from atom.model_ops.fused_moe.flydsl_mega_experts import (
-            mega_act,
-            mega_builds_fused_route,
-            mega_swiglu_limit,
-        )
-
-        return not mega_builds_fused_route(
-            world_size=moe.ep_size,
-            model_dim=model_dim,
-            inter_dim=inter_dim,
-            experts=moe.num_experts,
-            topk=moe.experts_per_token,
-            quant=cls.mega_quant(moe),
-            swiglu_limit=mega_swiglu_limit(layer),
-            act=mega_act(layer),
-        )
+        """Never: MegaMoEV2's fused small- and large-input kernels keep every
+        CTA resident and wait on the peer ranks; a shared-expert kernel
+        holding CUs on one rank next to them deadlocks the group (EP4
+        V4.1-Flash hung in decode-graph warm-up and serving)."""
+        return False
 
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
         from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
@@ -4227,16 +4196,10 @@ class FusedMoE(torch.nn.Module):
     def allows_concurrent_shared_stream(self) -> bool:
         """Whether shared experts may run on a side stream next to these experts.
 
-        A model asks after it set the experts' ``swiglu_limit``, which decides
-        whether MegaMoE fuses them. Experts that quantize online into the Mega
-        method answer by it, not by the source method they hold until then."""
+        Experts that quantize online into the Mega method answer by it, not by
+        the source method they hold until then."""
         if self._online_quant_method_cls() is MegaMxfp4MoEMethod:
-            return MegaMxfp4MoEMethod.shared_stream_allowed(
-                self.moe_config,
-                self,
-                model_dim=self.hidden_size,
-                inter_dim=self.intermediate_size_per_partition,
-            )
+            return False
         return self.quant_method.allows_concurrent_shared_stream(self)
 
     def _online_quant_method_cls(self) -> type | None:
