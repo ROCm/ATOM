@@ -47,6 +47,14 @@ _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
 # the GPU (``gpu_worker_env``).
 _HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+# The size, in MiB, from which HIP copies between pageable host memory and a
+# GPU (either direction) by registering the caller's own pages rather than
+# through its staging buffer, read once, as a process opens the GPU
+# (``pageable_copy_env``).
+_PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
+# 4 TiB: larger than any single copy. vLLM's ROCm platform sets the same value
+# (vllm-project/vllm#56343).
+_PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
 
 
 def _apply(values: Mapping[str, str | None]) -> None:
@@ -74,11 +82,49 @@ def scoped_env(**values: str | None) -> Iterator[None]:
         _apply(before)
 
 
+def pageable_copy_env() -> dict[str, str]:
+    """What a process that copies checkpoint weights to a GPU starts with,
+    for ``scoped_env`` around its spawn (part of ``gpu_worker_env``; alone
+    around the weight cache daemon's rank processes). Under the vLLM and
+    SGLang plugins the host sets the same value itself.
+
+    ``GPU_PINNED_MIN_XFER_SIZE`` past any copy's size unless the launcher set
+    it: HIP then copies between pageable host memory and the GPU, in either
+    direction, through its own staging buffer (a CPU memcpy through
+    ``hipHostMalloc`` memory, 1 MiB at a time, and the GPU copy), for the
+    process's whole life, not only while it loads. At ROCm 7.2's default
+    (1 MiB; ``1`` restores it there) a larger copy registers the caller's
+    pages with the driver instead and the GPU reads or writes them in place.
+    A loader's pages are a safetensors file's mapping, private and
+    writable, registered one tensor at a time from 16 threads a rank. KFD
+    faults a writable mapping's pages for write as it pins them, which breaks
+    copy-on-write: every page is copied out of the page cache into anonymous
+    memory during the pin (ROCm/rocm-systems#15545), about doubling the host
+    memory of the weights copied that way while the kernel reclaims the page
+    cache to fit a checkpoint larger than RAM. Each registration is also a
+    userptr range KFD evicts the process's queues for whenever the kernel
+    touches it: vLLM measured its load at 232 s with and 108 s without
+    (vllm-project/vllm#56343). It is the one copy path on which ATOM's CI has
+    found a weight wrong on the GPU right after load with the file intact (a
+    few NaN in one bf16 tensor on one rank, #4274's checksums; never in a
+    tensor that goes through ``ExpertStagingPool``'s pinned buffers); what on
+    it loses the bytes is not known. A workaround, to revisit once ROCm pins
+    the source of a host-to-device copy read-only (rocm-systems#15545 and its
+    KFD change), where the pinned path is the faster one. Torch's pinned
+    tensors are ``hipHostMalloc`` memory and are copied in place either way."""
+    return {
+        _PINNED_MIN_XFER_ENV: os.environ.get(
+            _PINNED_MIN_XFER_ENV, _PINNED_MIN_XFER_NEVER
+        )
+    }
+
+
 def gpu_worker_env() -> dict[str, str]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
-    (``setup_model_runner_process``, ``setup_diffusion_worker_process``).
+    (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
+    ``pageable_copy_env`` and the host memory backing below.
 
     ``HSA_USERPTR_FOR_PAGED_MEM=0`` unless the launcher set it: ROCr's thunk
     then backs the host memory a GPU maps (``hipHostMalloc``: torch's pinned
@@ -92,7 +138,10 @@ def gpu_worker_env() -> dict[str, str]:
     The thunk allocates them on one GPU, not on the NUMA node of the GPU that
     reads them, and they count against TTM's limit (half the RAM); a launcher
     that wants userptr memory sets the variable itself."""
-    return {_HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0")}
+    return {
+        _HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0"),
+        **pageable_copy_env(),
+    }
 
 
 def setup_api_server_metrics() -> None:

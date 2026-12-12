@@ -90,7 +90,11 @@ from atom.model_loader.weight_utils import (
     swap_param,
     zeroed_like,
 )
-from atom.process_env import setup_weight_cache_rank_process
+from atom.process_env import (
+    pageable_copy_env,
+    scoped_env,
+    setup_weight_cache_rank_process,
+)
 from atom.utils import (
     enable_orphan_reaping,
     get_hf_text_config,
@@ -236,8 +240,10 @@ def run_daemon(engine_args) -> None:
         held, model, server, gpus, keys, loaders, only, said
     )
     server.restore = lambda said: _restore(server, gpus, said)
-    for p in procs:
-        p.start()
+    # They copy the checkpoint to their GPUs as a model runner does.
+    with scoped_env(**pageable_copy_env()):
+        for p in procs:
+            p.start()
     serving: set[int] = set()
     exited = []
     while not (signaled or idle):
@@ -376,8 +382,9 @@ def _load(held, model, server, gpus, keys, loaders, only=None, said=None) -> lis
         for i, (rank, cfg) in enumerate(ranks)
     ]
     try:
-        for p in loaders:
-            p.start()
+        with scoped_env(**pageable_copy_env()):
+            for p in loaders:
+                p.start()
         # Theirs alone from here: one that dies ends its pipe, so no send to
         # it waits for good.
         for _, theirs in pipes:

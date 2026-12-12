@@ -18,7 +18,7 @@ from atom.diffusion.config import DiffusionConfig
 from atom.diffusion.engine import core_manager
 from atom.model_engine import tp_multinode
 from atom.model_engine.arg_utils import EngineArgs
-from atom.process_env import gpu_worker_env, scoped_env
+from atom.process_env import gpu_worker_env, pageable_copy_env, scoped_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiter_stub import stubbed_aiter
@@ -27,11 +27,18 @@ with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
 
 VAR = "HSA_USERPTR_FOR_PAGED_MEM"
+# HIP's threshold for copying pageable host memory by registering its pages.
+XFER = "GPU_PINNED_MIN_XFER_SIZE"
+XFER_NEVER = str(4 * 1024 * 1024)
 
 
 @pytest.fixture(autouse=True)
 def _launcher_env(monkeypatch):
-    monkeypatch.delenv(VAR, raising=False)
+    # setenv first: delenv of a variable that is not set records nothing, so
+    # a value the code under test writes would outlive the test.
+    for name in (VAR, XFER):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
 
 class _Recorder:
@@ -40,6 +47,7 @@ class _Recorder:
 
     def __init__(self):
         self.at_start = []
+        self.xfer_at_start = []
         self.log_level_at_start = []
 
     def Process(self, *args, **kwargs):
@@ -51,6 +59,7 @@ class _Recorder:
 
             def start(self):
                 recorder.at_start.append(os.environ.get(VAR))
+                recorder.xfer_at_start.append(os.environ.get(XFER))
                 recorder.log_level_at_start.append(os.environ.get("ATOM_LOG_LEVEL"))
 
             def is_alive(self):
@@ -66,12 +75,24 @@ class _Recorder:
 
 
 def test_gpu_worker_env_defaults_to_gtt_backed_host_memory():
-    assert gpu_worker_env() == {VAR: "0"}
+    assert gpu_worker_env() == {VAR: "0", XFER: XFER_NEVER}
 
 
 def test_gpu_worker_env_keeps_the_launchers_value(monkeypatch):
     monkeypatch.setenv(VAR, "1")
-    assert gpu_worker_env() == {VAR: "1"}
+    assert gpu_worker_env() == {VAR: "1", XFER: XFER_NEVER}
+
+
+def test_pageable_copy_env_stages_every_pageable_copy():
+    # HIP reads the threshold in MiB: 4 TiB, past any single copy.
+    assert pageable_copy_env() == {XFER: XFER_NEVER}
+    assert int(XFER_NEVER) << 20 == 4 << 40
+
+
+def test_pageable_copy_env_keeps_the_launchers_value(monkeypatch):
+    monkeypatch.setenv(XFER, "1")
+    assert pageable_copy_env() == {XFER: "1"}
+    assert gpu_worker_env()[XFER] == "1"
 
 
 def test_gpu_worker_env_scoped_around_a_spawn(monkeypatch):
@@ -110,7 +131,9 @@ def test_model_runner_workers_start_with_gtt_backed_host_memory(monkeypatch):
     manager = manager_cls(None, 2, "pkg.ModelRunner", SimpleNamespace())
     try:
         assert recorder.at_start == ["0", "0"]
+        assert recorder.xfer_at_start == [XFER_NEVER] * 2
         assert VAR not in os.environ
+        assert XFER not in os.environ
     finally:
         for sock in manager.side_kv_sockets:
             sock.close(linger=0)
@@ -151,7 +174,9 @@ def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
     with stubbed_aiter():
         assert tp_multinode.serve_remote_tp_ranks(args) == 0
     assert recorder.at_start == ["0"] * 4
+    assert recorder.xfer_at_start == [XFER_NEVER] * 4
     assert VAR not in os.environ
+    assert XFER not in os.environ
 
 
 # -- the diffusion workers -------------------------------------------------
@@ -178,6 +203,7 @@ def test_diffusion_workers_start_with_gtt_backed_host_memory(monkeypatch):
             socket.close(linger=0)
         manager.ctx.term()
     assert recorder.at_start == ["0", "0"]
+    assert recorder.xfer_at_start == [XFER_NEVER] * 2
     # the worker's log level still reaches it beside the GPU environment
     assert recorder.log_level_at_start == ["DEBUG", "DEBUG"]
     assert VAR not in os.environ
