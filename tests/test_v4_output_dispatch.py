@@ -2,6 +2,7 @@
 """Exercise the production dispatch functions without importing GPU kernels."""
 
 import ast
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ def _dispatch(kind, kernel, gfx="gfx1250", **overrides):
     )
     node.decorator_list = []
     namespace = {
+        "Callable": Callable,
         "torch": torch,
         "envs": SimpleNamespace(ATOM_FORCE_ATTN_TRITON=False),
         "get_gfx": lambda: gfx,

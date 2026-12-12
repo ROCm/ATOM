@@ -43,7 +43,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
-CORE_FORWARD_DIGEST = "b7e35cf68ab9b62a"
+CORE_FORWARD_DIGEST = "9f5beb21a79a695d"
 
 
 @pytest.fixture
@@ -387,7 +387,7 @@ def test_the_markers_still_match_something():
     """A digest over an empty string would pass forever."""
     body = _core_forward()
     assert len(body.split("\n")) > 40, body[:200]
-    assert "sparse_attn_v4_paged_2src" in body
+    assert "bf16_paged_attention" in body
 
 
 def test_core_forward_has_not_moved_under_the_copy():
@@ -448,7 +448,7 @@ def test_the_copy_still_covers_both_dispatch_arms():
     for name in (
         "packed_decode",
         "packed_prefill",
-        "sparse_attn_v4_paged_2src",
+        "bf16_paged_attention",
         "sparse_attn_v41_paged_2src_bf16",
         "write_window",
         "rope_quant_window",
@@ -505,7 +505,7 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
         "join_stream": Mock(),
         "sparse_attn_v41_paged_2src": recorder("mxfp8"),
         "sparse_attn_v41_paged_2src_bf16": recorder("bf16"),
-        "sparse_attn_v4_paged_2src": refused,
+        "bf16_paged_attention": refused,
         "packed_prefill": refused,
         "packed_decode": refused,
     }

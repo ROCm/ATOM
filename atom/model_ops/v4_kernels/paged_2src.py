@@ -48,6 +48,8 @@ Numerics: identical online-softmax + sink finalization to
 (then equivalent to a decode call with the same prefix indices).
 """
 
+from collections.abc import Callable
+
 import torch
 import triton
 import triton.language as tl
@@ -570,22 +572,22 @@ def _sparse_attn_v4_split_combine_kernel(
     )
 
 
-# Split-KV for few-token CSA steps: about two programs per CU, at least
-# `_SPLIT_MIN_KEYS` keys per split. A short list of split counts
-# bounds the compiled variants.
+# Generic split-KV policy for few-token CSA steps: about two programs per CU.
+# MI308X also uses the measured split counts below. Both policies cap their
+# split count to keep at least `_SPLIT_MIN_KEYS` keys per split.
 _SPLIT_COUNTS = (20, 10, 5, 3, 2)
 _SPLIT_MIN_KEYS = 32
 _SPLIT_BLOCK_K = 16
 _COMBINE_BLOCK_DC = 64  # D columns per combine program
 
 
-def _csa_num_splits(tokens: int, head_blocks: int, avg_keys: float) -> int:
+def _csa_num_splits(tokens: int, heads: int, avg_keys: float) -> int:
+    cap = max(1, int(avg_keys // _SPLIT_MIN_KEYS))
     target = 2 * _cu_count()
-    programs = tokens * head_blocks
+    programs = tokens * triton.cdiv(heads, _BLOCK_H)
     if not programs or programs >= target // 2:
         return 1
     want = -(-target // programs)
-    cap = max(1, int(avg_keys // _SPLIT_MIN_KEYS))
     return next((s for s in _SPLIT_COUNTS if s <= min(want, cap)), 1)
 
 
@@ -600,6 +602,10 @@ def _sparse_attn_v4_paged_2src_triton(
     attn_sink: torch.Tensor,
     softmax_scale: float,
     out: torch.Tensor | None = None,
+    *,
+    split_config: (
+        Callable[[torch.Tensor, int, int], tuple[int, int] | None] | None
+    ) = None,
 ) -> torch.Tensor:
     if not q.is_cuda:
         raise RuntimeError("Triton sparse_attn_v4_paged_2src requires CUDA/HIP tensors")
@@ -651,15 +657,18 @@ def _sparse_attn_v4_paged_2src_triton(
     # Only long-prefix CSA with D=512 uses the CSA fast kernel. Other prefix
     # shapes, including HCA and non-512 V4 variants, use the generic kernel.
     use_csa_fast_kernel = has_prefix and avg_prefix_len > 16 and D == 512 and full_d
-    num_splits = (
-        _csa_num_splits(
-            T,
-            triton.cdiv(H, block_h),
-            avg_prefix_len + kv_indices_extend.numel() / max(T, 1),
+    num_splits = 1
+    if use_csa_fast_kernel:
+        config = (
+            split_config(q, kv_indices_prefix.numel(), kv_indices_extend.numel())
+            if split_config is not None
+            else None
         )
-        if use_csa_fast_kernel
-        else 1
-    )
+        if config is None:
+            avg_keys = avg_prefix_len + kv_indices_extend.numel() / max(T, 1)
+            num_splits = _csa_num_splits(T, H, avg_keys)
+        else:
+            num_splits, num_warps = config
     if num_splits > 1:
         head_blocks = triton.cdiv(H, block_h)
         part_acc = torch.empty(
@@ -855,6 +864,9 @@ def sparse_attn_v4_paged_2src(
     softmax_scale: float,
     out: torch.Tensor | None = None,
     *,
+    split_config: (
+        Callable[[torch.Tensor, int, int], tuple[int, int] | None] | None
+    ) = None,
     unified_kv_rope: torch.Tensor | None = None,
     q_packed: torch.Tensor | None = None,
     q_rope: torch.Tensor | None = None,
@@ -892,6 +904,10 @@ def sparse_attn_v4_paged_2src(
       softmax_scale:     float.
       out:               optional contiguous output buffer, including a token-row
         slice. Can alias q when it is no longer needed (bf16 path only).
+      split_config:      optional Triton CSA policy taking q and the prefix/extend
+        index capacities. Return (splits, warps) or None for generic dispatch.
+        The warp count applies to the CSA attention kernel, including the
+        unsplit launch when splits is 1. The split combine has its own warp count.
       unified_kv_rope:   [total_pages, rd] bf16 RoPE prefix pool — presence
         selects the native fp8 2buff path.
       q_packed / q_rope: fp8 2buff Q ([T, H, 512] fp8 / [T, H, 64] bf16).
@@ -991,4 +1007,5 @@ def sparse_attn_v4_paged_2src(
         attn_sink,
         softmax_scale,
         out=out,
+        split_config=split_config,
     )

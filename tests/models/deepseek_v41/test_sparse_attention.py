@@ -11,6 +11,7 @@ from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
 
 require_gpu_stack("aiter", reason="the V4 kernels import the AITER runtime")
 
+from atom.model_ops.attentions.deepseek_v41 import packed_attention
 from atom.model_ops.v4_kernels import (
     sparse_attn_v4_paged_2src,
     sparse_attn_v4_paged_decode,
@@ -178,4 +179,201 @@ def test_csa_split_kv_matches_the_unsplit_kernel(monkeypatch, count):
     whole = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
     torch.testing.assert_close(split, whole, rtol=1 / 64, atol=2**-10)
     # A step with no tokens has no programs to split.
-    assert real(0, 1, 640.0) == 1
+    assert real(0, 16, 640.0) == 1
+
+
+def test_csa_split_table_is_gfx942_80cu_with_16_heads(monkeypatch):
+    """Only measured MI308X BF16 capacities use the split table."""
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
+    # DSpark verify widths (6 rows a request) and plain decode widths:
+    # (splits, warps of the split kernel).
+    widths = {
+        1: (20, 4),
+        5: (20, 4),
+        6: (20, 4),
+        12: (10, 4),
+        24: (6, 4),
+        48: (3, 4),
+        64: (5, 2),
+        72: (2, 4),
+        96: (3, 2),
+        120: (4, 2),
+        121: (2, 2),
+        144: (2, 2),
+        160: (2, 2),
+        161: (3, 2),
+        192: (3, 2),
+        193: (3, 2),
+        213: (3, 2),
+        214: (4, 2),
+        240: (4, 2),
+        241: (2, 2),
+        288: (2, 2),
+        384: (2, 2),
+        1024: (2, 2),
+    }
+
+    def config(tokens, heads=16, prefix=512, extend=128, dtype=torch.bfloat16):
+        q = torch.empty(tokens, heads, 512, dtype=dtype, device="meta")
+        return packed_attention._csa_split_config(q, tokens * prefix, tokens * extend)
+
+    for tokens, expected in widths.items():
+        assert config(tokens) == expected
+    for tokens in (0, 1025):
+        assert config(tokens) is None
+    for heads in (8, 32):
+        assert config(96, heads=heads) is None
+    for prefix, extend in ((56, 16), (64, 16), (624, 16), (511, 128), (512, 127)):
+        assert config(96, prefix=prefix, extend=extend) is None
+    assert config(96, dtype=torch.float16) is None
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 304)
+    assert config(96) is None
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx950")
+    assert config(96) is None
+
+
+def _wide_verify_args(batch, seed, prefix_count=512, extend_count=128):
+    """A DSpark verify of `batch` requests (6 rows each): 512 top-k rows in a
+    paged pool and 128 window rows in the request's ring, a row."""
+    torch.manual_seed(seed)
+    length, heads, dim = 6, 16, 512
+    tokens = batch * length
+    q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    pool = torch.randn(1 << 16, dim, device="cuda", dtype=torch.bfloat16)
+    ring = torch.randn(batch * 256, dim, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(heads, device="cuda", dtype=torch.float32)
+    prefix = torch.randint(
+        0, pool.shape[0], (tokens * prefix_count,), device="cuda", dtype=torch.int32
+    )
+    rows = torch.arange(batch, device="cuda", dtype=torch.int32).repeat_interleave(
+        length
+    )
+    extend = (
+        rows[:, None] * 256
+        + torch.arange(extend_count, device="cuda", dtype=torch.int32)
+    ).flatten()
+    ptr = torch.arange(tokens + 1, device="cuda", dtype=torch.int32)
+    return (
+        q,
+        pool,
+        prefix,
+        ptr * prefix_count,
+        ring,
+        extend,
+        ptr * extend_count,
+        sink,
+        dim**-0.5,
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype,prefix,extend",
+    [
+        (torch.float16, 512, 128),
+        (torch.bfloat16, 56, 16),
+        (torch.bfloat16, 64, 16),
+        (torch.bfloat16, 624, 16),
+    ],
+)
+def test_csa_split_table_keeps_generic_dispatch(monkeypatch, dtype, prefix, extend):
+    from atom.model_ops.v4_kernels import paged_2src
+
+    args = list(
+        _wide_verify_args(batch=16, seed=19, prefix_count=prefix, extend_count=extend)
+    )
+    for i in (0, 1, 4):
+        args[i] = args[i].to(dtype)
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    run = paged_2src._sparse_attn_v4_paged_2src_triton
+    generic = run(*args)
+    split = paged_2src._sparse_attn_v4_paged_2src_csa_split_kernel
+
+    def unexpected_split(*args, **kwargs):
+        pytest.fail("96 rows outside the table use the generic unsplit kernel")
+
+    monkeypatch.setattr(split, "run", unexpected_split)
+    assert torch.equal(
+        run(*args, split_config=packed_attention._csa_split_config), generic
+    )
+
+
+@pytest.mark.parametrize("batch", [16, 64])
+def test_csa_split_table_matches_the_unsplit_kernel_on_wide_verify(monkeypatch, batch):
+    """A 96- or 384-row verify, split by the MI308X table, gives the unsplit
+    kernel's output."""
+    from atom.model_ops.v4_kernels import paged_2src
+
+    args = _wide_verify_args(batch, 11)
+    tokens = args[0].shape[0]
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    config = packed_attention._csa_split_config(
+        args[0], args[2].numel(), args[5].numel()
+    )
+    assert config[0] > 1
+    assert paged_2src._csa_num_splits(tokens, 16, 640.0) == 1
+    split = paged_2src._sparse_attn_v4_paged_2src_triton(
+        *args, split_config=packed_attention._csa_split_config
+    )
+    whole = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    torch.testing.assert_close(split, whole, rtol=1 / 64, atol=2**-10)
+
+
+@pytest.mark.parametrize(
+    "batch,prefix,extend,splits,warps",
+    [
+        (1, 512, 128, 20, 4),
+        (8, 512, 128, 3, 4),
+        (16, 512, 128, 3, 2),
+        (64, 512, 128, 2, 2),
+        (10, 512, 128, 5, 2),
+    ],
+)
+def test_csa_split_warps_on_gfx942_80cu_keep_the_four_warp_output(
+    monkeypatch, batch, prefix, extend, splits, warps
+):
+    """MI308X's split table runs the split kernel on two warps for a 96- or
+    384-row verify and on four for a 6- or 48-row one; the 16-key tile, and so
+    every reduction's order, is the four-warp kernel's: on MI308X the output is
+    bit for bit the same, elsewhere it is within BF16 rounding."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from atom.model_ops.attentions.deepseek_v41.packed_attention import (
+        bf16_paged_attention,
+    )
+    from atom.model_ops.v4_kernels import paged_2src
+
+    monkeypatch.setattr(paged_2src, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(paged_2src.envs, "ATOM_FORCE_ATTN_TRITON", True)
+    args = _wide_verify_args(batch, 19, prefix, extend)
+    monkeypatch.setattr(packed_attention, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(packed_attention, "_cu_count", lambda: 80)
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    launches = []
+    kernel = paged_2src._sparse_attn_v4_paged_2src_csa_split_kernel
+    run = kernel.run
+
+    def record_launch(*args, **kwargs):
+        launches.append((kwargs["NUM_SPLITS"], kwargs["num_warps"]))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(kernel, "run", record_launch)
+    table = bf16_paged_attention(*args)
+    monkeypatch.setattr(
+        packed_attention,
+        "_GFX942_80CU_SPLITS",
+        tuple((width, s, 4) for width, s, _ in packed_attention._GFX942_80CU_SPLITS),
+    )
+    four = bf16_paged_attention(*args)
+    assert launches == [(splits, warps), (splits, 4)]
+    if (
+        get_gfx_runtime() == "gfx942"
+        and torch.cuda.get_device_properties(args[0].device).multi_processor_count == 80
+    ):
+        assert torch.equal(table, four)
+    torch.testing.assert_close(table, four, rtol=1 / 64, atol=2**-10)

@@ -34,6 +34,7 @@ from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     sparse_attn_v41_paged_2src_bf16,
 )
 from atom.model_ops.attentions.deepseek_v41.packed_attention import (
+    bf16_paged_attention,
     packed_decode,
     packed_prefill,
 )
@@ -61,7 +62,6 @@ from atom.model_ops.linear import (
     RowParallelLinear,
 )
 from atom.model_ops.utils import atom_parameter
-from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
 from atom.utils import envs, forward_context
 from atom.utils.region_graph import eager_region, forks, join_stream
 
@@ -801,7 +801,7 @@ class Attention(nn.Module):
             attend = sparse_attn_v41_paged_2src_bf16
             attending = flat_query
         else:
-            attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
+            attend = packed_prefill if cache.packed else bf16_paged_attention
             attending = flat_query
         if step.decode:
             cache.write_window(self.spec.layer_id, window_kv, step)
