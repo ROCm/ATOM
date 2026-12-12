@@ -107,6 +107,7 @@ of the selection.
 | `chosen` | string | The unit the policy picked. |
 | `dispatched` | string | The unit the leg is sent to, after DP rank mapping. |
 | `est_cached_tokens` | int | The router's estimate of the prompt tokens `dispatched` reuses: the policy's estimated hit ratio, as `mesh_route_cache_estimate_tokens_total` reconciles it, times the row's `prompt_tokens` or `prompt_tokens_est`. It is in the unit of the one the row has: divide by that one for a hit share. Left out when the policy made no estimate, or made it for another rank than the one dispatched. |
+| `shadow` | object | Only in a pool with a shadow policy (`--shadow-prefill-policy`, `prefill` rows): what that policy would have selected. See below. |
 | `hash`, `blocks` | object | The prompt's chain of block hashes, in the first row of the request only. See [block hashes](#block-hashes). |
 
 A unit is written as the router's logs and metrics write it: `url@rank` for a
@@ -150,28 +151,49 @@ pool a row lists at most that many and says in `candidates_total` how many
 there were:
 
 - in any case the unit the policy chose, the unit the leg was sent to, the
-  candidate the policy counts the most reusable tokens for (the sum of `gpu`,
-  `store` and `predicted`), and the healthy candidate with the largest
-  `gpu`, the longest hit on a device, if the policy counts any tokens. With one
-  tier the two are the same unit; with a store they can differ;
+  unit the pool's [shadow policy](#the-shadow-policys-pick) would have
+  selected, the candidate the policy counts the most reusable tokens for (the
+  sum of `gpu`, `store` and `predicted`), and the healthy candidate with the
+  largest `gpu`, the longest hit on a device, if the policy counts any tokens.
+  With one tier the last two are the same unit; with a store they can differ;
 - then, of a policy that weighs a `cost`, the candidates of the lowest cost, of
   equals the earlier in the pool.
 
 Of a policy that weighs no cost, the row of a large pool lists the units of the
 first point and no more: the chosen unit, the unit the leg was sent to where
-that is another, and the candidate the policy credits with tokens where it
-credits one, as `cache_aware` does by its tree. Nothing reads the others. For a
-policy that weighs nothing at all, as `round_robin`, the router reads the load
-of the units the row lists and of no other, and `candidates_total` is the
-number of candidates the policy was given, healthy or not.
+that is another, the shadow policy's where that is another, and the candidate
+the policy credits with tokens where it credits one, as `cache_aware` does by
+its tree. Nothing reads the others. For a policy that weighs nothing at all, as
+`round_robin`, the router reads the load of the units the row lists and of no
+other, and `candidates_total` is the number of candidates the policy was given,
+healthy or not.
 
 A cap below the number of candidates kept in any case lists those all the same.
 
 The list keeps the pool's order; a unit that only the DP rank mapping brought in
-comes last. So the chosen unit is always there, and of a policy that weighs
-costs the best one and the cheapest ones to compare it with; a figure over the
-whole pool, such as the spread of its load, cannot be had from a row that has
-`candidates_total`.
+comes last. So the chosen unit and the shadow policy's are always there, and of
+a policy that weighs costs the best one and the cheapest ones to compare them
+with; a figure over the whole pool, such as the spread of its load, cannot be
+had from a row that has `candidates_total`.
+
+#### The shadow policy's pick
+
+`shadow` is the pick of the pool's [shadow policy](shadow_policy.md), which is
+asked on the same candidates and decides nothing; the row's other keys are the
+live policy's:
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `policy` | string | The shadow policy. |
+| `chosen` | string | The unit it would have selected; left out when it selected none. |
+| `branch` | string | The shadow policy's own branch for the request, by the names of [routing metrics](metrics.md#branches). It tells a pick by the KV event index (`agentic`: `hit`, `relocate`, `miss`; `cache_aware`: `kv_affinity`) from one by the text tree (`text_hit`, `text_relocate`, `text_miss`; `affinity`, `relocate`), and a policy that was asked without what it routes by (`unmatched`, `no_tokens`). |
+| `cost_live`, `cost_shadow` | float | The live policy's own cost of the unit it selected, and the shadow policy's own cost of the unit it would have selected: the `cost` each left with its candidates. Each is in its own policy's unit, so one is never subtracted from the other across two different policies. Left out for a policy that weighed no one: a `dp_sticky` session that stays on its unit, a `cache_aware` pick by its tree, any `round_robin` pick. |
+
+`chosen` equal to the row's `chosen` is what `mesh_route_shadow_total` counts
+as `agreed`. The unit `chosen` names is among the row's `candidates` whatever
+the cap, listed as the live policy weighed it, or with its load alone where the
+live policy weighed no one: where the live policy weighs a `cost`, its cost of
+the shadow's unit stands beside its cost of its own (`cost_live`).
 
 ### `end`
 
@@ -455,5 +477,7 @@ with `--kv-events`, where `mesh_route_miss_tokens_total` does its counting.
   API the topology does not serve): no row at all. A request no worker could be
   selected for has an `end` row and no `decision` row.
 - The encode leg of a P/D request with media.
-- `shadow` (a second policy's read-only decision) and `reuse` (the engine's
-  reuse by tier) are reserved keys that this version does not write.
+- The shadow policy's own candidates: a `shadow` object has its pick and the
+  cost of that pick, not what it weighed of the others.
+- `reuse` (the engine's reuse by tier) is a reserved key that this version does
+  not write.

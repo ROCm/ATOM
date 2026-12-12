@@ -319,6 +319,7 @@ impl CacheAwarePolicy {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_worker_min_load(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -327,6 +328,7 @@ impl CacheAwarePolicy {
         model_id: &str,
         max_load: usize,
         min_load: usize,
+        commit: bool,
     ) -> Option<usize> {
         // Every firing of this branch bypasses prefix affinity, so the rate is
         // the signal for whether the thresholds fit the deployment's load scale.
@@ -346,6 +348,9 @@ impl CacheAwarePolicy {
 
         // Use shortest queue when imbalanced.
         let min_load_idx = least_loaded(workers, healthy_indices)?;
+        if !commit {
+            return Some(min_load_idx);
+        }
 
         // Even in imbalanced mode, update the tree to maintain cache state
         if let Some(text) = request_text {
@@ -374,10 +379,14 @@ impl CacheAwarePolicy {
     /// What the KV event index and the stores hold of the request's tokens. None for a
     /// request the index cannot match, as it has no tokens or has media, and without an
     /// index.
+    ///
+    /// Without `commit` no store is asked: a lookup counts toward the store's breaker
+    /// and metrics, so the hits are then the device caches' alone.
     async fn kv_hits<'a>(
         &self,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'a>,
+        commit: bool,
     ) -> Option<KvHits<'a>> {
         let tokens = info
             .tokens
@@ -385,7 +394,7 @@ impl CacheAwarePolicy {
         let provider = self.kv_events.get()?;
         let (device, exact) = provider.match_exact(tokens, workers);
         let weight = provider.store_weight();
-        let stored = if weight > 0.0 {
+        let stored = if weight > 0.0 && commit {
             Some(provider.cached_tokens(tokens, workers, &device).await)
         } else {
             None
@@ -403,7 +412,7 @@ impl CacheAwarePolicy {
     /// the request's tokens a worker's device cache holds, each token its engine will then
     /// load from its store counted at `--kv-storage-weight`; the highest first, then the lower
     /// load. None leaves the request to the tree: no candidate's match rate is above
-    /// `cache_threshold`.
+    /// `cache_threshold`. Without `commit` nothing is written.
     fn select_by_kv_events(
         &self,
         kv: &KvHits<'_>,
@@ -411,6 +420,7 @@ impl CacheAwarePolicy {
         info: &SelectWorkerInfo<'_>,
         healthy_indices: &[usize],
         model_id: &str,
+        commit: bool,
     ) -> Option<(Option<usize>, RouteDecision)> {
         let tokens = kv.tokens;
         let (idx, score) = healthy_indices
@@ -425,13 +435,15 @@ impl CacheAwarePolicy {
         if match_rate <= f64::from(self.config.cache_threshold) {
             return None;
         }
-        // The tree keeps learning, for requests without tokens.
-        let tree = self.trees.get(model_id).map(|entry| entry.value().clone());
-        if let (Some(text), Some(tree)) = (info.request_text, tree) {
-            tree.insert(text, workers[idx].url());
+        if commit {
+            // The tree keeps learning, for requests without tokens.
+            let tree = self.trees.get(model_id).map(|entry| entry.value().clone());
+            if let (Some(text), Some(tree)) = (info.request_text, tree) {
+                tree.insert(text, workers[idx].url());
+            }
+            self.routed(info, workers[idx].as_ref());
+            workers[idx].increment_processed();
         }
-        self.routed(info, workers[idx].as_ref());
-        workers[idx].increment_processed();
         if let Some(sink) = info.candidates {
             sink.weigh(workers, healthy_indices, |idx, mut candidate| {
                 candidate.gpu = kv.device[idx].map(u64::from);
@@ -492,12 +504,16 @@ impl CacheAwarePolicy {
     }
 }
 
-#[async_trait]
-impl LoadBalancingPolicy for CacheAwarePolicy {
-    async fn select_with_decision(
+impl CacheAwarePolicy {
+    /// The selection described at the top of this file. Only with `commit` is it kept:
+    /// the request's text learned by the tree, its tokens predicted on the worker in the
+    /// KV event index, the worker's processed count, a holder's timestamp refreshed by
+    /// the match. Without it the trees and the index are read as they are.
+    async fn select(
         &self,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
+        commit: bool,
     ) -> (Option<usize>, RouteDecision) {
         let request_text = info.request_text;
         let healthy_indices = get_healthy_worker_indices(workers);
@@ -531,8 +547,9 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 &model_id,
                 max_load,
                 min_load,
+                commit,
             );
-            if let Some(idx) = selected {
+            if let Some(idx) = selected.filter(|_| commit) {
                 self.routed(info, workers[idx].as_ref());
             }
             if let Some(sink) = info.candidates {
@@ -550,9 +567,9 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             return (selected, decision);
         }
 
-        let kv = self.kv_hits(workers, info).await;
+        let kv = self.kv_hits(workers, info, commit).await;
         let by_kv_events = kv.as_ref().and_then(|kv| {
-            self.select_by_kv_events(kv, workers, info, &healthy_indices, &model_id)
+            self.select_by_kv_events(kv, workers, info, &healthy_indices, &model_id, commit)
         });
         if let Some(selected) = by_kv_events {
             return selected;
@@ -573,7 +590,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 workers,
                 healthy_indices: &healthy_indices,
             };
-            let result = tree.prefix_match_in(text, &candidates);
+            let result = tree.prefix_match_in(text, &candidates, commit);
             let match_rate = if result.input_char_count == 0 {
                 0.0
             } else {
@@ -598,11 +615,13 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             }
 
             // Update the tree with this request (use worker URL directly, no allocation)
-            tree.insert(text, workers[idx].url());
-            self.routed(info, workers[idx].as_ref());
+            if commit {
+                tree.insert(text, workers[idx].url());
+                self.routed(info, workers[idx].as_ref());
 
-            // Increment processed counter
-            workers[idx].increment_processed();
+                // Increment processed counter
+                workers[idx].increment_processed();
+            }
 
             let decision = RouteDecision {
                 match_ratio: Some(match_rate as f64),
@@ -623,7 +642,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             // Warn once per key: this fires on the request path, and a missing
             // tree affects every request, so an unthrottled warn would flood
             // the log with one line per request.
-            if self.missing_tree_warned.insert(model_id.clone()) {
+            if commit && self.missing_tree_warned.insert(model_id.clone()) {
                 tracing::warn!(
                     "cache_aware: no tree for key '{}', falling back to random \
                      placement — pool was not seeded \
@@ -640,6 +659,43 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 ..RouteDecision::branch("no_tree")
             };
             (Some(idx), decision)
+        }
+    }
+}
+
+#[async_trait]
+impl LoadBalancingPolicy for CacheAwarePolicy {
+    async fn select_with_decision(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select(workers, info, true).await
+    }
+
+    async fn evaluate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select(workers, info, false).await
+    }
+
+    /// The pool's tree learns the request's text on the selected worker, as in every
+    /// branch of a selection of its own. Nothing is predicted in the KV event index.
+    fn follow_selection(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        selected: usize,
+    ) {
+        let (Some(text), Some(worker)) = (info.request_text, workers.get(selected)) else {
+            return;
+        };
+        let key = tree_key_for_worker(worker.as_ref());
+        let tree = self.trees.get(&key).map(|entry| entry.value().clone());
+        if let Some(tree) = tree {
+            tree.insert(text, worker.url());
         }
     }
 
@@ -937,6 +993,16 @@ mod tests {
         (selected.unwrap(), decision.branch, decision.match_ratio)
     }
 
+    /// [`decide`] by a read-only evaluation.
+    async fn evaluated(
+        policy: &CacheAwarePolicy,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (usize, &'static str, Option<f64>) {
+        let (selected, decision) = policy.evaluate(workers, info).await;
+        (selected.unwrap(), decision.branch, decision.match_ratio)
+    }
+
     /// The workers routed to, each then holding the whole prompt.
     #[derive(Debug, Default)]
     struct Routed(parking_lot::Mutex<Vec<String>>);
@@ -1170,6 +1236,166 @@ mod tests {
             let reasons = [miss.not_picked, miss.store, miss.uncached, miss.unknown];
             assert_eq!((miss.prompt, reasons), (100, lacks[selected.unwrap()]));
         }
+    }
+
+    #[tokio::test]
+    async fn an_evaluation_leaves_the_tree_the_index_and_the_workers_as_they_are() {
+        let workers: Vec<Arc<dyn Worker>> = ["http://w1:8000", "http://w2:8000"]
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let config = CacheAwareConfig {
+            balance_abs_threshold: 5,
+            balance_rel_threshold: 2.0,
+            eviction_interval_secs: 0,
+            ..Default::default()
+        };
+        let policy = CacheAwarePolicy::with_config(config.clone());
+        policy.init_workers(&workers);
+        let routed = Arc::new(Routed::default());
+        policy.set_kv_events(routed.clone());
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            request_text: Some("hello world"),
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let text = SelectWorkerInfo {
+            tokens: None,
+            ..info.clone()
+        };
+        let other = SelectWorkerInfo {
+            request_text: Some("other text"),
+            ..Default::default()
+        };
+
+        // Asked again and again the prompt stays unknown: the tree did not learn it and
+        // the index was told nothing. w2 is the less loaded.
+        workers[0].increment_load();
+        let unknown = (1, "relocate", Some(0.0));
+        for _ in 0..3 {
+            assert_eq!(evaluated(&policy, &workers, &info).await, unknown);
+        }
+        assert!(routed.0.lock().is_empty());
+
+        // A selection commits it, and evaluations read what it left: the prediction
+        // with tokens, the tree without. The tree's matches take no epoch of it, as a
+        // match that may refresh the holder's timestamp does.
+        assert_eq!(decide(&policy, &workers, &info).await, unknown);
+        let tree = policy.trees.iter().next().unwrap().value().clone();
+        let epochs = tree.epochs();
+        for _ in 0..3 {
+            let by_index = (1, "kv_affinity", Some(1.0));
+            assert_eq!(evaluated(&policy, &workers, &info).await, by_index);
+            let by_tree = (1, "affinity", Some(1.0));
+            assert_eq!(evaluated(&policy, &workers, &text).await, by_tree);
+        }
+        assert_eq!(tree.epochs(), epochs);
+
+        // Under imbalanced load the tree learns nothing either: balanced again, the
+        // other text is still unknown.
+        (0..20).for_each(|_| workers[1].increment_load());
+        for _ in 0..3 {
+            let by_load = (0, "imbalanced", None);
+            assert_eq!(evaluated(&policy, &workers, &other).await, by_load);
+        }
+        (0..20).for_each(|_| workers[1].decrement_load());
+        assert_eq!(evaluated(&policy, &workers, &other).await, unknown);
+
+        // The one selection is all that was predicted and counted.
+        assert_eq!(*routed.0.lock(), ["http://w2:8000"]);
+        let processed: Vec<_> = workers.iter().map(|w| w.processed_requests()).collect();
+        assert_eq!(processed, [0, 1]);
+
+        // A pool without a tree is not warned of by an evaluation.
+        let unseeded = CacheAwarePolicy::with_config(config);
+        assert_eq!(unseeded.evaluate(&workers, &text).await.1.branch, "no_tree");
+        assert!(unseeded.missing_tree_warned.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_followed_selection_teaches_the_tree_and_nothing_else() {
+        let workers: Vec<Arc<dyn Worker>> = ["http://w1:8000", "http://w2:8000"]
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        policy.init_workers(&workers);
+        let routed = Arc::new(Routed::default());
+        policy.set_kv_events(routed.clone());
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            request_text: Some("hello world"),
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        workers[0].increment_load();
+
+        // The live policy sent the prompt to w1, the busier: the tree holds it there,
+        // and the index, told nothing, leaves the request with tokens to the tree too.
+        policy.follow_selection(&workers, &info, 0);
+        let text = SelectWorkerInfo {
+            tokens: None,
+            ..info.clone()
+        };
+        for info in [&text, &info] {
+            let by_tree = (0, "affinity", Some(1.0));
+            assert_eq!(evaluated(&policy, &workers, info).await, by_tree);
+        }
+        assert!(routed.0.lock().is_empty());
+        assert!(workers.iter().all(|w| w.processed_requests() == 0));
+    }
+
+    /// A store that must not be asked.
+    #[derive(Debug)]
+    struct Unasked(Vec<Option<u32>>);
+
+    #[async_trait]
+    impl PrefixMatchProvider for Unasked {
+        fn match_workers(&self, _: &[u32], _: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+            self.0.clone()
+        }
+
+        async fn cached_tokens(
+            &self,
+            _: &[u32],
+            _: &[Arc<dyn Worker>],
+            _: &[Option<u32>],
+        ) -> Vec<Option<u32>> {
+            panic!("an evaluation asked the store");
+        }
+
+        fn store_weight(&self) -> f64 {
+            1.0
+        }
+    }
+
+    #[tokio::test]
+    async fn an_evaluation_asks_no_store() {
+        let workers: Vec<Arc<dyn Worker>> = ["http://w1:8000", "http://w2:8000"]
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        policy.init_workers(&workers);
+        policy.set_kv_events(Arc::new(Unasked(vec![Some(60), Some(0)])));
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // The device caches alone, as at weight 0.
+        let (selected, decision) = policy.evaluate(&workers, &info).await;
+        assert_eq!(
+            (selected, decision.branch, decision.match_ratio),
+            (Some(0), "kv_affinity", Some(0.6))
+        );
     }
 
     #[tokio::test]

@@ -480,6 +480,7 @@ mod fixture_smoke_tests {
             hash_ring: None,
             carries_media: false,
             candidates: None,
+            shadow: Default::default(),
         };
         let _ = policy.select_worker(&workers, &info).await;
         let calls = policy.calls();

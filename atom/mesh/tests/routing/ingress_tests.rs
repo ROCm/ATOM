@@ -117,6 +117,102 @@ async fn capabilities_and_exact_token_routing_are_explicit() {
     }
 }
 
+fn agentic() -> crate::config::PolicyConfig {
+    crate::config::PolicyConfig::Agentic {
+        request_token_equivalent: 512,
+        eviction_interval_secs: 0,
+        max_tree_size: 1 << 20,
+    }
+}
+
+/// Nothing is prepared for the prefill pool's shadow policy alone: a served request
+/// is prepared the text and the tokens its live policies route by, with a shadow as
+/// without one, and the shadow is told when those tokens are not encoded as it
+/// routes by them.
+#[tokio::test]
+async fn a_served_request_is_prepared_alike_with_a_shadow_policy() {
+    use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
+    type Prepared = (String, Option<Vec<u32>>, ShadowInputs);
+    async fn served(live: PolicyConfig, shadow: Option<PolicyConfig>) -> Prepared {
+        let config = RouterConfig {
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: Some(live),
+                decode_policy: Some(PolicyConfig::RoundRobin),
+                encode: Default::default(),
+            },
+            shadow_prefill_policy: shadow,
+            ..Default::default()
+        };
+        let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+        let app = AppContext::from_config(config, 5, pool.handle()).await;
+        let app = Arc::new(app.unwrap());
+        // Sets the pools' policies, the shadow among them.
+        let _router = crate::routers::RouterFactory::create_router(&app)
+            .await
+            .unwrap();
+        let mock: Arc<dyn crate::tokenizer::traits::Tokenizer> =
+            Arc::new(crate::tokenizer::MockTokenizer::new());
+        let loaded = app
+            .tokenizer_registry
+            .load("mock", "m", "mock", || async { Ok(mock) });
+        loaded.await.unwrap();
+        let routing = IngressRouting::new(&app);
+        // As the HTTP handler prepares a request: in its parse job.
+        let request = InferenceEnvelope::parse_for_routing(
+            "/v1/completions".parse().unwrap(),
+            json_headers(),
+            Bytes::from_static(br#"{"model":"m","prompt":"Hello world"}"#),
+            &app,
+            Some(routing.clone()),
+        )
+        .await
+        .unwrap();
+        // The job is done: no second one is asked of a pool that takes none.
+        let closed = PrepareHandle::closed();
+        let (_, (metadata, tokens)) = request.prepare_routing(&closed, &routing).await.unwrap();
+        (metadata.text, tokens, routing.shadow_inputs(Some("m")))
+    }
+    let (as_live, other) = (
+        ShadowInputs::default(),
+        ShadowInputs {
+            other_encoding: true,
+        },
+    );
+    let dp_sticky = PolicyConfig::dp_sticky;
+
+    // Live policies that are prepared nothing, the text alone, or the tokens: each as
+    // without a shadow, whatever the shadow routes by.
+    for live in [
+        PolicyConfig::RoundRobin,
+        dp_sticky(),
+        agentic(),
+        prefix_hash(),
+    ] {
+        let plain = served(live.clone(), None).await;
+        assert_eq!(plain.2, as_live);
+        for shadow in [agentic(), prefix_hash(), dp_sticky()] {
+            let shadowed = served(live.clone(), Some(shadow)).await;
+            assert_eq!((&shadowed.0, &shadowed.1), (&plain.0, &plain.1));
+        }
+    }
+    let prepared = served(PolicyConfig::RoundRobin, Some(agentic())).await;
+    assert_eq!(prepared, (String::new(), None, as_live));
+    let prepared = served(dp_sticky(), Some(agentic())).await;
+    assert_eq!(prepared, ("Hello world".to_string(), None, as_live));
+
+    // `prefix_hash` alone routes by tokens without the tokenizer's special tokens:
+    // beside a policy that matches the KV event index either is told that the
+    // tokens are not its own.
+    assert_eq!(served(agentic(), Some(agentic())).await.2, as_live);
+    assert_eq!(served(prefix_hash(), Some(prefix_hash())).await.2, as_live);
+    let prepared = served(prefix_hash(), Some(agentic())).await;
+    assert!(prepared.1.is_some());
+    assert_eq!(prepared.2, other);
+    assert_eq!(served(agentic(), Some(prefix_hash())).await.2, other);
+}
+
 fn prefix_hash() -> crate::config::PolicyConfig {
     crate::config::PolicyConfig::PrefixHash {
         prefix_token_count: 4,

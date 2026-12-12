@@ -467,6 +467,8 @@ impl RouterTrait for Router {
             headers: Some(&request.headers),
             stream: metadata.stream,
             media_count: metadata.media_count,
+            // A regular pool has no shadow policy.
+            shadow: Default::default(),
         };
         let policy = self.policies.regular_policy(metadata.model.as_deref());
         let observation = crate::observability::request::RequestMetrics::new(

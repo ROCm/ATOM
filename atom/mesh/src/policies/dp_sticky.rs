@@ -177,6 +177,15 @@ impl LoadBalancingPolicy for LeastPrefillLoadPolicy {
         (selected, decision)
     }
 
+    /// The selection changes nothing.
+    async fn evaluate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select_with_decision(workers, info).await
+    }
+
     fn name(&self) -> &'static str {
         "least_prefill_load"
     }
@@ -226,6 +235,15 @@ impl LoadBalancingPolicy for LeastSessionsPolicy {
             NO_HEALTHY_WORKERS
         };
         (selected, RouteDecision::branch(branch))
+    }
+
+    /// The selection changes nothing.
+    async fn evaluate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select_with_decision(workers, info).await
     }
 
     fn name(&self) -> &'static str {
@@ -543,6 +561,22 @@ mod tests {
         (selected, decision.branch, decision.prefill_tokens)
     }
 
+    /// [`place`] by a read-only evaluation.
+    async fn evaluated(
+        policy: &SessionAffinityPolicy,
+        workers: &[Arc<dyn Worker>],
+        headers: &http::HeaderMap,
+        text: &str,
+    ) -> (Option<usize>, &'static str, Option<usize>) {
+        let info = SelectWorkerInfo {
+            headers: Some(headers),
+            request_text: Some(text),
+            ..Default::default()
+        };
+        let (selected, decision) = policy.evaluate(workers, &info).await;
+        (selected, decision.branch, decision.prefill_tokens)
+    }
+
     /// `tokens` prompt tokens of one prefill in flight on `worker`, as the PD
     /// router charges them until the prefill leg ends.
     fn prefilling(worker: &Arc<dyn Worker>, tokens: usize) -> crate::core::WorkerLoadGuard {
@@ -734,6 +768,189 @@ mod tests {
             place(&policy, &ranks, &child_headers("child", "s"), "").await,
             (Some(0), "new", None)
         );
+    }
+
+    #[tokio::test]
+    async fn an_evaluation_reads_the_session_table_and_leaves_it() {
+        let policy = prefill_policy();
+        let ranks = prefill_ranks(3);
+        let session = headers("s");
+        let (short, long) = ("x".repeat(400), "x".repeat(800));
+
+        // A session the table does not hold is new however often it is asked about,
+        // and follows the load: nothing was bound.
+        let busy = prefilling(&ranks[0], 1000);
+        for _ in 0..3 {
+            assert_eq!(
+                evaluated(&policy, &ranks, &session, &short).await,
+                (Some(1), "new", Some(100))
+            );
+        }
+        drop(busy);
+        let new = (Some(0), "new", Some(100));
+        assert_eq!(evaluated(&policy, &ranks, &session, &short).await, new);
+        assert_eq!(place(&policy, &ranks, &session, &short).await, new);
+
+        // A hit neither records the prompt nor counts as the session's last access.
+        let accessed = policy.last_access("s");
+        for _ in 0..3 {
+            assert_eq!(
+                evaluated(&policy, &ranks, &session, &long).await,
+                (Some(0), "hit", Some(100))
+            );
+        }
+        assert_eq!(policy.last_access("s"), accessed);
+        assert_eq!(
+            place(&policy, &ranks, &session, &long).await,
+            (Some(0), "hit", Some(100))
+        );
+
+        // After a failure it rebinds nothing: the selection after it still does.
+        policy.on_dispatch_failed(Some(&session), &ranks[0]);
+        let rebind = (Some(1), "rebind", Some(200));
+        for _ in 0..2 {
+            assert_eq!(evaluated(&policy, &ranks, &session, &long).await, rebind);
+        }
+        assert_eq!(place(&policy, &ranks, &session, &long).await, rebind);
+
+        // Its hit does not forget the rank the session failed on: after a failure on
+        // rank 1 the session still avoids rank 0, the least loaded.
+        assert_eq!(evaluated(&policy, &ranks, &session, &long).await.1, "hit");
+        let _r2 = prefilling(&ranks[2], 4096);
+        policy.on_dispatch_failed(Some(&session), &ranks[1]);
+        assert_eq!(evaluated(&policy, &ranks, &session, &long).await.0, Some(2));
+        assert_eq!(place(&policy, &ranks, &session, &long).await.0, Some(2));
+
+        // An expired session stays expired.
+        expire(&policy, "s");
+        for _ in 0..2 {
+            assert_eq!(
+                evaluated(&policy, &ranks, &session, &long).await.1,
+                "expired"
+            );
+        }
+
+        // A child is told its parent's rank, and stays unbound.
+        let child = child_headers("child", "s");
+        assert_eq!(place(&policy, &ranks, &session, &long).await.0, Some(2));
+        for _ in 0..2 {
+            assert_eq!(
+                evaluated(&policy, &ranks, &child, &short).await,
+                (Some(2), "inherit", Some(100))
+            );
+        }
+        assert_eq!(place(&policy, &ranks, &child, &short).await.1, "inherit");
+    }
+
+    /// Tells `policy`, as a shadow, that the live policy placed the request of
+    /// `headers` with a prompt of `text` on `workers[selected]` and sent it there.
+    fn followed(
+        policy: &SessionAffinityPolicy,
+        workers: &[Arc<dyn Worker>],
+        headers: &http::HeaderMap,
+        text: &str,
+        selected: usize,
+    ) {
+        let info = SelectWorkerInfo {
+            headers: Some(headers),
+            request_text: Some(text),
+            ..Default::default()
+        };
+        policy.follow_selection(workers, &info, selected);
+        policy.follow_dispatch("prefill", Some(headers), &workers[selected]);
+    }
+
+    #[tokio::test]
+    async fn a_following_table_binds_sessions_where_they_were_placed() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = prefill_policy();
+        let ranks = prefill_ranks(3);
+        let session = headers("s");
+        let (short, long) = ("x".repeat(400), "x".repeat(800));
+
+        // The table would have placed the session on rank 0; it went to rank 2, where
+        // it is bound now, and its next request is charged what it grew by.
+        assert_eq!(
+            evaluated(&policy, &ranks, &session, &short).await,
+            (Some(0), "new", Some(100))
+        );
+        followed(&policy, &ranks, &session, &short, 2);
+        assert_eq!(
+            evaluated(&policy, &ranks, &session, &long).await,
+            (Some(2), "hit", Some(100))
+        );
+
+        // The live policy moves the session: the table follows.
+        followed(&policy, &ranks, &session, &long, 1);
+        let on_rank_1 = (Some(1), "hit", Some(0));
+        assert_eq!(evaluated(&policy, &ranks, &session, &long).await, on_rank_1);
+
+        // After a failure there the table would place the session again, away from
+        // rank 1, and follows the retry wherever it went, rank 1 included.
+        policy.on_dispatch_failed(Some(&session), &ranks[1]);
+        assert_eq!(
+            evaluated(&policy, &ranks, &session, &long).await,
+            (Some(0), "rebind", Some(200))
+        );
+        followed(&policy, &ranks, &session, &long, 1);
+        assert_eq!(evaluated(&policy, &ranks, &session, &long).await, on_rank_1);
+
+        // A request that stays on its session's rank is a hit of the table's own: it
+        // refreshes a session about to expire, and forgets the rank the session failed
+        // on, where the session may go again after its next failure.
+        let other = headers("t");
+        followed(&policy, &ranks, &other, &short, 1);
+        policy.on_dispatch_failed(Some(&other), &ranks[1]);
+        followed(&policy, &ranks, &other, &short, 2);
+        let idle = Instant::now() - Duration::from_secs(119 * 60);
+        policy.set_last_access("t", idle);
+        followed(&policy, &ranks, &other, &short, 2);
+        assert!(policy.last_access("t").unwrap() > idle);
+        policy.on_dispatch_failed(Some(&other), &ranks[2]);
+        {
+            let _busy = prefilling(&ranks[0], 1 << 20);
+            assert_eq!(
+                evaluated(&policy, &ranks, &other, &short).await,
+                (Some(1), "rebind", Some(100))
+            );
+        }
+
+        // DP rank mapping sent the request to rank 0: the session is where it ran.
+        let info = SelectWorkerInfo {
+            headers: Some(&session),
+            request_text: Some(&long),
+            ..Default::default()
+        };
+        policy.follow_selection(&ranks, &info, 1);
+        policy.follow_dispatch("prefill", Some(&session), &ranks[0]);
+        assert_eq!(
+            evaluated(&policy, &ranks, &session, &long).await,
+            (Some(0), "hit", Some(0))
+        );
+
+        // A child the live policy placed on its parent's rank counts as inherited, so it
+        // is not rebalanced; one placed elsewhere is, like its parent.
+        let policy = rebalancing(1.0, 0);
+        followed(&policy, &ranks, &headers("parent"), "", 0);
+        followed(&policy, &ranks, &child_headers("child", "parent"), "", 0);
+        followed(&policy, &ranks, &child_headers("stray", "parent"), "", 1);
+        let _r0 = prefilling(&ranks[0], 1 << 20);
+        let _r1 = prefilling(&ranks[1], 1 << 20);
+        assert_eq!(
+            evaluated(&policy, &ranks, &headers("child"), "").await,
+            (Some(0), "hit", None)
+        );
+        for moved in ["parent", "stray"] {
+            assert_eq!(
+                evaluated(&policy, &ranks, &headers(moved), "").await.1,
+                "rebalance"
+            );
+        }
+
+        // The live policy's sessions are not the table's: it counts no worker change.
+        assert!(worker_changes(&handle.render()).is_empty());
     }
 
     fn rebalancing(factor: f64, slack: u64) -> SessionAffinityPolicy {
