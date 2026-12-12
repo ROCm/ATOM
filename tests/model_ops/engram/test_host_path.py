@@ -2073,6 +2073,44 @@ def test_a_memfd_segment_fill_drops_the_checkpoint_pages_it_reads(
     assert shared_cudart.registered == []
 
 
+def test_a_memfd_segment_starting_inside_a_source_drops_only_its_slice(
+    monkeypatch, shared_cudart, tmp_path
+):
+    """Rank 1 of 2: its segment starts inside the values (the cut is at half
+    the layout), so it reads the values' tail and the scales, and unmaps those
+    pages. The values' head is rank 0's, read from its memfd: this rank never
+    read it, and its pages stay as they were."""
+    sources, expected = _file_mapped_sources(tmp_path)
+    values, scales = sources
+    offsets, total = page_offsets(sources)
+    cut = _host_memory._segment_bounds(total, 2)[1]
+    assert 0 < cut < offsets[1]  # inside the values
+    head = _host_memory._as_bytes(values)[:cut]
+    tail = _host_memory._as_bytes(values)[cut:]
+    assert all(torch.equal(s, t) for s, t in zip(sources, expected, strict=True))
+    mapped_head = _mapped_whole_pages(head)
+    assert mapped_head > 0 and _mapped_whole_pages(tail) > 0
+    assert _mapped_whole_pages(scales) > 0
+    fd = os.memfd_create("engram_test")
+    try:
+        os.ftruncate(fd, cut)
+        os.pwrite(fd, head.numpy().tobytes(), 0)
+        share = FakeNodeShare(rank=1, peers={0: (os.getpid(), fd)})
+        views = _host_memory.pin_rows(sources, share=share)
+    finally:
+        os.close(fd)
+    assert views is not None
+    # what this rank read is unmapped, what it did not read is left as it was
+    assert _mapped_whole_pages(tail) == 0
+    assert _mapped_whole_pages(scales) == 0
+    assert _mapped_whole_pages(head) == mapped_head
+    for view, want in zip(views, expected, strict=True):
+        assert torch.equal(view, want)
+    del view, views
+    gc.collect()
+    assert shared_cudart.registered == []
+
+
 def test_a_peer_without_a_memfd_raises(monkeypatch, shared_cudart):
     opened = record_mappings(monkeypatch)
     share = FakeNodeShare(rank=1, peers={0: None})
