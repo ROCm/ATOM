@@ -206,6 +206,7 @@ ADVERSARIAL_CONFIG = {
     "diff.suppressBlankEmpty": "true",
     "diff.renameLimit": "1",
     "core.bigFileThreshold": "1",
+    "diff.indentHeuristic": "false",
     "core.autocrlf": "true",
     "core.symlinks": "false",
     "status.renames": "false",
@@ -483,6 +484,74 @@ def test_a_file_is_followed_apart_from_a_directory_of_its_name(pr, dest, before,
     assert (got["file"], got["line"], "changed" in got) == (dest, 11, False)
 
 
+def test_a_file_moved_into_a_directory_of_its_own_name_is_followed(pr):
+    """`tool` moved to `tool/x`, a line added at its top: the finding moves with it,
+    one line down, unchanged."""
+    root, work = pr
+    body = "".join(f"l{i}\n" for i in range(1, 21))
+    old = commit(root, {"tool": body})
+    run(root, "rm", "-q", "tool")
+    (root / "tool").mkdir()
+    head = commit(root, {"tool/x": "top\n" + body})
+    got = follow(root, work, old, head, file="tool", line=10)
+    assert (got["file"], got["line"], "changed" in got) == ("tool/x", 11, False)
+
+
+def test_a_file_named_after_a_commit_id_in_the_checkout_changes_nothing(pr):
+    """The PR's checkout holds a file named after the old head's id and one after a
+    blob's: git reads both as objects, never as paths, so the line is followed."""
+    root, work = pr
+    body = "".join(f"l{i}\n" for i in range(1, 21))
+    old = commit(root, {"t.py": body})
+    head = commit(root, {"t.py": "top\n" + body})
+    blob = run(root, "rev-parse", f"{old}:t.py").decode().strip()
+    for name in (old, blob):
+        (root / name).write_text("")
+    got = follow(root, work, old, head, file="t.py", line=10)
+    assert (got["file"], got["line"], "changed" in got) == ("t.py", 11, False)
+
+
+@pytest.mark.parametrize("heuristic", ["true", "false"])
+def test_where_a_line_is_followed_is_not_the_clones_indent_heuristic(pr, heuristic):
+    """A hunk of repeated lines starts where git's indent heuristic puts it, which
+    the clone's config could move: pinned, the line lands at one place in any clone."""
+    root, work = pr
+    old = commit(root, {"t.py": "x\n  a\n  b\nx\n  a\n  b\nx\n"})
+    head = commit(root, {"t.py": "x\n  a\n  b\nx\n"})
+    run(root, "config", "diff.indentHeuristic", heuristic)
+    got = follow(root, work, old, head, file="t.py", line=2)
+    assert (got["line"], "changed" in got) == (1, True)
+
+
+@pytest.mark.parametrize(
+    "fields, reason",
+    [
+        ({"round": None}, "its block names no round"),
+        ({"round": 0}, "its block's round is no round number"),
+        ({"base": None}, "its block names no base tip"),
+        ({"base": "B" * 40}, "its block's base tip is no full commit id"),
+        ({"pr": 8}, "its block is not this PR's"),
+        ({"head": "c" * 40}, "its block does not name the head it was posted on"),
+    ],
+)
+def test_a_block_that_is_no_gates_names_why(fields, reason):
+    """Each way a block can fail is named for what it is: a missing field apart from
+    one of the wrong form, and only a missing base tip as an older card's."""
+    head = "a" * 40
+    data = _panel.carried(posted(head, ["r1.1.1"])["body"])
+    data = {k: v for k, v in dict(data, **fields).items() if v is not None}
+    body = "Review: x\n\n" + _panel.carry_line(data)
+    assert _scope.block_problem(review(head, body), {"number": 7}).startswith(reason)
+
+
+def test_a_block_whose_json_does_not_parse_is_named_so():
+    """A marker followed by no JSON object is a block that does not parse, never a
+    review that holds none."""
+    body = f"Review: x\n\n{_panel.CARRY}{{not json{_panel.CARRY_END}"
+    why = _scope.block_problem(review("a" * 40, body), {"number": 7})
+    assert why == "its block does not parse as one the gate writes"
+
+
 def test_a_rename_is_followed_whatever_the_clones_rename_limit(pr):
     """Rename detection past the clone's diff.renameLimit (kept by _panel.git) is
     git's default: a file among several renamed is followed to its new name."""
@@ -736,7 +805,9 @@ def test_a_review_edited_after_it_was_submitted_carries_no_block(pr, edit, strip
     assert line.startswith(
         "Scope: full -- PR #7 round 2, the whole diff (the last review by me"
     )
-    assert "was edited, so it carries no valid review-pr block" in line
+    assert (
+        "carries no valid review-pr block (it was edited after it was posted)" in line
+    )
 
 
 def test_a_pending_review_is_no_round(pr):

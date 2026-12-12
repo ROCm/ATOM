@@ -112,7 +112,8 @@ def attr_source(root, meta):
 # the repository's size), diff.suppressBlankEmpty (a blank context line keeps its space),
 # diff.renameLimit (past it, git lists renamed files as deleted and added),
 # core.bigFileThreshold (a text file past it is diffed as binary), core.attributesFile
-# (attributes of the clone's own, read beside `source`'s: none).
+# (attributes of the clone's own, read beside `source`'s: none), diff.indentHeuristic
+# (where a hunk of repeated lines starts, so where a carried line is followed to).
 PINNED_CONFIG = (
     "-c",
     "core.quotePath=true",
@@ -126,6 +127,8 @@ PINNED_CONFIG = (
     "core.bigFileThreshold=512m",
     "-c",
     f"core.attributesFile={os.devnull}",
+    "-c",
+    "diff.indentHeuristic=true",
 )
 # What of the clone changes git_at's output and no `-c` can unset: a diff driver's
 # keys that make a file binary or name a hunk's function (diff.<driver>.*, `default`
@@ -192,9 +195,15 @@ DIFF_OPTS = (
 )
 
 
-def diff_tree(root, source, *args):
-    """stdout of `git diff-tree -r <args>`, at the attributes of `source` (git_at)."""
-    return git_at(root, source, "diff-tree", "-r", *args)
+# After a diff's two objects: without it git also reads each as a path of the checkout,
+# and one a file of that name is "ambiguous" -- a PR could name a file after an id.
+ENDS_REVISIONS = "--"
+
+
+def diff_tree(root, source, old, new, *opts):
+    """stdout of `git diff-tree -r <opts> <old> <new>`, at the attributes of `source`
+    (git_at). The two are revisions whatever the checkout holds (ENDS_REVISIONS)."""
+    return git_at(root, source, "diff-tree", "-r", *opts, old, new, ENDS_REVISIONS)
 
 
 def pr_diff(root, meta):
@@ -202,7 +211,7 @@ def pr_diff(root, meta):
     in it (`--binary`): pr.diff (fetch.sh merge_base_diff)."""
     source = attr_source(root, meta)
     return diff_tree(
-        root, source, "-p", *DIFF_OPTS, "--binary", source, meta["headRefOid"]
+        root, source, source, meta["headRefOid"], "-p", *DIFF_OPTS, "--binary"
     )
 
 
@@ -316,7 +325,7 @@ def facts(work, root):
     """(head, merge base, {path: (status, additions, deletions, binary, source)})."""
     meta = read_meta(pathlib.Path(work))
     mbase, head = attr_source(root, meta), meta["headRefOid"]
-    raw = diff_tree(root, mbase, "--raw", "--numstat", "-z", *DIFF_OPTS, mbase, head)
+    raw = diff_tree(root, mbase, mbase, head, "--raw", "--numstat", "-z", *DIFF_OPTS)
     return head, mbase, changes(raw)
 
 
@@ -424,26 +433,47 @@ def unedited(review):
 
 
 def block(review, meta):
-    """The hidden block of one review, when it is this skill's for this PR at the head
-    the review was posted on, with a round (1 on) and a list of open findings, each one
-    a gate could have carried (_panel.carried_problem), in a body nobody edited after it
-    was submitted (`unedited`); else None."""
+    """The hidden block of one review, when it is a valid one (block_problem); else
+    None."""
+    return None if block_problem(review, meta) else _panel.carried(review.get("body"))
+
+
+def block_problem(review, meta):
+    """Why one review holds no valid block of this skill's, or '': a block for this PR
+    at the head the review was posted on, with a round (1 on), the base tip its
+    base-side lines are at, and a list of open findings, each one a gate could have
+    carried (_panel.carried_problem), in a body nobody edited after it was submitted
+    (`unedited`)."""
     if not unedited(review):
-        return None
+        return "it was edited after it was posted"
     data = _panel.carried(review.get("body"))
-    if not data or data.get("pr") != meta.get("number"):
-        return None
+    if not data:
+        if _panel.CARRY in (review.get("body") or ""):
+            return "its block does not parse as one the gate writes"
+        return "it holds no review-pr block"
+    if data.get("pr") != meta.get("number"):
+        return "its block is not this PR's"
     if data.get("head") != review.get("commit_id"):
-        return None
-    if type(data.get("round")) is not int or data["round"] < 1:
-        return None
+        return "its block does not name the head it was posted on"
+    if "round" not in data:
+        return "its block names no round"
+    if type(data["round"]) is not int or data["round"] < 1:
+        return "its block's round is no round number"
     # The base tip its lines on the base side are at (prior_here).
-    if not isinstance(data.get("base"), str) or not SHA40.fullmatch(data["base"]):
-        return None
+    if "base" not in data:
+        return (
+            "its block names no base tip (a card of a review-pr before it carried one)"
+        )
+    if not isinstance(data["base"], str) or not SHA40.fullmatch(data["base"]):
+        return "its block's base tip is no full commit id"
     rows = data.get("open")
-    if not isinstance(rows, list) or any(map(_panel.carried_problem, rows)):
-        return None
-    return data
+    if not isinstance(rows, list):
+        return "its block holds no list of open findings"
+    for row in rows:
+        why = _panel.carried_problem(row)
+        if why:
+            return f"an open finding of its block is none a gate carries: {why}"
+    return ""
 
 
 def mine(meta, rows):
@@ -509,10 +539,10 @@ def round_of(meta, rows, root):
     }
     if posted and posted[-1][1] is None:
         newest = posted[-1][0]
-        why = "carries no" if unedited(newest) else "was edited, so it carries no"
         info["reset"] = (
-            f"the last review by {gh_login()}, at {newest['commit_id'][:12]}, "
-            f"{why} valid review-pr block, so no open finding is carried over"
+            f"the last review by {gh_login()}, at {newest['commit_id'][:12]}, carries "
+            f"no valid review-pr block ({block_problem(newest, meta)}), so no open "
+            "finding is carried over"
         )
         return info
     if not last:
@@ -597,11 +627,23 @@ def followed(root, source, old, new, row):
     line = row["line"]
     if line is None:
         return dict(row, file=dest)
-    # Every file read as text (`--text`: a file git or its attributes call binary has
-    # lines too), and the diff of the file alone (only_files).
-    paths = only_files(dict.fromkeys((row["file"], dest)))
-    patch = diff_tree(
-        root, source, "-p", "-U0", "--text", *DIFF_OPTS, old, new, "--", *paths
+    blobs = blob_at(root, old, row["file"]), blob_at(root, new, dest)
+    if None in blobs:
+        return dict(row, changed=True)
+    # The diff of the two blobs alone, never of a tree a pathspec cuts (a file moved
+    # into a directory of its own name is in no cut that leaves the rest out), each read
+    # as text (`--text`: a file git or its attributes call binary has lines too).
+    patch = git_at(
+        root,
+        source,
+        "diff",
+        "-U0",
+        "--inter-hunk-context=0",
+        "--text",
+        "--no-color",
+        *DIFF_OPTS,
+        *blobs,
+        ENDS_REVISIONS,
     ).decode("utf-8", "surrogateescape")
     shift = 0
     for hunk in HUNK.finditer(patch):
@@ -620,18 +662,23 @@ def followed(root, source, old, new, row):
     return dict(row, file=dest, line=line + shift)
 
 
-def only_files(paths):
-    """Pathspecs naming each of `paths` as a file and nothing else: literal (no
-    pattern), and none of the files under a directory of its name, which a pathspec
-    of a path also names (at the other commit it can be a directory)."""
-    return [s for p in paths for s in (f":(literal){p}", f":(exclude,literal){p}/")]
+def blob_at(root, commit, path):
+    """The blob `commit` holds at `path`, or None where it holds none there (no such
+    path, or a directory or submodule at it), as `commit`'s tree lists it (ls-tree,
+    the path literal); git failing to answer is ScopeError."""
+    listed = git(root, "ls-tree", "-z", commit, "--", f":(literal){path}")
+    info, _, name = listed.split(b"\0")[0].partition(b"\t")
+    fields = info.split()
+    if name != os.fsencode(path) or fields[1:2] != [b"blob"]:
+        return None
+    return fields[2].decode()
 
 
 def renamed(root, source, old, new, path):
     """`path` of `old` as `new` names it: itself, where git's rename detection moved
     it (DIFF_OPTS, as pr.diff and the file list detect it), or None where it is
     deleted."""
-    out = fields(diff_tree(root, source, "--name-status", "-z", *DIFF_OPTS, old, new))
+    out = fields(diff_tree(root, source, old, new, "--name-status", "-z", *DIFF_OPTS))
     i = 0
     while i < len(out):
         status = out[i]
@@ -650,7 +697,7 @@ def names(root, source, old, new):
     """The paths git's plumbing names between `old` and `new`, at the attributes of
     `source`: a rename as both its paths (`--no-renames`)."""
     opts = ("--no-renames", "--no-relative", "--ignore-submodules=none")
-    return set(fields(diff_tree(root, source, "--name-only", "-z", *opts, old, new)))
+    return set(fields(diff_tree(root, source, old, new, "--name-only", "-z", *opts)))
 
 
 def delta_files(root, source, info, head):

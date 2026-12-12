@@ -2558,8 +2558,8 @@ def test_an_inferred_open_finding_a_verified_one_restates_is_superseded(work):
     assert [f["id"] for f in v["carry"]["open"]] == ["r2.1.1"]
     assert "↳ also `r1.1.1`" in card(work)
     assert (
-        "1 open from the last round: 0 still open, 0 closed, 1 restated by a finding "
-        "of this round" in panel_line(work)
+        "1 open from the last round: 0 still open, 0 closed, 1 superseded by a finding "
+        "restating it" in panel_line(work)
     )
 
 
@@ -2595,7 +2595,7 @@ def test_a_superseded_open_finding_under_a_cut_nit_is_counted_once(work):
     line = panel_line(work)
     assert "4 found, 3 posted, 0 killed, 1 Nit(s) over the cap of 3 not shown" in line
     assert "folded into" not in line
-    assert "1 restated by a finding of this round" in line
+    assert "1 superseded by a finding restating it" in line
     carried = {f["id"]: f["shown"] for f in verdict(work)["carry"]["open"]}
     assert carried["r2.1.4"] is False and "r1.1.1" not in carried
 
@@ -2626,7 +2626,7 @@ def test_an_open_finding_never_folds_under_another_open_one(work):
     assert gate(work) == 0
     carried = sorted(f["id"] for f in verdict(work)["carry"]["open"])
     assert carried == ["r1.1.1", "r1.1.2"]
-    assert "restated by a finding of this round" not in panel_line(work)
+    assert "superseded by a finding restating it" not in panel_line(work)
 
 
 def test_a_verified_restatement_outside_the_delta_supersedes_its_open_finding(work):
@@ -3239,11 +3239,17 @@ def test_finders_who_differ_on_a_fact_are_each_shown(work):
     assert "Step 4" not in text and "GAP" not in text
 
 
-def add_job(work, i, name):
-    """Job `i` at the head, passed, as check_runs holds job 11."""
+def add_job(work, i, name, conclusion="success"):
+    """Job `i` at the head, as check_runs holds job 11, with `conclusion`."""
     runs = json.loads((work / "ci" / "check_runs.json").read_text())
     url = f"https://github.com/x/y/actions/runs/1/job/{i}"
-    job = dict(runs[0]["check_runs"][0], id=i, name=name, details_url=url)
+    job = dict(
+        runs[0]["check_runs"][0],
+        id=i,
+        name=name,
+        details_url=url,
+        conclusion=conclusion,
+    )
     runs[0]["check_runs"].append(job)
     (work / "ci" / "check_runs.json").write_text(json.dumps(runs))
 
@@ -3265,6 +3271,45 @@ def test_a_job_every_finder_read_is_shown_once_in_id_order(work):
     line = validation_of(work, {"run": {"jobs": [11, 14]}}, {"run": {"jobs": [14, 11]}})
     job_14 = JOB_11.replace("shard-1", "shard-3").replace("job/11", "job/14")
     assert line == f"Validation: CI read at this head — {JOB_11}, {job_14}"
+
+
+def test_the_validation_line_shows_every_job_not_passed_and_counts_the_passed(work):
+    """However many jobs the finders read, the line stays one line: each one that did
+    not pass, first, then the cap of those that passed, the rest counted."""
+    for i in range(14, 18):
+        add_job(work, i, f"unit (shard-{i})")
+    add_job(work, 18, "gpu (mi355)", "failure")
+    line = validation_of(work, {"run": {"jobs": [11, 14, 15, 16, 17, 18]}})
+    read = line.removeprefix("Validation: CI read at this head — ").split(", ")
+    assert read[0].endswith("job/18): failure")
+    cap = _panel.SHOWN["that passed"]
+    assert len(read) == 1 + cap + 1
+    assert read[-1] == f"{5 - cap} more that passed"
+
+
+def test_jobs_every_finder_read_that_did_not_pass_are_counted_past_their_cap(work):
+    """A matrix of failed jobs keeps the card within its budget: past the cap the
+    failures every finder read are counted, never the card refused."""
+    cap = _panel.SHOWN["that did not pass"]
+    for i in range(20, 20 + cap + 4):
+        add_job(work, i, f"gpu ({i})", "failure")
+    line = validation_of(work, {"run": {"jobs": list(range(20, 20 + cap + 4))}})
+    read = line.removeprefix("Validation: CI read at this head — ").split(", ")
+    assert len(read) == cap + 1 and read[-1] == "4 more that did not pass"
+
+
+def test_a_job_only_one_finder_read_is_never_counted_away(work):
+    """A difference between the finders is shown whatever the cap: the job only one
+    of them read stands with its name, the ones they all read are counted."""
+    for i in range(14, 19):
+        add_job(work, i, f"unit (shard-{i})")
+    every = [11, 14, 15, 16, 17]
+    line = validation_of(
+        work, {"run": {"jobs": every}}, {"run": {"jobs": every + [18]}}
+    )
+    read = line.removeprefix("Validation: CI read at this head — ").split(", ")
+    assert read[-2].endswith("job/18): success (finder-b)")
+    assert read[-1] == f"{5 - _panel.SHOWN['that passed']} more that passed"
 
 
 def test_a_job_only_one_finder_read_is_named_beside_it(work):
@@ -3436,6 +3481,101 @@ def test_a_still_open_finding_with_a_detail_wrong_is_marked(work):
     assert gate(work) == 0
     assert _panel.WRONG["action"] in card(work)
     assert [f["id"] for f in verdict(work)["carry"]["open"]] == ["r1.1.1"]
+
+
+@pytest.mark.parametrize("marking", [2, 0], ids=["marked-wrong", "unmarked"])
+def test_a_right_restatement_takes_the_place_of_a_finding_marked_wrong(work, marking):
+    """An open finding a majority of its keepers mark wrong (its line off) and a
+    finding of this round restating it at the right line: the right one is posted and
+    carried, the wrong one superseded under it. Unmarked, the open one stays the host
+    and the new one is its repeat."""
+    scope(work, 2, delta=["a.py"], prior=[PRIOR[0]])
+    st = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    rows = [finding("a.py", 5, "warn", "K3")]
+    assert union(work, [finder(work, "finder-a", rows, step=st)]) == 0
+    for n in range(2):
+        mark = {"wrong": ["place"]} if n < marking else {}
+        seat(
+            work,
+            f"v{n + 1}",
+            [
+                ("r1.1.1", "SURVIVED", mark),
+                ("r2.1.1", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+            ],
+        )
+    assert gate(work) == 0
+    host = "r2.1.1" if marking else "r1.1.1"
+    assert [f["id"] for f in verdict(work)["carry"]["open"]] == [host]
+    assert _panel.WRONG["place"] not in card(work)
+    if marking:
+        # Folded, the wrong one is named by its id alone: never its wrong place.
+        assert "↳ also `r1.1.1`" in card(work) and "`a.py:3`" not in card(work)
+
+
+def test_an_open_finding_marked_wrong_folds_under_one_restating_it_rightly(work):
+    """Two open findings of one defect, joined through a finding of this round that
+    restates both, a majority marking one's place wrong: the right one stays open,
+    the wrong one is superseded under it."""
+    right = dict(PRIOR[0], id="r1.1.2", line=6)
+    scope(work, 2, delta=["a.py"], prior=[PRIOR[0], right])
+    st = steps({"K3"}, priors={"r1.1.1": "still_open", "r1.1.2": "still_open"})
+    rows = [finding("a.py", 6, "warn", "K3"), finding("a.py", 6, "warn", "K3")]
+    assert union(work, [finder(work, "finder-a", rows, step=st)]) == 0
+    # Each pair joined by two seats of three: one group of the four.
+    joins = [("r1.1.1", "r1.1.2"), ("r1.1.1", "r2.1.1"), ("r2.1.2", "r1.1.2")]
+    for n, (a, b) in enumerate(joins):
+        seat(
+            work,
+            f"v{n + 1}",
+            [
+                ("r1.1.1", "SURVIVED", {"wrong": ["place"]}),
+                ("r1.1.2", "SURVIVED"),
+                ("r2.1.1", "SURVIVED", {"duplicate_of": a}),
+                ("r2.1.2", "SURVIVED", {"duplicate_of": b}),
+            ],
+        )
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["carry"]["open"]] == ["r1.1.2"]
+    assert "↳ also `r1.1.1`" in card(work)
+
+
+def test_a_closed_finding_shows_no_mark(work):
+    """A finding the readers close is off the code: its line under Closed carries no
+    mark, the last panel's or this one's."""
+    scope(work, 2, delta=["b.py"], prior=[dict(PRIOR[0], wrong=["place"])])
+    st = steps(set(), priors={"r1.1.1": "fixed"})
+    assert union(work, [finder(work, "finder-a", [], step=st)]) == 0
+    seat(work, "v1", [("r1.1.1", "KILLED")])
+    seat(work, "v2", [("r1.1.1", "KILLED")])
+    assert gate(work) == 0
+    closed = card(work).split(_panel.CLOSED)[1]
+    assert "`r1.1.1`" in closed and "↳ the readers" not in closed
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_a_carried_mark_stands_only_where_this_rounds_readers_mark_it_again(
+    work, again
+):
+    """The last panel's mark is a lead for this round's readers, never a vote: a part
+    they no longer mark comes off the card and out of the block; one a majority marks
+    again stays on both."""
+    scope(work, 2, delta=["b.py"], prior=[dict(PRIOR[0], wrong=["place"])])
+    st = steps(set(), priors={"r1.1.1": "still_open"})
+    assert union(work, [finder(work, "finder-a", [], step=st)]) == 0
+    mark = {"wrong": ["place"]} if again else {}
+    seat(work, "v1", [("r1.1.1", "SURVIVED", mark)])
+    seat(work, "v2", [("r1.1.1", "SURVIVED", dict(mark or {"wrong": ["action"]}))])
+    assert gate(work) == 0
+    assert (_panel.WRONG["place"] in card(work)) is again
+    assert _panel.WRONG["action"] not in card(work)
+    carried = verdict(work)["carry"]["open"][0]
+    assert carried.get("wrong") == (["place"] if again else None)
+
+
+@pytest.mark.parametrize("wrong", [[], ["line"], ["place", "place"], "place"])
+def test_a_carried_mark_is_parts_of_its_account(wrong):
+    row = dict(PRIOR[0], wrong=wrong)
+    assert "is not a list of distinct parts" in _panel.carried_problem(row)
 
 
 @pytest.mark.parametrize(
