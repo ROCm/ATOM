@@ -77,7 +77,7 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
         if b % TAIL_L2_ONE_IN == 0:
             hx.code_prefetch_near(t, b, codeend, TAIL_L2_KB, pc=pc0)
     handoff(tc, t, False)   # LY.HEAD (offset 0)
-    HF.head_once_r8(P['xh'], P['hw'], P['logits'], t, t % 32, t // 32, sm, b, 2, 2, SF.ROWS)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
+    HF.head_once_r8(P['xh'], P['hw'], P['logits'], t, t % 32, t // 32, sm, b, 2, 2, SF.ROWS, HF.TPC_T)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
     handoff(tc + i64(LY.HEAD_DONE), t, False)
     # sampling + verification (outtok / verdict / anc written by CTA 0 after its last handoff) on the ROWS x CPR sampling
     # CTAs; the draft context KV on the others meanwhile (it sat inside the sampling's exchanges, on its critical path:
