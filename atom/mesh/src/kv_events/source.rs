@@ -29,8 +29,9 @@ pub struct KvEventSource {
 
 /// The device pool of a rank whose engine shares it, as ATOM reports its `umbp_pool`
 /// connector: the ranks whose pools are in one group copy the prefix they miss from each
-/// other's pools before they compute it. With the `ipc` transport a group is of one UMBP
-/// server; with `fabric` it spans the trays whose servers peer.
+/// other's pools, then from the store their UMBP server keeps under them, if any, before
+/// they compute it. With the `ipc` transport a group is of one UMBP server; with `fabric`
+/// it spans the trays whose servers peer.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct KvPoolReport {
     pub backend: String,
@@ -49,6 +50,10 @@ pub struct KvPoolReport {
     /// Whether the rank copies in what the other pools of its group hold.
     #[serde(default = "always")]
     pub fetch: bool,
+    /// The store the UMBP server keeps under the pools, `dram` or none: what the pools
+    /// held once they let go of it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub store: String,
 }
 
 fn ipc() -> String {
@@ -69,18 +74,33 @@ impl KvEventSource {
     /// does not copy in what its group shares (`fetch` off) is in one too: its pool still
     /// publishes its blocks, and the other ranks of the group copy from it.
     pub(crate) fn share_group(&self) -> Option<String> {
-        let pool = self.kv_pool.as_ref()?;
-        if pool.backend != "umbp_pool" || pool.group.is_empty() {
-            return None;
-        }
+        let pool = self.shared_pool()?;
         if pool.transport == "fabric" {
             return Some(format!("fabric|{}", pool.group));
         }
+        Some(self.server_group(pool))
+    }
+
+    /// The store under the pools of the rank's share group, if its UMBP server keeps one:
+    /// by the rank's node, server and group, also where the group spans trays (`fabric`),
+    /// as each tray's server keeps its own store.
+    pub(crate) fn store_group(&self) -> Option<String> {
+        let pool = self.shared_pool().filter(|pool| pool.store == "dram")?;
+        Some(self.server_group(pool))
+    }
+
+    /// The rank's pool, if it is in a share group.
+    fn shared_pool(&self) -> Option<&KvPoolReport> {
+        (self.kv_pool.as_ref()).filter(|pool| pool.backend == "umbp_pool" && !pool.group.is_empty())
+    }
+
+    /// The group of `pool` on the rank's node and UMBP server.
+    fn server_group(&self, pool: &KvPoolReport) -> String {
         // A rank publishes on its own node, an IPC endpoint on the router's.
         let node = (self.endpoint.strip_prefix("tcp://"))
             .and_then(|bound| bound.rsplit_once(':'))
             .map_or("", |(host, _)| host);
-        Some(format!("{node}|{}|{}", pool.address, pool.group))
+        format!("{node}|{}|{}", pool.address, pool.group)
     }
 
     /// Whether the rank keeps some of its blocks private. Its events do not say which of
@@ -294,6 +314,27 @@ mod tests {
         let local = json!({"backend": "umbp_pool", "address": "10.0.0.10:29620",
             "group": "v41:atom-5f0e"});
         assert_ne!(group_of("http://10.0.0.10:8000", local), group_a);
+        // The store under the pools is its server's: the share group of an `ipc` pool, and
+        // each tray's own under a FABRIC group. A pool that reports none has none.
+        let store = |worker: &str, address: &str, transport: &str, store: &str| {
+            let pool = json!({"backend": "umbp_pool", "address": address, "group": "g",
+                "transport": transport, "store": store});
+            let source = source("tcp://*:5557", worker, pool);
+            (source.store_group(), source.share_group())
+        };
+        let (kept, shared) = store("http://10.0.0.10:8000", "unix:///a", "ipc", "dram");
+        assert_eq!(kept.as_deref(), Some("10.0.0.10|unix:///a|g"));
+        assert_eq!(kept, shared);
+        let none = store("http://10.0.0.10:8000", "unix:///a", "ipc", "");
+        assert_eq!(none, (None, shared));
+        let tray_a = store("http://10.0.0.10:8000", "10.0.0.10:29620", "fabric", "dram");
+        let tray_b = store("http://10.0.0.11:8000", "10.0.0.11:29620", "fabric", "dram");
+        assert_eq!(tray_a.1, tray_b.1);
+        assert_ne!(tray_a.0, tray_b.0);
+        assert_eq!(tray_a.0.as_deref(), Some("10.0.0.10|10.0.0.10:29620|g"));
+        let unshared = json!({"backend": "lmcache", "group": "g", "store": "dram"});
+        let unshared = source("tcp://*:5557", "http://10.0.0.10:8000", unshared);
+        assert_eq!(unshared.store_group(), None);
         let part = |ratio| {
             let pool = json!({"backend": "umbp_pool", "group": "g", "share_ratio": ratio});
             source("tcp://*:5557", "http://10.1.2.3:8000", pool).shares_part()
@@ -327,7 +368,7 @@ mod tests {
         };
         let reported = pool_of(json!({"backend": "umbp_pool",
             "address": "unix:///tmp/umbp-l1/server.sock", "group": "atom-5f0e3c9a2b7d41e6",
-            "share_ratio": 0.5, "fetch": false}));
+            "share_ratio": 0.5, "fetch": false, "store": "dram"}));
         let pool = KvPoolReport {
             backend: "umbp_pool".into(),
             address: "unix:///tmp/umbp-l1/server.sock".into(),
@@ -335,6 +376,7 @@ mod tests {
             transport: "ipc".into(),
             share_ratio: 0.5,
             fetch: false,
+            store: "dram".into(),
         };
         assert_eq!(reported, Some(pool));
         let fabric = pool_of(json!({"backend": "umbp_pool", "address": "10.0.0.10:29620",
@@ -344,6 +386,9 @@ mod tests {
         let defaults = pool_of(json!({"backend": "umbp_pool"})).unwrap();
         assert_eq!(defaults.transport, "ipc");
         assert_eq!((defaults.share_ratio, defaults.fetch), (1.0, true));
+        // A server without a store under its pools reports none, and the router shows none.
+        assert_eq!(defaults.store, "");
+        assert!(!serde_json::to_string(&defaults).unwrap().contains("store"));
         assert_eq!(
             (defaults.address.as_str(), defaults.group.as_str()),
             ("", "")

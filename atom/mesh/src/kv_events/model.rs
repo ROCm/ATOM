@@ -25,6 +25,11 @@ pub enum KvEvent {
     Removed {
         hashes: Vec<EngineHash>,
     },
+    /// Blocks the rank's engine asked its share group for and neither a pool of the group
+    /// nor the store under them could supply: gone from that store.
+    Missed {
+        hashes: Vec<EngineHash>,
+    },
     Cleared,
 }
 
@@ -34,7 +39,8 @@ pub enum KvEvent {
 pub enum DropReason {
     /// Not an event of a documented type and shape.
     Decode,
-    /// Another tier than the device's (`GPU`), the only one followed.
+    /// Another tier than the device's (`GPU`): only a block removed from `CPU`, the store
+    /// under a share group's pools, is followed of them.
     Tier,
     /// Another KV cache group than the full-attention group 0.
     Group,

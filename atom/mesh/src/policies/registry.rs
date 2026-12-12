@@ -721,6 +721,7 @@ mod tests {
         let registry = PolicyRegistry::for_router(&config);
         let want = TierWeights {
             shared: 0.5,
+            dram: 0.0,
             stored: 0.25,
         };
         for policy in [
@@ -751,6 +752,7 @@ mod tests {
             let all = TieredHit {
                 device: tokens.len() as u32,
                 shared: 0,
+                dram: 0,
                 stored: Some(0),
             };
             vec![Some(all); workers.len()]

@@ -218,6 +218,7 @@ mod tests {
             Some(TieredHit {
                 device,
                 shared,
+                dram: 0,
                 stored: Some(0),
             })
         };
@@ -295,11 +296,13 @@ mod tests {
 
         let unweighed = TierWeights {
             shared: 0.0,
+            dram: 0.0,
             stored: 0.0,
         };
         // A share group counted and no store: no store is asked either.
         let shared_alone = TierWeights {
             shared: 0.9,
+            dram: 0.0,
             stored: 0.0,
         };
         for weights in [unweighed, shared_alone] {
@@ -310,6 +313,7 @@ mod tests {
 
         let weighed = TierWeights {
             shared: 0.0,
+            dram: 0.0,
             stored: 0.5,
         };
         let got = tiers.tiered_hits(&prompt, &workers, &weighed).await;

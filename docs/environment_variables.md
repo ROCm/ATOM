@@ -667,6 +667,19 @@ An ATOMesh router counts for a rank with `fetch` on what its group holds, and
 at `--kv-share-weight` above 0 scores it by that. It counts the blocks of a
 rank with `fetch` off for the other ranks of its group, and none of the blocks
 of a rank with a `share_ratio` below 1.
+At `--kv-dram-weight` above 0 it also counts, for a rank with `fetch` on and a
+`store`, the blocks that store holds past those: every block a rank of the
+group stored (on prefill and decode workers alike, a `share_ratio` below 1
+excepted), until a rank reports it removed from `CPU`, a rank of the group
+clears its pool (an `AllBlocksCleared` after its stream's first batch: the
+first is its engine's start, which clears nothing in the server's store), or
+4,194,304 newer blocks of the group came after it. The store is
+counted to keep what the pools evict, so the server must write it there: at
+publish (`UMBP_L1_DRAM_WRITE=publish`) or at eviction
+(`UMBP_L1_DRAM_WRITE_AT_EVICTION`, on by default). Between a store's own
+eviction of a block and the first probe that misses it, the router counts the
+block as held. A store is its server's: under a `fabric` group, each tray's
+store is counted for the ranks of that tray alone.
 The report carries no identity of the UMBP server itself, so a router takes one
 server a node and `address`: engines on one node that reach different servers
 at the same `address` (separate containers on the host network, each with its
