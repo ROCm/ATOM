@@ -26,7 +26,10 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use tonic::{transport::Server, Request, Response, Status};
 
-use super::{BackendFixture, ConnectionModeFixture, MockCase, WorkerKindFixture};
+use super::{
+    request_log::RequestLog, BackendFixture, ConnectionModeFixture, EngineConfig, MockCase,
+    VirtualEngine, WorkerKindFixture,
+};
 
 type SglangGenerateStream =
     Pin<Box<dyn Stream<Item = Result<sglang::GenerateResponse, Status>> + Send + 'static>>;
@@ -38,7 +41,9 @@ pub struct VirtualGrpcWorker {
     case: MockCase,
     case_name: String,
     worker_kind: WorkerKindFixture,
-    request_log: Arc<Mutex<Vec<String>>>,
+    request_log: Arc<Mutex<RequestLog>>,
+    engine_config: Option<EngineConfig>,
+    engine: Option<Arc<VirtualEngine>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     shutdown_handle: Option<tokio::task::JoinHandle<()>>,
     pub url: Option<String>,
@@ -55,11 +60,20 @@ impl VirtualGrpcWorker {
             case: case.clone(),
             case_name: case.name.clone(),
             worker_kind: case.route.worker_kind.clone(),
-            request_log: Arc::new(Mutex::new(Vec::new())),
+            request_log: Arc::default(),
+            engine_config: None,
+            engine: None,
             shutdown_tx: None,
             shutdown_handle: None,
             url: None,
         })
+    }
+
+    /// Serve in cache mode: an engine models the worker's cache, and the worker reports
+    /// what it reused of the prompt the router sent it.
+    pub fn with_engine(mut self, config: EngineConfig) -> Self {
+        self.engine_config = Some(config);
+        self
     }
 
     pub fn case_name(&self) -> &str {
@@ -70,8 +84,9 @@ impl VirtualGrpcWorker {
         &self.worker_kind
     }
 
+    /// The endpoints the worker was asked on last, oldest first.
     pub fn request_log(&self) -> Vec<String> {
-        self.request_log.lock().unwrap().clone()
+        self.request_log.lock().unwrap().entries()
     }
 
     /// Start the tonic worker on a random local port and wait for readiness.
@@ -97,9 +112,14 @@ impl VirtualGrpcWorker {
         addr: SocketAddr,
     ) -> Result<String, Box<dyn std::error::Error>> {
         let url = format!("grpc://{}:{}", host, port);
+        if let Some(config) = self.engine_config.clone() {
+            let engine = VirtualEngine::start(config)?.publish_at(host).await?;
+            self.engine = Some(Arc::new(engine));
+        }
         let service = VirtualGrpcServiceState {
             case: self.case.clone(),
             request_log: Arc::clone(&self.request_log),
+            engine: self.engine.clone(),
         };
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -161,7 +181,31 @@ impl Drop for VirtualGrpcWorker {
 #[derive(Clone)]
 struct VirtualGrpcServiceState {
     case: MockCase,
-    request_log: Arc<Mutex<Vec<String>>>,
+    request_log: Arc<Mutex<RequestLog>>,
+    engine: Option<Arc<VirtualEngine>>,
+}
+
+impl VirtualGrpcServiceState {
+    /// The fixture's answer, and in cache mode what the engine reused of the prompt, which
+    /// is the tokens the router routed the request by, on the DP rank the request names.
+    ///
+    /// A rank the worker does not have is refused: served by another, a request the router
+    /// sent astray would pass for one it placed.
+    async fn answer(&self, prompt: &[u32], rank: Option<i32>) -> Result<(Vec<u32>, u32), Status> {
+        let output_ids = expected_output_ids(&self.case.expected_response.body);
+        let rank = rank.and_then(|rank| usize::try_from(rank).ok());
+        let Some(engine) = &self.engine else {
+            return Ok((output_ids, 0));
+        };
+        let ranks = engine.config().dp_size;
+        if let Some(rank) = rank.filter(|rank| *rank >= ranks) {
+            let unknown = format!("data_parallel_rank {rank}: the worker has {ranks} DP ranks");
+            return Err(Status::invalid_argument(unknown));
+        }
+        let answering = engine.answer(rank, prompt, output_ids.clone()).await;
+        let cached = answering.finish().await.cached_tokens as u32;
+        Ok((output_ids, cached))
+    }
 }
 
 #[derive(Clone)]
@@ -188,16 +232,16 @@ impl SglangScheduler for SglangVirtualGrpcService {
             .unwrap()
             .push("generate".to_string());
         let request = request.into_inner();
+        let tokenized = request.tokenized.as_ref();
+        let prompt = tokenized.map_or(&[][..], |tokenized| &tokenized.input_ids[..]);
+        let rank = Some(request.data_parallel_rank);
+        let (output_ids, cached) = self.state.answer(prompt, rank).await?;
         let complete = sglang::GenerateComplete {
-            output_ids: expected_output_ids(&self.state.case.expected_response.body),
+            output_ids,
             finish_reason: "stop".to_string(),
-            prompt_tokens: request
-                .tokenized
-                .as_ref()
-                .map(|tokenized| tokenized.input_ids.len() as i32)
-                .unwrap_or_default(),
+            prompt_tokens: prompt.len() as i32,
             completion_tokens: 2,
-            cached_tokens: 0,
+            cached_tokens: cached as i32,
             output_logprobs: None,
             all_hidden_states: Vec::new(),
             matched_stop: None,
@@ -335,17 +379,17 @@ impl VllmEngine for VllmVirtualGrpcService {
             .unwrap()
             .push("generate".to_string());
         let request = request.into_inner();
+        let prompt = match &request.input {
+            Some(vllm::generate_request::Input::Tokenized(tokenized)) => &tokenized.input_ids[..],
+            _ => &[][..],
+        };
+        let (output_ids, cached_tokens) = self.state.answer(prompt, None).await?;
         let complete = vllm::GenerateComplete {
-            output_ids: expected_output_ids(&self.state.case.expected_response.body),
+            output_ids,
             finish_reason: "stop".to_string(),
-            prompt_tokens: match request.input {
-                Some(vllm::generate_request::Input::Tokenized(tokenized)) => {
-                    tokenized.input_ids.len() as u32
-                }
-                _ => 0,
-            },
+            prompt_tokens: prompt.len() as u32,
             completion_tokens: 2,
-            cached_tokens: 0,
+            cached_tokens,
         };
         let response = vllm::GenerateResponse {
             response: Some(vllm::generate_response::Response::Complete(complete)),
@@ -489,4 +533,44 @@ fn expected_output_ids(body: &Value) -> Vec<u32> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// In cache mode a gRPC worker reports what its engine reused of the ids the router
+    /// sent it, the fixture's answer among those of the next turn; from its fixture alone
+    /// it reports none.
+    #[tokio::test]
+    async fn a_worker_in_cache_mode_reports_what_it_reused_of_the_routers_ids() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let case = MockCase::from_fixture(fixtures.join("grpc_regular_generate.json")).unwrap();
+        let config = EngineConfig {
+            block_tokens: 2,
+            ..Default::default()
+        };
+        let mut state = VirtualGrpcServiceState {
+            case,
+            request_log: Arc::default(),
+            engine: Some(Arc::new(VirtualEngine::start(config).unwrap())),
+        };
+        let prompt: Vec<u32> = (10..19).collect();
+        let first = state.answer(&prompt, Some(0)).await.unwrap();
+        assert_eq!(first, (vec![1, 2], 0));
+        let again = state.answer(&prompt, Some(0)).await.unwrap();
+        assert_eq!(again, (vec![1, 2], 8));
+        // The 9 + 2 tokens of the first turn fill 5 blocks of 2.
+        let next = [prompt.as_slice(), &[1, 2], &[30, 31, 32]].concat();
+        assert_eq!(state.answer(&next, Some(0)).await.unwrap().1, 10);
+        // The worker has one rank: a request for another is refused, and not counted.
+        let astray = state.answer(&next, Some(1)).await.unwrap_err();
+        assert_eq!(astray.code(), tonic::Code::InvalidArgument, "{astray}");
+        let engine = state.engine.take().unwrap();
+        assert_eq!(engine.stats()[0].requests, 3);
+        let plain = state.answer(&next, Some(1)).await.unwrap();
+        assert_eq!(plain, (vec![1, 2], 0));
+    }
 }

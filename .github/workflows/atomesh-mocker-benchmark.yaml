@@ -246,14 +246,17 @@ jobs:
 
       # The mocker is its own cargo root: atom/mesh's profiles, ci included,
       # do not apply, and its release profile is cargo's default (no fat LTO).
-      - name: Run Atomesh test harness
+      # Every test of the crate: the harness, and the virtual workers' cache
+      # mode, whose block hashes and KV events are held here to the router's
+      # own. They use local ports of the system's choice and no network; the
+      # cases that need a checkpoint's files say SKIPPED.
+      - name: Run Atomesh mocker tests
         run: |
           set -euo pipefail
           cargo test \
             --manifest-path atom/mesh/mocker/Cargo.toml \
             --target-dir atom/mesh/mocker/target/mocker \
-            --release \
-            test_atomesh_harness
+            --release
 
       - name: Save cargo build output
         if: ${{ github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true' }}

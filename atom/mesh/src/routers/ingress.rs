@@ -997,6 +997,33 @@ impl IngressRouting {
     }
 }
 
+/// The tokens the HTTP and PD routers place the request `body` of `path` by when a policy
+/// wants them for the KV event index (`cache_aware` and `agentic` under `--kv-events`),
+/// whatever `app`'s own policies are. `None` where they place it by its text instead: it
+/// carries media, its API has no token-routing template, or `app` cannot tokenize it.
+///
+/// For a model of an engine beside the router (the mocker's virtual workers), whose
+/// blocks are then the ones the router's index matches.
+pub async fn routing_tokens(
+    app: &AppContext,
+    path: &str,
+    body: Bytes,
+) -> Result<Option<Vec<u32>>, IngressError> {
+    let routing = IngressRouting::new(app);
+    let path = path.to_string();
+    let pool = &app.prepare_pool;
+    pool.submit(pool.prepare_deadline(), move |ctx| {
+        let parsed = ParsedInference::parse(&path, &body).map_err(IngressError::invalid)?;
+        let media_count = parsed.media_count();
+        routing
+            .prepare_text_and_tokens(&parsed, &body, media_count, Tokens::Wanted, ctx)
+            .map(|(_, tokens)| tokens)
+    })
+    .await?
+    .wait()
+    .await?
+}
+
 #[cfg(test)]
 #[path = "../../tests/routing/ingress_tests.rs"]
 mod tests;
