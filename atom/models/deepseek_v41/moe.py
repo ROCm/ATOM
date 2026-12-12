@@ -38,7 +38,7 @@ from atom.model_ops.deepseek_v41.router import (
 )
 from atom.model_ops.deepseek_v41.router import router_supported
 from atom.model_ops.moe import FusedMoE
-from atom.model_ops.topK import mm_topk, topk_meta_rows
+from atom.model_ops.topK import mm_topk, topk_meta_layout, topk_meta_rows
 from atom.model_ops.utils import atom_parameter
 from atom.models.deepseek_v4 import DeepseekV4Args
 from atom.models.deepseek_v4 import MoE as V4MoE
@@ -116,7 +116,9 @@ class MoE(V4MoE):
         rows = gating_output.shape[0]
         if num_shared:
             # Routed columns first; the shared ones are prefilled.
-            weights, ids = topk_meta_rows(rows)
+            weights, ids = topk_meta_rows(
+                rows, topk_meta_layout(gating_output.shape[1], num_shared, topk)
+            )
         else:
             ids = torch.empty(
                 (rows, topk), dtype=torch.int32, device=gating_output.device
