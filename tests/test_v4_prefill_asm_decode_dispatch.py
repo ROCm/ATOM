@@ -26,11 +26,13 @@ def _dispatch(
     heads: int = 128,
     gfx: str = "gfx1250",
     with_empty_indptr: bool = True,
+    asm_supported: bool = True,
 ):
     monkeypatch.setattr(
         paged_decode.envs, "ATOM_USE_V4_PREFILL_ASM_FOR_DECODE", enabled
     )
     monkeypatch.setattr(paged_decode, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(paged_decode, "is_gfx1250_asm_supported", lambda: asm_supported)
     monkeypatch.setattr(
         paged_decode,
         "_sparse_attn_v4_paged_decode_prefill_asm",
@@ -112,6 +114,8 @@ def test_decode_csr_becomes_prefix_and_extend_is_empty(monkeypatch):
         {"enabled": True, "heads": 64},
         {"enabled": True, "gfx": "gfx950"},
         {"enabled": True, "with_empty_indptr": False},
+        # MI450 A0: aiter refuses the B0+ sparse-prefill ASM (ATOM #4121).
+        {"enabled": True, "asm_supported": False},
     ],
 )
 def test_ineligible_decode_keeps_dedicated_asm(monkeypatch, kwargs):

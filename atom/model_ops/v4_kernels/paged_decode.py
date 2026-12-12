@@ -54,6 +54,7 @@ import os
 import torch
 import triton
 import triton.language as tl
+from aiter.jit.utils.asm_guard import is_gfx1250_asm_supported
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.triton.attention.pa_decode_sparse import pa_decode_sparse
 from aiter.ops.triton.utils.device_info import get_num_sms
@@ -1239,6 +1240,8 @@ def sparse_attn_v4_paged_decode(
             and q_packed_in.shape[1] == 128
             and empty_kv_indptr is not None
             and get_gfx() == "gfx1250"
+            # aiter allows the sparse-prefill ASM on gfx1250 B0+ only.
+            and is_gfx1250_asm_supported()
         ):
             return _sparse_attn_v4_paged_decode_prefill_asm(
                 unified_kv,
