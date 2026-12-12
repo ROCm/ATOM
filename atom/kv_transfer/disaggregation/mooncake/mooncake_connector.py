@@ -350,6 +350,48 @@ MSG_WRITE_ACK = b"write_ack"
 MSG_GET_META = b"get_meta"
 # How long a consumer waits for a producer's metadata on first contact.
 PD_META_TIMEOUT_MS = 10_000
+# Bytes one endpoint warm-up reads from a consumer's segment into the producer's
+# warm-up scratch (`_warm_endpoint`).
+PD_WARM_READ_BYTES = 64
+# A consumer's startup contact with the producers its config names
+# (`preconnect_producers`, `_preconnect_producers`): how long one attempt waits
+# for a producer's answer, the longest pause between rounds, and when it stops.
+PD_PRECONNECT_POLL_MS = 2_000
+PD_PRECONNECT_MAX_BACKOFF_S = 30.0
+PD_PRECONNECT_GIVE_UP_S = 1800.0
+
+
+def preconnect_addresses(producers: Any, tp_rank: int, tp_size: int) -> list[str]:
+    """The listener of every producer rank that writes to this consumer rank,
+    from the consumer's ``preconnect_producers`` config.
+
+    Each entry names one producer: ``host``, and optionally ``handshake_port``
+    (default ``DEFAULT_HANDSHAKE_PORT``), ``tp_size`` (default this consumer's),
+    ``dp_size`` and ``pp_size`` (default 1). A consumer TP rank receives from
+    producer TP rank ``tp_rank % tp_size`` of every DP rank and stage, as
+    ``start_load_kv`` addresses its write requests.
+    """
+    if not producers:
+        return []
+    if not isinstance(producers, list):
+        raise TypeError("preconnect_producers must be a list of producers")
+    addrs = []
+    for entry in producers:
+        if not isinstance(entry, dict) or not isinstance(entry.get("host"), str):
+            raise TypeError(f"preconnect_producers entry {entry!r} needs a host string")
+        port = int(entry.get("handshake_port", DEFAULT_HANDSHAKE_PORT))
+        p_tp = int(entry.get("tp_size", tp_size))
+        p_dp = int(entry.get("dp_size", 1))
+        p_pp = int(entry.get("pp_size", 1))
+        if min(p_tp, p_dp, p_pp) < 1:
+            raise ValueError(f"preconnect_producers entry {entry!r} has a size < 1")
+        for pp in range(p_pp):
+            for dp in range(p_dp):
+                offset = _port_offset(dp, tp_rank % p_tp, p_tp, pp, p_pp, p_dp)
+                addrs.append(make_zmq_path("tcp", entry["host"], port + offset))
+    return addrs
+
+
 # PP-prefill only: consumer tells stage-0 a request's KV is fully received from
 # every stage, so stage-0 may reuse the shared page table (see _record_release).
 MSG_RELEASE = b"release"
@@ -1503,6 +1545,15 @@ class MooncakeConnector(KVConnectorBase):
         )
         if self.is_producer:
             self._send_executor = self._make_send_executor()
+            # Consumers whose RDMA endpoint is warm or warming, by (rail,
+            # target), and the one thread that warms them (`_warm_consumer`).
+            self._warm_targets: set[tuple[str | None, str]] = set()
+            self._endpoint_warmer = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="mooncake-warm-endpoint",
+                initializer=torch.cuda.set_device,
+                initargs=(self._cuda_device,),
+            )
         else:
             # Consumer: write requests queue here and one daemon worker posts
             # them, in issue order, once the GPU work queued ahead of each
@@ -1522,6 +1573,14 @@ class MooncakeConnector(KVConnectorBase):
             # Producer side channels whose slot layout was checked
             # (`_verify_producer`).
             self._verified_producers: set[str] = set()
+            # Producer listeners to contact once registered, so each producer
+            # rank warms its endpoint to this rank before any request
+            # (`_preconnect_producers`).
+            self._preconnect_addrs = preconnect_addresses(
+                kv_transfer_config.get("preconnect_producers"),
+                self.tp_rank,
+                self.tp_size,
+            )
 
         self._init_transfer_state()
 
@@ -1732,6 +1791,9 @@ class MooncakeConnector(KVConnectorBase):
     # paths; register_kv_caches sets the instance values.
     _kv_staging: torch.Tensor | None = None
     _landing: LandingReceiver | None = None
+    # A producer's endpoint warm-up read target, registered with its pages
+    # (`register_kv_caches`); None where nothing registered one.
+    _warm_scratch: torch.Tensor | None = None
 
     def _rdma_chunk_units(self, unit_bytes: int) -> int:
         """Units per MR chunk of a region registered by ``_rdma_chunk_sizes``.
@@ -1975,6 +2037,24 @@ class MooncakeConnector(KVConnectorBase):
                 reg_ptrs.append(r.base_addr + offset)
                 reg_sizes.append(chunk)
                 offset += chunk
+        if self.is_producer:
+            # Where an endpoint warm-up's read lands: device memory like the
+            # pages, so it rides the rail and NIC their writes take, and
+            # nothing else's, so the read overwrites no KV. Best effort: without
+            # it a pair connects inside its first transfer, as it always did.
+            try:
+                self._warm_scratch = torch.empty(
+                    PD_WARM_READ_BYTES, dtype=torch.uint8, device=self._cuda_device
+                )
+            except Exception:
+                logger.warning(
+                    "No endpoint warm-up scratch; consumers connect on their "
+                    "first transfer",
+                    exc_info=True,
+                )
+            else:
+                reg_ptrs.append(self._warm_scratch.data_ptr())
+                reg_sizes.append(PD_WARM_READ_BYTES)
 
         logger.info(
             "Registering %d RDMA chunks (%d block regions, %d slot regions, "
@@ -2062,6 +2142,9 @@ class MooncakeConnector(KVConnectorBase):
         # peer simply never hears back, and every request hangs until the client
         # gives up.
         self._await_listener()
+        if not self.is_producer:
+            # Registered, so a producer's warm-up read finds this segment.
+            self._start_preconnect()
 
     def _build_kv_staging(self, tt) -> KVTransferRegion | None:
         """One bounded pool for every eligible byte-layout adapter on this P rank."""
@@ -2778,22 +2861,43 @@ class MooncakeConnector(KVConnectorBase):
         """
         if not self._has_slot_regions:
             return
+        meta = self._ask_producer(addr, PD_META_TIMEOUT_MS)
+        if meta is None:
+            logger.warning(
+                "[CONSUMER] producer at %s did not send its metadata in "
+                "%d ms; leaving the slot-size check to the producer",
+                addr,
+                PD_META_TIMEOUT_MS,
+            )
+            return
+        self._check_producer(addr, meta)
+
+    def _ask_producer(self, addr: str, timeout_ms: int):
+        """The producer's metadata from its listener at ``addr``, or None if it
+        did not answer within ``timeout_ms``.
+
+        The request names this consumer, so the producer warms its endpoint to
+        it (`_warm_consumer`); a producer that predates this ignores the frame.
+        """
+        consumer = {
+            "consumer_host": self.local_ip,
+            "consumer_rpc_port": self.rpc_port,
+            "consumer_ib_device": self.ib_device,
+        }
         sock = self.zmq_context.socket(zmq.DEALER)
         try:
             sock.setsockopt(zmq.LINGER, 0)
             sock.connect(addr)
-            sock.send_multipart([MSG_GET_META])
-            if not sock.poll(PD_META_TIMEOUT_MS):
-                logger.warning(
-                    "[CONSUMER] producer at %s did not send its metadata in "
-                    "%d ms; leaving the slot-size check to the producer",
-                    addr,
-                    PD_META_TIMEOUT_MS,
-                )
-                return
-            meta = self._decoder.decode(sock.recv_multipart()[-1])
+            sock.send_multipart([MSG_GET_META, msgpack.dumps(consumer)])
+            if not sock.poll(timeout_ms):
+                return None
+            return self._decoder.decode(sock.recv_multipart()[-1])
         finally:
             sock.close()
+
+    def _check_producer(self, addr: str, meta) -> None:
+        """Raise if the producer at ``addr`` (``meta``) cannot serve this
+        consumer's state; see `_verify_producer`."""
         if (
             meta.transfers_state is not None
             and meta.transfers_state != self._transfers_state
@@ -2837,6 +2941,65 @@ class MooncakeConnector(KVConnectorBase):
                 f"expects {expected} B; prefill and decode must run the same "
                 "model and spec config"
             )
+
+    def _start_preconnect(self) -> None:
+        """Contact the configured producers on a daemon thread
+        (`_preconnect_producers`); nothing without ``preconnect_producers``,
+        where each producer warms this consumer at its first contact."""
+        if not getattr(self, "_preconnect_addrs", None):
+            return
+        threading.Thread(
+            target=self._preconnect_producers,
+            daemon=True,
+            name="mooncake-preconnect",
+        ).start()
+
+    def _preconnect_producers(self) -> None:
+        """Contact every producer rank the config names, once, at startup.
+
+        Each contact names this consumer, so each producer rank warms its RDMA
+        endpoint to this rank before any request, instead of inside the first
+        transfer. A producer not up yet is asked again, pausing 1 s, then
+        twice as long each round up to ``PD_PRECONNECT_MAX_BACKOFF_S``; after
+        ``PD_PRECONNECT_GIVE_UP_S`` the rest are left to their first request,
+        which names this consumer too. On a daemon thread: nothing waits for it.
+        """
+        pending = list(self._preconnect_addrs)
+        delay, give_up = 1.0, time.monotonic() + PD_PRECONNECT_GIVE_UP_S
+        while pending and not self._write_closed:
+            for addr in list(pending):
+                try:
+                    meta = self._ask_producer(addr, PD_PRECONNECT_POLL_MS)
+                except Exception:
+                    logger.debug("[CONSUMER] contacting %s failed", addr, exc_info=True)
+                    continue
+                if meta is None:
+                    continue
+                pending.remove(addr)
+                if not self._has_slot_regions:
+                    continue
+                try:
+                    self._check_producer(addr, meta)
+                except Exception:
+                    # The first write request asks again and fails there.
+                    logger.exception("[CONSUMER] producer at %s refused", addr)
+                else:
+                    self._verified_producers.add(addr)
+            if not pending:
+                logger.info(
+                    "[CONSUMER] contacted %d producer ranks",
+                    len(self._preconnect_addrs),
+                )
+                return
+            if time.monotonic() + delay > give_up:
+                logger.info(
+                    "[CONSUMER] %d producer ranks did not answer; their "
+                    "endpoints connect on their first request",
+                    len(pending),
+                )
+                return
+            time.sleep(delay)
+            delay = min(2 * delay, PD_PRECONNECT_MAX_BACKOFF_S)
 
     def close(self) -> None:
         """Stop posting at worker teardown. Queued write requests, including a
@@ -2991,9 +3154,20 @@ class MooncakeConnector(KVConnectorBase):
                         encoded = self._encoder.encode(self._local_metadata)
                         sock.send_multipart([identity, b"", encoded])
                         logger.debug("Sent metadata to peer")
+                        if len(parts) > 2:
+                            try:
+                                self._warm_consumer(msgpack.loads(parts[2]))
+                            except Exception:
+                                # Only an early warm-up is lost: the first
+                                # write request names the consumer again.
+                                logger.exception(
+                                    "[PRODUCER] bad consumer frame in a metadata "
+                                    "request"
+                                )
 
                     elif msg_type == MSG_WRITE_REQUEST:
                         request_data = msgpack.loads(parts[2])
+                        self._warm_consumer(request_data)
                         if not request_data.get("chunked_transfer"):
                             request_data["_deadline"] = (
                                 time.monotonic() + PD_TRANSFER_DEADLINE_S
@@ -3058,6 +3232,71 @@ class MooncakeConnector(KVConnectorBase):
         except BaseException as exc:
             self._publish_listener_state(exc)
             raise
+
+    def _warm_consumer(self, consumer: dict) -> None:
+        """Build the RDMA endpoint to a consumer the first time it is named,
+        off every request path.
+
+        Mooncake connects a pair of NICs inside the first transfer between
+        them, so a pair's first write pays the connection. Named by the
+        consumer's metadata request on first contact, else by its write
+        requests; warmed once per (rail, target) on ``_endpoint_warmer``, so
+        neither this listener nor a send worker waits for it, and a transfer
+        that comes first connects the pair itself as before.
+        """
+        if self._warm_scratch is None:
+            return
+        host = consumer.get("consumer_host")
+        port = consumer.get("consumer_rpc_port")
+        if host is None or port is None:
+            return
+        device = None
+        if self._rail_pool is not None:
+            device = consumer.get("consumer_ib_device")
+        key = (device, f"{host}:{port}")
+        if key in self._warm_targets:
+            return
+        self._warm_targets.add(key)
+        self._endpoint_warmer.submit(self._warm_endpoint, *key)
+
+    def _warm_endpoint(self, device: str | None, target: str) -> None:
+        """Connect to ``target`` on the engine its transfers use, by reading
+        ``PD_WARM_READ_BYTES`` from the start of its first registered buffer
+        into ``_warm_scratch``. A read moves no consumer memory, and the
+        scratch holds nothing. A failure is retried when the consumer is next
+        named."""
+        started = time.monotonic()
+        try:
+            engine = self.transfer_engine
+            if self._rail_pool is not None:
+                engine = self._rail_pool.get(device)
+            remote = engine.get_first_buffer_address(target)
+            if remote == 0:
+                raise RuntimeError(f"consumer {target} has no registered buffers")
+            ret = engine.batch_transfer_sync_read(
+                target,
+                [self._warm_scratch.data_ptr()],
+                [remote],
+                [PD_WARM_READ_BYTES],
+            )
+            if ret != 0:
+                raise RuntimeError(f"warm-up read returned {ret}")
+        except Exception:
+            logger.warning(
+                "[PRODUCER] warming the endpoint to %s (rail %s) failed; retried "
+                "when it is next named",
+                target,
+                device,
+                exc_info=True,
+            )
+            self._warm_targets.discard((device, target))
+            return
+        logger.info(
+            "[PRODUCER] endpoint to %s (rail %s) warm in %.1f ms",
+            target,
+            device,
+            (time.monotonic() - started) * 1e3,
+        )
 
     def _ack_write_request(self, request_data: dict) -> None:
         """Tell the consumer this rank has the request, and for how long it writes.
