@@ -937,7 +937,14 @@ def test_the_stage_hands_ready_saved_and_close_to_its_link(monkeypatch):
     meta.add_new_req_to_save(9, [4, 5], {"transfer_id": "xfer-b"})
     stage.start_load_kv(meta)
     link.saved.assert_called_once_with(
-        {9: {"block_ids": [4, 5], "swa_block_ids": [], "slot_index": -1}}
+        {
+            9: {
+                "block_ids": [4, 5],
+                "swa_block_ids": [],
+                "slot_index": -1,
+                "published": None,
+            }
+        }
     )
     assert 9 not in stage._completed_prefills
     stage.close()
