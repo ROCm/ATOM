@@ -98,6 +98,7 @@ fn decision(request_id: &str) -> Decision {
         chosen: "http://w:8000".to_string(),
         dispatched: "http://w:8000".to_string(),
         est_cached_tokens: None,
+        shadow: None,
     }
 }
 
@@ -252,6 +253,13 @@ fn rows_carry_their_keys_and_leave_out_what_is_unknown() {
         chosen: "http://p1:8000@1".to_string(),
         dispatched: "http://p1:8000@0".to_string(),
         est_cached_tokens: Some(0),
+        shadow: Some(Shadow {
+            policy: "dp_sticky",
+            chosen: Some("http://p0:8000@3".to_string()),
+            branch: "rebind",
+            cost_live: Some(137_651.0),
+            cost_shadow: Some(131_072.5),
+        }),
         ..decision("chatcmpl-1")
     })));
     recorder.offer(plain("req-2"));
@@ -276,7 +284,9 @@ fn rows_carry_their_keys_and_leave_out_what_is_unknown() {
             r#""active":9,"inflight_prefill":131072,"cost":137651.0,"gpu":46240,"#,
             r#""store":0,"predicted":2},{"unit":"http://p1:8000@1","healthy":false,"active":1,"#,
             r#""inflight_prefill":0}],"chosen":"http://p1:8000@1","dispatched":"http://p1:8000@0","#,
-            r#""est_cached_tokens":0,"hash":{"scheme":"engine","block":16},"#,
+            r#""est_cached_tokens":0,"shadow":{"policy":"dp_sticky","chosen":"http://p0:8000@3","#,
+            r#""branch":"rebind","cost_live":137651.0,"cost_shadow":131072.5},"#,
+            r#""hash":{"scheme":"engine","block":16},"#,
             r#""blocks":{"keep":0,"append":[11,18446744073709551615]}}"#,
         ),
         concat!(
@@ -2509,4 +2519,196 @@ async fn a_vllm_pd_requests_end_row_has_the_cached_tokens_of_its_prefill_engine(
     let reconciled = r#"mesh_route_cache_tokens_total{pool="prefill",kind="cached"} 40"#;
     let rendered = rendered.render();
     assert!(rendered.contains(reconciled), "{rendered}");
+}
+
+// ---- The pick of a pool's shadow policy (`docs/shadow_policy.md`) ----
+
+/// A P/D router of two prefill workers and a decode worker that captures every
+/// session, with `shadow` beside its prefill policy, `dp_sticky`.
+async fn shadowed(shadow: Option<PolicyConfig>) -> Served {
+    let dp_sticky = |config: &mut RouterConfig| {
+        config.mode = prefill_decode(PolicyConfig::dp_sticky(), None);
+        config.shadow_prefill_policy = shadow;
+    };
+    let served = Served::with(dp_sticky).await;
+    Served::register(&served.context, &served.url, &["p2"]);
+    served
+}
+
+/// Three turns of one session through `served`: the `shadow` object of each prefill
+/// row with the row's own `chosen`, and how many decode rows have one.
+async fn shadow_objects(served: &Served) -> (Vec<(Value, Option<Value>)>, usize) {
+    for turn in ["t0", "t1", "t2"] {
+        let headers = [("x-request-id", turn), ("x-session-id", "session")];
+        assert_eq!(served.post(&headers, None).await, StatusCode::OK);
+        served.settled().await;
+    }
+    let rows = served.rows();
+    let leg = |pool: &'static str| {
+        let of_pool = move |row: &&Value| row["row"] == "decision" && row["pool"] == pool;
+        rows.iter().filter(of_pool)
+    };
+    let picked = |row: &Value| (row["chosen"].clone(), row.get("shadow").cloned());
+    let prefill: Vec<_> = leg("prefill").map(picked).collect();
+    assert_eq!(prefill.len(), 3);
+    // The session stays on the prefill worker its first turn was placed on.
+    assert!(prefill.iter().all(|(chosen, _)| *chosen == prefill[0].0));
+    let decode = leg("decode").filter(|row| row.get("shadow").is_some());
+    (prefill, decode.count())
+}
+
+#[tokio::test]
+async fn a_prefill_row_carries_what_its_pools_shadow_policy_would_have_selected() {
+    // `round_robin` names the two workers in turn once it has seen them: of the
+    // second and the third turn it agrees with one. It weighs no one, and `dp_sticky`
+    // weighs the workers only where it places the session: one cost, in the first row.
+    let served = shadowed(Some(PolicyConfig::RoundRobin)).await;
+    let units = [format!("{}/p", served.url), format!("{}/p2", served.url)];
+    let (prefill, decode) = shadow_objects(&served).await;
+    assert_eq!(decode, 0);
+    let pick =
+        |unit: &Value| json!({ "policy": "round_robin", "chosen": unit, "branch": "round_robin" });
+    let (chosen, first) = &prefill[0];
+    let first = first.as_ref().unwrap();
+    assert!(
+        units.iter().any(|unit| first["chosen"] == **unit),
+        "{first}"
+    );
+    let mut placed = pick(&first["chosen"]);
+    placed["cost_live"] = json!(0.0);
+    assert_eq!(*first, placed);
+    let named: Vec<&Value> = prefill[1..]
+        .iter()
+        .map(|(_, shadow)| &shadow.as_ref().unwrap()["chosen"])
+        .collect();
+    assert!(named[0] != named[1] && named.contains(&chosen), "{named:?}");
+    for (name, (_, shadow)) in named.iter().zip(&prefill[1..]) {
+        assert!(units.iter().any(|unit| **name == **unit), "{name}");
+        assert_eq!(*shadow.as_ref().unwrap(), pick(name));
+    }
+
+    // `agentic` weighs the workers too: both costs in the row of the turn that
+    // `dp_sticky` places, its own alone in the rows of the turns that stay. Without
+    // tokens it goes by its text tree, which its branch says.
+    let agentic = PolicyConfig::Agentic {
+        request_token_equivalent: 512,
+        eviction_interval_secs: 0,
+        max_tree_size: 1 << 20,
+    };
+    let (prefill, decode) = shadow_objects(&shadowed(Some(agentic)).await).await;
+    assert_eq!(decode, 0);
+    let keys = |shadow: &Option<Value>| -> Vec<String> {
+        let shadow = shadow.as_ref().unwrap().as_object().unwrap();
+        shadow.keys().cloned().collect()
+    };
+    let with_both = ["policy", "chosen", "branch", "cost_live", "cost_shadow"];
+    assert_eq!(keys(&prefill[0].1), with_both);
+    assert_eq!(
+        keys(&prefill[1].1),
+        ["policy", "chosen", "branch", "cost_shadow"]
+    );
+    let branches: Vec<&Value> = prefill
+        .iter()
+        .map(|(_, shadow)| &shadow.as_ref().unwrap()["branch"])
+        .collect();
+    assert_eq!(branches, ["text_miss", "text_hit", "text_hit"]);
+    // The session's text is where the live policy sent it: the shadow agrees there.
+    let (chosen, second) = &prefill[1];
+    let second = second.as_ref().unwrap();
+    assert_eq!(
+        (&second["policy"], &second["chosen"]),
+        (&json!("agentic"), chosen)
+    );
+    assert!(second["cost_shadow"].is_f64(), "{second}");
+
+    // A shadow that selects no worker, as `prefix_hash` without tokens, names none.
+    let prefix_hash = PolicyConfig::PrefixHash {
+        prefix_token_count: 256,
+        load_factor: 1.25,
+    };
+    let (prefill, decode) = shadow_objects(&shadowed(Some(prefix_hash)).await).await;
+    assert_eq!(decode, 0);
+    let none = json!({ "policy": "prefix_hash", "branch": "no_tokens" });
+    let mut placed = none.clone();
+    placed["cost_live"] = json!(0.0);
+    assert_eq!(prefill[0].1.as_ref(), Some(&placed));
+    assert_eq!(prefill[1].1.as_ref(), Some(&none));
+
+    // Without a shadow policy no row has the key.
+    let (prefill, decode) = shadow_objects(&shadowed(None).await).await;
+    assert!(prefill.iter().all(|(_, shadow)| shadow.is_none()) && decode == 0);
+}
+
+#[tokio::test]
+async fn a_cut_row_lists_the_shadow_policys_pick_as_the_live_policy_weighed_it() {
+    // 64 prefill workers, of which a row lists 16, `dp_sticky` and `agentic` beside it.
+    let agentic = PolicyConfig::Agentic {
+        request_token_equivalent: 512,
+        eviction_interval_secs: 0,
+        max_tree_size: 1 << 20,
+    };
+    let served = shadowed(Some(agentic)).await;
+    let more: Vec<String> = (3..=64).map(|at| format!("p{at}")).collect();
+    let more: Vec<&str> = more.iter().map(|path| &**path).collect();
+    Served::register(&served.context, &served.url, &more);
+    let prefill = served.context.worker_registry.get_prefill_workers();
+    assert_eq!(prefill.len(), 64);
+    let busy = format!("{}/p40", served.url);
+    let others = || prefill.iter().filter(|worker| worker.url() != busy);
+    let send = |request_id: &'static str, session: &'static str, body: Value| {
+        let headers = [("x-request-id", request_id), ("x-session-id", session)];
+        let served = &served;
+        async move { served.send("/v1/completions", &headers, body).await }
+    };
+
+    // A session's long prompt finds one worker in service: the session is placed
+    // there, and the shadow's text tree has the prompt there.
+    let long = ["Hello world test token"; 400].join(" ");
+    others().for_each(|worker| worker.set_healthy(false));
+    let first = json!({ "model": "m", "prompt": long });
+    assert_eq!(send("first", "one", first).await, StatusCode::OK);
+    served.settled().await;
+    others().for_each(|worker| worker.set_healthy(true));
+    // While that worker prefills the session's next turn, another session comes with
+    // the same prompt.
+    let held = json!({ "model": "m", "prompt": "hello there", "hold": true });
+    let held = send("held", "one", held);
+    let other = async {
+        let arrived = || served.sent.lock().iter().any(|(id, _)| id == "held");
+        while !arrived() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let other = json!({ "model": "m", "prompt": long });
+        let status = send("other", "two", other).await;
+        served.gate.add_permits(1);
+        status
+    };
+    assert_eq!(tokio::join!(held, other), (StatusCode::OK, StatusCode::OK));
+    let rows = served.rows();
+    let other = |row: &&Value| row["request_id"] == "other" && row["pool"] == "prefill";
+    let row = rows.iter().find(other).unwrap();
+
+    // `dp_sticky` places the new session by the prefill load: on an idle worker. The
+    // busy one is the dearest of the 64 and none of the 16 a row lists for their
+    // cost. `agentic` would send the prompt there, where its text is.
+    assert_ne!(row["chosen"], json!(busy));
+    let shadow = &row["shadow"];
+    let picked = (&shadow["policy"], &shadow["chosen"], &shadow["branch"]);
+    assert_eq!(
+        picked,
+        (&json!("agentic"), &json!(busy), &json!("text_hit"))
+    );
+    assert_eq!(shadow["cost_live"], 0.0);
+    // The row lists the shadow's unit all the same, as `dp_sticky` weighed it: the
+    // turn it prefills, and a request's token equivalent.
+    let listed = row["candidates"].as_array().unwrap();
+    assert_eq!((listed.len(), &row["candidates_total"]), (16, &json!(64)));
+    let dear: Vec<&Value> = listed.iter().filter(|unit| unit["cost"] != 0.0).collect();
+    assert_eq!(dear.len(), 1, "{row}");
+    let charged = dear[0]["inflight_prefill"].as_u64().unwrap();
+    let request = crate::policies::DpStickyConfig::default().request_token_equivalent;
+    let weighed = json!({ "unit": busy, "healthy": true, "active": 1,
+        "inflight_prefill": charged, "cost": (charged + request) as f64 });
+    assert_eq!(*dear[0], weighed);
+    assert!(charged > 0, "{row}");
 }

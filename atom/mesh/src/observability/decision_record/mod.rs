@@ -158,6 +158,27 @@ pub(crate) struct Decision {
     pub dispatched: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub est_cached_tokens: Option<u64>,
+    /// In a pool with a shadow policy, what that policy would have selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Shadow>,
+}
+
+/// The `shadow` object of a `decision` row: the pick of the pool's shadow policy
+/// (`docs/shadow_policy.md`) beside the row's own, which is the live policy's.
+#[derive(Debug, Serialize)]
+pub(crate) struct Shadow {
+    pub policy: &'static str,
+    /// The unit it would have selected; left out when it selected none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<String>,
+    /// The shadow policy's own branch for the request.
+    pub branch: &'static str,
+    /// Each policy's own cost of its own pick, in that policy's unit; left out for a
+    /// policy that weighed no candidate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_live: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_shadow: Option<f64>,
 }
 
 /// An `end` row.

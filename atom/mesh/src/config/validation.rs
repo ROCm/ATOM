@@ -135,6 +135,7 @@ impl ConfigValidator {
         Self::validate_mode(&config.mode)?;
         Self::validate_encode(config)?;
         Self::validate_policy(&config.policy)?;
+        Self::validate_shadow(config)?;
         Self::validate_server_settings(config)?;
 
         if let Some(metrics) = &config.metrics {
@@ -200,6 +201,19 @@ impl ConfigValidator {
             }
         }
         Ok(())
+    }
+
+    /// A shadow policy is asked beside the prefill pool's policy, so there must be one.
+    fn validate_shadow(config: &RouterConfig) -> ConfigResult<()> {
+        let Some(shadow) = &config.shadow_prefill_policy else {
+            return Ok(());
+        };
+        if !config.mode.is_pd_mode() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "A shadow prefill policy requires prefill-decode mode".to_string(),
+            });
+        }
+        Self::validate_policy(shadow)
     }
 
     fn validate_encode(config: &RouterConfig) -> ConfigResult<()> {

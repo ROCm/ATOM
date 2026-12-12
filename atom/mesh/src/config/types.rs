@@ -129,6 +129,10 @@ pub struct RouterConfig {
     pub atom_pd_concurrent: bool,
 
     pub policy: PolicyConfig,
+    /// A policy asked for its pick beside the prefill pool's on every prefill
+    /// selection, which decides nothing (`--shadow-prefill-policy`).
+    #[serde(default)]
+    pub shadow_prefill_policy: Option<PolicyConfig>,
     pub host: String,
     pub port: u16,
     pub max_payload_size: usize,
@@ -742,6 +746,7 @@ impl Default for RouterConfig {
             vllm_kv_connector: VllmKvConnector::Mooncake,
             vllm_moriio_peers: Vec::new(),
             policy: PolicyConfig::Random,
+            shadow_prefill_policy: None,
             host: "0.0.0.0".to_string(),
             port: 3001,
             max_payload_size: 536_870_912,     // 512MB

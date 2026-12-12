@@ -434,6 +434,13 @@ port only atomesh can reach (see `docs/environment_variables.md`).
 
 In PD mode, use `--prefill-policy`, `--decode-policy` and `--encode-policy` for per-mode overrides.
 
+`--shadow-prefill-policy <policy>` asks a second policy for its pick on every
+prefill selection without routing by it: the policy sees the candidates, loads
+and session headers the prefill policy sees and the text and tokens the live
+policies were prepared (nothing is prepared for it alone), follows where the
+requests really go, and `mesh_route_shadow_total` counts how often it would have
+selected the same worker. See [shadow policy](docs/shadow_policy.md).
+
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
 `501 token_routing_unsupported`. Use a policy that does not need tokens, such
@@ -553,7 +560,7 @@ changing worker metric names.
 | Inference | `mesh_router_ttft/tpot/tokens_*` | TTFT, TPOT, token counts (gRPC) |
 | Dispatch | `mesh_router_dispatch_wait_seconds` | The part of a streamed request's TTFT before the router first sent it to a worker (HTTP) |
 | Worker | `mesh_worker_*` | Pool size, connections, health, selection |
-| Routing | `mesh_route_*`, `mesh_session_*` | Policy decisions, session worker changes, engine-reported cached tokens against the router estimate, the tokens the selected worker's cache lacked by reason |
+| Routing | `mesh_route_*`, `mesh_session_*` | Policy decisions, a shadow policy's picks, session worker changes, engine-reported cached tokens against the router estimate, the tokens the selected worker's cache lacked by reason |
 | Circuit breaker | `mesh_worker_cb_*` | State, transitions, outcomes |
 | Retry | `mesh_worker_retries_*` | Attempts, exhaustion, backoff |
 | Tokenization | `mesh_fastokens_*` | Tokenizers that encode with fastokens, keep HuggingFace or fail to register |

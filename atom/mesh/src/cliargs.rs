@@ -351,6 +351,16 @@ pub struct CliArgs {
     )]
     pub decode_policy: Option<String>,
 
+    /// Ask this policy for its pick on every prefill selection without routing by
+    /// it: mesh_route_shadow_total counts whether it agrees with the prefill policy
+    /// (docs/shadow_policy.md). It takes the same parameter flags as a live policy
+    #[arg(
+        long,
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        help_heading = "PD Disaggregation"
+    )]
+    pub shadow_prefill_policy: Option<String>,
+
     /// Encode server URLs in PD mode (can be specified multiple times)
     #[arg(long, action = ArgAction::Append, help_heading = "PD Disaggregation")]
     pub encode: Vec<String>,
@@ -434,8 +444,9 @@ pub struct CliArgs {
     pub decision_record_tokenize: bool,
 
     /// The most candidates a decision row lists of a larger pool: the policy's
-    /// pick, the unit the request went to, the ones with the most reusable tokens
-    /// and the longest device hit, then the cheapest. 0 lists them all
+    /// pick, the unit the request went to, a shadow policy's pick, the ones with the
+    /// most reusable tokens and the longest device hit, then the cheapest. 0 lists
+    /// them all
     #[arg(long, default_value_t = DEFAULT_DECISION_RECORD_MAX_CANDIDATES, help_heading = "Decision Record")]
     pub decision_record_max_candidates: usize,
 
@@ -802,6 +813,11 @@ impl CliArgs {
             .atom_pd_rank_mapping_policy(atom_pd_rank_mapping_policy)
             .atom_pd_concurrent(self.atom_pd_concurrent)
             .policy(policy)
+            .shadow_prefill_policy(
+                self.shadow_prefill_policy
+                    .as_ref()
+                    .map(|p| self.parse_policy(p)),
+            )
             .connection_mode(connection_mode)
             .host(&self.host)
             .port(self.port)
@@ -1045,6 +1061,45 @@ mod tests {
         };
         assert_eq!(record.unwrap(), expected);
         assert!(parse(&["atomesh", "--decision-record-sample-rate=2"]).is_err());
+    }
+
+    #[test]
+    fn shadow_prefill_policy_flag_maps_to_router_config() {
+        let parse = |args: &[&str]| {
+            let prefill = vec![("http://p:8000".to_string(), None)];
+            CliArgs::try_parse_from(args).map(|args| args.to_router_config(prefill))
+        };
+        let pd = [
+            "atomesh",
+            "--pd-disaggregation",
+            "--decode",
+            "http://d:8000",
+        ];
+        let off = parse(&pd).unwrap().unwrap();
+        assert!(off.shadow_prefill_policy.is_none());
+        assert!(CliArgs::default().shadow_prefill_policy.is_none());
+
+        // Built from the flags a live policy of the name takes.
+        let shadow = ["--shadow-prefill-policy", "agentic"];
+        let flags = ["--agentic-request-token-equivalent", "256"];
+        let on = parse(&[&pd[..], &shadow[..], &flags[..]].concat());
+        let on = on.unwrap().unwrap().shadow_prefill_policy;
+        let agentic = PolicyConfig::Agentic {
+            request_token_equivalent: 256,
+            eviction_interval_secs: 120,
+            max_tree_size: 67_108_864,
+        };
+        assert_eq!(format!("{on:?}"), format!("{:?}", Some(agentic)));
+
+        // There is a prefill pool to shadow only in PD mode, and the name is a policy's.
+        let error = parse(&[&pd[..1], &shadow[..]].concat())
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("shadow prefill policy"),
+            "{error}"
+        );
+        assert!(parse(&[&pd[..], &["--shadow-prefill-policy", "nonsense"]].concat()).is_err());
     }
 
     #[test]
@@ -1388,6 +1443,7 @@ impl Default for CliArgs {
             decode: Vec::new(),
             prefill_policy: None,
             decode_policy: None,
+            shadow_prefill_policy: None,
             encode: Vec::new(),
             encode_policy: None,
             encode_timeout_secs: 30,

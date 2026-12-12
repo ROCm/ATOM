@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     core::{BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType},
-    policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy},
+    policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy, ShadowedPolicy},
 };
 use axum::{routing::post, Router};
 use bytes::Bytes;
@@ -212,6 +212,7 @@ fn dispatch_with_policy(
             media_count: 0,
             model_id: None,
             headers: headers.clone().map(Arc::new),
+            shadow: Default::default(),
         };
         let placement = router
             .reserve_pair(
@@ -478,6 +479,7 @@ async fn pd_router_new_wires_each_vllm_kv_connector() {
                 media_count: 0,
                 model_id: None,
                 headers: None,
+                shadow: Default::default(),
             };
             let mut headers = HeaderMap::new();
             headers.insert("x-request-id", HeaderValue::from_static("caller-id"));
@@ -577,6 +579,7 @@ fn dispatch_moriio_mode(
             media_count: 0,
             model_id: None,
             headers: None,
+            shadow: Default::default(),
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -734,6 +737,7 @@ async fn moriio_deployment_errors_are_5xx_and_request_errors_are_400() {
         media_count: 0,
         model_id: None,
         headers: None,
+        shadow: Default::default(),
     };
     let response = router
         .execute_reserved(None, json!({}), context, placement)
@@ -1503,6 +1507,62 @@ async fn a_prefill_server_error_releases_only_the_prefill_binding() {
         assert_eq!((selected, decision.branch), (Some(1), "rebind"), "{kind:?}");
         let (selected, decision) = decode_policy.select_with_decision(&decode, &info).await;
         assert_eq!((selected, decision.branch), (Some(0), "hit"), "{kind:?}");
+    }
+}
+
+/// What the PD router reports to the prefill pool's policy reaches the shadow policy
+/// beside it: the dispatch, and the failure that releases the session there too.
+#[tokio::test]
+async fn a_shadow_prefill_policy_hears_the_dispatch_and_its_failure() {
+    for kind in KINDS {
+        let shadow: Arc<dyn LoadBalancingPolicy> = Arc::new(SessionAffinityPolicy::dp_sticky());
+        let live = Arc::new(SessionAffinityPolicy::dp_sticky());
+        let prefill_policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(ShadowedPolicy::new(live, shadow.clone()));
+        let (mut p, d) = servers().await;
+        let other_prefill = GatedServer::start(WorkerType::Prefill {
+            bootstrap_port: None,
+        })
+        .await;
+        let prefill = [p.worker.clone(), other_prefill.worker.clone()];
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("session-1"));
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+
+        let (selected, _) = prefill_policy.select_with_decision(&prefill, &info).await;
+        assert_eq!(selected, Some(0));
+        let task = dispatch_with_policy(
+            kind,
+            &p,
+            &d,
+            false,
+            Some(headers.clone()),
+            Some(prefill_policy.clone()),
+            None,
+        );
+        p.wait_entered().await;
+        // Sent to the prefill the live policy selected: the shadow's session is there.
+        let (bound, decision) = shadow.evaluate(&prefill, &info).await;
+        assert_eq!((bound, decision.branch), (Some(0), "hit"), "{kind:?}");
+        p.respond(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        if matches!(kind, DispatchKind::Vllm) {
+            d.wait_entered().await;
+            drop(result(task).await);
+            d.wait_handler_dropped().await;
+        } else {
+            drop(result(task).await);
+        }
+        wait_load(&p.worker, 0).await;
+
+        // It would place the session again too, away from the prefill that failed.
+        let (again, decision) = shadow.evaluate(&prefill, &info).await;
+        assert_eq!((again, decision.branch), (Some(1), "rebind"), "{kind:?}");
+        let (selected, decision) = prefill_policy.select_with_decision(&prefill, &info).await;
+        assert_eq!((selected, decision.branch), (Some(1), "rebind"), "{kind:?}");
+        assert_eq!(decision.shadow.unwrap().outcome(selected), "agreed");
     }
 }
 
@@ -2338,6 +2398,7 @@ async fn dispatch_dp_sticky_vllm(
             media_count: 0,
             model_id: None,
             headers: Some(Arc::new(headers.clone())),
+            shadow: Default::default(),
         };
         router
             .dispatch_vllm_push_internal(

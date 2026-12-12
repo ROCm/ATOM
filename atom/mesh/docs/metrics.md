@@ -64,6 +64,8 @@ skipped after a failed prefill adds none.
 | Metric | Type / unit | Labels | Recorded when |
 | --- | --- | --- | --- |
 | `mesh_route_branch_total` | Counter, decisions | `pool`, `policy`, `branch` (see [Branches](#branches)) | Every selection, including one in a pool without candidates. |
+| `mesh_route_shadow_total` | Counter, selections | `pool` (`prefill`), `outcome`: `agreed`, `other_target`, `no_pick`, `single_candidate` | `--shadow-prefill-policy`: every prefill selection, by how the shadow policy's pick compares with the live policy's (see [below](#shadow-policy)). |
+| `mesh_route_shadow_unprepared_total` | Counter, selections | `pool` (`prefill`), `input`: `tokens`, `text` | `--shadow-prefill-policy`: a prefill selection beside which the shadow policy was asked without an input it routes by, as the live policies had none for it (see [below](#shadow-policy)). |
 | `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`; every `agentic` branch except `unmatched`. |
 | `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
@@ -242,6 +244,42 @@ session that moves leaves its KV cache on the old worker. The HTTP routers and t
 external-processing PD executor record it when they send the request, and
 external-processing single-worker routes when they hand the route to Envoy;
 gRPC routers do not.
+
+### Shadow policy
+
+With `--shadow-prefill-policy`, a second policy is asked for its pick on every
+prefill selection and decides nothing ([shadow policy](shadow_policy.md)).
+`mesh_route_shadow_total` counts each of those selections once:
+
+- `agreed`: the shadow would have selected the worker the live policy selected;
+- `other_target`: it would have selected another worker;
+- `no_pick`: it selected none, as `prefix_hash` does without tokens;
+- `single_candidate`: the selection had fewer than two candidates (one prefill
+  endpoint under `--atom-pd-rank-mapping-policy idx2idx`), so the pick
+  compares nothing; leave these out of an agreement rate.
+
+Nothing is prepared for the shadow alone: it is asked with the live policies'
+text and tokens. `mesh_route_shadow_unprepared_total` counts the selections
+beside which it was asked without an input it routes by (`input="tokens"`:
+the live policies have none, or tokens encoded another way; else
+`input="text"`); its pick is then by what it had, and is counted in
+`mesh_route_shadow_total` all the same.
+
+The four outcomes add up to the prefill pool's `mesh_route_branch_total`,
+less the selections that found no candidate, where no policy runs. The
+selection's own metrics (`mesh_route_branch_total`,
+`mesh_route_selected_worker_active_requests`, `mesh_route_prefix_match_ratio`)
+are the live policy's: the shadow's branch, load and match ratio are not
+recorded. A `dp_sticky` shadow agrees on most requests of established
+sessions by construction, as its table follows where the live policy sends
+them, so a high `agreed` share does not by itself say the policies are alike.
+The counter does not tell a new session from an established one; the route
+log does: with `--route-log-sample-rate`, the `Selected worker` line of a
+prefill request carries the live policy's `branch` beside `shadow_policy`,
+`shadow_worker` (left out when the shadow selected none), `shadow_branch`
+(the shadow's own branch) and, while the request's decisions are recorded,
+`cost_live` and `cost_shadow`, each policy's own cost of the worker it chose.
+The decision record has the same in the `shadow` object of a prefill row.
 
 ### DP ranks
 
@@ -450,6 +488,14 @@ its device, and the share the router could not explain:
 sum by (pool, reason) (rate(mesh_route_miss_tokens_total{reason=~"not_picked|unknown"}[5m]))
   / ignoring (reason) group_left
     sum by (pool) (rate(mesh_route_miss_tokens_total[5m]))
+```
+
+Share of prefill selections on which the shadow policy would have selected
+another worker:
+
+```promql
+sum(rate(mesh_route_shadow_total{pool="prefill",outcome="other_target"}[5m]))
+  / sum(rate(mesh_route_shadow_total{pool="prefill",outcome!="single_candidate"}[5m]))
 ```
 
 Median prefix match ratio:

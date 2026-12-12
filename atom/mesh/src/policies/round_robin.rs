@@ -68,14 +68,27 @@ impl RoundRobinPolicy {
         }
     }
 
-    /// Takes the next position of the set `workers` form.
-    fn next_position(&self, workers: &[Arc<dyn Worker>]) -> usize {
+    fn key(workers: &[Arc<dyn Worker>]) -> u64 {
         let mut hasher = Xxh3::new();
         for worker in workers {
             hasher.update(worker.url().as_bytes());
             hasher.update(&[0]);
         }
-        let key = hasher.digest();
+        hasher.digest()
+    }
+
+    /// The position [`Self::next_position`] would take, which stays where it is. A set
+    /// not seen yet starts at a random position, as it will.
+    fn peek_position(&self, workers: &[Arc<dyn Worker>]) -> usize {
+        match self.positions.get(&Self::key(workers)) {
+            Some(position) => position.next.load(Ordering::Relaxed),
+            None => rand::random::<u32>() as usize,
+        }
+    }
+
+    /// Takes the next position of the set `workers` form.
+    fn next_position(&self, workers: &[Arc<dyn Worker>]) -> usize {
+        let key = Self::key(workers);
         if let Some(position) = self.positions.get(&key) {
             return self.take(&position);
         }
@@ -116,13 +129,9 @@ impl RoundRobinPolicy {
     }
 }
 
-#[async_trait]
-impl LoadBalancingPolicy for RoundRobinPolicy {
-    async fn select_with_decision(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        _info: &SelectWorkerInfo<'_>,
-    ) -> (Option<usize>, RouteDecision) {
+impl RoundRobinPolicy {
+    /// The next healthy candidate. Only with `commit` does the set's position advance.
+    fn select(&self, workers: &[Arc<dyn Worker>], commit: bool) -> (Option<usize>, RouteDecision) {
         let healthy_indices = get_healthy_worker_indices(workers);
 
         if healthy_indices.is_empty() {
@@ -131,13 +140,46 @@ impl LoadBalancingPolicy for RoundRobinPolicy {
 
         let selected_idx = match healthy_indices.len() {
             1 => 0,
-            healthy => self.next_position(workers) % healthy,
+            healthy if commit => self.next_position(workers) % healthy,
+            healthy => self.peek_position(workers) % healthy,
         };
 
         (
             Some(healthy_indices[selected_idx]),
             RouteDecision::branch("round_robin"),
         )
+    }
+}
+
+#[async_trait]
+impl LoadBalancingPolicy for RoundRobinPolicy {
+    async fn select_with_decision(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        _info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select(workers, true)
+    }
+
+    async fn evaluate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        _info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select(workers, false)
+    }
+
+    /// The set's position moves on, as by a selection of its own: one step for each
+    /// request placed among more than one healthy candidate.
+    fn follow_selection(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        _info: &SelectWorkerInfo<'_>,
+        _selected: usize,
+    ) {
+        if workers.iter().filter(|w| w.is_available()).nth(1).is_some() {
+            self.next_position(workers);
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -213,6 +255,24 @@ mod tests {
             return false;
         };
         (picks.iter().enumerate()).all(|(i, &worker)| worker == cycle[(start + i) % cycle.len()])
+    }
+
+    #[tokio::test]
+    async fn test_round_robin_evaluation_takes_no_position() {
+        let policy = RoundRobinPolicy::new();
+        let workers = regular_workers((1..=3).map(|i| format!("http://w{i}:8000")));
+        let info = SelectWorkerInfo::default();
+        // A set not seen yet gets no position by being asked about.
+        assert!(policy.evaluate(&workers, &info).await.0.is_some());
+        assert!(policy.positions.is_empty());
+
+        let next = (picks(&policy, &workers, 1).await[0] + 1) % 3;
+        for _ in 0..5 {
+            let (evaluated, decision) = policy.evaluate(&workers, &info).await;
+            assert_eq!((evaluated, decision.branch), (Some(next), "round_robin"));
+        }
+        // The selection after them is the one they named.
+        assert_eq!(picks(&policy, &workers, 1).await, [next]);
     }
 
     #[tokio::test]
