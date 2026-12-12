@@ -3,10 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The fused layer kernel's hand-off contract, checked on a build.
 
-Tracing a build (compile-only, no launch, no GPU needed with ``ARCH`` set) records
-its mailbox accesses (``atom.mono.plan.trace``); ``check_traced`` holds them to
-``layout.mailbox_regions``. FlyDSL traces a build before it looks it up, so a
-build in its disk cache is traced too.
+Tracing a build (compile-only, no launch, no GPU needed with ``FLYDSL_GPU_ARCH``
+set) records its mailbox accesses (``atom.mono.plan.trace``); ``check_traced``
+holds them to ``layout.mailbox_regions``. FlyDSL traces a build before it looks
+it up, so a build in its disk cache is traced too.
 
 Usage: python -m atom.models.minimax_m3.mono.contract [S ...]
 """

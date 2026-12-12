@@ -113,6 +113,7 @@ def _entries(cache: pathlib.Path) -> set:
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
     monkeypatch.setenv("ARCH", "gfx950")
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     return tmp_path
 
@@ -129,6 +130,7 @@ def base_entries(tmp_path_factory):
             own = tmp_path_factory.mktemp(f"base_{build}")
             with pytest.MonkeyPatch.context() as mp:
                 mp.setenv("ARCH", "gfx950")
+                mp.setenv("FLYDSL_GPU_ARCH", "gfx950")
                 mp.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(own))
                 _compile(build, key)
             entries[build, key] = _entries(own)
