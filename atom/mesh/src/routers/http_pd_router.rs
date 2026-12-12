@@ -689,10 +689,12 @@ impl PDRouter {
                 VllmKvConnector::Mooncake => Arc::new(VllmAdapter::new(Arc::new(
                     Self::fetch_vllm_prefill_info(&worker_registry, &client).await?,
                 ))),
-                VllmKvConnector::MoriioRead => Arc::new(VllmMoriioAdapter),
+                VllmKvConnector::MoriioRead => Arc::new(VllmMoriioAdapter::new(
+                    &ctx.router_config.vllm_moriio_peers,
+                )?),
                 VllmKvConnector::MoriioWrite => Arc::new(VllmMoriioWriteAdapter::new(
                     ctx.router_config.vllm_moriio_peers.clone(),
-                )),
+                )?),
             },
             BackendType::Atom => {
                 let mut info = Self::fetch_atom_prefill_info(&worker_registry, &client).await?;
@@ -1323,6 +1325,9 @@ impl PDRouter {
                 }
                 let correlation = self.adapter.correlation_id(&ctx);
                 if flow == PdFlow::Push {
+                    // Only a push sends the rank: its prefill is posted together
+                    // with decode, which was already told which rank to expect.
+                    let prefill_dp_rank = self.adapter.prefill_dp_rank(&ctx);
                     self.dispatch_vllm_push_internal(
                         headers,
                         body,
@@ -1331,6 +1336,7 @@ impl PDRouter {
                         placement.clone(),
                         started,
                         correlation,
+                        prefill_dp_rank,
                     )
                     .await
                 } else {
@@ -1363,6 +1369,7 @@ impl PDRouter {
         placement: Arc<ReservedPair>,
         _start_time: Instant,
         correlation_id: Option<String>,
+        prefill_dp_rank: Option<usize>,
     ) -> Response {
         // Take the existing reservations before preparing or sending requests.
         // Streaming requests also count while waiting for response headers.
@@ -1394,6 +1401,12 @@ impl PDRouter {
         {
             Ok(req) => req,
             Err(resp) => return resp,
+        };
+        // The adapter pinned the prefill rank (`BackendAdapter::prefill_dp_rank`):
+        // decode expects that global rank, so the prefill leg must run on it.
+        let prefill_post = match prefill_dp_rank {
+            Some(rank) => prefill_post.header("x-data-parallel-rank", rank.to_string()),
+            None => prefill_post,
         };
         let prefill_url_for_log = prefill.url().to_string();
         let prefill_worker = prefill.clone();
@@ -3223,6 +3236,7 @@ mod tests {
                     context,
                     placement,
                     Instant::now(),
+                    None,
                     None,
                 )
                 .await;
