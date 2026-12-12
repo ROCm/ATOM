@@ -208,6 +208,12 @@ def test_extend_without_kept_states_fails_closed(backend, monkeypatch):
 
 def test_extend_metadata_keeps_states_only_when_tracking(monkeypatch):
     monkeypatch.setattr(attention_gdn, "_flydsl_prefill_metadata", lambda *a: None)
+    # This CPU test checks the tracking flag, not the GPU conv metadata kernel.
+    monkeypatch.setattr(
+        attention_gdn,
+        "compute_causal_conv1d_metadata",
+        lambda *a: (None, None, None),
+    )
     monkeypatch.setattr(
         attention_gdn,
         "apply_gdn_pad_sentinels",
