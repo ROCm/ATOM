@@ -4257,16 +4257,24 @@ class ModelRunner:
             bonus_logits_indices = spec_decode_metadata.bonus_logits_indices
             target_logits_indices = spec_decode_metadata.target_logits_indices
 
-            bonus_logits = None
-            if constraints is None:
-                target_logits = torch.index_select(logits, 0, target_logits_indices)
-            else:
-                bonus_logits, target_logits = constraints.logits, constraints.target
             # Lossless inputs determine whether verification samples are needed.
             ratio = None
             lossless = _draft_lossless(self)
             if lossless is not None and not all_greedy:
                 ratio = lossless.verify_inputs(bs, temperatures, top_ks, top_ps)
+            indexed_logits = (
+                ratio is not None
+                and constraints is None
+                and logits.is_contiguous()
+                and self.rejection_sampler.synthetic_acceptance_rates is None
+            )
+            bonus_logits = None
+            if constraints is not None:
+                bonus_logits, target_logits = constraints.logits, constraints.target
+            elif indexed_logits:
+                target_logits = logits
+            else:
+                target_logits = torch.index_select(logits, 0, target_logits_indices)
             target_token_ids = bonus_token_ids = None
             # Only exact match on a sampled batch reads the target's own draw.
             if not all_greedy and ratio is None:
@@ -4294,6 +4302,15 @@ class ModelRunner:
                     )
                 if target_token_ids.numel() and get_tp_group().world_size > 1:
                     target_token_ids = get_tp_group().broadcast(target_token_ids, src=0)
+            if bonus_token_ids is None and indexed_logits and top_ps is not None:
+                bonus_token_ids = self.sampler.sample_indexed_top_p(
+                    logits,
+                    bonus_logits_indices,
+                    temperatures,
+                    top_ks,
+                    top_ps,
+                    any_greedy,
+                )
             if bonus_token_ids is None:
                 if bonus_logits is None:
                     bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
@@ -4312,6 +4329,7 @@ class ModelRunner:
                 bonus_token_ids,
                 target_token_ids=target_token_ids,
                 ratio=ratio,
+                indexed_logits=indexed_logits,
             )
             # PCP ranks decode redundantly but not bit-identically, so their
             # accept counts can differ: take rank 0's spec status. Ids are

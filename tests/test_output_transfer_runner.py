@@ -150,9 +150,11 @@ class _Reached(Exception):
 def test_a_filtered_batch_reaches_one_law_for_every_draw(
     monkeypatch, verified, armed, all_greedy
 ):
-    """The ratio verify gets the drafter's q and the batch's own `top_ks`/`top_ps`; the
-    bonus and an unarmed exact-match draw stay `Sampler`'s, one law per
-    process. An all-greedy verify asks for neither."""
+    """The ratio verify and indexed bonus share the batch's filters and logits.
+
+    An unarmed step uses the regular bonus sampler and an exact-match draw.
+    An all-greedy verify skips the sampled target draw.
+    """
     bs = 2
     temperatures, top_ks, top_ps = torch.ones(bs), torch.tensor([5, 0]), 0.9
     spec = (
@@ -175,10 +177,14 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
     ratio = object() if armed else None
     lossless = SimpleNamespace(verify_inputs=mock.Mock(return_value=ratio))
     drafter = SimpleNamespace(lossless=lossless)
+    logits = torch.zeros(4, 8)
     runner = SimpleNamespace(
         tokenID_processor=SimpleNamespace(zero_spec_counts=torch.zeros(8)),
         sampler=mock.Mock(side_effect=None if verified else _Reached),
-        rejection_sampler=SimpleNamespace(forward=mock.Mock(side_effect=_Reached)),
+        rejection_sampler=SimpleNamespace(
+            synthetic_acceptance_rates=None,
+            forward=mock.Mock(side_effect=_Reached),
+        ),
         drafter=drafter,
         _served=None,
         _settle_outputs=None,
@@ -187,6 +193,8 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
     runner.sampler.sample_verification_tokens = mock.Mock(
         return_value=torch.zeros(bs, dtype=torch.int32)
     )
+    bonus_ids = torch.zeros(bs, dtype=torch.int32)
+    runner.sampler.sample_indexed_top_p = mock.Mock(return_value=bonus_ids)
     # A filtered batch is not the fused picks' (`Sampler.verify_picks`) path.
     runner.sampler.fuses_verify_picks = mock.Mock(return_value=False)
     with pytest.raises(_Reached):
@@ -205,12 +213,25 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
             top_ks,
             top_ps,
             all_greedy,
-            runner_module.LmHeadOutput(None, torch.zeros(4, 8)),
+            runner_module.LmHeadOutput(None, logits),
             hidden_states=None,
         )
-    runner.sampler.assert_called_once()
+    indexed = verified and armed and not all_greedy
+    if indexed:
+        runner.sampler.assert_not_called()
+        runner.sampler.sample_indexed_top_p.assert_called_once_with(
+            logits, spec.bonus_logits_indices, temperatures, top_ks, top_ps, False
+        )
+        verify_args = runner.rejection_sampler.forward.call_args.args
+        assert verify_args[1] is logits and verify_args[2] is bonus_ids
+    else:
+        runner.sampler.assert_called_once()
+        runner.sampler.sample_indexed_top_p.assert_not_called()
     if not verified:
         return
+    assert (
+        runner.rejection_sampler.forward.call_args.kwargs["indexed_logits"] is indexed
+    )
     if all_greedy:
         lossless.verify_inputs.assert_not_called()
         assert runner.rejection_sampler.forward.call_args.kwargs["ratio"] is None

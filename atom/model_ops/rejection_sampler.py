@@ -158,7 +158,7 @@ class RejectionSampler(nn.Module):
     def forward(
         self,
         metadata: SpecDecodeMetadata,
-        # [num_tokens, vocab_size]
+        # Gathered draft rows, or the full LM head output with indexed_logits.
         target_logits: torch.Tensor,
         # [batch_size, 1]
         bonus_token_ids: torch.Tensor,
@@ -167,11 +167,10 @@ class RejectionSampler(nn.Module):
         # The drafter's probability-ratio inputs (`DSparkLossless.verify_inputs`);
         # None selects exact match.
         ratio: RatioVerifyInputs | None = None,
+        indexed_logits: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Ensure target_logits is contiguous. For greedy sampling, we can use
-        # logits directly (argmax is the same for logits and probs), but we
-        # need to ensure it's contiguous to satisfy the assertion in rejection_sample.
-        target_logits = target_logits.contiguous()
+        if not indexed_logits:
+            target_logits = target_logits.contiguous()
         if ratio is not None:
             if target_logits.dtype != self._ratio_logits_dtype:
                 # The kernels were compiled for another logits dtype (or not at
@@ -198,6 +197,7 @@ class RejectionSampler(nn.Module):
             synthetic_acceptance_rates=self.synthetic_acceptance_rates,
             synthetic_step=self._synthetic_step,
             target_token_ids=target_token_ids,
+            indexed_logits=indexed_logits,
         )
         if self.synthetic_acceptance_rates is not None:
             self._synthetic_step += 1
@@ -217,7 +217,7 @@ def rejection_sample(
     # The probability-ratio inputs (`ratio_verify.RatioVerifyInputs`), or
     # None, which keeps the exact-match acceptance below.
     ratio: RatioVerifyInputs | None,
-    # [num_tokens, vocab_size] raw target logits
+    # Raw target logits, gathered unless indexed_logits is set.
     target_logits: torch.Tensor,
     # [batch_size, 1]
     bonus_token_ids: torch.Tensor,
@@ -229,6 +229,8 @@ def rejection_sample(
     # Per-step seed for the (rank-consistent) synthetic RNG; ignored otherwise.
     synthetic_step: int = 0,
     target_token_ids: torch.Tensor | None = None,
+    *,
+    indexed_logits: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert input_ids.ndim == 1 and target_logits_indices.ndim == 1
     assert cu_num_draft_tokens.ndim == 1
@@ -236,12 +238,14 @@ def rejection_sample(
 
     batch_size = len(cu_num_draft_tokens)
     num_tokens = target_logits_indices.shape[0]
-    vocab_size = target_logits.shape[-1]
     device = target_logits.device
     assert input_ids.is_contiguous() and target_logits_indices.is_contiguous()
     assert target_logits.is_contiguous()
     assert bonus_token_ids.is_contiguous()
-    assert target_logits.shape == (num_tokens, vocab_size)
+    if indexed_logits:
+        assert ratio is not None and synthetic_acceptance_rates is None
+    else:
+        assert target_logits.shape[0] == num_tokens
     if target_token_ids is not None:
         if target_token_ids.shape != target_logits_indices.shape:
             raise ValueError("Sampled target IDs must cover every verification row")
@@ -328,6 +332,7 @@ def rejection_sample(
             bonus_token_ids,
             bonus_logits_indices,
             num_spec_steps,
+            indexed_logits=indexed_logits,
         )
     elif target_token_ids is not None or RELAXED_TOP_N <= 1:
         # Match the actual target draw for stochastic requests; greedy requests

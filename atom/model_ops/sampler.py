@@ -10,6 +10,8 @@ from aiter.ops.triton.softmax import softmax
 from aiter.ops.triton.topk import topk
 from torch import nn
 
+from atom.model_ops.spec_sampling.indexed_softmax import indexed_temperature_softmax
+
 # Try to import aiter top-k/top-p sampling ops
 try:
     import aiter.ops.sampling  # noqa: F401
@@ -376,7 +378,35 @@ class Sampler(nn.Module):
         # Temperatures are pre-clamped to eps in model_runner.prepare_sample()
         scaled_logits = logits / temperatures.unsqueeze(-1)
         probs = scaled_logits.softmax(dim=-1, dtype=torch.float32).contiguous()
+        return self._sample_filtered_probs(
+            probs, temperatures, top_ks, top_ps, any_greedy
+        )
 
+    def sample_indexed_top_p(
+        self,
+        logits: torch.Tensor,
+        rows: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: int | torch.Tensor | None,
+        top_ps: float | torch.Tensor,
+        any_greedy: bool,
+    ) -> torch.Tensor:
+        """Sample bonus rows from the contiguous LM head output."""
+        if not rows.numel():
+            return torch.empty(0, device=logits.device, dtype=torch.int32)
+        probs = indexed_temperature_softmax(logits, rows, temperatures)
+        return self._sample_filtered_probs(
+            probs, temperatures, top_ks, top_ps, any_greedy
+        )
+
+    def _sample_filtered_probs(
+        self,
+        probs: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: int | torch.Tensor | None,
+        top_ps: float | torch.Tensor | None,
+        any_greedy: bool,
+    ) -> torch.Tensor:
         # model_runner.prepare_sample passes None if filtering not needed for that type
         has_topk = top_ks is not None
         has_topp = top_ps is not None

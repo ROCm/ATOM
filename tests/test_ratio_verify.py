@@ -312,7 +312,6 @@ def test_the_startup_warmup_compiles_every_variant_a_serving_verify_launches(
         for t in store:
             t.zero_()
         for top_ks_form, top_ps_form in forms:
-            # A step's target rows are gathered out of its whole logits.
             logits = torch.randn(rows + batch_n, vocab, device=DEV).to(dtype)
             args = verify_batch(
                 drafts,
@@ -330,6 +329,16 @@ def test_the_startup_warmup_compiles_every_variant_a_serving_verify_launches(
                 top_ps=top_ps_form,
                 block=block,
             )
+            args["target_logits"] = logits
+            verify(
+                **args,
+                q=store,
+                step=3,
+                top_ks=top_ks_form,
+                top_ps=top_ps_form,
+                block=block,
+                indexed_logits=True,
+            )
         torch.cuda.synchronize()
         grew = [
             k.fn.__name__
@@ -341,6 +350,45 @@ def test_the_startup_warmup_compiles_every_variant_a_serving_verify_launches(
         for cache, entries in zip(caches, saved):
             cache.clear()
             cache.update(entries)
+
+
+@pytest.mark.parametrize("top_k,top_p", [(None, None), (8, None), (None, 0.8)])
+@pytest.mark.parametrize("block", [False, True], ids=["token", "block"])
+def test_indexed_logits_match_gathered_logits_for_ragged_requests(top_k, top_p, block):
+    torch.manual_seed(31)
+    vocab = _RATIO_BLOCK_V + 17
+    # Draft lengths 1, 0, 2, 3, with bonus rows interleaved.
+    target_rows = torch.tensor([0, 3, 4, 6, 7, 8], device=DEV)
+    drafts = torch.tensor([6, 0, 9, 13, 17, 21], device=DEV, dtype=torch.int32)
+    input_ids = torch.zeros(10, device=DEV, dtype=torch.int32)
+    input_ids[target_rows + 1] = drafts
+    logits = torch.randn(10, vocab, device=DEV, dtype=torch.bfloat16)
+    logits[0].fill_(-torch.inf)
+    logits[0, 6] = 0  # The first request always accepts and emits its bonus.
+    logits[3, 0] = -torch.inf  # The third request always needs a residual draw.
+    args = {
+        "input_ids": input_ids,
+        "target_logits_indices": target_rows,
+        "num_spec_steps": 3,
+        "cu_num_draft_tokens": torch.tensor(
+            [1, 1, 3, 6], device=DEV, dtype=torch.int32
+        ),
+        "bonus_token_ids": torch.arange(4, device=DEV, dtype=torch.int32) + 100,
+        "bonus_logits_indices": torch.tensor([1, 2, 5, 9], device=DEV),
+        "temperatures": torch.tensor([1.0, 1.0, 0.7, SAMPLER_EPS], device=DEV),
+        "q_row_base": torch.tensor([0, -1, 1, 3], device=DEV, dtype=torch.int32),
+        "ratio_scratch": ratio_verify_scratch(4, 3, vocab, DEV),
+        "q": draft_q(torch.nn.functional.one_hot(drafts.long(), vocab).float(), drafts),
+        "step": 19,
+        "top_ks": top_k,
+        "top_ps": top_p,
+        "block": block,
+    }
+    gathered = verify(**args, target_logits=logits.index_select(0, target_rows))
+    indexed = verify(**args, target_logits=logits, indexed_logits=True)
+    torch.testing.assert_close(indexed, gathered, rtol=0, atol=0)
+    assert indexed[0][0, 1].item() == 100
+    assert indexed[1][0, 2].item() == 0
 
 
 def test_the_same_key_gives_the_same_verdict():
