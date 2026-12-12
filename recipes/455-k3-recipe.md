@@ -13,20 +13,24 @@
 >   - `module_mla_*` and `module_deepgemm_opus` were rebuilt ([Software](#software)).
 > - **Method:** MLPerf Endpoints `4b385eb`, iteration budgets (c1024 6×613, c192 2×613, c96 / c32 1×613), false mode,
 >   with the client stopped once every window turn is done.
-> - **VR** is NVIDIA's Vera Rubin NVL72 (TRT-LLM + Dynamo) submission, mlcommons/endpoints_results `2026-11-C0`,
->   `NVIDIA/1.0.0.kimi-k3.agentic_combined.2`, with the GPU count of each point's allocation.
+> - **VR** is NVIDIA's Vera Rubin NVL72 (TRT-LLM + Dynamo) provisional submission of 11-22 (published 11-23 on
+>   results.mlcommons.org, 32 GPUs). Its official 11-04 submission (endpoints_results `2026-11-C0`, 32 / 48 GPUs) is
+>   slower: c1024 27.10 / 727, c192 66.57 / 207, c96 76.56 / 174.
 >
-> | point | run | interactivity | tok/s/GPU (24 GPUs) | TPOT p50 / p90 | TTFT p50 / p90 | window | VR: interactivity / tok/s/GPU (GPUs) |
+> | point | run | interactivity | tok/s/GPU (24 GPUs) | TPOT p50 / p90 | TTFT p50 / p90 | window | VR 11-23: interactivity / tok/s/GPU (32 GPUs) |
 > |---|---|---|---|---|---|---|---|
-> | c1024 | `CT-D16-c1024c` | **33.2** | **1,034** | 14.6 / 18.8 ms | 6.05 / 8.74 s | 943 s (6×613) | 27.10 / 727 (32) |
-> | c192 | `CT-D16b-flydsl` (W2) | **92.33** | **501** | 8.91 / 11.09 ms | 0.76 / 1.13 s | 1,179 s (2×613) | 66.57 / 207 (48) |
-> | c96 | `CT-D16p-c96` | **114.4** | **296** | 7.41 / 9.06 ms | 0.55 / 0.79 s | 1,023 s (1×613) | 76.56 / 174 (32) |
-> | c32 | `CT-D16p-c32` | **139.6** | **122** | 6.13 / 7.45 ms | 0.43 / 0.65 s | 2,975 s (1×613) | no c32 point; C18 143.56 / 54 (32), C40 131.86 / 75 (48); ~136 interpolated |
+> | c1024 | `CT-D16-c1024c` | 33.2 | 1,034 | 14.6 / 18.8 ms | 6.05 / 8.74 s | 943 s (6×613) | **51.12 / 1,318** |
+> | c192 | `CT-D16b-flydsl` (W2) | **92.33** | **501** | 8.91 / 11.09 ms | 0.76 / 1.13 s | 1,179 s (2×613) | 73.57 / 338 |
+> | c112 | `CT-D16r-c112` | **111.7** | **311** | 7.58 / 9.27 ms | 0.55 / 0.81 s | 915 s (1×613) | 101.81 / 258 |
+> | c96 | `CT-D16p-c96` | 114.4 | **296** | 7.41 / 9.06 ms | 0.55 / 0.79 s | 1,023 s (1×613) | no c96; ~113 / ~233 between c64 and c112 |
+> | c32 | `CT-D16p-c32` | 139.6 | 122 | 6.13 / 7.45 ms | 0.43 / 0.65 s | 2,975 s (1×613) | **195.96** / 118 |
 >
 > - Every run: 0 failed turns, GSM8K 0.9636-0.9666, multi-turn check 8/8.
 > - **Against VR:**
->   - VR's windows are official (≥ 2,400 s); ours are iteration windows, whose contexts are shorter.
->   - LLM-Booster #578 compared c192 against 73.7 / 339 on 32 GPUs.
+>   - VR's windows are official-length (≥ 2,400 s); ours are iteration windows, whose contexts are shorter.
+>   - Ahead at c192 and c112; level at c96; behind at c1024 (P is the bound with 8 prefill GPUs, against VR's 16) and
+>     on c32's interactivity (VR's low-concurrency points run TP8 prefill and TP8 decode workers; TTFT 0.17 against
+>     our 0.43 s).
 > - **Against DP8 on the same rack** (R1b, 16 GPUs, c192): 65.17 / 571. The wide D gives up 12% of tok/s/GPU for +42%
 >   interactivity.
 > - **c192 at DSpark k=5** gave 91.7 / 503, the same as k=4.
