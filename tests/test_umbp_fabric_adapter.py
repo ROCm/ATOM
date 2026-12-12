@@ -340,6 +340,12 @@ def test_pp_parts_share_one_slot_table_but_not_the_dp_store_namespace(monkeypatc
     assert partitioned not in groups
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "15,15,15,15")
     assert share_group_for(config, settings) != partitioned
+    # A split ATOM_PP_LAYER_PARTITION resolved counts as one given explicitly.
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION")
+    config.pp_layer_partition = (17, 17, 17, 9)
+    assert share_group_for(config, settings) == partitioned
+    config.pp_layer_partition = None
+    assert share_group_for(config, settings) in groups
     config.pipeline_parallel_size = 1
     assert share_group_for(config, settings) not in groups
 

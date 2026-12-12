@@ -178,7 +178,14 @@ def share_group_for(config, settings: UmbpPoolSettings) -> str:
         # A PP block comprises different layer ranges, not the DP full-layer
         # block. Their backing-store keys must never alias.
         facts["pipeline_parallel_size"] = _pipeline_parts(config)
-        facts["pipeline_partition"] = os.getenv("VLLM_PP_LAYER_PARTITION")
+        # The split `get_pp_indices` uses: VLLM_PP_LAYER_PARTITION, else the
+        # one ATOM_PP_LAYER_PARTITION resolved (kv_balanced 32,28 and the even
+        # 30,30 put other layers in a part's block), else the even one (None).
+        partition = os.getenv("VLLM_PP_LAYER_PARTITION")
+        resolved = getattr(config, "pp_layer_partition", None)
+        if partition is None and resolved:
+            partition = ",".join(str(int(n)) for n in resolved)
+        facts["pipeline_partition"] = partition
     digest = hashlib.sha1(json.dumps(facts, sort_keys=True).encode()).hexdigest()
     if settings.transport == "fabric":
         return f"{settings.group}:atom-{digest[:16]}"
