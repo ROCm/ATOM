@@ -180,6 +180,7 @@ from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
 from atom.utils.region_graph import (
     ReqGraph,
     TokenGraph,
+    prefill_token_graph_sizes,
     release_eager_cache,
     retain_eager_cache,
 )
@@ -3505,6 +3506,7 @@ class ModelRunner:
                 query_bs,
                 query_tokens,
                 forward_mode.decode_ubatch_slices,
+                is_prefill=forward_mode.is_prefill and not batch.is_mixed,
             )
         )
         spec_group = self.h2d_groups.get("spec_decode")
@@ -5540,7 +5542,8 @@ class ModelRunner:
         if self.config.disagg_is_decode:
             return
         if self.attn_metadata_builder.supports_token_graph:
-            self._record_tr_graphs()
+            with self.attn_metadata_builder.token_graph_recording():
+                self._record_tr_graphs()
         self._record_prefill_req_graphs()
         reset_forward_context()
         # The recording forwards' eager halves cached activations outside the
@@ -5555,9 +5558,7 @@ class ModelRunner:
         limit = self.warmup_max_tokens()
         # Largest first: each module's buckets share one pool and one input
         # buffer, which the first recording sizes (`TokenGraph`).
-        sizes = sorted(
-            {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
-        )
+        sizes = sorted(prefill_token_graph_sizes(limit), reverse=True)
         for running_tokens in sizes:
             # Every rank records this bucket at once and replays it only
             # together, a decoding rank included (`ForwardMode.

@@ -97,7 +97,14 @@ def context(monkeypatch, main, *, in_hipgraph):
 
 
 # hidden, qr, qr_scale, cache, step, rope: a step with a request to score.
-SELECT_ARGS = (None, None, None, None, SimpleNamespace(requests=(0,)), None)
+SELECT_ARGS = (
+    None,
+    None,
+    None,
+    None,
+    SimpleNamespace(requests=(0,), prefill_attention_graph=False),
+    None,
+)
 # hidden, cache, step, rope
 COMPRESS_ARGS = (None, None, SELECT_ARGS[4], None)
 
@@ -256,6 +263,7 @@ def test_forward_orders_window_and_side_stream_joins(
         Attention._fused_output_buffers, instance
     )
     instance._attend = lambda query, *a, **k: (log.append("attend"), query)[1]
+    instance._attend_fused = instance._attend
     instance._project_out = lambda *a: None
     instance._project_quantized_out = lambda *a: None
     cache = SimpleNamespace(

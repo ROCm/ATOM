@@ -60,6 +60,13 @@ def window_constexprs(params: WindowParams, prefix: str = "") -> dict:
 
 
 @triton.jit
+def prefill_commit_row(token, position, end, slot, cached_until, RING: tl.constexpr):
+    """Planar ring destination for a final, uncached prefill row."""
+    valid = (slot >= 0) & (token >= end - RING) & (position >= cached_until)
+    return tl.where(valid, slot.to(tl.int64) * RING + position % RING, -1)
+
+
+@triton.jit
 def window_row(
     slot,
     pos,

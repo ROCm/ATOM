@@ -42,8 +42,12 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # sha256 of core's attention forward/preparation helpers, comments and blank
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
-CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
-CORE_FORWARD_DIGEST = "b7e35cf68ab9b62a"
+# Audited DPA conditional capture: plugin_config disables the native branch,
+# so the plugin retains its existing eager preparation/MLA and identical math.
+# Plugin dummy caches use the default deferred writeback: native fusion is off.
+# Bounded replay records native preparation before the last KV source.
+CORE_PREPARE_DIGEST = "237c65d379380952"
+CORE_FORWARD_DIGEST = "32650a0e6bb52d41"
 
 
 @pytest.fixture
@@ -277,6 +281,35 @@ def core_attention():
     return SimpleNamespace(**scope)
 
 
+@pytest.mark.parametrize("mx_query", [False, True])
+def test_native_prefill_graph_dispatch_uses_prepared_query(core_attention, mx_query):
+    hidden = torch.zeros(1, 2, 32, dtype=torch.bfloat16)
+    query = hidden.unflatten(-1, (2, 16))
+    planes = (
+        (
+            torch.empty_like(query, dtype=torch.float8_e4m3fn),
+            torch.empty(1, 2, 2, 1, dtype=torch.uint8),
+        )
+        if mx_query
+        else None
+    )
+    prepared = (False, planes, object(), None)
+    attention = Mock(heads=2, head_dim=16, index_stream=None, compress_stream=None)
+    attention._use_fused_attention.return_value = False
+    attention.project_qkv.return_value = (hidden, hidden)
+    attention.qk_norm.return_value = (hidden, None, hidden)
+    attention.wq_b.return_value = hidden
+    attention._prepare_attention.return_value = prepared
+    attention._attend.return_value = attention._attend_prefill_graph.return_value = (
+        query
+    )
+    cache = Mock(kv_fp8=True)
+    step = SimpleNamespace(prefill_attention_graph=True, decode=False)
+    core_attention.forward(attention, hidden, None, cache, step, object())
+    assert attention._attend_prefill_graph.call_count == int(mx_query)
+    assert attention._attend.call_count == int(not mx_query)
+
+
 @pytest.mark.parametrize("stage", ["idle", "decode", "prefill"])
 def test_core_fused_output_scale_crosses_break_without_copy(core_attention, stage):
     """A byte-only weak-ref boundary must preserve the kernel's E8M0 storage."""
@@ -294,7 +327,10 @@ def test_core_fused_output_scale_crosses_break_without_copy(core_attention, stag
         kv_fp8=True,
     )
     step = SimpleNamespace(
-        requests=() if stage == "idle" else (object(),), decode=stage == "decode"
+        requests=() if stage == "idle" else (object(),),
+        decode=stage == "decode",
+        prefill_attention_graph=False,
+        prefill_window_fusion=False,
     )
     attention = SimpleNamespace(
         spec=SimpleNamespace(layer_id=0, kv_owner=0),
@@ -333,7 +369,7 @@ def test_core_fused_output_scale_crosses_break_without_copy(core_attention, stag
         out.view(torch.uint8).zero_()
         out_scale.view(torch.uint8).fill_(127)
 
-    attention._attend = byte_only_boundary
+    attention._attend_fused = byte_only_boundary
     core_attention.fused_sparse_attn_v41_paged_2src.side_effect = kernel
     core_attention.forward(attention, hidden, None, cache, step, object())
 
@@ -370,8 +406,11 @@ def _core_forward() -> str:
             "_fused_output_buffers",
             "_zero_mxfp8",
             "_prepare_fused_attention",
+            "_prepare_fused_attention_rows",
+            "_attend_fused_with_prefill",
             "_prepare_fused_attention_live",
             "_prepare_attention",
+            "_prepare_bounded_attention",
             "_prepare_attention_live",
             "_attention_inputs",
             "_attend",
