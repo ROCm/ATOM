@@ -27,7 +27,7 @@ RUN pip install --no-cache-dir verl
 # ─── ATOM + AtomRL (ATOM owns the verl.plugins entry point) ─────────────────
 COPY . /workspace/ATOM
 RUN pip install --no-cache-dir "ray[default]>=2.9" "omegaconf>=2.3" \
-        datasets accelerate safetensors peft && \
+        datasets accelerate safetensors peft "math_verify[antlr4_9_3]==0.9.0" && \
     LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation --no-deps -e /workspace/ATOM
 
 # ─── AITER (official ROCm source) ───────────────────────────────────────────

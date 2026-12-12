@@ -19,6 +19,7 @@ from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
     REQUANTIZED_EXPERT_BUFFERS,
     ReloadPolicyMixin,
+    requantises_in_place,
     requantizes_synced_experts,
 )
 from atom.rollout.weight_bucket import bucket_entries, decode_bucket
@@ -670,13 +671,16 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     ) -> bool:
         """Whether a sync requantizes a full-precision write into *param*
         rather than copying it as sent: an FP8 expert buffer of an MoE that
-        requantizes its synced experts, or an FP8 parameter of a quant type
-        ``FP8_REQUANTISERS`` covers. The one answer the refusal before a sync,
-        the expert writes and ``fp8_weight_update`` all read."""
+        requantizes its synced experts, or an FP8 parameter that
+        ``requantises_in_place`` covers (MXFP8 only on a native 1x32 linear).
+        The one answer the refusal before a sync, the expert writes and
+        ``fp8_weight_update`` all read."""
         if name in REQUANTIZED_EXPERT_BUFFERS and requantizes_synced_experts(module):
             return param.element_size() == 1
         quant_type = getattr(getattr(module, "quant_type", None), "name", None)
-        return self._is_fp8_param(module, param) and quant_type in FP8_REQUANTISERS
+        return self._is_fp8_param(module, param) and requantises_in_place(
+            module, quant_type
+        )
 
     def _requantizes_sent(
         self,
@@ -790,8 +794,6 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         if not pending:
             return
 
-        from atom.model_ops.utils import shuffle_expert_slices
-
         experts = 0
         buffers = 0
         settled = []
@@ -820,7 +822,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     # catch mid-flight: a half-permuted expert reads as
                     # plausible garbage.
                     self._await_readers_of(buffer)
-                    shuffle_expert_slices(buffer, complete)
+                    module.relayout_synced_experts(param_name, complete)
                     experts += len(complete)
                     buffers += 1
                 settled.append((module, param_name))
@@ -1143,9 +1145,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             if param is not weight_scale or native_group_rows is None:
                 shuffle_weights(param)
             elif native_group_rows == 1:
-                from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
+                from atom.model_ops.linear import native_1x32_scale_layout
 
-                param.data.copy_(shuffle_mxfp8_bpreshuffle_scale(param.data))
+                param.data.copy_(native_1x32_scale_layout(module, param.data))
 
     def _open_sync(self) -> WeightSyncRecord:
         """The record of the sync this update belongs to, opened by its first.
@@ -1321,12 +1323,13 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 for expert, shards in arrived.items()
                 if _EXPERT_BUFFER_SHARDS[param_name] <= shards
             ]
-            relaid.append((params, complete))
+            relaid.append((params, complete, range(buffer.shape[0])))
         self._finalize_expert_weight_sync()
-        for params, experts in relaid:
+        for params, experts, every_expert in relaid:
+            # By the buffer's experts: an MXFP8 scale is (experts * rows, ...).
             for param in params:
                 for expert in experts:
-                    self._sync.credit_part(param, expert, range(param.shape[0]))
+                    self._sync.credit_part(param, expert, every_expert)
 
     def _complete_sync(self, require_full: bool, clear_kv_cache: bool = True) -> None:
         """Finish this rank's part of the open sync.
@@ -1617,6 +1620,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 prepare=copy,
             )
         finally:
+            # The caller writes its next bucket into this buffer as soon as every
+            # rank has returned, and the copies out of it are asynchronous.
+            _synchronize(self.device)
             # The mapping is held for the whole sync, and released at its end.
             if is_last:
                 self._ipc_buffer = None

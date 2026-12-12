@@ -821,6 +821,131 @@ def test_glm_recipe_per_token_fp8_attention_mapping():
     assert head_scale.data_ptr() == batched_scale.data_ptr()
 
 
+def _block128_fp8_linear(stored_rows, cols):
+    """A preshuffled 128x128 block-FP8 linear as production stores it, with its
+    row-major codes and its ``[ceil(rows / 128), cols / 128]`` block scales."""
+    import torch
+
+    codes = torch.randn(stored_rows, cols).to(torch.float8_e4m3fn)
+    scale = torch.rand((stored_rows + 127) // 128, cols // 128) + 0.5
+    weight = torch.nn.Parameter(_preshuffle_linear_weight(codes), requires_grad=False)
+    weight.is_shuffled = True
+    linear = SimpleNamespace(
+        weight=weight,
+        weight_scale=scale,
+        quant_type=SimpleNamespace(name="per_1x128"),
+        params_dtype=torch.float8_e4m3fn,
+        is_output_padded=False,
+    )
+    return linear, codes, scale
+
+
+@pytest.mark.skipif(
+    not hasattr(__import__("torch"), "float8_e4m3fn"),
+    reason="E4M3 FP8 dtype is unavailable",
+)
+@pytest.mark.parametrize(
+    "logical_rows",
+    [
+        # a merged projection whose last scale block is partial: all three
+        # stored scale rows are read
+        264,
+        # the logical rows end on a block boundary: the stored rows cross into
+        # a third scale block, which is cut
+        256,
+    ],
+)
+def test_glm_block128_fp8_attention_mapping(logical_rows):
+    import torch
+
+    from atom.mono.weights.layer import linear_block128_fp8
+
+    # 272 stored rows, 256 columns: two 128-column scale blocks
+    linear, codes, scale = _block128_fp8_linear(272, 256)
+    rows, row_scale = linear_block128_fp8(
+        linear,
+        name="fused_qkv_a_proj",
+        logical_rows=logical_rows,
+        logical_cols=256,
+    )
+
+    # the checkpoint's own codes and scales, row-major, cut to the logical rows
+    assert torch.equal(rows.view(torch.uint8), codes[:logical_rows].view(torch.uint8))
+    assert torch.equal(row_scale, scale[: (logical_rows + 127) // 128])
+    # dequantized the way the kernel's unit_fp8x2 indexes the scale:
+    # scale row = weight row // 128, scale column = k // 128
+    r = torch.arange(logical_rows).view(-1, 1)
+    k = torch.arange(256).view(1, -1)
+    kernel_scale = row_scale.view(-1)[(r // 128) * 2 + k // 128]
+    block_scale = scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    expected = codes[:logical_rows].float() * block_scale[:logical_rows]
+    assert torch.equal(rows.float() * kernel_scale, expected)
+
+
+@pytest.mark.skipif(
+    not hasattr(__import__("torch"), "float8_e4m3fn"),
+    reason="E4M3 FP8 dtype is unavailable",
+)
+@pytest.mark.parametrize(
+    "case, match",
+    [
+        ("quant_type", "must use 128x128 block FP8"),
+        ("params_dtype", "must use E4M3 FP8 weights"),
+        ("rows_beyond_storage", "weight shape"),
+        ("cols", "weight shape"),
+        ("padding", "output padding does not preserve 264 logical rows"),
+        ("cols_off_scale_blocks", "does not tile into 128-column scale blocks"),
+        ("scale_rows", "block scale"),
+        ("scale_dtype", "block scale"),
+        ("scale_missing", "block scale"),
+        ("preshuffle_alignment", r"preshuffled FP8 shape must align to \(16, 32\)"),
+    ],
+)
+def test_glm_block128_fp8_attention_refusals(case, match):
+    import torch
+
+    module = _glm_mono_weights_module()
+    from atom.mono.weights.layer import linear_block128_fp8
+
+    linear, _, scale = _block128_fp8_linear(272, 256)
+    logical_rows, logical_cols = 264, 256
+    if case == "quant_type":
+        linear.quant_type = SimpleNamespace(name="per_Token")
+    elif case == "params_dtype":
+        linear.params_dtype = torch.bfloat16
+    elif case == "rows_beyond_storage":
+        logical_rows = 288
+    elif case == "cols":
+        logical_cols = 128
+    elif case == "padding":
+        linear.is_output_padded = True
+        linear._output_size_before_padding = 272
+    elif case == "cols_off_scale_blocks":
+        # 192 columns: preshuffle-aligned, but not whole 128-column blocks
+        linear, _, _ = _block128_fp8_linear(272, 192)
+        logical_cols = 192
+    elif case == "scale_rows":
+        linear.weight_scale = scale[:2]
+    elif case == "scale_dtype":
+        linear.weight_scale = scale.to(torch.bfloat16)
+    elif case == "scale_missing":
+        linear.weight_scale = None
+    else:
+        # 264 stored rows are not whole 16-row preshuffle tiles
+        weight = torch.nn.Parameter(
+            torch.zeros(264, 256).to(torch.float8_e4m3fn), requires_grad=False
+        )
+        weight.is_shuffled = True
+        linear.weight = weight
+    with pytest.raises(module.MonoUnsupported, match=match):
+        linear_block128_fp8(
+            linear,
+            name="fused_qkv_a_proj",
+            logical_rows=logical_rows,
+            logical_cols=logical_cols,
+        )
+
+
 def test_glm_default_page_size_accepted_and_segmented_refused(monkeypatch):
     module = _glm_mono_module()
     # ``config_refusal`` is where ``is_plugin_mode`` and these two env vars are

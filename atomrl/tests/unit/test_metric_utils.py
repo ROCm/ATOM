@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import torch
 from atomrl.core.protocol import DataProto
 from atomrl.trainer.metric_utils import compute_data_metrics
@@ -19,8 +21,12 @@ def _left_padded(
     attention_mask = torch.zeros(len(prompt_lengths), width, dtype=torch.long)
     for i, (p, r) in enumerate(zip(prompt_lengths, response_lengths)):
         attention_mask[i, width - p - r :] = 1
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(
+        policy=SimpleNamespace(max_total_sequence_length=width, max_prompt_length=0)
+    )
     response_mask = RLTrainer._build_response_mask(
-        object.__new__(RLTrainer),
+        trainer,
         attention_mask,
         attention_mask,
         prompt_lengths,

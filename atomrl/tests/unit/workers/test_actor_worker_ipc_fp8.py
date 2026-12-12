@@ -27,9 +27,11 @@ class _Sender:
     """Captures the (name, tensor) stream instead of putting it on a socket."""
 
     captured: typing.ClassVar[list[tuple[str, torch.Tensor]]] = []
+    last_kwargs: typing.ClassVar[dict] = {}
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
+        _Sender.last_kwargs = kwargs
         # main folds the real sender's counters into the returned timing dict.
         self.stats: dict[str, float] = {}
         _Sender.captured = []

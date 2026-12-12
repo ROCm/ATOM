@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::ConnectionMode;
+use crate::core::{ConnectionMode, WorkerType};
 
 /// Configuration validator
 pub(crate) struct ConfigValidator;
@@ -557,6 +557,35 @@ impl ConfigValidator {
     }
 
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        if !config.dp_aware_pools.is_empty() {
+            if !config.dp_aware {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--dp-aware-pools names the pools --dp-aware addresses by rank: \
+                             set --dp-aware"
+                        .to_string(),
+                });
+            }
+            if let Some(error) =
+                (config.dp_aware_pools.iter()).find_map(|pool| pool.parse::<WorkerType>().err())
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: format!("--dp-aware-pools: {error}"),
+                });
+            }
+            let pd_ranks = config.addresses_dp_ranks(&WorkerType::Decode)
+                && config.addresses_dp_ranks(&WorkerType::Prefill {
+                    bootstrap_port: None,
+                });
+            // Only a P/D planner pairs a prefill with a decode: in regular mode the
+            // mapping policy has no effect, and is accepted as it is without the pools.
+            if config.mode.is_pd_mode() && config.prefill_on_decode_rank() && !pd_ranks {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--atom-pd-rank-mapping-policy idx2idx maps a prefill rank to a \
+                             decode rank: --dp-aware-pools must name prefill and decode"
+                        .to_string(),
+                });
+            }
+        }
         if config.vllm_kv_connector == VllmKvConnector::MoriioWrite {
             Self::validate_moriio_write_peers(config)?;
         } else if !config.vllm_moriio_peers.is_empty() {
@@ -1023,6 +1052,74 @@ mod tests {
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_validate_dp_aware_pools() {
+        let pd = || RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://p:8000".into(), None)],
+            decode_urls: vec!["http://d:8000".into()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        };
+        let validate = |dp_aware, pools: &[&str], mapping| {
+            let config = RouterConfig {
+                mode: pd(),
+                dp_aware,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                backend: BackendType::Atom,
+                atom_pd_rank_mapping_policy: mapping,
+                ..Default::default()
+            };
+            ConfigValidator::validate_compatibility(&config).map_err(|error| error.to_string())
+        };
+        let (none, idx2idx) = (
+            AtomPdRankMappingPolicy::None,
+            AtomPdRankMappingPolicy::Idx2Idx,
+        );
+        assert!(validate(false, &[], idx2idx).is_ok());
+        assert!(validate(true, &[], idx2idx).is_ok());
+        assert!(validate(true, &["prefill"], none).is_ok());
+        assert!(validate(true, &["decode", "prefill"], idx2idx).is_ok());
+        // A config that does not come through the CLI is held to the same.
+        let error = validate(false, &["prefill"], none).unwrap_err();
+        assert!(error.contains("set --dp-aware"), "{error}");
+        let error = validate(true, &["ranks"], none).unwrap_err();
+        assert!(error.contains("unknown worker type 'ranks'"), "{error}");
+        for pools in [&["prefill"][..], &["decode", "encode"]] {
+            let error = validate(true, pools, idx2idx).unwrap_err();
+            assert!(error.contains("must name prefill and decode"), "{error}");
+        }
+        // Each router's own planner decides whether ranks are mapped: over HTTP only the
+        // ATOM backend's, over gRPC every backend's, as gRPC detects the runtime.
+        let other_backend = |connection_mode, pools: &[&str]| {
+            let config = RouterConfig {
+                mode: pd(),
+                dp_aware: true,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                connection_mode,
+                atom_pd_rank_mapping_policy: idx2idx,
+                ..Default::default()
+            };
+            assert!(!matches!(config.backend, BackendType::Atom));
+            ConfigValidator::validate_compatibility(&config).map_err(|error| error.to_string())
+        };
+        let grpc = ConnectionMode::Grpc { port: None };
+        assert!(other_backend(ConnectionMode::Http, &["prefill"]).is_ok());
+        assert!(other_backend(grpc.clone(), &["decode", "prefill"]).is_ok());
+        let error = other_backend(grpc, &["prefill"]).unwrap_err();
+        assert!(error.contains("must name prefill and decode"), "{error}");
+        // Regular mode pairs nothing, so the mapping policy is not held to the pools there.
+        let regular = RouterConfig {
+            dp_aware: true,
+            dp_aware_pools: vec!["regular".to_string()],
+            backend: BackendType::Atom,
+            atom_pd_rank_mapping_policy: idx2idx,
+            ..Default::default()
+        };
+        assert!(!regular.mode.is_pd_mode() && regular.prefill_on_decode_rank());
+        assert!(ConfigValidator::validate_compatibility(&regular).is_ok());
     }
 
     #[test]
