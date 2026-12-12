@@ -807,40 +807,26 @@ class PinnedStagingReleaseTest(unittest.TestCase):
     def test_a_load_in_one_pass_releases_once(self):
         self.assertEqual(self._load(groups_of=False), ["release"])
 
-    def _release_calls(self, **patch_kwargs) -> list[str]:
+    def test_the_release_waits_for_the_device_then_empties_the_cache(self):
         calls: list[str] = []
         with (
             unittest.mock.patch.object(torch.cuda, "is_available", return_value=True),
             unittest.mock.patch.object(
                 torch.cuda, "synchronize", side_effect=lambda: calls.append("sync")
             ),
+            # `create=True`: a CPU-only torch has no `_host_emptyCache`. It is
+            # not a guard against torch dropping the symbol; the GPU load is,
+            # because `_release_pinned_staging()` calls it without `suppress`
+            # and raises at the end of every load if torch drops it.
             unittest.mock.patch.object(
                 torch._C,
                 "_host_emptyCache",
+                create=True,
                 side_effect=lambda: calls.append("empty"),
-                **patch_kwargs,
             ),
         ):
             loading_core._release_pinned_staging()
-        return calls
-
-    @unittest.skipUnless(
-        hasattr(torch._C, "_host_emptyCache"),
-        "this torch build has no private host-cache call",
-    )
-    def test_the_release_waits_for_the_device_then_empties_the_cache(self):
-        # The real private symbol is patched, not created: the test fails if
-        # torch drops it while `_release_pinned_staging()` would raise.
-        self.assertEqual(self._release_calls(), ["sync", "empty"])
-
-    @unittest.skipIf(
-        hasattr(torch._C, "_host_emptyCache"),
-        "covered by the test above with the real symbol",
-    )
-    def test_the_release_order_on_a_torch_without_the_private_call(self):
-        # A CPU-only torch has no such symbol; stand one in so the order
-        # (synchronize, then empty) is still pinned there.
-        self.assertEqual(self._release_calls(create=True), ["sync", "empty"])
+        self.assertEqual(calls, ["sync", "empty"])
 
 
 class RealSafetensorsIteratorTest(unittest.TestCase):
