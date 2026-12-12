@@ -20,6 +20,12 @@ Fields (``key=value`` inside brackets):
   - ``ctx``  per-seq context lengths (prefill/eager paths; truncated if many)
   - ``p``/``d``  prefill / decode seq counts (cudagraph decode path)
   - ``spec`` speculative steps (when > 0)
+  - ``ov``   RapidServe only: ``1`` if a prefill forward was running on this
+             GPU concurrently with this decode step, ``0`` if it ran solo.
+             ABSENT when nobody stamped it -- every non-rapidserve path, and
+             the rapidserve dummy steps -- so ``ov=0`` means "known solo" and
+             no field at all means "not known", which are different things
+             when the question being asked IS which steps overlapped.
   - ``tbo=1`` appended when the step ran Two-Batch-Overlap ubatches
 
 NOTE: ``tools/parse_trace.py`` selects real steps via ``startswith("prefill[")``
@@ -45,6 +51,7 @@ def build_run_label(
     batch: ScheduledBatch | None,
     running_bs: int,
     detailed_suffix: str = "",
+    prefill_overlap: bool | None = None,
 ) -> str:
     """Build the ``record_function`` label for one forward pass.
 
@@ -53,6 +60,14 @@ def build_run_label(
     ``detailed_suffix`` is an already-formatted ``" key=value ..."`` fragment
     (empty on the normal path) appended inside the brackets; see
     ``ModelRunner._detailed_label_suffix``.
+
+    ``prefill_overlap`` is tri-state on purpose. Under rapidserve the decode
+    engine knows, per step, whether a prefill forward was running beside it
+    (``DecodeEngineCore._process_engine_step`` stamps the all-reduced
+    ``group.busy`` onto the batch), and that bit is the one the trace is being
+    read to answer. ``None`` means nothing stamped it, and is NOT the same
+    claim as ``False``: a trace full of unstamped steps should not read as a
+    trace full of solo ones.
 
     Both batch sizes are required: every step has both, and a step that ran
     padded is exactly the one worth seeing in a trace. The cudagraph path
@@ -99,6 +114,8 @@ def build_run_label(
                     span = (n * (ctx - n / 2)).sum()
                     label += f" nctx={span / 1e6:.1f}M"
     label += detailed_suffix
+    if prefill_overlap is not None:
+        label += f" ov={1 if prefill_overlap else 0}"
     if tbo_on:
         label += " tbo=1"
     label += "]"

@@ -410,6 +410,18 @@ class ScheduledBatch:
         # Key into ModelRunner's stream pool for CU-masked disagg streams.
         # None means full-CU fallback (no mask).
         self.cu_stream_fraction = cu_stream_fraction
+        # RapidServe: was a prefill forward running beside this decode step?
+        # Set after construction by `DecodeEngineCore._process_engine_step`
+        # from the all-reduced `group.busy`, exactly as the prefill engine sets
+        # `cu_stream_fraction` on the batch it is handed. Consumed only by the
+        # `decode[]` trace label (`ov=`).
+        #
+        # NOT derivable from `cu_stream_fraction`: that is None whenever
+        # masking is off, which is the default (`--disagg-constrained`
+        # unset), so it answers "was this step masked", not "did it overlap".
+        # None means nobody stamped it -- every non-rapidserve path -- and the
+        # label omits the field entirely rather than claiming a solo step.
+        self.prefill_overlap: bool | None = None
         # Explicit spans support arbitrary chunks. Retain the CPU payload on
         # the request for retry, and omit pixels after workers acknowledge it.
         self.multimodal_data = {}

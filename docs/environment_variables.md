@@ -575,3 +575,99 @@ device with is running.
 | **ATOM_CU_POOL_FRACTIONS** | float list | 0.5 | Comma-separated CU splits to pre-create masked stream pairs for, e.g. `0.3,0.5,0.7`. One pair is built per value at startup, so a longer list costs stream objects rather than per-step work; values are sorted and deduplicated. Each must be strictly between 0 and 1 — `0.0` and `1.0` clamp to "one CU" and "all but one" rather than meaning "no mask", so they are rejected at parse time. The scheduler may only pick a fraction that is in this set; one that is not falls back to the full-CU stream with an error logged, rather than failing the first forward. |
 
 | **ATOM_CU_MASK_MIN_DECODE_TOKENS** | int | 64 | Decode tokens below which no mask is applied, however much prefill is queued. Magnitude matters because the operand is a MAX across the decode group: one decoding request is `mtp_k + 1` tokens (7 at the DSpark default), and without a floor that was enough to pin all eight prefill ranks to half their CUs for an entire agentic warmup. 64 is the value the original lookup table sketched in a comment and never applied. Set 0 to mask whenever there is any decode at all. |
+
+## RapidServe regime-gated profiler window
+
+Only read by `DecodeEngineCore` under `--enable-rapidserve`, and only when
+`--torch-profiler-dir` is also set (without it `start_profiler` no-ops, so the
+gate refuses to arm and says so at startup).
+
+A rapidserve decode step runs either **solo** — no rank in the decode group is
+mid-prefill — or **overlapped** with a prefill forward on the same GPUs.
+Comparing the two is the reason to profile this engine, and a whole-benchmark
+trace mixes them past reading besides being huge. Setting
+`ATOM_RS_PROFILE_REGIME=any` captures one short trace of consecutive decode
+steps, each tagged `ov=1` / `ov=0`; setting it to `solo` or `overlap` captures
+only the steps of that regime. Either way the trace is written as
+`<trace-dir>/<decode-dir>/<rank-dir>/rs_<regime>_dp<k>_ts_<...>.pt.trace.json.gz`,
+where the two directory levels are the ones `DisaggCoreManager` and
+`ModelRunner` each append — `decode<k>/dp<k>_tp0` under the paired topology
+(`--enable-dp-attention`), `decode/rank_<tp_rank>` under the symmetric one.
+
+A window opens only when the regime has held for `ATOM_RS_PROFILE_SKIP` ticks
+**and** some decode rank actually has decode work — both facts come from the
+same reduction. The second condition is not redundant: during a prefill-heavy
+phase every request is mid-prefill and every decode rank sits at `Running: 0`,
+so an `overlap` window keyed on the regime alone opens over genuine idle. (Seen
+on a real capture: open 32.9 ms on all 8 ranks, one `hipDeviceSynchronize`, no
+forward.) Idle ticks inside an open window do not spend budget either, so a
+20-step window holds 20 steps rather than a few steps and a long flat gap.
+
+The gate keys on the all-reduced `group.busy` from
+`DecodeEngineCore._sync_decode_group_state`, so every decode rank opens and
+closes its window on the **same tick**: no rank runs a blocking profiler RPC
+its peers skipped (which would stall them inside the next MoE collective), and
+the per-rank traces cover one identical tick range. A window closes the moment
+the regime flips, because a contaminated window is worse than a short one — it
+reads as a clean one.
+
+Real decode steps inside the window carry an `ov=1` / `ov=0` field on their
+`decode[...]` label, so a trace can be split by regime with a grep and the gate
+can be checked rather than trusted. DP-sync dummies are built by the base class
+and carry no `ov=` field at all; absent is deliberately not the same claim as
+`ov=0`.
+
+Each captured decode step is labelled with the batch size it ran
+(`decode[bs=<real>/<graph> tok= d= spec= ov=]`). Batch size alone does not make
+two regimes comparable — for MLA decode the dominant cost term is KV length —
+so the gate also flips `profile_active` for the duration of the window, which
+is what makes `compute_detailed_aggregates` emit `sk=` (sum of KV lengths)
+when `ATOM_ENABLE_DETAILED_ANNOTATION=1` is also set. Set it: without `sk=`
+a solo-vs-overlap delta cannot be told apart from context drift. Note that the
+cudagraph decode label never carries `ctx=`, so `sk=` is the only context
+measure available on this path.
+
+`tools/split_trace_by_regime.py` reads the captured traces and reports GPU
+time per step grouped by `ov=` and by CUDAGraph batch size, with `--top N` for
+the costliest kernels in each regime. It attributes kernels through the GPU
+annotation window (the same path `tools/parse_trace.py` uses), not the CPU
+span, which closes once the launches are done and the kernels have not run yet.
+
+### Capturing every iteration
+
+The `ov=` stamp does not depend on this gate: `DecodeEngineCore` sets it on
+every decode batch it schedules, and the `decode[...]` `record_function` is
+unconditional. So the **plain whole-run profile** — `--torch-profiler-dir` on
+the server plus `PROFILE=1` on the benchmark, i.e. the `/start_profile` and
+`/stop_profile` handshake — now produces a fully tagged trace of every decode
+iteration, with `sk=` as well (`_handle_start_profile` sets `profile_active`,
+and `_process_engine_step` computes the aggregates). Leave
+`ATOM_RS_PROFILE_REGIME` unset for that; `split_trace_by_regime.py` reads the
+result the same way. This is the large-trace path, so keep the workload short
+and `ATOM_PROFILER_MORE=0`.
+
+The gate is the bounded alternative when a whole-run trace is too big to read.
+Setting `ATOM_RS_PROFILE_ITERS` very high to capture a whole run works too —
+a window still open at shutdown is flushed rather than lost — but it gives up
+the size bound that is the gate's only reason to exist.
+
+Closing a window exports and gzips the trace synchronously inside the worker,
+so the engine pauses for as long as that takes (seconds, and longer with
+`ATOM_PROFILER_MORE=1`). Every decode rank pauses on the same tick, and the
+prefill ranks simply dummy among themselves meanwhile — it is a stall, not a
+deadlock, but it will show up as a latency spike in the run being profiled.
+
+One step of a `solo` window is borderline: the tick that *dispatches* a prefill
+batch still reduces `busy=False` (the batch has not left yet — the same reason
+decode runs unmasked for that one step), so it is captured as solo while
+prefill is starting up beside it. It is always the **last** step of the window,
+and in the trace it is the last `ov=0` step before the `ov=1` run. Drop it when
+reading. `overlap` windows have no equivalent edge: a batch retires at the top
+of a tick, so the window closes before that tick's forward.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_RS_PROFILE_REGIME** | str | unset | `any`, `solo` or `overlap`. **Prefer `any`**: it captures one window of consecutive steps spanning both regimes and lets the per-step `ov=` label separate them, so the comparison is made within a single server state instead of across two runs. `solo`/`overlap` additionally filter and close the window early if the regime flips — use them when an uninterrupted stretch of one regime is specifically what you want. Unset (the default) disables the gate outright; an unrecognized value warns and leaves it off rather than silently profiling nothing, which would look identical to a run where the regime never occurred. |
+| **ATOM_RS_PROFILE_ITERS** | int | 20 | Decode steps to capture once a window opens. Under `any` raise this (60–100) so both regimes get a usable sample — the window is consecutive, so the split is whatever the workload does; the `CLOSE` log reports `(solo=N overlap=M)` so you can see what you got. The **first** captured step absorbs the kineto start plus the blocking worker RPC that opens the window and is not comparable with the rest — ask for a couple more than you intend to read and drop the leading one. Because the window is short you can usually afford `ATOM_PROFILER_MORE=1` here, which a full-benchmark trace cannot. |
+| **ATOM_RS_PROFILE_SKIP** | int | 5 | Consecutive matching ticks to let pass before opening a window, so it opens on a settled regime rather than on the tick it happened to flip. |
+| **ATOM_RS_PROFILE_WINDOWS** | int | 1 | Windows to capture before the gate disarms for the life of the process. Each is its own timestamped trace, so `>1` lets you confirm a regime's steps are actually alike instead of trusting one sample. A window closed early by a regime flip still counts. |

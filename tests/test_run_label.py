@@ -179,6 +179,78 @@ class TestFields:
         assert lbl == "decode[bs=16]"
 
 
+class TestPrefillOverlap:
+    """The rapidserve `ov=` field: did a prefill run beside this decode step?"""
+
+    def _decode(self, overlap):
+        return build_run_label(
+            is_prefill=False,
+            use_cudagraph=True,
+            is_dummy=False,
+            tbo_on=False,
+            scheduled_bs=64,
+            running_bs=64,
+            batch=decode_batch(64, d=64),
+            prefill_overlap=overlap,
+        )
+
+    def test_overlapped_step(self):
+        assert " ov=1" in self._decode(True)
+
+    def test_solo_step(self):
+        assert " ov=0" in self._decode(False)
+
+    def test_absent_when_unstamped(self):
+        """None is not False.
+
+        Every non-rapidserve path leaves this unset, and so do the DP-sync
+        dummies. A trace of unstamped steps must not read as a trace of solo
+        ones -- that is the exact misreading the field exists to prevent.
+        """
+        assert "ov=" not in self._decode(None)
+        # ... and the default is None, so no caller gets ov= by accident.
+        assert "ov=" not in build_run_label(
+            is_prefill=False,
+            use_cudagraph=True,
+            is_dummy=False,
+            tbo_on=False,
+            scheduled_bs=64,
+            running_bs=64,
+            batch=decode_batch(64, d=64),
+        )
+
+    def test_ov_precedes_tbo(self):
+        # tbo=1 stays the last field, so `endswith("tbo=1]")` keeps holding.
+        lbl = build_run_label(
+            is_prefill=False,
+            use_cudagraph=True,
+            is_dummy=False,
+            tbo_on=True,
+            scheduled_bs=64,
+            running_bs=64,
+            batch=decode_batch(64, d=64),
+            prefill_overlap=True,
+        )
+        assert lbl.endswith(" ov=1 tbo=1]")
+
+    def test_does_not_disturb_bs_extraction(self):
+        # tools/parse_trace.py reads bs=(\d+); a padded step must still give 117.
+        import re
+
+        lbl = build_run_label(
+            is_prefill=False,
+            use_cudagraph=True,
+            is_dummy=False,
+            tbo_on=False,
+            scheduled_bs=117,
+            running_bs=128,
+            batch=decode_batch(117, d=117),
+            prefill_overlap=True,
+        )
+        assert lbl.startswith("decode[")
+        assert int(re.search(r"bs=(\d+)", lbl).group(1)) == 117
+
+
 class TestGraphBs:
     def test_padded_graph_shows_real_over_graph(self):
         # CUDAGraph replays bs=128 for a real batch of 117 → "bs=117/128".

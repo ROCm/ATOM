@@ -220,10 +220,9 @@ class FusedMoEParallelConfig:
             return "rccl"
         # ATOM_DISABLE_MORI_ALL2ALL is rapidserve's spelling of the same
         # bypass as ATOM_DISABLE_MORI_EP: fall back to the DP all_gather/reduce
-        # path (mode 3 in the forward below) — correct, slower, and the only
-        # way to run EP when two EP groups share a GPU, as rapidserve makes
-        # them. Only MoRI is disabled: an explicitly requested "rccl" carries
-        # no symmetric heap and stays selectable.
+        # path (mode 3 in the forward below) — correct and slower. Only MoRI is
+        # disabled by either flag: an explicitly requested "rccl" carries no
+        # symmetric heap and stays selectable.
         mori_disabled = envs.ATOM_DISABLE_MORI_EP or envs.ATOM_DISABLE_MORI_ALL2ALL
         if not mori_disabled and _has_module("mori"):
             return "mori"

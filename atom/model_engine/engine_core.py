@@ -65,6 +65,13 @@ class DecodeGroupState(NamedTuple):
     max_prefill_pending: int  # largest rank's owed prefill, for the CU split
 
 
+# How often an armed-but-unopened profiler gate says why it has not fired.
+# A gate that never opens writes no trace, and without this that is
+# indistinguishable from one that was never armed -- the env var not reaching
+# the engine process looks exactly like a workload that never met the
+# condition.
+_RS_PROF_STALL_LOG_INTERVAL_S = 10.0
+
 # How often a prefill engine reports its undrained prefill-batch backlog.
 # Per receive thread, so a burst of 128 assignments logs once, not 128 times.
 _PREFILL_BACKLOG_LOG_INTERVAL_S = 5.0
@@ -1643,6 +1650,50 @@ class DecodeEngineCore(DPEngineCoreProc):
         self._disagg_weight_ack_addr = config.disagg_weight_ack_addrs[k]
         self._disagg_kvcache_ipc_addr = config.disagg_kvcache_ipc_addrs[k]
 
+        # Regime-gated profiler window; see `_maybe_profile_window`. Read ONCE
+        # here rather than per tick: it saves an os.getenv on the hot loop, and
+        # more importantly it pins every decode rank to the same settings for
+        # the life of the process, which is what keeps their windows aligned.
+        self._rs_prof_regime = envs.ATOM_RS_PROFILE_REGIME
+        self._rs_prof_iters = envs.ATOM_RS_PROFILE_ITERS
+        self._rs_prof_skip = envs.ATOM_RS_PROFILE_SKIP
+        self._rs_prof_max_windows = envs.ATOM_RS_PROFILE_WINDOWS
+        # None = not armed. Otherwise: steps left in the open window.
+        self._rs_prof_left: int | None = None
+        self._rs_prof_warm = 0  # consecutive matching ticks while unarmed
+        self._rs_prof_done = 0  # steps captured in the open window
+        self._rs_prof_windows = 0  # windows completed
+        # Per-regime tally within the open window. Reported at CLOSE, which is
+        # how an `any` run shows at a glance whether it sampled both sides --
+        # `solo=20 overlap=0` means widen ATOM_RS_PROFILE_ITERS, and is
+        # otherwise indistinguishable from a trace that captured both.
+        self._rs_prof_mix = {"solo": 0, "overlap": 0}
+        # Falsy, not `is None`: the field comes from ATOM_TORCH_PROFILER_DIR,
+        # which yields "" when the variable is set but empty.
+        if self._rs_prof_regime is not None and not config.torch_profiler_dir:
+            logger.warning(
+                "ATOM_RS_PROFILE_REGIME=%s is set but --torch-profiler-dir is "
+                "not; start_profiler no-ops without a trace dir, so the gate "
+                "would open and close windows that write nothing. Disabling it.",
+                self._rs_prof_regime,
+            )
+            self._rs_prof_regime = None
+        # Last time an armed-but-unopened gate explained itself. 0.0 so the
+        # first stall reports immediately rather than 10s in.
+        self._rs_prof_last_report = 0.0
+        if self._rs_prof_regime is not None:
+            # Proof the env var reached THIS process. Without it, a gate that
+            # never fires is indistinguishable from one that was never armed,
+            # and both produce the same empty trace directory.
+            logger.info(
+                "[rs-prof] armed: mode=%s iters=%d skip=%d windows=%d dir=%s",
+                self._rs_prof_regime,
+                self._rs_prof_iters,
+                self._rs_prof_skip,
+                self._rs_prof_max_windows,
+                config.torch_profiler_dir,
+            )
+
         self._disagg_ctx = zmq.Context()
 
         # Store config so we can read/update num_kvcache_blocks after import.
@@ -2020,6 +2071,190 @@ class DecodeEngineCore(DPEngineCoreProc):
         any_busy, any_work, max_decode, max_prefill = (int(v) for v in buf.tolist())
         return DecodeGroupState(any_busy > 0, any_work > 0, max_decode, max_prefill)
 
+    def _report_profile_stall(self, regime: str, group_will_forward: bool) -> None:
+        """Say, on a timer, why an armed gate has not opened a window yet.
+
+        A gate that never opens writes nothing, and an empty trace directory
+        is the same artifact you get when the env var never reached this
+        process. Two very different fixes, one indistinguishable symptom --
+        so the gate reports the condition it is stuck on rather than waiting
+        in silence.
+
+        Timer rather than per-tick: this is the common case while a workload
+        warms up, and a per-tick line would bury the log it is meant to help
+        with. Pure logging -- no RPC, no collective -- so ranks drifting a few
+        milliseconds apart on it costs nothing.
+        """
+        now = time.monotonic()
+        if now - self._rs_prof_last_report < _RS_PROF_STALL_LOG_INTERVAL_S:
+            return
+        self._rs_prof_last_report = now
+        if not group_will_forward:
+            why = (
+                "no decode rank has decode work -- every request is likely "
+                "mid-prefill, so there is no decode step to capture"
+            )
+        else:
+            why = f"group is {regime!r}, waiting for {self._rs_prof_regime!r}"
+        logger.info("[rs-prof] armed (mode=%s) but no window yet: %s",
+                    self._rs_prof_regime, why)
+
+    def _maybe_profile_window(
+        self, group_busy: bool, group_will_forward: bool
+    ) -> None:
+        """Open/close a short profiler window over consecutive decode steps.
+
+        A rapidserve decode step runs either SOLO -- no rank in the decode
+        group is mid-prefill -- or OVERLAPPED with a prefill forward on the
+        same GPUs. Comparing the two is the reason to profile this engine, and
+        a whole-benchmark trace mixes them past reading. This captures
+        `ATOM_RS_PROFILE_ITERS` steps into one named trace and then gets out
+        of the way.
+
+        Under `any` -- the mode to prefer -- it captures a run of CONSECUTIVE
+        steps whatever each one overlapped, and the per-step `ov=` label
+        separates them afterwards. That is not merely more convenient than two
+        runs, it is more correct: one window holds one server state, one
+        request mix and one KV pressure, so the two regimes differ in the
+        thing being measured and nothing else. Two runs are two workloads
+        sharing a command line. It also cannot come back empty the way a
+        single-regime window can when that regime never arrives.
+
+        Under `solo` / `overlap` it additionally filters, and closes early if
+        the regime flips -- for when an uninterrupted stretch of one regime is
+        specifically what is wanted.
+
+        Keyed on `group_busy`, which `_sync_decode_group_state` ALL-REDUCED
+        and which is therefore identical on every decode rank this tick. That
+        is what makes it safe rather than merely convenient: the counters are
+        per-rank, but every input driving them is group-wide, so all ranks
+        open and close on the SAME tick. A rank that opened a window alone
+        would run a blocking worker RPC its peers did not and stall them at
+        the next MoE collective -- the same failure mode as a rank skipping a
+        reduction, arriving by a different road.
+
+        MUST therefore be called on every decode rank on every tick that
+        reaches `_process_engine_step`, BEFORE any early return in it -- the
+        same rule the two reductions above it follow.
+
+        Only REAL decode steps carry the matching `ov=` label: a DP-sync dummy
+        is built by `_execute_dummy_batch` in the base class, which stamps
+        nothing, so dummies inside the window are labelled `dummy_decode[...]`
+        with no `ov=` field. They are still in the trace, and under rapidserve
+        there are many of them.
+
+        ONE STEP PER SOLO->OVERLAP TRANSITION IS BORDERLINE: the tick that
+        DISPATCHES a prefill batch still reduces `busy=False` -- the batch has
+        not left yet, which is the same reason decode runs unmasked for that
+        one step (see `_process_engine_step`) -- so it is stamped `ov=0` while
+        prefill is starting up beside it. In the trace it is the last `ov=0`
+        step before each `ov=1` run. Drop those when reading; under `any`
+        there is one per transition rather than one per window.
+
+        Deliberately not fixed by consulting `build_prefill_batch`'s return:
+        that is a PER-RANK decision, and a gate keyed on anything per-rank is
+        the desync this method is built to avoid.
+        """
+        if self._rs_prof_regime is None:
+            return
+        regime = "overlap" if group_busy else "solo"
+        # `any` matches both, so the flip-close below never fires for it --
+        # which is the whole point: the window spans the transitions and the
+        # `ov=` labels sort the steps out afterwards.
+        wanted = self._rs_prof_regime in ("any", regime)
+
+        if self._rs_prof_left is None:
+            # Not armed. Require a run of matching ticks before opening. In a
+            # FILTERED mode that waits for a settled regime rather than the
+            # one tick it happened to flip; under `any`, where every regime
+            # matches, it waits for decode to be settled instead -- `skip`
+            # consecutive ticks on which the group actually had work.
+            #
+            # `group_will_forward` is required too, and it is not redundant.
+            # The regime says what the GPU is shared with; it says nothing
+            # about whether decode has anything to run. Under a prefill-heavy
+            # phase every request is mid-prefill and every decode rank sits at
+            # `Running: 0` -- the pathology `_sync_decode_group_state`
+            # documents -- so an `overlap` window keyed on the regime alone
+            # opens over genuine idle. Measured: a window that stayed open
+            # 32.9 ms across all 8 ranks and captured one
+            # `hipDeviceSynchronize`, no forward at all.
+            if not wanted or not group_will_forward:
+                self._rs_prof_warm = 0
+                self._report_profile_stall(regime, group_will_forward)
+                return
+            self._rs_prof_warm += 1
+            if self._rs_prof_warm <= self._rs_prof_skip:
+                return
+            # The configured MODE, not this tick's regime: an `any` window
+            # spans both, and naming it `rs_solo_...` because it happened to
+            # open on a solo tick would mislabel the file it produces.
+            name = f"rs_{self._rs_prof_regime}_dp{self._decode_rank}"
+            self.runner_mgr.call_func("start_profiler", name, wait_out=True)
+            # What `_handle_start_profile` does on the HTTP path, which this
+            # gate deliberately bypasses. It is the only thing `profile_active`
+            # gates (`compute_detailed_aggregates`), and without it a decode
+            # step inside the window carries no `sk=` -- so the two regimes
+            # could not be compared at matched CONTEXT, only at matched batch.
+            self.scheduler.profile_active = True
+            # This tick's forward is the window's first step, so the budget
+            # left after it is one less than the total.
+            self._rs_prof_left = self._rs_prof_iters - 1
+            self._rs_prof_done = 1
+            self._rs_prof_mix = {"solo": 0, "overlap": 0}
+            self._rs_prof_mix[regime] = 1
+            logger.info(
+                "[rs-prof] window OPEN mode=%s first_step=%s iters=%d trace=%s",
+                self._rs_prof_regime,
+                regime,
+                self._rs_prof_iters,
+                name,
+            )
+            return
+
+        # Armed. Close on budget, or -- in a FILTERED mode only -- the moment
+        # the regime flips: a prefill batch landing mid-window is exactly the
+        # contamination to keep out of a `solo` trace, and the symmetric case
+        # out of an `overlap` one. Under `any`, `wanted` is always True, so a
+        # transition is captured rather than fled from.
+        if not wanted or self._rs_prof_left <= 0:
+            self.runner_mgr.call_func("stop_profiler", wait_out=True)
+            self.scheduler.profile_active = False
+            self._rs_prof_windows += 1
+            logger.info(
+                "[rs-prof] window CLOSE mode=%s captured=%d/%d "
+                "(solo=%d overlap=%d) reason=%s",
+                self._rs_prof_regime,
+                self._rs_prof_done,
+                self._rs_prof_iters,
+                self._rs_prof_mix["solo"],
+                self._rs_prof_mix["overlap"],
+                "budget" if self._rs_prof_left <= 0 else f"regime->{regime}",
+            )
+            self._rs_prof_left = None
+            self._rs_prof_warm = 0
+            self._rs_prof_done = 0
+            if self._rs_prof_windows >= self._rs_prof_max_windows:
+                logger.info(
+                    "[rs-prof] %d window(s) captured; gate disarmed for the "
+                    "life of this process",
+                    self._rs_prof_windows,
+                )
+                self._rs_prof_regime = None
+            return
+
+        if not group_will_forward:
+            # The window stays OPEN but this tick buys nothing: no rank is
+            # decoding, so there is no step to capture. Spending budget on it
+            # is how a 20-step window ends up holding three steps and a long
+            # flat gap. Not a close, because the regime has not changed and
+            # decode usually comes back within a tick or two.
+            return
+
+        self._rs_prof_left -= 1
+        self._rs_prof_done += 1
+        self._rs_prof_mix[regime] += 1
+
     def _process_engine_step(self):
         """Schedule BOTH halves of the pair: prefill first, then decode.
 
@@ -2049,6 +2284,13 @@ class DecodeEngineCore(DPEngineCoreProc):
         # the spin.
         group = self._sync_decode_group_state()
         group_busy, group_will_forward = group.busy, group.will_forward
+
+        # Also unconditional and also before every return below, for the same
+        # reason: it opens and closes a profiler window with a blocking worker
+        # RPC, and a rank that did so on a tick its peers skipped would stall
+        # them at the next collective. No-ops unless ATOM_RS_PROFILE_REGIME is
+        # set.
+        self._maybe_profile_window(group_busy, group_will_forward)
 
         # ONE CU split for the whole pair, offered to the batch about to be
         # planned. `build_prefill_batch` ADOPTS it only if it actually
@@ -2150,6 +2392,27 @@ class DecodeEngineCore(DPEngineCoreProc):
                 "forward; has_decode_work() and _schedule() disagree",
                 self.label,
             )
+        # Stamp the regime onto the batch so the step labels itself in the
+        # trace (`decode[... ov=1]`). The group's answer, not this rank's own
+        # `prefill_batch_inflight`: what this decode forward actually shares
+        # the device with is its paired prefill rank, and under the dispatch
+        # lockstep every prefill rank is running iff the group is busy. It is
+        # also the value the CU mask was taken from, so the two agree by
+        # construction.
+        scheduled_batch.prefill_overlap = group_busy
+        # Attention aggregates for the label (`sk=` = sum of KV lengths). The
+        # base `_process_engine_step_inner` does this right before
+        # `record_forward`; this method is a full override and so never
+        # reached it, which left the rapidserve decode label carrying batch
+        # size and no measure of CONTEXT at all -- and the cudagraph branch of
+        # `build_run_label` emits no `ctx=` either. For MLA decode, KV length
+        # is the dominant cost term, so without it a solo-vs-overlap
+        # comparison cannot tell contention from context drift.
+        #
+        # Self-gating: a no-op unless `profile_active` and
+        # ATOM_ENABLE_DETAILED_ANNOTATION, so it costs a predictable-branch
+        # per step outside a profiler window.
+        self.scheduler.compute_detailed_aggregates(scheduled_batch, seqs)
         self.scheduler.metrics.record_forward(scheduled_batch, seqs)
         t0 = time.perf_counter()
         fwd_out = self.runner_mgr.call_func("forward", scheduled_batch, wait_out=True)
@@ -2192,8 +2455,39 @@ class DecodeEngineCore(DPEngineCoreProc):
                 engine.exit()
 
     def exit(self):
+        self._flush_profile_window_at_exit()
         super().exit()
         try:
             self._disagg_ctx.destroy(linger=0)
         except Exception:
             logger.debug("disagg context destroy failed", exc_info=True)
+
+    def _flush_profile_window_at_exit(self) -> None:
+        """Close an open profiler window before anything is torn down.
+
+        kineto writes the trace in `stop_profiler`'s `__exit__` and nowhere
+        else, so a window still open when the engine stops is a window whose
+        trace is never written -- silently, and indistinguishably from a gate
+        that never armed. That happens two ways: the workload simply ends
+        mid-window, or `ATOM_RS_PROFILE_ITERS` was set high on purpose to
+        capture a whole run and is therefore never reached.
+
+        Runs BEFORE `super().exit()`, which tears down the worker RPC this
+        needs. `getattr` because `run_engine` calls `exit()` from a `finally`:
+        a failure during the bootstrap leaves a partially built object, and an
+        AttributeError here would mask it.
+        """
+        if getattr(self, "_rs_prof_left", None) is None:
+            return
+        logger.info(
+            "[rs-prof] window FLUSH at exit: captured=%d/%d (solo=%d overlap=%d)",
+            self._rs_prof_done,
+            self._rs_prof_iters,
+            self._rs_prof_mix["solo"],
+            self._rs_prof_mix["overlap"],
+        )
+        try:
+            self.runner_mgr.call_func("stop_profiler", wait_out=True)
+        except Exception:
+            logger.exception("[rs-prof] flushing the profiler window at exit failed")
+        self._rs_prof_left = None

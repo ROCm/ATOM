@@ -3154,7 +3154,8 @@ class ModelRunner:
         forward_mode.assert_shape_contract(input_ids, forward_context.attn_metadata)
 
         # Profiler label. Kind (prefix) distinguishes real/dummy and
-        # eager/cudagraph; `tbo=1` marks a step that ran TBO ubatches. See
+        # eager/cudagraph; `tbo=1` marks a step that ran TBO ubatches;
+        # `ov=` marks a rapidserve decode step that overlapped a prefill. See
         # `build_run_label`.
         label = build_run_label(
             is_prefill=is_prefill,
@@ -3165,6 +3166,10 @@ class ModelRunner:
             running_bs=context.running_bs,
             batch=batch,
             detailed_suffix=self._detailed_label_suffix(batch),
+            # getattr, not an attribute read: `batch` is None on the dummy
+            # paths that pass none, and None is exactly the "nobody stamped
+            # this" the label wants there.
+            prefill_overlap=getattr(batch, "prefill_overlap", None),
         )
 
         # PCP+TBO prefill: per-group round-robin stripe before UBatchWrapper (see

@@ -109,6 +109,51 @@ def _nonnegative_int_env(name: str, default: int) -> int:
     return value
 
 
+def _positive_int_env(name: str, default: int) -> int:
+    value = _int_env_or_default(name, default)
+    if value < 1:
+        logger.warning(
+            "Invalid %s=%r: expected a positive integer; using default %d",
+            name,
+            value,
+            default,
+        )
+        return default
+    return value
+
+
+def _rs_profile_regime_env() -> str | None:
+    """Which rapidserve decode steps to profile, or None for "do not".
+
+    ``any`` is the one to reach for: it captures a single window of
+    CONSECUTIVE decode steps whatever each one overlapped, and the per-step
+    ``ov=`` label says which was which. One window means one server state, one
+    request mix and one KV pressure across both regimes, which is what makes
+    the two sides comparable at all -- two separate runs are two different
+    workloads that happen to share a command line. It also cannot miss: a
+    regime that never occurs during a ``solo``/``overlap`` run yields an empty
+    trace, which is indistinguishable from a broken gate.
+
+    ``solo`` / ``overlap`` remain for when a long uninterrupted stretch of one
+    regime is specifically what is wanted.
+
+    Unset / empty is the normal path and disables the gate outright. A typo
+    silently profiling nothing would look exactly like a run where the regime
+    never occurred, so it warns rather than guessing.
+    """
+    raw = (os.getenv("ATOM_RS_PROFILE_REGIME") or "").strip().lower()
+    if not raw:
+        return None
+    if raw not in ("any", "solo", "overlap"):
+        logger.warning(
+            "Invalid ATOM_RS_PROFILE_REGIME=%r: expected 'any', 'solo' or "
+            "'overlap'; the rapidserve profiler gate stays off",
+            raw,
+        )
+        return None
+    return raw
+
+
 def _finite_float_env(name: str, default: float, *, allow_zero: bool) -> float:
     """Unset or empty reads as ``default``; a set value must be a valid float."""
     raw = os.getenv(name)
@@ -243,17 +288,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # flag. Left selectable because that adapter is the only missing piece.
     "ATOM_ALL2ALL_BACKEND": lambda: os.getenv("ATOM_ALL2ALL_BACKEND", ""),
     # Force the expert-parallel MoE off MoRI's all-to-all and onto the DP
-    # all_gather / reduce path (moe.py:3697-3705, "mode 3"). Correct but
-    # slower: every rank sees every token instead of only the tokens routed to
-    # its experts.
+    # all_gather / reduce path (moe.py "mode 3"). Correct but slower: every
+    # rank sees every token instead of only the tokens routed to its experts.
     #
-    # Exists because MoRI's all-to-all misbehaves when TWO expert-parallel
-    # groups share a GPU, which is exactly what rapidserve creates — a prefill
-    # process and a decode process per device, each with its own EP group and
-    # its own MoRI symmetric heap. Measured: DPA+EP alone is correct, and
-    # rapidserve+EP with the all-to-all disabled (dp_size=1) is correct, but
-    # rapidserve+DPA+EP produces garbage after the first token, which is the
-    # only combination with two groups per GPU.
+    # Same purpose as ATOM_DISABLE_MORI_EP below: a bypass for controlled A/B
+    # tests and for deployments where the MoRI shared-memory transport is
+    # unavailable or undesirable.
     #
     # NOTE (merge): main grew ATOM_DISABLE_MORI_EP for the same effect, plus a
     # `--moe-all2all-backend none` CLI arg. Both land in
@@ -1157,6 +1197,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_CU_MASK_MIN_DECODE_TOKENS": lambda: _int_env(
         "ATOM_CU_MASK_MIN_DECODE_TOKENS", 64
     ),
+    # --- RapidServe regime-gated profiler window (--enable-rapidserve only) ---
+    # A rapidserve decode step runs either SOLO (no rank in the decode group is
+    # mid-prefill) or OVERLAPPED with a prefill forward on the same GPUs.
+    # Comparing the two is the reason to profile this engine at all, and a
+    # whole-benchmark trace mixes them beyond reading -- besides being huge.
+    # Setting this captures a short trace covering ONLY the steps that ran in
+    # the named regime. Unset (the default) disables the gate outright.
+    #
+    # Needs --torch-profiler-dir; DecodeEngineCore warns at startup if the gate
+    # is armed without one, since start_profiler silently no-ops there.
+    "ATOM_RS_PROFILE_REGIME": lambda: _rs_profile_regime_env(),
+    # Decode steps to capture once a window opens.
+    #
+    # The FIRST captured step absorbs the kineto start plus the blocking worker
+    # RPC that opens the window, so it is not comparable with the rest -- ask
+    # for a couple more than you intend to read and drop the leading one.
+    "ATOM_RS_PROFILE_ITERS": lambda: _positive_int_env("ATOM_RS_PROFILE_ITERS", 20),
+    # Consecutive matching ticks to let pass before opening a window, so it
+    # opens on a settled regime rather than on the tick it happened to flip.
+    "ATOM_RS_PROFILE_SKIP": lambda: _nonnegative_int_env("ATOM_RS_PROFILE_SKIP", 5),
+    # Windows to capture before the gate disarms for good. Each one is its own
+    # trace file, timestamped, so >1 lets you check a regime's steps are
+    # actually alike instead of trusting a single sample.
+    "ATOM_RS_PROFILE_WINDOWS": lambda: _positive_int_env("ATOM_RS_PROFILE_WINDOWS", 1),
     # --- TBO prefill ubatch splitting ---
     # Split prefill ubatches at the exact token midpoint (vLLM-DBO style),
     # cutting through a request if needed for perfectly balanced 50/50 ubatches.

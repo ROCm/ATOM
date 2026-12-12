@@ -407,6 +407,7 @@ class TestDecodeLockstep:
         obj = object.__new__(ec.DecodeEngineCore)
         obj.dp_group = None
         obj._next_cu_fraction = None
+        obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         assert obj._dp_lockstep is False
 
     def test_missing_attribute_degrades_to_plain_loop(self):
@@ -429,6 +430,7 @@ class TestDecodeLockstep:
         obj = object.__new__(ec.DecodeEngineCore)
         obj.dp_group = None
         obj._next_cu_fraction = None  # dp=1: answer locally, no collective
+        obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         obj.scheduler = type(
             "S",
             (),
@@ -460,6 +462,7 @@ class TestDecodeLockstep:
         obj = object.__new__(ec.DecodeEngineCore)
         obj.dp_group = None
         obj._next_cu_fraction = None
+        obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         obj.scheduler = type(
             "S",
             (),
@@ -587,6 +590,7 @@ class TestDecodeLockstep:
         obj = object.__new__(ec.DecodeEngineCore)
         obj.dp_group = None
         obj._next_cu_fraction = None
+        obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         obj.scheduler = type(
             "S",
             (),
@@ -809,6 +813,7 @@ class TestDecodeLockstep:
 
         obj = object.__new__(ec.DecodeEngineCore)
         obj._next_cu_fraction = None
+        obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         # All three run before the early return:
         # `drain_prefill_completions` applies batches that retired since the
         # last pass, and `build_prefill_batch` ticks the delayer's collective.
@@ -1027,6 +1032,7 @@ class TestSymmetricDecodeInit:
         obj = object.__new__(ec.DecodeEngineCore)
         obj.dp_group = None
         obj._next_cu_fraction = None
+        obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         obj.busy_loop()
         assert picked == ["plain"]
 
@@ -2702,15 +2708,15 @@ class TestDelayerDoesNotSpinWhenIdle:
 class TestMoriAll2AllBypass:
     """EP must be runnable without MoRI's all-to-all.
 
-    MoRI misbehaves when two expert-parallel groups share a GPU, which is what
-    rapidserve creates: a prefill process and a decode process per device, each
-    with its own EP group and its own symmetric heap. Measured — DPA+EP alone
-    is correct, rapidserve+EP with dp_size=1 (so no all-to-all) is correct, and
-    only rapidserve+DPA+EP, the sole two-groups-per-GPU case, is wrong.
+    The bypass exists for controlled A/B tests and for deployments where the
+    MoRI shared-memory transport is unavailable or undesirable. It routes the
+    MoE through the DP all_gather/reduce path instead (moe.py "mode 3"): every
+    rank sees every token rather than only its own experts' tokens. Slower,
+    same result.
 
-    The bypass routes the MoE through the DP all_gather/reduce path instead
-    (moe.py "mode 3"): every rank sees every token rather than only its own
-    experts' tokens. Slower, same result.
+    What is pinned here is the DISPATCH: that the flag selects mode 3, that it
+    stays inert where the all-to-all was never used (non-EP, single rank), and
+    that it is off by default.
     """
 
     @staticmethod
