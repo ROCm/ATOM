@@ -79,6 +79,7 @@ impl Default for DpStickyConfig {
 pub(crate) fn prefill_load(worker: &dyn Worker, request_token_equivalent: u64) -> u128 {
     AgenticCost {
         request_token_equivalent,
+        ..AgenticCost::default()
     }
     .inflight_load(&Candidate::of(0, worker, None))
 }
@@ -575,6 +576,7 @@ mod tests {
         let _b = prefilling(&ranks[0], 0);
         let cost = AgenticCost {
             request_token_equivalent: 512,
+            ..AgenticCost::default()
         };
         let candidate = Candidate::of(0, ranks[0].as_ref(), None);
         assert_eq!(prefill_load(ranks[0].as_ref(), 512), 3000 + 2 * 512);

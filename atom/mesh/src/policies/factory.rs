@@ -66,11 +66,15 @@ impl PolicyFactory {
             }
             PolicyConfig::Agentic {
                 request_token_equivalent,
+                store_load_cost,
+                prefill_charge_cap,
                 eviction_interval_secs,
                 max_tree_size,
             } => Arc::new(AgenticPolicy::new(AgenticConfig {
                 cost: AgenticCost {
                     request_token_equivalent: *request_token_equivalent,
+                    store_load_cost: *store_load_cost,
+                    prefill_charge_cap: *prefill_charge_cap,
                 },
                 eviction_interval_secs: *eviction_interval_secs,
                 max_tree_size: *max_tree_size,
@@ -206,6 +210,8 @@ mod tests {
                 "agentic",
                 PolicyConfig::Agentic {
                     request_token_equivalent: 512,
+                    store_load_cost: 0,
+                    prefill_charge_cap: 0,
                     eviction_interval_secs: 60,
                     max_tree_size: 500,
                 },

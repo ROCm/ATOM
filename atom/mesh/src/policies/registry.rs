@@ -674,6 +674,8 @@ mod tests {
     async fn kv_events_reach_every_agentic_policy() {
         let registry = PolicyRegistry::new(PolicyConfig::Agentic {
             request_token_equivalent: 512,
+            store_load_cost: 0,
+            prefill_charge_cap: 0,
             eviction_interval_secs: 60,
             max_tree_size: 500,
         });
