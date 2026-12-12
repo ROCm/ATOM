@@ -94,6 +94,7 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
         )
 
     offload_subs = []
+    written: dict[str, str] = {}
     for i, sub in enumerate(subs):
         if not isinstance(sub, dict) or "kv_connector" not in sub:
             raise ValueError(
@@ -102,11 +103,14 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
             )
         if sub["kv_connector"] == "multi":
             raise ValueError("multi connector cannot nest another 'multi'")
-        name = KVConnectorFactory.canonical_name(
-            sub["kv_connector"], path=f"kv_transfer_config.connectors[{i}]"
+        name = KVConnectorFactory.backend_name(
+            sub, path=f"kv_transfer_config.connectors[{i}]"
         )
         if KVConnectorFactory.is_offload_backend(name):
             offload_subs.append(name)
+            # Errors name the connector the config wrote, not a backend it
+            # resolved to (`umbp_pool` at share_ratio 0).
+            written[name] = sub["kv_connector"]
     # Before any sub is built: an offload scheduler's `process_completions`
     # rewrites the completion sets it is handed, and no completion names the
     # sub it belongs to, so two offload subs would retire each other's saves
@@ -114,7 +118,7 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
     if len(offload_subs) > 1:
         raise ValueError(
             "multi permits at most one offload sub-connector; got "
-            + ", ".join(offload_subs)
+            + ", ".join(written[name] for name in offload_subs)
         )
     # A P/D consumer (decode instance) with an offload tier: the scheduler
     # keys its handling of a completed receive on the connector being an
@@ -127,16 +131,37 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
         sub["kv_connector"]
         for sub in subs
         if not KVConnectorFactory.is_offload_backend(
-            KVConnectorFactory.canonical_name(sub["kv_connector"])
+            KVConnectorFactory.backend_name(sub)
         )
         and sub.get("kv_role", "kv_producer") != "kv_producer"
     ]
     if offload_subs and consumers:
         raise ValueError(
             "multi does not support a P/D consumer with an offload tier ("
-            + ", ".join(consumers + offload_subs)
+            + ", ".join(consumers + [written[name] for name in offload_subs])
             + "): a received prefill would be prefilled again on the decode "
             "instance. Run the decode instance with the P/D connector alone."
+        )
+    # An offload tier registered with `allows_pd_beside=False`: with the
+    # consumer refused above, a P/D transport beside it is a producer
+    # (prefill instance).
+    solo = [
+        name for name in offload_subs if not KVConnectorFactory.allows_pd_beside(name)
+    ]
+    transports = [
+        sub["kv_connector"]
+        for sub in subs
+        if not KVConnectorFactory.is_offload_backend(
+            KVConnectorFactory.backend_name(sub)
+        )
+    ]
+    if solo and transports:
+        raise ValueError(
+            "multi does not support "
+            + ", ".join(written[name] for name in solo)
+            + " beside a P/D connector ("
+            + ", ".join(transports)
+            + "): that offload tier runs on an aggregated instance only."
         )
     return subs
 

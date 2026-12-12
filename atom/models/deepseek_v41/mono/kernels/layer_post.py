@@ -37,7 +37,7 @@ Their LDS is one union: a CTA runs K2a's stages, then K2b's, with a barrier
 between every two.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -171,6 +171,10 @@ class LayerPostBuild:
     collapse_out: bool = False
     # a layer's window ring slots (``AttnPostBuild.ring_slots``)
     ring_slots: int = 128
+    # the deployment's ``index_bound_max`` where this build has no indexer
+    # (``index_bound_max`` 0): K2b is placed past the regions that indexer
+    # build's K2a has (``moe_base``)
+    layout_index_bound: int = 0
 
     def __post_init__(self):
         assert not (
@@ -209,10 +213,9 @@ class LayerPostBuild:
         """Its K2a's (``AttnPostBuild.index_split``)."""
         return self.halves()[0].index_split
 
-    def halves(self):
-        """(K2a's build key, K2b's). K2b's scratch starts at ``moe_base``, where
-        this launch's layout puts it (its diag offset from there)."""
-        key_a = k2a.AttnPostBuild(
+    def key_a(self) -> k2a.AttnPostBuild:
+        """K2a's build key."""
+        return k2a.AttnPostBuild(
             tokens=self.tokens,
             index_bound_max=self.index_bound_max,
             index_fp4=self.index_fp4,
@@ -228,7 +231,12 @@ class LayerPostBuild:
             attn_mla_rowgroup=self.attn_mla_rowgroup,
             ring_slots=self.ring_slots,
         )
-        moe_diag = self.diag_off - moe_base(key_a) if self.diag_off >= 0 else -1
+
+    def halves(self):
+        """(K2a's build key, K2b's). K2b's scratch starts at ``moe_base``, where
+        this launch's layout puts it (its diag offset from there)."""
+        key_a = self.key_a()
+        moe_diag = self.diag_off - moe_base(self) if self.diag_off >= 0 else -1
         key_b = MoeBuild(
             tokens=self.moe_tokens,
             experts=self.experts,
@@ -252,11 +260,22 @@ class LayerPostBuild:
 XRDY_BYTES = MAX_MOE_BUILD_ROWS * 8
 
 
-def moe_base(key_a) -> int:
+def moe_base(key: LayerPostBuild) -> int:
     """K2b's scratch offset: past K2a's regions and XRDY, in a launch of its
     own as in this one. Its regions are not all tagged pairs (the ug queue
-    counts from the step's clear), so none may lie under K1's or K2a's."""
-    return k2a.scratch_bytes(key_a) + XRDY_BYTES
+    counts from the step's clear), so none may lie under K1's or K2a's, nor
+    under the plain (score, index) lists an indexer build of the same width
+    leaves in scratch (``layout_index_bound``): a stale list word equal to a
+    polled pair's tag is taken as the pair. So every build's K2b lies past
+    the regions the indexer build's K2a has."""
+    key_a = key.key_a()
+    end = k2a.scratch_bytes(key_a)
+    if key.attn_sel and key.layout_index_bound > key_a.index_bound_max:
+        end = max(
+            end,
+            k2a.scratch_bytes(replace(key_a, index_bound_max=key.layout_index_bound)),
+        )
+    return end + XRDY_BYTES
 
 
 # K2a's arguments, K2b's but its input (x: K2a's ``normed``), the shared tail
@@ -284,7 +303,7 @@ def scratch_layout(key: LayerPostBuild) -> dict[str, tuple[int, int]]:
     key_a, key_b = key.halves()
     out = dict(k2a.scratch_layout(key_a))
     out["xrdy"] = (k2a.scratch_bytes(key_a), XRDY_BYTES)
-    base = moe_base(key_a)
+    base = moe_base(key)
     for name, (off, n) in k2b.scratch_layout(key_b).items():
         out[name] = (base + off, n)
     if key.collapse_out:
@@ -307,7 +326,7 @@ def scratch_bytes(key: LayerPostBuild) -> int:
     """The scratch the launch writes: an ``experts_mega`` build's ends at
     K2b's (laid out, never written)."""
     if key.experts_mega:
-        return moe_base(key.halves()[0])
+        return moe_base(key)
     return max(o + n for o, n in scratch_layout(key).values())
 
 

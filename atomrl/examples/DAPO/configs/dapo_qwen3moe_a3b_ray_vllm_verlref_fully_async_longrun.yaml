@@ -142,8 +142,6 @@ quantization:
     rollout_is_batch_normalize: false
 
 reward:
-  type: function
-  function: atomrl.rewards.math_reward.dapo_math_reward
   # The directory name says 1024 because that was the budget it was filtered at,
   # but re-filtering DAPO-Math-17k at verl's max_prompt_length=2048 removes
   # nothing: 1,791,700 rows in, 1,791,700 out (AIME: 960 -> 960). No prompt in

@@ -131,7 +131,7 @@ def test_xrdy_holds_the_widest_moe_build_before_k2b(ep, rows):
     assert layout["xrdy"][1] == k2.XRDY_BYTES >= key.moe_tokens * 8
     k2b_start = min(off for name, (off, _) in layout.items()
                     if name in k2b.scratch_layout(key.halves()[1]))  # fmt: skip
-    assert sum(layout["xrdy"]) == k2.moe_base(key.halves()[0]) <= k2b_start
+    assert sum(layout["xrdy"]) == k2.moe_base(key) <= k2b_start
 
 
 @pytest.mark.parametrize(("tp", "ep", "moe_tp"), [(4, 1, 1), (8, 8, 1), (1, 8, 1),
