@@ -40,6 +40,7 @@ from atom.model_ops.v4_kernels.state_writes import swa_write
 from atom.utils import CpuGpuBuffer, upload_numpy
 
 from .fp8_attention import native_fp8_attention
+from .fp8_sparse_attention import warm_up_hip
 from .indices import (
     build_indices,
     build_window_rows,
@@ -237,6 +238,8 @@ class PagedAttentionCache:
         # Whether the FP8 cache's queries are MXFP8 (`query_fp8`); asked of
         # AITER once, at the first query, which carries the heads and dim.
         self.mxfp8_query = None
+        if self.kv_fp8:
+            warm_up_hip(device)
         self.indptr_device, self.max_tokens, self.indptr_buffers = device, 0, {}
         if self.window_fp8:
             self._allocate_quantized(device)
