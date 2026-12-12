@@ -333,6 +333,8 @@ class CoreManager:
     _session_migrate_margin = None
     # P/D decode only (`dp_balance.for_engine`).
     _dp_balance = None
+    # Explicit ranks always bind unless ATOM_DP_HINT_LOAD_SLACK sets a slack.
+    _dp_hint_load_slack = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -437,6 +439,10 @@ class CoreManager:
         # is built after env/args are finalized), not a runtime-tunable knob.
         self._dp_lb_req_equiv = envs.ATOM_DP_LB_REQ_EQUIV
         self._dp_session_affinity_enabled = envs.ATOM_DP_SESSION_AFFINITY
+        # In-flight requests an explicit rank may carry above the least loaded
+        # rank and still bind; None: explicit ranks always bind
+        # (`_bounded_hint_locked`).
+        self._dp_hint_load_slack = envs.ATOM_DP_HINT_LOAD_SLACK
         # Session id -> rank whose local prefix cache owns the session. On an
         # engine that prefills locally owners never change: moving a turn to a
         # light rank would recompute the accumulated conversation prefix. On a
@@ -461,6 +467,8 @@ class CoreManager:
             "affinity_moved_total": 0,
             "affinity_parent_ignored_total": 0,
             "explicit_total": 0,
+            # ATOM_DP_HINT_LOAD_SLACK: explicit ranks past the slack, placed here.
+            "explicit_overridden_total": 0,
             "load_balanced_total": 0,
         }
         # Prefix routing, `prefix_spread` (`dp_routing/prefix_spread.py`: keeps
@@ -1864,7 +1872,7 @@ class CoreManager:
                 migrate = margin is not None
                 policy = SessionPolicy(
                     self._select_dp_rank_locked,
-                    self._select_new_session_rank_locked,
+                    self._new_session_rank_locked,
                     self._dp_session_owners,
                     self._dp_session_prompt_tokens,
                     self._routable_engine_count,
@@ -1872,7 +1880,7 @@ class CoreManager:
                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
                     margin=margin if migrate else 0.1,
                     balance_move=(
-                        self._balance_move_locked
+                        self._session_move_locked
                         if self._dp_balance is not None
                         else None
                     ),
@@ -1885,11 +1893,83 @@ class CoreManager:
     def _record_ignored_parent(self) -> None:
         self._dp_route_counters["affinity_parent_ignored_total"] += 1
 
+    # ATOM_DP_HINT_LOAD_SLACK. Under DP attention the ranks step in lockstep, so
+    # the busiest rank sets every rank's step: a rank a request is steered to
+    # binds only while it runs at most the slack more in-flight requests than
+    # the least loaded rank. On a P/D decode with session affinity the steer is
+    # the session's owner, the rank holding its KV, so a kept turn has its
+    # prefix there and the producer skips pushing it; the decode sees the
+    # request after its prefill, with exact counts, while a DP-aware router
+    # picked its rank before it, so the router's rank is not used for a
+    # session. Elsewhere the steer is the explicit rank.
+
+    def _session_owner_slack(self) -> int | None:
+        """The slack where it bounds session owners (a P/D decode, `_dp_balance`,
+        placing sessions by `SessionPolicy`), else None."""
+        if (
+            self._dp_hint_load_slack is None
+            or self._dp_balance is None
+            or not self._dp_session_affinity_enabled
+            or self._prefix_router is not None
+        ):
+            return None
+        return self._dp_hint_load_slack
+
+    def _least_in_flight_locked(self) -> int:
+        """A rank with the fewest in-flight requests (ties: the lighter queued
+        prefill, then the rotation), whatever `--dp-load-balance` says: the
+        slack is counted in in-flight requests."""
+        return self._select_dp_rank_locked(strategy="least_requests")
+
+    def _new_session_rank_locked(self, session_id: str) -> int:
+        """Where a new sticky session goes: under the owner slack the least
+        in-flight rank, which the slack measures its owner against; else
+        `_select_new_session_rank_locked`."""
+        if self._session_owner_slack() is not None:
+            return self._least_in_flight_locked()
+        return self._select_new_session_rank_locked(session_id)
+
+    def _session_move_locked(self, session_id: str, owner: int) -> int | None:
+        """A P/D decode's rank for a session whose owner it leaves, or None to
+        stay: past the owner slack the least in-flight rank; without the slack
+        the `dp_balance` margin rule (`_balance_move_locked`)."""
+        slack = self._session_owner_slack()
+        if slack is None:
+            return self._balance_move_locked(session_id, owner)
+        reqs = self._rank_reqs[: self._routable_engine_count]
+        if reqs[owner] <= min(reqs) + slack:
+            return None
+        return self._least_in_flight_locked()
+
+    def _bounded_hint_locked(self, seq: Sequence, hint: int | None) -> int | None:
+        """``hint``, or None where ATOM_DP_HINT_LOAD_SLACK leaves the request to
+        the engine's own policy: a session under the owner slack (its owner,
+        bounded by `_session_move_locked`, decides), or a hint past the slack.
+        Caller holds ``_lb_lock``."""
+        slack = self._dp_hint_load_slack
+        if hint is None or slack is None:
+            return hint
+        if (
+            getattr(seq, "dp_session_id", None)
+            and self._session_owner_slack() is not None
+        ):
+            return None
+        reqs = self._rank_reqs[: self._routable_engine_count]
+        if reqs[hint] <= min(reqs) + slack:
+            return hint
+        return None
+
     def _select_dp_rank_for_seq_locked(
         self, seq: Sequence, explicit_rank: int | None
     ) -> Route:
         """Place a request and return its accounting from the selected policy."""
-        route = self._get_dp_policy().select(seq, explicit_rank)
+        bounded = self._bounded_hint_locked(seq, explicit_rank)
+        route = self._get_dp_policy().select(seq, bounded)
+        if explicit_rank is not None and route.rank != explicit_rank:
+            # ATOM_DP_HINT_LOAD_SLACK placed it off the explicit rank.
+            self._dp_route_counters["explicit_overridden_total"] = (
+                self._dp_route_counters.get("explicit_overridden_total", 0) + 1
+            )
         if PREFIX_MOVED_TOKENS in self._dp_route_counters:
             self._dp_route_counters[PREFIX_MOVED_TOKENS] += route.moved_tokens
         self._record_dp_route_locked(route.decision, route.rank)

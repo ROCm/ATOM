@@ -431,6 +431,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
     ),
+    # DP placement under lockstep: unset, a request's explicit
+    # `data_parallel_rank` (a DP-aware router's pick) always binds; N >= 0, the
+    # rank a request is steered to binds only while it has at most N more
+    # in-flight requests than the least loaded rank, else the least loaded
+    # rank takes it. On a P/D decode with ATOM_DP_SESSION_AFFINITY=1 the steer
+    # is the session's owner (the rank holding its KV, whose prefix the
+    # producer then skips) and a new session goes to the least loaded rank;
+    # the router's explicit rank, picked before the prefill, is not used for
+    # a session. Elsewhere the steer is the explicit rank, and past N the
+    # engine's own policy places the request (`CoreManager._bounded_hint_locked`,
+    # `_session_move_locked`).
+    "ATOM_DP_HINT_LOAD_SLACK": lambda: _optional_int_env(
+        "ATOM_DP_HINT_LOAD_SLACK", min_value=0
+    ),
     # DP engine loop: a rank votes "unfinished" only when a scheduling pass
     # could produce a batch (`Scheduler.has_forward_work`). Finished requests
     # awaiting their KV send (`deferred_free_blocks`), tier loads and lookups

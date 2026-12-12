@@ -72,8 +72,8 @@ class SessionPolicy(LoadPolicy):
         self.parent_ignored = parent_ignored
         self.rank_reqs = rank_reqs
         self.margin = margin
-        # P/D decode (`dp_balance`): the rank a session moves to past the load
-        # margin, its prompt pushed whole by the producer.
+        # P/D decode: the rank a session moves to past the `dp_balance` margin
+        # or ATOM_DP_HINT_LOAD_SLACK, its prompt pushed whole by the producer.
         self.balance_move = balance_move
 
     def _relieve(self, owner: int) -> int | None:
