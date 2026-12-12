@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797008244451,
+  "lastUpdate": 1797095433157,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -6900,6 +6900,46 @@ window.BENCHMARK_DATA = {
             "value": 0.8893,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48822742563 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612101503 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.16 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "honglie",
+            "username": "yhl-amd",
+            "email": "hyi@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "dc4ab7ae2bcd8712e585f63781b8b971c451b732",
+          "message": "fix(chat): respell the image placeholder when it appears in message text, instead of failing the request (#4442)\n\n### Problem\n\nDeepSeek-V4.1 ships its own message encoder\n(`<model>/encoding/encoding.py`), and ATOM renders every chat request\nthrough it. That encoder's `encode_messages` refuses any message whose\n`content` / `reasoning_content` (or text block) contains its image\nplaceholder token, raising `ValueError`; the server turns that into `400\nMessage content contains image special token ...`.\n\nFor a coding agent this is easy to hit: a tool result, a diff, a grep\nhit or a quoted file that merely *mentions* the token makes the request\nfail. The text then stays in the conversation history, so every\nfollowing turn fails the same way and the session cannot recover (Claude\nCode / Codex sessions, and PR review bots, which retry the same PR\nforever).\n\nThe refusal itself is not noise: tokenized as it stands, the literal\nbecomes the real image special token (id 129264 for V4.1) with no image\nbehind it. So it must not be passed through unchanged, but a message\nthat *talks about* the token is not an image either.\n\n### Change\n\nRespell the placeholder in message text before the encoder sees it\n(full-width bars to ASCII bars; with ASCII bars the same characters\ntokenize as ordinary text, and the model reads the same characters).\nReal image blocks are untouched.\n\n- `chat_encoders._load_encoder_from_dir` reads `IMAGE_PLACEHOLDER` from\nthe encoder module and hands it to the adapter. Encoders that define\nnone (everything but V4.1) are not affected.\n- `MessageEncoderAdapter.neutralize_image_placeholder()` covers\n`content`, `content_blocks` and `reasoning_content`, in every role; text\nblocks only, image blocks left alone; never mutates its input and\nreturns the same list when nothing needs changing.\n- Applied in `apply_chat_template` after message preparation (so it sees\nthe shape the encoder validates), and to an assistant prefix, which goes\nthrough the encoder's own `process_image_messages`.\n- No new environment variable or flag.\n\nOne behaviour to note: a user turn that contains the placeholder used to\nbe rejected and is now accepted with the respelled text. The token can\nno longer reach the tokenizer as a special token, which is what the\nrefusal protected against.\n\n### Verification\n\n- New `tests/entrypoints/test_chat_encoder_image_placeholder.py` (28\ncases, a stand-in encoder that refuses like the real one, loaded through\nthe real loader, generic and `deepseek_v41` adapters): every role, text\nblocks, reasoning, image blocks untouched, no mutation, encoder without\na placeholder untouched, `ChatMessage` input, assistant prefix.\n- `tests/entrypoints` on a nightly image (CPU only): 3571 passed before,\n3599 passed after (the +28 are the new tests); no other change.\n- Real V4.1 encoder and tokenizer, a tool result and a user turn that\nboth contain the placeholder: before the change `ValueError: Message\ncontent contains image special token`; after it the prompt renders, the\nspecial token id is not in the tokenized prompt, and the text reads\n`<|deepseek_image|>`.\n- Served DeepSeek-V4.1-Flash with this change: a message mentioning the\nplaceholder in a user turn, a text block, an assistant turn and an\nOpenAI chat message all return 200 instead of 400.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T16:41:11Z",
+          "url": "https://github.com/ROCm/ATOM/commit/dc4ab7ae2bcd8712e585f63781b8b971c451b732"
+        },
+        "date": 1797095432088,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9545,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48996102817 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612121521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.95 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8992,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48996102817 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612121521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1509 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8825,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48996102817 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612121521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1607 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
