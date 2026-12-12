@@ -64,7 +64,12 @@ class StepKernels:
 
     ``compiled_code`` reads a loaded key's compiled code: its gate verdict
     (``gate_refusal(key)``) and its kernels' names (``kernel_names(launcher)``)
-    -- ``code_objects.COMPILED_CODE``."""
+    -- ``code_objects.COMPILED_CODE``.
+
+    ``preloader`` (``aot_preload.AotPreloader``, or None) holds kernels built
+    in the background: a step whose every key it holds past the gate on
+    every rank is taken from it, without a build; one it refused on any rank
+    is refused; else the step is built here."""
 
     def __init__(
         self,
@@ -72,9 +77,11 @@ class StepKernels:
         group,
         what: str,
         compiled_code,
+        preloader=None,
     ) -> None:
         self._kernels_of, self._group, self._what = kernels_of, group, what
         self._compiled_code = compiled_code
+        self._preloader = preloader
         self._held: dict = {}
         self._refused: set = set()
 
@@ -84,8 +91,10 @@ class StepKernels:
             return True
         if step in self._refused:
             return False
-        held = self._gated(step)
+        held = self._preloaded(step)
         if held is None:
+            held = self._gated(step)
+        if held is None or held is False:
             self._refused.add(step)
             return False
         self._held[step] = held
@@ -93,6 +102,37 @@ class StepKernels:
 
     def __getitem__(self, step) -> StepLaunchers:
         return self._held[step]
+
+    def _preloaded(self, step) -> StepLaunchers | bool | None:
+        """``step``'s launchers from the preloader where every rank holds
+        them past the gate, False where a gate refused one on any rank, None
+        where a rank does not hold one (the step is then built on every rank,
+        ``_gated``). Collective where there is a preloader."""
+        if self._preloader is None:
+            return None
+        try:
+            got = self._preloader.launchers(list(self._kernels_of(step)))
+        except MonoUnsupported:
+            got = None
+        # held 0, not held 1, refused 2: the worst any rank took wins
+        mine = 0 if got else 2 if got is False else 1
+        agreed = group_max(mine, self._group)
+        if agreed == 1:
+            logger.warning(
+                "%s: step %s not preloaded on every rank; built here",
+                self._what,
+                step,
+            )
+            return None
+        if agreed == 2:
+            return False
+        logger.info(
+            "%s: step %s kernels preloaded: %s",
+            self._what,
+            step,
+            ", ".join(self._preloader.names(got)),
+        )
+        return StepLaunchers(got)
 
     def _keys(self, step) -> list:
         """``kernels(step)`` once each, by ``repr``; raises on a key whose type

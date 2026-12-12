@@ -24,11 +24,11 @@ pytest.importorskip("flydsl")
 
 from atom.config import get_hf_config
 from atom.models.deepseek_v41.mono import build_plan as bp
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono import step_meta
 from atom.models.deepseek_v41.mono.kernels import draft_head as dh
 from atom.models.deepseek_v41.mono.kernels import peer_layout as pl
 from atom.models.deepseek_v41.mono.kernels.attn_post import AttnPostBuild
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.lm_head import dot
 from atom.mono.runtime import uncached
 from atom.mono.runtime.step_begin import ZERO_ALIGN, check_clear

@@ -459,6 +459,7 @@ def test_a_model_the_hi_path_does_not_serve_falls_back(
     monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: 0)
     monkeypatch.setattr(dispatch.hi_gate, "decide", lambda *a: True)
     monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a, **k: "atom mono")
+    monkeypatch.setattr(dispatch, "indexer_enabled", lambda *a, **k: False)
     # (resolving the runner's qualname would import it here, logging its own lines)
     monkeypatch.setattr(dispatch, "_takes_weight_updates", lambda cfg: False)
     if mode == "1":
@@ -574,7 +575,9 @@ def _install_world(hi_dispatch, monkeypatch, *, local=None, others=(None, None, 
         model_runner=SimpleNamespace(forward_vars=_STAGED),
         use_decode_round=lambda rnd: log.append("use round"),
     )
-    cfg = SimpleNamespace(max_model_len=4096, index_cache_dtype="fp4")
+    cfg = SimpleNamespace(
+        max_model_len=4096, index_cache_dtype="fp4", index_cache_layout=None
+    )
     return log, (object(), cfg, drafter, builder, "target_plan", "draft_plan"), draft
 
 
@@ -687,6 +690,7 @@ def test_a_refusal_on_another_rank_keeps_atoms_mono_path_here(
     monkeypatch.setattr(dispatch.hi_gate, "decide", lambda *a: True)
     decoder = SimpleNamespace(write_context="atom mono context write")
     monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a, **k: decoder)
+    monkeypatch.setattr(dispatch, "indexer_enabled", lambda *a, **k: False)
     monkeypatch.setattr(dispatch, "_takes_weight_updates", lambda cfg: False)
     monkeypatch.setattr(
         dispatch,
@@ -694,6 +698,8 @@ def test_a_refusal_on_another_rank_keeps_atoms_mono_path_here(
         lambda m, plan, derived=None: SimpleNamespace(model=m),
     )
     model, cfg, drafter, builder, *_ = args
+    cfg.enable_dp_attention = False
+    cfg.tensor_parallel_size = 4
     with caplog.at_level(logging.INFO, logger="atom"):
         got = dispatch.install_mono_decode(
             model, cfg, drafter, metadata_builder=builder

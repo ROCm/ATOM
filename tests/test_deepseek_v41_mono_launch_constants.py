@@ -40,7 +40,7 @@ def mods():
         yield SimpleNamespace(
             bp=load("atom.models.deepseek_v41.mono.build_plan"),
             kl=load("atom.models.deepseek_v41.mono.kernels.layer"),
-            ip=load("atom.models.deepseek_v41.mono.index_plan"),
+            ip=load("atom.mono.dsa_indexer.plan"),
             runner=load("atom.models.deepseek_v41.mono.runner"),
             fp4_mfma=load("atom.model_ops.deepseek_v41.index_plane").FP4_MFMA,
             config=load("atom.config").get_hf_config(str(FIXTURE)),

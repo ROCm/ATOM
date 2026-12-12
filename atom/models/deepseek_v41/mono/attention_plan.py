@@ -3,10 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Every per-step decision of which attention mailbox cells the score stage
 writes and the merge stage polls (AS, a 64-key chunk each), defined once
-(DESIGN_v3 4.9, I3), the way ``index_plan`` does the indexer's.
+(DESIGN_v3 4.9, I3), the way ``dsa_indexer.plan`` does the indexer's.
 
 A token's keys sit in fixed slots: a build's ``sel_slots`` selection slots
-first (``selection_slots``: ``index_plan.TOPK`` where its keys include a
+first (``selection_slots``: ``plan.TOPK`` where its keys include a
 selection, else none), slot i valid when i < ``n_sel`` (the selection's
 valid ids), then the window's, oldest first, slot ``sel_slots`` + w valid
 when w < its window count; a slot's kind is its position, so a pass over a
@@ -14,12 +14,12 @@ chunk knows it without a branch a key. Chunks of ``CH`` keys: the score
 stage's tasks cover every chunk of a (token, head tile) and write the ones
 ``chunk_written`` says; the merge stage polls ``polled_chunk`` of each chunk.
 Called by the kernel on traced Int32 and by the CPU property test on Python
-ints (``index_plan``'s rules: non-negative ``//`` operands only).
+ints (``dsa_indexer.plan``'s rules: non-negative ``//`` operands only).
 """
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.config import ATTENTION_KEYS_MAX, MAX_ROWS
 from atom.models.deepseek_v41.mono.kernels.dims import Q_HEADS
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.plan.arith import sel
 
 CH = 64  # keys a chunk: a score task's, four waves of 16

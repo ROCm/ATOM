@@ -29,8 +29,13 @@ import torch
 from torch import nn
 
 from atom.model_ops.verify_head import VerifyHead
-from atom.models.deepseek_v41.mono import hi_gate
-from atom.models.deepseek_v41.mono.config import atom_refusal, config_refusal
+from atom.models.deepseek_v41.mono import decode_step, hi_gate
+from atom.models.deepseek_v41.mono.config import (
+    STANDALONE_DPA,
+    atom_refusal,
+    config_refusal,
+    indexer_enabled,
+)
 from atom.models.deepseek_v41.mono.draft_runner import DraftMonoRunner, draft_plan
 from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner, target_plan
 from atom.models.deepseek_v41.mono.weight_refresh import (
@@ -48,30 +53,10 @@ logger = logging.getLogger("atom")
 
 
 def step_supported(rows: int, plan, embeds: bool = False) -> bool:
-    """Is this forward a decode step of ``rows`` rows, up to ``plan``'s
-    (``build_plan.StepPlan``) ``max_rows`` (``embeds``: its input embeddings
-    given, not its ids: no)? Its width, not the scheduled request count: a
-    captured graph's width is the one its replays run, while the scheduled
-    count differs from replay to replay.
-
-    Under DP attention (the plan's ``dp`` ranks) every rank runs its own
-    requests (an idle one a dummy step), and the MoE spans them all: a step is
-    mono on every rank or on none. It is only when no rank prefills
-    (``running_tokens_are_unified``, agreed across DP); then every rank's width
-    is the agreed ``running_tokens``, and an idle rank's step, requests or
-    none, is a decode as well."""
-    if embeds or not 0 < rows <= plan.max_rows:
-        return False
-    fwd = get_forward_context()
-    if fwd.context is None or fwd.context.is_prefill or fwd.ubatch_slices is not None:
-        return False
-    if plan.dp > 1 and not fwd.context.running_tokens_are_unified:
-        return False
-    md = fwd.attn_metadata
-    step = getattr(md, "step", None)
-    if step is None or getattr(md, "image_mask", None) is not None:
-        return False
-    return step.decode and step.running_tokens == rows
+    """Is this forward a decode step of ``rows`` rows the mono layers'
+    ``plan`` (``build_plan.StepPlan``) takes (``decode_step.step_supported``
+    over its ``max_rows`` and DP ranks)?"""
+    return decode_step.step_supported(rows, plan.max_rows, dp=plan.dp, embeds=embeds)
 
 
 class MonoVerifyHead(VerifyHead):
@@ -114,6 +99,8 @@ class MonoDecodeModel(nn.Module):
         verify_inputs,
         draft_context: bool = True,
         derived: DerivedWeights | None = None,
+        *,
+        index_workspace=None,
     ) -> None:
         super().__init__()
         self.model = model
@@ -126,6 +113,10 @@ class MonoDecodeModel(nn.Module):
             if derived is None
             else derived
         )
+        # the standalone indexer serves the native layers' steps around this
+        # model (``indexer_dispatch.MonoIndexerModel``), its workspace's
+        # logits this model's runner's too (``indexer_workspace``)
+        self._standalone_indexer = index_workspace is not None
         # created on its first eligible step (``LazyRunner``);
         # ``verify_inputs`` None and ``draft_context`` False: an owner that
         # neither verifies through the mono LM head nor writes the draft's
@@ -139,6 +130,7 @@ class MonoDecodeModel(nn.Module):
                 verify_inputs,
                 draft_context,
                 self.mono_derived,
+                index_workspace=index_workspace,
             ),
             "V4.1 mono decode",
         )
@@ -176,7 +168,11 @@ class MonoDecodeModel(nn.Module):
         the decision ``forward`` takes, which the step's head and the draft's
         context write take again after it (a replayed graph does not call
         ``forward``)."""
-        return step_supported(rows, self._plan, embeds) and self._mono.ready(rows)
+        return (
+            step_supported(rows, self._plan, embeds)
+            and self.layer_rows_supported(rows)
+            and self._mono.ready(rows)
+        )
 
     def forward(self, input_ids, positions, inputs_embeds=None):
         if self.serves_step(input_ids.numel(), inputs_embeds is not None):
@@ -205,6 +201,25 @@ class MonoDecodeModel(nn.Module):
             step.positions,
             metadata.cache,
             step,
+        )
+
+    def uses_layer_mono(self, input_ids, inputs_embeds=None) -> bool:
+        """Whether the mono layers take this forward (their indexer theirs)."""
+        return self.serves_step(input_ids.numel(), inputs_embeds is not None)
+
+    def layer_width(self, rows: int) -> bool:
+        """Whether a ``rows``-row decode step is the mono layers' (as
+        ``serves_step`` takes it, short of a width their build refuses)."""
+        return 0 < rows <= self._plan.max_rows and self.layer_rows_supported(rows)
+
+    def layer_rows_supported(self, rows: int) -> bool:
+        """At TP2 without DP attention, FP4 decode steps from 40 rows are
+        faster on the native layers with the standalone indexer around them."""
+        return not (
+            self._plan.tp == 2
+            and self._plan.dp == 1
+            and rows >= 40
+            and self._standalone_indexer
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -322,12 +337,49 @@ class MonoDraftModel(nn.Module):
             return getattr(self.model, name)
 
 
+def _standalone_indexer(atom_config, dp_ranks: int) -> bool:
+    """Whether the standalone indexer serves this deployment's native layers
+    (``config.indexer_enabled``): its FP4 walk reads the MFMA index layout."""
+    from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
+
+    return indexer_enabled(
+        atom_config.index_cache_dtype == "fp4"
+        and atom_config.index_cache_layout == FP4_MFMA,
+        dp_ranks=dp_ranks if dp_ranks > 1 else 0,
+    )
+
+
+def _index_deployment(model: nn.Module, atom_config, dp_ranks: int):
+    """The standalone indexer's plan (``indexer_plan.key_plan``: rows, ranks,
+    build keys, decided once here) and its workspace, allocated now, before
+    the KV cache is sized; the mono layers' runner shares the workspace."""
+    from atom.models.deepseek_v41.mono.indexer_plan import key_plan
+    from atom.models.deepseek_v41.mono.indexer_workspace import IndexerWorkspace
+
+    plan = key_plan(
+        model, atom_config.max_model_len, atom_config.tensor_parallel_size, dp_ranks
+    )
+    return plan, IndexerWorkspace(model, plan)
+
+
+def _with_indexer(decoder: nn.Module, model: nn.Module, atom_config, index):
+    """``decoder`` with the standalone indexer serving the steps its layers do
+    not (``indexer_dispatch.MonoIndexerModel``), ``index`` its plan and
+    workspace (``_index_deployment``)."""
+    from atom.models.deepseek_v41.mono.indexer_dispatch import MonoIndexerModel
+
+    plan, workspace = index
+    return MonoIndexerModel(decoder, model, atom_config, plan, workspace)
+
+
 def install_mono_decode(
     model: nn.Module, atom_config, drafter, *, metadata_builder
 ) -> nn.Module:
     """``model`` wrapped for mono decode (and ``drafter``'s DSpark draft model
     for its backbone), or ``model`` itself when this deployment is one mono
-    does not serve."""
+    does not serve. Where the standalone indexer serves the deployment
+    (``_standalone_indexer``), it wraps the result for the steps the mono
+    layers do not take."""
     from atom.models.deepseek_v41.mono import gfx1250
 
     if gfx1250.enabled():
@@ -336,6 +388,21 @@ def install_mono_decode(
         )
 
         return install_single_step(model, atom_config, drafter)
+    dp_ranks = dp_attention_ranks(atom_config)
+    standalone = _standalone_indexer(atom_config, dp_ranks)
+    # DP attention widths the layers do not serve (DP4): native layers with a
+    # rank-local (world-1) indexer, no K or TopK exchange across DP caches
+    if (
+        dp_ranks > 1
+        and standalone
+        and hi_gate.mode() != "1"
+        and config_refusal(atom_config) is not None
+        and config_refusal(atom_config, supported_dpa=STANDALONE_DPA) is None
+    ):
+        from atom.models.deepseek_v41.mono.indexer_dispatch import NativeDecodeModel
+
+        index = _index_deployment(model, atom_config, dp_ranks)
+        return _with_indexer(NativeDecodeModel(model), model, atom_config, index)
     why = config_refusal(atom_config)
     if why is not None:
         if hi_gate.mode() == "1":
@@ -344,7 +411,6 @@ def install_mono_decode(
             )
         logger.info("V4.1 mono decode off: %s", why)
         return model
-    dp_ranks = dp_attention_ranks(atom_config)
     draft = None
     if drafter is not None and hasattr(drafter.model, "block_backbone"):
         draft = drafter.model
@@ -389,6 +455,7 @@ def install_mono_decode(
     # (one slot: mono refuses pipeline parallel, whose forward_vars ring would
     # swap them)
     staged = metadata_builder.model_runner.forward_vars
+    index = _index_deployment(model, atom_config, dp_ranks) if standalone else None
     decoder = MonoDecodeModel(
         model,
         drafter,
@@ -396,7 +463,10 @@ def install_mono_decode(
         staged["outputs"],
         (staged["temperatures"].gpu, staged["top_ps"].gpu, staged["input_ids"].gpu),
         derived=derived,
+        index_workspace=None if index is None else index[1],
     )
     if draft is not None:
         draft.context_writer = decoder.write_context
+    if index is not None:
+        return _with_indexer(decoder, model, atom_config, index)
     return decoder

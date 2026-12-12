@@ -43,7 +43,6 @@ from atom.model_ops.peer_embedding import shared_peer_embedding
 from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
 from atom.models.deepseek_v41.mono import build_plan
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.check import (
     check_front,
     check_index_score,
@@ -66,10 +65,6 @@ from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import layer_run as lr
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.dims import Dims, kvrow_bytes
-from atom.models.deepseek_v41.mono.kernels.index_query import (
-    QS_BYTES,
-    QS_M_TILES,
-)
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     EPOCH_AT,
     MOE_TAG0,
@@ -80,6 +75,8 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
 from atom.models.deepseek_v41.mono.step_meta import KMETA, write_step_meta
 from atom.models.deepseek_v41.mono.weight_refresh import draft_of
 from atom.models.deepseek_v41.mono.weights import bind_model, refuse_unsorted_experts
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer.plan import QS_BYTES, QS_M_TILES
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import NUMA_PAGE
 from atom.mono.plan.shard import own_rows
@@ -205,7 +202,7 @@ class V41MonoDecodeRunner:
 
     def __init__(
         self, model, drafter, plan: build_plan.StepPlan, outputs, verify_inputs,
-        draft_context: bool = True, derived=None,
+        draft_context: bool = True, derived=None, *, index_workspace=None,
     ) -> None:  # fmt: skip
         # the deployment's plan (``target_plan``); the forward's output buffer;
         # the step's staged (temperatures, top-p, input ids) the mono LM head
@@ -217,6 +214,9 @@ class V41MonoDecodeRunner:
         self.outputs, self.verify_inputs = outputs, verify_inputs
         self.draft_context = draft_context
         self.derived = derived
+        # the standalone indexer's buffers (``indexer_workspace``), whose
+        # logits this runner's steps use too (None: its own)
+        self.index_workspace = index_workspace
         # a refused bind leaves nothing registered (its EPLB gates')
         with nullcontext() if derived is None else derived.scoped():
             self._bind_agreed(lambda: self._bind(model, drafter))
@@ -554,7 +554,7 @@ class V41MonoDecodeRunner:
 
     def _split_over(self, s: int) -> tuple[int, int]:
         """(ranks, this rank) an s-row step's FULL rows may split over
-        (``index_plan.row_shares``): the TP group, or none where a rank selects
+        (``plan.row_shares``): the TP group, or none where a rank selects
         its own rows (token parallel) or ranks are DP attention's."""
         if self.plan.tok_par(s) or self.dp > 1:
             return 1, 0
@@ -727,15 +727,19 @@ class V41MonoDecodeRunner:
         # and the candidate blocks live in the peer buffer:
         # ``_place_index_outputs``)
         width = self.plan.index_bound_max
-        self.ilog = torch.empty(s, width, device=dev, dtype=f32)
-        self.ibmax = torch.empty(s, ip.blocks(width), device=dev, dtype=f32)
+        if self.index_workspace is not None:
+            # a step is the mono layers' or the native layers': one set
+            self.ilog, self.ibmax = self.index_workspace.logits(s, width)
+        else:
+            self.ilog = torch.empty(s, width, device=dev, dtype=f32)
+            self.ibmax = torch.empty(s, ip.blocks(width), device=dev, dtype=f32)
         self.isel = {
             layer: torch.empty(s, ip.TOPK, device=dev, dtype=torch.int32)
             for layer in self.selecting
         }
         self.no_selection = torch.zeros(s, ip.TOPK, device=dev, dtype=torch.int32)
         # the FP4 score stage's FULL-layer tasks a ratio, then each row's share
-        # (``index_plan.fill_shares``), each step's written by ``write_step_meta``
+        # (``plan.fill_shares``), each step's written by ``write_step_meta``
         self.walk_plans = (
             {
                 ratio: torch.zeros(BLOCKS + s, 4, device=dev, dtype=torch.int32)
@@ -1545,8 +1549,8 @@ class V41MonoDecodeRunner:
 
     def _selection_args(self, spec, attn, cache, step) -> dict:
         """K2a's indexer arguments: a selecting layer's scorer inputs, its bound
-        (the one ``index_plan`` derives every cell from, recorded for the layers
-        that reuse its selection) and outputs; dummies elsewhere."""
+        (the one ``dsa_indexer.plan`` derives every cell from, recorded for the
+        layers that reuse its selection) and outputs; dummies elsewhere."""
         p = torch.Tensor.data_ptr
         dummy = p(self.no_selection)
         args = {
