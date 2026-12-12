@@ -86,6 +86,7 @@ NOT_RUN = (
     "atomrl/**",  # its own package and CI
     ".claude/**",  # agent instructions
     "CLAUDE.md",
+    "REVIEW.md",  # review rules, read by the review-pr skill
     ".github/CODEOWNERS",  # review rules, read from the base branch
     "LICENSE",
     ".readthedocs.yaml",
