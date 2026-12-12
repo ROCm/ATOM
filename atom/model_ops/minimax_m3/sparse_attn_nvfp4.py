@@ -189,17 +189,26 @@ def fused_reduce_split(seqs: int, device) -> tuple[int, int | None, int, int]:
     us a launch, all against an FP32 reference at the MXFP8 output's floor:
     256 sequences 9.2 (P 4 x 4 rows; one CTA a row, 4 wave groups: 11.8), 384:
     14.2 (P 2 x 4 rows; 15.6), 1024: 28.0 (one CTA a row, one wave group; 4
-    groups: 46.5)."""
+    groups: 46.5).
+
+    No cluster is wider than ``ATOM_M3_PA_MAX_CLUSTER`` CTAs (default 8): a
+    cluster dispatches only once all its CTAs fit at once, and while another
+    process's kernels hold CUs (UMBP's host<->HBM gather copies on a D GPU) a
+    16-CTA cluster (4 partitions x 4 rows, 241-256 sequences) waited 0.5-6 ms
+    in about 1% of launches on the ranks under copy traffic, against none of
+    the 8-CTA clusters and 0.01% of the 4-CTA ones on the same ranks (M3.1
+    DEP8 trace, 2026-12-11)."""
     cus = torch.cuda.get_device_properties(device).multi_processor_count
     resident = cus * 15 // 16
-    if seqs * 8 <= cus:
+    max_cluster = envs.ATOM_M3_PA_MAX_CLUSTER
+    if seqs * 8 <= cus and max_cluster >= 8:
         return 8, 8 * seqs, 1, 1
     if seqs * 4 <= cus:
         return 4, 4 * seqs, 2, 1
     if seqs <= resident:
         return 4, 4 * seqs, 1, 1
     if seqs <= 4 * resident:
-        partitions = 4 if seqs <= cus else 2
+        partitions = 4 if seqs <= cus and max_cluster >= 16 else 2
         return partitions, partitions * seqs, 1, 4
     return 1, None, 1, 1
 

@@ -221,3 +221,41 @@ def test_prefill_reuse_impl_options_go_to_the_impl(
         assert nvfp4._prefill_reuse_impl() == expected
     finally:
         nvfp4._prefill_reuse_impl.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "max_cluster, seqs, expected",
+    [
+        # MI455X (256 CUs): a 64-row graph x 4 KV heads, 2 partitions x 4 rows.
+        (8, 256, (2, 512, 1, 4)),
+        (16, 256, (4, 1024, 1, 4)),
+        # Past the CUs both keep 2 x 4; within the resident bound one row a
+        # cluster of 4; few sequences a cluster of 8.
+        (8, 288, (2, 576, 1, 4)),
+        (16, 288, (2, 576, 1, 4)),
+        (8, 192, (4, 768, 1, 1)),
+        (8, 32, (8, 256, 1, 1)),
+    ],
+)
+def test_fused_reduce_split_caps_the_cluster(
+    mods, monkeypatch, max_cluster, seqs, expected
+):
+    """ATOM_M3_PA_MAX_CLUSTER: no cluster wider than its CTAs (default 8)."""
+    nvfp4 = mods.nvfp4
+    props = SimpleNamespace(multi_processor_count=256)
+    monkeypatch.setattr(nvfp4.torch.cuda, "get_device_properties", lambda _d: props)
+    monkeypatch.setattr(nvfp4.envs, "ATOM_M3_PA_MAX_CLUSTER", max_cluster)
+    split = nvfp4.fused_reduce_split(seqs, "cuda:0")
+    assert split == expected
+    partitions, _, _, cluster_rows = split
+    assert partitions * cluster_rows <= max_cluster
+
+
+def test_pa_max_cluster_refuses_other_widths(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.setenv("ATOM_M3_PA_MAX_CLUSTER", "4")
+    with pytest.raises(ValueError, match="8 or 16"):
+        envs._pa_max_cluster()
+    monkeypatch.delenv("ATOM_M3_PA_MAX_CLUSTER")
+    assert envs._pa_max_cluster() == 8

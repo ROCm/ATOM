@@ -158,6 +158,14 @@ def _int_env(name: str, default: int) -> int:
     return default if value is None else value
 
 
+def _pa_max_cluster() -> int:
+    """ATOM_M3_PA_MAX_CLUSTER: 8 (default) or 16, refused otherwise."""
+    value = _int_env("ATOM_M3_PA_MAX_CLUSTER", 8)
+    if value not in (8, 16):
+        raise ValueError(f"ATOM_M3_PA_MAX_CLUSTER must be 8 or 16, got {value}")
+    return value
+
+
 def _pp_layer_partition_mode() -> str:
     """ATOM_PP_LAYER_PARTITION, refused when it names no mode."""
     from atom.models.pp_partition import PARTITION_MODES
@@ -1146,6 +1154,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # row whose wave groups split the pages) instead of the separate PS reduce
     # kernel (`sparse_attn_nvfp4.fused_reduce_split`). Opt-in for A/B.
     "ATOM_M3_PA_FUSED_REDUCE": lambda: _flag_env("ATOM_M3_PA_FUSED_REDUCE"),
+    # With ATOM_M3_PA_FUSED_REDUCE: the widest workgroup cluster (CTAs) the
+    # fused paged decode launches, 8 or 16. 8 (default) runs 241-256 sequences
+    # as 2 partitions x 4 rows instead of 4 x 4: a 16-CTA cluster waits for
+    # CUs that another process's kernels hold (UMBP's gather copies), 0.5-6 ms
+    # in about 1% of launches on a D rank under copy traffic. 16 restores it.
+    "ATOM_M3_PA_MAX_CLUSTER": lambda: _pa_max_cluster(),
     # MiniMax-M3 NVFP4 sparse prefill on gfx1250: aiter's K/V-reuse kernel
     # (`pa_sparse_prefill_nvfp4`: a CTA walks the union of the selected pages of
     # ATOM_M3_SPARSE_PREFILL_REUSE_TQ consecutive tokens) instead of the
