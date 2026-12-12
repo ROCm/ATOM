@@ -327,14 +327,7 @@ class EngineCore:
                     "prefill_token_graphs", wait_out=True
                 ),
             )
-            if (
-                config.parallel_config.data_parallel_size == 1
-                and config.pipeline_parallel_size == 1
-                and (
-                    envs.ATOM_PREFILL_DECODE_INTERVAL > 0
-                    or config.prefill_admit_policy == "adaptive"
-                )
-            ):
+            if self._local_prefill_delayer_wanted(config):
                 self._init_prefill_delayer(config)
 
         self._dynamic_chunking_enabled = config.enable_dynamic_chunking
@@ -364,6 +357,22 @@ class EngineCore:
         self._send_ready_signal()
         logger.info(f"{self.label}: EngineCore fully initialized and ready")
 
+    @staticmethod
+    def _local_prefill_delayer_wanted(config: Config) -> bool:
+        """Whether a single scheduler (DP=1, PP=1) opts into the local delayer:
+        a rule that holds prefill back is set. A nonzero (even invalid,
+        negative) MIN_NEW_TOKENS reaches the delayer, which rejects it as on
+        DP>1."""
+        return (
+            config.parallel_config.data_parallel_size == 1
+            and config.pipeline_parallel_size == 1
+            and (
+                envs.ATOM_PREFILL_DECODE_INTERVAL > 0
+                or envs.ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS != 0
+                or config.prefill_admit_policy == "adaptive"
+            )
+        )
+
     def _init_prefill_delayer(self, config: Config, cpu_group=None):
         if (
             not envs.ATOM_ENABLE_PREFILL_DELAYER
@@ -390,6 +399,7 @@ class EngineCore:
                 exchange_prefill_costs=self.scheduler.cost_balance,
                 cost_gate=envs.ATOM_PREFILL_DELAYER_COST_GATE,
                 admit_policy=config.prefill_admit_policy,
+                min_new_tokens=envs.ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS,
             )
         )
 

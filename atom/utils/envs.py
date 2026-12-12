@@ -1572,6 +1572,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DELAYER_TARGET_FILL": lambda: float(
         os.getenv("ATOM_PREFILL_DELAYER_TARGET_FILL", "0.9")
     ),
+    # Absolute goal: while decode runs, hold prefill until pending new tokens
+    # reach this count, capped at one step's prefill budget (prefill_delayer.py
+    # "Minimum new tokens"). Replaces TARGET_FILL and, while anything is
+    # counted, the stall release; the must-fire bounds (no decode, KV,
+    # MAX_QUEUE_MS, TTFT_MAX_TICKS) still apply. A positive value also enables
+    # local coalescing on TP without PP. 0 (default) = off.
+    "ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS": lambda: int(
+        os.getenv("ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS", "0")
+    ),
     # TTFT bound: max consecutive scheduler ticks a held prefill waits before
     # force-release (deterministic across ranks; replaces the old wall-clock +
     # pass-count pair).
@@ -1624,8 +1633,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
-    # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
-    # adaptive admit policy (off by default, "1" enables): while admission's
+    # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL,
+    # a positive ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS or the adaptive admit policy (off by default, "1" enables): while admission's
     # own probe on every DP rank counts a fresh request into a free seq slot and
     # fills target_fill of a prefill chunk (or the batch budget cannot take the
     # next request), prefill is released at once, ahead of the interval and the

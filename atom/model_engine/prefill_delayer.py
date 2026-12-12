@@ -23,7 +23,8 @@ TP workers, so there is no cross-rank phase to align. Only the batching value
 remains (fill / stall / ttft / kv bounds decide FIRE/HOLD from this rank's own
 counts); the ``n_prefillable < dp_size`` alignment gate is vacuous.
 EngineCore opts TP/DCP into this mode when DP=1, PP=1, the master switch is
-on, and ``ATOM_PREFILL_DECODE_INTERVAL > 0``. During local decode protection,
+on, and ``ATOM_PREFILL_DECODE_INTERVAL > 0`` or
+``ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS > 0``. During local decode protection,
 ``protects_decode`` lets the scheduler skip the prefillable probe and queue-age
 scans (an active initial ramp still probes its own fill).
 The interval precedes all coalescing bounds, including ``max_queue_ms``; those
@@ -106,15 +107,40 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
       HOLD
   # -- goal: fire once the aggregate fills a worthwhile forward --
   G_prefill_budget = sum(prefill budgets on prefillable ranks)
+  if min_new_tokens > 0:   # absolute threshold replaces the fill fraction
+      if G_pending >= min(min_new_tokens, G_prefill_budget): FIRE
+      if stall >= stall_ticks and G_pending == 0: FIRE  # probe counts nothing
+      HOLD                   # otherwise no stall release below it
   fill = G_pending / G_prefill_budget if G_prefill_budget > 0 else 1.0
   if fill >= target_fill:                         FIRE
   if stall >= stall_ticks:                        FIRE
   HOLD
 
+Minimum new tokens
+------------------
+With ``min_new_tokens`` (``ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS``) the goal is an
+absolute count: while decode runs, prefill is held until the group's pending
+new tokens reach ``min_new_tokens``, capped at what one step can admit. On a
+local delayer the count is admission's probe (after prefix-cache hits); on
+DP>1 it is the waiting prompts' upper bound, as for ``target_fill``. It does
+not depend on the step's budget, so a prefill cap that shrinks the budget does
+not shrink the threshold. A rank whose probe stops because the budget cannot
+take its next request, or whose counted requests fill every free seq slot,
+counts as full: its step cannot grow. The stall release
+does not apply below the threshold unless nothing is counted (pending 0, e.g.
+slots reserved for remote-KV loads): under a closed loop few requests arrive,
+and the stall release would interrupt decode for each small arrival. On DP>1
+the same holds for the alignment gate's stall and cost exits. The
+must-fire bounds still apply (no decode, KV, ``MAX_QUEUE_MS``,
+``TTFT_MAX_TICKS``, the partial bound). It arms the initial ramp like a decode
+interval. Ignored by the adaptive admit policy. Releases count as
+``fire_min_tokens``.
+
 Initial ramp
 ------------
 With ``prefill_ramp`` (``ATOM_PREFILL_INITIAL_RAMP``) and a positive decode
-interval or the adaptive policy, the only rules that hold prefill back, the ramp
+interval, a positive ``min_new_tokens`` or the adaptive policy, the only rules
+that hold prefill back, the ramp
 starts armed and fires on every decision while every rank reports
 a full chunk and KV is below the high watermark: the same as a decode interval
 of 0 (and no adaptive wait) until the seq slots or the KV fill. A full chunk
@@ -149,6 +175,7 @@ DP-state barrier drives shutdown.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import time
@@ -527,6 +554,7 @@ class PrefillDelayer:
         "_stat_fire_cost",
         "_stat_fire_fill",
         "_stat_fire_kv",
+        "_stat_fire_min_tokens",
         "_stat_fire_nodecode",
         "_stat_fire_partial",
         "_stat_fire_queue_ms",
@@ -542,6 +570,7 @@ class PrefillDelayer:
         "dp_size",
         "kv_high_watermark",
         "max_queue_ms",
+        "min_new_tokens",
         "partial_max_ticks",
         "prefill_decode_interval",
         "prefill_ramp",
@@ -570,6 +599,7 @@ class PrefillDelayer:
         cost_gate: bool = False,
         clock=time.perf_counter,
         admit_policy: str = "interval",
+        min_new_tokens: int = 0,
     ):
         if dp_size > 1 and cpu_group is None:
             raise ValueError("Cross-DP prefill coalescing requires a CPU group")
@@ -620,6 +650,18 @@ class PrefillDelayer:
         if admit_policy not in PREFILL_ADMIT_POLICIES:
             raise ValueError(f"unknown admit_policy={admit_policy!r}")
         self.admit_policy = admit_policy
+        if min_new_tokens < 0:
+            raise ValueError(
+                f"min_new_tokens must be non-negative; got {min_new_tokens}"
+            )
+        if admit_policy == "adaptive" and min_new_tokens:
+            logger.info(
+                "prefill_admit_policy=adaptive: ignoring "
+                f"min_new_tokens={min_new_tokens}"
+            )
+            min_new_tokens = 0
+        # Absolute coalescing goal in new tokens; 0 keeps the target_fill goal.
+        self.min_new_tokens = min_new_tokens
         if admit_policy == "adaptive" and prefill_decode_interval:
             logger.info(
                 "prefill_admit_policy=adaptive: ignoring "
@@ -631,9 +673,12 @@ class PrefillDelayer:
         # request into a free seq slot and fills target_fill of a prefill chunk
         # (or the batch budget cannot take the next request; partials alone never
         # count), release at once ahead of the decode interval and adaptive rule.
-        # Only those two ever hold prefill back, so only they arm it.
+        # Only these (and MIN_NEW_TOKENS) ever hold prefill back, so only they
+        # arm it.
         self.prefill_ramp = bool(prefill_ramp) and (
-            prefill_decode_interval > 0 or admit_policy == "adaptive"
+            prefill_decode_interval > 0
+            or min_new_tokens > 0
+            or admit_policy == "adaptive"
         )
 
         # `_FIXED_SLOTS`-slot SUM-reduce buffer (gloo-safe). Encoding:
@@ -756,6 +801,7 @@ class PrefillDelayer:
         # target and the coalescer is mostly giving up rather than batching.
         self._stat_fire_cost = 0
         self._stat_fire_fill = 0
+        self._stat_fire_min_tokens = 0
         self._stat_fire_backlog = 0
         self._stat_fire_stall = 0
         self._stat_fire_ttft = 0
@@ -782,6 +828,7 @@ class PrefillDelayer:
             f"token_usage_low_watermark={token_usage_low_watermark} "
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
+            f"min_new_tokens={self.min_new_tokens} "
             f"cost_gate={self._cost_gate} "
             f"admit_policy={admit_policy!r}"
         )
@@ -836,6 +883,21 @@ class PrefillDelayer:
         return found.fresh > 0 and (
             found.budget_stopped or found.tokens >= self.target_fill * prefill_budget
         )
+
+    def _below_min_new_tokens(self, g_pending: int, budget: int) -> bool:
+        """MIN_NEW_TOKENS holds: some pending is counted, but less than the
+        threshold (capped at what one step can admit)."""
+        return bool(self.min_new_tokens) and 0 < g_pending < min(
+            self.min_new_tokens, budget
+        )
+
+    @staticmethod
+    def _step_cannot_grow(found: PrefillProbe, free_slots: int) -> bool:
+        """MIN_NEW_TOKENS: the probe counted work but no more can join this
+        step: the budget cannot take the next request, or the counted fresh
+        requests took every free seq slot. Nothing counted (e.g. an atomic
+        head larger than the budget) is left to the stall release."""
+        return found.tokens > 0 and (found.budget_stopped or found.fresh >= free_slots)
 
     def protects_decode(self, running_decode_batch: int) -> bool:
         """Whether the local decision can skip the prefillable probe during
@@ -939,6 +1001,9 @@ class PrefillDelayer:
                 floor when decode pages fit, or zero under page pressure.
                 Required even when this rank has no prefillable work.
         """
+        if probe is not None:
+            # MIN_NEW_TOKENS and the ramp may both read it this tick: probe once
+            probe = functools.cache(probe)
         if (
             self.prefill_ramp
             and self.ramp_active
@@ -973,6 +1038,25 @@ class PrefillDelayer:
             and oldest_waiting_age_ms >= self.max_queue_ms
         )
 
+        if (
+            self.min_new_tokens
+            and prefillable
+            # a local delayer with no decode fires anyway; on DP>1 a peer's
+            # decode can still hold this rank (as in `_ramp_full_chunk`)
+            and not (self.is_local and not running_decode_batch)
+            and probe is not None
+            # no probe while the decode interval holds anyway
+            and self._decode_interval_remaining == 0
+            and not (
+                self._prefill_only_since_last_decision
+                and self.prefill_decode_interval > 0
+            )
+            and pending_tokens < min(self.min_new_tokens, prefill_budget)
+            and self._step_cannot_grow(probe(), free_slots)
+        ):
+            # This rank's step is as full as it gets, so it counts toward the
+            # threshold as full.
+            pending_tokens = prefill_budget
         self._reduce_np[0] = 1 if prefillable else 0
         # A blocked rank counts toward alignment but can admit none of its
         # pending tokens, so they must not fill the forward.
@@ -1213,10 +1297,18 @@ class PrefillDelayer:
         # idle rank does once released.
         if n_prefillable + n_blocked < self.dp_size:
             if n_unreachable > 0:
-                if stalled:
+                # MIN_NEW_TOKENS also holds these exits below its threshold
+                # while anything is counted; the must-fire bounds above still
+                # release.
+                below = self._below_min_new_tokens(g_pending, g_prefill_budget)
+                if stalled and not below:
                     return self._fire("stall", g_pending)
-                if self._cost_gate and self._alignment_wait_paid(
-                    _Gate(*reduced[self._gate_at :]), g_running_dec
+                if (
+                    self._cost_gate
+                    and self._alignment_wait_paid(
+                        _Gate(*reduced[self._gate_at :]), g_running_dec
+                    )
+                    and not below
                 ):
                     return self._fire("cost", g_pending)
             return self._hold(g_pending)
@@ -1226,6 +1318,15 @@ class PrefillDelayer:
         # under mixed batching a rank holds decode rows back, and pending past
         # its prefill budget is work it cannot take in one step anyway.
         budget = g_prefill_budget
+        if self.min_new_tokens:
+            # Absolute goal, capped at what one step can admit (pending is
+            # capped there). No stall release below it unless nothing is
+            # counted: see "Minimum new tokens".
+            if g_pending >= min(self.min_new_tokens, budget):
+                return self._fire("min_tokens", g_pending)
+            if stalled and g_pending == 0:
+                return self._fire("stall", g_pending)
+            return self._hold(g_pending)
         fill = g_pending / budget if budget > 0 else 1.0
         if fill >= self.target_fill:
             return self._fire("fill", g_pending)
@@ -1308,7 +1409,7 @@ class PrefillDelayer:
             self._decode_tick_us = _ema(self._decode_tick_us, step_s * 1e6)
 
     def _fire(self, reason: str, g_pending: int) -> bool:
-        # reason ∈ {fill, stall, cost, ttft, kv, partial, nodecode, queue_ms,
+        # reason ∈ {fill, min_tokens, stall, cost, ttft, kv, partial, nodecode, queue_ms,
         # adaptive, backlog, ramp};
         # each maps to a dedicated _stat_fire_<reason> slot so the log shows
         # what released.
@@ -1524,6 +1625,7 @@ class PrefillDelayer:
             return
         total = (
             self._stat_fire_fill
+            + self._stat_fire_min_tokens
             + self._stat_fire_stall
             + self._stat_fire_cost
             + self._stat_fire_ttft
@@ -1543,6 +1645,7 @@ class PrefillDelayer:
             logger.info(
                 f"[PrefillDelayer stats] total={total} "
                 f"fire_fill={self._stat_fire_fill} "
+                f"fire_min_tokens={self._stat_fire_min_tokens} "
                 f"fire_stall={self._stat_fire_stall} "
                 f"fire_cost={self._stat_fire_cost} "
                 f"fire_ttft={self._stat_fire_ttft} "
