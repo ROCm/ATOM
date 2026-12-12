@@ -95,7 +95,8 @@ and the gate takes no card without it.
 `gate <work>` takes every seat under WORK/seats (union wipes them), reads every file it
 decides from once, in one invocation, and decides from those bytes; any error ends in
 not_run. A finding is posted on a majority of the seats SURVIVED, at the severity
-those SURVIVED votes give (severity_of: their median, always decided); killed on a
+those SURVIVED votes give (severity_of: their median, an even split the finder's own
+way, always decided); killed on a
 majority KILLED; otherwise undecided, and the gate stops (NO MAJORITY: seat another
 reader) -- the vote alone ever waits for a reader. A finding a majority
 of its SURVIVED votes marks `duplicate_of` another folds into it only when that one is
@@ -1984,8 +1985,8 @@ def row_keys_unread(row, finding):
     removes is read by nothing), and a SURVIVED row on an open finding of the last
     round its `sev`, `sev_why` and `duplicate_of` (its severity is the one it was
     carried with, and it folds only under a finding of this round that supersedes it,
-    fold_hosts). A `sev_why` is
-    read beside a raise alone. A key nothing reads is refused, never
+    fold_hosts). A `sev_why` is read beside a raise alone, and a raise is read with
+    its `sev_why` alone. A key nothing reads is refused, never
     dropped unseen; a null is no key, here as everywhere a row is read."""
     if row["vote"] == "KILLED":
         # A finding whose defect does not hold is off the card: which of its parts is
@@ -2002,6 +2003,8 @@ def row_keys_unread(row, finding):
         raised = sev in RANK and RANK.index(sev) > RANK.index(finding["sev"])
         if row.get("sev_why") is not None and not raised:
             return "sev_why is read beside a sev above the finding's own alone"
+        if raised and row.get("sev_why") is None:
+            return "a sev above the finding's own needs its sev_why"
         return ""
     held = [k for k in extra if row.get(k) is not None]
     return f"{held[0]} on {what} is read by nothing" if held else ""
@@ -2009,19 +2012,13 @@ def row_keys_unread(row, finding):
 
 def severity_of(finding, alive):
     """The severity the SURVIVED votes give (a vote without one keeps the finder's),
-    their median on RANK, the lower middle one where they are even: decided by those who
-    keep the finding -- a seat that killed it gives none -- and always decided, so a
-    severity never waits for another reader. A vote raising it over the finder's counts
-    only with its reason (`sev_why`): a severity no one argued up stays where it was
-    found."""
-
-    def given(b):
-        sev = b.get("sev") or finding["sev"]
-        raised = RANK.index(sev) > RANK.index(finding["sev"])
-        return finding["sev"] if raised and not b.get("sev_why") else sev
-
-    ranked = sorted(map(given, alive), key=RANK.index)
-    return ranked[(len(ranked) - 1) // 2]
+    their median on RANK: decided by those who keep the finding -- a seat that killed
+    it gives none -- and always decided, so a severity never waits for another reader.
+    Where they are even, the finder's own held within the two middle ones: a severity
+    moves only where more than half of those keeping it move it."""
+    ranked = sorted(RANK.index(b.get("sev") or finding["sev"]) for b in alive)
+    lo, hi = ranked[(len(ranked) - 1) // 2], ranked[len(ranked) // 2]
+    return RANK[min(max(RANK.index(finding["sev"]), lo), hi)]
 
 
 def wrong_counts(cast):

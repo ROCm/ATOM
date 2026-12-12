@@ -672,7 +672,8 @@ trees, shared by every seat, so no reader writes into them; nothing of yours); s
 readers at once, each given only `prompts/refuter.md` as `render.sh refuter "$WORK"
 reader-<k>` renders it, the reader named by its seat. Each writes `ballot.jsonl` in its
 seat, one `{"id", "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it
-ranks the severity otherwise (`"sev_why"` with it, to rank it higher), `"duplicate_of":
+ranks the severity otherwise (`"sev_why"` with it, to rank it higher: a raise without
+one is refused), `"duplicate_of":
 "<id>"` when the finding repeats another one (never itself, nor one the same ballot
 votes KILLED: one defect holds or it does not) or an open finding in
 `prior.jsonl`, and `"wrong": ["place"|"problem"|"action", ...]` when the defect holds
@@ -700,7 +701,8 @@ that stops short of a finding, or that keeps a finding as the duplicate of one i
 kills, stops the gate (BALLOT NOT TAKEN, naming each): run that
 reader again, never a card from the seats that remain. A majority of the seats decides
 each finding: posted, or killed. Its severity is the median of those the seats keeping
-it give (`_panel.severity_of`: the lower middle one of an even count), always decided.
+it give (`_panel.severity_of`; an even split goes the finder's own way, so a severity
+moves only where more than half of them move it), always decided.
 The finding it folds into a majority of the seats that kept it decides (a seat that
 killed it says nothing of it): a fold is a decision too, so short of such a majority
 marking it a duplicate, a finding is posted as its own, never folded on one reader's

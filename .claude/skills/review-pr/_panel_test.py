@@ -2215,20 +2215,17 @@ def test_a_vote_without_a_severity_keeps_the_finders(work):
         {
             "v1": [("r1.1.1", "SURVIVED")],
             "v2": [("r1.1.1", "SURVIVED")],
-            "v3": [("r1.1.1", "SURVIVED", {"sev": "red"})],
+            "v3": [("r1.1.1", "SURVIVED", {"sev": "red", "sev_why": "a crash"})],
         },
     )
     assert [f["sev"] for f in verdict(work)["findings"]] == ["warn"]
 
 
-@pytest.mark.parametrize(
-    "why, sev", [(None, "warn"), ("an int32 product at 16M", "red")]
-)
-def test_a_reader_raises_a_severity_only_with_its_reason(work, why, sev):
-    """A vote above the finder's severity counts only with `sev_why`: a severity no one
-    argued up stays where it was found."""
+def test_two_readers_of_three_raise_a_severity_with_their_reason(work):
+    """Two of the three keeping a warn raise it, each with `sev_why`: it is posted red
+    (a raise without one is no vote: test_a_raise_without_its_reason_is_no_vote)."""
     union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
-    up = {"sev": "red", **({"sev_why": why} if why else {})}
+    up = {"sev": "red", "sev_why": "an int32 product at 16M"}
     three(
         work,
         {
@@ -2237,7 +2234,7 @@ def test_a_reader_raises_a_severity_only_with_its_reason(work, why, sev):
             "v3": [("r1.1.1", "SURVIVED")],
         },
     )
-    assert [f["sev"] for f in verdict(work)["findings"]] == [sev]
+    assert [f["sev"] for f in verdict(work)["findings"]] == ["red"]
 
 
 def test_one_reader_is_said_on_the_panel_line(work):
@@ -2303,44 +2300,54 @@ def test_a_rule_filed_under_a_posted_finding_adds_no_line(work):
     assert "Filed under" not in card(work)
 
 
-def test_a_severity_is_the_median_of_those_who_keep_the_finding(work):
-    """A seat that killed a finding gives it no severity: of the two keeping it, warn
-    and nit, the lower middle one is posted -- a split severity never waits for another
-    reader -- and a third keeping it at warn moves the median to warn."""
-    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
-    seat(work, "v1", [("r1.1.1", "SURVIVED")])
-    seat(work, "v2", [("r1.1.1", "SURVIVED", {"sev": "nit"})])
-    seat(work, "v3", [("r1.1.1", "KILLED")])
-    assert gate(work) == 0
-    assert [f["sev"] for f in verdict(work)["findings"]] == ["nit"]
-    seat(work, "v4", [("r1.1.1", "SURVIVED")])
-    assert gate(work) == 0
-    assert [f["sev"] for f in verdict(work)["findings"]] == ["warn"]
-
-
 @pytest.mark.parametrize(
-    "given, argued, posted",
+    "own, given, posted",
     [
-        (("pre-existing", None, None), False, "warn"),
-        (("pre-existing", "nit", None), False, "nit"),
-        (("red", "red", None), False, "warn"),
-        (("red", "red", None), True, "red"),
+        # One of two keeping a red lowers it: an even split, the finder's way.
+        ("red", ("pre-existing", None), "red"),
+        ("red", ("nit", None), "red"),
+        # Both lower it: it moves, to the higher of the two.
+        ("red", ("pre-existing", "nit"), "nit"),
+        # One raises, one lowers: the finder's own, between them.
+        ("warn", ("red", "nit"), "warn"),
+        # A third keeping it decides the split: two of three move it.
+        ("red", ("pre-existing", None, "nit"), "nit"),
+        ("red", ("pre-existing", None, None), "red"),
+        ("warn", ("red", "red", None), "red"),
+        # One reader alone keeping it is the whole of those keeping it.
+        ("red", ("nit",), "nit"),
     ],
 )
-def test_a_raise_counts_toward_the_median_only_with_its_reason(
-    work, given, argued, posted
+def test_a_severity_moves_only_where_more_than_half_its_keepers_move_it(
+    work, own, given, posted
 ):
-    """Three keep a warn: a raise without `sev_why` counts as the finder's warn, so two
-    unargued reds leave it warn and two argued ones make it red; lowering needs no
-    reason."""
-    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
+    """The severity posted is the median of those keeping the finding (a seat that
+    killed it gives none), an even split the finder's own way: no one reader of two
+    lowers a red to pre-existing and the card to LGTM, and no split waits for another
+    reader."""
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, own, "K3")])])
     for n, sev in enumerate(given):
         row = {"sev": sev} if sev else {}
-        if argued and sev == "red":
+        if sev and RANK_OF[sev] > RANK_OF[own]:
             row["sev_why"] = "a crash on every run"
         seat(work, f"v{n + 1}", [("r1.1.1", "SURVIVED", row)])
+    if len(given) > 1:
+        # Still a majority keeping it: the seat that killed it gives no severity.
+        seat(work, "x", [("r1.1.1", "KILLED")])
     assert gate(work) == 0
     assert [f["sev"] for f in verdict(work)["findings"]] == [posted]
+
+
+RANK_OF = {s: n for n, s in enumerate(_panel.RANK)}
+
+
+def test_a_raise_without_its_reason_is_no_vote(work, capsys):
+    """A sev above the finding's own goes with its `sev_why`: a raise without one is
+    refused at the ballot, never counted as the finder's unseen."""
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
+    seat(work, "v1", [("r1.1.1", "SURVIVED", {"sev": "red"})])
+    out = ballot_not_taken(work, capsys)
+    assert "v1:1: a sev above the finding's own needs its sev_why" in out
 
 
 def test_duplicates_fold_by_the_verifiers_marks_not_by_text(work):

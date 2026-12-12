@@ -67,8 +67,9 @@ words, and names the open ones it closes. If it is true but its
 severity is wrong by SKILL.md's "Severity is REVIEW.md's scale" -- its one rule, which
 you apply as the finder did, read whole there, never from a summary -- add `"sev"` with
 the one you would
-give; the median of the severities the readers keeping it give is the one posted, the
-lower middle one of an even count (on a
+give; the median of the severities the readers keeping it give is the one posted, an
+even split the finder's own way: a severity moves only where more than half of them
+move it (on a
 finding you vote KILLED, give no `sev`, `sev_why`, `duplicate_of` or `wrong`: nothing
 reads them, and check-ballot refuses them; nor `sev`, `sev_why` or `duplicate_of` on an
 open finding of the last round, which keeps the severity it was carried with (or the
@@ -78,7 +79,8 @@ finding's own). Give `sev` only where you
 rank a finding otherwise than its own; a duplicate's group is posted at the highest
 severity among its kept rows, so rank each row for itself. A finding whose `basis` is
 `inferred` is a nit at most: check-ballot refuses `red` or `warn` on it. A `sev` above the finding's own
-counts only with `"sev_why"`, one line naming what makes it worse than its finder said. The findings come from
+goes with `"sev_why"`, one line naming what makes it worse than its finder said:
+check-ballot refuses one without it. The findings come from
 several finders and may say the same thing twice: when one is the same defect as another
 in `union.jsonl`, or as an open finding in `prior.jsonl`, add `"duplicate_of": "<that
 id>"`: a survivor that restates an open finding the readers keep keeps it open, and is not
