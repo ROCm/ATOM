@@ -854,6 +854,27 @@ mod e_engine_dispatch {
         }
     }
 
+    #[test]
+    fn plan_loads_charge_decode_the_planned_prompt_tokens() {
+        let (prefill, decode) = (
+            mock_http_only_worker("http://p:8000"),
+            mock_http_only_worker("http://d:8000"),
+        );
+        let plan = PlacementPlan::Pair {
+            prefill: prefill.clone(),
+            decode: decode.clone(),
+            prefill_policy: "rr",
+            decode_policy: "least_load",
+            prefill_tokens: 0,
+            decode_tokens: Some(7),
+        };
+        let charged = |w: &Arc<dyn crate::core::Worker>| (w.load(), w.decode_kv_tokens());
+        let loads = PlanLoads::reserve(&plan, None);
+        assert_eq!((charged(&prefill), charged(&decode)), ((1, 0), (1, 7)));
+        drop(loads);
+        assert_eq!((charged(&prefill), charged(&decode)), ((0, 0), (0, 0)));
+    }
+
     #[tokio::test]
     async fn test_dispatch_pair_connection_acquire_failure_returns_typed_error() {
         let e = GrpcEngine::new();
@@ -863,6 +884,7 @@ mod e_engine_dispatch {
             prefill_policy: "rr",
             decode_policy: "rr",
             prefill_tokens: 0,
+            decode_tokens: None,
         };
         match Dispatcher::dispatch(
             &e,
@@ -917,6 +939,7 @@ mod e_engine_dispatch {
             prefill_policy: "rr",
             decode_policy: "rr",
             prefill_tokens: 0,
+            decode_tokens: None,
         };
         let _s = mock
             .dispatch(

@@ -266,6 +266,7 @@ pub mod names {
     pub const WORKER_CONNECTIONS_ACTIVE: &str = "mesh_worker_connections_active";
     pub const WORKER_REQUESTS_ACTIVE: &str = "mesh_worker_requests_active";
     pub const WORKER_PREFILL_TOKENS: &str = "mesh_worker_prefill_tokens";
+    pub const WORKER_DECODE_KV_TOKENS: &str = "mesh_worker_decode_kv_tokens";
     pub const WORKER_HEALTH: &str = "mesh_worker_health";
     pub const WORKER_HEALTH_CHECKS_TOTAL: &str = "mesh_worker_health_checks_total";
     pub const WORKER_SELECTION_TOTAL: &str = "mesh_worker_selection_total";
@@ -443,6 +444,12 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::WORKER_PREFILL_TOKENS,
         kind: MetricKind::Gauge,
         help: "Tokens charged to a worker (url@rank) whose prefill has not finished: the policy's uncached estimate when it gives one (agentic), else the whole prompt; only HTTP P/D prefills and streaming HTTP requests with counted or estimated tokens are charged",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::WORKER_DECODE_KV_TOKENS,
+        kind: MetricKind::Gauge,
+        help: "Prompt tokens charged to a decode worker (url@rank) from placement until its decode response finishes, whatever the decode policy; only requests the router tokenized are charged: gRPC PD tokenizes every request, HTTP PD only when the prefill or decode policy uses tokens (so it stays 0 there under round_robin on both pools)",
         status: MetricStatus::Active,
     },
     MetricSpec {

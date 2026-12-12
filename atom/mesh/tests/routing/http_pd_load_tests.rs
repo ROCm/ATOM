@@ -221,6 +221,7 @@ fn dispatch_with_policy(
                     prefill_policy: "round_robin",
                     decode_policy: "round_robin",
                     prefill_tokens: 7,
+                    decode_tokens: None,
                 },
                 headers.as_ref(),
             )
@@ -463,6 +464,7 @@ async fn pd_router_new_wires_each_vllm_kv_connector() {
                     prefill_policy: "random",
                     decode_policy: "random",
                     prefill_tokens: 0,
+                    decode_tokens: None,
                 },
                 None,
             )
@@ -562,6 +564,7 @@ fn dispatch_moriio_mode(
                 prefill_policy: "random",
                 decode_policy: "random",
                 prefill_tokens: 0,
+                decode_tokens: None,
             },
             None,
         )
@@ -720,6 +723,7 @@ async fn moriio_deployment_errors_are_5xx_and_request_errors_are_400() {
                 prefill_policy: "random",
                 decode_policy: "random",
                 prefill_tokens: 0,
+                decode_tokens: None,
             },
             None,
         )
@@ -1377,6 +1381,7 @@ async fn dispatch_hooks_wait_until_the_new_decode_receives_a_request() {
             prefill_policy: "round_robin",
             decode_policy: "dp_sticky",
             prefill_tokens: 0,
+            decode_tokens: None,
         },
         Some(&headers),
     );
@@ -2321,6 +2326,7 @@ async fn dispatch_dp_sticky_vllm(
                 decode: decode.clone(),
                 prefill_policy: "dp_sticky",
                 decode_policy: "round_robin",
+                decode_tokens: None,
                 prefill_tokens: decision.prefill_tokens.unwrap_or(0),
             },
             Some(&headers),
