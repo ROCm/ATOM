@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from atom.config import Config, spec_uses_block_drafter
+from atom.config import Config, spec_uses_block_drafter, spec_uses_dflash
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
@@ -1137,6 +1137,7 @@ class Scheduler:
         self.draft_lookahead = draft_kv_lookahead(
             self.mtp_k,
             block_drafter=is_block_drafter,
+            block_starts_at_bonus=spec_uses_dflash(spec_config),
         )
         self.block_manager.draft_lookahead = self.draft_lookahead
         self.is_deferred_out = defers_output(config)

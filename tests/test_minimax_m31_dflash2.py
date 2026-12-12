@@ -355,6 +355,44 @@ def test_lossless_gate_accepts_generic_minimax_profile_capability(monkeypatch):
     assert state.binding.candidate_ids.shape == (2, 7, 32)
 
 
+def test_lossless_gate_accepts_selector_submodule(monkeypatch):
+    with atom_under_stubs() as load:
+        lossless = load("atom.spec_decode.dflash2_lossless")
+
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    monkeypatch.delenv("ATOM_ENABLE_RELAXED_MTP", raising=False)
+    monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
+    monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: 1)
+
+    class Selector(torch.nn.Module):
+        top_k = 32
+
+    class ModuleDFlash(torch.nn.Module):
+        supports_dflash2_lossless = True
+
+        def __init__(self):
+            super().__init__()
+            self.candidate_selector = Selector()
+
+        def bind_dflash2_sampling(self, binding):
+            self.binding = binding
+
+    proposer = SimpleNamespace(
+        model=ModuleDFlash(),
+        draft_tokens_per_seq=7,
+        mtp_k=7,
+        config=SimpleNamespace(
+            max_num_seqs=2,
+            pipeline_parallel_size=1,
+            enable_mixed_prefill_decode=False,
+        ),
+        speculative_config=SimpleNamespace(synthetic_acceptance_rates=None),
+        device=torch.device("cpu"),
+        metadata_buffers={},
+    )
+    assert isinstance(lossless.DFlash2Lossless.arm(proposer), lossless.DFlash2Lossless)
+
+
 @pytest.mark.parametrize(
     ("target_dtype", "draft_dtype", "torch_dtype"),
     [

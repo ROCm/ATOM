@@ -165,7 +165,10 @@ _RECENT_INDEX_CHANGES = 8192
 
 
 def draft_kv_lookahead(
-    num_speculative_tokens: int, *, block_drafter: bool = False
+    num_speculative_tokens: int,
+    *,
+    block_drafter: bool = False,
+    block_starts_at_bonus: bool = False,
 ) -> int:
     """KV positions past `len(seq)` that one forward's draft round writes.
 
@@ -182,7 +185,8 @@ def draft_kv_lookahead(
     `T = k` positions `anchor + 1 .. anchor + k` after the last verified token
     (`DSparkProposer._build_paged_block_metadata`). The anchor is at most
     `C - 1`, so it writes through `C + k - 1` and needs `k` positions past
-    `len(seq)` -- one more than the serial count.
+    `len(seq)` -- one more than the serial count. A block that starts at the
+    bonus token (DFlash2) writes `anchor + 1 .. anchor + 1 + k`, so `k + 1`.
 
     A position past the row's allocated blocks resolves to physical block 0
     through the zeroed block-table tail. PAGE-capable pools keep that block
@@ -191,7 +195,9 @@ def draft_kv_lookahead(
     have allocated blocks even when a padding block is reserved.
     """
     k = max(0, int(num_speculative_tokens or 0))
-    return k if block_drafter else max(0, k - 1)
+    if not block_drafter:
+        return max(0, k - 1)
+    return k + 1 if block_starts_at_bonus and k else k
 
 
 # Blocks `_hit_walk` hashes per round past the cached prompt chain, doubling

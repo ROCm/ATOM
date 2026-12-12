@@ -38,7 +38,7 @@ _FILTER_LAST_BINS = 1 << _FILTER_LAST_BITS
 _FILTER_FLOOR_PROGRAMS = 1024
 # Programs a filter pass splits each row's vocab across, and the vocab tile
 # the filter kernels walk in.
-_FILTER_SPLIT = 8
+_FILTER_SPLIT = 32
 _FILTER_BLOCK_V = 4096
 # A top-k of at most this many with no top-p is counted, not descended
 # (`_counted_row`, `sampling_filter_count`).

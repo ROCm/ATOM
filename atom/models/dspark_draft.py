@@ -643,6 +643,12 @@ class DSparkDraftModel(nn.Module):
         """Query/KV rows each request submits for ``num_draft`` outputs."""
         return num_draft
 
+    #: Whether the block's first query row is the bonus token, one position
+    #: past the staged anchor (the last verified token), rather than ending
+    #: its query rows at ``anchor + num_draft``. Such a block also writes the
+    #: KV of every query row: no row's position is owned by the context yet.
+    block_starts_at_bonus: ClassVar[bool] = False
+
     @property
     def first_attention_layer_num(self) -> int:
         """``kv_cache_data`` key of this draft's first attention layer.

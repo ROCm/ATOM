@@ -37,6 +37,7 @@ from atom.config import (
     spec_uses_block_drafter,
     spec_uses_dflash,
 )
+from atom.distributed.dcp_utils import dcp_is_enabled
 from atom.distributed.group_agreement import agree_kv_budget, group_agree, group_min
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -4342,10 +4343,15 @@ class ModelRunner:
                 ratio=ratio,
             )
             # PCP ranks decode redundantly but not bit-identically, so their
-            # accept counts can differ: take rank 0's spec status. Ids are
+            # accept counts can differ: take rank 0's spec status. DCP ranks'
+            # differ too (on ~1% of Kimi DFlash2 steps), and a rank whose
+            # context then disagrees deadlocks the Mono DSA indexer. Ids are
             # synced below, outside this branch.
-            if get_pcp_world_size() > 1 and hasattr(self, "drafter"):
-                spec_status = get_pcp_group().broadcast(spec_status, src=0)
+            if hasattr(self, "drafter"):
+                if get_pcp_world_size() > 1:
+                    spec_status = get_pcp_group().broadcast(spec_status, src=0)
+                if dcp_is_enabled():
+                    spec_status = get_tp_group().broadcast(spec_status, src=0)
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
             # Only a mixed step's verdict needs re-expressing in token rows; a
             # pure step keeps postprocess free of the mixed path entirely.

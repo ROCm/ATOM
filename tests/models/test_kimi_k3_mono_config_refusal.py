@@ -279,6 +279,20 @@ def test_both_k3_drafts_are_served(servable, arch):
     assert config_refusal(atom_config) is None
 
 
+@pytest.mark.parametrize(
+    ("method", "refusal"),
+    [("dspark", None), ("dflash", None), ("mtp", "not DSpark/DFlash2")],
+)
+def test_dspark_and_dflash2_drafters_are_served(servable, method, refusal):
+    # DFlash2 verifies the same uniform k + 1 rows a request as DSpark, and
+    # its Kimi taps go through the runner's `_write_aux` like DSpark's
+    atom_config = _atom_config()
+    atom_config.speculative_config = SimpleNamespace(
+        method=method, num_speculative_tokens=7
+    )
+    assert config_refusal(atom_config) == refusal
+
+
 def test_installer_keeps_a_model_without_a_layer_stack_on_native(monkeypatch, caplog):
     import logging
     import sys

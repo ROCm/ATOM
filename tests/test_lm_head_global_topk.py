@@ -25,6 +25,9 @@ def _stable_topk_select(
     assert tie == "low"
     assert sorted is True
     assert return_value is True
+    # As aiter: k > 1 is served on float32 only, and rows must be dense.
+    assert values.dtype == torch.float32 or k == 1
+    assert values.stride(-1) == 1
     order = torch.argsort(values, dim=-1, descending=True, stable=True)[..., :k]
     selected = torch.gather(values, -1, order)
     indices = order.to(torch.int32)
@@ -217,3 +220,54 @@ def test_global_topk_tp1_replays_in_stable_graph_storage():
     assert ids.data_ptr() == id_ptr
     assert values.data_ptr() == value_ptr
     assert not torch.equal(ids, first)
+
+
+@pytest.mark.parametrize("world", [1, 2, 4])
+@pytest.mark.parametrize("top_k", [16, 32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_gpu_vocab_topk_orders_by_logit_then_lowest_global_id(
+    monkeypatch, world, top_k, dtype
+):
+    """The GPU path (`vocab_topk`): the stable sort's ids and logits exactly,
+    padding never selected, ties across ranks and -0.0 / 0.0 to the lowest
+    global id, payload the (logit, id bits) pairs."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs gfx950 GPU")
+    embed_head = gpu_stack_import("atom.model_ops.embed_head")
+    vocab_topk = gpu_stack_import("atom.model_ops.vocab_topk")
+    torch.manual_seed(world * top_k)
+    rows, width = 5, 2500
+    true_vocab = world * width - 3
+    full = torch.randn(rows, world * width, device="cuda").mul(4)
+    for rank in range(world):
+        full[:, rank * width + 4 : rank * width + 12] = 30
+    full[:, true_vocab:] = 1e4
+    full[1] = 7
+    full[2] = -0.0
+    full[2, ::7] = 0.0
+    full = full.to(dtype)
+    shards = [
+        full[:, rank * width : (rank + 1) * width].contiguous() for rank in range(world)
+    ]
+    pairs = [
+        vocab_topk.local_topk(shard, top_k, rank * width, true_vocab, True)
+        for rank, shard in enumerate(shards)
+    ]
+
+    class Group:
+        def all_gather(self, packed, *, dim, use_custom):
+            assert dim == 0 and packed.shape == (rows, top_k, 2)
+            assert packed.dtype == torch.float32
+            return torch.cat(pairs, dim=0)
+
+    monkeypatch.setattr(embed_head, "get_tp_group", lambda: Group())
+    reference = full[:, :true_vocab].float()
+    order = torch.argsort(reference, dim=-1, descending=True, stable=True)[:, :top_k]
+    for rank, shard in enumerate(shards):
+        head = _head(
+            embed_head, shard, rank=rank, world=world, true_vocab=true_vocab, group=None
+        )
+        ids, values = head.global_topk_candidates(torch.empty(rows, 1), top_k)
+        assert ids.dtype == torch.long and values.dtype == torch.float32
+        assert torch.equal(ids, order)
+        assert torch.equal(values, torch.gather(reference, -1, order))

@@ -143,6 +143,15 @@ def test_a_block_drafter_reaches_one_position_further(k):
     assert draft_kv_lookahead(k, block_drafter=True) == draft_kv_lookahead(k) + 1
 
 
+@pytest.mark.parametrize("k", [1, 4, 7])
+def test_a_bonus_started_block_reaches_one_position_further_still(k):
+    """DFlash2's block is `[bonus, masks]` at `anchor + 1 .. anchor + 1 + k`."""
+    assert draft_kv_lookahead(k, block_drafter=True, block_starts_at_bonus=True) == (
+        k + 1
+    )
+    assert draft_kv_lookahead(0, block_drafter=True, block_starts_at_bonus=True) == 0
+
+
 # ── The real scheduler path ─────────────────────────────────────────────────
 
 PATTERNS = {

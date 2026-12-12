@@ -13,6 +13,13 @@ from dataclasses import dataclass
 import torch
 
 DRAFT_ARCHITECTURE = "DFlash2DraftModel"
+MLA_GEOMETRY_FIELDS = (
+    "q_lora_rank",
+    "kv_lora_rank",
+    "qk_nope_head_dim",
+    "qk_rope_head_dim",
+    "v_head_dim",
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +54,15 @@ class DFlash2Profile:
     validated_tensor_parallel_sizes: tuple[int, ...] = ()
     allow_expert_parallel: bool = True
     allow_decode_context_parallel: bool = True
+    # (q_lora_rank, kv_lora_rank, qk_nope_head_dim, qk_rope_head_dim,
+    # v_head_dim) of an MLA draft, whose config then declares one KV head of
+    # the cached latent width (`_normalize_dflash2_config`); None for GQA.
+    mla_geometry: tuple[int, int, int, int, int] | None = None
+    # A row of the block sees only the rows before it, not the whole block.
+    causal_block: bool = False
+    # The widest block the checkpoint is published to serve; 0 is its
+    # configured `block_size`.
+    max_block_size: int = 0
     constraints: tuple[str, ...] = (
         "text_only",
         "pipeline_parallel_size=1",
@@ -149,6 +165,8 @@ DFLASH2_PROFILES = (
         profile_id="glm53_flash",
         target_identities=(
             ("Glm5NextForConditionalGeneration", "glm5_next", "glm5_next_text"),
+            # Native ATOM serves the text sub-config (`_MULTIMODAL_MODEL_TYPES`).
+            ("Glm5NextForConditionalGeneration", "glm5_next_text", "glm5_next_text"),
         ),
         draft_model_type="qwen3",
         hidden_size=4096,
@@ -196,6 +214,41 @@ DFLASH2_PROFILES = (
         validated_tensor_parallel_sizes=(4,),
         allow_expert_parallel=False,
         allow_decode_context_parallel=False,
+    ),
+    DFlash2Profile(
+        profile_id="kimi_k31_pro",
+        target_identities=(
+            ("KimiK31ForConditionalGeneration", "kimi_k31", "kimi_linear"),
+            # As ATOM normalizes the K3.1 checkpoint (`_normalize_kimi_config`).
+            ("KimiK3ForConditionalGeneration", "kimi_linear", "kimi_linear"),
+            ("KimiLinearForCausalLM", "kimi_linear", "kimi_linear"),
+        ),
+        draft_model_type="qwen3",
+        hidden_size=7168,
+        vocab_size=163840,
+        num_target_layers=93,
+        num_hidden_layers=5,
+        num_attention_heads=96,
+        num_key_value_heads=1,
+        head_dim=576,
+        intermediate_size=14336,
+        sliding_window=1024,
+        max_position_embeddings=1048576,
+        rope_theta=50000,
+        attention_bias=False,
+        rms_norm_eps=1e-5,
+        hidden_act="silu",
+        target_layer_ids=(7, 23, 51, 67, 83, 91),
+        mask_token_id=163824,
+        selector_top_k=32,
+        block_size=5,
+        tap_adapter_id="kimi_k31_attn_res",
+        validated_tensor_parallel_sizes=(8,),
+        allow_expert_parallel=False,
+        mla_geometry=(1536, 512, 128, 64, 128),
+        causal_block=True,
+        # The model card serves the same weights at 8 tokens.
+        max_block_size=8,
     ),
 )
 
@@ -277,6 +330,10 @@ def _observed_geometry(draft_config, target_config) -> dict[str, object]:
         if isinstance(rope, dict)
         else getattr(rope, "rope_theta", None)
     )
+    mla = getattr(draft_config, "dflash2_mla", None)
+    mla_geometry = (
+        None if mla is None else tuple(int(mla[field]) for field in MLA_GEOMETRY_FIELDS)
+    )
     return {
         "draft model_type": draft_model_type,
         "hidden_size": int(getattr(draft_config, "hidden_size", -1)),
@@ -312,6 +369,7 @@ def _observed_geometry(draft_config, target_config) -> dict[str, object]:
         "target_layer_ids": tuple(
             int(value) for value in values.get("target_layer_ids", ())
         ),
+        "mla geometry": mla_geometry,
     }
 
 
@@ -343,6 +401,7 @@ def _profile_expected(profile: DFlash2Profile) -> dict[str, object]:
         "selector_top_k": profile.selector_top_k,
         "mask_token_id": profile.mask_token_id,
         "target_layer_ids": profile.target_layer_ids,
+        "mla geometry": profile.mla_geometry,
     }
 
 
@@ -406,6 +465,10 @@ def resolve_dflash2_profile(draft_config, target_config) -> DFlash2Profile:
     )
 
 
+def dflash2_max_proposals(profile: DFlash2Profile) -> int:
+    return (profile.max_block_size or profile.block_size) - 1
+
+
 def validate_dflash2_admission(
     draft_config,
     target_config,
@@ -427,10 +490,11 @@ def validate_dflash2_admission(
     profile = resolve_dflash2_profile(draft_config, target_config)
     block_size = profile.block_size
     proposal_count = int(num_speculative_tokens)
-    if not 1 <= proposal_count < block_size:
+    if not 1 <= proposal_count <= dflash2_max_proposals(profile):
         raise ValueError(
-            "num_speculative_tokens must be between 1 and checkpoint "
-            f"block_size - 1 ({block_size - 1}), got {proposal_count}"
+            "num_speculative_tokens must be between 1 and "
+            f"{dflash2_max_proposals(profile)} for profile "
+            f"{profile.profile_id!r}, got {proposal_count}"
         )
     layer_ids = profile.target_layer_ids
     if any(a >= b for a, b in itertools.pairwise(layer_ids)):

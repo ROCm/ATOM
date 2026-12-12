@@ -362,15 +362,21 @@ def test_production_proposer_publishes_dflash_query_rows_separately(
         max_seqlen_k=10 + num_draft,
     )
 
-    expected_positions = anchors[:, None] + torch.arange(query_rows)
+    # [bonus, masks] from the bonus position, one past the anchor, with every
+    # row's KV written and the whole block inside the context.
+    expected_positions = anchors[:, None] + 1 + torch.arange(query_rows)
     assert metadata.cu_seqlens_q.tolist() == [0, query_rows, 2 * query_rows]
     assert metadata.max_seqlen_q == query_rows
-    assert metadata.context_lens.tolist() == (anchors + query_rows).tolist()
-    assert (metadata.context_lens - metadata.max_seqlen_q).tolist() == anchors.tolist()
-    expected_proposals = expected_positions[:, 1:]
-    torch.testing.assert_close(prepared["positions"], expected_proposals)
-    expected_pages = torch.gather(tables.gpu[:2], 1, expected_proposals // 4)
-    expected_slots = expected_pages * 4 + expected_proposals % 4
+    assert metadata.context_lens.tolist() == (anchors + 1 + query_rows).tolist()
+    assert (metadata.context_lens - metadata.max_seqlen_q).tolist() == (
+        anchors + 1
+    ).tolist()
+    torch.testing.assert_close(
+        proposer._blk_positions[:2], expected_positions, check_dtype=False
+    )
+    torch.testing.assert_close(prepared["positions"], expected_positions)
+    expected_pages = torch.gather(tables.gpu[:2], 1, expected_positions // 4)
+    expected_slots = expected_pages * 4 + expected_positions % 4
     torch.testing.assert_close(prepared["slots"], expected_slots)
 
     proposer._block_backbone(
@@ -932,7 +938,7 @@ def test_context_projection_is_fc_then_norm_and_fans_out_to_all_layers():
     assert [write[0] for write in writes] == list(range(5))
 
 
-def test_attention_writes_only_proposals_from_the_current_query_block(monkeypatch):
+def test_attention_writes_every_row_of_the_current_query_block(monkeypatch):
     mod = _dflash2()
     import aiter
 
@@ -957,13 +963,69 @@ def test_attention_writes_only_proposals_from_the_current_query_block(monkeypatc
     )
     k = torch.arange(32, dtype=torch.float32).view(16, 2)
     v = k + 100
-    slots = torch.arange(14)
+    slots = torch.arange(16)
     attention._write_kv(k, v, slots)
 
-    expected_rows = torch.tensor([*range(1, 8), *range(9, 16)], dtype=torch.long)
-    torch.testing.assert_close(captured["k"].flatten(1), k[expected_rows])
-    torch.testing.assert_close(captured["v"].flatten(1), v[expected_rows])
+    torch.testing.assert_close(captured["k"].flatten(1), k)
+    torch.testing.assert_close(captured["v"].flatten(1), v)
     torch.testing.assert_close(captured["slots"], slots)
+
+    with pytest.raises(ValueError, match="16 rows for 14 slots"):
+        attention._write_kv(k, v, torch.arange(14))
+
+
+def test_context_kv_plan_needs_caches_at_one_stride_and_follows_the_binding():
+    mod = _dflash2()
+    q_size, kv_size, hidden, layers = 6, 4, 3, 5
+
+    def attention(i, k_cache, v_cache, scale):
+        qkv_weight = torch.full((q_size + 2 * kv_size, hidden), float(i))
+        k_norm_weight = torch.full((2,), float(i))
+        return types.SimpleNamespace(
+            context_kv_weight=lambda: qkv_weight[q_size:],
+            context_norm_weight=lambda: k_norm_weight,
+            kv=types.SimpleNamespace(
+                k_cache=k_cache,
+                v_cache=v_cache,
+                k_scale=scale,
+                v_scale=scale,
+                bound=k_cache.numel() > 0,
+            ),
+        )
+
+    def model(attns):
+        m = mod.Qwen38DFlash2.__new__(mod.Qwen38DFlash2)
+        nn.Module.__init__(m)
+        m.layers = [types.SimpleNamespace(self_attn=a) for a in attns]
+        return m
+
+    scale = torch.ones(1)
+    pool = torch.zeros(layers, 2, 4, 2, 1, 2)
+    m = model([attention(i, pool[i, 0], pool[i, 1], scale) for i in range(layers)])
+    weight, k_weight, stride = m._context_kv_plan()
+    assert stride == pool.stride(0)
+    assert weight.shape == (layers * 2 * kv_size, hidden)
+    assert weight[:: 2 * kv_size, 0].tolist() == list(range(layers))
+    assert k_weight[:, 0].tolist() == list(range(layers))
+    assert m._context_kv_plan()[0] is weight
+
+    rebound = torch.zeros_like(pool)
+    for i, layer in enumerate(m.layers):
+        layer.self_attn.kv.k_cache = rebound[i, 0]
+        layer.self_attn.kv.v_cache = rebound[i, 1]
+    assert m._context_kv_plan()[0] is not weight
+
+    apart = [torch.zeros(4, 2, 1, 2) for _ in range(2 * layers)]
+    m = model(
+        [attention(i, apart[2 * i], apart[2 * i + 1], scale) for i in range(layers)]
+    )
+    assert m._context_kv_plan() is None
+    scales = [torch.ones(1) for _ in range(layers)]
+    m = model([attention(i, pool[i, 0], pool[i, 1], scales[i]) for i in range(layers)])
+    assert m._context_kv_plan() is None
+    empty = torch.tensor([])
+    m = model([attention(i, empty, empty, None) for i in range(layers)])
+    assert m._context_kv_plan() is None
 
 
 def test_validated_architecture_fields_drive_layer_parameter_construction(monkeypatch):
@@ -1048,7 +1110,7 @@ def test_gpu_block_write_preserves_context_anchor_and_matches_reference(num_draf
     torch.manual_seed(41 + num_draft)
     device = "cuda"
     query_rows, context_start = num_draft + 1, 2
-    seq_len, entry_tokens, head_dim = context_start + query_rows, 4, 16
+    seq_len, entry_tokens, head_dim = context_start + 1 + query_rows, 4, 16
     num_entries = (seq_len + entry_tokens - 1) // entry_tokens
     k_cache = torch.randn(
         num_entries, entry_tokens, 1, head_dim, device=device, dtype=torch.bfloat16
@@ -1058,7 +1120,7 @@ def test_gpu_block_write_preserves_context_anchor_and_matches_reference(num_draf
     anchor_v = v_cache[0, context_start].clone()
     block_k = torch.randn(query_rows, head_dim, device=device, dtype=torch.bfloat16)
     block_v = torch.randn_like(block_k)
-    proposal_positions = torch.arange(
+    block_positions = torch.arange(
         context_start + 1, seq_len, device=device, dtype=torch.int64
     )
 
@@ -1073,14 +1135,14 @@ def test_gpu_block_write_preserves_context_anchor_and_matches_reference(num_draf
         k_scale=torch.ones(1, device=device),
         v_scale=torch.ones(1, device=device),
     )
-    attention._write_kv(block_k, block_v, proposal_positions)
+    attention._write_kv(block_k, block_v, block_positions)
 
     assert torch.equal(k_cache[0, context_start], anchor_k)
     assert torch.equal(v_cache[0, context_start], anchor_v)
     flat_k = k_cache.flatten(0, 1)
     flat_v = v_cache.flatten(0, 1)
-    torch.testing.assert_close(flat_k[proposal_positions, 0], block_k[1:])
-    torch.testing.assert_close(flat_v[proposal_positions, 0], block_v[1:])
+    torch.testing.assert_close(flat_k[block_positions, 0], block_k)
+    torch.testing.assert_close(flat_v[block_positions, 0], block_v)
 
     query = torch.randn(query_rows, 2, head_dim, device=device, dtype=torch.bfloat16)
     actual = mod.dflash2_paged_block_attention(
@@ -1153,13 +1215,11 @@ def test_draft_kv_pool_geometry_and_allocation_masking():
 
 def test_rope_bound_is_validated_and_runtime_positions_are_not_clamped(monkeypatch):
     mod = _dflash2()
-    mod.validate_dflash2_rope_bound(max_model_len=25, proposal_count=7, rope_rows=32)
+    mod.validate_dflash2_rope_bound(max_model_len=24, block_rows=8, rope_rows=32)
     with pytest.raises(
-        ValueError, match=r"max_model_len 26 \+ 7 proposals.*RoPE cache.*32"
+        ValueError, match=r"max_model_len 25 \+ a 8-row block.*RoPE cache.*32"
     ):
-        mod.validate_dflash2_rope_bound(
-            max_model_len=26, proposal_count=7, rope_rows=32
-        )
+        mod.validate_dflash2_rope_bound(max_model_len=25, block_rows=8, rope_rows=32)
 
     seen = {}
 
@@ -1641,6 +1701,116 @@ def test_gpu_selector_draws_from_shared_philox_exponential_race():
     )
 
 
+def _per_step_sample_and_publish(mod, binding, candidate_ids, edge_scores):
+    """The per-step torch walk the fused GPU kernel replaces, on the GPU."""
+    batch, length, top_k = candidate_ids.shape
+    rows = torch.arange(batch, device=candidate_ids.device)
+    previous = torch.zeros(batch, dtype=torch.long, device=candidate_ids.device)
+    token_ids = torch.empty(batch, length, dtype=torch.int32, device="cuda")
+    slots = torch.empty(batch, length, dtype=torch.int32, device="cuda")
+    edge_logits = torch.empty(batch, length, top_k, device="cuda")
+    probabilities = torch.empty(batch, length, top_k, device="cuda")
+    ids, probs, meta = (t.clone() for t in binding.q_store)
+    sampled = binding.q_row_base[:batch] >= 0
+    for step in range(length):
+        logits = edge_scores[rows, step, previous].float()
+        edge_logits[:, step] = logits
+        probabilities[:, step] = torch.softmax(
+            logits / binding.temperatures[:batch, None], dim=-1
+        )
+        chosen = torch.empty(batch, dtype=torch.int32, device="cuda")
+        mod._dflash2_philox_select(
+            probabilities[:, step],
+            candidate_ids[:, step],
+            binding.seeds[:batch],
+            binding.positions[:batch, step],
+            chosen,
+        )
+        chosen = torch.where(sampled, chosen.long(), logits.argmax(dim=-1))
+        slots[:, step] = chosen.to(torch.int32)
+        token_ids[:, step] = candidate_ids[rows, step, chosen].to(torch.int32)
+        previous = chosen
+        sorted_ids, order = torch.sort(candidate_ids[:, step], dim=-1)
+        sorted_probs = torch.gather(probabilities[:, step], -1, order)
+        emitted = token_ids[:, step, None].to(sorted_ids.dtype)
+        sorted_slot = (sorted_ids == emitted).to(torch.int32).argmax(dim=-1)
+        sink = binding.q_sink_base + rows * length + step
+        q_rows = torch.where(sampled, binding.q_row_base[:batch] + step, sink).long()
+        ids[q_rows] = sorted_ids.to(torch.int32)
+        probs[q_rows] = sorted_probs
+        meta[q_rows, 0] = torch.where(sampled, top_k, 0).to(torch.int32)
+        meta[q_rows, 1] = sorted_slot.to(torch.int32)
+    return token_ids, slots, edge_logits, probabilities, (ids, probs, meta)
+
+
+@pytest.mark.parametrize("batch,top_k", [(1, 32), (5, 16), (64, 32)])
+def test_gpu_fused_path_matches_per_step_walk(batch, top_k):
+    if not torch.cuda.is_available():
+        pytest.skip("needs gfx950 GPU")
+    mod = _selector()
+    from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+
+    length = 7
+    binding = mod.DFlash2SamplingBinding.allocate(
+        batch=batch + 3, length=length, top_k=top_k, device="cuda"
+    )
+    store = SparseQStore.allocate((2 * (batch + 3) + batch + 3) * length, top_k, "cuda")
+    store.ids.fill_(-7)
+    store.probs.fill_(-7.0)
+    store.meta.fill_(-7)
+    q_row_base = torch.full((batch + 3,), -1, dtype=torch.int32, device="cuda")
+    generator = torch.Generator(device="cuda").manual_seed(batch * 131 + top_k)
+    live = torch.randperm(2 * batch, generator=generator, device="cuda")[:batch]
+    q_row_base[:batch] = (live * length).to(torch.int32)
+    q_row_base[1:batch:3] = -1
+    binding.bind_sparse_q(store, q_row_base)
+    binding.temperatures.copy_(
+        torch.rand(batch + 3, generator=generator, device="cuda") * 1.5 + 0.2
+    )
+    binding.seeds.copy_(
+        torch.randint(0, 1 << 40, (batch + 3,), generator=generator, device="cuda")
+    )
+    binding.positions.copy_(
+        torch.arange(length, device="cuda").expand(batch + 3, -1)
+        + torch.randint(0, 9000, (batch + 3, 1), generator=generator, device="cuda")
+    )
+    vocab = 200_000
+    candidate_ids = torch.stack(
+        [
+            torch.randperm(vocab, generator=generator, device="cuda")[: length * top_k]
+            for _ in range(batch)
+        ]
+    ).view(batch, length, top_k)
+    edges = (
+        torch.randn(batch, length, top_k, top_k, generator=generator, device="cuda")
+        * 3.0
+    )
+    expected = _per_step_sample_and_publish(mod, binding, candidate_ids, edges)
+
+    path = binding.sample_and_publish(candidate_ids, edges)
+    torch.cuda.synchronize()
+    token_ids, slots, edge_logits, probabilities, (ids, probs, meta) = expected
+    assert torch.equal(path.candidate_slots, slots)
+    assert torch.equal(path.token_ids, token_ids)
+    assert torch.equal(binding.candidate_ids[:batch], candidate_ids)
+    assert torch.equal(binding.edge_logits[:batch], edge_logits)
+    torch.testing.assert_close(
+        binding.probabilities[:batch], probabilities, rtol=2e-6, atol=1e-7
+    )
+    assert torch.equal(store.ids, ids)
+    assert torch.equal(store.meta, meta)
+    torch.testing.assert_close(store.probs, probs, rtol=2e-6, atol=1e-7)
+
+    greedy = mod.select_candidate_path(candidate_ids, edges, greedy=True)
+    previous = torch.zeros(batch, dtype=torch.long, device="cuda")
+    rows = torch.arange(batch, device="cuda")
+    for step in range(length):
+        chosen = edges[rows, step, previous].argmax(dim=-1)
+        assert torch.equal(greedy.candidate_slots[:, step], chosen)
+        assert torch.equal(greedy.token_ids[:, step], candidate_ids[rows, step, chosen])
+        previous = chosen
+
+
 def test_gpu_dflash2_ratio_matches_dense_sequential_reference_for_mixed_rows():
     if not torch.cuda.is_available():
         pytest.skip("needs gfx950 GPU")
@@ -1665,6 +1835,8 @@ def test_gpu_dflash2_ratio_matches_dense_sequential_reference_for_mixed_rows():
         )
     )
     store = SparseQStore.allocate((2 * batch - 1) * length, vocab, "cuda")
+    # The reference densifies every store row; rows nothing publishes must hold n = 0.
+    store.meta.zero_()
     binding.bind_sparse_q(store, q_row_base)
     temperatures = torch.linspace(0.35, 1.8, batch, device="cuda")
     temperatures[0] = SAMPLER_EPS
