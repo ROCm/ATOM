@@ -142,11 +142,11 @@ def test_tp_close_skips_both_collective_closes_after_a_timeout(mega, failed):
 def test_mega_step_by_tbo_and_knob(sp, load, in_tbo, monkeypatch, value, tbo):
     in_tbo(active=tbo)
     envs = load("atom.utils.envs")
-    monkeypatch.setenv("ATOM_M3_SP_MEGA_MOE_TBO", value)
-    assert envs.ATOM_M3_SP_MEGA_MOE_TBO == value
+    monkeypatch.setenv("ATOM_SP_MEGA_MOE_TBO", value)
+    assert envs.ATOM_SP_MEGA_MOE_TBO == value
     assert sp._mega_step(NS(mega=None)) is False
     if value == "bogus" and tbo:
-        with pytest.raises(ValueError, match="ATOM_M3_SP_MEGA_MOE_TBO"):
+        with pytest.raises(ValueError, match="ATOM_SP_MEGA_MOE_TBO"):
             sp._mega_step(NS(mega=object()))
         return
     assert sp._mega_step(NS(mega=object())) is (not tbo or value == "exclusive")

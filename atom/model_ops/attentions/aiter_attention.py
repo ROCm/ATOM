@@ -964,8 +964,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
                 index_scorer=self._index_scorers.get(""),
-                # a warmup's attention is skipped: nothing would consume the codes
-                qkv_chain=not skip_update,
+                attention_skipped=skip_update,
             )
         # Same short-circuit as the metadata launch above. A dummy step would
         # refresh the live work_info from synthetic lengths, but every real

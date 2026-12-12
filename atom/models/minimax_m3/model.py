@@ -3,6 +3,7 @@
 
 """Inference-only MiniMax-M3 model support for ATOM."""
 
+import functools
 import itertools
 import logging
 from typing import ClassVar
@@ -23,10 +24,6 @@ from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.indexer_cp import indexer_cp_enabled
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
-from atom.model_ops.attention_mha import (
-    MiniMaxM3DenseAttentionImpl,
-    SparseMHAPagedAttentionImpl,
-)
 from atom.model_ops.base_attention import (
     Attention,
     _flydsl_arch_supported,
@@ -37,7 +34,6 @@ from atom.model_ops.fused_moe.sp_mega_moe import tp_mega_moe_selected
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
     fused_allreduce_gemma_rms_norm,
-    fused_allreduce_gemma_rms_norm_mxfp8_served,
     fused_allreduce_gemma_rms_norm_mxfp8_supported,
     fused_allreduce_gemma_rms_norm_quant,
 )
@@ -50,6 +46,10 @@ from atom.model_ops.linear import (
     mxfp4_k_pad_align,
 )
 from atom.model_ops.minimax_m3 import tp1_prefill
+from atom.model_ops.minimax_m3.attention_impl import (
+    MiniMaxM3DenseAttentionImpl,
+    SparseMHAPagedAttentionImpl,
+)
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
     QkvChainCodes,
@@ -230,18 +230,17 @@ def _tp_group_any(flag: bool) -> bool:
     return bool(group_max(int(flag), get_tp_group().cpu_group))
 
 
+@functools.cache
 def _mega_moe_tp():
-    """aiter's `MegaMoeTP` where it has the small-M entries that serve the
-    decode-size steps (`MiniMaxM3MoE.tp_small_rows`); None on an aiter
-    without them, where every step stays on the MegaMoE kernel. The check is
-    `atom.config._aiter_has_tp_small_moe`, which also keys the compile cache."""
-    from atom.config import _aiter_has_tp_small_moe
-
-    if not _aiter_has_tp_small_moe():
+    """aiter's `MegaMoeTP` where it has the decode-size chain's entries
+    (`small_weights`, `small_ok`, `forward_small`: a TP-partial output); None
+    on an aiter without them: every step on the MegaMoE kernel."""
+    try:
+        from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
+    except ImportError:
         return None
-    from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
-
-    return MegaMoeTP
+    entries = ("small_weights", "small_ok", "forward_small")
+    return MegaMoeTP if all(hasattr(MegaMoeTP, n) for n in entries) else None
 
 
 def _rope_theta(config: PretrainedConfig) -> float:
@@ -561,13 +560,12 @@ class MiniMaxM3MoE(nn.Module):
 
     def _tp_small_weights(self, gate_up, down) -> dict[str, torch.Tensor] | None:
         """`MegaMoeTP.small_weights` of this block: what its decode-size chain
-        keeps of the shared expert and the router. None: switched off, an
-        unpaired block, or an aiter / GPU without the chain."""
+        keeps of the shared expert and the router. None: an unpaired block,
+        or an aiter / GPU without the chain."""
         bias = getattr(self, "e_score_correction_bias", None)
         aiter = _mega_moe_tp()
         if (
-            not envs.ATOM_M3_TP_SMALL_MOE
-            or bias is None
+            bias is None
             or aiter is None
             or self.tp_small_layers is None
             # (an overridden clamp, top-k or expert count: only the MegaMoE
@@ -625,8 +623,9 @@ class MiniMaxM3MoE(nn.Module):
         return _mega_moe_tp().small_ok(rows) and not ubatching.tbo_active()
 
     def _tp_small_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """The block's TP-partial output of a decode-size step. A graph
-        bucket's pad rows are masked inside the launches (``num_valid_rows``)."""
+        """The block's TP-partial output of a step `tp_small_rows` takes
+        (`MegaMoeTP.forward_small`). A graph bucket's pad rows are masked
+        inside the launches (``num_valid_rows``)."""
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
         experts = self.experts
@@ -651,11 +650,14 @@ class MiniMaxM3MoE(nn.Module):
         # construction: an online quant recipe (ptpc FP8) can turn the next
         # layer's input norm into the quantizing one, which reads this block's
         # output as all-reduced.)
-        paired = envs.ATOM_M3_TP_SMALL_MOE and self.tp_small_layers is not None
+        paired = self.tp_small_layers is not None
         nxt = self.tp_small_layers[1] if paired else None
         why = None
+        aiter = _mega_moe_tp()
         if not paired:
-            why = "switched off"
+            why = None  # (nothing to drop: every step on MegaMoE)
+        elif aiter is None:  # weights restored from a cache, an older aiter
+            why = "aiter without the decode-size chain"
         elif self.tp_small is None:
             why = "no chain weights on this rank"
         elif nxt is not None and not _tp_small_norm_ok(nxt):
@@ -677,8 +679,14 @@ class MiniMaxM3MoE(nn.Module):
         # One verdict for the TP group (every rank of a paired block asks, in
         # the same order): a rank that dropped the chain alone would enter the
         # MegaMoE collective while its peers run the chain and the next norm's
-        # all-reduce.
-        if paired and _tp_group_any(why is not None) and why is None:
+        # all-reduce. Without the aiter entries no rank asks: every rank of a
+        # job has the same aiter, so all drop the chain alike.
+        if (
+            paired
+            and aiter is not None
+            and _tp_group_any(why is not None)
+            and why is None
+        ):
             why = "another TP rank does not serve them"
         if why is not None and self.tp_small is not None:
             for name in self.tp_small:
@@ -1336,9 +1344,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if _enable_tbo():
             return False, False
         return (
-            # gfx950 TP4's pull AR serves the QKV fold only (the one measured)
-            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj)
-            or fused_allreduce_gemma_rms_norm_mxfp8_served(self.self_attn.qkv_proj),
+            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj),
             not self.is_moe_layer
             and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj),
         )
@@ -1569,8 +1575,6 @@ class MiniMaxM3Model(nn.Module):
             block = layer.block_sparse_moe if layer.is_moe_layer else None
             if block is None or not block.tp_mega:
                 continue
-            if not envs.ATOM_M3_TP_SMALL_MOE or _mega_moe_tp() is None:
-                return  # (nothing changes: no pair, every step on MegaMoE)
             if nxt is None:
                 block.tp_small_layers = (layer, None, self.norm)
                 self.norm_tp_small_block = (block,)

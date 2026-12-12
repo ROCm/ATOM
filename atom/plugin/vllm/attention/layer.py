@@ -28,10 +28,10 @@ def _minimax_m3_attention_cls_for_vllm(atom_config, kwargs):
         return None
     impl_cls = kwargs.get("impl_cls")
     if impl_cls is not None:
-        from atom.model_ops.attention_mha import (
+        from atom.model_ops.minimax_m3.attention_impl import (
             MiniMaxM3DenseAttentionImpl,
         )
-        from atom.model_ops.attention_mha import (
+        from atom.model_ops.minimax_m3.attention_impl import (
             SparseMHAPagedAttentionImpl as AtomSparseMHAPagedAttentionImpl,
         )
 
