@@ -101,9 +101,10 @@ be read, is no ballot at all, and the gate takes no card without it.
 decides from once, in one invocation, and decides from those bytes; any error ends in
 not_run. A finding is posted on a majority of the seats SURVIVED, at the severity a
 majority of those SURVIVED votes gave (kept_quorum); killed on a majority KILLED;
-otherwise -- the vote, or its severity among those keeping it, short of a majority, or
-a part of its account (WRONG) exactly half of those keeping it mark wrong --
-undecided, and the gate stops (NO MAJORITY: seat another reader). A finding a majority
+otherwise -- the vote, or its severity among those keeping it, short of a majority --
+undecided, and the gate stops (NO MAJORITY: seat another reader). A part of its
+account any of those keeping it marks wrong is shown under it with how many of them
+do (wrong_counts): a count, so a split there stops nothing. A finding a majority
 of its SURVIVED votes marks `duplicate_of` another folds into it only when that one is
 posted; the group takes the highest of its survivors' severities. An
 open finding
@@ -112,8 +113,8 @@ the severity it was carried with; closed on a majority KILLED, the card naming i
 short of a majority, undecided, as a new one. No reader's words are on the card (a
 vote's `why` is its record in the seat's ballot.jsonl): one seat's words are no
 panel's; a part of a kept finding's account a majority of its SURVIVED votes marks
-`wrong` is named under it in the panel's own (WRONG, marked_wrong) and carried with
-it, for the next panel to judge again; a restatement in its group the panel marks
+`wrong` is the panel's mark (marked_wrong), carried with it for the next panel to
+judge again; a restatement in its group the panel marks
 wrong in no part, of the same basis or verified over its inferred, is shown in its
 place (fold_hosts). A new finding that would be posted but restates one still open
 is a repeat: that one is carried, not posted again, at the highest of its own
@@ -174,10 +175,10 @@ MAX_FIELD = 2000
 MAX_FILE = 4 << 20
 VOTES = ("SURVIVED", "KILLED")
 # What a reader keeping a finding may mark wrong in its account (a ballot's `wrong`),
-# and the panel's own words on the card where a majority of its keepers do: the defect
-# holds, a detail of what the finding says of it does not. The mark is this panel's:
-# it is carried for the next readers to judge again, never kept unless they mark it
-# (decide). A finding so marked hosts its group only where no finding in it of its
+# and the panel's own words on the card where any of its keepers do, with how many of
+# them (wrong_counts): the defect holds, a detail of what the finding says of it does
+# not. The part a majority marks is the panel's mark: carried for the next readers to
+# judge again, never kept unless they mark it (decide). A finding so marked hosts its group only where no finding in it of its
 # basis or a verified one over it is unmarked (fold_hosts): a right restatement takes
 # its place.
 WRONG = {
@@ -363,6 +364,58 @@ def tree_entry(root, rev, path):
         return None
     mode, kind, oid = info.decode().split(" ")
     return mode, kind, oid
+
+
+# A symbolic link's mode in a git tree: a blob, but its text is a path, no file's.
+SYMLINK = "120000"
+# The links one path may pass through before it reaches nothing, as Linux's ELOOP.
+MAX_LINKS = 40
+
+
+def resolved_path(root, rev, path):
+    """The path the tree of `rev` holds that `path` reaches, each symbolic link along
+    it followed as the filesystem follows it (its text a path from the link's
+    directory), or None where it reaches nothing in the tree: a part listed nowhere, or
+    no directory with anything after it, a link to nothing (empty text included), one
+    leaving the tree, or more than MAX_LINKS links. GitError where
+    git cannot answer."""
+    todo, done, links = path.split("/"), [], 0
+    while todo:
+        part = todo.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not done:
+                return None
+            done.pop()
+            continue
+        found = tree_entry(root, rev, "/".join([*done, part]))
+        if found is None:
+            return None
+        if found[0] != SYMLINK:
+            # A part anything follows -- a name, "/", "." or ".." -- is a directory.
+            if todo and found[1] != "tree":
+                return None
+            done.append(part)
+            continue
+        links += 1
+        target = os.fsdecode(git(root, "cat-file", "blob", found[2]))
+        if links > MAX_LINKS or not target or target.startswith("/"):
+            return None
+        todo = [*target.split("/"), *todo]
+    return "/".join(done) or None
+
+
+def file_oid(root, rev, path):
+    """The blob of the regular file the tree of `rev` lists at `path` (tree_entry), or
+    None: a directory, a submodule and a symbolic link are no file -- a finding's line
+    is never on a link's text, nor is a module read from one: _scope's readers of a
+    file's text ask this. A place is no text (Round.line_count: a link is a file with
+    no lines)."""
+    found = tree_entry(root, rev, path)
+    if found is None or found[1] != "blob" or found[0] == SYMLINK:
+        return None
+    return found[2]
 
 
 def read_bytes(path, name=None):
@@ -817,12 +870,15 @@ class Round:
         return self.seen[key]
 
     def line_count(self, path, side):
-        """site's answer, asked of git: the blob `side`'s tree lists at `path`
-        (tree_entry), or None where it lists no blob there."""
+        """site's answer, asked of git: the lines of the file `side`'s tree lists at
+        `path`, or None where it lists no file there. A symbolic link is a file with
+        no lines: its text is a path, no source, so a finding there names no line."""
         try:
             found = tree_entry(self.root, self.trees[side], path)
             if found is None or found[1] != "blob":
                 return None
+            if found[0] == SYMLINK:
+                return 0
             blob = git(self.root, "cat-file", "blob", found[2])
         except (GitError, OSError) as exc:
             raise RunFactsError(
@@ -876,16 +932,19 @@ def out_of_scope(finding, rnd):
 def scope_routes(finding, rnd, later):
     """The ways into scope this round holds for a finding outside its files, as
     at_files, out_of_scope and lent_by take them: a K2, K3 or K8 site's `via` naming
-    one of the files; in a later round, old code of the PR's files marked `missed`,
-    and, where the last round left findings open, a restatement of one at its file or
-    naming its file in `via`."""
+    one of the files; in a later round, where the last round left findings open, a
+    restatement of one at its file or naming its file in `via`, and Important old code
+    of the PR's files no earlier round raised, marked `missed` (a restatement is none:
+    decide takes the mark off one the readers join to an earlier round's)."""
     routes = []
     if finding["class"] in OUTSIDE:
         routes.append("a K2, K3 or K8 site's `via` names one of them")
+    if later and rnd.prior:
+        routes.append("a restatement of an open finding names its file in `via`")
     if later:
-        routes.append("old code of the PR's files is `missed`")
-        if rnd.prior:
-            routes.append("a restatement of an open finding names its file in `via`")
+        routes.append(
+            "Important old code of the PR's files no round raised is `missed`"
+        )
     return routes
 
 
@@ -1263,8 +1322,9 @@ def validation_line(finders, rnd):
     """The card's Validation line from every finder's checked `validation` ([(name,
     validation)]): each fact any of them states, once (validation_facts), every model
     text a code span -- the CI jobs read at this head, those that did not pass first,
-    each in id order, then the author's reports and the states with no evidence as the
-    finders give them -- and after a fact not every finder states, the names of those
+    then the author's reports, each kind in the order the finders cite them (the first
+    finder's, then what another adds), and the states with no evidence -- and after a
+    fact not every finder states, the names of those
     that do. One line however the finders differ: a fact no finder states twice, and
     past SHOWN (by kind) of the facts every finder states, the rest of those counted: a
     fact not every finder states is a difference between them, never counted away."""
@@ -1285,7 +1345,8 @@ def validation_line(finders, rnd):
     def by(names):
         return f" ({', '.join(names)})" if len(names) < len(finders) else ""
 
-    jobs = sorted((f for f in said if f[0] == "job"), key=lambda f: f[1])
+    # In the order the finders cite them, the evidence that exercises the change first.
+    jobs = [f for f in said if f[0] == "job"]
     passed = [f for f in jobs if rnd.jobs[f[1]]["conclusion"] == "success"]
     parts = []
     if jobs:
@@ -1419,13 +1480,22 @@ def finding_line(finding):
 
 
 def wrong_line(finding):
-    """Under a finding the readers keep, what a majority of them mark wrong in its
-    account (`wrong`, decide), in the panel's words (WRONG): its defect holds, and the
-    author checks the detail at the code before acting on it."""
-    parts = [WRONG[p] for p in finding.get("wrong", ()) if p in WRONG]
+    """Under a finding the readers keep, each part of its account any of them marks
+    wrong and how many of those keeping it do (`wrong_counts`), in the panel's
+    words (WRONG): its defect holds, and the author checks the detail at the code
+    before acting on it."""
+    parts = marked_parts(finding.get("wrong_counts"))
     if not parts:
         return ""
-    return f"\n  ↳ the readers: {'; '.join(parts)} -- check it at the code first"
+    return f"\n  ↳ the readers: {parts} -- check it at the code first"
+
+
+def marked_parts(counts):
+    """`wrong_counts` in the panel's words (WRONG), each part with how many of the
+    readers keeping the finding mark it, or "" where none does."""
+    return "; ".join(
+        f"{WRONG[p]} ({k} of {n})" for p, (k, n) in (counts or {}).items() if p in WRONG
+    )
 
 
 def shown_anchor(finding):
@@ -1465,13 +1535,18 @@ def folded_lines(finding):
     """Under a finding, each finding folded into it (a duplicate of it, or a repeat of
     an open one) by its id: the readers judged it the same defect, so all it can add is
     another place, named when it differs from this finding's and is not one the panel
-    marks off (annotate leaves that one placeless)."""
+    marks off (annotate leaves that one placeless), with the readers' count where
+    fewer of them mark it off (wrong_line)."""
     here = anchor_of(finding)
-    return "".join(
-        f"\n  ↳ also {code(f['id'])}"
-        + (f" at {code(anchor_of(f))}" if "file" in f and anchor_of(f) != here else "")
-        for f in finding.get("folded", ())
-    )
+    lines = []
+    for f in finding.get("folded", ()):
+        line = f"\n  ↳ also {code(f['id'])}"
+        if "file" in f and anchor_of(f) != here:
+            line += f" at {code(anchor_of(f))}"
+            doubt = marked_parts(f.get("wrong_counts"))
+            line += f" (the readers: {doubt})" if doubt else ""
+        lines.append(line)
+    return "".join(lines)
 
 
 def annotate(finding, folds, comments):
@@ -1490,12 +1565,22 @@ def annotate(finding, folds, comments):
             if isinstance(ref, dict) and ref not in refs:
                 refs.append(ref)
     out = {k: v for k, v in finding.items() if k != "raised_by"}
-    # A fold's place is another place of the defect, save one the panel marks off.
+    # A fold's place is another place of the defect, save one the panel marks off;
+    # where fewer of its readers mark it, with their count.
     out["folded"] = [
         (
             {"id": f.get("id")}
             if "place" in (f.get("wrong") or ())
-            else {"id": f.get("id"), "file": f.get("file"), "line": f.get("line")}
+            else {
+                "id": f.get("id"),
+                "file": f.get("file"),
+                "line": f.get("line"),
+                "wrong_counts": {
+                    k: v
+                    for k, v in (f.get("wrong_counts") or {}).items()
+                    if k == "place"
+                },
+            }
         )
         for f in folds
     ]
@@ -2022,7 +2107,8 @@ def severity_of(finding, alive):
 
 def marked_wrong(cast):
     """The parts of a finding's account (WRONG) a majority of the seats keeping it mark
-    wrong: the card says so in the panel's words, never a reader's."""
+    wrong: the panel's mark, carried in the block and read by host ranking (the card
+    shows every part any of them marks, with the count: wrong_counts)."""
     alive = [b for b in cast if b["vote"] == "SURVIVED"]
     if not alive:
         return []
@@ -2030,11 +2116,22 @@ def marked_wrong(cast):
     return [p for p in WRONG if sum(p in s for s in said) >= kept_quorum(alive)]
 
 
-def wrong_split(alive):
-    """The parts of a kept finding's account (WRONG) exactly half the seats keeping it
-    mark wrong: no majority either way, and no tie-break says it right."""
+def split_on(cast, quorum):
+    """What an undecided finding's seats split on (own_outcome): its vote, a majority
+    neither keeping nor killing it, or the severity those keeping it give."""
+    alive = sum(b["vote"] == "SURVIVED" for b in cast)
+    return "its severity" if alive >= quorum else "its vote"
+
+
+def wrong_counts(cast):
+    """{part: [the seats keeping a finding that mark that part of its account wrong,
+    the seats keeping it]} of each part (WRONG) at least one marks: the card says how
+    the panel split, however it split, in its words, never a reader's -- a count is
+    no tie-break, so no mark waits for another reader."""
+    alive = [b for b in cast if b["vote"] == "SURVIVED"]
     said = [b.get("wrong") or () for b in alive]
-    return [p for p in WRONG if 2 * sum(p in s for s in said) == len(alive)]
+    counts = {p: sum(p in s for s in said) for p in WRONG}
+    return {p: [k, len(alive)] for p, k in counts.items() if k}
 
 
 def kept_quorum(alive):
@@ -2153,9 +2250,7 @@ def own_outcome(f, cast, quorum):
     alive = [b for b in cast if b["vote"] == "SURVIVED"]
     if len(alive) >= quorum:
         sev = f["sev"] if f.get("prior") else severity_of(f, alive)
-        # What the card says of it is the panel's too: a part of its account half
-        # its keepers mark wrong is said neither way until another reader decides.
-        if sev and not wrong_split(alive):
+        if sev:
             return "posted", sev
     if len(cast) - len(alive) >= quorum:
         return "killed", f["sev"]
@@ -2190,22 +2285,28 @@ def decide(found, votes, quorum, lent):
     # (PRIOR_OUTCOME: posted, open); a killed or undecided one stays so.
     up = [f for f in found if own[f["id"]][0] == "posted"]
     standing = {f["id"] for f in up}
-    # One grouping decides both what a finding restates and what it folds into: the
-    # findings that stand and the open findings that lent one of them scope (lent_by),
-    # still open or closed, a candidate joined only on its own readers' word.
-    joinable = standing.union(*(lent.get(i, ()) for i in standing))
+    # One grouping decides what a finding restates and what it folds into: the
+    # findings that stand and every open finding of the last round, still open or
+    # closed (one closed joins a group, linking none), a candidate (lent_by) joined
+    # only on its own readers' word.
+    prior_ids = {f["id"] for f in found if f.get("prior")}
     candidates = {i for i in standing if lent.get(i)}
     joined = fold_groups(
-        [f for f in found if f["id"] in joinable], votes, standing, candidates
+        [f for f in found if f["id"] in standing | prior_ids],
+        votes,
+        standing,
+        candidates,
     )
     groups = [[i for i in g if i in standing] for g in joined]
-    # Old code ranked below Important is dropped, and a candidate is outside the
-    # delta unless its group holds an open finding that lent it scope: a right
-    # restatement of one the readers close stands as its own. Each joins its group,
-    # never hosts it.
-    dropped = {
-        f["id"] for f in up if f.get("missed") and own[f["id"]][1] not in IMPORTANT
-    }
+    # A finding joined to one of the last round's restates a defect an earlier round
+    # raised: no earlier round missed it, whatever its finder said.
+    restating = {i for g in joined if prior_ids & set(g) for i in g} - prior_ids
+    # Old code no earlier round raised, ranked below Important, is dropped, and a
+    # candidate is outside the delta unless its group holds an open finding that lent
+    # it scope: a right restatement of one the readers close stands as its own. Each
+    # joins its group, never hosts it.
+    missed = {f["id"] for f in up if f.get("missed") and f["id"] not in restating}
+    dropped = {i for i in missed if own[i][1] not in IMPORTANT}
     outside = {
         i for g in joined for i in g if i in candidates and not lent[i].intersection(g)
     }
@@ -2232,7 +2333,7 @@ def decide(found, votes, quorum, lent):
             # guest (never a host) can be a verified one above it.
             if f.get("basis") == "inferred" and sev in IMPORTANT:
                 sev = "nit"
-        if outcome == "posted" and f["missed"] and sev not in IMPORTANT:
+        if outcome == "posted" and f["id"] in missed and sev not in IMPORTANT:
             outcome = "dropped"
         if outcome == "posted" and f["id"] in outside:
             outcome = "outside"
@@ -2247,8 +2348,13 @@ def decide(found, votes, quorum, lent):
             outcome = "duplicate"
         decided = {k: v for k, v in f.items() if k != "wrong"}
         decided["sev"] = sev
+        if f["id"] in restating:
+            decided["missed"] = False
         if wrong[f["id"]]:
             decided["wrong"] = wrong[f["id"]]
+        counts = wrong_counts(cast[f["id"]])
+        if counts:
+            decided["wrong_counts"] = counts
         out.append((decided, outcome, cast[f["id"]]))
         # Where the card shows it: under the finding it folded into, or as itself.
         folded = outcome in ("duplicate", "repeat", "superseded")
@@ -2327,8 +2433,7 @@ def panel_notes(panel, rnd, rows, sat, quorum, cut, lasting):
     if rnd.number >= ROUND_CAP and lasting:
         notes.append(
             f"Round {rnd.number}: an Important defect the last round carried still "
-            f"holds after {rnd.number - 1} rounds -- reconsider the approach rather "
-            "than patch it again."
+            "holds -- reconsider the approach rather than patch it again."
         )
     return notes
 
@@ -2376,8 +2481,7 @@ def priors_after(rnd, rows):
         carried = {k: v for k, v in rnd.prior[f["id"]].items() if k != "wrong"}
         if out in STANDING:
             kept = dict(carried, sev=f["sev"])
-            if f.get("wrong"):
-                kept["wrong"] = f["wrong"]
+            kept |= {k: f[k] for k in ("wrong", "wrong_counts") if f.get(k)}
             still.append(kept)
         elif out == "closed":
             closed.append(carried)
@@ -2479,9 +2583,10 @@ def vote(work):
     if split:
         # No majority is the panel's to settle (one more reader), never the author's
         # to read as a verdict: no card until every finding is decided.
+        cast = {f["id"]: c for f, _, c in rows}
+        which = [f"{i} ({split_on(cast[i], quorum)})" for i in split]
         raise PanelError(
-            f"NO MAJORITY on {', '.join(split)}, its vote, its severity or a part "
-            "of it marked wrong "
+            f"NO MAJORITY on {', '.join(which)} "
             f"({len(sat)} seat(s), {quorum} needed): "
             "seat another reader and run the gate again (each seat's "
             f"{SEATS}/<name>/{BALLOT} has its votes)"

@@ -126,7 +126,7 @@ is this one, save one a rule asks of the base tip (K3).
 `.claude/` is code). Deep when the diff holds a product file that is Tier 1/2, FlyDSL or
 under a kernel path, one `ast` finds importing triton or flydsl (or cannot parse), or one that is not
 Python (C++, HIP, Rust, a shell script; a binary one named `binary, unread`) unless the
-base's `.gitattributes` declares it `review-depth=data`; or when it adds over 300 lines. Quick
+base's `.gitattributes` declares it `review-depth=data`; or when it adds over `_atom_triage.DEEP_ADDED` lines. Quick
 only when no product file changes (prose, tests, build/CI only); Standard otherwise. Deep
 reads every changed file whole, not its hunks.
 
@@ -170,7 +170,7 @@ both post.
   problem, its Action): file the right account as a new finding, of its basis (at
   another file than the open one's, its `"via"` naming the open one's file, below),
   and the readers, marking the open one wrong and yours its duplicate, show yours in
-  its place (Step 7.7). From round 4
+  its place (Step 7.7). From round `_panel.ROUND_CAP`
   with a defect the last round carried at an Important severity still holding --
   under its own id, or under a finding of this round that supersedes it -- the card
   asks the author to reconsider the approach.
@@ -179,8 +179,10 @@ both post.
   its file (or, whatever its class, at the file its `"via"` names): union lets it
   through, and the gate keeps it only where the readers join it to that one (still open or closed: a right restatement of one they close stands as
   its own), else it is off the card as outside the delta, whatever its severity --
-  or unless it is Important old code of a file of the PR, outside the delta,
-  marked `"missed": true` (round 2 on), or a K2, K3 or K8 site whose `"via"` names the
+  or unless it is Important old code of a file of the PR, outside the delta, that no
+  earlier round raised, marked `"missed": true` (round 2 on: a restatement of an open
+  finding is none, filed as above; one the readers join to an earlier round's is
+  shown without the mark), or a K2, K3 or K8 site whose `"via"` names the
   file of the PR or delta that makes it wrong. The PR text is always in scope. A site
   outside them under any other rule is anchored at the changed line it follows from --
   the change that breaks a caller, the fix a sibling lacks -- naming the site.
@@ -469,7 +471,8 @@ diff>", "validation": {...}}`, `validation` the facts of the Validation line (be
 object a finding (`_panel.py` lists the fields): `file` (a path, or `PR title` / `PR
 body`), `side` (`head`, or `base` for a K3 caller only the base tip has; no other
 class is on the base; PR text is `head`), `line` (a line of that file
-in that tree, or null; null for PR text), `sev` (`red`,
+in that tree, or null; null for PR text and for a symbolic link, whose text is a path,
+no source), `sev` (`red`,
 `warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
 its impact), `action`, `basis` (`verified` or `inferred`, below), `refutation` (Step
 7.6), Step 1a's `missed` / `via` (left out where they do not apply: `missed` only on
@@ -483,8 +486,8 @@ such comment, as `comments.txt` heads it (`id=...`), a string (`"123"`), one or 
 holds, never retypes it: `union` refuses an id no comment has, and the card shows the
 comment's author and link from the run's facts (never an @-mention), on the line of
 the finding a group of duplicates is shown as, with every comment the group restates,
-and carries them to the next round. Every text field is one line of at most 2000
-characters. The card's `what` is the first finder's; its Validation line is one line of
+and carries them to the next round. Every text field is one line of at most
+`_panel.MAX_FIELD` characters. The card's `what` is the first finder's; its Validation line is one line of
 every fact any finder states -- each job, the author's report (commit, quote, where),
 a state with no evidence and its reason -- each once, a fact not every finder states
 followed by the names of those that do: quotes of overlapping lines of the same source,
@@ -504,7 +507,7 @@ reporting.
   Coverage, Scope or Panel line: the Review line's verdict and count are computed from
   what survived.
 - `what` is one sentence, written for a reviewer who hasn't read the diff.
-- `red`/`warn` (🔴/⚠️) are Important, `nit` (📝) a Nit (at most 3 new ones are posted;
+- `red`/`warn` (🔴/⚠️) are Important, `nit` (📝) a Nit (at most `_panel.MAX_NITS` new ones are posted;
   one still open from an earlier round stays listed until closed),
   `pre-existing` a defect already on main, which never decides the verdict: the Review
   line counts it apart ("not this PR's"), and its Action is a follow-up, never a
@@ -533,7 +536,9 @@ something cannot be done, or that it is said nowhere, holds only where you trace
 the condition the code takes it under, the code, its comments and the docs. A reader
 marks one that does not hold wrong in the part it is in, `problem` or `action` (Step
 7.7).
-- a run you read → `"run": {"jobs"}`: the CI jobs you read, each once, by its check
+- a run you read → `"run": {"jobs"}`: the CI jobs you read, each once, the ones that
+  run the code this PR changes first (the card shows them in your order and counts
+  the rest past a cap), by its check
   run `id` in `ci/check_runs.json`, a number as that file holds it (what each showed is its conclusion there, never
   your words; what it leaves unexercised is a finding, not a gloss) -- a job at this
   head that ran to a result (`success`, `failure` or `timed_out`; a skipped, cancelled
@@ -556,9 +561,9 @@ marks one that does not hold wrong in the part it is in, `problem` or `action` (
   between them), joined by a space, each line's leading spaces and any run of spaces
   one space, a table row with its pipes -- never a summary, a word or a half-line:
   `union` refuses a quote that is not whole lines the source holds (the card shows its
-  first 160 characters, cut at a word: the fact is the whole lines). `sha`
-  is the commit the author says they ran, as they name it in that same source (7 to 40
-  hex digits; `union` refuses one the source does not name), or `unstated` when it names
+  first `_panel.QUOTE_SHOWN` characters, cut at a word: the fact is the whole lines).
+  `sha` is the commit the author says they ran, as they name it in that same source
+  (hex digits as `_panel.SHA` takes them; `union` refuses one the source does not name), or `unstated` when it names
   none by hash (a commit named in words is in the quote). Two places the author reported
   are two reports, and so are two quotes of one place that are not one run of lines.
   What the author quotes from another is not the author's words: a markdown quote (a `>`
@@ -688,9 +693,10 @@ breaks a sibling path or asks too much). KILLED is for a defect that does not ho
 the head; a wrong detail of one that does is no refutation. No reader's words are on
 the card: one seat's words are no panel's, so a `why` is its vote's record (the seat's
 `ballot.jsonl`), and the card shows a kept finding in its finder's words, with, under
-it, the panel's own words (`_panel.WRONG`) for each part a majority of the readers
-keeping it mark wrong; the mark is carried with the finding for the next readers to
-judge again, and stays only where they mark it. Among findings of one basis (or a
+it, the panel's own words (`_panel.WRONG`) for each part any of the readers keeping
+it marks wrong, with how many of them do -- a count, so a split stops nothing and no
+tie-break hides a doubt; the part a majority marks is the panel's mark, carried with
+the finding for the next readers to judge again, and kept only where they mark it. Among findings of one basis (or a
 verified one over an inferred one), a group is shown under a finding no majority
 marks wrong before one it does, an open finding of the last round included: a right
 restatement (Step 1a) takes a wrong one's place. A ballot votes on every finding, each row holding those
@@ -723,8 +729,7 @@ within the group, else the
 first; an open finding of the last round under another host is superseded, folded
 under it and carried on by it. A finding whose vote, or whose severity among those keeping it, is short of a
 majority (one seat each way, say: one reader of two keeping it lowering an Important to
-a Nit), or a part of whose account exactly half of those keeping it mark wrong (one
-reader of two marking its problem: the card would say it right on a tie), stops the gate (NO MAJORITY, naming each; each seat's `ballot.jsonl` holds its
+a Nit) stops the gate (NO MAJORITY, naming each and what its seats split on; each seat's `ballot.jsonl` holds its
 votes): no
 tie-break decides for the panel; seat another reader and run the gate again. A seat
 made, or a ballot checked, after a gate deletes that gate's card, so no card decided
@@ -801,25 +806,30 @@ Review: [✅ LGTM — 0 Important, 0 Nit[, nothing to fix | <pre>] | ⚠️ NEED
 
 Coverage: [rules.json's coverage verdict][ and, in round 1 of a diff beyond one pass, the advice to split]
 Scope: [the scope gate's, with the round and the range it read]
-Validation: [CI read at this head — [`<job name>`](<job link>): <conclusion>[ (<finder>)], ...[, <k> more that did not pass][, ...][, <k> more that passed]][; <author's>[ (<finder>)]...[; <k> more author's report(s) every finder quotes]][; N/A — `<none.why>`[ (<finder>)] | NOT RUN — `<none.why>`[ (<finder>)]], each fact once: the jobs read that did not pass, then those that passed, each in id order, then the author's reports, then the states with no evidence; `(<finder>)` after one not every finder states, which is always shown; of those every finder states, at most `_panel.SHOWN` of each kind, the rest counted
-Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <x> outside the delta, restating no open finding][, <c> Nit(s) over the cap of 3 not shown (`<id>`, ...[; <j> folded into them]; carried to the next round)][; <l> open from the last round: ... still open, ... closed[, ... superseded by a finding restating it]]
-[Round <N>: an Important defect the last round carried still holds after <N-1> rounds -- reconsider the approach rather than patch it again. (from round `_panel.ROUND_CAP`; carried at an Important severity, and still open or superseded by a finding restating it)]
-[Filed under `<id>`, which is not on this card (killed | old code below Important | outside the delta, restating no open finding | over the cap of 3 Nits): <rules> -- re-check that rule's concern on its own.]
+Validation: [CI read at this head — [`<job name>`](<job link>): <conclusion>[ (<finder>)], ...[, <k> more that did not pass][, ...][, <k> more that passed]][; <author's>[ (<finder>)]...[; <k> more author's report(s) every finder quotes]][; N/A — `<none.why>`[ (<finder>)] | NOT RUN — `<none.why>`[ (<finder>)]]
+Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <x> outside the delta, restating no open finding][, <c> Nit(s) over the cap of <_panel.MAX_NITS> not shown (`<id>`, ...[; <j> folded into them]; carried to the next round)][; <l> open from the last round: ... still open, ... closed[, ... superseded by a finding restating it]]
+[Round <N>: an Important defect the last round carried still holds -- reconsider the approach rather than patch it again.]
+[Filed under `<id>`, which is not on this card (killed | old code below Important | outside the delta, restating no open finding | over the cap of <_panel.MAX_NITS> Nits): <rules> -- re-check that rule's concern on its own.]
 
 <sev icon> `file:line`[ (base tip)][ (inferred: to check)] `[problem]` `[action]`[ (old code, missed in an earlier round)][ (also raised by [`<login>`](<comment link>), ... -- every comment it and its folds restate)] [`r<round>.<k>.<n>`]
-  [↳ the readers: <each part a majority of them mark wrong, in `_panel.WRONG`'s words, `; `-joined> -- check it at the code first]
-  [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's]]
+  [↳ the readers: <each part any of them marks wrong, in `_panel.WRONG`'s words> (<k> of <n>)[; ...] -- check it at the code first]
+  [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's and no majority of its readers marks it off[ (the readers: <`_panel.WRONG`'s words for its place> (<k> of <n>))]]]
 
 **Still open from an earlier round:**
 <sev icon, as carried or a restating finding's higher one> `file:line`[ (base tip)][ (inferred: to check)][ (not shown last round: over the cap of Nits)] `[problem, as that round carried it]` `[action, as that round carried it]`[ (also raised by [`<login>`](<comment link>), ... -- as carried, and a repeat's)] [`<its id>`]
-  [↳ the readers: <each part a majority of this round's readers mark wrong> -- check it at the code first]
-  [↳ also `<id of a new finding restating it>`[ at `<its file:line>`]]
+  [↳ the readers: <each part any of this round's readers marks wrong> (<k> of <n>)[; ...] -- check it at the code first]
+  [↳ also `<id of a new finding restating it>`[ at `<its file:line>`, as above[ (the readers: ... (<k> of <n>))]]]
 
 **Closed this round:**
 <sev icon, as carried> `file:line`[ (base tip)][ (inferred: to check)][ (not shown last round: over the cap of Nits)] `[problem, as that round carried it]` `[action, as that round carried it]`[ (also raised by ..., as carried)] [`<its id>`]
 
-<!-- review-pr:{the hidden block: the PR, the head, the base tip, the round, the findings still open -- the Nits over the cap among them, marked not shown -- each with the parts this round's readers mark wrong in it, where any} -->
+<!-- review-pr:{the hidden block: the PR, the head, the base tip, the round, the findings still open -- the Nits over the cap among them, marked not shown -- each with the parts a majority of this round's readers mark wrong in it, where any} -->
 ```
+The Validation line states each fact once: the jobs read that did not pass, then
+those that passed, then the author's reports, each kind in the order the finders cite
+them (the first finder's, then what another adds), then the states with no evidence.
+`(<finder>)` follows a fact not every finder states, which is always shown; of those
+every finder states, at most `_panel.SHOWN` of each kind are shown, the rest counted.
 `<author's>` reads: author-reported, at `<commit>` (<what it is to this PR>) —
 `<the author's words, quoted>`, in the PR body | in [`<login>`](<link>)'s review or
 comment; with "no commit cited" in place of the "at ..."

@@ -105,7 +105,9 @@ def test_the_adversarial_pr_is_read_whole(adversarial):
     assert scoped_pr.NONUTF8 in requirement["runtime_paths"]
     # The link is git's, never a Python file to read: a file holding its target.
     kept = json.loads((work / "scope.json").read_text(encoding="utf-8"))
-    assert _scope.entry(kept["root"], kept["head"], "link.py")[0] == _scope.SYMLINK
+    assert (
+        _scope.entry(kept["root"], kept["head"], "link.py")[0] == _scope._panel.SYMLINK
+    )
     assert _scope.blob(kept["root"], kept["head"], "link.py") is None
     assert "  not checked: link.py: no regular file at head" in symbols
 
@@ -812,6 +814,71 @@ def test_a_file_that_does_not_parse_is_deep(tmp_path):
     facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
     assert facts["depth"] == "Deep"
     assert "unparsed Python: atom/model_ops/deep_gen.py" in facts["depth_why"]
+
+
+@pytest.mark.parametrize(
+    "link, target, line, unresolved",
+    [
+        ("atom/lnk.py", "real.py", "import atom.lnk", False),
+        ("atom/lnk.py", "real.py", "from atom import lnk", False),
+        ("atom/lnk.py", "real.py", "from atom.lnk import g", False),
+        ("atom/lnk.py", "real.py", "from atom.lnk import h", True),
+        ("atom/pkg", "realpkg", "import atom.pkg.mod", False),
+        ("atom/pkg", "./realpkg/", "from atom.pkg import mod", False),
+        ("atom/pkg", "../atom/realpkg", "from atom.pkg.mod import x", False),
+        ("atom/lnk.py", "nowhere.py", "import atom.lnk", True),
+        ("atom/lnk.py", "lnk.py", "import atom.lnk", True),
+        ("atom/lnk.py", "../../real.py", "import atom.lnk", True),
+        ("atom/lnk.py", "/etc/hostname", "import atom.lnk", True),
+        ("atom/lnk.py", "real.py/", "import atom.lnk", True),
+        ("atom/lnk.py", "real.py/.", "import atom.lnk", True),
+        ("atom/lnk.py", "real.py/../real.py", "import atom.lnk", True),
+        ("atom/lnk", "", "from atom.lnk import real", True),
+    ],
+)
+def test_an_import_through_a_link_resolves_where_the_link_leads(
+    tmp_path, link, target, line, unresolved
+):
+    """A module or package the tree holds as a symbolic link is where Python's import
+    finds it: the link followed from its directory (a module's names read there), and
+    one to nothing, to itself, or out of the tree is no module the tree holds."""
+    root = tmp_path / "repo"
+    scoped_pr.git(tmp_path, "init", "-q", str(root))
+    files = {
+        "atom/__init__.py": "",
+        "atom/real.py": "def g():\n    pass\n",
+        "atom/realpkg/__init__.py": "",
+        "atom/realpkg/mod.py": "x = 1\n",
+    }
+    base = scoped_pr.commit(root, files, "base")
+    scoped_pr.write_tree(root, {**files, "atom/new.py": line + "\n"})
+    scoped_pr.git(root, "add", "-A")
+    made = subprocess.run(
+        ["git", "-C", str(root), "hash-object", "-w", "--stdin"],
+        input=target.encode(),
+        capture_output=True,
+        check=True,
+    )
+    oid = made.stdout.decode().strip()
+    scoped_pr.git(
+        root,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        f"{_scope._panel.SYMLINK},{oid},{link}",
+    )
+    scoped_pr.git(root, "commit", "-q", "-m", "head")
+    head = scoped_pr.git(root, "rev-parse", "HEAD").decode().strip()
+    tree = scoped_pr.git(root, "rev-parse", "HEAD^{tree}").decode().strip()
+    change = {"status": "A", "additions": 1, "deletions": 0, "from": None}
+    scope = {
+        "root": str(root),
+        "head": head,
+        "merge_base": base,
+        "files": {"atom/new.py": change},
+    }
+    symbols = triage.render_symbols(scope, {"merged_tree": tree})
+    assert ("UNRESOLVED" in symbols) == unresolved, symbols
 
 
 def test_a_module_in_a_submodule_is_not_checked_never_unresolved(tmp_path):

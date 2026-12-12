@@ -543,6 +543,18 @@ def test_a_block_that_is_no_gates_names_why(fields, reason):
     assert _scope.block_problem(review(head, body), {"number": 7}).startswith(reason)
 
 
+def test_a_line_on_a_file_made_a_link_is_changed_not_followed_into_its_text(pr):
+    """A file the head makes a symbolic link has no lines of code there: the finding
+    is changed where it was, never moved onto the link's target text."""
+    root, work = pr
+    old = commit(root, {"t.py": "".join(f"l{i}\n" for i in range(1, 21))})
+    run(root, "rm", "-q", "t.py")
+    (root / "t.py").symlink_to("elsewhere.py")
+    head = commit(root, {})
+    got = follow(root, work, old, head, file="t.py", line=10)
+    assert (got["file"], got["line"], got.get("changed")) == ("t.py", 10, True)
+
+
 @pytest.mark.parametrize("path", ["d/", "d/.", "./d/only", "d//only", "d"])
 def test_a_tree_entry_is_the_path_itself_never_a_child_of_it(pr, path):
     """A directory holding one file: a path naming the directory, or the file by a

@@ -72,8 +72,6 @@ RANGE_DIFF = "range_diff.txt"
 # content is data or configuration (a table, a JSON config, an image, a licence): depth
 # reads such a file as no code (_atom_triage.deep_reasons).
 REVIEW_DEPTH = "review-depth"
-# A symbolic link's mode in a git tree.
-SYMLINK = "120000"
 
 
 class ScopeError(Exception):
@@ -296,13 +294,29 @@ def entry(root, rev, path):
         raise ScopeError(str(exc)) from exc
 
 
+def reached(root, rev, path):
+    """The path the tree of `rev` holds that `path` reaches through its links
+    (_panel.resolved_path), or None; ScopeError where git cannot answer."""
+    try:
+        return _panel.resolved_path(root, rev, path)
+    except _panel.GitError as exc:
+        raise ScopeError(str(exc)) from exc
+
+
 def blob(root, rev, path):
     """The bytes of the regular file `path` at `rev`, or None when there is none there (a
     directory, a symbolic link and a submodule are none)."""
-    found = entry(root, rev, path)
-    if found is None or found[1] != "blob" or found[0] == SYMLINK:
-        return None
-    return git(root, "cat-file", "blob", found[2])
+    oid = file_at(root, rev, path)
+    return None if oid is None else git(root, "cat-file", "blob", oid)
+
+
+def file_at(root, rev, path):
+    """The blob of the regular file `path` at `rev` (_panel.file_oid), or None;
+    ScopeError where git cannot answer."""
+    try:
+        return _panel.file_oid(root, rev, path)
+    except _panel.GitError as exc:
+        raise ScopeError(str(exc)) from exc
 
 
 def base_path(path, change):
@@ -625,11 +639,10 @@ def followed(root, source, old, new, row):
     line = row["line"]
     if line is None:
         return dict(row, file=dest)
-    # Each side's blob; none there (a directory or a submodule at it) is a change.
-    ends = entry(root, old, row["file"]), entry(root, new, dest)
-    if any(e is None or e[1] != "blob" for e in ends):
+    # Each side's file; none there (a directory, a submodule or a link) is a change.
+    blobs = file_at(root, old, row["file"]), file_at(root, new, dest)
+    if None in blobs:
         return dict(row, changed=True)
-    blobs = tuple(e[2] for e in ends)
     # The diff of the two blobs alone, never of a tree a pathspec cuts (a file moved
     # into a directory of its own name is in no cut that leaves the rest out), each read
     # as text (`--text`: a file git or its attributes call binary has lines too).

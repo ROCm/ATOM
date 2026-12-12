@@ -569,20 +569,23 @@ class Tree:
         self.root, self.rev = root, rev
 
     def kind(self, path):
-        """'blob', 'tree', 'commit' (a submodule) or None."""
-        found = _scope.entry(self.root, self.rev, path)
+        """'blob', 'tree', 'commit' (a submodule) or None: what `path` reaches in the
+        tree, its links followed as Python's import follows them (_scope.reached)."""
+        reached = _scope.reached(self.root, self.rev, path)
+        found = reached and _scope.entry(self.root, self.rev, reached)
         return found[1] if found else None
 
     def source(self, path):
         return _scope.blob(self.root, self.rev, path)
 
     def module(self, name):
-        """The file that defines module `name`; '' for a namespace package (a directory
-        with no __init__.py); None when the tree holds no such module."""
+        """The file that defines module `name`, where its links lead; '' for a
+        namespace package (a directory with no __init__.py); None when the tree holds
+        no such module."""
         rel = name.replace(".", "/")
         for cand in (f"{rel}.py", f"{rel}/__init__.py"):
             if self.kind(cand) == "blob":
-                return cand
+                return _scope.reached(self.root, self.rev, cand)
         return "" if self.kind(rel) == "tree" else None
 
     def submodule(self, name):

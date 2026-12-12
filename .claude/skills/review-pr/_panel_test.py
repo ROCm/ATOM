@@ -37,9 +37,13 @@ ENV.update(GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 REPO = {}
 
 
-def git(root, *args):
+def git(root, *args, stdin=None):
     out = subprocess.run(
-        ["git", "-C", str(root), *args], env=ENV, capture_output=True, check=True
+        ["git", "-C", str(root), *args],
+        env=ENV,
+        input=stdin,
+        capture_output=True,
+        check=True,
     )
     return out.stdout.decode().strip()
 
@@ -457,6 +461,22 @@ def test_a_finding_is_checked_in_the_tree_its_side_names(work):
     assert [r["at"] for r in rows] == [head, base]
     assert "line 21 is not a line of a.py at the base" in rejected[0]["why"]
     assert "main_only.py is not a file at the head" in rejected[1]["why"]
+
+
+@pytest.mark.parametrize(
+    "line, why", [(None, []), (1, ["line 1 is not a line of cfg.py at the head"])]
+)
+def test_a_link_is_a_file_with_no_lines(work, line, why):
+    """A symbolic link the head holds is a place, its text a path and no source: a
+    finding there names the whole file (no line), never a line of the link's text."""
+    repo = REPO[work][0]
+    oid = git(repo, "hash-object", "-w", "--stdin", stdin=b"a.py")
+    git(repo, "update-index", "--add", "--cacheinfo", f"{_panel.SYMLINK},{oid},cfg.py")
+    git(repo, "commit", "-q", "-m", "link")
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    meta["headRefOid"] = git(repo, "rev-parse", "HEAD")
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert _panel.place_problem("cfg.py", "head", line, _panel.Round(work)) == why
 
 
 @pytest.mark.parametrize("field", ["what", "validation"])
@@ -2084,7 +2104,7 @@ def test_a_finding_no_majority_decides_stops_the_gate(work, rows, votes, split, 
     seat(work, "v2", votes[1])
     assert gate(work) == 1 and nothing_to_post(work)
     out = capsys.readouterr().out
-    assert f"NO MAJORITY on {split}, its vote, its severity or a part" in out
+    assert f"NO MAJORITY on {split} (its vote)" in out
     assert (work / "panel_tally.json").exists()
     seat(work, "v3", votes[0])
     assert gate(work) == 0
@@ -2329,7 +2349,7 @@ def test_a_severity_no_majority_gives_stops_the_gate(work, other, capsys):
     seat(work, "v1", [("r1.1.1", "SURVIVED", {"sev": other})])
     seat(work, "v2", [("r1.1.1", "SURVIVED")])
     assert gate(work) == 1 and nothing_to_post(work)
-    assert "NO MAJORITY on r1.1.1, its vote, its severity" in capsys.readouterr().out
+    assert "NO MAJORITY on r1.1.1 (its severity)" in capsys.readouterr().out
     seat(work, "v3", [("r1.1.1", "SURVIVED")])
     assert gate(work) == 0
     assert [f["sev"] for f in verdict(work)["findings"]] == ["warn"]
@@ -3285,13 +3305,26 @@ def validation_of(work, *validations):
     return next(x for x in card(work).splitlines() if x.startswith("Validation: "))
 
 
-def test_a_job_every_finder_read_is_shown_once_in_id_order(work):
+def test_a_job_every_finder_read_is_shown_once_in_the_first_finders_order(work):
     """Each job is one fact: two finders reading the same jobs, in any order, show
-    them once, by id, nothing named beside them."""
+    them once, as the first finder lists them, nothing named beside them."""
     add_job(work, 14, "unit (shard-3)")
-    line = validation_of(work, {"run": {"jobs": [11, 14]}}, {"run": {"jobs": [14, 11]}})
+    line = validation_of(work, {"run": {"jobs": [14, 11]}}, {"run": {"jobs": [11, 14]}})
     job_14 = JOB_11.replace("shard-1", "shard-3").replace("job/11", "job/14")
-    assert line == f"Validation: CI read at this head — {JOB_11}, {job_14}"
+    assert line == f"Validation: CI read at this head — {job_14}, {JOB_11}"
+
+
+def test_the_job_a_finder_lists_first_is_never_the_one_counted_away(work):
+    """Past the cap of jobs that passed, the ones counted are the last the finders
+    list, never one by its id: a GPU job a finder lists first stays shown."""
+    for i in range(14, 18):
+        add_job(work, i, f"unit (shard-{i})")
+    add_job(work, 99, "gpu (offline smoke)")
+    jobs = [99, 11, 14, 15, 16, 17]
+    line = validation_of(work, {"run": {"jobs": jobs}}, {"run": {"jobs": jobs}})
+    read = line.removeprefix("Validation: CI read at this head — ").split(", ")
+    assert "job/99): success" in read[0]
+    assert read[-1] == f"{6 - _panel.SHOWN['that passed']} more that passed"
 
 
 def test_the_validation_line_shows_every_job_not_passed_and_counts_the_passed(work):
@@ -3477,19 +3510,23 @@ def test_a_readers_note_is_no_vote(work, capsys):
     assert "v1:1: holds 'note', which nothing reads" in ballot_not_taken(work, capsys)
 
 
-@pytest.mark.parametrize("marking, shown", [(2, True), (1, False)])
-def test_a_kept_finding_with_a_detail_wrong_is_posted_and_marked(work, marking, shown):
-    """A detail wrong is no refutation: the finding is posted, and where a majority of
-    the seats keeping it mark a part of its account wrong, the card says so under it in
-    the panel's words."""
+@pytest.mark.parametrize("marking", [2, 1])
+def test_a_kept_finding_with_a_detail_wrong_is_posted_and_marked(work, marking):
+    """A detail wrong is no refutation: the finding is posted, and each part any of the
+    seats keeping it marks wrong is said under it in the panel's words, with how many
+    of them do -- a minority's doubt is shown too, never hidden by a count; the part a
+    majority marks is the one carried."""
     union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
     for n in range(3):
         mark = {"wrong": ["problem"]} if n < marking else {}
         seat(work, f"v{n + 1}", [("r1.1.1", "SURVIVED", mark)])
     assert gate(work) == 0
     assert [f["id"] for f in verdict(work)["findings"]] == ["r1.1.1"]
-    assert (_panel.WRONG["problem"] in card(work)) is shown
+    assert f"{_panel.WRONG['problem']} ({marking} of 3)" in card(work)
     assert _panel.WRONG["action"] not in card(work)
+    carried = verdict(work)["carry"]["open"][0]
+    assert carried.get("wrong") == (["problem"] if marking == 2 else None)
+    assert "wrong_counts" not in carried
 
 
 def test_a_still_open_finding_with_a_detail_wrong_is_marked(work):
@@ -3595,6 +3632,91 @@ def test_a_right_account_at_another_file_than_a_wrong_open_ones_is_let_in(work, 
     assert [f["id"] for f in verdict(work)["carry"]["open"]] == ["r2.1.1"]
 
 
+def test_a_right_account_its_finder_called_missed_is_shown_as_no_missed_code(work):
+    """A finder files the right account of an open finding marked `missed`; the
+    readers join it to that one and it takes its place: an earlier round raised the
+    defect, so the card never says an earlier round missed it."""
+    scope(work, 2, delta=["b.py"], prior=[PRIOR[0]])
+    st = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    rows = [finding("a.py", 5, "warn", "K3", missed=True)]
+    assert union(work, [finder(work, "finder-a", rows, step=st)]) == 0
+    votes = [
+        ("r1.1.1", "SURVIVED", {"wrong": ["place"]}),
+        ("r2.1.1", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+    ]
+    seat(work, "v1", votes)
+    seat(work, "v2", votes)
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r2.1.1"]
+    assert "missed in an earlier round" not in card(work)
+
+
+def test_a_finding_called_missed_restating_a_closed_one_is_no_missed_code(work):
+    """The readers close the last round's finding and join a new one marked `missed`
+    to it: an earlier round raised that defect, so no label says it was missed --
+    whatever else is on the card (nothing here lent scope)."""
+    scope(work, 2, delta=["b.py"], prior=[PRIOR[0]])
+    st = steps({"K3"}, priors={"r1.1.1": "fixed"})
+    rows = [finding("a.py", 5, "warn", "K3", missed=True)]
+    assert union(work, [finder(work, "finder-a", rows, step=st)]) == 0
+    votes = [
+        ("r1.1.1", "KILLED"),
+        ("r2.1.1", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+    ]
+    seat(work, "v1", votes)
+    seat(work, "v2", votes)
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r2.1.1"]
+    assert "missed in an earlier round" not in card(work)
+
+
+def test_a_finding_restates_only_through_the_grouping_the_card_folds_by(work):
+    """A candidate the open finding lent scope is joined to it on its own readers'
+    word alone, here a minority: outside, and the open finding stays open alone. A
+    `missed` finding the readers join to that candidate restates nothing on the card:
+    old code below Important, dropped -- never kept as a restatement by a grouping the
+    card does not fold by."""
+    scope(work, 2, delta=["b.py"], prior=[PRIOR[0]])
+    st = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    rows = [
+        finding("a.py", 5, "warn", "K3"),
+        finding("a.py", 6, "warn", "K3", missed=True),
+    ]
+    assert union(work, [finder(work, "finder-a", rows, step=st)]) == 0
+    for n in range(5):
+        seat(
+            work,
+            f"v{n + 1}",
+            [
+                ("r1.1.1", "SURVIVED" if n < 3 else "KILLED"),
+                ("r2.1.1", "SURVIVED", {"duplicate_of": "r1.1.1"} if n < 2 else {}),
+                (
+                    "r2.1.2",
+                    "SURVIVED",
+                    {"sev": "nit", **({"duplicate_of": "r2.1.1"} if n < 3 else {})},
+                ),
+            ],
+        )
+    assert gate(work) == 0
+    assert verdict(work)["findings"] == []
+    assert [f["id"] for f in verdict(work)["carry"]["open"]] == ["r1.1.1"]
+    assert "r2.1.2" not in card(work)
+
+
+def test_a_minority_mark_on_a_folded_findings_place_is_shown_with_its_count(work):
+    """A duplicate's place one of its three keepers marks off is named under the
+    finding it folds into with that count: a minority's doubt is shown on a fold as on
+    a host."""
+    rows = [finding("a.py", 1, "warn", "K3"), finding("a.py", 2, "warn", "K3")]
+    union(work, [finder(work, "finder-a", rows)])
+    for n in range(3):
+        mark = {"duplicate_of": "r1.1.1", **({"wrong": ["place"]} if n == 0 else {})}
+        seat(work, f"v{n + 1}", [("r1.1.1", "SURVIVED"), ("r1.1.2", "SURVIVED", mark)])
+    assert gate(work) == 0
+    doubt = f"(the readers: {_panel.WRONG['place']} (1 of 3))"
+    assert f"↳ also `r1.1.2` at `a.py:2` {doubt}" in card(work)
+
+
 def test_an_open_finding_marked_wrong_folds_under_one_restating_it_rightly(work):
     """Two open findings of one defect, joined through a finding of this round that
     restates both, a majority marking one's place wrong: the right one stays open,
@@ -3636,12 +3758,12 @@ def test_a_closed_finding_shows_no_mark(work):
 
 
 @pytest.mark.parametrize("prior", [False, True], ids=["new", "open"])
-def test_a_part_half_the_keepers_mark_wrong_stops_the_gate_for_another_reader(
-    work, capsys, prior
+def test_a_mark_half_the_keepers_make_is_shown_as_a_split_and_stops_nothing(
+    work, prior
 ):
-    """One reader of two marks a finding's problem wrong: the panel is split on what
-    the card would say of it, so no card -- neither the mark nor the words as right --
-    until a third reader decides; their mark, either way, then stands."""
+    """One reader of two marks a finding's problem wrong: the card says so with the
+    count -- the doubt is the author's to see, and a count is no tie-break -- and the
+    gate needs no other reader; no majority made it, so the block carries no mark."""
     if prior:
         scope(work, 2, delta=["b.py"], prior=[PRIOR[0]])
         st = steps(set(), priors={"r1.1.1": "still_open"})
@@ -3650,11 +3772,9 @@ def test_a_part_half_the_keepers_mark_wrong_stops_the_gate_for_another_reader(
         assert union(work, [finder(work, "finder-a", ONE)]) == 0
     seat(work, "v1", [("r1.1.1", "SURVIVED", {"wrong": ["problem"]})])
     seat(work, "v2", [("r1.1.1", "SURVIVED")])
-    assert gate(work) == 1
-    assert "NO MAJORITY on r1.1.1" in capsys.readouterr().out
-    seat(work, "v3", [("r1.1.1", "SURVIVED", {"wrong": ["problem"]})])
     assert gate(work) == 0
-    assert _panel.WRONG["problem"] in card(work)
+    assert f"{_panel.WRONG['problem']} (1 of 2)" in card(work)
+    assert "wrong" not in verdict(work)["carry"]["open"][0]
 
 
 @pytest.mark.parametrize("again", [False, True])
@@ -4609,28 +4729,25 @@ def doc_text(name):
 
 
 DOCS = ("SKILL.md", "prompts/refuter.md", "prompts/finder.md")
-# Every way a doc words a value the code holds, each word it is given in captured: a
-# pattern, the value every capture of it must be.
-SHA_DIGITS = re.fullmatch(r".*\{(\d+),(\d+)\}", _panel.SHA.pattern).groups()
-DOC_VALUES = [
-    (r"cap of (\w+) (?:Nits|not shown)", _panel.MAX_NITS),
-    (r"at most (\w+) new ones are posted", _panel.MAX_NITS),
-    (r"From round (\w+)", _panel.ROUND_CAP),
-    (r"first (\w+) characters", _panel.QUOTE_SHOWN),
-    (r"at most (\w+) characters", _panel.MAX_FIELD),
-    (r"adds over (\w+) lines", _atom_triage.DEEP_ADDED),
-    (r"\((\w+) to \w+ hex digits", SHA_DIGITS[0]),
-    (r"\(\w+ to (\w+) hex digits", SHA_DIGITS[1]),
-]
 
 
-@pytest.mark.parametrize("pattern, value", DOC_VALUES)
-def test_a_number_the_docs_give_is_the_codes(pattern, value):
-    """A cap, a round, a length a doc tells a finder or reader is the code's own
-    value, wherever and in whatever word it is said: a change to one without the
-    other fails here."""
-    said = [w for name in DOCS for w in re.findall(pattern, doc_text(name))]
-    assert said and set(said) == {str(value)}, said
+@pytest.mark.parametrize("name", DOCS)
+def test_a_value_the_docs_give_is_named_by_the_code_that_holds_it(name):
+    """A doc names a cap, a round or a length by the constant that holds it, never a
+    copy of its value: each it names is one the module holds."""
+    modules = {"_panel": _panel, "_atom_triage": _atom_triage}
+    named = re.findall(r"`?(_panel|_atom_triage)\.([A-Z][A-Z_]+)\b", doc_text(name))
+    missing = [f"{m}.{c}" for m, c in named if not hasattr(modules[m], c)]
+    assert not missing, missing
+
+
+@pytest.mark.parametrize(
+    "constant",
+    ["MAX_NITS", "ROUND_CAP", "QUOTE_SHOWN", "MAX_FIELD", "SHA", "SHOWN"],
+)
+def test_the_values_a_finder_or_reader_is_told_are_named_not_copied(constant):
+    """Every value the docs tell of is named there by its constant."""
+    assert any(f"_panel.{constant}" in doc_text(name) for name in DOCS), constant
 
 
 @pytest.mark.parametrize(

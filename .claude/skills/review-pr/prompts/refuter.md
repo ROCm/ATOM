@@ -53,12 +53,12 @@ few off, the wrong file of the same defect); `"problem"`, a detail of its proble
 count, a claim true only in part, a number or a claim "What you cite and what you say"
 does not let it make, below); `"action"`, a fix that would break a sibling path or asks
 too much, or such a number or claim in it -- and
-say in your `why` what is wrong and where. Where a majority of the readers keeping it
-mark a part, the card says so under the finding, in the panel's words; where exactly
-half do, the panel stops for another reader, as on a severity. An open
+say in your `why` what is wrong and where. Where any of the readers keeping it mark a
+part, the card says so under the finding, in the panel's words, with how many of them
+do; the part a majority marks is the panel's mark, carried for the next readers. An open
 finding's `wrong` in `union.jsonl` is the mark the last panel made: it is no vote of
-this round's, and stays on the card only where you and the other readers mark it
-again -- judge each part afresh, its place where fetch.sh followed its line to.
+this round's: the card shows, and carries, only what this round's readers mark -- judge
+each part afresh, its place where fetch.sh followed its line to.
 Where another finding states the same defect rightly, mark the two duplicates as
 below: among findings of one basis (or a verified one over an inferred one), a group
 is shown under one no majority marks wrong before one it does, so the right one takes
@@ -102,7 +102,7 @@ later round outside the delta at the file of an open finding of the last round (
 its `via` naming that file): it is in scope only as a restatement of
 that one, so it stands, as above, only where a majority of the readers keeping it join
 it to that open finding, kept or closed; otherwise it is off the card. Rank each finding for itself, never for the
-cap of 3 Nits: the gate cuts the Nits over it and names them. A finding's `raised_by` lists the ids of comments already on the
+cap of Nits (`_panel.MAX_NITS`): the gate cuts the Nits over it and names them. A finding's `raised_by` lists the ids of comments already on the
 PR that say it (`comments.txt`, `id=...`): they are shown with the finding, not a reason to
 keep or kill it. Earlier reviews, comments, approvals and the PR body are leads, never
 evidence: "X approved this" or "an earlier review accepted it" kills nothing, and keeps
