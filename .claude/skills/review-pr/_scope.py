@@ -288,14 +288,12 @@ def _paths_of(found):
 
 
 def entry(root, rev, path):
-    """(mode, type, oid) of `path` in the tree of `rev` (git ls-tree, the path literal),
-    or None when the tree holds nothing there."""
-    rows = fields(git(root, "ls-tree", "-z", rev, "--", f":(literal){path}"))
-    if len(rows) != 1:
-        return None
-    meta, _name = rows[0].split("\t", 1)
-    mode, kind, oid = meta.split(" ")
-    return mode, kind, oid
+    """(mode, type, oid) of `path` in the tree of `rev` (_panel.tree_entry), or None
+    when the tree holds nothing there; ScopeError where git cannot answer."""
+    try:
+        return _panel.tree_entry(root, rev, path)
+    except _panel.GitError as exc:
+        raise ScopeError(str(exc)) from exc
 
 
 def blob(root, rev, path):
@@ -627,9 +625,11 @@ def followed(root, source, old, new, row):
     line = row["line"]
     if line is None:
         return dict(row, file=dest)
-    blobs = blob_at(root, old, row["file"]), blob_at(root, new, dest)
-    if None in blobs:
+    # Each side's blob; none there (a directory or a submodule at it) is a change.
+    ends = entry(root, old, row["file"]), entry(root, new, dest)
+    if any(e is None or e[1] != "blob" for e in ends):
         return dict(row, changed=True)
+    blobs = tuple(e[2] for e in ends)
     # The diff of the two blobs alone, never of a tree a pathspec cuts (a file moved
     # into a directory of its own name is in no cut that leaves the rest out), each read
     # as text (`--text`: a file git or its attributes call binary has lines too).
@@ -660,18 +660,6 @@ def followed(root, source, old, new, row):
             return dict(row, file=dest, line=max(c, 1), changed=True)
         shift += d - b
     return dict(row, file=dest, line=line + shift)
-
-
-def blob_at(root, commit, path):
-    """The blob `commit` holds at `path`, or None where it holds none there (no such
-    path, or a directory or submodule at it), as `commit`'s tree lists it (ls-tree,
-    the path literal); git failing to answer is ScopeError."""
-    listed = git(root, "ls-tree", "-z", commit, "--", f":(literal){path}")
-    info, _, name = listed.split(b"\0")[0].partition(b"\t")
-    fields = info.split()
-    if name != os.fsencode(path) or fields[1:2] != [b"blob"]:
-        return None
-    return fields[2].decode()
 
 
 def renamed(root, source, old, new, path):

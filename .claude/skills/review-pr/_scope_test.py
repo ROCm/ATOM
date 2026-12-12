@@ -349,7 +349,6 @@ def posted(head, ids, at="2026-12-01T00:00:00Z", user="me", rnd=1, base="b" * 40
     """A review this skill posted at `head`, its block round `rnd` carrying `ids` open,
     its base-side lines at `base`."""
     carry = {
-        "v": 1,
         "pr": 7,
         "head": head,
         "base": base,
@@ -544,6 +543,18 @@ def test_a_block_that_is_no_gates_names_why(fields, reason):
     assert _scope.block_problem(review(head, body), {"number": 7}).startswith(reason)
 
 
+@pytest.mark.parametrize("path", ["d/", "d/.", "./d/only", "d//only", "d"])
+def test_a_tree_entry_is_the_path_itself_never_a_child_of_it(pr, path):
+    """A directory holding one file: a path naming the directory, or the file by a
+    name the tree does not list, is never that file's blob."""
+    root, _ = pr
+    (root / "d").mkdir()
+    rev = commit(root, {"d/only": "x\n"})
+    found = _scope.entry(root, rev, path)
+    assert found is None or found[1] == "tree", found
+    assert _scope.blob(root, rev, path) is None
+
+
 def test_a_block_whose_json_does_not_parse_is_named_so():
     """A marker followed by no JSON object is a block that does not parse, never a
     review that holds none."""
@@ -726,13 +737,17 @@ def test_a_block_carrying_a_finding_no_gate_carries_is_no_block(pr, row):
     assert _scope.prior_open(meta, [new]) == []
 
 
+# A block as the gate writes it at head c*40, each case below wrong in one field alone.
+VALID_BLOCK = {"pr": 7, "head": "c" * 40, "base": "b" * 40, "round": 2, "open": []}
+
+
 @pytest.mark.parametrize(
     "body",
     [
         "<!-- review-pr:{corrupt -->",
-        _panel.carry_line({"v": 1, "pr": 7, "head": "f" * 40, "round": 2, "open": []}),
-        _panel.carry_line({"v": 1, "pr": 8, "head": "c" * 40, "round": 2, "open": []}),
-        _panel.carry_line({"v": 1, "pr": 7, "head": "c" * 40, "round": 2, "open": "x"}),
+        _panel.carry_line(dict(VALID_BLOCK, head="f" * 40)),
+        _panel.carry_line(dict(VALID_BLOCK, pr=8)),
+        _panel.carry_line(dict(VALID_BLOCK, open="x")),
     ],
 )
 def test_a_newest_review_without_a_valid_block_resets_the_round(pr, body):
@@ -784,7 +799,6 @@ def test_a_review_edited_after_it_was_submitted_carries_no_block(pr, edit, strip
     root, work = pr
     old, new = "b" * 40, "c" * 40
     forged = {
-        "v": 1,
         "pr": 7,
         "head": new,
         "round": 41,

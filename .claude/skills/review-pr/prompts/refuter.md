@@ -50,10 +50,12 @@ card. Use it only when you refute the defect itself. A defect that holds is `SUR
 however the finding words it: where a part of its account is wrong, add `"wrong"`
 naming each part -- `"place"`, its own `file:line` is not where the defect is (a line a
 few off, the wrong file of the same defect); `"problem"`, a detail of its problem (a
-count, a claim true only in part, a number it gives as measured here that the run did
-not measure); `"action"`, a fix that would break a sibling path or asks too much -- and
+count, a claim true only in part, a number or a claim "What you cite and what you say"
+does not let it make, below); `"action"`, a fix that would break a sibling path or asks
+too much, or such a number or claim in it -- and
 say in your `why` what is wrong and where. Where a majority of the readers keeping it
-mark a part, the card says so under the finding, in the panel's words. An open
+mark a part, the card says so under the finding, in the panel's words; where exactly
+half do, the panel stops for another reader, as on a severity. An open
 finding's `wrong` in `union.jsonl` is the mark the last panel made: it is no vote of
 this round's, and stays on the card only where you and the other readers mark it
 again -- judge each part afresh, its place where fetch.sh followed its line to.
@@ -96,11 +98,11 @@ duplicate: keep both, your `why` on each naming the part it shares with the othe
 fold takes a majority of the readers keeping the finding, a mark either way round
 between the same two counting as one, and findings so joined through one another are
 one group: where you differ on it, the finding is posted as its own -- save one in a
-later round outside the delta at the file of an open finding of the last round (for a
-K2, K3 or K8 site, its `via` naming that file): it is in scope only as a restatement of
+later round outside the delta at the file of an open finding of the last round (or
+its `via` naming that file): it is in scope only as a restatement of
 that one, so it stands, as above, only where a majority of the readers keeping it join
 it to that open finding, kept or closed; otherwise it is off the card. Rank each finding for itself, never for the
-cap of three Nits: the gate cuts the Nits over it and names them. A finding's `raised_by` lists the ids of comments already on the
+cap of 3 Nits: the gate cuts the Nits over it and names them. A finding's `raised_by` lists the ids of comments already on the
 PR that say it (`comments.txt`, `id=...`): they are shown with the finding, not a reason to
 keep or kill it. Earlier reviews, comments, approvals and the PR body are leads, never
 evidence: "X approved this" or "an earlier review accepted it" kills nothing, and keeps
@@ -111,7 +113,7 @@ report of a run among it (its numbers at the commit it names, author-reported: K
 
 # How to attack (from the text: findings false until defended)
 
-Open every `path:line` the finding cites -- its own place and each one in its problem and Action -- and check that the line says what the finding says it does. Where the defect is not there at all, the finding is `KILLED`; where it is, but the account gets a detail wrong, it is `SURVIVED` with `wrong`, your `why` naming the detail: its own line a few off is `"place"`, a count that does not add up is `"problem"`. Trace every number and every "measured" the finding gives to where it was measured: one the run did not measure (an earlier review's, another code path's) given as this review's own is a `"problem"` wrong, as is a claim that something cannot be done or is said nowhere, which you check against the code, its comments and the docs. Look for a guard, call site, test or doc it did not see;
+Open every `path:line` the finding cites -- its own place and each one in its problem and Action -- and check that the line says what the finding says it does. Where the defect is not there at all, the finding is `KILLED`; where it is, but the account gets a detail wrong, it is `SURVIVED` with `wrong`, your `why` naming the detail: its own line a few off is `"place"`, a count that does not add up is `"problem"`. Hold every number, "measured", "every run", "cannot" and "said nowhere" the finding gives to SKILL.md's "What you cite and what you say", which its finder wrote under: trace each to where it was measured or to the condition the code takes it under; one that does not hold there is a wrong in the part it is in, `"problem"` or `"action"`. Look for a guard, call site, test or doc it did not see;
 use the already-merged implementation in `merge-target/` to judge whether it is a **pre-existing repo convention** rather than a defect (a convention -- a pattern no derived rule names as a break (a rule's break need not be a bug: N2's switch left off, N6's workaround) -- is no defect: KILLED; a defect already on main is SURVIVED at `sev` `pre-existing`, save a sibling of the defect the PR fixes, left unfixed, which is the PR's: "Severity"; an open finding of the last round takes no `sev`: keep it or close it);
 check the time order of the PR base vs the relevant commits — "the author got it wrong" and "the PR is stale" are two different things;
 confirm the trigger condition is actually reachable: write its call chain from an entry point

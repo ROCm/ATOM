@@ -19,6 +19,7 @@ import pytest
 SKILL = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SKILL))
 sys.path.insert(0, str(SKILL / "testdata"))
+import _atom_triage
 import _panel
 import scoped_pr
 
@@ -1477,6 +1478,26 @@ def test_missed_lifts_the_delta_never_the_prs_files(work):
     assert why == ["untouched.py is outside the PR's files"]
 
 
+@pytest.mark.parametrize("cls", ["K4", "K3"])
+@pytest.mark.parametrize("open_ones", [False, True])
+def test_a_refusal_names_the_routes_into_scope_the_round_holds(work, cls, open_ones):
+    """A finding refused as outside the delta is told the ways in this round has: a
+    K2/K3/K8 site's `via`, `missed`, and a restatement of an open finding only where
+    one is open -- whatever its class."""
+    scope(work, 2, delta=["a.py"], prior=PRIOR[:1] if open_ones else [])
+    step = steps({cls}, priors={"r1.1.1": "fixed"} if open_ones else {})
+    rows = [finding("a.py", 1, "warn", cls), finding("untouched.py", 1, "warn", cls)]
+    assert union(work, [finder(work, "finder-a", rows, step=step)]) == 1
+    [why] = [x["why"] for x in taken(work)[1]]
+    routes = _panel.scope_routes(
+        {"class": cls}, types.SimpleNamespace(prior=open_ones), True
+    )
+    assert why == [f"untouched.py is outside this round's delta ({'; '.join(routes)})"]
+    assert ("`via` names one of them" in why[0]) is (cls == "K3")
+    assert ("a restatement of an open finding" in why[0]) is open_ones
+    assert "`missed`" in why[0]
+
+
 def test_missed_is_for_an_important_finding_in_a_later_round(work):
     rows = [
         finding("a.py", 1, "nit", "K3", missed=True),
@@ -1833,7 +1854,7 @@ def test_no_closing_seats_why_is_shown(work):
 
 
 def test_a_delta_round_takes_only_the_delta_or_what_is_marked(work):
-    scope(work, 2, delta=["a.py"], prior=PRIOR[:1])
+    scope(work, 2, delta=["a.py", "d.py"], prior=PRIOR[:1])
     rows = [
         finding("a.py", 1, "warn", "K4"),
         finding("old.py", 1, "warn", "K4"),
@@ -1841,9 +1862,9 @@ def test_a_delta_round_takes_only_the_delta_or_what_is_marked(work):
         finding("caller.py", 4, "red", "K3", via="a.py"),
         finding("caller.py", 5, "red", "K3"),
         finding("caller.py", 6, "red", "K8", via="b.py"),
-        finding(
-            "old.py", 7, "warn", "K4", via="a.py"
-        ),  # only K2/K3/K8 sites span files
+        # Only a K2/K3/K8 site spans to a file of the delta; any class's `via` lends
+        # scope only from an open finding's file (a.py), which d.py is not.
+        finding("old.py", 7, "warn", "K4", via="d.py"),
         finding("PR body", None, "warn", "K1"),
     ]
     fire = {"K1", "K3", "K4"}  # the K8 line is refused, so K8 is not FIRE
@@ -2063,7 +2084,7 @@ def test_a_finding_no_majority_decides_stops_the_gate(work, rows, votes, split, 
     seat(work, "v2", votes[1])
     assert gate(work) == 1 and nothing_to_post(work)
     out = capsys.readouterr().out
-    assert f"NO MAJORITY on {split}, its vote or its severity (2 seat(s)" in out
+    assert f"NO MAJORITY on {split}, its vote, its severity or a part" in out
     assert (work / "panel_tally.json").exists()
     seat(work, "v3", votes[0])
     assert gate(work) == 0
@@ -2308,7 +2329,7 @@ def test_a_severity_no_majority_gives_stops_the_gate(work, other, capsys):
     seat(work, "v1", [("r1.1.1", "SURVIVED", {"sev": other})])
     seat(work, "v2", [("r1.1.1", "SURVIVED")])
     assert gate(work) == 1 and nothing_to_post(work)
-    assert "NO MAJORITY on r1.1.1, its vote or its severity" in capsys.readouterr().out
+    assert "NO MAJORITY on r1.1.1, its vote, its severity" in capsys.readouterr().out
     seat(work, "v3", [("r1.1.1", "SURVIVED")])
     assert gate(work) == 0
     assert [f["sev"] for f in verdict(work)["findings"]] == ["warn"]
@@ -3512,6 +3533,68 @@ def test_a_right_restatement_takes_the_place_of_a_finding_marked_wrong(work, mar
         assert "↳ also `r1.1.1`" in card(work) and "`a.py:3`" not in card(work)
 
 
+@pytest.mark.parametrize("marking", [2, 0], ids=["superseded", "still-open"])
+def test_an_important_defect_superseded_under_a_new_id_still_counts_its_rounds(
+    work, marking
+):
+    """From the round cap, an Important defect the last round carried asks for
+    another approach whether it stays open under its own id or a right restatement
+    supersedes it: the defect is no fixed one for being worded again."""
+    scope(work, _panel.ROUND_CAP, delta=["a.py"], prior=[PRIOR[0]])
+    st = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    rows = [finding("a.py", 5, "warn", "K3")]
+    assert union(work, [finder(work, "finder-a", rows, step=st)]) == 0
+    for n in range(2):
+        mark = {"wrong": ["place"]} if n < marking else {}
+        seat(
+            work,
+            f"v{n + 1}",
+            [
+                ("r1.1.1", "SURVIVED", mark),
+                (f"r{_panel.ROUND_CAP}.1.1", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+            ],
+        )
+    assert gate(work) == 0
+    note = f"Round {_panel.ROUND_CAP}: an Important defect the last round carried"
+    assert note in card(work)
+
+
+def test_a_nit_the_last_round_carried_is_no_important_defect_it_carried(work):
+    """A Nit carried to the round cap, restated now as Important: the group posts it
+    Important, but no Important defect has stood for rounds, so no note."""
+    scope(work, _panel.ROUND_CAP, delta=["a.py"], prior=[dict(PRIOR[0], sev="nit")])
+    st = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    rows = [finding("a.py", 5, "red", "K3")]
+    assert union(work, [finder(work, "finder-a", rows, step=st)]) == 0
+    votes = [
+        ("r1.1.1", "SURVIVED"),
+        (f"r{_panel.ROUND_CAP}.1.1", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+    ]
+    seat(work, "v1", votes)
+    seat(work, "v2", votes)
+    assert gate(work) == 0
+    assert "reconsider the approach" not in card(work)
+
+
+@pytest.mark.parametrize("cls", ["K1", "K3"])
+def test_a_right_account_at_another_file_than_a_wrong_open_ones_is_let_in(work, cls):
+    """An open finding at the wrong file (b.py), its defect in a.py, which the delta
+    does not touch: the right account, of any class, names b.py in `via`, and joined
+    to the open one it takes its place."""
+    scope(work, 2, delta=["b.py"], prior=[dict(PRIOR[0], file="b.py", line=4)])
+    st = steps({cls}, priors={"r1.1.1": "still_open"})
+    rows = [dict(finding("a.py", 5, "warn", cls), via="b.py")]
+    assert union(work, [finder(work, "finder-a", rows, step=st)]) == 0
+    votes = [
+        ("r1.1.1", "SURVIVED", {"wrong": ["place"]}),
+        ("r2.1.1", "SURVIVED", {"duplicate_of": "r1.1.1"}),
+    ]
+    seat(work, "v1", votes)
+    seat(work, "v2", votes)
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["carry"]["open"]] == ["r2.1.1"]
+
+
 def test_an_open_finding_marked_wrong_folds_under_one_restating_it_rightly(work):
     """Two open findings of one defect, joined through a finding of this round that
     restates both, a majority marking one's place wrong: the right one stays open,
@@ -3552,6 +3635,28 @@ def test_a_closed_finding_shows_no_mark(work):
     assert "`r1.1.1`" in closed and "↳ the readers" not in closed
 
 
+@pytest.mark.parametrize("prior", [False, True], ids=["new", "open"])
+def test_a_part_half_the_keepers_mark_wrong_stops_the_gate_for_another_reader(
+    work, capsys, prior
+):
+    """One reader of two marks a finding's problem wrong: the panel is split on what
+    the card would say of it, so no card -- neither the mark nor the words as right --
+    until a third reader decides; their mark, either way, then stands."""
+    if prior:
+        scope(work, 2, delta=["b.py"], prior=[PRIOR[0]])
+        st = steps(set(), priors={"r1.1.1": "still_open"})
+        assert union(work, [finder(work, "finder-a", [], step=st)]) == 0
+    else:
+        assert union(work, [finder(work, "finder-a", ONE)]) == 0
+    seat(work, "v1", [("r1.1.1", "SURVIVED", {"wrong": ["problem"]})])
+    seat(work, "v2", [("r1.1.1", "SURVIVED")])
+    assert gate(work) == 1
+    assert "NO MAJORITY on r1.1.1" in capsys.readouterr().out
+    seat(work, "v3", [("r1.1.1", "SURVIVED", {"wrong": ["problem"]})])
+    assert gate(work) == 0
+    assert _panel.WRONG["problem"] in card(work)
+
+
 @pytest.mark.parametrize("again", [False, True])
 def test_a_carried_mark_stands_only_where_this_rounds_readers_mark_it_again(
     work, again
@@ -3564,10 +3669,9 @@ def test_a_carried_mark_stands_only_where_this_rounds_readers_mark_it_again(
     assert union(work, [finder(work, "finder-a", [], step=st)]) == 0
     mark = {"wrong": ["place"]} if again else {}
     seat(work, "v1", [("r1.1.1", "SURVIVED", mark)])
-    seat(work, "v2", [("r1.1.1", "SURVIVED", dict(mark or {"wrong": ["action"]}))])
+    seat(work, "v2", [("r1.1.1", "SURVIVED", mark)])
     assert gate(work) == 0
     assert (_panel.WRONG["place"] in card(work)) is again
-    assert _panel.WRONG["action"] not in card(work)
     carried = verdict(work)["carry"]["open"][0]
     assert carried.get("wrong") == (["place"] if again else None)
 
@@ -4497,3 +4601,51 @@ def test_a_verdict_that_cannot_be_written_leaves_no_card(work, monkeypatch):
     monkeypatch.setattr(_panel, "write_json", fail)
     assert gate(work) == 1 and nothing_to_post(work)
     assert (work / "panel_tally.json").exists(), "the gate got as far as the card"
+
+
+def doc_text(name):
+    """A doc of the skill as one line of words: a phrase never breaks at a newline."""
+    return " ".join((SKILL / name).read_text(encoding="utf-8").split())
+
+
+DOCS = ("SKILL.md", "prompts/refuter.md", "prompts/finder.md")
+# Every way a doc words a value the code holds, each word it is given in captured: a
+# pattern, the value every capture of it must be.
+SHA_DIGITS = re.fullmatch(r".*\{(\d+),(\d+)\}", _panel.SHA.pattern).groups()
+DOC_VALUES = [
+    (r"cap of (\w+) (?:Nits|not shown)", _panel.MAX_NITS),
+    (r"at most (\w+) new ones are posted", _panel.MAX_NITS),
+    (r"From round (\w+)", _panel.ROUND_CAP),
+    (r"first (\w+) characters", _panel.QUOTE_SHOWN),
+    (r"at most (\w+) characters", _panel.MAX_FIELD),
+    (r"adds over (\w+) lines", _atom_triage.DEEP_ADDED),
+    (r"\((\w+) to \w+ hex digits", SHA_DIGITS[0]),
+    (r"\(\w+ to (\w+) hex digits", SHA_DIGITS[1]),
+]
+
+
+@pytest.mark.parametrize("pattern, value", DOC_VALUES)
+def test_a_number_the_docs_give_is_the_codes(pattern, value):
+    """A cap, a round, a length a doc tells a finder or reader is the code's own
+    value, wherever and in whatever word it is said: a change to one without the
+    other fails here."""
+    said = [w for name in DOCS for w in re.findall(pattern, doc_text(name))]
+    assert said and set(said) == {str(value)}, said
+
+
+@pytest.mark.parametrize(
+    "name, phrase",
+    [
+        ("SKILL.md", '"wrong": [' + "|".join(f'"{k}"' for k in _panel.WRONG)),
+        (
+            "prompts/refuter.md",
+            "among "
+            + ", ".join(f'`"{k}"`' for k in list(_panel.WRONG)[:-1])
+            + f' and `"{list(_panel.WRONG)[-1]}"`',
+        ),
+        ("SKILL.md", _panel.OUTSIDE_DELTA),
+    ],
+)
+def test_a_name_the_docs_give_is_the_codes(name, phrase):
+    """A ballot's parts and the card's words a doc spells out are the code's own."""
+    assert phrase in doc_text(name)

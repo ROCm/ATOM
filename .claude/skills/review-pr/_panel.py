@@ -40,10 +40,9 @@ when its file is one of the PR's (round 1: scope.json `files`, git's list) or of
 delta (later rounds), or, for a K2,
 K3 or K8 site, its `via` names one; a later round also takes old code of the PR's files
 marked `missed` (outside the delta, never outside the PR), and lets through one at the
-file of an open finding of the last round (its own file or, a K2, K3 or K8 site, its
-`via`: at_files), which the gate keeps only where the readers join it to that one,
-still open or closed (lent_by, decide: a restatement, or a verified one superseding
-it).
+file of an open finding of the last round (its own file or, whatever its class, the
+file its `via` names), which the gate keeps only where the readers join it to that one,
+still open or closed (lent_by, decide: a restatement, or one superseding it).
 A finding needs its class ruled FIRE, a ledger FIRE an accepted finding of that
 class, and a ledger FILED the line of an accepted finding in its `finding`; a ledger
 UNCHECKED is a check the finder did not finish. Union never reads a field of a line it rejected, and stops on any rejection --
@@ -102,7 +101,8 @@ be read, is no ballot at all, and the gate takes no card without it.
 decides from once, in one invocation, and decides from those bytes; any error ends in
 not_run. A finding is posted on a majority of the seats SURVIVED, at the severity a
 majority of those SURVIVED votes gave (kept_quorum); killed on a majority KILLED;
-otherwise -- the vote, or its severity among those keeping it, short of a majority --
+otherwise -- the vote, or its severity among those keeping it, short of a majority, or
+a part of its account (WRONG) exactly half of those keeping it mark wrong --
 undecided, and the gate stops (NO MAJORITY: seat another reader). A finding a majority
 of its SURVIVED votes marks `duplicate_of` another folds into it only when that one is
 posted; the group takes the highest of its survivors' severities. An
@@ -343,6 +343,26 @@ def git(root, *args, stdin=None):
             proc.returncode,
         )
     return proc.stdout
+
+
+def tree_entry(root, rev, path):
+    """(mode, type, oid) of what the tree of `rev` lists at exactly `path` (git
+    ls-tree, the path literal), or None where it lists nothing there -- a directory's
+    child is not the directory, so the name listed must be `path` itself. A tree names
+    no path with an empty, `.` or `..` part (an absolute one among them) or a NUL.
+    GitError where git cannot answer."""
+    if "\0" in path or {"", ".", ".."} & set(path.split("/")):
+        return None
+    try:
+        name = os.fsencode(path)
+    except UnicodeEncodeError:
+        return None
+    listed = git(root, "ls-tree", "-z", rev, "--", f":(literal){path}")
+    info, _, listed_name = listed.split(b"\0")[0].partition(b"\t")
+    if listed_name != name:
+        return None
+    mode, kind, oid = info.decode().split(" ")
+    return mode, kind, oid
 
 
 def read_bytes(path, name=None):
@@ -797,24 +817,13 @@ class Round:
         return self.seen[key]
 
     def line_count(self, path, side):
-        """site's answer, asked of git: the blob `side`'s tree lists at `path` (ls-tree,
-        the path literal), or None where it lists no blob there. A tree names no path
-        with an empty, `.` or `..` part (an absolute one among them)."""
-        if "\0" in path or {"", ".", ".."} & set(path.split("/")):
-            return None
+        """site's answer, asked of git: the blob `side`'s tree lists at `path`
+        (tree_entry), or None where it lists no blob there."""
         try:
-            name = os.fsencode(path)
-        except UnicodeEncodeError:
-            return None
-        tree = self.trees[side]
-        try:
-            listed = git(self.root, "ls-tree", "-z", tree, "--", f":(literal){path}")
-            entry = listed.split(b"\0")[0]
-            info, _, listed_name = entry.partition(b"\t")
-            fields = info.split()
-            if listed_name != name or fields[1:2] != [b"blob"]:
+            found = tree_entry(self.root, self.trees[side], path)
+            if found is None or found[1] != "blob":
                 return None
-            blob = git(self.root, "cat-file", "blob", fields[2].decode())
+            blob = git(self.root, "cat-file", "blob", found[2])
         except (GitError, OSError) as exc:
             raise RunFactsError(
                 f"git could not read {path} at the {side}: {exc}"
@@ -835,17 +844,17 @@ def at_files(finding, files):
 def lent_by(finding, rnd):
     """The ids of the last round's open findings that alone put a new finding of a
     later round in scope: none where the delta holds it (or, `missed`, the PR's files),
-    else each open one it is at the file of (at_files). Such a finding is let through
-    union, and stands only where the readers join it to one of those (decide): one
-    restating it, or a verified one superseding it, is where it is; anything else
-    there is outside the delta."""
+    else each open one at its file or at the file its `via` names, whatever its class
+    -- a right account of an open finding whose file was wrong is at another file.
+    Such a finding is let through union, and stands only where the readers join it to
+    one of those (decide): one restating it, or one superseding it, is where it is;
+    anything else there is outside the delta."""
     if finding.get("prior") or finding.get("missed") is True or rnd.delta is None:
         return frozenset()
     if at_files(finding, rnd.delta):
         return frozenset()
-    return frozenset(
-        p["id"] for p in rnd.prior.values() if at_files(finding, [p["file"]])
-    )
+    where = {finding["file"], finding.get("via")}
+    return frozenset(p["id"] for p in rnd.prior.values() if p["file"] in where)
 
 
 def out_of_scope(finding, rnd):
@@ -859,12 +868,25 @@ def out_of_scope(finding, rnd):
     scope = delta if delta is not None else rnd.files
     if scope is None or at_files(finding, scope) or lent_by(finding, rnd):
         return []
-    where = finding["file"]
     span = "this round's delta" if delta is not None else "the PR's files"
-    if finding["class"] not in OUTSIDE:
-        old = "; old code is `missed`" if delta is not None else ""
-        return [f"{where} is outside {span}{old}"]
-    return [f"{where} is outside {span}; `via` names none of them"]
+    routes = "; ".join(scope_routes(finding, rnd, delta is not None))
+    return [f"{finding['file']} is outside {span}" + (f" ({routes})" if routes else "")]
+
+
+def scope_routes(finding, rnd, later):
+    """The ways into scope this round holds for a finding outside its files, as
+    at_files, out_of_scope and lent_by take them: a K2, K3 or K8 site's `via` naming
+    one of the files; in a later round, old code of the PR's files marked `missed`,
+    and, where the last round left findings open, a restatement of one at its file or
+    naming its file in `via`."""
+    routes = []
+    if finding["class"] in OUTSIDE:
+        routes.append("a K2, K3 or K8 site's `via` names one of them")
+    if later:
+        routes.append("old code of the PR's files is `missed`")
+        if rnd.prior:
+            routes.append("a restatement of an open finding names its file in `via`")
+    return routes
 
 
 def place_problem(where, side, line, rnd):
@@ -2008,6 +2030,13 @@ def marked_wrong(cast):
     return [p for p in WRONG if sum(p in s for s in said) >= kept_quorum(alive)]
 
 
+def wrong_split(alive):
+    """The parts of a kept finding's account (WRONG) exactly half the seats keeping it
+    mark wrong: no majority either way, and no tie-break says it right."""
+    said = [b.get("wrong") or () for b in alive]
+    return [p for p in WRONG if 2 * sum(p in s for s in said) == len(alive)]
+
+
 def kept_quorum(alive):
     """How many of the SURVIVED votes decide what is said of a finding they keep -- its
     severity, the finding it duplicates: a majority of them."""
@@ -2122,11 +2151,12 @@ def own_outcome(f, cast, quorum):
     only when a majority keeps it and a majority gives its severity; an open one of
     the last round keeps the severity it was carried with (decide)."""
     alive = [b for b in cast if b["vote"] == "SURVIVED"]
-    if len(alive) >= quorum and f.get("prior"):
-        return "posted", f["sev"]
-    sev = severity_of(f, alive) if len(alive) >= quorum else None
-    if sev:
-        return "posted", sev
+    if len(alive) >= quorum:
+        sev = f["sev"] if f.get("prior") else severity_of(f, alive)
+        # What the card says of it is the panel's too: a part of its account half
+        # its keepers mark wrong is said neither way until another reader decides.
+        if sev and not wrong_split(alive):
+            return "posted", sev
     if len(cast) - len(alive) >= quorum:
         return "killed", f["sev"]
     return "undecided", f["sev"]
@@ -2248,9 +2278,11 @@ def cap_nits(posted):
     return kept, cut
 
 
-def panel_notes(panel, rnd, rows, sat, quorum, cut, still):
+def panel_notes(panel, rnd, rows, sat, quorum, cut, lasting):
     """The card's Panel line, the finders' differing Step 4 statuses, and the round-cap
-    line when it applies. Every seat voted (the gate takes no card from fewer)."""
+    line when it applies: `lasting`, an Important defect the last round carried still
+    holds, under its own id or a superseding one's. Every seat voted (the gate takes
+    no card from fewer)."""
     said = collections.Counter(out for _, out, _ in rows)
     new = [f for f, _, _ in rows if not f.get("prior")]
     line = f"Panel: {len(panel['finders'])} finder(s)"
@@ -2292,11 +2324,11 @@ def panel_notes(panel, rnd, rows, sat, quorum, cut, still):
         if said["superseded"]:
             line += f", {said['superseded']} superseded by a finding restating it"
     notes = [line]
-    if rnd.number >= ROUND_CAP and any(f.get("sev") in IMPORTANT for f in still):
+    if rnd.number >= ROUND_CAP and lasting:
         notes.append(
-            f"Round {rnd.number}: an Important finding is still open after "
-            f"{rnd.number - 1} rounds -- reconsider the approach rather than "
-            "patch it again."
+            f"Round {rnd.number}: an Important defect the last round carried still "
+            f"holds after {rnd.number - 1} rounds -- reconsider the approach rather "
+            "than patch it again."
         )
     return notes
 
@@ -2448,7 +2480,8 @@ def vote(work):
         # No majority is the panel's to settle (one more reader), never the author's
         # to read as a verdict: no card until every finding is decided.
         raise PanelError(
-            f"NO MAJORITY on {', '.join(split)}, its vote or its severity "
+            f"NO MAJORITY on {', '.join(split)}, its vote, its severity or a part "
+            "of it marked wrong "
             f"({len(sat)} seat(s), {quorum} needed): "
             "seat another reader and run the gate again (each seat's "
             f"{SEATS}/<name>/{BALLOT} has its votes)"
@@ -2458,10 +2491,18 @@ def vote(work):
     still, closed = priors_after(rnd, rows)
     still = by_severity(shown(f) for f in still)
     closed = by_severity(closed)
-    notes = panel_notes(panel, rnd, rows, sat, quorum, cut, still)
+    # An Important defect the last round carried that still holds: carried at an
+    # Important severity, and kept -- under its own id, or superseded under a finding
+    # of this round restating it. A severity this round's group raises it to is no
+    # severity it was carried with.
+    lasting = any(
+        rnd.prior[f["id"]].get("sev") in IMPORTANT
+        for f, out, _ in rows
+        if f.get("prior") and out in (*STANDING, "superseded")
+    )
+    notes = panel_notes(panel, rnd, rows, sat, quorum, cut, lasting)
     notes += filed_off_card(panel, rows, shown_as, {f["id"] for f in posted + still})
     carry = {
-        "v": 1,
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
         # The base tip a base-side line is at; a head-side one is at `head`.
