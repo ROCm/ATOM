@@ -37,6 +37,24 @@ impl fmt::Display for EngineError {
     }
 }
 
+impl EngineError {
+    /// The worker's failure, as the HTTP routers count one: an error every route answers
+    /// with a server error. A request that could not be built, and a worker's own client
+    /// error, are the request's.
+    pub(crate) fn is_server_failure(&self) -> bool {
+        match self {
+            Self::Transport(_)
+            | Self::Prefill(_)
+            | Self::DecodeError(_)
+            | Self::PrefillEarlyClose
+            | Self::DecodeIncomplete
+            | Self::ConnectionAcquireFailed(_) => true,
+            Self::RequestBuildFailed(_) => false,
+            Self::Http { status, .. } => status.is_server_error(),
+        }
+    }
+}
+
 impl std::error::Error for EngineError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {

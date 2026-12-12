@@ -189,10 +189,19 @@ to a worker (URL and DP rank) in router memory:
   not count; one from an older placement on the worker the session is pinned to
   again does, and places it once more. Under `--atom-pd-rank-mapping-policy
   idx2idx`, a failed prefill also releases the decode pin, although the decode
-  was never sent. HTTP, PD and ext_proc routing report failures; gRPC does not.
-  For HTTP and PD routing a body that breaks after a successful status is not a
-  failure; ext_proc also reports an upstream reset or timeout after the response
-  started;
+  was never sent. HTTP, PD and ext_proc routing report failures. gRPC routing
+  reports a worker no connection can be made to and an ATOM worker's failure up
+  to its first answer; an ATOM prefill that answered its handoff early and then
+  fails is reported until its decode's first answer, after which its failure
+  ends the stream. With `--atom-grpc-session` an instance's Session that
+  ends fails every request open on it, and each it had not answered yet
+  releases its session's pin: an engine that dies shows that way. gRPC routing
+  reports no failure of a request sent to a vLLM or SGLang worker: a call that
+  does not open is answered 400, as a request that could not be built, and a
+  later failure arrives in the stream. For HTTP and PD routing a body that
+  breaks after a successful status is not a failure, nor for gRPC a stream that
+  breaks after its first answer; ext_proc also reports an upstream reset or
+  timeout after the response started;
 - `expired`: the session was idle for more than 120 minutes and is reassigned,
   still away from the workers it failed on since its last hit;
 - `rebalance`: only with `--dp-sticky-rebalance-factor` F, in a prefill pool:
@@ -232,10 +241,10 @@ the decode's rank is unavailable; a remap therefore takes a health or
 membership change between planning and reservation. Two in-flight requests of
 one session also record `rank_mapping` without a remap when either of them
 rebinds the pin: the one dispatched second finds the reassignment taken. A
-session that moves leaves its KV cache on the old worker. The HTTP routers and the
-external-processing PD executor record it when they send the request, and
-external-processing single-worker routes when they hand the route to Envoy;
-gRPC routers do not.
+session that moves leaves its KV cache on the old worker. The HTTP and gRPC
+routers and the external-processing PD executor record it when they send the
+request, and external-processing single-worker routes when they hand the route
+to Envoy.
 
 ### DP ranks
 
