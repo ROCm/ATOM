@@ -11,6 +11,7 @@ pub mod app_helpers;
 pub mod cache_model;
 #[cfg(test)]
 mod cache_routing_tests;
+pub mod calibrate;
 pub mod chat;
 pub mod replay;
 #[cfg(test)]

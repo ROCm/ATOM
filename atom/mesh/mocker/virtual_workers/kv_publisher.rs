@@ -111,6 +111,8 @@ fn payload(ts: f64, events: Vec<Value>, rank: u32) -> Bytes {
 pub struct KvPublisher {
     rank: u32,
     batches: mpsc::UnboundedSender<(Instant, Bytes)>,
+    /// The batches queued so far.
+    queued: std::sync::atomic::AtomicU64,
     delay: Duration,
     endpoint: String,
     replay_endpoint: String,
@@ -130,6 +132,7 @@ impl KvPublisher {
         let publisher = Self {
             rank,
             batches,
+            queued: Default::default(),
             delay: config.delay,
             endpoint,
             replay_endpoint,
@@ -137,6 +140,12 @@ impl KvPublisher {
         };
         publisher.publish(vec![cleared()]);
         Ok(publisher)
+    }
+
+    /// The batches queued for publishing so far, the startup clear among them.
+    #[cfg(test)]
+    pub(crate) fn published(&self) -> u64 {
+        self.queued.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Where the unit publishes its batches.
@@ -157,6 +166,8 @@ impl KvPublisher {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let ts = now.map_or(0.0, |now| now.as_secs_f64());
         let batch = (Instant::now() + self.delay, payload(ts, events, self.rank));
+        self.queued
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The task ends with the publisher only.
         let _ = self.batches.send(batch);
     }
