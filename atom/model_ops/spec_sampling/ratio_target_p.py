@@ -28,6 +28,9 @@ from atom.model_ops.spec_sampling.sampling_filter import (
     filter_scratch,
     row_filters,
 )
+from atom.model_ops.spec_sampling.sampling_filter_bf16_histogram import (
+    bf16_histogram_floor,
+)
 from atom.model_ops.spec_sampling.sampling_filter_count import count_floor
 from atom.model_ops.spec_sampling.sampling_filter_descent import descend_floor
 from atom.model_ops.spec_sampling.sampling_scratch import Region
@@ -167,6 +170,9 @@ def filter_floor(
     runs: tuple[torch.Tensor, torch.Tensor] | None,
     stats_block_v: int,
     logits_rows: torch.Tensor | None = None,
+    *,
+    row_argmax: torch.Tensor | None = None,
+    part_max: torch.Tensor | None = None,
 ) -> None:
     """Each filtered draft row's floor, and its p's normalizer renormalized
     over the survivors.
@@ -189,6 +195,31 @@ def filter_floor(
             logits_rows,
         )
     if filters.descends:
+        resolved = None
+        if (
+            logits_rows is not None
+            and row_argmax is not None
+            and part_max is not None
+            and filters.key_bits == 16
+            and not filters.k_rows
+            and filters.args[1] <= 0
+            and not filters.p_rows
+            and 0.0 < filters.args[3] < 1.0
+            and work.bf16_histogram.histograms.shape[-1] != 0
+        ):
+            bf16_histogram_floor(
+                target_logits,
+                cu_num_draft_tokens,
+                temperatures,
+                filters,
+                rows,
+                row_argmax,
+                part_max,
+                work.bf16_histogram,
+                stats_block_v,
+                logits_rows,
+            )
+            resolved = work.bf16_histogram.resolved
         descend_floor(
             target_logits,
             cu_num_draft_tokens,
@@ -198,6 +229,7 @@ def filter_floor(
             (work.filter_f32, work.floor_mass, work.filter_i32, work.floor_counts),
             _FILTER_COUNT_MAX_K if filters.counts else 0,
             logits_rows,
+            resolved=resolved,
         )
 
 
@@ -284,5 +316,7 @@ def _ratio_target_p(
         runs,
         _RATIO_BLOCK_V,
         logits_rows,
+        row_argmax=work.row_argmax,
+        part_max=work.part_max,
     )
     return True

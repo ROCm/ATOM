@@ -56,6 +56,16 @@ def _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, MAX_K):
 
 
 @triton.jit
+def _left_to_descend(resolved_ptr, row, SKIP_RESOLVED: tl.constexpr):
+    """Whether a histogram left this row for radix to resolve."""
+    if SKIP_RESOLVED:
+        left = tl.load(resolved_ptr + row) == 0
+    else:
+        left = tl.full((), 1, tl.int1)
+    return left
+
+
+@triton.jit
 def _filter_pick(counts, masses, above_n, above_m, top_k, top_p, BINS: tl.constexpr):
     """The bin the floor lies in, among bins in logit order holding
     ``counts`` ids of mass ``masses``, below ``above_n`` ids of mass
@@ -221,6 +231,8 @@ def _ratio_filter_pass_kernel(
     P_PER_ROW: tl.constexpr,
     WEIGH: tl.constexpr,
     COUNTED: tl.constexpr,
+    resolved_ptr=None,  # [num_tokens] int32, SKIP_RESOLVED only
+    SKIP_RESOLVED: tl.constexpr = False,
 ):
     """One (draft row, vocab split) of filter pass ``filter_pass``: count, and
     weigh by p where the row has a top-p (only in a ``WEIGH`` launch, one
@@ -233,89 +245,94 @@ def _ratio_filter_pass_kernel(
     it reads: it reads the previous pass's bins and the state before them,
     and writes its own bins beside that state and the new state beside those
     bins.
+
+    ``SKIP_RESOLVED``: a row resolved by the histogram is skipped.
     """
     BINS: tl.constexpr = 1 << DIGIT_BITS
     row = tl.program_id(0)
     split = tl.program_id(1)
-    req_idx = _request_of_row(cu_num_draft_tokens_ptr, row, batch_size, search_steps)
-    temp = tl.load(temperatures_ptr + req_idx).to(tl.float32)
-    top_k, top_p = _request_filter(
-        top_k_ptr, top_k_val, top_p_ptr, top_p_val, req_idx, K_PER_ROW, P_PER_ROW
-    )
-    if _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED):
-        has_pass = filter_pass > 0
-        prefix, above_n, above_m = _filter_descend(
-            filter_i32_ptr,
-            filter_f32_ptr,
-            row,
-            num_tokens,
-            filter_pass - 1,
-            has_pass,
-            top_k,
-            top_p,
-            SPLIT,
-            DIGIT_BITS,
-            I32_WIDTH,
-            F32_WIDTH,
+    if _left_to_descend(resolved_ptr, row, SKIP_RESOLVED):
+        req_idx = _request_of_row(
+            cu_num_draft_tokens_ptr, row, batch_size, search_steps
         )
-        _filter_state_store(
-            filter_i32_ptr,
-            filter_f32_ptr,
-            ((filter_pass + 1) % 2 * num_tokens + row).to(tl.int64),
-            prefix,
-            above_n,
-            above_m,
-            has_pass & (split == 0),
-            SPLIT * BINS,
-            I32_WIDTH,
-            F32_WIDTH,
+        temp = tl.load(temperatures_ptr + req_idx).to(tl.float32)
+        top_k, top_p = _request_filter(
+            top_k_ptr, top_k_val, top_p_ptr, top_p_val, req_idx, K_PER_ROW, P_PER_ROW
         )
+        if _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED):
+            has_pass = filter_pass > 0
+            prefix, above_n, above_m = _filter_descend(
+                filter_i32_ptr,
+                filter_f32_ptr,
+                row,
+                num_tokens,
+                filter_pass - 1,
+                has_pass,
+                top_k,
+                top_p,
+                SPLIT,
+                DIGIT_BITS,
+                I32_WIDTH,
+                F32_WIDTH,
+            )
+            _filter_state_store(
+                filter_i32_ptr,
+                filter_f32_ptr,
+                ((filter_pass + 1) % 2 * num_tokens + row).to(tl.int64),
+                prefix,
+                above_n,
+                above_m,
+                has_pass & (split == 0),
+                SPLIT * BINS,
+                I32_WIDTH,
+                F32_WIDTH,
+            )
 
-        shift = (KEY_BITS - DIGIT_BITS * (filter_pass + 1)).to(tl.uint32)
-        row_max = tl.load(row_max_ptr + row)
-        inv_z = tl.load(row_inv_z_ptr + row)
-        bins = tl.arange(0, BINS)
-        if WEIGH:
-            # Each lane keeps its own bins, summed once after the loop: a
-            # cross-lane sum per tile costs more than the binning.
-            lane_counts = tl.zeros((BLOCK_V, BINS), dtype=tl.int32)
-            lane_masses = tl.zeros((BLOCK_V, BINS), dtype=tl.float32)
-        else:
-            counts = tl.zeros((BINS,), dtype=tl.int32)
-        n_tiles = tl.cdiv(vocab_size, BLOCK_V)
-        tile_end = tl.minimum((split + 1) * tiles_per_split, n_tiles)
-        logits_row = _logits_row_ptr(
-            logits_ptr, logits_rows_ptr, row, logits_row_stride
-        )
-        for tile in range(split * tiles_per_split, tile_end):
-            offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-            vmask = offs < vocab_size
-            x = tl.load(
-                logits_row + offs,
-                mask=vmask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            key = _logit_key(x, KEY_BITS) >> shift
-            under = vmask & ((key >> DIGIT_BITS) == prefix)
-            digit = (key & (BINS - 1)).to(tl.int32)
+            shift = (KEY_BITS - DIGIT_BITS * (filter_pass + 1)).to(tl.uint32)
+            row_max = tl.load(row_max_ptr + row)
+            inv_z = tl.load(row_inv_z_ptr + row)
+            bins = tl.arange(0, BINS)
             if WEIGH:
-                # Every row of the launch weighs (a branch on its own top-p
-                # costs more than it saves); a row without one ignores it.
-                hit = tl.where(under, digit, BINS)[:, None] == bins[None, :]
-                lane_counts += hit.to(tl.int32)
-                x = tl.where(x >= float("-inf"), x, float("-inf"))
-                p = tl.exp(x / temp - row_max) * inv_z
-                lane_masses += tl.where(hit, p[:, None], 0.0)
+                # Each lane keeps its own bins, summed once after the loop: a
+                # cross-lane sum per tile costs more than the binning.
+                lane_counts = tl.zeros((BLOCK_V, BINS), dtype=tl.int32)
+                lane_masses = tl.zeros((BLOCK_V, BINS), dtype=tl.float32)
             else:
-                counts += tl.histogram(digit, BINS, mask=under)
-        if WEIGH:
-            counts = tl.sum(lane_counts, axis=0)
-            masses = tl.sum(lane_masses, axis=0)
-        else:
-            masses = tl.zeros((BINS,), dtype=tl.float32)
-        part = (filter_pass % 2 * num_tokens + row).to(tl.int64)
-        tl.store(filter_i32_ptr + part * I32_WIDTH + split * BINS + bins, counts)
-        tl.store(filter_f32_ptr + part * F32_WIDTH + split * BINS + bins, masses)
+                counts = tl.zeros((BINS,), dtype=tl.int32)
+            n_tiles = tl.cdiv(vocab_size, BLOCK_V)
+            tile_end = tl.minimum((split + 1) * tiles_per_split, n_tiles)
+            logits_row = _logits_row_ptr(
+                logits_ptr, logits_rows_ptr, row, logits_row_stride
+            )
+            for tile in range(split * tiles_per_split, tile_end):
+                offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+                vmask = offs < vocab_size
+                x = tl.load(
+                    logits_row + offs,
+                    mask=vmask,
+                    other=float("-inf"),
+                ).to(tl.float32)
+                key = _logit_key(x, KEY_BITS) >> shift
+                under = vmask & ((key >> DIGIT_BITS) == prefix)
+                digit = (key & (BINS - 1)).to(tl.int32)
+                if WEIGH:
+                    # Every row of the launch weighs (a branch on its own top-p
+                    # costs more than it saves); a row without one ignores it.
+                    hit = tl.where(under, digit, BINS)[:, None] == bins[None, :]
+                    lane_counts += hit.to(tl.int32)
+                    x = tl.where(x >= float("-inf"), x, float("-inf"))
+                    p = tl.exp(x / temp - row_max) * inv_z
+                    lane_masses += tl.where(hit, p[:, None], 0.0)
+                else:
+                    counts += tl.histogram(digit, BINS, mask=under)
+            if WEIGH:
+                counts = tl.sum(lane_counts, axis=0)
+                masses = tl.sum(lane_masses, axis=0)
+            else:
+                masses = tl.zeros((BINS,), dtype=tl.float32)
+            part = (filter_pass % 2 * num_tokens + row).to(tl.int64)
+            tl.store(filter_i32_ptr + part * I32_WIDTH + split * BINS + bins, counts)
+            tl.store(filter_f32_ptr + part * F32_WIDTH + split * BINS + bins, masses)
 
 
 @triton.jit(do_not_specialize=_BATCH_COUNTS + ["top_k_val", "search_steps", "splits"])
@@ -420,6 +437,8 @@ def _ratio_filter_floor_kernel(
     WEIGHED: tl.constexpr,
     COUNTED: tl.constexpr,
     PREFIX: tl.constexpr,
+    resolved_ptr=None,  # [num_tokens] int32, SKIP_RESOLVED only
+    SKIP_RESOLVED: tl.constexpr = False,
 ):
     """One (draft row, vocab split): the key prefix (``PREFIX``: the last
     pass's step of the descent, or the recorded one), then count the ids
@@ -429,86 +448,92 @@ def _ratio_filter_floor_kernel(
     way. A tile with none skips the exponentials.
 
     `_PREFIX_ZERO` (unweighted bf16) instead counts every id by the key's top
-    ``LAST_BITS``, which `_ratio_filter_byte_pick_kernel` picks from."""
+    ``LAST_BITS``, which `_ratio_filter_byte_pick_kernel` picks from.
+    ``SKIP_RESOLVED``: a row resolved by the histogram is skipped."""
     BINS: tl.constexpr = 1 << DIGIT_BITS
     LAST_BINS: tl.constexpr = 1 << LAST_BITS
     row = tl.program_id(0)
     split = tl.program_id(1)
-    req_idx = _request_of_row(cu_num_draft_tokens_ptr, row, batch_size, search_steps)
-    temp = tl.load(temperatures_ptr + req_idx).to(tl.float32)
-    top_k, top_p = _request_filter(
-        top_k_ptr, top_k_val, top_p_ptr, top_p_val, req_idx, K_PER_ROW, P_PER_ROW
-    )
-    if _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED):
-        if PREFIX == _PREFIX_RECORDED:
-            prefix, _, _ = _filter_state_load(
-                filter_i32_ptr,
-                filter_f32_ptr,
-                row.to(tl.int64),
-                True,
-                SPLIT * BINS,
-                I32_WIDTH,
-                F32_WIDTH,
-            )
-        elif PREFIX == _PREFIX_ZERO:
-            prefix = tl.full((), 0, tl.uint32)
-        else:
-            prefix, _, _ = _filter_descend(
-                filter_i32_ptr,
-                filter_f32_ptr,
-                row,
-                num_tokens,
-                last_pass,
-                True,
-                top_k,
-                top_p,
-                SPLIT,
-                DIGIT_BITS,
-                I32_WIDTH,
-                F32_WIDTH,
-            )
-        row_max = tl.load(row_max_ptr + row)
-        inv_z = tl.load(row_inv_z_ptr + row)
-        counts = tl.zeros((LAST_BINS,), dtype=tl.int32)
-        n_tiles = tl.cdiv(vocab_size, BLOCK_V)
-        tile_end = tl.minimum((split + 1) * tiles_per_split, n_tiles)
-        logits_row = _logits_row_ptr(
-            logits_ptr, logits_rows_ptr, row, logits_row_stride
+    if _left_to_descend(resolved_ptr, row, SKIP_RESOLVED):
+        req_idx = _request_of_row(
+            cu_num_draft_tokens_ptr, row, batch_size, search_steps
         )
-        for tile in range(split * tiles_per_split, tile_end):
-            offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-            vmask = offs < vocab_size
-            x = tl.load(
-                logits_row + offs,
-                mask=vmask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            key = _logit_key(x, KEY_BITS)
-            if PREFIX == _PREFIX_ZERO:
-                counts += tl.histogram(
-                    (key >> (KEY_BITS - LAST_BITS)).to(tl.int32), LAST_BINS, mask=vmask
+        temp = tl.load(temperatures_ptr + req_idx).to(tl.float32)
+        top_k, top_p = _request_filter(
+            top_k_ptr, top_k_val, top_p_ptr, top_p_val, req_idx, K_PER_ROW, P_PER_ROW
+        )
+        if _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED):
+            if PREFIX == _PREFIX_RECORDED:
+                prefix, _, _ = _filter_state_load(
+                    filter_i32_ptr,
+                    filter_f32_ptr,
+                    row.to(tl.int64),
+                    True,
+                    SPLIT * BINS,
+                    I32_WIDTH,
+                    F32_WIDTH,
                 )
+            elif PREFIX == _PREFIX_ZERO:
+                prefix = tl.full((), 0, tl.uint32)
             else:
-                under = vmask & ((key >> LAST_BITS) == prefix)
-                counts += tl.histogram(
-                    (key & (LAST_BINS - 1)).to(tl.int32), LAST_BINS, mask=under
+                prefix, _, _ = _filter_descend(
+                    filter_i32_ptr,
+                    filter_f32_ptr,
+                    row,
+                    num_tokens,
+                    last_pass,
+                    True,
+                    top_k,
+                    top_p,
+                    SPLIT,
+                    DIGIT_BITS,
+                    I32_WIDTH,
+                    F32_WIDTH,
                 )
-            if (not WEIGHED) and (PREFIX != _PREFIX_ZERO):
-                above = vmask & ((key >> LAST_BITS) > prefix)
-                mass = 0.0
-                if tl.max(above.to(tl.int32), axis=0) > 0:
-                    x = tl.where(x >= float("-inf"), x, float("-inf"))
-                    mass = tl.sum(
-                        tl.where(above, tl.exp(x / temp - row_max) * inv_z, 0.0),
-                        axis=0,
+            row_max = tl.load(row_max_ptr + row)
+            inv_z = tl.load(row_inv_z_ptr + row)
+            counts = tl.zeros((LAST_BINS,), dtype=tl.int32)
+            n_tiles = tl.cdiv(vocab_size, BLOCK_V)
+            tile_end = tl.minimum((split + 1) * tiles_per_split, n_tiles)
+            logits_row = _logits_row_ptr(
+                logits_ptr, logits_rows_ptr, row, logits_row_stride
+            )
+            for tile in range(split * tiles_per_split, tile_end):
+                offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+                vmask = offs < vocab_size
+                x = tl.load(
+                    logits_row + offs,
+                    mask=vmask,
+                    other=float("-inf"),
+                ).to(tl.float32)
+                key = _logit_key(x, KEY_BITS)
+                if PREFIX == _PREFIX_ZERO:
+                    counts += tl.histogram(
+                        (key >> (KEY_BITS - LAST_BITS)).to(tl.int32),
+                        LAST_BINS,
+                        mask=vmask,
                     )
-                tl.store(floor_mass_ptr + tile * num_tokens + row, mass)
-        tl.store(
-            floor_counts_ptr
-            + (row * tl.num_programs(1) + split).to(tl.int64) * LAST_BINS
-            + tl.arange(0, LAST_BINS),
-            counts,
-        )
+                else:
+                    under = vmask & ((key >> LAST_BITS) == prefix)
+                    counts += tl.histogram(
+                        (key & (LAST_BINS - 1)).to(tl.int32), LAST_BINS, mask=under
+                    )
+                if (not WEIGHED) and (PREFIX != _PREFIX_ZERO):
+                    above = vmask & ((key >> LAST_BITS) > prefix)
+                    mass = 0.0
+                    if tl.max(above.to(tl.int32), axis=0) > 0:
+                        x = tl.where(x >= float("-inf"), x, float("-inf"))
+                        mass = tl.sum(
+                            tl.where(above, tl.exp(x / temp - row_max) * inv_z, 0.0),
+                            axis=0,
+                        )
+                    tl.store(floor_mass_ptr + tile * num_tokens + row, mass)
+            tl.store(
+                floor_counts_ptr
+                + (row * tl.num_programs(1) + split).to(tl.int64) * LAST_BINS
+                + tl.arange(0, LAST_BINS),
+                counts,
+            )
 
 
 @triton.jit(
@@ -549,75 +574,83 @@ def _ratio_filter_cut_kernel(
     WEIGHED: tl.constexpr,
     COUNTED: tl.constexpr,
     PREFIX: tl.constexpr,
+    resolved_ptr=None,  # [num_tokens] int32, SKIP_RESOLVED only
+    SKIP_RESOLVED: tl.constexpr = False,
 ):
     """One draft row: the floor, from the last count's splits added in
     order, under the prefix ``PREFIX`` names (the descent's or the recorded
     one, as the last count took it). Each of its bins is a single logit, so
     counting weighs it too (count times that logit's p) and the floor is
     exact. p_f's normalizer is the mass at or above the floor. An unfiltered
-    row's floor is -inf and its p is left as it was."""
+    row's floor is -inf and its p is left as it was. ``SKIP_RESOLVED``: a row
+    resolved by the histogram keeps the floor and 1/Z it wrote."""
     BINS: tl.constexpr = 1 << DIGIT_BITS
     LAST_BINS: tl.constexpr = 1 << LAST_BITS
     row = tl.program_id(0)
-    req_idx = _request_of_row(cu_num_draft_tokens_ptr, row, batch_size, search_steps)
-    temp = tl.load(temperatures_ptr + req_idx).to(tl.float32)
-    top_k, top_p = _request_filter(
-        top_k_ptr, top_k_val, top_p_ptr, top_p_val, req_idx, K_PER_ROW, P_PER_ROW
-    )
-    floor = tl.full((), float("-inf"), tl.float32)
-    if _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED):
-        if PREFIX == _PREFIX_RECORDED:
-            prefix, above_n, above_m = _filter_state_load(
-                filter_i32_ptr,
-                filter_f32_ptr,
-                row.to(tl.int64),
-                True,
-                SPLIT * BINS,
-                I32_WIDTH,
-                F32_WIDTH,
-            )
-        else:
-            prefix, above_n, above_m = _filter_descend(
-                filter_i32_ptr,
-                filter_f32_ptr,
-                row,
-                num_tokens,
-                last_pass,
-                True,
-                top_k,
-                top_p,
-                SPLIT,
-                DIGIT_BITS,
-                I32_WIDTH,
-                F32_WIDTH,
-            )
-        bins = tl.arange(0, LAST_BINS)
-        counts = _summed_floor_counts(floor_counts_ptr, row, splits, LAST_BINS)
-        if WEIGHED:
-            mass_above = above_m
-        else:
-            tiles = tl.arange(0, BLOCK_TILE)
-            mass_above = tl.sum(
-                tl.load(
-                    floor_mass_ptr + tiles * num_tokens + row,
-                    mask=tiles < tl.cdiv(vocab_size, BLOCK_V),
-                    other=0.0,
-                ),
-                axis=0,
-            )
-        row_max = tl.load(row_max_ptr + row)
-        inv_z = tl.load(row_inv_z_ptr + row)
-        keys = (prefix << LAST_BITS) | bins.to(tl.uint32)
-        p = tl.exp(_key_logit(keys, KEY_BITS) / temp - row_max) * inv_z
-        masses = tl.where(counts > 0, counts.to(tl.float32) * p, 0.0)
-        pick, _, m_add, m_at = _filter_pick(
-            counts, masses, above_n, above_m, top_k, top_p, LAST_BINS
+    if _left_to_descend(resolved_ptr, row, SKIP_RESOLVED):
+        req_idx = _request_of_row(
+            cu_num_draft_tokens_ptr, row, batch_size, search_steps
         )
-        floor = _key_logit((prefix << LAST_BITS) | pick.to(tl.uint32), KEY_BITS)
-        tl.store(row_inv_z_ptr + row, inv_z / (mass_above + m_add + m_at))
-    # A counted row's floor is `_ratio_filter_count_kernel`'s.
-    counted = _counted_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED)
-    tl.store(row_floor_ptr + row, floor, mask=~counted)
+        temp = tl.load(temperatures_ptr + req_idx).to(tl.float32)
+        top_k, top_p = _request_filter(
+            top_k_ptr, top_k_val, top_p_ptr, top_p_val, req_idx, K_PER_ROW, P_PER_ROW
+        )
+        floor = tl.full((), float("-inf"), tl.float32)
+        if _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED):
+            if PREFIX == _PREFIX_RECORDED:
+                prefix, above_n, above_m = _filter_state_load(
+                    filter_i32_ptr,
+                    filter_f32_ptr,
+                    row.to(tl.int64),
+                    True,
+                    SPLIT * BINS,
+                    I32_WIDTH,
+                    F32_WIDTH,
+                )
+            else:
+                prefix, above_n, above_m = _filter_descend(
+                    filter_i32_ptr,
+                    filter_f32_ptr,
+                    row,
+                    num_tokens,
+                    last_pass,
+                    True,
+                    top_k,
+                    top_p,
+                    SPLIT,
+                    DIGIT_BITS,
+                    I32_WIDTH,
+                    F32_WIDTH,
+                )
+            bins = tl.arange(0, LAST_BINS)
+            counts = _summed_floor_counts(floor_counts_ptr, row, splits, LAST_BINS)
+            if WEIGHED:
+                mass_above = above_m
+            else:
+                tiles = tl.arange(0, BLOCK_TILE)
+                mass_above = tl.sum(
+                    tl.load(
+                        floor_mass_ptr + tiles * num_tokens + row,
+                        mask=tiles < tl.cdiv(vocab_size, BLOCK_V),
+                        other=0.0,
+                    ),
+                    axis=0,
+                )
+            row_max = tl.load(row_max_ptr + row)
+            inv_z = tl.load(row_inv_z_ptr + row)
+            keys = (prefix << LAST_BITS) | bins.to(tl.uint32)
+            p = tl.exp(_key_logit(keys, KEY_BITS) / temp - row_max) * inv_z
+            masses = tl.where(counts > 0, counts.to(tl.float32) * p, 0.0)
+            pick, _, m_add, m_at = _filter_pick(
+                counts, masses, above_n, above_m, top_k, top_p, LAST_BINS
+            )
+            floor = _key_logit((prefix << LAST_BITS) | pick.to(tl.uint32), KEY_BITS)
+            tl.store(row_inv_z_ptr + row, inv_z / (mass_above + m_add + m_at))
+        # A counted row's floor is `_ratio_filter_count_kernel`'s.
+        counted = _counted_row(
+            temp, top_k, top_p, vocab_size, greedy_temperature, COUNTED
+        )
+        tl.store(row_floor_ptr + row, floor, mask=~counted)
 
 
 def descend_floor(
@@ -629,11 +662,14 @@ def descend_floor(
     parts: tuple[torch.Tensor, ...],
     counted: int,
     logits_rows: torch.Tensor | None = None,
+    *,
+    resolved: torch.Tensor | None = None,
 ) -> None:
     """Each descended row's floor and renormalized ``row_inv_z``, in ``rows =
     (row_max, row_inv_z, row_floor)``, through ``parts = (filter_f32,
     floor_mass, filter_i32, floor_counts)``. ``counted`` is the count's
-    largest top-k, 0 when the batch counts none; those rows are skipped."""
+    largest top-k, 0 when the batch counts none. The descent skips those rows
+    and rows marked by ``resolved`` when given."""
     vocab_size = target_logits.shape[1]
     num_tokens = target_logits.shape[0] if logits_rows is None else logits_rows.numel()
     batch_size = cu_num_draft_tokens.shape[0]
@@ -653,6 +689,7 @@ def descend_floor(
         "P_PER_ROW": filters.p_rows,
         "COUNTED": counted,
     }
+    resolved_args = {"resolved_ptr": resolved, "SKIP_RESOLVED": resolved is not None}
     passes = (key_bits - _FILTER_LAST_BITS) // _FILTER_DIGIT_BITS
     weigh = filters.weigh
     # Unweighted bf16: the key's top byte is one 8-bit count (the floor
@@ -682,6 +719,7 @@ def descend_floor(
             BLOCK_V=block_v,
             **layout,
             WEIGH=weigh,
+            **resolved_args,
             num_warps=_FILTER_WEIGH_WARPS if weigh else 8,
         )
     # The last count: one program per tile for a small batch, so a row's
@@ -722,6 +760,7 @@ def descend_floor(
             tiles_per_split,
             **floor,
             PREFIX=prefix.value,
+            **resolved_args,
             num_warps=8,
         )
 
@@ -772,5 +811,6 @@ def descend_floor(
         BLOCK_TILE=triton.next_power_of_2(floor_n_tiles),
         **floor,
         PREFIX=prefix.value,
+        **resolved_args,
         num_warps=4,
     )

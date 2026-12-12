@@ -12,6 +12,7 @@ apart (about ``exp(-max)`` of mass each), and top-p compares a sum to top_p.
 `Sampler.keep_top_k_ties` keeps the bonus draw's tie groups whole too.
 """
 
+from functools import lru_cache
 from typing import NamedTuple
 
 import torch
@@ -246,6 +247,13 @@ class CountRuns(NamedTuple):
     ids: torch.Tensor  # [cells] int32
 
 
+class BF16HistogramScratch(NamedTuple):
+    """Per-tile BF16 counts and which rows have a known top-p floor."""
+
+    histograms: torch.Tensor
+    resolved: torch.Tensor
+
+
 class FilterScratch(NamedTuple):
     """`ratio_target_p.filter_floor`'s work buffers."""
 
@@ -255,6 +263,20 @@ class FilterScratch(NamedTuple):
     #: A row of last-digit counts per (row, split) of the last count.
     floor_counts: torch.Tensor
     runs: CountRuns
+    bf16_histogram: BF16HistogramScratch
+
+
+_BF16_HISTOGRAM_BINS = 512
+
+
+@lru_cache(maxsize=1)
+def _bf16_histogram_bins() -> int:
+    if torch.version.hip is not None and torch.cuda.is_available():
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        if get_gfx_runtime() == "gfx1250":
+            return _BF16_HISTOGRAM_BINS
+    return 0
 
 
 def filter_scratch(
@@ -264,10 +286,16 @@ def filter_scratch(
     stats pass over ``stats_block_v`` tiles included."""
     f32, i32 = torch.float32, torch.int32
     cells = _count_run_cells(num_tokens, vocab_size, stats_block_v)
+    bins = _bf16_histogram_bins()
+    stats_tiles = triton.cdiv(vocab_size, stats_block_v)
     return FilterScratch(
         Region((2, num_tokens, _FILTER_F32_WIDTH), f32),
         Region((triton.cdiv(vocab_size, _FILTER_BLOCK_V), num_tokens), f32),
         Region((2, num_tokens, _FILTER_I32_WIDTH), i32),
         Region((max(num_tokens, _FILTER_FLOOR_PROGRAMS) * _FILTER_LAST_BINS,), i32),
         CountRuns(Region((cells,), i32), Region((cells,), i32)),
+        BF16HistogramScratch(
+            Region((num_tokens, stats_tiles, bins), torch.int16),
+            Region((num_tokens if bins else 0,), i32),
+        ),
     )
