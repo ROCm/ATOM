@@ -329,6 +329,7 @@ class BlockManager:
         # Whether asking marks what this rank already holds of the prefix as
         # just used, so the room made for the copy is not taken from it.
         self._refresh_local_prefix = envs.ATOM_POOL_REFRESH_LOCAL_PREFIX
+        self._copy_tail_first = envs.ATOM_POOL_COPY_TAIL_FIRST
         # When each sequence was last asked for, and how long after that
         # admission asks again (`shared_prefix_pending`); 0 asks once.
         self._shared_prefix_asked_at: WeakKeyDictionary[Sequence, float] = (
@@ -1656,7 +1657,9 @@ class BlockManager:
         keep."""
         self.kv.claim_many(block_ids)
         free = self.kv.free
-        for block_id in block_ids:
+        # Tail first with ATOM_POOL_COPY_TAIL_FIRST: the head of the prefix is
+        # then the most recently released, the last of it to be evicted.
+        for block_id in reversed(block_ids) if self._copy_tail_first else block_ids:
             free(block_id)
 
     def shared_prefix_pending(self, seq: Sequence) -> bool:
@@ -2284,6 +2287,10 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
+        # The hit is claimed: what a landed copy kept held for this request
+        # (ATOM_POOL_COPY_KEEP_LANDED_S) goes back to the cache before the
+        # fresh blocks are granted.
+        self.kv.release_landed(seq.id)
         self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
             seq.block_table.append(self._fresh_block())
@@ -4107,6 +4114,7 @@ class BlockManager:
             self.kv.free(block_id)
 
     def deallocate(self, seq: Sequence):
+        self.kv.release_landed(seq.id)
         for block_id in reversed(seq.block_table):
             self.kv.free(block_id)
         seq.num_cached_tokens = 0

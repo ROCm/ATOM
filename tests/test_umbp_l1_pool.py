@@ -885,3 +885,137 @@ class TestBackgroundFetch:
         self.wait(b, "s")
         assert b.lookup(1) == -1 and b.lookup(2) == -1
         assert b.num_used == 0 and b.num_indexed == 0
+
+
+class TestLandedCopyEviction:
+    """A copy that landed for a waiting request, before that request runs.
+
+    The scheduler admits the request a pass or more after its copy landed, and
+    other requests' grants run in between. Released head first, the copy's
+    first block is the pool's coldest: one eviction there and the request hits
+    nothing past its local part (P log of t1211u5: request 16624, 5999 blocks
+    copied, 128 tokens hit).
+    """
+
+    def wait(self, pool, owner):
+        deadline = time.monotonic() + 10
+        while pool.fetch_pending(owner):
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+            pool.poll_fetches(new_pass=False)
+
+    def landed(self, l1, monkeypatch, *, tail_first="0", keep_s="0"):
+        monkeypatch.setenv("ATOM_POOL_COPY_TAIL_FIRST", tail_first)
+        monkeypatch.setenv("ATOM_POOL_COPY_KEEP_LANDED_S", keep_s)
+        a, b = make_pool(l1, "a", 8), make_pool(l1, "b", 4)
+        cache(a, [1, 2, 3])
+        assert b.fetch_async("s", [1, 2, 3], lambda i: toks(i))
+        self.wait(b, "s")
+        settle(b)
+        return b
+
+    def grant(self, pool, n):
+        for _ in range(n):
+            pool.allocate(pool.pop())
+
+    def test_head_first_loses_the_head(self, l1, monkeypatch):
+        b = self.landed(l1, monkeypatch)
+        self.grant(b, 2)  # the vacant block, then one eviction
+        assert b.lookup(1) == -1 and b.lookup(2) != -1 and b.lookup(3) != -1
+
+    def test_tail_first_loses_the_tail(self, l1, monkeypatch):
+        b = self.landed(l1, monkeypatch, tail_first="1")
+        self.grant(b, 2)
+        assert b.lookup(1) != -1 and b.lookup(2) != -1 and b.lookup(3) == -1
+
+    def test_a_kept_copy_survives_other_grants(self, l1, monkeypatch):
+        b = self.landed(l1, monkeypatch, keep_s="60")
+        assert b.num_used == 3 and b.num_indexed == 3
+        self.grant(b, 1)  # the vacant block; nothing else may be taken
+        assert b.num_free == 0
+        assert all(b.lookup(h) != -1 for h in (1, 2, 3))
+        b.release_landed("s")
+        assert b.num_used == 1 and b.num_reusable_free == 3
+        b.release_landed("s")  # a second release is a no-op
+        assert b.num_used == 1
+
+    def test_a_kept_copy_is_let_go_at_its_deadline(self, l1, monkeypatch):
+        b = self.landed(l1, monkeypatch, keep_s="0.001")
+        time.sleep(0.01)
+        b.poll_fetches(new_pass=True)
+        assert b.num_used == 0 and b.landed_expired == 1
+        assert all(b.lookup(h) != -1 for h in (1, 2, 3))
+
+    def test_a_new_ask_lets_the_kept_copy_go(self, l1, monkeypatch):
+        b = self.landed(l1, monkeypatch, keep_s="60")
+        assert not b.fetch_async("s", [], lambda i: toks(i))
+        assert b.num_used == 0 and b.num_reusable_free == 3
+
+
+class TestLandedCopyAdmission:
+    @pytest.fixture
+    def ranks(self, l1, monkeypatch):
+        monkeypatch.setenv("ATOM_POOL_COPY_KEEP_LANDED_S", "60")
+        monkeypatch.setenv("ATOM_POOL_COPY_TAIL_FIRST", "1")
+        cfg = MockConfig(
+            num_kvcache_blocks=32, kv_cache_block_size=4, enable_prefix_caching=True
+        )
+        made = iter(range(8))
+
+        def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
+            return make_pool(
+                l1,
+                f"keep{next(made)}",
+                num_blocks,
+                on_evict=on_evict,
+                on_remap=on_remap,
+            )
+
+        monkeypatch.setattr(bm_module, "make_block_pool", make)
+        return BlockManager(cfg), BlockManager(cfg)
+
+    def test_admission_claims_the_kept_copy_and_lets_the_hold_go(
+        self, ranks, seq_factory
+    ):
+        rank0, rank1 = ranks
+        if not rank1.kv.async_fetch:
+            pytest.skip("the pool copies in the foreground")
+        tokens = list(range(20))
+        first = seq_factory(tokens)
+        rank0.allocate(first, 0)
+        rank0.hash_blocks(first, len(tokens))
+        settle(rank0.kv)
+
+        second = seq_factory(tokens + [100, 101])
+        assert rank1.shared_prefix_pending(second)
+        land(rank1, second)
+        held = rank1.kv.num_used
+        assert held == 5  # kept for `second` until it is admitted
+        hit = rank1.can_allocate(second)
+        assert hit == 5
+        rank1.allocate(second, hit)
+        assert second.num_cached_tokens == 20
+        # Its own blocks now, held once: by the request, not the copy.
+        assert rank1.kv.num_used == len(second.block_table)
+        for block_id in second.block_table[:5]:
+            assert rank1.kv.block(block_id).ref_count == 1
+        rank1.deallocate(second)
+        assert rank1.kv.num_used == 0
+
+    def test_deallocating_a_request_never_admitted_lets_the_hold_go(
+        self, ranks, seq_factory
+    ):
+        rank0, rank1 = ranks
+        if not rank1.kv.async_fetch:
+            pytest.skip("the pool copies in the foreground")
+        tokens = list(range(20))
+        first = seq_factory(tokens)
+        rank0.allocate(first, 0)
+        rank0.hash_blocks(first, len(tokens))
+        settle(rank0.kv)
+        second = seq_factory(tokens + [100, 101])
+        assert rank1.shared_prefix_pending(second)
+        land(rank1, second)
+        assert rank1.kv.num_used == 5
+        rank1.deallocate(second)  # an abort while waiting
+        assert rank1.kv.num_used == 0 and rank1.kv.num_reusable_free == 5

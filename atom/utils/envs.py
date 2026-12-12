@@ -2192,6 +2192,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_COPY_REASK_S": lambda: _finite_float_env(
         "ATOM_POOL_COPY_REASK_S", 0.0, allow_zero=True
     ),
+    # A pool the DP ranks share: a copy brought in for a waiting request (and
+    # the local part `ATOM_POOL_REFRESH_LOCAL_PREFIX` refreshes) is released
+    # tail first, so the head of the prefix is the most recently used. Off
+    # (default): head first, which makes the prefix's first copied block the
+    # pool's coldest, and the first slots any later grant evicts -- one evicted
+    # block there and the request hits nothing past its local part.
+    "ATOM_POOL_COPY_TAIL_FIRST": lambda: _flag_env("ATOM_POOL_COPY_TAIL_FIRST"),
+    # A pool the DP ranks share: seconds a copy that landed stays held for the
+    # request it was made for, so other requests' grants cannot evict it before
+    # that request is admitted (its `allocate` then claims the blocks and the
+    # hold is let go; so does its deallocation, a new ask for it, or the
+    # deadline). 0 (default): landed blocks are released at once.
+    "ATOM_POOL_COPY_KEEP_LANDED_S": lambda: _finite_float_env(
+        "ATOM_POOL_COPY_KEEP_LANDED_S", 0.0, allow_zero=True
+    ),
     # 0: the cached_first ordering probe starts no copy, so a request deep in
     # the queue does not pull its prefix in long before it can run; the early
     # copy (the first waiting requests) and admission start it. 1 as before.

@@ -228,6 +228,11 @@ class KVBlockPool(ABC):
         scheduling pass, before any prefix walk (`new_pass`), and again within
         a pass by a scheduler that waited for copies it had just started."""
 
+    def release_landed(self, owner: Hashable) -> None:
+        """Let go of blocks a landed background copy keeps held for `owner`
+        until its admission (ATOM_POOL_COPY_KEEP_LANDED_S). A no-op where
+        nothing is kept."""
+
     def take_block_copies(self) -> tuple[tuple[int, int], ...]:
         """Whole-block copies (source id, destination id) the batch being
         built must run before its forward, taken once."""

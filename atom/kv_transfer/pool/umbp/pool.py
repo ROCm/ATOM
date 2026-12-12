@@ -62,6 +62,7 @@ from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.kv_block import Block
 from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -285,6 +286,14 @@ class UmbpL1Pool(KVBlockPool):
         # Bumped by `clear_index`: a copy started before a clear (a weight
         # update, a cache reset) must not be indexed after it.
         self._clear_generation = 0
+        # ATOM_POOL_COPY_TAIL_FIRST: landed blocks are released tail first, so
+        # the head of the copied prefix is the most recently used.
+        self._tail_first = envs.ATOM_POOL_COPY_TAIL_FIRST
+        # ATOM_POOL_COPY_KEEP_LANDED_S: owner -> (block ids, deadline) of a
+        # copy that landed and is still held for the request it was made for.
+        self._keep_landed_s = envs.ATOM_POOL_COPY_KEEP_LANDED_S
+        self._landed: dict = {}
+        self.landed_expired = 0
 
     # ------------------------------- counts -------------------------------- #
     @property
@@ -600,6 +609,9 @@ class UmbpL1Pool(KVBlockPool):
         self._check_fetch_state()
         if owner in self._fetches:
             return True
+        # A new ask for the owner: what an earlier copy kept for it goes back to
+        # the cache (the walk that follows still finds what is indexed).
+        self.release_landed(owner)
         if not hashes:
             return False
         asked = time.perf_counter()
@@ -688,6 +700,8 @@ class UmbpL1Pool(KVBlockPool):
         self._check_fetch_state()
         if new_pass:
             self._pass += 1
+            if self._landed:
+                self._expire_landed()
         if not self._fetches:
             return
         done = [o for o, entry in self._fetches.items() if entry[0].done()]
@@ -721,13 +735,26 @@ class UmbpL1Pool(KVBlockPool):
             landed = len(slots) if generation == self._clear_generation else 0
             index = self._hash_to_block_id
             published = 0
+            kept: list[int] = []
             for i, block_id in enumerate(ids):
                 h = hashes[i]
                 # Computed here meanwhile: keep that copy, drop this one.
                 if i < landed and h not in index:
                     self.publish(block_id, h, tokens_of(i))
                     published += 1
-                self.free(block_id)
+                    kept.append(block_id)
+                else:
+                    self.free(block_id)
+            if self._keep_landed_s > 0 and kept:
+                # Held for `owner` until its admission claims them
+                # (`release_landed`) or the deadline: other requests' grants
+                # cannot evict a prefix that has just been copied in for it.
+                self._landed[owner] = (
+                    kept,
+                    time.monotonic() + self._keep_landed_s,
+                )
+            else:
+                self._free_chain(kept)
             if published:
                 # A memoised walk stops at a miss it rereads; make it reread.
                 self.index_version += 1
@@ -764,6 +791,28 @@ class UmbpL1Pool(KVBlockPool):
                     asking * 1e3,
                 )
 
+    def _free_chain(self, block_ids: list[int]) -> None:
+        """Release blocks of one prefix chain, in chain order. Tail first with
+        ATOM_POOL_COPY_TAIL_FIRST: the pool evicts its least recently released
+        block first, and an evicted head block makes the rest of the chain
+        unreachable."""
+        for block_id in reversed(block_ids) if self._tail_first else block_ids:
+            self.free(block_id)
+
+    def release_landed(self, owner: Hashable) -> None:
+        """Let go of what a landed copy kept held for `owner`
+        (ATOM_POOL_COPY_KEEP_LANDED_S): after its admission claimed the blocks
+        it hits, or when it no longer needs them. A no-op without a hold."""
+        entry = self._landed.pop(owner, None)
+        if entry is not None:
+            self._free_chain(entry[0])
+
+    def _expire_landed(self) -> None:
+        now = time.monotonic()
+        for owner in [o for o, (_, end) in self._landed.items() if end <= now]:
+            self.landed_expired += 1
+            self.release_landed(owner)
+
     def _fetch_executor(self):
         if self._executor is None:
             from concurrent.futures import ThreadPoolExecutor
@@ -774,6 +823,8 @@ class UmbpL1Pool(KVBlockPool):
         return self._executor
 
     def close(self) -> None:
+        for owner in list(self._landed):
+            self.release_landed(owner)
         try:
             self.flush()
         except Exception:  # noqa: BLE001 - the server may already be gone
@@ -1504,6 +1555,9 @@ class UmbpBlockPool(KVBlockPool):
 
     def poll_fetches(self, new_pass: bool = True) -> None:
         self.umbp.poll_fetches(new_pass)
+
+    def release_landed(self, owner: Hashable) -> None:
+        self.umbp.release_landed(owner)
 
     def flush(self) -> None:
         self.umbp.flush()
