@@ -414,13 +414,14 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
     ``max_tokens`` from which AITER picks the fused route.
 
     The DP group's padded rows (a captured graph's bucket) where the step is
-    unified, else the max of every rank's rows. The route depends on the rows alone, so a graph capture
-    takes the route its eager run takes (small-input up to its capacity,
-    large-input above it) and the eager warmup before a capture compiles the
-    kernels and allocates the workspaces the capture launches.
+    unified, else the max of every rank's rows. The route depends on the rows
+    alone, so a graph capture takes the route its eager run takes (small-input
+    up to its capacity, large-input above it) and the eager warmup before a
+    capture compiles the kernels and allocates the workspaces the capture
+    launches.
 
-    ``mtpr`` where no row count is known (no context) or every rank's is 0: the capacity bounds every
-    rank's rows.
+    ``mtpr`` where no row count is known (no context) or every rank's is 0:
+    the capacity bounds every rank's rows.
 
     ``pcp_merge``: every PCP rank runs the experts over the same rows, which a
     split pass gathers from the PCP shards of the step's rows padded to a PCP
