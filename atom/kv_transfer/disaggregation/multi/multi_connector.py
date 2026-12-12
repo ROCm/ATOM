@@ -1016,6 +1016,14 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         for connector in self._connectors:
             connector.abort_send(seq)
 
+    def abort_advertised_send(self, seq: Any) -> bool:
+        queued = False
+        for connector in self._connectors:
+            callback = getattr(connector, "abort_advertised_send", None)
+            if callable(callback) and callback(seq):
+                queued = True
+        return queued
+
     def process_pd_completions(self, output: KVConnectorOutput) -> KVConnectorOutput:
         for connector in self._connectors:
             output = connector.process_pd_completions(output)

@@ -252,6 +252,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
+    # Mooncake P/D producer (TP-TP, non-chunked): seconds a finished request's
+    # source may sit with no write of it running -- never pulled by decode, or
+    # its last write failed -- before the producer retires the send and frees
+    # the blocks and state slot. A write request arriving later is refused, so
+    # decode fails that receive rather than read reused pages. As vLLM's NIXL
+    # abort timeout. 0 = keep the source until decode's write (the old rule).
+    "ATOM_PD_SEND_TIMEOUT_S": lambda: float(os.getenv("ATOM_PD_SEND_TIMEOUT_S", "480")),
     # Mooncake P/D consumer: order each receive's write request after the GPU
     # work pending on its destination memory (pages and staging row) with one
     # event on the compute stream per receive, recorded once that memory is

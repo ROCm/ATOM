@@ -4126,6 +4126,19 @@ class Scheduler:
             if seq.id == req_id:
                 seq.status = SequenceStatus.ABORTED
                 return True
+        # A finished P/D request parked until D pulls its KV: the abort means
+        # no pull may come, so the send owner retires its claim (once no read
+        # of it runs) and the normal `finished_sending` path frees the blocks
+        # and state slot. An aborted load's cleanup is its own path. Found only
+        # when the connector queued that retirement (not for a PP or chunked
+        # source, or a backend without one).
+        seq = self._deferred_sequence(req_id)
+        if seq is not None and not getattr(
+            seq, "_awaiting_aborted_load_cleanup", False
+        ):
+            callback = getattr(self.kv_connector, "abort_advertised_send", None)
+            if callable(callback) and self._connector_should_defer_free(seq):
+                return bool(callback(seq))
         return False
 
     def abort_waiting(self, reason: str) -> int:
