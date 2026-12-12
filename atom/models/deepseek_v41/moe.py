@@ -151,15 +151,16 @@ class MoE(V4MoE):
         self,
         x: torch.Tensor,
         shared_partial: torch.Tensor | None = None,
+        router_logits: torch.Tensor | None = None,
         before_stage2_for_rows=None,
         before_shared_add=None,
         stage2_stream: torch.cuda.Stream | None = None,
         shared_ready: torch.cuda.Event | None = None,
     ) -> tuple[torch.Tensor, bool]:
-        routed, is_complete = self.experts.forward_maybe_comm_fused(
+        routed, is_complete = super().routed_expert_forward(
             x,
-            self.router_logits(x),
-            shared_partial,
+            shared_partial=shared_partial,
+            router_logits=router_logits,
             before_stage2_for_rows=before_stage2_for_rows,
             before_shared_add=before_shared_add,
             stage2_stream=stage2_stream,
