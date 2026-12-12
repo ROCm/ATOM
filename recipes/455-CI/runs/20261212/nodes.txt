@@ -1,0 +1,9 @@
+tray                       boot (UTC)      amdgpu loads this boot (UTC)   mtype/noretry/recov/halt  vPOD  voltage offset
+  ctheliosr-rck-g02-e15-06 12-12 04:03:10  12-12 04:14:16                 -1/1/0/1                  16    native
+  ctheliosr-rck-g02-e15-07 12-12 03:24:33  12-12 04:05:44                 -1/1/0/1                  16    native
+  FAIL boots 38 min apart (limit 30 min): not one power-cycle batch
+  OK   amdgpu loads within 8 min
+  OK   one UALink vPOD
+  OK   one driver mode (-1/1/0/1)
+  OK   one voltage offset (native)
+BOOT BATCH FAIL

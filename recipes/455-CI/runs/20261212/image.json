@@ -1,0 +1,16 @@
+{
+ "image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261212",
+ "digest": "sha256:14c3ce345acccccfad9a3e35f3d84d52381b28c2c4fd4d34c718aab5d2f9f66c",
+ "base_image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261209",
+ "atom": {
+  "commit": "51ba0aa843fabcfb204399364df9e28a8a39cc6a",
+  "date": "2026-12-12",
+  "title": "[DeepSeek-V4.1] Mono: place every layer build's K2b past the indexer regions (garbage column in 12-row decode steps) (#4436)"
+ },
+ "aiter": {
+  "commit": "6bc089a6bc1a029db3e294f96d0f35e1308fe637",
+  "date": "2026-12-12",
+  "title": "[Config] [Tune] Add Ergo TP4/TP8 BF16 GEMM configs for gfx950 (#9621)"
+ },
+ "dependency_changes": []
+}

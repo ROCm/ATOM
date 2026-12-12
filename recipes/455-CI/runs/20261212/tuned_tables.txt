@@ -1,0 +1,14 @@
+aiter tuned tables eff012836a0663f2dc82b6e3fa47a69d0f98295c -> 6bc089a6bc1a029db3e294f96d0f35e1308fe637, files: all
+
+== tuned_grouped_fmoe: 637 rows on gfx1250 / 256 (old 636)
+  file                                                         added removed changed us-only
+  dsv41_flash_tuned_grouped_fmoe.csv                               1       0       3       0
+    changed ('256', '131072', '5120', '2304', '24', '-1', 'ActivationType.Silu', 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', '1', '0', '1', 'gfx1250') tile_m: 64 -> 128
+    changed ('256', '16384', '5120', '2304', '24', '-1', 'ActivationType.Silu', 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', '1', '0', '1', 'gfx1250') num_buffer_stage2: 2 -> 3, num_buffers: 2 -> 3, tile_k: 128 -> 256, tile_m: 64 -> 128, tile_m2: 64 -> 128, tile_n2: 512 -> 256
+    changed ('256', '8192', '5120', '2304', '24', '-1', 'ActivationType.Silu', 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', '1', '0', '1', 'gfx1250') tile_k: 256 -> 128, tile_k2: 256 -> 128, tile_m: 64 -> 128, tile_m2: 64 -> 128
+    pick [dsv41_flash_tuned_grouped_fmoe.csv] {'gfx': 'gfx1250', 'cu_num': '256', 'token': '131072', 'model_dim': '5120', 'inter_dim': '2304', 'expert': '24', 'topk': '-1', 'act_type': 'ActivationType.Silu', 'dtype': 'torch.bfloat16', 'q_dtype_a': 'torch.float4_e2m1fn_x2', 'q_dtype_w': 'torch.float4_e2m1fn_x2', 'q_type': 'QuantType.per_1x32', 'ep_fused': '1'}: ('64', '256', '128', '64', '512', '256') [dsv41_flash_tuned_grouped_fmoe.csv] -> ('128', '256', '128', '64', '512', '256') [dsv41_flash_tuned_grouped_fmoe.csv]
+    pick [dsv41_flash_tuned_grouped_fmoe.csv] {'gfx': 'gfx1250', 'cu_num': '256', 'token': '16384', 'model_dim': '5120', 'inter_dim': '2304', 'expert': '24', 'topk': '-1', 'act_type': 'ActivationType.Silu', 'dtype': 'torch.bfloat16', 'q_dtype_a': 'torch.float4_e2m1fn_x2', 'q_dtype_w': 'torch.float4_e2m1fn_x2', 'q_type': 'QuantType.per_1x32', 'ep_fused': '1'}: ('64', '256', '128', '64', '512', '256') [dsv41_flash_tuned_grouped_fmoe.csv] -> ('128', '256', '256', '128', '256', '256') [dsv41_flash_tuned_grouped_fmoe.csv]
+    pick [dsv41_flash_tuned_grouped_fmoe.csv] {'gfx': 'gfx1250', 'cu_num': '256', 'token': '8192', 'model_dim': '5120', 'inter_dim': '2304', 'expert': '24', 'topk': '-1', 'act_type': 'ActivationType.Silu', 'dtype': 'torch.bfloat16', 'q_dtype_a': 'torch.float4_e2m1fn_x2', 'q_dtype_w': 'torch.float4_e2m1fn_x2', 'q_type': 'QuantType.per_1x32', 'ep_fused': '1'}: ('64', '256', '256', '64', '256', '256') [dsv41_flash_tuned_grouped_fmoe.csv] -> ('128', '256', '128', '128', '256', '128') [dsv41_flash_tuned_grouped_fmoe.csv]
+  grouped-MoE picks: 3 changed, 0 from another file, 1 newly answered
+
+TUNED TABLES CHANGED (see above)
