@@ -2003,6 +2003,114 @@ def test_a_raising_step_votes_no_and_releases_what_it_took(
     assert len(_host_memory._PAGE_RUNS) == 0
 
 
+def _file_mapped_sources(tmp_path):
+    """A table's values and block scales over shared read-only mappings of a
+    safetensors file, loaded through the checkpoint reader's own
+    `weights.shared_tensor`, as the Engram tables are."""
+    from safetensors.torch import save_file
+
+    from atom.models.deepseek_v41.weights import shared_tensor
+
+    tensors = {
+        "values": torch.randn(64, 1024).to(torch.bfloat16),
+        "scales": (torch.arange(64 * 1024) % 251).to(torch.uint8).view(64, 1024),
+    }
+    path = tmp_path / "engram.safetensors"
+    save_file(tensors, str(path))
+    return [shared_tensor(path, name) for name in tensors], list(tensors.values())
+
+
+def _mapped_whole_pages(tensor):
+    """Whole pages of `tensor` mapped in this process (`/proc/self/pagemap`);
+    its two edge pages, which a drop leaves, are not counted."""
+    page = mmap.PAGESIZE
+    lo = -(-tensor.data_ptr() // page)
+    hi = (tensor.data_ptr() + tensor.nbytes) // page
+    fd = os.open("/proc/self/pagemap", os.O_RDONLY)
+    try:
+        raw = os.pread(fd, 8 * (hi - lo), 8 * lo)
+    finally:
+        os.close(fd)
+    return int(np.count_nonzero(np.frombuffer(raw, dtype="<u8") >> np.uint64(63)))
+
+
+def _fill_from_file_mapped_sources(tmp_path, share):
+    sources, expected = _file_mapped_sources(tmp_path)
+    assert all(torch.equal(s, t) for s, t in zip(sources, expected, strict=True))
+    assert all(_mapped_whole_pages(s) > 0 for s in sources)
+    views = _host_memory.pin_rows(sources, share=share)
+    assert views is not None
+    # No checkpoint page is still mapped by this process once it is filled ...
+    assert [_mapped_whole_pages(s) for s in sources] == [0, 0]
+    # ... the copy holds the tables, and the source reads back from the page cache.
+    for view, src, want in zip(views, sources, expected, strict=True):
+        assert torch.equal(view, want)
+        assert torch.equal(src, want)
+    return views
+
+
+def test_the_ipc_owner_drops_the_checkpoint_pages_it_fills_from(
+    monkeypatch, ipc, tmp_path
+):
+    """The node's first rank fills the whole layout itself on the default
+    route, and drops each source's pages as it copies them."""
+    share = FakeNodeShare(rank=0, peers={1: None})
+    views = _fill_from_file_mapped_sources(tmp_path, share)
+    assert ipc["attach"] == [] and len(ipc["allocator"].live) == 1
+    del views
+    gc.collect()
+
+
+def test_a_memfd_segment_fill_drops_the_checkpoint_pages_it_reads(
+    monkeypatch, shared_cudart, tmp_path
+):
+    """On the memfd route each rank fills its own segment and drops the
+    checkpoint pages of that slice."""
+    views = _fill_from_file_mapped_sources(tmp_path, FakeNodeShare())
+    assert shared_cudart.registered
+    del views
+    gc.collect()
+    assert shared_cudart.registered == []
+
+
+def test_a_memfd_segment_starting_inside_a_source_drops_only_its_slice(
+    monkeypatch, shared_cudart, tmp_path
+):
+    """Rank 1 of 2: its segment starts inside the values (the cut is at half
+    the layout), so it reads the values' tail and the scales, and unmaps those
+    pages. The values' head is rank 0's, read from its memfd: this rank never
+    read it, and its pages stay as they were."""
+    sources, expected = _file_mapped_sources(tmp_path)
+    values, scales = sources
+    offsets, total = page_offsets(sources)
+    cut = _host_memory._segment_bounds(total, 2)[1]
+    assert 0 < cut < offsets[1]  # inside the values
+    head = _host_memory._as_bytes(values)[:cut]
+    tail = _host_memory._as_bytes(values)[cut:]
+    assert all(torch.equal(s, t) for s, t in zip(sources, expected, strict=True))
+    mapped_head = _mapped_whole_pages(head)
+    assert mapped_head > 0 and _mapped_whole_pages(tail) > 0
+    assert _mapped_whole_pages(scales) > 0
+    fd = os.memfd_create("engram_test")
+    try:
+        os.ftruncate(fd, cut)
+        os.pwrite(fd, head.numpy().tobytes(), 0)
+        share = FakeNodeShare(rank=1, peers={0: (os.getpid(), fd)})
+        views = _host_memory.pin_rows(sources, share=share)
+    finally:
+        os.close(fd)
+    assert views is not None
+    # what this rank read is unmapped, what it did not read is left as it was
+    assert _mapped_whole_pages(tail) == 0
+    assert _mapped_whole_pages(scales) == 0
+    assert _mapped_whole_pages(head) == mapped_head
+    for view, want in zip(views, expected, strict=True):
+        assert torch.equal(view, want)
+    del view, views
+    gc.collect()
+    assert shared_cudart.registered == []
+
+
 def test_a_peer_without_a_memfd_raises(monkeypatch, shared_cudart):
     opened = record_mappings(monkeypatch)
     share = FakeNodeShare(rank=1, peers={0: None})
