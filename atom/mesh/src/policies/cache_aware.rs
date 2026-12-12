@@ -76,14 +76,15 @@ use rand::Rng;
 use tracing::debug;
 
 use super::{
-    get_healthy_worker_indices, normalize_model_key,
+    get_healthy_worker_indices, normalize_model_key, prompt_tokens,
     tree::{Candidates, Tree},
     utils::PeriodicTask,
-    CacheAwareConfig, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
+    CacheAwareConfig, LoadBalancingPolicy, MissTokens, RouteDecision, SelectWorkerInfo,
+    NO_HEALTHY_WORKERS,
 };
 use crate::{
     core::{Worker, WorkerType},
-    kv_index::PrefixMatchProvider,
+    kv_index::{ExactHits, PrefixMatchProvider},
 };
 
 fn make_tree_key(pool: &str, model: &str) -> String {
@@ -115,6 +116,50 @@ pub struct CacheAwarePolicy {
     missing_tree_warned: Arc<DashSet<String>>,
     kv_events: OnceLock<Arc<dyn PrefixMatchProvider>>,
     _eviction_task: Option<PeriodicTask>,
+}
+
+/// What the KV event index says each worker's device cache holds of a request's tokens,
+/// and what the stores say its engine then loads, in the workers' order.
+struct KvHits<'a> {
+    tokens: &'a [u32],
+    device: Vec<Option<u32>>,
+    /// The workers whose hit is what their exact KV events say alone.
+    exact: ExactHits,
+    /// What a token an engine loads counts for, against one its device cache holds.
+    weight: f64,
+    /// The tokens a worker's engine will report cached, where a store is asked.
+    stored: Option<Vec<Option<u32>>>,
+}
+
+impl KvHits<'_> {
+    /// The tokens the worker at `idx` reuses, its engine's loads included.
+    fn cached(&self, idx: usize) -> Option<u32> {
+        let device = self.device[idx];
+        self.stored.as_ref().map_or(device, |stored| stored[idx])
+    }
+
+    /// Those tokens as the match rate counts them: a loaded one at the store's weight.
+    fn score(&self, idx: usize) -> Option<f64> {
+        let device = self.device[idx]?;
+        let loaded = self
+            .cached(idx)
+            .map_or(0, |cached| cached.saturating_sub(device));
+        Some(f64::from(device) + self.weight * f64::from(loaded))
+    }
+
+    /// The tokens the device cache of the worker at `chosen` lacks, by why.
+    fn miss(&self, chosen: usize, healthy: &[usize]) -> MissTokens {
+        let exact = |idx: usize| self.exact.contains(idx);
+        let held = |idx: usize| self.device[idx].filter(|_| exact(idx)).map(u64::from);
+        let loaded = match &self.stored {
+            Some(stored) => stored[chosen]
+                .zip(self.device[chosen])
+                .map(|(all, device)| all.saturating_sub(device).into()),
+            // No store is asked: the engine loads nothing the router knows of.
+            None => Some(0),
+        };
+        MissTokens::of(self.tokens.len(), chosen, healthy, held, loaded)
+    }
 }
 
 /// The URLs of the healthy candidates, which a tree match may credit.
@@ -326,38 +371,51 @@ impl CacheAwarePolicy {
         Some(min_load_idx)
     }
 
+    /// What the KV event index and the stores hold of the request's tokens. None for a
+    /// request the index cannot match, as it has no tokens or has media, and without an
+    /// index.
+    async fn kv_hits<'a>(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'a>,
+    ) -> Option<KvHits<'a>> {
+        let tokens = info
+            .tokens
+            .filter(|tokens| !tokens.is_empty() && !info.carries_media)?;
+        let provider = self.kv_events.get()?;
+        let (device, exact) = provider.match_exact(tokens, workers);
+        let weight = provider.store_weight();
+        let stored = if weight > 0.0 {
+            Some(provider.cached_tokens(tokens, workers, &device).await)
+        } else {
+            None
+        };
+        Some(KvHits {
+            tokens,
+            device,
+            exact,
+            weight,
+            stored,
+        })
+    }
+
     /// The tree's affinity branch, with the match rate of the KV event index: the share of
     /// the request's tokens a worker's device cache holds, each token its engine will then
     /// load from its store counted at `--kv-storage-weight`; the highest first, then the lower
-    /// load. None leaves the request to the tree: it has no tokens or has media, or no
-    /// candidate's match rate is above `cache_threshold`.
-    async fn select_by_kv_events(
+    /// load. None leaves the request to the tree: no candidate's match rate is above
+    /// `cache_threshold`.
+    fn select_by_kv_events(
         &self,
+        kv: &KvHits<'_>,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
         healthy_indices: &[usize],
         model_id: &str,
     ) -> Option<(Option<usize>, RouteDecision)> {
-        let tokens = info
-            .tokens
-            .filter(|tokens| !tokens.is_empty() && !info.carries_media)?;
-        let provider = self.kv_events.get()?;
-        let hits = provider.match_workers(tokens, workers);
-        let weight = provider.store_weight();
-        let stored = if weight > 0.0 {
-            Some(provider.cached_tokens(tokens, workers, &hits).await)
-        } else {
-            None
-        };
-        let cached = |idx: usize| stored.as_ref().map_or(hits[idx], |stored| stored[idx]);
-        let score = |idx: usize| {
-            let device = hits[idx]?;
-            let loaded = cached(idx).map_or(0, |cached| cached.saturating_sub(device));
-            Some(f64::from(device) + weight * f64::from(loaded))
-        };
+        let tokens = kv.tokens;
         let (idx, score) = healthy_indices
             .iter()
-            .filter_map(|&idx| Some((idx, score(idx)?)))
+            .filter_map(|&idx| Some((idx, kv.score(idx)?)))
             .max_by(|&(a, x), &(b, y)| {
                 let lower_load = || workers[b].load().cmp(&workers[a].load());
                 x.total_cmp(&y).then_with(lower_load)
@@ -374,13 +432,49 @@ impl CacheAwarePolicy {
         }
         self.routed(info, workers[idx].as_ref());
         workers[idx].increment_processed();
-        let estimate = cached(idx).map(|cached| f64::from(cached) / tokens.len() as f64);
+        if let Some(sink) = info.candidates {
+            sink.weigh(workers, healthy_indices, |idx, mut candidate| {
+                candidate.gpu = kv.device[idx].map(u64::from);
+                let loaded = kv
+                    .stored
+                    .as_ref()
+                    .and_then(|stored| stored[idx])
+                    .zip(kv.device[idx]);
+                candidate.store = loaded.map(|(all, device)| all.saturating_sub(device).into());
+                // The tokens the worker would not reuse, counted as its score counts them.
+                match kv.score(idx) {
+                    Some(score) => candidate.with_cost(tokens.len() as f64 - score),
+                    None => candidate,
+                }
+            });
+        }
+        let estimate = kv
+            .cached(idx)
+            .map(|cached| f64::from(cached) / tokens.len() as f64);
         let decision = RouteDecision {
             match_ratio: Some(match_rate),
             estimated_hit_ratio: estimate,
+            miss: Some(kv.miss(idx, healthy_indices)),
             ..RouteDecision::branch("kv_affinity")
         };
         Some((Some(idx), decision))
+    }
+
+    /// With an index, the tokens of the request's prompt that the device cache of the
+    /// worker at `chosen` lacks, by why: as `kv` says, and all of them for a reason the
+    /// router cannot tell where the index was not asked.
+    fn miss(
+        &self,
+        kv: Option<&KvHits<'_>>,
+        info: &SelectWorkerInfo<'_>,
+        chosen: usize,
+        healthy: &[usize],
+    ) -> Option<MissTokens> {
+        self.kv_events.get()?;
+        Some(match kv {
+            Some(kv) => kv.miss(chosen, healthy),
+            None => MissTokens::unknown(prompt_tokens(info).unwrap_or(0)),
+        })
     }
 
     /// Where the tree learns a request's text, the KV event index predicts its tokens, but
@@ -441,11 +535,26 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             if let Some(idx) = selected {
                 self.routed(info, workers[idx].as_ref());
             }
-            return (selected, RouteDecision::branch("imbalanced"));
+            if let Some(sink) = info.candidates {
+                // The branch weighs load alone.
+                sink.weigh(workers, &healthy_indices, |_, candidate| {
+                    let load = candidate.active as f64;
+                    candidate.with_cost(load)
+                });
+            }
+            // The branch does not ask the index.
+            let decision = RouteDecision {
+                miss: self.miss(None, info, 0, &healthy_indices),
+                ..RouteDecision::branch("imbalanced")
+            };
+            return (selected, decision);
         }
 
-        let by_kv_events = self.select_by_kv_events(workers, info, &healthy_indices, &model_id);
-        if let Some(selected) = by_kv_events.await {
+        let kv = self.kv_hits(workers, info).await;
+        let by_kv_events = kv.as_ref().and_then(|kv| {
+            self.select_by_kv_events(kv, workers, info, &healthy_indices, &model_id)
+        });
+        if let Some(selected) = by_kv_events {
             return selected;
         }
 
@@ -476,6 +585,18 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 .or_else(|| least_loaded(workers, &healthy_indices))
                 .unwrap_or(healthy_indices[0]);
 
+            if let Some(sink) = info.candidates {
+                // The tree credits one candidate, with the share of the text it matched.
+                let credit =
+                    prompt_tokens(info).map(|tokens| f64::from(match_rate) * tokens as f64);
+                sink.weigh(workers, &healthy_indices, |idx, mut candidate| {
+                    if holder == Some(idx) {
+                        candidate.predicted = credit.map(|tokens| tokens.round() as u64);
+                    }
+                    candidate
+                });
+            }
+
             // Update the tree with this request (use worker URL directly, no allocation)
             tree.insert(text, workers[idx].url());
             self.routed(info, workers[idx].as_ref());
@@ -486,6 +607,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             let decision = RouteDecision {
                 match_ratio: Some(match_rate as f64),
                 estimated_hit_ratio: (holder == Some(idx)).then_some(match_rate as f64),
+                miss: self.miss(kv.as_ref(), info, idx, &healthy_indices),
                 ..RouteDecision::branch(if tenant_idx.is_some() {
                     "affinity"
                 } else {
@@ -512,11 +634,12 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             }
             // Return a random healthy worker
             let mut rng = rand::rng();
-            let random_idx = rng.random_range(0..healthy_indices.len());
-            (
-                Some(healthy_indices[random_idx]),
-                RouteDecision::branch("no_tree"),
-            )
+            let idx = healthy_indices[rng.random_range(0..healthy_indices.len())];
+            let decision = RouteDecision {
+                miss: self.miss(kv.as_ref(), info, idx, &healthy_indices),
+                ..RouteDecision::branch("no_tree")
+            };
+            (Some(idx), decision)
         }
     }
 
@@ -996,19 +1119,40 @@ mod tests {
         };
         // w1's device cache holds 60 of the 100 tokens; w2's none, but its store 90.
         let stored = |weight| Stored(vec![(60, Some(60)), (0, Some(90))], weight);
-        for (stored, want) in [
+        // With each: the tokens the selected worker's device cache lacks, as not
+        // picked, loaded from its store, uncached and unknown, on w1 and on w2.
+        for (stored, want, lacks) in [
             // At weight 0 the store is not asked: the device caches alone.
-            (stored(0.0), Some((0, 0.6, Some(0.6)))),
+            (
+                stored(0.0),
+                Some((0, 0.6, Some(0.6))),
+                [[0, 0, 40, 0], [60, 0, 40, 0]],
+            ),
             // A loaded token weighing 1 is worth one on the device, and 0.5 half of it.
-            (stored(1.0), Some((1, 0.9, Some(0.9)))),
-            (stored(0.5), Some((0, 0.6, Some(0.6)))),
-            // A store that does not answer adds nothing, and leaves no estimate.
+            // Of the 90 w2 loads, w1's device holds 60: the placement's loss.
+            (
+                stored(1.0),
+                Some((1, 0.9, Some(0.9))),
+                [[0, 0, 40, 0], [60, 30, 10, 0]],
+            ),
+            (
+                stored(0.5),
+                Some((0, 0.6, Some(0.6))),
+                [[0, 0, 40, 0], [60, 30, 10, 0]],
+            ),
+            // A store that does not answer adds nothing, and leaves no estimate; it
+            // may hold what the device does not.
             (
                 Stored(vec![(60, None), (0, None)], 1.0),
                 Some((0, 0.6, None)),
+                [[0, 0, 0, 40], [60, 0, 0, 40]],
             ),
-            // At most cache_threshold of the prompt, the tree places it.
-            (Stored(vec![(30, Some(30)), (0, Some(50))], 1.0), None),
+            // At most cache_threshold of the prompt, the tree places it, on either.
+            (
+                Stored(vec![(30, Some(30)), (0, Some(50))], 1.0),
+                None,
+                [[0, 0, 70, 0], [30, 20, 50, 0]],
+            ),
         ] {
             let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
                 eviction_interval_secs: 0,
@@ -1022,6 +1166,9 @@ mod tests {
                 (selected.unwrap(), match_rate, decision.estimated_hit_ratio)
             });
             assert_eq!(got, want);
+            let miss = decision.miss.unwrap();
+            let reasons = [miss.not_picked, miss.store, miss.uncached, miss.unknown];
+            assert_eq!((miss.prompt, reasons), (100, lacks[selected.unwrap()]));
         }
     }
 

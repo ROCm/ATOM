@@ -23,6 +23,47 @@ use crate::core::Worker;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PrefixHash(u64);
 
+/// The hash of each full block of `tokens`, chained to the block before it, as the
+/// index keys the blocks it matches a prompt with.
+pub(crate) fn block_hashes(tokens: &[u32], block_size: u32) -> Vec<u64> {
+    if block_size == 0 {
+        return Vec::new();
+    }
+    let hashes = hash::prefix_hashes(tokens, block_size);
+    hashes.into_iter().map(|PrefixHash(hash)| hash).collect()
+}
+
+/// The workers of a list, by their index, whose hit is what their exact KV events say
+/// alone. Up to 64 workers it holds no memory of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ExactHits {
+    first: u64,
+    more: Vec<u64>,
+}
+
+impl ExactHits {
+    pub(crate) fn insert(&mut self, index: usize) {
+        let bit = 1 << (index % 64);
+        match index / 64 {
+            0 => self.first |= bit,
+            word => {
+                if self.more.len() < word {
+                    self.more.resize(word, 0);
+                }
+                self.more[word - 1] |= bit;
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, index: usize) -> bool {
+        let word = match index / 64 {
+            0 => self.first,
+            word => self.more.get(word - 1).copied().unwrap_or(0),
+        };
+        word & (1 << (index % 64)) != 0
+    }
+}
+
 /// A rank's lane in its partition: one of the 64 bits of the index's masks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct HolderId(u8);
@@ -36,6 +77,21 @@ pub(crate) trait PrefixMatchProvider: Send + Sync + Debug {
     /// `Some(0)` for a worker that holds none of them, `None` for one the index knows
     /// nothing of. The walk read-locks the shards of the partitions it reads.
     fn match_workers(&self, tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>>;
+
+    /// [`Self::match_workers`], and for each worker whether that is what its exact KV
+    /// events say alone: not where the prompts routed to it stand in for events it has
+    /// lost or never sent, nor where the index knows nothing of it.
+    fn match_exact(
+        &self,
+        tokens: &[u32],
+        workers: &[Arc<dyn Worker>],
+    ) -> (Vec<Option<u32>>, ExactHits) {
+        let hits = self.match_workers(tokens, workers);
+        let mut exact = ExactHits::default();
+        let known = hits.iter().enumerate().filter(|(_, hit)| hit.is_some());
+        known.for_each(|(index, _)| exact.insert(index));
+        (hits, exact)
+    }
 
     /// Predicts that `worker` will hold `tokens`, routed to it, without waiting for the
     /// index's writer.

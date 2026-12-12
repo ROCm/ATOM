@@ -1,13 +1,15 @@
 //! Sampled `Selected worker` log of the routing decisions behind each dispatch,
-//! and the router's cache estimate that the response's usage is reconciled with.
+//! and the router's cache estimate that the response's usage is reconciled with,
+//! and the count of the tokens the selected worker's device cache lacks.
 //!
 //! While `--route-log-sample-rate` is above 0, inference requests pass through
 //! [`scope`], and a sampled request gets a trace. Policies select and routers
 //! dispatch on the request task, so both reach the trace through a task-local
 //! instead of the placement API. Work spawned off the request task, such as the
 //! detached Mooncake prefill, takes the trace and the request span along with
-//! [`carry`]. The HTTP routers run each request's attempts in [`estimated`],
-//! whatever the sample rate.
+//! [`carry`], and the request's decision record and the count of a leg it has still
+//! to send. The HTTP routers run each request's attempts in [`estimated`], whatever
+//! the sample rate.
 
 use std::{
     cell::{Cell, RefCell},
@@ -26,7 +28,12 @@ use tracing::{info, Instrument};
 
 use crate::{
     core::Worker,
-    observability::metrics::{metrics_labels, MeshMetrics},
+    observability::{
+        decision_record,
+        metrics::{metrics_labels, MeshMetrics},
+        ttft,
+    },
+    policies::MissTokens,
 };
 
 /// Request header that logs the routing decisions of one request while the
@@ -38,10 +45,13 @@ tokio::task_local! {
     static ESTIMATE: RefCell<Option<Estimate>>;
 }
 
-/// The estimate of the latest selection in the pool that computes the prompt.
+/// What the latest selection in the pool that computes the prompt expects of the
+/// worker it selected.
 struct Estimate {
     worker: Arc<dyn Worker>,
-    hit_ratio: f64,
+    hit_ratio: Option<f64>,
+    /// The tokens its device cache lacks, until the leg is sent and they are counted.
+    miss: Option<MissTokens>,
 }
 
 /// Latest policy selection per pool; retries replace it.
@@ -77,12 +87,27 @@ pub(crate) async fn scope(State(rate): State<f64>, request: Request, next: Next)
 }
 
 /// Runs `future` in the current request span and, for a sampled request, with a
-/// copy of its decisions, wherever the future is spawned.
+/// copy of its decisions, wherever the future is spawned. A request whose
+/// decisions are recorded stays so. A selection whose leg the request has not sent
+/// goes along with the tokens its worker lacks, which the work counts if it sends
+/// the leg. The estimate the response is reconciled with stays the request task's.
 pub(crate) fn carry<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    let future = decision_record::carry(future);
     let trace = TRACE
         .try_with(|trace| (trace.selections.borrow().clone(), trace.media_count.get()))
         .ok();
-    async move {
+    let unsent = ESTIMATE.try_with(|estimate| {
+        let mut estimate = estimate.borrow_mut();
+        let selected = estimate.as_mut()?;
+        let miss = selected.miss.take()?;
+        Some(Estimate {
+            worker: selected.worker.clone(),
+            hit_ratio: None,
+            miss: Some(miss),
+        })
+    });
+    let unsent = unsent.ok().flatten();
+    let future = async move {
         match trace {
             Some((selections, media_count)) => {
                 let trace = RouteTrace {
@@ -91,6 +116,12 @@ pub(crate) fn carry<F: Future>(future: F) -> impl Future<Output = F::Output> {
                 };
                 TRACE.scope(trace, future).await
             }
+            None => future.await,
+        }
+    };
+    async move {
+        match unsent {
+            Some(unsent) => ESTIMATE.scope(RefCell::new(Some(unsent)), future).await,
             None => future.await,
         }
     }
@@ -137,7 +168,7 @@ pub(crate) async fn estimated<F: Future>(attempts: F) -> (F::Output, Option<f64>
         .scope(RefCell::new(None), async {
             let output = attempts.await;
             let estimate = ESTIMATE.with(|estimate| estimate.take());
-            (output, estimate.map(|estimate| estimate.hit_ratio))
+            (output, estimate.and_then(|estimate| estimate.hit_ratio))
         })
         .await
 }
@@ -149,35 +180,50 @@ fn computes_prompt(pool: &'static str) -> bool {
     )
 }
 
-/// Keeps the estimate of a selection in the pool that computes the prompt; a
-/// retry replaces it.
+/// Keeps what a selection in the pool that computes the prompt expects of its
+/// worker: the hit ratio, and the tokens its device cache lacks. A retry replaces it.
 pub(crate) fn record_estimate(
     pool: &'static str,
     worker: Option<&Arc<dyn Worker>>,
     hit_ratio: Option<f64>,
+    miss: Option<MissTokens>,
 ) {
     if !computes_prompt(pool) {
         return;
     }
     let _ = ESTIMATE.try_with(|estimate| {
-        *estimate.borrow_mut() = worker.zip(hit_ratio).map(|(worker, hit_ratio)| Estimate {
+        let expects = hit_ratio.is_some() || miss.is_some();
+        *estimate.borrow_mut() = worker.filter(|_| expects).map(|worker| Estimate {
             worker: worker.clone(),
             hit_ratio,
+            miss,
         });
     });
 }
 
-/// Records the worker a request is sent to after rank mapping.
+/// Records the worker a request is sent to after rank mapping and when, and writes
+/// the leg's row of the decision record.
 pub(crate) fn record_dispatch(pool: &'static str, worker: &Arc<dyn Worker>) {
+    ttft::dispatched();
     MeshMetrics::record_selected_dp_rank(pool, worker.base_url(), worker.dp_rank());
     if computes_prompt(pool) {
         let _ = ESTIMATE.try_with(|estimate| {
             let mut estimate = estimate.borrow_mut();
-            // DP ranks keep separate KV caches, so a remapped request loses the estimate.
-            if estimate
-                .as_ref()
-                .is_some_and(|e| e.worker.url() != worker.url())
-            {
+            let Some(selected) = estimate.as_mut() else {
+                return;
+            };
+            // DP ranks keep separate KV caches: of a request sent to another rank than
+            // the selected one, the router cannot tell what that rank's cache lacks,
+            // and the request loses the estimate.
+            let remapped = selected.worker.url() != worker.url();
+            if let Some(miss) = selected.miss.take() {
+                let miss = match remapped {
+                    true => MissTokens::unknown(miss.prompt as usize),
+                    false => miss,
+                };
+                MeshMetrics::record_route_miss_tokens(pool, &miss);
+            }
+            if remapped {
                 *estimate = None;
             }
         });
@@ -201,6 +247,7 @@ pub(crate) fn record_dispatch(pool: &'static str, worker: &Arc<dyn Worker>) {
             "Selected worker"
         );
     });
+    decision_record::dispatched(pool, worker);
 }
 
 #[cfg(test)]
@@ -343,27 +390,109 @@ mod tests {
         let decode = worker("http://decode:8000", WorkerType::Decode);
 
         let (_, kept) = estimated(async {
-            record_estimate("prefill", Some(&prefill_rank(0)), Some(0.5));
-            record_estimate("decode", Some(&decode), Some(0.9));
+            record_estimate("prefill", Some(&prefill_rank(0)), Some(0.5), None);
+            record_estimate("decode", Some(&decode), Some(0.9), None);
             record_dispatch("prefill", &prefill_rank(0));
             record_dispatch("decode", &decode);
         })
         .await;
         let (_, remapped) = estimated(async {
-            record_estimate("prefill", Some(&prefill_rank(0)), Some(0.5));
+            record_estimate("prefill", Some(&prefill_rank(0)), Some(0.5), None);
             record_dispatch("prefill", &prefill_rank(1));
         })
         .await;
         let (_, retried) = estimated(async {
-            record_estimate("regular", Some(&regular), Some(0.5));
-            record_estimate("regular", Some(&regular), None);
+            record_estimate("regular", Some(&regular), Some(0.5), None);
+            record_estimate("regular", Some(&regular), None, None);
             record_dispatch("regular", &regular);
         })
         .await;
         assert_eq!((kept, remapped, retried), (Some(0.5), None, None));
         // Outside `estimated` there is nothing to keep.
-        record_estimate("regular", Some(&regular), Some(0.5));
+        record_estimate("regular", Some(&regular), Some(0.5), None);
         record_dispatch("regular", &regular);
+    }
+
+    /// The prefill leg of a vLLM Mooncake pair is sent from a task the request spawns.
+    /// The estimate that the response's usage is reconciled with stays the request
+    /// task's own: no dispatch of spawned work clears it.
+    #[tokio::test]
+    async fn a_leg_sent_from_spawned_work_leaves_the_requests_estimate_as_it_is() {
+        for miss in [None, Some(MissTokens::unknown(100))] {
+            let (_, kept) = estimated(async {
+                record_estimate("prefill", Some(&prefill_rank(0)), Some(0.5), miss);
+                let remapped = carry(async { record_dispatch("prefill", &prefill_rank(1)) });
+                tokio::spawn(remapped).await.unwrap();
+            })
+            .await;
+            assert_eq!(kept, Some(0.5), "with {miss:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tokens_a_selected_worker_lacks_are_counted_when_its_leg_is_sent() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let worker = |url: &str, worker_type| -> Arc<dyn Worker> {
+            let worker = BasicWorkerBuilder::new(url).worker_type(worker_type);
+            Arc::new(worker.build())
+        };
+        let regular = worker("http://regular:8000", WorkerType::Regular);
+        let decode = worker("http://decode:8000", WorkerType::Decode);
+        // 35 of the prompt's 100 tokens are on the selected worker's device.
+        let miss = Some(MissTokens {
+            prompt: 100,
+            not_picked: 30,
+            store: 20,
+            uncached: 10,
+            unknown: 5,
+        });
+        let counted = |pool: &str| -> Vec<u64> {
+            let rendered = handle.render();
+            let count = |reason: &str| {
+                let series =
+                    format!(r#"mesh_route_miss_tokens_total{{pool="{pool}",reason="{reason}"}} "#);
+                let line = rendered.lines().find(|line| line.starts_with(&series));
+                line.map_or(0, |line| line[series.len()..].parse().unwrap())
+            };
+            ["not_picked", "store", "uncached", "unknown"]
+                .map(count)
+                .into()
+        };
+        estimated(async {
+            // A selection counts nothing until its leg is sent, and then once.
+            record_estimate("prefill", Some(&prefill_rank(0)), None, miss);
+            assert_eq!(counted("prefill"), [0, 0, 0, 0]);
+            record_dispatch("prefill", &prefill_rank(0));
+            record_dispatch("prefill", &prefill_rank(0));
+            assert_eq!(counted("prefill"), [30, 20, 10, 5]);
+            // A retry selects again. Sent to another rank, whose cache the selection
+            // says nothing of, the whole prompt is unknown.
+            record_estimate("prefill", Some(&prefill_rank(0)), Some(0.5), miss);
+            record_dispatch("prefill", &prefill_rank(1));
+            assert_eq!(counted("prefill"), [30, 20, 10, 105]);
+            // Not counted: a selection that is not sent, and a pool that computes no prompt.
+            record_estimate("prefill", Some(&prefill_rank(0)), None, miss);
+            record_estimate("decode", Some(&decode), None, miss);
+            record_dispatch("decode", &decode);
+            // Work the request spawns counts its leg if it carries the request along.
+            record_estimate("regular", Some(&regular), None, miss);
+            let (plain, carried) = (regular.clone(), regular.clone());
+            let sent = tokio::spawn(async move { record_dispatch("regular", &plain) });
+            sent.await.unwrap();
+            assert_eq!(counted("regular"), [0, 0, 0, 0]);
+            let sent = tokio::spawn(carry(async move { record_dispatch("regular", &carried) }));
+            sent.await.unwrap();
+        })
+        .await;
+        assert_eq!(counted("prefill"), [30, 20, 10, 105]);
+        assert_eq!(counted("regular"), [30, 20, 10, 5]);
+        assert_eq!(counted("decode"), [0, 0, 0, 0]);
+        // Outside the attempts of a routed request nothing is kept, so nothing counted.
+        record_estimate("regular", Some(&regular), None, miss);
+        record_dispatch("regular", &regular);
+        assert_eq!(counted("regular"), [30, 20, 10, 5]);
     }
 
     #[tokio::test]

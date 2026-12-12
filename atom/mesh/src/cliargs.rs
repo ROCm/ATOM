@@ -3,8 +3,10 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig,
-        RoutingMode, TokenizerCacheConfig,
+        DecisionRecordConfig, EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig,
+        RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig,
+        DEFAULT_DECISION_RECORD_MAX_BYTES, DEFAULT_DECISION_RECORD_MAX_CANDIDATES,
+        DEFAULT_DECISION_RECORD_MAX_SECONDS,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -402,6 +404,40 @@ pub struct CliArgs {
     /// request header logs a single request regardless. HTTP routers only
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Logging")]
     pub route_log_sample_rate: f64,
+
+    // ==================== Decision Record ====================
+    /// Directory the HTTP routers write decision records to, as decisions-*.ndjson:
+    /// the candidates each policy weighed, the worker it chose and how the request
+    /// ended (docs/decision_record.md). Unset, nothing is captured. Refused with
+    /// gRPC workers and in ATOM standalone mode, which write no record
+    #[arg(long, help_heading = "Decision Record")]
+    pub decision_record_dir: Option<String>,
+
+    /// Fraction of sessions (0 to 1) the decision record captures: a session
+    /// (x-session-id) whole or not at all, a request without one on its own
+    #[arg(long, default_value_t = 1.0, value_parser = parse_fraction, help_heading = "Decision Record")]
+    pub decision_record_sample_rate: f64,
+
+    /// Seconds after its first row, of the first request it captures, at which the
+    /// decision record stops capturing
+    #[arg(long, default_value_t = DEFAULT_DECISION_RECORD_MAX_SECONDS, help_heading = "Decision Record")]
+    pub decision_record_max_seconds: u64,
+
+    /// Bytes after which the decision record stops capturing
+    #[arg(long, default_value_t = DEFAULT_DECISION_RECORD_MAX_BYTES, help_heading = "Decision Record")]
+    pub decision_record_max_bytes: u64,
+
+    /// Tokenize a captured request whose policies route without tokens, so that the
+    /// decision record has its prompt's block hashes; the policies never see the
+    /// tokens. On threads of the record's own: no request waits for it
+    #[arg(long, default_value_t = false, help_heading = "Decision Record")]
+    pub decision_record_tokenize: bool,
+
+    /// The most candidates a decision row lists of a larger pool: the policy's
+    /// pick, the unit the request went to, the ones with the most reusable tokens
+    /// and the longest device hit, then the cheapest. 0 lists them all
+    #[arg(long, default_value_t = DEFAULT_DECISION_RECORD_MAX_CANDIDATES, help_heading = "Decision Record")]
+    pub decision_record_max_candidates: usize,
 
     // ==================== Prometheus Metrics ====================
     /// Port to expose Prometheus metrics
@@ -824,6 +860,14 @@ impl CliArgs {
             .mooncake_admin_port(self.mooncake_admin_port)
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
             .kv_storage_weight(self.kv_storage_weight)
+            .decision_record(DecisionRecordConfig {
+                dir: self.decision_record_dir.clone(),
+                sample_rate: self.decision_record_sample_rate,
+                max_seconds: self.decision_record_max_seconds,
+                max_bytes: self.decision_record_max_bytes,
+                tokenize: self.decision_record_tokenize,
+                max_candidates: self.decision_record_max_candidates,
+            })
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
             .atom_grpc_session(self.atom_grpc_session)
@@ -966,6 +1010,41 @@ mod tests {
         assert!(idx2idx(true, "decode,encode").is_err());
         assert!(idx2idx(true, "prefill,decode").is_ok());
         assert!(idx2idx(false, "regular").is_ok());
+    }
+
+    #[test]
+    fn decision_record_flags_map_to_router_config() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args)
+                .map(|args| args.to_router_config(Vec::new()).unwrap().decision_record)
+        };
+        // Off by default, from the command line and from `CliArgs::default()` alike.
+        let off = DecisionRecordConfig::default();
+        assert_eq!((off.dir.as_deref(), off.sample_rate), (None, 1.0));
+        assert!(!off.tokenize);
+        assert_eq!(off.max_candidates, 16);
+        assert_eq!(parse(&["atomesh"]).unwrap(), off);
+        let defaults = CliArgs::default().to_router_config(Vec::new()).unwrap();
+        assert_eq!(defaults.decision_record, off);
+        let record = parse(&[
+            "atomesh",
+            "--decision-record-dir=/records",
+            "--decision-record-sample-rate=0.25",
+            "--decision-record-max-seconds=600",
+            "--decision-record-max-bytes=1048576",
+            "--decision-record-tokenize",
+            "--decision-record-max-candidates=0",
+        ]);
+        let expected = DecisionRecordConfig {
+            dir: Some("/records".to_string()),
+            sample_rate: 0.25,
+            max_seconds: 600,
+            max_bytes: 1 << 20,
+            tokenize: true,
+            max_candidates: 0,
+        };
+        assert_eq!(record.unwrap(), expected);
+        assert!(parse(&["atomesh", "--decision-record-sample-rate=2"]).is_err());
     }
 
     #[test]
@@ -1320,6 +1399,12 @@ impl Default for CliArgs {
             log_level: "info".to_string(),
             json_log: false,
             route_log_sample_rate: 0.0,
+            decision_record_dir: None,
+            decision_record_sample_rate: 1.0,
+            decision_record_max_seconds: DEFAULT_DECISION_RECORD_MAX_SECONDS,
+            decision_record_max_bytes: DEFAULT_DECISION_RECORD_MAX_BYTES,
+            decision_record_tokenize: false,
+            decision_record_max_candidates: DEFAULT_DECISION_RECORD_MAX_CANDIDATES,
             prometheus_port: 29_000,
             prometheus_host: "0.0.0.0".to_string(),
             prometheus_duration_buckets: Vec::new(),
