@@ -457,7 +457,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         logger.info(
             "ATOM DeepSeek-V4.1 DSpark greedy draft block: %s",
             (
-                "ATOM dspark_markov_argmax_tp on the vocab shard (no step logits, "
+                "ATOM block Markov argmax on the vocab shard (no step logits, "
                 "no [B*T, V] all-gather)"
                 if fused
                 else "SGLang's Markov chain (native's sharded sampler is off)"
@@ -486,7 +486,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         from aiter.dist.parallel_state import get_tp_group
         from aiter.tuned_gemm import tgemm
 
-        from atom.model_ops.dspark_markov_argmax import dspark_markov_argmax_tp
+        from atom.model_ops.dspark_markov_argmax import (
+            dspark_markov_block_argmax_tp,
+            markov_block_packed,
+        )
         from atom.utils import envs
 
         rows = int(hidden.shape[0])
@@ -502,18 +505,19 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         ):
             base_logits = tgemm.mm(hidden, head.weight).view(bs, gamma, -1)
             out = torch.empty((bs, gamma), dtype=torch.int64, device=hidden.device)
-            tp_group = get_tp_group()
-            for k in range(gamma):
-                dspark_markov_argmax_tp(
-                    base_logits[:, k],
-                    anchor_tokens if k == 0 else out[:, k - 1],
-                    markov.markov_w1.weight,
-                    markov.markov_w2.weight,
-                    out[:, k],
-                    int(head.vocab_start_idx),
-                    tp_group,
-                    use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER,
-                )
+            # Each invocation owns its scratch, including captured graphs.
+            packed = markov_block_packed(gamma, bs, hidden.device)
+            dspark_markov_block_argmax_tp(
+                base_logits,
+                anchor_tokens,
+                markov.markov_w1.weight,
+                markov.markov_w2.weight,
+                out,
+                int(head.vocab_start_idx),
+                get_tp_group(),
+                packed,
+                use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER,
+            )
         return out
 
     def compute_base_logits(self, x: torch.Tensor):
