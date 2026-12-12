@@ -48,6 +48,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from jinja2 import TemplateError
 from pydantic import ValidationError
 from starlette.requests import ClientDisconnect
+from starlette.types import Receive, Scope, Send
 from transformers import AutoProcessor, AutoTokenizer
 
 from atom import SamplingParams
@@ -625,7 +626,35 @@ async def _client_stream(
                             timing = None
                 if timing is None and _request_logger is None:
                     break
-        yield chunk
+        try:
+            yield chunk
+        except GeneratorExit:
+            # Closed here, at its `yield` (the client left while this frame
+            # was on its way): close the stream it wraps, whose `finally`
+            # aborts the request.
+            await gen.aclose()
+            raise
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """A streamed response that closes its body however it ends.
+
+    Starlette cancels a streamed response when its client disconnects but does
+    not close the body. Cancelled in the body's `await`, the body unwinds, and
+    the stream's `finally` aborts the request. Cancelled in `send` it stays at
+    its `yield`, and the task waits there for every frame: each
+    `@app.middleware("http")` is a `BaseHTTPMiddleware`, which hands frames on
+    through a zero-buffer stream. Left there, the request is aborted only when
+    asyncio's finalizer closes the body, which needs a full collection, and
+    until then the engine decodes for a client that has gone.
+    """
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A no-op for a body that ran to its end.
+            await self.body_iterator.aclose()
 
 
 # ============================================================================
@@ -1300,7 +1329,9 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
             early.abort()
             raise
 
-    return StreamingResponse(
+    # Closed however it ends: a router that leaves while a line waits in
+    # `send` aborts the prefill at once, not when the collector finalizes it.
+    return _ClosingStreamingResponse(
         lines(),
         media_type="application/x-ndjson",
         headers={EARLY_HANDOFF_HEADER: "1"},
@@ -2994,7 +3025,7 @@ async def _chat_completions(
                 gen = validate_chat_stream(
                     gen, schema, strict_schemas, declared_tool_names(request.tools)
                 )
-            return StreamingResponse(
+            return _ClosingStreamingResponse(
                 _client_stream(gen, request_id),
                 media_type="text/event-stream",
             )
@@ -3405,7 +3436,7 @@ async def _completions(
                     include_usage=include_usage,
                     usage_on_finish=usage_on_finish,
                 )
-            return StreamingResponse(
+            return _ClosingStreamingResponse(
                 _client_stream(gen, request_id),
                 media_type="text/event-stream",
             )
@@ -3785,7 +3816,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     cleanup_stream(seq_id, aborted=aborted)
                     cleanup_request(request_id)
 
-            return StreamingResponse(
+            return _ClosingStreamingResponse(
                 _client_stream(generate_anthropic_stream(), request_id),
                 media_type="text/event-stream",
                 headers={
@@ -4172,7 +4203,7 @@ async def responses_create(raw_request: Request):
                     cleanup_stream(seq_id, aborted=aborted)
                     cleanup_request(request_id)
 
-            return StreamingResponse(
+            return _ClosingStreamingResponse(
                 _client_stream(generate_responses_stream(), request_id),
                 media_type="text/event-stream",
                 headers={"x-request-id": request_id},
