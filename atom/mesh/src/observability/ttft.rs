@@ -1,9 +1,10 @@
 //! HTTP ingress to first generated SSE output, measured on the Mesh clock.
 
 use std::{
+    cell::Cell,
     pin::Pin,
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -35,6 +36,22 @@ pub fn http_backend_type(config: &RouterConfig) -> &'static str {
     }
 }
 
+tokio::task_local! {
+    /// When the task of a request first sent it to a worker.
+    static DISPATCHED: Cell<Option<Instant>>;
+}
+
+/// Notes that the request this task serves is being sent to a worker. The first
+/// dispatch its own task makes counts, on the first attempt, and reads the clock;
+/// a leg that work the request spawned sends is not seen here.
+pub(crate) fn dispatched() {
+    let _ = DISPATCHED.try_with(|dispatched| {
+        if dispatched.get().is_none() {
+            dispatched.set(Some(Instant::now()));
+        }
+    });
+}
+
 /// Installed outside the concurrency queue, so retries and queueing retain t0.
 pub async fn track_http_ttft(
     State(backend_type): State<&'static str>,
@@ -53,13 +70,20 @@ pub async fn track_http_ttft(
     }
     let started_at = Instant::now();
     let endpoint = route_to_endpoint(request.uri().path());
-    let response = next.run(request).await;
-    wrap_response(response, started_at, backend_type, endpoint)
+    let (response, dispatched) = DISPATCHED
+        .scope(Cell::new(None), async {
+            let response = next.run(request).await;
+            (response, DISPATCHED.with(Cell::get))
+        })
+        .await;
+    let dispatch_wait = dispatched.map(|at| at.saturating_duration_since(started_at));
+    wrap_response(response, started_at, dispatch_wait, backend_type, endpoint)
 }
 
 fn wrap_response(
     response: Response,
     started_at: Instant,
+    dispatch_wait: Option<Duration>,
     backend_type: &'static str,
     endpoint: &'static str,
 ) -> Response {
@@ -79,6 +103,7 @@ fn wrap_response(
             inner: body,
             detector: FirstOutputSse::default(),
             started_at,
+            dispatch_wait,
             backend_type,
             endpoint,
         }),
@@ -89,6 +114,8 @@ struct FirstOutputBody {
     inner: Body,
     detector: FirstOutputSse,
     started_at: Instant,
+    /// From `started_at` to the request's first dispatch, if it was dispatched.
+    dispatch_wait: Option<Duration>,
     backend_type: &'static str,
     endpoint: &'static str,
 }
@@ -106,13 +133,17 @@ impl http_body::Body for FirstOutputBody {
         if let Poll::Ready(Some(Ok(frame))) = &result {
             if let Some(data) = frame.data_ref() {
                 if this.detector.feed(data) {
-                    MeshMetrics::record_router_ttft(
-                        metrics_labels::ROUTER_HTTP,
-                        this.backend_type,
-                        this.detector.model.as_deref().unwrap_or(UNKNOWN_MODEL_ID),
-                        this.endpoint,
-                        this.started_at.elapsed(),
-                    );
+                    let router = metrics_labels::ROUTER_HTTP;
+                    let (backend, endpoint) = (this.backend_type, this.endpoint);
+                    let model = this.detector.model.as_deref().unwrap_or(UNKNOWN_MODEL_ID);
+                    let ttft = this.started_at.elapsed();
+                    MeshMetrics::record_router_ttft(router, backend, model, endpoint, ttft);
+                    // The same requests under the same labels, so that the two subtract.
+                    if let Some(wait) = this.dispatch_wait {
+                        MeshMetrics::record_router_dispatch_wait(
+                            router, backend, model, endpoint, wait,
+                        );
+                    }
                 }
             }
         }
@@ -316,7 +347,7 @@ impl FirstOutputSse {
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::Infallible, time::Duration};
+    use std::{convert::Infallible, sync::Arc};
 
     use axum::{
         http::{HeaderMap, StatusCode},
@@ -465,6 +496,7 @@ mod tests {
         let mut body = wrap_response(
             response,
             Instant::now() - Duration::from_secs(1),
+            None,
             "pd",
             "chat",
         )
@@ -551,13 +583,89 @@ mod tests {
                 .header(CONTENT_TYPE, content_type)
                 .body(Body::from(sse(json!({"choices": [{"text": "ignored"}]}))))
                 .unwrap();
-            wrap_response(response, Instant::now(), "pd", "chat")
+            wrap_response(response, Instant::now(), None, "pd", "chat")
                 .into_body()
                 .collect()
                 .await
                 .unwrap();
         }
         assert_eq!(sample(&handle.render(), "count"), 1.0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_wait_for_the_first_dispatch_is_recorded_under_the_labels_of_the_ttft() {
+        use crate::{
+            core::{BasicWorkerBuilder, Worker, WorkerType},
+            observability::route_trace::{carry, record_dispatch},
+        };
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let streamed = || {
+            let event = sse(json!({"model": "test-model", "choices": [{"text": "ok"}]}));
+            Response::builder()
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(event))
+                .unwrap()
+        };
+        let dispatch = || {
+            let worker = BasicWorkerBuilder::new("http://w:8000").worker_type(WorkerType::Regular);
+            let worker: Arc<dyn Worker> = Arc::new(worker.build());
+            record_dispatch("regular", &worker);
+        };
+        let wait = || tokio::time::sleep(Duration::from_millis(20));
+        // A request waits, is sent, and is sent again later, as a retry is.
+        let sent_twice = move || async move {
+            wait().await;
+            dispatch();
+            wait().await;
+            dispatch();
+            streamed()
+        };
+        // A leg that work the request spawned sends, and a response nothing was sent for.
+        let sent_apart = move || async move {
+            tokio::spawn(carry(async move { dispatch() }))
+                .await
+                .unwrap();
+            streamed()
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(sent_twice))
+            .route("/v1/completions", post(sent_apart))
+            .route("/v1/messages", post(move || async move { streamed() }))
+            .layer(axum::middleware::from_fn_with_state(
+                "regular",
+                track_http_ttft,
+            ));
+        for path in ["/v1/chat/completions", "/v1/completions", "/v1/messages"] {
+            let request = Request::post(path).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            response.into_body().collect().await.unwrap();
+        }
+
+        let rendered = handle.render();
+        let samples = |name: &str, suffix: &str| -> Vec<(String, f64)> {
+            let prefix = format!("mesh_router_{name}_seconds_{suffix}{{");
+            let labelled = |line: &str| {
+                let (labels, value) = line.strip_prefix(&prefix)?.rsplit_once(' ')?;
+                Some((labels.to_string(), value.parse().unwrap()))
+            };
+            rendered.lines().filter_map(labelled).collect()
+        };
+        let (ttft, waited) = (samples("ttft", "sum"), samples("dispatch_wait", "sum"));
+        assert_eq!(samples("ttft", "count").len(), 3, "{rendered}");
+        // One request has a dispatch the router knows of: its labels are its TTFT's.
+        let chat = |(labels, _): &&(String, f64)| labels.contains(r#"endpoint="chat""#);
+        let (labels, ttft) = ttft.iter().find(chat).expect(&rendered);
+        assert_eq!(samples("dispatch_wait", "count"), [(labels.clone(), 1.0)]);
+        assert_eq!(waited[0].0, *labels);
+        // It waited for its first dispatch, and its first output came after the second.
+        let waited = waited[0].1;
+        assert!(
+            (0.02..=ttft - 0.019).contains(&waited),
+            "waited {waited} of {ttft}"
+        );
     }
 
     #[test]

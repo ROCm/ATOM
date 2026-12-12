@@ -410,6 +410,40 @@ impl ConfigValidator {
             });
         }
 
+        let record = &config.decision_record;
+        let invalid = |field: &str, value: String, reason: &str| ConfigError::InvalidValue {
+            field: format!("decision_record.{field}"),
+            value,
+            reason: reason.to_string(),
+        };
+        if record.dir.as_deref().is_some_and(str::is_empty) {
+            return Err(invalid("dir", String::new(), "Must not be empty"));
+        }
+        // Only the HTTP routers write rows: a capture of another router would hold
+        // a file of no decisions, with nothing to say why.
+        if let Some(dir) = &record.dir {
+            let unrecorded = match config.connection_mode {
+                _ if config.atom_standalone => Some("ATOM standalone writes"),
+                ConnectionMode::Grpc { .. } => Some("The gRPC routers write"),
+                ConnectionMode::Http => None,
+            };
+            if let Some(router) = unrecorded {
+                let reason = format!("{router} no decision record: only the HTTP routers record");
+                return Err(invalid("dir", dir.clone(), &reason));
+            }
+        }
+        if !(0.0..=1.0).contains(&record.sample_rate) {
+            let rate = record.sample_rate.to_string();
+            return Err(invalid("sample_rate", rate, "Must be between 0 and 1"));
+        }
+        // Every capture ends: neither limit can be turned off.
+        if record.max_seconds == 0 {
+            return Err(invalid("max_seconds", "0".to_string(), "Must be > 0"));
+        }
+        if record.max_bytes == 0 {
+            return Err(invalid("max_bytes", "0".to_string(), "Must be > 0"));
+        }
+
         Ok(())
     }
 
@@ -783,6 +817,61 @@ mod tests {
             };
             let error = config.validate().unwrap_err();
             assert!(error.to_string().contains("kv_storage_weight"), "{error}");
+        }
+    }
+
+    #[test]
+    fn decision_record_limits_must_be_set_and_its_rate_a_fraction() {
+        type Change = fn(&mut DecisionRecordConfig);
+        let validate = |change: Change| {
+            let mut config = RouterConfig::default();
+            config.decision_record.dir = Some("/tmp/records".to_string());
+            change(&mut config.decision_record);
+            config.validate().map_err(|error| error.to_string())
+        };
+        let off = RouterConfig::default().decision_record;
+        assert!(off.dir.is_none(), "capture is off by default");
+        validate(|record| record.sample_rate = 0.0).unwrap();
+        let cases: [(&str, Change); 5] = [
+            ("dir", |record| record.dir = Some(String::new())),
+            ("sample_rate", |record| record.sample_rate = 1.5),
+            ("sample_rate", |record| record.sample_rate = f64::NAN),
+            ("max_seconds", |record| record.max_seconds = 0),
+            ("max_bytes", |record| record.max_bytes = 0),
+        ];
+        for (field, change) in cases {
+            let error = validate(change).unwrap_err();
+            let field = format!("decision_record.{field}");
+            assert!(error.contains(&field), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_router_that_writes_no_decision_record_refuses_its_directory() {
+        type Change = fn(&mut RouterConfig);
+        let validate = |change: Change, dir: Option<&str>| {
+            let mut config = RouterConfig::default();
+            config.decision_record.dir = dir.map(str::to_string);
+            change(&mut config);
+            config.validate().map_err(|error| error.to_string())
+        };
+        let grpc: Change = |config| {
+            config.connection_mode = ConnectionMode::Grpc { port: None };
+            config.model_path = Some("/models/m".to_string());
+        };
+        let standalone: Change = |config| config.atom_standalone = true;
+        validate(|_| (), Some("/tmp/records")).unwrap();
+        let routers = [
+            (grpc, "The gRPC routers write"),
+            (standalone, "ATOM standalone writes"),
+        ];
+        for (change, router) in routers {
+            // Without the directory the router is valid: the refusal is the record's.
+            validate(change, None).unwrap();
+            let error = validate(change, Some("/tmp/records")).unwrap_err();
+            assert!(error.contains("decision_record.dir"), "{error}");
+            let reason = format!("{router} no decision record");
+            assert!(error.contains(&reason), "{error}");
         }
     }
 

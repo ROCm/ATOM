@@ -47,6 +47,7 @@ use crate::{
         RetryExecutor, Worker, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
     },
     observability::{
+        decision_record,
         events::{self, Event},
         metrics::{metrics_labels, MeshMetrics},
         request::PrefillUsage,
@@ -1111,17 +1112,17 @@ impl PDRouter {
             .await;
         let attempts = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
-            |_attempt| {
+            |attempt| {
                 let request = request.clone();
                 let context = context.clone();
-                async move {
+                decision_record::attempt(attempt, async move {
                     let placement = match self.plan_pd_pair(&context, planner).await {
                         Ok(pair) => pair,
                         Err(response) => return response,
                     };
                     self.execute_reserved(headers, request, context, placement)
                         .await
-                }
+                })
             },
             |response, _| super::http_router::should_retry_inference(context.route, response),
             |delay, attempt| {

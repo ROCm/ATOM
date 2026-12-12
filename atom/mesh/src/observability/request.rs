@@ -1,6 +1,7 @@
 //! One business observation per request, shared by HTTP and ext-proc.
 //! The owner lives through body completion or cancellation, outside backend retries.
 use super::{
+    decision_record::{self, Capture},
     metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
     ttft::FirstOutputSse,
     usage::{Usage, UsageObserver},
@@ -65,6 +66,28 @@ impl PrefillUsage {
         });
     }
 
+    /// Hands `then` the usage of the prefill worker's answer for a request that has
+    /// ended, for the decision record's end row: now if the answer has been read,
+    /// else when it is, off the response's path. `None` if the answer has no usage
+    /// or is not read in time.
+    fn when_answered(&self, then: impl FnOnce(Option<Usage>) + Send + 'static) {
+        let read = *self.0.borrow();
+        if let Some(answered) = read {
+            return then(answered);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return then(None);
+        };
+        let mut answer = self.0.subscribe();
+        runtime.spawn(async move {
+            let read = tokio::time::timeout(Self::WAIT, answer.wait_for(Option::is_some)).await;
+            then(
+                read.ok()
+                    .and_then(|read| read.ok().and_then(|read| *read).flatten()),
+            );
+        });
+    }
+
     /// A usage without a cached count is zero cached: an engine may leave a zero
     /// out, and one that never reports the count shows in the counter.
     fn record(pool: &'static str, estimate: Option<f64>, answered: Option<Usage>) {
@@ -109,6 +132,10 @@ pub(crate) struct RequestMetrics {
     usage: UsageObserver,
     /// Pool that computed the prompt, and the router's expected hit ratio there.
     reconcile: Option<(&'static str, Option<f64>)>,
+    /// The request's decision record, if it has one, and when the first byte of the
+    /// response left for the client.
+    capture: Option<Arc<Capture>>,
+    first_byte: Option<Instant>,
     prefill_usage: Option<PrefillUsage>,
 }
 impl RequestMetrics {
@@ -145,6 +172,8 @@ impl RequestMetrics {
             detector: FirstOutputSse::default(),
             usage: UsageObserver::default(),
             reconcile: None,
+            capture: decision_record::current(),
+            first_byte: None,
             prefill_usage: None,
         }
     }
@@ -160,6 +189,9 @@ impl RequestMetrics {
         self
     }
     pub fn body(&mut self, bytes: &[u8]) {
+        if self.capture.is_some() && self.first_byte.is_none() {
+            self.first_byte = Some(Instant::now());
+        }
         self.usage.feed(bytes, self.streaming);
         // HTTP TTFT is measured by the outer ingress middleware, which includes
         // admission and upload time. Only ext-proc records it here.
@@ -230,6 +262,30 @@ impl Drop for RequestMetrics {
         let usage = self.usage.usage(self.streaming);
         // The engine that computed the prompt says what it reused: in the response,
         // or as a prefill worker in its own answer.
+        if let Some(capture) = &self.capture {
+            // The body ended only if `finish` saw it end: else the client went away.
+            let gone = self.error == Some("canceled");
+            let status = self.status.filter(|_| !gone).unwrap_or(0);
+            // The cached tokens are the ones reconciled below, with the prompt tokens
+            // of the usage that reports them, else of the response's.
+            let (capture, first_byte) = (capture.clone(), self.first_byte);
+            let end = move |computed: Option<Usage>, cached: Option<u64>| {
+                let prompt = computed.or(usage).map(|usage| usage.prompt);
+                capture.end(status, prompt, cached, first_byte);
+            };
+            match &self.prefill_usage {
+                // The prefill worker's count, when its answer has been read: like the
+                // reconciliation, off the response's path. A usage without the count
+                // is zero cached, as it is reconciled.
+                Some(prefill) if self.status.is_some_and(|s| (200..300).contains(&s)) => {
+                    let counted = |usage: Usage| usage.cached.unwrap_or(0);
+                    prefill.when_answered(move |answered| end(answered, answered.map(counted)));
+                }
+                // A request that failed is not reconciled, and its row has no count.
+                Some(_) => end(None, None),
+                None => end(usage, usage.and_then(|usage| usage.cached)),
+            }
+        }
         if let Some((pool, estimate)) = self.reconcile {
             match (&self.prefill_usage, usage) {
                 // A request that failed after its prefill answered is not reconciled,

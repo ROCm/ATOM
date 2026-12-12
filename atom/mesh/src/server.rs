@@ -446,7 +446,7 @@ pub fn build_app(
             get(get_worker).put(update_worker).delete(delete_worker),
         );
 
-    Router::new()
+    let app = Router::new()
         .merge(protected_routes)
         .merge(public_routes)
         .merge(admin_routes)
@@ -463,8 +463,16 @@ pub fn build_app(
         ))
         .layer(middleware::HttpMetricsLayer::new(
             app_state.context.inflight_tracker.clone(),
-        ))
-        .layer(middleware::RequestIdLayer::new(request_id_headers))
+        ));
+    // Inside the request ID layer, whose ID a captured request's rows carry.
+    let app = match &app_state.context.decision_recorder {
+        Some(recorder) => app.layer(axum::middleware::from_fn_with_state(
+            recorder.clone(),
+            crate::observability::decision_record::scope,
+        )),
+        None => app,
+    };
+    app.layer(middleware::RequestIdLayer::new(request_id_headers))
         .fallback(sink_handler)
         .with_state(app_state)
 }
@@ -575,6 +583,8 @@ async fn serve_with_prepare_pool(
     if config.prometheus_config.is_some() {
         app_context.inflight_tracker.start_sampler(20);
     }
+    // The decision record gets its last row however the server ends.
+    let _decision_record = StopDecisionRecord(app_context.clone());
 
     let weak_context = Arc::downgrade(&app_context);
     let worker_job_queue = JobQueue::new(JobQueueConfig::default(), weak_context);
@@ -816,6 +826,16 @@ async fn serve_with_prepare_pool(
     http.await?;
 
     Ok(())
+}
+
+struct StopDecisionRecord(Arc<AppContext>);
+
+impl Drop for StopDecisionRecord {
+    fn drop(&mut self) {
+        if let Some(recorder) = &self.0.decision_recorder {
+            recorder.shutdown();
+        }
+    }
 }
 
 async fn serve_http(

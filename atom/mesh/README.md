@@ -551,8 +551,9 @@ changing worker metric names.
 | HTTP | `mesh_http_*` | Request counts, duration, connections, rate limiting |
 | Router | `mesh_router_*` | Requests by model/endpoint, latency, errors |
 | Inference | `mesh_router_ttft/tpot/tokens_*` | TTFT, TPOT, token counts (gRPC) |
+| Dispatch | `mesh_router_dispatch_wait_seconds` | The part of a streamed request's TTFT before the router first sent it to a worker (HTTP) |
 | Worker | `mesh_worker_*` | Pool size, connections, health, selection |
-| Routing | `mesh_route_*`, `mesh_session_*` | Policy decisions, session worker changes, engine-reported cached tokens against the router estimate |
+| Routing | `mesh_route_*`, `mesh_session_*` | Policy decisions, session worker changes, engine-reported cached tokens against the router estimate, the tokens the selected worker's cache lacked by reason |
 | Circuit breaker | `mesh_worker_cb_*` | State, transitions, outcomes |
 | Retry | `mesh_worker_retries_*` | Attempts, exhaustion, backoff |
 | Tokenization | `mesh_fastokens_*` | Tokenizers that encode with fastokens, keep HuggingFace or fail to register |
@@ -570,6 +571,23 @@ that fraction of inference requests at info level under target `mesh::route`.
 While it is above 0, a request carrying the `x-mesh-route-trace` header is always
 logged. HTTP routers only: gRPC workers and Envoy external processing do not
 emit these logs.
+
+### Decision record
+
+For offline analysis of routing, the HTTP routers can write every decision to
+NDJSON files: the candidates each policy weighed, the worker it chose, the worker
+the request went to, the prompt's block hashes and what the engine reported
+afterwards. Off by default; see [decision record](docs/decision_record.md) for
+the format.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--decision-record-dir` | unset (off) | Directory for `decisions-*.ndjson`; refused with gRPC workers and in ATOM standalone mode, which write no record |
+| `--decision-record-sample-rate` | `1` | Fraction of sessions captured; a session (`x-session-id`) whole or not at all |
+| `--decision-record-max-seconds` | `3600` | The capture stops this long after the first request it captures |
+| `--decision-record-max-bytes` | `4294967296` | The capture stops before its files pass this size |
+| `--decision-record-max-candidates` | `16` | The most candidates a decision row lists of a larger pool; `0` lists all |
+| `--decision-record-tokenize` | off | Tokenize captured requests whose policies route without tokens (`dp_sticky`, `round_robin`), for their block hashes, on threads of the record's own: no request waits for it |
 
 ## Security
 

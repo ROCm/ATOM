@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use super::types::{PlacementError, RequestDescriptor};
 use crate::core::{HashRing, Worker};
-use crate::observability::{metrics::MeshMetrics, route_trace};
-use crate::policies::{LoadBalancingPolicy, RouteDecision, SelectWorkerInfo};
+use crate::observability::{decision_record, metrics::MeshMetrics, route_trace};
+use crate::policies::{CandidateSink, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo};
 
 /// A worker chosen by a policy, with the policy's estimate of the prompt tokens it
 /// still has to prefill.
@@ -22,6 +22,10 @@ pub async fn apply_policy(
     if candidates.is_empty() {
         return Err(PlacementError::NoAvailableWorkers);
     }
+    // The planner passes the candidates of one pool.
+    let pool = candidates[0].worker_type().as_str();
+    let capture = decision_record::selection(pool);
+    let weighed = capture.as_ref().map(|_| CandidateSink::default());
     let info = SelectWorkerInfo {
         request_text: descriptor.text,
         tokens: descriptor.tokens,
@@ -29,12 +33,16 @@ pub async fn apply_policy(
         session_counts: None,
         hash_ring,
         carries_media: descriptor.carries_media(),
+        candidates: weighed.as_ref(),
     };
     let (idx, decision) = policy.select_with_decision(candidates, &info).await;
     let selected = idx.map(|idx| candidates[idx].clone());
-    // The planner passes the candidates of one pool.
-    let pool = candidates[0].worker_type().as_str();
     record_decision(pool, policy.name(), selected.as_ref(), decision);
+    if let (Some(capture), Some(chosen)) = (capture, idx) {
+        // A row lists the policy's pick whatever its cap, and whichever other
+        // candidate is named here by its index among `candidates`.
+        capture.selected(pool, policy.name(), candidates, &[chosen], &decision, &info);
+    }
     let worker = selected.ok_or(PlacementError::PolicyReturnedNone)?;
     Ok(PlacedWorker {
         worker,
@@ -69,5 +77,5 @@ fn record_decision(
         decision.branch,
         decision.match_ratio,
     );
-    route_trace::record_estimate(pool, selected, decision.estimated_hit_ratio);
+    route_trace::record_estimate(pool, selected, decision.estimated_hit_ratio, decision.miss);
 }

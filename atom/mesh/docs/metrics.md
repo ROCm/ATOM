@@ -68,14 +68,17 @@ skipped after a failed prefill adds none.
 | `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
 | `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | HTTP routers send a request, after DP rank mapping (see [below](#dp-ranks)). |
+| `mesh_router_dispatch_wait_seconds` | Histogram, seconds | Those of `mesh_router_ttft_seconds`: `router_type` (`http`), `backend_type` (`regular`, `pd`), `model`, `endpoint` | HTTP routers; with each sample of `mesh_router_ttft_seconds`, for the same request: a streamed response of `/v1/chat/completions`, `/v1/completions`, `/v1/messages` or `/v1/responses` (see [below](#dispatch-wait)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers; the response reported cached tokens. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
 | `mesh_route_cache_estimate_error_ratio` | Histogram, ratio -1 to 1 | `pool` | Same requests: (estimated - actual) / prompt tokens. |
 | `mesh_route_cache_unreported_total` | Counter, requests | `pool`, `reason`: `no_cached_count`, `no_usage`, `no_answer` | vLLM PD: the prefill worker's answer did not say what it reused (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
+| `mesh_route_miss_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `reason`: `not_picked`, `store`, `uncached`, `unknown` | HTTP routers with `--kv-events`, policies `agentic` and `cache_aware`: a request is sent to the worker that computes its prompt (see [below](#tokens-the-selected-worker-lacks)). |
 | `mesh_kv_events_dropped_predictions_total` | Counter, prompts | `model`, `pool` | `--kv-events`: a prompt routed to a worker is left out of the KV index's predictions, as the writer of its partition is behind. The first drop in a partition also logs a warning. |
 | `mesh_kv_storage_lookups_total` | Counter, lookups | `source` (a store of `/kv_storage/sources`), `result`: `hit`, `miss`, `skipped`, `timeout`, `error`, `breaker_open`, `overloaded`, `unreadable` | `--kv-storage-weight` above 0: a request asks a store its candidate workers read what it holds of the prompt (see [below](#store-lookups)). |
 | `mesh_kv_storage_lookup_duration_seconds` | Histogram, seconds | `source` | The same, for each lookup sent to the store's pools: from its first request to its last answer, or to `--kv-storage-deadline-ms`. |
 | `mesh_prefix_hash_policy_branch_total` | Counter, decisions | `branch` | `prefix_hash`, the same branches without `pool`. Deprecated by [#3141] for `mesh_route_branch_total{policy="prefix_hash"}`. |
+| `mesh_decision_record_rows_total` | Counter, rows | `result`: `written`, `dropped`, `untokenized` | `--decision-record-dir`: a `decision` or `end` row of the [decision record](decision_record.md) is written to its file, or dropped as the writer's queue was full. `untokenized` counts requests, not rows: a request recorded without the chain `--decision-record-tokenize` asked for. |
 
 Histogram buckets:
 
@@ -84,7 +87,9 @@ Histogram buckets:
 - estimate error ratio: -1, -0.5, -0.25, -0.1, -0.05, -0.01, 0, 0.01, 0.05,
   0.1, 0.25, 0.5, 1;
 - store lookup duration: `--prometheus-duration-buckets`, by default 0.001 to
-  240 s.
+  240 s;
+- dispatch wait: 0.0001, 0.00025, 0.0005, 0.001, 0.0025, ..., 0.5, 1, 2.5, 5,
+  10, 30, 60, 120 s.
 
 ## Branches
 
@@ -245,6 +250,42 @@ maps the selection to a DP rank. `worker` is the base URL, which ranks behind
 one endpoint share; `dp_rank` is `none` for workers without ranks. Uneven
 counts across ranks of one endpoint show rank skew.
 
+### Dispatch wait
+
+`mesh_router_ttft_seconds` runs from a streamed request's ingress, before
+admission and the upload of its body, to its first generated output.
+`mesh_router_dispatch_wait_seconds` is the part of that time that passed before
+the router first sent the request to a worker: the upload, the wait for
+admission (`--max-concurrent-requests` and its queue), the preparation (parsing,
+and tokenizing where a policy needs tokens) and the
+selection. The two are recorded at the same moment, for the same request and
+under the same labels, so their sums subtract over one count:
+
+```promql
+(rate(mesh_router_ttft_seconds_sum[5m]) - rate(mesh_router_dispatch_wait_seconds_sum[5m]))
+  / rate(mesh_router_ttft_seconds_count[5m])
+```
+
+is the mean time from the first dispatch to the first output, which the workers
+and the network took. The first dispatch of a PD request is its first leg's. Of
+a request the router retried it is the first attempt's, so a failed attempt and
+its backoff count as time after the dispatch.
+
+The time is taken on the request's own task. A vLLM Mooncake pair's prefill leg
+is sent by a task the request starts for it; the wait of such a request ends at
+its decode leg, which the request's task builds and sends right after it starts
+that task. The metric costs a request one clock read at its first dispatch, and
+a streamed response one histogram sample; it allocates nothing.
+
+Both histograms cover the streamed responses (`text/event-stream`) of
+`/v1/chat/completions`, `/v1/completions`, `/v1/messages` and `/v1/responses`:
+the routes the router takes a TTFT on. A request that is not streamed, or whose
+stream brings no generated output, has neither sample, and neither has
+`/generate`, streamed or not: the router does not look for a first output in
+its events. The [decision record](decision_record.md) has the wait of every
+captured request, whatever its route: `t_dispatch_ms` in the `end` row of its
+first attempt.
+
 ### Router estimate and engine-reported cached tokens
 
 `kind="cached"` is the engine's own count, read from the response usage
@@ -313,6 +354,36 @@ moment: batches not applied yet, blocks evicted since, and predictions for a
 worker without exact events. A positive error means the router overestimated; a
 negative one means the engine reused more than predicted.
 
+### Tokens the selected worker lacks
+
+`mesh_route_miss_tokens_total` counts, for each request, the prompt tokens that
+the device cache of the worker it is sent to does not hold, as the KV event
+index has it when the policy selects. Each such token is counted under one
+reason, in this order, and the reasons of one request add up to its prompt
+tokens less the worker's device hit:
+
+| `reason` | The tokens |
+| --- | --- |
+| `not_picked` | Another candidate's device cache holds them: the placement gave them up. They count here whether or not the worker's engine can load them from a store. |
+| `store` | No candidate's device cache holds them, and the worker's engine loads them from a store the router asks (`cache_aware` with `--kv-storage-weight` above 0). |
+| `uncached` | No candidate's device cache holds them, nor a store the worker loads from: they are computed wherever the request goes. The block of a prompt's last token is always here, as an engine computes that token again. |
+| `unknown` | The router cannot tell. The whole prompt, when the policy did not ask the index for the request (no tokens, where the count is the text's estimate of bytes / 4; media; `cache_aware` under imbalanced load), when the index's account of the worker is not its exact KV events (a rank whose events were lost or are not followed yet, where the router's own predictions stand in), or when DP rank mapping sent the request to another rank than the selected one. And the tokens past what the known caches hold, when a candidate's events are not exact or the store did not answer. |
+
+`not_picked` over the sum of the four is the share of the missed tokens that
+another placement would have found on a device: the tokens behind `agentic`'s
+`relocate` decisions, and behind `cache_aware`'s when it goes by load or by its
+tree. A large `unknown` means the split covers little of the traffic; the trust
+of each rank's events is in `/kv_events/sources`. The count is taken when the
+request is sent, once per attempt, so a selection whose request is never sent
+adds nothing. It does not depend on the decision record, whose `gpu` and `store`
+of each candidate are the same hits.
+
+The count costs a selection of these policies one pass over its healthy
+candidates, and a dispatch four counter increments. It allocates nothing for a
+pool of up to 64 workers; a larger pool takes one allocation of a bit per
+worker in each selection. A router without `--kv-events`, or with another
+policy, pays nothing for it.
+
 ### Store lookups
 
 With `--kv-storage-weight` above 0, `cache_aware` asks each Mooncake Store its
@@ -370,6 +441,15 @@ sum by (pool) (rate(mesh_route_cache_tokens_total{kind="cached"}[5m]))
 (sum by (pool) (rate(mesh_route_cache_estimate_tokens_total{kind="estimated"}[5m]))
   - sum by (pool) (rate(mesh_route_cache_estimate_tokens_total{kind="actual"}[5m])))
   / sum by (pool) (rate(mesh_route_cache_estimate_tokens_total{kind="prompt"}[5m]))
+```
+
+Share of the tokens the selected workers lacked that another candidate held on
+its device, and the share the router could not explain:
+
+```promql
+sum by (pool, reason) (rate(mesh_route_miss_tokens_total{reason=~"not_picked|unknown"}[5m]))
+  / ignoring (reason) group_left
+    sum by (pool) (rate(mesh_route_miss_tokens_total[5m]))
 ```
 
 Median prefix match ratio:
