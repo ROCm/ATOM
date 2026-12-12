@@ -3,8 +3,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, ConfigResult};
-use crate::core::{
-    prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode, WorkerType,
+use crate::{
+    core::{
+        prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode, WorkerType,
+    },
+    kv_tiers::TierWeights,
 };
 
 /// Backend runtime type for inference workers.
@@ -858,6 +861,14 @@ impl RouterConfig {
     /// concurrently with prefill: `--atom-pd-concurrent` on the ATOM backend.
     pub fn atom_pd_concurrent_dispatch(&self) -> bool {
         matches!(self.backend, BackendType::Atom) && self.atom_pd_concurrent
+    }
+
+    /// What `kv_storage_weight` counts the tier below a worker's device cache for, as
+    /// each cache-aware policy takes it in its config.
+    pub fn kv_tier_weights(&self) -> TierWeights {
+        TierWeights {
+            stored: self.kv_storage_weight,
+        }
     }
 
     /// Create a new configuration with mode and policy

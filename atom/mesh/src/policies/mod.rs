@@ -19,6 +19,7 @@ mod random;
 mod registry;
 mod round_robin;
 mod session_affinity;
+mod tiers;
 pub mod tree;
 pub(crate) mod utils;
 pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
@@ -31,8 +32,10 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
+pub(crate) use tiers::KvTiers;
 pub use tree::PrefixMatchResult;
 
+pub use crate::kv_tiers::TierWeights;
 /// Tokens one in-flight request counts as in a worker's load, for the policies
 /// that weigh load in tokens (`agentic`, `dp_sticky` prefill). Equal to the
 /// engine's default `ATOM_DP_LB_REQ_EQUIV`.
@@ -179,6 +182,9 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
 #[derive(Debug, Clone)]
 pub struct CacheAwareConfig {
     pub cache_threshold: f32,
+    /// With `--kv-events`, what a token of each tier below a worker's device cache counts
+    /// for in the match rate held against `cache_threshold`.
+    pub tier_weights: TierWeights,
     pub balance_abs_threshold: usize,
     pub balance_rel_threshold: f32,
     pub eviction_interval_secs: u64,
@@ -189,6 +195,7 @@ impl Default for CacheAwareConfig {
     fn default() -> Self {
         Self {
             cache_threshold: 0.5,
+            tier_weights: TierWeights::default(),
             balance_abs_threshold: 32,
             balance_rel_threshold: 1.1,
             eviction_interval_secs: 30,
