@@ -70,6 +70,14 @@ def main():
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
+        "--group",
+        type=int,
+        default=None,
+        help="serve expert half 0 or 1 only (build_moe's group mask; EP2 x TP8)",
+    )
+    parser.add_argument("--ring", type=int, default=None)
+    parser.add_argument("--resident", type=int, default=None)
+    parser.add_argument(
         "--experts",
         type=int,
         default=EXPERTS,
@@ -82,7 +90,12 @@ def main():
     from atom.mono.runtime.compile import compile_kernels, launcher_resources
 
     rows_list = [int(r) for r in args.rows.split(",")]
-    kernels = {rows: moe.build_moe(rows) for rows in rows_list}
+    half = EXPERTS // 2
+    group = None if args.group is None else (args.group * half, half)
+    kernels = {
+        rows: moe.build_moe(rows, group=group, ring=args.ring, resident=args.resident)
+        for rows in rows_list
+    }
     compile_kernels([(k.launcher, k.abi) for k in kernels.values()])
     for rows, kernel in kernels.items():
         for resource in launcher_resources(kernel.launcher):
@@ -117,7 +130,10 @@ def main():
         ids = _routes(rows, gen, args.experts)
         latent = _bytes((rows * LATENT // 2,), gen)
         scales = _bytes((rows * LATENT // 32,), gen, unit_scale=True)
-        union = int(torch.unique(ids).numel())
+        picked = torch.unique(ids)
+        if group is not None:
+            picked = picked[(picked >= group[0]) & (picked < group[0] + group[1])]
+        union = int(picked.numel())
 
         def run(kernel=kernel, ids=ids, latent=latent, scales=scales):
             for w13, w13s, w2, w2s in layers:

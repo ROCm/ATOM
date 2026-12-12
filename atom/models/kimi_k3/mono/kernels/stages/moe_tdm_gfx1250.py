@@ -108,10 +108,15 @@ def _out_cm(fused):
 
 
 @traced
-def _union(ids, rows, tid, lane, wave, lds, threads=THREADS, cache_modifier=0):
+def _union(
+    ids, rows, tid, lane, wave, lds, threads=THREADS, cache_modifier=0, group=None
+):
     """The step's ascending expert union and its picks, in LDS: ``slot[e]``
     an expert's union index, ``expert[u]``, ``start[u]``/``count[u]`` its run
-    in ``picks`` (token * TOPK + k). Returns the union size."""
+    in ``picks`` (token * TOPK + k). Returns the union size. ``group``: (first
+    expert, count) -- routes to any other expert are not this launch's (an
+    expert-parallel group of a TP-sliced MoE): they join no union and no
+    pick."""
     routes = rows * TOPK
     count, slot, start = lds["count"], lds["slot"], lds["start"]
     # The routes' loads go out first, their latency under the zeroing.
@@ -135,12 +140,15 @@ def _union(ids, rows, tid, lane, wave, lds, threads=THREADS, cache_modifier=0):
     rank = []
     for index in range_constexpr((routes + threads - 1) // threads):
         expert = loaded[index]
+        live = tid + index * threads < routes
+        if const_expr(group is not None):
+            live = live & (expert >= group[0]) & (expert < group[0] + group[1])
         taken = fx.atomic_add(
             count + expert,
-            (tid + index * threads < routes).select(fx.Int32(1), fx.Int32(0)),
+            live.select(fx.Int32(1), fx.Int32(0)),
             syncscope="workgroup",
         )
-        rank.append((expert, taken))
+        rank.append((expert, taken, live))
     gpu.barrier()
     per = (EXPERTS + threads - 1) // threads
     first = tid * per
@@ -173,8 +181,8 @@ def _union(ids, rows, tid, lane, wave, lds, threads=THREADS, cache_modifier=0):
     gpu.barrier()
     for index in range_constexpr(len(rank)):
         at = tid + index * threads
-        if at < routes:
-            expert, taken = rank[index]
+        expert, taken, live = rank[index]
+        if live:
             where = fx.ptr_load(start + fx.ptr_load(slot + expert)) + taken
             fx.ptr_store(fx.Int32(at), lds["picks"] + where)
     gpu.barrier()
@@ -926,12 +934,20 @@ def _moe_fit(rows: int, ring: int | None, resident: int | None) -> tuple[int, in
     """The ring and resident latent K tiles a ``rows`` fused MoE runs: four
     items, as many of every token's latent K tiles as then fit (all seven to
     48 rows, five at 56..64), the rest read from global memory; a ring of
-    three -- 7% slower at 48 rows -- only when asked."""
+    three -- 7% slower at 48 rows -- only when asked. Past 64 rows (a DP
+    step's tokens gathered from every rank) the ring of four keeps down to
+    one resident tile, then a ring of three is tried."""
     k_tiles = LATENT // K_TILE
     if rows < 1:
         raise ValueError(f"the fused MoE serves 1.. rows, got {rows}")
     for r in (ring,) if ring else (RING,):
         for k in (resident,) if resident else range(k_tiles, 3, -1):
+            if moe_lds_bytes(rows, r, k) <= GFX1250.max_workgroup_lds_bytes:
+                return r, k
+    if ring is None and resident is None:
+        wider = [(RING, k) for k in (3, 2, 1)]
+        wider += [(3, k) for k in range(k_tiles, 0, -1)]
+        for r, k in wider:
             if moe_lds_bytes(rows, r, k) <= GFX1250.max_workgroup_lds_bytes:
                 return r, k
     raise ValueError(f"the fused MoE's {rows}-row LDS does not fit")
@@ -947,6 +963,7 @@ def build_moe(
     resident: int | None = None,
     wide: bool | None = None,
     zero_pad: bool | None = None,
+    group: tuple[int, int] | None = None,
 ) -> MoeKernel:
     """The routed experts of ``rows`` tokens in one resident 256-CTA launch,
     with no grid barrier and no queue: every CTA works out the same static,
@@ -983,7 +1000,13 @@ def build_moe(
     of every activation operand is padding; the stored outputs are the same.
 
     Served power-capped, the two together are 3% faster at 40 rows and 64:
-    the same work at less switching runs at a higher clock."""
+    the same work at less switching runs at a higher clock.
+
+    ``group`` (first expert, count): only routes to those experts -- one group of
+    an expert-parallel split of a TP-sliced MoE; the weights' planes then hold
+    that group alone, the caller passing each plane's base ``first`` experts
+    back so global ids address them. Their ``grouped`` rows are this launch's;
+    the other routes' rows are left as they were."""
     if rolled is None:
         rolled = envs.ATOM_KIMI_MONO_ROLLED_MOE
     if wide is None:
@@ -1030,6 +1053,7 @@ def build_moe(
         + ("_z" if zero_pad else "")
         + ("_rl" if rolled else "")
         + ("_profile" if profile else "")
+        + ("" if group is None else f"_e{group[0]}x{group[1]}")
     )
     sources = SOURCES
 
@@ -1114,7 +1138,16 @@ def build_moe(
             issue_latent()
             fused["wait_routes"]()
         union = uniform(
-            _union(ids, rows, tid, lane, wave, lds, cache_modifier=_out_cm(fused))
+            _union(
+                ids,
+                rows,
+                tid,
+                lane,
+                wave,
+                lds,
+                cache_modifier=_out_cm(fused),
+                group=group,
+            )
         )
         tasks = union * blocks
         ups = tasks // 256
