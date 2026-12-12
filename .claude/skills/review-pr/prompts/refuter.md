@@ -25,8 +25,8 @@ anywhere but your own `ballot.jsonl` -- a draft or a helper goes under
 Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
 `union.jsonl`, the last round's open findings (`"prior": true`) included. Every value is
 checked for its type: `id` a string from `union.jsonl`, `vote` `SURVIVED` or `KILLED`,
-`why` one line of text, `sev`, `sev_why` and `duplicate_of` strings when
-present (a null is no key), and no other key. One row that fails, or a ballot that stops short of a
+`why` one line of text, `sev`, `sev_why` and `duplicate_of` strings and `wrong` a list
+of `"problem"` and/or `"action"` when present (a null is no key), and no other key. One row that fails, or a ballot that stops short of a
 finding, is no ballot, and the gate makes no card until it is mended: before you stop,
 run
 
@@ -40,19 +40,28 @@ and fix what it names until it ends `0 problem(s)`.
 {"id": "r1.1.1", "vote": "SURVIVED", "why": "<what you opened and what it said>"}
 {"id": "r1.1.2", "vote": "KILLED", "why": "<what you opened and what it said>"}
 {"id": "r1.2.1", "vote": "SURVIVED", "why": "<...>", "duplicate_of": "r1.1.1"}
+{"id": "r1.2.2", "vote": "SURVIVED", "why": "<the defect, and the detail that is wrong>", "wrong": ["problem"]}
 ```
 
-**Only these two votes.** `KILLED` means the finding comes off the card; use it only when
-you actually refute it. If you cannot refute it, it is `SURVIVED`. For an open finding of
-the last round, `SURVIVED` keeps it open and `KILLED` closes it: re-check it at the head
-yourself. No word of yours is on the card: your `why` is your vote's record
-(`panel_tally.json`), and the card shows the findings the vote keeps, in their finders'
+**Only these two votes.** `KILLED` means the defect does not hold: what the finding
+says breaks does not break at the head (or is no defect, below), and it comes off the
+card. Use it only when you refute the defect itself. A defect that holds is `SURVIVED`,
+however the finding words it: where a detail of its account is wrong -- a count, a
+claim true only in part, a fix that would break a sibling path or asks too much -- add
+`"wrong"` naming the part (`"problem"`, `"action"` or both) and say in your `why` what
+is wrong and where; where a majority of the readers keeping it mark a part, the card
+says so under the finding, in the panel's words. For an open finding of the last round,
+`SURVIVED` keeps it open and `KILLED` closes it: re-check its defect at the head
+yourself. Its `line` is where fetch.sh followed it to this head; `"changed": true` on
+it says the code at that line changed since the round that carried it (or its head is
+gone) -- re-read the defect there, and close it only where it no longer holds. No word of yours is on the card: your `why` is your vote's record (your
+seat's `ballot.jsonl`), and the card shows the findings the vote keeps, in their finders'
 words, and names the open ones it closes. If it is true but its
 severity is wrong by SKILL.md's "Severity is REVIEW.md's scale" -- its one rule, which
 you apply as the finder did, read whole there, never from a summary -- add `"sev"` with
 the one you would
 give; the severity a majority of the readers keeping it gives is the one posted (on a
-finding you vote KILLED, give no `sev`, `sev_why` or `duplicate_of`: nothing
+finding you vote KILLED, give no `sev`, `sev_why`, `duplicate_of` or `wrong`: nothing
 reads them, and check-ballot refuses them; nor `sev`, `sev_why` or `duplicate_of` on an
 open finding of the last round, which keeps the severity it was carried with (or the
 higher one of a new finding restating it) and folds only under a verified finding
@@ -92,7 +101,7 @@ report of a run among it (its numbers at the commit it names, author-reported: K
 
 # How to attack (from the text: findings false until defended)
 
-Open every `path:line` the finding cites -- its own place and each one in its problem and Action -- and check that the line says what the finding says it does; one that does not (a wrong line, a wrong file, a count that does not add up) is an account the finding gets wrong, and the finding is `KILLED`, your `why` naming it. Look for a guard, call site, test or doc it did not see;
+Open every `path:line` the finding cites -- its own place and each one in its problem and Action -- and check that the line says what the finding says it does. Where the defect is not there at all, the finding is `KILLED`; where it is, but the account gets a detail wrong (a line a few off, a count that does not add up), it is `SURVIVED` with `wrong`, your `why` naming the detail. Look for a guard, call site, test or doc it did not see;
 use the already-merged implementation in `merge-target/` to judge whether it is a **pre-existing repo convention** rather than a defect (a convention -- a pattern no derived rule names as a break (a rule's break need not be a bug: N2's switch left off, N6's workaround) -- is no defect: KILLED; a defect already on main is SURVIVED at `sev` `pre-existing`, save a sibling of the defect the PR fixes, left unfixed, which is the PR's: "Severity"; an open finding of the last round takes no `sev`: keep it or close it);
 check the time order of the PR base vs the relevant commits — "the author got it wrong" and "the PR is stale" are two different things;
 confirm the trigger condition is actually reachable: write its call chain from an entry point
@@ -100,14 +109,12 @@ the server runs, every subclass override on it checked (SKILL.md Step 1, "Reacha
 call chain").
 `{{PROJ}}/REVIEW.md` is what ATOM's code owners call a failure, and the standard a
 finding is defended against. The card prints a finding you keep in its finder's words,
-its problem and its **Action**, and nothing beside them: `SURVIVED` says every fact
-either states holds where you opened it. Attack the Action too: a fix that would break
-a sibling path, add default-path cost, break REVIEW.md, or ask for more than the
-defect needs, is a finding that gets something wrong, and so is one whose account gets
-a detail wrong (a count, a claim that holds only in part): vote it `KILLED`, your
-`why` naming what is wrong and where. A defect it names that still holds is the next
-round's to file rightly; a finder of this round that filed it rightly is kept on its
-own. Your `why` rests on what you opened at the head or the base, never a commit not
+its problem and its **Action**, and nothing beside them but the panel's mark: `SURVIVED`
+says the defect holds where you opened it, and `wrong` which of its words do not.
+Attack the Action too: a fix that would break a sibling path, add default-path cost,
+break REVIEW.md, or ask for more than the defect needs, is an Action wrong in part:
+`SURVIVED` with `"wrong": ["action"]`, your `why` naming what is wrong and where. Your
+`why` rests on what you opened at the head or the base, never a commit not
 of this PR (main's later one), and names where each fact it states is -- a `path:line`
 you opened, a comment's id in `comments.txt`.
 
@@ -121,7 +128,7 @@ you opened, a comment's id in `comments.txt`.
 - Read the head, `{{HEAD}}`, from any directory: `git -C {{PROJ}} show {{HEAD}}:<path>`,
   `git -C {{PROJ}} grep -n <pattern> {{HEAD}}`, and a commit of the PR by its hash the same
   way. What the PR changes is `pr.diff`; your seat's `merge-target/` is the code as it
-  merges, the base as the PR left it (`merge_target.txt`) -- read there the callers that
+  merges, the base branch's tip (`merge_target.txt`) -- read there the callers that
   landed after the PR branched (K3) and whether a pattern is the repo's convention;
   every other caller or sibling is the head's -- and never diff it against the head
   (its later commits are not the PR's). Name every

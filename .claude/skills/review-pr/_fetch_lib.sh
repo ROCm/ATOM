@@ -15,7 +15,9 @@ for k in sys.argv[2:]:
 print(v or "")' "$@"
 }
 
-# The issue GitHub links as closed by the PR (closingIssuesReferences): number, title, body.
+# The issue GitHub links as closed by the PR (closingIssuesReferences): number, title,
+# body; nothing when it links none. Fails when GitHub cannot be asked: no answer is never
+# "no linked issue".
 linked_issue() {  # reads REPO PR
   gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
     query($owner: String!, $name: String!, $number: Int!) {
@@ -26,7 +28,8 @@ linked_issue() {  # reads REPO PR
 
 # The run's attribute source into ATTR_SOURCE, as _scope.py decides it for every git call
 # whose answer .gitattributes can change (_scope.attr_source: the merge base of
-# pr_meta.json's base and head); empty when git cannot name it.
+# pr_meta.json's base and head); empty when git cannot name it or the clone's own state
+# would change the answers (_scope.clone_refusal).
 attr_source() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; sets ATTR_SOURCE
   ATTR_SOURCE=$(python3 "$SKILLS_ROOT/review-pr/_scope.py" attr-source "$WORK" "$PROJECT_ROOT") \
     || ATTR_SOURCE=""
@@ -48,77 +51,39 @@ merge_base_diff() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; writes $WORK/pr.diff
   [ -s "$WORK/pr.diff" ] || { echo "no diff between the merge base and the head" >&2; return 1; }
 }
 
-# Whether <sha> is a commit here, fetched by its sha from the PR's repository if not.
-has_commit() {  # reads PROJECT_ROOT REPO_URL; <sha>
-  [ -n "$1" ] || return 1
-  git -C "$PROJECT_ROOT" cat-file -e "${1}^{commit}" 2>/dev/null \
-    || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$1" 2>/dev/null
+# Whether <sha> is a commit here, as _scope.py asks it of the clone for every later step
+# (`held`): 0 it is, fetched by its sha from the PR's repository if it was not; 1 GitHub
+# has no such commit (its commits API answers 404 or 422); 2 GitHub has it, or could not
+# be asked, and the clone still does not hold it. Only 1 is "no".
+has_commit() {  # reads PROJECT_ROOT REPO_URL REPO SKILLS_ROOT; <sha>
+  local said rc=0
+  grep -qE '^[0-9a-f]{40}$' <<<"$1" || return 2
+  held "$1" || rc=$?
+  [ "$rc" = 0 ] && return 0
+  [ "$rc" = 1 ] || return 2
+  git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$1" 2>/dev/null \
+    && held "$1" && return 0
+  said=$(gh api "repos/$REPO/commits/$1" --jq .sha 2>&1) && return 2
+  grep -qE 'HTTP (404|422)' <<<"$said" && return 1
+  return 2
 }
 
-# Whether GitHub associates commit <sha> with this PR (its commits/{sha}/pulls); fails,
-# never answers no, when GitHub cannot be asked.
-of_this_pr() {  # reads REPO PR; <sha>
-  local prs
-  prs=$(gh api "repos/$REPO/commits/$1/pulls" --jq '.[].number') || return 2
-  grep -qx "$PR" <<<"$prs"
+# Whether the clone holds commit <sha>: 0 yes, 1 git has none it can read, 3 git could
+# not answer (_scope.py is_commit, the one reader of it).
+held() {  # reads PROJECT_ROOT SKILLS_ROOT; <sha>
+  python3 "$SKILLS_ROOT/review-pr/_scope.py" held "$PROJECT_ROOT" "$1"
 }
 
-# An open PR's base branch tip. PR metadata's base OID can remain the historical merge
-# base after main advances, so it is not sufficient for stale merge-simulation
-# detection. A base branch whose tip lookup fails (deleted or renamed): the recorded base
-# OID, historical, so staleness cannot be judged from it -- said, and it beats no run.
-# Prints the commit, a space, and which one it is, as merge_target does.
-base_tip() {  # reads WORK REPO PR
-  local ref path tip
+# The base branch's tip: what an open PR's head merges into now (the metadata's
+# baseRefOid can remain the merge base after the branch moves on). GitHub closes a PR
+# whose base branch is deleted and retargets one whose base branch is renamed, so an
+# open PR's base branch has a tip: a lookup that gives none fails.
+base_tip() {  # reads WORK REPO
+  local ref path
   ref=$(json_at "$WORK/pr_meta.json" baseRefName)
   path=$(python3 -c \
     'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$ref")
-  tip=$(gh api "repos/$REPO/branches/$path" --jq .commit.sha 2>/dev/null) || tip=
-  if [ -n "$tip" ]; then
-    echo "$tip the base branch's tip"; return 0
-  fi
-  tip=$(json_at "$WORK/pr_meta.json" baseRefOid)
-  grep -qE '^[0-9a-f]{7,40}$' <<<"$tip" || {
-    echo "no base commit for PR #$PR: branch '$ref' has no tip and the metadata" >&2
-    echo "  carries no baseRefOid" >&2; return 1; }
-  echo "NOTE: '$ref' has no tip (deleted/renamed); using recorded base $tip" >&2
-  echo "$tip the base GitHub recorded for this PR, its branch having no tip (historical: staleness cannot be judged)"
-}
-
-# The merge target: the base as the PR left it, so nothing after the PR leaks into the
-# review. An open PR merges into its base branch's tip (base_tip). A merged one merged into
-# the base just below its own commits: a merge commit's first parent; for a squash or
-# rebase merge (one parent), the first commit down the base line GitHub does not
-# associate with this PR (the squash commit is one such, a rebase one per PR commit:
-# no comparison of patches, which a change on main near a PR hunk alters). A closed one
-# is the base GitHub last recorded for it (baseRefOid), never updated after the close.
-# The merge commit is asked of GitHub here and held nowhere: it came after the PR, and
-# no file of the run names it (pr_meta.json asks for neither it nor mergedAt).
-# Prints the commit, a space, and which one it is; fails when it cannot be known.
-merge_target() {  # reads WORK PROJECT_ROOT REPO_URL REPO PR
-  local state merge at rc
-  state=$(json_at "$WORK/pr_meta.json" state)
-  case "$state" in
-    MERGED)
-      merge=$(gh pr view "$PR" --repo "$REPO" --json mergeCommit --jq '.mergeCommit.oid // empty') \
-        || return 1
-      has_commit "$merge" || return 1
-      at=$(git -C "$PROJECT_ROOT" rev-parse --verify -q "${merge}^1") || return 1
-      if ! git -C "$PROJECT_ROOT" rev-parse --verify -q "${merge}^2" >/dev/null; then
-        while :; do
-          rc=0; of_this_pr "$at" || rc=$?
-          [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && break; return 1; }
-          at=$(git -C "$PROJECT_ROOT" rev-parse --verify -q "${at}^1") || return 1
-        done
-      fi
-      echo "$at the base as this PR merged, below its merge commit" ;;
-    CLOSED)
-      at=$(json_at "$WORK/pr_meta.json" baseRefOid)
-      has_commit "$at" || return 1
-      echo "$at the base GitHub recorded for this PR when it was closed" ;;
-    *)
-      base_tip ;;
-  esac
+  gh api "repos/$REPO/branches/$path" --jq .commit.sha
 }
 
 # Whether the PR's head still merges into the merge target: git's own three-way merge of

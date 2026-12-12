@@ -35,7 +35,7 @@ the diff, git's output, GitHub's records and the CI evidence in `$WORK`. Never r
 `git checkout` / `switch` / `reset` / `stash` in `{{PROJ}}`; read the head, `{{HEAD}}`,
 from any directory with `git -C {{PROJ}} show {{HEAD}}:<path>` and `git -C {{PROJ}} grep
 -n <pattern> {{HEAD}}` (Step 1, "The PR's code is its head"). What the PR changes is
-`$WORK/pr.diff`; `$WORK/merge-target/` is the code as it merges, the base as the PR left it (`merge_target.txt`) -- read there the callers that landed after the PR branched (K3);
+`$WORK/pr.diff`; `$WORK/merge-target/` is the code as it merges, the base branch's tip (`merge_target.txt`) -- read there the callers that landed after the PR branched (K3);
 every other caller or sibling is the head's -- and never diff it against the head (its
 later commits are not the PR's). Name every path absolutely: no command needs
 a `cd`.

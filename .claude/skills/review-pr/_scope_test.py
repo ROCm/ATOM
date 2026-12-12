@@ -11,6 +11,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import zlib
 
 import pytest
 
@@ -203,6 +204,8 @@ ADVERSARIAL_CONFIG = {
     "core.quotePath": "false",
     "core.abbrev": "40",
     "diff.suppressBlankEmpty": "true",
+    "diff.renameLimit": "1",
+    "core.bigFileThreshold": "1",
     "core.autocrlf": "true",
     "core.symlinks": "false",
     "status.renames": "false",
@@ -276,6 +279,30 @@ def test_type_changes_and_a_mode_change_are_whole_under_any_config(
     assert got == want
 
 
+@pytest.mark.parametrize(
+    "state",
+    ["diff.default.binary", "diff.python.xfuncname", "info/attributes"],
+)
+def test_clone_state_no_config_can_unset_stops_the_diff(pr, state):
+    """A diff driver's binary or function-name key in the clone's config, or an
+    info/attributes of its own, changes git's diff and cannot be pinned: pr.diff and
+    the file list are not made under it. The clone's core.attributesFile is pinned."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    clean = _scope.pr_diff(root, meta)
+    own = root / "own_attributes"
+    own.write_text("* -diff\n")
+    run(root, "config", "core.attributesFile", str(own))
+    assert _scope.pr_diff(root, meta) == clean
+    if state == "info/attributes":
+        (root / ".git" / "info").mkdir(exist_ok=True)
+        (root / ".git" / "info" / "attributes").write_text("# a comment\n*.py -diff\n")
+    else:
+        run(root, "config", state, "true")
+    with pytest.raises(_scope.ScopeError, match="clone"):
+        _scope.pr_diff(root, meta)
+
+
 @pytest.mark.parametrize("renames", [None, "true", "false", "copies"])
 def test_a_rounds_delta_names_a_rename_by_both_paths_under_any_config(pr, renames):
     """delta_files' names: a moved file is in the delta by its old and its new path,
@@ -317,12 +344,14 @@ def open_finding(fid, **fields):
     return dict(row, **fields)
 
 
-def posted(head, ids, at="2026-12-01T00:00:00Z", user="me", rnd=1):
-    """A review this skill posted at `head`, its block round `rnd` carrying `ids` open."""
+def posted(head, ids, at="2026-12-01T00:00:00Z", user="me", rnd=1, base="b" * 40):
+    """A review this skill posted at `head`, its block round `rnd` carrying `ids` open,
+    its base-side lines at `base`."""
     carry = {
         "v": 1,
         "pr": 7,
         "head": head,
+        "base": base,
         "round": rnd,
         "open": [open_finding(i) for i in ids],
     }
@@ -358,7 +387,189 @@ def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
     kept = json.loads((work / _scope.RECORD).read_text())
     assert kept["delta"] == ["a.py"], "only a.py changed between the two heads"
     prior = [json.loads(x) for x in (work / "prior.jsonl").read_text().splitlines()]
-    assert prior == [open_finding("r1.1.1")]
+    # The delta rewrote the open finding's line: it is where it was, `changed`.
+    assert prior == [open_finding("r1.1.1", changed=True)]
+
+
+def follow(root, work, old, new, **fields):
+    """An open finding (open_finding, `fields` over it) followed from `old` to `new`."""
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    source = _scope.attr_source(root, meta)
+    return _scope.followed(root, source, old, new, open_finding("r1.1.1", **fields))
+
+
+@pytest.mark.parametrize(
+    "lines, line, want",
+    [
+        # Two lines added above it: it moves down two, unchanged.
+        ({1: "a\nb\nline 1"}, 2, {"line": 4}),
+        # Its own line rewritten: at the hunk's start, changed.
+        ({5: "five"}, 5, {"line": 5, "changed": True}),
+        # A line below it changed: where it was.
+        ({30: "thirty"}, 6, {"line": 6}),
+        # Three lines above it removed: it moves up three.
+        ({1: "", 2: "", 3: ""}, 10, {"line": 7}),
+    ],
+    ids=["added-above", "own-line", "below", "removed-above"],
+)
+def test_an_open_finding_is_followed_to_the_new_head(pr, lines, line, want):
+    """A block's line is at the head it was posted on: the next round reads it where
+    git's diff of the two heads moves it, `changed` only where a hunk holds it."""
+    root, work = pr
+    old = run(root, "rev-parse", "HEAD").decode().strip()
+    text = [f"line {i}" for i in range(40)]
+    for n, new in sorted(lines.items(), reverse=True):
+        text[n - 1 : n] = [new] if new else []
+    new_head = commit(root, {"moved.txt": "\n".join(text) + "\nend\n"})
+    got = follow(root, work, old, new_head, file="moved.txt", line=line)
+    assert {k: got[k] for k in want} == want
+    assert "changed" in got if want.get("changed") else "changed" not in got
+
+
+ROWS = "".join(f"row {i}\n" for i in range(1, 11))
+
+
+@pytest.mark.parametrize(
+    "new, line, want",
+    [
+        ("\0" + "new\n" * 5 + ROWS, 8, (13, False)),
+        ("\0" + ROWS.replace("row 3\n", "ROW THREE\n"), 3, (3, True)),
+    ],
+    ids=["moved", "own-line"],
+)
+def test_a_file_git_reads_as_binary_is_followed_by_its_lines(pr, new, line, want):
+    """A file git calls binary (a NUL) still has lines: it is followed as text."""
+    root, work = pr
+    old = commit(root, {"data.txt": "\0" + ROWS})
+    head = commit(root, {"data.txt": new})
+    got = follow(root, work, old, head, file="data.txt", line=line)
+    assert (got["line"], "changed" in got) == want
+
+
+@pytest.mark.parametrize("name", ["f[12].txt", "f*.txt"])
+def test_a_path_is_followed_literally_never_as_a_pattern(pr, name):
+    """A finding's path is literal: another file it would match as a pattern moving
+    or changing moves nothing of it."""
+    root, work = pr
+    body = "".join(f"l{i}\n" for i in range(1, 11))
+    old = commit(root, {name: body, "f1.txt": body})
+    head = commit(root, {"f1.txt": "a\nb\nc\n" + body.replace("l5\n", "L5\n")})
+    got = follow(root, work, old, head, file=name, line=5)
+    assert (got["file"], got["line"], "changed" in got) == (name, 5, False)
+
+
+@pytest.mark.parametrize(
+    "dest, before, after",
+    [("tool.sh", None, "tool/a"), ("b", "b/x", None)],
+    ids=["old-name-a-directory-at-new", "new-name-a-directory-at-old"],
+)
+def test_a_file_is_followed_apart_from_a_directory_of_its_name(pr, dest, before, after):
+    """A file renamed where a directory of its old or new name is added or removed:
+    the files under that directory move nothing of it."""
+    root, work = pr
+    body = "".join(f"l{i}\n" for i in range(1, 21))
+    if before:
+        (root / before).parent.mkdir()
+        (root / before).write_text("1\n2\n3\n")
+    old = commit(root, {"tool": body})
+    if before:
+        run(root, "rm", "-q", "-r", str(pathlib.Path(before).parent))
+    run(root, "mv", "tool", dest)
+    if after:
+        (root / after).parent.mkdir()
+        (root / after).write_text("1\n2\n3\n4\n5\n")
+    head = commit(root, {dest: "top\n" + body})
+    got = follow(root, work, old, head, file="tool", line=10)
+    assert (got["file"], got["line"], "changed" in got) == (dest, 11, False)
+
+
+def test_a_rename_is_followed_whatever_the_clones_rename_limit(pr):
+    """Rename detection past the clone's diff.renameLimit (kept by _panel.git) is
+    git's default: a file among several renamed is followed to its new name."""
+    root, work = pr
+    files = {f"m{i}.txt": "".join(f"m{i} {j}\n" for j in range(30)) for i in range(3)}
+    old = commit(root, files)
+    for i in range(3):
+        run(root, "mv", f"m{i}.txt", f"n{i}.txt")
+    head = commit(root, {f"n{i}.txt": "top\n" + files[f"m{i}.txt"] for i in range(3)})
+    run(root, "config", "diff.renameLimit", "1")
+    got = follow(root, work, old, head, file="m0.txt", line=5)
+    assert (got["file"], got["line"], "changed" in got) == ("n0.txt", 6, False)
+
+
+def test_a_last_reviewed_head_git_cannot_read_stops_the_run(pr):
+    """A head git holds but cannot read (a corrupt object) is not gone: no answer,
+    and the run stops rather than widening to the whole diff."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    run(root, "checkout", "-q", "--detach", meta["baseRefOid"])
+    old = commit(root, {"a.py": "x = 9\n"})
+    run(root, "checkout", "-q", meta["headRefOid"])
+    post(work, posted(old, ["r1.1.1"]))
+    loose = root / ".git" / "objects" / old[:2] / old[2:]
+    loose.chmod(0o644)
+    loose.write_bytes(zlib.compress(zlib.decompress(loose.read_bytes()))[:12])
+    assert _scope.record(work, root) == 3
+
+
+def test_an_open_finding_follows_a_rename_and_a_deletion(pr):
+    """A file git renames is followed to its new name; one it deletes is where it was,
+    changed; a finding at a head git does not hold is changed."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    base, head = meta["baseRefOid"], meta["headRefOid"]
+    renamed = follow(root, work, base, head, file="old.txt", line=3)
+    assert (renamed["file"], renamed["line"], "changed" in renamed) == (
+        "moved.txt",
+        3,
+        False,
+    )
+    deleted = follow(root, work, base, head, file="gone.py", line=1)
+    assert (deleted["file"], deleted["changed"]) == ("gone.py", True)
+    gone = follow(root, work, "e" * 40, head, file="a.py", line=1)
+    assert gone["changed"] is True and gone["line"] == 1
+
+
+def test_a_base_side_finding_is_followed_from_its_blocks_base_tip(pr):
+    """A base-side line is at the base tip its block names: the next round follows it
+    to this run's base tip, a head-side one to this head."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    base = meta["baseRefOid"]
+    run(root, "checkout", "-q", "--detach", base)
+    tip = commit(root, {"old.txt": "new\n" + MOVED})
+    run(root, "checkout", "-q", meta["headRefOid"])
+    row = open_finding("r1.1.1", file="old.txt", side="base", line=5)
+    review_row = posted(meta["headRefOid"], [], base=base)
+    data = _panel.carried(review_row["body"])
+    data["open"] = [row]
+    review_row["body"] = "Review: x\n\n" + _panel.carry_line(data)
+    prior = _scope.prior_here(root, meta, [review_row], tip)
+    assert [(p["file"], p["line"], "changed" in p) for p in prior] == [
+        ("old.txt", 6, False)
+    ]
+
+
+def test_the_round_fetches_the_base_tip_the_newest_block_names(pr):
+    """fetch.sh fetches every commit the round reads: the newest block's base tip
+    among them, which its base-side lines are followed from."""
+    _, work = pr
+    (work / "base_head.txt").write_text("a" * 40 + "\n", encoding="utf-8")
+    post(work, posted("c" * 40, ["r1.1.1"], base="d" * 40))
+    got = _scope.round_commits(work)
+    assert {"a" * 40, "c" * 40, "d" * 40} <= set(got)
+
+
+def test_a_block_naming_no_base_tip_is_no_block(pr):
+    """A block's base-side lines are at the base tip it names: one naming none carries
+    nothing a later round could place, and is no block."""
+    _, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    row = posted("c" * 40, ["r1.1.1"])
+    data = _panel.carried(row["body"])
+    del data["base"]
+    row["body"] = "Review: x\n\n" + _panel.carry_line(data)
+    assert _scope.block(row, meta) is None
 
 
 def test_only_this_skills_own_reviews_are_rounds(pr):
@@ -575,6 +786,20 @@ def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
         "Scope: full -- PR #7 round 2, the whole diff (last reviewed head eeee"
     )
     assert not (work / _scope.RANGE_DIFF).exists()
+
+
+def test_git_failing_on_a_last_reviewed_head_it_has_stops_the_run(pr, monkeypatch):
+    """A last reviewed head git holds is not gone: git failing to diff it is no answer,
+    and the run stops rather than widening the round to the whole diff."""
+    root, work = pr
+    rebased(root, work)
+
+    def fails(*_):
+        raise _scope.ScopeError("range-diff failed")
+
+    monkeypatch.setattr(_scope, "range_diff", fails)
+    assert _scope.record(work, root) == 3
+    assert not (work / _scope.RECORD).exists()
 
 
 def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr):

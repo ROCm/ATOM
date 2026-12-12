@@ -78,28 +78,27 @@ gh pr view "$PR" --repo "$REPO" \
   --json title,body,number,labels,files,author,comments,baseRefName,baseRefOid,headRefOid,state \
   > "$WORK/pr_meta.json"
 
+# A review is of an open PR: GitHub keeps no record of a merged or closed PR as it stood
+# (its comments, body, labels, CI and base go on changing after), so no run can read one
+# without what came after it.
+STATE=$(json_at "$WORK/pr_meta.json" state)
+[ "$STATE" = OPEN ] || {
+  echo "PR #$PR is $STATE: review-pr reviews an open PR, as it stands" >&2; exit 1; }
+
 # The reviews (reviews.jsonl) and the inline comments (review_comments.json): pr_reviews.
 pr_reviews
 
-# The merge target is the base as the PR left it (merge_target): an open PR's base
-# branch tip; a merged or closed PR's base tip holds what came after it, which no review
-# of it may read, and is never asked for. base_head.txt holds the target, written once,
-# the one commit every later step names as the base.
-TARGET=$(merge_target) || {
-  state=$(json_at "$WORK/pr_meta.json" state)
-  case "$state" in
-    MERGED) what="the commit it merged into" ;;
-    CLOSED) what="the base it was closed against" ;;
-    *) what="its base branch's tip, or a recorded base" ;;
-  esac
-  echo "no merge target for PR #$PR ($state): $what could not be read; nothing" >&2
-  echo "  downstream could be trusted" >&2; exit 1; }
-echo "${TARGET%% *}" > "$WORK/base_head.txt"
-TARGET_KIND=${TARGET#* }
+# The merge target: the base branch's tip (base_tip), into base_head.txt, the one commit
+# every later step names as the base.
+BASE_SHA=$(base_tip) && grep -qE '^[0-9a-f]{40}$' <<<"$BASE_SHA" || {
+  echo "the base branch's tip of PR #$PR could not be read (gh above says why)" >&2
+  exit 1; }
+echo "$BASE_SHA" > "$WORK/base_head.txt"
 
 # Linked issue: the one GitHub itself links as closed by this PR (closingIssuesReferences),
-# not a pattern over the body.
-linked_issue > "$WORK/pr_issue.json" 2>/dev/null || true
+# not a pattern over the body; none when GitHub links none.
+linked_issue > "$WORK/pr_issue.json" || {
+  echo "the PR's linked issue could not be read (gh above says why)" >&2; exit 1; }
 [ -s "$WORK/pr_issue.json" ] || rm -f "$WORK/pr_issue.json"
 
 # Every review and comment already on the PR, each whole (top-level here, the inline ones
@@ -109,26 +108,19 @@ linked_issue > "$WORK/pr_issue.json" 2>/dev/null || true
 # (_scope.top_level_lines), the record the round is counted from and the card links.
 python3 "$SKILLS_ROOT/review-pr/_scope.py" comments "$WORK" > "$WORK/comments.txt"
 
-# The PR head's objects, for head_images and triage.py, which read the head's blobs.
-git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "refs/pull/$PR/head" 2>/dev/null || \
-  echo "note: could not fetch the PR head" >&2
-
-# Both SHAs, defined once here so every later step names the same two commits.
-BASE_SHA=$(cat "$WORK/base_head.txt")
+# The head, defined once here so every later step names the same commit.
 HEAD_SHA=$(json_at "$WORK/pr_meta.json" headRefOid)
 
-# Every commit the round needs: the PR's base and head (the metadata's, which the ref
-# fetched above may have moved past), and each head a review on it read (the last one
-# this skill reviewed is the old end of this round's range-diff).
-python3 -c '
-import json, sys
-meta = json.load(open(sys.argv[1]))
-rows = [json.loads(r) for r in open(sys.argv[2]) if r.strip()]
-oids = [meta.get("baseRefOid"), meta.get("headRefOid")] + [r.get("commit_id") for r in rows]
-print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/reviews.jsonl" \
+# Every commit the round reads (_scope.round_commits), fetched by its sha: the PR's ref
+# may have moved past the metadata's head, and the last reviewed head is the old end of
+# this round's range-diff. One GitHub no longer has is gone (has_commit: 1), which the
+# round reads (_scope); one that could not be fetched stops the fetch.
+COMMITS=$(python3 "$SKILLS_ROOT/review-pr/_scope.py" commits "$WORK")
+printf '%s\n' "$COMMITS" \
   | while IFS= read -r oid; do
-      git -C "$PROJECT_ROOT" cat-file -e "${oid}^{commit}" 2>/dev/null \
-        || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$oid" 2>/dev/null || true
+      rc=0; has_commit "$oid" || rc=$?
+      [ "$rc" -ne 2 ] || {
+        echo "commit $oid could not be fetched, and GitHub may hold it" >&2; exit 1; }
     done
 # pr.diff: git's, from the merge base to the head (merge_base_diff); GitHub's diff stops at
 # 20000 lines, git's has no cap.
@@ -204,12 +196,6 @@ CONFIRM
 # working tree, which differs from machine to machine.
 head_images
 
-# The merge target, fetched fresh: the PR's imports are resolved in the tree git merges
-# its head into, and the agents read base files from it. $BASE_SHA is the merge target
-# (merge_target, above: an open PR's base tip read from the API, not a local ref and not
-# the PR's historical merge base -- the two differ by exactly the window in which an
-# import goes stale).
-has_commit "$BASE_SHA" || true
 
 # Whether the PR still merges into the branch it targets. Its merge drivers are the merge
 # base's (attr_source, git_attr).
@@ -244,12 +230,12 @@ for rec in sys.stdin.buffer.read().split(b"\0\0"):
 TARGET_WT="$WORK/merge-target"
 if git -C "$PROJECT_ROOT" worktree add --lock --reason review-pr --detach \
   "$TARGET_WT" "$BASE_SHA" >/dev/null 2>&1; then
-  echo "MERGE TARGET: $TARGET_WT (checked out at $BASE_SHA, $TARGET_KIND)" \
+  echo "MERGE TARGET: $TARGET_WT (checked out at $BASE_SHA, the base branch's tip)" \
     | tee "$WORK/merge_target.txt"
   echo "  read base files from there, or: git show $BASE_SHA:<path>" \
     | tee -a "$WORK/merge_target.txt"
 else
-  echo "MERGE TARGET: unavailable ($BASE_SHA, $TARGET_KIND) -- use git show $BASE_SHA:<path>" \
+  echo "MERGE TARGET: unavailable ($BASE_SHA, the base branch's tip) -- use git show $BASE_SHA:<path>" \
     | tee "$WORK/merge_target.txt"
 fi
 # Every finder's directory (_panel.FINDERS), each with steps.json holding every key and

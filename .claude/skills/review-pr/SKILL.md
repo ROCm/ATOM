@@ -56,7 +56,8 @@ not a hand-kept list): a run without it is a fetch that did not finish, which no
 takes (a reader's seat holds copies, its own `artifacts.txt` naming them). No finder's
 file is a fact. This list is the one description of what each holds:
 - `pr.diff`: git's diff from the merge base to the head; `pr_meta.json`: GitHub's title,
-  body, reviews, comments, base and head (`headRefOid`).
+  body, labels, files, top-level comments, state, base and head (`headRefOid`); the
+  reviews are `reviews.jsonl`'s.
 - `comments.txt`: every review, comment and inline comment with a body already on the PR, each whole
   and headed by its author's login and its GitHub id (`id=...`), a bot's like anyone's --
   the id a finding restating it cites in `raised_by` (Step 7.6a). `review_comments.json`: the inline comments as
@@ -80,11 +81,10 @@ file is a fact. This list is the one description of what each holds:
   every run: a fetch GitHub refuses either list fails, never a run with no CI to cite.
   `ci/failed-<id>.log`: the failed-step log of each failed or timed-out run.
 - `head/`: the PR's changed files at its head; `merge-target/`: a worktree of the merge
-  target, the base as the PR left it -- its branch's tip while the PR is open; once
-  merged, the base just below its own commits (however it was merged: a merge, a
-  squash or a rebase); once closed, the base GitHub recorded for it
-  (`merge_target.txt` says which). This is what "the base tip" names throughout: what
-  came after the PR is never in it.
+  target, the base branch's tip. This is what "the base tip" names throughout.
+
+The PR is open: `fetch.sh` refuses a merged or closed one, whose GitHub record goes on
+changing after it closes, so no run could read it as it stood.
 
 Read the diff, the PR body and every prior comment before proceeding. They are leads,
 never evidence: an earlier review, a comment, an approval or the PR body saying a thing
@@ -137,7 +137,11 @@ holds the hidden block's marker (`<!-- review-pr:`) or was edited: one more than
 `round` in the newest of them carrying a valid hidden block (1 when none does). No other
 account's review, no pending one, and no unedited review of yours without the marker (a
 reply in a thread, a plain approval), is a round or resets one. The last round's open findings are in
-`prior.jsonl`, read from your newest review's block. An edited card resets the round
+`prior.jsonl`, read from your newest review's block, each where it is now: a block's
+lines are at the head it was posted on and the base tip it names, and `fetch.sh`
+follows each through git's diff to this head and base tip (a rename, the lines above it
+moved); one whose own line that diff changed, or whose file it deleted, or whose head is
+gone, holds `"changed": true` -- re-read its defect there. An edited card resets the round
 wherever it is, the PR's head included. When your newest card is already at the PR's
 head and its block is valid, `fetch.sh` stops: a second card at the same head would
 count that round again, and drop the open findings that block carries (an LGTM card
@@ -164,8 +168,8 @@ both post.
   approach.
 - Every round: a finding is in a file of the PR (round 1) or of the delta (later), or is
   refused -- unless it restates, or supersedes, an open finding of the last round at
-  its file (or, a K2, K3 or K8 site, at the file its `"via"` names): union lets it through, and the gate keeps it only where the readers join it
-  to that one (still open or closed: a right restatement of one they close stands as
+  its file (or, a K2, K3 or K8 site, at the file its `"via"` names): union lets it
+  through, and the gate keeps it only where the readers join it to that one (still open or closed: a right restatement of one they close stands as
   its own), else it is off the card as outside the delta, whatever its severity --
   or unless it is Important old code of a file of the PR, outside the delta,
   marked `"missed": true` (round 2 on), or a K2, K3 or K8 site whose `"via"` names the
@@ -474,10 +478,10 @@ and carries them to the next round. Every text field is one line of at most 2000
 characters. The card's `what` is the first finder's; its Validation line is one line of
 every fact any finder states -- each job, the author's report (commit, quote, where),
 a state with no evidence and its reason -- each once, a fact not every finder states
-followed by the names of those that do: a quote of the same lines of the same source,
-cited at the same commit, is one fact, shown once; a quote of other lines (one within
-another included), other words of the author, or a reason worded otherwise,
-are shown beside the first, never folded into it ("What you cite and what you say"). Every object holds exactly its own
+followed by the names of those that do: quotes of overlapping lines of the same source,
+cited at the same commit, are one report, shown once over the lines of them all; a
+quote of other lines, or a reason worded otherwise, is shown beside the first, never
+folded into it ("What you cite and what you say"). Every object holds exactly its own
 keys -- `steps.json` the sections and entries the skeleton wrote, each entry the
 fields its value needs: the skeleton writes `verdict` / `status` / `disposition` and `why`, and you add
 a ledger entry's `finding` on FILED, nothing else -- and a key outside an object's
@@ -661,15 +665,17 @@ reader-<k>` renders it, the reader named by its seat. Each writes `ballot.jsonl`
 seat, one `{"id", "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it
 ranks the severity otherwise (`"sev_why"` with it, to rank it higher), `"duplicate_of":
 "<id>"` when the finding repeats another one (never itself) or an open finding in
-`prior.jsonl`. No reader's words are on the card: one seat's words are no panel's, so
-a `why` is its vote's record (`panel_tally.json`), and the card shows a kept finding
-in its finder's words alone. A reader keeps a finding only where every fact its
-problem and its Action state holds where the reader opened it: one that gets
-something wrong -- its Action (a fix that breaks a sibling path or asks too much), or
-a detail of its account (a count, a claim that holds only in part) -- is KILLED, its
-`why` naming what and where. A ballot votes on every finding, each row holding those
-keys and no other, and none its vote leaves unread: a KILLED row, and a SURVIVED row
-on an open finding of the last round, is `id`, `vote` and `why` alone (its severity is
+`prior.jsonl`, and `"wrong": ["problem"|"action", ...]` when the defect holds but that
+part of its account gets a detail wrong (a count, a claim that holds only in part, a
+fix that breaks a sibling path or asks too much). KILLED is for a defect that does not
+hold at the head; a wrong detail of one that does is no refutation. No reader's words
+are on the card: one seat's words are no panel's, so a `why` is its vote's record (the
+seat's `ballot.jsonl`), and the card shows a kept finding in its finder's words, with,
+under it, the panel's own words (`_panel.WRONG`) for each part a majority of the
+readers keeping it mark wrong. A ballot votes on every finding, each row holding those
+keys and no other, and none its vote leaves unread: a KILLED row is `id`, `vote` and
+`why` alone, and a SURVIVED row on an open finding of the last round those and `wrong`
+(its severity is
 the one it was carried with, or a higher one of a new finding restating it, and it
 folds only under a verified finding restating an inferred one); a `sev_why` goes only beside a `sev` above the finding's own, and a verified
 finding never folds into an inferred one (marked so, the inferred one folds into it,
@@ -694,7 +700,8 @@ last round, else the one more readers named a host within the group, else the
 first; an open finding of the last round under another host is superseded, folded
 under it and carried on by it. A finding whose vote, or whose severity among those keeping it, is short of a
 majority (one seat each way, say: one reader of two keeping it lowering an Important to
-a Nit) stops the gate (NO MAJORITY, naming each; `panel_tally.json` holds the votes): no
+a Nit) stops the gate (NO MAJORITY, naming each; each seat's `ballot.jsonl` holds its
+votes): no
 tie-break decides for the panel; seat another reader and run the gate again. A seat
 made, or a ballot checked, after a gate deletes that gate's card, so no card decided
 without it is left to post. When the union holds no finding and the last round left

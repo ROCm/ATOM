@@ -55,7 +55,9 @@ at that head; it does not prove every hunk was read.
 
 import functools
 import json
+import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -92,10 +94,14 @@ def attr_source(root, meta):
     renames), a merge (merge drivers), an apply, check-attr -- reads them from this
     commit's tree through git_at (Python) or git_attr (_fetch_lib.sh, which asks this
     function), never from the checkout's, which holds whichever commit is checked out:
-    a PR's own `*.cpp -diff` or `merge=union` there would change the answer."""
+    a PR's own `*.cpp -diff` or `merge=union` there would change the answer. None is
+    given where the clone's own state would change it too (clone_refusal)."""
     head, base = meta.get("headRefOid") or "", meta.get("baseRefOid") or ""
     if not head or not base:
         raise ScopeError("pr_meta.json carries no headRefOid or baseRefOid")
+    why = clone_refusal(root)
+    if why:
+        raise ScopeError(why)
     return git(root, "merge-base", base, head).decode().strip()
 
 
@@ -103,7 +109,10 @@ def attr_source(root, meta):
 # blob ids, its context lines), each pinned to git's default on every call, so the
 # clone's own config -- which _panel.git keeps -- cannot change them: core.quotePath
 # (a non-ASCII path quoted as octal escapes), core.abbrev (the length git computes for
-# the repository's size), diff.suppressBlankEmpty (a blank context line keeps its space).
+# the repository's size), diff.suppressBlankEmpty (a blank context line keeps its space),
+# diff.renameLimit (past it, git lists renamed files as deleted and added),
+# core.bigFileThreshold (a text file past it is diffed as binary), core.attributesFile
+# (attributes of the clone's own, read beside `source`'s: none).
 PINNED_CONFIG = (
     "-c",
     "core.quotePath=true",
@@ -111,12 +120,49 @@ PINNED_CONFIG = (
     "core.abbrev=auto",
     "-c",
     "diff.suppressBlankEmpty=false",
+    "-c",
+    "diff.renameLimit=1000",
+    "-c",
+    "core.bigFileThreshold=512m",
+    "-c",
+    f"core.attributesFile={os.devnull}",
 )
+# What of the clone changes git_at's output and no `-c` can unset: a diff driver's
+# keys that make a file binary or name a hunk's function (diff.<driver>.*, `default`
+# the driver of every file), and attributes of the clone's own (info/attributes).
+UNPINNABLE_CONFIG = r"^diff\..+\.(binary|xfuncname|funcname)$"
+
+
+def clone_refusal(root):
+    """Why the clone's own state would change git_at's output (UNPINNABLE_CONFIG set,
+    or an info/attributes with a line), or None."""
+    try:
+        keys = _panel.git(
+            root, "config", "--name-only", "--get-regexp", UNPINNABLE_CONFIG
+        )
+    except _panel.GitError as exc:
+        # Exit 1 is git's "no such key"; any other is no answer.
+        if exc.status != 1:
+            raise ScopeError(str(exc)) from exc
+        keys = b""
+    if keys.strip():
+        names = ", ".join(keys.decode("utf-8", "replace").split())
+        return f"the clone's config sets {names}, which changes git's diff"
+    path = git(root, "rev-parse", "--git-path", "info/attributes").decode().strip()
+    attrs = pathlib.Path(root, path)
+    lines = attrs.read_text("utf-8", "replace").splitlines() if attrs.is_file() else []
+    if any(s.strip() and not s.lstrip().startswith("#") for s in lines):
+        return f"the clone's {path} sets attributes, which change git's diff"
+    return None
 
 
 def git_at(root, source, *args, stdin=None):
     """stdout of git in `root` with the .gitattributes of commit `source` (attr_source),
-    under PINNED_CONFIG."""
+    under PINNED_CONFIG; ScopeError where the clone's own state would change it
+    (clone_refusal)."""
+    why = clone_refusal(root)
+    if why:
+        raise ScopeError(why)
     return git(root, f"--attr-source={source}", *PINNED_CONFIG, *args, stdin=stdin)
 
 
@@ -391,6 +437,9 @@ def block(review, meta):
         return None
     if type(data.get("round")) is not int or data["round"] < 1:
         return None
+    # The base tip its lines on the base side are at (prior_here).
+    if not isinstance(data.get("base"), str) or not SHA40.fullmatch(data["base"]):
+        return None
     rows = data.get("open")
     if not isinstance(rows, list) or any(map(_panel.carried_problem, rows)):
         return None
@@ -468,23 +517,133 @@ def round_of(meta, rows, root):
         return info
     if not last:
         return info
-    try:
-        info["old_base"] = (
-            git(root, "merge-base", base, info["old_head"]).decode().strip()
-        )
-        info["new_base"] = git(root, "merge-base", base, head).decode().strip()
-    except ScopeError:
+    # Gone is GitHub's answer, not git's failure: fetch.sh fetched every commit GitHub
+    # still has (has_commit), so a last reviewed head that is no commit here is gone; any
+    # other git error stops the run.
+    if not is_commit(root, info["old_head"]):
         info["gone"] = True
+        return info
+    info["old_base"] = git(root, "merge-base", base, info["old_head"]).decode().strip()
+    info["new_base"] = git(root, "merge-base", base, head).decode().strip()
     return info
 
 
-def prior_open(meta, rows):
-    """The open findings the newest of this skill's reviews carried, every one checked
-    by `block`; [] when that review carries no valid block (never an older review's
-    list)."""
+def is_commit(root, oid):
+    """Whether `root` holds commit `oid`, as git answers it (`rev-parse --verify
+    --quiet`): False where it exits 1 -- an object it cannot find, and one it finds but
+    cannot read (an empty loose file, a missing pack), alike to git -- and ScopeError
+    where it dies. fetch.sh's has_commit asks this same question (`held`) before it
+    fetches by sha and again after, so a commit GitHub still has is never gone here."""
+    try:
+        _panel.git(
+            root,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            f"{oid}^{{commit}}",
+        )
+    except _panel.GitError as exc:
+        if exc.status == 1:
+            return False
+        raise ScopeError(str(exc)) from exc
+    return True
+
+
+def newest_block(meta, rows):
+    """The block of the newest of this skill's reviews, checked by `block`; None when
+    that review carries no valid one (never an older review's)."""
     posted = mine(meta, rows)
-    newest = posted[-1][1] if posted else None
-    return list((newest or {}).get("open", []))
+    return posted[-1][1] if posted else None
+
+
+def prior_open(meta, rows):
+    """The open findings the newest of this skill's reviews carried, as it carried
+    them; [] when it carries no valid block."""
+    return list((newest_block(meta, rows) or {}).get("open", []))
+
+
+def prior_here(root, meta, rows, base):
+    """prior_open's findings, each where it is in this run's trees (followed): a
+    block's lines are at the head it was posted on and the base tip it names, so each
+    is followed from those to this head and to this run's base tip (`base`)."""
+    data = newest_block(meta, rows)
+    if not data:
+        return []
+    source = attr_source(root, meta)
+    ends = {"head": (data["head"], meta["headRefOid"]), "base": (data["base"], base)}
+    return [followed(root, source, *ends[row["side"]], row) for row in data["open"]]
+
+
+SHA40 = re.compile(r"[0-9a-f]{40}")
+# A hunk header of `git diff -U0`: its old and new start line and line count.
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+
+
+def followed(root, source, old, new, row):
+    """`row` (a carried finding) with its file and line where they are at `new`, from
+    where they were at `old`, by git's diff of the two: a rename followed (renamed), a
+    line moved by the hunks above it. One whose line a hunk changed is at that hunk's
+    start at `new`, and `changed`; so is one whose file is gone at `new`, or whose
+    `old` git does not hold (a gone head), each where it was: the readers re-check it
+    there."""
+    if old == new or row["file"] in _panel.PR_TEXT:
+        return row
+    if not is_commit(root, old):
+        return dict(row, changed=True)
+    dest = renamed(root, source, old, new, row["file"])
+    if dest is None:
+        return dict(row, changed=True)
+    line = row["line"]
+    if line is None:
+        return dict(row, file=dest)
+    # Every file read as text (`--text`: a file git or its attributes call binary has
+    # lines too), and the diff of the file alone (only_files).
+    paths = only_files(dict.fromkeys((row["file"], dest)))
+    patch = diff_tree(
+        root, source, "-p", "-U0", "--text", *DIFF_OPTS, old, new, "--", *paths
+    ).decode("utf-8", "surrogateescape")
+    shift = 0
+    for hunk in HUNK.finditer(patch):
+        a, b, c, d = (1 if n is None else int(n) for n in hunk.groups())
+        if b == 0:
+            # Lines added after old line `a`: the lines below it move down.
+            if line <= a:
+                break
+            shift += d
+            continue
+        if line < a:
+            break
+        if line < a + b:
+            return dict(row, file=dest, line=max(c, 1), changed=True)
+        shift += d - b
+    return dict(row, file=dest, line=line + shift)
+
+
+def only_files(paths):
+    """Pathspecs naming each of `paths` as a file and nothing else: literal (no
+    pattern), and none of the files under a directory of its name, which a pathspec
+    of a path also names (at the other commit it can be a directory)."""
+    return [s for p in paths for s in (f":(literal){p}", f":(exclude,literal){p}/")]
+
+
+def renamed(root, source, old, new, path):
+    """`path` of `old` as `new` names it: itself, where git's rename detection moved
+    it (DIFF_OPTS, as pr.diff and the file list detect it), or None where it is
+    deleted."""
+    out = fields(diff_tree(root, source, "--name-status", "-z", *DIFF_OPTS, old, new))
+    i = 0
+    while i < len(out):
+        status = out[i]
+        if status[:1] in ("R", "C"):
+            if status[:1] == "R" and out[i + 1] == path:
+                return out[i + 2]
+            i += 3
+            continue
+        if status == "D" and out[i + 1] == path:
+            return None
+        i += 2
+    return path
 
 
 def names(root, source, old, new):
@@ -591,9 +750,18 @@ def record(work, root):
             (work / RANGE_DIFF).write_bytes(range_diff(root, source, info, head))
             delta = delta_files(root, source, info, head)
         except ScopeError as exc:
-            info["gone"] = True
-            print(f"note: {exc}; this round reviews the whole diff", file=sys.stderr)
-    _panel.write_jsonl(work / _panel.PRIOR, prior_open(meta, rows))
+            # Both heads are here (round_of): git failing on them is no delta to
+            # widen, and the run stops.
+            print(
+                f"Scope: unverified -- PR #{meta.get('number')}: {exc}", file=sys.stderr
+            )
+            return 3
+    try:
+        prior = prior_here(root, meta, rows, base_tip(work))
+    except ScopeError as exc:
+        print(f"Scope: unverified -- PR #{meta.get('number')}: {exc}", file=sys.stderr)
+        return 3
+    _panel.write_jsonl(work / _panel.PRIOR, prior)
     try:
         found = facts(work, root)
         # Read from the merge base's .gitattributes, never the head's: the PR does not
@@ -749,9 +917,24 @@ def meta_git(name, work, root):
     return 0
 
 
+def round_commits(work):
+    """Every commit the round reads, sorted (fetch.sh fetches each): the merge target
+    (base_head.txt), the PR's base and head as the metadata names them, each head a
+    review was posted on, and the base tip the newest block's lines on the base side
+    are at (prior_here)."""
+    meta = json.loads((pathlib.Path(work) / "pr_meta.json").read_text(encoding="utf-8"))
+    rows = reviews(work)
+    data = newest_block(meta, rows) or {}
+    oids = [base_tip(work), meta.get("baseRefOid"), meta.get("headRefOid")]
+    oids += [r.get("commit_id") for r in rows] + [data.get("base")]
+    return sorted({o for o in oids if isinstance(o, str) and o})
+
+
 def main(argv):
-    """reviews <work> | record <work> <root> | head-images <work> <dest> | comments <work>
-    | inline <work> | attr-source <work> <root> | pr-diff <work> <root>."""
+    """reviews <work> | commits <work> | held <root> <oid> | record <work> <root> |
+    head-images <work>
+    <dest> | comments <work> | inline <work> | attr-source <work> <root> | pr-diff
+    <work> <root>."""
     _panel.git_stdio()
     if len(argv) == 3 and argv[0] in ("attr-source", "pr-diff"):
         return meta_git(*argv)
@@ -768,6 +951,19 @@ def main(argv):
         except ScopeError as exc:
             print(f"Scope: unverified -- {exc}", file=sys.stderr)
             return 3
+    if len(argv) == 3 and argv[0] == "held":
+        try:
+            return 0 if is_commit(argv[1], argv[2]) else 1
+        except ScopeError as exc:
+            print(f"held: {exc}", file=sys.stderr)
+            return 3
+    if len(argv) == 2 and argv[0] == "commits":
+        try:
+            print("\n".join(round_commits(argv[1])))
+        except ScopeError as exc:
+            print(f"Scope: unverified -- {exc}", file=sys.stderr)
+            return 3
+        return 0
     if len(argv) == 3 and argv[0] == "record":
         return record(argv[1], argv[2])
     if len(argv) == 3 and argv[0] == "head-images":

@@ -38,8 +38,7 @@ names its item).
   whether it ran at this head is K5)
 - **Callers**: it breaks code that landed after the PR branched. A name or signature the
   PR changes or removes is still used on the base it merges into -- its branch's current
-  tip, or for a merged or closed PR the base as the PR left it (a stacked PR's base is
-  another branch; a fork's `origin` is the fork). (K3)
+  tip (a stacked PR's base is another branch; a fork's `origin` is the fork). (K3)
 
 ## How findings are written
 
