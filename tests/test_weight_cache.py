@@ -157,6 +157,16 @@ def _key(tmp_path, monkeypatch, **settings):
     return key.compute_key(_key_config(tmp_path, **settings), 0)
 
 
+def test_v41_seam_output_format_changes_the_daemon_key(tmp_path, monkeypatch):
+    config = _key_config(tmp_path)
+    name = "ATOM_DSV41_SEAM_TOKEN_QUANT"
+    monkeypatch.setenv(name, "0")
+    preload_key = key.compute_key(config, 0)
+    monkeypatch.setenv(name, "1")
+    server_key = key.compute_key(config, 0)
+    assert key._diff_key(preload_key, server_key) == [f"env.{name}: daemon=0 client=1"]
+
+
 def test_the_key_holds_the_listed_settings_only(tmp_path, monkeypatch):
     monkeypatch.delenv("ATOM_MOE_GU_ITLV", raising=False)
     base = _key(tmp_path, monkeypatch, moe_backend="standard", max_model_len=4096)
