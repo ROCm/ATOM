@@ -4296,6 +4296,8 @@ class Config:
         # shared_experts() and how many experts it routes over (129 / top-5 vs
         # 128 / top-4), so it changes the compiled graph the same way.
         factors.append(bool(envs.ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4))
+        if envs.ATOM_DSV41_A16W4_MOE:
+            factors.append("dsv41_a16w4_moe")
         # MiniMax-M3's MXFP8 hand-offs change the graph too: the attention's
         # o_proj input (TP4 where aiter's decode attention writes it: an
         # oproj_input op, x_scale into o_proj) and the AR + norm's for QKV
