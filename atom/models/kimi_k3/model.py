@@ -832,8 +832,10 @@ class KimiSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         """``self.experts(routed_input, router_logits)``, through the DP
         TP-sliced MoE's op where the block is armed: the op picks the section
-        or the experts per call. A branch here would be traced once, at the
-        trace's width, and keep that side for every step."""
+        or the experts per call. Where the block runs inside the compiled
+        forward (no dual-stream op: ``_use_dual_stream`` off, e.g. MegaMoE's
+        fused route), a branch here would be traced once, at the trace's
+        width, and keep that side for every step."""
         if self.dp_tpmoe is not None:
             return torch.ops.aiter.k3_dp_tpmoe(routed_input, router_logits, self.prefix)
         return self.experts(routed_input, router_logits)
