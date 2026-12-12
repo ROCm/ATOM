@@ -2877,7 +2877,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
         from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
 
-        # The large-input route gives each layer id its own protocol slot.
+        # The large-input route gives each MoE layer its own protocol slot.
         register_mega_layer(layer)
         super().create_weights(layer, *args, **kwargs)
 

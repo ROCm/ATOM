@@ -41,10 +41,12 @@ def _context(rows, **overrides):
     return SimpleNamespace(**values)
 
 
-def _layer(value=0, layer_id=0, *, pcp_merge=False, top_k=6):
-    return SimpleNamespace(
+def _layer(value=0, layer_id=0, *, pcp_merge=False, top_k=6, prefix=None):
+    """A Mega MoE layer as MegaMxfp4MoEMethod.create_weights leaves it:
+    registered, so it holds its large-input slot."""
+    layer = SimpleNamespace(
         layer_id=layer_id,
-        prefix=f"model.layers.{layer_id}.ffn.experts",
+        prefix=prefix or f"model.layers.{layer_id}.ffn.experts",
         moe_parallel_config=SimpleNamespace(pcp_merge=pcp_merge),
         _shared_in_expert=None,
         local_num_experts=48,
@@ -54,10 +56,17 @@ def _layer(value=0, layer_id=0, *, pcp_merge=False, top_k=6):
             for name in ("_mega_w1", "_mega_w1_scale", "_mega_w2", "_mega_w2_scale")
         },
     )
+    mega.register_mega_layer(layer)
+    return layer
 
 
 @pytest.fixture
 def runtime(monkeypatch):
+    monkeypatch.setattr(mega, "_MEGA_CACHE", {})
+    monkeypatch.setattr(mega, "_MEGA_LAYER_SLOTS", {})
+    # Target layers, then the draft model's: both are built before any forward.
+    for layer_id in range(N_LAYERS + N_DRAFT):
+        _layer(layer_id=layer_id)
     state = SimpleNamespace(
         manager=SimpleNamespace(rank=0, world_size=8),
         forward_context=SimpleNamespace(
@@ -75,9 +84,6 @@ def runtime(monkeypatch):
         large_capacities={LARGE_CAPACITY},
         pcp=1,
     )
-    monkeypatch.setattr(mega, "_MEGA_CACHE", {})
-    monkeypatch.setattr(mega, "_MEGA_LAYER_IDS", set())
-    monkeypatch.setattr(mega, "_MEGA_LAYERS_WITHOUT_ID", [])
     monkeypatch.setattr(
         torch.cuda, "is_current_stream_capturing", lambda: state.capturing
     )
@@ -206,9 +212,6 @@ def runtime(monkeypatch):
 
     stub_module("aiter", ActivationType=SimpleNamespace(Silu="silu", Swiglu="swiglu"))
 
-    # Target layers, then the draft model's: both are built before any forward.
-    for layer_id in range(N_LAYERS + N_DRAFT):
-        mega.register_mega_layer(_layer(layer_id=layer_id))
     state.run = run
     state.forward = forward
     return state
@@ -327,9 +330,9 @@ def test_cached_instance_rebinds_layer_weights_without_breaking_eplb_aliases(
     assert torch.all(instance._s1_w1[0] == 9)
 
 
-def test_each_layer_selects_the_large_input_slot_of_its_layer_id(runtime):
-    # Target layers and the draft layers after them (MTP / DSpark number them
-    # num_hidden_layers + i) each own one slot, whatever order they first run in.
+def test_each_layer_selects_the_slot_it_was_built_with(runtime):
+    # Target layers and the draft layers after them each own the slot of
+    # their build order, whatever order they first run in and however often.
     ids = (2, 0, N_LAYERS + N_DRAFT - 1, N_LAYERS, 1)
     layers = [_layer(value, layer_id) for value, layer_id in enumerate(ids)]
     for layer in layers + layers:
@@ -341,12 +344,30 @@ def test_each_layer_selects_the_large_input_slot_of_its_layer_id(runtime):
     assert _events(runtime, "slot") == list(ids) * 2
 
 
-def test_slots_cover_the_layer_ids_built_and_no_more(runtime, monkeypatch):
+def test_build_order_slots_match_layer_id_slots(monkeypatch):
+    # A model that numbers its Mega layers (DeepSeek-V2/V3/R1, V4 and V4.1
+    # with their MTP or DSpark draft layers after the target's) builds them
+    # in layer-id order: every layer gets the slot its layer id selected,
+    # one each, as many as there are layers. A layer built again under its
+    # prefix keeps its slot.
+    monkeypatch.setattr(mega, "_MEGA_LAYER_SLOTS", {})
+    first_moe = 3  # R1's dense layers build no Mega layer
+    ids = list(range(first_moe, N_LAYERS)) + [N_LAYERS + i for i in range(N_DRAFT)]
+    layers = [_layer(layer_id=layer_id) for layer_id in ids]
+
+    slots = [layer.mega_slot for layer in layers]
+    assert slots == [layer_id - first_moe for layer_id in ids]
+    assert mega._mega_layer_slots() == len(ids)
+    assert _layer(layer_id=ids[5]).mega_slot == slots[5]
+    assert mega._mega_layer_slots() == len(ids)
+
+
+def test_slots_cover_the_layers_built_and_no_more(runtime, monkeypatch):
     # A target without a draft model: the slots end at its last layer, and a
-    # layer id nobody registered is refused by AITER rather than aliased.
-    monkeypatch.setattr(mega, "_MEGA_LAYER_IDS", set())
+    # layer built after the instance is refused by AITER rather than aliased.
+    monkeypatch.setattr(mega, "_MEGA_LAYER_SLOTS", {})
     for layer_id in range(N_LAYERS):
-        mega.register_mega_layer(_layer(layer_id=layer_id))
+        _layer(layer_id=layer_id)
     runtime.run(_context(512, running_tokens_are_unified=False))
 
     assert runtime.instances[0, LARGE_CAPACITY].large_m_state_slots == N_LAYERS
@@ -357,20 +378,19 @@ def test_slots_cover_the_layer_ids_built_and_no_more(runtime, monkeypatch):
         )
 
 
-def test_a_layer_without_a_layer_id_is_refused_by_the_large_input_route(runtime):
-    # The DeepSeek-V3/R1 MTP block keeps layer_id None: an instance without the
-    # large-input route (one its small-input route covers) selects no slot and
-    # serves it; one with it is refused before it is cached, the same on every
-    # rank.
-    mega.register_mega_layer(
-        SimpleNamespace(layer_id=None, prefix="model.layers.61.mlp.experts")
-    )
-    runtime.run(_context(64), mtpr=512)
-    assert _forwarded(runtime) == [512]
+def test_a_layer_without_a_layer_id_owns_a_large_input_slot(runtime, monkeypatch):
+    # Models that pass no layer_id (Qwen3, MiniMax, the DeepSeek-V3/R1 MTP
+    # block) take the large-input route at the slot of their build order.
+    monkeypatch.setattr(mega, "_MEGA_LAYER_SLOTS", {})
+    layers = [
+        _layer(value, layer_id=None, prefix=f"model.layers.{i}.mlp.experts")
+        for value, i in enumerate((0, 1, 61))
+    ]
+    for layer in reversed(layers):
+        runtime.run(_context(512, running_tokens_are_unified=False), layer=layer)
 
-    with pytest.raises(ValueError, match="layer_id.*'model.layers.61.mlp.experts'"):
-        runtime.run(_context(512, running_tokens_are_unified=False))
-    assert (0, LARGE_CAPACITY) not in mega._MEGA_CACHE
+    assert runtime.instances[0, LARGE_CAPACITY].large_m_state_slots == 3
+    assert _events(runtime, "slot") == [2, 1, 0]
 
 
 @pytest.mark.parametrize("pcp", [2, 4])

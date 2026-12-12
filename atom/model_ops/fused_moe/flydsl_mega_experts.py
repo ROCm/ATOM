@@ -14,8 +14,8 @@ passes the max rows over the EP ranks (``_max_tokens_hint``, group-agreed and
 counting graph padding), from which AITER runs its fused small-input or
 large-input route; AITER refuses at construction a layout or capacity its
 fused routes do not cover. The large-input route holds one protocol slot per
-layer id up to the largest one of the Mega MoE layers built, target and draft
-(``_mega_layer_slots``), selected by the layer's ``layer_id``.
+Mega MoE layer built, target and draft (``_mega_layer_slots``); each layer
+selects the slot it was given when it was built (``register_mega_layer``).
 
 Weight prep uses aiter's own shuffles (``aiter.ops.shuffle``):
   w1/w1_scale: ``shuffle_weight_a16w4(., 16, gate_up=True)`` /
@@ -56,10 +56,9 @@ logger = logging.getLogger("atom")
 
 _MEGA_CACHE: dict = {}
 _MEGA_BUILD_DBG = False
-# Layer ids of the MoE layers built with the Mega method (register_mega_layer),
-# and the prefixes of those built without one.
-_MEGA_LAYER_IDS: set[int] = set()
-_MEGA_LAYERS_WITHOUT_ID: list[str] = []
+# The large-input protocol slot of each MoE layer built with the Mega method,
+# by layer prefix, in build order (register_mega_layer).
+_MEGA_LAYER_SLOTS: dict[str, int] = {}
 
 
 def _os_env(k):
@@ -77,39 +76,24 @@ def _pcp_merged_rows(rows: int, pcp_merge: bool) -> int:
 
 
 def register_mega_layer(layer) -> None:
-    """Record the layer id of a MoE layer built with the Mega method.
+    """Give a MoE layer built with the Mega method its large-input protocol
+    slot, ``layer.mega_slot``: the next one, in build order.
 
-    The large-input route gives each layer id its own protocol slot. Target
-    layers are numbered ``[0, num_hidden_layers)``; the V4 MTP and DSpark draft
-    layers follow them (``num_hidden_layers + i``), as many as the draft model
-    builds (DSpark: the checkpoint's stages, not ``num_nextn_predict_layers``).
-    The draft model is built before the first forward builds an instance, which
-    refuses a layer without an id once it holds the large-input route
-    (``_check_layer_slots``).
+    The layer prefix is unique in a process (FusedMoE refuses a duplicate), so
+    every MoE layer -- target, MTP or DSpark draft -- owns one slot, kept for
+    the process lifetime; a layer built again under its prefix (a weight-cache
+    build that was dropped) keeps the slot it had. Every rank builds the same
+    layers in the same order, so a layer holds the same slot on every rank.
+    The target and draft models are built before the first forward builds an
+    instance (``_mega_layer_slots``).
     """
-    if layer.layer_id is None:
-        _MEGA_LAYERS_WITHOUT_ID.append(layer.prefix)
-    else:
-        _MEGA_LAYER_IDS.add(int(layer.layer_id))
+    layer.mega_slot = _MEGA_LAYER_SLOTS.setdefault(layer.prefix, len(_MEGA_LAYER_SLOTS))
 
 
 def _mega_layer_slots() -> int:
-    """Large-input protocol slots of a shared operator: one per layer id up to
-    the largest one built (``register_mega_layer``)."""
-    return max(_MEGA_LAYER_IDS, default=0) + 1
-
-
-def _check_layer_slots(mega) -> None:
-    """Every layer of an instance holding the large-input route selects its
-    protocol slot by its layer_id. The other routes select none, so a layout
-    that never builds the large-input route (the DeepSeek-V3/R1 MTP block keeps
-    layer_id None) runs without one."""
-    if mega.large_m_available and _MEGA_LAYERS_WITHOUT_ID:
-        raise ValueError(
-            "MegaMoE's large-input route selects each MoE layer's protocol slot "
-            f"by its layer_id, and {_MEGA_LAYERS_WITHOUT_ID[0]!r} has none: its "
-            "model must pass FusedMoE(layer_id=...)"
-        )
+    """Large-input protocol slots of a shared operator: one per Mega MoE layer
+    built (``register_mega_layer``)."""
+    return len(_MEGA_LAYER_SLOTS)
 
 
 def mega_swiglu_limit(layer) -> float:
@@ -585,7 +569,6 @@ def get_or_build_mega_moe(
                 large_m_state_slots=_mega_layer_slots(),
                 combine_wire=combine_wire,
             )
-        _check_layer_slots(m)
         _MEGA_CACHE[key] = m
         if rank == 0:
             logger.info(
@@ -653,7 +636,7 @@ def run_mega_moe(
     )
     if mega.large_m_available:
         # The weights are bound above; select this layer's protocol slot.
-        mega.select_layer_state(layer.layer_id)
+        mega.select_layer_state(layer.mega_slot)
 
     x = x.contiguous()
     wts = topk_weights.to(torch.float32).contiguous()
