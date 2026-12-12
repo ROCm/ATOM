@@ -472,6 +472,12 @@ class TpMoeSection:
                 "routed": torch.empty(rows, LATENT, **bf16),
             }
             self.widths[rows] = width
+            if layout.rank == 0:
+                logger.info(
+                    "Kimi-K3 DP TP-sliced MoE: built the %d-row width (%d tokens)",
+                    rows,
+                    tokens,
+                )
         return width
 
     def forward(
