@@ -411,6 +411,37 @@ class ExpertLoadingDifferentialTest(unittest.TestCase):
 
     # ── (b) baseline: every arrival reaches the parameter through staging ──
 
+    def test_layer_specific_expert_alias_takes_precedence(self):
+        class LayerAliasModel(FakeMoEModel):
+            def get_expert_mapping(self):
+                # Only layer 1 swaps the two gate shards. Other layers use
+                # the usual mapping for exactly the same expert suffixes.
+                entries = super().get_expert_mapping()
+                prefix = "model.layers.1.mlp."
+                return entries + [
+                    (
+                        prefix + param,
+                        prefix + key,
+                        expert,
+                        {"w1": "w3", "w3": "w1"}[shard],
+                    )
+                    for param, key, expert, shard in entries
+                    if shard in ("w1", "w3")
+                ]
+
+        shards = per_expert_shards(self.NUM_LAYERS, self.NUM_ROUTED)
+        cfg = HFConfig(self.NUM_LAYERS, self.NUM_ROUTED)
+
+        def load(cls):
+            model = build_model(cls, self.NUM_LAYERS, self.NUM_ROUTED)
+            return run_load(model, shards, cfg, 1)
+
+        expected = load(FakeMoEModel)
+        name = "model.layers.1.mlp.experts.w13_weight"
+        halves = expected[name].chunk(2, dim=1)
+        expected[name] = torch.cat(halves[::-1], dim=1)
+        self.assert_same(load(LayerAliasModel), expected)
+
     def test_per_expert_checkpoint_with_fused_shared_expert(self):
         shards = per_expert_shards(self.NUM_LAYERS, self.NUM_ROUTED)
         (serial, batched), (_, batched_model) = self.run_pair(FakeMoEModel, shards)

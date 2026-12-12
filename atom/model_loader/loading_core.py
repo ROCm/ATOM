@@ -193,9 +193,7 @@ def load_weights_into_model(
     params_dict = dict(model.named_parameters())
     if online_quant_streamer is not None:
         online_quant_streamer.bind_params_dict(params_dict)
-    # Pre-index expert_mapping by weight_name_part for O(1) lookup.
-    # Original code does O(N) scan of expert_mapping (768 entries) per tensor,
-    # causing ~19s of CPU time for 90k expert tensors. This reduces it to O(1).
+    # Preserve longest-match precedence for checkpoint aliases.
     has_expert_mapping = hasattr(model, "get_expert_mapping")
     expert_index = {}  # {weight_name_part: (param_name_part, expert_id, shard_id)}
     expert_weight_prefixes = []  # sorted longest-first for prefix matching
