@@ -3739,6 +3739,31 @@ class MoRIIOConnectorMetadata(ConnectorMetadata):
         self.state_stages: dict[TransferId, tuple[int, int]] = {}
 
 
+def _push_skips_held(conn: Any, seq: Any) -> bool:
+    """Whether `seq`'s push leaves out the leading blocks this decode holds.
+
+    `conn._push_skips_held` (ATOM_MORIIO_INCREMENTAL_PUSH, write mode, a
+    consumer) is the precondition; a request without per-request state then
+    skips. One with per-request state skips only under
+    ATOM_MORIIO_INCREMENTAL_PUSH_ALL and with no PAGE state checkpoints: the
+    push still writes its state slot whole from the producer's
+    (`_request_write`), and the hit it keeps here is KV-only
+    (`BlockManager.receives_state_whole`), so the held KV and the pushed state
+    describe the same prompt. A PAGE checkpoint image rides in the pages and
+    stays a full push. One answer for `_local_prefix_blocks`,
+    `pd_receive_block_offset` and `receive_rewrites_prefix`, so the probe, the
+    allocation and the push agree.
+    """
+    if not getattr(conn, "_push_skips_held", False):
+        return False
+    if not getattr(seq, "has_per_req_cache", False):
+        return True
+    if not envs.ATOM_MORIIO_INCREMENTAL_PUSH_ALL:
+        return False
+    bm = getattr(conn, "_block_manager", None)
+    return bm is not None and getattr(bm, "paged_state_checkpoints", None) is None
+
+
 class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     """Scheduler-side KV connector that tracks transfer lifecycle.
 
@@ -3809,8 +3834,20 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
 
     def receive_rewrites_prefix(self, seq) -> bool:
-        return not self.is_producer and bool(
-            (seq.kv_transfer_params or {}).get("do_remote_prefill")
+        """A receive writes every block from the first, except under
+        ATOM_MORIIO_INCREMENTAL_PUSH_ALL where the push skips the held prefix
+        (`_push_skips_held`): it then writes only the private blocks past the
+        hit, never a published one another pool may be reading, so a pool
+        others read (UMBP) may give it its hit, as Mooncake's skipping
+        receive does."""
+        if self.is_producer or not (seq.kv_transfer_params or {}).get(
+            "do_remote_prefill"
+        ):
+            return False
+        if not getattr(self, "_push_skips_held", False):
+            return True
+        return not (
+            envs.ATOM_MORIIO_INCREMENTAL_PUSH_ALL and _push_skips_held(self, seq)
         )
 
     def get_num_new_matched_tokens(self, seq: Sequence) -> tuple[int, bool]:
@@ -3839,14 +3876,13 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         this decode holds (`_local_prefix_blocks`, `_request_write`) and writes
         only past them, so the receive keeps that prefix, as a Mooncake one
         does. The kept prefix is the `min(hit, num_blocks - 1)` the worker
-        skips. A pool other pools read still takes no hit at all
-        (`receive_rewrites_prefix`, unchanged)."""
+        skips. With ATOM_MORIIO_INCREMENTAL_PUSH_ALL also for a request with
+        per-request state (`_push_skips_held`); a pool other pools read gives
+        a hit only then (`receive_rewrites_prefix`)."""
         params = seq.kv_transfer_params or {}
         if self.is_producer or not params.get("do_remote_prefill"):
             return None
-        if getattr(self, "_push_skips_held", False) and not getattr(
-            seq, "has_per_req_cache", False
-        ):
+        if _push_skips_held(self, seq):
             return max(0, min(int(num_cached_blocks), int(num_blocks) - 1))
         return 0
 
@@ -3957,11 +3993,14 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         them (`MoRIIOConnector._request_write`). As Mooncake's
         `num_computed_blocks`.
 
-        0 with the flag off, and for a model with per-request state: the
-        producer's state covers the whole prompt and a block-only delta does
-        not carry it.
+        0 with the flag off, and for a model with per-request state unless
+        ATOM_MORIIO_INCREMENTAL_PUSH_ALL lets its push skip the held blocks
+        (`_push_skips_held`: the state slot is still pushed whole, so the delta
+        carries it).
         """
-        if not envs.ATOM_MORIIO_INCREMENTAL_PUSH or seq.has_per_req_cache:
+        if not envs.ATOM_MORIIO_INCREMENTAL_PUSH:
+            return 0
+        if seq.has_per_req_cache and not _push_skips_held(self, seq):
             return 0
         return int(seq.num_cached_tokens) // self.hash_block_size
 

@@ -342,6 +342,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_INCREMENTAL_PUSH": lambda: _flag_env(
         "ATOM_MORIIO_INCREMENTAL_PUSH", "0"
     ),
+    # With ATOM_MORIIO_INCREMENTAL_PUSH, write mode, decode side: also skip
+    # the held blocks for a receive into a pool other pools read (UMBP) and
+    # for a request with per-request state (its slot is still pushed whole).
+    # Off by default.
+    "ATOM_MORIIO_INCREMENTAL_PUSH_ALL": lambda: _flag_env(
+        "ATOM_MORIIO_INCREMENTAL_PUSH_ALL", "0"
+    ),
     # Protect reused KV prefixes from one-off prefill scans. Opt-in.
     "ATOM_PREFIX_CACHE_POLICY": lambda: os.getenv("ATOM_PREFIX_CACHE_POLICY", "lru"),
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(

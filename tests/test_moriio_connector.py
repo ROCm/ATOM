@@ -1833,6 +1833,22 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(request["dst_slot_index"], 3)
         self.assertIn("d1", conn._awaiting_write)
 
+    def test_a_stateful_incremental_push_still_names_both_state_slots(self):
+        # ATOM_MORIIO_INCREMENTAL_PUSH_ALL: a request with per-request state
+        # skips the held blocks, and the state slot still moves whole.
+        conn = self.make_stateful(self.make(producer=False))
+        meta = self.recv_meta(
+            [4, 5, 6], [10, 11, 12], local_slot_index=3, remote_slot_index=5
+        )
+        meta.num_computed_blocks = 2
+        conn._request_write("d1", meta)
+        ((frames, _host, _port),) = conn.sent
+        request = self.msgpack.loads(frames[1])
+        self.assertEqual(request["dst_block_ids"], [6])
+        self.assertEqual(request["src_block_ids"], [12])
+        self.assertEqual(request["skipped_blocks"], 2)
+        self.assertEqual((request["src_slot_index"], request["dst_slot_index"]), (5, 3))
+
     def test_a_stateful_request_without_a_slot_is_refused_before_asking(self):
         conn = self.make_stateful(self.make(producer=False))
         meta = self.recv_meta(
