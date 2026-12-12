@@ -17,7 +17,10 @@ partial a rank. So the MoE section runs between two exchanges:
   all-reduce's order) and rounds to bf16.
 
 Lines are LL lines as in ``k2_allreduce_gfx1250``: 16 B with the launch's
-epoch in them, so a poll needs no flag. The gather's carry three payload words
+epoch in them, so a poll needs no flag. Builds of several widths share one set
+of banks and counters (``bank_rows``: the widest step's rows): a bank's offset
+is its parity times the widest step's bank, so a narrower step's bank 1 never
+lands in a wider step's bank 0 that a slower rank may still be reading. The gather's carry three payload words
 and the whole epoch; the reduce's seven bf16 and the epoch's low 16 bits.
 Epochs count launches in ``MAX_CTAS`` counters per kernel, banks alternate by
 the epoch's parity, and every rank launches the same kernels in the same order
@@ -79,9 +82,13 @@ SECTION_START = tuple(sum(SECTION_LINES[:i]) for i in range(len(SECTIONS) + 1))
 REDUCE_LINES = LATENT // LINE7_ELEMENTS
 assert LATENT % LINE7_ELEMENTS == 0
 
+ROW_PACK_ABI = KernelAbi(("latent", "ids", "weights", "packed"))
 ROW_GATHER_ABI = KernelAbi(
     ("packed", "latent", "scales", "ids", "weights", "peers", "epochs", "rank")
 )
+# A row pack's CTA: a thread an MXFP4 block of the latent, then a thread a route.
+PACK_BLOCKS = LATENT // 32
+PACK_THREADS = PACK_BLOCKS + TOPK
 SCATTER_REDUCE_ABI = KernelAbi(
     ("grouped", "ids", "weights", "routed", "peers", "epochs", "rank")
 )
@@ -125,6 +132,80 @@ def _store_epochs(epochs, epoch, bid, tid, ctas):
         bo.buffer_store(epoch, rsrc(epochs), counter)
 
 
+def build_row_pack(rows: int) -> ExchangeKernel:
+    """A rank's ``rows`` rows packed for ``build_row_gather`` (``packed``
+    ``[rows, ROW_WORDS]`` i32): the latent (``latent`` BF16 ``[rows, LATENT]``,
+    contiguous) as MXFP4 by Kimi's rule, the K3 mono front's -- a 32-value
+    block's E8M0 code ``ceil(amax / 6)`` capped at 254
+    (``moe_gfx1250._e8m0_roundup``), its values by ``2^(127 - code)`` to E2M1
+    (``k2_front_tdm_gfx1250._fp4_word``: the hardware conversion, the software
+    one at code 254) -- and the row's routes (``ids`` ``[rows, TOPK]`` i32, a
+    pad row's -1) and their weights (``weights`` f32). A CTA a row."""
+    from atom.models.kimi_k3.mono.kernels.stages.k2_front_tdm_gfx1250 import (
+        _fp4_word,
+    )
+    from atom.models.kimi_k3.mono.kernels.stages.moe_gfx1250 import _e8m0_roundup
+
+    name = f"k3_dp_moe_row_pack_s{rows}"
+    scales_byte = packed_offset(1) * 4
+
+    @flyc.kernel(name=name, known_block_size=[PACK_THREADS, 1, 1])
+    def kernel(latent: Int64, ids: Int64, weights: Int64, packed: Int64):
+        tid = fx.Int32(fx.thread_idx.x)
+        row = fx.Int32(fx.block_idx.x)
+        out = rsrc(packed)
+        base = row * ROW_WORDS
+        if tid < PACK_BLOCKS:
+            source = rsrc(latent)
+            words = []
+            for q in range_constexpr(4):
+                loaded = fx.Vector(
+                    bo.buffer_load(
+                        source,
+                        row * (LATENT // 2) + tid * 16 + q * 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                    )
+                )
+                words.extend(fx.Int32(loaded[i]) for i in range(4))
+            maximum_bits = fx.Int32(0)
+            for word in words:
+                maximum_bits = fx.max(maximum_bits, word & 0x7FFF)
+                maximum_bits = fx.max(maximum_bits, (word >> 16) & 0x7FFF)
+            code = _e8m0_roundup((maximum_bits << 16).bitcast(fx.Float32))
+            reciprocal = ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)
+            for q in range_constexpr(4):
+                bo.buffer_store(
+                    _fp4_word(words[4 * q : 4 * q + 4], code, reciprocal),
+                    out,
+                    base + tid * 4 + q,
+                )
+            bo.buffer_store(fx.Int8(code), out, base * 4 + scales_byte + tid)
+        if tid >= PACK_BLOCKS:
+            k = tid - PACK_BLOCKS
+            route = bo.buffer_load(rsrc(ids), row * TOPK + k, vec_width=1, dtype=T.i32)
+            weight = bo.buffer_load(
+                rsrc(weights), row * TOPK + k, vec_width=1, dtype=T.i32
+            )
+            bo.buffer_store(fx.Int32(route), out, base + packed_offset(2) + k)
+            bo.buffer_store(fx.Int32(weight), out, base + packed_offset(3) + k)
+
+    @flyc.jit
+    def launch(
+        latent: Int64,
+        ids: Int64,
+        weights: Int64,
+        packed: Int64,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        kernel(latent, ids, weights, packed).launch(
+            grid=(rows,), block=(PACK_THREADS,), stream=stream
+        )
+
+    ROW_PACK_ABI.check(kernel, launch)
+    return ExchangeKernel(name, launch, (rows,), rows, ROW_PACK_ABI)
+
+
 def _fit(push_items: int, poll_items: int, push_groups: int = 1) -> tuple[int, ...]:
     """Items a thread (pushers, pollers) and the CTA counts that put a launch
     within ``MAX_CTAS`` CTAs, the fewest items a thread first: one each while
@@ -143,11 +224,15 @@ def _fit(push_items: int, poll_items: int, push_groups: int = 1) -> tuple[int, .
     raise ValueError(f"{push_items} pushes and {poll_items} polls do not fit")
 
 
-def build_row_gather(ranks: int, rows: int) -> ExchangeKernel:
+def build_row_gather(
+    ranks: int, rows: int, bank_rows: int | None = None
+) -> ExchangeKernel:
     """Every rank's ``rows`` packed rows (``ROW_WORDS`` words each: see
     ``packed_offset``) to every rank, unpacked into ``latent``
     ``[ranks * rows, LATENT_WORDS]``, ``scales`` ``[.., SCALE_WORDS]``, ``ids``
     and ``weights`` ``[.., TOPK]``, token ``source * rows + row``.
+    ``bank_rows``: the widest step's rows of the banks this build shares
+    (``gather_bank_bytes(ranks, bank_rows)``); ``rows`` by default.
 
     Pusher CTAs each serve one destination (its peer base is wave-uniform),
     each thread loading all its lines' words before it stores the first: a
@@ -161,8 +246,13 @@ def build_row_gather(ranks: int, rows: int) -> ExchangeKernel:
     push_ctas = ranks * dest_ctas
     ctas = push_ctas + poll_ctas
     poll_stride = poll_ctas * THREADS
-    bank_words = ranks * own_lines * LINE_WORDS
-    name = f"k3_dp_moe_row_gather_r{ranks}_s{rows}"
+    bank_rows = rows if bank_rows is None else bank_rows
+    if bank_rows < rows:
+        raise ValueError(f"banks of {bank_rows} rows cannot take {rows}")
+    bank_words = ranks * bank_rows * ROW_LINES * LINE_WORDS
+    name = f"k3_dp_moe_row_gather_r{ranks}_s{rows}" + (
+        "" if bank_rows == rows else f"_b{bank_rows}"
+    )
 
     @fx.struct
     class Lds:
@@ -310,7 +400,10 @@ def _live(ids, token):
 
 
 def build_scatter_reduce(
-    ranks: int, rows: int, group: tuple[int, int] | None = None
+    ranks: int,
+    rows: int,
+    group: tuple[int, int] | None = None,
+    bank_rows: int | None = None,
 ) -> ExchangeKernel:
     """This rank's partial of every step token's routed row -- the fused MoE's
     ``grouped[token * TOPK + k]`` rows (BF16) weighted by ``weights[token]``
@@ -324,7 +417,8 @@ def build_scatter_reduce(
     (``ids``) adds zero and its ``grouped`` row is not read into the sum.
 
     A pad row (routes all -1: rows at or past a rank's scheduled count) is
-    neither pushed nor polled; its ``routed`` row is zero.
+    neither pushed nor polled; its ``routed`` row is zero. ``bank_rows``: as
+    ``build_row_gather``'s (``scatter_bank_bytes(ranks, bank_rows)``).
 
     Pushers take their (token, line) items in turn, computing every item's
     words before the first remote store; pollers their own rows' lines."""
@@ -335,9 +429,14 @@ def build_scatter_reduce(
     ctas = push_ctas + poll_ctas
     push_stride = push_ctas * THREADS
     poll_stride = poll_ctas * THREADS
-    bank_words = ranks * own_lines * LINE_WORDS
-    name = f"k3_dp_moe_scatter_reduce_r{ranks}_s{rows}" + (
-        "" if group is None else f"_e{group[0]}x{group[1]}"
+    bank_rows = rows if bank_rows is None else bank_rows
+    if bank_rows < rows:
+        raise ValueError(f"banks of {bank_rows} rows cannot take {rows}")
+    bank_words = ranks * bank_rows * REDUCE_LINES * LINE_WORDS
+    name = (
+        f"k3_dp_moe_scatter_reduce_r{ranks}_s{rows}"
+        + ("" if group is None else f"_e{group[0]}x{group[1]}")
+        + ("" if bank_rows == rows else f"_b{bank_rows}")
     )
 
     @fx.struct

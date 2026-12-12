@@ -787,6 +787,44 @@ class KimiSparseMoeBlock(nn.Module):
         # sees it as a constant (and calls the K2-DP ops, which fall back to the
         # production modules per call).
         self.k2_dp = None
+        # The DP TP-sliced MoE (``mono.dp_tpmoe``): this rank's slice planes of
+        # its expert group, cut at load (``process_weights_after_loading``),
+        # and the instance's section, armed after load; None keeps MegaMoE.
+        self.dp_tpmoe = None
+        self.dp_tpmoe_planes = None
+
+    def process_weights_after_loading(self) -> None:
+        """The DP TP-sliced MoE's slice planes, cut from the experts' raw
+        planes before their own post-processing (the loader runs a parent
+        before its children) lets MegaMoE release them. Collective across the
+        EP group, which every rank runs in the same layer order."""
+        from atom.models.kimi_k3.mono.dp_tpmoe import reslice_block
+
+        self.dp_tpmoe_planes = reslice_block(self)
+
+    def dp_tpmoe_experts(
+        self, routed_input: torch.Tensor, router_logits: torch.Tensor
+    ) -> torch.Tensor:
+        """The routed rows on the DP TP-sliced MoE: the layer's own routing
+        (pad rows -1), then the section's pack, gather, fused MoE and
+        scatter-reduce."""
+        experts = self.experts
+        topk_weights, topk_ids = experts.quant_method.select_experts(
+            experts, routed_input, experts._routing_logits(routed_input, router_logits)
+        )
+        return self.dp_tpmoe.forward(
+            self.dp_tpmoe_planes, routed_input, topk_ids, topk_weights
+        )
+
+    def _routed_experts(
+        self, routed_input: torch.Tensor, router_logits: torch.Tensor
+    ) -> torch.Tensor:
+        """``self.experts(routed_input, router_logits)``, or the DP TP-sliced
+        MoE where it serves the step (a DP-agreed width)."""
+        tpmoe = self.dp_tpmoe
+        if tpmoe is not None and tpmoe.serves(routed_input.shape[0]):
+            return torch.ops.aiter.k3_dp_tpmoe(routed_input, router_logits, self.prefix)
+        return self.experts(routed_input, router_logits)
 
     def k2_dp_front(
         self, hidden_states: torch.Tensor
@@ -922,7 +960,7 @@ class KimiSparseMoeBlock(nn.Module):
                 if self.use_latent_moe
                 else hidden_states
             )
-        routed_output = self.experts(routed_input, router_logits)
+        routed_output = self._routed_experts(routed_input, router_logits)
         if self.use_latent_moe:
             # self.experts runs with reduce_results=False, so routed_output is a
             # TP-partial sum over the sharded expert intermediate. routed_expert_norm
@@ -1085,7 +1123,7 @@ class KimiSparseMoeBlock(nn.Module):
 
         if self.use_latent_moe:
             router_logits, routed_input = self.k2_dp_front(hidden_states)
-            routed_output = self.experts(routed_input, router_logits)
+            routed_output = self._routed_experts(routed_input, router_logits)
         else:
             routed_output = self.routed_expert_forward(hidden_states)
 

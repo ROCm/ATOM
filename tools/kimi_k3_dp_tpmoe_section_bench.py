@@ -13,6 +13,10 @@ expert half ``g`` only (routes to the other half masked): one of the two
 groups of the 16-rank EP2 x TP8 split, whose other eight ranks would add the
 other half's partials to the same sums.
 
+Each rank's rows start as a BF16 latent, packed (MXFP4 by Kimi's rule) by
+``build_row_pack``; ``--valid N`` makes rows N.. pad rows (routes -1, as
+``num_valid_rows`` routes them), which must come back zero.
+
 Exactness (``--check``): every rank's routed rows against one GPU's
 recomputation -- the fused MoE over every token with each slice's weights in
 turn, AITER's ``moe_gather_reduce`` of each, and the slices' bf16 partials
@@ -100,6 +104,9 @@ def _bases(weights, first):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rows", type=int, default=5, help="tokens a rank")
+    parser.add_argument(
+        "--valid", type=int, default=None, help="scheduled rows a rank; --rows"
+    )
     parser.add_argument("--layers", type=int, default=4)
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument(
@@ -126,11 +133,15 @@ def main():
     from atom.mono.runtime.compile import compile_kernels, launcher_resources
 
     rows = args.rows
+    valid = rows if args.valid is None else args.valid
     tokens = ranks * rows
+    pack = ex.build_row_pack(rows)
     gather = ex.build_row_gather(ranks, rows)
-    fused = moe.build_moe(tokens, group=experts)
+    # pad routes (-1) are masked only through a group: all experts are one
+    mask = experts if experts is not None else (0, EXPERTS)
+    fused = moe.build_moe(tokens, group=mask if valid < rows else experts)
     scatter = ex.build_scatter_reduce(ranks, rows, group=experts)
-    kernels = (gather, fused, scatter)
+    kernels = (pack, gather, fused, scatter)
     compile_kernels([(k.launcher, k.abi) for k in kernels])
     if rank == 0:
         for k in kernels:
@@ -147,20 +158,24 @@ def main():
     scatter_epochs = torch.zeros(ex.MAX_CTAS, dtype=torch.int32, device=device)
 
     i32 = {"dtype": torch.int32, "device": device}
-    # this rank's tokens: random FP4 latent with unit scales, distinct routes,
-    # weights summing to one
+    # this rank's tokens: a BF16 latent, distinct routes, weights summing to
+    # one; pad rows past ``valid`` route to -1 with zero weights
     g = torch.Generator(device=device).manual_seed(100 + rank)
-    packed = torch.zeros(rows, ex.ROW_WORDS, **i32)
-    off = [ex.packed_offset(i) for i in range(4)]
-    packed[:, off[0] : off[0] + ex.LATENT_WORDS] = torch.randint(
-        -(2**31), 2**31 - 1, (rows, ex.LATENT_WORDS), generator=g, **i32
+    latent_bf16 = torch.randn(rows, LATENT, device=device, generator=g).to(
+        torch.bfloat16
     )
-    packed[:, off[1] : off[1] + ex.SCALE_WORDS] = 0x7F7F7F7F
     routes = torch.rand(rows, EXPERTS, device=device, generator=g).topk(TOPK, 1)
-    packed[:, off[2] : off[2] + TOPK] = routes.indices.to(torch.int32)
+    route_ids = routes.indices.to(torch.int32).contiguous()
     route_weight = torch.rand(rows, TOPK, device=device, generator=g) + 0.1
     route_weight /= route_weight.sum(1, keepdim=True)
-    packed[:, off[3] : off[3] + TOPK] = route_weight.view(torch.int32)
+    route_ids[valid:] = -1
+    route_weight[valid:] = 0.0
+    packed = torch.zeros(rows, ex.ROW_WORDS, **i32)
+    pack.launcher(
+        latent_bf16.data_ptr(), route_ids.data_ptr(), route_weight.data_ptr(),
+        packed.data_ptr(), stream=torch.cuda.current_stream(),
+    )  # fmt: skip
+    torch.cuda.synchronize()
 
     latent = torch.empty(tokens, ex.LATENT_WORDS, **i32)
     scales = torch.empty(tokens, ex.SCALE_WORDS, **i32)
@@ -216,11 +231,13 @@ def main():
 
             total = None
             route_rows = torch.arange(tokens * TOPK, **i32).view(tokens, TOPK)
+            # pad routes (-1) and, under an expert group, the other group's
+            theirs = ids < 0
             if experts is not None:
-                theirs = (ids < experts[0]) | (ids >= experts[0] + experts[1])
-                route_rows = torch.where(
-                    theirs, torch.full_like(route_rows, DROPPED_ROUTE_ROW), route_rows
-                )
+                theirs |= (ids < experts[0]) | (ids >= experts[0] + experts[1])
+            route_rows = torch.where(
+                theirs, torch.full_like(route_rows, DROPPED_ROUTE_ROW), route_rows
+            )
             w = weights_i.view(torch.float32)
             for s in range(TP):
                 run_moe(_weights(s, device, planes))

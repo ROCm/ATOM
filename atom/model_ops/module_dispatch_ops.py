@@ -22,6 +22,7 @@ Currently registered:
   - torch.ops.aiter.maybe_dual_stream_forward  — V2/V3.2/V4 MoE (summed)
   - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared unsummed)
   - torch.ops.aiter.k3_k2dp_front / k3_k2dp_norm_up — K3 MoE latent projections (K2-DP)
+  - torch.ops.aiter.k3_dp_tpmoe — K3 routed experts on DP TP slices (mono.dp_tpmoe)
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
 """
 
@@ -233,6 +234,35 @@ direct_register_custom_op(
     op_func=k3_k2dp_norm_up,
     mutates_args=(),
     fake_impl=_k3_k2dp_norm_up_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+# K3 DP TP-sliced MoE (``atom.models.kimi_k3.mono.dp_tpmoe``): the block's
+# routed experts on its TP slices, one opaque op over the section's launches
+# (pack, row gather, fused MoE, scatter-reduce). Caller contract: the block's
+# ``dp_tpmoe_experts(routed_input, router_logits) -> routed rows`` and
+# ``moe_hidden_size`` for the fake shape.
+
+
+def k3_dp_tpmoe(
+    routed_input: torch.Tensor, router_logits: torch.Tensor, layer_name: str
+) -> torch.Tensor:
+    return _moe_block(layer_name).dp_tpmoe_experts(routed_input, router_logits)
+
+
+def _k3_dp_tpmoe_fake(
+    routed_input: torch.Tensor, router_logits: torch.Tensor, layer_name: str
+) -> torch.Tensor:
+    block = _moe_block(layer_name)
+    return routed_input.new_empty(routed_input.shape[0], block.moe_hidden_size)
+
+
+direct_register_custom_op(
+    op_name="k3_dp_tpmoe",
+    op_func=k3_dp_tpmoe,
+    mutates_args=(),
+    fake_impl=_k3_dp_tpmoe_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 

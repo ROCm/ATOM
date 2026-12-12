@@ -12,6 +12,10 @@ over torch.symm_mem's MORI transport: within a tray or across trays.
   each rank's routed rows must equal, bit for bit, the rank-order fp32 sum of
   every rank's bf16 partial rounded to bf16.
 
+``--valid N`` makes rows N.. of every rank pad rows (routes -1): they must
+come back zero and are never pushed or polled. ``--bank-rows B`` lays the banks
+out for a wider step, as builds of several widths sharing one set of banks do.
+
 Each check runs ``--steps`` launches (epochs and both banks), eagerly and as a
 CUDA graph's replays. Then each kernel, and the pair, is timed in a graph.
 
@@ -59,6 +63,18 @@ def _timed(fn, iters):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rows", type=int, default=5, help="tokens a rank")
+    parser.add_argument(
+        "--valid",
+        type=int,
+        default=None,
+        help="scheduled rows a rank (the rest are pad rows, routes -1); --rows",
+    )
+    parser.add_argument(
+        "--bank-rows",
+        type=int,
+        default=None,
+        help="the banks' widest step (shared by narrower builds); --rows",
+    )
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--iters", type=int, default=200)
     parser.add_argument("--calls", type=int, default=16, help="launches a graph")
@@ -75,18 +91,20 @@ def main():
     from atom.mono.runtime.compile import compile_kernels, launcher_resources
 
     rows = args.rows
+    valid = rows if args.valid is None else args.valid
+    bank_rows = rows if args.bank_rows is None else args.bank_rows
     tokens = ranks * rows
-    gather = ex.build_row_gather(ranks, rows)
-    scatter = ex.build_scatter_reduce(ranks, rows)
+    gather = ex.build_row_gather(ranks, rows, bank_rows=bank_rows)
+    scatter = ex.build_scatter_reduce(ranks, rows, bank_rows=bank_rows)
     compile_kernels([(k.launcher, k.abi) for k in (gather, scatter)])
     if rank == 0:
         for k in (gather, scatter):
             for resource in launcher_resources(k.launcher):
                 print(f"{k.name} grid {k.grid}: {resource}", flush=True)
 
-    gather_bytes = ex.gather_bank_bytes(ranks, rows)
+    gather_bytes = ex.gather_bank_bytes(ranks, bank_rows)
     _buffer, ptrs = _symm_buffer(
-        gather_bytes + ex.scatter_bank_bytes(ranks, rows), group, device
+        gather_bytes + ex.scatter_bank_bytes(ranks, bank_rows), group, device
     )
     gather_peers = torch.tensor(ptrs, dtype=torch.int64, device=device)
     scatter_peers = gather_peers + gather_bytes
@@ -119,9 +137,16 @@ def main():
 
     def packed_of(source, step):
         g = torch.Generator().manual_seed(1000 * step + source)
-        return torch.randint(
+        packed_rows = torch.randint(
             -(2**31), 2**31 - 1, (rows, ex.ROW_WORDS), generator=g, dtype=torch.int32
         )
+        # routes: real expert ids on scheduled rows, -1 on pad rows
+        ids_at = ex.packed_offset(2)
+        packed_rows[:, ids_at : ids_at + TOPK] = torch.randint(
+            0, 896, (rows, TOPK), generator=g, dtype=torch.int32
+        )
+        packed_rows[valid:, ids_at : ids_at + TOPK] = -1
+        return packed_rows
 
     def grouped_of(source, step):
         g = torch.Generator().manual_seed(7000 * step + source + 1)
@@ -150,7 +175,9 @@ def main():
             parts = grouped_of(s, step).float().view(tokens, TOPK, LATENT)
             partial = (parts * w[:, :, None]).sum(1).to(torch.bfloat16).float()
             total = partial if total is None else total + partial
-        return total.to(torch.bfloat16)[rank * rows : (rank + 1) * rows]
+        mine = total.to(torch.bfloat16)[rank * rows : (rank + 1) * rows]
+        mine[valid:] = 0  # pad rows are neither pushed nor polled: zero
+        return mine
 
     def load(step):
         packed.copy_(packed_of(rank, step).to(device))
@@ -194,7 +221,8 @@ def main():
     dist.all_reduce(flags, op=dist.ReduceOp.MIN)
     if rank == 0:
         print(
-            f"{ranks} ranks x {rows} rows: {'EXACT' if flags.item() else 'MISMATCH'}",
+            f"{ranks} ranks x {rows} rows ({valid} scheduled, banks of {bank_rows}):"
+            f" {'EXACT' if flags.item() else 'MISMATCH'}",
             flush=True,
         )
 
