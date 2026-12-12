@@ -83,8 +83,35 @@ def _need(ok: bool, why: str) -> None:
         raise TpMoeUnsupported(why)
 
 
+def layer_stride() -> int | None:
+    """The MoE layers the section serves, from ``ATOM_KIMI_MONO_DP_PARTS``:
+    part ``tpmoe`` every layer (1), ``tpmoe:N`` every N-th (the others keep
+    MegaMoE: an A/B on 8 ranks, where a slice copy of every layer's experts
+    does not fit beside MegaMoE's); None when off."""
+    if not envs.ATOM_KIMI_MONO_DP:
+        return None
+    for part in envs.ATOM_KIMI_MONO_DP_PARTS:
+        if part == "tpmoe":
+            return 1
+        if part.startswith("tpmoe:"):
+            stride = int(part.split(":", 1)[1])
+            if stride < 1:
+                raise ValueError(f"ATOM_KIMI_MONO_DP_PARTS part {part}: N >= 1")
+            return stride
+    return None
+
+
 def enabled() -> bool:
-    return bool(envs.ATOM_KIMI_MONO_DP) and "tpmoe" in envs.ATOM_KIMI_MONO_DP_PARTS
+    return layer_stride() is not None
+
+
+def _layer_index(prefix: str) -> int | None:
+    """A block's layer index from its prefix (``model.layers.<i>.block_sparse_moe``)."""
+    parts = prefix.split(".")
+    for i, part in enumerate(parts[:-1]):
+        if part == "layers" and parts[i + 1].isdigit():
+            return int(parts[i + 1])
+    return None
 
 
 @dataclass(frozen=True)
@@ -318,8 +345,12 @@ def reslice_block(block) -> TpMoePlanes | None:
     """The MoE block's slice planes when the part is on and the deployment
     serves it, else None. Called by every rank in the same layer order (the
     all-to-all is collective), before MegaMoE releases the raw planes."""
-    if not enabled():
+    stride = layer_stride()
+    if stride is None:
         return None
+    index = _layer_index(block.prefix)
+    if stride > 1 and (index is None or index % stride):
+        return None  # every rank skips the same layers: they keep MegaMoE
     from aiter.dist.parallel_state import get_ep_group
 
     from atom.config import get_current_atom_config

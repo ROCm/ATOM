@@ -98,3 +98,28 @@ def test_group_order_after_the_all_to_all():
         flat = [e for block in received for e in block]
         first, count = layout.expert_range
         assert flat == list(range(first, first + count))
+
+
+@pytest.mark.parametrize(
+    ("prefix", "index"),
+    [
+        ("model.layers.7.block_sparse_moe", 7),
+        ("language_model.model.layers.92.block_sparse_moe", 92),
+        ("model.mtp.block_sparse_moe", None),
+    ],
+)
+def test_layer_index(prefix, index):
+    assert dp_tpmoe._layer_index(prefix) == index
+
+
+def test_layer_stride_parts(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.setenv("ATOM_KIMI_MONO_DP", "1")
+    for parts, stride in (("k2,gate", None), ("k2,tpmoe", 1), ("tpmoe:2,gate", 2)):
+        monkeypatch.setenv("ATOM_KIMI_MONO_DP_PARTS", parts)
+        assert dp_tpmoe.layer_stride() == stride, parts
+    monkeypatch.setenv("ATOM_KIMI_MONO_DP", "0")
+    monkeypatch.setenv("ATOM_KIMI_MONO_DP_PARTS", "tpmoe")
+    assert dp_tpmoe.layer_stride() is None
+    _ = envs
