@@ -24,6 +24,16 @@ class BaseAlgorithm(ABC):
     def __init__(self, config: AtomRLConfig) -> None:
         self._config = config
 
+    def _kl_settings(self, name: str, default: Any) -> Any:
+        """``cfg(name, default)`` for ``reference_kl_penalty``: this algorithm's
+        own ``kl_coeff`` and the shared ``kl_penalty``."""
+        algo = self._config.algorithm
+        if name == "kl_coeff":
+            return algo.reference_kl_coeff
+        if name == "kl_penalty":
+            return algo.kl_penalty
+        return default
+
     def compute_advantages(self, batch: DataProto) -> DataProto:
         """Populate ``advantages`` (and optionally related tensors) on ``batch``.
 
