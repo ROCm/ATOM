@@ -309,7 +309,7 @@ class KeptPrefixWiringTest(unittest.TestCase):
     segment = ConnectorWiringTest.segment
 
     def test_the_kept_prefix_is_digested_before_the_ask_and_checked_after(self):
-        ask = self.segment("_request_write")
+        ask = self.segment("_prepare_write")
         fabric_branch = ask[ask.index("if self._verify_kv and self.use_fabric:") :]
         self.assertIn(
             "self._note_kept_pages(req_id, kept_ids)",

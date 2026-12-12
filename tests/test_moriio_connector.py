@@ -173,7 +173,7 @@ class ConnectorSourceTest(unittest.TestCase):
 
     def test_a_short_source_is_caught_on_both_ends_of_a_push(self):
         # The consumer refuses before asking, the producer before writing.
-        self.assertIn("self._source_covers(", self.segment("_request_write"))
+        self.assertIn("self._source_covers(", self.segment("_prepare_write"))
         body = self.segment("_write_blocks")
         self.assertLess(
             body.index("self._source_covers("), body.index("self._group_offsets(")
@@ -249,7 +249,7 @@ class ConnectorSourceTest(unittest.TestCase):
     def test_transfer_subsets_are_skipped_or_refused(self):
         body = self.segment("_rejects_transfer_subset")
         self.assertIn("src_block_skip_factor", body)
-        for path in ("_issue_read_for_req", "_request_write"):
+        for path in ("_issue_read_for_req", "_prepare_write"):
             caller = self.segment(path)
             self.assertIn("self._rejects_transfer_subset(", caller, path)
             self.assertIn("_fail_before_transfer", caller, path)
@@ -721,6 +721,9 @@ class WritePathTest(unittest.TestCase):
         conn._diag_post_ready = False
         conn._post_ready_forwards = {}
         conn._gated_writes = collections.deque()
+        conn._ask_queue = queue.SimpleQueue()
+        conn._ask_thread = None
+        conn._write_timeline = {}
         conn._state_tensors = {}
         conn._num_state_slots = 0
         conn._built_state_sessions = {}
@@ -1418,6 +1421,111 @@ class WritePathTest(unittest.TestCase):
         conn._request_gated_writes()
         self.assertEqual(asked, ["d1", "d2", "d3"])
         self.assertFalse(conn._gated_writes)
+
+    def wait_for(self, condition, timeout: float = 10.0):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "timed out")
+            time.sleep(0.001)
+
+    def stop_asks(self, conn):
+        if conn._ask_thread is not None:
+            conn._ask_queue.put(None)
+            conn._ask_thread.join(10)
+            self.assertFalse(conn._ask_thread.is_alive())
+
+    def test_asks_go_out_from_the_ask_thread_once_their_step_has_finished(self):
+        conn = self.make(producer=False)
+        conn.request_id_to_transfer_id = {"d1": 77}
+        finished = threading.Event()
+
+        class Step:
+            def synchronize(self):
+                assert finished.wait(10)
+
+        asks = conn._prepare_write("d1", self.recv_meta([4, 5], [10, 11, 12]))
+        # Awaited before its ask goes out, so the report finds it.
+        self.assertIn("d1", conn._awaiting_write)
+        conn._ask_after(Step(), asks)
+        time.sleep(0.05)
+        self.assertEqual(conn.sent, [])
+        finished.set()
+        self.wait_for(lambda: conn.sent)
+        self.stop_asks(conn)
+        ((frames, host, port),) = conn.sent
+        self.assertEqual(frames[0], self.constants.WRITE_REQ)
+        self.assertEqual((host, port), ("10.0.0.1", 7302))
+        request = self.msgpack.loads(frames[1])
+        self.assertEqual((request["transfer_id"], request["dst_block_ids"]), (77, [4, 5]))
+
+    def test_asks_whose_step_could_not_be_waited_for_fail_their_receives(self):
+        conn = self.make(producer=False)
+
+        class Lost:
+            def synchronize(self):
+                raise RuntimeError("device lost")
+
+        asks = conn._prepare_write("d1", self.recv_meta([4, 5], [10, 11, 12]))
+        with self.assertLogs("atom", "ERROR"):
+            conn._ask_after(Lost(), asks)
+            self.wait_for(lambda: "d1" in conn._write_reports)
+        self.stop_asks(conn)
+        self.assertEqual(conn.sent, [])
+        self.assertEqual(conn._write_reports, {"d1": False})
+
+    def test_an_ask_the_ask_thread_cannot_send_reports_a_failed_push(self):
+        conn = self.make(producer=False)
+
+        def unreachable(*_args):
+            raise RuntimeError("peer gone")
+
+        conn.moriio_wrapper.send_message = unreachable
+
+        class Step:
+            def synchronize(self):
+                pass
+
+        asks = conn._prepare_write("d1", self.recv_meta([4, 5], [10, 11, 12]))
+        with self.assertLogs("atom", "ERROR"):
+            conn._ask_after(Step(), asks)
+            self.wait_for(lambda: "d1" in conn._write_reports)
+        self.stop_asks(conn)
+        # Failed through its report (after the hold), not at once off the
+        # worker thread.
+        self.assertEqual(conn._write_reports, {"d1": False})
+        self.assertEqual(conn._failed_before_read, set())
+
+    def test_start_load_kv_asks_from_the_ask_thread_unless_verifying(self):
+        import types
+
+        for verify in (False, True):
+            with self.subTest(verify=verify):
+                conn = self.make(producer=False)
+                conn._verify_kv = verify
+                conn._request_gated_writes = lambda: None
+                asked = []
+                conn._ask_after = lambda event, asks: asked.append(
+                    [ask.req_id for ask in asks]
+                )
+                metadata = types.SimpleNamespace(
+                    reqs_to_recv={"d1": self.recv_meta([4, 5], [10, 11, 12])},
+                    request_id_to_transfer_id={"d1": 77},
+                )
+                with (
+                    mock.patch("torch.cuda.Event", FakeEvent),
+                    mock.patch("torch.cuda.current_stream", lambda: None),
+                ):
+                    conn.start_load_kv(metadata)
+                if verify:
+                    # Verify digests the destination before the push, so the
+                    # ask stays on this thread, behind the step's event.
+                    self.assertEqual(asked, [])
+                    ((_event, reqs),) = conn._gated_writes
+                    self.assertEqual([req_id for req_id, _ in reqs], ["d1"])
+                else:
+                    self.assertEqual(asked, [["d1"]])
+                    self.assertFalse(conn._gated_writes)
+                    self.assertIn("d1", conn._awaiting_write)
 
     def test_get_finished_leaves_pushes_to_the_write_service(self):
         conn = self.make(producer=True)
@@ -2591,6 +2699,7 @@ class WrapperMessagingTest(unittest.TestCase):
         self.module.make_zmq_socket = make_socket
         self.wrapper = object.__new__(self.module.MoRIIOWrapper)
         self.wrapper._sockets = {}
+        self.wrapper._send_lock = threading.Lock()
 
     def tearDown(self):
         self.module.make_zmq_socket = self.original
@@ -2605,6 +2714,48 @@ class WrapperMessagingTest(unittest.TestCase):
             self.sockets[0].frames,
             [[constants.POP_DONE_RECV, b"7"], [constants.WRITE_REQ, b"x"]],
         )
+
+    def test_sends_from_several_threads_never_share_a_socket_at_once(self):
+        constants = self.module.MoRIIOConstants
+        inside = []
+        overlaps = []
+
+        def make_socket(**kwargs):
+            import types
+
+            sock = types.SimpleNamespace(path=kwargs["path"], frames=[])
+
+            def send_multipart(frames):
+                if inside:
+                    overlaps.append(frames)
+                inside.append(1)
+                time.sleep(0.0005)
+                sock.frames.append(frames)
+                inside.pop()
+
+            sock.send_multipart = send_multipart
+            self.sockets.append(sock)
+            return sock
+
+        self.module.make_zmq_socket = make_socket
+
+        def send(n):
+            for i in range(50):
+                if i % 2:
+                    self.wrapper.send_notify(n, "10.0.0.1", 7302)
+                else:
+                    self.wrapper.send_message(
+                        [constants.WRITE_REQ, b"%d" % n], "10.0.0.1", 7302
+                    )
+
+        threads = [threading.Thread(target=send, args=(n,)) for n in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(overlaps, [])
+        self.assertEqual(len(self.sockets), 1)
+        self.assertEqual(len(self.sockets[0].frames), 200)
 
     def test_a_failed_send_drops_the_socket_so_the_next_reconnects(self):
         self.fail_next = True
