@@ -30,8 +30,9 @@ block -- the reviewer's own
 state, so a head the PR returns to gets a new round, and a new finding's id
 (`r<round>.<finder>.<line>`) is never one a carried finding holds. From round 2
 the reviewer reads `git range-diff <old merge base>..<old head> <merge base>..<head>`
-(range_diff.txt), from that block's head, which holds across a rebase, and a finding
-outside the files that delta touches must be marked `missed` (_panel.py). The open
+(range_diff.txt), from that block's head, which holds across a rebase: what changed
+since, beside the whole diff every round reviews (_panel.py scopes a finding by the
+PR's files alike in every round). The open
 findings of the last round are that block's; they go to prior.jsonl. When the newest
 review by that login carries no valid block, the round reviews the whole diff and
 carries nothing over, never an older review's list; when the last reviewed head is no
@@ -48,7 +49,7 @@ git (entry, blob), fetch.sh's head_images writes their head blobs (head-images),
 takes a finding's file scope from it; triage.py never opens pr.diff (triage_test.py).
 
 `record` runs in fetch.sh, before any review step: it writes scope.json with the Scope
-line and whether it is whole (`full` or `delta`), which _panel.py's gate copies into the
+line and whether it is whole (`full`), which _panel.py's gate copies into the
 verdict and refuses to post without. It proves the reviewer was handed the whole diff
 at that head; it does not prove every hunk was read.
 """
@@ -537,7 +538,7 @@ def card_at_head(meta, rows):
 
 
 def round_of(meta, rows, root):
-    """{"round", "old_head", "old_base", "new_base"} (the bases only for a delta): the
+    """{"round", "old_head", "old_base", "new_base"} (the bases only for a range-diff): the
     round after the newest valid block's, from that block's head; with "reset" when the
     newest of this skill's reviews carries no valid block: that round is full and
     carries nothing over, whatever older reviews carried."""
@@ -694,23 +695,6 @@ def renamed(root, source, old, new, path):
     return path
 
 
-def names(root, source, old, new):
-    """The paths git's plumbing names between `old` and `new`, at the attributes of
-    `source`: a rename as both its paths (`--no-renames`)."""
-    opts = ("--no-renames", "--no-relative", "--ignore-submodules=none")
-    return set(fields(diff_tree(root, source, old, new, "--name-only", "-z", *opts)))
-
-
-def delta_files(root, source, info, head):
-    """The files this round's delta touches: changed between the last reviewed head
-    and this one, and in the PR at either head."""
-    moved = names(root, source, info["old_head"], head)
-    pr = names(root, source, info["new_base"], head) | names(
-        root, source, info["old_base"], info["old_head"]
-    )
-    return sorted(moved & pr)
-
-
 def range_diff(root, source, info, head):
     """git range-diff of the last reviewed head against this one."""
     old = f"{info['old_base']}..{info['old_head']}"
@@ -719,22 +703,20 @@ def range_diff(root, source, info, head):
 
 
 def round_words(info, head):
-    """("full"|"delta", the round's words for the Scope line)."""
+    """The round's words for the Scope line: every round reviews the whole diff, and a
+    later one names what changed since the last reviewed head (range_diff.txt)."""
     n, old = info["round"], info.get("old_head", "")
     if info.get("reset"):
-        return "full", f"round {n}, the whole diff ({info['reset']})"
+        return f"round {n}, the whole diff ({info['reset']})"
     if n == 1:
-        return "full", "round 1, the whole diff"
+        return "round 1, the whole diff"
     if info.get("gone"):
-        return (
-            "full",
-            f"round {n}, the whole diff (last reviewed head {old[:12]} is gone)",
-        )
+        return f"round {n}, the whole diff (last reviewed head {old[:12]} is gone)"
     rd = (
         f"git range-diff {info['old_base'][:12]}..{old[:12]} "
         f"{info['new_base'][:12]}..{head[:12]}"
     )
-    return "delta", f"round {n}, the delta {old[:12]}..{head[:12]} ({rd})"
+    return f"round {n}, the whole diff, changed since {old[:12]} ({rd})"
 
 
 def scope_line(meta, info, found):
@@ -746,11 +728,9 @@ def scope_line(meta, info, found):
     adds = sum(f[1] for f in files.values())
     dels = sum(f[2] for f in files.values())
     at = f"head {head[:12]}"
-    kind, words = round_words(info, head)
+    words = round_words(info, head)
     stat = f"{len(files)} files +{adds} -{dels}"
-    line = (
-        f"Scope: {kind} -- PR #{pr} {words}; at {at}, merge base {mbase[:12]}: {stat}"
-    )
+    line = f"Scope: full -- PR #{pr} {words}; at {at}, merge base {mbase[:12]}: {stat}"
     return line, True
 
 
@@ -765,14 +745,14 @@ def base_tip(work):
 
 
 def record(work, root):
-    """fetch.sh: the round, the last round's open findings (prior.jsonl), the delta's
-    files and range_diff.txt, and the Scope line with whether it is whole."""
+    """fetch.sh: the round, the last round's open findings (prior.jsonl),
+    range_diff.txt, and the Scope line with whether it is whole."""
     work = pathlib.Path(work)
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     try:
         rows = reviews(work)
         at_head = card_at_head(meta, rows)
-        info, delta = round_of(meta, rows, root), None
+        info = round_of(meta, rows, root)
     except ScopeError as exc:
         # No round can be counted (no list of reviews, or no login to read it by): the
         # run stops here.
@@ -796,10 +776,9 @@ def record(work, root):
         try:
             source, head = attr_source(root, meta), meta["headRefOid"]
             (work / RANGE_DIFF).write_bytes(range_diff(root, source, info, head))
-            delta = delta_files(root, source, info, head)
         except ScopeError as exc:
-            # Both heads are here (round_of): git failing on them is no delta to
-            # widen, and the run stops.
+            # Both heads are here (round_of): git failing on them is no range-diff to
+            # do without, and the run stops.
             print(
                 f"Scope: unverified -- PR #{meta.get('number')}: {exc}", file=sys.stderr
             )
@@ -824,7 +803,6 @@ def record(work, root):
         "line": line,
         "whole": whole,
         "round": info,
-        "delta": delta,
         # The PR's files as git names them (None when git could not say): the one list
         # triage.py tiers and _panel.py scopes findings by, each with whether git reads
         # it as binary, the review-depth attribute (depth_attrs) of each of its paths

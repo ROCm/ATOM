@@ -304,18 +304,6 @@ def test_clone_state_no_config_can_unset_stops_the_diff(pr, state):
         _scope.pr_diff(root, meta)
 
 
-@pytest.mark.parametrize("renames", [None, "true", "false", "copies"])
-def test_a_rounds_delta_names_a_rename_by_both_paths_under_any_config(pr, renames):
-    """delta_files' names: a moved file is in the delta by its old and its new path,
-    whatever diff.renames the clone sets."""
-    root, work = pr
-    if renames is not None:
-        run(root, "config", "diff.renames", renames)
-    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    got = _scope.names(root, meta["baseRefOid"], meta["baseRefOid"], meta["headRefOid"])
-    assert got == {"a.py", "gone.py", "logo.bin", "moved.txt", "new.py", "old.txt"}
-
-
 def review(head, body, user="me", at="2026-12-01T00:00:00Z"):
     """A row of reviews.jsonl as fetch.sh saves it from GraphQL, never edited."""
     return {
@@ -375,19 +363,22 @@ def rebased(root, work):
     return old, head
 
 
-def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
+def test_a_later_head_reviews_the_whole_diff_with_its_range_diff(pr):
+    """A later round reviews the whole diff again, naming what changed since the last
+    reviewed head: range_diff.txt beside it."""
     root, work = pr
     old, head = rebased(root, work)
     line, whole = scope(root, work)
     assert whole is True
     assert line.startswith(
-        f"Scope: delta -- PR #7 round 2, the delta {old[:12]}..{head[:12]}"
+        f"Scope: full -- PR #7 round 2, the whole diff, changed since {old[:12]} "
+        f"(git range-diff "
     )
+    assert f"..{head[:12]})" in line
     assert (work / _scope.RANGE_DIFF).read_bytes()
-    kept = json.loads((work / _scope.RECORD).read_text())
-    assert kept["delta"] == ["a.py"], "only a.py changed between the two heads"
+    assert "delta" not in json.loads((work / _scope.RECORD).read_text())
     prior = [json.loads(x) for x in (work / "prior.jsonl").read_text().splitlines()]
-    # The delta rewrote the open finding's line: it is where it was, `changed`.
+    # The new head rewrote the open finding's line: it is where it was, `changed`.
     assert prior == [open_finding("r1.1.1", changed=True)]
 
 
@@ -772,7 +763,6 @@ def test_a_newest_review_without_a_valid_block_resets_the_round(pr, body):
     )
     line, whole = scope(root, work)
     assert (work / "prior.jsonl").read_text() == ""
-    assert json.loads((work / _scope.RECORD).read_text())["delta"] is None
     assert whole is True
     assert line.startswith(
         "Scope: full -- PR #7 round 2, the whole diff (the last review by me"
@@ -902,7 +892,7 @@ def test_git_failing_on_a_last_reviewed_head_it_has_stops_the_run(pr, monkeypatc
 def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr):
     """H1 was round 1, H2 round 2; the PR goes back to H1. The round is 3, read from
     H2's block, so no new id
-    r3.* is an id H2 carried (r2.*), and the delta runs from H2, the head that block
+    r3.* is an id H2 carried (r2.*), and the range-diff runs from H2, the head that block
     was posted on."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
@@ -1092,8 +1082,8 @@ ATTRIBUTE_SENSITIVE = {"diff-tree", "range-diff", "check-attr", "merge-tree"}
 def test_every_attribute_sensitive_git_call_of_a_round_reads_the_merge_base(
     pr, monkeypatch
 ):
-    """Every git call record makes on a delta round (the range-diff, the delta's names,
-    the diff, review-depth), seen at _scope.git, the one way to git:
+    """Every git call record makes on a later round (the range-diff, the diff,
+    review-depth), seen at _scope.git, the one way to git:
     each that .gitattributes can change names the merge base as --attr-source (git_at).
     """
     root, work = pr

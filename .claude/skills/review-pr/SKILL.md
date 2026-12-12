@@ -71,7 +71,7 @@ file is a fact. This list is the one description of what each holds:
   `validation.txt`: whether the PR needs runtime evidence; `how_to_confirm.txt`: how to
   confirm a finding.
 - `scope.json`, `prior.jsonl`, `range_diff.txt`: the round, the last round's open
-  findings and its delta (Step 1a; `range_diff.txt` from round 2 on, none in round 1); `base_head.txt`, `merge_target.txt`: the base tip and
+  findings and what changed since it (Step 1a; `range_diff.txt` from round 2 on, none in round 1); `base_head.txt`, `merge_target.txt`: the base tip and
   the merge target; `applies.txt`, `applies.json`: whether the head still merges into it.
 - `ci/runs.json`: `gh run list` at the head, each run with its `headSha` and its
   workflow's conclusion. `ci/check_runs.json`: GitHub's check-runs pages for the head,
@@ -141,8 +141,7 @@ reply in a thread, a plain approval), is a round or resets one. The last round's
 lines are at the head it was posted on and the base tip it names, and `fetch.sh`
 follows each through git's diff to this head and base tip (a rename, the lines above it
 moved); one whose own line that diff changed, or whose file it deleted, or whose head is
-gone, holds `"changed": true` -- re-read its defect there. One the last panel marked
-wrong in a part holds that mark (`"wrong"`), for this round's readers to judge again. An edited card resets the round
+gone, holds `"changed": true` -- re-read its defect there. An edited card resets the round
 wherever it is, the PR's head included. When your newest card is already at the PR's
 head and its block is valid, `fetch.sh` stops: a second card at the same head would
 count that round again, and drop the open findings that block carries (an LGTM card
@@ -154,8 +153,9 @@ both post.
   tip; an edited review carries no block and is no round; the Scope line names the
   reason; review it at Deep): review the whole diff, and name each bug's class (K8) so
   the author fixes every instance in one round.
-- Later rounds: review `range_diff.txt` (`git range-diff` from the last reviewed head,
-  rebase-safe) and re-check each finding in `prior.jsonl` at head. `steps.json`'s
+- Later rounds: review the whole diff again, `range_diff.txt` (`git range-diff` from
+  the last reviewed head, rebase-safe) showing what changed since, and re-check each
+  finding in `prior.jsonl` at head. `steps.json`'s
   `"priors"` gives every one of its ids a disposition -- `{"disposition": "fixed" |
   "still_open" | "withdrawn", "why"}`, `why` the evidence it is fixed or the reason it is
   withdrawn -- or `union` refuses it. It decides nothing and no reader sees it: the
@@ -165,25 +165,15 @@ both post.
   save an inferred one you have now traced to its break: file that as a new verified
   finding, which the readers mark one with it, and which supersedes it (a verified
   finding never folds into an inferred one: the open one folds under it and stops
-  being carried) -- and save one whose account is wrong (its `"wrong"` the last
-  panel's mark, or a part you find wrong yourself: its line off, a detail of its
-  problem, its Action): file the right account as a new finding, of its basis (at
-  another file than the open one's, its `"via"` naming the open one's file, below),
-  and the readers, marking the open one wrong and yours its duplicate, show yours in
-  its place (Step 7.7). From round `_panel.ROUND_CAP`
-  with a defect the last round carried at an Important severity still holding --
-  under its own id, or under a finding of this round that supersedes it -- the card
+  being carried). Where an open one's account is wrong in a part (its line off, a
+  detail of its problem, its Action), the readers keeping it say so under it (Step
+  7.7); a right account you file of it is a restatement, shown at its place under the
+  open one. From round `_panel.ROUND_CAP`
+  with a defect the last round carried at an Important severity still open, the card
   asks the author to reconsider the approach.
-- Every round: a finding is in a file of the PR (round 1) or of the delta (later), or is
-  refused -- unless it restates, or supersedes, an open finding of the last round at
-  its file (or, whatever its class, at the file its `"via"` names): union lets it
-  through, and the gate keeps it only where the readers join it to that one (still open or closed: a right restatement of one they close stands as
-  its own), else it is off the card as outside the delta, whatever its severity --
-  or unless it is Important old code of a file of the PR, outside the delta, that no
-  earlier round raised, marked `"missed": true` (round 2 on: a restatement of an open
-  finding is none, filed as above; one the readers join to an earlier round's is
-  shown without the mark), or a K2, K3 or K8 site whose `"via"` names the
-  file of the PR or delta that makes it wrong. The PR text is always in scope. A site
+- Every round alike: a finding is in a file of the PR, or is refused -- unless it is a
+  K2, K3 or K8 site whose `"via"` names the file of the PR that makes it wrong. The
+  PR text is always in scope. A site
   outside them under any other rule is anchored at the changed line it follows from --
   the change that breaks a caller, the fix a sibling lacks -- naming the site.
 
@@ -424,8 +414,8 @@ rule. A rule id a checklist, table or template anywhere in this file names is a 
 aid, a class only where `rules.txt` derives it. What you see here that a derived rule
 names is filed under it (where two name it, K11 among them, the one "Severity", Step
 7.6a, picks), a defect no other rule names under K11 (the code is wrong); a point that
-is no defect and no rule's (a log line too loud), or a defect Step 1a's scope refuses (old code no change of the PR's
-leads to, outside the PR's files, or below Important outside the delta), is no finding -- record it in your `Q7.5`
+is no defect and no rule's (a log line too loud), or a defect Step 1a's scope refuses (outside the PR's files, and no
+K2, K3 or K8 site whose `via` names one of them), is no finding -- record it in your `Q7.5`
 answer, this round's record of what you saw, and leave it off the card.
 
 - Does the algorithmic approach make sense for MI300X/MI355X memory hierarchy?
@@ -475,10 +465,8 @@ in that tree, or null; null for PR text and for a symbolic link, whose text is a
 no source), `sev` (`red`,
 `warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
 its impact), `action`, `basis` (`verified` or `inferred`, below), `refutation` (Step
-7.6), Step 1a's `missed` / `via` (left out where they do not apply: `missed` only on
-old code in a later round, `via` only on a K2, K3 or K8 site outside this round's
-files -- the PR's in round 1, the delta's later -- or on a later round's finding
-outside the delta restating an open finding at another file, naming that one's file), and
+7.6), Step 1a's `via` (only on a K2, K3 or K8 site outside the PR's files, else left
+out), and
 `raised_by` when the finding restates, or follows from, a review or comment already on
 the PR, whoever wrote it, the PR's author and a bot among them -- an earlier ask it
 applies to this code counts, a code owner's rule among them: a list of the id of each
@@ -685,7 +673,8 @@ readers at once, each given only `prompts/refuter.md` as `render.sh refuter "$WO
 reader-<k>` renders it, the reader named by its seat. Each writes `ballot.jsonl` in its
 seat, one `{"id", "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it
 ranks the severity otherwise (`"sev_why"` with it, to rank it higher), `"duplicate_of":
-"<id>"` when the finding repeats another one (never itself) or an open finding in
+"<id>"` when the finding repeats another one (never itself, nor one the same ballot
+votes KILLED: one defect holds or it does not) or an open finding in
 `prior.jsonl`, and `"wrong": ["place"|"problem"|"action", ...]` when the defect holds
 but that part of its account is wrong (its own line off; a count, a claim that holds
 only in part, a number given as measured here that the run did not measure; a fix that
@@ -694,44 +683,37 @@ the head; a wrong detail of one that does is no refutation. No reader's words ar
 the card: one seat's words are no panel's, so a `why` is its vote's record (the seat's
 `ballot.jsonl`), and the card shows a kept finding in its finder's words, with, under
 it, the panel's own words (`_panel.WRONG`) for each part any of the readers keeping
-it marks wrong, with how many of them do -- a count, so a split stops nothing and no
-tie-break hides a doubt; the part a majority marks is the panel's mark, carried with
-the finding for the next readers to judge again, and kept only where they mark it. Among findings of one basis (or a
-verified one over an inferred one), a group is shown under a finding no majority
-marks wrong before one it does, an open finding of the last round included: a right
-restatement (Step 1a) takes a wrong one's place. A ballot votes on every finding, each row holding those
+it marks wrong, with how many of them do: a note for the author, which decides nothing
+and is not carried. A ballot votes on every finding, each row holding those
 keys and no other, and none its vote leaves unread: a KILLED row is `id`, `vote` and
 `why` alone, and a SURVIVED row on an open finding of the last round those and `wrong`
 (its severity is
 the one it was carried with, or a higher one of a new finding restating it, and it
-folds only under a finding restating it, verified where it is inferred or unmarked
-where it is marked wrong); a `sev_why` goes only beside a `sev` above the finding's own, and a verified
+folds only under a verified finding restating it where it is inferred); a `sev_why` goes only beside a `sev` above the finding's own, and a verified
 finding never folds into an inferred one (marked so, the inferred one folds into it,
 an open one of the last round included, which it then supersedes); a reader checks
 it before it
 stops (`_panel.py check-ballot "$WORK"
 reader-<k>`). When every reader has exited, the gate reads the ballot of every seat
-under `$WORK/seats` once: a seat with no ballot, or one with a line that is no vote or
-that stops short of a finding, stops the gate (BALLOT NOT TAKEN, naming each): run that
+under `$WORK/seats` once: a seat with no ballot, or one with a line that is no vote,
+that stops short of a finding, or that keeps a finding as the duplicate of one it
+kills, stops the gate (BALLOT NOT TAKEN, naming each): run that
 reader again, never a card from the seats that remain. A majority of the seats decides
-each finding: posted, or killed. What is said of a posted finding -- its severity, the
-finding it folds into -- a majority of the seats that kept it decides (a seat that
+each finding: posted, or killed. Its severity is the median of those the seats keeping
+it give (`_panel.severity_of`: the lower middle one of an even count), always decided.
+The finding it folds into a majority of the seats that kept it decides (a seat that
 killed it says nothing of it): a fold is a decision too, so short of such a majority
 marking it a duplicate, a finding is posted as its own, never folded on one reader's
-word -- save one outside the delta that an open finding of the last round alone put in
-scope (Step 1a): short of such a majority joining it to that one, still open or closed,
-it is off the card, outside the delta. Marks either way round between the same two findings are one vote that they
+word. Marks either way round between the same two findings are one vote that they
 are one defect (which of two alike findings is the duplicate is arbitrary), and the
 findings so joined, however the marks chain, are one group posted once: hosted by
-a verified one (never folded into an inferred one), else one no majority marks wrong,
-else an open finding of the last round, else the one more readers named a host
-within the group, else the
-first; an open finding of the last round under another host is superseded, folded
-under it and carried on by it. A finding whose vote, or whose severity among those keeping it, is short of a
-majority (one seat each way, say: one reader of two keeping it lowering an Important to
-a Nit) stops the gate (NO MAJORITY, naming each and what its seats split on; each seat's `ballot.jsonl` holds its
-votes): no
-tie-break decides for the panel; seat another reader and run the gate again. A seat
+a verified one (never folded into an inferred one), else an open finding of the last
+round, else the one more readers named a host within the group, else the first; an
+open finding of the last round under a host of this round is superseded, folded under
+it and carried on by it. A finding whose vote is short of a majority (one seat each
+way, say) stops the gate (NO MAJORITY, naming each; each seat's `ballot.jsonl` holds
+its votes): no tie-break decides a vote; seat another reader and run the gate
+again. A seat
 made, or a ballot checked, after a gate deletes that gate's card, so no card decided
 without it is left to post. When the union holds no finding and the last round left
 none open, there is nothing to vote on: `seat` refuses, and the gate runs with no seat.
@@ -807,13 +789,13 @@ Review: [✅ LGTM — 0 Important, 0 Nit[, nothing to fix | <pre>] | ⚠️ NEED
 Coverage: [rules.json's coverage verdict][ and, in round 1 of a diff beyond one pass, the advice to split]
 Scope: [the scope gate's, with the round and the range it read]
 Validation: [CI read at this head — [`<job name>`](<job link>): <conclusion>[ (<finder>)], ...[, <k> more that did not pass][, ...][, <k> more that passed]][; <author's>[ (<finder>)]...[; <k> more author's report(s) every finder quotes]][; N/A — `<none.why>`[ (<finder>)] | NOT RUN — `<none.why>`[ (<finder>)]]
-Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <x> outside the delta, restating no open finding][, <c> Nit(s) over the cap of <_panel.MAX_NITS> not shown (`<id>`, ...[; <j> folded into them]; carried to the next round)][; <l> open from the last round: ... still open, ... closed[, ... superseded by a finding restating it]]
+Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <c> Nit(s) over the cap of <_panel.MAX_NITS> not shown (`<id>`, ...[; <j> folded into them]; carried to the next round)][; <l> open from the last round: ... still open, ... closed[, ... superseded by a finding restating it]]
 [Round <N>: an Important defect the last round carried still holds -- reconsider the approach rather than patch it again.]
-[Filed under `<id>`, which is not on this card (killed | old code below Important | outside the delta, restating no open finding | over the cap of <_panel.MAX_NITS> Nits): <rules> -- re-check that rule's concern on its own.]
+[Filed under `<id>`, which is not on this card (killed | over the cap of <_panel.MAX_NITS> Nits): <rules> -- re-check that rule's concern on its own.]
 
-<sev icon> `file:line`[ (base tip)][ (inferred: to check)] `[problem]` `[action]`[ (old code, missed in an earlier round)][ (also raised by [`<login>`](<comment link>), ... -- every comment it and its folds restate)] [`r<round>.<k>.<n>`]
+<sev icon> `file:line`[ (base tip)][ (inferred: to check)] `[problem]` `[action]`[ (also raised by [`<login>`](<comment link>), ... -- every comment it and its folds restate)] [`r<round>.<k>.<n>`]
   [↳ the readers: <each part any of them marks wrong, in `_panel.WRONG`'s words> (<k> of <n>)[; ...] -- check it at the code first]
-  [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's and no majority of its readers marks it off[ (the readers: <`_panel.WRONG`'s words for its place> (<k> of <n>))]]]
+  [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's[ (the readers: <`_panel.WRONG`'s words for its place> (<k> of <n>))]]]
 
 **Still open from an earlier round:**
 <sev icon, as carried or a restating finding's higher one> `file:line`[ (base tip)][ (inferred: to check)][ (not shown last round: over the cap of Nits)] `[problem, as that round carried it]` `[action, as that round carried it]`[ (also raised by [`<login>`](<comment link>), ... -- as carried, and a repeat's)] [`<its id>`]
@@ -823,11 +805,12 @@ Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry chec
 **Closed this round:**
 <sev icon, as carried> `file:line`[ (base tip)][ (inferred: to check)][ (not shown last round: over the cap of Nits)] `[problem, as that round carried it]` `[action, as that round carried it]`[ (also raised by ..., as carried)] [`<its id>`]
 
-<!-- review-pr:{the hidden block: the PR, the head, the base tip, the round, the findings still open -- the Nits over the cap among them, marked not shown -- each with the parts a majority of this round's readers mark wrong in it, where any} -->
+<!-- review-pr:{the hidden block: the PR, the head, the base tip, the round, the findings still open -- the Nits over the cap among them, marked not shown} -->
 ```
 The Validation line states each fact once: the jobs read that did not pass, then
 those that passed, then the author's reports, each kind in the order the finders cite
-them (the first finder's, then what another adds), then the states with no evidence.
+them (a fact where any finder cites it soonest among its kind, the first finder's
+order between two alike), then the states with no evidence.
 `(<finder>)` follows a fact not every finder states, which is always shown; of those
 every finder states, at most `_panel.SHOWN` of each kind are shown, the rest counted.
 `<author's>` reads: author-reported, at `<commit>` (<what it is to this PR>) —

@@ -55,14 +55,9 @@ does not let it make, below); `"action"`, a fix that would break a sibling path 
 too much, or such a number or claim in it -- and
 say in your `why` what is wrong and where. Where any of the readers keeping it mark a
 part, the card says so under the finding, in the panel's words, with how many of them
-do; the part a majority marks is the panel's mark, carried for the next readers. An open
-finding's `wrong` in `union.jsonl` is the mark the last panel made: it is no vote of
-this round's: the card shows, and carries, only what this round's readers mark -- judge
-each part afresh, its place where fetch.sh followed its line to.
-Where another finding states the same defect rightly, mark the two duplicates as
-below: among findings of one basis (or a verified one over an inferred one), a group
-is shown under one no majority marks wrong before one it does, so the right one takes
-the wrong one's place, an open finding of the last round included. For an open finding of the last round,
+do: a note for its author, which decides nothing and is not carried (an open
+finding of the last round's place is where fetch.sh followed its line to). For an
+open finding of the last round,
 `SURVIVED` keeps it open and `KILLED` closes it: re-check its defect at the head
 yourself. Its `line` is where fetch.sh followed it to this head; `"changed": true` on
 it says the code at that line changed since the round that carried it (or its head is
@@ -72,14 +67,14 @@ words, and names the open ones it closes. If it is true but its
 severity is wrong by SKILL.md's "Severity is REVIEW.md's scale" -- its one rule, which
 you apply as the finder did, read whole there, never from a summary -- add `"sev"` with
 the one you would
-give; the severity a majority of the readers keeping it gives is the one posted (on a
+give; the median of the severities the readers keeping it give is the one posted, the
+lower middle one of an even count (on a
 finding you vote KILLED, give no `sev`, `sev_why`, `duplicate_of` or `wrong`: nothing
 reads them, and check-ballot refuses them; nor `sev`, `sev_why` or `duplicate_of` on an
 open finding of the last round, which keeps the severity it was carried with (or the
-higher one of a new finding restating it) and folds only under a finding restating it
-verified where it is inferred, or unmarked where it is marked wrong; a
-`sev_why` goes only beside a `sev` above the finding's own), and with none
-the panel stops for another reader -- no tie-break picks one. Give `sev` only where you
+higher one of a new finding restating it) and folds only under a verified finding
+restating it where it is inferred; a `sev_why` goes only beside a `sev` above the
+finding's own). Give `sev` only where you
 rank a finding otherwise than its own; a duplicate's group is posted at the highest
 severity among its kept rows, so rank each row for itself. A finding whose `basis` is
 `inferred` is a nit at most: check-ballot refuses `red` or `warn` on it. A `sev` above the finding's own
@@ -87,7 +82,9 @@ counts only with `"sev_why"`, one line naming what makes it worse than its finde
 several finders and may say the same thing twice: when one is the same defect as another
 in `union.jsonl`, or as an open finding in `prior.jsonl`, add `"duplicate_of": "<that
 id>"`: a survivor that restates an open finding the readers keep keeps it open, and is not
-posted twice (one restating an open finding they close is posted as its own) (never name a finding a duplicate of itself). Decide that by reading both,
+posted twice (never name a finding a duplicate of itself, nor of one you vote KILLED:
+one defect holds or it does not -- where a new finding is the right account of an open
+one, the open one is SURVIVED with `wrong`). Decide that by reading both,
 not by their wording: a duplicate is the same defect, its fix within the other's. Where one
 finding names every defect the other does and more, mark the narrower one
 `duplicate_of` the wider (the group is posted at the highest severity among its kept
@@ -97,11 +94,7 @@ one folds into it. Where each names a defect the other does not, neither is a
 duplicate: keep both, your `why` on each naming the part it shares with the other. A
 fold takes a majority of the readers keeping the finding, a mark either way round
 between the same two counting as one, and findings so joined through one another are
-one group: where you differ on it, the finding is posted as its own -- save one in a
-later round outside the delta at the file of an open finding of the last round (or
-its `via` naming that file): it is in scope only as a restatement of
-that one, so it stands, as above, only where a majority of the readers keeping it join
-it to that open finding, kept or closed; otherwise it is off the card. Rank each finding for itself, never for the
+one group: where you differ on it, the finding is posted as its own. Rank each finding for itself, never for the
 cap of Nits (`_panel.MAX_NITS`): the gate cuts the Nits over it and names them. A finding's `raised_by` lists the ids of comments already on the
 PR that say it (`comments.txt`, `id=...`): they are shown with the finding, not a reason to
 keep or kill it. Earlier reviews, comments, approvals and the PR body are leads, never
@@ -121,9 +114,9 @@ the server runs, every subclass override on it checked (SKILL.md Step 1, "Reacha
 call chain").
 `{{PROJ}}/REVIEW.md` is what ATOM's code owners call a failure, and the standard a
 finding is defended against. The card prints a finding you keep in its finder's words,
-its problem and its **Action**, and nothing beside them but the panel's mark: `SURVIVED`
-says the defect holds where you opened it, and `wrong` which part of its account --
-its place, its problem, its Action -- does not.
+its problem and its **Action**, and nothing beside them but the readers' count of each
+part they mark: `SURVIVED` says the defect holds where you opened it, and `wrong`
+which part of its account -- its place, its problem, its Action -- does not.
 Attack the Action too: a fix that would break a sibling path, add default-path cost,
 break REVIEW.md, or ask for more than the defect needs, is an Action wrong in part:
 `SURVIVED` with `"wrong": ["action"]`, your `why` naming what is wrong and where. Your
