@@ -88,25 +88,43 @@ class TransferPlan:
         staging_base: int,
         pages_per_mr: Callable[[int], int],
     ) -> tuple[list[int], list[int], list[int]]:
-        """Coalesce destination-adjacent PAGEs within one region and one MR."""
-        runs = []
-        for pos, start, stop, offset in items:
-            region = self.regions[pos]
-            page_bytes = region.gather.unit_bytes * self.units_per_page
-            src, dst, size = landing_segments(
-                np.array([start]),
-                np.array([stop - start]),
-                np.array([staging_base + offset]),
-                np.array([region.target_base]),
-                np.array([page_bytes]),
-                self.destination_pages,
-                self.units_per_page,
-                0,
-            )
-            mr = (dst - region.target_base) // (pages_per_mr(page_bytes) * page_bytes)
-            boundary = np.concatenate(([True], mr[1:] != mr[:-1]))
-            runs.append(coalesce_contiguous(src, dst, size, boundary))
-        return tuple(np.concatenate(part).tolist() for part in zip(*runs))
+        """Coalesce destination-adjacent PAGEs within one item and one MR.
+
+        One `landing_segments` call for all ``items``: the segments come item
+        by item, page by page, and none merges across an item or an MR.
+        """
+        items = [item for item in items if item[2] > item[1]]
+        if not items:
+            return [], [], []
+        pos, start, stop, offset = (np.array(c, dtype=np.int64) for c in zip(*items))
+        upp = self.units_per_page
+        page_bytes = np.array(
+            [self.regions[p].gather.unit_bytes * upp for p in pos.tolist()],
+            dtype=np.int64,
+        )
+        target_base = np.array(
+            [self.regions[p].target_base for p in pos.tolist()], dtype=np.int64
+        )
+        src, dst, size = landing_segments(
+            start,
+            stop - start,
+            staging_base + offset,
+            target_base,
+            page_bytes,
+            self.destination_pages,
+            upp,
+            0,
+        )
+        # The item of each segment, as landing_segments lays them out.
+        item = np.repeat(np.arange(pos.size), (stop - 1) // upp - start // upp + 1)
+        span = {b: pages_per_mr(b) * b for b in set(page_bytes.tolist())}
+        mr_bytes = np.array([span[b] for b in page_bytes.tolist()], dtype=np.int64)
+        mr = (dst - target_base[item]) // mr_bytes[item]
+        boundary = np.empty(item.size, dtype=bool)
+        boundary[0] = True
+        boundary[1:] = (item[1:] != item[:-1]) | (mr[1:] != mr[:-1])
+        src, dst, size = coalesce_contiguous(src, dst, size, boundary)
+        return src.tolist(), dst.tolist(), size.tolist()
 
 
 def page_transfer_plan(

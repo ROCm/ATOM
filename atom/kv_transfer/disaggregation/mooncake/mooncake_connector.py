@@ -42,7 +42,16 @@ from atom.kv_transfer.disaggregation.chunked_prefill import (
     PrefillHandoff,
     chunked_topology_supported,
 )
-from atom.kv_transfer.disaggregation.gather import GatherLayout, gather_units
+from atom.kv_transfer.disaggregation.gather import (
+    ITEM_WORDS,
+    GatherLayout,
+    ItemBatch,
+    gather_items,
+    gather_units,
+    item_constants,
+    item_rows,
+)
+from atom.kv_transfer.disaggregation.landing_scatter import DevicePointer
 from atom.kv_transfer.disaggregation.mooncake.early_answer import (
     EarlyAnswerSender,
     early_answer_address,
@@ -1575,6 +1584,10 @@ class MooncakeConnector(KVConnectorBase):
         self._kv_staging: torch.Tensor | None = None
         self._kv_staging_slots = SlotPool()
         self._kv_source_views = {}
+        # `gather_items` on the staged path: the address its words count from
+        # (`_item_gather_base`) and each (source region, layout)'s row columns.
+        self._item_base: DevicePointer | None = None
+        self._item_constants: dict = {}
         self._send_worker_streams = threading.local()
         self._landing: LandingReceiver | None = None
         self._landing_credits = LandingCredits() if self.is_producer else None
@@ -1732,6 +1745,7 @@ class MooncakeConnector(KVConnectorBase):
     # paths; register_kv_caches sets the instance values.
     _kv_staging: torch.Tensor | None = None
     _landing: LandingReceiver | None = None
+    _item_base: DevicePointer | None = None
 
     def _rdma_chunk_units(self, unit_bytes: int) -> int:
         """Units per MR chunk of a region registered by ``_rdma_chunk_sizes``.
@@ -4070,6 +4084,58 @@ class MooncakeConnector(KVConnectorBase):
         )
         return self._check_staging_sources(plan)
 
+    def _item_batches(
+        self, plan: TransferPlan, slots: list
+    ) -> tuple[DevicePointer | None, list[ItemBatch] | None, np.ndarray | None]:
+        """The base address, each slot's `gather_items` launch and the
+        transfer's item rows; Nones where each item launches its own gather
+        (`_item_gather_base`)."""
+        base = self._item_gather_base()
+        if base is None:
+            return None, None, None
+        firsts, units, offsets, constants, batches = [], [], [], [], []
+        cache = self.__dict__.setdefault("_item_constants", {})
+        for items in slots:
+            first = len(firsts)
+            max_units = max_words = used = 0
+            for pos, start, stop, offset in items:
+                region = plan.regions[pos]
+                key = (region.source_region, region.gather)
+                row = cache.get(key)
+                if row is None:
+                    row = cache[key] = item_constants(
+                        self._kv_source_views[region.source_region],
+                        region.gather,
+                        base.address,
+                    )
+                count = stop - start
+                firsts.append(start)
+                units.append(count)
+                offsets.append(offset)
+                constants.append(row)
+                max_units = max(max_units, count)
+                max_words = max(max_words, row[2])
+                used = max(used, offset + count * region.gather.unit_bytes)
+            batches.append(ItemBatch(first, len(firsts), max_units, max_words, used))
+        return base, batches, item_rows(firsts, units, offsets, constants)
+
+    def _item_gather_base(self) -> DevicePointer | None:
+        """The lowest staged source view's address, from which `gather_items`
+        counts words; None for host staging or a view off 4-byte alignment,
+        whose items each launch `gather_units`."""
+        if self._item_base is None:
+            views = list(self._kv_source_views.values())
+            if (
+                not views
+                or not self._kv_staging.is_cuda
+                or any(not v.is_cuda or v.data_ptr() % 4 for v in views)
+            ):
+                return None
+            self._item_base = DevicePointer(
+                min(v.data_ptr() for v in views), views[0].device
+            )
+        return self._item_base
+
     def _check_staging_sources(self, plan: TransferPlan) -> TransferPlan:
         """`plan`, once every source unit it gathers is inside its staged view."""
         last_source_unit = int(plan.source_units.max(initial=-1))
@@ -4100,21 +4166,33 @@ class MooncakeConnector(KVConnectorBase):
         stream = self._send_worker_stream()
         stream.wait_event(ready_event)
         device = self._kv_staging.device
-        host = torch.from_numpy(plan.source_units)
+        units = np.asarray(plan.source_units, dtype=np.int64)
+        base, batches, rows = self._item_batches(plan, slots)
+        if rows is None:
+            host = torch.from_numpy(units)
+        else:
+            # The rows ride behind the index in the same upload, 16-byte aligned.
+            pad = units.size % 2
+            host = torch.from_numpy(
+                np.concatenate((units, np.zeros(pad, np.int64), rows.ravel()))
+            )
         if device.type == "cuda":
             host = host.pin_memory()
         try:
             # Keep both host and device indices alive until all queued gathers
             # finish, including upload and notification setup failures.
             with torch.cuda.stream(stream):
-                index = host.to(device, non_blocking=True)
+                table = host.to(device, non_blocking=True)
+            index = table[: units.size]
+            if rows is not None:
+                rows = table[units.size + pad :].view(-1, ITEM_WORDS)
             land = landing is not None and len(slots) >= LANDING_MIN_SLOTS
             if land:
                 epoch = int(landing["epoch"])
                 notify = make_zmq_path(
                     "tcp", request["notify_host"], request["notify_port"]
                 )
-            for items in slots:
+            for slot, items in enumerate(slots):
                 credit = None
                 if land:
                     credit = self._landing_credits.acquire(
@@ -4141,6 +4219,7 @@ class MooncakeConnector(KVConnectorBase):
                         label,
                         engine=engine,
                         deadline=request.get("_deadline"),
+                        batch=None if rows is None else (base, rows, batches[slot]),
                     )
                     if written and credit is not None:
                         manifest = request.setdefault("_landed_slots", [])
@@ -4195,12 +4274,14 @@ class MooncakeConnector(KVConnectorBase):
         *,
         engine=None,
         deadline: float | None = None,
+        batch: tuple[DevicePointer, torch.Tensor, ItemBatch] | None = None,
     ) -> bool | None:
         """Gather ``items`` into a free staging slot, then RDMA the slot.
 
         ``destination`` is a landing slot address; None writes the units
         straight to their destination pages. The slot goes back to the pool
-        once the write returned.
+        once the write returned. ``batch`` (`_item_batches`) gathers every
+        item in one launch; without it each item launches its own gather.
 
         Returns True once the write completed, False if it failed (it may
         still land: Mooncake does not cancel work it gave up on), and None if
@@ -4216,16 +4297,21 @@ class MooncakeConnector(KVConnectorBase):
             used = 0
             try:
                 with torch.cuda.stream(stream):
-                    for pos, start, stop, offset in items:
-                        region = plan.regions[pos]
-                        end = offset + (stop - start) * region.gather.unit_bytes
-                        gather_units(
-                            self._kv_source_views[region.source_region],
-                            index[start:stop],
-                            staging[offset:end],
-                            region.gather,
-                        )
-                        used = max(used, end)
+                    if batch is not None:
+                        base, rows, launch = batch
+                        gather_items(base, index, staging, rows, launch)
+                        used = launch.used
+                    else:
+                        for pos, start, stop, offset in items:
+                            region = plan.regions[pos]
+                            end = offset + (stop - start) * region.gather.unit_bytes
+                            gather_units(
+                                self._kv_source_views[region.source_region],
+                                index[start:stop],
+                                staging[offset:end],
+                                region.gather,
+                            )
+                            used = max(used, end)
             finally:
                 stream.synchronize()
             if destination is None:

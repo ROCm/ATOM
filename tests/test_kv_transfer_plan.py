@@ -9,8 +9,16 @@ import torch
 
 from atom.kv_transfer.disaggregation.gather import (
     GatherLayout,
+    ItemBatch,
     _src_offsets,
+    gather_items,
     gather_units,
+    item_constants,
+    item_rows,
+)
+from atom.kv_transfer.disaggregation.landing_scatter import (
+    DevicePointer,
+    landing_segments,
 )
 from atom.kv_transfer.disaggregation.sharded_transfer import (
     coalesce_contiguous,
@@ -22,6 +30,7 @@ from atom.kv_transfer.disaggregation.transfer_plan import (
     TOKEN_UNITS,
     PlannedRegion,
     RegionLayout,
+    TransferPlan,
     TransferTopology,
     build_transfer_plan,
     page_transfer_plan,
@@ -294,3 +303,134 @@ def test_shared_buffer_builders_respect_reserved_memory(page_units):
     assert receiver.units_per_page == c._landing_spec.units_per_page
     assert receiver.region().total_bytes == 256 << 20
     assert receiver._table_dev.numel() * 8 == 16 * 24
+
+
+def reference_gather_items(base, index, out, rows, batch):
+    """``gather_items`` read word by word from host memory: what each row
+    names, at the addresses its words name from ``base``."""
+
+    def words(word, count):
+        return np.frombuffer(
+            ctypes.string_at(base.address + 4 * int(word), 4 * int(count)), np.int32
+        )
+
+    units = index.numpy()
+    dst = out.view(torch.int32).numpy()
+    for first, count, view, unit_words, at, n, table, whole in (
+        rows[batch.first : batch.stop].numpy().tolist()
+    ):
+        offsets = np.arange(n) if whole else words(table, n)
+        for j in range(count):
+            unit = words(view + int(units[first + j]) * unit_words, unit_words)
+            dst[at + j * n : at + (j + 1) * n] = unit[offsets]
+
+
+def _item_cases(device):
+    """Sources of three widths, two cut and one whole, in separate buffers."""
+    generator = torch.Generator().manual_seed(7)
+    layouts = [
+        next(_cut_layouts("nvfp4")),
+        list(_cut_layouts("many-short-runs"))[3],
+        GatherLayout(256, 256, ((0, 256),)),
+    ]
+    sources = [
+        torch.randint(
+            0, 256, (9 * layout.source_bytes,), dtype=torch.uint8, generator=generator
+        ).to(device)
+        for layout in layouts
+    ]
+    return layouts, sources
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_one_item_launch_gathers_what_each_item_would(device):
+    """A slot's items (any source, layout and unit range, out of order) in one
+    `gather_items` launch fill the bytes one `gather_units` an item fills."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Triton gather kernel")
+    layouts, sources = _item_cases(device)
+    index = torch.tensor([4, 0, 8, 2, 7, 1, 3, 5, 6], device=device)
+    # (source, first index, units), laid end to end in the output.
+    items = [(0, 2, 3), (2, 0, 9), (1, 5, 4), (0, 0, 1), (2, 7, 2)]
+    base = min(s.data_ptr() for s in sources)
+    offsets, at = [], 0
+    for k, first, count in items:
+        offsets.append(at)
+        at += count * layouts[k].unit_bytes
+    want = torch.empty(at, dtype=torch.uint8)
+    for (k, first, count), offset in zip(items, offsets):
+        reference_gather_units(
+            sources[k].cpu(),
+            index[first : first + count].cpu(),
+            want[offset : offset + count * layouts[k].unit_bytes],
+            layouts[k],
+        )
+    rows = item_rows(
+        [first for _, first, _ in items],
+        [count for _, _, count in items],
+        offsets,
+        [item_constants(sources[k], layouts[k], base) for k, _, _ in items],
+    )
+    batch = ItemBatch(
+        0,
+        len(items),
+        max(count for _, _, count in items),
+        max(layouts[k].unit_bytes // 4 for k, _, _ in items),
+        at,
+    )
+    out = torch.full((at,), 0xA5, dtype=torch.uint8, device=device)
+    pointer = DevicePointer(base, torch.device(device))
+    run = gather_items if device == "cuda" else reference_gather_items
+    run(pointer, index, out, torch.from_numpy(rows).to(device), batch)
+    assert torch.equal(out.cpu(), want)
+
+
+def _descriptors_per_item(plan, items, staging_base, pages_per_mr):
+    """`direct_descriptors` as it was written: one `landing_segments` an item."""
+    runs = []
+    for pos, start, stop, offset in items:
+        region = plan.regions[pos]
+        page_bytes = region.gather.unit_bytes * plan.units_per_page
+        src, dst, size = landing_segments(
+            np.array([start]),
+            np.array([stop - start]),
+            np.array([staging_base + offset]),
+            np.array([region.target_base]),
+            np.array([page_bytes]),
+            plan.destination_pages,
+            plan.units_per_page,
+            0,
+        )
+        mr = (dst - region.target_base) // (pages_per_mr(page_bytes) * page_bytes)
+        boundary = np.concatenate(([True], mr[1:] != mr[:-1]))
+        runs.append(coalesce_contiguous(src, dst, size, boundary))
+    return tuple(np.concatenate(part).tolist() for part in zip(*runs))
+
+
+@pytest.mark.parametrize("units_per_page", [1, 8])
+@pytest.mark.parametrize("slot_bytes", [1024, 4096, 1 << 20])
+def test_direct_descriptors_are_the_per_item_descriptors(units_per_page, slot_bytes):
+    """All of a slot's items in one pass give each item's descriptors, in
+    order, never merged across items or MR chunks."""
+    rng = np.random.default_rng(units_per_page * slot_bytes)
+    pages = 37
+    widths = [16, 48, 16, 64, 32]
+    # Region 2 sits right behind region 0's pages: adjacent destinations.
+    bases = [1 << 30, 3 << 30, (1 << 30) + 64 * 16 * units_per_page, 5 << 30, 6 << 30]
+    regions = [
+        PlannedRegion(i, i, base, GatherLayout(w, w, ((0, w),)))
+        for i, (w, base) in enumerate(zip(widths, bases))
+    ]
+    destination = np.sort(rng.choice(64, pages, replace=False))
+    plan = TransferPlan(
+        tuple(regions),
+        np.arange(pages * units_per_page),
+        destination,
+        units_per_page,
+        PAGE_UNITS if units_per_page == 1 else TOKEN_UNITS,
+    )
+    slots = plan.pack(slot_bytes)
+    for mr in (lambda _: 1 << 40, lambda _: 3, lambda b: 1 + b % 5):
+        for items in slots:
+            got = plan.direct_descriptors(items, 1 << 20, mr)
+            assert tuple(got) == _descriptors_per_item(plan, items, 1 << 20, mr)
