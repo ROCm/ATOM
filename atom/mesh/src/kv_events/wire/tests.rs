@@ -23,6 +23,11 @@ dp_rank_2             | rank 2: stored 2
 loaded_prefix         | rank 0: stored 32
 "#;
 
+/// The payload decoded as the first of a source whose blocks hold `block_size` tokens.
+fn decode_first(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeError> {
+    decode(payload, &mut Followed::new(block_size))
+}
+
 fn render(batch: &DecodedBatch) -> String {
     let events = batch.events.iter().map(|event| match event {
         KvEvent::Stored { parent, blocks } => {
@@ -101,7 +106,7 @@ fn atom_samples_decode_as_specified() {
     assert_eq!(expected.len(), samples.len(), "unchecked samples");
     for (name, want) in expected {
         let sample = &samples[name.trim()];
-        let batch = decode(&unhex(sample["payload"].as_str().unwrap()), 4).unwrap();
+        let batch = decode_first(&unhex(sample["payload"].as_str().unwrap()), 4).unwrap();
         assert_eq!(render(&batch), want.trim(), "{name}");
         if batch.dropped.is_empty() {
             assert_eq!(
@@ -125,7 +130,8 @@ fn vllm_samples_decode() {
         .lines()
         .map(|line| serde_json::from_str::<Json>(line).unwrap())
         .map(|sample| {
-            let batch = decode(&unhex(sample["payload"].as_str().unwrap()), 128).unwrap();
+            let payload = unhex(sample["payload"].as_str().unwrap());
+            let batch = decode_first(&payload, 128).unwrap();
             format!("{} | {}", sample["name"].as_str().unwrap(), render(&batch))
         })
         .collect();
@@ -138,6 +144,185 @@ fn vllm_samples_decode() {
     );
 }
 
+/// Batches a DeepSeek-V4.1-Flash prefill rank published: vLLM 8a13616, DP rank 1 of four
+/// rank servers, blocks of 128 tokens, seq 0 to 5 of its stream, two chat sessions of
+/// three turns each. A rank with vLLM's defaults publishes its full-attention group
+/// alone, the fifth of six.
+const VLLM_DSV41_CAPTURE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/kv_events/vllm_dsv41_capture.jsonl"
+));
+
+/// A rank's stream as it came is followed whole: the first store names group 4, every
+/// block is kept and none dropped, and each turn's store is chained to the last block of
+/// the turn before.
+#[test]
+fn a_captured_dsv41_stream_is_followed_whole() {
+    let mut followed = Followed::new(128);
+    let batches: Vec<(String, DecodedBatch)> = VLLM_DSV41_CAPTURE
+        .lines()
+        .map(|line| serde_json::from_str::<Json>(line).unwrap())
+        .map(|sample| {
+            let payload = unhex(sample["payload"].as_str().unwrap());
+            let batch = decode(&payload, &mut followed).unwrap();
+            (sample["name"].as_str().unwrap().to_string(), batch)
+        })
+        .collect();
+    let rendered: Vec<String> = batches
+        .iter()
+        .map(|(name, batch)| format!("{name} | {}", render(batch)))
+        .collect();
+    assert_eq!(
+        rendered,
+        [
+            "session_a_turn_1 | rank 1: stored 7",
+            "session_a_turn_2 | rank 1: stored 4 child",
+            "session_a_turn_3 | rank 1: stored 4 child",
+            "session_b_turn_1 | rank 1: stored 7",
+            "session_b_turn_2 | rank 1: stored 4 child",
+            "session_b_turn_3 | rank 1: stored 4 child",
+        ]
+    );
+    assert_eq!(followed.group(), Some(4));
+    let keys: Vec<Keys> = batches.iter().map(|(_, b)| decoded_keys(b)).collect();
+    for turns in keys.chunks(3) {
+        for (before, turn) in turns.iter().zip(&turns[1..]) {
+            let (hashes, _, _) = &before[0];
+            let (_, parent, tokens) = &turn[0];
+            assert_eq!(*parent, hashes.last().copied());
+            assert_eq!(tokens.len(), 4 * 128);
+        }
+    }
+}
+
+/// Batches of DeepSeek-V4.1 on vLLM 8a13616 that no rank sent: packed by vLLM's own event
+/// structs with the fields its block pool, cache manager and host-memory tier set, for
+/// what the capture above has none of. Six KV cache groups, blocks of 32, 32, 32, 32, 128
+/// and 8 tokens, the full-attention group the fifth: stores and removals of a
+/// sliding-window group, which a rank publishes only with `swa_bounded_replay` off, an
+/// eviction, and the host-memory tier. The sixth group, the compressor's state, is not
+/// prefix-cached and publishes nothing. Once with the full-attention group's kind
+/// `mla_attention`, as captured, once `full_attention`.
+const VLLM_DSV41_SAMPLES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/kv_events/vllm_dsv41_samples.jsonl"
+));
+
+/// A source's samples of one full-attention kind, decoded in order.
+fn dsv41(kind: &str, followed: &mut Followed) -> Vec<String> {
+    VLLM_DSV41_SAMPLES
+        .lines()
+        .map(|line| serde_json::from_str::<Json>(line).unwrap())
+        .filter(|sample| sample["full_attention_kind"] == kind)
+        .map(|sample| {
+            let batch = decode(&unhex(sample["payload"].as_str().unwrap()), followed).unwrap();
+            let name = sample["name"].as_str().unwrap().replace(kind, "");
+            format!("{name} | {}", render(&batch))
+        })
+        .collect()
+}
+
+/// Of a hybrid model only the full-attention group is followed, whichever its index: the
+/// first group a store names with a full-attention kind. Its removals name no kind, and
+/// are told from the other groups' by their group.
+#[test]
+fn a_hybrid_models_full_attention_group_is_followed() {
+    for kind in ["mla_attention", "full_attention"] {
+        let mut followed = Followed::new(128);
+        assert_eq!(followed.group(), None);
+        assert_eq!(
+            dsv41(kind, &mut followed),
+            [
+                "prefill_step_ | rank 0: stored 2; drop group",
+                "next_turn_ | rank 0: stored 1 child; drop group; drop group",
+                "eviction_ | rank 0: removed 1",
+                "host_store_ | rank 0: removed 1; drop tier",
+                "host_removal_ | rank 0: drop tier",
+            ],
+            "{kind}"
+        );
+        assert_eq!(followed.group(), Some(4), "{kind}");
+    }
+}
+
+/// The group followed is group 0 until a store names another: of a full-attention kind
+/// and of blocks of the source's size. Then it stays, whatever kinds later stores name.
+#[test]
+fn the_group_followed_is_named_by_the_first_full_attention_store_of_the_sources_blocks() {
+    let stored = |group: u32, kind: &str, size: usize| {
+        let tokens = vec!["7"; size].join(", ");
+        format!(
+            r#"{{"type": "BlockStored", "block_hashes": [{group}], "token_ids": [{tokens}], "block_size": {size}, "group_idx": {group}, "kv_cache_spec_kind": "{kind}"}}"#
+        )
+    };
+    let removed = |group: u32| {
+        format!(r#"{{"type": "BlockRemoved", "block_hashes": [9], "group_idx": {group}}}"#)
+    };
+    let mut followed = Followed::new(4);
+    let mut step = |events: &[String]| {
+        let batch = format!("[1.0, [{}], 0]", events.join(", "));
+        let batch = decode(&encode(&batch), &mut followed).unwrap();
+        (render(&batch), followed.group())
+    };
+    // No store has named a kind: group 0 is followed, as ATOM's.
+    assert_eq!(
+        step(&[removed(0), removed(3)]),
+        ("rank 0: removed 1; drop group".into(), None)
+    );
+    // A sliding-window group, and a full-attention one whose blocks are another size,
+    // name nothing; the next full-attention group of the source's blocks does.
+    assert_eq!(
+        step(&[
+            stored(0, "sliding_window", 4),
+            stored(5, "full_attention", 2),
+            stored(3, "full_attention", 4),
+            stored(2, "mla_attention", 4),
+        ]),
+        (
+            "rank 0: stored 1; drop group; drop group; drop group".into(),
+            Some(3)
+        )
+    );
+    // Its removals are followed now, group 0's no longer.
+    assert_eq!(
+        step(&[removed(3), removed(0), stored(0, "full_attention", 4)]),
+        ("rank 0: removed 1; drop group; drop group".into(), Some(3))
+    );
+    // A full-attention group 0 whose blocks are another size is of the group followed
+    // until another is named, and dropped for its size.
+    let other_size = decode_json(
+        &format!("[1.0, [{}], 0]", stored(0, "full_attention", 2)),
+        4,
+    );
+    assert_eq!(render(&other_size.unwrap()), "rank 0: drop blocksize");
+}
+
+/// A batch is judged as it is applied, not as it arrives. One held behind a replay was
+/// opened before the batches replayed: its removal is of the group their store names.
+/// That it clears is known as it arrives, whatever the group. A source that starts over
+/// names its group anew.
+#[test]
+fn a_batch_is_judged_as_it_is_applied() {
+    let store = r#"[1.0, [{"type": "BlockStored", "block_hashes": [11], "token_ids": [1, 2, 3, 4], "block_size": 4, "group_idx": 4, "kv_cache_spec_kind": "mla_attention"}], 0]"#;
+    let removal = r#"[2.0, [{"type": "BlockRemoved", "block_hashes": [11], "group_idx": 4}, {"type": "AllBlocksCleared"}], 0]"#;
+    let mut followed = Followed::new(4);
+    // The later batch arrives first, and is held.
+    let held = open(&encode(removal), &followed).unwrap();
+    let replayed = open(&encode(store), &followed).unwrap();
+    assert!(held.clears() && !replayed.clears());
+    // Judged as it arrived, the removal would be of no group followed.
+    let at_once = held.clone().judge(&mut Followed::new(4));
+    assert_eq!(render(&at_once), "rank 0: cleared; drop group");
+    assert_eq!(render(&replayed.judge(&mut followed)), "rank 0: stored 1");
+    assert_eq!(
+        render(&held.judge(&mut followed)),
+        "rank 0: removed 1; cleared"
+    );
+    assert_eq!(followed.group(), Some(4));
+    followed.start_over();
+    assert_eq!(followed.group(), None);
+}
+
 /// A batch written as JSON, encoded as msgpack.
 pub(crate) fn encode(batch: &str) -> Vec<u8> {
     let mut payload = Vec::new();
@@ -147,7 +332,7 @@ pub(crate) fn encode(batch: &str) -> Vec<u8> {
 }
 
 fn decode_json(batch: &str, block_size: u32) -> Result<DecodedBatch, DecodeError> {
-    decode(&encode(batch), block_size)
+    decode_first(&encode(batch), block_size)
 }
 
 #[test]
@@ -213,7 +398,7 @@ fn only_the_device_tier_of_the_full_attention_group_is_followed() {
 
 #[test]
 fn malformed_input_fails_the_batch_or_drops_the_event() {
-    assert!(decode(&[0xc1], 4).is_err());
+    assert!(decode_first(&[0xc1], 4).is_err());
     for batch in ["1", "[1.0]", r#"{"ts": 1.0}"#, "[1.0, [], -1]"] {
         assert!(decode_json(batch, 4).is_err(), "{batch}");
     }
@@ -263,7 +448,7 @@ fn bench_decode() {
         let mut samples: Vec<_> = (0..2000)
             .map(|_| {
                 let started = std::time::Instant::now();
-                assert_eq!(decode(&payload, 16).unwrap().events.len(), events);
+                assert_eq!(decode_first(&payload, 16).unwrap().events.len(), events);
                 started.elapsed()
             })
             .collect();
