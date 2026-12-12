@@ -733,6 +733,109 @@ class TestThroughBlockManager:
         rank1.poll_shared_fetches()
         assert len(rank1._event_log) == 1
 
+    def test_a_block_the_group_and_its_store_miss_is_told_to_the_event_stream(
+        self, l1, monkeypatch, seq_factory
+    ):
+        """With a backing store under the pools, a rank reports the first block
+        of a probe that neither a pool of its group nor the store could supply
+        as removed from the `CPU` medium: the store evicts without telling a
+        consumer of the events (the Atomesh router), which learns here that
+        the block is gone. Without a store, nothing is reported."""
+        from types import SimpleNamespace
+
+        from atom.distributed.kv_events import BlockRemoved, BlockStored
+
+        cfg = MockConfig(
+            num_kvcache_blocks=32,
+            kv_cache_block_size=4,
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(enable=True),
+        )
+        made = iter(range(8))
+
+        def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
+            return make_pool(
+                l1,
+                f"miss{next(made)}",
+                num_blocks,
+                on_evict=on_evict,
+                on_remap=on_remap,
+            )
+
+        monkeypatch.setattr(bm_module, "make_block_pool", make)
+        rank0, rank1, rank2, rank3 = (BlockManager(cfg) for _ in range(4))
+        for rank in (rank1, rank3):
+            getattr(rank.kv, "umbp", rank.kv).reports_misses = True
+        tokens = list(range(20))
+        first = seq_factory(tokens)
+        rank0.allocate(first, 0)
+        rank0.hash_blocks(first, len(tokens))
+        settle(rank0.kv)
+
+        def copy_in(rank, prompt):
+            """Probe the group for `prompt` on `rank` and wait out the copy."""
+            seq = seq_factory(prompt)
+            assert rank.shared_prefix_pending(seq)
+            deadline = time.monotonic() + 10
+            while rank.kv.fetch_pending(seq.id):
+                assert time.monotonic() < deadline, "background fetch never landed"
+                time.sleep(0.001)
+                rank.poll_shared_fetches()
+
+        # Two more blocks than rank 0 holds: the probe stops at the sixth, and
+        # the seventh, the prompt's last, is never asked for.
+        longer = tokens + list(range(100, 108))
+        copy_in(rank1, longer)
+        copy_in(rank2, longer)
+        missed, copied = rank1._event_log
+        assert isinstance(missed, BlockRemoved) and isinstance(copied, BlockStored)
+        assert missed.medium == "CPU" and len(missed.block_hashes) == 1
+        assert len(copied.block_hashes) == 5
+        assert missed.block_hashes[0] not in copied.block_hashes
+        # The same probe on a rank whose server keeps no store.
+        (only,) = rank2._event_log
+        assert isinstance(only, BlockStored)
+        # A probe that finds everything it asks for misses nothing: rank 3
+        # holds no block, so it asks the group for all five of this prompt.
+        copy_in(rank3, tokens + [200, 201])
+        (landed,) = rank3._event_log
+        assert isinstance(landed, BlockStored) and len(landed.block_hashes) == 5
+
+    def test_a_media_seeded_probe_reports_no_miss(self, l1, monkeypatch, seq_factory):
+        """A media-seeded chain's blocks cannot be named by a consumer of the
+        events, so the miss its probe finds is taken off the pool and not
+        published; the same prompt without a seed is reported."""
+        from types import SimpleNamespace
+
+        from atom.distributed.kv_events import BlockRemoved
+
+        cfg = MockConfig(
+            num_kvcache_blocks=32,
+            kv_cache_block_size=4,
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(enable=True),
+        )
+
+        def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
+            return make_pool(
+                l1, "seeded0", num_blocks, on_evict=on_evict, on_remap=on_remap
+            )
+
+        monkeypatch.setattr(bm_module, "make_block_pool", make)
+        rank = BlockManager(cfg)
+        getattr(rank.kv, "umbp", rank.kv).reports_misses = True
+        tokens = list(range(20))
+        seeded = seq_factory(tokens)
+        seeded.cache_seed = 7
+        # No pool holds anything: the probe stops at its first block.
+        assert not rank.shared_prefix_pending(seeded)
+        assert rank._event_log == []
+        assert rank.kv.take_fetch_misses() == []
+        assert not rank.shared_prefix_pending(seq_factory(tokens))
+        (missed,) = rank._event_log
+        assert isinstance(missed, BlockRemoved) and missed.medium == "CPU"
+        assert len(missed.block_hashes) == 1
+
     def test_the_pool_is_asked_once_per_sequence(self, ranks, seq_factory):
         _, rank1 = ranks
         calls = []
@@ -837,6 +940,35 @@ class TestBackgroundFetch:
         self.wait(b, "s")
         assert b.lookup(1) == -1 and b.lookup(2) == -1
         assert b.num_used == 0 and b.num_indexed == 0
+
+
+def test_the_factory_takes_miss_reports_from_the_store_setting(monkeypatch):
+    """`make_umbp_l1_pool` turns the miss report on for a connector that names
+    a store, from its `kv_transfer_config`, and leaves it off without one: a
+    probe that stops short then records its first missed hash, or nothing."""
+    from types import SimpleNamespace
+
+    from atom.kv_transfer.pool.umbp import pool as umbp_pool
+    from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
+
+    client = FakeL1()
+    module = SimpleNamespace(OP_HOLD=OPS[0], OP_RELEASE=OPS[1], OP_PUBLISH=OPS[2])
+    monkeypatch.setattr(umbp_pool, "_connect", lambda settings: (module, client))
+    config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0))
+    for store, misses in (("dram", [7]), ("", [])):
+        extra = {"address": "unix:///x", "namespace": f"ns-{store}", "store": store}
+        settings = UmbpPoolSettings.from_transfer_config(
+            {"kv_connector": "umbp_pool", "kv_connector_extra_config": extra}
+        )
+        pool_id = umbp_pool.pool_id_for(config, settings)
+        client.attach(pool_id, "g", next(_next_device), 8 * UNIT)
+        client.bind_layout(pool_id, 8, [(0, UNIT)])
+        pool = umbp_pool.make_umbp_l1_pool(config, settings, 8)
+        assert pool.reports_misses is (store == "dram")
+        # Nothing is held anywhere: the probe stops at its first hash.
+        assert not pool.fetch_async("s", [7, 8], lambda i: toks(i))
+        assert pool.take_fetch_misses() == misses
+        assert pool.take_fetch_misses() == []
 
 
 def test_a_copy_split_by_a_block_computed_meanwhile_is_reported_as_two_runs():
