@@ -96,6 +96,138 @@ impl std::str::FromStr for AtomPdRankMappingPolicy {
     }
 }
 
+/// Idle time before a session binding is eligible for a new placement.
+pub const DEFAULT_SESSION_AFFINITY_TTL_SECS: u64 = 120 * 60;
+
+/// Session headers, in order. The first non-empty value wins. Workers receive
+/// all of them. `x-correlation-id` is not a session key: this router treats it
+/// as a per-request id.
+pub const DEFAULT_SESSION_ID_HEADERS: [&str; 4] = [
+    "x-dynamo-session-id",
+    "x-session-id",
+    "x-smg-routing-key",
+    "x-session-affinity",
+];
+
+/// Most bindings one session table holds. A key that is not stable per session,
+/// such as a per-request value, would otherwise grow the table for a whole TTL.
+pub const DEFAULT_SESSION_AFFINITY_MAX_ENTRIES: usize = 1_000_000;
+
+/// `independent` gives each session its own binding. `group` binds requests
+/// that carry a parent session id under one shared key; the parent session
+/// itself keeps its own binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionParentMode {
+    #[default]
+    Independent,
+    Group,
+}
+
+/// What keys a request's session: the headers checked in order, and how a
+/// parent session groups its children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionKeys {
+    pub headers: Vec<String>,
+    pub parent_mode: SessionParentMode,
+}
+
+impl SessionKeys {
+    /// What `dp_sticky` keys on with session affinity off, as it did before
+    /// session affinity: `x-session-id` only, without parent groups.
+    pub fn legacy() -> Self {
+        Self {
+            headers: vec!["x-session-id".to_string()],
+            parent_mode: SessionParentMode::Independent,
+        }
+    }
+}
+
+/// Session affinity as the policies get it, resolved once from the config by
+/// [`RouterConfig::session_settings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSettings {
+    /// `None` when session affinity is off; `dp_sticky` then keys on
+    /// [`SessionKeys::legacy`].
+    pub keys: Option<SessionKeys>,
+    pub ttl_secs: u64,
+    pub max_entries: usize,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        SessionAffinityConfig::default().settings()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionAffinityConfig {
+    /// Headers checked in order for a session key. An empty list turns session
+    /// affinity off, parent groups included.
+    pub session_id_headers: Vec<String>,
+    pub ttl_secs: u64,
+    pub max_entries: usize,
+    pub parent_mode: SessionParentMode,
+}
+
+impl Default for SessionAffinityConfig {
+    fn default() -> Self {
+        Self {
+            session_id_headers: DEFAULT_SESSION_ID_HEADERS.map(str::to_string).to_vec(),
+            ttl_secs: DEFAULT_SESSION_AFFINITY_TTL_SECS,
+            max_entries: DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+            parent_mode: SessionParentMode::Independent,
+        }
+    }
+}
+
+impl SessionAffinityConfig {
+    /// These settings, with session affinity off when the header list is empty.
+    /// Use [`RouterConfig::session_settings`], which also turns it off for gRPC.
+    pub fn settings(&self) -> SessionSettings {
+        SessionSettings {
+            keys: (!self.session_id_headers.is_empty()).then(|| SessionKeys {
+                headers: self.session_id_headers.clone(),
+                parent_mode: self.parent_mode,
+            }),
+            ttl_secs: self.ttl_secs,
+            max_entries: self.max_entries,
+        }
+    }
+
+    /// Reject settings that would expire every request, bound nothing, or name a
+    /// header no request can carry.
+    pub fn validate(&self) -> ConfigResult<()> {
+        if self.ttl_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "session_affinity_ttl_secs".to_string(),
+                value: "0".to_string(),
+                reason: "idle ttl must be at least 1 second".to_string(),
+            });
+        }
+        if self.max_entries == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "session_affinity_max_entries".to_string(),
+                value: "0".to_string(),
+                reason: "the session table must hold at least 1 binding".to_string(),
+            });
+        }
+        if let Some(header) = self
+            .session_id_headers
+            .iter()
+            .find(|header| http::HeaderName::from_bytes(header.as_bytes()).is_err())
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "session_id_headers".to_string(),
+                value: header.clone(),
+                reason: "not a valid HTTP header name".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -129,6 +261,9 @@ pub struct RouterConfig {
     pub atom_pd_concurrent: bool,
 
     pub policy: PolicyConfig,
+    /// Session table settings for `dp_sticky`. Prefill and decode each get a table.
+    #[serde(default)]
+    pub session_affinity: SessionAffinityConfig,
     pub host: String,
     pub port: u16,
     pub max_payload_size: usize,
@@ -473,7 +608,7 @@ pub enum PolicyConfig {
     RoundRobin,
 
     /// Session-affinity policy for data-parallel workers.
-    /// Requests with the same `X-Session-ID` are routed to the same healthy worker;
+    /// Requests with the same session key are routed to the same healthy worker;
     /// a new prefill session goes to the worker with the least prefill load.
     #[serde(rename = "dp_sticky")]
     DpSticky {
@@ -699,6 +834,7 @@ impl Default for RouterConfig {
             vllm_kv_connector: VllmKvConnector::Mooncake,
             vllm_moriio_peers: Vec::new(),
             policy: PolicyConfig::Random,
+            session_affinity: SessionAffinityConfig::default(),
             host: "0.0.0.0".to_string(),
             port: 3001,
             max_payload_size: 536_870_912,     // 512MB
@@ -741,6 +877,19 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
+    /// Session affinity as every policy gets it; the one place that decides
+    /// whether it is on. It is off with an empty header list, and with gRPC
+    /// workers: the gRPC pipeline reports no dispatch or failure to the
+    /// policies, so a binding could never be released. Off, `dp_sticky` keys on
+    /// [`SessionKeys::legacy`]; the TTL and table size still bound its table.
+    pub fn session_settings(&self) -> SessionSettings {
+        let mut settings = self.session_affinity.settings();
+        if matches!(self.connection_mode, ConnectionMode::Grpc { .. }) {
+            settings.keys = None;
+        }
+        settings
+    }
+
     /// Whether a worker of `worker_type` is registered as its DP ranks
     /// (`url@rank`): under `dp_aware`, the workers of every pool, or of the
     /// pools `dp_aware_pools` names.
@@ -1108,6 +1257,44 @@ mod tests {
         assert_eq!(config.resolved_prepare_workers(), 3);
         assert_eq!(config.resolved_prepare_pool().unwrap().queue_capacity, 30);
         assert_eq!(config.resolved_max_tokenize_bytes(), 4096);
+    }
+
+    #[test]
+    fn session_keys_are_resolved_per_mode() {
+        let grouped = SessionAffinityConfig {
+            ttl_secs: 60,
+            parent_mode: SessionParentMode::Group,
+            ..SessionAffinityConfig::default()
+        };
+        let config = |connection_mode, session_affinity| RouterConfig {
+            connection_mode,
+            session_affinity,
+            ..RouterConfig::default()
+        };
+        let off = SessionAffinityConfig {
+            session_id_headers: Vec::new(),
+            ..grouped.clone()
+        };
+        for (name, config, keys) in [
+            (
+                "http",
+                config(ConnectionMode::Http, grouped.clone()),
+                Some(SessionKeys {
+                    headers: DEFAULT_SESSION_ID_HEADERS.map(str::to_string).to_vec(),
+                    parent_mode: SessionParentMode::Group,
+                }),
+            ),
+            (
+                "grpc",
+                config(ConnectionMode::Grpc { port: None }, grouped.clone()),
+                None,
+            ),
+            ("off", config(ConnectionMode::Http, off), None),
+        ] {
+            let settings = config.session_settings();
+            assert_eq!(settings.keys, keys, "{name}");
+            assert_eq!(settings.ttl_secs, 60, "{name}");
+        }
     }
 
     #[test]

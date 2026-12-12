@@ -273,6 +273,8 @@ pub mod names {
     pub const MANUAL_POLICY_CACHE_ENTRIES: &str = "mesh_manual_policy_cache_entries";
     pub const MANUAL_POLICY_BRANCH_TOTAL: &str = "mesh_manual_policy_branch_total";
     pub const PREFIX_HASH_POLICY_BRANCH_TOTAL: &str = "mesh_prefix_hash_policy_branch_total";
+    pub const SESSION_AFFINITY_ENTRIES: &str = "mesh_session_affinity_entries";
+    pub const SESSION_AFFINITY_EVICTED_TOTAL: &str = "mesh_session_affinity_evicted_total";
     pub const WORKER_ROUTING_KEYS_ACTIVE: &str = "mesh_worker_routing_keys_active";
 
     pub const ROUTE_BRANCH_TOTAL: &str = "mesh_route_branch_total";
@@ -485,6 +487,18 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::PREFIX_HASH_POLICY_BRANCH_TOTAL,
         kind: MetricKind::Counter,
         help: "Deprecated, use mesh_route_branch_total{policy=\"prefix_hash\"}. Prefix hash policy execution branches by branch",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::SESSION_AFFINITY_ENTRIES,
+        kind: MetricKind::Gauge,
+        help: "Bindings held by the session tables of a scope, summed over the tables, as of each table's last sweep",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::SESSION_AFFINITY_EVICTED_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Session bindings a sweep dropped because a session table was over --session-affinity-max-entries, by scope",
         status: MetricStatus::Active,
     },
     MetricSpec {

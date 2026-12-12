@@ -12,7 +12,7 @@ use parking_lot::RwLock;
 use reqwest::Client;
 
 use crate::{
-    config::RouterConfig,
+    config::{RouterConfig, SessionSettings},
     core::{
         model_profile::{ModelProfile, ModelProfiles},
         prepare_pool::PrepareHandle,
@@ -473,7 +473,19 @@ impl AppContextBuilder {
 
     /// Create policy registry
     fn with_policy_registry(mut self, config: &RouterConfig) -> Self {
-        self.policy_registry = Some(Arc::new(PolicyRegistry::new(config.policy.clone())));
+        let settings = config.session_settings();
+        // Warn only when the operator changed the keys that gRPC turns off.
+        let configured = config.session_affinity.settings().keys;
+        if settings.keys != configured && configured != SessionSettings::default().keys {
+            tracing::warn!(
+                "session affinity settings are not supported with gRPC workers; \
+                 dp_sticky keys on x-session-id"
+            );
+        }
+        self.policy_registry = Some(Arc::new(PolicyRegistry::with_session_affinity(
+            config.policy.clone(),
+            settings,
+        )));
         self
     }
 

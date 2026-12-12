@@ -31,6 +31,7 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
+pub(crate) use session_affinity::SessionAffinityScope;
 pub use tree::PrefixMatchResult;
 
 /// Tokens one in-flight request counts as in a worker's load, for the policies
@@ -230,7 +231,8 @@ pub struct SelectWorkerInfo<'a> {
     pub tokens: Option<&'a [u32]>,
     /// HTTP headers for header-based routing policies
     pub headers: Option<&'a http::HeaderMap>,
-    /// Live sessions bound to each of the candidate workers, in their order.
+    /// Session bindings each of the candidate workers holds, in their order; an
+    /// idle binding counts until the sweeper drops it.
     /// Set by the session layer when it places a session.
     pub session_counts: Option<&'a [usize]>,
     /// Pre-computed hash ring for O(log n) consistent hashing
