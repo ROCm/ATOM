@@ -482,6 +482,11 @@ def build_dsv4_kernel(
     TK_TRIPS = (
         max(1, -(-N_COMP // (THREADS * TK_PER * max(TK_PARTS, 1)))) if N_COMP else 1
     )
+    # trips whose keys stay in registers through the four digit passes and the
+    # compaction (a 256K context has two); the later trips of a longer context run in a
+    # loop that polls its keys again in each pass. Eight trips unrolled (a 1M context)
+    # held 32 keys and 8 bases live and overflowed the register file.
+    TK_HOLD = min(TK_TRIPS, 1)
     # the index list pads to a whole key tile; the surplus is -1
     N_ISEL = N_KEYS - window
     if IHD:
@@ -497,7 +502,7 @@ def build_dsv4_kernel(
         # max_model_len values whose compressed capacity is not TK_PER-aligned.
         # every part polls every other part's bins: two parts on one CTA would hang
         assert S * TK_PARTS <= BLOCKS, "each top-k part needs its own CTA"
-        # 32 per thread covers a 1M context
+        # 32 per thread covers a 1M context (``TK_HOLD`` trips of them stay in registers)
         assert (
             TK_TRIPS * TK_PER <= 32
         ), "the top-k's candidates per thread must fit in registers"

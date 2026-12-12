@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, ConfigResult};
 use crate::{
-    core::{prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode},
+    core::{
+        prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode, WorkerType,
+    },
     kv_storage::StorageSourceConfig,
 };
 
@@ -137,6 +139,11 @@ pub struct RouterConfig {
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
+    /// With `dp_aware`, the pools (`WorkerType::as_str`) whose workers are registered
+    /// as their DP ranks; empty: every pool. A worker of a pool left out stays one
+    /// worker, and its engine places each request on a rank.
+    #[serde(default)]
+    pub dp_aware_pools: Vec<String>,
     /// Follow the KV cache events each worker reports at `/kv_event_sources`.
     #[serde(default)]
     pub kv_events: bool,
@@ -708,6 +715,7 @@ impl Default for RouterConfig {
             worker_startup_timeout_secs: 1800, // 30 minutes for large model loading
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
+            dp_aware_pools: Vec::new(),
             kv_events: false,
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
@@ -743,6 +751,44 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
+    /// Whether a worker of `worker_type` is registered as its DP ranks
+    /// (`url@rank`): under `dp_aware`, the workers of every pool, or of the
+    /// pools `dp_aware_pools` names.
+    pub fn addresses_dp_ranks(&self, worker_type: &WorkerType) -> bool {
+        self.dp_aware
+            && (self.dp_aware_pools.is_empty()
+                || (self.dp_aware_pools.iter()).any(|pool| pool == worker_type.as_str()))
+    }
+
+    /// What to tell the operator when `dp_aware_pools` names no pool this routing
+    /// mode starts workers in: no worker it starts with is addressed by DP rank,
+    /// as if `dp_aware` were off. Not an error, because workers of any pool can
+    /// be added through the worker API later. The server logs it at start-up,
+    /// once logging is up (validation runs before that).
+    pub fn dp_aware_pools_warning(&self) -> Option<String> {
+        if !self.dp_aware || self.dp_aware_pools.is_empty() {
+            return None;
+        }
+        // The pools the mode starts workers in: encode only with encode workers.
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let pools: &[WorkerType] = match &self.mode {
+            RoutingMode::Regular { .. } => &[WorkerType::Regular],
+            RoutingMode::PrefillDecode { encode, .. } if encode.urls.is_empty() => {
+                &[prefill, WorkerType::Decode]
+            }
+            RoutingMode::PrefillDecode { .. } => &[prefill, WorkerType::Decode, WorkerType::Encode],
+        };
+        (!pools.iter().any(|pool| self.addresses_dp_ranks(pool))).then(|| {
+            format!(
+                "--dp-aware-pools {} names no pool of this routing mode: no worker the \
+                 router starts with is addressed by DP rank",
+                self.dp_aware_pools.join(",")
+            )
+        })
+    }
+
     /// Preparation settings, with the legacy ext-proc options filling unset
     /// values when the external-processing transport is enabled.
     fn effective_prepare_pool(&self) -> PreparePoolConfig {
@@ -850,24 +896,20 @@ impl RouterConfig {
         })
     }
 
-    /// Whether the HTTP PD router's and ext-proc's planners select decode first and
-    /// prefill on the decode's DP rank: the ATOM backend with idx2idx rank mapping.
+    /// Whether the planner of the router that runs selects decode first and prefill on
+    /// the decode's DP rank. Over HTTP (the PD router and ext-proc): the ATOM backend with
+    /// idx2idx rank mapping. Over gRPC: idx2idx rank mapping alone, as the gRPC PD router
+    /// detects each worker's runtime instead of reading `--backend`; `AtomPairs` then
+    /// moves an ATOM pair's prefill to that rank.
     pub fn prefill_on_decode_rank(&self) -> bool {
-        matches!(self.backend, BackendType::Atom)
-            && matches!(
-                self.atom_pd_rank_mapping_policy,
-                AtomPdRankMappingPolicy::Idx2Idx
-            )
-    }
-
-    /// The same for the gRPC PD router: idx2idx rank mapping alone, as gRPC detects each
-    /// worker's runtime instead of reading `--backend`. `AtomPairs` then moves an ATOM
-    /// pair's prefill to that rank.
-    pub fn grpc_prefill_on_decode_rank(&self) -> bool {
-        matches!(
+        let idx2idx = matches!(
             self.atom_pd_rank_mapping_policy,
             AtomPdRankMappingPolicy::Idx2Idx
-        )
+        );
+        match self.connection_mode {
+            ConnectionMode::Grpc { .. } => idx2idx,
+            ConnectionMode::Http => idx2idx && matches!(self.backend, BackendType::Atom),
+        }
     }
 
     /// Whether the HTTP PD router dispatches an ATOM relay's decode leg
@@ -926,8 +968,11 @@ impl RouterConfig {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_atom_with_idx2idx_plans_prefill_on_the_decode_rank() {
+    /// `prefill_on_decode_rank` under `connection_mode`, for every backend and rank mapping.
+    fn plans_prefill_on_the_decode_rank(
+        connection_mode: ConnectionMode,
+    ) -> Vec<(BackendType, AtomPdRankMappingPolicy, bool)> {
+        let mut plans = Vec::new();
         for backend in [BackendType::Sglang, BackendType::Vllm, BackendType::Atom] {
             for mapping in [
                 AtomPdRankMappingPolicy::None,
@@ -936,23 +981,109 @@ mod tests {
                 let config = RouterConfig {
                     backend,
                     atom_pd_rank_mapping_policy: mapping,
+                    connection_mode: connection_mode.clone(),
                     ..Default::default()
                 };
-                assert_eq!(
-                    config.prefill_on_decode_rank(),
-                    matches!(
-                        (backend, mapping),
-                        (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
-                    ),
-                    "{backend:?} {mapping}"
-                );
-                assert_eq!(
-                    config.grpc_prefill_on_decode_rank(),
-                    mapping == AtomPdRankMappingPolicy::Idx2Idx,
-                    "gRPC {backend:?} {mapping}"
-                );
+                plans.push((backend, mapping, config.prefill_on_decode_rank()));
             }
         }
+        plans
+    }
+
+    #[test]
+    fn over_http_only_atom_with_idx2idx_plans_prefill_on_the_decode_rank() {
+        for (backend, mapping, plans) in plans_prefill_on_the_decode_rank(ConnectionMode::Http) {
+            let atom_idx2idx = matches!(
+                (backend, mapping),
+                (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
+            );
+            assert_eq!(plans, atom_idx2idx, "{backend:?} {mapping}");
+        }
+    }
+
+    #[test]
+    fn over_grpc_idx2idx_plans_prefill_on_the_decode_rank_for_every_backend() {
+        let grpc = ConnectionMode::Grpc { port: None };
+        for (backend, mapping, plans) in plans_prefill_on_the_decode_rank(grpc) {
+            let idx2idx = mapping == AtomPdRankMappingPolicy::Idx2Idx;
+            assert_eq!(plans, idx2idx, "{backend:?} {mapping}");
+        }
+    }
+
+    #[test]
+    fn dp_ranks_are_addressed_on_the_named_pools() {
+        let config = |dp_aware, pools: &[&str]| RouterConfig {
+            dp_aware,
+            dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+            ..Default::default()
+        };
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let types = [
+            WorkerType::Regular,
+            prefill,
+            WorkerType::Decode,
+            WorkerType::Encode,
+        ];
+        for worker_type in &types {
+            assert!(config(true, &[]).addresses_dp_ranks(worker_type));
+            assert!(!config(false, &[]).addresses_dp_ranks(worker_type));
+            assert!(!config(false, &["prefill"]).addresses_dp_ranks(worker_type));
+            assert_eq!(
+                config(true, &["prefill", "encode"]).addresses_dp_ranks(worker_type),
+                matches!(worker_type, WorkerType::Prefill { .. } | WorkerType::Encode),
+                "{worker_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pool_list_that_names_no_pool_of_the_mode_is_a_warning() {
+        let pd = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://p:8000".to_string(), None)],
+            decode_urls: vec!["http://d:8000".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        };
+        let regular = RoutingMode::Regular {
+            worker_urls: vec!["http://w:8000".to_string()],
+        };
+        let warning = |mode: &RoutingMode, dp_aware, pools: &[&str]| {
+            let config = RouterConfig {
+                mode: mode.clone(),
+                // Encode workers need the ATOM backend.
+                backend: BackendType::Atom,
+                dp_aware,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                ..Default::default()
+            };
+            // Never an error: workers of any pool can be added later.
+            assert_eq!(
+                config.validate().map_err(|e| e.to_string()),
+                Ok(()),
+                "{pools:?}"
+            );
+            config.dp_aware_pools_warning()
+        };
+        let message = warning(&regular, true, &["prefill", "decode"]).unwrap();
+        assert!(
+            message.contains("--dp-aware-pools prefill,decode names no pool"),
+            "{message}"
+        );
+        assert!(warning(&pd, true, &["regular"]).is_some());
+        assert_eq!(warning(&regular, true, &["regular", "prefill"]), None);
+        // Encode is a pool of the mode only where it starts encode workers.
+        assert!(warning(&pd, true, &["encode"]).is_some());
+        let mut pd_encode = pd.clone();
+        if let RoutingMode::PrefillDecode { encode, .. } = &mut pd_encode {
+            encode.urls = vec!["http://e:8000".to_string()];
+        }
+        assert_eq!(warning(&pd_encode, true, &["encode"]), None);
+        assert_eq!(warning(&pd, true, &["decode", "encode"]), None);
+        assert_eq!(warning(&regular, true, &[]), None);
+        assert_eq!(warning(&regular, false, &[]), None);
     }
 
     #[test]
