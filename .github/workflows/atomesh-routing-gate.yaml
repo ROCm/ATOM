@@ -1,0 +1,242 @@
+name: Atomesh Routing Gate
+
+# The gate of the routing evaluation: a fixed set of scenarios replayed on the
+# mocker under each routing policy, a scorecard per run
+# (.github/scripts/atomesh/observability/doctor), and `doctor gate` judging
+# the scorecards against the baseline file below. No GPU is used.
+#
+# It runs by hand only. The baseline file has no cell yet, so a run judges
+# nothing: a nightly run would build two release binaries and play every
+# scenario to no verdict. Add a `schedule:` trigger in the change that commits
+# a reviewed baseline (run this workflow with update_baseline, review
+# routing_gate_baseline.json of the artifact, commit it), and decide there who
+# is told of a failing night.
+
+on:
+  workflow_dispatch:
+    inputs:
+      retries:
+        description: 'Times a cell that is out of tolerance is run again before the gate fails it'
+        required: false
+        default: '2'
+        type: string
+      update_baseline:
+        description: 'Also write a baseline file from this run into the artifact, for a person to review and commit'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DOCTOR: .github/scripts/atomesh/observability/doctor
+  BASELINE: .github/scripts/atomesh/routing_gate_baseline.json
+  RESULT_DIR: atomesh-routing-gate
+  RETRIES: ${{ inputs.retries || '2' }}
+  MOCKER: atom/mesh/mocker/target/mocker/release/atomesh-mocker
+  ATOMESH: atom/mesh/mocker/target/mesh/release/atomesh
+
+jobs:
+  routing_gate:
+    name: routing_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout ATOM repo
+        uses: actions/checkout@v6
+
+      # The key of atomesh-mocker-benchmark.yaml's cache, computed the same
+      # way: Cargo.lock is gitignored, so the key is the dependency resolution
+      # of this run and the toolchain. This workflow only restores that cache
+      # (the registry, and what the benchmark's builds left under target); it
+      # saves none of its own.
+      - name: Resolve cargo dependencies
+        id: cargo-deps
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile --manifest-path atom/mesh/Cargo.toml
+          cargo generate-lockfile --manifest-path atom/mesh/mocker/Cargo.toml
+          prefix="atomesh-mocker-cargo-${RUNNER_OS}-rustc$(rustc -V | cut -d' ' -f2)-"
+          hash="$(cat atom/mesh/Cargo.toml atom/mesh/Cargo.lock \
+            atom/mesh/mocker/Cargo.toml atom/mesh/mocker/Cargo.lock | sha256sum | cut -c1-16)"
+          echo "prefix=${prefix}" >> "$GITHUB_OUTPUT"
+          echo "key=${prefix}${hash}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo build output
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            atom/mesh/mocker/target
+          key: ${{ steps.cargo-deps.outputs.key }}
+          restore-keys: ${{ steps.cargo-deps.outputs.prefix }}
+
+      - name: Build Atomesh and the mocker
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler python3-dev
+          # As in atomesh-mocker-benchmark.yaml: re-detect Python if the image's changed.
+          export PYO3_ENVIRONMENT_SIGNATURE="$(python3 -c 'import sys; print(sys.version)')"
+          echo "PYO3_ENVIRONMENT_SIGNATURE=$PYO3_ENVIRONMENT_SIGNATURE" >> "$GITHUB_ENV"
+          cargo build \
+            --manifest-path atom/mesh/mocker/Cargo.toml \
+            --target-dir atom/mesh/mocker/target/mocker \
+            --release
+          cargo build \
+            --manifest-path atom/mesh/Cargo.toml \
+            --target-dir atom/mesh/mocker/target/mesh \
+            --release
+
+      # The scenario runner of the mocker replay: one run directory per policy
+      # of a scenario file, under --out, named run_<scene>_<policy>. It exits
+      # non-zero when a process died or a request failed; the runs it left
+      # are analyzed all the same, and a run that is not whole has no
+      # verdict, which fails its cell. Which scenario file made which run
+      # directory is kept for the retries, and so is the list of the scenario
+      # files whose runner exited non-zero (died.txt): the runner's exit does
+      # not say which policy it was, so a file leaves the list when one of
+      # its cells is run again and that runner ends with 0, and a file still
+      # on it at the end fails the job once the baseline has cells.
+      - name: Run the scenario matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          mkdir -p "${RESULT_DIR}/runs" "${RESULT_DIR}/cards"
+          : > "${RESULT_DIR}/scenario_of.tsv"
+          : > "${RESULT_DIR}/died.txt"
+          for scenario in atom/mesh/mocker/scenarios/*.json; do
+            before=$(ls "${RESULT_DIR}/runs")
+            "${MOCKER}" scenario "${scenario}" --out "${RESULT_DIR}/runs" --atomesh "${ATOMESH}" \
+              || { echo "::warning::${scenario}: the scenario runner exited with $?"; echo "${scenario}" >> "${RESULT_DIR}/died.txt"; }
+            for run in $(ls "${RESULT_DIR}/runs"); do
+              grep -qxF "${run}" <<< "${before}" || printf '%s\t%s\n' "${run}" "${scenario}" >> "${RESULT_DIR}/scenario_of.tsv"
+            done
+          done
+
+      - name: Analyze the runs
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for run in "${RESULT_DIR}"/runs/run_*; do
+            # A run that cannot be read has no scorecard: the gate fails its cell.
+            python3 "${DOCTOR}" analyze "${run}" --output "${RESULT_DIR}/cards/$(basename "${run}")" > /dev/null \
+              || echo "::warning::no scorecard of ${run}"
+          done
+          cards=("${RESULT_DIR}"/cards/run_*/scorecard.json)
+          if [ "${#cards[@]}" -eq 0 ]; then
+            echo "::error::no scorecard was made: no scenario left a run directory that can be analyzed"
+            exit 1
+          fi
+
+      - name: Judge the first measurement
+        id: first
+        run: |
+          set -euo pipefail
+          status=0
+          python3 "${DOCTOR}" gate "${RESULT_DIR}"/cards/run_* --baseline "${BASELINE}" \
+            --output "${RESULT_DIR}" > /dev/null || status=$?
+          # 0 passes, 1 fails; anything else is a gate that could not judge.
+          [ "${status}" -le 1 ]
+          echo "status=${status}" >> "$GITHUB_OUTPUT"
+
+      # A cell that is out of tolerance is run again, up to ${RETRIES} times,
+      # by its scenario file and its policy alone. Each attempt keeps its own
+      # run directory and card, run_<scene>_<policy>.retry<n>: sorted by name
+      # a cell's first card comes before its retries, the order `doctor gate`
+      # takes them in. The gate keeps every attempt and fails a cell only
+      # when all of them are out of tolerance.
+      - name: Run the failed cells again
+        if: ${{ steps.first.outputs.status == '1' }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 "${RETRIES}"); do
+            python3 - > "${RESULT_DIR}/failed.tsv" <<'PY'
+          import json, os
+          result = json.load(open(os.path.join(os.environ["RESULT_DIR"], "gate.json")))
+          for cell in result["cells"]:
+              if not cell["pass"]:
+                  print(f"{cell['scene']}\t{cell['policy']}")
+          PY
+            [ -s "${RESULT_DIR}/failed.tsv" ] || break
+            while IFS=$'\t' read -r scene policy; do
+              run="run_${scene}_${policy}"
+              scenario=$(awk -F'\t' -v run="${run}" '$1 == run { print $2 }' "${RESULT_DIR}/scenario_of.tsv")
+              [ -n "${scenario}" ] || { echo "::warning::${run}: no scenario file made it, not run again"; continue; }
+              rm -rf "${RESULT_DIR}/again"
+              # Not the loop's standard input: that is the list of the failed cells.
+              if "${MOCKER}" scenario "${scenario}" --out "${RESULT_DIR}/again" --policy "${policy}" --atomesh "${ATOMESH}" < /dev/null; then
+                { grep -vxF "${scenario}" "${RESULT_DIR}/died.txt" || true; } > "${RESULT_DIR}/died.txt.new"
+                mv "${RESULT_DIR}/died.txt.new" "${RESULT_DIR}/died.txt"
+              else
+                echo "::warning::${scenario} under ${policy}: the scenario runner exited with $?"
+              fi
+              [ -d "${RESULT_DIR}/again/${run}" ] || continue
+              mv "${RESULT_DIR}/again/${run}" "${RESULT_DIR}/runs/${run}.retry${attempt}"
+              python3 "${DOCTOR}" analyze "${RESULT_DIR}/runs/${run}.retry${attempt}" \
+                --output "${RESULT_DIR}/cards/${run}.retry${attempt}" > /dev/null \
+                || echo "::warning::no scorecard of ${run}.retry${attempt}"
+            done < "${RESULT_DIR}/failed.tsv"
+            python3 "${DOCTOR}" gate "${RESULT_DIR}"/cards/run_* --baseline "${BASELINE}" \
+              --output "${RESULT_DIR}" > /dev/null || true
+          done
+
+      - name: Judge every attempt
+        id: gate
+        run: |
+          set -euo pipefail
+          status=0
+          python3 "${DOCTOR}" gate "${RESULT_DIR}"/cards/run_* --baseline "${BASELINE}" \
+            --output "${RESULT_DIR}" > /dev/null || status=$?
+          [ "${status}" -le 1 ]
+          cat "${RESULT_DIR}/gate.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "status=${status}" >> "$GITHUB_OUTPUT"
+          # While the baseline file has no cell nothing is judged: say so, and
+          # let a scenario runner that exited non-zero be a warning, not a failure.
+          cells=$(python3 -c "import json, sys; print(sum(len(p) for p in json.load(open(sys.argv[1]))['cells'].values()))" "${BASELINE}")
+          echo "cells=${cells}" >> "$GITHUB_OUTPUT"
+          died=0
+          if [ -s "${RESULT_DIR}/died.txt" ]; then
+            died=1
+            echo "The scenario runner exited non-zero and no cell of the file was run again to its end: $(tr '\n' ' ' < "${RESULT_DIR}/died.txt")" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "died=${died}" >> "$GITHUB_OUTPUT"
+          if [ "${cells}" -eq 0 ]; then
+            echo "The baseline file has no cell yet: nothing was judged. Run this workflow with update_baseline, review the file in the artifact and commit it." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Write a baseline file for review
+        if: ${{ inputs.update_baseline }}
+        run: |
+          set -euo pipefail
+          cp "${BASELINE}" "${RESULT_DIR}/routing_gate_baseline.json"
+          # Refused (exit 2) when a cell's first card has no verdict; what the
+          # update added, changed and kept goes into the summary for the reviewer.
+          python3 "${DOCTOR}" gate "${RESULT_DIR}"/cards/run_* \
+            --baseline "${RESULT_DIR}/routing_gate_baseline.json" --update-baseline \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the scorecards and the judgment
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: atomesh-routing-gate
+          path: |
+            atomesh-routing-gate/cards/
+            atomesh-routing-gate/gate.json
+            atomesh-routing-gate/gate.md
+            atomesh-routing-gate/routing_gate_baseline.json
+            atomesh-routing-gate/scenario_of.tsv
+          if-no-files-found: ignore
+
+      - name: Fail when the gate failed
+        if: ${{ steps.gate.outputs.status == '1' || (steps.gate.outputs.died == '1' && steps.gate.outputs.cells != '0') }}
+        run: |
+          echo "::error::the routing gate failed, or a scenario did not run to its end: see the job summary"
+          exit 1
