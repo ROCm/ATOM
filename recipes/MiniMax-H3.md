@@ -355,3 +355,53 @@ against upstream's. Neither is a correctness defect; both are open items.
   to every structural check and costs ~22 dB.
 * Decode via `decode_temporal()`, not `decode()`: only the former honours
   `clip_length=17` / `token_drop=3` and yields the 17n+5 frame lattice.
+
+
+## gfx1250 BF16 and VideoGenX requests
+
+Select `--attn-backend flydsl` or `--attn-backend asm1250` for the explicit
+AITER gfx1250 BF16 attention entry points. These require an AITER build with
+`flydsl_flash_attn_varlen_fwd` and `fmha_fwd_with_sink_varlen_asm`, respectively;
+FlyDSL also requires its runtime dependencies. Use `triton` for the existing
+reference path. Other attention defaults are unchanged.
+
+For the VideoGenX `h3-v2` request contract on one GPU:
+
+```bash
+export ATOM_DIFFUSION_STEPS_ARE_UPDATES=1
+export ATOM_H3_SNAP_AUDIO_TO_FRAMES=1
+python -m atom.diffusion.entrypoints.diffusion_server \
+  --model /data/models/MiniMax-H3 --model-variant FL2VA \
+  --num-gpus 1 --ulysses-degree 1 --attn-backend flydsl \
+  --output-dir /data/outputs --port 30010
+```
+
+A 49-step request then produces 50 sigma points and 49 denoising updates.
+Without the flag, the API continues to count sigma points. The target
+`{"duration_seconds": 5, "aspect_ratio": "16:9", "short_edge": 768}` resolves
+to 1344 x 768 and 124 frames at 24 fps. Audio snapping uses the delivered
+124/24-second duration, producing 207 audio latents (414 packed rows).
+
+Top-level `flow_shift`, `audio_flow_shift`, `x264_preset`, `crf`, and
+`output_compression` reach the job; explicit `target` fields take precedence.
+Compression in [0, 100] maps to `int((1 - compression / 100) * 51)`; 63 gives
+CRF 18. Set `x264_preset="ultrafast"` and `output_compression=63` in the
+request to select those encoder settings. Server defaults can also be set
+with `ATOM_DIFFUSION_X264_PRESET` and `ATOM_DIFFUSION_X264_CRF`.
+
+These paths are separately optional and need validation for the chosen
+hardware, model configuration, and quality requirements:
+
+| Setting | Effect |
+| --- | --- |
+| `ATOM_H3_TEXT_ENCODER_RESIDENT=1` | Keep encoder weights on the device across requests when memory permits. |
+| `ATOM_H3_FUSED_ELEMENTWISE=1` | Fuse gated residual and SiLU-multiply, retaining BF16 storage rounding points; SiLU uses Triton exponential arithmetic. |
+| `ATOM_H3_SYNC_FREE_LOOP=1` | Prepare timestep/layout tensors before denoising and read the accumulated finite check at the end. |
+| `ATOM_H3_VAE_AITER_ATTN=1` | Route supported unmasked BF16 video-VAE attention through AITER. |
+| `ATOM_DIFFUSION_FLYDSL_STRIDED=0` | Force contiguous Q/K/V copies for FlyDSL; strided views are enabled by default for this explicit backend. |
+| `ATOM_DIFFUSION_ATTN_PAD_DROP=0` | Keep the trailing alignment segment in the explicit gfx1250 attention call; dropping it is the default. |
+
+Run `python -m pytest tests/diffusion/` with the diffusion and test dependencies
+installed. CPU tests cover request mapping, media encoding, scheduler wakeup,
+and the sync-free loop. They do not establish GPU kernel equivalence, model
+quality, or a performance gain.

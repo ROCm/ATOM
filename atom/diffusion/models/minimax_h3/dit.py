@@ -42,6 +42,7 @@ from atom.diffusion.attention import (
     packed_varlen_attention,
     resolve_attention_backend,
 )
+from atom.diffusion.models.minimax_h3 import fused as _fused
 from atom.diffusion.models.minimax_h3.arch import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
     MiniMaxH3DiTArchConfig,
@@ -160,10 +161,20 @@ def _modulate_gate(
     dtype: torch.dtype,
 ) -> torch.Tensor:
     """x + gate[idx] * other, gathered per token modality."""
+    if (
+        dtype is _BF16
+        and _fused.enabled_for(x)
+        and _fused.available()
+        and x.dtype == other.dtype == gate.dtype == _BF16
+        and x.dim() == 2
+    ):
+        return _fused.modulate_gate(x, gate, other, indices)
     return (x + gate.index_select(0, indices) * other).to(dtype)
 
 
 def _silu_mul(hidden: torch.Tensor) -> torch.Tensor:
+    if _fused.enabled_for(hidden) and _fused.available() and hidden.dim() == 2:
+        return _fused.silu_mul(hidden)
     gate, up = hidden.chunk(2, dim=-1)
     return nn.functional.silu(gate) * up
 
