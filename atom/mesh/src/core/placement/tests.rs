@@ -954,6 +954,56 @@ mod d_pd_planning {
         assert!(decodes.iter().all(|d| d.load() == 0));
     }
 
+    /// Decode selected first under `least_load`: the decode is charged the prompt's
+    /// tokens while the prefill policy yields, as it is once the pair is reserved, so a
+    /// burst fills the decode ranks up by tokens instead of all going to the rank that
+    /// held the fewest when it began.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_decode_first_burst_under_least_load_counts_its_prompt_tokens() {
+        let worker = |base: &str, rank, worker_type| -> Arc<dyn Worker> {
+            let builder = DPAwareWorkerBuilder::new_with_type(base, rank, 4, worker_type);
+            Arc::new(builder.model_id("m").build())
+        };
+        let decodes: Vec<_> = (0..4)
+            .map(|rank| worker("http://d", rank, WorkerType::Decode))
+            .collect();
+        let prefills = (0..4).map(|rank| worker("http://p", rank, prefill()));
+        let workers: Vec<_> = decodes.iter().cloned().chain(prefills).collect();
+        // Rank r already holds r prompts: the ranks are further apart than the 512
+        // tokens a request counts for, times the burst.
+        let prompt = vec![1u32; 10_000];
+        let held: Vec<_> = decodes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(rank, decode)| {
+                crate::core::WorkerLoadGuard::new(decode.clone(), None)
+                    .with_decode_tokens(Some(rank * prompt.len()))
+            })
+            .collect();
+        let before: Vec<usize> = decodes.iter().map(|d| d.load()).collect();
+        let least_load = crate::policies::LeastLoadPolicy::new(512);
+        let planner = burst_planner(&workers, Yielding(Some(0)), least_load)
+            .with_prefill_on_decode_rank(true);
+        let descriptor = make_descriptor(Some("m"), None, Some(&prompt), None);
+        let reserved = plan_burst(&planner, &descriptor, 8).await;
+        let placed: Vec<usize> = decodes
+            .iter()
+            .zip(&before)
+            .map(|(decode, before)| decode.load() - before)
+            .collect();
+        assert_eq!(
+            placed,
+            vec![3, 2, 2, 1],
+            "8 pairs fill 4 decodes up by tokens"
+        );
+        drop(reserved);
+        drop(held);
+        assert!(decodes
+            .iter()
+            .all(|d| d.load() == 0 && d.decode_kv_tokens() == 0));
+    }
+
     /// A pair whose decode is not found leaves no charge behind on its prefill.
     #[tokio::test(flavor = "current_thread")]
     async fn a_pair_without_a_decode_releases_its_prefill_charge() {

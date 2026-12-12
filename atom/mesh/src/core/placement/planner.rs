@@ -167,9 +167,11 @@ impl DefaultPlanner {
         } else {
             None
         };
-        let _decode_charge = decode_first
-            .as_ref()
-            .map(|decode| WorkerLoadGuard::new(decode.worker.clone(), None));
+        // The same charge `reserve_pair` and `PlanLoads::reserve` take from the plan.
+        let decode_tokens = req.tokens.map(<[u32]>::len);
+        let _decode_charge = decode_first.as_ref().map(|decode| {
+            WorkerLoadGuard::new(decode.worker.clone(), None).with_decode_tokens(decode_tokens)
+        });
         let prefill_candidates = match &decode_first {
             Some(decode) => on_decode_rank(prefill_candidates, decode.worker.as_ref()),
             None => prefill_candidates,
@@ -202,7 +204,7 @@ impl DefaultPlanner {
 
         Ok(PlacementPlan::Pair {
             prefill_tokens,
-            decode_tokens: req.tokens.map(<[u32]>::len),
+            decode_tokens,
             prefill: prefill.worker,
             decode: decode.worker,
             prefill_policy: prefill_policy.name(),
