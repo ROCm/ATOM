@@ -381,46 +381,8 @@ class TestEvictionAccounting:
         assert stats["blocks_indexed"] == 1
 
 
-class DictReleaseOrder:
-    """`ReleaseOrder`'s interface over the `OrderedDict` the pool used before
-    it, one dict operation per method — the reference the arrays must match."""
-
-    def __init__(self, capacity: int):
-        self.d: OrderedDict[int, float] = OrderedDict()
-
-    def __len__(self):
-        return len(self.d)
-
-    def __contains__(self, block_id):
-        return block_id in self.d
-
-    def __iter__(self):
-        return iter(self.d)
-
-    def items(self):
-        return self.d.items()
-
-    def first(self):
-        return next(iter(self.d))
-
-    def released(self, block_id):
-        return self.d[block_id]
-
-    def put(self, block_id, released):
-        self.d[block_id] = released
-
-    def discard(self, block_id):
-        self.d.pop(block_id, None)
-
-    def popleft(self):
-        return self.d.popitem(last=False)
-
-    def clear(self):
-        self.d.clear()
-
-
 class TestReleaseOrder:
-    """The arrays replace an `OrderedDict` whose deletes made it rehash every
+    """The links replace an `OrderedDict` whose deletes made it rehash every
     few hundred thousand releases; order, times and membership must not
     change with it."""
 
@@ -490,11 +452,121 @@ class TestReleaseOrder:
             order.popleft()
 
 
+class OrderedDictPool(BlockPool):
+    """The pool as it was before `ReleaseOrder`: both free-list halves an
+    `OrderedDict[int, float]`, with the methods that touch them copied from
+    that version. The reference the inlined links must reproduce exactly."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cached = OrderedDict()
+        self._protected = OrderedDict()
+
+    def next_reusable_release(self):
+        cached = self._cached
+        if cached:
+            block_id = next(iter(cached))
+            if block_id in self._free and self.blocks[block_id].hash != -1:
+                return cached[block_id]
+        for container in (cached, self._protected):
+            for block_id, released in container.items():
+                if block_id in self._free and self.blocks[block_id].hash != -1:
+                    return released
+        return None
+
+    def claim_many(self, block_ids):
+        blocks, used, take = self.blocks, self._used, self._take_named
+        slru = self.cache_policy == "slru"
+        for block_id in block_ids:
+            block = blocks[block_id]
+            if slru and block.hash != -1:
+                self._reused.add(block_id)
+            if block_id in used:
+                block.ref_count += 1
+            else:
+                assert block.ref_count == 0
+                block.ref_count = 1
+                take(block_id)
+                used.add(block_id)
+
+    def _unindex(self, block_id):
+        self._protected.pop(block_id, None)
+        self._reused.discard(block_id)
+        block = self.blocks[block_id]
+        dropped = False
+        if block.hash != -1 and self._hash_to_block_id.get(block.hash) == block_id:
+            del self._hash_to_block_id[block.hash]
+            self.index_version += 1
+            dropped = True
+            if self._on_evict is not None:
+                self._on_evict(block.hash)
+        block.hash = -1
+        block.token_bytes = b""
+        return dropped
+
+    def _take_free(self):
+        while self._vacant:
+            block_id = block_pool.heappop(self._vacant)
+            if block_id in self._free and self.blocks[block_id].hash == -1:
+                self._free.discard(block_id)
+                return block_id
+        while self._cached:
+            block_id, _ = self._cached.popitem(last=False)
+            if block_id in self._free and self.blocks[block_id].hash != -1:
+                self._free.discard(block_id)
+                return block_id
+        while self._protected:
+            block_id, _ = self._protected.popitem(last=False)
+            if block_id in self._free and self.blocks[block_id].hash != -1:
+                self._free.discard(block_id)
+                return block_id
+        return -1
+
+    def _take_named(self, block_id):
+        self._free.discard(block_id)
+        self._cached.pop(block_id, None)
+        self._protected.pop(block_id, None)
+
+    def free(self, block_id):
+        if block_id in self._raw_unit_owner:
+            raise AssertionError(
+                f"block {block_id} is a reserved raw unit; use release_units"
+            )
+        block = self.blocks[block_id]
+        block.ref_count -= 1
+        if block.ref_count:
+            return
+        self._used.remove(block_id)
+        self._free.add(block_id)
+        if block.hash != -1:
+            released = block_pool.monotonic() if self.stamp_release else 0.0
+            if block_id in self._reused:
+                self._protected[block_id] = released
+                self._trim_protected()
+            else:
+                self._cached[block_id] = released
+            return
+        block_pool.heappush(self._vacant, block_id)
+        if len(self._vacant) > 2 * self.num_blocks + 2:
+            self._vacant = [b for b in self._free if self.blocks[b].hash == -1]
+            block_pool.heapify(self._vacant)
+
+    def _trim_protected(self):
+        limit = int(self.num_usable_blocks * self.protected_ratio)
+        while len(self._protected) > limit:
+            block_id, released = self._protected.popitem(last=False)
+            self._reused.discard(block_id)
+            self._cached[block_id] = released
+
+
 def snapshot(pool: BlockPool):
     return (
         list(pool._cached.items()),
         list(pool._protected.items()),
         sorted(pool._reused),
+        sorted(pool._free),
+        sorted(pool._used),
+        [(b.ref_count, b.hash) for b in pool.blocks],
         pool.next_reusable_release(),
         pool.eviction_stats(),
         pool.index_version,
@@ -503,34 +575,36 @@ def snapshot(pool: BlockPool):
 
 
 class TestPoolMatchesTheOrderedDictPool:
-    """The whole pool, driven identically with the arrays and with the
-    `OrderedDict` it had before: every hand-out, eviction and release time
-    has to come out the same."""
+    """The whole pool, driven identically with the inlined links and with the
+    `OrderedDict` pool it had before: every hand-out, eviction and release
+    time has to come out the same."""
 
+    @pytest.mark.parametrize("stamp_from", [0, 1500, None])
     @pytest.mark.parametrize("policy", ["lru", "slru"])
     @pytest.mark.parametrize("seed", range(6))
-    def test_random_interleaved_churn(self, monkeypatch, policy, seed):
+    def test_random_interleaved_churn(self, monkeypatch, policy, seed, stamp_from):
+        # Stamping is switched on part-way through as a checkpoint store
+        # attaching would, from the start, or never.
         clock = [0.0]
         monkeypatch.setattr(block_pool, "monotonic", lambda: clock[0])
         num_blocks = 24
-        pools = []
-        for reference in (False, True):
-            pool = BlockPool(
+        pools = [
+            cls(
                 num_blocks=num_blocks - 4,
                 max_blocks=num_blocks,
                 cache_policy=policy,
                 protected_ratio=0.25,
             )
-            pool.stamp_release = True
-            if reference:
-                pool._cached = DictReleaseOrder(num_blocks)
-                pool._protected = DictReleaseOrder(num_blocks)
-            pools.append(pool)
+            for cls in (BlockPool, OrderedDictPool)
+        ]
         rng = random.Random(seed)
         held: list[int] = []
         next_hash = 1
         for step in range(3000):
-            clock[0] = float(step)
+            clock[0] = float(step + 1)
+            if step == stamp_from:
+                for p in pools:
+                    p.stamp_release = True
             op = rng.random()
             new, ref = pools
             if op < 0.30 and new.num_free:
@@ -576,6 +650,8 @@ class TestPoolMatchesTheOrderedDictPool:
             assert snapshot(new) == snapshot(ref), f"step {step}"
             # `_take_named` and `_unindex` look in `_protected` only for these.
             assert set(new._protected) <= new._reused
+            # `free` links an id without checking: `_cached` is free ids only.
+            assert set(new._cached) <= new._free
         while held:
             block_id = held.pop()
             for p in pools:
@@ -586,16 +662,56 @@ class TestPoolMatchesTheOrderedDictPool:
         ]
 
     def test_churn_never_grows_the_container(self):
-        # The point of the arrays: ids are dense, so a release after any
+        # The point of the links: ids are dense, so a release after any
         # number of claims and frees writes into storage that already exists.
         pool = BlockPool(num_blocks=8)
         for h in range(8):
             published(pool, pool.pop(), h + 1)
-        sizes = (len(pool._cached._prev), len(pool._cached._released))
+        cached = pool._cached
+        storage = (cached.prev, cached.next, cached.times)
+        sizes = [len(s) for s in storage]
         for _ in range(1000):
-            for h in range(1, 9):
-                block_id = pool.lookup(h)
+            hits = [pool.lookup(h) for h in range(1, 9)]
+            pool.claim_many(hits[:4])
+            for block_id in hits[4:]:
                 pool.claim(block_id)
+            for block_id in reversed(hits):
                 pool.free(block_id)
-        assert (len(pool._cached._prev), len(pool._cached._released)) == sizes
-        assert len(pool._cached) == 8
+        assert (cached.prev, cached.next, cached.times) == storage
+        assert [len(s) for s in storage] == sizes
+        assert len(cached) == 8
+
+    def test_links_hold_the_pools_own_ints(self):
+        # A freed id is linked as `Block.block_id`, not the caller's int, so
+        # the lists keep alive nothing the pool does not already hold.
+        pool = BlockPool(num_blocks=400)
+        for block_id in (300, 350, 399):  # past CPython's shared small ints
+            pool.allocate(block_id)
+            pool.publish(block_id, block_id, toks(block_id))
+            caller_int = int(str(block_id))  # equal, but a separate object
+            assert caller_int is not pool.blocks[block_id].block_id
+            pool.free(caller_int)
+        assert list(pool._cached) == [300, 350, 399]
+        own = {id(block.block_id) for block in pool.blocks}
+        cached = pool._cached
+        linked = [cached.next[cached.end]] + [cached.next[b] for b in cached]
+        linked += [cached.prev[b] for b in cached]
+        assert all(id(b) in own for b in linked if b != cached.end)
+
+    def test_release_stamping_only_turns_on(self, monkeypatch):
+        monkeypatch.setattr(block_pool, "monotonic", lambda: 7.0)
+        pool = BlockPool(num_blocks=4)
+        published(pool, pool.pop(), 1)
+        assert pool.next_reusable_release() == 0.0
+        pool.stamp_release = False  # off -> off is fine
+        pool.stamp_release = True
+        pool.stamp_release = True
+        published(pool, pool.pop(), 2)
+        assert list(pool._cached.items())[-1] == (pool.lookup(2), 7.0)
+        with pytest.raises(ValueError):
+            pool.stamp_release = False
+        assert pool.stamp_release is True
+
+    def test_plain_lru_allocates_no_protected_links(self):
+        assert len(BlockPool(num_blocks=64)._protected.prev) == 1
+        assert len(BlockPool(num_blocks=64, cache_policy="slru")._protected.prev) == 65
