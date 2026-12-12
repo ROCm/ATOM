@@ -716,3 +716,163 @@ def apply_attn_res(
         add_hidden2,
         num_blocks,
     )
+
+
+# A Kimi-K3 residual mix after a row tail that may leave the residual on each
+# rank's rows: the op asks the decoder layer named by `layer_name`
+# (`KimiDecoderLayer.resident_attn_res`). Both variants return fresh tensors;
+# the closing one writes the bank.
+
+
+def _layer(layer_name: str):
+    from atom.config import get_current_atom_config
+
+    return get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+
+
+def _resident_attn_res_op(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    score_weight: torch.Tensor,
+    eps: float,
+    add_hidden: torch.Tensor,
+    out_norm_weight: torch.Tensor | None,
+    out_eps: float,
+    add_hidden2: torch.Tensor | None,
+    num_blocks: int | None,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _layer(layer_name).resident_attn_res(
+        prefix_sum,
+        block_residual,
+        score_weight,
+        eps,
+        add_hidden,
+        out_norm_weight,
+        out_eps,
+        add_hidden2,
+        num_blocks,
+        close_block=False,
+    )
+
+
+def _resident_attn_res_op_fake(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    score_weight: torch.Tensor,
+    eps: float,
+    add_hidden: torch.Tensor,
+    out_norm_weight: torch.Tensor | None,
+    out_eps: float,
+    add_hidden2: torch.Tensor | None,
+    num_blocks: int | None,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(prefix_sum), torch.empty_like(prefix_sum)
+
+
+_resident_attn_res = direct_register_custom_op(
+    op_name="kimi_k3_resident_attn_res",
+    op_func=_resident_attn_res_op,
+    mutates_args=[],
+    fake_impl=_resident_attn_res_op_fake,
+)
+
+
+def _resident_attn_res_close_op(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    score_weight: torch.Tensor,
+    eps: float,
+    num_blocks: int,
+    add_hidden: torch.Tensor,
+    out_norm_weight: torch.Tensor | None,
+    out_eps: float,
+    add_hidden2: torch.Tensor | None,
+    layer_name: str,
+) -> torch.Tensor:
+    mixed, _ = _layer(layer_name).resident_attn_res(
+        prefix_sum,
+        block_residual,
+        score_weight,
+        eps,
+        add_hidden,
+        out_norm_weight,
+        out_eps,
+        add_hidden2,
+        num_blocks,
+        close_block=True,
+    )
+    return mixed
+
+
+def _resident_attn_res_close_op_fake(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    score_weight: torch.Tensor,
+    eps: float,
+    num_blocks: int,
+    add_hidden: torch.Tensor,
+    out_norm_weight: torch.Tensor | None,
+    out_eps: float,
+    add_hidden2: torch.Tensor | None,
+    layer_name: str,
+) -> torch.Tensor:
+    return torch.empty_like(prefix_sum)
+
+
+_resident_attn_res_close = direct_register_custom_op(
+    op_name="kimi_k3_resident_attn_res_close",
+    op_func=_resident_attn_res_close_op,
+    mutates_args=["block_residual"],
+    fake_impl=_resident_attn_res_close_op_fake,
+)
+
+
+def resident_attn_res(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    score_weight: torch.Tensor,
+    eps: float,
+    add_hidden: torch.Tensor,
+    out_norm_weight: torch.Tensor | None,
+    out_eps: float,
+    add_hidden2: torch.Tensor | None,
+    num_blocks: int | None,
+    layer_name: str,
+    close_block: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """`apply_attn_res` (BF16, with addends) after the row tail of the decoder
+    layer `layer_name`, which decides per step whether the prefix holds only
+    each rank's rows. Returns ``(mixed_output, prefix_out)``; ``prefix_out``
+    is None when ``close_block`` banks the prefix."""
+    if close_block:
+        if num_blocks is None:
+            raise ValueError("closing a block requires num_blocks")
+        mixed = _resident_attn_res_close(
+            prefix_sum,
+            block_residual,
+            score_weight,
+            eps,
+            num_blocks,
+            add_hidden,
+            out_norm_weight,
+            out_eps,
+            add_hidden2,
+            layer_name,
+        )
+        return mixed, None
+    return _resident_attn_res(
+        prefix_sum,
+        block_residual,
+        score_weight,
+        eps,
+        add_hidden,
+        out_norm_weight,
+        out_eps,
+        add_hidden2,
+        num_blocks,
+        layer_name,
+    )

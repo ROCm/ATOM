@@ -52,7 +52,9 @@ class _Collectives:
         return torch.stack(self._exchange(rank, x)).double().sum(0).to(x.dtype)
 
     def gather(self, rank, x):
-        return torch.cat(self._exchange(rank, x))
+        parts = self._exchange(rank, x)
+        assert len({part.shape for part in parts}) == 1, "ragged all_gather"
+        return torch.cat(parts)
 
 
 @pytest.fixture
@@ -729,3 +731,166 @@ def test_mono_fallback_uses_post_attention_reduction():
     )
     assert torch.equal(partial, normed + 1) and residual is prefix
     assert torch.equal(blocks, bank)
+
+
+def _stack(monkeypatch, linked, hook=None):
+    """Per rank: layers 3, 4 (whose input mix closes a block) and 5, and an
+    output mix, linked as `KimiLinearModel._link_resident_rows` links them.
+    `hook`: "output" hooks layer 3's output, "input" layer 4's input, as a
+    draft tap does."""
+    import sys
+
+    layers = [_layers(BLOCK + i) for i in (-1, 0, 1)]
+    gen = torch.Generator().manual_seed(7)
+    score = torch.randn(HIDDEN, generator=gen)
+    norm = (1 + 0.1 * torch.randn(HIDDEN, generator=gen)).bfloat16()
+    config = kimi.get_current_atom_config()
+    monkeypatch.setattr(
+        sys.modules["atom.config"], "get_current_atom_config", lambda: config
+    )
+    monkeypatch.setattr(
+        kimi,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(kimi, "is_plugin_mode", lambda: False)
+    resident = kimi_k3_ops.resident_attn_res
+
+    def fresh_outputs(*args, **kwargs):  # custom-op contract: no aliasing
+        out = resident(*args, **kwargs)
+        ins = {t.untyped_storage().data_ptr() for t in args[:2] + args[4:8:3]}
+        assert all(t is None or t.untyped_storage().data_ptr() not in ins for t in out)
+        return out
+
+    monkeypatch.setattr(kimi_k3_ops, "resident_attn_res", fresh_outputs)
+    stacks, seen = [], {}
+    for rank in range(WORLD):
+        out_norm = _Stub()
+        out_norm.weight = norm
+        out = kimi.AttnRes(_Stub(), _Stub(), out_norm=out_norm)
+        out.score_weight = score
+        stack = SimpleNamespace(
+            layers=[layer[rank] for layer in layers],
+            start_layer=0,
+            end_layer=3,
+            output_attn_res=out,
+        )
+        if linked:
+            kimi.KimiLinearModel._link_resident_rows(stack)
+        if hook == "output":
+
+            def tap(module, args, output, rank=rank):
+                seen[rank] = kimi.KimiDecoderLayer.aux_hidden_state(output)
+
+            stack.layers[0].register_forward_hook(tap)
+        elif hook == "input":
+
+            def tap_input(module, args, rank=rank):
+                seen[rank] = args[1].clone()
+
+            stack.layers[1].register_forward_pre_hook(tap_input)
+        stacks.append(stack)
+
+    def run(rank, inputs):
+        stack = stacks[rank]
+        x, bank, add, add2 = (t.clone() for t in inputs)
+        for layer in stack.layers:
+            x, add, add2, bank = layer(None, x, bank, add, add2)
+        mixed, _ = stack.output_attn_res(x, bank, add, add2)
+        return mixed, bank
+
+    return run, seen
+
+
+@pytest.mark.parametrize("tokens", [4096, 4101])
+def test_resident_rows_stack_matches_the_gathered_stack(logged, monkeypatch, tokens):
+    inputs = _inputs(tokens)
+    base_run, _ = _stack(monkeypatch, linked=False)
+    base = logged(lambda rank: base_run(rank, inputs))
+    run, _ = _stack(monkeypatch, linked=True)
+    got = logged(lambda rank: run(rank, inputs))
+
+    def rows_mixes(log):  # the last rank of a padded step mixes fewer rows
+        return sum(name == "attn_res" and rows < tokens for name, rows in log)
+
+    for (want, want_log), (out, log) in zip(base, got):
+        # The linked mixes (layer 4's input, closing its block, layer 5's
+        # mid-block input and the output) run on this rank's rows; the closed
+        # bank slot is gathered.
+        assert want_log.count(("attn_res", tokens)) == 4
+        assert log.count(("attn_res", tokens)) == 1
+        assert rows_mixes(log) == rows_mixes(want_log) + 3
+        assert len(log) == len(want_log) + 1
+        assert torch.equal(out[0], want[0]) and not out[0].isnan().any()
+        assert torch.equal(out[1], want[1])
+
+
+@pytest.mark.parametrize("hook", ["output", "input"])
+def test_tapped_layer_keeps_its_residual_whole(logged, monkeypatch, hook):
+    tokens = 4101
+    inputs = _inputs(tokens)
+    base_run, base_seen = _stack(monkeypatch, linked=False, hook=hook)
+    base = logged(lambda rank: base_run(rank, inputs))
+    run, seen = _stack(monkeypatch, linked=True, hook=hook)
+    got = logged(lambda rank: run(rank, inputs))
+    for rank, ((want, _), (out, log)) in enumerate(zip(base, got)):
+        # Layer 3's output reaches the hook whole: it gathers; layers 4 and 5
+        # still keep their rows.
+        assert log.count(("attn_res", tokens)) == 2
+        assert torch.equal(seen[rank], base_seen[rank])
+        assert torch.equal(out[0], want[0]) and torch.equal(out[1], want[1])
+
+
+@pytest.mark.parametrize(
+    "tokens,capturing", [(4095, False), (4096, True)], ids=["below-floor", "capture"]
+)
+def test_linked_mixes_without_a_row_tail_run_as_before(
+    logged, monkeypatch, tokens, capturing
+):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    inputs = _inputs(tokens)
+    base_run, _ = _stack(monkeypatch, linked=False)
+    base = logged(lambda rank: base_run(rank, inputs))
+    run, _ = _stack(monkeypatch, linked=True)
+    got = logged(lambda rank: run(rank, inputs))
+    for (want, want_log), (out, log) in zip(base, got):
+        assert log == want_log
+        assert torch.equal(out[0], want[0]) and torch.equal(out[1], want[1])
+
+
+def test_links_skip_quantized_mixes_and_plugin_hosts(monkeypatch):
+    _stack(monkeypatch, linked=True)  # patches the PP group and the config
+    layers = [_layers(BLOCK - 1)[0], _layers(BLOCK)[0]]
+    out = kimi.AttnRes(_Stub(), _Stub(), out_norm=_Stub())
+    stack = SimpleNamespace(
+        layers=layers, start_layer=0, end_layer=2, output_attn_res=out
+    )
+    monkeypatch.setattr(kimi, "is_plugin_mode", lambda: True)
+    kimi.KimiLinearModel._link_resident_rows(stack)
+    assert all(layer.resident_ok is None for layer in layers)
+    monkeypatch.setattr(kimi, "is_plugin_mode", lambda: False)
+    stage = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(kimi, "get_pp_group", lambda: stage)
+        kimi.KimiLinearModel._link_resident_rows(stack)
+    assert all(layer.resident_ok is None for layer in layers)
+    kimi.KimiLinearModel._link_resident_rows(stack)
+    assert layers[1].self_attention_attn_res.resident_from == layers[0].layer_name
+    assert out.resident_from == layers[1].layer_name
+    assert layers[0].resident_ok()
+    monkeypatch.setattr(kimi.AttnRes, "out_quant_dtype", torch.float8_e4m3fn)
+    assert not layers[0].resident_ok()
+
+
+def test_gather_and_place_refuse_more_rows_than_their_chunk(monkeypatch):
+    gathered = []
+    group = SimpleNamespace(all_gather=lambda x, **kw: gathered.append(x) or x)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: group)
+    rows = tp_rows.TpRowShard(4101, WORLD, WORLD - 1)
+    assert rows.gather(torch.zeros(rows.chunk - 3, HIDDEN)).shape[0] == rows.chunk
+    with pytest.raises(AssertionError):
+        rows.gather(torch.zeros(rows.chunk + 1, HIDDEN))
+    assert len(gathered) == 1
+    assert rows.place(torch.ones(rows.chunk, HIDDEN))[rows.start :].all()
+    with pytest.raises(AssertionError):
+        rows.place(torch.zeros(rows.chunk + 1, HIDDEN))

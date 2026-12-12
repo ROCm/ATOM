@@ -117,6 +117,10 @@ class AttnRes(nn.Module):
         self.block_size = block_size
         self.layer_idx = layer_idx
         self.num_blocks = None if block_size is None else -(-layer_idx // block_size)
+        # The static-context name of the Kimi-K3 decoder layer whose row tail
+        # may leave this site only its own rows of the residual (set by
+        # `KimiLinearModel._link_resident_rows`); its op then mixes those rows.
+        self.resident_from = ""
 
     @property
     def out_quant_dtype(self) -> torch.dtype | None:
@@ -196,6 +200,26 @@ class AttnRes(nn.Module):
             if score_weight is None:  # loader hook did not run (plugin hosts)
                 self.process_weights_after_loading()
                 score_weight = self.score_weight
+            if (
+                self.resident_from
+                and add_hidden is not None
+                and self.out_quant_dtype is None
+            ):
+                from atom.model_ops.kimi_k3 import resident_attn_res
+
+                return resident_attn_res(
+                    prefix_sum,
+                    block_residual,
+                    score_weight,
+                    self.eps,
+                    add_hidden,
+                    None if self.out_norm is None else self.out_norm.weight,
+                    self.out_eps,
+                    add_hidden2,
+                    self.num_blocks,
+                    self.resident_from,
+                    close_block=close_block,
+                )
             from atom.model_ops.kimi_k3 import apply_attn_res
 
             return apply_attn_res(
