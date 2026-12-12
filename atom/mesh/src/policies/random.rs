@@ -45,6 +45,15 @@ impl LoadBalancingPolicy for RandomPolicy {
         )
     }
 
+    /// The selection changes nothing.
+    async fn evaluate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select_with_decision(workers, info).await
+    }
+
     fn name(&self) -> &'static str {
         "random"
     }

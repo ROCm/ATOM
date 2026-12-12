@@ -7,7 +7,10 @@ use std::{fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
 
-use crate::core::{HashRing, Worker};
+use crate::{
+    core::{HashRing, Worker},
+    observability::metrics::metrics_labels,
+};
 
 mod agentic;
 mod cache_aware;
@@ -19,6 +22,7 @@ mod random;
 mod registry;
 mod round_robin;
 mod session_affinity;
+mod shadow;
 pub mod tree;
 pub(crate) mod utils;
 pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
@@ -32,6 +36,7 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
+pub use shadow::ShadowedPolicy;
 pub use tree::PrefixMatchResult;
 
 /// Tokens one in-flight request counts as in a worker's load, for the policies
@@ -43,6 +48,10 @@ pub(crate) const TEXT_BYTES_PER_TOKEN: usize = 4;
 
 /// Branch for selections that found no healthy candidate.
 pub const NO_HEALTHY_WORKERS: &str = "no_healthy_workers";
+
+/// Branch of [`LoadBalancingPolicy::evaluate`] for a policy that has no read-only
+/// evaluation.
+pub const NOT_EVALUATED: &str = "not_evaluated";
 
 /// What a policy decided for one selection.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +71,8 @@ pub struct RouteDecision {
     /// The prompt tokens the selected worker's device cache lacks, by why, from the
     /// policies that read the KV event index; other policies leave it None.
     pub miss: Option<MissTokens>,
+    /// What the pool's shadow policy would have selected, when it has one.
+    pub shadow: Option<ShadowPick>,
 }
 
 impl RouteDecision {
@@ -72,6 +83,7 @@ impl RouteDecision {
             estimated_hit_ratio: None,
             prefill_tokens: None,
             miss: None,
+            shadow: None,
         }
     }
 }
@@ -142,6 +154,45 @@ impl MissTokens {
             store: with_store - on_devices,
             uncached: if told { rest } else { 0 },
             unknown: if told { 0 } else { rest },
+        }
+    }
+}
+
+/// What a shadow policy would have selected among the candidates of a selection the
+/// live policy made ([`ShadowedPolicy`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowPick {
+    /// The shadow policy's name.
+    pub policy: &'static str,
+    /// The candidate it would have selected, by its index among the live policy's
+    /// candidates; `None` when it selected none.
+    pub chosen: Option<usize>,
+    /// The shadow policy's own branch for the request, as it would count it in
+    /// `mesh_route_branch_total`: what it picked by. It tells a pick by the KV event
+    /// index from one by the text tree, and a policy that was asked without the
+    /// tokens or the text it routes by.
+    pub branch: &'static str,
+    /// The live policy's own cost of the worker it selected, and the shadow policy's
+    /// of the one it would have selected: each as the policy left it with the
+    /// candidates it weighed ([`CandidateDetail::cost`]), so only while the request's
+    /// decisions are recorded, and `None` for a selection the policy did not weigh
+    /// candidates for (a session that stays on its worker, `round_robin`).
+    pub cost_live: Option<f64>,
+    pub cost_shadow: Option<f64>,
+    /// The input the shadow routes by and was asked without, as the live policies
+    /// had none for it: `tokens` (none, or encoded another way) or `text`.
+    pub without: Option<&'static str>,
+}
+
+impl ShadowPick {
+    /// How the pick compares with the worker the live policy selected: `agreed` on the
+    /// same worker, `other_target` on another one, `no_pick` when the shadow selected
+    /// none.
+    pub fn outcome(&self, live: Option<usize>) -> &'static str {
+        match self.chosen {
+            None => metrics_labels::SHADOW_NO_PICK,
+            chosen if chosen == live => metrics_labels::SHADOW_AGREED,
+            Some(_) => metrics_labels::SHADOW_OTHER_TARGET,
         }
     }
 }
@@ -246,6 +297,15 @@ impl CandidateSink {
         candidates
     }
 
+    /// The cost the policy left for `worker`, if it weighed it. By the worker and not
+    /// by the candidate's index, which is one among the workers the policy weighed
+    /// (see [`Self::take_among`]).
+    pub(crate) fn cost_of(&self, worker: &dyn Worker) -> Option<f64> {
+        let address = CandidateDetail::address(worker);
+        let candidates = self.0.lock();
+        candidates.iter().find(|c| c.worker == address)?.cost
+    }
+
     /// Leaves the `healthy` of `workers` with their load, each as `weighed` completes it.
     pub(crate) fn weigh(
         &self,
@@ -272,7 +332,9 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// This is used for regular routing mode where requests go to a single worker.
     /// Now uses Arc<dyn Worker> for better performance and to avoid unnecessary cloning.
     /// Returns the branch that chose the worker along with its index; the
-    /// placement layer records one decision per call.
+    /// placement layer records one decision per call. The selection is committed:
+    /// whatever the policy keeps of its selections changes ([`Self::evaluate`] does
+    /// the same evaluation without it).
     ///
     /// # Arguments
     /// * `workers` - Available workers to select from
@@ -290,6 +352,24 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         info: &SelectWorkerInfo<'_>,
     ) -> Option<usize> {
         self.select_with_decision(workers, info).await.0
+    }
+
+    /// What [`Self::select_with_decision`] would select now, without committing it.
+    /// A selection evaluates the candidates and then commits its choice: a session
+    /// binding, a round-robin step, a tree insertion, a prediction in the KV event
+    /// index, the worker's processed count. This entry only evaluates: it writes no
+    /// state of the policy, of the workers or of anything policies share, counts no
+    /// metric, and asks no store. A policy that breaks ties at random draws here too.
+    ///
+    /// A policy whose selection changes nothing answers with it. The default selects
+    /// no worker, so a policy that does not say how it evaluates never changes state
+    /// through this entry.
+    async fn evaluate(
+        &self,
+        _workers: &[Arc<dyn Worker>],
+        _info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        (None, RouteDecision::branch(NOT_EVALUATED))
     }
 
     /// Update policy state after request completion
@@ -326,6 +406,37 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// request, which is reported. The ext_proc ingress also reports an
     /// upstream reset or timeout after the response started.
     fn on_dispatch_failed(&self, _headers: Option<&http::HeaderMap>, _worker: &Arc<dyn Worker>) {
+        // Default: no-op for policies that do not track sessions
+    }
+
+    /// For a shadow policy ([`ShadowedPolicy`]): the live policy selected
+    /// `workers[selected]` for the request of `info`, right after this policy was
+    /// asked about it through [`Self::evaluate`]. The policy takes the selection for
+    /// its own, into the state a selection of its own would have left in the policy
+    /// itself (a round-robin position, a text tree, a session binding), so that its
+    /// state follows the real placement. It changes nothing else: no worker is
+    /// counted or charged, nothing is predicted in the KV event index, no metric
+    /// moves.
+    fn follow_selection(
+        &self,
+        _workers: &[Arc<dyn Worker>],
+        _info: &SelectWorkerInfo<'_>,
+        _selected: usize,
+    ) {
+        // Default: no-op for policies that keep nothing of their selections
+    }
+
+    /// For a shadow policy: [`Self::on_dispatch`] of the live policy's request. DP
+    /// rank mapping may have sent it to another worker than the selected one; a
+    /// policy that pins sessions follows it there. Counts nothing. A shadow policy
+    /// also hears [`Self::on_dispatch_failed`] and [`Self::on_request_complete`] of
+    /// the live policy's requests, as they are.
+    fn follow_dispatch(
+        &self,
+        _pool: &'static str,
+        _headers: Option<&http::HeaderMap>,
+        _worker: &Arc<dyn Worker>,
+    ) {
         // Default: no-op for policies that do not track sessions
     }
 
@@ -431,6 +542,19 @@ pub struct SelectWorkerInfo<'a> {
     /// Where the policy leaves the candidates it weighed, set while the decisions of
     /// the request are recorded. Whether it is set never changes a selection.
     pub candidates: Option<&'a CandidateSink>,
+    /// What the router tells the pool's shadow policy of the request. No policy reads
+    /// it but [`ShadowedPolicy`].
+    pub shadow: ShadowInputs,
+}
+
+/// What the router tells a pool's shadow policy of a request beyond what the live
+/// policies are given. Nothing is prepared for a shadow alone: it is asked with the
+/// live policies' routing text and tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ShadowInputs {
+    /// [`SelectWorkerInfo::tokens`] are encoded another way than the shadow routes by
+    /// them (with the tokenizer's special tokens or without): it is asked without.
+    pub other_encoding: bool,
 }
 
 #[cfg(test)]

@@ -33,13 +33,10 @@ impl PowerOfTwoPolicy {
     }
 }
 
-#[async_trait]
-impl LoadBalancingPolicy for PowerOfTwoPolicy {
-    async fn select_with_decision(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        _info: &SelectWorkerInfo<'_>,
-    ) -> (Option<usize>, RouteDecision) {
+impl PowerOfTwoPolicy {
+    /// The lower loaded of two random workers. Only with `commit` does the selected
+    /// worker count the request as processed.
+    fn select(&self, workers: &[Arc<dyn Worker>], commit: bool) -> (Option<usize>, RouteDecision) {
         let healthy_indices = get_healthy_worker_indices(workers);
 
         if healthy_indices.is_empty() {
@@ -111,9 +108,30 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         );
 
         // Increment processed counter
-        workers[selected_idx].increment_processed();
+        if commit {
+            workers[selected_idx].increment_processed();
+        }
 
         (Some(selected_idx), RouteDecision::branch(branch))
+    }
+}
+
+#[async_trait]
+impl LoadBalancingPolicy for PowerOfTwoPolicy {
+    async fn select_with_decision(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        _info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select(workers, true)
+    }
+
+    async fn evaluate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        _info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select(workers, false)
     }
 
     fn name(&self) -> &'static str {
@@ -179,6 +197,26 @@ mod tests {
         // Worker with lowest load (worker3) should be selected most often
         assert!(selected_counts[2] > selected_counts[1]);
         assert!(selected_counts[1] > selected_counts[0]);
+    }
+
+    #[tokio::test]
+    async fn test_power_of_two_evaluation_counts_no_request() {
+        let policy = PowerOfTwoPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = ["http://w1:8000", "http://w2:8000"]
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        workers[0].increment_load();
+        let info = SelectWorkerInfo::default();
+        let processed = || -> Vec<_> { workers.iter().map(|w| w.processed_requests()).collect() };
+
+        for _ in 0..10 {
+            let (evaluated, decision) = policy.evaluate(&workers, &info).await;
+            assert_eq!((evaluated, decision.branch), (Some(1), "request_load"));
+        }
+        assert_eq!(processed(), [0, 0]);
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        assert_eq!(processed(), [0, 1]);
     }
 
     #[tokio::test]

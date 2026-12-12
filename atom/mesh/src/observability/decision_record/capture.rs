@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 
 use super::{
     candidates::{list, Candidate},
-    now_ms, Decision, DecisionRecorder, End, PromptBlocks, Row, SessionHash,
+    now_ms, Decision, DecisionRecorder, End, PromptBlocks, Row, SessionHash, Shadow,
 };
 use crate::{
     core::{Worker, UNKNOWN_MODEL_ID},
@@ -317,6 +317,17 @@ impl Capture {
         let weighed = info.candidates.map(|sink| sink.take_among(candidates));
         let weighed = weighed.unwrap_or_default();
         let listed = list(candidates, &weighed, keep, self.recorder.max_candidates);
+        // The pick of the pool's shadow policy, by the unit of the candidate it names.
+        let shadow = decision.shadow.map(|pick| {
+            let unit = |index: usize| Some(candidates.get(index)?.url().to_string());
+            Shadow {
+                policy: pick.policy,
+                chosen: pick.chosen.and_then(unit),
+                branch: pick.branch,
+                cost_live: pick.cost_live,
+                cost_shadow: pick.cost_shadow,
+            }
+        });
         let row = Decision {
             ts_ms: now_ms(),
             request_id: self.request_id.clone(),
@@ -338,6 +349,7 @@ impl Capture {
             dispatched: String::new(),
             hit_ratio: decision.estimated_hit_ratio,
             est_cached_tokens: None,
+            shadow,
         };
         let mut state = self.progress.lock();
         // A selection the router made again replaces the one it did not dispatch.

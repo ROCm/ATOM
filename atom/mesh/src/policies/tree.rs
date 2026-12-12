@@ -230,26 +230,6 @@ impl Clone for NodeText {
     }
 }
 
-/// Global epoch counter for LRU ordering.
-/// Uses a simple incrementing counter instead of wall clock time.
-///
-/// Benefits:
-/// - No syscall overhead (vs SystemTime::now())
-/// - Smaller memory footprint (u64 vs u128)
-/// - Perfectly monotonic (no clock skew issues)
-///
-/// For LRU eviction, relative ordering is all that matters.
-static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Get the next epoch value for LRU timestamp ordering.
-/// Uses fetch_add for lock-free, monotonically increasing values.
-/// Relaxed ordering is sufficient since we only need eventual consistency
-/// for approximate LRU behavior.
-#[inline]
-fn get_epoch() -> u64 {
-    EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed)
-}
-
 #[derive(Debug)]
 struct Node {
     /// Children nodes indexed by first character.
@@ -312,6 +292,12 @@ pub struct Tree {
     root: NodeRef,
     /// Per-tenant character count for size tracking. Using TenantId for consistency.
     pub tenant_char_count: DashMap<TenantId, usize>,
+    /// The next epoch of this tree's LRU timestamps: a counter instead of the clock
+    /// (no syscall, monotonic), as eviction and crediting only compare timestamps
+    /// within one tree. Each tree counts its own, from 1 (0 marks a holder without a
+    /// timestamp), so the traffic of one tree does not decide which matches of
+    /// another refresh a timestamp.
+    epoch: AtomicU64,
 }
 
 // For the heap
@@ -421,7 +407,21 @@ impl Tree {
                 newest: parking_lot::RwLock::new(None),
             }),
             tenant_char_count: DashMap::with_shard_amount(ROOT_SHARD_COUNT),
+            epoch: AtomicU64::new(1),
         }
+    }
+
+    /// Takes the next epoch. Relaxed ordering is enough: LRU eviction only needs
+    /// approximate timestamps.
+    #[inline]
+    fn next_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The epochs handed out so far. A match that refreshes nothing takes none.
+    #[cfg(test)]
+    pub(crate) fn epochs(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
     }
 
     pub fn insert(&self, text: &str, tenant: &str) {
@@ -464,7 +464,7 @@ impl Tree {
                     // No match - create new node with remaining text (this is the leaf)
                     // Compute remaining char count lazily - only here when creating leaf
                     let remaining_char_count = remaining.chars().count();
-                    let epoch = get_epoch();
+                    let epoch = self.next_epoch();
 
                     let new_node = Arc::new(Node {
                         children: new_children_map(),
@@ -584,7 +584,7 @@ impl Tree {
 
         // Loop exited normally (remaining empty) - prev is the leaf node
         // Update its timestamp for LRU ordering
-        prev.stamp(&tenant_id, get_epoch());
+        prev.stamp(&tenant_id, self.next_epoch());
     }
 
     /// The deepest node on `text`'s path through nodes `holds` accepts, and the characters
@@ -616,8 +616,14 @@ impl Tree {
     }
 
     /// The candidate holding `node` with the newest recorded timestamp, the first one on a
-    /// tie, and its position among `tenants`.
-    fn credit<C: Candidates + ?Sized>(node: &Node, tenants: &C) -> Option<(usize, TenantId)> {
+    /// tie, and its position among `tenants`. Only with `refresh` may the match refresh
+    /// that timestamp.
+    fn credit<C: Candidates + ?Sized>(
+        &self,
+        node: &Node,
+        tenants: &C,
+        refresh: bool,
+    ) -> Option<(usize, TenantId)> {
         let holders = &node.tenant_last_access_time;
         let newest = node.newest.read().clone();
         let credited = match newest {
@@ -634,10 +640,12 @@ impl Tree {
             }),
         }?;
         // Refresh 1 in 8 matches to reduce DashMap contention; LRU eviction only needs
-        // approximate timestamps.
-        let epoch = get_epoch();
-        if epoch & 0x7 == 0 {
-            node.stamp(&credited.1, epoch);
+        // approximate timestamps. A match that only reads takes no epoch either.
+        if refresh {
+            let epoch = self.next_epoch();
+            if epoch & 0x7 == 0 {
+                node.stamp(&credited.1, epoch);
+            }
         }
         Some(credited)
     }
@@ -675,8 +683,17 @@ impl Tree {
     /// newest recorded timestamp at the deepest matched node, the first in `tenants` on a
     /// tie ("empty" if none holds the root). `insert` records a timestamp only where a text
     /// ends or a node is created, so on a shared node this is usually its creator.
-    pub fn prefix_match_among(&self, text: &str, tenants: &[&str]) -> PrefixMatchResult {
-        self.prefix_match_in(text, tenants)
+    ///
+    /// Without `refresh` the match only reads the tree: it takes no epoch and refreshes
+    /// no timestamp, so it changes neither whom a later match credits nor what eviction
+    /// drops first.
+    pub fn prefix_match_among(
+        &self,
+        text: &str,
+        tenants: &[&str],
+        refresh: bool,
+    ) -> PrefixMatchResult {
+        self.prefix_match_in(text, tenants, refresh)
     }
 
     /// [`Self::prefix_match_among`] for any [`Candidates`].
@@ -684,11 +701,12 @@ impl Tree {
         &self,
         text: &str,
         tenants: &C,
+        refresh: bool,
     ) -> PrefixMatchResult {
         // Walk freely first: a tenant of the deepest node holds the whole path, and one of
         // them is usually a candidate. Walk only through candidates' nodes when none is.
         let (mut node, mut matched_chars) = self.deepest_match(text, |_| true);
-        let mut credited = Self::credit(&node, tenants);
+        let mut credited = self.credit(&node, tenants, refresh);
         if credited.is_none() {
             (node, matched_chars) = self.deepest_match(text, |node| {
                 (0..tenants.count()).any(|index| {
@@ -696,7 +714,7 @@ impl Tree {
                         .contains_key(tenants.name(index))
                 })
             });
-            credited = Self::credit(&node, tenants);
+            credited = self.credit(&node, tenants, refresh);
         }
         let (candidate, tenant) = credited.unzip();
         PrefixMatchResult {
@@ -1013,7 +1031,7 @@ impl Tree {
             .map(|entry| Arc::clone(entry.key()))
             .collect();
         let names: Vec<&str> = tenants.iter().map(AsRef::as_ref).collect();
-        let (candidate, tenant) = Self::credit(&node, names.as_slice()).unzip();
+        let (candidate, tenant) = self.credit(&node, names.as_slice(), true).unzip();
         PrefixMatchResult {
             tenant: tenant.unwrap_or_else(|| Arc::from("empty")),
             candidate,
@@ -1033,7 +1051,7 @@ impl Tree {
         let holds = |node: &Node| node.tenant_last_access_time.contains_key(tenant);
         let (node, matched_chars) = self.deepest_match(text, holds);
         if holds(&node) {
-            node.stamp(&intern_tenant(tenant), get_epoch());
+            node.stamp(&intern_tenant(tenant), self.next_epoch());
         }
         take_chars(text, matched_chars)
     }
@@ -1152,8 +1170,8 @@ mod tests {
     fn test_match_on_a_tenantless_node_records_no_tenant() {
         let tree = Tree::new();
 
-        // A match refreshes a timestamp once in eight epochs, and the epoch is
-        // process-wide: enough matches to cross several refreshes.
+        // A match refreshes a timestamp once in eight epochs: enough matches to cross
+        // several refreshes.
         for _ in 0..256 {
             let (_, tenant) = tree.prefix_match("key1");
             assert_eq!(tenant, "empty");
@@ -1167,6 +1185,64 @@ mod tests {
     }
 
     #[test]
+    fn test_a_tree_refreshes_by_its_own_epochs() {
+        // A tree's first epoch is 1, and the match that refreshes a timestamp is the one
+        // that takes a multiple of 8 among the tree's own epochs, whatever other trees
+        // insert and match in between.
+        let (tree, other) = (Tree::new(), Tree::new());
+        assert_eq!(tree.epoch.load(Ordering::Relaxed), 1);
+        // "b" created the shared node and is its newest holder; a refreshing match
+        // among "a" alone makes "a" the newest.
+        tree.insert("hello there", "b");
+        tree.insert("hello world", "a");
+        let newest = || {
+            let credited = tree.prefix_match_among("hello you", &["a", "b"], false);
+            credited.tenant.to_string()
+        };
+        let mut refreshed = false;
+        for round in 0..16 {
+            for _ in 0..round {
+                other.insert("hello world", "b");
+                other.prefix_match_among("hello", &["b"], true);
+            }
+            let takes = tree.epoch.load(Ordering::Relaxed);
+            tree.prefix_match_among("hello you", &["a"], true);
+            assert_eq!(tree.epoch.load(Ordering::Relaxed), takes + 1);
+            refreshed |= takes % 8 == 0;
+            assert_eq!(newest(), if refreshed { "a" } else { "b" }, "epoch {takes}");
+        }
+        assert!(refreshed);
+    }
+
+    #[test]
+    fn test_a_match_without_refresh_changes_nothing() {
+        // "b" created the shared node and is its newest holder, but is no candidate here:
+        // "a" is credited. A refreshing match would in time make "a" the newest holder.
+        let tree = Tree::new();
+        tree.insert("hello there", "b");
+        tree.insert("hello world", "a");
+        let epoch = tree.epoch.load(Ordering::Relaxed);
+        for _ in 0..64 {
+            let matched = tree.prefix_match_among("hello you", &["a"], false);
+            assert_eq!(
+                (matched.matched_char_count, matched.candidate),
+                (6, Some(0))
+            );
+        }
+        assert_eq!(tree.epoch.load(Ordering::Relaxed), epoch);
+        let credited =
+            |tenants: &[&str]| tree.prefix_match_among("hello you", tenants, false).tenant;
+        assert_eq!(credited(&["a", "b"]).as_ref(), "b");
+
+        // The same matches with a refresh take an epoch each and move the credit.
+        for _ in 0..64 {
+            tree.prefix_match_among("hello you", &["a"], true);
+        }
+        assert_eq!(tree.epoch.load(Ordering::Relaxed), epoch + 64);
+        assert_eq!(credited(&["a", "b"]).as_ref(), "a");
+    }
+
+    #[test]
     fn test_prefix_match_among_ignores_other_tenants() {
         // Twice, so "a"'s timestamp is above 0 should it have taken the first epoch.
         let tree = Tree::new();
@@ -1174,7 +1250,7 @@ mod tests {
         tree.insert("hello world", "a");
         tree.insert("hello there", "b");
         let matched = |text: &str, tenants: &[&str]| {
-            let result = tree.prefix_match_among(text, tenants);
+            let result = tree.prefix_match_among(text, tenants, true);
             (result.matched_char_count, result.tenant.to_string())
         };
 
@@ -1199,7 +1275,7 @@ mod tests {
         for _ in 0..3 {
             tree.insert("hello there", "b");
         }
-        let credited = tree.prefix_match_among("hello you", &["b", "a"]);
+        let credited = tree.prefix_match_among("hello you", &["b", "a"], true);
         assert_eq!(credited.tenant.as_ref(), "a");
 
         // Both are at 0 on the root: the first candidate.
@@ -1207,7 +1283,9 @@ mod tests {
         tree.insert("abc", "a");
         tree.insert("xyz", "b");
         assert_eq!(
-            tree.prefix_match_among("q", &["b", "a"]).tenant.as_ref(),
+            tree.prefix_match_among("q", &["b", "a"], true)
+                .tenant
+                .as_ref(),
             "b"
         );
     }
@@ -1221,7 +1299,7 @@ mod tests {
         }
         tree.insert("shared", "t7");
         let all: Vec<&str> = tenants.iter().map(String::as_str).collect();
-        let credited = tree.prefix_match_among("shared", &all);
+        let credited = tree.prefix_match_among("shared", &all, true);
         assert_eq!(
             (credited.tenant.as_ref(), credited.candidate),
             ("t7", Some(7))
@@ -1230,14 +1308,18 @@ mod tests {
         // Without the newest holder, each candidate is looked up past FEW_HOLDERS.
         let others: Vec<&str> = all.iter().copied().filter(|&t| t != "t7").collect();
         assert_eq!(
-            tree.prefix_match_among("shared", &others).tenant.as_ref(),
+            tree.prefix_match_among("shared", &others, true)
+                .tenant
+                .as_ref(),
             "t9"
         );
 
         // Removing the newest holder finds the next one.
         tree.remove_tenant("t7");
         assert_eq!(
-            tree.prefix_match_among("shared", &all).tenant.as_ref(),
+            tree.prefix_match_among("shared", &all, true)
+                .tenant
+                .as_ref(),
             "t9"
         );
     }

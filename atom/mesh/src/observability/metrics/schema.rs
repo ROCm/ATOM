@@ -212,6 +212,10 @@ pub mod labels {
     pub const AFFINITY_EXPIRED: &str = "expired";
     pub const AFFINITY_REBALANCE: &str = "rebalance";
     pub const WORKER_CHANGE_RANK_MAPPING: &str = "rank_mapping";
+    pub const SHADOW_AGREED: &str = "agreed";
+    pub const SHADOW_OTHER_TARGET: &str = "other_target";
+    pub const SHADOW_NO_PICK: &str = "no_pick";
+    pub const SHADOW_SINGLE_CANDIDATE: &str = "single_candidate";
     pub const DP_RANK_NONE: &str = "none";
     pub const CACHE_PROMPT: &str = "prompt";
     pub const CACHE_CACHED: &str = "cached";
@@ -281,6 +285,8 @@ pub mod names {
     pub const WORKER_ROUTING_KEYS_ACTIVE: &str = "mesh_worker_routing_keys_active";
 
     pub const ROUTE_BRANCH_TOTAL: &str = "mesh_route_branch_total";
+    pub const ROUTE_SHADOW_TOTAL: &str = "mesh_route_shadow_total";
+    pub const ROUTE_SHADOW_UNPREPARED_TOTAL: &str = "mesh_route_shadow_unprepared_total";
     pub const ROUTE_PREFIX_MATCH_RATIO: &str = "mesh_route_prefix_match_ratio";
     pub const ROUTE_SELECTED_WORKER_ACTIVE_REQUESTS: &str =
         "mesh_route_selected_worker_active_requests";
@@ -510,6 +516,18 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::ROUTE_BRANCH_TOTAL,
         kind: MetricKind::Counter,
         help: "Routing decisions by pool, policy, branch",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::ROUTE_SHADOW_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Selections a shadow policy was asked beside, by pool, outcome (agreed with the live policy's worker/other_target/no_pick/single_candidate)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::ROUTE_SHADOW_UNPREPARED_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Selections a shadow policy was asked beside without an input it routes by, by pool, input (tokens/text)",
         status: MetricStatus::Active,
     },
     MetricSpec {

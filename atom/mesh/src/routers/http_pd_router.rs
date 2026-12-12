@@ -53,7 +53,7 @@ use crate::{
         request::PrefillUsage,
         usage::{Usage, UsageObserver},
     },
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, ShadowInputs},
     routers::{
         comm::{
             error, header_utils,
@@ -615,6 +615,8 @@ struct PDRequestContext<'a> {
     media_count: usize,
     model_id: Option<&'a str>,
     headers: Option<Arc<HeaderMap>>,
+    /// What ingress tells the prefill pool's shadow policy of `tokens`.
+    shadow: ShadowInputs,
 }
 
 impl<'a> PDRequestContext<'a> {
@@ -629,6 +631,7 @@ impl<'a> PDRequestContext<'a> {
             media_count: metadata.media_count,
             model_id: metadata.model.as_deref().filter(|model| !model.is_empty()),
             headers: headers.cloned().map(Arc::new),
+            shadow: ShadowInputs::default(),
         }
     }
 }
@@ -1173,6 +1176,7 @@ impl PDRouter {
             headers: context.headers.as_deref(),
             stream: false,
             media_count: context.media_count,
+            shadow: ShadowInputs::default(),
         };
         let encode = match planner.plan_encode(&descriptor).await {
             Ok(Some(plan)) => plan,
@@ -1280,6 +1284,7 @@ impl PDRouter {
             headers: context.headers.as_deref(),
             stream: context.is_stream,
             media_count: context.media_count,
+            shadow: context.shadow,
         };
         let plan = planner
             .plan(&descriptor)
@@ -3067,6 +3072,7 @@ impl RouterTrait for PDRouter {
             .map(|v| v.as_str())
             .unwrap_or(metadata.route);
         context.tokens = placement.tokens.as_deref();
+        context.shadow = placement.shadow;
         self.dispatch_pd(Some(&headers), body, context, &placement.planner)
             .await
     }
@@ -3243,6 +3249,7 @@ mod tests {
                 media_count: 0,
                 model_id: None,
                 headers: None,
+                shadow: Default::default(),
             };
             let placement = router
                 .reserve_pair(
@@ -4018,6 +4025,7 @@ mod tests {
             media_count: run.media_count,
             model_id: None,
             headers: None,
+            shadow: Default::default(),
         };
         let started = Instant::now();
         let response = router
@@ -5175,6 +5183,7 @@ mod tests {
             media_count: 0,
             model_id: Some("m"),
             headers: Some(Arc::new(headers)),
+            shadow: Default::default(),
         };
 
         let attempt_1 = context.clone();

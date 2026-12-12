@@ -116,6 +116,12 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// The prefill pool's shadow policy; `None` for none.
+    pub fn shadow_prefill_policy(mut self, policy: Option<PolicyConfig>) -> Self {
+        self.config.shadow_prefill_policy = policy;
+        self
+    }
+
     pub fn random_policy(mut self) -> Self {
         self.config.policy = PolicyConfig::Random;
         self

@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 /// When the first worker of a new model is added, it determines the policy for that model.
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
-use super::{AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PolicyFactory};
+use super::{AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PolicyFactory, ShadowedPolicy};
 use crate::{
     config::types::PolicyConfig,
     core::{Worker, WorkerRegistry, WorkerType},
@@ -30,6 +30,10 @@ pub struct PolicyRegistry {
 
     /// Prefill policy for PD mode (set once at startup, lock-free reads via OnceLock)
     prefill_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
+
+    /// The prefill pool's shadow policy, when it has one: the prefill policy then is a
+    /// [`ShadowedPolicy`] around the live one and this (set once at startup)
+    shadow_prefill_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
 
     /// Decode policy for PD mode (set once at startup, lock-free reads via OnceLock)
     decode_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
@@ -61,6 +65,7 @@ impl PolicyRegistry {
             model_worker_counts: Arc::new(DashMap::new()),
             default_policy,
             prefill_policy: Arc::new(OnceLock::new()),
+            shadow_prefill_policy: Arc::new(OnceLock::new()),
             decode_policy: Arc::new(OnceLock::new()),
             encode_policy: Arc::new(OnceLock::new()),
             kv_events: Arc::new(OnceLock::new()),
@@ -248,6 +253,29 @@ impl PolicyRegistry {
         let _ = self.prefill_policy.set(policy);
     }
 
+    /// Set the prefill policy for PD mode with a shadow policy beside it: `shadow` is
+    /// asked for its pick on every prefill selection and follows where `policy` sends
+    /// the requests, but selects nothing (lock-free, set once at startup). It keeps
+    /// state of its own, so it gets the KV event index, the workers of its trees and
+    /// the loads as a pool's policy does.
+    pub fn set_prefill_policy_with_shadow(
+        &self,
+        policy: Arc<dyn LoadBalancingPolicy>,
+        shadow: Arc<dyn LoadBalancingPolicy>,
+    ) {
+        if self.prefill_policy.get().is_some() {
+            return;
+        }
+        self.hand_kv_events(&shadow);
+        let _ = self.shadow_prefill_policy.set(Arc::clone(&shadow));
+        self.set_prefill_policy(Arc::new(ShadowedPolicy::new(policy, shadow)));
+    }
+
+    /// The prefill pool's shadow policy, if it has one (lock-free)
+    pub fn get_shadow_prefill_policy(&self) -> Option<Arc<dyn LoadBalancingPolicy>> {
+        self.shadow_prefill_policy.get().map(Arc::clone)
+    }
+
     /// Set the decode policy for PD mode (lock-free, set once at startup)
     pub fn set_decode_policy(&self, policy: Arc<dyn LoadBalancingPolicy>) {
         self.hand_kv_events(&policy);
@@ -298,20 +326,21 @@ impl PolicyRegistry {
         }
     }
 
-    /// Each PD pool with the policy set for it: prefill, decode, then encode (lock-free)
+    /// Each PD pool with the policy set for it: prefill, decode, then encode, and the
+    /// prefill pool once more with its shadow policy, which keeps trees and loads of
+    /// its own (lock-free)
     fn pd_policies(&self) -> impl Iterator<Item = (WorkerType, &Arc<dyn LoadBalancingPolicy>)> {
-        [
-            WorkerType::Prefill {
-                bootstrap_port: None,
-            },
-            WorkerType::Decode,
-            WorkerType::Encode,
-        ]
-        .into_iter()
-        .filter_map(|pool| {
-            let policy = self.pd_slot(&pool)?.get()?;
-            Some((pool, policy))
-        })
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let shadow = self.shadow_prefill_policy.get();
+        [prefill.clone(), WorkerType::Decode, WorkerType::Encode]
+            .into_iter()
+            .filter_map(|pool| {
+                let policy = self.pd_slot(&pool)?.get()?;
+                Some((pool, policy))
+            })
+            .chain(shadow.map(|shadow| (prefill, shadow)))
     }
 
     /// Get all PowerOfTwo policies that need load updates (lock-free)
@@ -658,6 +687,74 @@ mod tests {
         assert!(!registry
             .on_worker_added("n", Some("round_robin"))
             .wants_tokens());
+    }
+
+    /// The prefill pool's policy answers as the live one. The shadow beside it is kept
+    /// as a pool's policy is: handed the KV event index, seeded with the pool's
+    /// workers, told of the removed ones, given the loads.
+    #[tokio::test]
+    async fn a_shadow_prefill_policy_is_kept_as_a_pools_policy_is() {
+        use crate::policies::{PowerOfTwoPolicy, RoundRobinPolicy};
+        let config = CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        };
+        let shadow: Arc<dyn LoadBalancingPolicy> = Arc::new(CacheAwarePolicy::with_config(config));
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        assert!(registry.get_shadow_prefill_policy().is_none());
+        registry.set_kv_events(Arc::new(NoHits));
+        registry.set_prefill_policy_with_shadow(Arc::new(PowerOfTwoPolicy::new()), shadow.clone());
+
+        let prefill = registry.get_prefill_policy();
+        assert_eq!(prefill.name(), "power_of_two");
+        assert!(!prefill.needs_request_text() && !prefill.wants_tokens());
+        let kept = registry.get_shadow_prefill_policy().unwrap();
+        assert!(Arc::ptr_eq(&kept, &shadow) && shadow.wants_tokens());
+
+        let workers = WorkerRegistry::new();
+        let worker = crate::core::BasicWorkerBuilder::new("http://p:8000").worker_type(
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        let candidates: [Arc<dyn Worker>; 1] = [Arc::new(worker.build())];
+        workers.register(candidates[0].clone());
+        let info = super::super::SelectWorkerInfo {
+            request_text: Some("a prompt"),
+            ..Default::default()
+        };
+        let branch = || async { shadow.evaluate(&candidates, &info).await.1.branch };
+        assert_eq!(branch().await, "no_tree");
+        registry.init_pd_cache_aware_policies(&workers);
+        assert_eq!(branch().await, "relocate");
+        shadow.follow_selection(&candidates, &info, 0);
+        assert_eq!(branch().await, "affinity");
+        registry.remove_worker_from_trees("m", "http://p:8000");
+        assert_eq!(branch().await, "relocate");
+
+        // The loads reach the live policy through the pool's, and a shadow by itself.
+        let loaded = registry.get_all_power_of_two_policies();
+        assert!(loaded.len() == 1 && Arc::ptr_eq(&loaded[0], &prefill));
+        let other = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let shadow: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        other.set_prefill_policy_with_shadow(Arc::new(RoundRobinPolicy::new()), shadow.clone());
+        let loaded = other.get_all_power_of_two_policies();
+        assert!(loaded.len() == 1 && Arc::ptr_eq(&loaded[0], &shadow));
+
+        // Without a shadow the pool's policy is the live policy itself: nothing stands
+        // between the router and it.
+        let plain = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let live: Arc<dyn LoadBalancingPolicy> = Arc::new(RoundRobinPolicy::new());
+        plain.set_prefill_policy(live.clone());
+        assert!(Arc::ptr_eq(&plain.get_prefill_policy(), &live));
+        assert!(plain.get_shadow_prefill_policy().is_none());
+
+        // Like the pool's policy, a shadow is set once.
+        other.set_prefill_policy_with_shadow(Arc::new(RoundRobinPolicy::new()), kept);
+        assert!(Arc::ptr_eq(
+            &other.get_shadow_prefill_policy().unwrap(),
+            &shadow
+        ));
     }
 
     /// Every worker holds the whole prompt.

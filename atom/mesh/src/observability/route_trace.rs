@@ -33,7 +33,7 @@ use crate::{
         metrics::{metrics_labels, MeshMetrics},
         ttft,
     },
-    policies::MissTokens,
+    policies::{MissTokens, ShadowPick},
 };
 
 /// Request header that logs the routing decisions of one request while the
@@ -71,6 +71,17 @@ struct Selection {
     active_requests: usize,
     branch: &'static str,
     match_ratio: Option<f64>,
+    /// The pick of the pool's shadow policy, when it has one.
+    shadow: Option<ShadowSelection>,
+}
+
+/// What a pool's shadow policy would have selected, beside the live selection.
+#[derive(Clone)]
+struct ShadowSelection {
+    /// The shadow policy, and each policy's cost of its own pick when it has one.
+    pick: ShadowPick,
+    /// The worker; none when the shadow selected none.
+    url: Option<String>,
 }
 
 /// Clients can send the header, so it only applies once the operator enables sampling.
@@ -156,7 +167,25 @@ pub(crate) fn record_selection(
             active_requests: worker.load(),
             branch,
             match_ratio,
+            shadow: None,
         });
+    });
+}
+
+/// Keeps what the pool's shadow policy would have selected with the selection the
+/// live policy just made in `pool`; `worker` is none when it would have selected
+/// none.
+pub(crate) fn record_shadow(
+    pool: &'static str,
+    pick: ShadowPick,
+    worker: Option<&Arc<dyn Worker>>,
+) {
+    let _ = TRACE.try_with(|trace| {
+        let mut selections = trace.selections.borrow_mut();
+        if let Some(selection) = selections.iter_mut().find(|s| s.pool == pool) {
+            let url = worker.map(|worker| worker.url().to_string());
+            selection.shadow = Some(ShadowSelection { pick, url });
+        }
     });
 }
 
@@ -231,6 +260,7 @@ pub(crate) fn record_dispatch(pool: &'static str, worker: &Arc<dyn Worker>) {
     let _ = TRACE.try_with(|trace| {
         let selections = trace.selections.borrow();
         let selection = selections.iter().find(|selection| selection.pool == pool);
+        let shadow = selection.and_then(|selection| selection.shadow.as_ref());
         info!(
             target: "mesh::route",
             pool,
@@ -243,6 +273,11 @@ pub(crate) fn record_dispatch(pool: &'static str, worker: &Arc<dyn Worker>) {
                 .map(|selection| selection.url.as_str()),
             match_ratio = selection.and_then(|selection| selection.match_ratio),
             active_requests = selection.map(|selection| selection.active_requests),
+            shadow_policy = shadow.map(|shadow| shadow.pick.policy),
+            shadow_worker = shadow.and_then(|shadow| shadow.url.as_deref()),
+            shadow_branch = shadow.map(|shadow| shadow.pick.branch),
+            cost_live = shadow.and_then(|shadow| shadow.pick.cost_live),
+            cost_shadow = shadow.and_then(|shadow| shadow.pick.cost_shadow),
             media_count = trace.media_count.get(),
             "Selected worker"
         );
@@ -524,6 +559,97 @@ mod tests {
             assert!(sampled.contains(field), "missing {field} in\n{sampled}");
         }
         assert!(logs(false, async { run() }).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sampled_dispatch_logs_the_shadow_policys_pick() {
+        // The pick of an `agentic` shadow, with the costs if the policies left any.
+        let pick = |chosen, costs: Option<(f64, f64)>| ShadowPick {
+            policy: "agentic",
+            chosen,
+            branch: if chosen.is_some() {
+                "text_hit"
+            } else {
+                "no_healthy_workers"
+            },
+            cost_live: costs.map(|(live, _)| live),
+            cost_shadow: costs.map(|(_, shadow)| shadow),
+            without: None,
+        };
+        let dispatched = |shadow: Option<ShadowPick>| {
+            logs(true, async move {
+                let selected = prefill_rank(0);
+                record_selection("prefill", "dp_sticky", Some(&selected), "hit", None);
+                if let Some(shadow) = shadow {
+                    let chosen = shadow.chosen.map(prefill_rank);
+                    record_shadow("prefill", shadow, chosen.as_ref());
+                }
+                record_dispatch("prefill", &selected);
+            })
+        };
+
+        let other = dispatched(Some(pick(Some(1), Some((1536.0, 640.5))))).await;
+        for field in [
+            r#"policy="dp_sticky""#,
+            r#"shadow_policy="agentic""#,
+            r#"shadow_worker="http://prefill:8000@1""#,
+            r#"shadow_branch="text_hit""#,
+            "cost_live=1536",
+            "cost_shadow=640.5",
+        ] {
+            assert!(other.contains(field), "missing {field} in\n{other}");
+        }
+        // A shadow that selected none names no worker, costs the policies did not leave
+        // are left out, and a pool without a shadow logs none of it.
+        let none = dispatched(Some(pick(None, None))).await;
+        assert!(none.contains(r#"shadow_policy="agentic""#), "{none}");
+        assert!(
+            none.contains(r#"shadow_branch="no_healthy_workers""#),
+            "{none}"
+        );
+        for field in ["shadow_worker", "cost_live", "cost_shadow"] {
+            assert!(!none.contains(field), "{field} in\n{none}");
+        }
+        let plain = dispatched(None).await;
+        assert!(
+            !plain.contains("shadow_") && !plain.contains("cost_"),
+            "{plain}"
+        );
+
+        // A retry's selection starts without the pick of the one it replaces.
+        let retried = logs(true, async {
+            let selected = prefill_rank(0);
+            record_selection("prefill", "dp_sticky", Some(&selected), "hit", None);
+            record_shadow("prefill", pick(Some(1), None), Some(&prefill_rank(1)));
+            record_selection("prefill", "dp_sticky", Some(&selected), "hit", None);
+            record_dispatch("prefill", &selected);
+        })
+        .await;
+        assert!(!retried.contains("shadow_"), "{retried}");
+
+        // The placement layer hands the pick over with the selection of a pool that
+        // has a shadow policy.
+        let placed = logs(true, async {
+            use crate::{
+                core::placement::{policy_apply::apply_policy, RequestDescriptor},
+                policies::{RandomPolicy, RoundRobinPolicy, ShadowedPolicy},
+            };
+            let ranks = [prefill_rank(0), prefill_rank(1)];
+            let live = Arc::new(RandomPolicy::new());
+            let policy = ShadowedPolicy::new(live, Arc::new(RoundRobinPolicy::new()));
+            let request = RequestDescriptor::default();
+            let placed = apply_policy(&ranks, &policy, &request, None).await;
+            record_dispatch("prefill", &placed.unwrap().worker);
+        })
+        .await;
+        for field in [
+            r#"policy="random""#,
+            r#"shadow_policy="round_robin""#,
+            r#"shadow_worker="http://prefill:8000@"#,
+            r#"shadow_branch="round_robin""#,
+        ] {
+            assert!(placed.contains(field), "missing {field} in\n{placed}");
+        }
     }
 
     #[tokio::test]
