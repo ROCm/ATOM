@@ -190,9 +190,10 @@ examples:
       checks:
         metrics:
           - {name: rollout_corr/k3_kl, ref: 0.00161, rtol: 0.50}
-          # Step-1 entropy on this smoke batch spans 0.63-1.24 across runs
-          # (0.629, 0.686, 0.986, 1.243), so centre the band on that range.
-          - {name: entropy, ref: 0.93, rtol: 0.35}
+          # Step-1 entropy moves with sampling: 0.629, 0.686, 0.986 and 1.243 on
+          # the pinned model, 0.597, 0.626 and 0.818 on the 261125 stack, so the
+          # band spans 0.59-1.25.
+          - {name: entropy, ref: 0.92, rtol: 0.36}
           - {name: rollout_corr/kl, ref: 0.00161, band: 10}
           - {name: rollout_corr/ppl_ratio, info: true}
     full: {config: configs/dapo_qwen3moe_a3b_ray_megatron_verlref_4k_longrun.yaml}

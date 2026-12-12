@@ -415,6 +415,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ATOM remaps the SGLang world into internal TP x PCP groups.
     # 0 means unset.
     "ATOM_SGLANG_PCP_SIZE": lambda: int(os.getenv("ATOM_SGLANG_PCP_SIZE", "0") or "0"),
+    # SGLang plugin, HIP EAGLE: skip SGLang's automatic rejection sampling, so
+    # requests that ask for temperature/top-p are verified greedily. Restart
+    # required; installs only on the plugin's supported SGLang versions.
+    "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING": lambda: _flag_env(
+        "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING"
+    ),
     # Keep SGLang's tc_piecewise/Inductor compilation path for prefill, but
     # bypass its per-bucket CUDA Graph capture, static-buffer staging, and token
     # padding. This is an experimental ATOM SGLang-plugin-only mode.
@@ -573,7 +579,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Rows per rank of that small instance: 128, 256, 512 or 1024 (see docs).
     "ATOM_MEGA_DECODE_MTPR": lambda: _int_env("ATOM_MEGA_DECODE_MTPR", 128),
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
-    # experts: auto (the method's own choice, a8w4), a8w4 (MXFP8 activations)
+    # experts: auto (the checkpoint's declared expert activation quant: a4w4
+    # for MXFP4 activations, else a8w4), a8w4 (MXFP8 activations)
     # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
     # layout are the same for every value.
     "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
@@ -1748,6 +1755,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENGRAM_OVERLAP": lambda: os.getenv("ATOM_ENGRAM_OVERLAP", "1") == "1",
     # Fuse FP32 post-wkv gating and residual addition; 0 selects the torch reference.
     "ATOM_ENGRAM_FUSED_GATE": lambda: os.getenv("ATOM_ENGRAM_FUSED_GATE", "1") == "1",
+    # Programs a layer of the Engram UVA gather when it runs forked on the side
+    # stream (a prefill's lookup beside the early layers). The gather is bound
+    # by host-memory latency and bandwidth, not by CUs: uncapped it launches
+    # one persistent program a CU a layer (512 at 16K tokens on MI355X) and
+    # holds nearly every CU for ~2.7 ms, starving the compute stream it is
+    # meant to overlap. 32 keeps the gather at ~2.8 ms and frees the CUs.
+    # The kernel strides over its rows, so the rows are the same at any cap.
+    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) is never capped,
+    # nor is the vLLM plugin's lookup (it forks on every step, decode too).
+    # 0 removes the cap; a negative or non-integer value warns and keeps 32.
+    "ATOM_ENGRAM_UVA_SIDE_PROGRAMS": lambda: _nonnegative_int_env(
+        "ATOM_ENGRAM_UVA_SIDE_PROGRAMS", 32
+    ),
     # --- KV offload (LMCache) ---
     # Unset or empty always means the default, so a knob can be cleared inline.
     # A set but unusable value warns and falls back for the token thresholds
