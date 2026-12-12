@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use axum::{
     body::Body,
     extract::Request,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode},
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderMap, HeaderValue, StatusCode,
+    },
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
@@ -2561,6 +2564,11 @@ impl PDRouter {
 
         let mut response_headers = headers.unwrap_or_default();
         response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        // The stream is the router's framing of the worker's body: chunks it may
+        // rewrite, or an error event in place of an error body. A length the worker
+        // declared is not this body's. hyper would end the response at it, cutting
+        // the body short, and without the last poll that completes the request.
+        response_headers.remove(CONTENT_LENGTH);
         *response.headers_mut() = response_headers;
 
         // Transfer the existing reservation instead of incrementing load again.
@@ -3376,6 +3384,117 @@ mod tests {
         assert_eq!(request_counts.len(), 1, "{rendered}");
         assert!(request_counts[0].ends_with(" 1"), "{rendered}");
         server.abort();
+    }
+
+    /// A decode worker may declare the length of its answer to a streamed request: an
+    /// engine's JSON error always does. The router's stream is not that body, so it
+    /// must not declare that length, which hyper would end the response at.
+    #[tokio::test]
+    async fn a_streamed_pd_response_does_not_declare_its_decode_workers_content_length() {
+        use crate::{
+            core::prepare_pool::PreparePoolRuntime,
+            routers::{RouterFactory, RouterTrait},
+            server::{build_app, AppState},
+        };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        // Both workers answer with a body of a declared length: an event stream or,
+        // from decode for a request that says so, the error an engine answers with.
+        const EVENTS: &str = "data: {\"choices\":[{\"text\":\"ok\"}]}\n\ndata: [DONE]\n\n";
+        let worker = |uri: http::Uri, axum::Json(body): axum::Json<Value>| async move {
+            if uri.path().starts_with("/decode") && body["fail"] == true {
+                let error = json!({"error": {"message": "the prompt is too long",
+                    "type": "BadRequestError", "code": 400}});
+                return (StatusCode::BAD_REQUEST, axum::Json(error)).into_response();
+            }
+            ([(CONTENT_TYPE, "text/event-stream")], EVENTS).into_response()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let workers = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(worker);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let config = crate::config::RouterConfig {
+            mode: crate::config::RoutingMode::PrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                encode: Default::default(),
+            },
+            ..Default::default()
+        };
+        let pool = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+        let context = crate::app_context::AppContext::from_config(config.clone(), 5, pool.handle());
+        let context = Arc::new(context.await.unwrap());
+        for (path, worker_type) in [
+            (
+                "prefill",
+                WorkerType::Prefill {
+                    bootstrap_port: Some(8001),
+                },
+            ),
+            ("decode", WorkerType::Decode),
+        ] {
+            let worker = BasicWorkerBuilder::new(format!("{workers}/{path}"))
+                .worker_type(worker_type)
+                .model_id("m");
+            context.worker_registry.register(Arc::new(worker.build()));
+        }
+        let router: Arc<dyn RouterTrait> =
+            Arc::from(RouterFactory::create_router(&context).await.unwrap());
+        let state = AppState {
+            router,
+            context,
+            router_manager: None,
+        };
+        let headers = crate::observability::request_id::header_names(None);
+        let app = build_app(Arc::new(state), config.max_payload_size, headers);
+        // Over HTTP, as hyper is what ends a body at its declared length.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/completions", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = Client::new();
+        for (answered, fail) in [false, true].into_iter().enumerate() {
+            let body = json!({"model": "m", "prompt": "hello", "stream": true, "fail": fail});
+            let response = client.post(&url).json(&body).send().await.unwrap();
+            let status = response.status();
+            let text = response.text().await.unwrap();
+            // The router records a request once it lets go of the response's body.
+            let recorded = format!(" {}", answered + 1);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let rendered = loop {
+                let rendered = handle.render();
+                let mut lines = rendered.lines();
+                let count = "mesh_router_request_duration_seconds_count{";
+                let line = lines.find(|line| line.starts_with(count));
+                if line.is_some_and(|line| line.ends_with(&recorded)) {
+                    break rendered;
+                }
+                assert!(Instant::now() < deadline, "not recorded: {rendered}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            assert!(!rendered.contains("error_type=\"canceled\""), "{rendered}");
+            if !fail {
+                assert_eq!((status, text.as_str()), (StatusCode::OK, EVENTS));
+                continue;
+            }
+            // The error event is whole, and the request is counted as what it was.
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let event = text.strip_prefix("data: ");
+            let event = event.and_then(|event| event.strip_suffix("\n\n"));
+            let event: Value = serde_json::from_str(event.unwrap_or_else(|| panic!("{text:?}")))
+                .unwrap_or_else(|error| panic!("{error}: {text:?}"));
+            assert_eq!(event["error"]["status"], 400);
+            assert_eq!(
+                event["error"]["message"]["error"]["message"],
+                "the prompt is too long"
+            );
+            let counted = format!("error_type=\"{}\"}} 1", metrics_labels::ERROR_VALIDATION);
+            assert!(rendered.contains(&counted), "{rendered}");
+        }
     }
 
     #[derive(Debug)]
