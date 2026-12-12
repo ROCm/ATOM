@@ -125,6 +125,24 @@ def _store_epochs(epochs, epoch, bid, tid, ctas):
         bo.buffer_store(epoch, rsrc(epochs), counter)
 
 
+def _fit(push_items: int, poll_items: int, push_groups: int = 1) -> tuple[int, ...]:
+    """Items a thread (pushers, pollers) and the CTA counts that put a launch
+    within ``MAX_CTAS`` CTAs, the fewest items a thread first: one each while
+    that fits. ``push_groups``: pushers split into that many equal groups (a
+    gather's destinations), each its own CTAs. Returns (push items a thread,
+    push CTAs a group, poll items a thread, poll CTAs)."""
+    options = sorted(
+        ((per, poll_per) for per in range(1, 65) for poll_per in range(1, 65)),
+        key=lambda pair: (max(pair), sum(pair)),
+    )
+    for per, poll_per in options:
+        group_ctas = -(-push_items // (push_groups * THREADS * per))
+        poll_ctas = -(-poll_items // (THREADS * poll_per))
+        if push_groups * group_ctas + poll_ctas <= MAX_CTAS:
+            return per, group_ctas, poll_per, poll_ctas
+    raise ValueError(f"{push_items} pushes and {poll_items} polls do not fit")
+
+
 def build_row_gather(ranks: int, rows: int) -> ExchangeKernel:
     """Every rank's ``rows`` packed rows (``ROW_WORDS`` words each: see
     ``packed_offset``) to every rank, unpacked into ``latent``
@@ -132,18 +150,17 @@ def build_row_gather(ranks: int, rows: int) -> ExchangeKernel:
     and ``weights`` ``[.., TOPK]``, token ``source * rows + row``.
 
     Pusher CTAs each serve one destination (its peer base is wave-uniform),
-    a line a thread, the line's words loaded before its store; poller CTAs a
-    line a thread."""
+    each thread loading all its lines' words before it stores the first: a
+    load issued behind a remote store waits for that store's round trip.
+    Poller CTAs take their lines in turn."""
     if ranks < 1 or rows < 1:
         raise ValueError("a row gather needs ranks and rows")
     own_lines = rows * ROW_LINES
-    dest_ctas = -(-own_lines // THREADS)
-    push_ctas = ranks * dest_ctas
     polls = ranks * own_lines
-    poll_ctas = -(-polls // THREADS)
+    per, dest_ctas, poll_per, poll_ctas = _fit(ranks * own_lines, polls, ranks)
+    push_ctas = ranks * dest_ctas
     ctas = push_ctas + poll_ctas
-    if ctas > MAX_CTAS:
-        raise ValueError(f"a row gather of {ranks} x {rows} rows takes {ctas} CTAs")
+    poll_stride = poll_ctas * THREADS
     bank_words = ranks * own_lines * LINE_WORDS
     name = f"k3_dp_moe_row_gather_r{ranks}_s{rows}"
 
@@ -168,32 +185,48 @@ def build_row_gather(ranks: int, rows: int) -> ExchangeKernel:
         bank = (epoch & 1) * bank_words
         if bid < push_ctas:
             destination = bid // dest_ctas
-            line = (bid % dest_ctas) * THREADS + tid
-            if line < own_lines:
-                local = rsrc(packed)
-                words = [
+            first = (bid % dest_ctas) * (THREADS * per) + tid
+            local = rsrc(packed)
+            lines = [first + i * THREADS for i in range_constexpr(per)]
+            words = [
+                [
                     fx.Int32(
                         bo.buffer_load(
-                            local, line * PAYLOAD_WORDS + w, vec_width=1, dtype=T.i32
+                            local,
+                            fx.min(line, own_lines - 1) * PAYLOAD_WORDS + w,
+                            vec_width=1,
+                            dtype=T.i32,
                         )
                     )
                     for w in range_constexpr(PAYLOAD_WORDS)
                 ]
-                out = fx.Vector.from_elements(words + [epoch], fx.Int32)
-                base = load_ptr64(peers, destination)
-                at = fx.Int64(bank + (rank * own_lines + line) * LINE_WORDS) * 4
-                _store_line_sys(base + at, out)
+                for line in lines
+            ]
+            base = load_ptr64(peers, destination)
+            for i in range_constexpr(per):
+                if lines[i] < own_lines:
+                    at = fx.Int64(bank + (rank * own_lines + lines[i]) * LINE_WORDS) * 4
+                    _store_line_sys(
+                        base + at, fx.Vector.from_elements(words[i] + [epoch], fx.Int32)
+                    )
         else:
             lds = fx.SharedAllocator().allocate(Lds).peek()
             # the reservation is touched, so it is kept
             fx.ptr_store(fx.Int32(0), lds.hold.ptr + tid)
-            index = (bid - push_ctas) * THREADS + tid
-            if index < polls:
-                mine = rsrc(load_ptr64(peers, rank))
-                got = _poll_lines(mine, [bank + index * LINE_WORDS], epoch)
-                token = index // ROW_LINES
-                line = index % ROW_LINES
-                _unpack(got, token, line, latent, scales, ids, weights)
+            mine = rsrc(load_ptr64(peers, rank))
+            for i in range_constexpr(poll_per):
+                index = (bid - push_ctas) * THREADS + tid + i * poll_stride
+                if index < polls:
+                    got = _poll_lines(mine, [bank + index * LINE_WORDS], epoch)
+                    _unpack(
+                        got,
+                        index // ROW_LINES,
+                        index % ROW_LINES,
+                        latent,
+                        scales,
+                        ids,
+                        weights,
+                    )
         gpu.barrier()
         _store_epochs(epochs, epoch, bid, tid, ctas)
 
@@ -234,6 +267,48 @@ def _unpack(got, token, line, latent, scales, ids, weights):
                     bo.buffer_store(fx.Int32(got[w]), out, token * width + word)
 
 
+@traced
+def _routed_line(grouped, ids, weights, token, line, group):
+    """This rank's partial of ``token``'s routed line ``line`` (seven bf16):
+    ``moe_gather_reduce``'s weighted route sum in route order in fp32 from
+    zero, each sum rounded to bf16. With ``group``, another group's route adds
+    zero and its ``grouped`` row's value is not taken. Returns the line's
+    payload words (three pairs and the seventh value's bits)."""
+    column = line * LINE7_ELEMENTS
+    source = rsrc(grouped)
+    picks = [_seven(source, (token * TOPK + k) * LATENT + column) for k in range(TOPK)]
+    route_weights = [
+        fx.Float32(
+            bo.buffer_load(rsrc(weights), token * TOPK + k, vec_width=1, dtype=T.f32)
+        )
+        for k in range(TOPK)
+    ]
+    if const_expr(group is not None):
+        for k in range_constexpr(TOPK):
+            expert = fx.Int32(
+                bo.buffer_load(rsrc(ids), token * TOPK + k, vec_width=1, dtype=T.i32)
+            )
+            mine = (expert >= group[0]) & (expert < group[0] + group[1])
+            # a NaN-free zero: another group's row holds whatever it held
+            route_weights[k] = mine.select(route_weights[k], fx.Float32(0.0))
+            picks[k] = [mine.select(v, fx.Float32(0.0)) for v in picks[k]]
+    sums = []
+    for j in range_constexpr(LINE7_ELEMENTS):
+        total = fx.Float32(0.0)
+        for pick, weight in zip(picks, route_weights):
+            total = total + weight * (fx.Float32(0.0) + pick[j])
+        sums.append(bf16_round(total))
+    words = [_pack(sums[2 * w], sums[2 * w + 1]) for w in range(3)]
+    words.append(_pack(sums[6], fx.Float32(0.0)) & fx.Int32(0xFFFF))
+    return words
+
+
+def _live(ids, token):
+    """Whether ``token`` is a scheduled row: a pad row's routes are all -1."""
+    first = fx.Int32(bo.buffer_load(rsrc(ids), token * TOPK, vec_width=1, dtype=T.i32))
+    return first >= 0
+
+
 def build_scatter_reduce(
     ranks: int, rows: int, group: tuple[int, int] | None = None
 ) -> ExchangeKernel:
@@ -248,20 +323,18 @@ def build_scatter_reduce(
     expert-parallel split (``build_moe``'s): a route to any other expert
     (``ids``) adds zero and its ``grouped`` row is not read into the sum.
 
-    Pusher CTAs take a line of a token a thread (a CTA within one token's row,
-    whose routes it stages in LDS); poller CTAs a line of an own row a
-    thread."""
+    A pad row (routes all -1: rows at or past a rank's scheduled count) is
+    neither pushed nor polled; its ``routed`` row is zero.
+
+    Pushers take their (token, line) items in turn, computing every item's
+    words before the first remote store; pollers their own rows' lines."""
     tokens = ranks * rows
     pushes = tokens * REDUCE_LINES
-    if REDUCE_LINES % THREADS:
-        raise ValueError("a routed row's lines must fill whole CTAs")
-    push_ctas = pushes // THREADS
-    polls = rows * REDUCE_LINES
-    poll_ctas = -(-polls // THREADS)
-    ctas = push_ctas + poll_ctas
-    if ctas > MAX_CTAS:
-        raise ValueError(f"a scatter-reduce of {ranks} x {rows} rows takes {ctas} CTAs")
     own_lines = rows * REDUCE_LINES
+    per, push_ctas, poll_per, poll_ctas = _fit(pushes, own_lines)
+    ctas = push_ctas + poll_ctas
+    push_stride = push_ctas * THREADS
+    poll_stride = poll_ctas * THREADS
     bank_words = ranks * own_lines * LINE_WORDS
     name = f"k3_dp_moe_scatter_reduce_r{ranks}_s{rows}" + (
         "" if group is None else f"_e{group[0]}x{group[1]}"
@@ -269,8 +342,6 @@ def build_scatter_reduce(
 
     @fx.struct
     class Lds:
-        routes: fx.Array[fx.Float32, TOPK, 16]
-        mine: fx.Array[fx.Float32, TOPK, 16]
         hold: fx.Array[fx.Int32, POLLER_LDS_WORDS, 16]
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -290,86 +361,55 @@ def build_scatter_reduce(
         tag = epoch & fx.Int32(0xFFFF)
         bank = (epoch & 1) * bank_words
         if bid < push_ctas:
-            # a CTA's lines lie in one token's row
-            token = bid * THREADS // REDUCE_LINES
-            if tid < TOPK:
-                weight = fx.Float32(
-                    bo.buffer_load(
-                        rsrc(weights), token * TOPK + tid, vec_width=1, dtype=T.f32
-                    )
-                )
-                if const_expr(group is not None):
-                    expert = fx.Int32(
-                        bo.buffer_load(
-                            rsrc(ids), token * TOPK + tid, vec_width=1, dtype=T.i32
+            items = [bid * THREADS + tid + i * push_stride for i in range(per)]
+            tokens_of = [fx.min(q, pushes - 1) // REDUCE_LINES for q in items]
+            live = [(q < pushes) & _live(ids, t) for q, t in zip(items, tokens_of)]
+            words = []
+            for i in range_constexpr(per):
+                # a pad row's grouped rows were never written: not read
+                w0 = w1 = w2 = w3 = fx.Int32(0)
+                if live[i]:
+                    w0, w1, w2, w3 = _routed_line(
+                        grouped, ids, weights, tokens_of[i], items[i] % REDUCE_LINES,
+                        group,
+                    )  # fmt: skip
+                words.append([w0, w1, w2, w3])
+            for i in range_constexpr(per):
+                if live[i]:
+                    token = tokens_of[i]
+                    line = items[i] % REDUCE_LINES
+                    out = words[i][:3] + [words[i][3] | (tag << 16)]
+                    at = (
+                        fx.Int64(
+                            bank
+                            + (rank * own_lines + (token % rows) * REDUCE_LINES + line)
+                            * LINE_WORDS
                         )
+                        * 4
                     )
-                    theirs = (expert < group[0]) | (expert >= group[0] + group[1])
-                    # a NaN-free zero: the weight is the mask
-                    weight = theirs.select(fx.Float32(0.0), weight)
-                    fx.ptr_store(
-                        theirs.select(fx.Int32(0), fx.Int32(1)).bitcast(fx.Float32),
-                        lds.mine.ptr + tid,
+                    _store_line_sys(
+                        load_ptr64(peers, token // rows) + at,
+                        fx.Vector.from_elements(out, fx.Int32),
                     )
-                fx.ptr_store(weight, lds.routes.ptr + tid)
-            gpu.barrier()
-            line = (bid * THREADS + tid) % REDUCE_LINES
-            column = line * LINE7_ELEMENTS
-            source = rsrc(grouped)
-            picks = [
-                _seven(source, (token * TOPK + k) * LATENT + column)
-                for k in range(TOPK)
-            ]
-            route_weights = [fx.ptr_load(lds.routes.ptr + k) for k in range(TOPK)]
-            if const_expr(group is not None):
-                # another group's row holds whatever it held: never summed
-                mine = [
-                    fx.ptr_load(lds.mine.ptr + k).bitcast(fx.Int32) != 0
-                    for k in range(TOPK)
-                ]
-                picks = [
-                    [m.select(v, fx.Float32(0.0)) for v in pick]
-                    for m, pick in zip(mine, picks)
-                ]
-            sums = []
-            for j in range_constexpr(LINE7_ELEMENTS):
-                total = fx.Float32(0.0)
-                for pick, weight in zip(picks, route_weights):
-                    total = total + weight * (fx.Float32(0.0) + pick[j])
-                sums.append(bf16_round(total))
-            words = [_pack(sums[2 * w], sums[2 * w + 1]) for w in range(3)]
-            words.append(
-                (_pack(sums[6], fx.Float32(0.0)) & fx.Int32(0xFFFF)) | (tag << 16)
-            )
-            out = fx.Vector.from_elements(words, fx.Int32)
-            owner = token // rows
-            row = token % rows
-            base = load_ptr64(peers, owner)
-            at = (
-                fx.Int64(
-                    bank + (rank * own_lines + row * REDUCE_LINES + line) * LINE_WORDS
-                )
-                * 4
-            )
-            _store_line_sys(base + at, out)
         else:
             fx.ptr_store(fx.Int32(0), lds.hold.ptr + tid)
-            index = (bid - push_ctas) * THREADS + tid
-            if index < polls:
-                mine = rsrc(load_ptr64(peers, rank))
-                got = _poll_lines7(
-                    mine,
-                    [bank + (p * own_lines + index) * LINE_WORDS for p in range(ranks)],
-                    tag,
-                )
-                reduced = None
-                for p in range_constexpr(ranks):
-                    copy = []
-                    for w in range_constexpr(3):
-                        copy.extend(bf2_f32(fx.Int32(got[p * LINE_WORDS + w])))
-                    copy.append(bf2_f32(fx.Int32(got[p * LINE_WORDS + 3]))[0])
-                    reduced = copy if p == 0 else [a + b for a, b in zip(reduced, copy)]
-                _store_line7(rsrc(routed), index * LINE7_ELEMENTS, reduced)
+            mine = rsrc(load_ptr64(peers, rank))
+            for i in range_constexpr(poll_per):
+                index = (bid - push_ctas) * THREADS + tid + i * poll_stride
+                if index < own_lines:
+                    row = index // REDUCE_LINES
+                    reduced = [fx.Float32(0.0)] * LINE7_ELEMENTS
+                    if _live(ids, rank * rows + row):
+                        got = _poll_lines7(
+                            mine,
+                            [
+                                bank + (p * own_lines + index) * LINE_WORDS
+                                for p in range(ranks)
+                            ],
+                            tag,
+                        )
+                        reduced = _rank_sum(got, ranks)
+                    _store_line7(rsrc(routed), index * LINE7_ELEMENTS, reduced)
         gpu.barrier()
         _store_epochs(epochs, epoch, bid, tid, ctas)
 
@@ -390,6 +430,19 @@ def build_scatter_reduce(
 
     SCATTER_REDUCE_ABI.check(kernel, launch)
     return ExchangeKernel(name, launch, (ctas,), ctas, SCATTER_REDUCE_ABI)
+
+
+def _rank_sum(got, ranks):
+    """Every source's copy of a seven-element line summed in rank order in
+    fp32 from rank 0's (aiter's custom all-reduce's order)."""
+    reduced = None
+    for p in range_constexpr(ranks):
+        copy = []
+        for w in range_constexpr(3):
+            copy.extend(bf2_f32(fx.Int32(got[p * LINE_WORDS + w])))
+        copy.append(bf2_f32(fx.Int32(got[p * LINE_WORDS + 3]))[0])
+        reduced = copy if p == 0 else [a + b for a, b in zip(reduced, copy)]
+    return reduced
 
 
 @traced
