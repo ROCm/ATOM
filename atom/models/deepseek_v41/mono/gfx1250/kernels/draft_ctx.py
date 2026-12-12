@@ -414,14 +414,19 @@ def poll_units(addrs, tag):
     """The 16-byte units at addrs (tag in word 3), polled together: (bounded: POLL_TICKS; a timeout marks STOP, as
     sample_common.poll_unit) -> their 3 data words each."""
     n = len(addrs)
-    t0 = hx.clock()
+    t0 = fx.Int64(0)   # (C2 stopiter) a round count, not the clock
+    ts_w = fx.Int64(0)   # (C2b) wall start, read at round 256
+    el_w = fx.Int64(0)   # (C2b) wall elapsed, every 256th round
     bad = I32(0)
     for i in range_constexpr(n):
         bad = bad + (hx.gload(addrs[i] + i64(12), I32, nt=True) != tag).select(I32(1), I32(0))
     st_ = I32(0)
-    while (bad != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st_ == I32(0)):
+    while (bad != 0) & (el_w < fx.Int64(hx.POLL_TICKS)) & (st_ == I32(0)):
         hx.s_sleep(0)
-        st_ = hx._stop_due(st_, t0)
+        t0 = t0 + fx.Int64(1)
+        ts_w = hx._wall_start(ts_w, t0)
+        el_w = hx._wall_el(el_w, t0, ts_w)
+        st_ = hx._stop_due_n(st_, t0)
         bad = I32(0)
         for i in range_constexpr(n):
             bad = bad + (hx.gload(addrs[i] + i64(12), I32, nt=True) != tag).select(I32(1), I32(0))

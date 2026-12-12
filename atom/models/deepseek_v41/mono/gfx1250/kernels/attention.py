@@ -1446,15 +1446,20 @@ def tp_allreduce(c, region, tag):
         sl = [lo[k].to(BF16).to(F32) for k in range(2)]
         sh = [hi[k].to(BF16).to(F32) for k in range(2)]
         gps = [c["recv"][rank] + (i64((region * D.TP) * TP_TG) + i64(o * TP_TG) + i64(b * TPG2 + t)) * 16 for o in range(D.TP) if o != rank]
-        t0 = hx.clock()
+        t0 = fx.Int64(0)   # (C2 stopiter) a round count, not the clock
+        ts_w = fx.Int64(0)   # (C2b) wall start, read at round 256
+        el_w = fx.Int64(0)   # (C2b) wall elapsed, every 256th round
         pg = [hx.peek(gp + i64(8 * h)) for gp in gps for h in range(2)]
         bad_ = I32(0)
         for k in range_constexpr(2 * (D.TP - 1)):
             bad_ = bad_ | (pg[k][1] != tag).select(I32(1), I32(0))
         st_ = I32(0)
-        while (bad_ != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st_ == fx.Int32(0)):
+        while (bad_ != 0) & (el_w < fx.Int64(hx.POLL_TICKS)) & (st_ == fx.Int32(0)):
             hx.s_sleep(0)
-            st_ = hx._stop_due(st_, t0)
+            t0 = t0 + fx.Int64(1)
+            ts_w = hx._wall_start(ts_w, t0)
+            el_w = hx._wall_el(el_w, t0, ts_w)
+            st_ = hx._stop_due_n(st_, t0)
             pg = [hx.peek(gp + i64(8 * h)) for gp in gps for h in range(2)]
             bad_ = I32(0)
             for k in range_constexpr(2 * (D.TP - 1)):
@@ -1602,15 +1607,20 @@ def tp3_sum(c, region, tag, own):
         sl = [(own[k] << 16).bitcast(F32) for k in range(2)]
         sh = [(own[k] & I32(-65536)).bitcast(F32) for k in range(2)]
         gps = [c["recv"][rank] + (i64((region * D.TP) * TP_TG) + i64(o * TP_TG) + i64(b * TPG2 + t)) * 16 for o in range(D.TP) if o != rank]
-        t0 = hx.clock()
+        t0 = fx.Int64(0)   # (C2 stopiter) a round count, not the clock
+        ts_w = fx.Int64(0)   # (C2b) wall start, read at round 256
+        el_w = fx.Int64(0)   # (C2b) wall elapsed, every 256th round
         pg = _tp3_peek(gps)
         bad_ = I32(0)
         for k in range_constexpr(2 * (D.TP - 1)):
             bad_ = bad_ | (pg[k][1] != tag).select(I32(1), I32(0))
         st_ = I32(0)
-        while (bad_ != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st_ == fx.Int32(0)):
+        while (bad_ != 0) & (el_w < fx.Int64(hx.POLL_TICKS)) & (st_ == fx.Int32(0)):
             hx.s_sleep(0)
-            st_ = hx._stop_due(st_, t0)
+            t0 = t0 + fx.Int64(1)
+            ts_w = hx._wall_start(ts_w, t0)
+            el_w = hx._wall_el(el_w, t0, ts_w)
+            st_ = hx._stop_due_n(st_, t0)
             pg = _tp3_peek(gps)
             bad_ = I32(0)
             for k in range_constexpr(2 * (D.TP - 1)):

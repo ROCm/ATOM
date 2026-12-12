@@ -1335,15 +1335,20 @@ def recv_owner(c, region, tag, TR):
         q = t % 8
         slot = (r * NRC + b // 4) * 32 + 8 * (b % 4) + q
         gps = [c["recv"][rank] + (i64((region * D.TP) * TP_TG) + i64(o * TP_TG) + i64(slot)) * 16 for o in range(D.TP)]
-        t0 = hx.clock()
+        t0 = fx.Int64(0)   # (C2 stopiter) a round count, not the clock
+        ts_w = fx.Int64(0)   # (C2b) wall start, read at round 256
+        el_w = fx.Int64(0)   # (C2b) wall elapsed, every 256th round
         got = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
         bad = I32(0)
         for o in range_constexpr(D.TP):
             bad = bad | ((got[o][1] != tag) | (got[o][3] != tag)).select(I32(1), I32(0))
         st = I32(0)
-        while (bad != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st == fx.Int32(0)):
+        while (bad != 0) & (el_w < fx.Int64(hx.POLL_TICKS)) & (st == fx.Int32(0)):
             hx.s_sleep(0)
-            st = hx._stop_due(st, t0)
+            t0 = t0 + fx.Int64(1)
+            ts_w = hx._wall_start(ts_w, t0)
+            el_w = hx._wall_el(el_w, t0, ts_w)
+            st = hx._stop_due_n(st, t0)
             got = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
             bad = I32(0)
             for o in range_constexpr(D.TP):
@@ -1375,15 +1380,20 @@ def recv_owner_s(c, region, tag, TR):
         e = col % 4
         slot = (r * NRC + b // 4) * 32 + 8 * (b % 4) + q
         gps = [c["recv"][rank] + (i64((region * D.TP) * TP_TG) + i64(o * TP_TG) + i64(slot)) * 16 for o in range(D.TP)]
-        t0 = hx.clock()
+        t0 = fx.Int64(0)   # (C2 stopiter) a round count, not the clock
+        ts_w = fx.Int64(0)   # (C2b) wall start, read at round 256
+        el_w = fx.Int64(0)   # (C2b) wall elapsed, every 256th round
         got = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
         bad = I32(0)
         for o in range_constexpr(D.TP):
             bad = bad | ((got[o][1] != tag) | (got[o][3] != tag)).select(I32(1), I32(0))
         st = I32(0)
-        while (bad != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st == fx.Int32(0)):
+        while (bad != 0) & (el_w < fx.Int64(hx.POLL_TICKS)) & (st == fx.Int32(0)):
             hx.s_sleep(0)
-            st = hx._stop_due(st, t0)
+            t0 = t0 + fx.Int64(1)
+            ts_w = hx._wall_start(ts_w, t0)
+            el_w = hx._wall_el(el_w, t0, ts_w)
+            st = hx._stop_due_n(st, t0)
             got = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
             bad = I32(0)
             for o in range_constexpr(D.TP):

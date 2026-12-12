@@ -193,16 +193,21 @@ def eng_fetch(c, b, r, cc, kvv):
     r8 = r % 8
     eb = c["erecv"] + i64(ksrc * ETP_TG + ((r // 8) * ENT + q0) * 32 + (cc % 16) * 2 + r8 // 4) * 16
     gps = [eb + i64(h * ETL * 32 * 16) for h in range(5)]
-    et0 = hx.clock()
+    et0 = fx.Int64(0)   # (C2 stopiter) a round count, not the clock
+    ts_w = fx.Int64(0)   # (C2b) wall start, read at round 256
+    el_w = fx.Int64(0)   # (C2b) wall elapsed, every 256th round
     egot = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
     ebad = I32(0)
     for h in range_constexpr(5):
         ebad = ebad | ((egot[h][1] != c["etag"]) | (egot[h][3] != c["etag"])).select(I32(1), I32(0))
     ebad = rem.select(ebad, I32(0))
     est = I32(0)
-    while (ebad != 0) & (hx.clock() - et0 < fx.Int64(hx.POLL_TICKS)) & (est == fx.Int32(0)):
+    while (ebad != 0) & (el_w < fx.Int64(hx.POLL_TICKS)) & (est == fx.Int32(0)):
         hx.s_sleep(0)
-        est = hx._stop_due(est, et0)
+        et0 = et0 + fx.Int64(1)
+        ts_w = hx._wall_start(ts_w, et0)
+        el_w = hx._wall_el(el_w, et0, ts_w)
+        est = hx._stop_due_n(est, et0)
         egot = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
         ebad = I32(0)
         for h in range_constexpr(5):
@@ -461,16 +466,21 @@ def look_ok(TR):
 def _poll_ll(ptrs, tag, want):
     """16-byte LL words {d0, tag, d1, tag} at ptrs, polled until every one carries tag (want False: no wait, the loads
     as they are); bounded, the stop protocol as eng_fetch."""
-    t0 = hx.clock()
+    t0 = fx.Int64(0)   # (C2 stopiter) a round count, not the clock
+    ts_w = fx.Int64(0)   # (C2b) wall start, read at round 256
+    el_w = fx.Int64(0)   # (C2b) wall elapsed, every 256th round
     got = [hx.gload(p, I32, 4, nt=True) for p in ptrs]
     bad = I32(0)
     for k in range_constexpr(len(ptrs)):
         bad = bad | ((got[k][1] != tag) | (got[k][3] != tag)).select(I32(1), I32(0))
     bad = want.select(bad, I32(0))
     st = I32(0)
-    while (bad != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st == fx.Int32(0)):
+    while (bad != 0) & (el_w < fx.Int64(hx.POLL_TICKS)) & (st == fx.Int32(0)):
         hx.s_sleep(0)
-        st = hx._stop_due(st, t0)
+        t0 = t0 + fx.Int64(1)
+        ts_w = hx._wall_start(ts_w, t0)
+        el_w = hx._wall_el(el_w, t0, ts_w)
+        st = hx._stop_due_n(st, t0)
         got = [hx.gload(p, I32, 4, nt=True) for p in ptrs]
         bad = I32(0)
         for k in range_constexpr(len(ptrs)):

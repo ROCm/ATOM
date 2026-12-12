@@ -657,6 +657,45 @@ def _fail():
     return getattr(_FAIL, "c", None)
 
 
+# (C2 stopiter, 12-12) the STOP-carrying cross-rank polls count rounds (X1b): the STOP word past FAST_ITERS rounds
+# (>= ~100 us: a round is >= ~0.1 us, a system-scope load round trip + s_sleep 0), the bound POLL_ITERS (>= 20 s).
+FAST_ITERS = 1000
+
+
+# (C2b, 12-12) the STOP polls' wall-clock bound, read every 256th round only: _wall_start records the clock at round 256,
+# _wall_el the elapsed ticks since then (each 256th round); the loop bound is elapsed < POLL_TICKS (20 s + 256 rounds).
+WALL_EVERY = 256
+
+
+@_ASTR.transform
+def _wall_start(ts, n):
+    """(C2b) ts = the clock at the first WALL_EVERY-th round (0 before it)."""
+    r = ts
+    if unlikely(((n & fx.Int64(WALL_EVERY - 1)) == fx.Int64(0)) & (ts == fx.Int64(0))):
+        r = clock()
+    return r
+
+
+@_ASTR.transform
+def _wall_el(el, n, ts):
+    """(C2b) el = clock - ts at every WALL_EVERY-th round (else unchanged)."""
+    r = el
+    if unlikely((n & fx.Int64(WALL_EVERY - 1)) == fx.Int64(0)):
+        r = clock() - ts
+    return r
+
+
+@_ASTR.transform
+def _stop_due_n(prev, n):
+    """(C2 stopiter) _stop_due by round count n (i64): past FAST_ITERS rounds the STOP word; before it prev (no clock)."""
+    fc = _fail()
+    r = prev
+    if fx.const_expr(fc is not None):
+        if unlikely(n > fx.Int64(FAST_ITERS)):
+            r = gload(fc[0](), fx.Int32, scope="system")
+    return r
+
+
 @_ASTR.transform
 def _stop_due(prev, t0):
     """(one poll loop) past FAST_TICKS: the STOP word (a system-scope load; no fence: the polled tags live in uncached
