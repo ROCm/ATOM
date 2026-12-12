@@ -600,6 +600,7 @@ def test_replica_managers_stop_their_servers_gracefully(monkeypatch) -> None:
 def test_worker_entry_points_carry_stage_markers() -> None:
     for method in (
         AtomActorWorker.compute_log_probs,
+        AtomActorWorker.compute_ref_log_probs,
         AtomActorWorker.update_policy,
         AtomActorWorker.send_weights_rdma,
         AtomActorWorker.update_weights_ipc_send,
