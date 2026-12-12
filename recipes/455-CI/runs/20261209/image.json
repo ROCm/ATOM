@@ -1,0 +1,16 @@
+{
+ "image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261209",
+ "digest": "sha256:47533538c26581cfb11cc6f37169ed0aec7c0066376c29cc6fc41f99b0f36045",
+ "base_image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261205",
+ "atom": {
+  "commit": "f8b83d08057f9fea05184b4bb03d0603814d7d8c",
+  "date": "2026-12-09",
+  "title": "Model runners off userptr host memory: GPU-mapped host memory and DP Engram tables in GTT (decode freezes under memory compaction) (#4336)"
+ },
+ "aiter": {
+  "commit": "eff012836a0663f2dc82b6e3fa47a69d0f98295c",
+  "date": "2026-12-09",
+  "title": "[FlyDSL] gfx1250 NVFP4 pa_decode and sparse prefill v3: ROCDL WMMA enum attributes in FlyDSL 0.5.5 syntax (#9496)"
+ },
+ "dependency_changes": []
+}
