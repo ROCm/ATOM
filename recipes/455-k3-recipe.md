@@ -23,14 +23,16 @@
 > | c192 | `CT-D16b-flydsl` (W2) | **92.33** | **501** | 8.91 / 11.09 ms | 0.76 / 1.13 s | 1,179 s (2×613) | 73.57 / 338 |
 > | c112 | `CT-D16r-c112` | **111.7** | **311** | 7.58 / 9.27 ms | 0.55 / 0.81 s | 915 s (1×613) | 101.81 / 258 |
 > | c96 | `CT-D16p-c96` | 114.4 | **296** | 7.41 / 9.06 ms | 0.55 / 0.79 s | 1,023 s (1×613) | no c96; ~113 / ~233 between c64 and c112 |
+> | c64 | `CT-D16s-c64` (k=6) | 124.6 | **219** | 6.55 / 8.50 ms | 0.50 / 0.73 s | 1,505 s (1×613) | **135.78** / 182 |
 > | c32 | `CT-D16p-c32` | 139.6 | 122 | 6.13 / 7.45 ms | 0.43 / 0.65 s | 2,975 s (1×613) | **195.96** / 118 |
 >
 > - Every run: 0 failed turns, GSM8K 0.9636-0.9666, multi-turn check 8/8.
 > - **Against VR:**
 >   - VR's windows are official-length (≥ 2,400 s); ours are iteration windows, whose contexts are shorter.
->   - Ahead at c192 and c112; level at c96; behind at c1024 (P is the bound with 8 prefill GPUs, against VR's 16) and
->     on c32's interactivity (VR's low-concurrency points run TP8 prefill and TP8 decode workers; TTFT 0.17 against
->     our 0.43 s).
+>   - Ahead at c192 and c112; level at c96; behind at c1024 (P is the bound with 8 prefill GPUs, against VR's 16)
+>     and on c64 / c32's interactivity. At c64 our TPOT is lower than VR's (6.55 against 7.2 ms): the gap is TTFT
+>     (0.50 against 0.28 s), as at c32 (0.43 against 0.17 s). VR's low-concurrency points prefill on TP8; ours
+>     prefills one request through 8 PP stages one after another (~0.19 s), and the P -> D hand-off adds ~0.14 s.
 > - **Against DP8 on the same rack** (R1b, 16 GPUs, c192): 65.17 / 571. The wide D gives up 12% of tok/s/GPU for +42%
 >   interactivity.
 > - **c192 at DSpark k=5** gave 91.7 / 503, the same as k=4.
@@ -813,7 +815,7 @@ The 12-11 runs set these on top of `POINT`'s settings above. c96 and c32 run `PO
 | P FP8 prefill attention (`P_PREFILL_ATTN`) | flydsl | flydsl |
 | decode fusions (`K3_DECODE_FUSIONS`) | on | on (default) |
 | DSpark draft (`DSPARK_DRAFT`) | inferact (default) | radixark (default) |
-| DSpark draft tokens (`DSPARK_K`) | 4 | 4 (k=5 at c192: the same, #578) |
+| DSpark draft tokens (`DSPARK_K`) | 4 | 4 at c192 / c112 / c96 (k=5 at c192: the same, #578); 6 at c64 (3.37 tokens a forward against 3.10 at k=4: at 1-4 requests a rank D's step is mostly fixed cost) |
 
 - `K3_DECODE_FUSIONS` defaults to on only at c192, so set `K3_DECODE_FUSIONS=1` at c1024. Of its four switches,
   `AITER_S1F_DECODE_DISPATCH` does nothing at EP16: its table (`s1f_ctl._S1F_DECODE_DISPATCH`) has one key, Kimi-K3 at
