@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The fused MXFP4 MoE (``moe_tdm_gfx1250.build_moe``) at a step's width
+against itself on the same routes run as two halves, and against its own
+repeats, one GPU.
+
+A route's grouped row depends only on its token's latent and its expert's
+weights, so ``build_moe(T)``'s rows must equal, bit for bit, those of
+``build_moe(T // 2)`` on each half of the tokens; and every repeat of one
+launch must give the same rows (a race would not). This covers the widths past
+64 tokens, where the fused MoE keeps fewer latent K tiles resident (a DP step's
+tokens gathered from every rank), with and without an expert group mask.
+
+Weights and activations are random bytes with unit E8M0 scales.
+
+    python3 tools/kimi_k3_tp_moe_width_check.py --tokens 64,80,96,128 --group 0
+"""
+
+import argparse
+
+import torch
+
+LATENT, TOPK, EXPERTS, SLICE = 3584, 16, 896, 384
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tokens", default="64,80,96,128")
+    parser.add_argument(
+        "--group", type=int, default=None, help="serve expert half 0 or 1 only"
+    )
+    parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+    torch.cuda.set_device(0)
+
+    from atom.models.kimi_k3.mono.kernels.stages import moe_tdm_gfx1250 as moe
+    from atom.mono.runtime.compile import compile_kernels
+
+    dev = "cuda"
+    g = torch.Generator(device=dev).manual_seed(args.seed)
+
+    def fp4(n):
+        return torch.randint(0, 256, (n,), dtype=torch.uint8, device=dev, generator=g)
+
+    def unit(n):
+        return torch.full((n,), 0x7F, dtype=torch.uint8, device=dev)
+
+    weights = (
+        fp4(EXPERTS * 2 * SLICE * LATENT // 2),
+        unit(EXPERTS * 2 * SLICE * LATENT // 32),
+        fp4(EXPERTS * LATENT * SLICE // 2),
+        unit(EXPERTS * LATENT * SLICE // 32),
+    )
+    group = None if args.group is None else (args.group * EXPERTS // 2, EXPERTS // 2)
+
+    def run(kernel, ids, latent, scales):
+        tokens = ids.shape[0]
+        i32 = {"dtype": torch.int32, "device": dev}
+        inter = torch.empty(tokens * TOPK, moe.INTER_ROW_WORDS, **i32)
+        grouped = torch.full(
+            (tokens * TOPK, LATENT), float("nan"), dtype=torch.bfloat16, device=dev
+        )
+        flags = torch.zeros(max(tokens * TOPK, EXPERTS) * moe.FLAG_WORDS, **i32)
+        state = torch.zeros(moe.MOE_STATE_WORDS, **i32)
+        kernel.launcher(
+            ids.data_ptr(), latent.data_ptr(), scales.data_ptr(),
+            *(w.data_ptr() for w in weights), inter.data_ptr(), grouped.data_ptr(),
+            flags.data_ptr(), state.data_ptr(), stream=torch.cuda.current_stream(),
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        return grouped
+
+    ok = True
+    for tokens in (int(t) for t in args.tokens.split(",")):
+        half = tokens // 2
+        whole, part = (
+            moe.build_moe(tokens, group=group),
+            moe.build_moe(half, group=group),
+        )
+        compile_kernels([(whole.launcher, whole.abi), (part.launcher, part.abi)])
+        ids = torch.rand(tokens, EXPERTS, device=dev, generator=g).topk(TOPK, 1)
+        ids = ids.indices.to(torch.int32).contiguous()
+        latent = torch.randint(
+            -(2**31), 2**31 - 1, (tokens, LATENT // 8), dtype=torch.int32, device=dev,
+            generator=g,
+        )  # fmt: skip
+        scales = torch.full(
+            (tokens, LATENT // 128), 0x7F7F7F7F, dtype=torch.int32, device=dev
+        )
+        runs = [run(whole, ids, latent, scales) for _ in range(args.repeats)]
+        halves = torch.cat(
+            [
+                run(
+                    part,
+                    ids[i * half : (i + 1) * half].contiguous(),
+                    latent[i * half : (i + 1) * half].contiguous(),
+                    scales[i * half : (i + 1) * half].contiguous(),
+                )
+                for i in range(2)
+            ]
+        )
+        live = torch.ones(tokens * TOPK, dtype=torch.bool, device=dev)
+        if group is not None:
+            live = ((ids >= group[0]) & (ids < group[0] + group[1])).flatten()
+        first = runs[0][live]
+        unwritten = int(torch.isnan(first.float()).any(1).sum())
+        split = int(
+            (first.view(torch.int16) != halves[live].view(torch.int16)).any(1).sum()
+        )
+        repeat = [
+            int((r[live].view(torch.int16) != first.view(torch.int16)).any(1).sum())
+            for r in runs[1:]
+        ]
+        good = unwritten == 0 and split == 0 and not any(repeat)
+        ok &= good
+        print(
+            f"{tokens} tokens ({whole.name}): {'EXACT' if good else 'MISMATCH'};"
+            f" routes {int(live.sum())}, unwritten {unwritten}, differ from halves"
+            f" {split}, differ across repeats {repeat}",
+            flush=True,
+        )
+    raise SystemExit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
