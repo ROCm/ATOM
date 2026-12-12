@@ -261,6 +261,9 @@ class _Holder:
 
     def __init__(self, conn, payload: dict, views: dict, label: str, lock, places):
         self.conn, self.label = conn, label
+        # Placeholders a parallel first start writes its checkpoint into:
+        # handed out unchecked until it has (`_filled`).
+        self.filling = False
         self.lock = lock  # this GPU's (_DaemonLock): its state names the model
         self._payload_bytes = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
         self.views = views
@@ -377,14 +380,17 @@ class _Holder:
             self.moved.clear()
             return {k for k in now if now[k] != self.loaded[k]}
 
-    def _filled(self, key: dict, model: str, wrote=None) -> list[str]:
+    def _filled(self, key: dict, model: str, wrote=None, loaded=None) -> list[str]:
         """A load wrote ``model``'s weights into the storages (``wrote``: only
-        into those): serve them as they are now, under ``key``. Returns why
-        not."""
+        into those): serve them as they are now, under ``key``. ``loaded``:
+        the parameters it wrote, where they were placeholders until now.
+        Returns why not."""
         with self._check_lock:
             try:
                 payload = pickle.loads(self._payload_bytes)
                 payload["key"] = key
+                if loaded is not None:
+                    payload["loaded"] = loaded
                 self._payload_bytes = pickle.dumps(
                     payload, protocol=pickle.HIGHEST_PROTOCOL
                 )
@@ -398,7 +404,7 @@ class _Holder:
             self.moving = {
                 layer: at for layer, at in self.moving.items() if not at <= set(keys)
             }
-            self.poisoned = []
+            self.poisoned, self.filling = [], False
             # Not `checked`: a server that is connected may still write them.
             if wrote is not None:
                 return []  # the same checkpoint: its state names it already
@@ -429,7 +435,7 @@ class _Holder:
         where a server said it moved experts): bytes changed since (a client
         wrote into them), or of a layer a server was still moving experts of."""
         with self._check_lock:
-            if self.poisoned:
+            if self.poisoned or self.filling:
                 return self.poisoned
             with self._lock:
                 if self.checked == self.connects:
@@ -504,6 +510,9 @@ class _Server:
         # they are unfollowed (could not go on at the last resume).
         self.launches: dict = {}
         self.stopped = False  # `stop`: the weights are not to be used
+        # A parallel first start (daemon._fill): the weights are placeholders
+        # being written.
+        self.filling = False
         # Set by the daemon that runs this server (run_daemon): the checkpoint
         # its weights are, and `load`'s and `restore`'s doing: (checkpoint,
         # only these storages by GPU, said) -> why not, (said) -> why not.
@@ -637,6 +646,7 @@ class _Server:
                     # A rank that still loads answers nothing until it has.
                     gpus, stopped = sorted(self.serving), self.stopped
                     unfollowed = self.unfollowed
+                    filling = self.filling
                 poisoned = {}
                 # One wait for all the ranks: a ping's caller gives it 5 to 10 s.
                 until = time.monotonic() + 2
@@ -652,6 +662,7 @@ class _Server:
                         "poisoned": poisoned,
                         "stopped": stopped,
                         "unfollowed": unfollowed,
+                        "filling": filling,
                     },
                 )
                 return
@@ -670,7 +681,9 @@ class _Server:
                 unfit = self._unfit(req.get("keys") or {}) if attach else None
                 known = attach or gpu in self.holders
                 taken = self._taken(launch)
-                closed = taken or self._closed()
+                # Placeholders that are still written go to ranks: only the launch
+                # that started this daemon has a session before one attaches.
+                closed = taken or self._closed(attach)
                 # A load ends: a launch it would serve asks again (_answered).
                 waits = self._changing.locked() and not (
                     taken or unfit or self.stopping or self.held_by is not None
@@ -730,13 +743,15 @@ class _Server:
                 break
         return {"why": why[:25]} if why else None
 
-    def _closed(self) -> str | None:
-        """Why no server gets the weights now; None: one does."""
+    def _closed(self, attach: bool) -> str | None:
+        """Why no server gets the weights now; None: one does. ``attach``: a
+        launch's main process asks; a rank gets a parallel first start's
+        while they are written."""
         if self.stopping or self.held_by is not None:
             return "the daemon is shutting down"
         if self.stopped:
             return "the daemon's weights are stopped, until a load or a restore"
-        if self._changing.locked():
+        if self._changing.locked() and (attach or not self.filling):
             return "the daemon's weights are being stopped, loaded or restored"
         if self._unsettled() and not self._users():
             # Their launch has gone and they were not loaded again (_settle

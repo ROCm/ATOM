@@ -65,17 +65,18 @@ def _optional_flag_env(name: str) -> bool | None:
 
 def _preload_mode() -> str:
     """ATOM_PRELOAD: "off", "server" (1: take the weights from a weight cache
-    daemon) or "daemon" (be one)."""
+    daemon), "parallel" (as 1, and a daemon the launch starts hands its
+    weights out before it has loaded them) or "daemon" (be one)."""
     raw = os.getenv("ATOM_PRELOAD", "").strip().lower()
-    if raw == "daemon":
-        return "daemon"
+    if raw in ("daemon", "parallel"):
+        return raw
     if raw in ("", "0", "false", "no", "off"):  # as _flag_env reads a flag
         return "off"
     if raw in ("1", "true", "yes", "on"):
         return "server"
     raise ValueError(
-        "ATOM_PRELOAD must be on (1/true/yes/on), off (0/false/no/off) or "
-        f"daemon, not {raw!r}"
+        "ATOM_PRELOAD must be on (1/true/yes/on), off (0/false/no/off), "
+        f"parallel or daemon, not {raw!r}"
     )
 
 
@@ -1153,7 +1154,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # like the other directory knobs.
     "ATOM_RTL_TRACE_DIR": lambda: _optional_path_env("ATOM_RTL_TRACE_DIR"),
     # --- Model Loading ---
-    # Weight cache (docs/weight_cache.md): off, server or daemon.
+    # Weight cache (docs/weight_cache.md): off, server, parallel or daemon.
     "ATOM_PRELOAD": _preload_mode,
     "ATOM_DISABLE_MMAP": lambda: (
         os.getenv("ATOM_DISABLE_MMAP", "false").lower() == "true"

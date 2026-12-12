@@ -4718,7 +4718,7 @@ def main():
         # A weight cache daemon serves weights, not requests.
         from atom.model_loader.weight_cache.daemon import run_daemon
 
-        run_daemon(EngineArgs.from_cli_args(args))
+        run_daemon(EngineArgs.from_cli_args(args), placeholders=False)
         return
 
     _setup_frontend(args)

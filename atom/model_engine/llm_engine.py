@@ -100,11 +100,13 @@ class LLMEngine:
         self.config = config
         # Whether this engine's launch uses a weight cache daemon: asked once,
         # before its engines start, whose ranks then map that daemon's weights.
-        self._weight_session = (
-            envs.ATOM_PRELOAD == "server"
-            and weight_session.open_session(config, model, kwargs)
+        # Its daemon is told what it asked for (its launch's record).
+        mode = envs.ATOM_PRELOAD
+        asked = mode in ("server", "parallel")
+        self._weight_session = asked and weight_session.open_session(
+            config, model, kwargs, mode == "parallel"
         )
-        if envs.ATOM_PRELOAD == "daemon":
+        if mode == "daemon":
             logger.warning(
                 "ATOM_PRELOAD=daemon starts a weight cache daemon only from the "
                 "API server: this engine runs as without it"
