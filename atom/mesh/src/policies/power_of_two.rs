@@ -68,23 +68,25 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         // Access cached loads safely
         let loads_guard = self.cached_loads.read().ok();
 
-        // Try to get high-fidelity token loads for BOTH workers
-        let load1_tokens = loads_guard
+        // Try to get the loads the monitor sampled from the engines for BOTH workers:
+        // tokens for SGLang, requests for ATOM and vLLM
+        let load1_sampled = loads_guard
             .as_ref()
             .and_then(|m| m.get(worker1.url()).copied());
-        let load2_tokens = loads_guard
+        let load2_sampled = loads_guard
             .as_ref()
             .and_then(|m| m.get(worker2.url()).copied());
 
-        // If either worker is missing token data (e.g. monitor failure),
+        // If either worker is missing a sampled load (e.g. monitor failure),
         // we must degrade BOTH to request counts to ensure fairness.
-        let (load1, load2, branch) = match (load1_tokens, load2_tokens) {
-            (Some(t1), Some(t2)) => {
-                // Both have token data. Compare Tokens.
-                (t1, t2, "token_load")
+        let (load1, load2, branch) = match (load1_sampled, load2_sampled) {
+            (Some(s1), Some(s2)) => {
+                // Both have a sampled load. Compare sampled loads. The branch keeps its
+                // label, a metric label value, from when every sample was a token count.
+                (s1, s2, "token_load")
             }
             _ => {
-                // If One or both are missing token data.
+                // If One or both are missing a sampled load.
                 // Fallback to local request counts for BOTH.
                 (
                     worker1.load() as isize,

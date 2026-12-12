@@ -301,7 +301,7 @@ pub struct CliArgs {
     )]
     pub dp_aware_pools: Vec<String>,
 
-    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM),
+    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM, vLLM),
     /// replaying missed batches from engines that keep them
     /// (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every subscription
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]

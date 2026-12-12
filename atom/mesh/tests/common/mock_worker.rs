@@ -52,6 +52,7 @@ pub struct MockWorker {
     config: Arc<RwLock<MockWorkerConfig>>,
     kv_event_sources: Arc<RwLock<serde_json::Value>>,
     dp_size: Arc<RwLock<Option<usize>>>,
+    metrics: Arc<RwLock<Option<String>>>,
     model_path: Arc<RwLock<Option<String>>>,
     shutdown_handle: Option<tokio::task::JoinHandle<()>>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -63,6 +64,7 @@ impl MockWorker {
             config: Arc::new(RwLock::new(config)),
             kv_event_sources: Arc::new(RwLock::new(json!({}))),
             dp_size: Arc::new(RwLock::new(None)),
+            metrics: Arc::new(RwLock::new(None)),
             model_path: Arc::new(RwLock::new(None)),
             shutdown_handle: None,
             shutdown_tx: None,
@@ -77,6 +79,11 @@ impl MockWorker {
     /// The DP size a DP-aware router discovers at `/server_info`, not served until set.
     pub async fn set_dp_size(&self, dp_size: usize) {
         *self.dp_size.write().await = Some(dp_size);
+    }
+
+    /// The Prometheus text served at `/metrics`, not served until set.
+    pub async fn set_metrics(&self, metrics: &str) {
+        *self.metrics.write().await = Some(metrics.to_string());
     }
 
     /// The path the worker loaded its model from, served as SGLang's `/server_info`
@@ -96,6 +103,7 @@ impl MockWorker {
 
         let kv_event_sources = self.kv_event_sources.clone();
         let dp_size = self.dp_size.clone();
+        let metrics = self.metrics.clone();
         let model_path = self.model_path.clone();
         let model_info_path = self.model_path.clone();
         let models_root = self.model_path.clone();
@@ -105,6 +113,18 @@ impl MockWorker {
                 get(move || {
                     let sources = kv_event_sources.clone();
                     async move { Json(sources.read().await.clone()) }
+                }),
+            )
+            .route(
+                "/metrics",
+                get(move || {
+                    let metrics = metrics.clone();
+                    async move {
+                        match metrics.read().await.clone() {
+                            Some(metrics) => metrics.into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
                 }),
             )
             .route(

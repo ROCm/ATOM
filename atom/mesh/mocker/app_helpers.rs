@@ -84,7 +84,8 @@ async fn create_mocker_context_inner(
         worker_registry.clone(),
         policy_registry.clone(),
         client.clone(),
-        config.worker_startup_check_interval_secs,
+        config.backend,
+        config.load_sample_interval_secs(),
     )));
     let worker_job_queue = Arc::new(OnceLock::new());
     let workflow_engines = Arc::new(OnceLock::new());

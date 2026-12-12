@@ -1,9 +1,10 @@
 //! With `--kv-events`, the KV event stream of each worker registered by rank (and of a
 //! worker of one rank) is followed from its registration to its removal, at the endpoint
-//! the worker reports for the rank at `/kv_event_sources` (ROCm/ATOM#3275), and the rank
-//! reads meanwhile the store it reports offloading to. A worker of several ranks that is
-//! registered as one worker (its pool is left out of `--dp-aware-pools`, or the router is
-//! not DP-aware) has none of them followed: one worker follows one rank.
+//! the worker reports for the rank at `/kv_event_sources` (ROCm/ATOM#3275; vLLM serves it
+//! too), and the rank reads meanwhile the store it reports offloading to. A worker of
+//! several ranks that is registered as one worker (its pool is left out of
+//! `--dp-aware-pools`, or the router is not DP-aware) has none of them followed: one
+//! worker follows one rank.
 
 use async_trait::async_trait;
 use tracing::{info, warn};
@@ -51,7 +52,8 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             return Ok(StepResult::Skip);
         };
         let api_key = first.api_key().as_deref();
-        let sources = source::fetch(&app_context.client, first.base_url(), api_key)
+        let backend = app_context.router_config.backend;
+        let sources = source::fetch(&app_context.client, first.base_url(), api_key, backend)
             .await
             .map_err(|message| {
                 warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");
@@ -69,7 +71,7 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         if sources.is_empty() {
             warn!(
                 worker = first.base_url(),
-                "The engine has KV events off (ATOM_KV_EVENTS_ENABLE), or its publisher is null"
+                "The engine has KV events off (ATOM_KV_EVENTS_ENABLE, vLLM --kv-events-config), or its publisher is null"
             );
             return Ok(StepResult::Skip);
         }

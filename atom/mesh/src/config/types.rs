@@ -796,6 +796,54 @@ impl RouterConfig {
         config
     }
 
+    /// The interval, in seconds, at which the load monitor samples the workers' loads
+    /// for `power_of_two`: the smallest `load_check_interval_secs` among the
+    /// `power_of_two` policies of the configuration (the main policy and, in P/D mode,
+    /// the prefill and decode policies).
+    ///
+    /// The encode pool's own policy is not one of them. An encode worker is an
+    /// `--encoder-only` ATOM server, which builds no engine and so exports no sample of
+    /// `atom:scheduler_requests`, the gauge an ATOM worker's load is read from: its
+    /// pool has no sampled load at any interval, and its `power_of_two` compares the
+    /// router's own request counts. Counted, it would only make the monitor read every
+    /// prefill and decode engine more often.
+    ///
+    /// With none of them it is the worker startup check interval, not "never". The
+    /// monitor ticks at this interval whatever the policies, and fetches on every tick
+    /// at which the policy registry holds a `power_of_two` policy. A worker's `policy`
+    /// label creates one at runtime, for its model, when the model's first worker
+    /// registers (`PolicyRegistry::on_worker_added`): the loads are then sampled at
+    /// this fallback.
+    pub fn load_sample_interval_secs(&self) -> u64 {
+        let mut intervals = Vec::new();
+        let mut push = |policy: &PolicyConfig| {
+            if let PolicyConfig::PowerOfTwo {
+                load_check_interval_secs,
+            } = policy
+            {
+                intervals.push(*load_check_interval_secs);
+            }
+        };
+        push(&self.policy);
+        if let RoutingMode::PrefillDecode {
+            prefill_policy,
+            decode_policy,
+            ..
+        } = &self.mode
+        {
+            if let Some(policy) = prefill_policy {
+                push(policy);
+            }
+            if let Some(policy) = decode_policy {
+                push(policy);
+            }
+        }
+        intervals
+            .into_iter()
+            .min()
+            .unwrap_or(self.worker_startup_check_interval_secs)
+    }
+
     pub fn resolved_prepare_pool(&self) -> ConfigResult<PoolConfig> {
         let config = self.effective_prepare_pool();
         let workers = config.workers.unwrap_or_else(default_prepare_workers);
@@ -1542,6 +1590,55 @@ mod tests {
 
         assert_eq!(deserialized.host, "::1");
         assert_eq!(deserialized.port, 8888);
+    }
+
+    #[test]
+    fn load_sample_interval_is_the_smallest_power_of_two_interval_else_the_startup_check() {
+        let power_of_two = |load_check_interval_secs| PolicyConfig::PowerOfTwo {
+            load_check_interval_secs,
+        };
+        let regular = || RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        let pd = |prefill_policy, decode_policy| RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://prefill1".to_string(), None)],
+            decode_urls: vec!["http://decode1".to_string()],
+            prefill_policy,
+            decode_policy,
+            encode: Default::default(),
+        };
+        // The startup check interval, 7 s, is none of the policies'.
+        let interval = |mode, policy| {
+            let config = RouterConfig {
+                worker_startup_check_interval_secs: 7,
+                ..RouterConfig::new(mode, policy)
+            };
+            config.load_sample_interval_secs()
+        };
+
+        assert_eq!(interval(regular(), power_of_two(5)), 5);
+        // P/D: the smallest of the prefill, decode and main policies'.
+        let pools = pd(Some(power_of_two(30)), Some(power_of_two(10)));
+        assert_eq!(interval(pools, PolicyConfig::Random), 10);
+        let pools = pd(Some(power_of_two(30)), None);
+        assert_eq!(interval(pools, power_of_two(20)), 20);
+        let pools = pd(None, Some(power_of_two(30)));
+        assert_eq!(interval(pools, PolicyConfig::RoundRobin), 30);
+        // No power_of_two: the startup check interval.
+        assert_eq!(interval(regular(), PolicyConfig::RoundRobin), 7);
+        assert_eq!(interval(pd(None, None), PolicyConfig::Random), 7);
+        // The encode pool's own policy is not one of them: its workers have no load to
+        // sample, beside a decode pool's power_of_two or alone.
+        let encode_pool = |decode_policy| {
+            let mut pools = pd(None, decode_policy);
+            if let RoutingMode::PrefillDecode { encode, .. } = &mut pools {
+                encode.policy = Some(power_of_two(3));
+            }
+            pools
+        };
+        let pools = encode_pool(Some(power_of_two(30)));
+        assert_eq!(interval(pools, PolicyConfig::RoundRobin), 30);
+        assert_eq!(interval(encode_pool(None), PolicyConfig::RoundRobin), 7);
     }
 
     #[test]

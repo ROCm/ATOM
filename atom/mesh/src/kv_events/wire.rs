@@ -1,4 +1,4 @@
-//! ATOM's KV event payloads (ROCm/ATOM#3275), encoded as vLLM encodes its own: a batch
+//! KV event payloads as vLLM encodes them, and ATOM after it (ROCm/ATOM#3275): a batch
 //! is the msgpack array `[ts, events, data_parallel_rank]`, each event a map tagged by
 //! `type`, and fields not read here are ignored. Only the device tier of the
 //! full-attention group 0 is followed. Any other event shape, such as the arrays ATOM
@@ -127,7 +127,8 @@ fn on_device(fields: &Fields) -> Result<(), DropReason> {
     }
 }
 
-/// ATOM leaves both fields out for the full-attention group 0.
+/// ATOM leaves both fields out for the full-attention group 0; vLLM names the kind of
+/// its spec, and these are its `FullAttentionSpec` subclasses.
 fn full_attention(fields: &Fields) -> Result<(), DropReason> {
     let group = match fields.get("group_idx") {
         None => 0,
@@ -138,7 +139,7 @@ fn full_attention(fields: &Fields) -> Result<(), DropReason> {
         Some(kind) => Some(kind.as_str().ok_or(DropReason::Decode)?),
     };
     match (group, kind) {
-        (0, None | Some("full_attention")) => Ok(()),
+        (0, None | Some("full_attention" | "mla_attention" | "sink_full_attention")) => Ok(()),
         _ => Err(DropReason::Group),
     }
 }
