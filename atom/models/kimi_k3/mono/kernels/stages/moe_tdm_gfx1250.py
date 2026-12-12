@@ -1140,9 +1140,10 @@ def build_moe(
     if max_pick_tiles is not None and tiles > max_pick_tiles:
         tiles = max_pick_tiles
         split = 16 * max_pick_tiles
-    # union entries at most: one an expert, and an extra one a split's worth
-    # of picks past the first
-    slots = min(routes, EXPERTS + (0 if split is None else routes // split))
+    # union entries at most: one an expert it serves (a group's experts under
+    # a group mask), and an extra one a split's worth of picks past the first
+    served = EXPERTS if group is None else group[1]
+    slots = min(routes, served + (0 if split is None else routes // split))
     # the hot experts' list (a count, then the experts past the split size)
     hot_words = 1 if split is None else 2 + routes // split
     # Past 48 rows every token's latent and a ring of four do not fit: a
