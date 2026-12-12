@@ -24,6 +24,7 @@ except ImportError:
 from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
 from torch import nn
 
+from atom.config import get_current_atom_config
 from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
     supports_a8w4_attention,
 )
@@ -59,6 +60,10 @@ from atom.model_ops.linear import (
     MergedReplicatedLinear,
     ReplicatedLinear,
     RowParallelLinear,
+)
+from atom.model_ops.sparse_indexer_chunk import (
+    indexer_pd_consumer,
+    indexer_qsplit_world,
 )
 from atom.model_ops.utils import atom_parameter
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
@@ -116,9 +121,44 @@ class Indexer(nn.Module):
         # Read the fuse flag once: `project` runs it under `@eager_region`, so
         # an `os.getenv` there would cost ~1.5us every step.
         self.fuse_weights_proj = envs.ATOM_DSV41_FUSE_WEIGHTS_PROJ
+        self.prefill_tp_rank = self._prefill_tp_rank()
         if spec.mode == AttentionMode.FULL:
             self.wk = ReplicatedLinear(config.head_dim, self.head_dim, bias=False)
             self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
+
+    def _prefill_tp_rank(self):
+        """Rank in a plain TP4 group with replicated index queries and keys."""
+        if not (
+            envs.ATOM_DSV41_PREFILL_INDEXER_TP
+            and self.spec.ratio == 2
+            and self.spec.candidate_owner is None
+            and (self.heads, self.head_dim, self.topk) == (32, 128, 512)
+        ):
+            return None
+        config = get_current_atom_config()
+        tp = get_tp_group()
+        if tp.world_size != 4 or config.sequence_parallel_size != 1:
+            return None
+        world = indexer_qsplit_world(
+            tp.world_size,
+            physical_tp=torch.distributed.get_world_size(tp.device_group),
+            enabled=True,
+            gfx1250_opus=False,
+            dp_attention=config.enable_dp_attention,
+            tbo=config.enable_tbo,
+            pcp=config.prefill_context_parallel_size,
+            dcp=config.decode_context_parallel_size,
+            kv_consumer=indexer_pd_consumer(config.kv_transfer_config),
+        )
+        if world == 1:
+            return None
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        if (
+            getattr(props, "gcnArchName", "").split(":")[0] == "gfx942"
+            and props.multi_processor_count == 80
+        ):
+            return tp.rank_in_group
+        return None
 
     def project_keys(self, latent, rope, positions):
         """The BF16 index key. Whatever the plane stores it as is the cache's."""
@@ -213,6 +253,14 @@ class Indexer(nn.Module):
                 topk=self.topk,
                 weights_scale=self.weights_scale,
                 workspace=cache.workspace,
+                prefill_tp_rank=(
+                    self.prefill_tp_rank
+                    if self.prefill_tp_rank is not None
+                    and step.is_prefill
+                    and not step.tentative
+                    and step.scheduled_bs == 1
+                    else None
+                ),
                 **self._bounds(cache, step),
             ),
             step,

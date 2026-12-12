@@ -961,3 +961,221 @@ def test_indexer_project_fuses_only_the_natural_plane(
     else:
         assert branch == {"name": "quant", "layout": layout}
         assert got == ("quant", "standalone")
+
+
+@pytest.fixture(scope="module")
+def prefill_indexer_modules():
+    from aiter_stub import atom_without_aiter
+
+    # These host dispatch checks use CPU metadata. Load the real ATOM code
+    # with the repository's AITER/Triton stubs on the plain CPU CI runner.
+    with atom_without_aiter() as load:
+        yield (
+            load("atom.model_ops.deepseek_v41.paged_scoring"),
+            load("atom.models.deepseek_v41.attention"),
+        )
+
+
+@pytest.mark.parametrize(
+    "rows,width,rank,split_world",
+    [
+        (8192, 49024, 0, 4),
+        (8192, 49024, 3, 4),
+        (2048, 50048, 2, 4),
+        (2048, 50048, None, 1),
+        (128, 50048, 0, 1),
+        (2048, 1024, 0, 1),
+    ],
+)
+def test_prefill_tp_score_bands(
+    prefill_indexer_modules, rows, width, rank, split_world
+):
+    scoring, _ = prefill_indexer_modules
+    cache = scoring.IndexCache(torch.empty(1, 8, 132, device="meta"), None, 8)
+    weights = torch.empty(rows, 32, device="meta")
+    ends = torch.empty(rows, dtype=torch.int32, device="meta")
+    table = torch.empty(rows, width // 8, dtype=torch.int32, device="meta")
+    plan = scoring._index_rows(
+        cache, weights, table, ends, width, None, None, None, rank
+    )
+    stride = rows // split_world
+    start = (rank or 0) * stride if split_world > 1 else 0
+    assert plan.split.world == split_world
+    assert plan.out_rows == rows
+    assert (plan.bands[0][0], plan.bands[-1][1]) == (start, start + stride)
+    assert all(left[1] == right[0] for left, right in zip(plan.bands, plan.bands[1:]))
+
+
+def test_score_topk_paged_gathers_four_prefill_partitions(
+    prefill_indexer_modules, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from atom.model_ops.indexer import score as shared
+
+    scoring, _ = prefill_indexer_modules
+    rows, live, width, k = 2048, 1952, 50048, 512
+    query = torch.arange(rows).view(rows, 1, 1)
+    weights = torch.ones(rows, 1)
+    units = IndexUnits(torch.empty(1, 8, 132, dtype=torch.uint8))
+    tiles = torch.zeros(1, width // 8, dtype=torch.int32).expand(rows, -1)
+    visible = torch.full((rows,), k + 1, dtype=torch.int32)
+    visible[live:] = 0
+    keys = torch.arange(k + 1)
+    scored_rows, gathers = [], []
+
+    # Only 513 keys are live. Give each query a different ranking and run the
+    # GPU kernels' part on CPU, leaving the scorer's band and slot slicing intact.
+    def logits(q, cache, weights, scores, ends, table, width, **kwargs):
+        row_ids = q[:, 0, 0, 0]
+        scored_rows.append(row_ids)
+        scores[:, : len(keys)] = -(keys - (row_ids % len(keys))[:, None]).abs()
+
+    def select(scores, group, ends, out, *strides, k, stable):
+        assert stable
+        order = scores[:, : len(keys)].argsort(dim=1, descending=True, stable=True)
+        indices = order[:, :k].sort(dim=1).values
+        out.copy_(torch.where(ends[:, None] > 0, indices, -1))
+
+    # Run the ranks in order. Once all four have contributed their actual
+    # local slot, complete the in-place CPU gather into every rank's output.
+    def all_gather(out, slot, *, group):
+        assert group == "tp"
+        gathers.append((out, slot.clone()))
+        if len(gathers) == 4:
+            joined = torch.cat([part for _, part in gathers])
+            for target, _ in gathers:
+                target.copy_(joined)
+
+    monkeypatch.setenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2")
+    monkeypatch.setattr(scoring, "quantize_query_rows", lambda q: (q, weights))
+    monkeypatch.setattr(scoring, "fold_query_scale", lambda w, s, factor: w)
+    monkeypatch.setattr(shared, "_fp8_paged_mqa_logits", logits)
+    monkeypatch.setattr(shared, "top_k_per_row_decode", select)
+    monkeypatch.setattr(
+        shared, "get_tp_group", lambda: SimpleNamespace(device_group="tp")
+    )
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", all_gather)
+
+    args = (query, weights, units, tiles, visible)
+    reference, _ = scoring.score_topk_paged(*args, topk=k, weights_scale=1)
+    assert not gathers
+    assert torch.equal(reference[0], keys[:k])
+    assert (reference[live:] == -1).all()
+    results = []
+    for rank, local_rows in enumerate(query.flatten().chunk(4)):
+        scored_rows.clear()
+        selected, _ = scoring.score_topk_paged(
+            *args, topk=k, weights_scale=1, prefill_tp_rank=rank
+        )
+        assert torch.equal(torch.cat(scored_rows), local_rows)
+        results.append(selected)
+    assert len(gathers) == 4
+    for selected in results:
+        torch.testing.assert_close(selected, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "rank,prefill,tentative,batch_size,expected_rank",
+    [
+        (0, True, False, 1, 0),
+        (3, True, False, 1, 3),
+        (None, True, False, 1, None),
+        (3, False, False, 1, None),
+        (3, True, True, 1, None),
+        (3, True, False, 2, None),
+    ],
+    ids=["rank-zero", "rank-three", "disabled", "decode", "tentative", "batched"],
+)
+def test_indexer_score_forwards_rank_only_for_single_prefill(
+    prefill_indexer_modules,
+    monkeypatch,
+    rank,
+    prefill,
+    tentative,
+    batch_size,
+    expected_rank,
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    _, attention = prefill_indexer_modules
+    scorer = Mock(return_value=(None, None))
+    monkeypatch.setattr(attention, "score_topk_paged", scorer)
+    indexer = SimpleNamespace(
+        prefill_tp_rank=rank,
+        topk=512,
+        weights_scale=1.0,
+        _plane=lambda cache, step: (None, None, None),
+        _bounds=lambda cache, step: {},
+        _publish=Mock(),
+    )
+    cache = SimpleNamespace(geometry=SimpleNamespace(index_fp4=False), workspace=None)
+    step = SimpleNamespace(
+        is_prefill=prefill, tentative=tentative, scheduled_bs=batch_size
+    )
+    attention.Indexer.score(indexer, None, None, cache, step)
+    scorer.assert_called_once()
+    assert scorer.call_args.kwargs.get("prefill_tp_rank") == expected_rank
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "tp4",
+        "off",
+        "dp",
+        "pcp",
+        "dcp",
+        "sp",
+        "tbo",
+        "simulated",
+        "pd_consumer",
+        "multi_pd_consumer",
+        "pd_producer",
+        "offload_consumer",
+    ],
+)
+def test_prefill_tp_requires_replicated_queries(
+    prefill_indexer_modules, monkeypatch, mode
+):
+    from types import SimpleNamespace
+
+    _, attention = prefill_indexer_modules
+
+    monkeypatch.setenv("ATOM_DSV41_PREFILL_INDEXER_TP", "0" if mode == "off" else "1")
+    consumer = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
+    transfers = {
+        "pd_consumer": consumer,
+        "multi_pd_consumer": {"kv_connector": "multi", "connectors": [consumer]},
+        "pd_producer": dict(consumer, kv_role="kv_producer"),
+        "offload_consumer": dict(consumer, kv_connector="lmcache_mp"),
+    }
+    config = SimpleNamespace(
+        kv_transfer_config=transfers.get(mode),
+        enable_dp_attention=mode == "dp",
+        enable_tbo=mode == "tbo",
+        sequence_parallel_size=2 if mode == "sp" else 1,
+        prefill_context_parallel_size=2 if mode == "pcp" else 1,
+        decode_context_parallel_size=2 if mode == "dcp" else 1,
+    )
+    tp = SimpleNamespace(world_size=4, rank_in_group=2, device_group=None)
+    monkeypatch.setattr(attention, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(attention, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda _: 1 if mode == "simulated" else 4
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(gcnArchName="gfx942", multi_processor_count=80),
+    )
+    indexer = SimpleNamespace(
+        spec=SimpleNamespace(ratio=2, candidate_owner=None),
+        heads=32,
+        head_dim=128,
+        topk=512,
+    )
+    expected = 2 if mode in ("tp4", "pd_producer", "offload_consumer") else None
+    assert attention.Indexer._prefill_tp_rank(indexer) == expected

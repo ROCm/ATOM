@@ -162,6 +162,16 @@ def qsplit_rows(num_rows: int, rank: int, world_size: int) -> tuple[int, int, in
     return rows_per_rank, slot_lo, row_lo, row_hi
 
 
+def indexer_pd_consumer(kv_transfer_config: dict | None) -> bool:
+    """A P/D decode instance: its P/D connector, `multi`'s sub-connector
+    included, is a `kv_consumer`. A load-only offload node, also
+    `kv_consumer`, has no P/D connector and is not one."""
+    from atom.kv_transfer.disaggregation.factory import pd_transfer_config
+
+    pd = pd_transfer_config(kv_transfer_config)
+    return pd is not None and pd.get("kv_role") == "kv_consumer"
+
+
 def indexer_qsplit_world(
     tp: int,
     *,
