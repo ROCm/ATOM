@@ -11,6 +11,8 @@ import pytest
 import torch
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 
+from atom.model_ops.qwen4_exp.ops.qsa import FP8_DTYPE
+from atom.model_ops.qwen4_exp.qsa_attention import Qwen4ExpAttention
 from atom.plugin.sglang.qwen4_exp_pd import NativePLESlotState, append_native_qsa_state
 
 
@@ -241,8 +243,9 @@ def test_native_pd_registration_accepts_prepared_target(native_pd_hooks, entry):
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, FP8_DTYPE])
 def test_disabled_graph_startup_prepares_qsa_and_ple(
-    native_pd_hooks, monkeypatch, role
+    native_pd_hooks, monkeypatch, role, kv_dtype
 ):
     from sglang.srt import runtime_context
     from sglang.srt.managers.scheduler import Scheduler
@@ -280,7 +283,9 @@ def test_disabled_graph_startup_prepares_qsa_and_ple(
     req_pool = object.__new__(HybridReqToTokenPool)
     req_pool.mamba_pool = mamba
     layer = SimpleNamespace(is_qsa_attention=True, layer_num=3)
-    layer.bind_caches = lambda *buffers: setattr(layer, "bound", buffers)
+    layer.bind_caches = lambda *args, **kwargs: Qwen4ExpAttention.bind_caches(
+        layer, *args, **kwargs
+    )
     native = SimpleNamespace(
         modules=lambda: [layer], parameters=lambda: iter([torch.zeros(1)])
     )
@@ -302,8 +307,20 @@ def test_disabled_graph_startup_prepares_qsa_and_ple(
         ),
         torch_dtype=torch.bfloat16,
     )
-    kv = (torch.zeros(128, 1, 4), torch.zeros(128, 1, 4))
-    pool = SimpleNamespace(size=64, page_size=64, get_kv_buffer=lambda _: kv)
+    kv = (
+        torch.zeros(128, 1, 4, dtype=kv_dtype),
+        torch.zeros(128, 1, 4, dtype=kv_dtype),
+    )
+    pool = SimpleNamespace(
+        size=64,
+        page_size=64,
+        get_kv_buffer=lambda _: kv,
+        full_attention_layer_id_mapping={3: 0},
+        full_kv_pool=SimpleNamespace(
+            k_scale_buffer=[torch.ones(128, 1)],
+            v_scale_buffer=[torch.ones(128, 1)],
+        ),
+    )
     runner = object.__new__(ModelRunner)
     runner.model = wrapper
     runner.token_to_kv_pool = pool
@@ -320,7 +337,13 @@ def test_disabled_graph_startup_prepares_qsa_and_ple(
     assert ple in mamba._slot_siblings
     assert ple.conv is native._atom_ple_conv_state
     assert ple.ngram is native._atom_ple_ngram_state
-    assert layer.bound[2].data_ptr() == pool._atom_pd_qsa[0][0].data_ptr()
+    tensors, ids = pool._atom_pd_qsa
+    assert tensors[0].data_ptr() == layer.raw_key_cache.data_ptr()
+    if kv_dtype == FP8_DTYPE:
+        assert ids == [3, 3, 3, 3]
+        assert tensors[2:] == [layer.k_scale_cache, layer.v_scale_cache]
+    else:
+        assert ids == [3, 3]
 
     args = empty_args()
     getattr(native_pd_hooks, role).setup_state_kv_args(

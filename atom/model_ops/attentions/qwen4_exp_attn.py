@@ -103,8 +103,8 @@ class Qwen4ExpQSAMetadata:
     # so a short request does not pay for the whole engine context.
     max_seq_len: int
     # Eager prefill only, for the aiter FlyDSL sparse attention: host per-request
-    # (query_lens, seq_lens) of the packed tokens, and, when any request has a
-    # prefix, the flat token-cache rows of every request's full context in
+    # (query_lens, seq_lens) of the packed tokens, and, for cached prefixes or
+    # FP8 KV, the flat token-cache rows of every request's full context in
     # request-major order (int32, the kernel's slot table). None elsewhere.
     host_lens: tuple[tuple[int, ...], tuple[int, ...]] | None = None
     context_slots: torch.Tensor | None = None

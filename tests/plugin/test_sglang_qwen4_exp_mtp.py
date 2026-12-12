@@ -6,6 +6,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+from atom.model_ops.qwen4_exp.ops.qsa import FP8_DTYPE
 from atom.plugin.config import _build_atom_speculative_config_from_sglang
 from atom.plugin.sglang.models.qwen4_exp import (
     flatten_qwen4_exp_hc,
@@ -211,8 +212,9 @@ class _QsaLayer:
         self.head_dim = 4
         self.bound = None
 
-    def bind_caches(self, k, v, raw, compressed, rope):
+    def bind_caches(self, k, v, raw, compressed, *, k_scale_cache, v_scale_cache):
         self.bound = (k, v, raw, compressed)
+        self.scales = k_scale_cache, v_scale_cache
 
 
 class _Pool:
@@ -256,6 +258,7 @@ def test_bind_qsa_caches_uses_explicit_layer_mapping(model_type, pool_layer):
     assert v.data_ptr() == pool._bufs[pool_layer][1].data_ptr()
     assert raw.shape[0] == 1
     assert compressed.shape == (1, 16, 1, 8)
+    assert layer.scales == (None, None)
     assert model._atom_qwen4_exp_qsa_bound is True
 
 
@@ -278,6 +281,160 @@ def test_qsa_side_caches_include_kv_padding_page():
     # The last physical page remains addressable despite pool.size == 64.
     raw[1].fill_(7)
     assert raw[1].min() == 7
+
+
+def test_fp8_qsa_scales_alias_correct_pool_layer_and_padding_page():
+    layers = [_QsaLayer(3), _QsaLayer(7)]
+    model = SimpleNamespace(
+        modules=lambda: layers, parameters=lambda: iter([torch.zeros(1)])
+    )
+    k_scales = [torch.full((128, 2), value) for value in (1.0, 2.0)]
+    v_scales = [torch.full((128, 2), value) for value in (3.0, 4.0)]
+    kv = torch.zeros((128, 2, 4), dtype=torch.uint8).view(FP8_DTYPE)
+    pool = SimpleNamespace(
+        size=64,
+        get_kv_buffer=lambda _: (kv, kv.clone()),
+        full_attention_layer_id_mapping={7: 0, 3: 1},
+        full_kv_pool=SimpleNamespace(k_scale_buffer=k_scales, v_scale_buffer=v_scales),
+    )
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="qwen4_exp_text", indexer_head_dim=8)
+    )
+    bind_qsa_caches(model, SimpleNamespace(token_to_kv_pool=pool, page_size=64), config)
+
+    for layer, slot in zip(layers, (1, 0), strict=True):
+        k, v, raw, compressed = layer.bound
+        assert k.dtype == v.dtype == FP8_DTYPE
+        assert raw.dtype == compressed.dtype == torch.bfloat16
+        k_scale, v_scale = layer.scales
+        assert k_scale.shape == v_scale.shape == (2, 64, 2)
+        assert k_scale.data_ptr() == k_scales[slot].data_ptr()
+        assert v_scale.data_ptr() == v_scales[slot].data_ptr()
+
+
+@pytest.mark.parametrize(
+    "draft_dtype,draft_extra",
+    [(torch.bfloat16, 320 + 512), (FP8_DTYPE, 320 + 8)],
+)
+def test_fp8_qsa_budget_includes_native_index_scales_and_draft(
+    draft_dtype, draft_extra
+):
+    from atom.plugin.sglang.qwen4_exp_fp8_kv import _extra_cell_bytes
+
+    assert (
+        _extra_cell_bytes(
+            target_dtype=FP8_DTYPE,
+            draft_dtype=draft_dtype,
+            kv_heads=1,
+            kv_width=512,
+            target_layers=12,
+            draft_layers=1,
+            index_width=128,
+            compress_ratio=4,
+        )
+        == 12 * (320 + 8) + draft_extra
+    )
+
+
+@pytest.mark.parametrize("arch,cu", [("gfx950", 256), ("gfx942", 120), ("gfx942", 80)])
+def test_fp8_qsa_kv_is_scoped_to_mi308x(monkeypatch, arch, cu):
+    from aiter.jit.utils import chip_info
+
+    from atom.plugin.sglang.qwen4_exp_fp8_kv import _require_mi308x_fp8_kv
+
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: cu)
+    if (arch, cu) == ("gfx942", 80):
+        _require_mi308x_fp8_kv()
+    else:
+        with pytest.raises(ValueError, match="requires MI308X"):
+            _require_mi308x_fp8_kv()
+
+
+def test_fp8_qsa_pool_cpu_copy_round_trip(monkeypatch):
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    from sglang.srt.mem_cache import memory_pool
+
+    from atom.plugin.sglang import qwen4_exp_fp8_kv
+    from atom.plugin.sglang.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+    configurator = pytest.importorskip(
+        "sglang.srt.mem_cache.kv_cache_configurator", exc_type=ImportError
+    ).KVCacheConfigurator
+    if not hasattr(configurator, "_hybrid_full_attention_pool_class"):
+        pytest.skip("SGLang lacks the hybrid full-attention pool hook")
+    pool_configurator = pytest.importorskip(
+        "sglang.srt.model_executor.pool_configurator", exc_type=ImportError
+    )
+
+    if not torch.cuda.is_available() or (
+        get_gfx_runtime() != "gfx942" or get_cu_num() != 80
+    ):
+        pytest.skip("FP8 QSA KV requires MI308X")
+
+    # The installer swaps these hooks process-wide. Save them for teardown.
+    monkeypatch.setattr(
+        configurator,
+        "_hybrid_full_attention_pool_class",
+        configurator._hybrid_full_attention_pool_class,
+    )
+    monkeypatch.setattr(
+        pool_configurator,
+        "create_memory_pool_configurator",
+        pool_configurator.create_memory_pool_configurator,
+    )
+    qwen4_exp_fp8_kv.install_qwen4_exp_fp8_kv_pool_patch()
+
+    config = object.__new__(configurator)
+    config.model = object.__new__(Qwen4ExpForConditionalGeneration)
+    config.use_mla_backend = False
+    config.kv_cache_dtype = FP8_DTYPE
+    config.kv_cache_dtype_str = "fp8_e4m3"
+    config.post_capture_kv_active = False
+    pool_class = config._hybrid_full_attention_pool_class(
+        mha_pool_class=memory_pool.MHATokenToKVPool,
+        mla_pool_class=None,
+        dsa_pool_class=None,
+    )
+    device = "cuda"
+    pool = pool_class(
+        size=192,
+        page_size=64,
+        dtype=FP8_DTYPE,
+        head_num=2,
+        head_dim=8,
+        layer_num=2,
+        device=device,
+        enable_memory_saver=False,
+        enable_alt_stream=False,
+        kv_cache_layout="nhd",
+    )
+    pool.cpu_offloading_chunk_size = 2
+    source = torch.tensor([64, 67, 129], device=device)
+    destination = torch.tensor([131, 65, 133], device=device)
+    planes = pool.k_buffer + pool.v_buffer + pool.k_scale_buffer + pool.v_scale_buffer
+    originals = []
+    for index, plane in enumerate(planes):
+        values = torch.arange(source.numel() * plane[0].numel(), dtype=torch.float32)
+        values = values.reshape(source.numel(), *plane.shape[1:])
+        if plane.dtype == torch.float32:
+            values = values / 8 + index + 0.25
+        else:
+            values = values + 32 * index + 1
+        values = values.to(plane.dtype)
+        plane[source] = values.to(device)
+        originals.append(values)
+
+    saved = pool.get_cpu_copy(source)
+    for k_scale, v_scale in saved[1]:
+        assert k_scale.device.type == v_scale.device.type == "cpu"
+    for plane in planes:
+        plane[source] = 0
+    pool.load_cpu_copy(saved, destination)
+
+    for plane, expected in zip(planes, originals, strict=True):
+        torch.testing.assert_close(plane[destination].cpu(), expected, atol=0, rtol=0)
+        assert torch.count_nonzero(plane[source]).item() == 0
 
 
 def test_target_qsa_missing_layer_does_not_fall_back_to_zero():

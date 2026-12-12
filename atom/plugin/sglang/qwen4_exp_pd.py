@@ -90,10 +90,13 @@ def prepare_native_pd_buffers(runner):
     compressed = native._atom_qwen4_exp_qsa_compressed
     layers = [m for m in native.modules() if getattr(m, "is_qsa_attention", False)]
     layer_ids = [0 if is_draft else int(m.layer_num) for m in layers]
-    pool._atom_pd_qsa = (
-        list(raw.unbind(0)) + list(compressed.unbind(0)),
-        layer_ids * 2,
-    )
+    tensors = list(raw.unbind(0)) + list(compressed.unbind(0))
+    tensor_layer_ids = layer_ids * 2
+    if layers[0].k_scale_cache is not None:
+        tensors += [layer.k_scale_cache for layer in layers]
+        tensors += [layer.v_scale_cache for layer in layers]
+        tensor_layer_ids += layer_ids * 2
+    pool._atom_pd_qsa = tensors, tensor_layer_ids
     if os.environ.get("ATOM_FLASH_PD_VERIFY_DIR"):
         from atom.plugin.sglang.qwen4_exp_pd_verify import register_verify_views
 
