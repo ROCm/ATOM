@@ -31,7 +31,7 @@ serde_json = { version = "1.0", default-features = false, features = [
     "preserve_order",
 ] }
 sha2 = "0.11"
-tokio = { version = "1.42.0", features = ["full"] }
+tokio = { version = "1.42.0", features = ["full", "test-util"] }
 tonic = { version = "0.14.2", features = ["gzip", "transport"] }
 tower = { version = "0.5", features = ["util"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
@@ -40,4 +40,3 @@ zeromq = "0.7"
 [dev-dependencies]
 metrics = "0.24.2"
 metrics-exporter-prometheus = "0.17.0"
-tokio = { version = "1.42.0", features = ["test-util"] }
