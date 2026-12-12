@@ -51,6 +51,75 @@ clients (curl, OpenAI SDK, lm-eval) work without modification.
 | `POST` | `/model_weight/stop` | Stop the servers that have those weights until a `load` or a `restore` |
 | `POST` | `/model_weight/restore` | Give those weights back as their load left them |
 | `GET`  | `/model_weight/status` | What the weight cache daemon holds |
+| `POST` | `/recapture` | Drain the engines and record their CUDA graphs again over the KV pool they hold (`{"timeout": s, "capture_timeout": s}`; see Recapture) |
+
+### Recapture: drain and record the CUDA graphs again
+
+`POST /recapture` (`LLMEngine.recapture`) is for when what a graph replays has to be read
+again with nothing else changed: the runner changed what it calls, the weights were rewritten
+in place, an operator wants the graphs refreshed, or a capture failed and has to be retried.
+The engine does the steps itself, in one command, and the KV pool is neither released nor
+moved:
+
+1. drain, one scope (`with core_mgr.drained(timeout)`; pipeline parallelism and P/D instances
+   refuse here): the running requests finish and new ones are held until the scope ends;
+2. every runner drops its graphs (`release_cudagraphs`), returns the graph pool, and records
+   them again; under DP every engine does it in the same round of its loop (`dp_sync`, the
+   capture runs the model's collectives);
+3. the ranks of all engines agree (`group_agree` on the world's CPU group): first "can every rank
+   capture?" (a rank that cannot refuses before anything is dropped), then before each step that
+   runs collectives, so a rank that fails in host code does not strand its peers in a collective,
+   and last the verdict: when any rank failed, every rank drops its graphs and every engine serves
+   eagerly together. Only a recapture votes: the capture at start-up runs no collective more than
+   it did and raises what it raised;
+4. the scope ends (admission opens) and the held requests run. The prefix index is dropped (the
+   capture may zero the pool).
+
+Body (all optional): `{"timeout": 300, "capture_timeout": 120}`, seconds in `(0, 3600]`:
+`timeout` bounds the drain, `capture_timeout` the capture itself: the watchdog of an engine
+waiting for its ranks (a rank stuck in a collective, or in a vote a stuck peer never reached);
+the engines call it a little before `capture_timeout` is over, so that their answer arrives in time.
+It cannot tell a slow capture from a stuck one, and its verdict (`wedged`, below) is final: give
+it well more than the capture at start-up took (the `cudagraph capture ... cost` line of the log). One
+call at a time: a second one while the first runs is a 409.
+
+200, every engine has its graphs again:
+
+```json
+{"recaptured": true, "restart_required": false,
+ "phases": {"drain_s": 11.0, "capture_s": 2.8, "total_s": 14.1},
+ "engines": [{"engine": 0, "status": "ok", "graphs": "captured", "capture_s": 2.8,
+              "error": null, "restart_required": false}]}
+```
+
+`graphs` is `"captured"`, `"eager"` (the runner was started with `enforce_eager`: nothing to
+record) or `"failed"`. Other statuses: 409 `{"detail": reason}` when no graph was dropped (an
+engine cannot drain, a rank is not ready to capture, a restart is required already; a held request
+whose KV was already loaded has given it back by then and recomputes); 504 the drain
+missed its deadline (nothing changed); 422 malformed body. **500 with the report above** when a
+capture did not end well: `recaptured` is false and each engine's `status` is `"failed"` (the
+graphs are gone on every rank of every engine, which serve eagerly together; `enforce_eager` is
+not touched) or `"wedged"`. The service continues after a `"failed"`: call `POST /recapture`
+again to record them again; success clears the state. `atom:cudagraph_degraded_engines` counts
+the engines that serve eagerly because of it. Sleep / wake keeps its own graph handling, as
+before: a wake whose capture fails sets `enforce_eager` on that runner, which this state does not
+show and a recapture does not undo (ranks that all run eager answer `"eager"`; ranks that
+disagree refuse, 409).
+
+Two outcomes cannot be recovered in process, and the report says `restart_required: true`:
+
+- `wedged` (`/health` 503): a rank or a peer did not answer within
+  `capture_timeout`, stuck in a collective its peer left (a failure inside a forward between its
+  collectives, or inside a collective kernel: only the watchdog sees it). The drain scope is not
+  left, so the hold stays (the engines cannot exit it cleanly while a rank is stuck); every later
+  call is a 409; restart the process.
+- with an aiter that has no `aiter.dist.parallel_state.release_graph_buffers`: the engines serve
+  eagerly but no capture can succeed any more (a `"failed"` that says so, then 409 for every later
+  call). After a failure in the recording on one rank of a TP group, the custom all-reduce keeps
+  the graph buffers the ranks recorded and registers them by position, so the ranks' lists stay
+  unequal (`ranks recorded different numbers of CUDA graph buffers`), and a restart brings the
+  graphs back. Where aiter has that function the runner calls it when it drops its graphs, and
+  this is an ordinary `"failed"`: the next call records them again.
 
 ### Request models
 
@@ -870,7 +939,8 @@ During CUDA-graph capture (server bring-up), ATOM can emit one trace file per
 captured batch size instead of a single combined blob. This makes each graph's
 capture cost easy to inspect in isolation and keeps individual trace files
 small. Capture-trace profiling is gated on `--mark-trace` (with
-`--torch-profiler-dir`/`ATOM_TORCH_PROFILER_DIR` set).
+`--torch-profiler-dir`/`ATOM_TORCH_PROFILER_DIR` set), and is for the capture at start-up: a
+`POST /recapture` records its graphs unprofiled and leaves these traces as they are.
 
 Each file covers one full iteration of the capture loop: the warmup forward
 followed by the graph capture itself. Both are needed — inside

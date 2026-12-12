@@ -749,3 +749,22 @@ def test_other_device_rejects_before_publication(fast):
         owner.finish()
         owner.completion.synchronize()
         assert [buf.gpu.cpu().tolist() for buf in buffers] == [[41] * 8, [42] * 8]
+
+
+def test_a_half_staged_step_that_is_sealed_leaves_the_owner_usable_a_failed_one_does_not():
+    """What a CUDA graph capture relies on when the synthetic step it stages cannot be
+    built (`ModelRunner._build_capture`): sealing the step keeps the owner usable, the
+    next `begin` waits for the copies it queued; `fail` needs the owner rebuilt."""
+    owner, a = setup()[:2]
+    owner.begin()
+    a.np[:4] = 7  # the step is being staged, and then cannot be built
+
+    owner.finish()
+
+    owner.begin()  # the next step (an eager forward, a later capture) starts
+    owner.finish()
+
+    owner.begin()
+    owner.fail()  # a real step half published
+    with pytest.raises(PublicationError, match="cannot begin: owner is failed"):
+        owner.begin()

@@ -1,0 +1,1343 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""`LLMEngine.recapture`: drain, record the CUDA graphs again in place, let the held
+requests run. The runner's method, the engine's utility command, the engine's state and
+the engine class that drives it."""
+
+import contextlib
+import queue
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+import torch
+from aiter_stub import atom_under_stubs, stubbed_aiter
+from conftest import MockConfig
+
+with stubbed_aiter():
+    from atom.model_engine.engine_core import EngineCore
+    from atom.model_engine.llm_engine import LLMEngine
+from atom.model_engine.collective_rpc import UTILITY_MANAGED_RUNNER_METHODS, RpcResult
+from atom.model_engine.engine_utility import (
+    DEFAULT_CAPTURE_TIMEOUT_S,
+    RECAPTURE_CMD,
+    EngineUtilityHandler,
+)
+from atom.model_engine.scheduler import Scheduler
+from atom.model_engine.sequence import Sequence, SequenceStatus
+
+
+@pytest.fixture(scope="module")
+def model_runner():
+    with atom_under_stubs() as load:
+        yield load("atom.model_engine.model_runner")
+
+
+def _idle():
+    """A drained engine's scheduler: nothing running (what `recapture` runs on)."""
+    return Scheduler(MockConfig(num_kvcache_blocks=64))
+
+
+def _engine(scheduler):
+    engine = EngineCore.__new__(EngineCore)
+    engine.label = "test"
+    engine.scheduler = scheduler
+    engine.kv_transfer_enabled = False
+    engine._next_idle_kv_drain = 0.0
+    engine._has_pending_utility = True
+    engine._is_rl_weights_offloaded = False
+    engine._weight_sync_fenced = False
+    engine._rl_weights_inconsistent = False
+    engine._generation_paused = False
+    engine.has_pending_kv_work = lambda: False
+    return engine
+
+
+class _Runners:
+    """The runner side of one engine: what `utility_rpc` is asked, and its replies."""
+
+    def __init__(self, *values, stuck=(), errors=None):
+        """*stuck*: ranks that give no answer; *errors*: ranks that answer with an error."""
+        self.values, self.stuck, self.asked, self.payloads = values, set(stuck), [], []
+        self.errors, self.timeouts = errors or {}, {}
+
+    def utility_rpc(self, method, payload, timeout):
+        self.asked.append(method)
+        self.payloads.append(payload)
+        self.timeouts[method] = timeout
+        blocked = payload.args[0] if payload.args else None
+        results = []
+        for rank, value in enumerate(self.values):
+            if blocked:  # the ranks vote the engine's reason: every rank refuses
+                value = _rank("refused", blocked)
+            if rank in self.stuck:
+                results.append(
+                    RpcResult(
+                        payload.request_id,
+                        rank,
+                        error=f"timed out waiting for {method!r} on TP rank {rank}",
+                        unanswered=True,
+                    )
+                )
+            elif rank in self.errors:
+                results.append(
+                    RpcResult(payload.request_id, rank, error=self.errors[rank])
+                )
+            else:
+                results.append(RpcResult(payload.request_id, rank, value=value))
+        return results
+
+
+def _rank(status="ok", error=None, capture=2.7, graphs=None, ca_recoverable=False):
+    return {
+        "status": status,
+        "graphs": graphs or ("captured" if status == "ok" else "failed"),
+        "capture_s": capture,
+        "error": error,
+        "ca_recoverable": ca_recoverable,
+    }
+
+
+def _handler(engine, runners, out=None):
+    handler = EngineUtilityHandler(
+        runners, out or queue.Queue(), label="test", scheduler=engine.scheduler
+    )
+    handler.engine = engine
+    return handler
+
+
+def _recapture(engine, runners, **args):
+    out = queue.Queue()
+    handler = EngineUtilityHandler(
+        runners, out, label="test", scheduler=engine.scheduler
+    )
+    pending = queue.Queue()
+    pending.put_nowait((RECAPTURE_CMD, args))
+    handler.process_queue(pending, engine)
+    sent = []
+    while not out.empty():
+        sent.append(out.get_nowait())
+    replies = [reply for kind, reply in sent if kind == "UTILITY_RESPONSE"]
+    assert len(replies) == 1, "one answer"
+    return replies[0]
+
+
+# -- the command ---------------------------------------------------------------------
+
+
+def test_the_runner_method_is_the_engines_alone():
+    assert "recapture_graphs" in UTILITY_MANAGED_RUNNER_METHODS
+
+
+def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
+    engine = _engine(_idle())
+    runners = _Runners(_rank(capture=2.7), _rank(capture=3.1))
+
+    reply = _recapture(engine, runners)
+
+    assert runners.asked == ["recapture_graphs"], "the votes are the runners' own"
+    assert reply == {
+        "cmd": RECAPTURE_CMD,
+        "result": {
+            "status": "ok",
+            "graphs": "captured",
+            "capture_s": 3.1,
+            "error": None,
+            "restart_required": False,
+        },
+    }
+
+
+def test_the_ranks_watchdog_is_what_is_left_of_the_commands_timeout():
+    # As for every command: what its sender gave the engine (`timeout`, `deadline`).
+    runners = _Runners(_rank(), _rank())
+
+    _recapture(_engine(_idle()), runners, timeout=45)
+
+    assert runners.timeouts["recapture_graphs"] == 45
+    # Without one in the command, the default.
+    runners = _Runners(_rank(), _rank())
+    _recapture(_engine(_idle()), runners)
+    assert runners.timeouts["recapture_graphs"] == DEFAULT_CAPTURE_TIMEOUT_S
+
+
+def test_ranks_the_call_was_never_sent_to_changed_nothing():
+    # No time left for the call (`refused_before_writing`): not a failed capture.
+    class _NeverSent:
+        def utility_rpc(self, method, payload, timeout):
+            return [
+                RpcResult(
+                    payload.request_id,
+                    rank,
+                    error="no time left to send it",
+                    refused_before_writing=True,
+                )
+                for rank in range(2)
+            ]
+
+    engine = _engine(_idle())
+    dropped = []
+    engine.scheduler.block_manager.clear_cache = lambda: dropped.append(1)
+
+    reply = _recapture(engine, _NeverSent())
+
+    assert "no time left" in reply["error"] and dropped == [], "the index is kept"
+
+
+def test_the_prefix_index_is_dropped_after_a_capture_and_not_after_a_refusal(
+    monkeypatch,
+):
+    # The capture may have zeroed the KV pool the index says is cached.
+    sched = _idle()
+    cleared = []
+    monkeypatch.setattr(sched.block_manager, "clear_cache", lambda: cleared.append(1))
+
+    _recapture(_engine(sched), _Runners(_rank(), _rank()))
+    assert cleared == [1]
+
+    reply = _recapture(
+        _engine(sched), _Runners(_rank(), _rank("refused", "0.10 GiB free"))
+    )
+    assert "refused: 0.10 GiB free" in reply["error"]
+    assert cleared == [1], "nothing ran: nothing to forget"
+
+
+def test_a_rank_that_cannot_capture_refuses_before_anything_is_dropped():
+    engine = _engine(_idle())
+    handler = _handler(engine, _Runners(_rank(), _rank("refused", "0.10 GiB free")))
+
+    reply = handler._handle_recapture({})
+
+    assert reply["error"] == "refused: 0.10 GiB free"
+    assert reply["refused_before_writing"] is True
+    assert handler.graphs_fault is None, "nothing changed"
+
+
+def test_a_rank_whose_graphs_could_not_be_recorded_fails_the_whole_engine():
+    # The ranks voted: the one whose capture worked dropped its graphs too.
+    engine = _engine(_idle())
+    runners = _Runners(
+        _rank("failed", "a peer rank failed during the capture"),
+        _rank("failed", "RuntimeError('oom')"),
+    )
+    handler = _handler(engine, runners)
+
+    result = handler._handle_recapture({})["result"]
+
+    assert result["status"] == "failed" and result["graphs"] == "failed"
+    assert "oom" in result["error"] and "peer rank failed" in result["error"]
+    assert result["restart_required"] is False
+    assert handler.graphs_fault[0] == "failed"
+    assert handler.collect_metrics()["graphs_fault"] == "failed"
+
+
+def test_the_engine_remembers_it_serves_eagerly_and_clears_it_on_success():
+    engine = _engine(_idle())
+    handler = _handler(engine, _Runners(_rank("failed", "oom")))
+
+    handler._handle_recapture({})
+    assert "oom" in handler.graphs_fault[1]
+
+    # A later recapture is tried again: a failed capture is not a reason to restart.
+    handler.runner_mgr = _Runners(_rank())
+    handler._handle_recapture({})
+    assert handler.graphs_fault is None
+    assert handler.collect_metrics()["graphs_fault"] == ""
+
+
+# -- the watchdog: a capture that never ends -------------------------------------------
+
+
+def test_a_rank_that_does_not_answer_in_time_wedges_the_engine_and_says_so_at_once():
+    out = queue.Queue()
+    handler = _handler(_engine(_idle()), _Runners(_rank(), _rank(), stuck={1}), out)
+
+    result = handler._handle_recapture({"timeout": 5})["result"]
+
+    assert result["status"] == "wedged" and result["restart_required"] is True
+    assert "timed out" in result["error"]
+    assert handler.graphs_fault == ("wedged", result["error"])
+    # Not left to the next metrics interval: /health reads it now.
+    kinds = [out.get_nowait()[0] for _ in range(out.qsize())]
+    assert kinds == ["UTILITY_RESPONSE", "METRICS"]
+    assert handler.collect_metrics()["graphs_fault"] == "wedged"
+
+
+def test_a_rank_that_answered_with_an_error_failed_it_did_not_wedge_the_engine():
+    handler = _handler(
+        _engine(_idle()), _Runners(_rank(), None, errors={1: "TP rank 1 exploded"})
+    )
+
+    result = handler._handle_recapture({})["result"]
+
+    assert result["status"] == "failed" and "exploded" in result["error"]
+    assert result["restart_required"] is False
+    assert handler.graphs_fault[0] == "failed", "the next call tries again"
+
+
+def test_a_runner_rpc_that_raised_got_no_answer_and_wedges_the_engine():
+    class _Broken:
+        def utility_rpc(self, *a, **k):
+            raise OSError("the pipe is gone")
+
+    handler = _handler(_engine(_idle()), _Broken())
+
+    result = handler._handle_recapture({})["result"]
+
+    assert result["status"] == "wedged" and "pipe" in result["error"]
+
+
+def test_an_engine_that_needs_a_restart_has_every_rank_refuse_the_next_recapture():
+    for fault in (("wedged", "engine 0: timed out"), ("blocked", "unequal buffers")):
+        runners = _Runners(_rank(), _rank())
+        handler = _handler(_engine(_idle()), runners)
+        handler.graphs_fault = fault
+
+        reply = handler._handle_recapture({})
+
+        assert "restart required" in reply["error"] and fault[1] in reply["error"]
+        # Not refused here alone: the ranks vote it with the others (a peer waits for them).
+        assert runners.asked == ["recapture_graphs"]
+        assert runners.payloads[0].args == (f"restart required: {fault[1]}",)
+
+
+def test_the_kv_held_waiting_requests_own_is_given_back_before_the_ranks_capture():
+    sched = _idle()
+    released = []
+    sched.release_held_kv = lambda: released.append(1) or 1
+    runners = _Runners(_rank(), _rank())
+
+    _recapture(_engine(sched), runners)
+
+    assert released == [1] and runners.payloads[0].args == (None,)
+
+
+def test_a_request_whose_blocks_cannot_be_given_back_refuses_the_capture_on_every_rank():
+    sched = _idle()
+
+    def pinned():
+        raise RuntimeError("cannot release the KV of 1 waiting request(s)")
+
+    sched.release_held_kv = pinned
+    runners = _Runners(_rank(), _rank())
+
+    reply = _recapture(_engine(sched), runners)
+
+    assert "cannot release the KV" in reply["error"]
+    assert runners.payloads[0].args[0].startswith("cannot release the KV")
+    assert runners.asked == ["recapture_graphs"], "the ranks vote the refusal"
+
+
+def test_whatever_keeps_the_engine_from_capturing_is_told_to_its_ranks_not_answered():
+    # Not only a RuntimeError: an engine that answered here would leave the ranks of
+    # the other engines waiting for its ranks in their first vote.
+    sched = _idle()
+
+    def broken():
+        raise AssertionError("the selected waiting KV owner became pinned")
+
+    sched.release_held_kv = broken
+    runners = _Runners(_rank(), _rank())
+
+    reply = _recapture(_engine(sched), runners)
+
+    assert "became pinned" in reply["error"]
+    assert runners.asked == ["recapture_graphs"], "the ranks vote the refusal"
+    assert "became pinned" in runners.payloads[0].args[0]
+
+
+_MISMATCH = (
+    "RuntimeError('custom allreduce: ranks recorded different numbers of CUDA "
+    "graph buffers during capture (per rank: [2, 2, 1, 2])')"
+)
+
+
+def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_can_be_retried_when_aiter_can_release_them():
+    handler = _handler(
+        _engine(_idle()),
+        _Runners(
+            _rank("failed", _MISMATCH, ca_recoverable=True),
+            _rank("failed", "a peer rank failed", ca_recoverable=True),
+        ),
+    )
+
+    result = handler._handle_recapture({})["result"]
+
+    assert result["status"] == "failed" and result["restart_required"] is False
+    assert (
+        handler.graphs_fault[0] == "failed"
+    ), "an ordinary failure: the next call tries"
+    handler.runner_mgr = _Runners(_rank("ok", ca_recoverable=True))
+    assert handler._handle_recapture({})["result"]["status"] == "ok"
+    assert handler.graphs_fault is None
+
+
+def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_cannot_be_retried_without_it():
+    mismatch = _MISMATCH
+    handler = _handler(_engine(_idle()), _Runners(_rank("failed", mismatch), _rank()))
+
+    result = handler._handle_recapture({})["result"]
+
+    assert result["status"] == "failed" and result["restart_required"] is True
+    assert handler.graphs_fault[0] == "blocked"
+    # The engine serves eagerly: the next call is refused by its ranks, not attempted.
+    handler.runner_mgr = _Runners(_rank())
+    assert "restart required" in handler._handle_recapture({})["error"]
+    assert handler.runner_mgr.payloads[0].args[0].startswith("restart required")
+
+
+def test_a_non_ok_mismatch_reply_with_no_ok_values_stays_blocked_and_none_error_is_safe():
+    # Every rank answered with a non-ok RpcResult (`values == []`): all([]) would be True
+    # if unguarded, misclassifying the mismatch as recoverable.
+    handler = _handler(
+        _engine(_idle()),
+        _Runners(_rank(), errors={0: _MISMATCH}),
+    )
+
+    result = handler._handle_recapture({})["result"]
+
+    assert result["status"] == "failed" and result["restart_required"] is True
+    assert handler.graphs_fault[0] == "blocked"
+
+    # A failed status with error=None must not TypeError on `_CA_GRAPH_BUFFER_MISMATCH in error`.
+    handler2 = _handler(_engine(_idle()), _Runners(_rank("failed", None)))
+    result2 = handler2._handle_recapture({})["result"]
+    assert result2["status"] == "failed" and result2["restart_required"] is False
+    assert handler2.graphs_fault == ("failed", None)
+
+
+# -- the runner ----------------------------------------------------------------------
+
+
+class _Buckets:
+    def __init__(self, *keys):
+        self._keys = dict.fromkeys(keys)
+
+    def keys(self):
+        return self._keys.keys()
+
+
+class _World:
+    """The ranks of a recapture, from one of them: ``agree`` is every `group_agree` of
+    this rank (what it passed), ``peers_ok`` what the others pass."""
+
+    def __init__(self, peers_ok=True, peers_eager=None):
+        """*peers_eager*: whether the others run eager (None: as this rank does)."""
+        self.peers_ok, self.peers_eager, self.agree = peers_ok, peers_eager, []
+        self.group = object()
+        self.max_each = []
+
+    def group_agree(self, ok, group):
+        assert group is self.group, "the votes are on the world's CPU group"
+        self.agree.append(ok)
+        return ok and self.peers_ok
+
+    def group_max_each(self, values, group):
+        assert group is self.group
+        self.max_each.append(tuple(values))
+        if self.peers_eager is None:
+            return tuple(values)
+        eager, graphs = values
+        return (
+            max(eager, int(self.peers_eager)),
+            max(graphs, int(not self.peers_eager)),
+        )
+
+
+def _runner(
+    model_runner,
+    monkeypatch,
+    *,
+    enforce_eager=False,
+    fail=None,
+    not_ready=None,
+    world=None,
+):
+    """What `ModelRunner.recapture_graphs` reads, and what a capture does to it. Without
+    ``world`` it is the only rank: nobody to vote with."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(model_runner, "reset_forward_context", lambda: None)
+    group = None if world is None else world.group
+    monkeypatch.setattr(
+        model_runner,
+        "get_world_group",
+        lambda: SimpleNamespace(world_size=1 if world is None else 2, cpu_group=group),
+    )
+    if world is not None:
+        monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+        monkeypatch.setattr(model_runner, "group_max_each", world.group_max_each)
+    runner = SimpleNamespace(
+        rank_name="r0",
+        enforce_eager=enforce_eager,
+        graphs_failed=None,
+        capture_failure=None,
+        capture_group=None,
+        req_graph=_Buckets(1, 2),
+        # what a failed capture is cleaned up with
+        capture_sizes=[1],
+        attn_metadata_builder=SimpleNamespace(reset_cache_after_capture=lambda: None),
+        fail=fail,
+        not_ready=not_ready,
+        captures=0,
+        profiled=[],
+        released=0,
+        groups_seen=[],
+    )
+
+    def release_cudagraphs(r):
+        r.released += 1
+        r._graphs_released_for_sleep = (
+            True  # the sleep path's marker, as main's sets it
+        )
+
+    release = SimpleNamespace(release_cudagraphs=release_cudagraphs)
+    monkeypatch.setitem(sys.modules, "atom.rollout.memory_manager", release)
+
+    def check():
+        if runner.not_ready is not None:
+            raise RuntimeError(runner.not_ready)
+
+    def capture(profile=True):
+        runner.profiled.append(profile)
+        runner.groups_seen.append(runner.capture_group)
+        if runner.fail is not None:
+            raise runner.fail
+        runner.captures += 1
+        runner.req_graph = _Buckets(1, 2)
+
+    runner._check_can_recapture = check
+    runner.capture_cudagraph = capture
+    for name in ("capture_vote", "capture_failure_told"):
+        method = getattr(model_runner.ModelRunner, name)
+        setattr(runner, name, types.MethodType(method, runner))
+    return runner
+
+
+def test_the_runner_drops_its_graphs_and_records_them_again(model_runner, monkeypatch):
+    runner = _runner(model_runner, monkeypatch)
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "ok" and report["graphs"] == "captured"
+    assert report["error"] is None and report["capture_s"] >= 0
+    assert runner.captures == 1 and runner.released == 1
+
+
+def test_the_ranks_vote_on_the_world_group_during_a_recapture_only(
+    model_runner, monkeypatch
+):
+    world = _World()
+    runner = _runner(model_runner, monkeypatch, world=world)
+
+    model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert runner.groups_seen == [world.group], "the capture finds the group to vote on"
+    assert runner.capture_group is None, "and the boot capture's path is back after it"
+    assert world.agree == [True, True], "the preflight, then the vote after the drop"
+    assert runner.profiled == [False], "a recapture is not capture-profiled"
+
+
+def test_the_capture_profiler_is_for_the_capture_at_start_up(model_runner, tmp_path):
+    runner = SimpleNamespace(profiler_dir=str(tmp_path), mark_trace=True, label="r0")
+
+    model_runner.ModelRunner.start_capture_profiler(runner, False)
+
+    assert runner._capture_profile_enabled is False
+    with runner.capture_profiler as prof:
+        assert prof is None, "no trace is taken, none is overwritten"
+    assert not (tmp_path / "capture_traces").exists()
+
+    model_runner.ModelRunner.start_capture_profiler(runner)
+    assert runner._capture_profile_enabled is True
+
+
+def test_a_runner_started_eager_has_no_graphs_to_record(model_runner, monkeypatch):
+    runner = _runner(model_runner, monkeypatch, enforce_eager=True)
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "ok" and report["graphs"] == "eager"
+    assert runner.captures == 0 and runner.released == 0
+
+
+def test_a_rank_that_cannot_capture_is_refused_with_its_graphs_untouched(
+    model_runner, monkeypatch
+):
+    runner = _runner(model_runner, monkeypatch, not_ready="0.10 GiB free")
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "refused" and "0.10 GiB free" in report["error"]
+    assert report["graphs"] == "unchanged"
+    assert runner.captures == 0 and runner.released == 0
+    assert runner.graphs_failed is None and runner.req_graph is not None
+
+
+def test_a_peer_that_cannot_capture_refuses_this_rank_too(model_runner, monkeypatch):
+    world = _World(peers_ok=False)
+    runner = _runner(model_runner, monkeypatch, world=world)
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "refused" and "a peer rank" in report["error"]
+    assert (
+        runner.captures == 0 and runner.released == 0 and runner.graphs_failed is None
+    )
+
+
+def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_again(
+    model_runner, monkeypatch
+):
+    runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture faulted"))
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "failed" and report["graphs"] == "failed"
+    assert "capture faulted" in report["error"]
+    assert runner.graphs_failed == report["error"] and runner.enforce_eager is False
+    assert runner.released == 2, "dropped, and again: no half-recorded set is left"
+    assert runner.req_graph is None, "no recording is left to replay"
+    assert model_runner.ModelRunner.graphs_off.fget(runner)
+
+    # The next trigger records them again: the eager state is lifted.
+    runner.fail = None
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "ok" and report["graphs"] == "captured"
+    assert runner.graphs_failed is None
+    assert not model_runner.ModelRunner.graphs_off.fget(runner)
+
+
+def test_ranks_that_disagree_on_having_graphs_all_refuse_an_eager_one_too(
+    model_runner, monkeypatch
+):
+    for eager in (False, True):
+        world = _World(peers_eager=not eager)
+        runner = _runner(model_runner, monkeypatch, enforce_eager=eager, world=world)
+
+        report = model_runner.ModelRunner.recapture_graphs(runner)
+
+        assert report["status"] == "refused" and "eager and others" in report["error"]
+        assert runner.captures == 0 and runner.released == 0
+        assert world.agree == [
+            False
+        ], "an eager rank takes part: its peers vote with it"
+
+
+def test_ranks_that_all_run_eager_record_nothing_and_say_so(model_runner, monkeypatch):
+    world = _World(peers_eager=True)
+    runner = _runner(model_runner, monkeypatch, enforce_eager=True, world=world)
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "ok" and report["graphs"] == "eager"
+    assert world.max_each == [(1, 0)] and world.agree == []
+    assert runner.captures == 0
+
+
+def test_a_reason_the_engine_gives_refuses_the_capture_on_this_rank(
+    model_runner, monkeypatch
+):
+    runner = _runner(model_runner, monkeypatch)
+
+    report = model_runner.ModelRunner.recapture_graphs(runner, "restart required: x")
+
+    assert report["status"] == "refused" and "restart required: x" in report["error"]
+    assert runner.captures == 0 and runner.released == 0
+
+
+def test_the_sleep_paths_marker_is_left_as_it_was_found(model_runner, monkeypatch):
+    for before in ("absent", False):
+        for fail in (None, RuntimeError("capture faulted")):
+            runner = _runner(model_runner, monkeypatch, fail=fail)
+            if before != "absent":
+                runner._graphs_released_for_sleep = before
+
+            model_runner.ModelRunner.recapture_graphs(runner)
+
+            assert runner.released >= 1
+            # Absent and False read the same to the wake (its `getattr` default).
+            assert runner._graphs_released_for_sleep is False
+
+
+def test_host_code_that_raises_between_two_votes_is_told_at_the_next_one(
+    model_runner, monkeypatch
+):
+    world = _World()
+    runner = _runner(model_runner, monkeypatch, world=world)
+
+    def raises_in_host_code(profile=True):  # between two of the capture's votes
+        raise KeyError("sizes")
+
+    runner.capture_cudagraph = raises_in_host_code
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "failed" and "sizes" in report["error"]
+    assert world.agree == [True, True, False], (
+        "the preflight, the vote after the drop, then this rank's no at the vote its "
+        "peers call next"
+    )
+    assert runner.capture_group is None and runner.capture_failure is None
+
+
+def test_a_rank_that_cannot_drop_its_graphs_says_so_before_the_capture(
+    model_runner, monkeypatch
+):
+    world = _World()
+    runner = _runner(model_runner, monkeypatch, world=world)
+
+    calls = []
+
+    def release_fails_once(r):  # the drop fails; the failure cleanup's release does not
+        calls.append(r)
+        if len(calls) == 1:
+            raise RuntimeError("release failed")
+
+    monkeypatch.setattr(
+        sys.modules["atom.rollout.memory_manager"],
+        "release_cudagraphs",
+        release_fails_once,
+    )
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "failed" and "release failed" in report["error"]
+    assert world.agree == [True, False], "the preflight, then no at the vote after it"
+    assert runner.captures == 0, "no capture (its `warmup_exchange` first) ran"
+
+
+def test_a_peers_failure_raises_at_the_same_vote_and_is_not_told_again(
+    model_runner, monkeypatch
+):
+    world = _World()
+    runner = _runner(model_runner, monkeypatch, world=world)
+
+    def a_peer_failed(profile=True):
+        world.peers_ok = False
+        runner.capture_vote()
+
+    runner.capture_cudagraph = a_peer_failed
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "failed" and "a peer rank failed" in report["error"]
+    assert world.agree == [True, True, True], "yes at each vote, and none after it"
+
+
+def test_a_failed_capture_leaves_the_runner_as_a_capture_that_ended_would(
+    model_runner, monkeypatch
+):
+    # Every rank left the capture at the same vote: what the capture does on its way
+    # out, it did not do.
+    log = []
+    runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture faulted"))
+    runner.capture_sizes = [4, 2, 1]  # a capture sorts them largest first
+    runner.sp_mega_moe = SimpleNamespace(
+        after_warmup=lambda stage: log.append("after_warmup")
+    )
+    runner.attn_metadata_builder = SimpleNamespace(
+        reset_cache_after_capture=lambda: log.append("reset_cache")
+    )
+    monkeypatch.setattr(
+        model_runner, "reset_forward_context", lambda: log.append("reset_context")
+    )
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "failed" and runner.graphs_failed
+    # The ranks' collective first, then this rank's own.
+    assert log == ["after_warmup", "reset_context", "reset_cache"]
+    assert runner.capture_sizes == [1, 2, 4] and runner.req_graph is None
+
+
+def _aiter_parallel_state(monkeypatch, log, *, release=True):
+    """aiter's `parallel_state` with or without `release_graph_buffers` (ROCm/aiter #9134)."""
+    ps = types.ModuleType("aiter.dist.parallel_state")
+    if release:
+        ps.release_graph_buffers = lambda: log.append("release_graph_buffers")
+    pkg = types.ModuleType("aiter.dist")
+    pkg.parallel_state = ps
+    monkeypatch.setitem(sys.modules, "aiter.dist", pkg)
+    monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", ps)
+
+
+def test_the_all_reduce_graph_buffers_are_released_after_the_graphs_and_before_the_pool_goes_back(
+    model_runner, monkeypatch
+):
+    log = []
+    _aiter_parallel_state(monkeypatch, log)
+    runner = _runner(model_runner, monkeypatch)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.rollout.memory_manager",
+        SimpleNamespace(release_cudagraphs=lambda r: log.append("release_cudagraphs")),
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: log.append("empty_cache"))
+    runner.capture_cudagraph = lambda profile=True: log.append("capture")
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert log == [
+        "release_cudagraphs",
+        "release_graph_buffers",
+        "empty_cache",
+        "capture",
+    ]
+    assert report["status"] == "ok" and report["ca_recoverable"] is True
+
+
+def test_a_failed_capture_releases_the_all_reduce_buffers_again_when_it_cleans_up(
+    model_runner, monkeypatch
+):
+    log = []
+    _aiter_parallel_state(monkeypatch, log)
+    runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture faulted"))
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.rollout.memory_manager",
+        SimpleNamespace(release_cudagraphs=lambda r: log.append("release_cudagraphs")),
+    )
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "failed" and report["ca_recoverable"] is True
+    assert log == [
+        "release_cudagraphs",
+        "release_graph_buffers",
+        "release_cudagraphs",
+        "release_graph_buffers",
+    ], "what the partial capture registered goes with the partial set"
+
+
+def test_an_aiter_without_release_graph_buffers_keeps_what_it_always_did(
+    model_runner, monkeypatch
+):
+    log = []
+    _aiter_parallel_state(monkeypatch, log, release=False)
+    runner = _runner(model_runner, monkeypatch)
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert log == [] and report["status"] == "ok"
+    assert report["ca_recoverable"] is False, "a mismatch there stays blocked"
+
+
+def test_a_failure_is_told_before_it_leaves_the_block_and_only_in_a_recapture(
+    model_runner, monkeypatch
+):
+    told = model_runner.ModelRunner.capture_failure_told
+
+    def no_vote(*a, **k):
+        raise AssertionError("the boot capture runs no collective")
+
+    monkeypatch.setattr(model_runner, "group_agree", no_vote)
+    boot = SimpleNamespace(capture_group=None, capture_failure=None)
+    with pytest.raises(KeyError, match="x"), told(boot):
+        raise KeyError("x")
+    assert boot.capture_failure is None, "it propagates as it always did"
+
+    world = _World()
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    runner = SimpleNamespace(capture_group=world.group, capture_failure=None)
+    left = []
+    with pytest.raises(KeyError, match="x"):
+        try:
+            with told(runner):
+                raise KeyError("x")
+        finally:
+            left.append(list(world.agree))
+    assert left == [[False]], "its no is cast before the block is left"
+    assert isinstance(runner.capture_failure, KeyError)
+
+    # Through two blocks (the capture's, then `recapture_graphs`'): told once.
+    with pytest.raises(KeyError, match="y"), told(runner), told(runner):
+        raise KeyError("y")
+    assert world.agree == [False, False]
+
+
+def _prefill_runner(model_runner, monkeypatch, *, group, fail_build=None, agree=None):
+    """What `_record_prefill_req_graphs` reads: one request bucket, whose step is built
+    and run by the fakes below."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    if agree is not None:
+        monkeypatch.setattr(model_runner, "group_agree", agree)
+    runner = SimpleNamespace(
+        rank=1,
+        capture_group=group,
+        capture_failure=None,
+        attn_metadata_builder=SimpleNamespace(
+            prefill_req_graph_sizes=[2], build_for_req_graph_capture=object()
+        ),
+        config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1)),
+        running_tokens_per_dp_rank=SimpleNamespace(fill=lambda n: None),
+        ran=[],
+    )
+
+    def build(builder, *args):
+        if fail_build is not None:
+            raise fail_build
+        return None, SimpleNamespace(scheduled_tokens=3)
+
+    runner._build_capture = build
+    runner._run_capture_prefill = lambda a, c, mode: runner.ran.append(mode)
+    runner.capture_vote = types.MethodType(
+        model_runner.ModelRunner.capture_vote, runner
+    )
+    return runner
+
+
+def test_the_boot_capture_votes_nowhere_and_raises_what_it_always_raised(
+    model_runner, monkeypatch
+):
+    def no_vote(*a, **k):
+        raise AssertionError("the boot capture runs no collective")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", no_vote)
+    runner = _prefill_runner(
+        model_runner, monkeypatch, group=None, agree=no_vote, fail_build=KeyError("x")
+    )
+
+    with pytest.raises(KeyError, match="x"):
+        model_runner.ModelRunner._record_prefill_req_graphs(runner)
+    assert runner.ran == []
+
+    runner = _prefill_runner(model_runner, monkeypatch, group=None, agree=no_vote)
+    model_runner.ModelRunner._record_prefill_req_graphs(runner)
+    assert runner.ran == [None, "record_req"], "the same steps, in the same order"
+
+
+def test_a_recapture_votes_before_every_pass_that_runs_collectives(
+    model_runner, monkeypatch
+):
+    world = _World()
+    runner = _prefill_runner(
+        model_runner, monkeypatch, group=world.group, agree=world.group_agree
+    )
+
+    model_runner.ModelRunner._record_prefill_req_graphs(runner)
+
+    assert runner.ran == [None, "record_req"] and world.agree == [True, True]
+
+    world = _World(peers_ok=False)  # a peer failed: every rank stops at this vote
+    runner = _prefill_runner(
+        model_runner, monkeypatch, group=world.group, agree=world.group_agree
+    )
+    with pytest.raises(RuntimeError, match="a peer rank failed"):
+        model_runner.ModelRunner._record_prefill_req_graphs(runner)
+    assert runner.ran == [], "no pass ran" and world.agree == [True]
+
+    # A step that cannot be built raises before the vote (the capture's block tells it).
+    world = _World()
+    runner = _prefill_runner(
+        model_runner,
+        monkeypatch,
+        group=world.group,
+        agree=world.group_agree,
+        fail_build=KeyError("x"),
+    )
+    with pytest.raises(KeyError, match="x"):
+        model_runner.ModelRunner._record_prefill_req_graphs(runner)
+    assert runner.ran == [] and world.agree == []
+
+    # The token graphs: the same, a vote before each of a bucket's two passes.
+    world = _World()
+    monkeypatch.setattr(
+        model_runner, "envs", SimpleNamespace(ATOM_TOKEN_GRAPH_SIZES=(64, 32))
+    )
+    runner = _prefill_runner(
+        model_runner, monkeypatch, group=world.group, agree=world.group_agree
+    )
+    runner.warmup_max_tokens = lambda: 128
+    runner.attn_metadata_builder.build_for_token_graph_capture = object()
+
+    model_runner.ModelRunner._record_tr_graphs(runner)
+
+    assert runner.ran == [None, "record"] * 2 and world.agree == [True] * 4
+
+
+def _drafter(model_runner, drafter, monkeypatch, group):
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(drafter, "set_forward_context", lambda **kw: None)
+    monkeypatch.setattr(drafter, "get_forward_context", lambda: None)
+    runner = SimpleNamespace(
+        rank=1,
+        capture_sizes=[1],
+        capture_group=group,
+        capture_failure=None,
+        running_tokens_per_dp_rank=SimpleNamespace(fill=lambda n: None),
+        forward_vars={"batch_info": SimpleNamespace(gpu=[0, 0, 0])},
+    )
+    runner.capture_vote = types.MethodType(
+        model_runner.ModelRunner.capture_vote, runner
+    )
+    warmed = []
+    pass_ = SimpleNamespace(warmup=warmed.append, will_capture=False, name="d._p")
+    it = SimpleNamespace(
+        runner=runner,
+        draft_graphs=[pass_],
+        config=None,
+        draft_tokens_per_seq=1,
+        _publish_draft_shape=lambda *a, **k: None,
+    )
+    return it, warmed
+
+
+def _context(bs):
+    return None, SimpleNamespace()
+
+
+def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatch):
+    drafter = pytest.importorskip(
+        "atom.spec_decode.drafter", exc_type=ImportError, reason="needs aiter"
+    )
+
+    def no_vote(*a, **k):
+        raise AssertionError("the boot capture runs no collective")
+
+    monkeypatch.setattr(model_runner, "group_agree", no_vote)
+    boot, warmed = _drafter(model_runner, drafter, monkeypatch, None)
+    drafter.Drafter._warmup_draft_graphs(boot, _context, None)
+    assert warmed == [1]
+
+    world = _World()
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
+    drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
+    assert warmed == [1] and world.agree == [True], "before the pass's collectives"
+
+    world = _World(peers_ok=False)
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
+    with pytest.raises(RuntimeError, match="a peer rank failed"):
+        drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
+    assert warmed == [], "a peer failed: no rank warms the pass"
+
+
+# -- the KV the held requests own -------------------------------------------------------
+
+
+def _held_owner(sched, first_token=7):
+    """A waiting request the drain holds that owns KV blocks (a tier load landed)."""
+    seq = Sequence(list(range(first_token, first_token + 40)), 16)
+    assert sched.block_manager.allocate(seq)
+    assert seq.block_table
+    sched.waiting.append(seq)
+    sched.admission_closed = True
+    return seq
+
+
+def test_a_held_request_that_owns_kv_gives_it_back_and_recomputes_after_the_drain():
+    sched = _idle()
+    owner = _held_owner(sched)
+    free_before = (
+        sched.block_manager.kv.num_free
+        if hasattr(sched.block_manager.kv, "num_free")
+        else None
+    )
+    assert sched.is_finished(), "a drained engine: the request is held"
+
+    assert sched.release_held_kv() == 1
+
+    assert not owner.block_table and owner.num_cached_tokens == 0
+    assert list(sched.waiting) == [
+        owner
+    ], "still queued, to be admitted after the drain"
+    assert owner.status == SequenceStatus.WAITING
+    assert sched.is_finished(), "and still held"
+    if free_before is not None:
+        assert sched.block_manager.kv.num_free > free_before
+    assert sched.release_held_kv() == 0, "nothing is left to give back"
+
+
+def test_requests_that_own_no_kv_are_left_alone():
+    sched = _idle()
+    fresh = Sequence(list(range(30, 70)), 16)
+    sched.waiting.append(fresh)
+    sched.admission_closed = True
+
+    assert sched.release_held_kv() == 0 and list(sched.waiting) == [fresh]
+
+
+def test_a_tier_load_that_landed_is_settled_and_its_blocks_are_given_back():
+    sched = _idle()
+    owner = _held_owner(sched)
+    owner.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    # the load landed; no pass has seen it
+    sched.finished_recving_kv_req_ids.append(owner.id)
+
+    assert sched.release_held_kv() == 1
+
+    assert not owner.block_table and owner.status == SequenceStatus.WAITING
+
+
+def test_kv_that_is_in_use_is_not_given_back_and_nothing_is_released(monkeypatch):
+    sched = _idle()
+    first, second = _held_owner(sched, 7), _held_owner(sched, 100)
+    second.status = SequenceStatus.WAITING_FOR_REMOTE_KVS  # a load into its blocks
+
+    with pytest.raises(RuntimeError, match="cannot release the KV of 1"):
+        sched.release_held_kv()
+    assert first.block_table and second.block_table
+
+    second.status = SequenceStatus.WAITING
+    monkeypatch.setattr(sched, "_connector_should_defer_free", lambda seq: True)
+    with pytest.raises(RuntimeError, match="cannot release the KV of 2"):
+        sched.release_held_kv()
+    assert first.block_table and second.block_table
+
+
+# -- the engine class ------------------------------------------------------------------
+
+
+class _Mgr:
+    """CoreManager as `recapture` drives it, recording the order."""
+
+    def __init__(self, replies=None, fail=None, faults=()):
+        self.log = []
+        self.replies = replies if replies is not None else [_ok(0), _ok(1)]
+        self.fail = fail
+        self.latest_metrics = {
+            i: {"enabled": True, "graphs_fault": f} for i, f in enumerate(faults)
+        }
+
+    @contextlib.contextmanager
+    def drained(self, timeout=300.0):
+        self.log.append(("drain", timeout))
+        try:
+            yield
+        finally:
+            self.log.append(("reopen",))
+
+    def broadcast_utility_command_sync(self, cmd, timeout=300.0, **kwargs):
+        self.log.append((cmd, timeout, kwargs))
+        if self.fail:
+            raise self.fail
+        return self.replies
+
+
+def _ok(i, **extra):
+    result = {
+        "status": "ok",
+        "graphs": "captured",
+        "capture_s": 2.5 + i,
+        "error": None,
+        "restart_required": False,
+    }
+    return {"cmd": RECAPTURE_CMD, "result": {**result, **extra}}
+
+
+def _llm(mgr):
+    engine = LLMEngine.__new__(LLMEngine)
+    engine.core_mgr = mgr
+    engine._wedged_scope = None
+    engine.data_parallel_size = 2
+    return engine
+
+
+def test_recapture_drains_runs_the_command_in_one_dp_round_and_lifts_its_hold():
+    mgr = _Mgr()
+
+    report = _llm(mgr).recapture(timeout=30, capture_timeout=50)
+
+    assert mgr.log == [
+        ("drain", 30),
+        (RECAPTURE_CMD, 50, {"dp_sync": True}),
+        ("reopen",),
+    ], "the capture's timeout is the command's: the engines derive theirs from it"
+    assert report["recaptured"] is True and report["restart_required"] is False
+    assert [e["engine"] for e in report["engines"]] == [0, 1]
+    assert report["phases"]["capture_s"] == 3.5
+    assert report["phases"]["total_s"] >= report["phases"]["drain_s"] >= 0
+
+
+def test_a_refusal_lifts_the_hold_and_raises():
+    mgr = _Mgr(fail=RuntimeError("0.10 GiB free"))
+
+    with pytest.raises(RuntimeError, match="0.10 GiB free"):
+        _llm(mgr).recapture()
+
+    assert mgr.log[-1] == ("reopen",)
+
+
+def test_a_drain_that_is_refused_runs_no_command():
+    class _Refusing(_Mgr):
+        @contextlib.contextmanager
+        def drained(self, timeout=300.0):
+            raise RuntimeError("cannot drain: the engine is a pipeline stage")
+            yield
+
+    mgr = _Refusing()
+
+    with pytest.raises(RuntimeError, match="pipeline stage"):
+        _llm(mgr).recapture()
+
+    assert mgr.log == []
+
+
+def test_engines_that_do_not_answer_after_their_watchdogs_leave_the_hold_in_place():
+    mgr = _Mgr(fail=TimeoutError("no reply"))
+    engine = _llm(mgr)
+
+    report = engine.recapture()
+
+    assert report["recaptured"] is False and report["restart_required"] is True
+    assert [e["status"] for e in report["engines"]] == ["wedged", "wedged"]
+    assert all(e["restart_required"] for e in report["engines"])
+    assert ("reopen",) not in mgr.log
+    # Engines that never answered push nothing: the front end says it for them, to
+    # /health and to the metrics, one for each engine the hold is kept on.
+    assert engine.graph_faults() == ["wedged", "wedged"]
+    with pytest.raises(RuntimeError, match="restart required"):
+        engine.recapture()
+    assert [entry[0] for entry in mgr.log].count("drain") == 1, "nothing was sent again"
+
+
+def test_a_wedged_engine_keeps_the_hold_and_the_report_says_restart():
+    wedged = _ok(
+        1, status="wedged", graphs="failed", error="stuck", restart_required=True
+    )
+    mgr = _Mgr(replies=[_ok(0), wedged])
+
+    engine = _llm(mgr)  # keeps the scope it holds open
+
+    report = engine.recapture()
+
+    assert report["recaptured"] is False and report["restart_required"] is True
+    assert ("reopen",) not in mgr.log, "the engines are stuck: admission stays closed"
+
+
+def test_an_engine_that_is_not_ok_makes_the_report_say_so_and_the_hold_is_lifted():
+    failed = _ok(1, status="failed", graphs="failed", error="capture failed")
+    mgr = _Mgr(replies=[_ok(0), failed])
+
+    report = _llm(mgr).recapture()
+
+    assert report["recaptured"] is False and report["restart_required"] is False
+    assert [e["status"] for e in report["engines"]] == ["ok", "failed"]
+    assert mgr.log[-1] == ("reopen",)
+
+
+@pytest.mark.parametrize("fault", ["wedged", "blocked"])
+def test_an_engine_that_needs_a_restart_refuses_the_next_call_before_sending_anything(
+    fault,
+):
+    mgr = _Mgr(faults=["", fault])
+
+    with pytest.raises(RuntimeError, match="restart required"):
+        _llm(mgr).recapture()
+
+    assert mgr.log == [], "no drain, no command: nothing is left held"
+
+
+def test_an_engine_that_serves_eagerly_is_tried_again():
+    mgr = _Mgr(faults=["failed", "failed"])
+
+    assert _llm(mgr).recapture()["recaptured"] is True
+
+
+# -- what the front end shows ----------------------------------------------------------
+
+
+def test_the_metrics_count_the_engines_that_serve_eagerly_and_not_the_wedged_ones():
+    from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
+
+    snapshots = {}
+    faults = (None, ("failed", "x"), ("blocked", "y"), ("wedged", "z"))
+    for i, fault in enumerate(faults):
+        handler = _handler(_engine(_idle()), _Runners())
+        handler.graphs_fault = fault
+        snapshots[i] = handler.collect_metrics()  # what an engine pushes
+    mgr = _Mgr()
+    mgr.latest_metrics, mgr.get_dp_router_statistics = snapshots, dict
+    engine = _llm(mgr)
+
+    stats = engine.get_metrics_statistics()
+
+    assert stats["graphs_degraded_engines"] == 2, "the failed and the blocked one"
+    exporter, _, _ = create_metrics_exporter()
+    exporter.update(stats)
+    assert "atom:cudagraph_degraded_engines 2.0" in exporter.render().decode()
+
+    # The hold was kept: every engine is held, none serves, whatever each one pushed.
+    engine._wedged_scope = object()
+    assert engine.get_metrics_statistics()["graphs_degraded_engines"] == 0
+
+
+# -- the runner's preflight and its capture steps --------------------------------------
+
+
+def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
+    model_runner, monkeypatch
+):
+    gib = 1 << 30
+
+    runner = SimpleNamespace(_graph_pool_bytes=4 * gib)
+    check = model_runner.ModelRunner._check_can_recapture
+    # The old pool (4) goes back first: 2 free + 4 covers the 5 a new one may take.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (2 * gib, 100 * gib))
+    check(runner)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (gib // 2, 100 * gib))
+    with pytest.raises(RuntimeError, match="0.50 GiB free"):
+        check(runner)
+
+
+def test_a_capture_step_that_cannot_be_built_is_sealed_and_keeps_the_owner(
+    model_runner,
+):
+    log = []
+    owner = SimpleNamespace(
+        begin=lambda: log.append("begin"),
+        finish=lambda: log.append("finish"),
+        fail=lambda: log.append("fail"),
+    )
+    runner = SimpleNamespace(h2d_owner=owner)
+
+    def build():
+        raise KeyError("no step")
+
+    with pytest.raises(KeyError, match="no step"):
+        model_runner.ModelRunner._build_capture(runner, build)
+    assert log == ["begin", "finish"], "the owner stays usable for the next step"
+
+    def finish_fails():
+        log.append("finish")
+        raise RuntimeError("its copies could not be covered")
+
+    owner.finish = finish_fails
+    log.clear()
+    with pytest.raises(KeyError, match="no step"):
+        model_runner.ModelRunner._build_capture(runner, build)
+    assert log == ["begin", "finish", "fail"], "then it is failed, as on main"
+
+
+def test_the_capture_block_tells_a_failure_before_graph_capture_is_left():
+    """Where the capture's `with` puts `capture_failure_told()`: inside `graph_capture()`
+    (whose exit is a collective every rank must reach together) and outside the
+    profiler, so that a profiler that fails to start or to write a trace is told too."""
+    import ast
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "atom/model_engine/model_runner.py"
+    cls = next(
+        n
+        for n in ast.parse(src.read_text(encoding="utf-8")).body
+        if isinstance(n, ast.ClassDef) and n.name == "ModelRunner"
+    )
+    fn = next(n for n in cls.body if getattr(n, "name", "") == "capture_cudagraph")
+    block = next(
+        n
+        for n in ast.walk(fn)
+        if isinstance(n, ast.With)
+        and any(ast.unparse(item.context_expr) == "graph_capture()" for item in n.items)
+    )
+    assert [ast.unparse(item.context_expr) for item in block.items] == [
+        "pause_gc()",
+        "graph_capture()",
+        "self.capture_failure_told()",
+        "self.capture_profiler",
+    ]

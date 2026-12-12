@@ -26,13 +26,19 @@ from aiter.dist.parallel_state import (
     get_dp_group,
     get_pp_group,
     get_tp_group,
+    get_world_group,
     graph_capture,
 )
 from torch.profiler import record_function
 
 from atom import extensions, structured_output
 from atom.config import Config, set_current_atom_config
-from atom.distributed.group_agreement import agree_kv_budget, group_agree, group_min
+from atom.distributed.group_agreement import (
+    agree_kv_budget,
+    group_agree,
+    group_max_each,
+    group_min,
+)
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
     cut_pcp_prefill_ubatches,
@@ -888,7 +894,7 @@ class tokenIDProcessor:
         # sits between two captured buckets on most steps -- a 65-request batch
         # replays the 128 graph. The kernel zeroes the difference.
         fill_to = total_tokens_decode
-        if not is_mixed and not self.runner.enforce_eager:
+        if not is_mixed and not self.runner.graphs_off:
             gbs = next(
                 (g for g in reversed(self.runner.capture_sizes) if g >= bs), None
             )
@@ -1029,6 +1035,22 @@ class ModelRunner:
         self.block_size = config.kv_cache_block_size
         self.kv_cache_dtype = config.kv_cache_dtype
         self.enforce_eager = config.enforce_eager
+        # Why a capture failed and the graphs are gone (None: they are not): the runner
+        # serves eagerly meanwhile, and the next recapture tries again
+        # (`recapture_graphs`). A recapture never writes `enforce_eager` (a wake whose
+        # capture fails still does, as on main).
+        self.graphs_failed: str | None = None
+        # What ended this rank's part in a recapture, once the other ranks know it (its own
+        # exception, told at their next vote, or that a peer failed). Set only while
+        # `recapture_graphs` runs.
+        self.capture_failure: Exception | None = None
+        # The ranks that vote while a recapture captures, the world's CPU group: all ranks
+        # of all engines, their collectives span the world. None: no vote (the boot
+        # capture runs no collective more than on main, and a lone rank has nobody to tell).
+        self.capture_group = None
+        # What the last capture took for its graphs' pool (0: none was recorded): what
+        # `_check_can_recapture` asks to be free once the old pool is returned.
+        self._graph_pool_bytes = 0
         # world_size: the logical TP width, i.e. how many shards each weight is
         # cut into -- what the KV-head math below divides by.
         # tp_world_size: how many of those shards have a process.
@@ -3188,7 +3210,7 @@ class ModelRunner:
         #     running_tokens, bucketed from the scheduled tokens' real sum, so a
         #     long-tail seq no longer inflates the batch row count.
         buckets = resolve_q_buckets(self.config.dspark.ragged_graph_sizes, full_q)
-        if self.enforce_eager or batch.is_mixed:
+        if self.graphs_off or batch.is_mixed:
             # Eager: no graph → capacity == exact Σ (no bucket). Scalar = batch max
             # real len (positions/attn bound); layout is pure flat Σ.
             q_eff = int(new_len.max()) if scheduled_bs > 0 else full_q
@@ -3459,7 +3481,7 @@ class ModelRunner:
             batch=batch,
             dp_size=dp_size,
             dp_group=get_dp_group().cpu_group if dp_size > 1 else None,
-            enforce_eager=self.enforce_eager,
+            enforce_eager=self.graphs_off,
             step_needs_eager=self.attn_metadata_builder.step_needs_eager(batch),
             capture_sizes=self.capture_sizes_np,
             is_block_drafter=(
@@ -4958,16 +4980,18 @@ class ModelRunner:
             verify_scheduler.record_ell(batch.req_ids[first : batch.total_seqs_num])
         return self.tokenID_processor.prepare_draft_ids(batch, draft_token)
 
-    def start_capture_profiler(self):
+    def start_capture_profiler(self, enabled: bool = True):
         """Set up the per-bs CUDA graph capture profiler (profiles in place).
 
         Profiles the capture phase as graphs are captured and writes one trace
         per (batch size, q-bucket), per rank
         (``bs_<bs>_q_<max_q_len>_rank<rank>.json.gz``). Enabled on every rank
-        when a torch profiler dir is set and mark-trace is on.
+        when a torch profiler dir is set and mark-trace is on, for the capture at
+        start-up: a recapture (*enabled* False) records its graphs unprofiled, so it
+        is not slowed and leaves the start-up traces as they are.
         """
         self._capture_profile_enabled = (
-            self.profiler_dir is not None and self.mark_trace
+            enabled and self.profiler_dir is not None and self.mark_trace
         )
         if self._capture_profile_enabled:
             record_shapes = envs.ATOM_PROFILER_RECORD_SHAPES
@@ -5021,6 +5045,157 @@ class ModelRunner:
             )
         else:
             self.capture_profiler = nullcontext()
+
+    def capture_vote(self) -> None:
+        """A recapture's vote, cast before each step that runs a collective: a rank that
+        gets here is fine, and when another is not, every rank raises here, at the same
+        point. The boot capture has no vote (``capture_group`` is None)."""
+        if self.capture_group is not None and not group_agree(True, self.capture_group):
+            self.capture_failure = RuntimeError("a peer rank failed during the capture")
+            raise self.capture_failure
+
+    @contextmanager
+    def capture_failure_told(self):
+        """Around what the ranks of a recapture run together: an exception in it is this
+        rank's "no" at the vote its peers call next (`capture_vote`), cast before the
+        exception leaves the block, so that every rank leaves it at the same point. A
+        vote's own verdict (``capture_failure``) is not told again. The boot capture has
+        nobody to tell: the exception just propagates."""
+        try:
+            yield
+        except Exception as exc:
+            if self.capture_group is not None and exc is not self.capture_failure:
+                self.capture_failure = exc
+                group_agree(False, self.capture_group)
+            raise
+
+    @property
+    def graphs_off(self) -> bool:
+        """Whether steps run without a recorded graph: the user asked for eager
+        (``enforce_eager``), or a capture failed and has not been redone
+        (``graphs_failed``)."""
+        return self.enforce_eager or self.graphs_failed is not None
+
+    def _check_can_recapture(self) -> None:
+        """Raise why this rank cannot record its graphs again, before anything is dropped:
+        the device answers, and the last capture's pool fits in what is free once the old
+        one is returned (with a quarter to spare). An engine that drained has just served
+        requests: its model, buffers and builder are there."""
+        free = torch.cuda.mem_get_info()[0]  # raises when the device does not answer
+        needed = self._graph_pool_bytes * 5 // 4
+        if free + self._graph_pool_bytes < needed:
+            raise RuntimeError(
+                f"{free / (1 << 30):.2f} GiB free, and the last graph pool took "
+                f"{self._graph_pool_bytes / (1 << 30):.2f} GiB (about "
+                f"{needed / (1 << 30):.2f} GiB needed)"
+            )
+
+    def recapture_graphs(self, blocked: str | None = None) -> dict:
+        """Drop the CUDA graphs and record them again over the weights and the KV pool this
+        runner holds, with nothing running (the engine's ``recapture`` command,
+        `EngineUtilityHandler._handle_recapture`); the result says how it went.
+
+        The ranks of all engines agree (`group_agree` on the world's CPU group) at the
+        points `capture_cudagraph` names; every rank takes part, an eager one too. The
+        first is "can every rank capture?" (``"refused"``, nothing dropped: a rank that
+        cannot, *blocked* by the engine (a reason it cannot), or ranks that disagree on
+        whether they have graphs), the last the verdict: when any rank failed, every rank
+        drops its graphs (``"failed"``: it serves eagerly, ``graphs_failed`` says why, and
+        the next call records them again). A rank that never reaches a vote leaves the
+        others in it: the engine's watchdog says so (``"wedged"``).
+        """
+        started = time.perf_counter()
+        # The graphs sit in more than one store (token, request and draft graphs):
+        # the one function that releases them all is the sleep path's, which also sets the
+        # marker its wake reads; that is the sleep path's state, and left as it was found.
+        from atom.rollout.memory_manager import release_cudagraphs
+
+        marker = getattr(self, "_graphs_released_for_sleep", False)
+        # What a capture that failed leaves in aiter's custom all-reduce (buffers recorded
+        # by position, unequal across ranks) is undone by `release_graph_buffers` (ROCm/aiter
+        # #9134); without it they stay until the process ends and no capture can succeed.
+        try:
+            from aiter.dist.parallel_state import release_graph_buffers
+        except ImportError:
+            release_graph_buffers = None
+        self.capture_failure = error = None
+        self.capture_group = (
+            world.cpu_group if (world := get_world_group()).world_size > 1 else None
+        )
+        dropped = False
+        try:
+            eager, graphs = group_max_each(
+                (int(self.enforce_eager), int(not self.enforce_eager)),
+                self.capture_group,
+            )
+            if not graphs:  # every rank runs eager: nothing to record
+                return {
+                    "status": "ok",
+                    "graphs": "eager",
+                    "capture_s": 0.0,
+                    "error": None,
+                    "ca_recoverable": True,
+                }
+            try:
+                if eager:
+                    raise RuntimeError("some ranks run eager and others have graphs")
+                if blocked:
+                    raise RuntimeError(blocked)
+                self._check_can_recapture()
+            except Exception as exc:  # noqa: BLE001 - told to the other ranks
+                self.capture_failure = exc
+            if not group_agree(self.capture_failure is None, self.capture_group):
+                raise self.capture_failure or RuntimeError("a peer rank cannot capture")
+            dropped = True
+            with self.capture_failure_told():
+                torch.cuda.synchronize()
+                release_cudagraphs(self)
+                if release_graph_buffers is not None:
+                    release_graph_buffers()
+                torch.cuda.empty_cache()  # the graph pool goes back before the next
+                self.graphs_failed = None
+                # Before the capture's `warmup_exchange` (a cross-rank all-to-all): a
+                # rank that could not drop its graphs has said so.
+                self.capture_vote()
+                self.capture_cudagraph(profile=False)
+        except Exception as exc:
+            if dropped:
+                logger.exception(
+                    f"[{self.rank_name}] recapture of the CUDA graphs failed"
+                )
+            error = exc
+        finally:
+            # What runs next is the boot capture's path again: no group, no failure kept.
+            self.capture_group = self.capture_failure = None
+        if dropped and error is not None:
+            # Every rank left the capture at the same vote and is here: it serves eagerly
+            # from now on. First what the ranks do together (the capture's own
+            # `after_warmup`, which it did not reach), then what a capture that ends
+            # does for itself: a partial set of graphs is none, what it wrote into the
+            # cache goes, and the step it staged is forgotten.
+            self.graphs_failed = repr(error)
+            sp_mega_moe = getattr(self, "sp_mega_moe", None)
+            if sp_mega_moe is not None:
+                sp_mega_moe.after_warmup("a failed CUDA-graph capture")
+            release_cudagraphs(self)
+            if release_graph_buffers is not None:
+                release_graph_buffers()
+            self.req_graph = None
+            self.capture_sizes.sort()
+            reset_forward_context()
+            self.attn_metadata_builder.reset_cache_after_capture()
+            torch.cuda.empty_cache()
+        self._graphs_released_for_sleep = marker
+        return {
+            "status": "ok" if error is None else "failed" if dropped else "refused",
+            "graphs": (
+                "captured" if error is None else "failed" if dropped else "unchanged"
+            ),
+            "capture_s": time.perf_counter() - started,
+            "error": None if error is None else repr(error),
+            # whether a capture that left the all-reduce's graph buffers unequal can be redone
+            "ca_recoverable": release_graph_buffers is not None,
+        }
 
     @torch.inference_mode()
     def _tr_hybrid_active(self) -> bool:
@@ -5128,7 +5303,7 @@ class ModelRunner:
         return False
 
     @torch.inference_mode()
-    def capture_cudagraph(self):
+    def capture_cudagraph(self, profile: bool = True):
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and
         # NCCL sets up peer connections on a group's FIRST collective -- doing
         # that inside a capture hangs. warmup_model() does not cover it: its
@@ -5232,8 +5407,11 @@ class ModelRunner:
                 "TBO decode has no token graph: under TR_HYBRID a decode step "
                 "split into microbatches runs eagerly."
             )
-        # start capture profiler
-        self.start_capture_profiler()
+        # start capture profiler (default 0-arg call at start-up; False on recapture)
+        if profile:
+            self.start_capture_profiler()
+        else:
+            self.start_capture_profiler(False)
 
         @contextmanager
         def pause_gc():
@@ -5249,6 +5427,7 @@ class ModelRunner:
         # Serving KV is already allocated. Prime before capture so request
         # graphs can retain the eager cache without a second warmup afterward.
         # Measure graph growth from this baseline, excluding the primed cache.
+        self.capture_vote()  # warmup_kv_cache runs cross-rank collectives
         cache_primed = self.warmup_kv_cache()
         _rsv_before_capture = torch.cuda.memory_reserved()
         _alloc_before_capture = torch.cuda.memory_allocated()
@@ -5314,9 +5493,15 @@ class ModelRunner:
             return self._build_capture(stage_and_build, *args, **kwargs)
 
         with retain_eager_cache(cache_primed):
+            # Entering `graph_capture()` agrees the custom all-reduce's capture path across
+            # the ranks (a collective): a rank that failed in the setup above has said so.
+            self.capture_vote()
             with (
                 pause_gc(),
                 graph_capture(),
+                # Right inside `graph_capture()`: what raises from here on (the profiler
+                # starting or writing its traces included) is told before that is left.
+                self.capture_failure_told(),
                 self.capture_profiler as prof,
             ):
                 for max_q_len in q_buckets:
@@ -5369,6 +5554,8 @@ class ModelRunner:
                             in_hipgraph=True,
                         )
 
+                        # The warmup runs the model's collectives: every rank is here.
+                        self.capture_vote()
                         # Warmup
                         model_positions = (
                             self._mrope_positions_view(running_tokens)
@@ -5452,6 +5639,9 @@ class ModelRunner:
                     self._diag_point("capture_draft", write=False)
                 self._record_prefill_graphs()
                 self._diag_point("capture_prefill", write=False)
+                # Leaving the block registers the custom all-reduce's graph buffers (a
+                # collective).
+                self.capture_vote()
             self.capture_sizes.sort()
             self.capture_sizes_np = np.asarray(self.capture_sizes, dtype=np.int32)
 
@@ -5465,6 +5655,7 @@ class ModelRunner:
             # DSpark Phase 2: calibrate the SPS(B) throughput profile from the just-
             # captured target graphs (each is a B = bs*max_q_len token forward, i.e.
             # exactly one verification step at batch B). Cheap, GPU-only, one-shot.
+            self.capture_vote()  # the calibration runs the model
             self._maybe_calibrate_dspark_sps(
                 full_q_len,
                 (
@@ -5481,6 +5672,8 @@ class ModelRunner:
 
         if self.config.dcp_config.comm_backend == "mailbox":
             from atom.model_ops.dcp_ops import check_dcp_mailbox_launches
+
+            self.capture_vote()  # the check is a collective
 
             check_dcp_mailbox_launches()
 
@@ -5499,6 +5692,7 @@ class ModelRunner:
 
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
         if sp_mega_moe is not None:
+            self.capture_vote()
             # Collective, as after warmup_model: capture runs skip before_step.
             sp_mega_moe.after_warmup("CUDA-graph capture warmups")
 
@@ -5523,6 +5717,9 @@ class ModelRunner:
                 f"Consider reducing gpu_memory_utilization."
             )
 
+        # The verdict: every rank has its graphs, or (told at this vote) none keeps them.
+        self.capture_vote()
+        self._graph_pool_bytes = _pool_bytes
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 
     def warmup_kv_cache(self) -> bool:
@@ -5567,12 +5764,11 @@ class ModelRunner:
             # A fresh step for each pass: a replaying forward spends its
             # step's indptrs on the tail (`rows_of`).
             for mode in (None, "record"):
-                self._run_capture_prefill(
-                    *self._build_capture(
-                        builder.build_for_token_graph_capture, running_tokens
-                    ),
-                    mode,
+                step = self._build_capture(
+                    builder.build_for_token_graph_capture, running_tokens
                 )
+                self.capture_vote()  # every pass runs the model's collectives
+                self._run_capture_prefill(*step, mode)
             torch.cuda.synchronize()
         if sizes and self.rank == 0:
             logger.info(
@@ -5598,6 +5794,7 @@ class ModelRunner:
                     )
                     # Every rank records the same synthetic step.
                     self.running_tokens_per_dp_rank.fill(context.scheduled_tokens)
+                    self.capture_vote()  # every pass runs the model's collectives
                     self._run_capture_prefill(attn_metadata, context, mode)
             torch.cuda.synchronize()
         if sizes and self.rank == 0:
@@ -5629,7 +5826,13 @@ class ModelRunner:
             context.scheduled_tokens_gpu = batch_info.gpu[1:2]
             self.h2d_owner.finish()
         except BaseException:
-            self.h2d_owner.fail()
+            # Nothing was served from this step: seal what it staged (the next `begin`
+            # waits for its copies), so a capture that fails leaves the owner usable for
+            # eager steps and a later capture. `fail` would need the owner rebuilt.
+            try:
+                self.h2d_owner.finish()
+            except Exception:  # noqa: BLE001 - the owner is then failed, as it was
+                self.h2d_owner.fail()
             raise
         return built
 

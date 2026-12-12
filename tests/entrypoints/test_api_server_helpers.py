@@ -152,12 +152,36 @@ def test_health_reports_worker_readiness(monkeypatch, state, expected):
     value = (
         None
         if state is None
-        else SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: state))
+        else SimpleNamespace(
+            core_mgr=SimpleNamespace(is_healthy=lambda: state), graph_faults=list
+        )
     )
     monkeypatch.setattr(api_server, "engine", value)
     # No lifespan: this test supplies the engine and does not load a model.
     response = TestClient(api_server.app).get("/health")
     assert response.status_code == expected
+
+
+@pytest.mark.parametrize(
+    "faults,expected", [(["", "wedged"], 503), (["failed", "blocked"], 200)]
+)
+def test_health_is_unavailable_while_a_recapture_left_an_engine_wedged(
+    monkeypatch, faults, expected
+):
+    """Wedged engines are held and need a restart; ones that serve eagerly still serve."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(
+        api_server,
+        "engine",
+        SimpleNamespace(
+            core_mgr=SimpleNamespace(is_healthy=lambda: True),
+            graph_faults=lambda: faults,
+        ),
+    )
+    response = TestClient(api_server.app).get("/health")
+    assert response.status_code == expected
+    assert ("wedged" in response.text) == (expected == 503)
 
 
 class TestMultimodalInputs:
@@ -1165,6 +1189,7 @@ def test_engine_routes_are_the_management_endpoints():
         "/start_profile",
         "/stop_profile",
         "/offload/lookups",
+        "/recapture",
     }
 
 
@@ -1357,7 +1382,9 @@ def test_health_is_unavailable_once_a_frontend_worker_dies(monkeypatch):
     monkeypatch.setattr(
         api_server,
         "engine",
-        SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: True)),
+        SimpleNamespace(
+            core_mgr=SimpleNamespace(is_healthy=lambda: True), graph_faults=list
+        ),
     )
     dead = []
     monkeypatch.setattr(
@@ -1376,7 +1403,9 @@ def test_health_is_unavailable_once_the_weights_are_lost(monkeypatch):
     monkeypatch.setattr(
         api_server,
         "engine",
-        SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: True)),
+        SimpleNamespace(
+            core_mgr=SimpleNamespace(is_healthy=lambda: True), graph_faults=list
+        ),
     )
     lost = []
     session = api_server.weight_session

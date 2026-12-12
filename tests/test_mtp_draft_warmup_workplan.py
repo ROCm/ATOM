@@ -200,6 +200,7 @@ def _warmup_all_sizes(warmup_draft_graphs, capture_sizes=(4, 2, 1)):
     proposer.runner = types.SimpleNamespace(
         forward_vars=var,
         capture_sizes=list(capture_sizes),
+        capture_vote=lambda: None,  # the boot capture: no vote
         rank=0,
         running_tokens_per_dp_rank=np.zeros(1, dtype=np.int32),
     )
