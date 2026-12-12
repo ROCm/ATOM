@@ -88,6 +88,7 @@ impl BackendAdapter for VllmMoriioAdapter {
         PdProfile {
             flow: PdFlow::PullAfterPrefill,
             owns_worker_request_id: true,
+            prefill_answers_usage: true,
         }
     }
 

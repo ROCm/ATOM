@@ -49,6 +49,8 @@ use crate::{
     observability::{
         events::{self, Event},
         metrics::{metrics_labels, MeshMetrics},
+        request::PrefillUsage,
+        usage::{Usage, UsageObserver},
     },
     policies::PolicyRegistry,
     routers::{
@@ -144,6 +146,9 @@ pub(crate) struct ReservedPair {
     pub decode: Arc<dyn Worker>,
     load: parking_lot::Mutex<Option<[WorkerLoadGuard; 2]>>,
     canceled: tokio::sync::watch::Sender<bool>,
+    /// The usage in P's own answer, of a backend whose P answers with the tokens it
+    /// reused (`PdProfile::prefill_answers_usage`).
+    prefill_usage: PrefillUsage,
 }
 
 impl ReservedPair {
@@ -258,6 +263,25 @@ impl WorkerResponse {
         }
         outcome.finish(true);
         Ok(())
+    }
+
+    /// Reads the body to its end as `drain` does, and keeps it (up to the usage
+    /// observer's limit) for the usage a buffered answer reports.
+    async fn drain_usage(self) -> Result<Option<Usage>, reqwest::Error> {
+        let Self { inner, mut outcome } = self;
+        let mut usage = UsageObserver::default();
+        let mut stream = inner.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(chunk) => usage.feed(&chunk, false),
+                Err(error) => {
+                    outcome.finish(false);
+                    return Err(error);
+                }
+            }
+        }
+        outcome.finish(true);
+        Ok(usage.usage(false))
     }
 
     /// Reads and discards a response whose request the caller re-sends to the
@@ -769,6 +793,7 @@ impl PDRouter {
                 WorkerLoadGuard::new(decode.clone(), headers),
             ])),
             canceled: tokio::sync::watch::channel(false).0,
+            prefill_usage: PrefillUsage::default(),
             prefill,
             decode,
         }))
@@ -1295,7 +1320,7 @@ impl PDRouter {
         };
         let headers = owned_headers.as_ref().or(headers);
         let started = Instant::now();
-        let response = match profile.flow {
+        let mut response = match profile.flow {
             PdFlow::Dual => {
                 let injected = match context.batch_size {
                     Some(n) => self.adapter.inject_batch_prefill_fields(&mut body, &ctx, n),
@@ -1348,6 +1373,11 @@ impl PDRouter {
                 }
             }
         };
+        if profile.prefill_answers_usage {
+            // D reports its own prefix cache: the request's cached tokens are P's.
+            let usage = placement.prefill_usage.clone();
+            response.extensions_mut().insert(usage);
+        }
         crate::core::AttachedBody::wrap_response(response, placement)
     }
 
@@ -1399,6 +1429,7 @@ impl PDRouter {
         let prefill_worker = prefill.clone();
         let prefill_router = self.clone();
         let prefill_headers = headers.cloned();
+        let prefill_usage = placement.prefill_usage.clone();
         let correlation_for_log = correlation_id.unwrap_or_else(|| "unknown".to_string());
         // A failed prefill (its status and P's body, or a transport error) ends
         // D: D would otherwise wait for KV that never comes.
@@ -1429,9 +1460,14 @@ impl PDRouter {
             );
             // Drain body so the connection can be reused. A 200 means P finished
             // (`max_tokens=1`) and its KV waits for D's pull, so a body-read
-            // error here does not fail the request.
-            if let Err(error) = res.drain().await {
-                warn!(%error, "failed to drain prefill response");
+            // error here does not fail the request. P's answer has the usage of
+            // the engine that computed the prompt.
+            match res.drain_usage().await {
+                Ok(usage) => prefill_usage.answered(usage),
+                Err(error) => {
+                    warn!(%error, "failed to drain prefill response");
+                    prefill_usage.answered(None);
+                }
             }
             Ok(())
         };
@@ -1773,6 +1809,10 @@ impl PDRouter {
             (prefill_body, None)
         };
 
+        if self.adapter.profile().prefill_answers_usage {
+            let usage = Usage::of(&prefill_body, None);
+            placement.prefill_usage.answered(usage);
+        }
         // ATOM's prefill answers without a handoff as `"kv_transfer_params": null`.
         let kv_params = match self.adapter.decode_kv_from_prefill(&prefill_body, ctx) {
             Ok(kv) => kv,
@@ -3484,6 +3524,234 @@ mod tests {
         server.abort();
     }
 
+    /// A vLLM decode engine holds the prompt's KV once its prefill worker's has
+    /// arrived, and reports nearly all of the prompt as cached. What the prefill
+    /// engine reused is in the usage of its own answer, with either KV connector flow.
+    #[tokio::test]
+    async fn vllm_pd_cached_tokens_are_the_ones_the_prefill_worker_answers_with() {
+        use crate::core::{
+            placement::backend::vllm_moriio::VllmMoriioAdapter, prepare_pool::PreparePoolRuntime,
+        };
+        let usage = |completion: u64, cached: Option<u64>| {
+            json!({"prompt_tokens": 100, "completion_tokens": completion,
+                "prompt_tokens_details": cached.map(|cached| json!({"cached_tokens": cached}))})
+        };
+        // Whether the pair pushes its KV or decode pulls it after the prefill's
+        // answer, whether the client asks for a stream, what the prefill worker
+        // answers with (the tokens it reused; a usage without that count, as a
+        // vLLM server without `--enable-prompt-tokens-details` writes it; no
+        // usage), whether its answer comes only after decode's whole stream, and
+        // whether decode fails the request.
+        let (reused, uncounted, silent) = (Some(Some(40)), Some(None), None);
+        let cases = [
+            (true, false, reused, false, false),
+            (true, true, reused, false, false),
+            (true, true, reused, true, false),
+            (false, false, reused, false, false),
+            (false, true, reused, false, false),
+            (true, true, uncounted, false, false),
+            (false, false, uncounted, false, false),
+            (true, false, silent, false, false),
+            (false, false, silent, false, false),
+            (true, false, reused, false, true),
+            (false, true, reused, false, true),
+        ];
+        for (push, stream, answers, late, fails) in cases {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _recorder = metrics::set_default_local_recorder(&recorder);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let prefill: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("{url}/prefill"))
+                    .worker_type(WorkerType::Prefill {
+                        bootstrap_port: Some(8001),
+                    })
+                    .build(),
+            );
+            let sent_to = prefill.clone();
+            let prefill_answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let answered = prefill_answered.clone();
+            let worker = move |uri: http::Uri, axum::Json(body): axum::Json<Value>| {
+                let prefill = sent_to.clone();
+                let answered = answered.clone();
+                async move {
+                    if uri.path().starts_with("/prefill") {
+                        if late {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        // One token, and the transfer a pulling decode asks it for.
+                        let kv = json!({"transfer_id": body["request_id"],
+                            "do_remote_prefill": true, "do_remote_decode": false,
+                            "remote_engine_id": "producer", "remote_host": "10.0.0.1",
+                            "remote_handshake_port": 7000, "remote_notify_port": 7100,
+                            "tp_size": 1, "remote_dp_size": 1, "remote_dp_size_local": 1,
+                            "remote_dp_rank": 0, "remote_dp_rank_override": true,
+                            "remote_block_ids": [[1, 2]]});
+                        let mut answer = json!({"kv_transfer_params": kv});
+                        if let Some(cached) = answers {
+                            answer["usage"] = usage(1, cached);
+                        }
+                        answered.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return axum::Json(answer).into_response();
+                    }
+                    // Decode has its KV once the prefill is over; a late prefill
+                    // answer is still on its way when decode's stream has ended.
+                    while !late && prefill.load() > 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    if fails {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    let answer = json!({"choices": [{"text": "ok"}], "usage": usage(7, Some(99))});
+                    if body["stream"] == true {
+                        let events = format!("data: {answer}\n\ndata: [DONE]\n\n");
+                        return ([(CONTENT_TYPE, "text/event-stream")], events).into_response();
+                    }
+                    axum::Json(answer).into_response()
+                }
+            };
+            let app = axum::Router::new().fallback(worker);
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let config = crate::config::RouterConfig {
+                mode: crate::config::RoutingMode::PrefillDecode {
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    prefill_policy: None,
+                    decode_policy: None,
+                    encode: Default::default(),
+                },
+                ..Default::default()
+            };
+            let pool = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+            let context = crate::app_context::AppContext::from_config(config, 5, pool.handle());
+            let context = Arc::new(context.await.unwrap());
+            let mut router = create_test_pd_router();
+            router.worker_registry = context.worker_registry.clone();
+            router.backend = BackendType::Vllm;
+            router.adapter = if push {
+                let info = VllmPrefillInfo {
+                    bootstrap_addrs: [(prefill.url().to_string(), "127.0.0.1:8998".to_string())]
+                        .into(),
+                    engine_ids: [(
+                        prefill.url().to_string(),
+                        [(0, "engine".to_string())].into(),
+                    )]
+                    .into(),
+                };
+                Arc::new(VllmAdapter::new(Arc::new(info)))
+            } else {
+                Arc::new(VllmMoriioAdapter)
+            };
+            router
+                .policy_registry
+                .set_prefill_policy(Arc::new(EstimatingPolicy));
+            router.worker_registry.register(prefill);
+            router.worker_registry.register(Arc::new(
+                BasicWorkerBuilder::new(format!("{url}/decode"))
+                    .worker_type(WorkerType::Decode)
+                    .build(),
+            ));
+            let body = json!({"model": UNKNOWN_MODEL_ID, "prompt": "test", "stream": stream});
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let request = super::super::ingress::InferenceEnvelope::parse(
+                "/v1/completions".parse().unwrap(),
+                headers,
+                serde_json::to_vec(&body).unwrap().into(),
+                &context,
+            )
+            .await
+            .unwrap();
+            let response = router.route_inference(request, &context).await;
+            assert_eq!(response.status().is_success(), !fails);
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+
+            let case =
+                format!("push {push}, stream {stream}, {answers:?}, late {late}, fails {fails}");
+            if late {
+                // The client has its whole stream, and the request's own records,
+                // while the prefill worker has not answered: nothing waited for it.
+                let ended = handle.render();
+                assert!(
+                    !prefill_answered.load(std::sync::atomic::Ordering::SeqCst),
+                    "{case}: the stream ended after the prefill worker's answer"
+                );
+                assert!(
+                    ended.contains(r#"token_type="output"} 7"#)
+                        && ended.contains("mesh_router_request_duration_seconds_count")
+                        && !ended.contains("mesh_route_cache_"),
+                    "{case}\n{ended}"
+                );
+                // The reconciliation follows when the answer has been read.
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    while !handle.render().contains("mesh_route_cache_") {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: never reconciled"));
+            }
+            let rendered = handle.render();
+            if fails {
+                // The prefill worker answered, and the request failed after it: no
+                // record, as a failed response records none on the other backends.
+                assert!(
+                    !rendered.contains("mesh_route_cache_"),
+                    "{case}\n{rendered}"
+                );
+                server.abort();
+                continue;
+            }
+            // A usage without a cached count is zero cached, and is counted; a
+            // prefill worker that reports no usage reconciles nothing: the cached
+            // tokens of decode's answer are not what it reused.
+            let (cached, unreported) = match answers {
+                Some(Some(cached)) => (Some(cached), None),
+                Some(None) => (Some(0), Some("no_cached_count")),
+                None => (None, Some("no_usage")),
+            };
+            let mut expected = vec![
+                // The tokens of the request stay the ones the client is answered with.
+                r#"endpoint="completions",token_type="output"} 7"#.to_string(),
+            ];
+            if let Some(cached) = cached {
+                expected.extend([
+                    r#"mesh_route_cache_tokens_total{pool="prefill",kind="prompt"} 100"#.into(),
+                    format!(r#"mesh_route_cache_tokens_total{{pool="prefill",kind="cached"}} {cached}"#),
+                    r#"mesh_route_cache_estimate_tokens_total{pool="prefill",kind="estimated"} 50"#
+                        .into(),
+                    format!(
+                        r#"mesh_route_cache_estimate_tokens_total{{pool="prefill",kind="actual"}} {cached}"#
+                    ),
+                ]);
+            }
+            if let Some(reason) = unreported {
+                expected.push(format!(
+                    r#"mesh_route_cache_unreported_total{{pool="prefill",reason="{reason}"}} 1"#
+                ));
+            }
+            for line in &expected {
+                assert!(
+                    rendered.contains(line),
+                    "{case}: missing {line} in\n{rendered}"
+                );
+            }
+            assert!(
+                cached.is_some() || !rendered.contains("mesh_route_cache_tokens_total"),
+                "{case}: reconciled with decode's count\n{rendered}"
+            );
+            assert!(
+                unreported.is_some() || !rendered.contains("mesh_route_cache_unreported_total"),
+                "{case}: counted as unreported\n{rendered}"
+            );
+            server.abort();
+        }
+    }
+
     // --- --atom-pd-concurrent (late-kv concurrent dispatch) ---
 
     #[test]
@@ -4086,6 +4354,7 @@ mod tests {
                 decode: decode.clone(),
                 load: parking_lot::Mutex::new(None),
                 canceled: tokio::sync::watch::channel(false).0,
+                prefill_usage: PrefillUsage::default(),
             };
             let result = router
                 .relay_prefill_kv(post, &placement, guard, None, &ctx, "req-1")

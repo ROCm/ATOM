@@ -80,6 +80,7 @@ impl BackendAdapter for VllmMoriioWriteAdapter {
         PdProfile {
             flow: PdFlow::Push,
             owns_worker_request_id: true,
+            prefill_answers_usage: true,
         }
     }
 

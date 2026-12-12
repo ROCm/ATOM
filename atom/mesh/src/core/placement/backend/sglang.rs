@@ -34,6 +34,7 @@ impl BackendAdapter for SglangAdapter {
         PdProfile {
             flow: PdFlow::Dual,
             owns_worker_request_id: false,
+            prefill_answers_usage: false,
         }
     }
 

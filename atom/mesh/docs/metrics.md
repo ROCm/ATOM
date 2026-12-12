@@ -71,6 +71,7 @@ skipped after a failed prefill adds none.
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers; the response reported cached tokens. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
 | `mesh_route_cache_estimate_error_ratio` | Histogram, ratio -1 to 1 | `pool` | Same requests: (estimated - actual) / prompt tokens. |
+| `mesh_route_cache_unreported_total` | Counter, requests | `pool`, `reason`: `no_cached_count`, `no_usage`, `no_answer` | vLLM PD: the prefill worker's answer did not say what it reused (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_kv_events_dropped_predictions_total` | Counter, prompts | `model`, `pool` | `--kv-events`: a prompt routed to a worker is left out of the KV index's predictions, as the writer of its partition is behind. The first drop in a partition also logs a warning. |
 | `mesh_kv_storage_lookups_total` | Counter, lookups | `source` (a store of `/kv_storage/sources`), `result`: `hit`, `miss`, `skipped`, `timeout`, `error`, `breaker_open`, `overloaded`, `unreadable` | `--kv-storage-weight` above 0: a request asks a store its candidate workers read what it holds of the prompt (see [below](#store-lookups)). |
 | `mesh_kv_storage_lookup_duration_seconds` | Histogram, seconds | `source` | The same, for each lookup sent to the store's pools: from its first request to its last answer, or to `--kv-storage-deadline-ms`. |
@@ -253,10 +254,37 @@ counts across ranks of one endpoint show rank skew.
 A streaming response carries usage only if the client asks for it, for example
 `stream_options.include_usage`; requests without a cached count are not
 recorded. Each request is recorded once, after its last attempt, on the pool
-that ran the prompt: `regular`, or `prefill` in PD. A PD response comes from
-decode, but its cached count is prefill's: in a Kimi-K3 1P1D run, every one of
-226 responses matched the tokens prefill had cached, while decode's own prefix
-cache hit rate stayed at 0 ([#3142](https://github.com/ROCm/ATOM/pull/3142)).
+that ran the prompt: `regular`, or `prefill` in PD.
+
+A PD response comes from decode, and whose prefix cache its cached count
+describes depends on the backend. The router records the prefill engine's:
+
+- ATOM: the response's count is prefill's. In a Kimi-K3 1P1D run, every one of
+  226 responses matched the tokens prefill had cached, while decode's own
+  prefix cache hit rate stayed at 0
+  ([#3142](https://github.com/ROCm/ATOM/pull/3142)).
+- vLLM, with every KV connector: the response's count is decode's own. Decode
+  holds the prompt's KV once prefill's has arrived, so it reports nearly the
+  whole prompt as cached whatever prefill reused: in three AgentX PD runs the
+  responses reported 99.999% of the prompt tokens cached, where the prefill
+  engines' own counters showed 96.7%. The router reads the usage of the prefill
+  worker's own answer instead (its request is capped at one token and is not
+  streamed). The prefill servers must run with
+  `--enable-prompt-tokens-details`: without it a vLLM server writes
+  `prompt_tokens_details: null` for every request. Some vLLM releases also
+  leave the count out when nothing was reused, so a usage without a cached
+  count is recorded as 0 cached and counted in
+  `mesh_route_cache_unreported_total{reason="no_cached_count"}`; the first one
+  logs a warning. If that counter grows with every request, the flag is off and
+  the hit rate reads 0. An answer without a usage records nothing and is
+  counted with `reason="no_usage"`. A response never waits for the prefill
+  answer: if the router reads it after the response has ended, the request is
+  recorded then, up to 5 seconds later, and counted with `reason="no_answer"`
+  if the answer has not come by then. Only a request answered with success is recorded; a
+  stream the client leaves early still is, since the prefill worker has
+  answered by then.
+- SGLang: the response's count is read, as for ATOM; whether it is prefill's
+  has not been measured.
 
 `kind="estimated"` is the router's guess at selection time:
 round(estimated hit ratio x prompt tokens). `cache_aware` estimates its prefix
