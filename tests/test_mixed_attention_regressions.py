@@ -435,12 +435,17 @@ def test_sparse_attention_passes_caller_slice_to_kernel(
     assert torch.all(query == 1)
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_full_forward_selects_mixed_only_when_needed(monkeypatch, mixed):
+@pytest.mark.parametrize("mixed,padding", [(False, 0), (True, 0), (True, 5)])
+def test_full_forward_selects_mixed_only_when_needed(monkeypatch, mixed, padding):
     import atom.models.deepseek_v4 as model
 
-    x = torch.ones(2, 4)
-    metadata = SimpleNamespace(is_mixed=mixed)
+    x = torch.ones(2 + padding, 4)
+    metadata = SimpleNamespace(
+        is_mixed=mixed,
+        local_decode_tokens=None,
+        num_prefill_tokens=1,
+        num_decode_tokens=1,
+    )
     monkeypatch.setattr(
         model,
         "get_forward_context",
@@ -450,14 +455,100 @@ def test_full_forward_selects_mixed_only_when_needed(monkeypatch, mixed):
     )
     monkeypatch.delenv("ATOM_V4_BYPASS_ATTN", raising=False)
     calls = []
+
+    def attend(md, q, kv, qr, scale, rows, positions):
+        calls.append("mixed")
+        assert rows.shape[0] == positions.numel() == 2
+        return rows
+
     layer = SimpleNamespace(
         forward_impl_default=lambda *a: calls.append("default") or x,
-        _attn_pre=lambda *a, **kw: (x, x, x, None),
-        _attn_mixed=lambda *a: calls.append("mixed") or x,
+        _attn_pre=lambda rows, p, **kw: (rows, rows, rows, None),
+        _attn_mixed=attend,
         _attn_post=lambda o, p: o,
     )
-    assert model.DeepseekV4Attention._forward_impl_mixed(layer, x, torch.arange(2)) is x
+    out = model.DeepseekV4Attention._forward_impl_mixed(layer, x, torch.arange(len(x)))
+    assert out.shape == x.shape
+    torch.testing.assert_close(out[:2], x[:2])
+    assert out[2:].count_nonzero() == 0
     assert calls == (["mixed"] if mixed else ["default"])
+
+
+def test_decode_peer_runs_local_attention_inside_larger_prefill_bucket(monkeypatch):
+    import atom.models.deepseek_v4 as model
+    from atom.config import CUDAGraphMode
+    from atom.model_ops.attentions import deepseek_v4_attn as v4
+
+    limit, local, bucket = 4, 2, 16
+    positions = torch.full((bucket,), -99)
+    positions[:local] = torch.tensor([87, 123])
+    builder = v4.DeepseekV4AttentionMetadataBuilder.__new__(
+        v4.DeepseekV4AttentionMetadataBuilder
+    )
+    builder.max_decode_tokens = limit
+    builder.model_runner = SimpleNamespace(
+        config=SimpleNamespace(
+            enable_mixed_prefill_decode=True,
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.TR_HYBRID),
+        ),
+        forward_vars={"positions": SimpleNamespace(gpu=positions)},
+    )
+
+    def prepare(self, batch, bs, rows, q, ubatches):
+        assert rows == local
+        return v4.AttentionMetaData_DSV4(), positions[:rows]
+
+    monkeypatch.setattr(v4.CommonAttentionBuilder, "prepare_decode", prepare)
+    md, draft_positions = builder.prepare_decode(
+        SimpleNamespace(total_tokens_num_decode=local), local, bucket, 1
+    )
+    assert draft_positions.tolist() == [87, 123]
+    assert positions.tolist() == [87, 123] + [0] * (bucket - local)
+    monkeypatch.setattr(
+        model,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            context=SimpleNamespace(is_dummy_run=False), attn_metadata=md
+        ),
+    )
+    monkeypatch.delenv("ATOM_V4_BYPASS_ATTN", raising=False)
+    calls = []
+
+    def attention(x, p):
+        calls.append(p.tolist())
+        return x + p[:, None]
+
+    x = torch.ones(bucket, 4)
+    out = model.DeepseekV4Attention._forward_impl_mixed(
+        SimpleNamespace(forward_impl_default=attention), x, positions
+    )
+    assert calls == [[87, 123]]
+    torch.testing.assert_close(out[:local], x[:local] + positions[:local, None])
+    assert out[local:].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("scheduled", [0, 3])
+def test_prefill_peer_padding_has_empty_swa_csa_hca_indices(scheduled):
+    from atom.model_ops.attentions.deepseek_v4_attn import (
+        DeepseekV4AttentionMetadataBuilder,
+    )
+
+    builder = DeepseekV4AttentionMetadataBuilder.__new__(
+        DeepseekV4AttentionMetadataBuilder
+    )
+    builder.window_size, builder.index_topk = 8, 16
+    staged = {}
+    builder._stage = lambda name, arr, **kw: staged.update({name: arr})
+    bucket = 16
+    lens = [scheduled] if scheduled else []
+    starts = [128] if scheduled else []
+    builder._stage_paged_prefill(
+        np.arange(scheduled) + 128, lens, starts, len(lens), scheduled, bucket
+    )
+    for segment in ("extend", "swa", "csa", "hca"):
+        indptr = staged[f"v4_prefill_{segment}_indptr"]
+        assert len(indptr) == bucket + 1
+        assert (indptr[scheduled:] == indptr[scheduled]).all()
 
 
 @pytest.mark.parametrize("mixed,decode", [(False, False), (False, True), (True, False)])
