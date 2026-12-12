@@ -234,6 +234,30 @@ class _AtomMetricsCollector:
                 ),
                 dp_router.get("load_balanced_total", 0),
             ),
+            (
+                "atom:dp_decode_cost_placed",
+                (
+                    "P/D decode requests without a rank hint placed on the "
+                    "least attention load (ATOM_DP_DECODE_PLACEMENT=cost)."
+                ),
+                dp_router.get("decode_cost_total", 0),
+            ),
+            (
+                "atom:dp_decode_hint_kept",
+                (
+                    "P/D decode requests kept on their router rank or session "
+                    "owner, within ATOM_DP_DECODE_HINT_MARGIN of the lightest."
+                ),
+                dp_router.get("decode_hint_kept_total", 0),
+            ),
+            (
+                "atom:dp_decode_hint_overridden",
+                (
+                    "P/D decode requests moved off their router rank or session "
+                    "owner to the least attention load."
+                ),
+                dp_router.get("decode_hint_overridden_total", 0),
+            ),
         ):
             metric = CounterMetricFamily(name, documentation)
             metric.add_metric([], float(value))

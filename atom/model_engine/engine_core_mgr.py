@@ -41,6 +41,7 @@ from atom.model_engine.dp_balance import DpRankBalance
 from atom.model_engine.dp_balance import for_engine as dp_balance_for_engine
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.dp_routing.policies import (
+    DecodeCostPolicy,
     LoadPolicy,
     PrefixPolicy,
     SessionPolicy,
@@ -335,6 +336,9 @@ class CoreManager:
     _dp_balance = None
     # Explicit ranks always bind unless ATOM_DP_HINT_LOAD_SLACK sets a slack.
     _dp_hint_load_slack = None
+    # ATOM_DP_DECODE_PLACEMENT; "" keeps the placement below unchanged.
+    _dp_decode_placement = ""
+    _dp_decode_hint_margin = 0.0
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -450,6 +454,18 @@ class CoreManager:
         # session to the lightest rank past a load margin (`dp_balance.py`).
         self._dp_session_owners: dict[str, int] = {}
         self._dp_balance = dp_balance_for_engine(config, self.global_engine_count)
+        # ATOM_DP_DECODE_PLACEMENT=cost: a P/D decode places every request by
+        # its ranks' attention load; a router's rank or a session's owner is
+        # only a preference (`DecodeCostPolicy`).
+        self._dp_decode_placement = envs.ATOM_DP_DECODE_PLACEMENT
+        self._dp_decode_hint_margin = envs.ATOM_DP_DECODE_HINT_MARGIN
+        if self._dp_decode_placement and self._dp_balance is None:
+            logger.warning(
+                "%s: ATOM_DP_DECODE_PLACEMENT=%s is ignored: it applies only to "
+                "a P/D decode (kv_consumer) with more than one DP rank",
+                label,
+                self._dp_decode_placement,
+            )
         # Last prompt length observed for each sticky session.  A later turn on
         # the same owner normally reuses the old prompt, so only its positive
         # growth is new prefill debt.  Keeping this small scalar per session
@@ -470,6 +486,8 @@ class CoreManager:
             # ATOM_DP_HINT_LOAD_SLACK: explicit ranks past the slack, placed here.
             "explicit_overridden_total": 0,
             "load_balanced_total": 0,
+            # ATOM_DP_DECODE_PLACEMENT=cost (`DecodeCostPolicy`).
+            **dict.fromkeys(DecodeCostPolicy.DECISIONS, 0),
         }
         # Prefix routing, `prefix_spread` (`dp_routing/prefix_spread.py`: keeps
         # a request on the rank holding its prompt's prefix unless that rank
@@ -1864,6 +1882,15 @@ class CoreManager:
                     self._rank_load,
                     lambda: self._select_dp_rank_locked(strategy="least_tokens"),
                 )
+        elif self._decode_cost_placement():
+            if not isinstance(policy, DecodeCostPolicy):
+                policy = DecodeCostPolicy(
+                    self._lightest_decode_rank_locked,
+                    lambda rank: self._dp_balance.load(self._rank_reqs, rank),
+                    self._dp_session_owners,
+                    self._routable_engine_count,
+                    margin=self._dp_decode_hint_margin,
+                )
         elif self._dp_session_affinity_enabled:
             if not isinstance(policy, SessionPolicy):
                 # Moving a session is worth it only where its history moves
@@ -1889,6 +1916,22 @@ class CoreManager:
             policy = LoadPolicy(self._select_dp_rank_locked)
         self._dp_policy = policy
         return policy
+
+    def _decode_cost_placement(self) -> bool:
+        """ATOM_DP_DECODE_PLACEMENT=cost on a P/D decode."""
+        return self._dp_decode_placement == "cost" and self._dp_balance is not None
+
+    def _lightest_decode_rank_locked(self, seq) -> int:
+        """The rank with the least attention load (`DpRankBalance.load`); exact
+        ties go to a rotating start so equal ranks take turns."""
+        balance = self._dp_balance
+        n = self._routable_engine_count
+        offset = self._rank_rotation_cursor % n
+        self._rank_rotation_cursor += 1
+        return min(
+            ((offset + i) % n for i in range(n)),
+            key=lambda rank: balance.load(self._rank_reqs, rank),
+        )
 
     def _record_ignored_parent(self) -> None:
         self._dp_route_counters["affinity_parent_ignored_total"] += 1

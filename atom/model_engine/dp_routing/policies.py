@@ -129,6 +129,63 @@ class SessionPolicy(LoadPolicy):
         self.prompts.clear()
 
 
+class DecodeCostPolicy(LoadPolicy):
+    """P/D decode placement by attention load (``ATOM_DP_DECODE_PLACEMENT=cost``).
+
+    Under DP attention the ranks step in lockstep and every MoE layer waits for
+    the rank whose attention finished last, so a decode rank's cost is its
+    requests plus its in-flight context (`dp_balance.DpRankBalance.load`).
+    Every request goes to the lightest rank. A router's ``data_parallel_rank``
+    or the session's previous rank is only a preference: kept while its load
+    is within ``margin`` request-equivalents of the lightest. On a P/D decode
+    the producer pushes the prompt's KV either way, so a moved turn loses at
+    most the push its decode prefix would have saved.
+    """
+
+    stateful = True
+
+    DECISIONS = (
+        "decode_cost_total",
+        "decode_hint_kept_total",
+        "decode_hint_overridden_total",
+    )
+
+    def __init__(
+        self,
+        lightest: Callable[[Any], int],
+        load: Callable[[int], float],
+        owners: dict,
+        rank_count: int,
+        margin: float = 0.0,
+    ) -> None:
+        super().__init__(lightest)
+        self.load = load
+        self.owners = owners
+        self.rank_count = rank_count
+        self.margin = margin
+
+    def select(self, seq: Any, explicit_rank: int | None) -> Route:
+        session = getattr(seq, "dp_session_id", None)
+        hint = explicit_rank
+        if hint is None and session:
+            hint = self.owners.get(session)
+        if hint is not None and not 0 <= hint < self.rank_count:
+            hint = None
+        rank = self.lightest(seq)
+        if hint is None:
+            decision = "decode_cost_total"
+        elif hint == rank or self.load(hint) - self.load(rank) <= self.margin:
+            rank, decision = hint, "decode_hint_kept_total"
+        else:
+            decision = "decode_hint_overridden_total"
+        if session:
+            self.owners[session] = rank
+        return Route(rank, decision)
+
+    def reset(self) -> None:
+        self.owners.clear()
+
+
 class PrefixPolicy(LoadPolicy):
     stateful = True
 

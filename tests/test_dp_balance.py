@@ -460,3 +460,142 @@ def test_the_placement_is_least_in_flight_with_a_bounded_owner(clock):
                 assert before[rank] == min(before)
             owners[session] = rank
             live.append(i)
+
+
+# --- ATOM_DP_DECODE_PLACEMENT=cost (`DecodeCostPolicy`)
+
+
+def _cost_mgr(n, margin=0.0, balance=True):
+    mgr = _mgr(n, balance=balance)
+    mgr._dp_decode_placement = "cost"
+    mgr._dp_decode_hint_margin = margin
+    mgr._dp_route_counters.update(dict.fromkeys(mgr_mod.DecodeCostPolicy.DECISIONS, 0))
+    return mgr
+
+
+def _route_hint(mgr, seq, hint):
+    with mgr._lb_lock:
+        rank = mgr._select_dp_rank_for_seq_locked(seq, hint).rank
+        mgr._charge_seq_load_locked(seq, rank)
+    return rank
+
+
+def test_cost_placement_balances_requests_and_context():
+    mgr = _cost_mgr(2)
+    long_rank = _route(mgr, _Seq(1, 2 * CTX))  # one request worth 3 units
+    other = 1 - long_rank
+    # two short requests (~1 unit each) both go to the other rank
+    assert _route(mgr, _Seq(2, 1_000)) == other
+    assert _route(mgr, _Seq(3, 1_000)) == other
+    # now 3 vs ~2: still the other rank; then they tie up to context
+    assert _route(mgr, _Seq(4, 1_000)) == other
+    assert mgr._dp_route_counters["decode_cost_total"] == 4
+    assert mgr._dp_route_counters["explicit_total"] == 0
+
+
+def _pile(mgr, rank, *seq_ids, tokens=100_000):
+    """Charge requests straight to `rank`, as a sticky router would."""
+    with mgr._lb_lock:
+        for seq_id in seq_ids:
+            mgr._charge_seq_load_locked(_Seq(seq_id, tokens), rank)
+
+
+def test_cost_placement_overrides_a_router_hint_on_a_heavier_rank():
+    mgr = _cost_mgr(4)
+    _pile(mgr, 0, 0)
+    _pile(mgr, 2, 1, 2)
+    assert mgr._rank_reqs == [1, 0, 2, 0]
+    # a hint for rank 2 goes to an empty rank instead
+    rank = _route_hint(mgr, _Seq(10, 100_000, "s"), 2)
+    assert rank in (1, 3)
+    assert mgr._dp_session_owners["s"] == rank
+    counters = mgr._dp_route_counters
+    assert counters["decode_hint_overridden_total"] == 1
+    assert counters["decode_hint_kept_total"] == 0
+    # a hint for an empty rank stands
+    assert _route_hint(mgr, _Seq(11, 1_000), 4 - rank) == 4 - rank
+    assert counters["decode_hint_kept_total"] == 1
+
+
+def test_cost_placement_keeps_a_hint_within_the_margin():
+    mgr = _cost_mgr(2, margin=1.5)
+    _route_hint(mgr, _Seq(1, 1_000), 0)
+    # rank 0 is ~1 unit heavier than rank 1: within 1.5, the hint stands
+    assert _route_hint(mgr, _Seq(2, 1_000), 0) == 0
+    # ~2 units heavier: past the margin
+    assert _route_hint(mgr, _Seq(3, 1_000), 0) == 1
+    assert mgr._dp_route_counters["decode_hint_kept_total"] == 2
+    assert mgr._dp_route_counters["decode_hint_overridden_total"] == 1
+
+
+def test_cost_placement_treats_the_session_owner_as_a_hint():
+    mgr = _cost_mgr(2)
+    owner = _route(mgr, _Seq(1, 1_000, "a"))
+    mgr._release_load(1)
+    assert _route(mgr, _Seq(2, 1_000, "a")) == owner  # empty group: stays
+    mgr._release_load(2)
+    _pile(mgr, owner, 3, 4, tokens=1_000)
+    moved = _route(mgr, _Seq(5, 1_000, "a"))
+    assert moved == 1 - owner
+    assert mgr._dp_session_owners["a"] == moved
+
+
+def test_cost_placement_ties_rotate():
+    mgr = _cost_mgr(4)
+    ranks = []
+    for i in range(4):
+        ranks.append(_route(mgr, _Seq(i, 1_000)))
+    assert sorted(ranks) == [0, 1, 2, 3]
+
+
+def test_cost_placement_releases_its_charge():
+    mgr = _cost_mgr(2)
+    rank = _route_hint(mgr, _Seq(1, 40_000), 1)
+    assert mgr._dp_balance.ctx[rank] == 40_000
+    mgr._release_load(1)
+    assert mgr._dp_balance.ctx == [0, 0] and mgr._rank_reqs == [0, 0]
+
+
+def test_cost_placement_needs_a_pd_decode():
+    # no balance (not a P/D consumer): the session policy runs as before
+    mgr = _cost_mgr(2, balance=False)
+    assert not isinstance(mgr._get_dp_policy(), mgr_mod.DecodeCostPolicy)
+    assert _route_hint(mgr, _Seq(1, 1_000), 1) == 1
+    assert _route_hint(mgr, _Seq(2, 1_000), 1) == 1
+    assert mgr._dp_route_counters["explicit_total"] == 2
+
+
+def test_default_placement_is_unchanged():
+    mgr = _mgr(2)
+    assert mgr._dp_decode_placement == ""
+    for i in range(3):
+        assert _route_hint(mgr, _Seq(i, 1_000), 1) == 1
+    assert mgr._dp_route_counters["explicit_total"] == 3
+
+
+def test_decode_placement_env(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.delenv("ATOM_DP_DECODE_PLACEMENT", raising=False)
+    assert envs.ATOM_DP_DECODE_PLACEMENT == ""
+    monkeypatch.setenv("ATOM_DP_DECODE_PLACEMENT", "COST")
+    assert envs.ATOM_DP_DECODE_PLACEMENT == "cost"
+    monkeypatch.setenv("ATOM_DP_DECODE_PLACEMENT", "rows")
+    with pytest.raises(ValueError, match="ATOM_DP_DECODE_PLACEMENT"):
+        _ = envs.ATOM_DP_DECODE_PLACEMENT
+    monkeypatch.delenv("ATOM_DP_DECODE_HINT_MARGIN", raising=False)
+    assert envs.ATOM_DP_DECODE_HINT_MARGIN == 0.0
+
+
+def test_cost_placement_with_the_hint_load_slack():
+    # Both set: the slack drops a session's router rank, the cost policy then
+    # weighs the session's owner against the least attention load.
+    mgr = _cost_mgr(2)
+    mgr._dp_hint_load_slack = 1
+    mgr._dp_route_counters["explicit_overridden_total"] = 0
+    owner = _route(mgr, _Seq(1, 1_000, "a"))
+    _pile(mgr, owner, 2, tokens=1_000)
+    rank = _route_hint(mgr, _Seq(3, 1_000, "a"), owner)
+    assert rank == 1 - owner
+    assert mgr._dp_session_owners["a"] == rank
+    assert mgr._dp_route_counters["explicit_overridden_total"] == 1

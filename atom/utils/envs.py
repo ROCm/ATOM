@@ -231,6 +231,14 @@ def _finite_float_env(name: str, default: float, *, allow_zero: bool) -> float:
     return value
 
 
+def _choice_env(name: str, default: str, choices: tuple[str, ...]) -> str:
+    """Unset reads as ``default``; a set value (lower-cased) must be a choice."""
+    value = os.getenv(name, default).strip().lower()
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {choices}, got {value!r}")
+    return value
+
+
 def _dp_sync_interval_env() -> int | None:
     """None for a non-integer, so every DP rank can reject it together; 0 and
     negative values mean 1."""
@@ -427,6 +435,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "ATOM_DP_BALANCE_MOVE_COOLDOWN_S": lambda: _finite_float_env(
         "ATOM_DP_BALANCE_MOVE_COOLDOWN_S", 60.0, allow_zero=True
+    ),
+    # P/D decode placement (`dp_routing.policies.DecodeCostPolicy`). "cost":
+    # a P/D consumer places every request on the rank with the least
+    # attention load (requests + context / ATOM_DP_BALANCE_CTX_TOKENS_PER_REQUEST),
+    # and treats a router's data_parallel_rank or a session's owner only as a
+    # preference, kept while within ATOM_DP_DECODE_HINT_MARGIN request-
+    # equivalents of the lightest rank. Empty (default): unchanged placement.
+    "ATOM_DP_DECODE_PLACEMENT": lambda: _choice_env(
+        "ATOM_DP_DECODE_PLACEMENT", "", ("", "cost")
+    ),
+    "ATOM_DP_DECODE_HINT_MARGIN": lambda: _finite_float_env(
+        "ATOM_DP_DECODE_HINT_MARGIN", 0.0, allow_zero=True
     ),
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
