@@ -477,3 +477,119 @@ def test_a_read_still_moves_every_block(stack, caplog):
     with caplog.at_level("WARNING", logger="atom"):
         assert not reject("r", meta, skips_computed=True)
     assert caplog.text == ""
+
+
+# ---------------------------------------------------------------------------
+# ATOM_MORIIO_INCREMENTAL_PUSH_ALL: a pool other pools read (UMBP), and
+# per-request state
+# ---------------------------------------------------------------------------
+
+
+def flag_all(stack, on):
+    return mock.patch.object(stack.conn.envs, "ATOM_MORIIO_INCREMENTAL_PUSH_ALL", on)
+
+
+def skipping_consumer(stack, bm=None, hash_block_size=128):
+    """A write-mode consumer with ATOM_MORIIO_INCREMENTAL_PUSH set at init."""
+    sched = consumer_scheduler(stack, hash_block_size=hash_block_size)
+    sched._push_skips_held = True
+    if bm is not None:
+        sched.bind_block_manager(bm)
+    return sched
+
+
+@pytest.mark.parametrize(
+    "everything, per_req, paged, rewrites, offset, held",
+    [
+        # The default: UMBP gives a receive no hit, state keeps a full push.
+        (False, False, False, True, 5, 5),
+        (False, True, False, True, 0, 0),
+        # The switch on: the receive keeps its hit, state or not ...
+        (True, False, False, False, 5, 5),
+        (True, True, False, False, 5, 5),
+        # ... except state behind PAGE checkpoints, still a full push.
+        (True, True, True, True, 0, 0),
+    ],
+)
+def test_one_answer_for_probe_allocation_and_push(
+    stack, everything, per_req, paged, rewrites, offset, held
+):
+    bm = types.SimpleNamespace(paged_state_checkpoints=object() if paged else None)
+    sched = skipping_consumer(stack, bm)
+    seq = remote_seq(5 * 128, per_req=per_req)
+    with flag(stack, True), flag_all(stack, everything):
+        assert sched.receive_rewrites_prefix(seq) is rewrites
+        assert sched.pd_receive_block_offset(seq, 8, 5) == offset
+        sched.update_state_after_alloc(seq)
+    assert seq.kv_transfer_params["num_computed_blocks"] == held
+
+
+def test_the_switch_needs_incremental_push_and_write_mode(stack):
+    # Without `_push_skips_held` (the flag off, read mode, a producer) the
+    # switch changes nothing: every receive rewrites the prefix.
+    sched = consumer_scheduler(stack)
+    seq = remote_seq(5 * 128, per_req=True)
+    with flag(stack, True), flag_all(stack, True):
+        assert sched.receive_rewrites_prefix(seq) is True
+        assert sched.pd_receive_block_offset(seq, 8, 5) == 0
+        sched.update_state_after_alloc(seq)
+    assert seq.kv_transfer_params["num_computed_blocks"] == 0
+    producer = skipping_consumer(stack)
+    producer.is_producer = True
+    with flag_all(stack, True):
+        assert producer.receive_rewrites_prefix(remote_seq(0)) is False
+    done = remote_seq(0)
+    done.kv_transfer_params["do_remote_prefill"] = False
+    with flag_all(stack, True):
+        assert sched.receive_rewrites_prefix(done) is False
+
+
+def _shared_pool_turns(stack, everything):
+    """Three turns of one session received into a pool other pools read (UMBP):
+    the blocks each turn holds, the blocks it is pushed, and whether any
+    pushed block was a published one when the push was asked for."""
+    from conftest import MockConfig
+
+    from atom.model_engine.sequence import Sequence
+    from atom.sampling_params import SamplingParams
+
+    config = MockConfig(enable_prefix_caching=True, num_kvcache_blocks=32)
+    sched = skipping_consumer(stack, hash_block_size=4)
+    bm = BlockManager(config, kv_connector=sched)
+    bm.kv.read_by_other_pools = True
+    sched.bind_block_manager(bm)
+    assert sched.hash_block_size == bm.hash_block_size
+
+    def receive(tokens):
+        seq = Sequence(tokens, 4, sampling_params=SamplingParams())
+        seq.kv_transfer_params = {"do_remote_prefill": True, "transfer_id": seq.id}
+        with flag(stack, True), flag_all(stack, everything):
+            bm.allocate(seq, bm.can_allocate(seq))
+            sched.update_state_after_alloc(seq)
+        held = seq.kv_transfer_params["num_computed_blocks"]
+        pushed = seq.block_table[held:]
+        published = [b for b in pushed if bm.kv.block(b).hash != -1]
+        bm.register_received_prefix(seq)  # the push landed
+        return seq, held, published
+
+    return [receive(list(range(1, n))) for n in (11, 19, 23)]
+
+
+def test_a_shared_pool_receive_keeps_no_hit_by_default(stack):
+    turns = _shared_pool_turns(stack, everything=False)
+    assert [held for _seq, held, _pub in turns] == [0, 0, 0]
+    # Each turn takes fresh blocks: the prefix is received again.
+    assert turns[1][0].block_table[0] != turns[0][0].block_table[0]
+
+
+def test_a_shared_pool_receive_skips_what_it_holds_and_writes_no_published_block(
+    stack,
+):
+    turns = _shared_pool_turns(stack, everything=True)
+    (t1, h1, p1), (t2, h2, p2), (t3, h3, p3) = turns
+    assert (h1, h2, h3) == (0, 2, 4)
+    # The held prefix is shared, not received again ...
+    assert t2.block_table[:2] == t1.block_table[:2]
+    assert t3.block_table[:4] == t2.block_table[:4]
+    # ... and the push writes only blocks no reader can see yet.
+    assert p1 == p2 == p3 == []
