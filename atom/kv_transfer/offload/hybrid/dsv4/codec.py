@@ -1382,8 +1382,9 @@ class DSV4CheckpointCorruptionError(RuntimeError):
 class DSV4CheckpointStore:
     """Persist rank-local AOS1 bytes through an LMCache StorageManager.
 
-    The adapter deliberately treats the allocation as opaque ``uint8`` bytes;
-    ``KV_2LTD`` is only the allocator format accepted by LMCache.
+    Each allocation is one opaque ``EC_TD`` uint8 record with shape
+    ``(1, nbytes)``. LMCache counts records during cleanup; the checkpoint's
+    token boundary and byte framing stay in its key and payload.
     """
 
     def __init__(
@@ -1438,7 +1439,7 @@ class DSV4CheckpointStore:
         self._world_size = normalized_world_size
         self._worker_id = normalized_worker_id
         self._cache_engine_key_type = CacheEngineKey
-        self._memory_format = MemoryFormat.KV_2LTD
+        self._memory_format = MemoryFormat.EC_TD
         self._corruption_lock = threading.Lock()
         self._unresolved_corrupt_keys: set[DSV4CheckpointKey] = set()
 
@@ -1455,7 +1456,7 @@ class DSV4CheckpointStore:
         memory_obj = None
         try:
             memory_obj = self._storage_manager.allocate(
-                torch.Size((1, 1, payload.numel())),
+                torch.Size((1, payload.numel())),
                 torch.uint8,
                 fmt=self._memory_format,
                 busy_loop=False,

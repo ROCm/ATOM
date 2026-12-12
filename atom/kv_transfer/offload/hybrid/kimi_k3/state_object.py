@@ -359,15 +359,17 @@ class StateByteCodec:
     def _allocate(self, nbytes: int) -> Any:
         from lmcache.v1.memory_management import MemoryFormat
 
-        # `fmt` is inert (shape/dtype force a flat blob); passed only because
-        # `MixedMemoryAllocator.allocate` rejects anything outside its tensor
-        # formats. `busy_loop=False` because this is a *store*: LMCache warns
+        # One indivisible state record, with its bytes on the trailing axis.
+        # EC_TD uses pinned memory and makes get_num_tokens()
+        # (used by LocalCPU.clear) count this record, not bytes or prefix tokens.
+        # The byte codec flattens the tensor without changing its layout.
+        # `busy_loop=False` because this is a *store*: LMCache warns
         # busy_loop "should only be used for retrieve" (concurrent stores
         # deadlock), yet defaults it True -- under which a full pool spins
         # forever instead of returning the None this caller handles.
         return self._storage.allocate(
-            torch.Size([nbytes]),
+            torch.Size([1, nbytes]),
             torch.uint8,
-            fmt=MemoryFormat.KV_2LTD,
+            fmt=MemoryFormat.EC_TD,
             busy_loop=False,
         )
