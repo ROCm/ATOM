@@ -496,9 +496,83 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
     return conn
 
 
+def fabric_registered_worker(transfer_slots: int, *, live: int = 6):
+    """`registered_worker` over `moriio_backend: fabric`: the paged pool
+    registered as one fabric buffer (`_register_pages`), and one KDA layer's
+    `live + transfer_slots` state slots registered beside it."""
+    import torch
+
+    group = types.SimpleNamespace(rank_in_group=0, world_size=1)
+    wrapper = mock.MagicMock()
+    wrapper.register_local_buffer.return_value = b"desc"
+    wrapper.get_agent_metadata.return_value = b"agent"
+    engine = ("IOEngine", "IOEngineConfig", "FabricBackendConfig", "BackendType")
+    config = types.SimpleNamespace(
+        kv_transfer_config={
+            "kv_role": "kv_producer",
+            "moriio_mode": "write",
+            "moriio_backend": "fabric",
+        },
+        kv_cache_block_size=2,
+        state_transfer_slots=transfer_slots,
+        parallel_config=types.SimpleNamespace(pipeline_parallel_rank=0),
+    )
+    with mock.patch.multiple(
+        moriio,
+        create=True,
+        get_tp_group=lambda: group,
+        get_dp_group=lambda: group,
+        get_ip=lambda: "10.0.0.2",
+        MoRIIOWrapper=lambda moriio_engine: wrapper,
+        **{name: mock.MagicMock() for name in engine},
+    ):
+        conn = moriio.MoRIIOConnector(config)
+    assert conn.use_fabric
+    conn._handshake_listener = lambda *args: None
+    slots = live + transfer_slots
+    state = types.SimpleNamespace(
+        k_cache=torch.zeros((slots, 3, 8), dtype=torch.bfloat16),
+        v_cache=torch.zeros((slots, 2, 4, 4), dtype=torch.float32),
+        replay_buf_k=None,
+        replay_buf_u=None,
+        replay_buf_g=None,
+        per_request_state=True,
+    )
+    pool = torch.zeros(64, dtype=torch.uint8)
+    page = types.SimpleNamespace(
+        region=types.SimpleNamespace(
+            base_addr=pool.data_ptr(),
+            total_bytes=64,
+            unit_bytes=4,
+            reverse_indexed=False,
+            semantic_role="kv",
+        ),
+        view=None,
+    )
+    tensors = types.SimpleNamespace(pages=[page], num_blocks=16)
+    with (
+        mock.patch.object(moriio, "desc_fabric_info", lambda desc: (True, 16)),
+        mock.patch("torch.cuda.current_device", return_value=0),
+    ):
+        conn.register_kv_caches({"layer_0": state}, tensors, num_blocks=16)
+    conn._handshake_listener_thread.join(timeout=5)
+    conn._handshake_executor.shutdown(wait=False)
+    conn.zmq_context.term()
+    return conn
+
+
+@pytest.mark.parametrize("fabric", [False, True], ids=["rdma", "fabric"])
 @pytest.mark.parametrize("transfer_slots", [0, 8])
-def test_registering_the_caches_locates_the_transfer_slots(transfer_slots):
-    conn = registered_worker(transfer_slots, live=6)
+def test_registering_the_caches_locates_the_transfer_slots(transfer_slots, fabric):
+    """Either backend's registration locates the transfer slots in full.
+
+    The fabric registration once set only `_first_transfer_slot`, leaving
+    `_has_transfer_slots` False: a push from a transfer slot then skipped the
+    wait for its staging copy and sent the slot's previous request's state
+    (Kimi-K3 1P1D, c1024 on the wide D: GSM8K 0.14).
+    """
+    make = fabric_registered_worker if fabric else registered_worker
+    conn = make(transfer_slots, live=6)
     assert conn._first_transfer_slot == 6
     assert conn._has_transfer_slots is (transfer_slots > 0)
     bound = vars(conn).get("get_finished")

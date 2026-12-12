@@ -266,9 +266,11 @@ class StateWiringTest(unittest.TestCase):
         self.assertNotIn("also keeps per-request state", body)
         self.assertIn("self._register_state(layer_name, kv_cache)", body)
         # The same checks as the RDMA registration: ReplaySSM records only
-        # with their cursor, and the producer's transfer slots on top.
+        # with their cursor, and the producer's transfer slots located as
+        # there (the boundary and `_has_transfer_slots`, which gates a push
+        # from a transfer slot on its staging copy).
         self.assertIn("self._check_replay_cursor()", body)
-        self.assertIn("self._first_transfer_slot = self._num_state_slots - ", body)
+        self.assertIn("self._locate_transfer_slots()", body)
         self.assertIn("state_descs=", body)
         self.assertIn("num_state_slots=self._num_state_slots", body)
 
