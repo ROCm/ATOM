@@ -14,6 +14,10 @@ slots on a huge-page-aligned base keep a split from cutting a slot.
 
 from __future__ import annotations
 
+from typing import Any
+
+import torch
+
 from atom.kv_transfer.offload.kv_store import pool as _store_pool
 from atom.kv_transfer.offload.kv_store.pool import (
     REGIONS,
@@ -30,8 +34,45 @@ class TransferSlotPool(_store_pool.TransferSlotPool):
     SETTING_PREFIX = "mooncake_store."
 
 
+class PinnedTCPTransferSlotPool(TransferSlotPool):
+    """Socket I/O addresses live in host RAM. HIP stages the KV via the GPU codec."""
+
+    PINNED_HOST = True
+    # Bound a single native lease interval and one save's turn on the TCP owner.
+    # Round down to whole objects. An indivisible larger object still needs one slot.
+    _WINDOW_BYTES = 64 << 20
+    # Eight windows of each kind leave room for concurrent/uncertain transfers.
+    _REGION_BYTES = 8 * _WINDOW_BYTES
+
+    def __init__(
+        self,
+        *,
+        device: torch.device | str,
+        chunk_bytes: int,
+        save_bytes: int,
+        load_bytes: int,
+        client: Any,
+    ) -> None:
+        # The configured sizes remain upper bounds, including for small pools.
+        # Preserve a whole page-aligned slot for a large, non-page-sized object.
+        stride = ((chunk_bytes + 4095) // 4096) * 4096
+        bound = max(self._REGION_BYTES, stride)
+        super().__init__(
+            device=device,
+            chunk_bytes=chunk_bytes,
+            save_bytes=min(save_bytes, bound),
+            load_bytes=min(load_bytes, bound),
+            client=client,
+        )
+
+    def window(self, region: str, n_threads: int) -> int:
+        capacity = super().window(region, n_threads)
+        return min(capacity, max(1, self._WINDOW_BYTES // self.chunk_bytes))
+
+
 __all__ = [
     "REGIONS",
+    "PinnedTCPTransferSlotPool",
     "Slot",
     "SlotPoolExhausted",
     "TransferSlotPool",

@@ -96,6 +96,7 @@ class TransferSlotPool:
     # How logs name the backend, and the prefix of its pool size settings.
     LABEL = "KV store offload"
     SETTING_PREFIX = ""
+    PINNED_HOST = False
 
     def __init__(
         self,
@@ -106,7 +107,9 @@ class TransferSlotPool:
         load_bytes: int,
         client: Any,
     ) -> None:
-        self.device = torch.device(device)
+        # Copy-failure recovery must fence the GPU for host slots as well.
+        self.copy_device = torch.device(device)
+        self.device = torch.device("cpu") if self.PINNED_HOST else self.copy_device
         self.chunk_bytes = int(chunk_bytes)
         if self.chunk_bytes <= 0:
             raise ValueError("transfer pool chunk size must be positive")
@@ -132,6 +135,9 @@ class TransferSlotPool:
             (pool_allocation_bytes(save_bytes, load_bytes),),
             dtype=torch.uint8,
             device=self.device,
+            # Pinned pages need a HIP runtime; a process without one (CPU-only
+            # unit tests) falls back to ordinary host memory.
+            pin_memory=self.PINNED_HOST and torch.cuda.is_available(),
         )
         offset = (-int(backing.data_ptr())) % _BASE_ALIGN
         self._backing = backing
