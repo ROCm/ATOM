@@ -450,12 +450,13 @@ The two backends differ in what the legs carry and in what the decode server rep
 | The decode server's prompt | tokenized as the router's | the `prompt_token_ids` of the hand-off, else tokenized as the router's |
 | The decode server waits for the prefill | by asking the prefill server at the `remote_bootstrap_addr` of its leg (`GET /kv_transfer/{transfer_id}`, a protocol of the virtual workers in place of the engines' transfer); a prefill server it cannot reach fails the request with 502 | not at all: the router sends its leg when the prefill server has answered |
 | The decode unit receives | the blocks it does not hold, but for the last token, which it computes | every block of the prompt |
-| `cached_tokens` in the decode server's `usage`, which the client and the router read | the prompt but for its last token: a vLLM decode engine counts every token it did not compute | the prefill unit's reuse, from the hand-off |
+| `cached_tokens` in the decode server's `usage`, which the client reads | the prompt but for its last token: a vLLM decode engine counts every token it did not compute | the prefill unit's reuse, from the hand-off |
 
-So over vLLM the router's `mesh_route_cache_tokens_total{pool="prefill",kind="cached"}`
-and the `actual` of `mesh_route_cache_estimate_tokens_total` are not the reuse of the
-prefill pool, with virtual workers as with real ones: read that at the prefill servers'
-`/cache_stats`, where `cached_tokens` is what a unit held of its prompts and
+Over vLLM the client's `cached_tokens` is therefore not the reuse of the prefill pool,
+with virtual workers as with real ones. The router reconciles a vLLM pair with the usage
+of the prefill server's answer, so its `mesh_route_cache_tokens_total{pool="prefill",kind="cached"}`
+and the `actual` of `mesh_route_cache_estimate_tokens_total` are that reuse, as the prefill
+servers' `/cache_stats` shows it: `cached_tokens` is what a unit held of its prompts and
 `received_tokens` what a decode unit received.
 
 Not modelled: SGLang's dual dispatch (under `--backend sglang`, the default, both

@@ -362,6 +362,16 @@ async fn sessions(
         }
         pairs.indexed().await;
     }
+    // The router reconciles a vLLM pair when it has read the prefill server's answer,
+    // which may be after the client has its response: wait for the last of them.
+    let prompts: u64 = usages.iter().map(|(prompt, _)| prompt).sum();
+    let all = || reconciled(&recorder.handle().render()).0[0] == prompts;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while backend == Backend::Vllm && !all() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await;
     let metrics = recorder.handle().render();
     // The decode legs are placed by `dp_sticky`: a session's first, then by its binding.
     assert_eq!(
@@ -387,9 +397,9 @@ fn agentic() -> PolicyConfig {
 }
 
 /// vLLM pairs with `agentic` on the prefill pool, by the KV events of every unit. The
-/// router estimates the reuse the prefill units then have. What it compares that with is
-/// the usage of the decode server's answer, and a vLLM decode engine reports every prompt
-/// token it did not compute: all but the last.
+/// router estimates the reuse the prefill units then have and reconciles it with the usage
+/// of the prefill server's own answer. The client's usage is the decode server's, and a
+/// vLLM decode engine reports every prompt token it did not compute: all but the last.
 #[tokio::test]
 async fn vllm_pairs_place_the_prefill_leg_by_kv_events() {
     let (usages, metrics) = sessions(Backend::Vllm, agentic(), true, "pd-vllm-agentic").await;
@@ -404,7 +414,7 @@ async fn vllm_pairs_place_the_prefill_leg_by_kv_events() {
     let held: u64 = HELD.iter().sum();
     assert_eq!(
         reconciled(&metrics),
-        ([PROMPTS, PROMPTS - 9], [held, PROMPTS - 9]),
+        ([PROMPTS, held], [held, held]),
         "{metrics}"
     );
 }
@@ -423,7 +433,8 @@ async fn vllm_pairs_keep_a_session_on_its_prefill_unit() {
         [3, 6],
         "{metrics}"
     );
-    assert_eq!(reconciled(&metrics).0, [PROMPTS, PROMPTS - 9], "{metrics}");
+    let held: u64 = HELD.iter().sum();
+    assert_eq!(reconciled(&metrics).0, [PROMPTS, held], "{metrics}");
 }
 
 /// ATOM pairs, by the router's relay, with `agentic` on the prefill pool by KV events. An

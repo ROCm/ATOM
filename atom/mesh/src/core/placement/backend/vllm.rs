@@ -107,6 +107,7 @@ impl BackendAdapter for VllmAdapter {
         PdProfile {
             flow: PdFlow::Push,
             owns_worker_request_id: false,
+            prefill_answers_usage: true,
         }
     }
 

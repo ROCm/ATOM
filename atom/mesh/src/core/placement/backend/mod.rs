@@ -36,6 +36,12 @@ pub struct PdProfile {
     /// `x-request-id`, replacing the caller's. vLLM's MoRI-IO connector reads
     /// peer addresses from request IDs, so a caller's ID must not reach it.
     pub owns_worker_request_id: bool,
+    /// Whose prefix cache the cached tokens in D's answer are. An ATOM D reports
+    /// the tokens P reused, and SGLang's are read as such. A vLLM D reports its
+    /// own, which holds nearly the whole prompt once P's KV has arrived: the
+    /// tokens P reused are in the usage of P's own answer, which the router
+    /// reads instead (`true`).
+    pub prefill_answers_usage: bool,
 }
 
 pub trait BackendAdapter: Send + Sync {
