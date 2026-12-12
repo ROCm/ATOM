@@ -27,6 +27,7 @@ def transport(monkeypatch):
         gloo_calls=0,
         rccl_calls=0,
         compute=SimpleNamespace(pending=[]),
+        host_log=[],
     )
     runtime.dp = SimpleNamespace(
         cpu_group=object(), device_group=object(), world_size=2
@@ -56,6 +57,7 @@ def transport(monkeypatch):
             runtime.active = self.previous
 
         def synchronize(self):
+            runtime.host_log.append("host wait: synchronize")
             for operation in self.pending:
                 operation()
             self.pending.clear()
@@ -67,13 +69,18 @@ def transport(monkeypatch):
             self.pending.append(lambda: [operation() for operation in prior])
 
     class Buffer:
-        def __init__(self, n):
+        def __init__(self, n, pinned):
             self.data = torch.full((n,), -1, dtype=torch.int32)
+            self.pinned = pinned
 
         def copy_(self, source, non_blocking=False):
             if non_blocking:
                 runtime.active.pending.append(lambda: self.data.copy_(source.data))
             else:
+                if not self.pinned:
+                    # into device memory, a copy the host waits for (from
+                    # pageable memory: until the stream reaches it)
+                    runtime.host_log.append("host wait: blocking upload")
                 self.data.copy_(source)
 
         def view(self, *shape):
@@ -88,12 +95,13 @@ def transport(monkeypatch):
             # tensor whose allocator storage could have pending writes.
             assert runtime.active is not None
             runtime.allocations.append((device, pin_memory, runtime.active))
-            return Buffer(n)
+            return Buffer(n, pin_memory)
         return empty(n, dtype=dtype, device=device)
 
     def rccl(out, local, group):
         assert group is runtime.dp.device_group
         runtime.rccl_calls += 1
+        runtime.host_log.append("collective queued")
         runtime.active.pending.append(
             lambda: out.data.copy_(torch.cat((local.data, local.data + 100)))
         )
@@ -123,8 +131,14 @@ def test_host_result_is_complete_and_survives_buffer_reuse(transport, n):
     assert torch.equal(second, first + 7)
     assert torch.equal(first, torch.stack((local, local + 100)))
     assert len(transport.streams) == 1
-    assert len(transport.allocations) == 3
-    assert transport.allocations[-1][1] is True
+    # src, dst, and the pinned upload and download
+    assert len(transport.allocations) == 4
+    assert [pinned for _, pinned, _ in transport.allocations] == [
+        False,
+        False,
+        True,
+        True,
+    ]
 
 
 def test_cache_changes_with_device_or_recreated_device_group(transport):
@@ -286,3 +300,17 @@ def test_device_metadata_matches_gloo_for_every_width(
     assert a.max_seqlen_q_across_dp == b.max_seqlen_q_across_dp
     assert a.max_final_requests_across_dp == b.max_final_requests_across_dp
     assert transport.rccl_calls == 1 and transport.gloo_calls == 1
+
+
+def test_the_host_queues_the_gather_before_its_one_wait(transport):
+    """Nothing on the host between the GPU's sync point and the collective's
+    launch: an upload from pageable memory would block the host until the
+    side stream passed the point, and only then could it launch the gather
+    (12-10: +0.3 ms a DEP4 step at 2 requests a rank, with the point after
+    the LM head)."""
+    for step in range(3):
+        transport.host_log.clear()
+        local = torch.arange(5, dtype=torch.int32) + step
+        result = ub._device_all_gather(local, 2, transport.dp.cpu_group)
+        assert torch.equal(result, torch.stack((local, local + 100)))
+        assert transport.host_log == ["collective queued", "host wait: synchronize"]
