@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -61,9 +62,10 @@ def staging(monkeypatch):
     uploads = []
     launches = []
 
-    def upload(values, *, dtype):
-        uploads.append(tuple(values))
-        return _tensor(values, dtype=dtype)
+    def upload(array, device, **kwargs):
+        # The metadata list is the first upload, the tile table the second.
+        uploads.append((array.dtype, tuple(array.tolist())))
+        return torch.from_numpy(array).as_subclass(_CudaTensor)
 
     class Kernel:
         def __init__(self, direction):
@@ -75,9 +77,9 @@ def staging(monkeypatch):
 
             return launch
 
-    # Only ``tensor`` is instrumented: it is the metadata upload under test.
-    # The tile table is built with ordinary CPU tensor ops, which are real here
-    # so the table's contents can be asserted rather than mocked.
+    # Only ``upload_numpy`` is instrumented: it is the upload under test. The
+    # tile table is built with ordinary CPU tensor ops, which are real here so
+    # the table's contents can be asserted rather than mocked.
     module.torch = SimpleNamespace(
         Tensor=torch.Tensor,
         arange=torch.arange,
@@ -90,8 +92,8 @@ def staging(monkeypatch):
         int64=torch.int64,
         repeat_interleave=torch.repeat_interleave,
         uint8=torch.uint8,
-        tensor=upload,
     )
+    module.upload_numpy = upload
     module._pack_chunk_major_kernel = Kernel("pack")
     module._unpack_chunk_major_kernel = Kernel("unpack")
     return SimpleNamespace(module=module, uploads=uploads, launches=launches)
@@ -112,29 +114,29 @@ def test_dense_metadata_is_uploaded_once_and_sliced_per_pipeline_group(staging):
 
     assert prepared.group_count == 2
     assert prepared.upload_count == 1
-    assert staging.uploads == [
-        (
-            segments[0].data_ptr(),
-            segments[1].data_ptr(),
-            2,
-            3,
-            0,
-            2,
-            2,
-            1,
-            0,
-            2,
-            0,
-            10,
-            2,
-            0,
-            1,
-            1,
-            0,
-            0,
-            1,
-        )
-    ]
+    metadata_upload, tile_upload = staging.uploads
+    assert metadata_upload[0] == np.int64 and tile_upload[0] == np.int32
+    assert metadata_upload[1] == (
+        segments[0].data_ptr(),
+        segments[1].data_ptr(),
+        2,
+        3,
+        0,
+        2,
+        2,
+        1,
+        0,
+        2,
+        0,
+        10,
+        2,
+        0,
+        1,
+        1,
+        0,
+        0,
+        1,
+    )
 
     device_buf = _tensor(range(15), dtype=torch.uint8)
     module.fused_pack_chunk_major_prepared(prepared, 0, device_buf)
