@@ -11,7 +11,10 @@ partials scattered back to its rank and summed there
 Ranks: 8, a TP8 slice each of every expert; or, with ``--group g``, of
 expert half ``g`` only (routes to the other half masked): one of the two
 groups of the 16-rank EP2 x TP8 split, whose other eight ranks would add the
-other half's partials to the same sums.
+other half's partials to the same sums. Or 16: the EP2 x TP8 split itself
+(``dp_tpmoe.TpMoeLayout``), rank ``r`` serving slice ``r % 8`` of half
+``r // 8``; every rank gathers all 16 ranks' rows and its sums take all 16
+partials.
 
 Each rank's rows start as a BF16 latent, packed (MXFP4 by Kimi's rule) by
 ``build_row_pack``; ``--valid N`` makes rows N.. pad rows (routes -1, as
@@ -26,6 +29,7 @@ Timing: ``--layers`` weight sets cycled in a CUDA graph; the slowest rank's
 time a layer of the gather, the MoE, the scatter-reduce and all three.
 
     torchrun --nnodes 2 --nproc_per_node 4 ... tools/kimi_k3_dp_tpmoe_section_bench.py --rows 5
+    torchrun --nnodes 4 --nproc_per_node 4 ... tools/kimi_k3_dp_tpmoe_section_bench.py --rows 35
 """
 
 import argparse
@@ -120,10 +124,21 @@ def main():
     device = torch.device("cuda", local_rank)
     dist.init_process_group("cpu:gloo,cuda:nccl", device_id=device)
     rank, ranks = dist.get_rank(), dist.get_world_size()
-    if ranks != TP:
-        raise SystemExit(f"{ranks} ranks: run 8")
+    if ranks not in (TP, 2 * TP):
+        raise SystemExit(f"{ranks} ranks: run 8 or 16")
+    groups = ranks // TP
+    if groups > 1 and args.group is not None:
+        raise SystemExit("--group emulates one half on 8 ranks; 16 ranks serve both")
     half = EXPERTS // 2
-    experts = None if args.group is None else (args.group * half, half)
+    my_group = rank // TP if groups > 1 else (args.group or 0)
+
+    def experts_of(g):
+        """Expert range of half ``g`` (None: all experts, 8 ranks without --group)."""
+        if groups == 1 and args.group is None:
+            return None
+        return (g * half, half)
+
+    experts = experts_of(my_group)
     planes = EXPERTS if experts is None else half
     first = 0 if experts is None else experts[0]
     group = dist.group.WORLD
@@ -137,11 +152,15 @@ def main():
     tokens = ranks * rows
     pack = ex.build_row_pack(rows)
     gather = ex.build_row_gather(ranks, rows)
+
     # pad routes (-1) are masked only through a group: all experts are one
-    mask = experts if experts is not None else (0, EXPERTS)
-    fused = moe.build_moe(
-        tokens, group=mask if valid < rows else experts, max_pick_tiles=3
-    )
+    def build_fused(experts):
+        mask = experts if experts is not None else (0, EXPERTS)
+        return moe.build_moe(
+            tokens, group=mask if valid < rows else experts, max_pick_tiles=3
+        )
+
+    fused = build_fused(experts)
     scatter = ex.build_scatter_reduce(ranks, rows, group=experts)
     kernels = (pack, gather, fused, scatter)
     compile_kernels([(k.launcher, k.abi) for k in kernels])
@@ -185,12 +204,17 @@ def main():
     weights_i = torch.empty(tokens, TOPK, **i32)
     inter = torch.empty(tokens * TOPK, moe.INTER_ROW_WORDS, **i32)
     grouped = torch.empty(tokens * TOPK, LATENT, dtype=torch.bfloat16, device=device)
-    flags = torch.zeros(64 * TOPK * moe.FLAG_WORDS, **i32)
+    flags = torch.zeros(max(tokens * TOPK, EXPERTS) * moe.FLAG_WORDS, **i32)
     state = torch.zeros(moe.MOE_STATE_WORDS, **i32)
     routed = torch.empty(rows, LATENT, dtype=torch.bfloat16, device=device)
     slice_index = rank % TP
+
+    def seed(layer, g, s):
+        """A slice's weights: one seed per (layer, half, slice)."""
+        return 1000 * layer + 100 * g + s
+
     layers = [
-        _weights(1000 * layer + slice_index, device, planes)
+        _weights(seed(layer, my_group, slice_index), device, planes)
         for layer in range(args.layers)
     ]
 
@@ -201,9 +225,10 @@ def main():
             rank, stream=torch.cuda.current_stream(),
         )  # fmt: skip
 
-    def run_moe(weights):
-        w13, w13s, w2, w2s = _bases(weights, first)
-        fused.launcher(
+    def run_moe(weights, kernel=None, base=None):
+        kernel = fused if kernel is None else kernel
+        w13, w13s, w2, w2s = _bases(weights, first if base is None else base)
+        kernel.launcher(
             ids.data_ptr(), latent.data_ptr(), scales.data_ptr(), w13, w13s, w2,
             w2s, inter.data_ptr(), grouped.data_ptr(), flags.data_ptr(),
             state.data_ptr(), stream=torch.cuda.current_stream(),
@@ -232,45 +257,71 @@ def main():
             from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
 
             total = None
-            route_rows = torch.arange(tokens * TOPK, **i32).view(tokens, TOPK)
-            # pad routes (-1) and, under an expert group, the other group's
-            theirs = ids < 0
-            if experts is not None:
-                theirs |= (ids < experts[0]) | (ids >= experts[0] + experts[1])
-            route_rows = torch.where(
-                theirs, torch.full_like(route_rows, DROPPED_ROUTE_ROW), route_rows
-            )
+            # the largest partial an element: its bf16 step bounds what one
+            # partial rounded differently (see below) moves the sum by
+            biggest = None
             w = weights_i.view(torch.float32)
-            for s in range(TP):
-                run_moe(_weights(s, device, planes))
-                partial = torch.empty(
-                    tokens, LATENT, dtype=torch.bfloat16, device=device
+            # every rank's slice in rank order: half g's slices are ranks 8g..
+            for g in range(groups):
+                exp_g = experts_of(g if groups > 1 else my_group)
+                kernel_g = fused
+                if g != my_group:
+                    kernel_g = build_fused(exp_g)
+                    compile_kernels([(kernel_g.launcher, kernel_g.abi)])
+                route_rows = torch.arange(tokens * TOPK, **i32).view(tokens, TOPK)
+                # pad routes (-1) and, under an expert group, the other group's
+                theirs = ids < 0
+                if exp_g is not None:
+                    theirs |= (ids < exp_g[0]) | (ids >= exp_g[0] + exp_g[1])
+                route_rows = torch.where(
+                    theirs, torch.full_like(route_rows, DROPPED_ROUTE_ROW), route_rows
                 )
-                # in chunks of 40 tokens: AITER picks its vector width by the
-                # token count, and the scatter-reduce sums as it does at 40
-                for t0 in range(0, tokens, 40):
-                    t1 = min(tokens, t0 + 40)
-                    flydsl_moe_gather_reduce(
-                        grouped.view(1, tokens * TOPK, LATENT),
-                        route_rows[t0:t1].contiguous(),
-                        w[t0:t1].contiguous(),
-                        partial[t0:t1],
+                for s in range(TP):
+                    run_moe(
+                        _weights(
+                            seed(0, g if groups > 1 else my_group, s), device, planes
+                        ),
+                        kernel_g,
+                        0 if exp_g is None else exp_g[0],
                     )
-                total = partial.float() if total is None else total + partial.float()
+                    partial = torch.empty(
+                        tokens, LATENT, dtype=torch.bfloat16, device=device
+                    )
+                    # in chunks of 40 tokens: AITER picks its vector width by the
+                    # token count, and the scatter-reduce sums as it does at 40
+                    for t0 in range(0, tokens, 40):
+                        t1 = min(tokens, t0 + 40)
+                        flydsl_moe_gather_reduce(
+                            grouped.view(1, tokens * TOPK, LATENT),
+                            route_rows[t0:t1].contiguous(),
+                            w[t0:t1].contiguous(),
+                            partial[t0:t1],
+                        )
+                    total = (
+                        partial.float() if total is None else total + partial.float()
+                    )
+                    size = partial.float().abs()
+                    biggest = size if biggest is None else torch.maximum(biggest, size)
             expect = total.to(torch.bfloat16)
             got = torch.cat(everyone)
-            # bit for bit, but for values one bf16 step apart: the
-            # scatter-reduce's fp32 route sum and AITER's round differently on
-            # a bf16 boundary once in ~10^5 values
+            # bit for bit, but for a partial rounded one bf16 step the other
+            # way: the scatter-reduce's fp32 route sum and AITER's round
+            # differently on a bf16 boundary once in ~10^5 values. That moves
+            # the sum by the partial's bf16 step, which, with many large
+            # partials cancelling, can be several steps of the sum itself.
             steps = (got.view(torch.int16).int() - expect.view(torch.int16).int()).abs()
-            same_sign = (got.float() * expect.float() >= 0) | (got == expect)
-            ok = bool(((steps <= 1) & same_sign).all())
             delta = (got.float() - expect.float()).abs()
+            partial_step = torch.exp2(
+                torch.floor(torch.log2(biggest.clamp_min(2.0**-100))) - 7
+            )
+            ok = bool(((steps <= 1) | (delta <= partial_step)).all())
+            beyond = int(((steps > 1) & (delta <= partial_step)).sum())
             diff = delta.max().item()
             one_step = int((steps == 1).sum())
             print(
                 f"check: {'EXACT' if ok else 'MISMATCH'} (max |diff| {diff};"
-                f" {one_step} values one bf16 step apart)",
+                f" {one_step} values one bf16 step apart, {beyond} more within one"
+                f" step of their largest partial)",
                 flush=True,
             )
             if diff > 0:
