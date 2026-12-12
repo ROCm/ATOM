@@ -227,18 +227,37 @@ def main():
                 partial = torch.empty(
                     tokens, LATENT, dtype=torch.bfloat16, device=device
                 )
-                flydsl_moe_gather_reduce(
-                    grouped.view(1, tokens * TOPK, LATENT), route_rows, w, partial
-                )
+                # in chunks of 40 tokens: AITER picks its vector width by the
+                # token count, and the scatter-reduce sums as it does at 40
+                for t0 in range(0, tokens, 40):
+                    t1 = min(tokens, t0 + 40)
+                    flydsl_moe_gather_reduce(
+                        grouped.view(1, tokens * TOPK, LATENT),
+                        route_rows[t0:t1].contiguous(),
+                        w[t0:t1].contiguous(),
+                        partial[t0:t1],
+                    )
                 total = partial.float() if total is None else total + partial.float()
             expect = total.to(torch.bfloat16)
             got = torch.cat(everyone)
             ok = torch.equal(got, expect)
-            diff = (got.float() - expect.float()).abs().max().item()
+            delta = (got.float() - expect.float()).abs()
+            diff = delta.max().item()
             print(
                 f"check: {'EXACT' if ok else 'MISMATCH'} (max |diff| {diff})",
                 flush=True,
             )
+            if not ok:
+                wrong = delta > 0
+                tokens_wrong = wrong.any(1).nonzero().flatten().tolist()
+                rel = (delta / expect.float().abs().clamp_min(1e-6))[wrong]
+                print(
+                    f"  {int(wrong.sum())} of {wrong.numel()} values differ, in tokens"
+                    f" {tokens_wrong[:12]}{'...' if len(tokens_wrong) > 12 else ''};"
+                    f" max relative {rel.max().item():.3g}, |expect| there up to"
+                    f" {expect.float().abs()[wrong].max().item():.4g}",
+                    flush=True,
+                )
 
     def layer_loop(parts):
         def run():
