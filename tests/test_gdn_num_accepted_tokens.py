@@ -112,3 +112,18 @@ def test_one_write_regardless_of_batch_size(bs):
     with mode:
         builder.prepare_num_accepted_tokens(batch=None)
     assert mode.writes == ["aten::copy_"]
+
+
+@pytest.mark.parametrize("accepted_drafts", range(8))
+def test_glm53_dflash_publishes_every_accepted_prefix_length(accepted_drafts):
+    """DFlash7 settles zero through seven drafts as one through eight tokens.
+
+    KDA consumes the count including the target-owned anchor; publishing the
+    draft count directly would resume every recurrent state one token early.
+    """
+    builder = make_builder(np.array([accepted_drafts], dtype=np.int32))
+    ptr = builder.num_accepted_tokens.data_ptr()
+    builder.prepare_num_accepted_tokens(batch=None)
+    assert builder.num_accepted_tokens[0].item() == accepted_drafts + 1
+    assert builder.num_accepted_tokens[1:].tolist() == [1] * (MAX_BS - 1)
+    assert builder.num_accepted_tokens.data_ptr() == ptr

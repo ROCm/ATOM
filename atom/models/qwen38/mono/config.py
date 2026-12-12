@@ -190,6 +190,12 @@ def config_refusal(atom_config) -> str | None:
     """Why this deployment cannot run Qwen Mono, or ``None``."""
     if not envs.ATOM_MONO_ENABLE:
         return "ATOM_MONO_ENABLE is off"
+    spec = getattr(atom_config, "speculative_config", None)
+    if getattr(spec, "method", None) == "dflash":
+        return (
+            "DFlash2 requires the production Qwen3.5/Qwen3.8 layer ABI and "
+            "cannot run with the Qwen3.8 Mono program"
+        )
     return first_refusal(_deployment_checks(atom_config) + _switch_checks())
 
 

@@ -1155,3 +1155,30 @@ def test_minimax_m3_input_scales_use_generic_expert_prefix():
     expected = ("experts.w13_", "experts.0.w1.", 0, "w1")
     assert match("experts.0.w1.input_scale") == expected
     assert match("experts.0.w1.input_scale_2") == expected
+
+
+def test_minimax_m3_nvfp4_global_scales_map_to_second_stage_parameters():
+    mapping = make_minimax_m3_expert_params_mapping(1)
+    prefixes = sorted(mapping, key=lambda entry: len(entry[1]), reverse=True)
+
+    def match(checkpoint_name):
+        return next(entry for entry in prefixes if entry[1] in checkpoint_name)
+
+    assert match("experts.0.w1.weight_global_scale") == (
+        "experts.w13_weight_scale_2",
+        "experts.0.w1.weight_global_scale",
+        0,
+        "w1",
+    )
+    assert match("experts.0.w3.weight_global_scale") == (
+        "experts.w13_weight_scale_2",
+        "experts.0.w3.weight_global_scale",
+        0,
+        "w3",
+    )
+    assert match("experts.0.w2.weight_global_scale") == (
+        "experts.w2_weight_scale_2",
+        "experts.0.w2.weight_global_scale",
+        0,
+        "w2",
+    )

@@ -194,6 +194,31 @@ class TestMoEAll2AllBackendCli:
 class TestEngineArgsSpeculativeValidation:
     """Regression tests for speculative-config construction in _get_engine_kwargs."""
 
+    @pytest.mark.parametrize("width", [1, 3, 7])
+    def test_dflash_cli_builds_runtime_width(self, width):
+        parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+        argv = [
+            "--method",
+            "dflash",
+            "--draft-model",
+            "incoai/Qwen3.8-27B-DFlash2",
+            "--num-speculative-tokens",
+            str(width),
+        ]
+        with patch("atom.model_engine.arg_utils.SpeculativeConfig") as mock_cls:
+            EngineArgs.from_cli_args(parser.parse_args(argv))._get_engine_kwargs()
+        assert mock_cls.call_args.kwargs["method"] == "dflash"
+        assert mock_cls.call_args.kwargs["model"] == "incoai/Qwen3.8-27B-DFlash2"
+        assert mock_cls.call_args.kwargs["num_speculative_tokens"] == width
+
+    def test_dflash_cli_requires_draft_model(self):
+        parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+        args = EngineArgs.from_cli_args(
+            parser.parse_args(["--method", "dflash", "--num-speculative-tokens", "7"])
+        )
+        with pytest.raises(ValueError, match="--draft-model.*dflash"):
+            args._get_engine_kwargs()
+
     def test_no_method_gives_no_speculative_config(self):
         """method=None → speculative_config must be None (no crash)."""
         args = EngineArgs(method=None, num_speculative_tokens=1)

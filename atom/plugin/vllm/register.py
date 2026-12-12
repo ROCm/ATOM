@@ -38,6 +38,7 @@ _VLLM_MODEL_REGISTRY_OVERRIDES: dict[str, str] = {
     "Qwen3NextMTP": ATOM_MOE_CAUSAL_LM_MODEL_WRAPPER,
     "Qwen3_5ForConditionalGeneration": "atom.plugin.vllm.models.qwen3_5:Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration": "atom.plugin.vllm.models.qwen3_5:Qwen3_5MoeForConditionalGeneration",
+    "DFlash2DraftModel": ("atom.plugin.vllm.models.dflash2:DFlash2Qwen3ForCausalLM"),
     "KimiK25ForConditionalGeneration": "atom.plugin.vllm.models.kimi_k25:KimiK25ForConditionalGeneration",
     "Glm5NextForConditionalGeneration": (
         "atom.plugin.vllm.models.glm5_next:Glm5NextForCausalLMVllm"
@@ -545,6 +546,20 @@ def register_model() -> None:
     if any_updated:
         vllm_model_registry._try_load_model_cls.cache_clear()
         vllm_model_registry._try_inspect_model_cls.cache_clear()
+
+    registration = vllm_model_registry.ModelRegistry.models.get("DFlash2DraftModel")
+    expected_qualname = _VLLM_MODEL_REGISTRY_OVERRIDES["DFlash2DraftModel"]
+    expected = tuple(expected_qualname.split(":", 1))
+    actual = (
+        getattr(registration, "module_name", None),
+        getattr(registration, "class_name", None),
+    )
+    if actual != expected:
+        raise RuntimeError(
+            "ATOM DFlash2 registry override is not active: expected "
+            f"{expected[0]}:{expected[1]}, got {actual[0]}:{actual[1]}. "
+            "The upstream qwen3_dflash2 registration must not remain active."
+        )
 
     # vLLM rejects Kimi-K3 DSpark under DCP while validating the speculative
     # config. That validation runs later than this hook but earlier than any

@@ -268,6 +268,32 @@ class TestGenericParser:
         assert result.global_spec.is_dynamic is True
         assert result.global_spec.quant_method == "fbgemm_fp8"
 
+    def test_mxfp8_checkpoint_with_nvfp4_moe_gets_expert_override(self):
+        result = GenericParser().parse(
+            {
+                "quant_method": "mxfp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [1, 32],
+                "group_size": 16,
+                "moe_quant_algo": "NVFP4",
+                "moe_quant_format": "nvfp4-pack-quantized",
+            }
+        )
+
+        assert result.global_spec.quant_type == QuantType.per_1x32
+        assert result.global_spec.quant_dtype == FP8
+        assert result.layer_pattern_specs == [
+            (
+                "*block_sparse_moe.experts",
+                LayerQuantConfig(
+                    quant_type=QuantType.per_1x32,
+                    quant_dtype=NVFP4_DTYPE,
+                    is_dynamic=True,
+                    quant_method="modelopt",
+                ),
+            )
+        ]
+
 
 # =========================================================================
 # Tests — ModelOptParser
