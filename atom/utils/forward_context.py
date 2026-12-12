@@ -666,6 +666,11 @@ class AttentionMetaData:
     slot_mapping: torch.Tensor | None = None
     context_lens: torch.Tensor | None = None
     block_tables: torch.Tensor | None = None
+    # SWA window pool: `slot_mapping` and `block_tables` as the sliding layers
+    # see them, through the runner's block -> window-page map (the attention
+    # builder fills them; None without the pool).
+    slot_mapping_swa: torch.Tensor | None = None
+    block_tables_swa: torch.Tensor | None = None
     dropout_p: float = 0.0
     # True for standard causal attention; False only for DSpark's bidirectional
     # draft block. The MLA asm decode kernel selects a different .co by this flag.
