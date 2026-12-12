@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""`ATOM_EXTENSIONS` in vLLM, SGLang, and RTP-LLM plugin mode (no host-repo edits)."""
+
+import ast
+import os
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from atom import extensions
+
+ROOT = Path(__file__).resolve().parents[2] / "atom"
+
+
+@pytest.fixture(autouse=True)
+def clean_extension_state(monkeypatch):
+    from atom.plugin import prepare as plugin_prepare
+
+    monkeypatch.setattr(extensions, "_loaded", {})
+    monkeypatch.setattr(extensions, "_factors", {})
+    monkeypatch.setattr(extensions, "_keyed", False)
+    monkeypatch.setattr(
+        plugin_prepare, "_CURRENT_FRAMEWORK", plugin_prepare._CURRENT_FRAMEWORK
+    )
+    monkeypatch.delenv("ATOM_EXTENSIONS", raising=False)
+    monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
+
+
+def _point(name, fn, version="1.0"):
+    dist = types.SimpleNamespace(version=version)
+    return types.SimpleNamespace(
+        name=name, value=f"pkg:{name}", dist=dist, load=lambda: fn
+    )
+
+
+def _installed(monkeypatch, *points):
+    monkeypatch.setattr(extensions, "_entry_points", lambda: list(points))
+
+
+# -- vLLM plugin mode ----------------------------------------------------------------
+
+
+def test_vllm_compile_hash_patch_keys_extensions_without_touching_flag_off(monkeypatch):
+    from atom.plugin.vllm import register as vllm_reg
+
+    class FakeVllmConfig:
+        def compute_hash(self) -> str:
+            return "0123456789"
+
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm_config = types.ModuleType("vllm.config")
+    fake_vllm_config.VllmConfig = FakeVllmConfig
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.config", fake_vllm_config)
+
+    cfg = FakeVllmConfig()
+    assert cfg.compute_hash() == "0123456789"
+
+    # Install once; idempotent if called again.
+    vllm_reg._install_vllm_compile_hash_patch()
+    wrapped = FakeVllmConfig.compute_hash
+    vllm_reg._install_vllm_compile_hash_patch()
+    assert FakeVllmConfig.compute_hash is wrapped
+
+    # With no extensions or factors, hash stays unchanged.
+    assert cfg.compute_hash() == "0123456789"
+
+    # Loaded extension name, version, and factor each produce a distinct 10-char hex hash.
+    extensions._loaded["ext"] = "1.0"
+    h1 = cfg.compute_hash()
+    assert len(h1) == 10 and h1 != "0123456789"
+
+    extensions._loaded["ext"] = "2.0"
+    h2 = cfg.compute_hash()
+    assert len(h2) == 10 and h2 not in ("0123456789", h1)
+
+    extensions._loaded["ext"] = "1.0"
+    extensions._factors["ext"] = "recipe-a"
+    h3 = cfg.compute_hash()
+    assert len(h3) == 10 and h3 not in ("0123456789", h1, h2)
+
+    extensions._factors["ext"] = "recipe-b"
+    h4 = cfg.compute_hash()
+    assert len(h4) == 10 and h4 not in ("0123456789", h1, h2, h3)
+
+
+# -- SGLang plugin mode --------------------------------------------------------------
+
+
+def test_sglang_scope_compile_cache_noop_when_unset_and_idempotent_when_loaded(
+    monkeypatch, tmp_path
+):
+    from atom.plugin.sglang import register as sgl_reg
+
+    base = str(tmp_path / "inductor")
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", base)
+
+    # No loaded extensions -> env untouched.
+    sgl_reg._scope_sglang_compile_cache()
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == base
+
+    # Extension loaded with a factor -> appends deterministic ext_<10hex> dir.
+    _installed(
+        monkeypatch,
+        _point("a", lambda: extensions.set_compile_cache_factor("a", "r1")),
+    )
+    monkeypatch.setenv("ATOM_EXTENSIONS", "a")
+    extensions.load_extensions()
+
+    sgl_reg._scope_sglang_compile_cache()
+    scoped = os.environ["TORCHINDUCTOR_CACHE_DIR"]
+    assert os.path.dirname(scoped) == base
+    tag1 = os.path.basename(scoped)
+    assert tag1.startswith("ext_") and len(tag1) == 14
+
+    # Calling again (e.g. in prepare_model or spawned worker) does not double-append.
+    sgl_reg._scope_sglang_compile_cache()
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == scoped
+
+    # Different factor produces a different cache tag.
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", base)
+    monkeypatch.setattr(extensions, "_keyed", False)
+    monkeypatch.setattr(extensions, "_factors", {"a": "r2"})
+    sgl_reg._scope_sglang_compile_cache()
+    tag2 = os.path.basename(os.environ["TORCHINDUCTOR_CACHE_DIR"])
+    assert tag2.startswith("ext_") and tag2 != tag1
+
+
+# -- RTP-LLM plugin mode -------------------------------------------------------------
+
+
+def test_rtpllm_prepare_model_loads_extensions_before_arch_lookup(monkeypatch):
+    from atom.plugin import prepare as plugin_prepare
+
+    called = []
+    _installed(monkeypatch, _point("rtp_ext", lambda: called.append("loaded")))
+    monkeypatch.setenv("ATOM_EXTENSIONS", "rtp_ext")
+
+    # Passes engine="rtpllm" so the RTP-LLM branch is reached and fails on the dummy
+    # config only after load_extensions() has already run.
+    with pytest.raises(Exception):  # noqa: B017
+        plugin_prepare.prepare_model(config=object(), engine="rtpllm")
+    assert called == ["loaded"]
+    assert plugin_prepare.is_rtpllm()
+
+
+def test_legacy_prepare_model_scopes_sglang_compile_cache(monkeypatch, tmp_path):
+    from atom.plugin import prepare as plugin_prepare
+
+    base = str(tmp_path / "inductor")
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", base)
+    _installed(
+        monkeypatch,
+        _point("sgl_ext", lambda: extensions.set_compile_cache_factor("sgl_ext", "r1")),
+    )
+    monkeypatch.setenv("ATOM_EXTENSIONS", "sgl_ext")
+
+    # Fails later when translating the dummy config, after scoping TORCHINDUCTOR_CACHE_DIR.
+    with pytest.raises(Exception):  # noqa: B017
+        plugin_prepare.prepare_model(config=object(), engine="sglang")
+    scoped = os.environ["TORCHINDUCTOR_CACHE_DIR"]
+    assert os.path.dirname(scoped) == base
+    assert os.path.basename(scoped).startswith("ext_")
+
+
+def test_apply_extension_model_installer_runs_only_when_extensions_loaded(monkeypatch):
+    from atom.models import registry
+    from atom.plugin.prepare import apply_extension_model_installer
+
+    called = []
+
+    def fake_installer(model, config, drafter, *, metadata_builder=None):
+        called.append((model, config, drafter, metadata_builder))
+        return ("wrapped", model)
+
+    mod = types.ModuleType("_fake_ext_installer_mod")
+    mod.install = fake_installer
+    monkeypatch.setitem(sys.modules, "_fake_ext_installer_mod", mod)
+    monkeypatch.setitem(
+        registry.mono_decode_installers, "FakeArch", "_fake_ext_installer_mod.install"
+    )
+    cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=["FakeArch"])
+    )
+    model = object()
+    builder = object()
+
+    # No extension loaded -> untouched, installer not called.
+    assert (
+        apply_extension_model_installer(model, cfg, metadata_builder=builder) is model
+    )
+    assert called == []
+
+    # Extension loaded -> installer runs and replaces model.
+    extensions._loaded["plugin_poc"] = "0.0.0"
+    got = apply_extension_model_installer(model, cfg, metadata_builder=builder)
+    assert got == ("wrapped", model)
+    assert called == [(model, cfg, None, builder)]
+
+
+# -- entry-point wiring (source check) -----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "func_name"),
+    [
+        ("plugin/vllm/register.py", "register_model"),
+        ("plugin/sglang/register.py", "register_plugin"),
+        ("plugin/sglang/prepare.py", "prepare_model"),
+        ("plugin/prepare.py", "prepare_model"),
+    ],
+)
+def test_plugin_mode_entrypoints_call_load_extensions(rel_path, func_name):
+    tree = ast.parse((ROOT / rel_path).read_text(encoding="utf-8"))
+    func = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == func_name
+    )
+    calls = [ast.unparse(n) for n in ast.walk(func) if isinstance(n, ast.Call)]
+    assert "extensions.load_extensions()" in calls, (rel_path, func_name)
+
+
+def test_apply_v41_eager_break_installs_on_extension_swapped_attention(monkeypatch):
+    """When an extension swaps DeepSeek-V4.1's `Attention` class in vLLM plugin mode,
+    `apply_v41_eager_break(True, attention_cls=SwappedAttn)` marks and patches the
+    swapped class idempotently."""
+    from aiter_stub import stubbed_aiter
+
+    with stubbed_aiter():
+        from atom.plugin.vllm import v41_core_overrides as overrides
+
+    fake_breakable = types.ModuleType("vllm.compilation.breakable_cudagraph")
+    fake_breakable.eager_break_during_capture = lambda fn: (lambda *a, **k: fn(*a, **k))
+    fake_comp = types.ModuleType("vllm.compilation")
+    fake_comp.breakable_cudagraph = fake_breakable
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.compilation = fake_comp
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.compilation", fake_comp)
+    monkeypatch.setitem(
+        sys.modules, "vllm.compilation.breakable_cudagraph", fake_breakable
+    )
+
+    class SwappedAttn:
+        def forward(self, *args, **kwargs):
+            return "orig"
+
+    assert overrides.apply_v41_eager_break(True, attention_cls=SwappedAttn) is True
+    assert getattr(SwappedAttn, overrides._EAGER_BREAK_MARKER, False) is True
+    assert SwappedAttn.forward is overrides._forward
+    assert overrides.apply_v41_eager_break(True, attention_cls=SwappedAttn) is False
