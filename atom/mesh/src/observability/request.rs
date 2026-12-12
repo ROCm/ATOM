@@ -3,7 +3,7 @@
 use super::{
     metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
     ttft::FirstOutputSse,
-    usage::UsageObserver,
+    usage::{Usage, UsageObserver},
 };
 use crate::{
     core::UNKNOWN_MODEL_ID,
@@ -17,9 +17,84 @@ use http::StatusCode;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use std::{
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
+use tokio::sync::watch;
+
+/// On the response of a P/D pair whose decode engine reports its own prefix cache:
+/// the usage the prefill worker reported in its own answer, once the router has
+/// read that answer (`None` inside: it had no usage). The request's cached tokens
+/// are reconciled with it. A response never waits for it: one that ends first
+/// leaves the reconciliation to a task that waits for the answer.
+#[derive(Clone)]
+pub(crate) struct PrefillUsage(Arc<watch::Sender<Option<Option<Usage>>>>);
+impl Default for PrefillUsage {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(None).0))
+    }
+}
+impl PrefillUsage {
+    /// How long a request that has ended waits for its prefill worker's answer.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// The prefill worker's answer has been read, with this usage.
+    pub fn answered(&self, usage: Option<Usage>) {
+        self.0.send_replace(Some(usage));
+    }
+
+    /// Reconciles a request that has ended with the prefill worker's usage: now if
+    /// the answer has been read, else when it is, off the response's path.
+    fn reconcile(&self, pool: &'static str, estimate: Option<f64>) {
+        let read = *self.0.borrow();
+        if let Some(answered) = read {
+            return Self::record(pool, estimate, answered);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return unreported(pool, "no_answer");
+        };
+        let mut answer = self.0.subscribe();
+        runtime.spawn(async move {
+            let read = tokio::time::timeout(Self::WAIT, answer.wait_for(Option::is_some)).await;
+            let read = read.ok().and_then(|read| read.ok().and_then(|read| *read));
+            match read {
+                Some(answered) => Self::record(pool, estimate, answered),
+                None => unreported(pool, "no_answer"),
+            }
+        });
+    }
+
+    /// A usage without a cached count is zero cached: an engine may leave a zero
+    /// out, and one that never reports the count shows in the counter.
+    fn record(pool: &'static str, estimate: Option<f64>, answered: Option<Usage>) {
+        let Some(usage) = answered else {
+            return unreported(pool, "no_usage");
+        };
+        if usage.cached.is_none() {
+            unreported(pool, "no_cached_count");
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::warn!(
+                    "a prefill worker's usage has no cached-token count; counted as 0 \
+                     cached (a vLLM server reports the count only with \
+                     --enable-prompt-tokens-details)"
+                )
+            });
+        }
+        reconcile(pool, estimate, usage.prompt, usage.cached.unwrap_or(0));
+    }
+}
+
+/// Records the cached tokens the engine that computed the prompt reported, and
+/// compares them with the router's estimate.
+fn reconcile(pool: &'static str, estimate: Option<f64>, prompt: u64, cached: u64) {
+    MeshMetrics::record_route_cache_tokens(pool, prompt, cached);
+    if let Some(ratio) = estimate {
+        let estimated = (ratio * prompt as f64).round() as u64;
+        MeshMetrics::record_route_cache_estimate(pool, prompt, estimated, cached);
+    }
+}
 
 pub(crate) struct RequestMetrics {
     router: &'static str,
@@ -34,6 +109,7 @@ pub(crate) struct RequestMetrics {
     usage: UsageObserver,
     /// Pool that computed the prompt, and the router's expected hit ratio there.
     reconcile: Option<(&'static str, Option<f64>)>,
+    prefill_usage: Option<PrefillUsage>,
 }
 impl RequestMetrics {
     pub fn new(
@@ -69,6 +145,7 @@ impl RequestMetrics {
             detector: FirstOutputSse::default(),
             usage: UsageObserver::default(),
             reconcile: None,
+            prefill_usage: None,
         }
     }
     /// Records the cached tokens the response reports against `pool`, the pool
@@ -114,7 +191,8 @@ impl RequestMetrics {
         } else if !response.status().is_success() {
             self.streaming = false;
         }
-        let (parts, inner) = response.into_parts();
+        let (mut parts, inner) = response.into_parts();
+        self.prefill_usage = parts.extensions.remove();
         // Empty responses may never be polled by hyper, and ingress replaces the
         // body of Mesh-local errors before it is polled.
         if inner.is_end_stream() || parts.extensions.get::<MeshLocalError>().is_some() {
@@ -149,14 +227,27 @@ impl Drop for RequestMetrics {
                 error,
             );
         }
-        if let Some(usage) = self.usage.usage(self.streaming) {
-            if let (Some((pool, estimate)), Some(cached)) = (self.reconcile, usage.cached) {
-                MeshMetrics::record_route_cache_tokens(pool, usage.prompt, cached);
-                if let Some(ratio) = estimate {
-                    let estimated = (ratio * usage.prompt as f64).round() as u64;
-                    MeshMetrics::record_route_cache_estimate(pool, usage.prompt, estimated, cached);
+        let usage = self.usage.usage(self.streaming);
+        // The engine that computed the prompt says what it reused: in the response,
+        // or as a prefill worker in its own answer.
+        if let Some((pool, estimate)) = self.reconcile {
+            match (&self.prefill_usage, usage) {
+                // A request that failed after its prefill answered is not reconciled,
+                // as where the usage is the response's: a failed response has none.
+                (Some(prefill), _) => {
+                    if self.status.is_some_and(|s| (200..300).contains(&s)) {
+                        prefill.reconcile(pool, estimate);
+                    }
                 }
+                (None, Some(usage)) => {
+                    if let Some(cached) = usage.cached {
+                        reconcile(pool, estimate, usage.prompt, cached);
+                    }
+                }
+                (None, None) => {}
             }
+        }
+        if let Some(usage) = usage {
             for (kind, token_type, count) in [
                 ("prompt", metrics_labels::TOKEN_INPUT, usage.prompt),
                 ("completion", metrics_labels::TOKEN_OUTPUT, usage.completion),
@@ -176,6 +267,11 @@ impl Drop for RequestMetrics {
             }
         }
     }
+}
+/// Counts a request whose prefill worker did not report what it reused.
+fn unreported(pool: &'static str, reason: &'static str) {
+    metrics::counter!("mesh_route_cache_unreported_total", "pool" => pool, "reason" => reason)
+        .increment(1);
 }
 struct ObservedBody {
     inner: Body,
@@ -306,6 +402,56 @@ mod tests {
             r#"mesh_route_cache_estimate_tokens_total{pool="prefill",kind="actual"} 40"#,
             r#"mesh_route_cache_estimate_error_ratio_sum{pool="prefill"} 0.1"#,
             r#"mesh_route_cache_estimate_error_ratio_count{pool="prefill"} 1"#,
+        ] {
+            assert!(rendered.contains(line), "missing {line} in\n{rendered}");
+        }
+    }
+
+    /// A response that ends before its prefill worker's answer is read is not
+    /// held: its own records are written at its end, and the reconciliation when
+    /// the answer comes, or `no_answer` when it does not come in time.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_that_ends_first_is_reconciled_when_its_prefill_usage_arrives() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let body = r#"{"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":99}}}"#;
+        for arrives in [true, false] {
+            let prefill = PrefillUsage::default();
+            let mut response = Response::new(Body::from(body));
+            response.extensions_mut().insert(prefill.clone());
+            let response = RequestMetrics::new("http", "pd", "m", "/v1/completions", false)
+                .reconcile(metrics_labels::WORKER_PREFILL, Some(0.5))
+                .wrap_response(response);
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let ended = handle.render();
+            assert_eq!(
+                total(&ended, "mesh_router_tokens_total", &["output"]),
+                if arrives { 7.0 } else { 14.0 },
+                "{ended}"
+            );
+            tokio::time::sleep(PrefillUsage::WAIT - Duration::from_millis(1)).await;
+            assert_eq!(
+                total(&handle.render(), "mesh_route_cache_tokens_total", &[]),
+                if arrives { 0.0 } else { 140.0 }
+            );
+            if arrives {
+                prefill.answered(Some(Usage {
+                    prompt: 100,
+                    completion: 1,
+                    cached: Some(40),
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let rendered = handle.render();
+        for line in [
+            r#"mesh_route_cache_tokens_total{pool="prefill",kind="prompt"} 100"#,
+            r#"mesh_route_cache_tokens_total{pool="prefill",kind="cached"} 40"#,
+            r#"mesh_route_cache_estimate_tokens_total{pool="prefill",kind="actual"} 40"#,
+            r#"mesh_route_cache_unreported_total{pool="prefill",reason="no_answer"} 1"#,
         ] {
             assert!(rendered.contains(line), "missing {line} in\n{rendered}");
         }
