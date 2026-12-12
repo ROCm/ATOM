@@ -151,6 +151,9 @@ def _union(
         expert = tid + index * threads
         if expert < EXPERTS:
             fx.ptr_store(fx.Int32(0), count + expert)
+    if const_expr(split is not None):  # noqa: SIM102
+        if tid == 0:
+            fx.ptr_store(fx.Int32(0), lds["hot"])
     gpu.barrier()
     rank = []
     for index in range_constexpr((routes + threads - 1) // threads):
@@ -201,13 +204,21 @@ def _union(
             entries = (n + (split - 1)) // split
             if (expert < EXPERTS) & (n > 0):
                 fx.ptr_store(union_base, slot + expert)
-                for entry in range(fx.Int32(0), entries, unroll=1):
+                fx.ptr_store(expert, lds["expert"] + union_base)
+                fx.ptr_store(pick_base, start + union_base)
+                fx.ptr_store(fx.min(n, fx.Int32(split)), lds["picks_n"] + union_base)
+            if (expert < EXPERTS) & (n > split):
+                # a hot expert: its further entries, and a place on the list
+                # of experts whose picks _route_order puts in route order
+                for entry in range(fx.Int32(1), entries, unroll=1):
                     fx.ptr_store(expert, lds["expert"] + union_base + entry)
                     fx.ptr_store(pick_base + entry * split, start + union_base + entry)
                     fx.ptr_store(
                         fx.min(n - entry * split, fx.Int32(split)),
                         lds["picks_n"] + union_base + entry,
                     )
+                listed = fx.atomic_add(lds["hot"], fx.Int32(1), syncscope="workgroup")
+                fx.ptr_store(expert, lds["hot"] + 1 + listed)
             union_base = union_base + entries
         pick_base = pick_base + n
     gpu.barrier()
@@ -219,50 +230,47 @@ def _union(
             fx.ptr_store(fx.Int32(at), lds["picks"] + where)
     gpu.barrier()
     if const_expr(split is not None):
-        _route_order(ids, routes, count, slot, start, lds["picks"], split, lane, wave,
+        _route_order(ids, routes, slot, start, lds["picks"], lds["hot"], lane, wave,
                      threads, cache_modifier)  # fmt: skip
         gpu.barrier()
     return union
 
 
 @traced
-def _route_order(ids, routes, count, slot, start, picks, split, lane, wave, threads,
+def _route_order(ids, routes, slot, start, picks, hot, lane, wave, threads,
                  cache_modifier):  # fmt: skip
-    """An expert split over several union entries takes its picks in route
-    order: the atomic placement orders an expert's picks differently on every
-    CTA, which a whole-expert run may ignore but a split may not -- each CTA
-    must cut the same picks into the same entries. A wave an expert in turn;
-    only the experts past ``split`` picks are rewritten (a ballot a 32 routes,
-    their slots by the lanes below), which is rare."""
+    """The listed hot experts (``hot[0]`` of them at ``hot[1 ..]``: split over
+    several union entries) take their picks in route order: the atomic
+    placement orders an expert's picks differently on every CTA, which a
+    whole-expert run may ignore but a split may not -- each CTA must cut the
+    same picks into the same entries. A wave an expert, a ballot a 32 routes,
+    their slots by the lanes below; with no hot expert, one LDS read."""
     waves = threads // GFX1250.wave_size
-    for turn in range(fx.Int32(0), fx.Int32((EXPERTS + waves - 1) // waves), unroll=1):
-        expert = turn * waves + wave
-        n = (expert < EXPERTS).select(
-            fx.ptr_load(count + fx.min(expert, EXPERTS - 1)), fx.Int32(0)
-        )
-        if n > split:
-            base = fx.ptr_load(start + fx.ptr_load(slot + expert))
-            placed = fx.Int32(0)
-            for chunk in range(
-                fx.Int32(0),
-                fx.Int32((routes + GFX1250.wave_size - 1) // GFX1250.wave_size),
-                unroll=1,
-            ):
-                route = chunk * GFX1250.wave_size + lane
-                picked = fx.Int32(
-                    bo.buffer_load(
-                        rsrc(ids),
-                        fx.min(route, routes - 1),
-                        vec_width=1,
-                        dtype=T.i32,
-                        cache_modifier=cache_modifier,
-                    )
+    listed = uniform(fx.ptr_load(hot))
+    for turn in range(wave, listed, waves):
+        expert = uniform(fx.ptr_load(hot + 1 + turn))
+        base = fx.ptr_load(start + fx.ptr_load(slot + expert))
+        placed = fx.Int32(0)
+        for chunk in range(
+            fx.Int32(0),
+            fx.Int32((routes + GFX1250.wave_size - 1) // GFX1250.wave_size),
+            unroll=1,
+        ):
+            route = chunk * GFX1250.wave_size + lane
+            picked = fx.Int32(
+                bo.buffer_load(
+                    rsrc(ids),
+                    fx.min(route, routes - 1),
+                    vec_width=1,
+                    dtype=T.i32,
+                    cache_modifier=cache_modifier,
                 )
-                mine = (route < routes) & (picked == expert)
-                bal = ballot(mine)
-                if mine:
-                    fx.ptr_store(route, picks + base + placed + lanes_below(bal, lane))
-                placed = placed + popcount(bal)
+            )
+            mine = (route < routes) & (picked == expert)
+            bal = ballot(mine)
+            if mine:
+                fx.ptr_store(route, picks + base + placed + lanes_below(bal, lane))
+            placed = placed + popcount(bal)
 
 
 @traced
@@ -997,10 +1005,12 @@ def moe_lds_bytes(
     ring: int = RING,
     resident: int = LATENT // K_TILE,
     slots: int | None = None,
+    extra_words: int = 0,
 ) -> int:
     """The fused MoE's LDS at ``rows`` with a ``ring``-item weight ring and
     each token's first ``resident`` latent K tiles; ``slots``: its union
-    entries at most (default one an expert)."""
+    entries at most (default one an expert); ``extra_words``: more words
+    (the hot experts' list)."""
     if slots is None:
         slots = min(rows * TOPK, EXPERTS)
     return 4 * (
@@ -1011,11 +1021,16 @@ def moe_lds_bytes(
         + 3 * slots
         + rows * TOPK
         + WAVES
+        + extra_words
     )
 
 
 def _moe_fit(
-    rows: int, ring: int | None, resident: int | None, slots: int | None = None
+    rows: int,
+    ring: int | None,
+    resident: int | None,
+    slots: int | None = None,
+    extra_words: int = 0,
 ) -> tuple[int, int]:
     """The ring and resident latent K tiles a ``rows`` fused MoE runs: four
     items, as many of every token's latent K tiles as then fit (all seven to
@@ -1028,13 +1043,15 @@ def _moe_fit(
         raise ValueError(f"the fused MoE serves 1.. rows, got {rows}")
     for r in (ring,) if ring else (RING,):
         for k in (resident,) if resident else range(k_tiles, 3, -1):
-            if moe_lds_bytes(rows, r, k, slots) <= GFX1250.max_workgroup_lds_bytes:
+            fits = moe_lds_bytes(rows, r, k, slots, extra_words)
+            if fits <= GFX1250.max_workgroup_lds_bytes:
                 return r, k
     if ring is None and resident is None:
         wider = [(RING, k) for k in (3, 2, 1)]
         wider += [(3, k) for k in range(k_tiles, 0, -1)]
         for r, k in wider:
-            if moe_lds_bytes(rows, r, k, slots) <= GFX1250.max_workgroup_lds_bytes:
+            fits = moe_lds_bytes(rows, r, k, slots, extra_words)
+            if fits <= GFX1250.max_workgroup_lds_bytes:
                 return r, k
     raise ValueError(f"the fused MoE's {rows}-row LDS does not fit")
 
@@ -1120,9 +1137,11 @@ def build_moe(
     # union entries at most: one an expert, and an extra one a split's worth
     # of picks past the first
     slots = min(routes, EXPERTS + (0 if split is None else routes // split))
+    # the hot experts' list (a count, then the experts past the split size)
+    hot_words = 1 if split is None else 2 + routes // split
     # Past 48 rows every token's latent and a ring of four do not fit: a
     # token's last K tiles are read from global memory (L2), the ring kept.
-    ring, resident = _moe_fit(rows, ring, resident, slots)
+    ring, resident = _moe_fit(rows, ring, resident, slots, hot_words)
     latq_words = resident * (STEPS * 16 + 1)
     blocks = UP_BLOCKS
     k_tiles = LATENT // K_TILE
@@ -1147,6 +1166,7 @@ def build_moe(
         picks_n: fx.Array[fx.Int32, slots, 16]
         picks: fx.Array[fx.Int32, routes, 16]
         scan: fx.Array[fx.Int32, WAVES, 16]
+        hot: fx.Array[fx.Int32, hot_words, 16]
 
     name = (
         f"k3_gfx1250_moe_s{rows}_p{publish_at}_u{up_units}"
@@ -1198,6 +1218,7 @@ def build_moe(
                 "picks_n",
                 "picks",
                 "scan",
+                "hot",
             )
         }
 
