@@ -1,6 +1,6 @@
 //! With `--kv-events`, a worker registered through `/workers`, or each rank of a DP-aware
-//! one, is followed at the endpoint it reports at `/kv_event_sources` until it is
-//! removed, as `/kv_events/sources` shows, reading meanwhile the Mooncake Store it
+//! one, is followed at the endpoint it reports at `/kv_event_sources`, or the one declared
+//! for it, until it is removed, as `/kv_events/sources` shows, reading meanwhile the Mooncake Store it
 //! reports offloading to, as `/kv_storage/sources` shows, and `cache_aware` places
 //! requests by the blocks it holds. The batches are ATOM's own, from the decoder's samples.
 
@@ -299,6 +299,76 @@ async fn a_vllm_dp_server_registered_without_dp_aware_is_not_followed() {
     assert!(worker_info["job_status"].is_null(), "{worker_info}");
     let (status, sources) = call(&app, "GET", "/kv_events/sources", None).await;
     assert_eq!((status, sources), (StatusCode::OK, json!([])));
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
+/// A source declared to the router (`--kv-event-source`) is followed in place of the
+/// worker's report: the worker is asked neither for its sources nor, a vLLM one, for its
+/// block size. So is a worker followed that could answer neither, as one reached over
+/// gRPC, whose engine starts no HTTP server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_kv_event_source_is_followed_in_place_of_the_workers_report() {
+    let mut publisher = PubSocket::new();
+    let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    // The worker reports rank 0 at an endpoint nothing publishes at, and serves no
+    // /metrics: read, its report would fail for the block size.
+    let reported = json!({"enable_kv_cache_events": true, "publisher": "zmq",
+        "endpoint": "tcp://*:9", "replay_endpoint": null, "topic": ""});
+    worker.set_kv_event_sources(json!({"0": reported})).await;
+    let declared = json!({"worker": url, "rank": 1, "endpoint": format!("tcp://*:{port}"),
+        "block_size": 128});
+    let mut config = TestRouterConfig::random(3998);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    config.kv_event_sources = vec![serde_json::from_value(declared).unwrap()];
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let (status, _) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    // The startup clears published meanwhile are rank 0's: dropped, they show the
+    // subscription receives.
+    let joined = |sources: &Value| sources[0]["dropped_batches"].as_u64() > Some(0);
+    let sources = sources_once(&app, Some(&mut publisher), joined).await;
+    assert_eq!(sources.as_array().map(Vec::len), Some(1), "{sources}");
+    let want = json!({"worker": url, "endpoint": format!("tcp://127.0.0.1:{port}"),
+        "dp_rank": 1, "block_size": 128, "connected": true});
+    for (key, value) in want.as_object().unwrap() {
+        assert_eq!(&sources[0][key], value, "{key}");
+    }
+    // The captures are rank 0's: their last byte, the batch's data_parallel_rank, made 1.
+    let of_rank_1 = |name: &str| {
+        let mut payload = sample(name).to_vec();
+        *payload.last_mut().unwrap() = 1;
+        Bytes::from(payload)
+    };
+    // The stream is read as a vLLM publisher's, for the router is started for vLLM: its
+    // seq 0, which the subscription missed, held events, so a batch at seq 1 with no
+    // clear in it leaves the rank's cache known in part. Read as ATOM's, whose seq 0 is
+    // the startup clear, it would be known whole.
+    publish(&mut publisher, 1, of_rank_1("stored_child")).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 1).await;
+    assert_eq!(sources[0]["trust"], "partial", "{sources}");
+    // That batch's store is of a decode step, in blocks of another size than the 128
+    // tokens declared: it is dropped and counted, where a reported size would be the
+    // engine's own.
+    assert_eq!(sources[0]["dropped_events"]["block_size"], 1, "{sources}");
+    assert_eq!(sources[0]["stored_blocks"], 0, "{sources}");
+    // A clear, then a root store of 26 blocks: from the clear on the cache is known whole.
+    publish(&mut publisher, 2, of_rank_1("cleared_then_stored_root")).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 2).await;
+    assert_eq!(sources[0]["trust"], "exact", "{sources}");
+    assert_eq!(sources[0]["stored_blocks"], 26, "{sources}");
     ctx.shutdown().await;
     worker.stop().await;
 }

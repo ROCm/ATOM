@@ -3,7 +3,9 @@ use super::{
     FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
     RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig, VllmKvConnector,
 };
-use crate::{core::ConnectionMode, kv_storage::StorageSourceConfig};
+use crate::{
+    core::ConnectionMode, kv_events::KvEventSourceConfig, kv_storage::StorageSourceConfig,
+};
 
 /// Builder for RouterConfig that wraps the config itself
 /// This eliminates field duplication and stays in sync automatically
@@ -400,6 +402,11 @@ impl RouterConfigBuilder {
 
     pub fn kv_events(mut self, enable: bool) -> Self {
         self.config.kv_events = enable;
+        self
+    }
+
+    pub fn kv_event_sources(mut self, sources: Vec<KvEventSourceConfig>) -> Self {
+        self.config.kv_event_sources = sources;
         self
     }
 

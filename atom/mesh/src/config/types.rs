@@ -7,6 +7,7 @@ use crate::{
     core::{
         prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode, WorkerType,
     },
+    kv_events::KvEventSourceConfig,
     kv_storage::StorageSourceConfig,
 };
 
@@ -144,9 +145,14 @@ pub struct RouterConfig {
     /// worker, and its engine places each request on a rank.
     #[serde(default)]
     pub dp_aware_pools: Vec<String>,
-    /// Follow the KV cache events each worker reports at `/kv_event_sources`.
+    /// Follow the KV cache events of each worker, where it reports publishing them at
+    /// `/kv_event_sources` or where `kv_event_sources` declares.
     #[serde(default)]
     pub kv_events: bool,
+    /// With `kv_events`, where the DP ranks of workers that report no sources publish
+    /// theirs, as a gRPC worker's, one entry a rank; a worker named here is not asked.
+    #[serde(default)]
+    pub kv_event_sources: Vec<KvEventSourceConfig>,
     /// The admin port of each master of the Mooncake Store a worker offloads to.
     #[serde(default = "default_mooncake_admin_port")]
     pub mooncake_admin_port: u16,
@@ -717,6 +723,7 @@ impl Default for RouterConfig {
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,
+            kv_event_sources: Vec::new(),
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
             kv_storage_sources: Vec::new(),

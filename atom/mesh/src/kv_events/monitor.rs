@@ -509,6 +509,19 @@ impl Rank {
         {
             let mut status = self.status.lock();
             status.kv_cache_group = self.followed.group();
+            // The first store of blocks of another size than the source's: nothing of it is
+            // indexed, and a size declared for the worker (`--kv-event-source`) that is not
+            // its engine's shows nowhere else.
+            let other_size = DropReason::BlockSize;
+            if batch.dropped.contains(&other_size)
+                && !status.dropped_events.contains_key(&other_size)
+            {
+                warn!(
+                    worker = %status.worker,
+                    block_size = status.source.block_size,
+                    "Dropping KV stores of blocks of another size than the source's: check the block size the worker reports or the one declared for it"
+                );
+            }
             record(&mut status, self.admission.trust(), seq, &batch, reset);
         }
         self.tell_chain_starts(&batch);

@@ -653,6 +653,66 @@ async fn a_vllm_worker_is_still_detected_as_vllm() {
     assert_eq!(labels.get("max_context_length").unwrap(), "2048");
 }
 
+/// A gRPC worker serves no `/kv_event_sources`: the source declared to the router for it
+/// (`--kv-event-source`) is followed from its registration, under the rank and the block
+/// size declared, and the worker reads the store declared for its URL. A gRPC worker with
+/// none declared registers and is not followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grpc_worker_is_followed_at_the_kv_event_source_declared_for_it() {
+    use zeromq::Socket;
+    let mut publisher = zeromq::PubSocket::new();
+    let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
+    let declared = vllm_worker("vllm-events").await;
+    let undeclared = vllm_worker("vllm-events").await;
+    let url = |worker: &Value| worker["url"].as_str().unwrap().to_string();
+    let source = json!({"worker": url(&declared), "rank": 1, "endpoint": format!("tcp://*:{port}"),
+        "block_size": 128, "topic": "kv"});
+    let rule = json!({"key_prefix": "vllm-events@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
+        "hash_block_tokens": 128, "block_tokens": 128});
+    let store = json!({"id": "p-store", "model": "vllm-events",
+        "backend": {"mooncake_admin": ["http://127.0.0.1:9"]}, "key_rule": {"vllm_block": rule},
+        "readers": ["grpc://127.0.0.1:*"]});
+    // The router is started for no backend: the worker's service is detected as vLLM's.
+    let ctx = context_with(RouterConfig {
+        kv_events: true,
+        kv_event_sources: vec![serde_json::from_value(source).unwrap()],
+        kv_storage_sources: vec![serde_json::from_value(store).unwrap()],
+        ..Default::default()
+    });
+    register(&ctx, declared.clone()).await.unwrap();
+    register(&ctx, undeclared.clone()).await.unwrap();
+    for worker in [&declared, &undeclared] {
+        assert!(ctx.worker_registry.get_by_url(&url(worker)).is_some());
+    }
+
+    let monitor = ctx.kv_event_monitor.as_ref().unwrap();
+    let followed = monitor.sources();
+    assert_eq!(followed.len(), 1, "{followed:?}");
+    let source = &followed[0].source;
+    assert_eq!(
+        (followed[0].worker.as_str(), followed[0].dp_rank),
+        (url(&declared).as_str(), 1)
+    );
+    assert_eq!(source.endpoint, format!("tcp://127.0.0.1:{port}"));
+    assert_eq!((source.block_size, source.topic.as_str()), (128, "kv"));
+    // A vLLM publisher's first batch holds events: so the stream is read.
+    assert!(source.first_batch_holds_events);
+    for _ in 0..500 {
+        if monitor.sources()[0].connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(monitor.sources()[0].connected);
+    // The declared store names both workers' URLs: the one followed reads it.
+    let stores = ctx.kv_storage.as_ref().unwrap().status().await;
+    let readers: Vec<&str> = (stores[0].source.readers.iter())
+        .map(String::as_str)
+        .collect();
+    assert_eq!(readers, [url(&declared).as_str()]);
+}
+
 /// A model whose workers advertise no rendering keeps its tokenizer when its last worker
 /// leaves, as on main, so its next worker's chats need no reload.
 #[tokio::test]
