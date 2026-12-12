@@ -9,13 +9,11 @@ lives inside aiter, so there is no ``ATOM_FLYDSL_KERNELS_PATH`` and no
 ``FUSED_MEGA_*`` env var to set.
 
 One ``MegaMoEV2`` instance serves every call, at the configured capacity
-(``max_num_tokens``, its ``max_tok_per_rank``, a power of two). It is built with
-``routed=True``, and every call passes the max rows over the EP ranks
-(``_max_tokens_hint``, group-agreed and counting graph padding), from which
-AITER runs its fused small-input or large-input route. An instance must hold a
-fused route for every call up to its capacity: one that does not (a layout,
-arch or capacity AITER does not fuse) is refused when it is built
-(``_check_fused_routes``). The large-input route holds one protocol slot per
+(``max_num_tokens``, its ``max_tok_per_rank``, a power of two). Every call
+passes the max rows over the EP ranks (``_max_tokens_hint``, group-agreed and
+counting graph padding), from which AITER runs its fused small-input or
+large-input route; AITER refuses at construction a layout or capacity its
+fused routes do not cover. The large-input route holds one protocol slot per
 layer id up to the largest one of the Mega MoE layers built, target and draft
 (``_mega_layer_slots``), selected by the layer's ``layer_id``.
 
@@ -101,22 +99,6 @@ def _mega_layer_slots() -> int:
     return max(_MEGA_LAYER_IDS, default=0) + 1
 
 
-def _check_fused_routes(mega, mtpr: int, layout: str) -> None:
-    """Every call passes max_tokens, and AITER refuses one that none of the
-    instance's fused routes takes: refuse, at the build and the same on every
-    rank, an instance whose small-input capacities end below its capacity
-    without the large-input route above them."""
-    if mega.large_m_available or mega.small_m_mtpr >= mtpr:
-        return
-    raise ValueError(
-        f"MegaMoE has no fused route for {mtpr} rows a rank (max_num_tokens) "
-        f"on {layout}: AITER builds small-input capacities up to "
-        f"{mega.small_m_mtpr} rows and no large-input route. Pick a capacity "
-        "AITER fuses for this layout (--max-num-batched-tokens) or another "
-        "--moe-backend"
-    )
-
-
 def _check_layer_slots(mega) -> None:
     """Every layer of an instance holding the large-input route selects its
     protocol slot by its layer_id. The other routes select none, so a layout
@@ -200,25 +182,6 @@ def _warn_shared_expert_layout(reason: str) -> None:
     )
 
 
-def _aiter_takes_shared_in() -> bool:
-    """Whether this AITER's MegaMoE takes ``shared_in`` (ROCm/aiter#8878)."""
-    try:
-        from aiter.ops.flydsl.kernels.mega_moe.weights import (  # noqa: F401
-            SharedExpertInput,
-        )
-    except ImportError:
-        return False
-    return True
-
-
-@functools.cache
-def _warn_no_shared_in() -> None:
-    logger.warning(
-        "MegaMoE: this AITER has no shared_in (SharedExpertInput); the shared "
-        "expert stays a dense pass beside the routed call"
-    )
-
-
 def attach_mega_shared_expert(
     layer,
     shared_expert,
@@ -237,9 +200,8 @@ def attach_mega_shared_expert(
     where every routed call of the layer reaches ``run_mega_moe`` on this
     rank's own rows with nothing reduced after it: the Mega method, no
     comm-fused or sequence-parallel MegaMoE, no reduction after the combine
-    (``FusedMoE.combine_output_is_reduced``); only with an AITER that takes
-    ``shared_in``; and only for weights in the layout AITER reads (a warning,
-    once per reason, where they are not).
+    (``FusedMoE.combine_output_is_reduced``); and only for weights in the
+    layout AITER reads (a warning, once per reason, where they are not).
     Returns whether it did; the caller's forward runs the shared expert itself
     otherwise.
     """
@@ -256,9 +218,6 @@ def attach_mega_shared_expert(
         or sp_is_enabled()
         or layer.combine_output_is_reduced()
     ):
-        return False
-    if not _aiter_takes_shared_in():
-        _warn_no_shared_in()
         return False
     reason = _shared_expert_layout_mismatch(shared_expert)
     if reason is not None:
@@ -455,15 +414,12 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
     ``max_tokens`` from which AITER picks the fused route.
 
     The DP group's padded rows (a captured graph's bucket) where the step is
-    unified, else the max of every rank's rows. A TBO micro-batch reads its
-    own rows a rank (`UBatchWrapper._ub_tokens_across_dp`), never the
-    unified step's. The route depends on the rows alone, so a graph capture
+    unified, else the max of every rank's rows. The route depends on the rows alone, so a graph capture
     takes the route its eager run takes (small-input up to its capacity,
     large-input above it) and the eager warmup before a capture compiles the
     kernels and allocates the workspaces the capture launches.
 
-    ``mtpr`` where no row count is known (no context, a TBO prefill whose
-    rows were not reduced) or every rank's is 0: the capacity bounds every
+    ``mtpr`` where no row count is known (no context) or every rank's is 0: the capacity bounds every
     rank's rows.
 
     ``pcp_merge``: every PCP rank runs the experts over the same rows, which a
@@ -471,12 +427,10 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
     multiple. The padded count bounds both such a pass and one that holds the
     step's rows already, so every rank hints it whatever its own pass.
     """
-    from atom.utils.tbo.ubatching import tbo_active
-
     context = fc.context
     rows = 0
     if context is not None:
-        if context.running_tokens_are_unified and not tbo_active():
+        if context.running_tokens_are_unified:
             rows = int(context.running_tokens)
         elif context.running_tokens_across_dp:
             rows = max(int(r) for r in context.running_tokens_across_dp)
@@ -627,17 +581,9 @@ def get_or_build_mega_moe(
                 max_tok_per_rank=mtpr,
                 swiglu_limit=swiglu_limit,
                 act=act,
-                routed=True,
                 large_m_state_slots=_mega_layer_slots(),
-                # Passed only when set: an aiter before combine_wire has "auto" only.
-                **({} if combine_wire == "auto" else {"combine_wire": combine_wire}),
+                combine_wire=combine_wire,
             )
-        _check_fused_routes(
-            m,
-            mtpr,
-            f"EP{world_size}, {experts} experts top-{topk}, "
-            f"{model_dim}x{inter_dim}, {quant}, {act}",
-        )
         _check_layer_slots(m)
         _MEGA_CACHE[key] = m
         if rank == 0:
@@ -698,7 +644,6 @@ def run_mega_moe(
         w2_scale=layer._mega_w2_scale,
     )
     from atom.utils.forward_context import get_forward_context
-    from atom.utils.tbo.ubatching import tbo_active, tbo_exclusive
 
     max_tokens = _max_tokens_hint(
         get_forward_context(),
@@ -714,35 +659,22 @@ def run_mega_moe(
     ids = topk_ids.to(torch.int32).contiguous()
     shared_expert = layer._shared_in_expert
 
-    def forward():
-        with torch.inference_mode(False), torch.no_grad():
-            # swiglu_limit is NOT a forward arg -- it is baked into the instance
-            # at construction (see the cache key above). Routing sends a pad
-            # row's slots to -1, which combine must skip rather than sum stale
-            # data from.
-            if shared_expert is None:
-                return mega.forward(
-                    x, wts, ids, mask_invalid_slots=True, max_tokens=max_tokens
-                )
-            # attach_mega_shared_expert: the output holds the shared expert too.
-            return mega.forward(
-                x,
-                wts,
-                ids,
-                mask_invalid_slots=True,
-                max_tokens=max_tokens,
-                shared_in=_shared_expert_input(
-                    shared_expert, x, _mega_shared_x_mxfp8(layer)
-                ),
-            )
-
-    if not tbo_active():
-        return forward()
-    # The fused kernels keep every CTA resident and wait on the peer ranks, so
-    # under TBO each launch runs alone. The output is a view of the instance's
-    # combine buffer, which the other micro-batch's next call overwrites while
-    # this one may still hold it across a yield: keep a copy.
-    return tbo_exclusive(forward).clone()
+    with torch.inference_mode(False), torch.no_grad():
+        # swiglu_limit is NOT a forward arg -- it is baked into the instance at
+        # construction (see the cache key above). Routing sends a pad row's
+        # slots to -1, which AITER's combine skips.
+        if shared_expert is None:
+            return mega.forward(x, wts, ids, max_tokens=max_tokens)
+        # attach_mega_shared_expert: the output holds the shared expert too.
+        return mega.forward(
+            x,
+            wts,
+            ids,
+            max_tokens=max_tokens,
+            shared_in=_shared_expert_input(
+                shared_expert, x, _mega_shared_x_mxfp8(layer)
+            ),
+        )
 
 
 class MegaFusedExperts:

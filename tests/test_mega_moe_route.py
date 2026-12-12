@@ -21,7 +21,7 @@ with atom_without_aiter() as _load:
     moe = _load("atom.model_ops.moe")
 
 LARGE_CAPACITY = 16384
-SMALL_M_MTPR = 32
+SMALL_ROWS = 32
 N_LAYERS = 61
 # DSpark builds 3 draft stages, numbered after the target layers.
 N_DRAFT = 3
@@ -65,7 +65,6 @@ def runtime(monkeypatch):
             ubatch_slices=None,
             in_hipgraph=False,
         ),
-        tbo=False,
         ubatch=0,
         capturing=False,
         heap_initialized=False,
@@ -73,7 +72,6 @@ def runtime(monkeypatch):
         instances={},
         layer=_layer(),
         shared_in=[],
-        small_m_mtpr=SMALL_M_MTPR,
         large_capacities={LARGE_CAPACITY},
         pcp=1,
     )
@@ -94,18 +92,16 @@ def runtime(monkeypatch):
     ep_group = SimpleNamespace(device_communicator=Communicator())
 
     class FakeMegaMoEV2:
-        """AITER's MegaMoEV2: builds its fused routes with routed=True and runs
-        the one a call's max_tokens picks, which must lie in [this rank's
-        rows, capacity]."""
+        """AITER's MegaMoEV2: builds its fused routes and runs the one a
+        call's max_tokens picks, which must lie in [this rank's rows,
+        capacity]."""
 
-        def __init__(self, *, routed, large_m_state_slots, **kwargs):
+        def __init__(self, *, large_m_state_slots, **kwargs):
             assert state.heap_initialized
             assert not state.capturing, "constructor reached during capture"
-            assert routed is True
             self.rank = kwargs["rank"]
             self.capacity = kwargs["max_tok_per_rank"]
             self.large_m_state_slots = large_m_state_slots
-            self.small_m_mtpr = state.small_m_mtpr
             self.kwargs = kwargs
             self.combine = torch.zeros(self.capacity, 8, dtype=torch.bfloat16)
             state.events.append(("build", self.rank, self.capacity))
@@ -124,9 +120,7 @@ def runtime(monkeypatch):
                 )
             state.events.append(("slot", self.rank, layer_slot))
 
-        def forward(self, x, weights, ids, *, mask_invalid_slots, max_tokens, **shared):
-            # Pad rows are routed to -1, so combine must skip those slots.
-            assert mask_invalid_slots is True
+        def forward(self, x, weights, ids, *, max_tokens, **shared):
             state.shared_in.append(shared.get("shared_in"))
             if not x.shape[0] <= max_tokens <= self.capacity:
                 raise ValueError(
@@ -151,10 +145,6 @@ def runtime(monkeypatch):
         module.__dict__.update(attrs)
         monkeypatch.setitem(sys.modules, name, module)
 
-    def tbo_exclusive(fn, *args):
-        state.events.append(("exclusive", state.manager.rank, state.ubatch))
-        return fn(*args)
-
     stub_module("aiter.dist.parallel_state", get_ep_group=lambda: ep_group)
     stub_module("aiter.ops.flydsl.kernels.mega_moe", MegaMoEV2=FakeMegaMoEV2)
     stub_module(
@@ -162,9 +152,7 @@ def runtime(monkeypatch):
     )
     stub_module(
         "atom.utils.tbo.ubatching",
-        tbo_active=lambda: state.tbo,
         tbo_current_ubatch_id=lambda: state.ubatch,
-        tbo_exclusive=tbo_exclusive,
     )
     stub_module(
         "atom.distributed.pcp_utils",
@@ -286,79 +274,28 @@ def test_route_hint_is_the_dp_group_max_rows(runtime, context, rows, hint):
     assert _events(runtime, "hint") == [hint]
 
 
-def test_a_tbo_micro_batch_hints_its_rows_and_runs_alone(runtime):
-    # A micro-batch's context keeps the step's unified flag, but its own rows
-    # a rank are `UBatchWrapper._ub_tokens_across_dp`'s; without them (a
-    # prefill whose rows were not reduced) the capacity bounds them.
-    runtime.tbo = True
-    runtime.ubatch = 1
-    out = runtime.run(_context(64, running_tokens_across_dp=(64, 200)))
-    runtime.run(_context(64))
-
-    assert _events(runtime, "hint") == [200, LARGE_CAPACITY]
-    assert _events(runtime, "exclusive") == [1, 1]
-    # A copy, not the view of the combine buffer the other micro-batch's next
-    # call overwrites.
-    combine = runtime.instances[0, LARGE_CAPACITY].combine
-    assert out.data_ptr() != combine.data_ptr()
-    assert torch.all(out == LARGE_CAPACITY)
-
-    runtime.tbo = False
-    out = runtime.run(_context(64))
-    assert _events(runtime, "exclusive") == [1, 1]
-    assert out.data_ptr() == combine.data_ptr()
-
-
 def test_capture_hints_the_rows_as_eager_does(runtime):
     # The route depends on the rows alone: a capture and its warmup hint what
     # eager hints whether or not in_hipgraph is set (a draft capture leaves it
     # unset), so the warmup compiles exactly what the recording launches,
     # large-input route included.
-    runtime.run(_context(SMALL_M_MTPR + 1))
+    runtime.run(_context(SMALL_ROWS + 1))
     runtime.forward_context.in_hipgraph = True
-    runtime.run(_context(SMALL_M_MTPR))
-    runtime.run(_context(SMALL_M_MTPR + 1))
-    runtime.run(_context(SMALL_M_MTPR + 1, is_draft=True))
+    runtime.run(_context(SMALL_ROWS))
+    runtime.run(_context(SMALL_ROWS + 1))
+    runtime.run(_context(SMALL_ROWS + 1, is_draft=True))
     runtime.capturing = True
-    runtime.run(_context(SMALL_M_MTPR + 1))
-    runtime.run(_context(SMALL_M_MTPR + 1, is_draft=True))
+    runtime.run(_context(SMALL_ROWS + 1))
+    runtime.run(_context(SMALL_ROWS + 1, is_draft=True))
 
     assert _events(runtime, "hint") == [
-        SMALL_M_MTPR + 1,
-        SMALL_M_MTPR,
-        SMALL_M_MTPR + 1,
-        SMALL_M_MTPR + 1,
-        SMALL_M_MTPR + 1,
-        SMALL_M_MTPR + 1,
+        SMALL_ROWS + 1,
+        SMALL_ROWS,
+        SMALL_ROWS + 1,
+        SMALL_ROWS + 1,
+        SMALL_ROWS + 1,
+        SMALL_ROWS + 1,
     ]
-
-
-@pytest.mark.parametrize(
-    ("small_m_mtpr", "large", "mtpr", "fused"),
-    [
-        (512, False, 512, True),  # the small-input route covers the capacity
-        (512, False, 1024, False),  # 513..1024 rows: no route takes them
-        (0, True, LARGE_CAPACITY, True),  # no small-input route (not 256 CUs)
-        (0, False, LARGE_CAPACITY, False),  # a layout AITER does not fuse
-        (SMALL_M_MTPR, False, 128, False),
-    ],
-)
-def test_an_instance_without_a_fused_route_for_its_capacity_is_refused(
-    runtime, small_m_mtpr, large, mtpr, fused
-):
-    # Every call passes max_tokens, and AITER refuses one no fused route
-    # takes: such an instance is refused at its build, before it is cached
-    # or launched, the same on every rank.
-    runtime.small_m_mtpr = small_m_mtpr
-    runtime.large_capacities = {mtpr} if large else set()
-    if fused:
-        runtime.run(_context(64), mtpr=mtpr)
-        assert _forwarded(runtime) == [mtpr]
-        return
-    with pytest.raises(ValueError, match=f"no fused route for {mtpr} rows"):
-        runtime.run(_context(64), mtpr=mtpr)
-    assert mega._MEGA_CACHE == {}
-    assert _forwarded(runtime) == []
 
 
 def test_capture_cache_miss_is_rejected_before_symmetric_allocation(runtime):
@@ -425,7 +362,6 @@ def test_a_layer_without_a_layer_id_is_refused_by_the_large_input_route(runtime)
     # large-input route (one its small-input route covers) selects no slot and
     # serves it; one with it is refused before it is cached, the same on every
     # rank.
-    runtime.small_m_mtpr = 512
     mega.register_mega_layer(
         SimpleNamespace(layer_id=None, prefix="model.layers.61.mlp.experts")
     )
@@ -567,8 +503,7 @@ def test_without_model_settings_the_build_is_upstreams(runtime):
     assert runtime.instances
     for instance in runtime.instances.values():
         assert instance.kwargs["act"] == "silu"
-        # An aiter before combine_wire takes the build unchanged.
-        assert "combine_wire" not in instance.kwargs
+        assert instance.kwargs["combine_wire"] == "auto"
 
 
 def test_cache_key_separates_activations_limits_and_wires(runtime):
@@ -594,7 +529,7 @@ def test_cache_key_separates_activations_limits_and_wires(runtime):
         (
             m.kwargs["act"],
             m.kwargs["swiglu_limit"],
-            m.kwargs.get("combine_wire", "auto"),
+            m.kwargs["combine_wire"],
         )
         for m in mega._MEGA_CACHE.values()
     ) == sorted(builds)
