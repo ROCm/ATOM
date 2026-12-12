@@ -35,6 +35,7 @@ import torch.nn.functional as F
 
 from atomrl.core.config import AtomRLConfig
 from atomrl.trainer.callbacks import Callback, LoggingCallback
+from atomrl.trainer.option_paths import TrainerPath, check_setup
 
 logger = logging.getLogger(__name__)
 
@@ -329,6 +330,7 @@ class SpecDistillTrainer:
     """
 
     def __init__(self, config: AtomRLConfig) -> None:
+        check_setup(config, TrainerPath("spec_distill"))
         self.config = config
         self.global_step: int = 0
         self.last_metrics: dict[str, float] = {}

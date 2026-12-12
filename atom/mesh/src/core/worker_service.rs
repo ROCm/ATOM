@@ -226,7 +226,7 @@ impl WorkerService {
 
     pub async fn create_worker(
         &self,
-        mut config: WorkerConfigRequest,
+        config: WorkerConfigRequest,
     ) -> Result<CreateWorkerResult, WorkerServiceError> {
         if self.router_config.api_key.is_some() && config.api_key.is_none() {
             warn!(
@@ -236,8 +236,6 @@ impl WorkerService {
                 config.url
             );
         }
-
-        config.dp_aware = self.router_config.dp_aware;
 
         let worker_url = config.url.clone();
         let worker_id = self.worker_registry.reserve_id_for_url(&worker_url);
