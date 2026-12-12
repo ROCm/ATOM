@@ -10,8 +10,13 @@ ATOM's step metadata.
 
 The FP4PTPC checkpoint runs only with its routed experts converted to per-channel FP8 at load, as in native ATOM: the
 launch passes ATOM's online quantization through `--model-loader-extra-config` (below). Without it the plugin refuses
-the checkpoint before loading weights, as native ATOM refuses it without `--online_quant_config`. Use aiter a53213dc4
-or later (the commit native ATOM's DeepSeek-V4.1-Flash recipe pins).
+the checkpoint before loading weights, as native ATOM refuses it without `--online_quant_config`.
+
+Use aiter aa62b8657 or later, with the FlyDSL version that aiter commit pins (0.5.3 at aa62b8657, 0.5.5 at 607b87792).
+When the plugin builds the model it imports ATOM's attention modules, which import aiter's `q_nope_prestored_supported`
+(`aiter.ops.triton.fusions.fused_kv_cache`, added in aa62b8657) on every GPU, although only gfx1250 uses the answer.
+With older aiter, a53213dc4 included, the server exits at start-up with that `ImportError`, before any weight is read.
+This configuration was validated on MI308X with aiter 607b87792 and FlyDSL 0.5.5.
 
 ## Launching Server
 
@@ -72,8 +77,8 @@ does not hold this model's (`dsv4`).
 
 `--kv-cache-dtype` takes `bfloat16` (BF16 pool) or `fp8_e4m3` (FP8 pool). `fp8_e4m3` is refused before the weights
 load when aiter's `get_mla_sparse_prefill_v41_backend` reports no FP8 backend for this model's attention on the device;
-with aiter a53213dc4 that covers gfx950 / gfx1250 only, so on MI308X (gfx942) launch with `bfloat16`. The indexer's FP8
-index plane is separate and is not affected.
+through aiter 607b87792 that covers gfx950 / gfx1250 only, so on MI308X (gfx942) launch with `bfloat16`. The indexer's
+FP8 index plane is separate and is not affected.
 
 ## Radix cache
 
@@ -99,6 +104,16 @@ export SGLANG_DSPARK_USE_GREEDY_DRAFT=1  # native ATOM's draft and verify rule, 
 # appended to the sglang.launch_server arguments:
 --speculative-algorithm DSPARK --speculative-dspark-block-size 5 --speculative-num-draft-tokens 6
 ```
+
+On MI308X with the draft attention from [#4104](https://github.com/ROCm/ATOM/pull/4104), replace the three batch limits
+in the launch above when enabling DSpark:
+
+```bash
+--max-running-requests 16 --cuda-graph-max-bs-decode 16 --cuda-graph-bs-decode 1 2 4 8 16
+```
+
+Larger draft batches select a tile that exceeds the device's 64 KiB of LDS. [#4314](https://github.com/ROCm/ATOM/pull/4314)
+tracks the device-aware tile selection.
 
 Decode CUDA graphs cover the target's verify and the draft's block (`--cuda-graph-backend-decode full`, as above);
 with DSpark the plugin also refuses `--disable-cuda-graph-padding`, and warns when the decode buckets stop below
@@ -197,6 +212,35 @@ that prompt's decoder window starts at the chunk boundary instead of reading row
 freed, which coalesces arrivals into fewer prefill steps: shorter wall time for a higher TTFT. It only engages when
 the running batch is full, so set `--max-running-requests` to the serving concurrency. SGLang then captures decode
 graphs only up to that size (it drops larger buckets and adds one at `--max-running-requests`).
+
+With DSpark the delay is on even when `--min-free-slots-delay` is not given: SGLang counts DSpark in the DFlash family
+and, for `--max-running-requests` 8 or more, holds admissions until `min(4, max(2, (max-running-requests + 5) // 6))`
+slots are free (3 at 16, 4 at 64). `--min-free-slots-delay 1` (any value of 1 or less) turns it off. Which one to use
+depends on the traffic. Measured on MI308X (TP4, DSpark K=5, radix cache, real acceptance, 2 server sessions each,
+values listed SGLang's default delay -> `--min-free-slots-delay 1`):
+
+| Workload | TTFT mean | TTFT p99 | Output tok/s | Max running |
+|---|---|---|---|---|
+| GSM8K, at most 256 output tokens, 16 concurrent, `--max-running-requests 16` | 333 -> 202 ms | — | 754 -> 680 | — |
+| 4096-token prompts, 2048 output tokens, 16 concurrent, `--max-running-requests 16` | 2.7 -> 1.3 s | 15.2 -> 3.4 s | 1415 -> 1336 (within the spread between sessions) | 15 -> 16 |
+| Same prompts, 64 concurrent, `--max-running-requests 64` | 6.2 -> 4.6 s | 47.1 -> 13.9 s | 2241 -> 2280 | 62 -> 64 |
+
+On the short-output GSM8K workload, the default delay admitted about 3.3 new requests per prefill step versus 1.4
+with the delay disabled. Throughput rose from 680 to 754 output tokens/s, while mean TTFT rose from 202 to 333 ms.
+With equal-length long outputs the last requests of a full wave also waited for running requests to finish. At 64
+concurrent requests the default delay admitted at most 62 and raised p99 TTFT from 13.9 to 47.1 s. The 64-concurrent row used a local draft-attention tile fix on MI308X. For the batch limits on stock
+[#4104](https://github.com/ROCm/ATOM/pull/4104), see [DSpark speculative decoding](#dspark-speculative-decoding).
+DSpark acceptance is the same with and without the delay (GSM8K, 16 concurrent: 49.28% and 49.34%).
+
+With either delay setting, a resumed chunk can leave one request waiting when the request pool is nearly full.
+The chunk already owns a pool slot, and SGLang adds it to the prefill step's runnable list. When free pool slots
+limit admission, the scheduler compares the length of that list, including the resumed chunk, with the remaining
+free slots before admitting the next queued request. See the [chunked-request append][sgl-chunk-append],
+[slot budget][sgl-slot-budget] and [admission check][sgl-admission] in the tested SGLang revision.
+
+[sgl-chunk-append]: https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/schedule_policy.py#L1155-L1157
+[sgl-slot-budget]: https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/scheduler.py#L3913-L3920
+[sgl-admission]: https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/scheduler.py#L4094-L4104
 
 ## Environment variables
 
