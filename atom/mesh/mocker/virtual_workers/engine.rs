@@ -177,7 +177,8 @@ pub struct Served {
 
 /// A request as an engine gets it: a prompt and the answer the unit gives.
 pub struct Request {
-    /// The tokens of the prompt and of the answer, which a unit's events carry.
+    /// The tokens of the prompt and of the answer, which a unit's events carry; none
+    /// where only the prompt's blocks are known.
     tokens: Vec<u32>,
     /// The hashes of the blocks the request's tokens fill.
     chain: Vec<BlockHash>,
@@ -196,6 +197,20 @@ impl Request {
             chain: cache_model::chain(&tokens, block),
             tokens,
             prompt_tokens: prompt.len(),
+            answer_tokens,
+            spent: Duration::ZERO,
+        }
+    }
+
+    /// A request for a prompt of which only the hashes of its blocks are known, as a
+    /// recorded run gives them, answered with `answer_tokens` tokens: the prompt is taken
+    /// to fill the blocks, and the answer's blocks are never stored. A unit publishes no
+    /// event for it.
+    pub fn of_blocks(prompt: Vec<BlockHash>, answer_tokens: usize, block: usize) -> Self {
+        Self {
+            tokens: Vec::new(),
+            prompt_tokens: prompt.len() * block,
+            chain: prompt,
             answer_tokens,
             spent: Duration::ZERO,
         }
@@ -625,9 +640,10 @@ impl VirtualEngine {
     }
 
     /// Queues the changes of the unit of `rank`, made for a request of `tokens`, as the
-    /// unit's next batch: a stored block with its tokens, as an engine publishes it.
+    /// unit's next batch: a stored block with its tokens, as an engine publishes it. A
+    /// request whose tokens are not known publishes nothing.
     fn publish(&self, rank: usize, changes: &[Change], tokens: &[u32]) {
-        let Some(publisher) = self.publishers.get(rank) else {
+        let Some(publisher) = self.publishers.get(rank).filter(|_| !tokens.is_empty()) else {
             return;
         };
         let block = self.config.block_tokens;
@@ -889,7 +905,11 @@ impl VirtualEngine {
             if out == answer {
                 break;
             }
-            let fills = (prompt + out) / block * block + block - prompt;
+            // A request whose answer fills no block of its own decodes it in one go.
+            let fills = match tokens.is_empty() {
+                true => answer,
+                false => (prompt + out) / block * block + block - prompt,
+            };
             let next = fills.min(answer);
             tokio::time::sleep(table.decode(next - out)).await;
             out = next;
@@ -1817,6 +1837,45 @@ pub(crate) mod tests {
             );
             assert!(near(short, later), "{together} {short}");
         }
+    }
+
+    /// A request of which only the hashes of its blocks are known, as a recorded run
+    /// gives them, is served as one of tokens: its prompt fills the blocks, the next
+    /// request for them reuses all but the last, and its answer, which fills no block, is
+    /// decoded in one go. A unit publishes nothing for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_of_block_hashes_is_served_as_one_of_tokens() {
+        let table = table();
+        let service = ServiceConfig {
+            serving: table.fingerprint.clone(),
+            table,
+        };
+        let config = EngineConfig {
+            kv_events: Some(KvEventConfig::default()),
+            service: Some(service),
+            ..Default::default()
+        };
+        let engine = VirtualEngine::start(config).unwrap();
+        let engine = Arc::new(engine.publish_at("127.0.0.1").await.unwrap());
+        let blocks: Vec<u64> = (1..=100).collect();
+        for (cached, first_token, last_token) in [(0, 173.0, 189.0), (1584, 11.6, 27.6)] {
+            let request = Request::of_blocks(blocks.clone(), 5, 16);
+            let arrived = tokio::time::Instant::now();
+            let elapsed = || arrived.elapsed().as_secs_f64() * 1000.0;
+            let answering = engine.run_request(Some(0), request, Leg::Whole).await;
+            let first = elapsed();
+            let served = answering.unwrap().finish().await;
+            // Read 2, steps of 1000 and 600 tokens 101 + 61 (then one of 16: 2.6), the
+            // first decode step 8; the 4 tokens after it 16.
+            assert!(near(first, first_token), "{first}");
+            assert!(near(elapsed(), last_token), "{}", elapsed());
+            assert_eq!((served.prompt_tokens, served.cached_tokens), (1600, cached));
+            assert!(served.output_ids.is_empty());
+        }
+        assert_eq!(engine.stats()[0].device_blocks, 100);
+        // Only the clear of the unit's start was ever queued for publishing.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(engine.publishers()[0].published(), 1);
     }
 
     /// A table measured on another serving configuration is refused.
