@@ -57,9 +57,9 @@ logger = logging.getLogger("atom")
 
 TP_SLICE_RANKS = 8
 SLICE = MOE_INTER // TP_SLICE_RANKS
-# The widest step a rank's section serves: 4 requests of 5 verify rows (DP
-# pads every rank to the group's widest).
-MAX_RANK_ROWS = 20
+# The widest step a rank's section serves: 5 requests of 7 verify rows (c64's
+# DSpark k=6; DP pads every rank to the group's widest).
+MAX_RANK_ROWS = 35
 MX_BLOCK = 32
 # The fused MoE's M tiles a task at most (``build_moe``'s ``max_pick_tiles``).
 MAX_PICK_TILES = 3

@@ -1006,16 +1006,19 @@ def moe_lds_bytes(
     resident: int = LATENT // K_TILE,
     slots: int | None = None,
     extra_words: int = 0,
+    stage_words: int = 0,
 ) -> int:
     """The fused MoE's LDS at ``rows`` with a ``ring``-item weight ring and
     each token's first ``resident`` latent K tiles; ``slots``: its union
     entries at most (default one an expert); ``extra_words``: more words
-    (the hot experts' list)."""
+    (the hot experts' list); ``stage_words``: the least the latent region
+    holds (the down stages an entry's intermediate rows there)."""
     if slots is None:
         slots = min(rows * TOPK, EXPERTS)
     return 4 * (
         ring * (SLOT_BYTES // 4 + SCALE_WORDS)
-        + rows * (resident * (STEPS * 16 + 1) + LATENT_SCALES // 4)
+        + max(rows * resident * (STEPS * 16 + 1), stage_words)
+        + rows * (LATENT_SCALES // 4)
         + UP_WAVES * GFX1250.wave_size * 8
         + 2 * EXPERTS
         + 3 * slots
@@ -1031,6 +1034,7 @@ def _moe_fit(
     resident: int | None,
     slots: int | None = None,
     extra_words: int = 0,
+    stage_words: int = 0,
 ) -> tuple[int, int]:
     """The ring and resident latent K tiles a ``rows`` fused MoE runs: four
     items, as many of every token's latent K tiles as then fit (all seven to
@@ -1043,14 +1047,16 @@ def _moe_fit(
         raise ValueError(f"the fused MoE serves 1.. rows, got {rows}")
     for r in (ring,) if ring else (RING,):
         for k in (resident,) if resident else range(k_tiles, 3, -1):
-            fits = moe_lds_bytes(rows, r, k, slots, extra_words)
+            fits = moe_lds_bytes(rows, r, k, slots, extra_words, stage_words)
             if fits <= GFX1250.max_workgroup_lds_bytes:
                 return r, k
     if ring is None and resident is None:
         wider = [(RING, k) for k in (3, 2, 1)]
         wider += [(3, k) for k in range(k_tiles, 0, -1)]
+        # no latent K tile resident: every one read from global memory (L2)
+        wider += [(RING, 0), (3, 0)]
         for r, k in wider:
-            fits = moe_lds_bytes(rows, r, k, slots, extra_words)
+            fits = moe_lds_bytes(rows, r, k, slots, extra_words, stage_words)
             if fits <= GFX1250.max_workgroup_lds_bytes:
                 return r, k
     raise ValueError(f"the fused MoE's {rows}-row LDS does not fit")
@@ -1141,8 +1147,12 @@ def build_moe(
     hot_words = 1 if split is None else 2 + routes // split
     # Past 48 rows every token's latent and a ring of four do not fit: a
     # token's last K tiles are read from global memory (L2), the ring kept.
-    ring, resident = _moe_fit(rows, ring, resident, slots, hot_words)
+    # the down stages an entry's intermediate rows where the latent lies:
+    # an entry's picks at most (every token without a split)
+    stage_words = (rows if split is None else split) * INTER_LDS_WORDS
+    ring, resident = _moe_fit(rows, ring, resident, slots, hot_words, stage_words)
     latq_words = resident * (STEPS * 16 + 1)
+    latq_size = max(rows * latq_words, stage_words)
     blocks = UP_BLOCKS
     k_tiles = LATENT // K_TILE
     # A CTA's gate/up tasks at most: 8 to 32 rows (a 512-expert union), 14 at
@@ -1156,7 +1166,7 @@ def build_moe(
     class Lds:
         stages: fx.Array[fx.Int32, ring_words, 16]
         item_scales: fx.Array[fx.Int32, ring * SCALE_WORDS, 16]
-        latq: fx.Array[fx.Int32, rows * latq_words, 16]
+        latq: fx.Array[fx.Int32, latq_size, 16]
         latsc: fx.Array[fx.Int32, rows * LATENT_SCALES // 4, 16]
         red: fx.Array[fx.Float32, UP_WAVES * GFX1250.wave_size * 8, 16]
         count: fx.Array[fx.Int32, EXPERTS, 16]
@@ -1234,18 +1244,19 @@ def build_moe(
             st_dev(tag, flags, word)
 
         def issue_latent():
-            if wave == WEIGHT_ISSUER:
-                gemv_tdm.load_rows(
-                    latent,
-                    LATENT // 4,
-                    lds["latq"],
-                    rows,
-                    rows,
-                    padded=False,
-                    whole=True,
-                    width=resident * K_TILE // 4,
-                    pad_every=LATENT_PAD_EVERY,
-                )
+            if const_expr(resident > 0):  # noqa: SIM102
+                if wave == WEIGHT_ISSUER:
+                    gemv_tdm.load_rows(
+                        latent,
+                        LATENT // 4,
+                        lds["latq"],
+                        rows,
+                        rows,
+                        padded=False,
+                        whole=True,
+                        width=resident * K_TILE // 4,
+                        pad_every=LATENT_PAD_EVERY,
+                    )
             if wave == SCALE_ISSUER:
                 gemv_tdm.load_rows(
                     scales,
