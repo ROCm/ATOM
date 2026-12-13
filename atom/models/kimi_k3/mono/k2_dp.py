@@ -49,7 +49,7 @@ EXPERTS = 896
 # The kernels' (``kernels.stages.k2_dp_gfx1250``, which needs FlyDSL): the
 # widest step their buffers take and the group rows they build for.
 MAX_ROWS = 512
-GROUP_ROWS_CHOICES = (64, 80, 96, 112, 128)
+GROUP_ROWS_CHOICES = (32, 48, 64, 80, 96, 112, 128)
 
 # The K2-DP build (its group rows) that serves each step width, else None for
 # production: (widest step, the front's, the up's). Steps past the last entry
@@ -62,7 +62,11 @@ GROUP_ROWS_CHOICES = (64, 80, 96, 112, 128)
 # read them twice (front 17.2-17.7 us, up past production's 10.2-10.3 us). The
 # 112- and 128-row groups stream half-width slabs, four ahead (12-09).
 WIDTH_POLICY = (
-    (32, 64, None),  # front 1.23-1.60x; up: production's small-M kernels win
+    # c64 (7-35 rows a rank, one GPU): front 8.0-8.3 us at 7-28 rows (64-row
+    # groups 9.1-9.3, production 10.8-12.9); up: production's small-M kernels
+    # tie (6.0-6.1 vs 5.7-6.5)
+    (32, 32, None),
+    (48, 48, 48),  # 35 rows: front 9.0 us (production 16.1), up 6.5 (8.2)
     (64, 64, 64),  # front 1.59-1.92x, up 1.19-1.42x
     (80, 80, 80),  # front 1.70-1.74x, up 1.30-1.32x
     (96, 96, 96),  # front 1.60-1.61x (12.2 us at 96), up 1.22-1.28x (8.4 us)
@@ -170,7 +174,7 @@ class K2DpLayer:
 
     def serves_up_rows(self, rows: int) -> bool:
         """Whether a ``rows``-row step's up-projection is K2-DP's."""
-        return self.kernels.up_for(rows) is not None
+        return self.kernels.serves_step(rows) and self.kernels.up_for(rows) is not None
 
     def _reads(self, x, width: int) -> bool:
         """Whether a launch reads ``x`` as it is: contiguous bf16 rows of
@@ -186,7 +190,11 @@ class K2DpLayer:
 
     def serves(self, x) -> bool:
         """Whether the front launch takes this MLP-side AttnRes output."""
-        return self._reads(x, HIDDEN) and self.kernels.front_for(x.shape[0]) is not None
+        return (
+            self._reads(x, HIDDEN)
+            and self.kernels.serves_step(x.shape[0])
+            and self.kernels.front_for(x.shape[0]) is not None
+        )
 
     def serves_up(self, normed) -> bool:
         """Whether the up launch takes this routed-norm output (a quant-folding
@@ -318,14 +326,32 @@ def install_k1_dp_gate(model) -> int:
     return bound
 
 
+def _step_context():
+    """The running forward's context (None outside a forward)."""
+    from atom.utils.forward_context import get_forward_context
+
+    return get_forward_context().context
+
+
 class K2DpKernels:
     """The launches every layer shares, compiled once at install: a front and
     an up build for each group size ``width_plan`` uses (the step's rows are
     an argument). ``group_rows`` (else ``ATOM_KIMI_MONO_DP_GROUP_ROWS``, 0 for
     the width policy) forces one build for every width."""
 
-    def __init__(self, group_rows: int | None = None) -> None:
+    def __init__(
+        self,
+        group_rows: int | None = None,
+        capture_rows: frozenset[int] | None = None,
+    ) -> None:
         from atom.models.kimi_k3.mono.kernels.stages import k2_dp_gfx1250 as k2dp
+
+        # The steps K2-DP serves: None every width (the benches); else the
+        # decode graphs' widths alone, at their eager warm-up and in the graph.
+        # An eager call of a FlyDSL launcher traces the kernel again on the
+        # host (~29 ms a call), so an eager prefill or mixed step on K2-DP
+        # spent seconds on the host (c64, DP16: median TTFT 4.7 s).
+        self.capture_rows = capture_rows
         from atom.mono.runtime.compile import compile_kernels, launcher_resources
 
         if group_rows is None:
@@ -350,6 +376,20 @@ class K2DpKernels:
             for resource in launcher_resources(kernel.launcher):
                 if resource["scratch"] or resource["vgpr_spill"]:
                     raise K2DpUnsupported(f"{kernel.name} spills: {resource}")
+
+    def serves_step(self, rows: int) -> bool:
+        """Whether a ``rows``-row step is one K2-DP takes: any, or with
+        ``capture_rows`` a DP-uniform step at a captured width."""
+        if self.capture_rows is None:
+            return True
+        if rows not in self.capture_rows:
+            return False
+        context = _step_context()
+        return (
+            context is not None
+            and bool(getattr(context, "running_tokens_are_unified", False))
+            and int(context.running_tokens) == rows
+        )
 
     def front_for(self, rows: int):
         """The front build serving a ``rows``-row step, or None."""
@@ -394,8 +434,13 @@ def install_k2_dp(model, atom_config) -> int:
         install_k1_dp_gate(model)
     if "k2" not in parts:
         return 0
+    spec = getattr(atom_config, "speculative_config", None)
+    verify_rows = 1 + (int(spec.num_speculative_tokens or 0) if spec else 0)
+    compilation = getattr(atom_config, "compilation_config", None)
+    sizes = getattr(compilation, "cudagraph_capture_sizes", None) or []
+    capture_rows = frozenset(int(bs) * verify_rows for bs in sizes)
     try:
-        kernels = K2DpKernels()
+        kernels = K2DpKernels(capture_rows=capture_rows)
         layers = list(_moe_layers(model))
     except (K2DpUnsupported, ImportError) as error:
         logger.warning("Kimi-K3 K2-DP off: %s", error)

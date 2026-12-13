@@ -53,6 +53,9 @@ class _Kernels:
 
     forced = None
 
+    def serves_step(self, rows):
+        return True
+
     def front_for(self, rows):
         return k2_dp.width_plan(rows)[0]
 
@@ -162,8 +165,10 @@ def test_width_policy():
             assert size is None or size in k2_dp.GROUP_ROWS_CHOICES
     plan = k2_dp.width_plan
     assert plan(0) == (None, None) and plan(-8) == (None, None)
-    assert plan(1) == plan(32) == (64, None)
-    assert plan(33) == plan(64) == (64, 64)
+    # c64 (7-35 rows a rank): 32-row groups, production's up; 48 past 32
+    assert plan(1) == plan(32) == (32, None)
+    assert plan(33) == plan(48) == (48, 48)
+    assert plan(49) == plan(64) == (64, 64)
     assert plan(65) == plan(80) == (80, 80)
     # c192 at k=4: one 96-, 112- or 128-row group reads the weights once
     assert plan(81) == plan(96) == (96, 96)
@@ -179,7 +184,7 @@ def test_width_policy():
 
 def test_install_binds_every_moe_layer(switched_on, monkeypatch):
     monkeypatch.setattr(k2_dp, "deployment_refusal", lambda config: None)
-    monkeypatch.setattr(k2_dp, "K2DpKernels", lambda: _KERNELS)
+    monkeypatch.setattr(k2_dp, "K2DpKernels", lambda **_: _KERNELS)
     dense = SimpleNamespace()
     served = _moe(prefix="layers.1.block_sparse_moe")
     refused = _moe(tp_size=2, prefix="layers.2.block_sparse_moe")
@@ -204,7 +209,7 @@ def test_install_keeps_a_block_another_module_holds_the_prefix_of(
     switched_on, monkeypatch
 ):
     monkeypatch.setattr(k2_dp, "deployment_refusal", lambda config: None)
-    monkeypatch.setattr(k2_dp, "K2DpKernels", lambda: _KERNELS)
+    monkeypatch.setattr(k2_dp, "K2DpKernels", lambda **_: _KERNELS)
     moe = _moe(prefix="layers.1.block_sparse_moe")
     model = SimpleNamespace(
         language_model=SimpleNamespace(
@@ -398,7 +403,7 @@ def test_gate_off_without_the_kernel_option(monkeypatch):
 def test_parts_switch(switched_on, monkeypatch, parts, gate, k2):
     monkeypatch.setenv("ATOM_KIMI_MONO_DP_PARTS", parts)
     monkeypatch.setattr(k2_dp, "deployment_refusal", lambda config: None)
-    monkeypatch.setattr(k2_dp, "K2DpKernels", lambda: _KERNELS)
+    monkeypatch.setattr(k2_dp, "K2DpKernels", lambda **_: _KERNELS)
     monkeypatch.setattr(k2_dp, "_gate_kernel_takes_f_b", lambda: True)
     kda, moe = _attn(), _moe(prefix="layers.1.block_sparse_moe")
     layer = SimpleNamespace(self_attn=kda, block_sparse_moe=moe)
@@ -453,3 +458,21 @@ def test_fused_gate_reaches_the_gluon_kernel_or_nothing(monkeypatch):
     op.replayssm_kda_conv_gluon_supported = lambda *args: False
     monkeypatch.setattr(rs, "_kda_hip_op", no_hip)
     assert rs.replayssm_kda_conv_hip(**call, f_a="f_a", f_b_weight="f_b") is False
+
+
+def test_serves_only_uniform_captured_widths(monkeypatch):
+    """With the decode graphs' widths given, a step is K2-DP's only when it is
+    DP-uniform at one of them: an eager prefill or mixed step stays on
+    production (each eager FlyDSL launch traces its kernel again on the host)."""
+    kernels = object.__new__(k2_dp.K2DpKernels)
+    kernels.capture_rows = frozenset({7, 14, 21, 28})
+    step = SimpleNamespace(running_tokens_are_unified=True, running_tokens=28)
+    monkeypatch.setattr(k2_dp, "_step_context", lambda: step)
+    assert kernels.serves_step(28)
+    assert not kernels.serves_step(35)  # not captured
+    step.running_tokens = 21
+    assert not kernels.serves_step(28)  # this rank's rows are not the step's
+    step.running_tokens_are_unified = False
+    assert not kernels.serves_step(21)  # a mixed step
+    kernels.capture_rows = None
+    assert kernels.serves_step(35)  # the benches: every width

@@ -73,7 +73,7 @@ ROWS = 16
 # ~16-25 requests x a k=4 verify then read the weights once. The host builds
 # the sizes its width policy uses (``mono.k2_dp.WIDTH_POLICY``).
 GROUP_ROWS = 64
-GROUP_ROWS_CHOICES = (64, 80, 96, 112, 128)
+GROUP_ROWS_CHOICES = (32, 48, 64, 80, 96, 112, 128)
 # The widest step the buffers are sized for (a DP rank's rows: running requests
 # times the verify width). Wider steps take the production GEMMs.
 MAX_ROWS = 512
