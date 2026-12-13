@@ -398,7 +398,13 @@ class TpMoeSection:
     and a width's kernels and scratch, shared by every layer: one step's
     layers run one after another."""
 
-    def __init__(self, layout: TpMoeLayout, device: torch.device, group_pg):
+    def __init__(
+        self,
+        layout: TpMoeLayout,
+        device: torch.device,
+        group_pg,
+        capture_rows: frozenset[int] = frozenset(),
+    ):
         import mori.allocator  # noqa: F401
         import torch.distributed._symmetric_memory as symm_mem
 
@@ -409,6 +415,9 @@ class TpMoeSection:
 
         self.layout = layout
         self.device = device
+        # the widths the decode graphs capture (a rank's rows at each capture
+        # size): built at the eager warm-up forward ahead of each capture
+        self.capture_rows = capture_rows
         self.ex, self.moe = ex, moe
         ranks = layout.ranks
         gather_bytes = ex.gather_bank_bytes(ranks, MAX_RANK_ROWS)
@@ -435,13 +444,13 @@ class TpMoeSection:
 
     def serves(self, rows: int) -> bool:
         """Whether a step of ``rows`` rows a rank, agreed across DP, runs
-        here. A width's kernels are built while a decode graph is captured
-        (every rank captures the same widths); an eager step of a width not
-        captured stays on MegaMoE rather than compiling one mid-serving (a
-        GSM8K run's mixed steps hit dozens, ~40 s each)."""
-        if not 1 <= rows <= MAX_RANK_ROWS:
-            return False
-        if rows not in self.widths and not torch.cuda.is_current_stream_capturing():
+        here: only the widths the decode graphs capture (``capture_rows``,
+        the same on every rank). Each is built and first launched at the
+        eager warm-up forward ahead of its capture -- never inside a capture,
+        where a first launch records the wrong graph -- and an eager step at
+        any other width stays on MegaMoE rather than compiling one
+        mid-serving (a GSM8K run's mixed steps hit dozens, ~40 s each)."""
+        if not 1 <= rows <= MAX_RANK_ROWS or rows not in self.capture_rows:
             return False
         from atom.utils.forward_context import get_forward_context
 
@@ -551,8 +560,17 @@ def install_dp_tpmoe(model, atom_config) -> int:
     ep = get_ep_group()
     layout = TpMoeLayout(int(ep.world_size), int(ep.rank_in_group))
     if not _SECTION:
+        spec = atom_config.speculative_config
+        verify_rows = 1 + (int(spec.num_speculative_tokens or 0) if spec else 0)
+        sizes = atom_config.compilation_config.cudagraph_capture_sizes or []
+        capture_rows = frozenset(int(bs) * verify_rows for bs in sizes)
         _SECTION.append(
-            TpMoeSection(layout, blocks[0].experts.w13_weight.device, ep.device_group)
+            TpMoeSection(
+                layout,
+                blocks[0].experts.w13_weight.device,
+                ep.device_group,
+                capture_rows,
+            )
         )
     section = _SECTION[0]
     registry = atom_config.compilation_config.static_forward_context
