@@ -125,7 +125,10 @@ def test_fused_probe_reuses_identical_metadata_but_rechecks_row_limit(api):
     envs = api["envs"]
     probe = api["get_mla_sparse_prefill_v41_backend"]
     probe.side_effect = lambda device, shape, **kwargs: (
-        "asm" if shape[0] <= 65535 and kwargs["cos_dtype"] == torch.bfloat16 else None
+        "asm"
+        if shape[0] <= 65535
+        and kwargs.get("cos_dtype", torch.bfloat16) == torch.bfloat16
+        else None
     )
     supports = api["supports_fused_a8w4_attention"]
     device = torch.device("cuda:0")
@@ -137,17 +140,54 @@ def test_fused_probe_reuses_identical_metadata_but_rechecks_row_limit(api):
     scale = 512**-0.5
     assert supports(device, (65535, 64, 512), scale, rope)
     assert supports(device, (65535, 64, 512), scale, rope)
-    assert probe.call_count == 1
-    assert not supports(device, (65536, 64, 512), scale, rope)
-    assert not supports(device, (65536, 64, 512), scale, rope)
     assert probe.call_count == 2
+    assert not supports(device, (65536, 64, 512), scale, rope)
+    assert not supports(device, (65536, 64, 512), scale, rope)
+    assert probe.call_count == 3
     rope.cos_cache = rope.cos_cache.float()
     assert not supports(device, (65535, 64, 512), scale, rope)
-    assert probe.call_count == 3
+    assert probe.call_count == 5
     envs.ATOM_DSV41_A8W4_ATTN = "off"
     rope.cos_cache = rope.cos_cache.bfloat16()
     assert not supports(device, (65535, 64, 512), scale, rope)
-    assert probe.call_count == 3
+    assert probe.call_count == 5
+
+
+def test_non_asm_a8w4_keeps_working_with_the_legacy_probe_signature(api):
+    def legacy_backend(
+        device,
+        q_shape,
+        *,
+        unified_kv_dtype,
+        softmax_scale,
+        q_dtype,
+        q_scale_dtype,
+        unified_kv_scale_dtype,
+        kv_dtype,
+        kv_scale_dtype,
+        layout,
+    ):
+        return "opus" if q_dtype == torch.float8_e4m3fn else None
+
+    probe = api["get_mla_sparse_prefill_v41_backend"]
+    probe.side_effect = legacy_backend
+    query = SimpleNamespace(
+        shape=torch.Size((1, 4, 64, 512)), device=torch.device("cuda:0")
+    )
+    rope = SimpleNamespace(
+        rope_dim=64,
+        cos_cache=torch.empty((0, 32), dtype=torch.bfloat16),
+        sin_cache=torch.empty((0, 32), dtype=torch.bfloat16),
+    )
+    scale = 512**-0.5
+    assert not api["supports_fused_a8w4_attention"](
+        query.device, (4, 64, 512), scale, rope
+    )
+    assert api["supports_a8w4_attention"](query, scale)
+    assert [call.kwargs["q_dtype"] for call in probe.call_args_list] == [
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+    ]
 
 
 def test_legacy_aiter_imports_succeed_until_fused_entry_is_requested(monkeypatch):

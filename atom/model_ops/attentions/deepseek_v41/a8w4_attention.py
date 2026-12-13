@@ -57,6 +57,9 @@ def _fused_a8w4_supported(
     device, q_shape, softmax_scale, rope_dim, cos_dtype, sin_dtype
 ):
     # Layers share this device/shape contract, including the projected row count.
+    # Ask AITER whether ASM is a candidate before using its ASM-only RoPE kwargs.
+    if _a8w4_backend(device, q_shape, softmax_scale, torch.bfloat16) != "asm":
+        return False
     return (
         _a8w4_backend(
             device,
