@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797095433157,
+  "lastUpdate": 1797181365296,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -6940,6 +6940,46 @@ window.BENCHMARK_DATA = {
             "value": 0.8825,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48996102817 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612121521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1607 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Mei Fei",
+            "username": "MeiFei-May",
+            "email": "fmei@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "4677a6122d9725fdb053888efdece95d113c0fdf",
+          "message": "fix(loader): stage pageable weight copies (GPU_PINNED_MIN_XFER_SIZE) instead of pinning the safetensors mapping (#4398)\n\n## Summary\n\nStart every process that loads weights with `GPU_PINNED_MIN_XFER_SIZE`\npast any copy's size (4194304 MiB, unless the launcher set it), so HIP\ncopies between pageable host memory and the GPU through its staging\nbuffer instead of pinning the caller's pages.\n\n## Why\n\nIntermittent Kimi accuracy zero-scores in CI share one shape, seen\nthrough the #4274 checksums: the checkpoint files are intact, one bf16\ntensor on one rank already holds a few NaN at `post_load`, and nothing\nchanges afterwards. Every tensor seen so far was copied with\n`param.data.copy_(loaded_weight)` straight from the safetensors mapping;\nnone went through `ExpertStagingPool`'s pinned buffers, although those\ncarry most of a rank's bytes.\n\nAt HIP's default threshold (1 MiB), a larger pageable host-to-device\ncopy pins the source pages instead of staging them. For a loader those\npages are a safetensors mapping, `MAP_PRIVATE` and writable, pinned one\ntensor at a time from 16 threads a rank while the kernel reclaims page\ncache to fit the checkpoint. KFD faults a writable mapping's pages for\nwrite as it pins them, which breaks copy-on-write: each page is copied\nout of the page cache into anonymous memory during the pin\n(ROCm/rocm-systems#15545). That makes the pin slow and roughly doubles\nthe host memory of the weights copied that way; vLLM turned the same\npath off for it (vllm-project/vllm#56343: 232 s to 108 s load). It does\nnot by itself explain how bytes end up wrong on the GPU, and the\ncorruption has not been reproduced outside CI, so the cause of the NaN\nis not proven; this is the one copy path on which it has been seen.\n\n## Workaround, not the permanent path\n\nStaging removes the pin, the copy-on-write and the userptr ranges from\nthe load. Once ROCm pins a host-to-device copy's source read-only\n(rocm-systems#15545 plus its KFD change), the pinned path reads the page\ncache directly and is the faster one, so this default should be\nrevisited then: on a ROCm and kernel that have both, stop setting the\ndefault in `pageable_copy_env`, or gate it on the ROCm version. The\ndocstring and the env doc say so.\n\n## Post-merge check\n\nStaging pageable copies is adopted on its own merits: vLLM and SGLang\nset the same value by default on ROCm for load time and host memory\n(vllm-project/vllm#56343), independent of this corruption. Its link to\nthe NaN is not proven, and the failures are rare and come in clusters,\nso a run of clean jobs says little either way. The #4274 checksums stay\non in the Kimi cases: a Kimi zero score after this change should first\nbe checked against `checksum_post_load_<rank>.tsv`. A weight wrong at\n`post_load` with this change in would refute the hypothesis, and the\nchecksums would name the tensor. To roll the setting back without a code\nchange, launch with `GPU_PINNED_MIN_XFER_SIZE=1` (ROCm 7.2).\n\n## What\n\n- `atom/process_env.py`: `pageable_copy_env()` returns\n`GPU_PINNED_MIN_XFER_SIZE=4194304` (the launcher's value if set).\n`gpu_worker_env()` includes it, which covers model runners, a multi-node\nengine's remote TP ranks and diffusion workers. Under the vLLM and\nSGLang plugins the host sets the same value itself; under the RTP-LLM\nplugin ATOM has no entry point before the workers open the GPU and does\nnot set it.\n- `atom/model_loader/weight_cache/daemon.py`: the daemon's rank and\n`load` processes are spawned inside `scoped_env(**pageable_copy_env())`.\n- `docs/environment_variables.md`: the variable under Model loading.\n\nHIP reads the value in MiB, once, when the process opens the GPU, so it\nis in the child's environment from its start. It holds for the process's\nwhole life and gates pageable copies in both directions, so pageable\ndevice-to-host reads are staged too. On ROCm 7.2,\n`GPU_PINNED_MIN_XFER_SIZE=1` at launch restores HIP's default. Pinned\ntensors are copied in place either way.\n\n## Testing\n\n- `black --check`, `ruff check`.\n- `tests/test_worker_spawn_env.py`, `tests/test_process_env_rule.py`,\n`tests/test_weight_cache.py`: every spawn site and the weight cache\ndaemon's rank and `load` processes start with the value; a launcher's\nown value is kept; the parent's environment is unchanged after a spawn.",
+          "timestamp": "2026-12-13T10:05:49Z",
+          "url": "https://github.com/ROCm/ATOM/commit/4677a6122d9725fdb053888efdece95d113c0fdf"
+        },
+        "date": 1797181364629,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9462,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49132545224 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612131502 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9439 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8946,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49132545224 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612131502 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1516 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8976,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49132545224 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612131502 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1395 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
