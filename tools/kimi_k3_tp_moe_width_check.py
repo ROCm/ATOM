@@ -56,8 +56,29 @@ def main():
         action="store_true",
         help="also compare the full width against the build without the stable union",
     )
+    parser.add_argument(
+        "--vs-unstaged",
+        action="store_true",
+        help="also compare the full width against the build without staged activations",
+    )
+    parser.add_argument(
+        "--scale-spread",
+        type=int,
+        default=0,
+        help="the latent's E8M0 bytes uniform in 127 +- this (0: unit scales)",
+    )
+    parser.add_argument(
+        "--save", default=None, help="save each width's grouped rows to this .pt"
+    )
+    parser.add_argument(
+        "--compare",
+        default=None,
+        help="compare each width's grouped rows with a --save file (another build)",
+    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
+    saved = {}
+    reference_rows = torch.load(args.compare) if args.compare else {}
     torch.cuda.set_device(0)
 
     from atom.models.kimi_k3.mono.kernels.stages import moe_tdm_gfx1250 as moe
@@ -121,9 +142,10 @@ def main():
             -(2**31), 2**31 - 1, (tokens, LATENT // 8), dtype=torch.int32, device=dev,
             generator=g,
         )  # fmt: skip
-        scales = torch.full(
-            (tokens, LATENT // 128), 0x7F7F7F7F, dtype=torch.int32, device=dev
-        )
+        scales = torch.randint(
+            127 - args.scale_spread, 128 + args.scale_spread, (tokens, LATENT // 32),
+            dtype=torch.uint8, device=dev, generator=g,
+        ).view(torch.int32)  # fmt: skip
         runs = [run(whole, ids, latent, scales) for _ in range(args.repeats)]
         halves = torch.cat(
             [
@@ -158,7 +180,35 @@ def main():
             unstable = int(
                 (first.view(torch.int16) != reference.view(torch.int16)).any(1).sum()
             )
-        good = unwritten == 0 and split == 0 and not any(repeat) and unstable == 0
+        unstaged = 0
+        if args.vs_unstaged:
+            other = moe.build_moe(
+                tokens, group=group, max_pick_tiles=cap, staged_acts=False
+            )
+            compile_kernels([(other.launcher, other.abi)])
+            reference = run(other, ids, latent, scales)[live]
+            unstaged = int(
+                (first.view(torch.int16) != reference.view(torch.int16)).any(1).sum()
+            )
+        saved[tokens] = first.cpu()
+        versus = 0
+        if args.compare:
+            versus = int(
+                (
+                    first.cpu().view(torch.int16)
+                    != reference_rows[tokens].view(torch.int16)
+                )
+                .any(1)
+                .sum()
+            )
+        good = (
+            versus == 0
+            and unwritten == 0
+            and split == 0
+            and not any(repeat)
+            and unstable == 0
+            and unstaged == 0
+        )
         ok &= good
         print(
             f"{tokens} tokens ({whole.name}): {'EXACT' if good else 'MISMATCH'};"
@@ -168,9 +218,17 @@ def main():
                 f", differ from the unstable union {unstable}"
                 if args.vs_unstable
                 else ""
-            ),
+            )
+            + (
+                f", differ from the unstaged build {unstaged}"
+                if args.vs_unstaged
+                else ""
+            )
+            + (f", differ from {args.compare} {versus}" if args.compare else ""),
             flush=True,
         )
+    if args.save:
+        torch.save(saved, args.save)
     raise SystemExit(0 if ok else 1)
 
 

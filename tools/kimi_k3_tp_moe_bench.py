@@ -88,7 +88,18 @@ def main():
     )
     parser.add_argument("--routes-layer", type=int, default=30)
     parser.add_argument(
+        "--routes-layers",
+        default=None,
+        help="with --routes: comma list of recorded layers, one timing a layer at the first --rows width",
+    )
+    parser.add_argument(
         "--wide", type=int, default=None, help="build_moe's wide (default: the env's)"
+    )
+    parser.add_argument(
+        "--staged",
+        type=int,
+        default=None,
+        help="build_moe's staged_acts (default: on for a group's split build)",
     )
     parser.add_argument(
         "--experts",
@@ -113,6 +124,7 @@ def main():
             resident=args.resident,
             max_pick_tiles=args.max_pick_tiles,
             wide=None if args.wide is None else bool(args.wide),
+            staged_acts=None if args.staged is None else bool(args.staged),
         )
         for rows in rows_list
     }
@@ -149,6 +161,41 @@ def main():
         f"\nTP8 slice: {per_expert / 2**20:.3f} MiB an expert; {args.layers} layers cycled;"
         f" routes among {args.experts} experts"
     )
+    if args.routes and args.routes_layers:
+        recorded_all = torch.load(args.routes)["ids"]
+        rows = rows_list[0]
+        kernel = kernels[rows]
+        latent = _bytes((rows * LATENT // 2,), gen)
+        scales = _bytes((rows * LATENT // 32,), gen, unit_scale=True)
+        print(" layer | union | entries | max picks | us/layer")
+        for layer in [int(x) for x in args.routes_layers.split(",")]:
+            ids = (
+                recorded_all[layer][:rows]
+                .to(device="cuda", dtype=torch.int32)
+                .contiguous()
+            )
+            picked = ids[
+                (ids >= (group[0] if group else 0))
+                & (ids < (group[0] + group[1] if group else EXPERTS))
+            ]
+            counts = torch.bincount(picked.long(), minlength=EXPERTS)
+            split = 16 * (args.max_pick_tiles or 1000)
+            entries = int(((counts + split - 1) // split).sum())
+
+            def run(kernel=kernel, ids=ids, latent=latent, scales=scales):
+                for w13, w13s, w2, w2s in layers:
+                    kernel.launcher(
+                        ids.data_ptr(), latent.data_ptr(), scales.data_ptr(),
+                        w13.data_ptr(), w13s.data_ptr(), w2.data_ptr(), w2s.data_ptr(),
+                        inter.data_ptr(), grouped.data_ptr(), flags.data_ptr(), state.data_ptr(),
+                        stream=torch.cuda.current_stream(),
+                    )  # fmt: skip
+
+            us = min(_timed(run, args.iters) for _ in range(2)) / args.layers
+            print(
+                f" {layer:5d} | {int((counts > 0).sum()):5d} | {entries:7d} | {int(counts.max()):9d} | {us:8.2f}"
+            )
+        return
     print(" rows | union | MB read |  us/layer | TB/s")
     for rows in rows_list:
         kernel = kernels[rows]
