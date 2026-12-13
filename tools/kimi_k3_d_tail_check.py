@@ -63,6 +63,11 @@ def main():
         "--prod-front", action="store_true", help="also time K2-DP's front alone"
     )
     parser.add_argument(
+        "--prod-oproj",
+        action="store_true",
+        help="also time the production o_proj (activation quant + FP8 GEMM) alone",
+    )
+    parser.add_argument(
         "--sweep",
         default="",
         help="shapes to time the o and f phases of, e.g. 48:5:,48:8:4,48:12:5",
@@ -245,6 +250,45 @@ def main():
             rate = f" ({mb / us / 1e6:.1f} TB/s)" if mb else ""
             print(
                 f"{part.name} rows {rows:2d}: {us:.2f} us{rate}",
+                flush=True,
+            )
+    if args.prod_oproj:
+        # the production o_proj alone: the per_1x128 E8M0 activation quant, then
+        # AITER's preshuffled FP8 block-scale GEMM (ATOM's LinearBase path)
+        from aiter.ops.quant import per_group_quant_hip
+
+        from atom.model_ops.linear import gemm_a8w8_blockscale_bpreshuffle
+
+        for rows in [int(r) for r in args.rows.split(",")]:
+            x = core[:rows]
+
+            def quant(x=x):
+                return per_group_quant_hip(
+                    x,
+                    quant_dtype=dtypes.fp8,
+                    group_size=128,
+                    transpose_scale=True,
+                    scale_type=dtypes.fp8_e8m0,
+                )
+
+            xq, xs = quant()
+
+            def gemm(xq=xq, xs=xs):
+                return gemm_a8w8_blockscale_bpreshuffle(
+                    xq, w_o, xs, w_o_scale, torch.bfloat16
+                )
+
+            got = gemm()
+            want = (x.float() @ w_o_ref.T).to(torch.bfloat16)
+            rel = (got.float() - want.float()).abs().max().item() / max(
+                want.float().abs().max().item(), 1e-30
+            )
+            q_us = _timed(quant, args.iters)
+            g_us = _timed(gemm, args.iters)
+            mb = HIDDEN * PROJ
+            print(
+                f"production o_proj rows {rows:2d}: quant {q_us:.2f} us + GEMM"
+                f" {g_us:.2f} us ({mb / g_us / 1e6:.1f} TB/s); vs bf16 ref {rel:.1e}",
                 flush=True,
             )
     if args.prod_front:
