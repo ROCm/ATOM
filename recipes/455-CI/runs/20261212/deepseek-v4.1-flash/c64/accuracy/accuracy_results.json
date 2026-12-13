@@ -1,0 +1,16 @@
+{
+  "accuracy_scores": [
+    {
+      "dataset_name": "performance",
+      "extractor": null,
+      "ground_truth_column": null,
+      "score": 0.5678,
+      "unit_samples": 20403,
+      "num_repeats": 1,
+      "total_samples": 8148,
+      "duration_s": 617.48,
+      "complete": true,
+      "dataset_type": "performance"
+    }
+  ]
+}
