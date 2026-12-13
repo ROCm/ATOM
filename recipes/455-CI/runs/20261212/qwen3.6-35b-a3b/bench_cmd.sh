@@ -1,6 +1,6 @@
 #!/bin/bash
 # needs CONC and RESULT_DIR; recipe "MLPerf Endpoint 的 bench（所有模型共用）"
-SERVED_NAME='/models/Qwen3.6-35B-A3B-MXFP4'; TOKENIZER='/data/Qwen3.6-35B-A3B-MXFP4'; SERVER='127.0.0.1:8000'; CLIENT='/mnt/data/qichu/ci455/client'
+SERVED_NAME='/models/Qwen3.6-35B-A3B-MXFP4'; TOKENIZER='/mnt/data/qichu/models/Qwen3.6-35B-A3B-BF16-MXFP4'; SERVER='127.0.0.1:8000'; CLIENT='/mnt/data/qichu/ci455/client'
 # Recipe "MLPerf Endpoint 的 bench（所有模型共用）", verbatim. Caller sets SERVED_NAME TOKENIZER SERVER CLIENT CONC RESULT_DIR.
 point_yaml() {
   cat << YAML
