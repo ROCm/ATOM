@@ -466,7 +466,13 @@ awk -F, -v d=<YYYY-MM-DD> '$2 == d {print $4}' perf.csv accuracy.csv | sort -u
 
    找到了，说法就是 `open_pr`（PR 还开着）或 `merged_pr`（镜像构建之后已经合进 main），链接写这个 PR；要一起合入的一组 PR 都写上，空格隔开。
 
-2. **没人在修，就评估好不好修**：根因清楚、改动小、能在 455 机器上验证，就算好修。回退先看上一场和这一场之间 ATOM、aiter 的 commit（两场的 sha 在报告的 Environment 和 `perf.csv` 里），能定位到具体 commit 的通常好修。性能回退还要先做两项检查，看回退是不是出在 GEMM 上：
+2. **没人在修，就评估好不好修**：根因清楚、改动小、能在 455 机器上验证，就算好修。回退先看上一场和这一场之间 ATOM、aiter 的 commit（两场的 sha 在报告的 Environment 和 `perf.csv` 里），能定位到具体 commit 的通常好修。
+
+   性能回退先确认是真的，下面两种情况容易误判：
+   - **MLPerf Endpoint**：client 按 temperature 1.0 采样、不固定 seed，每次生成的长度都不一样。prompt 的计算量不变，输出短了，每卡吞吐就低、按 token 算的 TPOT 就高；同一个镜像重跑也能差 6%（2026-12-13 Kimi-K3）。先对比两场 `report.txt` 的 OSL per-turn mean，吞吐和输出长度一起降，就做固定负载 A/B：两个镜像在同一对机器上各起 server，用同样的随机 prompt、固定输出长度（`--ignore-eos`），比 ITL P50 和 TTFT，差别在重复测量的范围内就不是回退。做法见 `runs/20261212/kimi-k3/repro.md`。
+   - **投机解码的接受率**（例如 MiniMax-M3 的 EAGLE3）：看 c64 或 GSM8K 阶段的，`server.log` 的 `[MTP Stats Interval]` 行里就有，不要只看 8K/1K 的 c4。c4 只有 40 条合成 prompt，又是 greedy，一点数值变化就能让整批输出换一条路径，接受率能差十几个点（2026-12-13 MiniMax-M3：去掉 ROCm/ATOM#3619 的一处 FP32 改动，seed 0 从 56% 变成 74%，seed 0–7 合并只是 65.5% 对 66.0%）。c64 或 GSM8K 的接受率也降了才排查，排查时 c4 用 seed 0–7 合并计算。做法见 `runs/20261212/minimax-m3/repro.md`。
+
+   确认是真回退，再做两项检查，看回退是不是出在 GEMM 上：
    - 看 §2.6 的 `tuned_tables.txt`：这个模型的文件有没有 removed、changed，grouped-MoE 的 pick 有没有被别的文件拿走。
    - 在一张空闲的卡上做 kernel 级对比，约 10 min：
 
