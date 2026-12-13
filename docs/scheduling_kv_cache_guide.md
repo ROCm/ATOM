@@ -446,8 +446,7 @@ Called when a sequence finishes or is preempted:
 
 ```python
 def deallocate(self, seq: Sequence):
-    for block_id in reversed(seq.block_table):
-        self.kv.free(block_id)
+    self.kv.free_many(reversed(seq.block_table))
     seq.num_cached_tokens = 0
     # ... checkpoint intents that describe this slot's bytes die with it:
     # `forget_pending` for a queued PAGE store, `cancel_midstep` for a
