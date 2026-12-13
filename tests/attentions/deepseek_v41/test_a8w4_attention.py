@@ -449,13 +449,27 @@ def test_gfx950_preserves_requested_cache_and_attention(
 
 
 @pytest.mark.parametrize(
-    "cache_dtype,a8w4", [("bf16", False), ("fp8", False), ("fp4", False), ("fp4", True)]
+    "cache_dtype,backend,norm_a8w4",
+    [
+        ("bf16", "bf16", False),
+        ("fp8", "fp8", False),
+        ("fp4", "bf16", False),
+        ("fp4", "opus", False),
+        pytest.param("fp4", "asm", False, id="gfx1250-split-kv"),
+        pytest.param("fp4", "asm", True, id="gfx1250-fused-kv"),
+    ],
 )
 @pytest.mark.parametrize("capture_empty", [False, True])
 @torch.inference_mode()
 @pytest.mark.parametrize("side_stream", [False, True])
 def test_native_token_graph_replays_different_request_counts(
-    cache_dtype, capture_empty, side_stream, a8w4, monkeypatch
+    cache_dtype,
+    backend,
+    norm_a8w4,
+    capture_empty,
+    side_stream,
+    monkeypatch,
+    single_rank,
 ):
     from types import MethodType
 
@@ -467,11 +481,19 @@ def test_native_token_graph_replays_different_request_counts(
         pytest.skip("Native TokenGraph requires a GPU")
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    if get_gfx_runtime() != "gfx950":
+    fused_a8w4 = backend == "asm"
+    a8w4 = backend in ("opus", "asm")
+    if not fused_a8w4 and get_gfx_runtime() != "gfx950":
         pytest.skip("This regression exercises gfx950 OPUS attention")
     monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "auto" if a8w4 else "off")
     torch.manual_seed(2989)
-    width, ring, heads = 256, 128, 16
+    width, ring = 256, 128
+    heads = 64 if fused_a8w4 else 16
+    rope = RotaryEmbedding(64, 512, base=10000).cuda()
+    if fused_a8w4 and not supports_fused_a8w4_attention(
+        rope.cos_cache.device, (width, heads, 512), 512**-0.5, rope
+    ):
+        pytest.skip("This AITER/device combination has no fused A8W4 attention")
     geo = V41PoolGeometry(
         1,
         ((0, 2),),
@@ -495,7 +517,6 @@ def test_native_token_graph_replays_different_request_counts(
         data.copy_(values.view(torch.uint8))
         scales.copy_(steps.view(torch.uint8))
         history = tuple(p.clone() for p in cache.ring_view(0))
-    rope = RotaryEmbedding(64, 512, base=10000).cuda()
     positions = torch.empty(width, dtype=torch.int32, device="cuda")
     batch_ids = torch.empty_like(positions)
     cu = torch.empty(3, dtype=torch.int32, device="cuda")
@@ -537,6 +558,10 @@ def test_native_token_graph_replays_different_request_counts(
             dst.copy_(saved)
         return step
 
+    def project_mxfp8_q(q, *, x_scale):
+        head = dequantize_rows(q[..., :512], x_scale[..., :16]).to(torch.bfloat16)
+        return head.repeat(1, 1, heads)
+
     owner = SimpleNamespace(
         heads=heads,
         groups=heads // 8,
@@ -556,12 +581,18 @@ def test_native_token_graph_replays_different_request_counts(
         compress_stream=None,
         _use_fused_attention=lambda *a: False,
         _a8w4_fusions=lambda *a: (False, False),
+        _fused_a8w4=fused_a8w4,
+        _norm_rope_a8w4=norm_a8w4,
         _fork_compress=lambda *a, **k: False,
         project_qkv=lambda q, kv: (q, kv),
-        qk_norm=lambda q, kv: (q, None, kv),
+        qk_norm=make_qk_norm(1280) if fused_a8w4 else lambda q, kv: (q, None, kv),
         _fork_select=lambda *a, **k: None,
-        wq_b=lambda q, **kw: q.clone().flatten(-2),
+        wq_b=project_mxfp8_q if fused_a8w4 else lambda q, **kw: q.clone().flatten(-2),
         _project_out=lambda output, *args: output.clone(),
+        _project_quantized_out=lambda values, scales, *_: dequantize_rows(
+            values, scales
+        ),
+        _zero_mxfp8=Attention._zero_mxfp8,
     )
     if side_stream:
         owner.index_stream = torch.cuda.Stream()
@@ -581,26 +612,40 @@ def test_native_token_graph_replays_different_request_counts(
     ):
         setattr(owner, name, MethodType(getattr(Attention, name), owner))
 
+    if fused_a8w4:
+        for name in (
+            "_a8w4_fusions",
+            "_attend_fused_a8w4",
+            "_fused_output_buffers",
+            "_prepare_fused_attention",
+            "_prepare_fused_attention_live",
+        ):
+            setattr(owner, name, MethodType(getattr(Attention, name), owner))
+
     preparation_calls = []
-    prepare_window = cache.rope_quant_window
+    prepare_name = "norm_rope_quant_window" if norm_a8w4 else "rope_quant_window"
+    prepare_window = getattr(cache, prepare_name)
 
     def track_preparation(*args, **kwargs):
         preparation_calls.append(torch.cuda.is_current_stream_capturing())
         result = prepare_window(*args, **kwargs)
         if cache_dtype == "fp8" or (cache_dtype == "fp4" and a8w4):
-            source = result[0]
+            source = result[2 if norm_a8w4 else 0]
             reserved = ctx.attn_metadata.step.prefill_window_staging
             assert source[0].untyped_storage().data_ptr() == reserved.data_ptr()
             assert source[1].untyped_storage().data_ptr() == reserved.data_ptr()
         return result
 
-    monkeypatch.setattr(cache, "rope_quant_window", track_preparation)
+    monkeypatch.setattr(cache, prepare_name, track_preparation)
 
     def forward(q, kv):
         return Attention.forward(owner, q, kv, cache, ctx.attn_metadata.step, rope)
 
-    query = torch.randn(1, width, heads, 512, device="cuda", dtype=torch.bfloat16)
+    query_shape = (1, width, 1280) if fused_a8w4 else (1, width, heads, 512)
+    query = torch.randn(query_shape, device="cuda", dtype=torch.bfloat16)
     kv = torch.randn(1, width, 512, device="cuda", dtype=torch.bfloat16)
+    if fused_a8w4:
+        assert owner._a8w4_fusions(query, cache, rope, None) == (True, norm_a8w4)
     for requests in (2, 1):
         prepare(requests)
         forward(query, kv)
@@ -630,6 +675,8 @@ def test_native_token_graph_replays_different_request_counts(
             preparation_calls.clear()
             got = graph.replay((fresh_q, fresh_kv)).clone()
             assert preparation_calls == ([False] if live_preparation else [])
+            if fused_a8w4:
+                assert got.shape == (width, owner.groups, 8 * owner.head_dim)
             prepare(requests)
             expected = forward(fresh_q, fresh_kv)
             torch.testing.assert_close(

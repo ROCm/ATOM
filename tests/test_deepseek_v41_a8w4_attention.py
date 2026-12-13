@@ -2,9 +2,11 @@
 """A8W4 host contracts without importing AITER or initializing a device."""
 
 import ast
+import functools
+import sys
 from dataclasses import replace
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -14,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OPS = "atom/model_ops/attentions/deepseek_v41/"
 
 
-def functions(path, names, scope=None, *, class_name=None):
+def functions(path, names, scope=None, *, class_name=None, keep_decorators=False):
     """Load the host boundary, as the vLLM copy tests do, without GPU imports."""
     tree = ast.parse((ROOT / path).read_text())
     body = tree.body
@@ -24,8 +26,9 @@ def functions(path, names, scope=None, *, class_name=None):
         )
     selected = [n for n in body if isinstance(n, ast.FunctionDef) and n.name in names]
     assert {n.name for n in selected} == set(names)
-    for node in selected:
-        node.decorator_list = []
+    if not keep_decorators:
+        for node in selected:
+            node.decorator_list = []
     namespace = {"torch": torch, **(scope or {})}
     exec(  # noqa: S102 - only host functions from this repository.
         compile(ast.Module(body=selected, type_ignores=[]), str(ROOT / path), "exec"),
@@ -38,12 +41,19 @@ def functions(path, names, scope=None, *, class_name=None):
 def api():
     scope = functions(
         OPS + "a8w4_attention.py",
-        ["_a8w4_backend", "supports_a8w4_attention", "supports_fused_a8w4_attention"],
+        [
+            "_a8w4_backend",
+            "_fused_a8w4_supported",
+            "supports_a8w4_attention",
+            "supports_fused_a8w4_attention",
+        ],
         {
+            "functools": functools,
             "envs": SimpleNamespace(ATOM_DSV41_A8W4_ATTN="auto"),
             "get_mla_sparse_prefill_v41_backend": Mock(return_value="opus"),
             "mla_sparse_prefill_v41": Mock(side_effect=lambda *a, **kw: kw["out"]),
         },
+        keep_decorators=True,
     )
 
     return functions(
@@ -109,6 +119,66 @@ def test_fused_attention_probes_raw_bf16_q(api):
     assert probe.call_args.kwargs["rope_dim"] == 64
     assert probe.call_args.kwargs["cos_dtype"] == torch.bfloat16
     assert probe.call_args.kwargs["sin_dtype"] == torch.bfloat16
+
+
+def test_fused_probe_reuses_identical_metadata_but_rechecks_row_limit(api):
+    envs = api["envs"]
+    probe = api["get_mla_sparse_prefill_v41_backend"]
+    probe.side_effect = lambda device, shape, **kwargs: (
+        "asm" if shape[0] <= 65535 and kwargs["cos_dtype"] == torch.bfloat16 else None
+    )
+    supports = api["supports_fused_a8w4_attention"]
+    device = torch.device("cuda:0")
+    rope = SimpleNamespace(
+        rope_dim=64,
+        cos_cache=torch.empty((0, 32), dtype=torch.bfloat16),
+        sin_cache=torch.empty((0, 32), dtype=torch.bfloat16),
+    )
+    scale = 512**-0.5
+    assert supports(device, (65535, 64, 512), scale, rope)
+    assert supports(device, (65535, 64, 512), scale, rope)
+    assert probe.call_count == 1
+    assert not supports(device, (65536, 64, 512), scale, rope)
+    assert not supports(device, (65536, 64, 512), scale, rope)
+    assert probe.call_count == 2
+    rope.cos_cache = rope.cos_cache.float()
+    assert not supports(device, (65535, 64, 512), scale, rope)
+    assert probe.call_count == 3
+    envs.ATOM_DSV41_A8W4_ATTN = "off"
+    rope.cos_cache = rope.cos_cache.bfloat16()
+    assert not supports(device, (65535, 64, 512), scale, rope)
+    assert probe.call_count == 3
+
+
+def test_legacy_aiter_imports_succeed_until_fused_entry_is_requested(monkeypatch):
+    path = ROOT / (OPS + "fp8_attention.py")
+    module_name = "aiter.ops.mla_sparse_prefill"
+    legacy = ModuleType(module_name)
+    legacy.get_mla_sparse_prefill_v41_backend = Mock()
+    legacy.mla_sparse_prefill_v41 = Mock()
+    monkeypatch.setitem(sys.modules, module_name, legacy)
+
+    imports = [
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.ImportFrom) and node.module == module_name
+    ]
+    scope = {}
+    exec(  # noqa: S102 - the real module-level AITER imports without the GPU stack.
+        compile(ast.Module(body=imports, type_ignores=[]), str(path), "exec"),
+        scope,
+    )
+    assert scope["mla_sparse_prefill_v41"] is legacy.mla_sparse_prefill_v41
+    entry = functions(
+        OPS + "fp8_attention.py",
+        ["_fused_a8w4_entry"],
+        {"functools": functools},
+        keep_decorators=True,
+    )["_fused_a8w4_entry"]
+    with pytest.raises(ImportError, match="mla_sparse_prefill_v41_fused"):
+        entry()
+    legacy.mla_sparse_prefill_v41_fused = Mock()
+    assert entry() is legacy.mla_sparse_prefill_v41_fused
 
 
 @pytest.mark.parametrize("rows,splits", [(0, None), (5, 1), (5, 4)])

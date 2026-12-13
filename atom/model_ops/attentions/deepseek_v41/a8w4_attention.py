@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """A8W4 attention over NVFP4 CSA and MXFP8 SWA source planes."""
 
+import functools
+
 import torch
 from aiter.ops.mla_sparse_prefill import get_mla_sparse_prefill_v41_backend
 
@@ -40,16 +42,30 @@ def supports_a8w4_attention(query, softmax_scale):
 
 def supports_fused_a8w4_attention(device, q_shape, softmax_scale, rope):
     """Check the raw-Q, quantized-output ASM interface."""
+    return envs.ATOM_DSV41_A8W4_ATTN != "off" and _fused_a8w4_supported(
+        device,
+        q_shape,
+        softmax_scale,
+        rope.rope_dim,
+        rope.cos_cache.dtype,
+        rope.sin_cache.dtype,
+    )
+
+
+@functools.lru_cache
+def _fused_a8w4_supported(
+    device, q_shape, softmax_scale, rope_dim, cos_dtype, sin_dtype
+):
+    # Layers share this device/shape contract, including the projected row count.
     return (
-        envs.ATOM_DSV41_A8W4_ATTN != "off"
-        and _a8w4_backend(
+        _a8w4_backend(
             device,
             q_shape,
             softmax_scale,
             torch.bfloat16,
-            rope_dim=rope.rope_dim,
-            cos_dtype=rope.cos_cache.dtype,
-            sin_dtype=rope.sin_cache.dtype,
+            rope_dim=rope_dim,
+            cos_dtype=cos_dtype,
+            sin_dtype=sin_dtype,
         )
         == "asm"
     )
@@ -78,16 +94,11 @@ def configured_a8w4_attention(config, device):
         return True
     # Native V4.1 constructs contiguous BF16 RoPE tables. Match the
     # fused output's eight-head grouping when checking the new ASM ABI.
-    return (
-        model.o_groups // tp * 8 == heads
-        and _a8w4_backend(
-            device,
-            shape,
-            scale,
-            torch.bfloat16,
-            rope_dim=model.qk_rope_head_dim,
-            cos_dtype=torch.bfloat16,
-            sin_dtype=torch.bfloat16,
-        )
-        == "asm"
+    return model.o_groups // tp * 8 == heads and _fused_a8w4_supported(
+        device,
+        shape,
+        scale,
+        model.qk_rope_head_dim,
+        torch.bfloat16,
+        torch.bfloat16,
     )
