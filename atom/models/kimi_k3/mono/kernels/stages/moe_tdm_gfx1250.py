@@ -392,6 +392,7 @@ def _union_stable(
     group=None,
     split=None,
     lpt=False,
+    mark=None,
 ):
     """``_union``'s arrays, with the picks placed the same way on every CTA,
     so a split expert's entries hold the same picks everywhere without
@@ -433,6 +434,8 @@ def _union_stable(
         if word < waves * EXPERTS:
             fx.ptr_store(fx.Int32(0), scratch + word)
     gpu.barrier()
+    if mark is not None:
+        mark(0)
     rank = []
     for c in range_constexpr(chunks):
         offset = c * GFX1250.wave_size + lane
@@ -449,20 +452,33 @@ def _union_stable(
         )
         rank.append((column, taken, live, route))
     gpu.barrier()
+    if mark is not None:
+        mark(1)
     # an expert's count, and each wave's count replaced by its exclusive prefix
     per = (EXPERTS + threads - 1) // threads
     first = tid * per
     present, picks = fx.Int32(0), fx.Int32(0)
     counted = []
+    # every wave's counts read before the first prefix stored: one LDS round
+    # trip, not one a (wave, expert) behind each store's branch
+    counts = [
+        [
+            fx.ptr_load(scratch + w * EXPERTS + fx.min(first + index, EXPERTS - 1))
+            for w in range(waves)
+        ]
+        for index in range(per)
+    ]
     for index in range_constexpr(per):
         expert = first + index
         column = fx.min(expert, EXPERTS - 1)
         run = fx.Int32(0)
+        prefixes = []
         for w in range_constexpr(waves):
-            mine = fx.ptr_load(scratch + w * EXPERTS + column)
-            if expert < EXPERTS:
-                fx.ptr_store(run, scratch + w * EXPERTS + column)
-            run = run + mine
+            prefixes.append(run)
+            run = run + counts[index][w]
+        if expert < EXPERTS:
+            for w in range_constexpr(waves):
+                fx.ptr_store(prefixes[w], scratch + w * EXPERTS + column)
         n = (expert < EXPERTS).select(run, fx.Int32(0))
         counted.append(n)
         if const_expr(split is None):
@@ -512,15 +528,24 @@ def _union_stable(
                 union_base = union_base + entries
             pick_base = pick_base + n
     gpu.barrier()
+    if mark is not None:
+        mark(2)
+    # every pick's place read before the first store (a dead route's from
+    # a clamped entry, unused): three LDS round trips, not three a route
+    entry_of = [fx.ptr_load(slot + column) for column, _, _, _ in rank]
+    first_pick = [
+        fx.ptr_load(start + fx.max(fx.min(entry, routes - 1), 0)) for entry in entry_of
+    ]
+    wave_prefix = [
+        fx.ptr_load(scratch + wave * EXPERTS + column) for column, _, _, _ in rank
+    ]
     for index in range_constexpr(len(rank)):
-        column, taken, live, route = rank[index]
+        _, taken, live, route = rank[index]
         if live:
-            where = (
-                fx.ptr_load(start + fx.ptr_load(slot + column))
-                + fx.ptr_load(scratch + wave * EXPERTS + column)
-                + taken
+            fx.ptr_store(
+                route,
+                lds["picks"] + first_pick[index] + wave_prefix[index] + taken,
             )
-            fx.ptr_store(route, lds["picks"] + where)
     gpu.barrier()
     return union
 
@@ -1682,6 +1707,15 @@ def build_moe(
 
         stamp(0)
 
+        def plan_mark(i):
+            # a profile build's plan sub-stamps, past the per-item trace words
+            if tid == 0:
+                st_dev(
+                    fx.Int32(_realtime()),
+                    state,
+                    MOE_STATE_WORDS + 256 * 12 + 256 * 64 * 3 + bid * 4 + i,
+                )
+
         def publish(word):
             st_dev(tag, flags, word)
 
@@ -1730,6 +1764,7 @@ def build_moe(
                     group=group,
                     split=split,
                     lpt=balanced,
+                    mark=plan_mark if profile else None,
                 )
             )
         else:
