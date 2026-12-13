@@ -139,8 +139,6 @@ def main():
     valid_rows = torch.zeros(1, dtype=torch.int32, device=dev)
     flags = torch.zeros(dt.FLAG_WORDS, dtype=torch.int32, device=dev)
     epochs = torch.zeros(dt.BLOCKS, dtype=torch.int32, device=dev)
-    route_flags = torch.zeros(dt.dp.ROUTER_PAIRS, dtype=torch.int32, device=dev)
-    route_epochs = torch.zeros(dt.dp.ROUTER_PAIRS, dtype=torch.int32, device=dev)
 
     def launch(rows):
         kernel.launcher(
@@ -150,8 +148,7 @@ def main():
             y.data_ptr(), router_w.data_ptr(), latent_w.data_ptr(),
             router_logits.data_ptr(), latent.data_ptr(), bias.data_ptr(),
             topk_ids.data_ptr(), topk_weights.data_ptr(), valid_rows.data_ptr(),
-            flags.data_ptr(), epochs.data_ptr(), route_flags.data_ptr(),
-            route_epochs.data_ptr(), rows, stream=torch.cuda.current_stream(),
+            flags.data_ptr(), epochs.data_ptr(), rows, stream=torch.cuda.current_stream(),
         )  # fmt: skip
 
     ok = True
@@ -239,7 +236,7 @@ def main():
                     router_logits.data_ptr(), latent.data_ptr(), bias.data_ptr(),
                     topk_ids.data_ptr(), topk_weights.data_ptr(),
                     valid_rows.data_ptr(), flags.data_ptr(), epochs.data_ptr(),
-                    route_flags.data_ptr(), route_epochs.data_ptr(), rows,
+                    rows,
                     stream=torch.cuda.current_stream(),
                 )  # fmt: skip
 

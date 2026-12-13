@@ -65,6 +65,7 @@ from atom.mono.device.ops import (
     rsrc,
     st_dev,
     traced,
+    uniform,
 )
 from atom.mono.plan.architecture import GFX1250
 from atom.mono.runtime.abi import KernelAbi
@@ -79,15 +80,21 @@ ROWS = dp.ROWS  # 16: a GEMV task's weight rows
 TASKS = dp.TASKS  # 2 tasks a CTA
 BLOCKS = 256  # the resident grid: a CTA a CU
 O_CTAS = HIDDEN // (TASKS * ROWS)  # 224 o_proj CTAs
-F0 = BLOCKS - dp.FRONT_CTAS  # 116: the front's first CTA
+# the front: a router task a CTA, so the routing starts while the latent's two
+# tasks a CTA still stream
+ROUTER_CTAS = EXPERTS // ROWS  # 56
+LATENT_CTAS = LATENT // (TASKS * ROWS)  # 112
+F0 = BLOCKS - ROUTER_CTAS - LATENT_CTAS  # 88: the front's first CTA
 MAX_ROWS = 64  # a step's rows: one TDM pipeline of 64 token rows
 COLS = HIDDEN // THREADS  # 28 AttnRes columns a thread
 SEVEN = 7
 RUNS = COLS // SEVEN  # 4 runs of seven
-X_BASE = O_CTAS  # flags: O[0, 224), X[224, 288)
-FLAG_WORDS = X_BASE + MAX_ROWS
+X_BASE = O_CTAS  # flags: O[0, 224), X[224, 288), R[288, 344)
+R_BASE = X_BASE + MAX_ROWS
+FLAG_WORDS = R_BASE + ROUTER_CTAS
 MAX_BLOCKS = 8  # the AttnRes bank blocks a layer reads at most
 assert O_CTAS <= BLOCKS and F0 >= MAX_ROWS and RUNS * SEVEN == COLS
+assert F0 % gemv_tdm.TDM_CLUSTER == 0 and (F0 + ROUTER_CTAS) % gemv_tdm.TDM_CLUSTER == 0
 
 D_TAIL_ABI = KernelAbi(
     (
@@ -112,8 +119,6 @@ D_TAIL_ABI = KernelAbi(
         "valid_rows",
         "flags",
         "epochs",
-        "route_flags",
-        "route_epochs",
         "rows",
     )
 )
@@ -195,7 +200,9 @@ def _lds(shape: DTailShape):
 
 
 @traced
-def _store_rows(lds, accumulators, out, out_rows, row0, rows, tid, wave, lane, tiles):
+def _store_rows(
+    lds, accumulators, out, out_rows, row0, rows, tid, wave, lane, tiles, tasks=TASKS
+):
     """Both tasks' accumulators (every tile) to ``out[token, row0 + ..]`` as
     bf16, at device scope, for the tokens below ``rows`` (``k2_dp``'s
     ``_project_groups`` store)."""
@@ -205,7 +212,7 @@ def _store_rows(lds, accumulators, out, out_rows, row0, rows, tid, wave, lane, t
     # every wave past its last read of the GEMV's LDS, which ``red`` overlays
     gpu.barrier()
     for tile in range_constexpr(tiles):
-        for index in range_constexpr(TASKS):
+        for index in range_constexpr(tasks):
             gemv_gfx1250.store_accumulator(
                 accumulators[index][tile],
                 lds.red.ptr + (TASKS * tile + index) * dp.ACCUMULATOR_WORDS,
@@ -215,7 +222,7 @@ def _store_rows(lds, accumulators, out, out_rows, row0, rows, tid, wave, lane, t
     gpu.barrier()
     for tile in range_constexpr(tiles):
         token = tile * ROWS + local_token
-        if token < rows:
+        if (token < rows) & (task < tasks):
             slot = lds.red.ptr + (TASKS * tile + task) * dp.ACCUMULATOR_WORDS
             low = gemv_gfx1250.row_sum(slot, 2 * row_pair, local_token, WAVES)
             high = gemv_gfx1250.row_sum(slot, 2 * row_pair + 1, local_token, WAVES)
@@ -346,65 +353,74 @@ def _attn_res(
     count,
     eps,
     out_eps,
+    flags,
+    epoch,
+    wait_o,
     tid,
     lane,
     wave,
 ):
     """Token ``token``'s MLP AttnRes, ``attn_res_gfx1250``'s mix with one
-    addend (``attn``) and the out norm, 28 columns a thread."""
-    candidates = count + 1
+    addend (``attn``) and the out norm, 28 columns a thread. What does not
+    depend on the o_proj -- the bank's blocks, the prefix, the weights and the
+    blocks' scores -- is read and reduced before the CTA waits on it; then one
+    read of ``attn`` and the prefix candidate's score."""
     row = token * HIDDEN
     starts = [tid * COLS + SEVEN * r for r in range(RUNS)]
-    # the prefix with the attention output folded in: the last candidate
-    last = []
-    for start in starts:
-        p = _seven(rsrc(prefix), row + start)
-        a = _seven(rsrc(attn), row + start, CM_DEV)
-        run = [u + v for u, v in zip(p, a)]
-        _store_seven_dev(rsrc(prefix_out), row + start, run, len(last) % 2 == 1)
-        last.append(run)
-    weights = [_seven_f32(rsrc(score_weight), start) for start in starts]
-    # pass 1: every candidate's square sum and score dot over the CTA
-    partials = []
-    for b in range_constexpr(candidates):
+    block_runs = [
+        [_seven(rsrc(blocks), token * token_stride + b * HIDDEN + s) for s in starts]
+        for b in range(count)
+    ]
+    prefix_runs = [_seven(rsrc(prefix), row + s) for s in starts]
+    weights = [_seven_f32(rsrc(score_weight), s) for s in starts]
+    gains = [_seven(rsrc(out_weight), s) for s in starts]
+
+    def partials(runs):
         square = fx.Float32(0.0)
         dot = fx.Float32(0.0)
         for r in range_constexpr(RUNS):
-            if const_expr(b < count):
-                run = _seven(
-                    rsrc(blocks), token * token_stride + b * HIDDEN + starts[r]
-                )
-            else:
-                run = last[r]
             for j in range_constexpr(SEVEN):
-                square = square + run[j] * run[j]
-                dot = dot + run[j] * weights[r][j]
-        partials += [square, dot]
-    totals = _reduce(partials, lds, lane, wave, tid)
-    scores = [
-        totals[2 * c + 1]
-        * hw_rsq(totals[2 * c] * fx.Float32(1.0 / HIDDEN) + fx.Float32(eps))
-        for c in range_constexpr(candidates)
-    ]
+                square = square + runs[r][j] * runs[r][j]
+                dot = dot + runs[r][j] * weights[r][j]
+        return [square, dot]
+
+    def score(square, dot):
+        return dot * hw_rsq(square * fx.Float32(1.0 / HIDDEN) + fx.Float32(eps))
+
+    scores = []
+    if const_expr(count > 0):
+        sums = []
+        for runs in block_runs:
+            sums += partials(runs)
+        totals = _reduce(sums, lds, lane, wave, tid)
+        scores = [score(totals[2 * b], totals[2 * b + 1]) for b in range(count)]
+    if const_expr(wait_o):
+        _wait(flags, 0, O_CTAS, epoch, tid)
+    last = []
+    for r in range_constexpr(RUNS):
+        a = _seven(rsrc(attn), row + starts[r], CM_DEV)
+        run = [u + v for u, v in zip(prefix_runs[r], a)]
+        _store_seven_dev(rsrc(prefix_out), row + starts[r], run, r % 2 == 1)
+        last.append(run)
+    totals = _reduce(partials(last), lds, lane, wave, tid)
+    scores.append(score(totals[0], totals[1]))
     top = scores[0]
-    for score in scores[1:]:
-        top = fx.max(top, score)
-    odds = [exp(score - top) for score in scores]
+    for value in scores[1:]:
+        top = fx.max(top, value)
+    odds = [exp(value - top) for value in scores]
     denominator = odds[0]
     for p in odds[1:]:
         denominator = denominator + p
-    # pass 2: the mix, the blocks read again (L2)
-    mixed = [[fx.Float32(0.0)] * SEVEN for _ in range(RUNS)]
-    for b in range_constexpr(candidates):
-        for r in range_constexpr(RUNS):
-            if const_expr(b < count):
-                run = _seven(
-                    rsrc(blocks), token * token_stride + b * HIDDEN + starts[r]
-                )
-            else:
-                run = last[r]
-            mixed[r] = [m + odds[b] * v for m, v in zip(mixed[r], run)]
-    mixed = [[m / denominator for m in run] for run in mixed]
+    candidates = block_runs + [last]
+    mixed = []
+    for r in range_constexpr(RUNS):
+        run = []
+        for j in range_constexpr(SEVEN):
+            total = odds[0] * candidates[0][r][j]
+            for c in range_constexpr(1, count + 1):
+                total = total + odds[c] * candidates[c][r][j]
+            run.append(total / denominator)
+        mixed.append(run)
     square = fx.Float32(0.0)
     for run in mixed:
         for m in run:
@@ -418,11 +434,10 @@ def _attn_res(
         norm = norm + fx.ptr_load(lds.mix.squares.ptr + w)
     inverse = hw_rsq(norm * fx.Float32(1.0 / HIDDEN) + fx.Float32(out_eps))
     for r in range_constexpr(RUNS):
-        gains = _seven(rsrc(out_weight), starts[r])
         _store_seven_dev(
             rsrc(y),
             row + starts[r],
-            [m * inverse * g for m, g in zip(mixed[r], gains)],
+            [m * inverse * g for m, g in zip(mixed[r], gains[r])],
             r % 2 == 1,
         )
 
@@ -445,38 +460,104 @@ def _front(
     shape,
     wait_mix=True,
 ):
-    is_router = pair < dp.ROUTER_PAIRS
-    w = is_router.select(router_weight, latent_weight)
-    out = is_router.select(router_logits, latent)
-    w_rows = is_router.select(fx.Int32(EXPERTS), fx.Int32(LATENT))
-    row0 = is_router.select(pair, pair - dp.ROUTER_PAIRS) * (TASKS * ROWS)
+    """Front CTA ``pair``: router rows ``[16 pair, + 16)`` (``pair <
+    ROUTER_CTAS``), else latent rows ``[32 (pair - ROUTER_CTAS), + 32)``, its
+    first weight slabs in flight before it waits on every row's mix."""
     slab, depth = shape.front_shape()
 
     def every_row_mixed():
         if const_expr(wait_mix):
             _wait(flags, X_BASE, rows, epoch, tid)
 
-    accumulators = gemv_tdm.project(
-        lds.gemv.ptr,
-        y,
-        HIDDEN,
-        shape.rows,
-        w,
-        w_rows,
-        HIDDEN,
-        [row0, row0 + ROWS],
-        lane,
-        wave,
-        depth=depth,
-        prologue=every_row_mixed,
-        x_cache_policy=CM_DEV,
-        valid=rows,
-        slab_cols=slab,
-        copy_tasks=shape.f_copy_tasks,
-    )
-    _store_rows(
-        lds, accumulators, out, w_rows, row0, rows, tid, wave, lane, shape.tiles
-    )
+    def project(w, w_rows, task_rows):
+        return gemv_tdm.project(
+            lds.gemv.ptr,
+            y,
+            HIDDEN,
+            shape.rows,
+            w,
+            w_rows,
+            HIDDEN,
+            task_rows,
+            lane,
+            wave,
+            depth=depth,
+            prologue=every_row_mixed,
+            x_cache_policy=CM_DEV,
+            valid=rows,
+            slab_cols=slab,
+        )
+
+    if pair < ROUTER_CTAS:
+        row0 = pair * ROWS
+        accumulators = project(router_weight, EXPERTS, [row0])
+        _store_rows(
+            lds,
+            accumulators,
+            router_logits,
+            EXPERTS,
+            row0,
+            rows,
+            tid,
+            wave,
+            lane,
+            shape.tiles,
+            1,
+        )
+    else:
+        row0 = (pair - ROUTER_CTAS) * (TASKS * ROWS)
+        accumulators = project(latent_weight, LATENT, [row0, row0 + ROWS])
+        _store_rows(
+            lds,
+            accumulators,
+            latent,
+            LATENT,
+            row0,
+            rows,
+            tid,
+            wave,
+            lane,
+            shape.tiles,
+        )
+
+
+@traced
+def _route(
+    router_logits,
+    bias,
+    topk_ids,
+    topk_weights,
+    valid_rows,
+    flags,
+    epoch,
+    rows,
+    pair,
+    tid,
+    lane,
+    wave,
+    red,
+):
+    """A router CTA past its logits: its flag, every router CTA's, then the
+    routing of rows ``pair + ROUTER_CTAS (wave + WAVES i)``, a wave a row
+    (``k2_dp_gfx1250``'s routing loop over this launch's router CTAs)."""
+    if pair < ROUTER_CTAS:
+        _publish(flags, R_BASE + pair, epoch, tid)
+        _wait(flags, R_BASE, ROUTER_CTAS, epoch, tid)
+        valid = uniform(ld_i32(valid_rows, 0))
+        first = pair + ROUTER_CTAS * uniform(wave)
+        stride = ROUTER_CTAS * WAVES
+        count = fx.max((rows - first + (stride - 1)) // stride, fx.Int32(0))
+        for i in range(fx.Int32(0), count):
+            dp_route.emit_dp_route(
+                router_logits,
+                bias,
+                topk_ids,
+                topk_weights,
+                first + i * stride,
+                valid,
+                lane,
+                red + uniform(wave) * dp_route.ROUTE_WORDS,
+            )
 
 
 def build_d_tail(
@@ -534,8 +615,6 @@ def build_d_tail(
         valid_rows: Int64,
         flags: Int64,
         epochs: Int64,
-        route_flags: Int64,
-        route_epochs: Int64,
         rows: Int32,
     ):
         _ = sources
@@ -554,8 +633,6 @@ def build_d_tail(
             _oproj(lds, core, w_o, w_o_scale, attn, rows, bid, tid, lane, wave, shape)
             _publish(flags, bid, epoch, tid)
         if const_expr("a" in phases) and bid < rows:
-            if const_expr("o" in phases):
-                _wait(flags, 0, O_CTAS, epoch, tid)
             _attn_res(
                 lds,
                 attn,
@@ -570,6 +647,9 @@ def build_d_tail(
                 count,
                 eps,
                 out_eps,
+                flags,
+                epoch,
+                "o" in phases,
                 tid,
                 lane,
                 wave,
@@ -595,14 +675,14 @@ def build_d_tail(
                 "a" in phases,
             )
             if const_expr("r" in phases):
-                dp._route_rows(
+                _route(
                     router_logits,
                     bias,
                     topk_ids,
                     topk_weights,
                     valid_rows,
-                    route_flags,
-                    route_epochs,
+                    flags,
+                    epoch,
                     rows,
                     pair,
                     tid,
@@ -636,8 +716,6 @@ def build_d_tail(
         valid_rows: Int64,
         flags: Int64,
         epochs: Int64,
-        route_flags: Int64,
-        route_epochs: Int64,
         rows: Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
@@ -664,8 +742,6 @@ def build_d_tail(
             valid_rows,
             flags,
             epochs,
-            route_flags,
-            route_epochs,
             rows,
             value_attrs=gemv_tdm.CLUSTER_LAUNCH["value_attrs"],
         ).launch(
