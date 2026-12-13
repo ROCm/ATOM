@@ -12,12 +12,18 @@ the forward alone: the two communicators' kernels could be in flight together
 and ran in different orders on different GPUs.
 
 Two checks, CPU only:
-  * `ModelRunner.forward` records the DP sync point after the LM head (and
-    still after the forward, for the steps that skip the head);
+  * `ModelRunner.forward` records the DP sync point after the forward, and
+    after the head only where an EAGLE drafter's context K/V pass (a draft
+    forward) ran before it; the DP-sharded head records it itself, right
+    after its last collective;
   * simulated DP ranks with different batches (greedy / sampled decode, an
     idle rank's dummy, mixed prefill + decode, prefill) issue the same LM-head
-    collectives on every step, in the same order, with and without the picks
-    of ATOM_DP_LM_HEAD_PICKS.
+    collectives on every step, in the same order, and record the DP sync
+    point right after the last of them, with and without the picks of
+    ATOM_DP_LM_HEAD_PICKS.
+
+What the points buy on simulated GPUs (the collective order every rank meets,
+no deadlock): `test_dp_sync_order_simulation.py`.
 """
 
 import types
@@ -45,10 +51,10 @@ def mods(monkeypatch):
         )
 
 
-# ---- 1. the DP sync point follows the head ---------------------------------
+# ---- 1. where the runner records the DP sync point -------------------------
 
 
-def _forward_runner(runner_module, events, *, middle_chunk):
+def _forward_runner(runner_module, events, *, middle_chunk, drafter=None):
     r = object.__new__(runner_module.ModelRunner)
     rec = events.append
     r._advance_forward_vars = lambda: None
@@ -64,15 +70,28 @@ def _forward_runner(runner_module, events, *, middle_chunk):
     r._dp_draft_lockstep_active = lambda: False
     r._is_pure_middle_chunk = lambda batch: middle_chunk
     r._kv_after_forward = lambda: None
-    r.run_lm_head = lambda batch, hidden, greedy: rec("head collectives") or "out"
+    # the head stands in for itself: a DP-sharded one records its own point
+    r.run_lm_head = lambda batch, hidden, greedy: rec("head") or "out"
     r.postprocess = lambda *a, **k: rec("postprocess + propose") or "done"
     r._record_forward_vars_event = lambda: None
     r._record_kv_cache_ready = lambda batch: None
+    if drafter is not None:
+        r.drafter = drafter
     return r
 
 
+def _drafter(events, *, eagle):
+    return types.SimpleNamespace(
+        compute_draft_kv=lambda *a: events.append("context K/V"),
+        draft_kv_duplicates_propose=eagle,
+    )
+
+
+@pytest.mark.parametrize("drafter", [None, "dspark", "eagle"])
 @pytest.mark.parametrize("middle_chunk", [False, True])
-def test_the_next_steps_dp_sync_waits_for_the_head(monkeypatch, mods, middle_chunk):
+def test_where_the_runner_records_the_dp_sync_point(
+    monkeypatch, mods, middle_chunk, drafter
+):
     rm = mods.runner
     events = []
     monkeypatch.setattr(rm, "mark_dp_sync_point", lambda: events.append("sync point"))
@@ -83,20 +102,31 @@ def test_the_next_steps_dp_sync_waits_for_the_head(monkeypatch, mods, middle_chu
     monkeypatch.setattr(rm, "get_forward_context", lambda: ctx)
     monkeypatch.setattr(rm, "reset_forward_context", lambda: None)
     monkeypatch.setattr(rm, "get_pp_group", lambda: types.SimpleNamespace(world_size=1))
-    batch = types.SimpleNamespace(is_dummy_run=False, req_ids=[])
-    runner = _forward_runner(rm, events, middle_chunk=middle_chunk)
+    batch = types.SimpleNamespace(is_dummy_run=False, req_ids=[], next_token_ids=None)
+    d = None if drafter is None else _drafter(events, eagle=drafter == "eagle")
+    runner = _forward_runner(rm, events, middle_chunk=middle_chunk, drafter=d)
     rm.ModelRunner.forward(runner, batch)
+    points = [i for i, e in enumerate(events) if e == "sync point"]
     # the forward's point, for every step
-    assert events.index("sync point") == events.index("forward") + 1
+    assert points[0] == events.index("forward") + 1
     if middle_chunk:  # no head: the forward's point stands
-        assert "head collectives" not in events
+        assert "head" not in events and len(points) == 1
         return
-    # the last point recorded follows the head's collectives, and precedes the
-    # drafter tail it is meant to overlap
-    last = len(events) - 1 - events[::-1].index("sync point")
-    assert (
-        events.index("head collectives") < last < events.index("postprocess + propose")
-    )
+    if drafter == "eagle":
+        # its context K/V pass is a draft forward on the stream before the
+        # head: the point follows both, and precedes the drafter tail
+        assert len(points) == 2
+        assert (
+            events.index("context K/V")
+            < events.index("head")
+            < points[1]
+            < events.index("postprocess + propose")
+        )
+    else:
+        # nothing of the runner's own past the forward holds cross-rank work:
+        # a DP-sharded head records its point itself (below), a local one has
+        # none to record
+        assert len(points) == 1
 
 
 # ---- 2. every simulated rank issues the same head collectives --------------
@@ -151,11 +181,15 @@ def _head(eh, group, log):
 
 def _rank_step(mods, monkeypatch, rank, batch_kind, *, step_prefill, picks_on):
     """Run one rank's `run_lm_head` for its batch; return the collectives it
-    issued (`("all_gather" | "all_to_all", shape)`, in order)."""
+    issued (`("all_gather" | "all_to_all", shape)`) and the DP sync points it
+    recorded (`("sync point", None)`), in order."""
     rm, eh, picks = mods.runner, mods.embed_head, mods.dp_head_picks
     _, prefill, decode, greedy = batch_kind
     log = []
     group = _Group(rank, log)
+    monkeypatch.setattr(
+        eh, "mark_dp_sync_point", lambda: log.append(("sync point", None))
+    )
     unified = not step_prefill
     # an idle rank runs the group's phase; the running rows are the group's
     # when unified, else the rank's own
@@ -228,7 +262,30 @@ def test_ranks_with_different_batches_issue_the_same_head_collectives(
             )
     names = [k[0] for k in kinds]
     assert all(log == logs[0] for log in logs), dict(zip(names, logs))
+    # the DP sync point right after the last collective, on every rank: the
+    # next step's gather follows them all, and nothing else of the head
     if step_prefill:
         assert logs[0] == [], "no rank shards the head on a step one prefills"
     else:
-        assert [op for op, _ in logs[0]] == ["all_gather", "all_to_all"]
+        assert [op for op, _ in logs[0]] == ["all_gather", "all_to_all", "sync point"]
+
+
+@pytest.mark.parametrize("mode", ["allgather", "argmax"])
+def test_the_other_sharded_modes_record_the_point_after_their_last_collective(
+    monkeypatch, mods, mode
+):
+    eh = mods.embed_head
+    log = []
+    group = _Group(0, log)
+    monkeypatch.setattr(
+        eh, "mark_dp_sync_point", lambda: log.append(("sync point", None))
+    )
+    monkeypatch.setattr(eh, "get_dp_group", lambda: group)
+    monkeypatch.setattr(
+        eh, "lm_head_argmax_pack", lambda lg, off: torch.zeros(lg.shape[0], 2)
+    )
+    fwd = types.SimpleNamespace(context=types.SimpleNamespace(running_tokens=ROWS))
+    monkeypatch.setattr(eh, "get_forward_context", lambda: fwd)
+    head = _head(eh, group, log)
+    head._dp_sharded_logits(torch.zeros(ROWS, HIDDEN), mode)
+    assert [op for op, _ in log] == ["all_gather", "all_gather", "sync point"]
