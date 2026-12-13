@@ -303,6 +303,12 @@ class TestRawPageUnits:
         pool.release_units(units, owner=("checkpoint", 1))
         assert pool.num_free == 3
 
+    def test_a_raw_unit_is_refused_by_the_batch_release_too(self):
+        pool = BlockPool(num_blocks=3)
+        units = pool.reserve_units(1, owner=("checkpoint", 1))
+        with pytest.raises(AssertionError, match="raw unit"):
+            pool.free_many(units)
+
     def test_retirement_refuses_a_fragment_without_relocation_protocol(self):
         pool = BlockPool(num_blocks=3)
         # Reserve the highest id specifically by occupying the lower two.
@@ -445,8 +451,17 @@ class TestReleaseOrder:
         with pytest.raises(KeyError):
             order.popleft()
 
+    def test_the_sentinel_and_negative_ids_are_not_members(self):
+        order = ReleaseOrder(3)
+        order.put(0, 1.0)
+        assert 0 in order
+        assert 3 not in order  # the sentinel slot
+        assert -1 not in order  # would index the sentinel from the back
+        assert 4 not in order
+
     def test_a_pool_of_capacity_zero_is_empty(self):
         order = ReleaseOrder(0)
+        assert 0 not in order
         assert len(order) == 0 and list(order) == []
         with pytest.raises(KeyError):
             order.popleft()
@@ -551,6 +566,11 @@ class OrderedDictPool(BlockPool):
             self._vacant = [b for b in self._free if self.blocks[b].hash == -1]
             block_pool.heapify(self._vacant)
 
+    def free_many(self, block_ids):
+        # That version had no batch release: callers looped over `free`.
+        for block_id in block_ids:
+            self.free(block_id)
+
     def _trim_protected(self):
         limit = int(self.num_usable_blocks * self.protected_ratio)
         while len(self._protected) > limit:
@@ -619,9 +639,19 @@ class TestPoolMatchesTheOrderedDictPool:
                     next_hash += 1
                 held.append(block_id)
             elif op < 0.60 and held:
-                block_id = held.pop(rng.randrange(len(held)))
-                for p in pools:
-                    p.free(block_id)
+                if rng.random() < 0.5:
+                    block_id = held.pop(rng.randrange(len(held)))
+                    for p in pools:
+                        p.free(block_id)
+                else:
+                    # A batch, as a finished request releases its table; it
+                    # can name one block twice when the request held two shares.
+                    batch = [
+                        held.pop(rng.randrange(len(held)))
+                        for _ in range(min(len(held), rng.randrange(1, 6)))
+                    ]
+                    for p in pools:
+                        p.free_many(batch)
             elif op < 0.80 and next_hash > 1:
                 hashes = [rng.randrange(1, next_hash) for _ in range(3)]
                 hits = [new.lookup(h) for h in hashes if new.lookup(h) >= 0]
@@ -652,10 +682,8 @@ class TestPoolMatchesTheOrderedDictPool:
             assert set(new._protected) <= new._reused
             # `free` links an id without checking: `_cached` is free ids only.
             assert set(new._cached) <= new._free
-        while held:
-            block_id = held.pop()
-            for p in pools:
-                p.free(block_id)
+        for p in pools:
+            p.free_many(reversed(held))
         assert snapshot(new) == snapshot(ref)
         assert [new.pop() for _ in range(new.num_free)] == [
             ref.pop() for _ in range(ref.num_free)
@@ -675,10 +703,16 @@ class TestPoolMatchesTheOrderedDictPool:
             pool.claim_many(hits[:4])
             for block_id in hits[4:]:
                 pool.claim(block_id)
-            for block_id in reversed(hits):
+            pool.free_many(reversed(hits[4:]))
+            for block_id in reversed(hits[:4]):
                 pool.free(block_id)
-        assert (cached.prev, cached.next, cached.times) == storage
-        assert [len(s) for s in storage] == sizes
+        # The live pool still holds the same order and the same storage
+        # objects (a rebuild into equal copies would pass a value check), and
+        # none of them has grown.
+        assert pool._cached is cached
+        live = (cached.prev, cached.next, cached.times)
+        assert all(now is then for now, then in zip(live, storage))
+        assert [len(s) for s in live] == sizes
         assert len(cached) == 8
 
     def test_links_hold_the_pools_own_ints(self):

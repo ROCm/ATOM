@@ -59,7 +59,9 @@ class ReleaseOrder:
         return self.size
 
     def __contains__(self, block_id: int) -> bool:
-        return self.prev[block_id] >= 0
+        # The range check keeps the sentinel and negative ids out, as an
+        # `OrderedDict` would; the pool's own paths read `prev` directly.
+        return 0 <= block_id < self.end and self.prev[block_id] >= 0
 
     def __iter__(self) -> Iterator[int]:
         nxt, end = self.next, self.end
@@ -618,6 +620,51 @@ class BlockPool(KVBlockPool):
         if len(self._vacant) > 2 * self.num_blocks + 2:
             self._vacant = [b for b in self._free if self.blocks[b].hash == -1]
             heapify(self._vacant)
+
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        """`free` each of `block_ids`, in order, with the lookups hoisted.
+
+        A finished request releases every block through here. The usual
+        block — its last share, content indexed, not protected — is linked at
+        the back of `_cached` inline, as `free` does; any other block goes
+        through `free` itself.
+        """
+        blocks, raw, reused, free = (
+            self.blocks,
+            self._raw_unit_owner,
+            self._reused,
+            self.free,
+        )
+        unuse, add_free = self._used.remove, self._free.add
+        cached = self._cached
+        prev, nxt, end, times = cached.prev, cached.next, cached.end, cached.times
+        stamp = self._stamp_release
+        linked = 0
+        try:
+            for block_id in block_ids:
+                block = blocks[block_id]
+                if (
+                    block.ref_count != 1
+                    or block.hash == -1
+                    or block_id in raw
+                    or block_id in reused
+                ):
+                    free(block_id)
+                    continue
+                block.ref_count = 0
+                unuse(block_id)
+                add_free(block_id)
+                block_id = block.block_id  # the pool's own int; see `free`
+                if stamp:
+                    times[block_id] = monotonic()
+                back = prev[end]
+                prev[block_id] = back
+                prev[end] = block_id
+                nxt[block_id] = end
+                nxt[back] = block_id
+                linked += 1
+        finally:
+            cached.size += linked
 
     def _trim_protected(self) -> None:
         # Bound protection so new prefixes can compete for cache space.
