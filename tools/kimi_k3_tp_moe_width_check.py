@@ -44,6 +44,18 @@ def main():
         default=0,
         help="route that many first tokens' first pick to expert 5 (a hot expert)",
     )
+    parser.add_argument(
+        "--routes",
+        default=None,
+        help="a recorded routing file (rank<r>.pt: ids [layers, rows, 16]): each width's"
+        " routes are its first rows of --routes-layer (real, skewed routing)",
+    )
+    parser.add_argument("--routes-layer", type=int, default=30)
+    parser.add_argument(
+        "--vs-unstable",
+        action="store_true",
+        help="also compare the full width against the build without the stable union",
+    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     torch.cuda.set_device(0)
@@ -92,8 +104,12 @@ def main():
         whole = moe.build_moe(tokens, group=group, max_pick_tiles=cap)
         part = moe.build_moe(half, group=group, max_pick_tiles=cap)
         compile_kernels([(whole.launcher, whole.abi), (part.launcher, part.abi)])
-        ids = torch.rand(tokens, EXPERTS, device=dev, generator=g).topk(TOPK, 1)
-        ids = ids.indices.to(torch.int32).contiguous()
+        if args.routes:
+            recorded = torch.load(args.routes)["ids"][args.routes_layer][:tokens]
+            ids = recorded.to(device=dev, dtype=torch.int32).contiguous()
+        else:
+            ids = torch.rand(tokens, EXPERTS, device=dev, generator=g).topk(TOPK, 1)
+            ids = ids.indices.to(torch.int32).contiguous()
         if args.hot:
             # a hot expert: these tokens' first pick becomes expert 5, a token
             # that had 5 elsewhere takes its old first pick there instead
@@ -132,12 +148,27 @@ def main():
             int((r[live].view(torch.int16) != first.view(torch.int16)).any(1).sum())
             for r in runs[1:]
         ]
-        good = unwritten == 0 and split == 0 and not any(repeat)
+        unstable = 0
+        if args.vs_unstable:
+            other = moe.build_moe(
+                tokens, group=group, max_pick_tiles=cap, stable_union=False
+            )
+            compile_kernels([(other.launcher, other.abi)])
+            reference = run(other, ids, latent, scales)[live]
+            unstable = int(
+                (first.view(torch.int16) != reference.view(torch.int16)).any(1).sum()
+            )
+        good = unwritten == 0 and split == 0 and not any(repeat) and unstable == 0
         ok &= good
         print(
             f"{tokens} tokens ({whole.name}): {'EXACT' if good else 'MISMATCH'};"
             f" routes {int(live.sum())}, unwritten {unwritten}, differ from halves"
-            f" {split}, differ across repeats {repeat}",
+            f" {split}, differ across repeats {repeat}"
+            + (
+                f", differ from the unstable union {unstable}"
+                if args.vs_unstable
+                else ""
+            ),
             flush=True,
         )
     raise SystemExit(0 if ok else 1)

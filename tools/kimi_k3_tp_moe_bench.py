@@ -81,6 +81,16 @@ def main():
     )
     parser.add_argument("--resident", type=int, default=None)
     parser.add_argument(
+        "--routes",
+        default=None,
+        help="a recorded routing file (rank<r>.pt: ids [layers, rows, 16]): each width's"
+        " ids are its first rows of --routes-layer, not uniform picks",
+    )
+    parser.add_argument("--routes-layer", type=int, default=30)
+    parser.add_argument(
+        "--wide", type=int, default=None, help="build_moe's wide (default: the env's)"
+    )
+    parser.add_argument(
         "--experts",
         type=int,
         default=EXPERTS,
@@ -102,6 +112,7 @@ def main():
             ring=args.ring,
             resident=args.resident,
             max_pick_tiles=args.max_pick_tiles,
+            wide=None if args.wide is None else bool(args.wide),
         )
         for rows in rows_list
     }
@@ -122,7 +133,12 @@ def main():
             )
         )
     max_rows = max(rows_list)
-    flags = torch.zeros(64 * TOPK * moe.FLAG_WORDS, dtype=torch.int32, device="cuda")
+    # a flag set a route (or an expert), as the DP section sizes them
+    flags = torch.zeros(
+        max(max(64, max_rows) * TOPK, EXPERTS) * moe.FLAG_WORDS,
+        dtype=torch.int32,
+        device="cuda",
+    )
     state = torch.zeros(moe.MOE_STATE_WORDS, dtype=torch.int32, device="cuda")
     inter = torch.empty(
         max_rows * TOPK, moe.INTER_ROW_WORDS, dtype=torch.int32, device="cuda"
@@ -136,7 +152,11 @@ def main():
     print(" rows | union | MB read |  us/layer | TB/s")
     for rows in rows_list:
         kernel = kernels[rows]
-        ids = _routes(rows, gen, args.experts)
+        if args.routes:
+            recorded = torch.load(args.routes)["ids"][args.routes_layer]
+            ids = recorded[:rows].to(device="cuda", dtype=torch.int32).contiguous()
+        else:
+            ids = _routes(rows, gen, args.experts)
         latent = _bytes((rows * LATENT // 2,), gen)
         scales = _bytes((rows * LATENT // 32,), gen, unit_scale=True)
         picked = torch.unique(ids)

@@ -273,6 +273,144 @@ def _route_order(ids, routes, slot, start, picks, hot, lane, wave, threads,
             placed = placed + popcount(bal)
 
 
+def stable_union_words(threads=THREADS):
+    """``_union_stable``'s scratch: a wave's count of every expert."""
+    return threads // GFX1250.wave_size * EXPERTS
+
+
+@traced
+def _union_stable(
+    ids,
+    rows,
+    tid,
+    lane,
+    wave,
+    lds,
+    scratch,
+    threads=THREADS,
+    cache_modifier=0,
+    group=None,
+    split=None,
+):
+    """``_union``'s arrays, with the picks placed the same way on every CTA,
+    so a split expert's entries hold the same picks everywhere without
+    ``_route_order``'s scan of every route a hot expert (one global load a 32
+    routes, a wave an expert: ~50 us at 448 tokens of real, skewed routing).
+
+    Wave ``w`` takes the routes ``w * span ..`` in order, 32 a step, and counts
+    them on its own row of ``scratch`` (``stable_union_words`` i32: the ring's
+    stages, unused before the first weights are issued), so no two waves race
+    on a counter; then an expert's count is its waves' sum and a pick's place
+    its wave's prefix plus its own count there. A pad route (``-1``) and,
+    with ``group``, a route to another group's expert join nothing."""
+    routes = rows * TOPK
+    waves = threads // GFX1250.wave_size
+    span = -(-routes // waves)
+    chunks = -(-span // GFX1250.wave_size)
+    slot, start = lds["slot"], lds["start"]
+    first_route = wave * span
+    loaded = [
+        fx.Int32(
+            bo.buffer_load(
+                rsrc(ids),
+                fx.min(first_route + c * GFX1250.wave_size + lane, routes - 1),
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=cache_modifier,
+            )
+        )
+        for c in range(chunks)
+    ]
+    for index in range_constexpr(-(-(waves * EXPERTS) // threads)):
+        word = tid + index * threads
+        if word < waves * EXPERTS:
+            fx.ptr_store(fx.Int32(0), scratch + word)
+    gpu.barrier()
+    rank = []
+    for c in range_constexpr(chunks):
+        offset = c * GFX1250.wave_size + lane
+        route = first_route + offset
+        expert = loaded[c]
+        live = (offset < span) & (route < routes) & (expert >= 0)
+        if const_expr(group is not None):
+            live = live & (expert >= group[0]) & (expert < group[0] + group[1])
+        column = fx.max(fx.min(expert, EXPERTS - 1), 0)
+        taken = fx.atomic_add(
+            scratch + wave * EXPERTS + column,
+            live.select(fx.Int32(1), fx.Int32(0)),
+            syncscope="workgroup",
+        )
+        rank.append((column, taken, live, route))
+    gpu.barrier()
+    # an expert's count, and each wave's count replaced by its exclusive prefix
+    per = (EXPERTS + threads - 1) // threads
+    first = tid * per
+    present, picks = fx.Int32(0), fx.Int32(0)
+    counted = []
+    for index in range_constexpr(per):
+        expert = first + index
+        column = fx.min(expert, EXPERTS - 1)
+        run = fx.Int32(0)
+        for w in range_constexpr(waves):
+            mine = fx.ptr_load(scratch + w * EXPERTS + column)
+            if expert < EXPERTS:
+                fx.ptr_store(run, scratch + w * EXPERTS + column)
+            run = run + mine
+        n = (expert < EXPERTS).select(run, fx.Int32(0))
+        counted.append(n)
+        if const_expr(split is None):
+            present = present + (n > 0).select(fx.Int32(1), fx.Int32(0))
+        else:
+            present = present + (n + (split - 1)) // split
+        picks = picks + n
+    union_base, union = _block_exclusive_scan32(
+        present, lane, wave, lds["scan"], threads // GFX1250.wave_size
+    )
+    gpu.barrier()
+    pick_base, _ = _block_exclusive_scan32(
+        picks, lane, wave, lds["scan"], threads // GFX1250.wave_size
+    )
+    for index in range_constexpr(per):
+        expert = first + index
+        n = counted[index]
+        entries = 1 if split is None else (n + (split - 1)) // split
+        if (expert < EXPERTS) & (n > 0):
+            fx.ptr_store(union_base, slot + expert)
+            fx.ptr_store(expert, lds["expert"] + union_base)
+            fx.ptr_store(pick_base, start + union_base)
+            fx.ptr_store(
+                n if split is None else fx.min(n, fx.Int32(split)),
+                lds["picks_n"] + union_base,
+            )
+        if const_expr(split is not None):  # noqa: SIM102
+            if (expert < EXPERTS) & (n > split):
+                # a hot expert's further entries: its picks in order, cut alike
+                for entry in range(fx.Int32(1), entries, unroll=1):
+                    fx.ptr_store(expert, lds["expert"] + union_base + entry)
+                    fx.ptr_store(pick_base + entry * split, start + union_base + entry)
+                    fx.ptr_store(
+                        fx.min(n - entry * split, fx.Int32(split)),
+                        lds["picks_n"] + union_base + entry,
+                    )
+        if const_expr(split is None):
+            union_base = union_base + (n > 0).select(fx.Int32(1), fx.Int32(0))
+        else:
+            union_base = union_base + entries
+        pick_base = pick_base + n
+    gpu.barrier()
+    for index in range_constexpr(len(rank)):
+        column, taken, live, route = rank[index]
+        if live:
+            where = (
+                fx.ptr_load(start + fx.ptr_load(slot + column))
+                + fx.ptr_load(scratch + wave * EXPERTS + column)
+                + taken
+            )
+            fx.ptr_store(route, lds["picks"] + where)
+    gpu.barrier()
+    return union
+
+
 @traced
 def _stage_latent(latent, scales, rows, tid, lds, stride=LATENT_WORDS):
     """Every token's MXFP4 latent words (rows ``stride`` words apart) and E8M0
@@ -1074,6 +1212,7 @@ def build_moe(
     zero_pad: bool | None = None,
     group: tuple[int, int] | None = None,
     max_pick_tiles: int | None = None,
+    stable_union: bool | None = None,
 ) -> MoeKernel:
     """The routed experts of ``rows`` tokens in one resident 256-CTA launch,
     with no grid barrier and no queue: every CTA works out the same static,
@@ -1146,6 +1285,11 @@ def build_moe(
     slots = min(routes, served + (0 if split is None else routes // split))
     # the hot experts' list (a count, then the experts past the split size)
     hot_words = 1 if split is None else 2 + routes // split
+    # _union_stable (default for a group's split launch, the DP section's):
+    # every CTA places the picks alike, so no hot expert's route-order scan
+    if stable_union is None:
+        stable_union = group is not None and split is not None
+    stable_union = bool(stable_union)
     # Past 48 rows every token's latent and a ring of four do not fit: a
     # token's last K tiles are read from global memory (L2), the ring kept.
     # the down stages an entry's intermediate rows where the latent lies:
@@ -1162,6 +1306,8 @@ def build_moe(
     if task_lanes > 16:
         raise ValueError(f"{slots} union entries: more than 16 tasks a CTA")
     ring_words = ring * SLOT_BYTES // 4
+    if stable_union and ring_words < stable_union_words():
+        raise ValueError(f"a {ring}-item ring cannot hold the stable union's counts")
 
     @fx.struct
     class Lds:
@@ -1189,6 +1335,7 @@ def build_moe(
         + ("_profile" if profile else "")
         + ("" if group is None else f"_e{group[0]}x{group[1]}")
         + ("" if split is None else f"_t{max_pick_tiles}")
+        + ("_su" if stable_union else "")
     )
     sources = SOURCES
 
@@ -1274,19 +1421,35 @@ def build_moe(
             # The latent is the front's: in flight while the routes come in.
             issue_latent()
             fused["wait_routes"]()
-        union = uniform(
-            _union(
-                ids,
-                rows,
-                tid,
-                lane,
-                wave,
-                lds,
-                cache_modifier=_out_cm(fused),
-                group=group,
-                split=split,
+        if const_expr(stable_union):
+            union = uniform(
+                _union_stable(
+                    ids,
+                    rows,
+                    tid,
+                    lane,
+                    wave,
+                    lds,
+                    smem.stages.ptr,
+                    cache_modifier=_out_cm(fused),
+                    group=group,
+                    split=split,
+                )
             )
-        )
+        else:
+            union = uniform(
+                _union(
+                    ids,
+                    rows,
+                    tid,
+                    lane,
+                    wave,
+                    lds,
+                    cache_modifier=_out_cm(fused),
+                    group=group,
+                    split=split,
+                )
+            )
         tasks = union * blocks
         ups = tasks // 256
         mine = (tasks - bid + 255) // 256
