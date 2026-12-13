@@ -37,7 +37,7 @@ from atom.model_engine.prefix_hash import (
     hash_block_size_for,
     prompt_fingerprint,
 )
-from atom.model_engine.sequence import Sequence
+from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_cache import KEEP_NONE, StateCache, StateCheckpointCache
 from atom.model_engine.state_pool import StateSlotPool
 from atom.model_engine.state_runtime import (
@@ -231,6 +231,10 @@ class _CachedWalk:
     boundary_id: int
 
 
+# A request in one of these no longer wants the prefix it asked a pool for.
+_GONE = (SequenceStatus.ABORTED, SequenceStatus.FINISHED)
+
+
 class BlockManager:
     def __init__(
         self,
@@ -348,6 +352,9 @@ class BlockManager:
             WeakKeyDictionary()
         )
         self._shared_copy_budget = min(1.0, max(0.0, envs.ATOM_POOL_COPY_BUDGET))
+        # The pool answers an ask before it knows what there is to copy, and
+        # reports the blocks it gave the copy later (`_shared_prefix_settled`).
+        self._copy_ask_async = envs.ATOM_POOL_COPY_ASK_ASYNC
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
         # state). The backing tensor is pre-allocated by ModelRunner and
@@ -1654,10 +1661,32 @@ class BlockManager:
         if self.kv.async_fetch:
             # Copied in the background; the scheduler holds the sequence back
             # while it is in flight (`shared_prefix_pending`).
-            if self.kv.fetch_async(seq.id, chain[local:], tokens_of):
+            if self._copy_ask_async:
+                # Counted in full against the copy budget until the pool says
+                # how many blocks the copy got.
+                asked_at = self._shared_prefix_asked_at[seq]
+                if self.kv.fetch_async(
+                    seq.id,
+                    chain[local:],
+                    tokens_of,
+                    still_wanted=lambda: seq.status not in _GONE,
+                    on_settled=lambda n: self._shared_prefix_settled(seq, asked_at, n),
+                ):
+                    self._shared_prefix_blocks[seq] = self.kv.fetch_size(seq.id)
+            elif self.kv.fetch_async(seq.id, chain[local:], tokens_of):
                 self._shared_prefix_blocks[seq] = self.kv.fetch_size(seq.id)
             return
         self.kv.fetch(chain[local:], tokens_of)
+
+    def _shared_prefix_settled(self, seq: Sequence, asked_at: float, n: int) -> None:
+        """The pool gave the copy `seq` asked for at `asked_at` `n` blocks
+        (ATOM_POOL_COPY_ASK_ASYNC): what it counts against the copy budget."""
+        if self._shared_prefix_asked_at.get(seq) != asked_at:
+            return  # asked again since
+        if n:
+            self._shared_prefix_blocks[seq] = n
+        else:
+            self._shared_prefix_blocks.pop(seq, None)
 
     def _refresh_cached_blocks(self, block_ids: list[int]) -> None:
         """Tell the pool these cached blocks were just used: a hold and a

@@ -669,6 +669,84 @@ class TestPrefillEngine:
         assert "ms until indexed), same pass, " in line
         assert line.endswith(" ms for the blocks)") and " ms to ask (" in line
 
+    def test_with_the_async_ask_the_copy_is_still_indexed_in_the_pass_that_asked(
+        self, engine, seq_factory, monkeypatch
+    ):
+        # The pass's wait for arriving copies covers the answer, the grant and
+        # the copy, when it is long enough for all three.
+        monkeypatch.setenv("ATOM_POOL_COPY_ASK_ASYNC", "1")
+        prefill = self.loaded_producer(engine, monkeypatch, 5000)
+        bm = prefill.block_manager
+        self.previous_turn(engine, seq_factory)
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+
+        batch, seqs = prefill.schedule()
+
+        assert seq.id in seqs and batch.total_tokens_num_prefill > 0
+        assert seq.prefix_cache_hit_tokens == 24
+        assert bm.kv.umbp.blocks_fetched == 6
+        assert bm.shared_copy_blocks(seq) == 6
+
+    def test_with_the_async_ask_and_no_wait_the_request_is_held_until_it_lands(
+        self, engine, seq_factory, monkeypatch
+    ):
+        monkeypatch.setenv("ATOM_POOL_COPY_ASK_ASYNC", "1")
+        prefill = self.loaded_producer(engine, monkeypatch, wait_ms=0)
+        bm = prefill.block_manager
+        self.previous_turn(engine, seq_factory)
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+
+        _, seqs = prefill.schedule()
+        # Asked, and held back: nothing of its own, no block taken for it yet
+        # or only the copy's.
+        assert not seqs and not seq.block_table
+        assert seq.status == SequenceStatus.WAITING
+        assert bm.shared_prefix_in_flight(seq)
+        land(bm, seq)
+        _, seqs = prefill.schedule()
+        assert seq.id in seqs and seq.prefix_cache_hit_tokens == 24
+
+    def test_with_the_async_ask_a_request_with_nothing_to_copy_runs_next_pass(
+        self, engine, seq_factory, monkeypatch
+    ):
+        monkeypatch.setenv("ATOM_POOL_COPY_ASK_ASYNC", "1")
+        prefill = self.loaded_producer(engine, monkeypatch, wait_ms=0)
+        bm = prefill.block_manager
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+
+        _, seqs = prefill.schedule()
+        if not seqs:  # the answer was not in before admission looked
+            deadline = time.monotonic() + 10
+            while not bm.kv.umbp._asks[seq.id][0].done():
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+            _, seqs = prefill.schedule()
+        assert seq.id in seqs and seq.prefix_cache_hit_tokens == 0
+        assert bm.kv.umbp.blocks_fetched == 0 and bm.shared_copy_blocks(seq) == 0
+
+    def test_with_the_async_ask_an_aborted_request_leaves_the_pool_as_it_was(
+        self, engine, seq_factory, monkeypatch
+    ):
+        monkeypatch.setenv("ATOM_POOL_COPY_ASK_ASYNC", "1")
+        prefill = self.loaded_producer(engine, monkeypatch, wait_ms=0)
+        bm = prefill.block_manager
+        self.previous_turn(engine, seq_factory)
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+        used = bm.kv.num_used
+
+        seq.status = SequenceStatus.ABORTED  # before any pass settles its ask
+        for _ in range(3):
+            prefill.schedule()
+            time.sleep(0.02)
+
+        assert seq not in prefill.waiting
+        assert not bm.kv.fetch_pending(seq.id)
+        assert bm.kv.num_used == used and bm.kv.umbp.blocks_fetched == 0
+
     def test_switched_off_the_copy_is_indexed_by_the_next_pass(
         self, engine, seq_factory, monkeypatch
     ):

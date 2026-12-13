@@ -2213,6 +2213,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_COPY_KEEP_LANDED_S": lambda: _finite_float_env(
         "ATOM_POOL_COPY_KEEP_LANDED_S", 0.0, allow_zero=True
     ),
+    # 1: a copy ask returns to the scheduler at once and what other pools hold
+    # of the prefix is asked on the pool's fetch threads; the blocks to copy
+    # into are got, and the copy started, by the next pass (or this one's wait
+    # for arriving copies, ATOM_POOL_COPY_INPASS_WAIT_MS) once the answer is
+    # in. The request is held back meanwhile like one whose copy is in
+    # flight, and counts against ATOM_POOL_COPY_BUDGET with all it asked for
+    # until the copy's size is known. 0: the ask is made on the scheduler's
+    # thread, as before.
+    "ATOM_POOL_COPY_ASK_ASYNC": lambda: (
+        os.getenv("ATOM_POOL_COPY_ASK_ASYNC", "0") == "1"
+    ),
+    # A copy from other pools of fewer blocks than this is not started: the
+    # request recomputes them, which is quicker than waiting for so few. 0:
+    # every copy is started.
+    "ATOM_POOL_COPY_MIN_BLOCKS": lambda: _int_env("ATOM_POOL_COPY_MIN_BLOCKS", 0),
     # 0: the cached_first ordering probe starts no copy, so a request deep in
     # the queue does not pull its prefix in long before it can run; the early
     # copy (the first waiting requests) and admission start it. 1 as before.

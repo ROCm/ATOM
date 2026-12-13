@@ -291,6 +291,16 @@ class UmbpL1Pool(KVBlockPool):
         self.ask_probe_seconds = 0.0
         self.ask_grant_seconds = 0.0
         self.ask_empty_seconds = 0.0
+        # ATOM_POOL_COPY_ASK_ASYNC: owner -> (future of the probe, hashes,
+        # tokens_of, generation, what queueing it cost the caller's thread,
+        # still_wanted, on_settled) of an ask whose probe runs on the fetch
+        # executor. In the order asked, which is the order `_settle_asks`
+        # gives them blocks in.
+        self._ask_async = envs.ATOM_POOL_COPY_ASK_ASYNC
+        self._asks: dict = {}
+        # ATOM_POOL_COPY_MIN_BLOCKS: a copy of fewer blocks is not started.
+        self._copy_min_blocks = max(0, envs.ATOM_POOL_COPY_MIN_BLOCKS)
+        self.copy_asks_small = 0
         self._executor = None
         # Bumped by `clear_index`: a copy started before a clear (a weight
         # update, a cache reset) must not be indexed after it.
@@ -618,14 +628,26 @@ class UmbpL1Pool(KVBlockPool):
         owner: Hashable,
         hashes: Sequence[int],
         tokens_of: Callable[[int], array.array],
+        *,
+        still_wanted: Callable[[], bool] | None = None,
+        on_settled: Callable[[int], None] | None = None,
     ) -> bool:
         """Start copying in the leading run of `hashes` other pools hold.
 
         True while a copy for `owner` is in flight (`fetch_pending`); its
         blocks are indexed by `poll_fetches` once it lands.
+
+        With ATOM_POOL_COPY_ASK_ASYNC the question of what other pools hold is
+        put on the fetch executor and this returns True at once: the ask is
+        in flight (`fetch_pending`, `fetch_asking`) until a later
+        `poll_fetches` or `wait_fetch` on this thread has the answer, gets the
+        blocks and starts the copy, or finds nothing to copy. `on_settled` is
+        then called with the number of blocks the copy was given (0: none
+        started); `still_wanted`, asked just before the blocks are got, false
+        drops the ask (its request is gone).
         """
         self._check_fetch_state()
-        if owner in self._fetches:
+        if owner in self._fetches or owner in self._asks:
             return True
         # A new ask for the owner: what an earlier copy kept for it goes back to
         # the cache (the walk that follows still finds what is indexed).
@@ -633,6 +655,19 @@ class UmbpL1Pool(KVBlockPool):
         if not hashes:
             return False
         asked = time.perf_counter()
+        if self._ask_async:
+            hashes = list(hashes)
+            future = self._fetch_executor().submit(self._probe, hashes)
+            self._asks[owner] = (
+                future,
+                hashes,
+                tokens_of,
+                self._clear_generation,
+                time.perf_counter() - asked,
+                still_wanted,
+                on_settled,
+            )
+            return True
         keys = [_key(h) for h in hashes]
         try:
             *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
@@ -652,11 +687,42 @@ class UmbpL1Pool(KVBlockPool):
             )
             return False
         probed = time.perf_counter()
+        return self._copy_into_held(
+            owner, hashes, keys, tokens_of, available, asked, probed
+        )
+
+    def _probe(self, hashes: list[int]) -> tuple[list[bytes], int]:
+        """On a fetch executor thread: the keys of `hashes` and how long a
+        leading run of them other pools hold. Reads nothing of this pool."""
+        keys = [_key(h) for h in hashes]
+        *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        return keys, available
+
+    def _copy_into_held(
+        self,
+        owner: Hashable,
+        hashes: Sequence[int],
+        keys: list[bytes],
+        tokens_of: Callable[[int], array.array],
+        available: int,
+        asked: float,
+        probed: float,
+    ) -> bool:
+        """The second half of an ask, on the pool's own thread: get blocks
+        for the first `available` of `keys` and start the copy into them.
+        True when one started."""
         room = self.num_free - len(self._stash) - len(self._granted)
         n = min(available, room)
+        if 0 < n < self._copy_min_blocks:
+            # Recomputing so few blocks is cheaper than waiting for them.
+            self.copy_asks_small += 1
+            n = 0
         if n > 0:
             self.prepare(n)
             n = min(n, len(self._stash))
+            if n < self._copy_min_blocks:
+                self.copy_asks_small += 1
+                n = 0
         if n < len(keys):
             # Diagnostic: what limited the copy -- what the other pools hold of
             # the chain (a leading run), or the room and granted blocks here.
@@ -712,13 +778,52 @@ class UmbpL1Pool(KVBlockPool):
             self.copy_asks_empty += 1
             self.ask_empty_seconds += done - asked
 
+    def _settle_asks(self) -> None:
+        """Give the asks whose probe is back their blocks and start their
+        copies (ATOM_POOL_COPY_ASK_ASYNC), on the pool's own thread: the grant
+        flushes what this pool deferred and changes its stash and index, which
+        no other thread may touch. In the order asked, stopping at the first
+        still out, so a later ask never takes the room of an earlier one."""
+        asks = self._asks
+        while asks:
+            owner = next(iter(asks))
+            future, hashes, tokens_of, generation, queued, wanted, settled = asks[owner]
+            if not future.done():
+                return
+            del asks[owner]
+            started = time.perf_counter()
+            try:
+                keys, available = future.result()
+            except Exception:  # a probe copies nothing: a miss
+                self.probe_failures += 1
+                logger.exception("UMBP pool %s: copy ask failed", self.pool_id)
+                keys, available = [], 0
+            if generation != self._clear_generation or (
+                wanted is not None and not wanted()
+            ):
+                # Asked before a clear, or for a request that is gone.
+                available = 0
+            # On this thread: queueing the ask, then the grant.
+            copies = self._copy_into_held(
+                owner, hashes, keys, tokens_of, available, started - queued, started
+            )
+            if settled is not None:
+                settled(self.fetch_size(owner) if copies else 0)
+
     def fetch_pending(self, owner: Hashable) -> bool:
         self._check_fetch_state()
-        return owner in self._fetches
+        return owner in self._fetches or owner in self._asks
+
+    def fetch_asking(self, owner: Hashable) -> bool:
+        return owner in self._asks
 
     def fetch_size(self, owner: Hashable) -> int:
         entry = self._fetches.get(owner)
-        return len(entry[1]) if entry is not None else 0
+        if entry is None:
+            ask = self._asks.get(owner)
+            # Until the answer is in, everything asked for.
+            return len(ask[1]) if ask is not None else 0
+        return len(entry[1])
 
     def _check_fetch_state(self) -> None:
         if self._fetch_error is not None:
@@ -726,6 +831,20 @@ class UmbpL1Pool(KVBlockPool):
 
     def wait_fetch(self, owner: Hashable, timeout_s: float) -> bool:
         self._check_fetch_state()
+        ask = self._asks.get(owner)
+        if ask is not None:
+            # First the answer, then (with what is left) the copy it starts.
+            from concurrent.futures import wait
+
+            deadline = time.perf_counter() + timeout_s
+            if not ask[0].done() and timeout_s > 0:
+                wait((ask[0],), timeout=timeout_s)
+            if not ask[0].done():
+                return False
+            self._settle_asks()
+            if owner in self._asks:
+                return False  # behind an earlier ask still out
+            timeout_s = deadline - time.perf_counter()
         entry = self._fetches.get(owner)
         if entry is None:
             return True
@@ -743,6 +862,8 @@ class UmbpL1Pool(KVBlockPool):
             self._pass += 1
             if self._landed:
                 self._expire_landed()
+        if self._asks:
+            self._settle_asks()
         if not self._fetches:
             return
         done = [o for o, entry in self._fetches.items() if entry[0].done()]
@@ -1586,8 +1707,11 @@ class UmbpBlockPool(KVBlockPool):
     ) -> int:
         return self.umbp.fetch(hashes, tokens_of)
 
-    def fetch_async(self, owner: Hashable, hashes, tokens_of) -> bool:
-        return self.umbp.fetch_async(owner, hashes, tokens_of)
+    def fetch_async(self, owner: Hashable, hashes, tokens_of, **ask) -> bool:
+        return self.umbp.fetch_async(owner, hashes, tokens_of, **ask)
+
+    def fetch_asking(self, owner: Hashable) -> bool:
+        return self.umbp.fetch_asking(owner)
 
     def fetch_pending(self, owner: Hashable) -> bool:
         return self.umbp.fetch_pending(owner)

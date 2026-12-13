@@ -1265,6 +1265,8 @@ class Scheduler:
         self._early_pool_copy = envs.ATOM_POOL_EARLY_COPY
         self._early_copy_scan = max(0, envs.ATOM_POOL_EARLY_COPY_SCAN)
         self._early_copy_fifo = envs.ATOM_POOL_EARLY_COPY_FIFO
+        # The pool answers a copy ask off this thread (`_wait_in_pass`).
+        self._pool_copy_ask_async = envs.ATOM_POOL_COPY_ASK_ASYNC
         # How long a pass with nothing to run anywhere in the group waits for
         # this rank's copies in flight (`_await_arriving_copies`); 0 = never.
         self._pool_copy_wait_s = max(0, envs.ATOM_POOL_COPY_WAIT_MS) / 1000.0
@@ -5452,7 +5454,12 @@ class Scheduler:
                 else self._inpass_deadline - time.monotonic()
             )
             self._inpass_waited.add(seq.id)
-            over += kv.wait_fetch(seq.id, left)
+            done = kv.wait_fetch(seq.id, left)
+            over += done
+            if not done and self._pool_copy_ask_async and kv.fetch_asking(seq.id):
+                # ATOM_POOL_COPY_ASK_ASYNC: no copy has started yet, the pool
+                # is still finding out what to copy. The copy keeps its wait.
+                self._inpass_waited.discard(seq.id)
         if over:
             # Within the pass: what landed is a hit for the walks that follow.
             kv.poll_fetches(new_pass=False)

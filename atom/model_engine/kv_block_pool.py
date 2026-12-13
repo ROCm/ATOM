@@ -207,10 +207,23 @@ class KVBlockPool(ABC):
         owner: Hashable,
         hashes: Sequence[int],
         tokens_of: Callable[[int], array.array],
+        *,
+        still_wanted: Callable[[], bool] | None = None,
+        on_settled: Callable[[int], None] | None = None,
     ) -> bool:
         """Start making the leading run of `hashes` resident in the background,
         for `owner`. True while that copy is in flight (`fetch_pending`); its
-        blocks are indexed by `poll_fetches` once it lands."""
+        blocks are indexed by `poll_fetches` once it lands.
+
+        A pool that answers before it knows what there is to copy
+        (ATOM_POOL_COPY_ASK_ASYNC) calls `on_settled` once it does, with the
+        number of blocks the copy was given (0: none started), and asks
+        `still_wanted` before it takes blocks for it."""
+        return False
+
+    def fetch_asking(self, owner: Hashable) -> bool:
+        """Whether `owner`'s copy is in flight but not yet started: the pool
+        is still finding out what there is to copy."""
         return False
 
     def fetch_pending(self, owner: Hashable) -> bool:
