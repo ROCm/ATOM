@@ -104,30 +104,41 @@ def _gloo_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> list:
     return gathered
 
 
-# (n_fields, dp_size, device) -> (device group, side stream, src, dst, host)
+# (n_fields, dp_size, device)
+#   -> (device group, side stream, src, dst, staged upload, host download)
 # Called by the worker's scheduling thread; each call finishes before reuse.
 _DEVICE_SYNC_STATE: dict = {}
 _DEVICE_SYNC_CALLS = [0]
 _DP_SYNC_CONFIG: tuple[str, int] | None = None
 # rccl: the gather's own communicator over the DP ranks, so it need not order
-# behind the forward's DP collectives (the LM-head all_to_all), and the event
-# `mark_dp_sync_point` records once a step's target forward (its MoE layers) and
-# then its LM head (run after the forward, `ModelRunner.run_lm_head`: the
-# DP-sharded head's all-gather and all_to_all) are enqueued; the runner records
-# it after each, the last one standing. The next step's gather waits for that
-# event, not for the whole stream: the drafter and sampling tail overlap the
-# host's wait. Waiting for the forward still keeps the gather from contending
-# with a persistent MoE kernel that needs every CU; waiting for the head keeps
-# its all_to_all and the gather, two communicators' kernels, from being in
-# flight together, which deadlocks the group when GPUs run them in different
-# orders.
+# behind the whole compute stream (the drafter and sampling tail overlap the
+# host's wait), and the event `mark_dp_sync_point` records after each stage of
+# a step that enqueues cross-rank work: the target forward (its MoE layers'
+# dispatch / combine, a replayed graph's collectives; `ModelRunner.forward`)
+# and the DP-sharded LM head's collectives (`ParallelLMHead._dp_sharded_logits`,
+# after the last of them), the last one recorded standing. The next step's
+# gather waits for that event on the GPU, so on every GPU it runs after every
+# cross-rank kernel the step enqueued before it, and the next step's are
+# enqueued only once the host has its result: the two communicators' kernels
+# are never in flight together, and every rank meets them in the same order
+# (two communicators' spinning kernels in flight together, in different orders
+# on different GPUs, deadlocked DEP4 on 12-09). Waiting for the forward also
+# keeps the gather from contending with a persistent MoE kernel that needs
+# every CU.
 _DP_SYNC_GROUP = [None]
 _DP_SYNC_POINT: list = [None]
 
 
 def mark_dp_sync_point() -> None:
-    """Record, on the current stream, the point the next gather waits for."""
+    """Record, on the current stream, the point the next gather waits for:
+    called after a stage that enqueued cross-rank work, the last call standing.
+
+    Not under a stream capture: a record captured into a graph is no event a
+    wait outside it sees. The caller that replays the graph records the point
+    after the replay (`ModelRunner.forward`, after `run_model`)."""
     if _DP_SYNC_GROUP[0] is None:
+        return
+    if torch.cuda.is_current_stream_capturing():
         return
     event = _DP_SYNC_POINT[0]
     if event is None:
@@ -201,9 +212,14 @@ def _dp_sync_config() -> tuple[str, int]:
 
 def _device_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> torch.Tensor:
     """`local` from every DP rank as a [dp_size, n] CPU tensor, on a side
-    stream: over the DP sync group after the last step's target forward
-    (`mark_dp_sync_point`), else over the DP device group after all of the
-    caller's compute work."""
+    stream: over the DP sync group once this GPU has run the last step's
+    cross-rank work (`mark_dp_sync_point`), else over the DP device group after
+    all of the caller's compute work.
+
+    The upload, the wait for that point, the collective and the download are
+    all queued before the host waits, and the host waits once, for the
+    download: nothing on the host stands between the point and the collective,
+    which the GPU launches as soon as it reaches the point."""
     from aiter.dist.parallel_state import get_dp_group
 
     dp = get_dp_group()
@@ -212,6 +228,7 @@ def _device_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> torch.Ten
     device_group = _DP_SYNC_GROUP[0] or dp.device_group
     n = local.numel()
     dev = torch.device("cuda", torch.cuda.current_device())
+    caller = torch.cuda.current_stream(dev)
     key = (n, dp_size, dev.index)
     state = _DEVICE_SYNC_STATE.get(key)
     if state is None or state[0] is not device_group:
@@ -222,23 +239,32 @@ def _device_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> torch.Ten
         with torch.cuda.stream(stream):
             src = torch.empty(n, dtype=torch.int32, device=dev)
             dst = torch.empty(dp_size * n, dtype=torch.int32, device=dev)
+            # Pinned both ways, so neither copy is a host wait: an upload from
+            # pageable memory blocks the host until the stream reaches it,
+            # i.e. until the point below.
+            staged = torch.empty(n, dtype=torch.int32, device="cpu", pin_memory=True)
             host = torch.empty(
                 dp_size * n, dtype=torch.int32, device="cpu", pin_memory=True
             )
-        state = (device_group, stream, src, dst, host)
+        state = (device_group, stream, src, dst, staged, host)
         _DEVICE_SYNC_STATE[key] = state
-    _, stream, src, dst, host = state
-    # The DP communicator can also carry the previous forward's LM-head
-    # all_to_all, including inside a replayed graph. Order it before this
-    # gather on every call, including cache reuse. TBO rejoins its comm stream
-    # onto the caller's compute stream before the next step prepares metadata.
+    _, stream, src, dst, staged, host = state
+    # The last call's upload read `staged` before its download, which that
+    # call waited for.
+    staged.copy_(local)
     point = _DP_SYNC_POINT[0] if device_group is _DP_SYNC_GROUP[0] else None
-    if point is not None:
-        stream.wait_event(point)
-    else:
-        stream.wait_stream(torch.cuda.current_stream(dev))
     with torch.cuda.stream(stream):
-        src.copy_(local)
+        # A copy no peer waits on: queued ahead of the point.
+        src.copy_(staged, non_blocking=True)
+        # The DP communicator can also carry the previous forward's LM-head
+        # all_to_all, including inside a replayed graph. Order it before this
+        # gather on every call, including cache reuse. TBO rejoins its comm
+        # stream onto the caller's compute stream before the next step
+        # prepares metadata. A wait on the GPU, not on the host.
+        if point is not None:
+            stream.wait_event(point)
+        else:
+            stream.wait_stream(caller)
         torch.distributed.all_gather_into_tensor(dst, src, group=device_group)
         host.copy_(dst, non_blocking=True)
     stream.synchronize()
