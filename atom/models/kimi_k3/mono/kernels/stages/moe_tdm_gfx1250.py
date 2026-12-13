@@ -99,13 +99,12 @@ INTER_WORDS = 48
 # The 16-byte pieces of a pick's row the down reads: its FP4 words, then the
 # piece holding its E8M0 codes.
 INTER_PIECES = INTER_WORDS // 4 + 1
-# A staged K tile (``build_moe``'s ``staged_acts``): a pick's row of the tile's
-# 64 latent words, then its 4 E8M0 words -- 68 words, 4 past a multiple of the
-# 64 banks, so a WMMA operand's 16 rows land on distinct banks -- copied as 17
-# 16-byte pieces; two buffers, the next item's filling under this one's WMMAs.
-STAGED_ROW_WORDS = K_TILE // 8 + K_TILE // 128
-STAGED_COPIES = STAGED_ROW_WORDS // 4
-STAGE_BUFFERS = 2
+# A staged K tile (``build_moe``'s ``staged_acts``), gathered by the TDM with
+# its ring item: a pick's row of the tile's 64 latent words and 4 pad words --
+# 4 past a multiple of the 64 banks, so a WMMA operand's 16 rows land on
+# distinct banks -- then, apart, the picks' 4 E8M0 words each.
+STAGED_ROW_WORDS = K_TILE // 8 + 4
+STAGED_SCALE_WORDS = K_TILE // 128
 # A staged build's down tile output in LDS: a pick's 256 BF16 columns a row,
 # 4 words past a multiple of the banks (a WMMA's 16 picks on distinct banks),
 # written out a row a wave store -- whole cache lines, not a 32-byte piece of
@@ -792,34 +791,6 @@ def _latent_fragment(latent, token, step, lane):
     return _load_v8(rsrc(latent), base, base + 8)
 
 
-def _async_copy_b128(address, lds_address):
-    """``global_load_async_to_lds_b128``: the 16 bytes at global byte
-    ``address`` (Int64) into LDS byte ``lds_address`` (Int32), no VGPR in
-    between; counted on ASYNCcnt (``rocdl.s_wait_asynccnt``)."""
-    from flydsl._mlir import ir
-    from flydsl._mlir.dialects import llvm
-    from flydsl.expr.typing import as_ir_value
-
-    source = llvm.IntToPtrOp(
-        ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(address))
-    ).result
-    destination = llvm.IntToPtrOp(
-        ir.Type.parse("!llvm.ptr<3>"), as_ir_value(fx.Int32(lds_address))
-    ).result
-    llvm.call_intrinsic(
-        None,
-        "llvm.amdgcn.global.load.async.to.lds.b128",
-        [
-            source,
-            destination,
-            as_ir_value(fx.Int32(0)),
-            as_ir_value(fx.Int32(0)),
-        ],
-        [],
-        [],
-    )
-
-
 def _down_loads(c, slot, block, lane):
     """Expert ``slot``'s down weights and scales for rows 16 ``block`` .., and
     its first 16 picks' FP4 intermediates and E8M0 words: what the wave issues
@@ -1199,14 +1170,15 @@ def moe_lds_bytes(
     entries at most (default one an expert); ``extra_words``: more words
     (the hot experts' list); ``stage_words``: the least the latent region
     holds (the down stages an entry's intermediate rows there);
-    ``staged_words``: staged activations' buffers, in place of every token's
-    latent E8M0 bytes."""
+    ``staged_words``: staged activations' buffers (with the down's rows and
+    output tile in them), in place of every token's latent E8M0 bytes and the
+    latent region."""
     if slots is None:
         slots = min(rows * TOPK, EXPERTS)
     return 4 * (
         ring * (SLOT_BYTES // 4 + SCALE_WORDS)
         + max(rows * resident * (STEPS * 16 + 1), stage_words)
-        + (staged_words + 4 if staged_words else rows * (LATENT_SCALES // 4))
+        + (staged_words + 8 if staged_words else rows * (LATENT_SCALES // 4))
         + UP_WAVES * GFX1250.wave_size * 8
         + 2 * EXPERTS
         + 3 * slots
@@ -1223,23 +1195,24 @@ def _moe_fit(
     slots: int | None = None,
     extra_words: int = 0,
     stage_words: int = 0,
-    staged_words: int = 0,
+    staged_slot_words: int = 0,
+    staged_down_words: int = 0,
 ) -> tuple[int, int]:
     """The ring and resident latent K tiles a ``rows`` fused MoE runs: four
     items, as many of every token's latent K tiles as then fit (all seven to
     48 rows, five at 56..64), the rest read from global memory; a ring of
     three -- 7% slower at 48 rows -- only when asked. Past 64 rows (a DP
     step's tokens gathered from every rank) the ring of four keeps down to
-    one resident tile, then a ring of three is tried. ``staged_words``
-    (staged activations): no tile resident, the ring of four if it fits."""
+    one resident tile, then a ring of three is tried. Staged activations
+    (``staged_slot_words`` a ring item, ``staged_down_words`` the down's): no
+    tile resident, the ring of four if it fits."""
     k_tiles = LATENT // K_TILE
     if rows < 1:
         raise ValueError(f"the fused MoE serves 1.. rows, got {rows}")
-    if staged_words:
+    if staged_slot_words:
         for r in (ring,) if ring else (RING, 3):
-            fits = moe_lds_bytes(
-                rows, r, 0, slots, extra_words, stage_words, staged_words
-            )
+            staged = max(r * staged_slot_words, staged_down_words)
+            fits = moe_lds_bytes(rows, r, 0, slots, extra_words, 0, staged)
             if fits <= GFX1250.max_workgroup_lds_bytes:
                 return r, 0
         raise ValueError(f"the fused MoE's {rows}-row staged LDS does not fit")
@@ -1327,11 +1300,13 @@ def build_moe(
     expert.
 
     ``staged_acts`` (wide; default for a group's split launch, the DP
-    section's): the waves idle in the wide gate/up (3..5) copy the next item's
-    picks' latent K tile and E8M0 bytes into LDS (``STAGED_ROW_WORDS`` a pick,
-    16-byte async copies under this item's WMMAs), which read them there: an
-    M tile's activations cost LDS reads, not a global round trip an M tile
-    an item. No latent K tile is resident and no token's scales are held."""
+    section's): with each gate/up ring item the waves idle in the wide gate/up
+    (3..5, an M tile each) issue TDM gathers of its picks' latent K tile and
+    E8M0 bytes into that item's LDS slot, so they land with its weights, and
+    the WMMAs read them there: an M tile's activations cost LDS reads, not a
+    global round trip an M tile an item. No latent K tile is resident and no
+    token's scales are held; the down's pick rows and its output tile (a pick
+    row a wave store) reuse the slots."""
     if rolled is None:
         rolled = envs.ATOM_KIMI_MONO_ROLLED_MOE
     if wide is None:
@@ -1365,28 +1340,32 @@ def build_moe(
         raise ValueError("staged activations need the wide gate/up's idle waves")
     if staged_acts and resident:
         raise ValueError("staged activations hold no latent K tile resident")
-    # the staged buffers; in the down (after every gate/up item) its output tile
-    staged_words = (
-        max(STAGE_BUFFERS * STAGED_ROW_WORDS, OUT_ROW_WORDS) * tiles * 16
-        if staged_acts
-        else 0
-    )
+    # a ring item's staged rows; the down's (after every gate/up item): its
+    # picks' rows, then its output tile
+    staged_slot_words = (STAGED_ROW_WORDS + STAGED_SCALE_WORDS) * tiles * 16
+    staged_slot_words = staged_slot_words if staged_acts else 0
     # a staged build's down tile: its picks' rows a wave at a time
     out_rounds = -(-tiles * 16 // WAVES)
     # a down switch's 16-byte loads a thread: an entry's picks at most
     inter_rounds = -(-(rows if split is None else split) * INTER_PIECES // THREADS)
-    # an item's 16-byte copies a staging lane: every lane the same count
-    stage_copies = -(-tiles * 16 * STAGED_COPIES // (STAGE_WAVES * GFX1250.wave_size))
     # Past 48 rows every token's latent and a ring of four do not fit: a
     # token's last K tiles are read from global memory (L2), the ring kept.
     # the down stages an entry's intermediate rows where the latent lies:
     # an entry's picks at most (every token without a split)
     stage_words = (rows if split is None else split) * INTER_LDS_WORDS
-    ring, resident = _moe_fit(
-        rows, ring, resident, slots, hot_words, stage_words, staged_words
-    )
+    staged_down_words = stage_words + OUT_ROW_WORDS * tiles * 16
+    if staged_acts:
+        ring, resident = _moe_fit(
+            rows, ring, resident, slots, hot_words, 0, staged_slot_words,
+            staged_down_words,
+        )  # fmt: skip
+        staged_words = max(ring * staged_slot_words, staged_down_words)
+    else:
+        ring, resident = _moe_fit(rows, ring, resident, slots, hot_words, stage_words)
+        staged_words = 0
     latq_words = resident * (STEPS * 16 + 1)
-    latq_size = max(rows * latq_words, stage_words)
+    # a staged build's down rows lie in its staged slots
+    latq_size = 4 if staged_acts else max(rows * latq_words, stage_words)
     blocks = UP_BLOCKS
     k_tiles = LATENT // K_TILE
     # A CTA's gate/up tasks at most: 8 to 32 rows (a 512-expert union), 14 at
@@ -1627,6 +1606,9 @@ def build_moe(
                         whole=True,
                         width=STEPS * 64,
                     )
+                if const_expr(staged_acts):  # noqa: SIM102
+                    if gathers_acts():
+                        gather_acts(item, task, stage)
             else:
                 slot, tile = down_tile(item - up_items)
                 expert = readlane(experts, expert_lane(item - up_items, slot))
@@ -1659,66 +1641,80 @@ def build_moe(
                         width=DOWN_STEPS * 64,
                     )
 
-        def wait_for(item):
+        def ring_wait(item):
             if item + ring - 2 < flat:
                 rocdl.s_wait_tensorcnt(ring - 2)
             else:
                 rocdl.s_wait_tensorcnt(0)
 
-        def staged(item):
-            return smem.acts.ptr + item % STAGE_BUFFERS * (
-                tiles * 16 * STAGED_ROW_WORDS
-            )
+        def wait_for(item):
+            if const_expr(staged_acts):
+                if gathers_acts():
+                    # two gathers a gate/up item issued past this one, none a
+                    # down item's
+                    ahead = fx.min(up_items - 1 - item, ring - 2)
+                    if ahead <= 0:
+                        rocdl.s_wait_tensorcnt(0)
+                    for k in range_constexpr(1, ring - 1):
+                        if ahead == k:
+                            rocdl.s_wait_tensorcnt(2 * k)
+                else:
+                    ring_wait(item)
+            else:
+                ring_wait(item)
 
-        def stage_acts(item):
-            """Waves 3..5: gate/up ``item``'s picks' latent K tile and E8M0
-            bytes into its staged buffer, a pick's row ``STAGED_ROW_WORDS``
-            words, a 16-byte async copy a lane a piece (a lane past the picks'
-            pieces copies none: many lanes' copies to one LDS address would
-            serialize there, under the ring's own LDS writes). Waited on
-            (ASYNCcnt) before the item's barrier."""
-            if (
-                (wave >= STAGE_WAVE0)
-                & (wave < STAGE_WAVE0 + STAGE_WAVES)
-                & (item < up_items)
-            ):
-                n_item = item // k_tiles
-                k_tile = item - n_item * k_tiles
-                slot_item = (bid + n_item * 256) // blocks
-                start_item = fx.ptr_load(lds["start"] + slot_item)
-                last = fx.ptr_load(lds["picks_n"] + slot_item) * STAGED_COPIES - 1
-                buffer = fx.Int32(fx.ptrtoint(staged(item)))
-                lane0 = tid - STAGE_WAVE0 * GFX1250.wave_size
-                pieces = [
-                    fx.min(lane0 + c * STAGE_WAVES * GFX1250.wave_size, last)
-                    for c in range_constexpr(stage_copies)
-                ]
-                pick_rows = [piece // STAGED_COPIES for piece in pieces]
-                tokens_at = [
-                    fx.ptr_load(lds["picks"] + start_item + row) // TOPK
-                    for row in pick_rows
-                ]
-                for c in range_constexpr(stage_copies):
-                    if lane0 + c * STAGE_WAVES * GFX1250.wave_size <= last:
-                        stage_piece(
-                            k_tile, buffer, pieces[c], pick_rows[c], tokens_at[c]
-                        )
+        def acts_slot(stage):
+            """Ring slot ``stage``'s staged rows: its picks' latent K tile rows
+            (``STAGED_ROW_WORDS`` apart), then their E8M0 words."""
+            return smem.acts.ptr + stage * staged_slot_words
 
-        def stage_piece(k_tile, buffer, piece, pick_row, token):
-            """One 16-byte piece of a pick's staged row: its 16 latent pieces
-            of K tile ``k_tile``, then its E8M0 bytes."""
-            part = piece - pick_row * STAGED_COPIES
-            is_scale = part == STAGED_COPIES - 1
-            source = is_scale.select(
-                scales + fx.Int64(token * LATENT_SCALES + k_tile * (K_TILE // 32)),
-                latent
-                + fx.Int64(token * LATENT_WORDS + k_tile * (K_TILE // 8) + part * 4)
-                * 4,
+        def gathers_acts():
+            return (wave >= STAGE_WAVE0) & (wave < STAGE_WAVE0 + STAGE_WAVES)
+
+        def gather_acts(item, task, stage):
+            """Waves 3..5, M tile ``wave - 3`` each: the TDM gathers of gate/up
+            ``item``'s picks' latent K tile and E8M0 bytes into ring slot
+            ``stage``, issued with its weights. A tile past the picks issues
+            them predicated off: every gate/up item two on each of these waves
+            (a down item none)."""
+            m = wave - STAGE_WAVE0
+            slot_item = task // blocks
+            start_item = fx.ptr_load(lds["start"] + slot_item)
+            count_item = fx.ptr_load(lds["picks_n"] + slot_item)
+            live = count_item - m * 16
+            token = (
+                fx.ptr_load(
+                    lds["picks"]
+                    + start_item
+                    + fx.max(fx.min(m * 16 + lane % 16, count_item - 1), 0)
+                )
+                // TOPK
             )
-            word = pick_row * STAGED_ROW_WORDS + is_scale.select(
-                fx.Int32(K_TILE // 8), part * 4
+            tokens_at = [readlane(token, i) for i in range(16)]
+            k_tile = item % k_tiles
+            rows_at = acts_slot(stage) + m * 16 * STAGED_ROW_WORDS
+            gemv_tdm.gather_rows(
+                latent + fx.Int64(k_tile * (K_TILE // 2)),
+                LATENT_WORDS,
+                rows_at,
+                tokens_at,
+                live,
+                K_TILE // 8,
+                rows,
+                pad_every=K_TILE // 8,
+                pad_dwords=STAGED_ROW_WORDS - K_TILE // 8,
             )
-            _async_copy_b128(source, buffer + word * 4)
+            gemv_tdm.gather_rows(
+                scales + fx.Int64(k_tile * (K_TILE // 32)),
+                LATENT_SCALES // 4,
+                acts_slot(stage)
+                + tiles * 16 * STAGED_ROW_WORDS
+                + m * 16 * STAGED_SCALE_WORDS,
+                tokens_at,
+                live,
+                STAGED_SCALE_WORDS,
+                rows,
+            )
 
         # Every token's latent and its E8M0 bytes, ahead of the issuers' first
         # weights: a TDM counter drains in order, so the first item's wait
@@ -1739,8 +1735,6 @@ def build_moe(
             for ahead in range_constexpr(ring - 1):
                 if ahead < flat:
                     issue(fx.Int32(ahead), ahead)
-        if const_expr(staged_acts):
-            stage_acts(fx.Int32(0))
         if const_expr(profile):  # noqa: SIM102
             if tid == 0:
                 st_dev(fx.Int32(_realtime()), state, MOE_STATE_WORDS + 256 * 11 + bid)
@@ -1893,9 +1887,6 @@ def build_moe(
                     if const_expr(publish_at >= resident):  # noqa: SIM102
                         if g_tile == publish_at:
                             rocdl.s_wait_storecnt(0)
-                    if const_expr(staged_acts):
-                        # this item's staged activations landed (waves 3..5)
-                        rocdl.s_wait_asynccnt(0)
                     _lds_barrier()
                     up_wait = up_wait + since(g_before)
                     if const_expr(publish_at >= resident):  # noqa: SIM102
@@ -1903,9 +1894,6 @@ def build_moe(
                             publish(pending)
                     if g_item + ring - 1 < flat:
                         issue(g_item + ring - 1, (g_item + ring - 1) % ring)
-                    if const_expr(staged_acts):
-                        # the previous item's buffer is free past the barrier
-                        stage_acts(g_item + 1)
                     g_stage = smem.stages.ptr + (g_item % ring) * (SLOT_BYTES // 4)
                     if const_expr(wide):  # noqa: SIM102
                         if wave < UP_ROWS // 64:
@@ -1925,7 +1913,7 @@ def build_moe(
                                 for h in range(2)
                                 for step in range(STEPS)
                             ]
-                            g_acts = staged(g_item)
+                            g_acts = acts_slot(g_item % ring)
                             for m in range_constexpr(tiles):
                                 if m == 0 or m * 16 < count:
                                     g_row = m * 16 + lane % 16
@@ -1948,8 +1936,8 @@ def build_moe(
                                             g_fragment_scale = (g_row < count).select(
                                                 fx.ptr_load(
                                                     g_acts
-                                                    + g_row * STAGED_ROW_WORDS
-                                                    + K_TILE // 8
+                                                    + tiles * 16 * STAGED_ROW_WORDS
+                                                    + g_row * STAGED_SCALE_WORDS
                                                     + step
                                                 ),
                                                 fx.Int32(0x7F7F7F7F),
@@ -2186,7 +2174,9 @@ def build_moe(
         up_cycles = since(up_start)
         stamp(2)
 
-        rows_lds = lds["latq"]
+        rows_lds = smem.acts.ptr if staged_acts else lds["latq"]
+        # a staged build's down output tile, past its picks' rows
+        out_lds = smem.acts.ptr + stage_words
         current = fx.Int32(-1)
         start = fx.Int32(0)
         count = fx.Int32(0)
@@ -2315,7 +2305,7 @@ def build_moe(
                                 )
                                 .to(fx.BFloat16)
                                 .bitcast(fx.Int32),
-                                smem.acts.ptr
+                                out_lds
                                 + down_index * OUT_ROW_WORDS
                                 + (out - tile * TASK_ROWS + half * 16) // 2,
                             )
@@ -2346,9 +2336,7 @@ def build_moe(
                     ]
                     row_values = [
                         fx.ptr_load(
-                            smem.acts.ptr
-                            + fx.min(row, count - 1) * OUT_ROW_WORDS
-                            + lane * 4,
+                            out_lds + fx.min(row, count - 1) * OUT_ROW_WORDS + lane * 4,
                             result_type=fx.Vector.make_type(4, fx.Int32),
                         )
                         for row in row_at

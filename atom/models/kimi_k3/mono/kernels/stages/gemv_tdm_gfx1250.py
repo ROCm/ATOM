@@ -301,6 +301,89 @@ def load_rows(
     )
 
 
+def gather_rows(
+    address,
+    row_stride: int,
+    lds,
+    tokens,
+    live,
+    width: int,
+    tensor_rows: int,
+    pad_every: int = 0,
+    pad_dwords: int = 0,
+    cache_policy: int = 0,
+):
+    """Issue this wave's TDM gather (gfx1250 gather mode, 16-bit row indices):
+    rows ``tokens[i]`` (i < ``live``; at most 16, none below 1) of a tensor of
+    ``tensor_rows`` rows ``row_stride`` dwords apart from ``address``, ``width``
+    dwords each, into ``lds`` back to back -- or with ``pad_dwords`` skipped
+    after every ``pad_every`` dwords written (a power of two up to 256).
+    ``tokens``: 16 wave-uniform Int32 row indices, those past ``live`` unread.
+    Counted on the wave's tensor counter like ``load_rows``, issued or not."""
+    if pad_every and (pad_every & (pad_every - 1) or not 2 <= pad_every <= 256):
+        raise ValueError(f"pad_every {pad_every}: a power of two in [2, 256]")
+    if pad_every and not 1 <= pad_dwords <= 8:
+        raise ValueError(f"pad_dwords {pad_dwords}: 1..8")
+    if len(tokens) != 16:
+        raise ValueError("a 16-bit index gather takes 16 row indices")
+    live = fx.max(fx.min(fx.Int32(live), 16), 0)
+    group0 = vector.from_elements(
+        T.vec(4, T.i32),
+        [
+            as_ir_value(value)
+            for value in (
+                (live > 0).select(fx.Int32(1), fx.Int32(0)) | _i32(1 << 31),
+                fx.Int32(fx.ptrtoint(lds)),
+                fx.Int32(address & fx.Int64(0xFFFFFFFF)),
+                fx.Int32(address >> fx.Int64(32)) | _i32(_DESCRIPTOR_TYPE),
+            )
+        ],
+    )
+    # 4-byte elements; tensor dims (width, tensor_rows), tile (width, live)
+    config = 2 << 16
+    if pad_every:
+        config |= (
+            (1 << 20)
+            | ((int(math.log2(pad_every)) - 1) << 22)
+            | ((pad_dwords - 1) << 25)
+        )
+    group1 = vector.from_elements(
+        T.vec(8, T.i32),
+        [
+            as_ir_value(value)
+            for value in (
+                _i32(config),
+                _i32((width & 0xFFFF) << 16),
+                _i32(((width >> 16) & 0xFFFF) | ((tensor_rows & 0xFFFF) << 16)),
+                _i32(((tensor_rows >> 16) & 0xFFFF) | (width << 16)),
+                live,
+                _i32(row_stride),
+                _i32(0),
+                _i32(0),
+            )
+        ],
+    )
+    packed = [
+        (fx.Int32(tokens[2 * w]) & 0xFFFF) | (fx.Int32(tokens[2 * w + 1]) << 16)
+        for w in range(8)
+    ]
+    group2 = vector.from_elements(
+        T.vec(4, T.i32), [as_ir_value(value) for value in packed[:4]]
+    )
+    group3 = vector.from_elements(
+        T.vec(4, T.i32), [as_ir_value(value) for value in packed[4:]]
+    )
+    zero8 = vector.from_elements(T.vec(8, T.i32), [as_ir_value(_i32(0))] * 8)
+    rocdl_dialect.tensor_load_to_lds(
+        group0,
+        group1,
+        group2,
+        group3,
+        zero8,
+        cache_policy=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), cache_policy),
+    )
+
+
 @traced
 def _on_wave(wave, issuer, emit):
     """``emit()`` on wave ``issuer`` only: the others skip the instruction, so
