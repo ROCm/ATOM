@@ -102,6 +102,9 @@ def main():
         help="build_moe's staged_acts (default: on for a group's split build)",
     )
     parser.add_argument(
+        "--dynamic", type=int, default=None, help="build_moe's dynamic (claimed tasks)"
+    )
+    parser.add_argument(
         "--experts",
         type=int,
         default=EXPERTS,
@@ -125,6 +128,7 @@ def main():
             max_pick_tiles=args.max_pick_tiles,
             wide=None if args.wide is None else bool(args.wide),
             staged_acts=None if args.staged is None else bool(args.staged),
+            dynamic=None if args.dynamic is None else bool(args.dynamic),
         )
         for rows in rows_list
     }

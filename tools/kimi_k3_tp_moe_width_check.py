@@ -75,6 +75,9 @@ def main():
         default=None,
         help="compare each width's grouped rows with a --save file (another build)",
     )
+    parser.add_argument(
+        "--dynamic", action="store_true", help="build_moe's dynamic (claimed tasks)"
+    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     saved = {}
@@ -122,8 +125,9 @@ def main():
     for tokens in (int(t) for t in args.tokens.split(",")):
         half = tokens // 2
         cap = args.max_pick_tiles
-        whole = moe.build_moe(tokens, group=group, max_pick_tiles=cap)
-        part = moe.build_moe(half, group=group, max_pick_tiles=cap)
+        dyn = {"dynamic": True} if args.dynamic else {}
+        whole = moe.build_moe(tokens, group=group, max_pick_tiles=cap, **dyn)
+        part = moe.build_moe(half, group=group, max_pick_tiles=cap, **dyn)
         compile_kernels([(whole.launcher, whole.abi), (part.launcher, part.abi)])
         if args.routes:
             recorded = torch.load(args.routes)["ids"][args.routes_layer][:tokens]
