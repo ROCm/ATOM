@@ -238,10 +238,13 @@ class BlockPool(KVBlockPool):
         # Bumped when a hash leaves the index or moves to another id (not when
         # one is added): ids resolved at version v still hold while it is v.
         self.index_version: int = 0
-        # Both containers may hold ids that were re-claimed straight off the
-        # free list (`claim`) or retired, so membership in the set — not
-        # presence in a container — is what makes an id free. `pop` skips the
-        # stale entries.
+        # `_vacant` may hold ids that were re-claimed straight off the free
+        # list (`claim`) or retired, so membership in the set — not presence
+        # in a container — is what makes an id free; `pop` skips the stale
+        # entries. `_cached` and `_protected` hold only free ids: every path
+        # that takes a free id unlinks it, and `free` relies on that to link
+        # without a membership check. An id there may have lost its hash
+        # (`_unindex`), which `pop` skips the same way.
         self._vacant: list[int] = list(range(self._first_block, num_blocks))
         self._cached = ReleaseOrder(self.max_blocks)
         self._free: set[int] = set(self._vacant)
