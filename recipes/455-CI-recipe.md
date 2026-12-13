@@ -405,6 +405,7 @@ export ATOM_DSPARK_PROB_DRAFT=1 ATOM_DSPARK_BLOCK_VERIFY=1
 export AITER_CUSTOM_AR_MIN_SIZE=131072 AITER_CUSTOM_AR_MAX_SIZE=8388608 ATOM_GC_THRESHOLD=20000,50,50 HSA_XNACK=1
 export HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1
 export ATOM_MONO_ENABLE=1
+export ATOM_ENGRAM_UVA_SIDE_PROGRAMS=0    # TP4 hangs on gfx1250 with the default cap of 32, see below
 python3 -u -m atom.entrypoints.openai_server --model /models/DeepSeek-V4.1-Flash --trust-remote-code \
   --host 0.0.0.0 --server-port 8000 -tp 4 \
   --kv_cache_dtype bf16 --index-cache-dtype fp8 \
@@ -413,6 +414,8 @@ python3 -u -m atom.entrypoints.openai_server --model /models/DeepSeek-V4.1-Flash
   --cudagraph-capture-sizes "[1,2,3,4,5,6,7,8,12,16,24,32,40,48,56,64]" \
   --disable-uvicorn-access-log
 ```
+
+**2026-12-12 起 TP4 加 `ATOM_ENGRAM_UVA_SIDE_PROGRAMS=0`**：[ROCm/ATOM#4402](https://github.com/ROCm/ATOM/pull/4402)（12-10 合入）把 prefill 时放到 side stream 上的 Engram UVA 查表限制为每层 32 个程序（在 MI355X DEP4 上调的值），之后 gfx1250 TP4 在 GSM8K 头几步 decode 卡死：4 个 TP rank 都停在 `Event.synchronize`，GPU 100%。设 0 恢复 #4402 之前的查表方式，只影响这个 prefill 重叠优化，Engram 照常工作。2026-12-12 在 20261212 镜像上：GSM8K 0.9727，c4 221.13 tok/s/GPU，0 失败（2026-12-05：221.18）。二分过程见 [`runs/20261212/deepseek-v4.1-flash/repro.md`](455-CI/runs/20261212/deepseek-v4.1-flash/repro.md)。DEP4 不受影响，不加。#4402 在 gfx1250 上修好后去掉这一行。
 
 ### server，c64（DEP4）
 
