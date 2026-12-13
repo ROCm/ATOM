@@ -454,13 +454,16 @@ def launch(monkeypatch):
     return SimpleNamespace(order=order, served=served, session=session)
 
 
-@pytest.mark.parametrize("preload", ["1", "0", "daemon"])
+@pytest.mark.parametrize("preload", ["1", "parallel", "0", "daemon"])
 def test_an_engine_finds_its_daemon_first_and_hears_it_once_it_serves(
     monkeypatch, launch, preload
 ):
-    opened = lambda config, model, kwargs: (
-        launch.order.append(("session", model, kwargs)) or True
-    )
+    def opened(config, model, kwargs, placeholders):
+        # The switch is read here once: its session is told what it says.
+        assert placeholders == (preload == "parallel")
+        launch.order.append(("session", model, kwargs))
+        return True
+
     warned = []
     monkeypatch.setattr(launch.session, "open_session", opened)
     monkeypatch.setattr(llm_engine.logger, "warning", warned.append)
@@ -468,7 +471,7 @@ def test_an_engine_finds_its_daemon_first_and_hears_it_once_it_serves(
 
     engine = llm_engine.LLMEngine("m", max_num_seqs=3)
 
-    if preload != "1":
+    if preload not in ("1", "parallel"):
         assert launch.order == ["engines"] and not launch.served
         # `daemon` is the API server's to read: said, not silent.
         said = any("ATOM_PRELOAD=daemon" in line for line in warned)

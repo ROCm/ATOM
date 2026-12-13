@@ -164,7 +164,7 @@ Experimental. `ATOM_PRELOAD=1` keeps a launch's loaded weights (and drafter) on 
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_PRELOAD** | str | unset | `1` (or `true`, `yes`, `on`): a launch (the API server, or anything else that builds an `LLMEngine`) starts a daemon with its engine's arguments if there is none, maps its weights when the cache key matches, and restarts it once when it does not (e.g. another quantization config); if that daemon cannot be used either, it loads from disk. `daemon`: this launch only loads the weights and serves them to `ATOM_PRELOAD=1` servers, no requests (set it by hand, on an API server's command line, to load ahead of the first server). `0`, `false`, `no` or `off` (or unset): off. |
+| **ATOM_PRELOAD** | str | unset | `1` (or `true`, `yes`, `on`): a launch (the API server, or anything else that builds an `LLMEngine`) starts a daemon with its engine's arguments if there is none, maps its weights when the cache key matches, and restarts it once when it does not (e.g. another quantization config); if that daemon cannot be used either, it loads from disk. `parallel`: as `1`, and a daemon the launch starts hands its weights out before it has loaded them, so the server starts while they are written; for launches with `ATOM_MONO_ENABLE=0` and no drafter (see [A parallel first start](./weight_cache.md#a-parallel-first-start) for the launches it is for). `daemon`: this launch only loads the weights and serves them to `ATOM_PRELOAD=1` (or `parallel`) servers, no requests (set it by hand, on an API server's command line, to load ahead of the first server). `0`, `false`, `no` or `off` (or unset): off. |
 
 ## Plugin mode
 
