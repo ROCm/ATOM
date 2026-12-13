@@ -917,6 +917,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Which ATOM_KIMI_MONO_DP parts bind (comma list): "k2" the MoE layers'
     # router + latent projections, "gate" the KDA verify's f_b_proj inside the
     # fused conv + ReplaySSM kernel. Both by default; for per-part A/Bs.
+    # "tpmoe" / "tpmoe:N": the DP TP-sliced MoE section (mono/dp_tpmoe.py);
+    # with it, opt-in: "rgather" routes inside the section's gather (D's top-k,
+    # pack and all-gather in one launch) and "tail" folds the routed norm and
+    # the latent up-projection into the section's last launch.
     # K2-DP's token rows a TDM pipeline: 0 (default) picks the build per step
     # width (k2_dp.WIDTH_POLICY: 64- or 80-row groups where they beat the
     # production GEMMs, production elsewhere); 64 or 80 forces that build at
@@ -1590,9 +1594,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STEP_TIMING_EVERY": lambda: int(os.getenv("ATOM_STEP_TIMING_EVERY", "1")),
     # Tokens of context a paged DSpark draft block attends: the newest W
     # (including the block's own rows), 0 (default) = the whole context.
-    "ATOM_DSPARK_DRAFT_WINDOW": lambda: int(
-        os.getenv("ATOM_DSPARK_DRAFT_WINDOW", "0")
-    ),
+    "ATOM_DSPARK_DRAFT_WINDOW": lambda: int(os.getenv("ATOM_DSPARK_DRAFT_WINDOW", "0")),
     # Kimi-K3 DSpark GQA draft (RadixArk): the order of its own KV pool. SHUFFLE
     # is written by `reshape_and_cache(asm_layout=True)` and read with
     # `shuffled_kv_cache`, the layout gfx1250's 3D Gluon `unified_attention`
@@ -1652,7 +1654,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 1 (default): on gfx1250, run the KDA speculative verify (short conv + ReplaySSM step) as one aiter Gluon
     # kernel (aiter.ops.triton.attention.kda_replayssm_conv) whenever it covers the call, ahead of the HIP kernel
     # of ATOM_REPLAYSSM_KDA_HIP. 0: off.
-    "ATOM_REPLAYSSM_KDA_GLUONCONV": lambda: os.getenv("ATOM_REPLAYSSM_KDA_GLUONCONV", "1") == "1",
+    "ATOM_REPLAYSSM_KDA_GLUONCONV": lambda: os.getenv(
+        "ATOM_REPLAYSSM_KDA_GLUONCONV", "1"
+    )
+    == "1",
     # "fp32" | "fp16" | "bf16".  Storage dtype of the KDA temporal state pool,
     # whose per-token traffic dominates KDA decode; the recurrence itself
     # always accumulates in fp32.  fp16 over bf16 when narrowing: the state is

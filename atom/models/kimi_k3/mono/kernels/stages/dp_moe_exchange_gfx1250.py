@@ -341,6 +341,225 @@ def build_row_gather(
     return ExchangeKernel(name, launch, (ctas,), ctas, ROW_GATHER_ABI)
 
 
+ROW_GATHER_ROUTED_ABI = KernelAbi(
+    (
+        "own_latent",
+        "logits",
+        "bias",
+        "valid",
+        "latent",
+        "scales",
+        "ids",
+        "weights",
+        "peers",
+        "epochs",
+        "rank",
+    )
+)
+# A routed gather's pusher: a group of four MXFP4 blocks a thread (one packed
+# scale word), a row of the latent's groups.
+PACK_GROUPS = LATENT // 128
+
+
+def build_row_gather_routed(
+    ranks: int, rows: int, bank_rows: int | None = None
+) -> ExchangeKernel:
+    """D's routing, ``build_row_pack`` and ``build_row_gather`` in one launch:
+    every pusher CTA routes the own rows its lines cover (a wave a row,
+    ``k2_dp_route_gfx1250.dp_route_row``: bit for bit D's production
+    ``biased_grouped_topk``, a row at or past ``valid[0]`` ids -1 and weights
+    0) and packs them (MXFP4 by Kimi's rule, ``build_row_pack``'s) into LDS,
+    then pushes its lines from there as ``build_row_gather`` does; the pollers
+    are ``build_row_gather``'s. A row is routed and packed by every
+    destination's pushers alike: no hand-off between CTAs, no launch between
+    the router and the exchange. ``own_latent`` BF16 ``[rows, LATENT]``,
+    ``logits`` BF16 ``[rows, EXPERTS]``, ``bias`` FP32 ``[EXPERTS]``, ``valid``
+    one i32 (the step's real rows)."""
+    from atom.models.kimi_k3.mono.kernels.stages import k2_dp_route_gfx1250 as route
+    from atom.models.kimi_k3.mono.kernels.stages.k2_front_tdm_gfx1250 import (
+        _fp4_word,
+    )
+    from atom.models.kimi_k3.mono.kernels.stages.moe_gfx1250 import _e8m0_roundup
+
+    if ranks < 1 or rows < 1:
+        raise ValueError("a row gather needs ranks and rows")
+    own_lines = rows * ROW_LINES
+    polls = ranks * own_lines
+    per, dest_ctas, poll_per, poll_ctas = _fit(ranks * own_lines, polls, ranks)
+    push_ctas = ranks * dest_ctas
+    ctas = push_ctas + poll_ctas
+    poll_stride = poll_ctas * THREADS
+    bank_rows = rows if bank_rows is None else bank_rows
+    if bank_rows < rows:
+        raise ValueError(f"banks of {bank_rows} rows cannot take {rows}")
+    bank_words = ranks * bank_rows * ROW_LINES * LINE_WORDS
+    # the own rows a pusher CTA's lines touch, at most
+    cta_rows = min(rows, -(-(THREADS * per) // ROW_LINES) + 1)
+    waves = THREADS // 32
+    if cta_rows > waves:
+        raise ValueError(f"{cta_rows} rows a pusher CTA: more than its waves")
+    packed_words = cta_rows * ROW_WORDS
+    if packed_words > POLLER_LDS_WORDS:
+        raise ValueError("a routed gather's pusher LDS does not fit")
+    sort_words = waves * route.ROUTE_WORDS
+    # the packers: the waves past the routing ones (all of them when the
+    # routing takes every wave), a thread a group of four MXFP4 blocks
+    pack_waves = waves - cta_rows if cta_rows < waves else waves
+    pack_first = cta_rows * 32 if cta_rows < waves else 0
+    pack_items = cta_rows * PACK_GROUPS
+    pack_rounds = -(-pack_items // (pack_waves * 32))
+    name = f"k3_dp_moe_row_gather_routed_r{ranks}_s{rows}" + (
+        "" if bank_rows == rows else f"_b{bank_rows}"
+    )
+    scales_word = packed_offset(1)
+
+    @fx.struct
+    class Lds:
+        hold: fx.Array[fx.Int32, POLLER_LDS_WORDS, 16]
+        # the routing waves' sort slots (``_ranked`` keeps f32 there)
+        sort: fx.Array[fx.Float32, sort_words, 16]
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(
+        own_latent: Int64,
+        logits: Int64,
+        bias: Int64,
+        valid: Int64,
+        latent: Int64,
+        scales: Int64,
+        ids: Int64,
+        weights: Int64,
+        peers: Int64,
+        epochs: Int64,
+        rank: Int32,
+    ):
+        tid = fx.Int32(fx.thread_idx.x)
+        bid = fx.Int32(fx.block_idx.x)
+        lane = tid % 32
+        wave = tid // 32
+        epoch = _epoch_of(epochs, bid)
+        bank = (epoch & 1) * bank_words
+        lds = fx.SharedAllocator().allocate(Lds).peek()
+        if bid < push_ctas:
+            destination = bid // dest_ctas
+            line0 = (bid % dest_ctas) * (THREADS * per)
+            row0 = line0 // ROW_LINES
+            packed = lds.hold.ptr
+            red = lds.sort.ptr
+            real = fx.Int32(
+                bo.buffer_load(rsrc(valid), fx.Int32(0), vec_width=1, dtype=T.i32)
+            )
+            # the routes: a wave a row
+            if wave < cta_rows:
+                row = row0 + wave
+                if row < rows:
+                    expert = fx.Int32(-1)
+                    weight = fx.Float32(0.0)
+                    if row < real:
+                        expert, weight = route.dp_route_row(
+                            logits, bias, row, lane, red + wave * route.ROUTE_WORDS
+                        )
+                    if lane < TOPK:
+                        at = packed + wave * ROW_WORDS
+                        fx.ptr_store(expert, at + packed_offset(2) + lane)
+                        fx.ptr_store(
+                            weight.bitcast(fx.Int32), at + packed_offset(3) + lane
+                        )
+            # the latent, beside the routing (on its own waves where there are
+            # any): a thread four MXFP4 blocks (128 values, a scale word)
+            for g in range_constexpr(pack_rounds):
+                item = tid - pack_first + g * (pack_waves * 32)
+                local_row = item // PACK_GROUPS
+                group = item % PACK_GROUPS
+                row = row0 + local_row
+                if (tid >= pack_first) & (item < pack_items) & (row < rows):
+                    source = rsrc(own_latent)
+                    codes = fx.Int32(0)
+                    at = packed + local_row * ROW_WORDS
+                    for b in range_constexpr(4):
+                        block = group * 4 + b
+                        words = []
+                        for q in range_constexpr(4):
+                            loaded = fx.Vector(
+                                bo.buffer_load(
+                                    source,
+                                    row * (LATENT // 2) + block * 16 + q * 4,
+                                    vec_width=4,
+                                    dtype=T.i32,
+                                )
+                            )
+                            words.extend(fx.Int32(loaded[i]) for i in range(4))
+                        maximum_bits = fx.Int32(0)
+                        for word in words:
+                            maximum_bits = fx.max(maximum_bits, word & 0x7FFF)
+                            maximum_bits = fx.max(maximum_bits, (word >> 16) & 0x7FFF)
+                        code = _e8m0_roundup((maximum_bits << 16).bitcast(fx.Float32))
+                        reciprocal = ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)
+                        for q in range_constexpr(4):
+                            fx.ptr_store(
+                                _fp4_word(words[4 * q : 4 * q + 4], code, reciprocal),
+                                at + block * 4 + q,
+                            )
+                        codes = codes | ((code & 0xFF) << (8 * b))
+                    fx.ptr_store(codes, at + scales_word + group)
+            gpu.barrier()
+            base = load_ptr64(peers, destination)
+            for i in range_constexpr(per):
+                line = line0 + tid + i * THREADS
+                if line < own_lines:
+                    local = line - row0 * ROW_LINES
+                    words = [
+                        fx.ptr_load(packed + local * PAYLOAD_WORDS + w)
+                        for w in range_constexpr(PAYLOAD_WORDS)
+                    ]
+                    at = fx.Int64(bank + (rank * own_lines + line) * LINE_WORDS) * 4
+                    _store_line_sys(
+                        base + at, fx.Vector.from_elements(words + [epoch], fx.Int32)
+                    )
+        else:
+            # the reservation is touched, so it is kept
+            fx.ptr_store(fx.Int32(0), lds.hold.ptr + tid)
+            mine = rsrc(load_ptr64(peers, rank))
+            for i in range_constexpr(poll_per):
+                index = (bid - push_ctas) * THREADS + tid + i * poll_stride
+                if index < polls:
+                    got = _poll_lines(mine, [bank + index * LINE_WORDS], epoch)
+                    _unpack(
+                        got,
+                        index // ROW_LINES,
+                        index % ROW_LINES,
+                        latent,
+                        scales,
+                        ids,
+                        weights,
+                    )
+        gpu.barrier()
+        _store_epochs(epochs, epoch, bid, tid, ctas)
+
+    @flyc.jit
+    def launch(
+        own_latent: Int64,
+        logits: Int64,
+        bias: Int64,
+        valid: Int64,
+        latent: Int64,
+        scales: Int64,
+        ids: Int64,
+        weights: Int64,
+        peers: Int64,
+        epochs: Int64,
+        rank: Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        kernel(
+            own_latent, logits, bias, valid, latent, scales, ids, weights, peers,
+            epochs, rank,
+        ).launch(grid=(ctas,), block=(THREADS,), stream=stream)  # fmt: skip
+
+    ROW_GATHER_ROUTED_ABI.check(kernel, launch)
+    return ExchangeKernel(name, launch, (ctas,), ctas, ROW_GATHER_ROUTED_ABI)
+
+
 @traced
 def _unpack(got, token, line, latent, scales, ids, weights):
     """A polled line's three words into its section's array: section ``s``

@@ -906,6 +906,262 @@ def build_dp_norm_up(group_rows: int, eps: float) -> DpProjectionKernel:
     return DpProjectionKernel(name, launch, (UP_CTAS,), (THREADS,), DP_NORM_UP_ABI)
 
 
+SCATTER_NORM_UP_ABI = KernelAbi(
+    (
+        "grouped",
+        "ids",
+        "weights",
+        "peers",
+        "counters",
+        "epochs",
+        "norm_weight",
+        "up_weight",
+        "normed",
+        "out",
+        "flags",
+        "row_epochs",
+        "rank",
+    )
+)
+
+
+@traced
+def _reduce_norm_row(
+    mine, ids, norm_weight, normed, token, rank, rows, bank_rows, ranks, bank,
+    tid, lane, wave, squares, eps,
+):  # fmt: skip
+    """Own row ``token``: the ranks' partials in the bulk scatter's banks
+    summed in rank order in fp32 and rounded to bf16 (``_bulk_reduce``'s
+    arithmetic, a pad row zero), then ``rmsnorm2d_fwd`` of it into
+    ``normed[token]`` at device scope (``_norm_row``'s arithmetic). Each
+    thread reduces the two runs of eight it normalizes: no round trip of the
+    routed row through memory."""
+    from atom.models.kimi_k3.mono.kernels.stages import dp_moe_exchange_gfx1250 as ex
+    from atom.models.kimi_k3.mono.kernels.stages.k2_tail_gfx1250 import (
+        _normalize,
+        _rcp,
+    )
+
+    live = tid < NORM_THREADS
+    base = (tid % WAVE_SIZE) * NORM_RUN + (tid // WAVE_SIZE) * (
+        2 * NORM_RUN * WAVE_SIZE
+    )
+    base = live.select(base, fx.Int32(0))
+    scheduled = ex._live(ids, rank * rows + token)
+    local = rsrc(mine)
+    values = []
+    for run in range_constexpr(2):
+        element = base + run * (NORM_RUN * WAVE_SIZE)
+        copies = [
+            ex._eight(
+                local,
+                bank // 2 + (p * bank_rows + token) * LATENT + element,
+                ex.SCOPE_SYS_LOAD,
+            )
+            for p in range(ranks)
+        ]
+        reduced = copies[0]
+        for copy in copies[1:]:
+            reduced = [a + b for a, b in zip(reduced, copy)]
+        values += [scheduled.select(ex.bf16_round(v), fx.Float32(0.0)) for v in reduced]
+    square = values[0] * values[0]
+    for value in values[1:]:
+        square = square + value * value
+    total = live.select(square, fx.Float32(0.0))
+    total = butterfly(total, (1, 2, 4, 8, 16), architecture=GFX1250)
+    if lane == 0:
+        fx.ptr_store(total, squares + wave)
+    gpu.barrier()
+    sums = [fx.ptr_load(squares + w) for w in range_constexpr(WAVES)]
+    pairs = [sums[2 * i] + sums[2 * i + 1] for i in range_constexpr(WAVES // 2)]
+    quads = [pairs[2 * i] + pairs[2 * i + 1] for i in range_constexpr(WAVES // 4)]
+    total = quads[0] + quads[1]
+    mean = fx.Float32(
+        fx.Float64(total * _rcp(fx.Float32(float(LATENT)))) + fx.Float64(eps)
+    )
+    rstd = hw_rsq(mean)
+    if live:
+        for run in range_constexpr(2):
+            at = base + run * (NORM_RUN * WAVE_SIZE)
+            gains = _norm_bf16_run(norm_weight, at)
+            out = [
+                _normalize(v, g, rstd)
+                for v, g in zip(values[run * NORM_RUN : (run + 1) * NORM_RUN], gains)
+            ]
+            words = (
+                fx.Vector.from_elements(out, fx.Float32)
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)
+            )
+            bo.buffer_store(
+                words, rsrc(normed), (token * LATENT + at) // 2, cache_modifier=CM_DEV
+            )
+
+
+def build_scatter_norm_up(
+    ranks: int,
+    rows: int,
+    group: tuple[int, int] | None,
+    bank_rows: int,
+    group_rows: int,
+    eps: float,
+) -> DpProjectionKernel:
+    """The DP TP-sliced MoE section's tail in one launch: the bulk scatter's
+    push (``dp_moe_exchange_gfx1250._bulk_push``, its ``UP_CTAS`` CTAs
+    ``UP_CTAS / ranks`` a destination), then CTA ``b < rows`` reduces own row
+    ``b`` from the ranks' partials and normalizes it (``_reduce_norm_row``:
+    the bulk reduce's then ``rmsnorm2d_fwd``'s arithmetic), every CTA waits for
+    every row's flag, and the latent up-projection (``build_dp_norm_up``'s
+    GEMV) writes ``out`` ``[rows, HIDDEN]`` bf16. The up weights' first slabs
+    are in flight under the exchange's wait. Bit for bit the bulk scatter,
+    ``rmsnorm2d_fwd`` and ``build_dp_up`` in a row.
+
+    ``counters`` / ``epochs`` / the banks: this build's own (``ranks`` i32,
+    ``UP_CTAS`` i32, ``scatter_bulk_bank_bytes(ranks, bank_rows)``), apart from
+    the bulk scatter's: its chunks a destination differ. ``flags`` /
+    ``row_epochs``: ``UP_CTAS`` i32 each, zeroed once."""
+    from atom.models.kimi_k3.mono.kernels.stages import dp_moe_exchange_gfx1250 as ex
+
+    if UP_CTAS % ranks:
+        raise ValueError(f"{ranks} ranks do not divide {UP_CTAS} CTAs")
+    chunks = UP_CTAS // ranks
+    if ex.ROW_WORDS8 % chunks:
+        raise ValueError(f"a row's {ex.ROW_WORDS8} words do not split in {chunks}")
+    words_a_chunk = ex.ROW_WORDS8 // chunks
+    if bank_rows < rows:
+        raise ValueError(f"banks of {bank_rows} rows cannot take {rows}")
+    group_rows = _group_rows(group_rows)
+    if rows > group_rows:
+        raise ValueError(f"{rows} rows: one group of {group_rows} at most")
+    overlay_lds = _overlay_lds(group_rows)
+    slab, depth = _tdm_shape(group_rows)
+    tiles = group_rows // ROWS
+    bank_bytes = ranks * bank_rows * LATENT * 2
+    flags_at = 2 * bank_bytes
+    tag = f"{eps:.0e}".replace("-", "m").replace("+", "")
+    name = (
+        f"k3_dp_moe_scatter_norm_up_r{ranks}_s{rows}_g{group_rows}_e{tag}"
+        + ("" if group is None else f"_e{group[0]}x{group[1]}")
+        + ("" if bank_rows == rows else f"_b{bank_rows}")
+    )
+    sources = SOURCES
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(
+        grouped: Int64,
+        ids: Int64,
+        weights: Int64,
+        peers: Int64,
+        counters: Int64,
+        epochs: Int64,
+        norm_weight: Int64,
+        up_weight: Int64,
+        normed: Int64,
+        out: Int64,
+        flags: Int64,
+        row_epochs: Int64,
+        rank: Int32,
+    ):
+        _ = sources
+        tid, lane, wave = _wave_lane()
+        bid = fx.Int32(fx.block_idx.x)
+        row0 = bid * (TASKS * ROWS)
+        epoch = ex._epoch_of(epochs, bid)
+        bank = (epoch & 1) * bank_bytes
+        union = fx.SharedAllocator().allocate(overlay_lds)
+        lds = SimpleNamespace(gemv=union.gemv.peek().gemv, red=union.red.peek().red)
+
+        def prologue():
+            # the token slabs' LDS (``red`` overlays it) holds no copy yet
+            ex._bulk_push(
+                grouped, ids, weights, peers, counters, rank, rows, bank_rows,
+                group, epoch, bank, flags_at, bid, tid, ranks, chunks,
+                words_a_chunk,
+            )  # fmt: skip
+            row_epoch = ld_i32(row_epochs, bid) + 1
+            if bid < rows:
+                mine = ex.load_ptr64(peers, rank)
+                if tid < ranks:
+                    at = mine + fx.Int64(flags_at + tid * 4)
+                    flag = ex._load32_sys(at)
+                    while flag < epoch:
+                        rocdl.s_sleep(1)
+                        flag = ex._load32_sys(at)
+                gpu.barrier()
+                _reduce_norm_row(
+                    mine, ids, norm_weight, normed, bid, rank, rows, bank_rows,
+                    ranks, bank, tid, lane, wave, lds.red.ptr, eps,
+                )  # fmt: skip
+            # the barrier waits out every wave's normed stores before the flag
+            gpu.barrier()
+            if tid == 0:
+                st_dev(row_epoch, flags, bid)
+                bo.buffer_store(row_epoch, rsrc(row_epochs), bid)
+            if tid < rows:
+                flag = fx.Int32(ld_dev(flags, tid))
+                while flag != row_epoch:
+                    rocdl.s_sleep(1)
+                    flag = fx.Int32(ld_dev(flags, tid))
+            gpu.barrier()
+
+        accumulators = gemv_tdm.project(
+            lds.gemv.ptr,
+            normed,
+            LATENT,
+            group_rows,
+            up_weight,
+            fx.Int32(HIDDEN),
+            LATENT,
+            [row0, row0 + ROWS],
+            lane,
+            wave,
+            depth=depth,
+            prologue=prologue,
+            x_cache_policy=CM_DEV,
+            valid=fx.Int32(rows),
+            slab_cols=slab,
+            weight_cache_policy=_KEEP_WEIGHTS,
+        )
+        _store_group(
+            lds, accumulators, out, HIDDEN, row0, fx.Int32(rows), tid, lane, wave,
+            tiles,
+        )  # fmt: skip
+        gpu.barrier()
+        ex._store_epochs(epochs, epoch, bid, tid, UP_CTAS)
+
+    @flyc.jit
+    def launch(
+        grouped: Int64,
+        ids: Int64,
+        weights: Int64,
+        peers: Int64,
+        counters: Int64,
+        epochs: Int64,
+        norm_weight: Int64,
+        up_weight: Int64,
+        normed: Int64,
+        out: Int64,
+        flags: Int64,
+        row_epochs: Int64,
+        rank: Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        _ = sources
+        kernel(
+            grouped, ids, weights, peers, counters, epochs, norm_weight,
+            up_weight, normed, out, flags, row_epochs, rank,
+            value_attrs=gemv_tdm.CLUSTER_LAUNCH["value_attrs"],
+        ).launch(
+            grid=(UP_CTAS,),
+            block=(THREADS,),
+            stream=stream,
+            cluster=gemv_tdm.CLUSTER_LAUNCH["cluster"],
+        )  # fmt: skip
+
+    SCATTER_NORM_UP_ABI.check(kernel, launch)
+    return DpProjectionKernel(name, launch, (UP_CTAS,), (THREADS,), SCATTER_NORM_UP_ABI)
+
+
 # -- Wide K2-DP: four tasks a CTA, K split over a CTA pair of the TDM cluster --
 #
 # At c192's 64-128 rows the TDM GEMV moves every token row of every slab

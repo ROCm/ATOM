@@ -803,13 +803,16 @@ class KimiSparseMoeBlock(nn.Module):
         self.dp_tpmoe_planes = reslice_block(self)
 
     def dp_tpmoe_experts(
-        self, routed_input: torch.Tensor, router_logits: torch.Tensor
+        self, routed_input: torch.Tensor, router_logits: torch.Tensor, tail=None
     ) -> torch.Tensor:
         """The routed rows: on the DP TP-sliced MoE where it serves the step (a
         DP-agreed width; the layer's own routing, pad rows -1, then the
         section's pack, gather, fused MoE and scatter-reduce), else
         ``self.experts``. Decided here, per call: the op is opaque to the
-        trace, and a graph capture records the side its width takes."""
+        trace, and a graph capture records the side its width takes. ``tail``
+        (``_dp_tail``'s, the section serving the call): the routed norm and the
+        up-projection inside the section's last launch, ``[rows, HIDDEN]``
+        back."""
         experts = self.experts
         if not self.dp_tpmoe.serves(routed_input.shape[0]):
             out = experts(routed_input, router_logits)
@@ -820,12 +823,77 @@ class KimiSparseMoeBlock(nn.Module):
             ):
                 out = out.clone()
             return out
+        if self._dp_routes_in_gather() and router_logits.dtype == torch.bfloat16:
+            # D's routing inside the section's gather: no top-k launch
+            from atom.utils.forward_context import pass_scheduled_tokens_gpu
+
+            return self.dp_tpmoe.forward(
+                self.dp_tpmoe_planes,
+                routed_input,
+                logits=router_logits,
+                bias=experts.e_score_correction_bias,
+                valid=pass_scheduled_tokens_gpu(routed_input.shape[0]),
+                tail=tail,
+            )
         topk_weights, topk_ids = experts.quant_method.select_experts(
             experts, routed_input, experts._routing_logits(routed_input, router_logits)
         )
         return self.dp_tpmoe.forward(
-            self.dp_tpmoe_planes, routed_input, topk_ids, topk_weights
+            self.dp_tpmoe_planes, routed_input, topk_ids, topk_weights, tail=tail
         )
+
+    def _dp_tail(self, routed_input: torch.Tensor):
+        """``(norm_weight, up_weight, eps)`` where the DP TP-sliced MoE serves
+        this call and may end in the routed norm and the up-projection
+        (``build_scatter_norm_up``: K2-DP's up GEMV, its weights from the
+        layer's K2-DP binding; a norm folding no quant), else None. Opt-in, DP
+        part ``tail``: exact on 4 ranks, not yet run end to end."""
+        k2_dp = getattr(self, "k2_dp", None)
+        norm = self.routed_expert_norm
+        if (
+            self.dp_tpmoe is None
+            or k2_dp is None
+            or norm is None
+            or getattr(self, "fuse_routed_norm_quant", False)
+            or getattr(self, "fuse_routed_triton_mxfp4_quant", False)
+            or "tail" not in envs.ATOM_KIMI_MONO_DP_PARTS
+            or not self.dp_tpmoe.serves(routed_input.shape[0])
+        ):
+            return None
+        weight = getattr(norm, "weight", None)
+        eps = getattr(norm, "eps", None)
+        if weight is None or eps is None or weight.dtype != torch.bfloat16:
+            return None
+        return weight, k2_dp.w_up, float(eps)
+
+    def _dp_routes_in_gather(self) -> bool:
+        """Whether the section's gather may route (``build_row_gather_routed``:
+        D's production ``biased_grouped_topk`` bit for bit): one expert group,
+        sigmoid scores renormalized, routed scale 1, an FP32 correction bias,
+        no custom routing, no fake-EPLB logits, no fused shared expert. Opt-in,
+        DP part ``rgather``: exact on 16 ranks but no faster there (each
+        destination's pushers route their rows again). Decided once."""
+        held = getattr(self, "_dp_route_ok", None)
+        if held is None:
+            e = self.experts
+            bias = getattr(e, "e_score_correction_bias", None)
+            held = (
+                bool(getattr(e, "use_grouped_topk", False))
+                and getattr(e, "num_expert_group", 1) in (1, None)
+                and getattr(e, "topk_group", 1) in (1, None)
+                and bool(getattr(e, "renormalize", False))
+                and getattr(e, "scoring_func", None) == "sigmoid"
+                and float(getattr(e, "routed_scaling_factor", 1.0) or 1.0) == 1.0
+                and getattr(e, "custom_routing_function", None) is None
+                and getattr(e, "balance_router_logits", None) is None
+                and int(getattr(e, "num_fused_shared_experts", 0) or 0) == 0
+                and bias is not None
+                and bias.dtype == torch.float32
+                and int(getattr(e, "top_k", 0)) == 16
+                and "rgather" in envs.ATOM_KIMI_MONO_DP_PARTS
+            )
+            self._dp_route_ok = held
+        return held
 
     def _routed_experts(
         self, routed_input: torch.Tensor, router_logits: torch.Tensor
@@ -1135,9 +1203,18 @@ class KimiSparseMoeBlock(nn.Module):
         alt = self.alt_stream
         alt.wait_stream(current)
 
+        tail = None
         if self.use_latent_moe:
             router_logits, routed_input = self.k2_dp_front(hidden_states)
-            routed_output = self._routed_experts(routed_input, router_logits)
+            if self.tp_size == 1:
+                tail = self._dp_tail(routed_input)
+            if tail is not None:
+                # the section ends in the routed norm and the up-projection
+                routed_output = self.dp_tpmoe_experts(
+                    routed_input, router_logits, tail=tail
+                )
+            else:
+                routed_output = self._routed_experts(routed_input, router_logits)
         else:
             routed_output = self.routed_expert_forward(hidden_states)
 
@@ -1151,7 +1228,8 @@ class KimiSparseMoeBlock(nn.Module):
                 current.wait_stream(alt)
                 routed_output = tensor_model_parallel_all_reduce(routed_output)
 
-            routed_output = self.k2_dp_norm_up(routed_output)
+            if tail is None:
+                routed_output = self.k2_dp_norm_up(routed_output)
 
             if self.tp_size == 1:
                 current.wait_stream(alt)

@@ -53,7 +53,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from atom.models.kimi_k3.mono.config import EXPERTS, LATENT, MOE_INTER, TOPK
+from atom.models.kimi_k3.mono.config import EXPERTS, HIDDEN, LATENT, MOE_INTER, TOPK
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -390,6 +390,8 @@ class _Width:
     gather: object
     moe: object
     scatter: object
+    gather_routed: object = None
+    tail: object = None
     buffers: dict = field(default_factory=dict)
 
 
@@ -421,7 +423,10 @@ class TpMoeSection:
         self.ex, self.moe = ex, moe
         ranks = layout.ranks
         gather_bytes = ex.gather_bank_bytes(ranks, MAX_RANK_ROWS)
-        nbytes = gather_bytes + ex.scatter_bulk_bank_bytes(ranks, MAX_RANK_ROWS)
+        scatter_bytes = ex.scatter_bulk_bank_bytes(ranks, MAX_RANK_ROWS)
+        # the fused tail's banks (``k2_dp_gfx1250.build_scatter_norm_up``):
+        # its own, as its chunks a destination differ from the scatter's
+        nbytes = gather_bytes + 2 * scatter_bytes
         symm_mem.set_backend("MORI")
         self.banks = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
         self.banks.zero_()
@@ -430,17 +435,25 @@ class TpMoeSection:
         _need(len(ptrs) == ranks and all(ptrs), "symm_mem mapped no peer")
         self.gather_peers = torch.tensor(ptrs, dtype=torch.int64, device=device)
         self.scatter_peers = self.gather_peers + gather_bytes
+        self.tail_peers = self.scatter_peers + scatter_bytes
         i32 = {"dtype": torch.int32, "device": device}
         self.gather_epochs = torch.zeros(ex.MAX_CTAS, **i32)
         self.scatter_epochs = torch.zeros(ex.MAX_CTAS, **i32)
         # the bulk scatter's per-destination push counters (monotonic)
         self.scatter_counters = torch.zeros(ranks, **i32)
+        # the fused tail's: push counters, CTA epochs, row flags and epochs
+        self.tail_counters = torch.zeros(ranks, **i32)
+        self.tail_epochs = torch.zeros(ex.MAX_CTAS, **i32)
+        self.tail_flags = torch.zeros(ex.MAX_CTAS, **i32)
+        self.tail_row_epochs = torch.zeros(ex.MAX_CTAS, **i32)
+        self.tail_eps: float | None = None
         tokens = ranks * MAX_RANK_ROWS
         self.moe_flags = torch.zeros(
             max(tokens * TOPK, EXPERTS) * moe.FLAG_WORDS, **i32
         )
         self.moe_state = torch.zeros(moe.MOE_STATE_WORDS, **i32)
         self.widths: dict[int, _Width] = {}
+        self._row_counts: dict[int, torch.Tensor] = {}
 
     def serves(self, rows: int) -> bool:
         """Whether a step of ``rows`` rows a rank, agreed across DP, runs
@@ -462,6 +475,14 @@ class TpMoeSection:
             and not getattr(context.forward_mode, "tbo_collective_active", False)
         )
 
+    def _all_rows(self, rows: int) -> torch.Tensor:
+        """A device i32 of ``rows``: every row real (no pass count given)."""
+        held = self._row_counts.get(rows)
+        if held is None:
+            held = torch.full((1,), rows, dtype=torch.int32, device=self.device)
+            self._row_counts[rows] = held
+        return held
+
     def _width(self, rows: int) -> _Width:
         width = self.widths.get(rows)
         if width is None:
@@ -476,6 +497,11 @@ class TpMoeSection:
                 # split into several union entries instead
                 self.moe.build_moe(tokens, group=group, max_pick_tiles=MAX_PICK_TILES),
                 ex.build_scatter_bulk(ranks, rows, group, bank_rows=MAX_RANK_ROWS),
+            )
+            # D's routing, the pack and the gather in one launch (``forward``'s
+            # ``logits``): no top-k or pack launch ahead of the exchange
+            width.gather_routed = ex.build_row_gather_routed(
+                ranks, rows, bank_rows=MAX_RANK_ROWS
             )
             i32 = {"dtype": torch.int32, "device": self.device}
             bf16 = {"dtype": torch.bfloat16, "device": self.device}
@@ -502,36 +528,71 @@ class TpMoeSection:
         self,
         planes: TpMoePlanes,
         latent: torch.Tensor,
-        topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor | None = None,
+        topk_weights: torch.Tensor | None = None,
+        logits: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+        valid: torch.Tensor | None = None,
+        tail=None,
     ) -> torch.Tensor:
         """The routed rows (``[rows, LATENT]`` bf16) of this rank's tokens:
         ``latent`` ``[rows, LATENT]`` bf16, their logical routes (a pad row's
-        -1) and weights (f32)."""
+        -1) and weights (f32). With ``logits`` (bf16 ``[rows, EXPERTS]``),
+        ``bias`` (the router's FP32 correction bias) and ``valid`` (one i32 on
+        the device: the step's real rows) in place of the routes, the routing
+        is the gather's (``build_row_gather_routed``: D's production
+        ``biased_grouped_topk`` bit for bit) and no pack launches. ``tail``
+        (``(norm_weight, up_weight, eps)``: the routed norm's bf16 gain and
+        eps, the latent up-projection's plain bf16 ``[HIDDEN, LATENT]``): the
+        scatter, the routed norm and the up-projection in one launch
+        (``build_scatter_norm_up``), returning ``[rows, HIDDEN]``."""
         rows = latent.shape[0]
         width = self._width(rows)
         b = width.buffers
         stream = torch.cuda.current_stream()
         latent = latent.contiguous()
-        ids = topk_ids.to(torch.int32).contiguous()
-        weights = topk_weights.to(torch.float32).contiguous()
-        width.pack.launcher(
-            latent.data_ptr(), ids.data_ptr(), weights.data_ptr(),
-            b["packed"].data_ptr(), stream=stream,
-        )  # fmt: skip
         rank = self.layout.rank
-        width.gather.launcher(
-            b["packed"].data_ptr(), b["latent"].data_ptr(), b["scales"].data_ptr(),
-            b["ids"].data_ptr(), b["weights"].data_ptr(),
-            self.gather_peers.data_ptr(), self.gather_epochs.data_ptr(), rank,
-            stream=stream,
-        )  # fmt: skip
+        if logits is not None:
+            if valid is None:
+                valid = self._all_rows(rows)
+            width.gather_routed.launcher(
+                latent.data_ptr(), logits.contiguous().data_ptr(), bias.data_ptr(),
+                valid.data_ptr(), b["latent"].data_ptr(), b["scales"].data_ptr(),
+                b["ids"].data_ptr(), b["weights"].data_ptr(),
+                self.gather_peers.data_ptr(), self.gather_epochs.data_ptr(), rank,
+                stream=stream,
+            )  # fmt: skip
+        else:
+            ids = topk_ids.to(torch.int32).contiguous()
+            weights = topk_weights.to(torch.float32).contiguous()
+            width.pack.launcher(
+                latent.data_ptr(), ids.data_ptr(), weights.data_ptr(),
+                b["packed"].data_ptr(), stream=stream,
+            )  # fmt: skip
+            width.gather.launcher(
+                b["packed"].data_ptr(), b["latent"].data_ptr(),
+                b["scales"].data_ptr(), b["ids"].data_ptr(), b["weights"].data_ptr(),
+                self.gather_peers.data_ptr(), self.gather_epochs.data_ptr(), rank,
+                stream=stream,
+            )  # fmt: skip
         w13, w13s, w2, w2s = planes.bases(self.layout.first)
         width.moe.launcher(
             b["ids"].data_ptr(), b["latent"].data_ptr(), b["scales"].data_ptr(),
             w13, w13s, w2, w2s, b["inter"].data_ptr(), b["grouped"].data_ptr(),
             self.moe_flags.data_ptr(), self.moe_state.data_ptr(), stream=stream,
         )  # fmt: skip
+        if tail is not None:
+            norm_weight, up_weight, eps = tail
+            kernel = self._tail(width, eps)
+            kernel.launcher(
+                b["grouped"].data_ptr(), b["ids"].data_ptr(), b["weights"].data_ptr(),
+                self.tail_peers.data_ptr(), self.tail_counters.data_ptr(),
+                self.tail_epochs.data_ptr(), norm_weight.data_ptr(),
+                up_weight.data_ptr(), b["normed"].data_ptr(), b["up"].data_ptr(),
+                self.tail_flags.data_ptr(), self.tail_row_epochs.data_ptr(), rank,
+                stream=stream,
+            )  # fmt: skip
+            return b["up"]
         width.scatter.launcher(
             b["grouped"].data_ptr(), b["ids"].data_ptr(), b["weights"].data_ptr(),
             b["routed"].data_ptr(), self.scatter_peers.data_ptr(),
@@ -539,6 +600,26 @@ class TpMoeSection:
             rank, stream=stream,
         )  # fmt: skip
         return b["routed"]
+
+    def _tail(self, width, eps: float):
+        """The width's fused tail, built at its first call (every layer's
+        routed norm has the one eps)."""
+        if width.tail is None:
+            from atom.models.kimi_k3.mono.kernels.stages import k2_dp_gfx1250 as k2dp
+
+            if self.tail_eps is not None and self.tail_eps != eps:
+                raise ValueError(f"routed norm eps {eps} after {self.tail_eps}")
+            self.tail_eps = eps
+            rows = width.rows
+            group_rows = next(g for g in k2dp.GROUP_ROWS_CHOICES if g >= rows)
+            width.tail = k2dp.build_scatter_norm_up(
+                self.layout.ranks, rows, self.layout.expert_range, MAX_RANK_ROWS,
+                group_rows, eps,
+            )  # fmt: skip
+            bf16 = {"dtype": torch.bfloat16, "device": self.device}
+            width.buffers["normed"] = torch.empty(rows, LATENT, **bf16)
+            width.buffers["up"] = torch.empty(rows, HIDDEN, **bf16)
+        return width.tail
 
 
 _SECTION: list[TpMoeSection] = []

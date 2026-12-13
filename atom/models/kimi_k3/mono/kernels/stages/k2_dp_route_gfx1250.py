@@ -248,6 +248,43 @@ def _argmax_picks(keys, sigmoids, lane):
 
 
 @traced
+def dp_route_row(logits, bias, token, lane, red):
+    """Wave's routing of a real row ``token``: lane ``k < 16``'s pick (expert,
+    weight) of the bf16 ``logits[token, :896]`` and the FP32 ``bias[896]``,
+    as ``emit_dp_route`` stores them (lanes past 15: weight 0). ``red``: the
+    wave's ``ROUTE_WORDS`` of LDS."""
+    keys, sigmoids = _load_row(logits, bias, token, lane)
+    bound = _bitonic_descending([_umax_tree(keys)], [fx.Int32(0)], lane)[0][0]
+    bound = fx.Uint32(readlane(fx.Int32(bound), TOPK - 1))
+    kept = _count_tree([key >= bound for key in keys])
+    survivors = readlane(
+        butterfly(kept, GFX1250.reduction_offsets, architecture=GFX1250), 0
+    )
+    my_expert = fx.Int32(0)
+    my_sigmoid = fx.Float32(0.0)
+    if survivors <= SLOTS:
+        if survivors <= WAVE:
+            one = _ranked(keys, sigmoids, bound, kept, survivors, red, lane, 1)
+            my_expert = one[0]
+            my_sigmoid = one[1]
+        else:
+            two = _ranked(keys, sigmoids, bound, kept, survivors, red, lane, 2)
+            my_expert = two[0]
+            my_sigmoid = two[1]
+    else:
+        picks = _argmax_picks(keys, sigmoids, lane)
+        my_expert = picks[0]
+        my_sigmoid = picks[1]
+    weight = (lane < TOPK).select(my_sigmoid, fx.Float32(0.0))
+    total = readlane(weight, 0)
+    for item in range_constexpr(1, TOPK):
+        total = total + readlane(weight, item)
+    scaled = weight * (fx.Float32(1.0) / total)
+    out = (total > fx.Float32(0.0)).select(scaled, fx.Float32(0.0))
+    return my_expert, out
+
+
+@traced
 def emit_dp_route(logits, bias, ids, weights, token, valid, lane, red):
     """Wave's routing of ``token``: ``ids[token, :16]`` (i32) and
     ``weights[token, :16]`` (f32) from the bf16 ``logits[token, :896]`` and the
@@ -258,34 +295,7 @@ def emit_dp_route(logits, bias, ids, weights, token, valid, lane, red):
             bo.buffer_store(fx.Int32(-1), rsrc(ids), token * TOPK + lane)
             bo.buffer_store(fx.Float32(0.0), rsrc(weights), token * TOPK + lane)
     else:
-        keys, sigmoids = _load_row(logits, bias, token, lane)
-        bound = _bitonic_descending([_umax_tree(keys)], [fx.Int32(0)], lane)[0][0]
-        bound = fx.Uint32(readlane(fx.Int32(bound), TOPK - 1))
-        kept = _count_tree([key >= bound for key in keys])
-        survivors = readlane(
-            butterfly(kept, GFX1250.reduction_offsets, architecture=GFX1250), 0
-        )
-        my_expert = fx.Int32(0)
-        my_sigmoid = fx.Float32(0.0)
-        if survivors <= SLOTS:
-            if survivors <= WAVE:
-                one = _ranked(keys, sigmoids, bound, kept, survivors, red, lane, 1)
-                my_expert = one[0]
-                my_sigmoid = one[1]
-            else:
-                two = _ranked(keys, sigmoids, bound, kept, survivors, red, lane, 2)
-                my_expert = two[0]
-                my_sigmoid = two[1]
-        else:
-            picks = _argmax_picks(keys, sigmoids, lane)
-            my_expert = picks[0]
-            my_sigmoid = picks[1]
-        weight = (lane < TOPK).select(my_sigmoid, fx.Float32(0.0))
-        total = readlane(weight, 0)
-        for item in range_constexpr(1, TOPK):
-            total = total + readlane(weight, item)
-        scaled = weight * (fx.Float32(1.0) / total)
-        out = (total > fx.Float32(0.0)).select(scaled, fx.Float32(0.0))
+        my_expert, out = dp_route_row(logits, bias, token, lane, red)
         if lane < TOPK:
             bo.buffer_store(my_expert, rsrc(ids), token * TOPK + lane)
             bo.buffer_store(out, rsrc(weights), token * TOPK + lane)
