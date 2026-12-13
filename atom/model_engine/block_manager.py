@@ -289,6 +289,14 @@ class BlockManager:
         self._recent_index_changes: deque[int] = deque(maxlen=_RECENT_INDEX_CHANGES)
         self._index_changes = 0
         self._index_clears = 0
+        # `allocate` puts an admission's fresh blocks in ascending id order
+        # (`_append_fresh_blocks`).
+        self.fresh_blocks_ascending: bool = envs.ATOM_KV_FRESH_BLOCKS_ASCENDING
+        if self.fresh_blocks_ascending:
+            logger.info(
+                "ATOM_KV_FRESH_BLOCKS_ASCENDING: an admission's fresh KV blocks "
+                "go into its block table in ascending id order"
+            )
         self.walk_memo: bool = envs.ATOM_PREFIX_WALK_MEMO
         # `_hit_walk`, whose ids `allocate` claims; off = per-block walks.
         self.fast_prefix_walk: bool = envs.ATOM_PREFIX_FAST_WALK
@@ -749,6 +757,43 @@ class BlockManager:
         block_id = self.kv.pop()
         self.kv.allocate(block_id)
         return block_id
+
+    def _append_fresh_blocks(self, block_table, count: int) -> None:
+        """Append `count` fresh blocks (`_fresh_block`) to `block_table`.
+
+        With `fresh_blocks_ascending` (ATOM_KV_FRESH_BLOCKS_ASCENDING) they go
+        in ascending id order. The pool still hands out the same blocks in the
+        same order, so what is evicted, and when, does not change; only which
+        table position each fresh block takes does, and none of them holds
+        anything yet.
+
+        Why the order matters: `deallocate` frees a table tail first, so the
+        pool's cached queue holds each freed request's run reversed, and an
+        admission that takes from it gets its ids in descending runs, broken
+        where a prefix hit took a block back; vacant blocks come lowest id
+        first, ascending. A P/D push pairs the producer's table with the
+        consumer's by position, sorts the pairs by destination and merges only
+        pairs whose ids step by +1 on both ends (`fabric.unit_batch`). A run
+        that ascends on one end where it descends on the other, which is the
+        common case, so costs one copy segment per block and per PAGE region:
+        12-10 PD pushed ~55 segments a block, each ~0.4 µs of the prefill
+        stage. Replaying that trace through this pool on both ends gives the
+        same ~55 in pop order and ~7.5 with both ends ascending; one end alone
+        gains nothing.
+        """
+        if not self.fresh_blocks_ascending or count <= 1:
+            for _ in range(count):
+                block_table.append(self._fresh_block())
+            return
+        fresh: list[int] = []
+        try:
+            for _ in range(count):
+                fresh.append(self._fresh_block())
+        finally:
+            # Whatever was taken goes into the table, as the loop above would
+            # have left it, so a failed admission still frees it.
+            fresh.sort()
+            block_table.extend(fresh)
 
     def disown_claimed_prefix(self, seq: Sequence, keep_blocks: int = 0) -> bool:
         """Make this seq's claimed canonical prefix private, in place.
@@ -2237,9 +2282,9 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
-        self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
-        for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
-            seq.block_table.append(self._fresh_block())
+        fresh = self.num_pool_blocks(len(seq)) - len(seq.block_table)
+        self.kv.prepare(fresh)
+        self._append_fresh_blocks(seq.block_table, fresh)
         seq.num_cached_tokens = num_cached_blocks * hbs
 
         # Per-request cache: claim this seq's slot indices from the

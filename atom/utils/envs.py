@@ -342,6 +342,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_INCREMENTAL_PUSH": lambda: _flag_env(
         "ATOM_MORIIO_INCREMENTAL_PUSH", "0"
     ),
+    # The fresh blocks one admission takes go into its block table in
+    # ascending id order rather than the order the pool handed them out
+    # (the same blocks, evicted alike). A P/D push coalesces only runs of
+    # ids contiguous on both ends, so it then posts runs instead of about one
+    # copy segment per block and layer region. Off by default; set it on
+    # both P and D (one end alone gains nothing).
+    "ATOM_KV_FRESH_BLOCKS_ASCENDING": lambda: _flag_env(
+        "ATOM_KV_FRESH_BLOCKS_ASCENDING", "0"
+    ),
     # Protect reused KV prefixes from one-off prefill scans. Opt-in.
     "ATOM_PREFIX_CACHE_POLICY": lambda: os.getenv("ATOM_PREFIX_CACHE_POLICY", "lru"),
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
