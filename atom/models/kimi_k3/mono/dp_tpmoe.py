@@ -433,11 +433,15 @@ class TpMoeSection:
         self.moe_state = torch.zeros(moe.MOE_STATE_WORDS, **i32)
         self.widths: dict[int, _Width] = {}
 
-    @staticmethod
-    def serves(rows: int) -> bool:
+    def serves(self, rows: int) -> bool:
         """Whether a step of ``rows`` rows a rank, agreed across DP, runs
-        here."""
+        here. A width's kernels are built while a decode graph is captured
+        (every rank captures the same widths); an eager step of a width not
+        captured stays on MegaMoE rather than compiling one mid-serving (a
+        GSM8K run's mixed steps hit dozens, ~40 s each)."""
         if not 1 <= rows <= MAX_RANK_ROWS:
+            return False
+        if rows not in self.widths and not torch.cuda.is_current_stream_capturing():
             return False
         from atom.utils.forward_context import get_forward_context
 
