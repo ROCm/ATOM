@@ -78,6 +78,11 @@ def main():
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--iters", type=int, default=200)
     parser.add_argument("--calls", type=int, default=16, help="launches a graph")
+    parser.add_argument(
+        "--bulk",
+        action="store_true",
+        help="the scatter-reduce over dense banks and a flag a source (build_scatter_bulk)",
+    )
     args = parser.parse_args()
 
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -95,7 +100,12 @@ def main():
     bank_rows = rows if args.bank_rows is None else args.bank_rows
     tokens = ranks * rows
     gather = ex.build_row_gather(ranks, rows, bank_rows=bank_rows)
-    scatter = ex.build_scatter_reduce(ranks, rows, bank_rows=bank_rows)
+    if args.bulk:
+        scatter = ex.build_scatter_bulk(ranks, rows, bank_rows=bank_rows)
+        scatter_bytes = ex.scatter_bulk_bank_bytes(ranks, bank_rows)
+    else:
+        scatter = ex.build_scatter_reduce(ranks, rows, bank_rows=bank_rows)
+        scatter_bytes = ex.scatter_bank_bytes(ranks, bank_rows)
     compile_kernels([(k.launcher, k.abi) for k in (gather, scatter)])
     if rank == 0:
         for k in (gather, scatter):
@@ -103,13 +113,12 @@ def main():
                 print(f"{k.name} grid {k.grid}: {resource}", flush=True)
 
     gather_bytes = ex.gather_bank_bytes(ranks, bank_rows)
-    _buffer, ptrs = _symm_buffer(
-        gather_bytes + ex.scatter_bank_bytes(ranks, bank_rows), group, device
-    )
+    _buffer, ptrs = _symm_buffer(gather_bytes + scatter_bytes, group, device)
     gather_peers = torch.tensor(ptrs, dtype=torch.int64, device=device)
     scatter_peers = gather_peers + gather_bytes
     gather_epochs = torch.zeros(ex.MAX_CTAS, dtype=torch.int32, device=device)
     scatter_epochs = torch.zeros(ex.MAX_CTAS, dtype=torch.int32, device=device)
+    scatter_counters = torch.zeros(ranks, dtype=torch.int32, device=device)
 
     i32 = {"dtype": torch.int32, "device": device}
     packed = torch.zeros(rows, ex.ROW_WORDS, **i32)
@@ -129,6 +138,13 @@ def main():
         )  # fmt: skip
 
     def launch_scatter():
+        if args.bulk:
+            scatter.launcher(
+                grouped.data_ptr(), ids.data_ptr(), route_weights.data_ptr(),
+                routed.data_ptr(), scatter_peers.data_ptr(), scatter_counters.data_ptr(),
+                scatter_epochs.data_ptr(), rank, stream=torch.cuda.current_stream(),
+            )  # fmt: skip
+            return
         scatter.launcher(
             grouped.data_ptr(), ids.data_ptr(), route_weights.data_ptr(), routed.data_ptr(),
             scatter_peers.data_ptr(), scatter_epochs.data_ptr(), rank,

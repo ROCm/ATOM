@@ -15,9 +15,11 @@ R = 8, or in two groups of 448 experts at R = 16 (EP2 x TP8):
   every rank's rows (``dp_moe_exchange_gfx1250.build_row_gather``);
 * the fused MXFP4 MoE (``moe_tdm_gfx1250.build_moe``) runs this rank's slice of
   its group's experts over every gathered token;
-* ``build_scatter_reduce`` sends each token's partial to the token's rank,
-  which sums the ranks' copies in rank order: the routed rows, as MegaMoE's
-  output (before the routed norm and the latent up-projection).
+* ``build_scatter_bulk`` pushes each token's partial to the token's rank as
+  dense 16 B words (one flag a source, not one a line: 18.5 vs 25.1 us at 16
+  ranks x 28 rows), which sums the ranks' copies in rank order: the routed
+  rows, as MegaMoE's output (before the routed norm and the latent
+  up-projection).
 
 A rank reads the bytes it reads under EP, with no busiest-rank imbalance, and
 the exchanges are fixed-shape. Attention, the KV layout and the P -> D transfer
@@ -38,9 +40,10 @@ across DP, as for a captured decode graph) and they are at most
 ``MAX_RANK_ROWS``; the decision is DP-agreed, so no rank enters the exchanges
 alone.
 
-NOT YET VALIDATED: no GPU has run this module (12-12). The kernels it chains
-were checked on CT11 + CT12 at their v1 commit (#954); the widened exchanges
-(``4bcc3160``) and this integration are untested.
+Validated at R = 8 (12-13, two trays, LL scatter): GSM8K 0-shot as MegaMoE's
+(0.976 both). The bulk scatter is checked exact at R = 16 by
+``tools/kimi_k3_dp_moe_exchange_check.py --bulk``; its end-to-end run at
+R = 16 is pending (#954).
 """
 
 from __future__ import annotations
@@ -409,7 +412,7 @@ class TpMoeSection:
         self.ex, self.moe = ex, moe
         ranks = layout.ranks
         gather_bytes = ex.gather_bank_bytes(ranks, MAX_RANK_ROWS)
-        nbytes = gather_bytes + ex.scatter_bank_bytes(ranks, MAX_RANK_ROWS)
+        nbytes = gather_bytes + ex.scatter_bulk_bank_bytes(ranks, MAX_RANK_ROWS)
         symm_mem.set_backend("MORI")
         self.banks = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
         self.banks.zero_()
@@ -421,6 +424,8 @@ class TpMoeSection:
         i32 = {"dtype": torch.int32, "device": device}
         self.gather_epochs = torch.zeros(ex.MAX_CTAS, **i32)
         self.scatter_epochs = torch.zeros(ex.MAX_CTAS, **i32)
+        # the bulk scatter's per-destination push counters (monotonic)
+        self.scatter_counters = torch.zeros(ranks, **i32)
         tokens = ranks * MAX_RANK_ROWS
         self.moe_flags = torch.zeros(
             max(tokens * TOPK, EXPERTS) * moe.FLAG_WORDS, **i32
@@ -457,7 +462,7 @@ class TpMoeSection:
                 # a task's M tiles capped: past 48 tokens a hot expert's picks
                 # split into several union entries instead
                 self.moe.build_moe(tokens, group=group, max_pick_tiles=MAX_PICK_TILES),
-                ex.build_scatter_reduce(ranks, rows, group, bank_rows=MAX_RANK_ROWS),
+                ex.build_scatter_bulk(ranks, rows, group, bank_rows=MAX_RANK_ROWS),
             )
             i32 = {"dtype": torch.int32, "device": self.device}
             bf16 = {"dtype": torch.bfloat16, "device": self.device}
@@ -517,7 +522,8 @@ class TpMoeSection:
         width.scatter.launcher(
             b["grouped"].data_ptr(), b["ids"].data_ptr(), b["weights"].data_ptr(),
             b["routed"].data_ptr(), self.scatter_peers.data_ptr(),
-            self.scatter_epochs.data_ptr(), rank, stream=stream,
+            self.scatter_counters.data_ptr(), self.scatter_epochs.data_ptr(),
+            rank, stream=stream,
         )  # fmt: skip
         return b["routed"]
 

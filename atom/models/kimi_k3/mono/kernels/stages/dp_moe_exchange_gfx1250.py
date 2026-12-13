@@ -38,8 +38,9 @@ from dataclasses import dataclass
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
-from flydsl.expr.typing import Int32, Int64, T
+from flydsl._mlir.dialects import llvm
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
 from atom.models.kimi_k3.mono.config import LATENT, TOPK
 from atom.models.kimi_k3.mono.kernels.stages.k2_allreduce_gfx1250 import (
@@ -566,3 +567,314 @@ def _store_line7(out, element, values):
                 out,
                 (element + 1) // 2 + w,
             )
+
+
+# ---------------------------------------------------------------------------
+# The scatter-reduce in bulk: dense partial rows and one flag a source.
+#
+# The LL scatter-reduce moves 16 B lines that each carry the epoch, so its
+# receiver needs no flag -- but a line is all a store moves, and at 16 ranks a
+# rank's 3.6 MB of lines take ~25 us (0.15 TB/s). Dense rows written by plain
+# 16 B stores, waited out (``s_wait_storecnt``) and announced by one flag a
+# (source, destination) move 0.35 TB/s (``tools/kimi_k3_fabric_push_bench.py``).
+# The arithmetic is the LL kernel's: each partial rounded to bf16, the ranks'
+# partials summed in rank order in fp32 and rounded once.
+
+ROW_WORDS8 = LATENT // 8  # 16 B words of a dense bf16 row
+SCATTER_BULK_ABI = KernelAbi(
+    ("grouped", "ids", "weights", "routed", "peers", "counters", "epochs", "rank")
+)
+SCOPE_SYS_LOAD = 3 << 3  # gfx12 CPol scope bits: loads see the peers' stores
+
+
+def scatter_bulk_bank_bytes(ranks: int, rows: int) -> int:
+    """One rank's bulk scatter-reduce banks: ``[bank][source][row]`` dense bf16
+    rows, two banks, then one i32 flag a source (16 B aligned)."""
+    return 2 * ranks * rows * LATENT * 2 + -(-ranks * 4 // 16) * 16
+
+
+def _store16_sys(address, words):
+    """One 16 B word to a peer (``global_store_b128``); its scope does not
+    change the fabric rate, so it is the LL lines' store."""
+    _store_line_sys(address, fx.Vector.from_elements(words, fx.Int32))
+
+
+def _store32_sys(address, value):
+    llvm.InlineAsmOp(
+        None,
+        [as_ir_value(fx.Int64(address)), as_ir_value(fx.Int32(value))],
+        "global_store_b32 $0, $1, off scope:SCOPE_SYS",
+        "v,v",
+        has_side_effects=True,
+    )
+
+
+def _load32_sys(address):
+    return fx.Int32(
+        llvm.InlineAsmOp(
+            T.i32,
+            [as_ir_value(fx.Int64(address))],
+            "global_load_b32 $0, $1, off scope:SCOPE_SYS\ns_wait_loadcnt 0x0",
+            "=v,v",
+            has_side_effects=True,
+        ).result
+    )
+
+
+def _eight(source, element, cache_modifier=0):
+    """BF16 ``element .. element + 8`` (``element`` a multiple of 8) as fp32:
+    one 16 B load."""
+    words = fx.Vector(
+        bo.buffer_load(
+            source,
+            element // 2,
+            vec_width=4,
+            dtype=T.i32,
+            cache_modifier=cache_modifier,
+        )
+    )
+    values = []
+    for w in range(4):
+        values.extend(bf2_f32(fx.Int32(words[w])))
+    return values
+
+
+@traced
+def _routed_word8(grouped, ids, weights, token, word, group):
+    """``_routed_line`` for eight columns, ``8 word ..``: this rank's partial
+    of ``token``'s routed row, the weighted route sum in route order in fp32
+    from zero, rounded to bf16; four words of bf16 pairs."""
+    column = word * 8
+    source = rsrc(grouped)
+    picks = [_eight(source, (token * TOPK + k) * LATENT + column) for k in range(TOPK)]
+    route_weights = [
+        fx.Float32(
+            bo.buffer_load(rsrc(weights), token * TOPK + k, vec_width=1, dtype=T.f32)
+        )
+        for k in range(TOPK)
+    ]
+    if const_expr(group is not None):
+        for k in range_constexpr(TOPK):
+            expert = fx.Int32(
+                bo.buffer_load(rsrc(ids), token * TOPK + k, vec_width=1, dtype=T.i32)
+            )
+            mine = (expert >= group[0]) & (expert < group[0] + group[1])
+            route_weights[k] = mine.select(route_weights[k], fx.Float32(0.0))
+            picks[k] = [mine.select(v, fx.Float32(0.0)) for v in picks[k]]
+    sums = []
+    for j in range_constexpr(8):
+        total = fx.Float32(0.0)
+        for pick, weight in zip(picks, route_weights):
+            total = total + weight * (fx.Float32(0.0) + pick[j])
+        sums.append(bf16_round(total))
+    return [_pack(sums[2 * w], sums[2 * w + 1]) for w in range(4)]
+
+
+@traced
+def _bulk_push(
+    grouped, ids, weights, peers, counters, rank, rows, bank_rows, group, epoch,
+    bank, flags_at, bid, tid, ranks, chunks, words_a_chunk,
+):  # fmt: skip
+    """CTA ``bid``'s share of the push: destination ``bid % ranks``'s rows,
+    words ``chunk * words_a_chunk ..`` of each, then its count on the
+    destination's counter; the last of the destination's CTAs stores the
+    epoch into the destination's flag for this rank.
+
+    A thread's items load everything first -- each route's weight, expert and
+    eight values, at clamped indices, a dead item's masked to zero -- and only
+    then sum and store, so its loads are one memory round trip, not one an
+    item."""
+    dest = bid % ranks
+    chunk = bid // ranks
+    base = load_ptr64(peers, dest)
+    items = rows * words_a_chunk
+    per = -(-items // THREADS)
+    source = rsrc(grouped)
+    last_token = dest * rows + rows - 1
+    plan = []
+    for i in range_constexpr(per):
+        item = tid + i * THREADS
+        row = fx.min(item // words_a_chunk, rows - 1)
+        word = chunk * words_a_chunk + item % words_a_chunk
+        token = fx.min(dest * rows + row, last_token)
+        first = fx.Int32(
+            bo.buffer_load(rsrc(ids), token * TOPK, vec_width=1, dtype=T.i32)
+        )
+        live = (item < items) & (first >= 0)
+        experts = [
+            fx.Int32(
+                bo.buffer_load(rsrc(ids), token * TOPK + k, vec_width=1, dtype=T.i32)
+            )
+            for k in range(TOPK)
+        ]
+        route_weights = [
+            fx.Float32(
+                bo.buffer_load(
+                    rsrc(weights), token * TOPK + k, vec_width=1, dtype=T.f32
+                )
+            )
+            for k in range(TOPK)
+        ]
+        picks = [
+            _eight(source, (token * TOPK + k) * LATENT + word * 8) for k in range(TOPK)
+        ]
+        plan.append((live, row, word, experts, route_weights, picks))
+    for live, row, word, experts, route_weights, picks in plan:
+        sums = []
+        for j in range_constexpr(8):
+            total = fx.Float32(0.0)
+            for k in range_constexpr(TOPK):
+                take = live
+                if const_expr(group is not None):
+                    take = (
+                        take
+                        & (experts[k] >= group[0])
+                        & (experts[k] < group[0] + group[1])
+                    )
+                weight = take.select(route_weights[k], fx.Float32(0.0))
+                value = take.select(picks[k][j], fx.Float32(0.0))
+                total = total + weight * (fx.Float32(0.0) + value)
+            sums.append(bf16_round(total))
+        if live:
+            at = bank + ((rank * bank_rows + row) * LATENT + word * 8) * 2
+            _store16_sys(
+                base + fx.Int64(at),
+                [_pack(sums[2 * w], sums[2 * w + 1]) for w in range(4)],
+            )
+    rocdl.s_wait_storecnt(0)
+    gpu.barrier()
+    if tid == 0:
+        counter = fx.inttoptr(
+            fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
+            counters + fx.Int64(dest * 4),
+        )
+        old = fx.llvm.atomic_add(counter, fx.Int32(1), syncscope="agent")
+        if old == epoch * chunks - 1:
+            _store32_sys(base + fx.Int64(flags_at + rank * 4), epoch)
+
+
+@traced
+def _bulk_reduce(
+    ids, routed, peers, rank, rows, bank_rows, ranks, epoch, bank, flags_at, bid,
+    tid, ctas,
+):  # fmt: skip
+    """Every source's flag at ``epoch`` or past it (a source runs at most one
+    launch ahead: its next push waits on this rank's), then this CTA's share
+    of the own rows' 16 B words: the ranks' partials summed in rank order in
+    fp32 and rounded to bf16, a pad row's zero."""
+    mine = load_ptr64(peers, rank)
+    if tid < ranks:
+        at = mine + fx.Int64(flags_at + tid * 4)
+        flag = _load32_sys(at)
+        while flag < epoch:
+            rocdl.s_sleep(1)
+            flag = _load32_sys(at)
+    gpu.barrier()
+    local = rsrc(mine)
+    out = rsrc(routed)
+    words = rows * ROW_WORDS8
+    for i in range_constexpr(-(-words // (ctas * THREADS))):
+        index = bid * THREADS + tid + i * ctas * THREADS
+        if index < words:
+            row = index // ROW_WORDS8
+            word = index % ROW_WORDS8
+            reduced = [fx.Float32(0.0)] * 8
+            if _live(ids, rank * rows + row):
+                copies = [
+                    _eight(
+                        local,
+                        bank // 2 + (p * bank_rows + row) * LATENT + word * 8,
+                        SCOPE_SYS_LOAD,
+                    )
+                    for p in range(ranks)
+                ]
+                reduced = copies[0]
+                for copy in copies[1:]:
+                    reduced = [a + b for a, b in zip(reduced, copy)]
+            rounded = [bf16_round(v) for v in reduced]
+            for w in range_constexpr(4):
+                bo.buffer_store(
+                    _pack(rounded[2 * w], rounded[2 * w + 1]),
+                    out,
+                    (row * LATENT + word * 8) // 2 + w,
+                )
+
+
+def build_scatter_bulk(
+    ranks: int,
+    rows: int,
+    group: tuple[int, int] | None = None,
+    bank_rows: int | None = None,
+) -> ExchangeKernel:
+    """``build_scatter_reduce``'s result (each token's partial pushed to its
+    rank, summed there in rank order) over dense banks
+    (``scatter_bulk_bank_bytes(ranks, bank_rows)``): every CTA pushes its
+    share of one destination's rows as 16 B words, counts itself in on the
+    destination's ``counters`` word (agent scope, monotonic), and the last of
+    the destination's ``MAX_CTAS / ranks`` CTAs stores the epoch into the
+    destination's flag for this rank; then every CTA waits on the rank's
+    sources' flags and reduces its share of the own rows. ``counters``:
+    ``ranks`` i32, zeroed once, shared by the builds of every width (as the
+    epochs)."""
+    if MAX_CTAS % ranks:
+        raise ValueError(f"{ranks} ranks do not divide {MAX_CTAS} CTAs")
+    chunks = MAX_CTAS // ranks
+    if ROW_WORDS8 % chunks:
+        raise ValueError(f"a row's {ROW_WORDS8} words do not split in {chunks}")
+    words_a_chunk = ROW_WORDS8 // chunks
+    ctas = MAX_CTAS
+    bank_rows = rows if bank_rows is None else bank_rows
+    if bank_rows < rows:
+        raise ValueError(f"banks of {bank_rows} rows cannot take {rows}")
+    bank_bytes = ranks * bank_rows * LATENT * 2
+    flags_at = 2 * bank_bytes
+    name = (
+        f"k3_dp_moe_scatter_bulk_r{ranks}_s{rows}"
+        + ("" if group is None else f"_e{group[0]}x{group[1]}")
+        + ("" if bank_rows == rows else f"_b{bank_rows}")
+    )
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(
+        grouped: Int64,
+        ids: Int64,
+        weights: Int64,
+        routed: Int64,
+        peers: Int64,
+        counters: Int64,
+        epochs: Int64,
+        rank: Int32,
+    ):
+        tid = fx.Int32(fx.thread_idx.x)
+        bid = fx.Int32(fx.block_idx.x)
+        epoch = _epoch_of(epochs, bid)
+        bank = (epoch & 1) * bank_bytes
+        _bulk_push(
+            grouped, ids, weights, peers, counters, rank, rows, bank_rows, group,
+            epoch, bank, flags_at, bid, tid, ranks, chunks, words_a_chunk,
+        )  # fmt: skip
+        _bulk_reduce(
+            ids, routed, peers, rank, rows, bank_rows, ranks, epoch, bank,
+            flags_at, bid, tid, ctas,
+        )  # fmt: skip
+        gpu.barrier()
+        _store_epochs(epochs, epoch, bid, tid, ctas)
+
+    @flyc.jit
+    def launch(
+        grouped: Int64,
+        ids: Int64,
+        weights: Int64,
+        routed: Int64,
+        peers: Int64,
+        counters: Int64,
+        epochs: Int64,
+        rank: Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        kernel(grouped, ids, weights, routed, peers, counters, epochs, rank).launch(
+            grid=(ctas,), block=(THREADS,), stream=stream
+        )
+
+    SCATTER_BULK_ABI.check(kernel, launch)
+    return ExchangeKernel(name, launch, (ctas,), ctas, SCATTER_BULK_ABI)
