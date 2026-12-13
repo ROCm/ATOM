@@ -106,6 +106,38 @@ def test_unsupported_step_runs_the_native_indexer(monkeypatch):
     lazy.runner.begin_step.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "requests,max_q,standalone",
+    [
+        # 288 one-row requests: 288 walk pieces, past BLOCKS tasks
+        (288, 1, False),
+        # 48 six-row requests: one piece each
+        (48, 6, True),
+        # 18 sixteen-row requests: two pieces each
+        (18, 16, True),
+        # no request count or row count: not known to fit
+        (0, 6, False),
+        (48, 0, False),
+    ],
+)
+def test_wide_step_takes_the_standalone_indexer_only_where_its_pieces_fit(
+    monkeypatch, requests, max_q, standalone
+):
+    # A step of BLOCKS rows or more (``pieces_fit``): each FULL walk piece (a
+    # request's rows, WALK_ROWS a piece) needs a task of its own.
+    raw, wrapped, lazy, md = setup(monkeypatch)
+    md.step.max_q_len = max_q
+    forward = SimpleNamespace(
+        context=SimpleNamespace(running_bs=requests), attn_metadata=md
+    )
+    monkeypatch.setattr(module, "get_forward_context", lambda: forward)
+    ids = torch.arange(288)
+    assert torch.equal(wrapped(ids, ids), ids + 1)
+    assert raw.calls == [lazy.runner if standalone else None]
+    assert lazy.runner.begin_step.called is standalone
+    assert md.step.indexer is None
+
+
 def test_dp_attention_keeps_rank_local_indexer_work(monkeypatch, indexer_module):
     # Attention DP ranks carry different requests and caches, so they cannot
     # exchange selections even if a TP process group exists for the FFN.
