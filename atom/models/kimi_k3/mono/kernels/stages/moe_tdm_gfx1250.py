@@ -1542,12 +1542,16 @@ def build_moe(
     token's scales are held; the down's pick rows and its output tile (a pick
     row a wave store) reuse the slots.
 
-    ``balanced`` (stable union with a split of at most 3 M tiles; default
-    for a group's split launch): the union's entries numbered heaviest first
-    (``_union_stable``'s ``lpt``), the gate/up tasks' last round dealt in
-    reverse (``_cta_task``) and the early down tiles cut by cost
-    (``_down_share_balanced``), so a hot expert's 3-M-tile entries do not
-    pile their tasks and tiles on a few CTAs."""
+    ``balanced`` (stable union with a split of at most 3 M tiles; off by
+    default): the union's entries numbered heaviest first (``_union_stable``'s
+    ``lpt``), the gate/up tasks' last round dealt in reverse (``_cta_task``)
+    and the early down tiles cut by cost (``_down_share_balanced``), so a hot
+    expert's 3-M-tile entries do not pile their tasks and tiles on a few CTAs.
+    One GPU alone it is 1-4 us a layer faster; on the D server it is not: the
+    down phase waits on flags of other CTAs' tasks, which presumes every CTA
+    resident, and with the last round on the high (last-dispatched) CTAs a
+    side stream's kernels holding CUs at the launch leave resident CTAs
+    polling until ``POLL_LIMIT`` (DP16 c64 steps 17.9 -> 40-50 ms)."""
     if rolled is None:
         rolled = envs.ATOM_KIMI_MONO_ROLLED_MOE
     if wide is None:
@@ -1575,7 +1579,9 @@ def build_moe(
         stable_union = group is not None and split is not None
     stable_union = bool(stable_union)
     if balanced is None:
-        balanced = stable_union and split is not None and split <= 48
+        # off: its static shares tie the down phase to the last-dispatched
+        # CTAs' tasks (see the docstring); wanted again with dynamic claiming
+        balanced = False
     balanced = bool(balanced)
     if balanced and not (stable_union and split is not None and split <= 48):
         raise ValueError("a balanced build needs the stable union and a split")
