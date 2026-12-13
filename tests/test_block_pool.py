@@ -715,16 +715,25 @@ class TestPoolMatchesTheOrderedDictPool:
         assert [len(s) for s in live] == sizes
         assert len(cached) == 8
 
-    def test_links_hold_the_pools_own_ints(self):
+    @pytest.mark.parametrize("batched", (False, True))
+    def test_links_hold_the_pools_own_ints(self, batched):
         # A freed id is linked as `Block.block_id`, not the caller's int, so
-        # the lists keep alive nothing the pool does not already hold.
+        # the lists keep alive nothing the pool does not already hold. Both
+        # `free` and `free_many` (what `deallocate` calls, with `block_table`
+        # ints that are separate objects) are covered.
         pool = BlockPool(num_blocks=400)
+        caller_ints = []
         for block_id in (300, 350, 399):  # past CPython's shared small ints
             pool.allocate(block_id)
             pool.publish(block_id, block_id, toks(block_id))
             caller_int = int(str(block_id))  # equal, but a separate object
             assert caller_int is not pool.blocks[block_id].block_id
-            pool.free(caller_int)
+            caller_ints.append(caller_int)
+        if batched:
+            pool.free_many(caller_ints)
+        else:
+            for caller_int in caller_ints:
+                pool.free(caller_int)
         assert list(pool._cached) == [300, 350, 399]
         own = {id(block.block_id) for block in pool.blocks}
         cached = pool._cached

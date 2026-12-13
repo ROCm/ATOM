@@ -32,7 +32,8 @@ class ReleaseOrder:
     int it holds. `BlockPool` stores its own `Block.block_id` objects, so the
     lists add no int objects of their own, and being built with the pool they
     fall under the startup `gc.freeze()` like `BlockPool.blocks`. The times
-    stay an `array("d")`: they are written only while a store stamps them.
+    stay an `array("d")`: they are written when an id is linked while
+    stamping, and copied on SLRU demotion.
 
     Setting an id already present keeps its position and replaces its time,
     as assigning to an existing `OrderedDict` key does.
@@ -381,7 +382,7 @@ class BlockPool(KVBlockPool):
         slru = self.cache_policy == "slru"
         # Only an id in `_reused` can be in `_protected` (see `_take_named`),
         # and only SLRU adds to it, so under LRU an empty set stays empty.
-        protected = self._protected if slru or reused else None
+        protected = self._protected if slru else None
         cached = self._cached
         prev, nxt = cached.prev, cached.next
         unlinked = 0
@@ -628,12 +629,12 @@ class BlockPool(KVBlockPool):
         the back of `_cached` inline, as `free` does; any other block goes
         through `free` itself.
         """
-        blocks, raw, reused, free = (
-            self.blocks,
-            self._raw_unit_owner,
-            self._reused,
-            self.free,
-        )
+        blocks, reused, free = self.blocks, self._reused, self.free
+        # Only SLRU fills `_reused` (see `claim_many`). A raw unit has no
+        # hash (`reserve_units` takes it through `allocate`, and nothing
+        # publishes a raw id), so `block.hash == -1` already sends it to
+        # `free`, which refuses it.
+        slru = self.cache_policy == "slru"
         unuse, add_free = self._used.remove, self._free.add
         cached = self._cached
         prev, nxt, end, times = cached.prev, cached.next, cached.end, cached.times
@@ -645,8 +646,7 @@ class BlockPool(KVBlockPool):
                 if (
                     block.ref_count != 1
                     or block.hash == -1
-                    or block_id in raw
-                    or block_id in reused
+                    or (slru and block_id in reused)
                 ):
                     free(block_id)
                     continue
