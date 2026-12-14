@@ -23,6 +23,7 @@ import itertools
 import math
 from typing import TYPE_CHECKING
 
+from atom.model_engine.block_manager import AdmissionProbe
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.utils import envs
 
@@ -75,8 +76,9 @@ class ShortFirstOrder(ArrivalOrder):
     longer prompts, on this rank, in every prefill step.
 
     A two-tier key. The front tier is not ordered by length: a preemption
-    victim, and a request that `max_skips` steps have overtaken, which bounds
-    how long a long prompt can be starved. The rest goes by the prefill work
+    victim until it is admitted again, and a request that `max_skips` steps
+    have overtaken until its prefill is done, which bounds how long a long
+    prompt can be starved. The rest goes by the prefill work
     left, short ahead of long. Arrival order (`Sequence.arrive_time`) holds
     inside each group. "Left" is after prefix reuse: a waiting request is asked what the
     cache serves it now, a partial prefill has its own progress.
@@ -89,7 +91,7 @@ class ShortFirstOrder(ArrivalOrder):
     The long prompts in progress take what the requests ahead of them leave of
     the step, in tokens and in cost, and `long_rows` tokens of it at least.
     Ahead of them are the requests this step can admit: one a seat in
-    `running`, the front tier first.
+    `running`, as many as the KV pool has room for, the front tier first.
 
     All of its state is here, keyed by `Sequence.id`. What Phase 2 admitted and
     whom the scheduler preempted it reads off the requests themselves:
@@ -212,13 +214,17 @@ class ShortFirstOrder(ArrivalOrder):
 
         Returns the tokens and the cost that the requests Phase 2 admits ahead
         of the long prompts will ask this step for: those of the front tier,
-        then the short ones, that find a seat in `running`. That much the long
-        prompts in progress leave them (`_resume_long`)."""
-        hbs = sched.block_manager.hash_block_size
+        then the short ones, that find a seat in `running` and room in the KV
+        pool together. That much the long prompts in progress leave them
+        (`_resume_long`)."""
+        bm = sched.block_manager
+        hbs = bm.hash_block_size
         front: list[Sequence] = []
         short: list[Sequence] = []
         late: list[Sequence] = []
-        asks: dict[int, tuple[int, float]] = {}
+        # Of each request of the front tier and each short one: the tokens and
+        # the cost it asks, the KV blocks it takes, where it resumes.
+        asks: dict[int, tuple[int, float, int, int]] = {}
         moved = False
         for seq in itertools.islice(sched.waiting, sched.max_num_seqs):
             if (
@@ -230,32 +236,53 @@ class ShortFirstOrder(ArrivalOrder):
             ):
                 break
             # The exact probe's answer; the walk is memoised across steps.
-            cached_blocks = sched.block_manager.can_allocate_memoized(seq)
+            probe = AdmissionProbe()
+            cached_blocks = bm.can_allocate_memoized(seq, probe)
             if cached_blocks < 0:
                 break
             self._waited.append((seq, seq.num_forwards))
-            cached = cached_blocks * hbs
+            resume = cached_blocks * hbs
+            # Where its forward will start, as Phase 2 sizes it: a replayed
+            # hit starts below itself, and those rows are work left too.
+            start = bm.replay_start(seq, resume, hit=True)
             # Waiting after a batch it has been in: `Scheduler.preempt` put it
             # back.
             if seq.num_forwards or self._aged(seq.id):
                 front.append(seq)
                 moved = moved or bool(short or late)
-            elif seq.num_tokens - cached <= self.rows:
+            elif seq.num_tokens - start <= self.rows:
                 short.append(seq)
                 moved = moved or bool(late)
             else:
                 late.append(seq)
                 continue
-            ask = sched._new_prefill_tokens(seq, cached)
-            asks[seq.id] = ask, sched._chunk_cost(cached, ask)
+            ask = sched._new_prefill_tokens(seq, start, resume)
+            cost = sched._chunk_cost(start, ask)
+            asks[seq.id] = ask, cost, probe.num_new_blocks, resume
         if moved:
             for _ in range(len(front) + len(short) + len(late)):
                 sched.waiting.popleft()
             sched.waiting.extendleft(reversed(front + short + late))
-        # As Phase 2 and `Scheduler._probe_local_prefill_work` count them.
+        # Phase 2 admits one request after another, each into a free seat and
+        # into what the ones before it left of the KV pool, and stops at the
+        # first it cannot take (`Scheduler._probe_local_prefill_work` counts
+        # the seats and the coalescer's wait the same way).
         seats = sched.max_num_seqs - len(sched.running)
-        ahead = [asks[seq.id] for seq in (front + short)[: max(seats, 0)]]
-        return sum(tokens for tokens, _ in ahead), sum(cost for _, cost in ahead)
+        ahead_tokens, ahead_cost = 0, 0.0
+        blocks = bm.reserved_decode_blocks
+        for seq in (front + short)[: max(seats, 0)]:
+            ask, cost, new_blocks, resume = asks[seq.id]
+            blocks += new_blocks
+            if not bm._has_page_units(blocks) or (
+                sched._local_prefill_coalescing
+                and sched._waits_for_inflight_prefix(
+                    seq, max(resume, seq.offload_joint.kv_prefix_tokens)
+                )
+            ):
+                break
+            ahead_tokens += ask
+            ahead_cost += cost
+        return ahead_tokens, ahead_cost
 
     def _resume_long(
         self,

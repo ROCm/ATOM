@@ -124,14 +124,15 @@ The scheduler asks one object for that order, chosen when it is built
 rank's requests inside a step the group has already agreed on; the delayer's
 decision, the cost target and the long-prefill cap are untouched. The order is:
 
-1. a preemption victim, and a request that
+1. a preemption victim until it is admitted again, and a request that
    `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps have overtaken (the starvation
-   bound, 0 = none);
+   bound, 0 = none) until its prefill is done;
 2. the requests with at most `N` new tokens left after prefix reuse;
 3. the long prompts: those in progress take what the requests above leave of
    the step, and at least `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens of it;
    the ones still waiting come after them. A waiting request above counts
-   only where the step can admit it, with a seat free in `running`, and the
+   only where the step can admit it, with a seat free in `running` and room
+   in the KV pool for it and those ahead of it, and the
    tokens held for the long prompts come out of the step's token budget and
    cost target, never on top.
 

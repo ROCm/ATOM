@@ -358,6 +358,54 @@ def test_a_free_seat_is_the_front_tier_s_first(monkeypatch, seq_factory):
     assert _step(sched) == [(in_progress, 8), (aged, 16)]
 
 
+def test_long_prompt_leaves_only_what_the_kv_pool_can_take(monkeypatch, seq_factory):
+    """Phase 2 allocates as it admits and stops at the first request the pool
+    no longer takes. Each short request fits the one free block on its own;
+    together only the first does, so only its 4 tokens are left for it and the
+    long prompt in progress takes its whole chunk."""
+    sched = _sched(
+        monkeypatch,
+        rows=4,
+        max_num_batched_tokens=24,
+        long_prefill_token_threshold=16,
+        num_kvcache_blocks=25,
+    )
+    long = _prompt(seq_factory, 1000, 96)  # 24 of the 25 blocks
+    sched.add(long)
+    assert _step(sched) == [(long, 16)]
+    shorts = _shorts(seq_factory, 0)
+    sched.extend(shorts)
+    assert _step(sched) == [(long, 16), (shorts[0], 4)]
+    assert list(sched.waiting) == shorts[1:]
+
+
+def test_a_request_the_coalescer_makes_wait_is_left_nothing(monkeypatch, seq_factory):
+    """Under the local coalescer Phase 2 defers a request whose prefix another
+    request is still prefilling. Nothing is held for it or for those behind
+    it, as the scheduler's own probe counts them."""
+    sched = _sched(
+        monkeypatch,
+        rows=4,
+        max_num_batched_tokens=24,
+        long_prefill_token_threshold=16,
+    )
+    long = _prompt(seq_factory, 1000, 96)
+    sched.add(long)
+    assert _step(sched) == [(long, 16)]
+    shorts = _shorts(seq_factory, 0)
+    sched.extend(shorts)
+    monkeypatch.setattr(sched, "_local_prefill_coalescing", True)
+    monkeypatch.setattr(
+        sched, "_waits_for_inflight_prefix", lambda seq, cached: seq is shorts[0]
+    )
+    assert sched.prefill_order._order_waiting(sched) == (0, 0.0)
+    monkeypatch.setattr(sched, "_waits_for_inflight_prefix", lambda seq, cached: False)
+    assert sched.prefill_order._order_waiting(sched) == (
+        16,
+        4 * sched._chunk_cost(0, 4),
+    )
+
+
 def test_a_drain_holds_the_waiting_requests_where_they_are(monkeypatch, seq_factory):
     """`admission_closed`: Phase 2 passes over every request that has produced
     no token until the drain ends. They are not reordered, nothing is held for
@@ -403,7 +451,7 @@ def test_a_request_keeps_its_count_wherever_it_waits(monkeypatch, seq_factory):
         no_room.setattr(
             bm,
             "can_allocate_memoized",
-            lambda seq: -1 if seq is blocked else probe(seq),
+            lambda seq, *out: -1 if seq is blocked else probe(seq, *out),
         )
         no_room.setattr(
             bm,
@@ -464,7 +512,7 @@ def test_a_step_without_kv_room_overtakes_nobody(monkeypatch, seq_factory):
     sched.add(long)
     bm = sched.block_manager
     with monkeypatch.context() as no_room:
-        no_room.setattr(bm, "can_allocate_memoized", lambda seq: -1)
+        no_room.setattr(bm, "can_allocate_memoized", lambda seq, *out: -1)
         no_room.setattr(bm, "can_allocate", lambda *args, **kwargs: -1)
         for _ in range(4):
             _batch, selected = sched.schedule()
@@ -509,7 +557,7 @@ def test_request_that_cannot_be_admitted_is_not_overtaken(monkeypatch, seq_facto
     monkeypatch.setattr(
         bm,
         "can_allocate_memoized",
-        lambda seq: -1 if seq is blocked else probe(seq),
+        lambda seq, *out: -1 if seq is blocked else probe(seq, *out),
     )
     monkeypatch.setattr(
         bm,
@@ -533,9 +581,9 @@ def test_the_reordering_stops_at_a_request_that_is_not_admissible(
     probe = sched.block_manager.can_allocate_memoized
     seen = []
 
-    def checked(seq):
+    def checked(seq, *out):
         seen.append(seq)
-        return -1 if kind == "kv" and seq is barrier else probe(seq)
+        return -1 if kind == "kv" and seq is barrier else probe(seq, *out)
 
     monkeypatch.setattr(sched.block_manager, "can_allocate_memoized", checked)
     if kind == "aborted":
@@ -615,6 +663,31 @@ def test_the_held_tokens_come_out_of_the_cost_target(monkeypatch, seq_factory):
     assert taken == [5, 8]
     assert sched._tick_cost == pytest.approx(124.5)
     assert sched._tick_cost_limit == pytest.approx(129.9, abs=0.05)
+
+
+def test_the_work_left_counts_the_rows_a_replayed_hit_recomputes(
+    monkeypatch, seq_factory
+):
+    """A hit whose state has to be rebuilt starts its forward below the hit
+    (`BlockManager.replay_start`). Those rows are prefill too: the request is
+    keyed and its ask sized from where the forward starts, as Phase 2 sizes
+    it."""
+    sched = _sched(monkeypatch, rows=4, enable_prefix_caching=True)
+    bm = sched.block_manager
+    prefix = list(range(100, 136))
+    first = seq_factory(prefix)
+    bm.allocate(first, 0)
+    bm.hash_blocks(first, len(prefix))
+    bm.deallocate(first)
+    hot = seq_factory(prefix + [500, 501, 502, 503])
+    sched.add(hot)
+    order = sched.prefill_order
+    assert order._order_waiting(sched) == (4, sched._chunk_cost(36, 4))
+    # The hit replays its last block: 8 rows from 32, no longer a short request.
+    monkeypatch.setattr(bm, "replay_start", lambda seq, start, *, hit: start - 4 * hit)
+    assert order._order_waiting(sched) == (0, 0.0)
+    order.rows = 8
+    assert order._order_waiting(sched) == (8, sched._chunk_cost(32, 8))
 
 
 @pytest.mark.parametrize("rows", [0, 8])
