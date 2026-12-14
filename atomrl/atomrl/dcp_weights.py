@@ -5,13 +5,59 @@
 
 import argparse
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import torch
 import torch.distributed.checkpoint as dcp
 
 
-def convert(source: Path, output: Path) -> None:
+class RowChunkPlanner(dcp.DefaultSavePlanner):
+    """Bound each DCP read to a row range, even when training world size changes."""
+
+    def __init__(self, chunk_bytes: int):
+        super().__init__(flatten_state_dict=False)
+        if chunk_bytes <= 0:
+            raise ValueError("chunk_bytes must be positive")
+        self.chunk_bytes = chunk_bytes
+
+    def create_local_plan(self):
+        from torch.distributed.checkpoint.planner import WriteItemType
+
+        plan = super().create_local_plan()
+        items = []
+        for item in plan.items:
+            tensor = self.state_dict[item.index.fqn]
+            if tensor.nbytes <= self.chunk_bytes or tensor.ndim == 0:
+                items.append(item)
+                continue
+            rows = max(1, self.chunk_bytes // (tensor.nbytes // tensor.size(0)))
+            data = item.tensor_data
+            for start in range(0, tensor.size(0), rows):
+                count = min(rows, tensor.size(0) - start)
+                offsets = torch.Size((start, *data.chunk.offsets[1:]))
+                sizes = torch.Size((count, *tensor.shape[1:]))
+                chunk = replace(data.chunk, offsets=offsets, sizes=sizes)
+                items.append(
+                    replace(
+                        item,
+                        type=WriteItemType.SHARD,
+                        index=replace(item.index, offset=offsets),
+                        tensor_data=replace(data, chunk=chunk),
+                    )
+                )
+        return replace(plan, items=items)
+
+    def resolve_data(self, write_item):
+        tensor = self.state_dict[write_item.index.fqn]
+        if tensor.ndim == 0 or tensor.nbytes <= self.chunk_bytes:
+            return tensor
+        chunk = write_item.tensor_data.chunk
+        # torch.save would otherwise serialize the entire backing storage.
+        return tensor.narrow(0, chunk.offsets[0], chunk.sizes[0]).clone()
+
+
+def convert(source: Path, output: Path, *, chunk_bytes: int = 64 << 20) -> None:
     """Keep input tensors file-backed during the single-process conversion."""
     from safetensors import safe_open
 
@@ -31,9 +77,11 @@ def convert(source: Path, output: Path) -> None:
                 state[key] = reader.get_tensor(key)
     if not state or (mapping is not None and state.keys() != mapping.keys()):
         raise ValueError("Empty or incomplete safetensors checkpoint")
+    planner = RowChunkPlanner(chunk_bytes)
     output.mkdir(parents=True, exist_ok=False)
     dcp.save(
         state,
+        planner=planner,
         storage_writer=dcp.FileSystemWriter(output, overwrite=False),
         no_dist=True,
     )
@@ -89,5 +137,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--chunk-mib", type=int, default=64)
     args = parser.parse_args()
-    convert(args.source, args.output)
+    convert(args.source, args.output, chunk_bytes=args.chunk_mib << 20)

@@ -277,8 +277,8 @@ Use unquantized safetensors with names and shapes matching the constructed
 model. Architecture-specific key remapping, adapters, optimizer state and
 training resume are outside this path.
 
-Conversion maps input files on CPU and writes one DCP chunk per tensor.
+Conversion maps input files on CPU and splits tensors along dimension zero.
 Each rank builds on meta and loads into its own FSDP2 shards. The filesystem
-reader can deserialize an entire source tensor on each participating rank.
-Budget CPU memory for the largest tensor and measure shared storage traffic
+reader deserializes whole intersecting chunks. Use `--chunk-mib 64` (the default)
+to target 64 MiB per chunk, with a minimum of one row. Measure storage traffic
 before scaling out. Conversion needs additional disk space for a full copy.

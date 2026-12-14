@@ -9,6 +9,19 @@ from atomrl.dcp_weights import convert, load_weights
 from safetensors.torch import save_file
 
 
+def test_invalid_conversion(tmp_path):
+    save_file({"weight": torch.ones(2)}, tmp_path / "model.safetensors")
+    output = tmp_path / "dcp"
+    with pytest.raises(ValueError, match="positive"):
+        convert(tmp_path, output, chunk_bytes=0)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"bias": "model.safetensors"}})
+    )
+    with pytest.raises(ValueError, match="Inconsistent"):
+        convert(tmp_path, output)
+    assert not output.exists()
+
+
 def test_indexed_weights(tmp_path):
     model = torch.nn.Linear(5, 3, device="meta")
     model.register_buffer("rope", torch.arange(3), persistent=False)
@@ -47,24 +60,17 @@ def test_shared_weights(tmp_path):
     torch.testing.assert_close(model[1].weight, weight)
 
 
-def _load_rank(rank, rendezvous, path, backend="gloo", size=2):
+def _load_rank(rank, rendezvous, path):
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
 
-    if backend == "fake":
-        from torch.testing._internal.distributed.fake_pg import FakeStore
-
-        dist.init_process_group(backend, store=FakeStore(), rank=rank, world_size=size)
-    else:
-        dist.init_process_group(
-            backend, init_method=rendezvous, rank=rank, world_size=size
-        )
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
     try:
         model = torch.nn.Linear(3, 5, bias=False, device="meta")
-        fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
+        fully_shard(model, mesh=init_device_mesh("cpu", (2,)))
         load_weights(model, path, "cpu")
-        expected = torch.arange(15.0).reshape(5, 3).chunk(size)[rank]
+        expected = torch.arange(15.0).reshape(5, 3).chunk(2)[rank]
         torch.testing.assert_close(model.weight.to_local(), expected)
     finally:
         dist.destroy_process_group()
@@ -76,26 +82,12 @@ def test_reshard(tmp_path):
         {"weight": torch.arange(15.0).reshape(5, 3)}, tmp_path / "model.safetensors"
     )
     output = tmp_path / "dcp"
-    convert(tmp_path, output)
+    convert(tmp_path, output, chunk_bytes=24)
+    import torch.distributed.checkpoint as dcp
+
+    metadata = dcp.FileSystemReader(output).read_metadata()
+    chunks = metadata.state_dict_metadata["weight"].chunks
+    assert [chunk.sizes[0] for chunk in chunks] == [2, 2, 1]
     torch.multiprocessing.spawn(
         _load_rank, args=((tmp_path / "store").as_uri(), output), nprocs=2
     )
-
-
-def _fake_rank(rank, output):
-    from functools import partial
-
-    import torch.distributed.checkpoint as dcp
-
-    # Fake process groups cannot exchange planner objects.
-    dcp.load = partial(dcp.load, no_dist=True)
-    _load_rank(rank, None, output, "fake", 2)
-
-
-def test_fsdp_materialization(tmp_path):
-    save_file(
-        {"weight": torch.arange(15.0).reshape(5, 3)}, tmp_path / "model.safetensors"
-    )
-    output = tmp_path / "dcp"
-    convert(tmp_path, output)
-    torch.multiprocessing.spawn(_fake_rank, args=(output,), nprocs=2)
