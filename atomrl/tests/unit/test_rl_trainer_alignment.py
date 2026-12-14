@@ -1267,3 +1267,37 @@ def test_nonfinite_loss_mask_preserves_generation_metrics() -> None:
     assert metrics["response/aborted_ratio"] == 0
     assert metrics["timing_per_token_ms/gen"] == 250
     assert metrics["perf/total_num_tokens"] == 8
+
+
+def test_generation_metrics_follow_balanced_rows() -> None:
+    from atomrl.core.protocol import DataProto
+
+    trainer = _force_on_policy_trainer()
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    trainer._critic_worker = None
+    trainer._actor_dp_size = 2
+    prompt_lengths = [6, 6, 2, 2]
+    response_lengths = [0, 0, 2, 2]
+    batch = DataProto(
+        tensors={
+            "attention_mask": torch.tensor([[1] * 6] * 2 + [[1, 1, 1, 1, 0, 0]] * 2),
+            # One generated response has no tokens left for the loss.
+            "response_mask": torch.tensor([[0] * 5] * 3 + [[0, 1, 1, 0, 0]]),
+            "rewards": torch.tensor([0.0, 0.0, 1.0, 1.0]),
+        },
+        meta={"response_lengths": response_lengths},
+    )
+    trainer._balance_rows_across_workers(batch, 2)
+    assert batch.meta["response_lengths"] == [0, 2, 0, 2]
+    metrics = {}
+    trainer._add_verl_metrics(
+        metrics, batch, {"gen": 1.0}, prompt_lengths, response_lengths
+    )
+
+    assert metrics["critic/rewards/mean"] == 1.0
+    assert metrics["critic/score/mean"] == 1.0
+    assert metrics["response/aborted_ratio"] == 0.5
+    assert metrics["prompt_length/mean"] == 4.0
+    assert metrics["timing_per_token_ms/gen"] == 250.0
+    assert metrics["global_seqlen/max"] == 6.0
+    assert batch["response_mask"].sum().item() == 2

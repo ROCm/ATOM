@@ -5509,14 +5509,17 @@ class RLTrainer:
         ):
             # Generation lengths precede loss masking. Give the dashboard its
             # own view without adding columns to the actor's training batch.
-            mask = batch.tensors["response_mask"]
+            # Ray balances the tensor rows and the per-row metadata together.
+            # Keep the original length lists paired for global_seqlen below.
+            attention = batch.tensors["attention_mask"]
+            generated = attention.new_tensor(
+                batch.meta.get("response_lengths", response_lengths), dtype=torch.float
+            )
             batch = DataProto(
                 tensors={
                     **batch.tensors,
-                    "prompt_length": mask.new_tensor(prompt_lengths, dtype=torch.float),
-                    "response_length": mask.new_tensor(
-                        response_lengths, dtype=torch.float
-                    ),
+                    "prompt_length": (attention.sum(-1) - generated).clamp_min(0),
+                    "response_length": generated,
                 },
                 meta=batch.meta,
             )
