@@ -1365,9 +1365,11 @@ def test_sft_and_qwen_moe_entries(entry, monkeypatch):
     monkeypatch.setattr(
         torch.distributed, "get_world_size", lambda g: 2 if g is group else 1
     )
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda g: 0)
-    batch = task.get_batch_on_this_cp_rank({"tokens": torch.arange(8).view(1, 8)})
-    assert batch["tokens"].tolist() == [[0, 1, 6, 7]]
+    # The two ranks take mirrored chunks from opposite ends of the sequence.
+    for rank, expected in enumerate(([0, 1, 6, 7], [2, 3, 4, 5])):
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda g, r=rank: r)
+        batch = task.get_batch_on_this_cp_rank({"tokens": torch.arange(8).view(1, 8)})
+        assert batch["tokens"].tolist() == [expected]
 
 
 def test_provider_applies_moe_options_to_final_experts(monkeypatch):

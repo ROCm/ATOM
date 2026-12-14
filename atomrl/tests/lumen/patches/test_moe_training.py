@@ -5,7 +5,9 @@
 """MoE model-build options shared by the Megatron provider and native engine."""
 
 from argparse import ArgumentParser, Namespace
+from contextlib import ExitStack
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -86,17 +88,23 @@ def test_megatron_cli_defaults_and_opt_in(name):
 
 def test_reapply_after_registry_reset_with_other_phases_loaded(monkeypatch):
     from atomrl.lumen.patches import register_patch
+    from atomrl.lumen.patches.builders import dsv4, llama, megatron_args, megatron_model
 
     model = _model()
     _apply(model, Namespace())
-    monkeypatch.setattr(PatchRegistry, "_patches", {})
-    register_patch("unrelated", PatchPhase.IMPORT)(lambda: None)
-    for _ in range(2):
-        parser = ArgumentParser()
-        apply_args_patches(parser, names={"common_megatron_args"})
-        assert parser.parse_args([]).freeze_moe_router is False
-        assert _apply(model, Namespace())["moe_training"].applied
-    assert PatchRegistry.get("unrelated").phase is PatchPhase.IMPORT
+    # A registry reset reloads builders in place. Restore their globals so
+    # previously imported functions and norm classes keep the same identity.
+    with ExitStack() as stack:
+        for builder in (dsv4, llama, megatron_args, megatron_model):
+            stack.enter_context(patch.dict(vars(builder)))
+        monkeypatch.setattr(PatchRegistry, "_patches", {})
+        register_patch("unrelated", PatchPhase.IMPORT)(lambda: None)
+        for _ in range(2):
+            parser = ArgumentParser()
+            apply_args_patches(parser, names={"common_megatron_args"})
+            assert parser.parse_args([]).freeze_moe_router is False
+            assert _apply(model, Namespace())["moe_training"].applied
+        assert PatchRegistry.get("unrelated").phase is PatchPhase.IMPORT
 
 
 def test_default_does_not_patch_dense_model_or_megatron(routing):

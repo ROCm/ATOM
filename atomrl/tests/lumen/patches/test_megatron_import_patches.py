@@ -32,8 +32,9 @@ def _load_moe_fused_router():
 
 
 class TestMegatronImportPatches:
-    def setup_method(self):
-        PatchRegistry.clear()
+    @pytest.fixture(autouse=True)
+    def _isolated_registry(self, monkeypatch):
+        monkeypatch.setattr(PatchRegistry, "_patches", {})
         self.moe_fused_router = _load_moe_fused_router()
 
     def test_moe_fused_router_registered(self):
@@ -43,28 +44,20 @@ class TestMegatronImportPatches:
         assert spec.default is True
         assert spec.fn is self.moe_fused_router.install_moe_fused_router
 
-    def test_install_moe_fused_router_patches_moe_utils(self):
+    def test_install_moe_fused_router_patches_moe_utils(self, monkeypatch):
         from atomrl.lumen.ops.moe.fused_router import (
             fused_compute_score_for_moe_aux_loss,
             fused_moe_aux_loss,
             fused_topk_with_score_function,
         )
 
-        moe_utils = types.ModuleType("megatron.core.transformer.moe.moe_utils")
+        moe_utils = self._stub_moe_utils(monkeypatch)
         te_ext = types.ModuleType("megatron.core.extensions.transformer_engine")
-
-        for name in (
-            "megatron",
-            "megatron.core",
-            "megatron.core.transformer",
-            "megatron.core.transformer.moe",
-            "megatron.core.extensions",
-        ):
-            sys.modules.setdefault(name, types.ModuleType(name))
-        sys.modules["megatron.core.transformer.moe.moe_utils"] = moe_utils
-        sys.modules["megatron.core.transformer.moe"].moe_utils = moe_utils
-        sys.modules["megatron.core.extensions.transformer_engine"] = te_ext
-        sys.modules["megatron.core.extensions"].transformer_engine = te_ext
+        extensions = sys.modules.setdefault(
+            "megatron.core.extensions", types.ModuleType("megatron.core.extensions")
+        )
+        monkeypatch.setitem(sys.modules, te_ext.__name__, te_ext)
+        monkeypatch.setattr(extensions, "transformer_engine", te_ext, raising=False)
 
         self.moe_fused_router.install_moe_fused_router()
 
@@ -96,7 +89,7 @@ class TestMegatronImportPatches:
         monkeypatch.setattr(builtins, "__import__", _block_moe_utils_import)
         self.moe_fused_router.install_moe_fused_router()
 
-    def _stub_moe_utils(self):
+    def _stub_moe_utils(self, monkeypatch):
         moe_utils = types.ModuleType("megatron.core.transformer.moe.moe_utils")
         for name in (
             "megatron",
@@ -105,8 +98,10 @@ class TestMegatronImportPatches:
             "megatron.core.transformer.moe",
         ):
             sys.modules.setdefault(name, types.ModuleType(name))
-        sys.modules["megatron.core.transformer.moe.moe_utils"] = moe_utils
-        sys.modules["megatron.core.transformer.moe"].moe_utils = moe_utils
+        # Restoring sys.modules alone leaves the stub on an imported parent.
+        parent = sys.modules["megatron.core.transformer.moe"]
+        monkeypatch.setitem(sys.modules, moe_utils.__name__, moe_utils)
+        monkeypatch.setattr(parent, "moe_utils", moe_utils, raising=False)
         return moe_utils
 
     def _raise_on_router_import(self, monkeypatch, exc):
@@ -128,7 +123,7 @@ class TestMegatronImportPatches:
         to be tolerated -- this is an IMPORT-phase patch with default=True, so a
         dense run would otherwise die on its way to GPTModel.
         """
-        moe_utils = self._stub_moe_utils()
+        moe_utils = self._stub_moe_utils(monkeypatch)
         self._raise_on_router_import(
             monkeypatch,
             ImportError(
@@ -144,7 +139,7 @@ class TestMegatronImportPatches:
 
     def test_reraises_when_another_module_is_broken(self, monkeypatch):
         """A broken AITER must not read as "no fused router available"."""
-        moe_utils = self._stub_moe_utils()
+        moe_utils = self._stub_moe_utils(monkeypatch)
         self._raise_on_router_import(
             monkeypatch,
             ModuleNotFoundError(
@@ -172,8 +167,9 @@ def _load_megatron_import():
 
 
 class TestMegatronImportModuleLocation:
-    def setup_method(self):
-        PatchRegistry.clear()
+    @pytest.fixture(autouse=True)
+    def _isolated_registry(self, monkeypatch):
+        monkeypatch.setattr(PatchRegistry, "_patches", {})
 
     def test_megatron_import_registers_core_patches(self):
         _load_megatron_import()
