@@ -586,8 +586,8 @@ def get_or_build_mega_moe(
     # has no weight component, so ONE instance is shared by all MoE layers (they
     # are shape-identical) and a cache hit would otherwise keep running whichever
     # layer happened to build it. The kernels read these as runtime pointer args
-    # -- _s1_w1 / _s1_w1_scale are uint8 views read in _run_fused_stage1, w2 /
-    # w2_scale are read via data_ptr in _run_fused_stage2.
+    # -- _s1_w1 / _s1_w1_scale are uint8 views and w2 / w2_scale tensors whose
+    # data_ptr each fused launch (small- and large-input) binds.
     # CUDAGraph-safe: capture bakes each layer's own pointer into that layer's
     # launch, and EPLB rebalance mutates the weights in place, so the pointers
     # stay valid across replays. Do not switch these to freshly allocated
@@ -784,7 +784,7 @@ class MegaFusedExperts:
         )
 
     def decode_m_tile(self, rows_per_rank: int, *, dp_size: int) -> int | None:
-        """The Stage1 tile (``MegaMoEV2.m_tile``) a unified decode step of
+        """The GEMM1 m-tile (``MegaMoEV2.m_tile``) a unified decode step of
         ``rows_per_rank`` rows launches, asked at ``rows_per_rank`` for both
         its max and run rows. ``dp_size`` is unused: the call size here is
         this rank's own rows.
