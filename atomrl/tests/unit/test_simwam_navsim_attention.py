@@ -2,8 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""CPU tests for the SimWAM NAVSIM example's attention entry (attention.py, ``drop_true_masks``, and
-``aiter_backward``'s hand-off to Lumen's DiT route)."""
+"""CPU tests for the SimWAM NAVSIM example's attention entry (attention.py): with ``aiter_backward``
+it drops the masks declared all True and hands those calls to SDPA, for Lumen's DiT route.
+"""
 
 import sys
 import types
@@ -52,9 +53,7 @@ def simwam(monkeypatch):
     for module in (wvd, mot):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(attention, "_masks_all_true", [False])
-    monkeypatch.setattr(
-        attention, "_stats", {"dropped": 0, "aiter_backward": 0, "masked": 0}
-    )
+    monkeypatch.setattr(attention, "_stats", {"dropped": 0, "masked": 0})
     return types.SimpleNamespace(wvd=wvd, mot=mot, routed=routed)
 
 
@@ -82,7 +81,7 @@ def test_install_patches_both_names_once(simwam):
     entry = simwam.wvd.flash_attention
     assert entry is simwam.mot.flash_attention and entry._simwam_drop_masks
     assert entry.original is simwam_flash_attention
-    attention.install_flash_attention_entry(aiter_backward=True)
+    attention.install_flash_attention_entry()
     assert simwam.wvd.flash_attention is entry
 
 
@@ -107,7 +106,8 @@ def test_declared_bool_masks_are_dropped(simwam, grad):
     rq, rk, rv = _qkv(requires_grad=grad)
     ref = _dropped_reference(rq, rk, rv)
     assert torch.equal(out, ref)
-    assert simwam.routed == [] and attention.stats()["dropped"] == 1
+    # the installed SDPA (here a recorder; in the example the DiT route) gets the call without the mask
+    assert simwam.routed == [None] and attention.stats()["dropped"] == 1
     if grad:
         w = torch.randn_like(ref)
         got = torch.autograd.grad(out, (q, k, v), w)
@@ -135,34 +135,22 @@ def test_declaration_nests_and_restores(simwam):
             simwam.wvd.flash_attention(q, k, v, HEADS, ctx_mask=mask)
         simwam.wvd.flash_attention(q, k, v, HEADS, ctx_mask=mask)
     simwam.wvd.flash_attention(q, k, v, HEADS, ctx_mask=mask)
-    assert simwam.routed == [mask, mask]
+    assert [m is mask for m in simwam.routed] == [True, False, True]
+    assert simwam.routed[1] is None
 
 
-def test_aiter_backward_hands_grad_enabled_dropped_calls_to_sdpa(simwam):
-    """With ``aiter_backward`` a dropped call that needs a gradient goes to SDPA without its mask,
-    where Lumen's ``dit_sdpa_efficient="aiter_backward"`` takes it; the others stay on PyTorch.
-    """
-    attention.install_flash_attention_entry(aiter_backward=True)
+def test_dropped_calls_reach_sdpa_with_or_without_grad(simwam):
+    attention.install_flash_attention_entry()
     mask = torch.ones(8, 12, dtype=torch.bool)
     with attention.sdpa_masks_all_true():
         simwam.wvd.flash_attention(*_qkv(), HEADS, ctx_mask=mask)
         with torch.no_grad():
             simwam.wvd.flash_attention(*_qkv(True), HEADS, ctx_mask=mask)
-        out = simwam.wvd.flash_attention(*_qkv(True), HEADS, ctx_mask=mask)
+        simwam.wvd.flash_attention(*_qkv(True), HEADS, ctx_mask=mask)
     simwam.wvd.flash_attention(*_qkv(True), HEADS, ctx_mask=mask)
-    # the grad-enabled dropped call without its mask, then the undeclared call with it
-    assert [m is None for m in simwam.routed] == [True, False]
-    assert attention.stats() == {"dropped": 3, "aiter_backward": 1, "masked": 1}
-    assert torch.equal(out, _dropped_reference(*_qkv()))
-
-
-def test_aiter_backward_off_keeps_pytorch(simwam):
-    attention.install_flash_attention_entry(aiter_backward=False)
-    with attention.sdpa_masks_all_true():
-        simwam.wvd.flash_attention(
-            *_qkv(True), HEADS, ctx_mask=torch.ones(8, 12, dtype=torch.bool)
-        )
-    assert simwam.routed == [] and attention.stats()["aiter_backward"] == 0
+    # three dropped calls without their mask, then the undeclared call with it
+    assert [m is None for m in simwam.routed] == [True, True, True, False]
+    assert attention.stats() == {"dropped": 3, "masked": 1}
 
 
 class _OpaqueMask(torch.Tensor):
@@ -185,7 +173,7 @@ class _OpaqueMask(torch.Tensor):
 
 
 def test_declared_calls_never_read_the_mask(simwam):
-    attention.install_flash_attention_entry(aiter_backward=True)
+    attention.install_flash_attention_entry()
     mask = torch.ones(8, 12, dtype=torch.bool).as_subclass(_OpaqueMask)
     q, k, v = _qkv()
     with attention.sdpa_masks_all_true():
@@ -247,8 +235,8 @@ def test_plugin_declares_per_condition(monkeypatch, simwam, all_true):
     full = torch.ones(4, 4, dtype=torch.bool)
     mot_cls().prefill_video_cache(None, None, None, {"mask": None}, full)
     assert calls == [all_true, True]
-    # an undeclared call keeps its mask and goes to the installed SDPA route
-    assert len(simwam.routed) == (0 if all_true else 1)
+    # a declared call reaches SDPA without its mask, an undeclared one keeps it
+    assert [m is None for m in simwam.routed] == [all_true]
     assert attention._masks_all_true[0] is False
 
 
@@ -264,8 +252,9 @@ def test_bitexact_installs_no_entry(monkeypatch, simwam):
 @pytest.mark.parametrize(
     "spec, match",
     [
-        ("none:drop_true_masks", "need hf_attn_patch"),
-        ("none:hf_attn_patch:aiter_backward", "list both"),
+        ("none:aiter_backward", "need hf_attn_patch"),
+        ("none:hf_attn_patch:drop_true_masks", "part of aiter_backward"),
+        ("default:-drop_true_masks", "part of aiter_backward"),
     ],
 )
 def test_entry_dependencies(spec, match):
@@ -274,9 +263,9 @@ def test_entry_dependencies(spec, match):
 
 
 def test_entries_are_not_lumen_arguments():
-    out = options.resolve("none:hf_attn_patch:drop_true_masks:aiter_backward")
+    out = options.resolve("none:hf_attn_patch:aiter_backward")
     assert out["lumen"] == {
         "hf_attn_patch": True,
         "dit_sdpa_efficient": "aiter_backward",
     }
-    assert {"drop_true_masks", "aiter_backward"} <= set(out["entries"])
+    assert "aiter_backward" in out["entries"]

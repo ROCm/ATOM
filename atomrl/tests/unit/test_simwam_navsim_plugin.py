@@ -150,8 +150,8 @@ def _new_effect(spec):
         "lumen_sdpa": bool(cfg.hf_attn_patch),
         # the Lumen route's handling of bool masks now
         "mask_fallback": bool(cfg.hf_attn_patch),
-        # this example's attention entry, not LumenConfig
-        "drop_true_masks": "drop_true_masks" in out["entries"],
+        # this example's attention entry drops the masks for the DiT route
+        "drop_true_masks": aiter,
         "aiter_backward": aiter,
         # the AITER backward is always deterministic now
         "aiter_backward_deterministic": aiter,
@@ -203,12 +203,9 @@ def test_entries_add_and_remove():
     [
         ("default:capture_oplog", "capture_oplog"),
         ("none:mask_fallback", "unknown entry"),
-        ("none:drop_true_masks", "need hf_attn_patch"),
-        ("none:hf_attn_patch:aiter_backward", "list both"),
-        (
-            "none:hf_attn_patch:drop_true_masks:aiter_backward:dit_sdpa_efficient",
-            "list one",
-        ),
+        ("none:aiter_backward", "need hf_attn_patch"),
+        ("none:hf_attn_patch:drop_true_masks", "part of aiter_backward"),
+        ("none:hf_attn_patch:aiter_backward:dit_sdpa_efficient", "list one"),
         ("none:hf_attn_patch:layernorm_class:lumen_norm", "exclusive"),
         ("default:-batched_gemm", "together"),
     ],

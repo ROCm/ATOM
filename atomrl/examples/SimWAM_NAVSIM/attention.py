@@ -2,18 +2,18 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""SimWAM's attention entry without the masks a caller declared all True (``drop_true_masks``).
+"""SimWAM's attention entry without the masks a caller declared all True, for ``aiter_backward``.
 
 SimWAM builds its attention masks per condition as 2-D bool tensors, checks them, and passes them
 through ``wan_video_dit.flash_attention`` (also imported by name into ``mot``) to
-``F.scaled_dot_product_attention``. Inside ``action_velocity`` and the video prefill the masks are
-all True; ``plugin.install_drop_true_masks`` checks that once per condition and per prefill,
-outside any CUDA graph, and runs those calls inside ``sdpa_masks_all_true(flag)``. There this entry
-calls PyTorch's SDPA without the mask (its flash path) instead of the installed SDPA route; with
-``aiter_backward``, a call that needs a gradient goes to ``F.scaled_dot_product_attention`` without
-the mask, where Lumen's ``dit_sdpa_efficient="aiter_backward"`` runs PyTorch's flash forward and
-AITER's deterministic flash-attention backward. Every other call goes to SimWAM's
-``flash_attention`` unchanged. SimWAM's sources and mask checks are not modified.
+``F.scaled_dot_product_attention``. Lumen's ``dit_sdpa_efficient="aiter_backward"`` route takes only
+unmasked calls. Inside ``action_velocity`` and the video prefill the masks are all True;
+``plugin.install_drop_true_masks`` checks that once per condition and per prefill, outside any CUDA
+graph, and runs those calls inside ``sdpa_masks_all_true(flag)``. There this entry calls
+``F.scaled_dot_product_attention`` without the mask, so the DiT route takes them: PyTorch's flash
+forward, and AITER's deterministic flash-attention backward when they need a gradient. Every other
+call goes to SimWAM's ``flash_attention`` unchanged. SimWAM's sources and mask checks are not
+modified.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import torch.nn.functional as F
 logger = logging.getLogger(__name__)
 
 _masks_all_true = [False]
-_stats = {"dropped": 0, "aiter_backward": 0, "masked": 0}
+_stats = {"dropped": 0, "masked": 0}
 
 
 @contextlib.contextmanager
@@ -45,7 +45,7 @@ def sdpa_masks_all_true(flag: bool = True):
         _masks_all_true[0] = previous
 
 
-def install_flash_attention_entry(aiter_backward: bool = False) -> None:
+def install_flash_attention_entry() -> None:
     """Replace SimWAM's ``flash_attention`` (in ``wan_video_dit`` and ``mot``) with the entry above."""
     from simwam.models.wan22 import mot
     from simwam.models.wan22 import wan_video_dit as wvd
@@ -53,7 +53,6 @@ def install_flash_attention_entry(aiter_backward: bool = False) -> None:
     original = wvd.flash_attention
     if getattr(original, "_simwam_drop_masks", False):
         return
-    torch_sdpa = torch._C._nn.scaled_dot_product_attention
 
     def heads(x, num_heads):
         # SimWAM's rearrange "b s (n d) -> b n s d"
@@ -79,15 +78,7 @@ def install_flash_attention_entry(aiter_backward: bool = False) -> None:
             )
         _stats["dropped"] += 1
         q, k, v = heads(q, num_heads), heads(k, num_heads), heads(v, num_heads)
-        if (
-            aiter_backward
-            and torch.is_grad_enabled()
-            and (q.requires_grad or k.requires_grad or v.requires_grad)
-        ):
-            _stats["aiter_backward"] += 1
-            x = F.scaled_dot_product_attention(q, k, v)
-        else:
-            x = torch_sdpa(q, k, v, None)
+        x = F.scaled_dot_product_attention(q, k, v)
         # "b n s d -> b s (n d)"
         b, n, s, d = x.shape
         return x.permute(0, 2, 1, 3).reshape(b, s, n * d)
@@ -97,12 +88,10 @@ def install_flash_attention_entry(aiter_backward: bool = False) -> None:
     wvd.flash_attention = flash_attention
     mot.flash_attention = flash_attention
     logger.info(
-        "SimWAM flash_attention: declared all-True masks are dropped (AITER backward: %s)",
-        aiter_backward,
+        "SimWAM flash_attention: declared all-True masks are dropped, for the DiT SDPA route"
     )
 
 
 def stats() -> dict[str, int]:
-    """Dropped calls, those of them handed to ``dit_sdpa_efficient="aiter_backward"``, and masked calls
-    passed through."""
+    """Calls whose masks were dropped, and masked calls passed through."""
     return dict(_stats)

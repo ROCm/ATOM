@@ -23,9 +23,14 @@ _OFF = {"", "0", "false", "none", "off"}
 
 # Lumen entries besides LumenConfig's off-by-default switches, which are accepted by name
 LUMEN_ATTN = "hf_attn_patch"
-# drop_true_masks: this example's attention entry (attention.py); aiter_backward:
-# dit_sdpa_efficient="aiter_backward", for the calls whose masks it drops
-ENTRY_ATTN = ("drop_true_masks", "aiter_backward")
+# dit_sdpa_efficient="aiter_backward"; with it, this example's attention entry (attention.py) drops
+# the masks it declares all True, so the DiT route takes those calls
+ENTRY_ATTN = ("aiter_backward",)
+# entries that are gone, with what replaces them
+RETIRED = {
+    "drop_true_masks": "it is part of aiter_backward now (dit_sdpa_efficient='aiter_backward'): "
+    "list aiter_backward instead",
+}
 LUMEN_NORM_CLASS = "layernorm_class"
 
 # bit-identical to the same run without them
@@ -67,7 +72,6 @@ PRESETS = {
     "bitexact": (LUMEN_ATTN, *EXACT),
     "default": (
         LUMEN_ATTN,
-        "drop_true_masks",
         "aiter_backward",
         LUMEN_NORM_CLASS,
         "aiter_conv",
@@ -125,6 +129,10 @@ def resolve(spec: str | None) -> dict:
             names += [n for n in PRESETS[token] if n not in names]
             continue
         name = token.removeprefix("-")
+        if name in RETIRED:
+            raise ValueError(
+                f"LUMEN_PATCH: {name} is no longer an entry; {RETIRED[name]}"
+            )
         if name not in PATCHES and name not in lumen:
             raise ValueError(
                 f"LUMEN_PATCH: unknown entry {name!r}; presets {sorted(PRESETS)}, "
@@ -140,10 +148,6 @@ def resolve(spec: str | None) -> dict:
     needs_attn = [m for m in ENTRY_ATTN if m in listed]
     if needs_attn and LUMEN_ATTN not in listed:
         raise ValueError(f"LUMEN_PATCH: {', '.join(needs_attn)} need {LUMEN_ATTN}")
-    if "aiter_backward" in listed and "drop_true_masks" not in listed:
-        raise ValueError(
-            "LUMEN_PATCH: aiter_backward applies to the calls drop_true_masks drops; list both"
-        )
     if "aiter_backward" in listed and "dit_sdpa_efficient" in listed:
         raise ValueError(
             "LUMEN_PATCH: aiter_backward is dit_sdpa_efficient='aiter_backward'; "
@@ -193,7 +197,7 @@ def on(name: str) -> bool:
 
 
 def listed(name: str) -> bool:
-    """Whether ``name`` (a patch or a Lumen entry such as ``drop_true_masks``) is listed."""
+    """Whether ``name`` (a patch or a Lumen entry such as ``aiter_backward``) is listed."""
     return name in load()["entries"]
 
 
