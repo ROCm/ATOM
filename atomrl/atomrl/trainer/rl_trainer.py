@@ -14,6 +14,8 @@ Supports three modes:
 
 from __future__ import annotations
 
+import bisect
+import functools
 import gc
 import json
 import logging
@@ -41,8 +43,24 @@ from atomrl.core.config import AtomRLConfig
 from atomrl.core.protocol import DataProto
 from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.engine.training.base_engine import BaseEngine, EngineRegistry
+from atomrl.insight.api import NULL_LAUNCH_HOOK, NULL_OBSERVER, LaunchHook, Observer
+from atomrl.insight.api import stages as insight_stages
+from atomrl.insight.api.events import (
+    KIND_BATCH,
+    KIND_ROLLOUT_ROUND,
+    KIND_UPDATE,
+    KIND_WEIGHT_SYNC,
+    NAME_COMPLETED,
+    NAME_STARTED,
+)
+from atomrl.insight.api.identity import (
+    GROUP_ID_COLUMN,
+    RESPONSE_ID_COLUMN,
+    drop_id_columns,
+)
 from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
+from atomrl.trainer.option_paths import TrainerPath, check_setup
 from atomrl.utils.metrics import MetricsTracker
 from atomrl.utils.profiler import DistProfiler
 from atomrl.workers import AtomActorWorker, RefPolicyWorker
@@ -67,6 +85,49 @@ def _ray_boundary_errors() -> tuple[type[BaseException], ...]:
     return tuple(errors)
 
 
+# Upper edges, in tokens, of the response-length histogram in Insight's batch
+# event; a last bucket holds everything longer.
+_INSIGHT_LENGTH_EDGES = (
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    3072,
+    4096,
+    6144,
+    8192,
+    12288,
+    16384,
+    24576,
+    32768,
+    65536,
+)
+
+
+def _insight_ids(first_group: int, rows: int, per_group: int) -> dict[str, list[int]]:
+    """Group and response ids for ``rows`` rows, ``per_group`` per group, numbered from ``first_group``."""
+    return {
+        GROUP_ID_COLUMN: [first_group + i // per_group for i in range(rows)],
+        RESPONSE_ID_COLUMN: [i % per_group for i in range(rows)],
+    }
+
+
+def _length_histogram(lengths: list[int]) -> dict[str, list[int]]:
+    """Counts of ``lengths`` per bucket of ``_INSIGHT_LENGTH_EDGES``."""
+    counts = [0] * (len(_INSIGHT_LENGTH_EDGES) + 1)
+    for length in lengths:
+        counts[bisect.bisect_left(_INSIGHT_LENGTH_EDGES, length)] += 1
+    return {"edges": list(_INSIGHT_LENGTH_EDGES), "counts": counts}
+
+
+def _response_tokens_per_row(seq_mask: torch.Tensor, prompt_lengths: Any) -> list[int]:
+    """Each row's response tokens: its real tokens minus its prompt, in one reduction."""
+    plen = torch.as_tensor(prompt_lengths, dtype=torch.long).to(seq_mask.device)
+    return (seq_mask.sum(dim=1).long() - plen).clamp_min(0).tolist()
+
+
 def _algo_num_generations(config: AtomRLConfig) -> int:
     name = config.algorithm.name.lower()
     if name == "ppo":
@@ -74,6 +135,24 @@ def _algo_num_generations(config: AtomRLConfig) -> int:
     if name == "dapo":
         return int(config.algorithm.dapo.num_generations)
     return int(config.algorithm.grpo.num_generations)
+
+
+def _hf_metadata_dir(model_name: str, files: list[str]) -> Path:
+    """Local directory holding the config and tokenizer files of ``model_name``.
+
+    ``model_name`` may be a Hub repo id; the rollout engine reloads its config
+    from the weight-sync directory, so those files must be found locally.
+    """
+    path = Path(model_name)
+    if path.is_dir():
+        return path
+    try:
+        from huggingface_hub import snapshot_download
+
+        return Path(snapshot_download(repo_id=model_name, allow_patterns=files))
+    except (ImportError, OSError, ValueError) as exc:
+        logger.warning("Cannot resolve HF metadata for %s: %s", model_name, exc)
+        return path
 
 
 def _response_token_ids(
@@ -111,6 +190,11 @@ def _merge_left_padded(parts: list[torch.Tensor], value: float) -> torch.Tensor:
     return torch.cat(widened, dim=0)
 
 
+def _requests_topk(sampling_params: dict[str, Any]) -> bool:
+    """Whether a Ray rollout request asks vLLM for the sampler top-k head."""
+    return int(sampling_params.get("topk_logprobs", 0) or 0) > 0
+
+
 def _format_chat_prompt(tokenizer: Any, messages: list[dict[str, Any]]) -> str:
     """Format chat messages without silently dropping model turn markers."""
     if getattr(tokenizer, "chat_template", None):
@@ -138,6 +222,14 @@ def _format_chat_prompt(tokenizer: Any, messages: list[dict[str, Any]]) -> str:
     )
 
 
+class _NoRoomGroup:
+    """A group whose prompt leaves no room to generate, answered without the
+    engine (``RLTrainer._leaves_no_room``)."""
+
+    def __init__(self, results: list[dict[str, Any]]) -> None:
+        self.results = results
+
+
 class _RayRolloutGroups:
     """Prompt groups on the Ray vLLM replicas, the backend of ``StreamingRollout``.
 
@@ -156,42 +248,78 @@ class _RayRolloutGroups:
         want_lp = bool(trainer.config.policy.generation.vllm_cfg.calculate_log_probs)
         self._sampling_params = trainer._ray_sampling_params(want_lp)
         self._load = [0] * len(self._servers)
-        self._groups: dict[Any, tuple[int, str]] = {}
+        self._groups: dict[Any, tuple[int, str, int]] = {}
+        # Insight: each finished group's id, rows and response tokens, kept or
+        # dropped, until StreamingRollout asks through group_stats().
+        self._stats: dict[Any, dict[str, Any]] = {}
 
     def submit(self, index: int) -> Any:
         prompts, gts = self._trainer._get_prompts_range(index, 1)
         [prompt_ids] = self._trainer._ray_rollout_prompt_ids(prompts)
         replica = min(range(len(self._servers)), key=self._load.__getitem__)
-        handle = self._servers[replica].generate_group.remote(
-            prompt_ids,
-            self._num_generations,
-            self._sampling_params,
-        )
+        if self._trainer._leaves_no_room(prompt_ids):
+            handle = _NoRoomGroup(
+                [
+                    self._trainer._empty_response(prompt_ids, self._sampling_params)
+                    for _ in range(self._num_generations)
+                ]
+            )
+        else:
+            handle = self._servers[replica].generate_group.remote(
+                prompt_ids,
+                self._num_generations,
+                self._sampling_params,
+            )
         self._load[replica] += 1
-        self._groups[handle] = (replica, gts[0])
+        self._groups[handle] = (replica, gts[0], index)
         return handle
+
+    def group_stats(self, handle: Any) -> dict[str, Any] | None:
+        """The finished group's id, rows and response tokens, once."""
+        return self._stats.pop(handle, None)
 
     def wait(self, handles: list[Any], timeout: float) -> list[Any]:
         import ray
 
+        local = [h for h in handles if isinstance(h, _NoRoomGroup)]
+        remote = [h for h in handles if not isinstance(h, _NoRoomGroup)]
+        if not remote:
+            return local
         ready, _ = ray.wait(
-            handles,
-            num_returns=len(handles),
+            remote,
+            num_returns=len(remote),
             timeout=timeout,
             fetch_local=False,
         )
-        return ready
+        return local + ready
 
     def finish(self, handle: Any) -> tuple | None:
         import ray
 
         from atomrl.algorithms.dapo_sampling import filter_groups_keep_mask
 
-        replica, gt = self._groups.pop(handle)
+        replica, gt, index = self._groups.pop(handle)
         self._load[replica] -= 1
-        sequences, seq_mask, prompt_lengths, rollout_lp, ragged = (
-            self._trainer._assemble_ray_rollout(ray.get(handle))
+        results = (
+            handle.results if isinstance(handle, _NoRoomGroup) else ray.get(handle)
         )
+        sequences, seq_mask, prompt_lengths, rollout_lp, ragged = (
+            self._trainer._assemble_ray_rollout(
+                results, want_topk=_requests_topk(self._sampling_params)
+            )
+        )
+        observed = self._trainer.observer.enabled
+        if observed:
+            rows = int(sequences.shape[0])
+            ragged = {**ragged, **_insight_ids(index, rows, rows)}
+            stats = {
+                "group_id": index,
+                "replica": replica,
+                "rows": rows,
+                "response_tokens": int(
+                    sum(_response_tokens_per_row(seq_mask, prompt_lengths))
+                ),
+            }
         gts = [gt] * self._num_generations
         rewards, responses, accs = self._trainer._compute_rewards_full(
             sequences,
@@ -200,10 +328,14 @@ class _RayRolloutGroups:
             gts,
             verbose=False,
         )
+        kept = True
         if self._use_filter:
-            _, kept = filter_groups_keep_mask(accs, [0] * self._num_generations)
-            if not kept:
-                return None
+            _, kept_uids = filter_groups_keep_mask(accs, [0] * self._num_generations)
+            kept = bool(kept_uids)
+        if observed:
+            self._stats[handle] = {**stats, "kept": kept}
+        if not kept:
+            return None
         return (
             sequences,
             seq_mask,
@@ -228,6 +360,12 @@ class RLTrainer:
     In local mode, all computation happens in-process without Ray, using
     ``HFEngine`` for generation and ``FSDP2Backend`` for training.
     """
+
+    # Insight: main.py replaces these when it's on; the defaults do nothing.
+    # Class attributes, so a trainer built without __init__ has them too.
+    observer: Observer = NULL_OBSERVER
+    launch_hook: LaunchHook = NULL_LAUNCH_HOOK
+    _insight_sync_id: int = 0
 
     def __init__(self, config: AtomRLConfig) -> None:
         self.config = config
@@ -271,6 +409,8 @@ class RLTrainer:
         self._ray_cluster: RayCluster | None = None
         self._actor_wg: RayWorkerGroup | None = None
         self._ref_wg: RayWorkerGroup | None = None
+        self._ref_in_actor = False
+        self._in_loss_rollout_is: dict[str, Any] | None = None
         self._actor_mp: int = 1  # Megatron model-parallel size (TP*PP*CP)
         self._actor_dp_size: int = (
             0  # data-parallel size (0 => not queried; fallback below)
@@ -304,6 +444,7 @@ class RLTrainer:
 
     def setup(self) -> None:
         """Initialize models, optimizer, dataset, and algorithm."""
+        check_setup(self.config, self._trainer_path)
         model_name = self.config.policy.model_name
         if not model_name:
             raise ValueError("config.policy.model_name is required.")
@@ -685,6 +826,9 @@ class RLTrainer:
         if self._r3_rollout_replay:
             # makes the engine attach the selected expert ids to every completion
             engine_kwargs["enable_return_routed_experts"] = True
+        from atomrl.algorithms.score_centering import vllm_engine_kwargs
+
+        engine_kwargs.update(vllm_engine_kwargs(self.config.algorithm.score_centering))
 
         colocation_wg = getattr(self, "_rollout_wg", None) or self._actor_wg
         if colocation_wg is not self._actor_wg:
@@ -699,6 +843,7 @@ class RLTrainer:
             start_http=bool(vcfg.ray_http_start_server),
             max_concurrency=max(8, int(vcfg.max_num_seqs)),
             base_seed=(int(seed) if seed is not None else None),
+            launch_hook=self.launch_hook,
         )
         mgr.create()
         self._ray_rollout_mgr = mgr
@@ -728,15 +873,17 @@ class RLTrainer:
         )
 
     def _release_actor_cached_memory(self) -> None:
-        """Drop the actors' cached-but-unused device memory before an ATOM replica
-        sizes its KV cache.
+        """Drop the actors' cached-but-unused device memory before a colocated
+        rollout engine wakes.
 
-        ATOM subtracts everything the driver reports as occupied on the device
-        (``non_torch``) from ``gpu_memory_utilization x total``, so the post-shard
-        allocator cache of a colocated FSDP2 actor -- 113.6 GiB for
-        Qwen3-30B-A3B -- would otherwise be charged against the KV budget and
-        drive it negative. vLLM only charges its own increments, which is why
-        this is needed on the ATOM path alone.
+        Both engines wake into what the driver reports free. ATOM subtracts
+        everything occupied on the device (``non_torch``) from
+        ``gpu_memory_utilization x total`` when it sizes its KV cache, so the
+        post-shard allocator cache of a colocated FSDP2 actor -- 113.6 GiB for
+        Qwen3-30B-A3B -- would drive that budget negative; vLLM on ROCm wakes its
+        KV cache into the same free memory, which a Megatron actor's training
+        peak in the cache (198 GiB reserved, 53 GiB live for Qwen3-30B-A3B at
+        EP=8) leaves too small.
         """
         if self._actor_wg is None:
             return
@@ -746,7 +893,7 @@ class RLTrainer:
             for s in stats
         ) / (1 << 30)
         logger.info(
-            "Released actor allocator cache before ATOM rollout: %.2f GiB over %d ranks.",
+            "Released actor allocator cache before a wake: %.2f GiB over %d ranks.",
             freed_gb,
             len(stats),
         )
@@ -813,6 +960,7 @@ class RLTrainer:
             engine_kwargs,
             max_concurrency=max(8, int(vcfg.max_num_seqs)),
             base_seed=(int(seed) if seed is not None else None),
+            launch_hook=self.launch_hook,
         )
         mgr.create()
         self._ray_rollout_mgr = mgr
@@ -893,8 +1041,51 @@ class RLTrainer:
                 "Ray rollout engine sleeping before generation; refreshing weights before wake."
             )
             self._sync_weights_ipc()
-        results = self._ray_vllm_engine.generate_tokens(expanded, sp)
-        return self._assemble_ray_rollout(results)
+        room = [i for i, ids in enumerate(expanded) if not self._leaves_no_room(ids)]
+        if len(room) == len(expanded):
+            results = self._ray_vllm_engine.generate_tokens(expanded, sp)
+        else:
+            results = [self._empty_response(ids, sp) for ids in expanded]
+            if room:
+                generated = self._ray_vllm_engine.generate_tokens(
+                    [expanded[i] for i in room], sp
+                )
+                for i, result in zip(room, generated):
+                    results[i] = result
+        return self._assemble_ray_rollout(results, want_topk=_requests_topk(sp))
+
+    def _max_prompt_length(self) -> int:
+        """Prompt tokens kept for the rollout (``policy.max_prompt_length``)."""
+        max_total = int(self.config.policy.max_total_sequence_length)
+        cap = int(self.config.policy.max_prompt_length)
+        return min(cap, max_total) if cap > 0 else min(max_total // 2, 1024)
+
+    def _leaves_no_room(self, prompt_ids: list[int]) -> bool:
+        """Whether a prompt fills ``policy.max_total_sequence_length``.
+
+        NeMo-RL keeps such a prompt with an empty response, which
+        ``_build_response_mask`` leaves out of the loss; asking the engine to
+        extend it fails the request, and with it the rollout.
+        """
+        return len(prompt_ids) >= int(self.config.policy.max_total_sequence_length)
+
+    @staticmethod
+    def _empty_response(
+        prompt_ids: list[int], sampling_params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """A token-out result that generated nothing, with the empty top-k head
+        ``_assemble_ray_rollout`` needs when the request asked for one."""
+        result: dict[str, Any] = {
+            "text": "",
+            "prompt_token_ids": list(prompt_ids),
+            "token_ids": [],
+            "logprobs": [],
+        }
+        k = int(sampling_params.get("topk_logprobs", 0) or 0)
+        if k > 0:
+            result["topk_ids"] = torch.zeros(0, k, dtype=torch.int32)
+            result["topk_logprobs"] = torch.zeros(0, k)
+        return result
 
     def _ray_rollout_prompt_ids(self, prompts: list[str]) -> list[list[int]]:
         """Token ids the Ray rollout sends for each prompt.
@@ -907,10 +1098,7 @@ class RLTrainer:
         HF-tokenized ids (add_special_tokens=False, matching verl's
         apply_chat_template(tokenize=True)) makes response length match verl.
         """
-        max_prompt_len = min(
-            int(self.config.policy.max_total_sequence_length) // 2,
-            1024,
-        )
+        max_prompt_len = self._max_prompt_length()
         return [
             list(
                 self._tokenizer(
@@ -926,6 +1114,7 @@ class RLTrainer:
     def _assemble_ray_rollout(
         self,
         results: list[dict[str, Any]],
+        want_topk: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -936,7 +1125,9 @@ class RLTrainer:
         """Left-pad the replicas' token-out results into one block of rows.
 
         Returns ``(sequences, seq_mask, prompt_lengths, rollout_log_probs,
-        ragged)`` in the order of ``results``.
+        ragged)`` in the order of ``results``. ``want_topk``: the request asked
+        vLLM for the sampler top-k head (score centering), so every result must
+        carry it.
         """
         vcfg = self.config.policy.generation.vllm_cfg
         pad_id = self._tokenizer.pad_token_id or 0
@@ -947,19 +1138,44 @@ class RLTrainer:
         want_r3 = bool(
             getattr(self.config.moe.r3, "enabled", False) or self._r3_rollout_replay
         )
+        # Score centering: the sampler head rides as a per-row ragged payload
+        # (so DAPO filtering / slicing reindex it with the rows) and is
+        # densified to [B, S-1, k] when the training batch is built.
+        validate_topk = want_topk and bool(
+            self.config.algorithm.score_centering.validate_rows
+        )
 
         # Assemble left-padded prompt + response into a single tensor block.
         seqs_tok: list[list[int]] = []
         plens: list[int] = []
         resp_lps: list[list[float]] = []
         response_routes: list[torch.Tensor] = []
-        for res in results:
+        response_topk: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for row, res in enumerate(results):
             p_ids = res["prompt_token_ids"]
             g_ids = res["token_ids"]
             seqs_tok.append(list(p_ids) + list(g_ids))
             plens.append(len(p_ids))
             if want_lp:
                 resp_lps.append(res.get("logprobs") or [0.0] * len(g_ids))
+            if want_topk:
+                from atomrl.algorithms.score_centering import validate_topk_rows
+
+                raw_ids, raw_lps = res.get("topk_ids"), res.get("topk_logprobs")
+                if raw_ids is None or raw_lps is None:
+                    raise RuntimeError(
+                        "score_centering is enabled but vLLM returned no top-k head "
+                        "(topk_ids/topk_logprobs)."
+                    )
+                h_ids, h_lps = torch.as_tensor(raw_ids), torch.as_tensor(raw_lps)
+                if h_ids.shape[0] != len(g_ids):
+                    raise ValueError(
+                        f"score_centering: head has {h_ids.shape[0]} rows for "
+                        f"{len(g_ids)} generated tokens (sample {row})"
+                    )
+                if validate_topk:
+                    validate_topk_rows(h_ids, h_lps, tag=f"sample {row}")
+                response_topk.append((h_ids.to(torch.int32), h_lps.to(torch.float32)))
             if want_r3:
                 raw_routes = res.get("routed_experts")
                 if raw_routes is None:
@@ -1019,6 +1235,8 @@ class RLTrainer:
             # ``sequence_length - 1`` there; re-reading the raw results here
             # would silently discard that normalization.
             ragged["rollout_routing"] = response_routes
+        if want_topk:
+            ragged["rollout_topk"] = response_topk
         return sequences, seq_mask, prompt_lengths, rollout_lp, ragged
 
     def _ray_sampling_params(self, want_logprobs: bool) -> dict[str, Any]:
@@ -1040,7 +1258,91 @@ class RLTrainer:
             sp["temperature"] = 1.0
         if want_logprobs:
             sp["logprobs"] = 0
+            sc = self.config.algorithm.score_centering
+            if sc.enabled:
+                # Sampler top-k head per generated token (score centering).
+                sp["topk_logprobs"] = int(sc.top_k)
         return sp
+
+    def _rollout_batch_tensors(
+        self,
+        *,
+        sequences: torch.Tensor,
+        seq_mask: torch.Tensor,
+        prompt_lengths: list[int],
+        response_mask: torch.Tensor,
+        old_log_probs: torch.Tensor | None,
+        ref_log_probs: torch.Tensor | None,
+        rewards: torch.Tensor,
+        rollout_lp: torch.Tensor | None,
+        rollout_ragged: dict[str, list[Any]],
+    ) -> dict[str, torch.Tensor]:
+        """The Ray controller's training-batch tensors, including the sampler head
+        that score centering needs (taken out of ``rollout_ragged``)."""
+        tensors = {
+            "input_ids": sequences,
+            "attention_mask": seq_mask,
+            "rewards": rewards,
+            "response_mask": response_mask,
+        }
+        if old_log_probs is not None:
+            tensors["old_log_probs"] = old_log_probs
+        if ref_log_probs is not None:
+            tensors["ref_log_probs"] = ref_log_probs
+        if rollout_lp is not None:
+            tensors["rollout_log_probs"] = rollout_lp
+        self._attach_score_centering_head(
+            tensors, rollout_ragged, seq_mask, prompt_lengths, response_mask
+        )
+        return tensors
+
+    def _attach_score_centering_head(
+        self,
+        tensors: dict[str, torch.Tensor],
+        rollout_ragged: dict[str, list[Any]],
+        seq_mask: torch.Tensor,
+        prompt_lengths: list[int],
+        response_mask: torch.Tensor,
+    ) -> None:
+        """Move the per-row sampler head out of ``rollout_ragged`` into dense
+        ``rollout_topk_ids`` / ``rollout_topk_logprobs`` ``[B, S-1, k]`` tensors,
+        aligned with ``rollout_log_probs`` (``-inf`` marks an invalid slot)."""
+        sc = self.config.algorithm.score_centering
+        heads = rollout_ragged.pop("rollout_topk", None) if rollout_ragged else None
+        if not sc.enabled:
+            return
+        if heads is None:
+            raise RuntimeError(
+                "score_centering is enabled but the rollout carried no top-k head"
+            )
+        from atomrl.algorithms.score_centering import densify_rollout_topk
+
+        ids, lps = densify_rollout_topk(
+            heads, seq_mask.detach().cpu(), list(prompt_lengths), int(sc.top_k)
+        )
+        covered = torch.isfinite(lps).any(-1)
+        missing = response_mask.detach().cpu().bool() & ~covered
+        if missing.any():
+            row = int(missing.any(-1).nonzero()[0])
+            raise ValueError(
+                f"score_centering: {int(missing.sum())} response positions have no sampler "
+                f"head (first in row {row}); head and response_mask are misaligned"
+            )
+        # Host-resident: the controller only reorders, slices and ships these
+        # rows (per-tensor device in DataProto), and [B, S-1, k] would cost
+        # ~2.8 GB of controller-GPU memory on the long-run configs.
+        tensors["rollout_topk_ids"] = ids
+        tensors["rollout_topk_logprobs"] = lps
+
+    @staticmethod
+    def _finalize_score_centering_metrics(metrics: dict[str, float]) -> None:
+        """Workers report ``sc/<name>_sum`` plus ``sc_tok``; the worker merge
+        averages every key alike, so the ratio is the global token mean."""
+        tok = metrics.pop("sc_tok", None)
+        for key in [k for k in metrics if k.startswith("sc/") and k.endswith("_sum")]:
+            val = metrics.pop(key)
+            if tok:
+                metrics[key[: -len("_sum")]] = val / max(tok, 1e-6)
 
     def _ray_eval_sampling_params(self) -> dict[str, Any]:
         """Validation sampling params, independently configurable from rollout."""
@@ -1145,6 +1447,10 @@ class RLTrainer:
         # an error here instead of a slow train/rollout divergence later.
         version = int(self.global_step) + 1
 
+        # 0) return the actors' training-peak allocator cache first: the receivers
+        # allocate their reload buffers as soon as they start, in their own
+        # processes, and cannot reclaim it (204 of 206 GB on MI300X otherwise).
+        self._actor_wg.execute_all_sync("free_cached_memory")
         # 1) wake weight memory before loading (only when sleep is in use).
         if sleeping:
             rollout_engine.wake(tags=["weights"])
@@ -1386,14 +1692,15 @@ class RLTrainer:
         )
         export_meta = export_results[0]
 
-        orig = Path(self.config.policy.model_name)
-        for fname in [
+        metadata_files = [
             "config.json",
             "tokenizer_config.json",
             "tokenizer.json",
             "special_tokens_map.json",
             "generation_config.json",
-        ]:
+        ]
+        orig = _hf_metadata_dir(self.config.policy.model_name, metadata_files)
+        for fname in metadata_files:
             src = orig / fname
             if src.exists():
                 shutil.copy2(str(src), str(sync_dir / fname))
@@ -1540,6 +1847,18 @@ class RLTrainer:
             )
 
         use_ref = kl_coeff > 0.0
+        self._ref_in_actor = bool(use_ref and ray_cfg.ref_in_actor)
+        if self._ref_in_actor:
+            if not self._megatron_native:
+                raise ValueError(
+                    "controller.ray.ref_in_actor runs the reference forward through "
+                    "the actor's Megatron model; policy.training_backend="
+                    f"{self.config.policy.training_backend!r}"
+                )
+            if ray_cfg.fuse_actor_ref:
+                raise ValueError(
+                    "controller.ray.ref_in_actor and fuse_actor_ref are exclusive."
+                )
         if ray_cfg.fuse_actor_ref and use_ref:
             if ref_workers != actor_workers:
                 raise ValueError(
@@ -1556,6 +1875,8 @@ class RLTrainer:
                 worker_kwargs={"config": cfg_dict},
                 dispatch_mode=DispatchMode(actor_role.dispatch_mode),
                 detached=actor_role.detached,
+                role="actor+ref",
+                launch_hook=self.launch_hook,
             )
             fused_wg.start()
             self._rendezvous_ray_group(fused_wg)
@@ -1577,6 +1898,8 @@ class RLTrainer:
                 worker_kwargs={"config": cfg_dict},
                 dispatch_mode=DispatchMode(actor_role.dispatch_mode),
                 detached=actor_role.detached,
+                role="actor",
+                launch_hook=self.launch_hook,
             )
             self._actor_wg.start()
             self._rendezvous_ray_group(self._actor_wg)
@@ -1585,6 +1908,9 @@ class RLTrainer:
                 forward_only=(os.environ.get("ATOMRL_FORWARD_ONLY_INIT", "0") == "1"),
             )
             self._actor_wg.setup_dispatch_collect_info()
+            if self._ref_in_actor:
+                # Before _try_resume_ray_checkpoint: the reference is the initial model.
+                self._actor_wg.call_all("snapshot_reference_weights")
 
         # Megatron model-parallel (TP/PP/CP): the actor world is a
         # DP x (TP,PP,CP) mesh. All model-parallel members of one DP shard must
@@ -1606,7 +1932,7 @@ class RLTrainer:
 
         self._try_resume_ray_checkpoint()
 
-        if use_ref and self._ref_wg is None:
+        if use_ref and self._ref_wg is None and not self._ref_in_actor:
             ref_pool = self._ray_cluster.create_pool(
                 ref_pool_name,
                 num_gpus=max(1, ref_workers),
@@ -1622,6 +1948,8 @@ class RLTrainer:
                 worker_kwargs={"config": cfg_dict},
                 dispatch_mode=DispatchMode(ref_role.dispatch_mode),
                 detached=ref_role.detached,
+                role="ref",
+                launch_hook=self.launch_hook,
             )
             self._ref_wg.start()
             self._rendezvous_ray_group(self._ref_wg)
@@ -1651,12 +1979,9 @@ class RLTrainer:
 
         vcfg = self.config.policy.generation.vllm_cfg
         atom_cfg = self.config.policy.generation.atom_cfg
-        self._ray_use_vllm = (
-            self._use_vllm and str(getattr(vcfg, "transport", "fifo")) == "ray_http"
-        )
+        self._ray_use_vllm = self._use_vllm and self._rollout_kind == "ray_http"
         self._ray_use_atom = (
-            self._gen_backend == "atom"
-            and str(getattr(atom_cfg, "transport", "fifo")) == "ray_http"
+            self._gen_backend == "atom" and self._rollout_kind == "ray_http"
         )
         self._ray_rollout_mgr = None
         self._ray_vllm_engine = None
@@ -2133,7 +2458,7 @@ class RLTrainer:
         self, prompts: list[str]
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Tokenize prompts to input_ids and attention_mask."""
-        max_prompt_len = min(self.config.policy.max_total_sequence_length // 2, 1024)
+        max_prompt_len = self._max_prompt_length()
         encoding = self._tokenizer(
             prompts,
             padding=True,
@@ -2272,8 +2597,7 @@ class RLTrainer:
                 json.dumps(index, indent=2)
             )
 
-            orig = Path(self.config.policy.model_name)
-            for fname in [
+            metadata_files = [
                 "config.json",
                 "tokenizer_config.json",
                 "tokenizer.json",
@@ -2281,7 +2605,9 @@ class RLTrainer:
                 "generation_config.json",
                 "vocab.json",
                 "merges.txt",
-            ]:
+            ]
+            orig = _hf_metadata_dir(self.config.policy.model_name, metadata_files)
+            for fname in metadata_files:
                 src = orig / fname
                 if src.exists():
                     shutil.copy2(str(src), str(sync_dir / fname))
@@ -2467,7 +2793,7 @@ class RLTrainer:
             expanded_prompts,
             padding=True,
             truncation=True,
-            max_length=min(1024, self.config.policy.max_total_sequence_length // 2),
+            max_length=self._max_prompt_length(),
             return_tensors="pt",
         )
         prompt_lengths = prompt_encoding["attention_mask"].sum(dim=1).tolist()
@@ -2764,7 +3090,7 @@ class RLTrainer:
         drops the per-call reward and sample log lines, for callers that score
         one prompt group at a time.
         """
-        from atomrl.rewards.math_reward import compute_math_reward
+        from atomrl.rewards.math_verify_reward import score_math_responses
 
         N = int(sequences.shape[0])
         responses: list[str] = []
@@ -2778,7 +3104,9 @@ class RLTrainer:
                 response_lengths.append(int(response_ids.numel()))
                 text = self._tokenizer.decode(response_ids, skip_special_tokens=True)
                 responses.append(text)
-            rewards_t, details = compute_math_reward(responses, gts_expanded)
+            rewards_t, details = score_math_responses(
+                responses, gts_expanded, self.config.reward
+            )
             rewards = rewards_t.to(self._device)
             accs = torch.tensor(
                 [1.0 if d["acc"] else 0.0 for d in details],
@@ -2914,9 +3242,12 @@ class RLTrainer:
                 lp = None
             return seqs, mask, plen, lp, rag
 
+        observed = self.observer.enabled
+
         # Simple (no dynamic sampling) path: one round, return everything.
         if not use_filter:
             prompts, gts = self._get_prompts_range(self._prompt_cursor, gen_prompts)
+            first_group = self._prompt_cursor
             self._prompt_cursor += gen_prompts
             if ATOMRL_DEBUG:
                 logger.info(
@@ -2925,6 +3256,20 @@ class RLTrainer:
                     g,
                 )
             seqs, mask, plen, lp, rag = _one_round(prompts)
+            if observed:
+                rag = {**rag, **_insight_ids(first_group, int(seqs.shape[0]), g)}
+                tokens = int(sum(_response_tokens_per_row(mask, plen)))
+                self.observer.emit(
+                    KIND_ROLLOUT_ROUND,
+                    "round",
+                    step=step,
+                    round=1,
+                    first_group=first_group,
+                    groups_generated=gen_prompts,
+                    tokens_generated=tokens,
+                    groups_kept=gen_prompts,
+                    tokens_kept=tokens,
+                )
             if ATOMRL_DEBUG:
                 logger.info(
                     "[DBG] _collect_rollout: seqs=%s mask=%s plen=%s lp=%s",
@@ -2960,6 +3305,7 @@ class RLTrainer:
         acc_rewards: list[torch.Tensor] = []
         acc_gts: list[str] = []
         acc_ragged: dict[str, list[Any]] = {}
+        acc_tokens: list[int] = []
         kept_prompts = 0
         rounds = 0
         max_rounds = fg.max_num_gen_batches if fg.max_num_gen_batches > 0 else 10_000
@@ -2970,8 +3316,12 @@ class RLTrainer:
         while kept_prompts < train_prompts and rounds < max_rounds:
             rounds += 1
             prompts, gts = self._get_prompts_range(self._prompt_cursor, gen_prompts)
+            first_group = self._prompt_cursor
             self._prompt_cursor += gen_prompts
             seqs, mask, plen, lp, rag = _one_round(prompts)
+            if observed:
+                rag = {**rag, **_insight_ids(first_group, int(seqs.shape[0]), g)}
+                row_tokens = _response_tokens_per_row(mask, plen)
             gts_exp = [gt for gt in gts for _ in range(g)]
             rewards, _responses, accs = self._compute_rewards_full(
                 seqs, mask, plen, gts_exp
@@ -2980,6 +3330,20 @@ class RLTrainer:
             uids = [i // g for i in range(seqs.shape[0])]
             keep_mask, kept_uids = filter_groups_keep_mask(accs, uids)
             kept_idx = [i for i, k in enumerate(keep_mask.tolist()) if k]
+            if observed:
+                kept_tokens = [row_tokens[i] for i in kept_idx]
+                acc_tokens.extend(kept_tokens)
+                self.observer.emit(
+                    KIND_ROLLOUT_ROUND,
+                    "round",
+                    step=step,
+                    round=rounds,
+                    first_group=first_group,
+                    groups_generated=int(seqs.shape[0]) // g,
+                    tokens_generated=int(sum(row_tokens)),
+                    groups_kept=len(kept_uids),
+                    tokens_kept=int(sum(kept_tokens)),
+                )
             if kept_idx:
                 acc_rows.append(seqs[kept_idx])
                 acc_mask.append(mask[kept_idx])
@@ -3015,6 +3379,15 @@ class RLTrainer:
 
         # Truncate to exactly train_prompts groups (whole groups of g rows each).
         keep_rows = train_prompts * g
+        if observed:
+            self.observer.emit(
+                KIND_ROLLOUT_ROUND,
+                "trim",
+                step=step,
+                rounds=rounds,
+                groups_truncated=max(0, len(acc_tokens) - keep_rows) // g,
+                tokens_truncated=int(sum(acc_tokens[keep_rows:])),
+            )
         sequences = sequences[:keep_rows]
         seq_mask = seq_mask[:keep_rows]
         rewards = rewards[:keep_rows]
@@ -3356,6 +3729,7 @@ class RLTrainer:
                         packed.input_ids.squeeze(0),
                         packed.cu_seqlens,
                         temperature=_etemp,
+                        consume_logits=True,  # nothing reads the logits afterwards
                     )
                     token_lp = unpack_log_probs(
                         flat_lp,
@@ -3402,9 +3776,11 @@ class RLTrainer:
         for gt in ground_truths:
             expanded_gts.extend([gt] * num_generations)
 
-        from atomrl.rewards.math_reward import compute_math_reward
+        from atomrl.rewards.math_verify_reward import score_math_responses
 
-        rewards, details = compute_math_reward(responses, expanded_gts)
+        rewards, details = score_math_responses(
+            responses, expanded_gts, self.config.reward
+        )
 
         accuracy = sum(1 for d in details if d["acc"]) / max(1, len(details))
         logger.info("Reward: accuracy=%.4f, mean=%.4f", accuracy, rewards.mean().item())
@@ -3449,7 +3825,17 @@ class RLTrainer:
         """
         _B, _S = attention_mask.shape
         mask = attention_mask.clone()
+        policy = self.config.policy
+        fills = (
+            int(policy.max_total_sequence_length)
+            if int(policy.max_prompt_length) > 0
+            else None
+        )
         for i, plen in enumerate(prompt_lengths):
+            if fills is not None and plen >= fills:
+                # No room for a response: NeMo-RL leaves the sample out of the loss.
+                mask[i] = 0
+                continue
             # Find where actual tokens start (first 1 in attention_mask)
             actual_start = int(
                 (attention_mask[i] == 1).nonzero(as_tuple=True)[0][0].item()
@@ -4662,6 +5048,7 @@ class RLTrainer:
         attention_mask: torch.Tensor | None = None,
         rollout_routed_experts: torch.Tensor | None = None,
         rollout_routing: list[Any] | None = None,
+        reference: bool = False,
     ):
         meta = {"calculate_entropy": True} if want_entropy else {}
         # verl-aligned packed forward on the worker needs the temperature (for
@@ -4670,6 +5057,18 @@ class RLTrainer:
             getattr(self.config.policy.generation.vllm_cfg, "temperature", 1.0) or 1.0
         )
         meta["max_token_len_per_gpu"] = int(self.config.policy.max_token_len_per_gpu)
+        # Shard rows as the update will (``_update_actor_with_ray``), so each worker
+        # packs the same micro batches in both. Packed differently, the GEMMs differ
+        # in the last bit, which a MoE router amplifies: Qwen3-30B-A3B's reference
+        # KL started at 1.7e-3 instead of 0 with identical weights.
+        perm = self._balanced_row_order(attention_mask, wg.num_workers)
+        if perm is not None:
+            sequences = sequences[perm]
+            attention_mask = attention_mask[perm]
+            if rollout_routed_experts is not None:
+                rollout_routed_experts = rollout_routed_experts[perm]
+            if rollout_routing is not None:
+                rollout_routing = [rollout_routing[i] for i in perm]
         req_tensors = {"input_ids": sequences.detach().cpu()}
         # CRITICAL: the worker must receive the padding mask, otherwise it runs the
         # forward over left-pad tokens with arange positions -> flat logits and
@@ -4695,7 +5094,7 @@ class RLTrainer:
             else self.config.controller.ray.ref
         )
         out = wg.dispatch_and_call(
-            "compute_log_probs",
+            "compute_ref_log_probs" if reference else "compute_log_probs",
             req,
             mode=role_cfg.dispatch_mode,
             lazy_key=role_cfg.lazy_dispatch_key,
@@ -4708,10 +5107,49 @@ class RLTrainer:
             raise KeyError(
                 f"Expected log_probs/ref_log_probs in worker output, got keys={list(out.tensors.keys())}"
             )
+        ent = out.tensors.get("entropy") if want_entropy else None
+        if ent is not None:
+            ent = ent.to(self._device)
+        if perm is not None:
+            inv = torch.empty(len(perm), dtype=torch.long)
+            inv[torch.tensor(perm)] = torch.arange(len(perm))
+            logp = logp[inv.to(logp.device)]
+            if ent is not None:
+                ent = ent[inv.to(ent.device)]
         if want_entropy:
-            ent = out.tensors.get("entropy")
-            return logp, (ent.to(self._device) if ent is not None else None)
+            return logp, ent
         return logp
+
+    @staticmethod
+    def _balanced_row_order(
+        attention_mask: torch.Tensor | None, num_workers: int
+    ) -> list[int] | None:
+        """Row order giving each worker's contiguous shard similar tokens, or None
+        when rows stay as they are (see ``_balance_rows_across_workers``)."""
+        if attention_mask is None:
+            return None
+        n = int(attention_mask.shape[0])
+        if num_workers <= 1 or n < num_workers:
+            return None
+        # ``DataProto.split``'s shard sizes, so each bin is one worker's shard
+        # also when the rows do not divide evenly (2,048 over 14 trainers).
+        caps = [
+            (j + 1) * n // num_workers - j * n // num_workers
+            for j in range(num_workers)
+        ]
+        lens = attention_mask.sum(dim=1).long().tolist()
+        order = sorted(range(n), key=lambda i: -lens[i])
+        bins: list[list[int]] = [[] for _ in range(num_workers)]
+        loads = [0] * num_workers
+        for idx in order:
+            b = min(
+                (j for j in range(num_workers) if len(bins[j]) < caps[j]),
+                key=lambda j: loads[j],
+            )
+            bins[b].append(idx)
+            loads[b] += lens[idx]
+        perm = [i for b in bins for i in b]
+        return None if perm == list(range(n)) else perm
 
     @staticmethod
     def _balance_rows_across_workers(batch: DataProto, num_workers: int) -> None:
@@ -4725,25 +5163,12 @@ class RLTrainer:
         equal-cardinality bins removes the straggler. Loss normalization uses the
         global token count, so it is invariant to this permutation.
         """
-        am = batch.tensors.get("attention_mask")
+        perm = RLTrainer._balanced_row_order(
+            batch.tensors.get("attention_mask"), num_workers
+        )
+        if perm is None:
+            return
         n = batch.batch_size
-        if am is None or num_workers <= 1 or n < num_workers or n % num_workers:
-            return
-        per_worker = n // num_workers
-        lens = am.sum(dim=1).long().tolist()
-        order = sorted(range(n), key=lambda i: -lens[i])
-        bins: list[list[int]] = [[] for _ in range(num_workers)]
-        loads = [0] * num_workers
-        for idx in order:
-            b = min(
-                (j for j in range(num_workers) if len(bins[j]) < per_worker),
-                key=lambda j: loads[j],
-            )
-            bins[b].append(idx)
-            loads[b] += lens[idx]
-        perm = [i for b in bins for i in b]
-        if perm == list(range(n)):
-            return
         batch.reorder(perm)
         for key, val in list(batch.meta.items()):
             if isinstance(val, list) and len(val) == n:
@@ -4816,6 +5241,36 @@ class RLTrainer:
                 metrics[f"{prefix}/k3_kl"] = float(k3.mean())
             start = end
         return metrics
+
+    @staticmethod
+    def _token_mult_prob_error(
+        old_log_probs: torch.Tensor,
+        rollout_log_probs: torch.Tensor,
+        response_mask: torch.Tensor,
+    ) -> dict[str, float]:
+        """NeMo-RL's ``token_mult_prob_error``: mean of exp(|logp_train - logp_rollout|).
+
+        Same frame and width handling as ``_mismatch_by_response_position``.
+        The rollout is read as reported, exact zeros included, as NeMo-RL does:
+        a 0.0 may be a gap or a real mismatch, which is what this metric is for.
+        """
+        width = min(
+            old_log_probs.shape[-1],
+            rollout_log_probs.shape[-1],
+            response_mask.shape[-1],
+        )
+        mask = response_mask[..., :width].bool()
+        tokens = int(mask.sum().item())
+        if not tokens:
+            return {}
+        delta = (
+            rollout_log_probs[..., :width].float() - old_log_probs[..., :width].float()
+        )
+        return {
+            "rollout_corr/token_mult_prob_error": float(
+                torch.exp(delta[mask].abs()).mean()
+            )
+        }
 
     @staticmethod
     def _r3_verify_old_vs_rollout(
@@ -4958,12 +5413,7 @@ class RLTrainer:
             compute_timing_metrics,
         )
 
-        max_prompt_length = max(
-            0,
-            int(self.config.policy.max_total_sequence_length)
-            - int(self.config.policy.max_response_length),
-        )
-        batch.meta["max_prompt_length"] = max_prompt_length
+        batch.meta["max_prompt_length"] = self._max_prompt_length()
         batch.meta["max_response_length"] = int(self.config.policy.max_response_length)
         metrics.update(
             compute_data_metrics(batch, use_critic=self._critic_worker is not None)
@@ -5043,6 +5493,124 @@ class RLTrainer:
         """verl-style 1-based global step for logs/checkpoints/W&B."""
         return int(step) + 1
 
+    def _insight_span(
+        self, name: str, start_s: float, duration_s: float, step: int, **attrs: Any
+    ) -> None:
+        """Record a stage the trainer already timed as an Insight span."""
+        if not self.observer.enabled:
+            return
+        start_ns = int(start_s * 1e9)
+        end_ns = start_ns + max(0, int(duration_s * 1e9))
+        self.observer.record_span(name, start_ns, end_ns, step=step, **attrs)
+
+    def _insight_batch_event(
+        self,
+        step: int,
+        batch: DataProto,
+        prompt_lengths: Any,
+        async_metrics: dict[str, float] | None,
+    ) -> None:
+        """Publish what the step's batch consumed and admitted, per group.
+
+        Admitted tokens are the row sums of the response mask after rollout
+        correction; rows fold into groups through their ``group_id`` column,
+        so the counts don't depend on row order.
+        """
+        mask = batch.tensors.get("response_mask")
+        if mask is None:
+            return
+        admitted_rows = [int(v) for v in mask.sum(dim=1).round().long().tolist()]
+        # Without response_lengths the consumed counts are unknown: recorded as
+        # None, never as zero tokens.
+        lengths = batch.meta.get("response_lengths")
+        consumed_rows = None if lengths is None else [int(v) for v in lengths]
+        if consumed_rows is not None and len(consumed_rows) != len(admitted_rows):
+            consumed_rows = None
+        attrs: dict[str, Any] = {
+            "batch_id": step,
+            "rows": len(admitted_rows),
+            "prompt_tokens": int(sum(int(p) for p in prompt_lengths)),
+            "response_tokens": None if consumed_rows is None else sum(consumed_rows),
+            "admitted_tokens": sum(admitted_rows),
+            "lengths": (
+                None if consumed_rows is None else _length_histogram(consumed_rows)
+            ),
+        }
+        group_ids = batch.ragged.get(GROUP_ID_COLUMN)
+        if group_ids is not None and len(group_ids) == len(admitted_rows):
+            slots: dict[int, int] = {}
+            consumed: list[int] = []
+            admitted: list[int] = []
+            for row, (group_id, kept) in enumerate(zip(group_ids, admitted_rows)):
+                slot = slots.setdefault(int(group_id), len(slots))
+                if slot == len(admitted):
+                    consumed.append(0)
+                    admitted.append(0)
+                admitted[slot] += kept
+                if consumed_rows is not None:
+                    consumed[slot] += consumed_rows[row]
+            attrs.update(
+                group_ids=list(slots),
+                group_response_tokens=None if consumed_rows is None else consumed,
+                group_admitted_tokens=admitted,
+            )
+        if async_metrics is not None and "async/staleness" in async_metrics:
+            # One-step off-policy: the version that generated the whole batch.
+            attrs["generation_version"] = step - int(async_metrics["async/staleness"])
+        self.observer.emit(KIND_BATCH, step=step, **attrs)
+
+    @property
+    def _megatron_native(self) -> bool:
+        """Whether the actors train with megatron_native, the one backend whose
+        update holds the reference policy in place and forms the old log-probs
+        and the rollout IS in its own forward (``controller.ray.ref_in_actor``,
+        ``algorithm.force_on_policy_ratio``)."""
+        backend = str(self.config.policy.training_backend).replace("-", "_")
+        return backend == "megatron_native"
+
+    @functools.cached_property
+    def _rollout_kind(self) -> str:
+        """The rollout this run uses, decided here once: ``ray_http`` or
+        ``fifo`` on the Ray controller (the vLLM or ATOM engine's
+        ``transport``), ``engine`` for the non-Ray vLLM / ATOM rollouts, ``hf``
+        otherwise. The Ray setup picks its rollout from it, and the option
+        check reads it."""
+        policy = self.config.policy
+        backend = str(policy.generation_backend).lower()
+        if self._use_ray_controller:
+            engine = {
+                "vllm": policy.generation.vllm_cfg,
+                "atom": policy.generation.atom_cfg,
+            }
+            cfg = engine.get(backend)
+            ray_http = cfg is not None and str(cfg.transport) == "ray_http"
+            return "ray_http" if ray_http else "fifo"
+        return "engine" if backend in ("atom", "vllm") else "hf"
+
+    @property
+    def _trainer_path(self) -> TrainerPath:
+        return TrainerPath("rl", self._megatron_native, self._rollout_kind)
+
+    def _force_on_policy_ratio(self) -> bool:
+        """Whether ``algorithm.force_on_policy_ratio`` is on, handing rollout IS
+        to the loss when it is; ``setup()`` has refused what it cannot run with
+        (``option_paths.OPTIONS``).
+
+        Rollout IS stays: the training forward forms its weights from its own
+        detached log-probs, as NeMo-RL does, so they are not needed earlier;
+        ``_in_loss_rollout_is`` carries the settings to it."""
+        self._in_loss_rollout_is = None
+        if not self.config.algorithm.force_on_policy_ratio:
+            return False
+        rc = self.config.quantization.rollout_correction
+        if rc.rollout_is:
+            self._in_loss_rollout_is = {
+                "rollout_is": rc.rollout_is,
+                "rollout_is_threshold": rc.rollout_is_threshold,
+                "rollout_is_seq_reduction": rc.rollout_is_seq_reduction,
+            }
+        return True
+
     def _train_with_ray_controller(self) -> None:
         """Ray worker orchestration path (no torch.distributed collectives)."""
         if self._algorithm is None or self._actor_wg is None:
@@ -5051,6 +5619,7 @@ class RLTrainer:
             raise RuntimeError(
                 "Ray controller path requires an ATOM or ray_http rollout engine."
             )
+        force_on_policy = self._force_on_policy_ratio()
 
         for cb in self.callbacks:
             cb.on_train_begin(self)
@@ -5085,6 +5654,7 @@ class RLTrainer:
             self._rollout_pipeline = OneStepOffPolicyRollout(
                 lambda s: self._collect_rollout_batch(s, num_generations),
                 total_steps,
+                observer=self.observer,
             )
             self._rollout_pipeline.submit(start_step, rollout_version)
             logger.info(
@@ -5123,6 +5693,14 @@ class RLTrainer:
 
             # ---- rollout ----
             gen_t0 = time.time()
+            self.observer.mark_stage(
+                (
+                    insight_stages.STAGE_GEN
+                    if self._rollout_pipeline is None
+                    else insight_stages.STAGE_WAIT_ROLLOUT
+                ),
+                step=step,
+            )
             rollout_lp = None
             if self._rollout_pipeline is not None:
                 rollout, gen_time, async_metrics = self._rollout_pipeline.take(
@@ -5164,11 +5742,21 @@ class RLTrainer:
                 rollout_ragged = {}
             if self._rollout_pipeline is None:
                 gen_time = time.time() - gen_t0
+                self._insight_span(insight_stages.STAGE_GEN, gen_t0, gen_time, step)
+            else:
+                # The learner's starvation; generation itself overlaps training.
+                self._insight_span(
+                    insight_stages.STAGE_WAIT_ROLLOUT,
+                    gen_t0,
+                    async_metrics.get("async/trainer_wait_s", 0.0),
+                    step,
+                )
 
             _rc_cfg_ray = self.config.quantization.rollout_correction
             _bypass_ray = getattr(_rc_cfg_ray, "bypass_mode", False)
 
             old_log_prob_t0 = time.time()
+            self.observer.mark_stage(insight_stages.STAGE_OLD_LOG_PROB, step=step)
             if _bypass_ray and rollout_lp is not None:
                 old_log_probs = rollout_lp
                 entropy_full = None
@@ -5177,6 +5765,9 @@ class RLTrainer:
                         "[step=%d] bypass_mode (ray): using rollout_log_probs as old_log_probs",
                         step,
                     )
+            elif force_on_policy:
+                # The training forward supplies them (and the entropy).
+                old_log_probs, entropy_full = None, None
             else:
                 old_log_probs, entropy_full = self._compute_log_probs_with_worker_group(
                     self._actor_wg,
@@ -5187,19 +5778,39 @@ class RLTrainer:
                     rollout_routing=rollout_ragged.get("rollout_routing"),
                 )
             old_log_prob_time = time.time() - old_log_prob_t0
+            self._insight_span(
+                insight_stages.STAGE_OLD_LOG_PROB,
+                old_log_prob_t0,
+                old_log_prob_time,
+                step,
+                bypassed=bool(_bypass_ray and rollout_lp is not None),
+            )
             ref_t0 = time.time()
-            if self._ref_wg is not None:
+            self.observer.mark_stage(insight_stages.STAGE_REF, step=step)
+            if self._ref_in_actor:
+                ref_log_probs = self._compute_log_probs_with_worker_group(
+                    self._actor_wg,
+                    sequences,
+                    role="actor",
+                    attention_mask=seq_mask,
+                    reference=True,
+                )
+            elif self._ref_wg is not None:
                 ref_log_probs = self._compute_log_probs_with_worker_group(
                     self._ref_wg,
                     sequences,
                     role="ref",
                     attention_mask=seq_mask,
                 )
-            else:
+            elif old_log_probs is not None:
                 ref_log_probs = torch.zeros_like(old_log_probs)
+            else:
+                ref_log_probs = None
 
             ref_time = time.time() - ref_t0
+            self._insight_span(insight_stages.STAGE_REF, ref_t0, ref_time, step)
             reward_t0 = time.time()
+            self.observer.mark_stage(insight_stages.STAGE_REWARD, step=step)
             if rewards is None:
                 rewards, responses = self._compute_rewards(
                     sequences,
@@ -5209,6 +5820,9 @@ class RLTrainer:
                     num_generations,
                 )
             reward_time = time.time() - reward_t0
+            self._insight_span(
+                insight_stages.STAGE_REWARD, reward_t0, reward_time, step
+            )
             response_mask = self._build_response_mask(
                 sequences, seq_mask, prompt_lengths
             )
@@ -5217,16 +5831,17 @@ class RLTrainer:
                 for i in range(response_mask.shape[0])
             ]
 
-            tensors = {
-                "input_ids": sequences,
-                "attention_mask": seq_mask,
-                "old_log_probs": old_log_probs,
-                "ref_log_probs": ref_log_probs,
-                "rewards": rewards,
-                "response_mask": response_mask,
-            }
-            if rollout_lp is not None:
-                tensors["rollout_log_probs"] = rollout_lp
+            tensors = self._rollout_batch_tensors(
+                sequences=sequences,
+                seq_mask=seq_mask,
+                prompt_lengths=prompt_lengths,
+                response_mask=response_mask,
+                old_log_probs=old_log_probs,
+                ref_log_probs=ref_log_probs,
+                rewards=rewards,
+                rollout_lp=rollout_lp,
+                rollout_ragged=rollout_ragged,
+            )
             batch = DataProto(
                 tensors=tensors,
                 meta={
@@ -5255,9 +5870,12 @@ class RLTrainer:
                 # filter_groups selection and the DP split reindex it with the rows
                 ragged=rollout_ragged,
             )
+            if force_on_policy and self._in_loss_rollout_is:
+                batch.meta["in_loss_rollout_is"] = dict(self._in_loss_rollout_is)
             batch.check_consistency()
 
             adv_t0 = time.time()
+            self.observer.mark_stage(insight_stages.STAGE_ADV, step=step)
             batch = self._algorithm.compute_advantages(batch)
             batch = apply_rollout_correction(batch, self.config)
 
@@ -5305,7 +5923,16 @@ class RLTrainer:
                     _rlp_ray,
                     response_mask,
                 )
+            if (
+                _rlp_ray is not None
+                and old_log_probs is not None
+                and not (_bypass_ray and rollout_lp is not None)
+            ):
+                _position_mismatch_metrics.update(
+                    self._token_mult_prob_error(old_log_probs, _rlp_ray, response_mask)
+                )
             adv_time = time.time() - adv_t0
+            self._insight_span(insight_stages.STAGE_ADV, adv_t0, adv_time, step)
 
             if use_ray_rollout:
                 # verl-aligned loss normalization: GLOBAL response-token count
@@ -5321,11 +5948,42 @@ class RLTrainer:
                     self._actor_dp_size
                     or (self._actor_wg.num_workers // max(1, self._actor_mp))
                 )
+            if self.observer.enabled:
+                self._insight_batch_event(
+                    step,
+                    batch,
+                    prompt_lengths,
+                    async_metrics if self._rollout_pipeline is not None else None,
+                )
+            # update_policy hands every ragged column to the engine, and
+            # _update_actor_with_ray reorders rows; the ids stop here.
+            drop_id_columns(batch.ragged)
 
             # ---- train (worker-side PPO mini-batch loop; FSDP grad sync) ----
             train_t0 = time.time()
+            self.observer.mark_stage(insight_stages.STAGE_UPDATE_ACTOR, step=step)
+            self.observer.emit(
+                KIND_UPDATE,
+                NAME_STARTED,
+                step=step,
+                update_id=step,
+                batch_id=step,
+                policy_version=step,
+            )
             metrics = self._update_actor_with_ray(batch)
             train_time = time.time() - train_t0
+            self.observer.emit(
+                KIND_UPDATE,
+                NAME_COMPLETED,
+                step=step,
+                update_id=step,
+                batch_id=step,
+                policy_version=step + 1,
+                duration_s=train_time,
+            )
+            self._insight_span(
+                insight_stages.STAGE_UPDATE_ACTOR, train_t0, train_time, step
+            )
 
             # verl-aligned GLOBAL token-weighted KL (Σkl / Σtok), not a mean of
             # per-sequence means (which over-weights short/outlier seqs and makes
@@ -5338,6 +5996,21 @@ class RLTrainer:
             _pt = metrics.pop("ppo_kl_tok", None)
             if _ps is not None and _pt:
                 metrics["ppo_kl"] = _ps / max(_pt, 1e-6)
+            # force_on_policy_ratio: what the skipped old-log-prob pass reports
+            # and the importance weights formed in the loss; the reference KL.
+            for _src, _dst in (
+                ("tmpe", "rollout_corr/token_mult_prob_error"),
+                ("ent", "entropy"),
+                ("ris", "rollout_corr/rollout_is_mean"),
+                ("refkl", "ref_kl"),
+                ("unrep", "rollout_corr/unreported_frac"),
+                ("unreplp", "rollout_corr/unreported_logp_mean"),
+            ):
+                _s = metrics.pop(f"{_src}_sum", None)
+                _t = metrics.pop(f"{_src}_tok", None)
+                if _s is not None and _t:
+                    metrics[_dst] = _s / _t
+            self._finalize_score_centering_metrics(metrics)
             self._finalize_mismatch_metrics(metrics)
 
             if _rc_metrics_ray:
@@ -5401,7 +6074,20 @@ class RLTrainer:
                     async_metrics["async/trainer_wait_s"] += pipeline.before_sync()
                 metrics.update(async_metrics)
             t_sync = time.time()
-            if sync_now and getattr(self.config.weight_sync, "enabled", True):
+            syncing = sync_now and getattr(self.config.weight_sync, "enabled", True)
+            if syncing:
+                sync_id = self._insight_sync_id
+                self._insight_sync_id += 1
+                self.observer.mark_stage(insight_stages.STAGE_UPDATE_WEIGHTS, step=step)
+                self.observer.emit(
+                    KIND_WEIGHT_SYNC,
+                    NAME_STARTED,
+                    step=step,
+                    sync_id=sync_id,
+                    sync_retry=0,
+                    policy_version=step + 1,
+                )
+            if syncing:
                 if use_ray_rollout:
                     self._sync_weights_ipc()  # wake weights -> ZMQ IPC -> wake KV
                     rollout_version = step + 1
@@ -5413,15 +6099,38 @@ class RLTrainer:
             metrics["timing/weight_sync_s"] = sync_time
             if sync_now:
                 metrics.update(self._last_weight_sync_metrics)
+            if syncing:
+                self.observer.emit(
+                    KIND_WEIGHT_SYNC,
+                    NAME_COMPLETED,
+                    step=step,
+                    sync_id=sync_id,
+                    sync_retry=0,
+                    policy_version=step + 1,
+                    activated_version=rollout_version if use_ray_rollout else step + 1,
+                    duration_s=sync_time,
+                    metrics=dict(self._last_weight_sync_metrics),
+                )
+                self._insight_span(
+                    insight_stages.STAGE_UPDATE_WEIGHTS, t_sync, sync_time, step
+                )
             metrics.update(self._collect_actor_memory_metrics())
 
             # Validation uses the rollout engine too, so run it after the fresh
             # actor weights have been synced and sleep/wake has restored KV cache.
             val_t0 = time.time()
+            self.observer.mark_stage(insight_stages.STAGE_VALIDATION, step=step)
             metrics.update(
                 self._validate_at_step(step, total_steps, pipeline, background_val)
             )
             val_time = time.time() - val_t0 + val_blocked_s
+            self._insight_span(
+                insight_stages.STAGE_VALIDATION,
+                val_t0,
+                time.time() - val_t0,
+                step,
+                blocked_s=val_blocked_s,
+            )
 
             timing_raw = {
                 "gen": gen_time,
@@ -5608,6 +6317,7 @@ class RLTrainer:
             max_consecutive_drops=max_drops,
             start_version=rollout_version,
             start_index=self._prompt_cursor,
+            observer=self.observer,
         )
         pipeline.start()
         logger.info(
@@ -5666,7 +6376,7 @@ class RLTrainer:
             return {}
         label_step = (self.global_step if step is None else step) + 1
 
-        from atomrl.rewards.math_reward import compute_math_reward
+        from atomrl.rewards.math_verify_reward import score_math_responses
 
         cap = int(getattr(self.config.eval, "num_samples", 0) or 0)
         num_samples = len(self._val_dataset)
@@ -5765,7 +6475,9 @@ class RLTrainer:
                 responses.append(
                     self._tokenizer.decode(response_ids, skip_special_tokens=True)
                 )
-            rewards_t, details = compute_math_reward(responses, ground_truths)
+            rewards_t, details = score_math_responses(
+                responses, ground_truths, self.config.reward
+            )
 
             all_scores.extend(rewards_t.tolist())
             all_acc.extend([1.0 if d["acc"] else 0.0 for d in details])

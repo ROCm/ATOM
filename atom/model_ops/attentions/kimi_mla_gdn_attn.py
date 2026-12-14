@@ -18,6 +18,7 @@ from atom.model_ops.glm5_next.geometry import (
     pooled_path_enabled,
     speculative_kpool_history_size,
 )
+from atom.spec_decode.dspark_window_ring import WindowRingPlanner, dspark_window_ring
 from atom.utils import CpuGpuBuffer, envs
 
 from .aiter_mla import (
@@ -57,8 +58,19 @@ class KimiMLAGDNBackend(AttentionBackend):
 
 
 class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+    # The released DSpark draft's window ring in the KDA state slot, and its
+    # host-side planner; None without that draft (`dspark_window_ring`).
+    window_ring = None
+    ring_planner = None
+
     def __init__(self, model_runner):
+        ring = dspark_window_ring(model_runner.config)
+        if ring is not None:
+            self.window_ring = ring
+            self.ring_planner = WindowRingPlanner(ring)
         super().__init__(model_runner=model_runner)
+        if ring is not None:
+            self._check_window_ring()
         self._declare_draft_ctx_slots(model_runner)
 
     def _declare_draft_ctx_slots(self, model_runner) -> None:
@@ -68,13 +80,68 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         gets slots of its own; at DCP 1 it writes through the target's."""
         drafter = getattr(model_runner, "drafter", None)
         spec = getattr(getattr(drafter, "model", None), "kv_pool_spec", None)
-        if spec is not None and spec.needs_own_ctx_slots(model_runner.config):
+        ring = spec is not None and self.window_ring is not None
+        if ring or (spec is not None and spec.needs_own_ctx_slots(model_runner.config)):
             model_runner.forward_vars["draft_ctx_slots"] = CpuGpuBuffer(
                 self.max_num_batched_tokens,
                 dtype=torch.int64,
                 device=self.device,
                 publication_group="draft_ctx_slots",
             )
+        if ring:
+            # Each batch row's state slot, the ring the draft block reads.
+            model_runner.forward_vars["draft_window_ring_rows"] = CpuGpuBuffer(
+                self.max_bs,
+                dtype=torch.int32,
+                device=self.device,
+                publication_group="draft_ctx_slots",
+            )
+
+    # ---- the released DSpark draft's window ring (`dspark_window_ring`) ------
+
+    def _check_window_ring(self) -> None:
+        """Refuse a deployment where the ring would not follow the request.
+
+        It lives in the committed state slot and travels as a PAGE checkpoint
+        plane, so it needs the PAGE path, one slot per request (a rollback
+        slot set would leave it behind), and neither PP nor PCP, which no ring
+        path covers. P/D moves `state_slot_regions`, which do not include it.
+        """
+        from atom.kv_transfer.disaggregation.factory import resolve_pd_backend
+
+        runner = self.model_runner
+        cfg = runner.config
+        problems = []
+        if not self._uses_paged_checkpoints():
+            problems.append("no PAGE checkpoints (RapidServe)")
+        if self.slots_per_req() != 1:
+            problems.append(f"{self.slots_per_req()} state slots per request")
+        if cfg.pipeline_parallel_size != 1:
+            problems.append(f"PP {cfg.pipeline_parallel_size}")
+        if cfg.prefill_context_parallel_size != 1:
+            problems.append(f"PCP {cfg.prefill_context_parallel_size}")
+        if resolve_pd_backend(cfg.kv_transfer_config) is not None:
+            problems.append("P/D disaggregation")
+        if problems:
+            raise ValueError(
+                "the released Kimi-K3.1 DSpark draft keeps its window in the "
+                "Kimi-K3 KDA state slot, which needs PAGE checkpoints, ReplaySSM "
+                "(one slot per request), PP=1, PCP=1 and no P/D; this "
+                "deployment has " + ", ".join(problems)
+            )
+
+    def _stage_ring_slots(self, batch, seqlens_q, rows, running_bs, group) -> None:
+        """The ring's half of `_stage_draft_ctx_slots` (`WindowRingPlanner.stage`):
+        each scheduled token's ring slot, each batch row's state slot, and the
+        step's write plan."""
+        var = self.model_runner.forward_vars
+        buf, row_buf = var["draft_ctx_slots"], var["draft_window_ring_rows"]
+        width = max(running_bs, len(seqlens_q))
+        self.ring_planner.stage(
+            batch, var["positions"].np, seqlens_q, buf.np, row_buf.np, rows, width
+        )
+        group.set_count(buf, rows)
+        group.set_count(row_buf, width)
 
     def spec_honours_state_fork(self) -> bool:
         # K3's KDA forward reads the fork table; glm5_next's does not.
@@ -428,6 +495,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
                 f":kpool-tail=layers:{tail_layers},bytes-per-layer:{tail_bytes},"
                 f"dtype:{torch.bfloat16}"
             )
+        if self.window_ring is not None:
+            order += ",dspark-ring-kv-all-layers,dspark-ring-tag"
+            tail_layout += self.window_ring.layout()
         layout_id = (
             f"kda-paged-state-{version}"
             f":layers={self.num_state_layers()}"
@@ -457,6 +527,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         found = self._midstep_targets(batch, 1)
         if not found:
             return None
+        if self.ring_planner is not None:
+            self.ring_planner.plan_checkpoints(found)
         rows = midstep_rerun_rows(found, batch.num_scheduled_tokens)
         head_ranges = rows.pop("head_ranges", ())
         # One small metadata transfer; token-sized ranges are built on the device.
@@ -585,13 +657,31 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         tail_shape = self._kpool_tail_plane_shape()
         if tail_shape is not None:
             shapes.append(tail_shape)
+        if self.window_ring is not None:
+            shapes += self.window_ring.plane_shapes()
         return shapes
 
     def _checkpoint_plane_tensors(self) -> list[torch.Tensor]:
         planes = super()._checkpoint_plane_tensors()
         if self._kpool_tail_plane_shape() is not None:
             planes.append(self.model_runner.kpool_tail_cache)
+        if self.ring_planner is not None:
+            runner = self.model_runner
+            planes += self.ring_planner.planes(
+                runner.dspark_ring_kv, runner.dspark_ring_tag
+            )
         return planes
+
+    def state_entry_views(self, slot: int) -> list[torch.Tensor]:
+        """The KDA state's views, then the window ring's in plane order, so the
+        offload tier's load scatters the same byte stream a store gathers."""
+        views = super().state_entry_views(slot)
+        if self.ring_planner is not None:
+            runner = self.model_runner
+            views += self.ring_planner.entry_views(
+                runner.dspark_ring_kv, runner.dspark_ring_tag, slot
+            )
+        return views
 
     def state_spec(self) -> SubPoolSpec:
         """KDA recurrent state, plus GLM-5.3's kpool tail in the same entry.
@@ -615,13 +705,18 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         )
         return state_pool(
             base.name,
-            base.entry_bytes + self._kpool_tail_bytes(),
+            base.entry_bytes
+            + self._kpool_tail_bytes()
+            + (0 if self.window_ring is None else self.window_ring.slot_bytes),
             entries_per_req=base.entries_per_req,
             extra_entries=base.extra_entries + scratch,
         )
 
     def allocate_per_req_cache(self, entries: dict[str, int]) -> dict:
         out = super().allocate_per_req_cache(entries)
+        num_slots = entries.get(STATE_SLOT_CLASS, 0)
+        if self.ring_planner is not None:
+            out.update(self.ring_planner.allocate(num_slots, "cuda"))
         if not self._kpool_tail_bytes():
             return out
         hf = self.model_runner.config.hf_config
@@ -629,7 +724,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         out["kpool_tail_cache"] = torch.zeros(
             (
                 len(index_cache_layer_ids),
-                entries.get(STATE_SLOT_CLASS, 0),
+                num_slots,
                 2,  # 0 = K, 1 = gate score
                 self._kpool_history_size(),
                 hf.index_head_dim,
@@ -647,6 +742,11 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         only shows up once the pool boundary moves under load.
         """
         super().relocate_state_slots(pairs)
+        if self.ring_planner is not None and pairs:
+            runner = self.model_runner
+            self.ring_planner.copy_slots(
+                runner.dspark_ring_kv, runner.dspark_ring_tag, pairs
+            )
         tail = getattr(self.model_runner, "kpool_tail_cache", None)
         if tail is None or not pairs:
             return
@@ -776,16 +876,21 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         # The draft's slots go up with either phase's attention metadata
         # (`stage_prefill` / `stage_decode`).
         members = super().h2d_group_members()
-        if "draft_ctx_slots" in self.model_runner.forward_vars:
-            for phase in ("prefill_metadata", "decode_metadata"):
-                members[phase] = members.get(phase, ()) + ("draft_ctx_slots",)
+        for name in ("draft_ctx_slots", "draft_window_ring_rows"):
+            if name in self.model_runner.forward_vars:
+                for phase in ("prefill_metadata", "decode_metadata"):
+                    members[phase] = members.get(phase, ()) + (name,)
         return members
 
     def stage_prefill(self, batch, running_bs, running_tokens, group):
         built = super().stage_prefill(batch, running_bs, running_tokens, group)
         scheduled_bs = batch.total_seqs_num_prefill
         self._stage_draft_ctx_slots(
-            batch, batch.num_scheduled_tokens[:scheduled_bs], running_tokens, group
+            batch,
+            batch.num_scheduled_tokens[:scheduled_bs],
+            running_tokens,
+            group,
+            running_bs,
         )
         return built
 
@@ -794,7 +899,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             batch, running_bs, running_tokens, max_seqlen_q, group
         )
         _, lengths, _ = self.decode_spans(batch)
-        self._stage_draft_ctx_slots(batch, lengths, running_tokens, group)
+        self._stage_draft_ctx_slots(batch, lengths, running_tokens, group, running_bs)
         return built
 
     @property
@@ -841,7 +946,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         )
 
     def _stage_draft_ctx_slots(
-        self, batch, seqlens_q: np.ndarray, rows: int, group
+        self, batch, seqlens_q: np.ndarray, rows: int, group, running_bs: int = 0
     ) -> None:
         """The draft's own slot for each scheduled token, `-1` out to `rows`,
         the width the target's `slot_mapping` goes up at, counted into
@@ -849,11 +954,15 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
 
         Runs after the target's staging, whose host positions and packed
         block table it reads. No DCP filter, as the draft stores every token,
-        and `entry_tokens` per block id.
+        and `entry_tokens` per block id. Under the window ring, slots in the
+        requests' rings instead (`_stage_ring_slots`).
         """
         var = self.model_runner.forward_vars
         buf = var.get("draft_ctx_slots")
         if buf is None or batch.is_dummy_run:
+            return
+        if self.ring_planner is not None:
+            self._stage_ring_slots(batch, seqlens_q, rows, running_bs, group)
             return
         n = int(seqlens_q.sum())
         buf.np[n:rows] = -1
