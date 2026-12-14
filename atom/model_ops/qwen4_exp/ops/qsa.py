@@ -1798,17 +1798,13 @@ def qsa_paged_mqa_logits(
         and q.shape[2] >= 16
     ):
         # The FlyDSL kernel tiles 64 rows and makes one pass per request in
-        # the tile, so it only pays off for prefill. Its geometry is fixed:
-        # `qsa_flydsl_layout.Q_HEADS` x `HDIMS` index heads, `COMPRESS_RATIO`
-        # tokens per group, `PAGE_SIZE` compressed rows per page (KV block size
-        # 64, as SGLang serving uses) and BF16 keys; it raises on anything else.
-        if (
-            allow_flydsl
-            and q.shape[1] == qsa_flydsl_layout.Q_HEADS
-            and q.shape[2] == qsa_flydsl_layout.HDIMS
-            and compress_ratio == qsa_flydsl_layout.COMPRESS_RATIO
-            and key_fmt == _FMT_BF16
-            and compressed_k_cache.shape[1] == qsa_flydsl_layout.PAGE_SIZE
+        # the tile, so it only pays off for prefill. Its geometry is fixed
+        # (`qsa_flydsl_layout.Q_HEADS` x `HDIMS` index heads, `COMPRESS_RATIO`
+        # tokens per group, `PAGE_SIZE` compressed rows per page, BF16 keys)
+        # and it raises on anything else, so ask aiter, which owns the kernel,
+        # rather than restating those constants here.
+        if allow_flydsl and qsa_flydsl_layout.supports(
+            q, compressed_k_cache, page_table, compress_ratio
         ):
             qsa_flydsl_layout.qsa_paged_mqa_logits_flydsl(
                 q,

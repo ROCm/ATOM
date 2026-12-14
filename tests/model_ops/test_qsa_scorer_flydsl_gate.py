@@ -42,15 +42,18 @@ class _TritonKernel:
 
 
 def _stub_scorers(qsa, monkeypatch, calls):
-    """Both scorers record instead of running; the gate stays under test."""
+    """Both scorers record instead of running; the gate stays under test.
+
+    `supports` is aiter's, so it is stubbed too: the geometry cases below feed
+    it the real batch and assert it was asked, and the answer it gives is
+    checked separately against aiter's constants."""
     monkeypatch.setattr(
         qsa,
         "qsa_flydsl_layout",
         SimpleNamespace(
-            Q_HEADS=FLYDSL_HEADS,
-            HDIMS=FLYDSL_DIM,
-            COMPRESS_RATIO=FLYDSL_RATIO,
-            PAGE_SIZE=FLYDSL_PAGE,
+            supports=lambda q, cache, table, ratio: _matches_flydsl_geometry(
+                q, cache, ratio
+            ),
             qsa_paged_mqa_logits_flydsl=lambda *a, **kw: calls.append("flydsl"),
         ),
     )
@@ -58,6 +61,15 @@ def _stub_scorers(qsa, monkeypatch, calls):
         qsa,
         "_qsa_paged_mqa_logits_mfma_kernel",
         _TritonKernel(calls, "mfma"),
+    )
+
+
+def _matches_flydsl_geometry(q, cache, ratio):
+    """aiter's own answer, restated: 4 x 128 index heads, ratio 4, 16-group page."""
+    return (
+        tuple(q.shape[1:]) == (FLYDSL_HEADS, FLYDSL_DIM)
+        and ratio == FLYDSL_RATIO
+        and cache.shape[1] == FLYDSL_PAGE
     )
 
 
@@ -103,3 +115,31 @@ def test_prefill_scorer_follows_the_kernels_geometry(
     assert calls == [scorer]
     assert logits.shape == (ROWS, 4 * page_size)
     assert visible.shape == (ROWS,)
+
+
+def test_the_stub_agrees_with_aiter_on_the_geometry():
+    """The stub above stands in for aiter's `supports`; it must answer what
+    aiter's constants say, or the cases above would prove nothing. Only a real
+    aiter can be asked: under the CPU job's stand-ins every name is a mock, so
+    this skips there."""
+    layout = pytest.importorskip(
+        "aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout"
+    )
+    constants = (layout.Q_HEADS, layout.HDIMS, layout.COMPRESS_RATIO, layout.PAGE_SIZE)
+    if not all(isinstance(value, int) for value in constants):
+        pytest.skip("aiter is a stand-in here; the real constants need a GPU host")
+    assert constants == (FLYDSL_HEADS, FLYDSL_DIM, FLYDSL_RATIO, FLYDSL_PAGE)
+    for heads, dim, ratio, page in [
+        (FLYDSL_HEADS, FLYDSL_DIM, FLYDSL_RATIO, FLYDSL_PAGE),
+        (8, FLYDSL_DIM, FLYDSL_RATIO, FLYDSL_PAGE),
+        (FLYDSL_HEADS, 64, FLYDSL_RATIO, FLYDSL_PAGE),
+        (FLYDSL_HEADS, FLYDSL_DIM, 2, FLYDSL_PAGE),
+        (FLYDSL_HEADS, FLYDSL_DIM, FLYDSL_RATIO, 32),
+    ]:
+        batch = _prefill_batch(heads, dim, page)
+        assert layout.supports(
+            batch["q"],
+            batch["compressed_k_cache"],
+            batch["page_table"],
+            ratio,
+        ) == _matches_flydsl_geometry(batch["q"], batch["compressed_k_cache"], ratio)
