@@ -12,12 +12,13 @@ cannot handle -- a cut that would leave a pure-decode ubatch -- must surface
 here as can_split=False.
 """
 
+import sys
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
-from aiter_stub import atom_without_aiter
+from aiter_stub import atom_under_stubs, atom_without_aiter
 
 from atom.utils.tbo.ubatching import mixed_tbo_vote, prefill_tbo_vote
 
@@ -178,3 +179,75 @@ def test_installed_aux_tap_uses_each_live_context(monkeypatch, fixed_buffer, com
         assert opaque.call_count == (4 if fixed_buffer and compiling else 0)
         if not fixed_buffer:
             assert len(calls) == 3 and calls[0] is first
+
+
+def test_compiled_aux_tap_replays_live_context_on_cpu(monkeypatch):
+    # CPU CI has no AITER. Preserve the decorator's mutation/fake contract
+    # using a real PyTorch op; the GPU test covers the actual AITER decorator.
+    def cpu_guard(*, mutates_args, gen_fake):
+        def register(fn):
+            op = torch.library.custom_op(
+                "atom_test::capture_aux_cpu_replay", mutates_args=mutates_args
+            )(fn)
+            op.register_fake(gen_fake)
+            return op
+
+        return register
+
+    with atom_under_stubs() as load, monkeypatch.context() as patch:
+        guard = load("aiter.jit.utils.torch_guard")
+        patch.setattr(guard, "torch_compile_guard", cpu_guard)
+        patch.delitem(sys.modules, "atom.spec_decode.aux_capture", raising=False)
+        aux = load("atom.spec_decode.aux_capture")
+        fc = load("atom.utils.forward_context")
+
+        def context(offset=0, order=None, draft=False):
+            patch.setattr(
+                fc._forward_context_local,
+                "ctx",
+                SimpleNamespace(
+                    context=SimpleNamespace(
+                        is_draft=draft,
+                        ubatch_token_offset=offset,
+                        ubatch_token_order=order,
+                    )
+                ),
+                raising=False,
+            )
+
+        context()
+        buffer = torch.full((6, 2), -1.0)
+        hook = aux.aux_hook(lambda output, module: output, buffer)
+        captured = []
+
+        def run(x):
+            hook(None, (), x)
+            return x + 1
+
+        def backend(graph, args):
+            captured.append((graph, args))
+            return graph.forward
+
+        first = torch.ones(2, 2)
+        try:
+            torch.compile(run, fullgraph=True, backend=backend)(first)
+            assert len(captured) == 1
+            graph, args = captured[0]
+            assert torch.ops.atom_test.capture_aux_cpu_replay.default in {
+                node.target for node in graph.graph.nodes if node.op == "call_function"
+            }
+
+            def replay(value):
+                # Bypass Dynamo's guards, as the level >= 2 dispatcher does.
+                x = torch.full_like(first, value)
+                graph.forward(*[x if arg is first else arg for arg in args])
+
+            context(offset=3)
+            replay(2)
+            context(order=torch.tensor([5, 2]))
+            replay(3)
+            context(draft=True)
+            replay(99)
+            assert buffer.tolist() == [[v, v] for v in [1, 1, 3, 2, 2, 3]]
+        finally:
+            torch._dynamo.reset()
