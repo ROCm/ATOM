@@ -685,6 +685,58 @@ async fn a_declared_store_is_read_by_the_vllm_worker_it_names() {
     worker.stop().await;
 }
 
+/// A DP-aware worker registered again at its address under another model reads the
+/// declared store of the model it served before no longer, also when its KV event
+/// sources cannot be read then; under the same model it keeps what it read. The store
+/// names the worker's URL: its ranks read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_registered_again_under_another_model_leaves_its_declared_store() {
+    let admin_port = mooncake_admin(Arc::default(), Arc::default(), Duration::ZERO).await;
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    worker.set_dp_size(2).await;
+    let source = json!({"endpoint": "tcp://127.0.0.1:1", "topic": "", "block_size": 4});
+    let ranks = json!({"0": source, "1": source});
+    let rule = json!({"key_prefix": "mock-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
+        "seed": "0", "hash_block_tokens": 8, "block_tokens": 128});
+    let store = json!({"id": "p-store", "model": "mock-model",
+        "backend": {"mooncake_admin": [format!("http://127.0.0.1:{admin_port}")]},
+        "key_rule": {"vllm_block": rule}, "readers": [url]});
+    let mut config = TestRouterConfig::random(4003);
+    config.kv_events = true;
+    config.dp_aware = true;
+    config.kv_storage_sources = vec![serde_json::from_value(store).unwrap()];
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let read_by = |readers: usize| {
+        move |stores: &Value| stores[0]["readers"].as_array().map(Vec::len) == Some(readers)
+    };
+    for (model, sources, readers) in [
+        ("mock-model", ranks.clone(), 2),
+        ("mock-model", json!("unreadable"), 2),
+        ("another-model", json!("unreadable"), 0),
+        ("another-model", ranks.clone(), 0),
+        ("mock-model", ranks.clone(), 2),
+    ] {
+        worker.set_kv_event_sources(sources).await;
+        let body = json!({"url": url, "model_id": model});
+        let (status, created) = call(&app, "POST", "/workers", Some(body)).await;
+        assert!(status.is_success(), "{status}");
+        registered(&app, &created).await;
+        let stores = storage_once(&app, read_by(readers)).await;
+        assert_eq!(stores[0]["id"], "p-store");
+    }
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
 /// The worker that served a request.
 async fn served_by(app: &Router, uri: &str, body: &Value) -> String {
     let request = Request::builder()

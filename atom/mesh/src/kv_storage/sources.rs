@@ -340,11 +340,17 @@ impl StorageSources {
         });
     }
 
-    /// Makes `worker` a reader of every declared store of its model that names it, beside
-    /// the store it reports, if any: a pattern matches its URL, or the URL a DP rank's
-    /// `url@rank` is of.
+    /// Makes `worker` a reader of every declared store of its model whose patterns name
+    /// its URL, beside the store it reports, if any.
     pub fn join(&self, worker: &str, model_id: &str) {
-        let base = worker.rsplit_once('@').map_or(worker, |(base, _)| base);
+        self.join_rank(worker, None, model_id);
+    }
+
+    /// As `join`, for a worker registered as rank `dp_rank` of a DP-aware worker: a
+    /// pattern names it by its own URL, `url@rank`, or by the URL it is a rank of. Only
+    /// that rank's suffix is taken off: an `@` elsewhere in a URL is part of it.
+    pub fn join_rank(&self, worker: &str, dp_rank: Option<usize>, model_id: &str) {
+        let base = dp_rank.and_then(|rank| worker.strip_suffix(&format!("@{rank}")));
         for source in self.sources.lock().iter_mut() {
             let Store::Declared {
                 reader_patterns, ..
@@ -352,11 +358,23 @@ impl StorageSources {
             else {
                 continue;
             };
-            let named = |pattern: &String| glob(pattern, worker) || glob(pattern, base);
+            let named = |pattern: &String| {
+                glob(pattern, worker) || base.is_some_and(|base| glob(pattern, base))
+            };
             if source.model_id == model_id && reader_patterns.iter().any(named) {
                 source.readers.insert(worker.into());
             }
         }
+    }
+
+    /// `worker` serves `model_id` now: it reads no store of another model, as one
+    /// registered again under another model did before.
+    pub fn leave_other_models(&self, worker: &str, model_id: &str) {
+        self.sources.lock().retain_mut(|source| {
+            let declared = matches!(source.store, Store::Declared { .. });
+            let left = source.model_id != model_id && source.readers.remove(worker);
+            !left || !source.readers.is_empty() || declared
+        });
     }
 
     pub fn remove(&self, worker: &str) {
@@ -666,16 +684,16 @@ mod tests {
         sources.declare(&store);
         // It is there before any worker reads it.
         assert_eq!(listed(&sources), [("p-store".to_string(), true, vec![])]);
-        for (worker, model) in [
-            ("http://p1:8000", "m"),
+        for (worker, rank, model) in [
+            ("http://p1:8000", None, "m"),
             // A DP rank of a worker a pattern names.
-            ("http://p2:8000@1", "m"),
-            ("http://10.0.0.5:20301", "m"),
+            ("http://p2:8000@1", Some(1), "m"),
+            ("http://10.0.0.5:20301", None, "m"),
             // Not named, and another model's.
-            ("http://d1:8000", "m"),
-            ("http://p3:8000", "n"),
+            ("http://d1:8000", None, "m"),
+            ("http://p3:8000", None, "n"),
         ] {
-            sources.join(worker, model);
+            sources.join_rank(worker, rank, model);
         }
         let readers = |workers: &[&str]| workers.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         let read = readers(&[
@@ -717,6 +735,70 @@ mod tests {
         };
         sources.declare(&plain);
         assert_eq!(listed(&sources).len(), 1);
+    }
+
+    /// Only the suffix of the rank a worker is registered as is taken off its URL: what
+    /// else follows an `@` is the URL's own, and a pattern must name it whole.
+    #[test]
+    fn only_a_workers_own_rank_suffix_is_taken_off_its_url() {
+        let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
+        sources.declare(&declared("p-store", "m", &["http://p1:8000", "http://u"]));
+        for (worker, rank, reads) in [
+            ("http://p1:8000@3", Some(3), true),
+            ("http://p1:8000@12", Some(12), true),
+            // Not a worker registered by rank, another rank's suffix, and no rank at all.
+            ("http://p1:8000@1", None, false),
+            ("http://p1:8000@2", Some(1), false),
+            ("http://p1:8000@02", Some(2), false),
+            ("http://p1:8000@x", Some(0), false),
+            ("http://p1:8000@", Some(0), false),
+            // A URL with a user is not the URL before its `@`.
+            ("http://u@p9:8000", None, false),
+            ("http://u@p9:8000", Some(0), false),
+            ("http://u@p9:8000@0", Some(0), false),
+        ] {
+            sources.join_rank(worker, rank, "m");
+            let read = listed(&sources)[0].2.contains(&worker.to_string());
+            assert_eq!(read, reads, "{worker} {rank:?}");
+            sources.remove(worker);
+        }
+    }
+
+    /// A worker registered again under another model reads no store of the model it
+    /// served before, declared or reported, before anything is known of what it reads now.
+    #[test]
+    fn a_worker_of_another_model_now_leaves_the_stores_it_read() {
+        let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
+        sources.declare(&declared("m-store", "m", &["http://p*"]));
+        sources.declare(&declared("n-store", "n", &["http://p*"]));
+        for worker in ["http://p1:8000", "http://p2:8000"] {
+            sources.add(worker, "m", &store_report());
+            sources.join(worker, "m");
+        }
+        let readers = |workers: &[&str]| workers.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let both = readers(&["http://p1:8000", "http://p2:8000"]);
+        let read = |m: &[&str], own: &[&str]| {
+            [
+                ("m-store".to_string(), true, readers(m)),
+                ("n-store".to_string(), true, vec![]),
+                ("atom-mooncake-01234567".to_string(), true, readers(own)),
+            ]
+        };
+        // Still of its model, it reads what it read.
+        sources.leave_other_models("http://p1:8000", "m");
+        assert_eq!(listed(&sources)[0].2, both);
+        assert_eq!(listed(&sources)[2].2, both);
+        sources.leave_other_models("http://p1:8000", "n");
+        assert_eq!(
+            listed(&sources),
+            read(&["http://p2:8000"], &["http://p2:8000"])
+        );
+        // The reported store goes with its last reader, the declared ones stay.
+        sources.leave_other_models("http://p2:8000", "n");
+        assert_eq!(listed(&sources), read(&[], &[])[..2]);
+        sources.join("http://p2:8000", "n");
+        sources.leave_other_models("http://p2:8000", "n");
+        assert_eq!(listed(&sources)[1].2, readers(&["http://p2:8000"]));
     }
 
     fn store_report() -> OffloadReport {
