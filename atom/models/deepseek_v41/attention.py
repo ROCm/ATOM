@@ -182,8 +182,10 @@ class Indexer(nn.Module):
         that is neither before this nor after the plane is read.
         """
         positions = cache.rope_positions(step)
-        if not cache.geometry.index_fp4 and self._takes_fused_query(
-            qr, qr_scale, rope, positions
+        if (
+            not cache.geometry.index_fp4
+            and self.fuse_query
+            and self._takes_fused_query(qr, qr_scale, rope, positions)
         ):
             query, _, scaled = dsv41_indexer_query(
                 qr,
@@ -227,12 +229,11 @@ class Indexer(nn.Module):
         return rope(query, positions)[0], weights
 
     def _takes_fused_query(self, qr, qr_scale, rope, positions):
-        """One quantized decode row against the preshuffled per-channel FP8
-        `wq_b`, on gfx942 at the kernel's shape (`fuse_query`)."""
+        """Past `fuse_query` (gfx942, the kernel's shape): one quantized decode
+        row against the preshuffled per-channel FP8 `wq_b`."""
         wq_b = self.wq_b
         return (
-            self.fuse_query
-            and qr_scale is not None
+            qr_scale is not None
             and wq_b.quant_type.value == QuantType.per_Token.value
             and wq_b.bias is None
             and getattr(wq_b.weight, "is_shuffled", False)
