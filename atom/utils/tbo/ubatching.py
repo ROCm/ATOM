@@ -33,6 +33,17 @@ def tbo_enabled() -> bool:
 # =====================================================================
 
 
+def prefill_batch_tbo_vote(batch) -> tuple[bool, bool, int, int]:
+    """Vote on a non-PCP prefill, including its scheduled decode suffix."""
+    if batch.is_mixed:
+        return mixed_tbo_vote(
+            batch.num_scheduled_tokens,
+            batch.total_seqs_num,
+            batch.total_tokens_num_prefill,
+        )
+    return prefill_tbo_vote(batch.total_tokens_num_prefill)
+
+
 def prefill_tbo_vote(prefill_tokens: int) -> tuple[bool, bool, int, int]:
     """This rank's TBO vote on a prefill of ``prefill_tokens``, cut at the
     token midpoint (`prefill_token_halves`, the cut `cut_prefill_ubatches`
