@@ -230,7 +230,7 @@ def run_switch(
         [plan.tmp_bytes(me)]
         + [p.prefetch_slots * p.chunk_bytes for p in (plan.to_p, plan.to_t)]
     )
-    if tmp is None and need:
+    if need and (tmp is None or tmp.numel() < need):
         tmp = torch.empty(need, dtype=torch.uint8, device=arena.device)
 
     took: dict[str, float] = {}
@@ -242,9 +242,10 @@ def run_switch(
             torch.cuda.synchronize(arena.device)
         took[name] = time.perf_counter() - t0
 
-    def permute(fn) -> None:
+    def permute(fn, t_side=False) -> None:
         for p in mine:
-            fn(arena[p.offset : p.offset + p.bmap.nbytes], p.bmap, tmp)
+            if p.t_side == t_side:
+                fn(arena[p.offset : p.offset + p.bmap.nbytes], p.bmap, tmp)
 
     def slots(moves) -> list[torch.Tensor] | None:
         """The scratch buffers, then the prefetch slots: chunks of ``tmp``,
@@ -272,12 +273,17 @@ def run_switch(
         else:
             run_plan(p, arena, group, slots(p), sync_every)
 
+    # a T tensor's permutes (`pairing` ``slice``) before T -> P, after P -> T
     if to == "p":
+        if any(p.t_side for p in mine):
+            timed("t_permutes", permute, to_concat, True)
         timed("moves", moves, plan.to_p)
         timed("permutes", permute, to_full)
     elif to == "t":
         timed("permutes", permute, to_concat)
         timed("moves", moves, plan.to_t)
+        if any(p.t_side for p in mine):
+            timed("t_permutes", permute, to_full, True)
     else:
         raise ValueError(to)
     return took

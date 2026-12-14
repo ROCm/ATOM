@@ -233,3 +233,24 @@ def test_an_irregular_map_stays_as_it_is():
     inner = torch.tensor([0, 2, 1, 3, 5, 4])
     bmap = BlockMap(16, inner, torch.zeros(1, dtype=torch.int64), 16 * 6)
     assert widen(bmap) is bmap
+
+
+def test_parts_located_in_a_whole_copy_make_one_permutation():
+    """A TP layout's row-split shards of a tensor another layout holds whole,
+    with zero padding blocks every part has: each part located in the whole
+    copy, the parts made one permutation of it."""
+    from atom.parallel_switch.reshard import BlockMap, locate, merge_located, to_concat
+
+    g = torch.Generator().manual_seed(3)
+    full = torch.randint(0, 256, (64, 256), dtype=torch.uint8, generator=g)
+    full[:, 64:96] = 0  # padding in every part
+    parts = [p.contiguous() for p in full.chunk(4, 1)]
+    located = [locate(full, p) for p in parts]
+    assert all(isinstance(m, BlockMap) for m in located)
+    bmap = merge_located(full, located)
+    assert bmap is not None
+    region = full.clone().view(-1)
+    to_concat(region, bmap, torch.empty_like(region))
+    assert torch.equal(region, torch.cat([p.view(-1) for p in parts]))
+    # a part that is not in it
+    assert locate(full, torch.full((64, 64), 7, dtype=torch.uint8)) is None

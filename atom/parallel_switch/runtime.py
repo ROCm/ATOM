@@ -47,7 +47,7 @@ from atom.parallel_switch.pairing import (
     joint_layout,
     pair,
 )
-from atom.parallel_switch.reshard import MapCache, find_runs
+from atom.parallel_switch.reshard import MapCache, find_runs, locate, merge_located
 
 logger = logging.getLogger("atom")
 
@@ -233,11 +233,13 @@ def _p_specs(t_specs: list[dict], g_specs: list[dict]) -> tuple[list[PSpec], lis
     a later group's tensors are copies of the first's."""
     out, own, seen, first = [], [], set(), set()
     width = g_specs[0].get("world", len(g_specs)) if g_specs else 1
+    tp = g_specs[0].get("tp", 1) if g_specs else 1
     for p, gs in enumerate(g_specs):
-        group = p // width
+        # a stage's TP ranks each hold their own part of a name
+        group = (p // width, p % width % tp)
         for name, nbytes in gs["sizes"].items():
             shards = [ts["sizes"].get(name) for ts in t_specs]
-            copy = group > 0 and name in first
+            copy = group[0] > 0 and name in first
             if any(n is None for n in shards):
                 own.append((p, name, "guest only"))
             elif (group, name) in seen:
@@ -252,6 +254,12 @@ def _p_specs(t_specs: list[dict], g_specs: list[dict]) -> tuple[list[PSpec], lis
                 out.append(
                     PSpec(p, name, nbytes, "split", tuple(enumerate(shards)), copy)
                 )
+            elif len(set(shards)) == 1 and nbytes < shards[0]:
+                # a part of a tensor the owner holds whole on every rank (a TP
+                # guest's shard of a DP owner's copy)
+                out.append(
+                    PSpec(p, name, nbytes, "slice", tuple(enumerate(shards)), copy)
+                )
             elif sum(shards) > nbytes and len(set(shards)) == 1:
                 # equal shards repeating some bytes (a part every rank holds)
                 out.append(
@@ -261,7 +269,7 @@ def _p_specs(t_specs: list[dict], g_specs: list[dict]) -> tuple[list[PSpec], lis
                 # e.g. a per-rank padding: the shards are not the tensor's bytes
                 own.append((p, name, f"shards {shards} B vs {nbytes} B"))
             seen.add((group, name))
-            if group == 0 and out and out[-1].name == name and out[-1].rank == p:
+            if group[0] == 0 and out and out[-1].name == name and out[-1].rank == p:
                 first.add(name)
     return out, own
 
@@ -407,16 +415,18 @@ def guest_after_load(
     world: int,
     directory: str,
     import_arena=None,
+    tp: int = 1,
 ) -> SwitchState:
     """Steps 1 and 4 on a guest rank. ``import_arena(meta)`` maps an owner's
-    exported arena (default: CUDA IPC). ``world``: this guest's ranks; with
-    several guests on the owner's GPUs, ``rank`` is ``group * world`` + its
-    own (`attach_runner`) and the switch spans the owner's ranks."""
+    exported arena (default: CUDA IPC). ``world``: this guest's ranks, ``tp``
+    of a stage; with several guests on the owner's GPUs, ``rank`` is
+    ``group * world`` + its own (`attach_runner`) and the switch spans the
+    owner's ranks."""
     if import_arena is None:
         import_arena = _import_arena
     _check_fresh(directory)
     sizes, tensors = storage_specs(modules, device)
-    spec = {"sizes": sizes, "uuid": device_uuid(device), "world": world}
+    spec = {"sizes": sizes, "uuid": device_uuid(device), "world": world, "tp": tp}
     _write(directory, f"spec_guest{rank}.pt", spec)
     (layout,) = _wait(directory, ["layout.pt"])
     world = layout.get("world", world)
@@ -444,6 +454,15 @@ def guest_after_load(
                 made.append(
                     PTensor(rank, sp.name, sp.nbytes, "replicated", srcs, copy=sp.copy)
                 )
+            elif torch.equal(shards[rank % len(shards)], full_b) and not all(
+                torch.equal(x, shards[0]) for x in shards[1:]
+            ):
+                # the owner rank on this GPU holds it as is (an expert range
+                # both layouts shard alike): made of that one, moved nowhere
+                srcs = [srcs[rank % len(srcs)]]
+                made.append(
+                    PTensor(rank, sp.name, sp.nbytes, "replicated", srcs, copy=sp.copy)
+                )
             elif all(torch.equal(x, shards[0]) for x in shards[1:]):
                 # processed otherwise by the guest (the owner's copies agree):
                 # the guest keeps its own, one owner copy rides through its place
@@ -461,6 +480,25 @@ def guest_after_load(
                 )
             else:
                 unswitchable.append(f"{sp.name}: owner copies differ")
+            continue
+        if sp.kind == "slice":
+            # where this part is in the owner's copy on this GPU; nowhere:
+            # the guest keeps its own, the part carries the owner's bytes
+            got = locate(shards[rank % len(shards)], full_b)
+            if got is None:
+                own.append(f"{sp.name}: not a part of the owner's copy")
+            made.append(
+                PTensor(
+                    rank,
+                    sp.name,
+                    sp.nbytes,
+                    "slice",
+                    srcs,
+                    private=got is None,
+                    copy=sp.copy,
+                    located=got.to_host() if got is not None else None,
+                )
+            )
             continue
         if sp.kind == "split_dup":
             runs = find_runs(full_b, shards)
@@ -539,12 +577,38 @@ def guest_after_load(
     return SwitchState(GUEST, rank, world, directory, arena, None, None, unswitchable)
 
 
+def _slice_maps(state: SwitchState, layout: dict, p_tensors: list) -> list[str]:
+    """Each ``slice`` tensor's permutation of the owner's copy (its parts
+    back to back), on the first part; what cannot be made so."""
+    parts: dict[tuple, list] = {}
+    for t in p_tensors:
+        if t.kind == "slice":
+            parts.setdefault((t.name, t.copy), []).append(t)
+    bad = []
+    for (name, _), ts in parts.items():
+        ts.sort(key=lambda t: t.rank)
+        if all(t.private for t in ts):
+            continue  # every guest rank keeps its own; the parts carry bytes
+        o = layout["t_off"][state.rank][name]
+        n = layout["t_sizes"][state.rank][name]
+        bmap = None
+        if not any(t.private for t in ts):
+            located = [t.located for t in ts]
+            bmap = merge_located(state.arena[o : o + n], located)
+        if bmap is None:
+            bad.append(f"{name}: its parts do not make the owner's copy")
+        else:
+            ts[0].bmap = bmap.to_host()
+    return bad
+
+
 def _make_plan(state: SwitchState) -> dict:
     d = state.directory
     (layout,) = _wait(d, ["layout.pt"])
     made = _wait(d, [f"made{i}.pt" for i in range(state.world)])
     p_tensors = [t for m in made for t in m["made"]]
     bad = [u for m in made for u in m["unswitchable"]]
+    bad += _slice_maps(state, layout, p_tensors)
     t_off = {
         r: {n: (o, layout["t_sizes"][r][n]) for n, o in offs.items()}
         for r, offs in layout["t_off"].items()
@@ -762,13 +826,22 @@ def attach_runner(runner) -> SwitchState:
         )
     elif config.parallel_switch_role == GUEST:
         pp_rank = config.parallel_config.pipeline_parallel_rank
-        world = config.pipeline_parallel_size * tp.world_size
+        pc = config.parallel_config
+        if pc.data_parallel_size > 1:
+            # under DP attention one engine a GPU: its local DP rank, a guest
+            # of its own (its tensors copies of the first's)
+            rank, world = int(pc.data_parallel_rank_local or 0), 1
+        else:
+            local = pp_rank * tp.world_size + tp.rank_in_group
+            rank = guest_rank(config, local)
+            world = config.pipeline_parallel_size * tp.world_size
         state = guest_after_load(
             modules,
             runner.device,
-            guest_rank(config, pp_rank * tp.world_size + tp.rank_in_group),
+            rank,
             world,
             config.parallel_switch_dir,
+            tp=tp.world_size,
         )
     else:
         raise ValueError(
@@ -886,6 +959,12 @@ def before_kv_sizing(state: SwitchState) -> None:
             need = max(plan.to_p.scratch_slots, plan.to_t.scratch_slots)
             while state.scratch and len(state.scratch) < need:
                 state.scratch.append(torch.empty_like(state.scratch[0]))
+            # and the permutes' buffer (an owner copy's, `slice`)
+            tmp = plan.tmp_bytes(state.rank)
+            if state.tmp is not None and state.tmp.numel() < tmp:
+                state.tmp = torch.empty(
+                    tmp, dtype=torch.uint8, device=state.arena.device
+                )
     else:
         _wait(state.directory, [f"owner_ready{state.rank}.pt"])
 

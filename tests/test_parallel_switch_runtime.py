@@ -70,9 +70,59 @@ def _alloc(d, rank):
     return alloc
 
 
-def _run(role, rank, port, d, q, dp=False):
+def _dp_tp_models(role, rank, dp_side):
+    """A toy MoE layer stack laid out by DP attention (``dp_side``: whole
+    non-expert tensors on every rank) or by TP (their shards: a merged
+    column split, a row split, a vocab split); the experts EP-split alike
+    (a TP server with expert parallel), the norms whole on both."""
+    sys.path.insert(0, os.path.dirname(__file__))
+    from test_parallel_switch_pairing import _proc
+
+    g = torch.Generator().manual_seed(5)
+
+    def w(*s):
+        return torch.randint(-128, 128, s, dtype=torch.int8, generator=g)
+
+    root = nn.Module()
+    expect = {}
+    tensors = {"embed": (w(256, 64), 0)}
+    for l in range(4):
+        q, k, v = w(128, 64), w(64, 64), w(64, 64)
+        tensors[f"l{l}.qkv"] = ((q, k, v), 0)
+        tensors[f"l{l}.o"] = (w(64, 128), 1)
+        tensors[f"l{l}.w13"] = (w(8, 64, 32), "ep")
+        tensors[f"l{l}.norm"] = (w(512), None)
+    for name, (full, dim) in tensors.items():
+        if dim is None:
+            t = full
+        elif dim == "ep":
+            t = _proc(full.chunk(R, 0)[rank])
+        elif dp_side:
+            t = _proc(torch.cat(full) if isinstance(full, tuple) else full)
+        elif isinstance(full, tuple):
+            t = _proc(torch.cat([p.chunk(R, 0)[rank] for p in full]))
+        else:
+            t = _proc(full.chunk(R, dim)[rank].contiguous())
+        mod = root
+        for part in name.split(".")[:-1]:
+            if not hasattr(mod, part):
+                setattr(mod, part, nn.Module())
+            mod = getattr(mod, part)
+        setattr(mod, name.split(".")[-1], nn.Parameter(t.clone(), requires_grad=False))
+        expect[name] = t.clone()
+    return root, expect
+
+
+def _models_for(role, rank, layout):
+    if layout in ("tp_owner", "dp_owner"):
+        return _models(role, rank)
+    # "dep_tp": a DEP owner, a TP guest; "tp_dep": the other way round
+    return _dp_tp_models(role, rank, (role == "owner") == (layout == "dep_tp"))
+
+
+def _run(role, rank, port, d, q, layout="tp_owner"):
     try:
-        _body(role, rank, port, d, q, dp)
+        _body(role, rank, port, d, q, layout)
     except BaseException:  # surface it to the test, not a hang
         import traceback
 
@@ -101,10 +151,11 @@ def _owner_group(rank, dp):
     return rt.owner_group(config, tp, coordinator(rank, R) if dp else None)
 
 
-def _body(role, rank, port, d, q, dp):
+def _body(role, rank, port, d, q, layout):
     from atom.parallel_switch import runtime as rt
 
-    model, expect = _models(role, rank)
+    model, expect = _models_for(role, rank, layout)
+    dp = layout in ("dp_owner", "dep_tp")
 
     def check():
         got = dict(model.named_parameters()) | dict(model.named_buffers())
@@ -144,11 +195,12 @@ def _body(role, rank, port, d, q, dp):
             nn.ModuleList([model]),
             torch.device("cpu"),
             rank,
-            R,
+            1 if layout == "tp_dep" else R,  # a DP guest: an engine a GPU
             d,
             import_arena=lambda m: torch.from_file(
                 m[0], shared=True, size=m[1], dtype=torch.uint8
             ),
+            tp=R if layout == "dep_tp" else 1,
         )
         assert not st.unswitchable, st.unswitchable
         rt._wait(d, [f"on_guest{i}" for i in range(R)])
@@ -157,8 +209,11 @@ def _body(role, rank, port, d, q, dp):
         q.put((role, rank, ok))
 
 
-@pytest.mark.parametrize("dp", [False, True], ids=["tp_owner", "dp_owner"])
-def test_owner_guest_switch(tmp_path, dp):
+@pytest.mark.parametrize("layout", ["tp_owner", "dp_owner", "dep_tp", "tp_dep"])
+def test_owner_guest_switch(tmp_path, layout):
+    """``tp_owner`` / ``dp_owner``: a TP4 or DEP4 owner and a PP4 guest;
+    ``dep_tp``: a DEP4 owner and a TP4 guest (experts EP-split on both);
+    ``tp_dep``: the other way round."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -166,7 +221,7 @@ def test_owner_guest_switch(tmp_path, dp):
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     procs = [
-        ctx.Process(target=_run, args=(role, r, port, str(tmp_path), q, dp))
+        ctx.Process(target=_run, args=(role, r, port, str(tmp_path), q, layout))
         for role in ("owner", "guest")
         for r in range(R)
     ]

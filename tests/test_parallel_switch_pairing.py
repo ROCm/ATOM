@@ -517,3 +517,46 @@ def test_flash_arena_per_gpu_dep8_two_pp4_guests(capsys):
     big = sizes["embed"][0] + sizes["layers.0.mlp"][0]
     assert stage <= arena < stage + big + GIB // 4
     assert 60 * GIB < arena < 61 * GIB
+
+
+def test_flash_arena_per_gpu_dep4_and_tp4(capsys):
+    """MiniMax-M3.1-Flash on 4 GPUs, a DEP4 server and a TP4 one with expert
+    parallel (the experts EP-split alike: each stays in place): the arena is
+    the DEP4 side's weights a GPU, 67.6 GiB with the TP4 side the owner,
+    69.6 with the DEP4 side (holes too small for some copies). The TP4 side's
+    non-expert shards are slices of the DEP4 side's copies: 4.1 GiB a GPU
+    moved within the GPU to TP4, 12.4 GiB gathered from the others back."""
+    from atom.parallel_switch.runtime import _p_specs
+
+    sizes, _ = _flash_sizes()
+    dep = {r: {} for r in range(R)}
+    tp = {r: {} for r in range(R)}
+    for name, (n, kind) in sizes.items():
+        for r in range(R):
+            dep[r][name] = n // R if kind == "expert" else n
+            tp[r][name] = n // R
+    got = {}
+    for owner, guest, label in ((dep, tp, "dep4_owner"), (tp, dep, "tp4_owner")):
+        specs, own = _p_specs(
+            [{"sizes": owner[r]} for r in range(R)],
+            [
+                {"sizes": guest[r], "world": R if guest is tp else 1, "tp": R}
+                for r in range(R)
+            ],
+        )
+        assert own == []
+        got[label] = joint_layout(specs, owner)[2]
+        kinds = {sp.kind for sp in specs}
+        assert kinds == (
+            {"slice", "replicated"} if owner is dep else {"split", "replicated"}
+        )
+    with capsys.disabled():
+        print(
+            "\nparallel switch arena a GPU (Flash, DEP4 and TP4 with EP): "
+            + ", ".join(f"{k} {v / GIB:.2f} GiB" for k, v in got.items())
+        )
+    dep_bytes = sum(dep[0].values())
+    assert dep_bytes <= got["tp4_owner"] < dep_bytes + GIB // 8
+    # the TP4 side's slices leave holes too small for the largest copies
+    # (embed, lm_head, dense MLP): ~2 GiB of them unused
+    assert dep_bytes <= got["dep4_owner"] < dep_bytes + 5 * GIB // 2

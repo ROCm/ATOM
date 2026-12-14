@@ -13,7 +13,11 @@ a rank's own shards stay in place. A P tensor's bytes come from T as one of:
   order") and, when post-load processing scattered them (``BlockMap``),
   permuted into full order on the P rank;
 - ``replicated``: every listed T copy equals the P tensor; T -> P reads one,
-  P -> T writes all.
+  P -> T writes all;
+- ``slice``: the P tensor is a part of a tensor T holds whole on every rank
+  (a TP shard of a DP layout's copy): T -> P reads it from the T copy on its
+  own GPU, P -> T writes every copy from the parts. Each T copy is permuted
+  so that the parts lie back to back ("T side" ``Permute``s).
 
 A switch T -> P is the byte moves (``relayout.Plan``), then the per-rank
 permutations; P -> T is the inverse permutations, then the reverse moves.
@@ -39,7 +43,7 @@ class PTensor:
     rank: int
     name: str
     nbytes: int
-    kind: str  # "split" | "replicated" | "runs"
+    kind: str  # "split" | "replicated" | "runs" | "slice"
     sources: list[tuple[int, int, int]]
     bmap: BlockMap | None = None  # split only; None: concat order is full order
     # the guest keeps its own copy (its bytes are not a permutation of the
@@ -49,8 +53,12 @@ class PTensor:
     # relative to the shards and to this tensor (``reshard.Runs``)
     runs: Runs | None = None
     # a later guest group's copy of a tensor the first group holds: made by
-    # the switch to P like it, never read back (P -> T reads the first's)
+    # the switch to P like it; P -> T reads one copy of each byte (on the
+    # destination's GPU where one is)
     copy: bool = False
+    # kind "slice": where this part's blocks are in the T copy (``reshard.
+    # locate``; None: the guest keeps its own, the part carries T's bytes)
+    located: BlockMap | None = None
 
     def __post_init__(self):
         if self.kind == "runs":
@@ -62,6 +70,9 @@ class PTensor:
         elif self.kind == "replicated":
             if any(n != self.nbytes for _, _, n in self.sources):
                 raise ValueError(f"{self.name}: a copy's size differs")
+        elif self.kind == "slice":
+            if any(n <= self.nbytes for _, _, n in self.sources):
+                raise ValueError(f"{self.name}: a part no smaller than the copy")
         else:
             raise ValueError(f"{self.name}: unknown kind {self.kind}")
 
@@ -71,6 +82,9 @@ class Permute:
     rank: int
     offset: int
     bmap: BlockMap
+    # a T tensor's (``slice``): to concat order before T -> P, back after
+    # P -> T; else a P tensor's: to full order after T -> P, back before P -> T
+    t_side: bool = False
 
 
 @dataclass
@@ -137,9 +151,10 @@ def joint_layout(
             if mine and any(s == r for s, _ in sp.sources):
                 t_off[r][sp.name] = base
             continue
-        if sp.kind == "split_dup":
-            # shards that repeat some bytes: they never sit at their place
-            # in this region; the region is room for other owner tensors
+        if sp.kind in ("split_dup", "slice"):
+            # shards that repeat some bytes, or a part of a T copy: they never
+            # sit at their place in this region; the region is room for other
+            # owner tensors
             holes[r].append([base, sp.nbytes])
             continue
         if sum(n for _, n in sp.sources) != sp.nbytes:
@@ -205,19 +220,37 @@ def pair(
     to report the ones no P tensor carries. ``plan_kw``: the planner's
     ``peer_chunks`` / ``stage_all`` / ``coalesce`` (``relayout``)."""
     to_p: list[Piece] = []
-    to_t_all: list[Piece] = []
+    to_t: list[Piece] = []
+    copies: list[Piece] = []
     permutes: list[Permute] = []
+    # a slice's part: where it starts in its T copy's concat order
+    at: dict[tuple[str, int], int] = {}
+    end: dict[tuple[str, bool], int] = {}
+    for t in sorted((t for t in p_tensors if t.kind == "slice"), key=lambda t: t.rank):
+        at[(t.name, t.rank)] = end.get((t.name, t.copy), 0)
+        end[(t.name, t.copy)] = at[(t.name, t.rank)] + t.nbytes
     for t in p_tensors:
         base = p_off[t.rank][t.name]
-        # a copy's T -> P pieces join the first group's (one read, both
-        # written); its P -> T ones are not made
-        to_t = [] if t.copy else to_t_all
+        back = copies if t.copy else to_t
+        if t.kind == "slice":
+            c = at[(t.name, t.rank)]
+            own = {r: o for r, o, _ in t.sources}
+            to_p.append(Piece(t.nbytes, (t.rank, own[t.rank] + c), ((t.rank, base),)))
+            back.append(
+                Piece(
+                    t.nbytes, (t.rank, base), tuple((r, o + c) for r, o in own.items())
+                )
+            )
+            if c == 0 and t.bmap is not None and not t.bmap.identity:
+                for r, o in own.items():
+                    permutes.append(Permute(r, o, widen(t.bmap), t_side=True))
+            continue
         if t.kind == "runs":
             shard_at = {s: off for s, off, _ in t.sources}
             for s, so, fo, n in t.runs.to_full:
                 to_p.append(Piece(n, (s, shard_at[s] + so), ((t.rank, base + fo),)))
             for fo, n, dsts in t.runs.to_shards:
-                to_t.append(
+                back.append(
                     Piece(
                         n,
                         (t.rank, base + fo),
@@ -231,14 +264,14 @@ def pair(
                 (t.sources[0][0], t.sources[0][1]),
             )
             to_p.append(Piece(t.nbytes, src, ((t.rank, base),)))
-            to_t.append(
+            back.append(
                 Piece(t.nbytes, (t.rank, base), tuple((r, o) for r, o, _ in t.sources))
             )
             continue
         c = 0
         for r, off, n in t.sources:
             to_p.append(Piece(n, (r, off), ((t.rank, base + c),)))
-            to_t.append(Piece(n, (t.rank, base + c), ((r, off),)))
+            back.append(Piece(n, (t.rank, base + c), ((r, off),)))
             c += n
         if t.bmap is not None and not t.bmap.identity and not t.private:
             permutes.append(Permute(t.rank, base, widen(t.bmap)))
@@ -258,19 +291,40 @@ def pair(
                     break
             if pos < off + n:
                 t_uncovered.append(f"r{r}:{name}")
-    merged: dict[tuple, list] = {}
-    for pc in to_p:
-        merged.setdefault((pc.src, pc.nbytes), []).extend(pc.dsts)
-    to_p = [Piece(n, src, tuple(d)) for (src, n), d in merged.items()]
     kw = {"max_sends": max_sends, "max_recvs": max_recvs, **plan_kw}
     return SwitchPlan(
         arena_bytes,
         p_off,
-        plan_with_least_scratch(to_p, arena_bytes, chunk_bytes, **kw),
-        plan_with_least_scratch(to_t_all, arena_bytes, chunk_bytes, **kw),
+        plan_with_least_scratch(_merged(to_p), arena_bytes, chunk_bytes, **kw),
+        plan_with_least_scratch(
+            _merged(_local_writers(to_t, copies)), arena_bytes, chunk_bytes, **kw
+        ),
         permutes,
         t_uncovered,
     )
+
+
+def _merged(pieces: list[Piece]) -> list[Piece]:
+    """Pieces of one source made one, written to all their destinations."""
+    merged: dict[tuple, list] = {}
+    for pc in pieces:
+        merged.setdefault((pc.src, pc.nbytes), []).extend(pc.dsts)
+    return [Piece(n, src, tuple(d)) for (src, n), d in merged.items()]
+
+
+def _local_writers(pieces: list[Piece], copies: list[Piece]) -> list[Piece]:
+    """P -> T: each T byte written once: where several P tensors hold it (a
+    later group's copies, a TP guest's ranks' whole tensors), from the one on
+    its own GPU if any, else the first."""
+    src: dict[tuple, tuple] = {}
+    for pc in pieces + copies:
+        for d in pc.dsts:
+            key = (d, pc.nbytes)
+            if key not in src or (pc.src[0] == d[0] != src[key][0]):
+                src[key] = pc.src
+    if len(src) == sum(len(pc.dsts) for pc in pieces) and not copies:
+        return pieces
+    return [Piece(n, src[(d, n)], (d,)) for (d, n) in src]
 
 
 def simulate_switch(plan: SwitchPlan, arenas: dict, to: str) -> None:
@@ -286,16 +340,19 @@ def simulate_switch(plan: SwitchPlan, arenas: dict, to: str) -> None:
         for r, b in ba.items():
             arenas[r].copy_(torch.frombuffer(b, dtype=torch.uint8))
 
-    def permute(fn) -> None:
+    def permute(fn, t_side=False) -> None:
         for pm in plan.permutes:
-            region = arenas[pm.rank][pm.offset : pm.offset + pm.bmap.nbytes]
-            fn(region, pm.bmap, torch.empty_like(region))
+            if pm.t_side == t_side:
+                region = arenas[pm.rank][pm.offset : pm.offset + pm.bmap.nbytes]
+                fn(region, pm.bmap, torch.empty_like(region))
 
     if to == "p":
+        permute(to_concat, t_side=True)
         moves(plan.to_p)
         permute(to_full)
     elif to == "t":
         permute(to_concat)
         moves(plan.to_t)
+        permute(to_full, t_side=True)
     else:
         raise ValueError(to)

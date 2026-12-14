@@ -184,6 +184,61 @@ def find_block_map(
     return None
 
 
+def locate(full: torch.Tensor, part: torch.Tensor, blocks=_BLOCKS) -> BlockMap | None:
+    """Where ``part``'s blocks are in ``full`` (a slice of it, e.g. a TP shard
+    of a tensor another layout holds whole): a map from ``part``'s blocks to
+    ``full``'s (``nbytes`` the part's), at the largest block size that places
+    every one; equal blocks go to equal ones in order (`merge_located` makes
+    the parts' maps one permutation). None if some block is nowhere."""
+    fb, pb = _bytes(full), _bytes(part)
+    for block in blocks:
+        if fb.numel() % block or pb.numel() % block:
+            continue
+        fh, ph = _hash(fb, block), _hash(pb, block)
+        f_order = torch.argsort(fh, stable=True)
+        sorted_f = fh[f_order]
+        p_order = torch.argsort(ph, stable=True)
+        sorted_p = ph[p_order]
+        lo = torch.searchsorted(sorted_f, sorted_p, side="left")
+        hi = torch.searchsorted(sorted_f, sorted_p, side="right")
+        if bool((lo == hi).any()):
+            continue
+        nth = torch.arange(sorted_p.numel(), device=sorted_p.device)
+        nth = nth - torch.searchsorted(sorted_p, sorted_p, side="left")
+        index = torch.empty_like(p_order)
+        index[p_order] = f_order[torch.minimum(lo + nth, hi - 1)]
+        if torch.equal(fb.view(-1, block)[index], pb.view(-1, block)):
+            zero = torch.zeros(1, dtype=index.dtype, device=index.device)
+            return compress(BlockMap(block, index, zero, pb.numel()))
+    return None
+
+
+def merge_located(full: torch.Tensor, parts: list[BlockMap]) -> BlockMap | None:
+    """The permutation from ``cat`` of the parts (each placed in ``full`` by
+    `locate`, the parts together ``full``'s bytes) to ``full``: blocks of
+    equal bytes paired in order. None if the parts do not make ``full``."""
+    fb = _bytes(full)
+    block = parts[0].block if parts else 0
+    if not parts or any(p.block != block for p in parts):
+        return None
+    if sum(p.nbytes for p in parts) != fb.numel():
+        return None
+    idx = torch.cat([p.index(device=fb.device) for p in parts])
+    fh = _hash(fb, block)
+    ch = fh[idx]
+    f_order = torch.argsort(fh, stable=True)
+    c_order = torch.argsort(ch, stable=True)
+    if not torch.equal(fh[f_order], ch[c_order]):
+        return None
+    index = torch.empty_like(c_order)
+    index[c_order] = f_order
+    fv = fb.view(-1, block)
+    if not torch.equal(fv[index], fv[idx]):
+        return None
+    zero = torch.zeros(1, dtype=index.dtype, device=index.device)
+    return compress(BlockMap(block, index, zero, fb.numel()))
+
+
 def check_block_map(
     full: torch.Tensor, shards: list[torch.Tensor], bmap: BlockMap
 ) -> bool:
