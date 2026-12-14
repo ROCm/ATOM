@@ -157,3 +157,26 @@ def test_icepop_ess_requires_a_surviving_weight(level, normalize, reject_all) ->
     else:
         assert metrics[ess] == pytest.approx(0.5)
         assert metrics[oob] == 0.5
+
+
+@pytest.mark.parametrize("length", [256, 1024])
+def test_large_sequence_weights_have_finite_ordered_extrema(length) -> None:
+    # Both log ratios exceed the safety bound. The longer case overflows exp.
+    mask = torch.ones(2, length, dtype=torch.long)
+    batch = DataProto(
+        tensors={
+            "old_log_probs": torch.full(mask.shape, -1.0),
+            "rollout_log_probs": torch.tensor([[-1.1], [-1.2]]).expand_as(mask),
+            "response_mask": mask,
+        }
+    )
+    config = RolloutCorrectionConfig(
+        rollout_is="sequence", rollout_is_threshold="0.5_2.0"
+    )
+    batch, metrics = compute_rollout_correction_and_add_to_batch(batch, config)
+
+    assert torch.count_nonzero(batch["rollout_is_weights"]) == 0
+    assert "rollout_corr/rollout_is_eff_sample_size" not in metrics
+    maximum = metrics["rollout_corr/rollout_is_max"]
+    assert math.isfinite(maximum)
+    assert metrics["rollout_corr/rollout_is_min"] == maximum

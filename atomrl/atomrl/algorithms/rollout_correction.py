@@ -433,7 +433,9 @@ def compute_rollout_correction_weights(
         metrics["rollout_is_max"] = torch.exp(
             torch.clamp(lr_sum_raw.max(), max=SAFETY_BOUND)
         ).item()
-        metrics["rollout_is_min"] = torch.exp(lr_sum_raw.min()).item()
+        metrics["rollout_is_min"] = torch.exp(
+            torch.clamp(lr_sum_raw.min(), max=SAFETY_BOUND)
+        ).item()
         metrics["rollout_is_ratio_fraction_high"] = (
             (lr_sum_raw > log_th_upper).float().mean().item()
         )
