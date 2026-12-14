@@ -1315,6 +1315,19 @@ class DPEngineCoreProc(EngineCore):
     def __init__(self, config: Config, input_address: str, output_address: str):
         # self.dp_group = config.parallel_config.dp_group
         self.dp_rank = config.parallel_config.data_parallel_rank
+        # First, before the runners load the model and the vote's RCCL group
+        # exists: aiter's megakernel is an all-resident grid no other kernel
+        # may share the GPU with (aiter mega_moe_gfx1250/megakernel/
+        # __init__.py:12, :50-53), and the RCCL vote is a kernel on this rank's
+        # GPU. A configuration whose busy rounds would still launch it beside a
+        # running forward is refused here, on every rank alike (the env is the
+        # same), within seconds of the start.
+        self._vote_waits_forward = check_vote_coresidency(
+            megakernel=megakernel_requested(),
+            state_backend=envs.ATOM_DP_STATE_SYNC_BACKEND,
+            piggyback=bool(envs.ATOM_DP_STATE_VOTE_PIGGYBACK),
+            max_rounds=int(envs.ATOM_DP_STATE_VOTE_PIGGYBACK_MAX_ROUNDS),
+        )
         # self.dp_group = config.parallel_config.stateless_init_dp_group()
         super().__init__(config, input_address, output_address)
         self._shutting_down = False
@@ -1323,18 +1336,6 @@ class DPEngineCoreProc(EngineCore):
         self._idle_sync_wait_s = float(envs.ATOM_DP_IDLE_SYNC_WAIT_S)
         self._vote_piggyback = bool(envs.ATOM_DP_STATE_VOTE_PIGGYBACK)
         self._vote_pb_max_rounds = int(envs.ATOM_DP_STATE_VOTE_PIGGYBACK_MAX_ROUNDS)
-        # Before the vote's RCCL group exists: aiter's megakernel is an
-        # all-resident grid no other kernel may share the GPU with (aiter
-        # mega_moe_gfx1250/megakernel/__init__.py:12, :50-53), and the RCCL
-        # vote is a kernel on this rank's GPU. A configuration whose busy
-        # rounds would still launch it beside a running forward is refused
-        # here, on every rank alike (the env is the same).
-        self._vote_waits_forward = check_vote_coresidency(
-            megakernel=megakernel_requested(),
-            state_backend=envs.ATOM_DP_STATE_SYNC_BACKEND,
-            piggyback=self._vote_piggyback,
-            max_rounds=self._vote_pb_max_rounds,
-        )
         if self._vote_waits_forward:
             logger.info(
                 "%s: AITER_MEGAKERNEL with the RCCL state vote: busy rounds vote "

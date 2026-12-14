@@ -140,12 +140,16 @@ def test_busy_round_votes_beside_the_megakernel_are_refused(
     assert isinstance(err.value, ValueError)
 
 
-def test_the_engine_core_checks_before_it_builds_the_vote_group():
+def test_the_engine_core_checks_before_it_loads_anything():
+    """First thing in `__init__`: before `EngineCore.__init__` starts the
+    runners (model load, graph capture) and before the vote's RCCL group, so a
+    refused configuration fails in seconds, on every rank."""
     init = _method(ENGINE_CORE, "DPEngineCoreProc", "__init__")
     checks = _call_lines(init, "check_vote_coresidency")
+    starts = _call_lines(init, "__init__")  # super().__init__(...)
     builds = _call_lines(init, "_init_state_rccl_group")
-    assert checks and builds
-    assert max(checks) < min(builds)
+    assert checks and starts and builds
+    assert max(checks) < min(starts) < min(builds)
     # Its verdict is what `_sync_dp_state` reads.
     assigned = [
         t.attr
