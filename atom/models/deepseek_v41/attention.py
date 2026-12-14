@@ -327,30 +327,7 @@ class Attention(nn.Module):
             config.num_attention_heads * self.head_dim,
             quant_config=converted_linear_config(config),
         )
-        self._decode_q_window_enabled = (
-            envs.ATOM_DSV41_DECODE_WQ_B_Q_KV
-            and tp_size == 4
-            and self.heads == 16
-            and self.head_dim == 512
-            and config.q_lora_rank == 1280
-            and self.wq_b.quant_type.value == QuantType.per_Token.value
-            and get_gfx_runtime() == "gfx942"
-            and torch.cuda.get_device_properties(
-                torch.cuda.current_device()
-            ).multi_processor_count
-            == 80
-        )
-        if self._decode_q_window_enabled:
-            try:
-                from atom.model_ops.deepseek_v41.decode_query_window import (
-                    decode_query_window,
-                )
-            except ImportError:
-                # An installation without the optional FlyDSL backend uses
-                # its regular query projection and the existing window writer.
-                self._decode_q_window_enabled = False
-            else:
-                self._decode_query_window_op = decode_query_window
+        self._decode_query_window_op = self._load_decode_query_window(config, tp_size)
         self.kv_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         # Both latents are slices of the one `wqkv_a` output and neither norm
         # reads the other's result, so they are one launch rather than two.
@@ -562,8 +539,42 @@ class Attention(nn.Module):
             )
         return self._fused_attention_support
 
-    def _try_decode_query_window(self, q, q_scale, kv, cache, step, rope):
-        """Return a rotated query after writing KV, or None for ordinary projection."""
+    def _load_decode_query_window(self, config, tp_size):
+        """Load the optional kernel for the MI308X layout it was tuned for."""
+        if not (
+            envs.ATOM_DSV41_DECODE_WQ_B_Q_KV
+            and tp_size == 4
+            and self.heads == 16
+            and self.head_dim == 512
+            and config.q_lora_rank == 1280
+            and self.wq_b.quant_type.value == QuantType.per_Token.value
+            and get_gfx_runtime() == "gfx942"
+        ):
+            return None
+        device = torch.cuda.get_device_properties(torch.cuda.current_device())
+        if device.multi_processor_count != 80:
+            return None
+        try:
+            from atom.model_ops.deepseek_v41.decode_query_window import (
+                decode_query_window,
+            )
+        except ImportError:
+            # The regular path supports installations without FlyDSL or
+            # without AITER's stream helper.
+            return None
+        return decode_query_window
+
+    def _maybe_decode_query_window(self, fused, queries, q, kv, cache, step, rope):
+        """Keep the MXFP8 attention path and separate queries on their own paths."""
+        if fused or queries is not None:
+            return None
+        return self._try_decode_query_window(q, kv, cache, step, rope)
+
+    def _try_decode_query_window(
+        self, q, kv, cache, step, rope
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Run the single-row query/window kernel when the layout qualifies."""
+        norm = self.qk_norm
         if not (
             step.decode
             and not step.tentative
@@ -571,36 +582,68 @@ class Attention(nn.Module):
             and not cache.kv_fp8
             and not cache.window_fp8
             and not cache.packed
-            and rope.rope_dim == 64
-            and q.shape[-1] == q.numel() == 1280
-            and q.is_contiguous()
-            and q.storage_offset() % 16 == 0
-            and q.dtype == torch.float8_e4m3fnuz
-            and q_scale is not None
-            and q_scale.dtype == torch.float32
-            and q_scale.numel() == 1
-            and kv.dtype == torch.bfloat16
-            and kv.shape[-1] == kv.numel() == 512
-            and kv.is_contiguous()
-            and step.positions.dtype == torch.int64
-            and step.batch_ids.dtype == torch.int32
-            and step.cu_seqlens_q.dtype == torch.int32
-            and step.cu_seqlens_q.is_contiguous()
-            and step.slots.dtype == torch.int32
-            and step.slots.is_contiguous()
-            and rope.cos_cache.dtype == rope.sin_cache.dtype == torch.bfloat16
-            and rope.cos_cache.is_contiguous()
-            and rope.sin_cache.is_contiguous()
+            and isinstance(norm, DualRMSNormPerToken)
+            and norm.quant_dtype == torch.float8_e4m3fnuz
+            and norm.q_norm.eps == norm.k_norm.eps == 1e-20
         ):
             return None
+
+        # The kernel reads contiguous BF16 latents in 16-byte vectors.
+        if not (
+            rope.rope_dim == 64
+            and q.shape[-1] == q.numel() == 1280
+            and q.is_contiguous()
+            and q.storage_offset() % 8 == 0
+            and q.dtype == kv.dtype == torch.bfloat16
+            and kv.shape[-1] == kv.numel() == 512
+            and kv.is_contiguous()
+            and kv.storage_offset() % 8 == 0
+        ):
+            return None
+
+        positions = step.positions
+        cos, sin = rope.cos_cache, rope.sin_cache
+        # The launch reads one position and indexes 32 adjacent values per RoPE row.
+        if not (
+            positions.dtype == torch.int64
+            and positions.numel() > 0
+            and positions.is_contiguous()
+            and step.batch_ids.dtype == torch.int32
+            and step.batch_ids.numel() == 1
+            and step.cu_seqlens_q.dtype == torch.int32
+            and step.cu_seqlens_q.is_contiguous()
+            and step.cu_seqlens_q.numel() >= 2
+            and step.slots.dtype == torch.int32
+            and step.slots.is_contiguous()
+            and step.slots.numel() >= 1
+            and cos.dtype == sin.dtype == torch.bfloat16
+            and cos.ndim == 2
+            and cos.shape == sin.shape
+            and cos.shape[0] > 0
+            and cos.shape[1] == 32
+            and cos.is_contiguous()
+            and sin.is_contiguous()
+        ):
+            return None
+
+        q_weight, kv_weight = norm.q_norm.weight, norm.k_norm.weight
         weight, scale = self.wq_b.weight, self.wq_b.weight_scale
         if not (
-            self.wq_b.bias is None
+            q_weight is not None
+            and kv_weight is not None
+            and q_weight.dtype == kv_weight.dtype == torch.bfloat16
+            and q_weight.shape == (1280,)
+            and kv_weight.shape == (512,)
+            and q_weight.is_contiguous()
+            and kv_weight.is_contiguous()
+            and q_weight.storage_offset() % 8 == 0
+            and kv_weight.storage_offset() % 8 == 0
+            and self.wq_b.bias is None
             and not self.wq_b.is_output_padded
             and self.wq_b.native_a8_group_rows is None
             and getattr(weight, "is_shuffled", False)
             and weight.shape == (8192, 1280)
-            and weight.dtype == q.dtype
+            and weight.dtype == torch.float8_e4m3fnuz
             and weight.is_contiguous()
             and weight.storage_offset() % 16 == 0
             and scale.dtype == torch.float32
@@ -615,20 +658,21 @@ class Attention(nn.Module):
         if not window.ring_slots == window.ring_stride == window.run_rows == 128:
             return None
         return self._decode_query_window_op(
-            q,
-            weight,
-            q_scale,
-            scale,
-            rope.cos_cache,
-            rope.sin_cache,
-            step.positions,
-            kv,
-            cache.pool,
-            step.batch_ids,
-            step.cu_seqlens_q,
-            step.slots,
-            window.ring_start,
-            window.slot_rows,
+            q=q,
+            weight=weight,
+            q_norm_weight=q_weight,
+            kv_norm_weight=kv_weight,
+            weight_scale=scale,
+            cos=cos,
+            sin=sin,
+            positions=positions,
+            kv=kv,
+            pool=cache.pool,
+            batches=step.batch_ids,
+            cu=step.cu_seqlens_q,
+            slots=step.slots,
+            ring_start=window.ring_start,
+            slot_rows=window.slot_rows,
         )
 
     def _use_a8w4_attention(self, query, cache):
@@ -713,7 +757,15 @@ class Attention(nn.Module):
         # instead. A decode's window store moving ahead of the scorer is
         # safe: the scorer reads the index plane, the compressor its arena.
         fused = self._use_fused_attention(hidden, cache, rope)
-        if fused:
+        # The Indexer forks after the query/window kernel produces its FP8 latent.
+        query_window = None
+        if self._decode_query_window_op is not None:
+            query_window = self._maybe_decode_query_window(
+                fused, queries, q_lora, kv_pre, cache, step, rope
+            )
+        if query_window is not None:
+            query, qr, qr_scale = query_window
+        elif fused:
             qr, qr_scale = self._prepare_fused_attention(
                 q_lora, kv_pre, cache, step, rope
             )
@@ -724,12 +776,7 @@ class Attention(nn.Module):
         )
         if queries is not None:
             qr, qr_scale = queries.take(qr, qr_scale)
-        query = None
-        if not fused and self._decode_q_window_enabled and queries is None:
-            query = self._try_decode_query_window(
-                qr, qr_scale, kv_normed, cache, step, rope
-            )
-        if query is None:
+        if query_window is None:
             query = self.wq_b(qr, x_scale=qr_scale).unflatten(
                 -1, (self.heads, self.head_dim)
             )
@@ -741,12 +788,8 @@ class Attention(nn.Module):
                 )
             )
         else:
-            prepared = (
-                False,
-                None,
-                None,
-                None,
-            )  # the BF16 Decode ring is already written
+            # The BF16 ring already contains this step's KV row.
+            prepared = (False, None, None, None)
         # A forked compressor was already waited at the scorer; it is named
         # too because a TR recording holds every forked stream until it is
         # joined -- with or without a forked scorer (`ATOM_DSV41_SIDE_STREAMS`

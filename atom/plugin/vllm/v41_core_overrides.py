@@ -586,7 +586,16 @@ def _attend_block(
     q_lora, kv_pre = self.project_qkv(
         hidden if hidden_fp8 is None else hidden_fp8, hidden_scale
     )
-    if fused:
+    query_window = None
+    if self._decode_query_window_op is not None:
+        query_window = self._maybe_decode_query_window(
+            fused, queries, q_lora, kv_pre, cache, step, rope
+        )
+    if query_window is not None:
+        query, qr, qr_scale = query_window
+        # The kernel already wrote the BF16 ring row.
+        kv, window_kv = None, None
+    elif fused:
         # The norm/window write precedes the scorer's fork; it writes the ring,
         # while the compressor and scorer use their arena and index planes.
         qr, qr_scale, kv, window_kv = cache.norm_rope_quant_window(
@@ -597,15 +606,7 @@ def _attend_block(
     self._fork_select(hidden, qr, qr_scale, cache, step, rope, compressed=compressed)
     if queries is not None:
         qr, qr_scale = queries.take(qr, qr_scale)
-    query = None
-    if not fused and self._decode_q_window_enabled and queries is None:
-        query = self._try_decode_query_window(
-            qr, qr_scale, kv_normed, cache, step, rope
-        )
-    window_written = query is not None
-    if window_written:
-        kv, window_kv = None, None
-    else:
+    if query_window is None:
         query = self.wq_b(qr, x_scale=qr_scale).unflatten(
             -1, (self.heads, self.head_dim)
         )
@@ -614,7 +615,7 @@ def _attend_block(
     # `write_window` below, which is nothing when that fold happened. The
     # unfused FP8 attention reads MXFP8 Q (`query_fp8`); fused attention takes BF16 Q.
     a8w4, query_fp8 = False, None
-    if not fused and not window_written:
+    if not fused and query_window is None:
         a8w4 = self._use_a8w4_attention(query, cache)
         query_fp8 = cache.query_fp8(query, a8w4=a8w4)
         if queries is None:

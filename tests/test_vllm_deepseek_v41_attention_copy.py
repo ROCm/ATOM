@@ -28,6 +28,7 @@ retrained into noise within a month.
 import ast
 import hashlib
 import pathlib
+import sys
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -43,7 +44,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
-CORE_FORWARD_DIGEST = "bf5d9e763078fa62"
+CORE_FORWARD_DIGEST = "8e33c9618326a84a"
 
 
 @pytest.fixture
@@ -183,6 +184,7 @@ def test_plugin_attend_block_restores_the_mx_scale(plugin_attention):
         project_qkv=Mock(return_value=(object(), object())),
         qk_norm=Mock(return_value=(object(), object(), object())),
         _fork_select=Mock(side_effect=ReachedSelection),
+        _decode_query_window_op=None,
     )
     cache = SimpleNamespace(current_step=object())
     with pytest.raises(ReachedSelection):
@@ -222,6 +224,7 @@ def test_plugin_quantized_qkv_preserves_bf16_auxiliary_readers(
         project_qkv=Mock(return_value=(object(), object())),
         qk_norm=Mock(return_value=(qr, qr_scale, kv)),
         _fork_select=Mock(side_effect=ReachedSelection),
+        _decode_query_window_op=None,
     )
     frozen_step, live_step, rope = object(), object(), object()
     cache = SimpleNamespace(current_step=live_step)
@@ -309,6 +312,7 @@ def test_core_fused_output_scale_crosses_break_without_copy(core_attention, stag
         _fork_compress=Mock(),
         project_qkv=Mock(return_value=(hidden, kv)),
         _use_fused_attention=Mock(return_value=True),
+        _decode_query_window_op=None,
         _prepare_fused_attention=Mock(return_value=(hidden, None)),
         _fork_select=Mock(),
         wq_b=Mock(return_value=hidden),
@@ -475,6 +479,274 @@ def _undecorated(path, name, scope, class_name=None):
     return scope[name]
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "supported",
+        "flag-unset",
+        "wrong-tp",
+        "wrong-local-head-count",
+        "wrong-head-dim",
+        "wrong-q-width",
+        "wrong-quantization",
+        "wrong-architecture",
+        "wrong-cu-count",
+        "missing-provider",
+    ],
+)
+def test_decode_query_window_loads_only_when_supported(monkeypatch, case):
+    from atom.utils import envs
+
+    flag = "ATOM_DSV41_DECODE_WQ_B_Q_KV"
+    if case == "flag-unset":
+        monkeypatch.delenv(flag, raising=False)
+    else:
+        monkeypatch.setenv(flag, "1")
+    kernel = Mock()
+    module_name = "atom.model_ops.deepseek_v41.decode_query_window"
+    provider = SimpleNamespace(decode_query_window=kernel)
+    monkeypatch.setitem(
+        sys.modules, module_name, None if case == "missing-provider" else provider
+    )
+    quant_type = SimpleNamespace(per_Token=SimpleNamespace(value=1))
+    config = SimpleNamespace(q_lora_rank=1024 if case == "wrong-q-width" else 1280)
+    model = SimpleNamespace(
+        heads=8 if case == "wrong-local-head-count" else 16,
+        head_dim=256 if case == "wrong-head-dim" else 512,
+        wq_b=SimpleNamespace(
+            quant_type=SimpleNamespace(value=0 if case == "wrong-quantization" else 1)
+        ),
+    )
+    props = SimpleNamespace(
+        multi_processor_count=120 if case == "wrong-cu-count" else 80
+    )
+    cuda = SimpleNamespace(
+        current_device=lambda: 0,
+        get_device_properties=Mock(return_value=props),
+    )
+    load = _undecorated(
+        CORE,
+        "_load_decode_query_window",
+        {
+            "envs": envs,
+            "torch": SimpleNamespace(cuda=cuda),
+            "QuantType": quant_type,
+            "get_gfx_runtime": lambda: (
+                "gfx950" if case == "wrong-architecture" else "gfx942"
+            ),
+        },
+        "Attention",
+    )
+
+    assert load(model, config, 8 if case == "wrong-tp" else 4) is (
+        kernel if case == "supported" else None
+    )
+    if case == "flag-unset":
+        cuda.get_device_properties.assert_not_called()
+
+
+@pytest.mark.parametrize("fused,has_queries", [(True, False), (False, True)])
+def test_decode_query_window_keeps_fused_attention_and_bounded_replay(
+    fused, has_queries
+):
+    maybe = _undecorated(
+        CORE, "_maybe_decode_query_window", {"torch": torch}, "Attention"
+    )
+    kernel = Mock(side_effect=AssertionError("five-op launch must be skipped"))
+    model = SimpleNamespace(
+        _decode_query_window_op=kernel,
+        _try_decode_query_window=kernel,
+    )
+    queries = object() if has_queries else None
+
+    assert maybe(model, fused, queries, None, None, None, None, None) is None
+    kernel.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["core", "plugin"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "decode",
+        "disabled",
+        "tentative",
+        "prefill",
+        "eps",
+        "kv-weight",
+        "fp8-format",
+        "other-norm",
+        "empty-positions",
+        "strided-positions",
+        "empty-rope-tables",
+        "mismatched-rope-tables",
+        "wrong-rope-width",
+    ],
+)
+def test_decode_query_window_dispatch(source, case):
+    """Run both forwards with real eligibility checks and a CPU stand-in for FlyDSL."""
+
+    class DualRMSNormPerToken(Mock):
+        pass
+
+    scope = {
+        "DualRMSNormPerToken": DualRMSNormPerToken,
+        "torch": torch,
+        "join_stream": Mock(),
+        "sparse_attn_v4_paged_2src": Mock(side_effect=lambda q, *args, **kw: q),
+    }
+
+    def core(name):
+        return _undecorated(CORE, name, scope, "Attention")
+
+    class Attention(SimpleNamespace):
+        _maybe_decode_query_window = core("_maybe_decode_query_window")
+        _try_decode_query_window = core("_try_decode_query_window")
+        _prepare_attention = core("_prepare_attention")
+        _attention_inputs = core("_attention_inputs")
+        _use_a8w4_attention = core("_use_a8w4_attention")
+        _atom_v41_attend_block = _undecorated(PLUGIN, "_attend_block", scope)
+
+    hidden = torch.empty(1, 1, 5120, dtype=torch.bfloat16)
+    latents = torch.zeros(1, 1, 1792, dtype=torch.bfloat16)
+    q_lora, kv_pre = latents.split((1280, 512), dim=-1)
+    qr = torch.empty_like(q_lora, dtype=torch.float8_e4m3fnuz)
+    scale = torch.ones(1, 1, 1)
+    kv = torch.ones_like(kv_pre)
+    norm_type = Mock if case == "other-norm" else DualRMSNormPerToken
+    norm = norm_type(
+        return_value=(qr, scale, kv),
+        quant_dtype=torch.float8_e4m3fn if case == "fp8-format" else qr.dtype,
+        q_norm=SimpleNamespace(
+            eps=1e-6 if case == "eps" else 1e-20,
+            weight=torch.ones(1280, dtype=torch.bfloat16),
+        ),
+        k_norm=SimpleNamespace(
+            eps=1e-20,
+            weight=torch.ones(
+                512, dtype=torch.float32 if case == "kv-weight" else torch.bfloat16
+            ),
+        ),
+    )
+    weight = torch.empty(8192, 1280, dtype=qr.dtype)
+    weight.is_shuffled = True
+    rotated = torch.ones(1, 1, 16, 512, dtype=torch.bfloat16)
+    kernel = Mock(return_value=(rotated, qr, scale))
+    step = SimpleNamespace(
+        requests=[0],
+        decode=case != "prefill",
+        tentative=case == "tentative",
+        running_tokens=1,
+        positions=torch.tensor([127]),
+        batch_ids=torch.tensor([0], dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+        slots=torch.tensor([0], dtype=torch.int32),
+    )
+    rope = SimpleNamespace(
+        rope_dim=64,
+        cos_cache=torch.ones(128, 32, dtype=torch.bfloat16),
+        sin_cache=torch.zeros(128, 32, dtype=torch.bfloat16),
+    )
+    if case == "empty-positions":
+        step.positions = step.positions[:0]
+    elif case == "strided-positions":
+        step.positions = torch.arange(4)[::2]
+    elif case == "empty-rope-tables":
+        rope.cos_cache = rope.cos_cache[:0]
+        rope.sin_cache = rope.sin_cache[:0]
+    elif case == "mismatched-rope-tables":
+        rope.sin_cache = rope.sin_cache[:-1]
+    elif case == "wrong-rope-width":
+        rope.cos_cache = torch.ones(128, 16, dtype=torch.bfloat16)
+        rope.sin_cache = torch.zeros_like(rope.cos_cache)
+    window = SimpleNamespace(
+        ring_start=0, slot_rows=128, ring_slots=128, ring_stride=128, run_rows=128
+    )
+    cache = SimpleNamespace(
+        current_step=step,
+        kv_fp8=False,
+        window_fp8=False,
+        packed=False,
+        pool=torch.empty(128, 512, dtype=torch.bfloat16),
+        geometry=SimpleNamespace(window=Mock(return_value=window)),
+        num_pages=1,
+        query_fp8=Mock(return_value=None),
+        rope_quant_window=Mock(return_value=(None, None) if step.decode else (kv, kv)),
+        rope_positions=Mock(return_value=step.positions),
+        attention_indices=Mock(return_value=(0, 1, 2, 3)),
+        main_view=Mock(),
+        ring_view=Mock(),
+        write_window=Mock(),
+    )
+    model = Attention(
+        spec=SimpleNamespace(layer_id=2, kv_owner=2),
+        heads=16,
+        head_dim=512,
+        softmax_scale=512**-0.5,
+        attn_sink=None,
+        index_stream=None,
+        compress_stream=None,
+        _fork_compress=Mock(return_value=False),
+        project_qkv=Mock(return_value=(q_lora, kv_pre)),
+        qk_norm=norm,
+        _fork_select=Mock(),
+        _use_fused_attention=Mock(return_value=False),
+        _decode_query_window_op=None if case == "disabled" else kernel,
+        wq_b=Mock(
+            weight=weight,
+            weight_scale=torch.ones(8192),
+            bias=None,
+            is_output_padded=False,
+            native_a8_group_rows=None,
+            return_value=torch.zeros_like(rotated).flatten(-2),
+        ),
+        _project_out=Mock(side_effect=lambda output, *args: output),
+    )
+    if source == "core":
+        model._attend = Mock(wraps=MethodType(core("_attend"), model))
+        output = core("forward")(model, hidden, None, cache, step, rope)
+        deferred = None if step.decode else kv
+        assert model._attend.call_args.args[4] == (False, None, deferred, deferred)
+    else:
+        _undecorated(PLUGIN, "_attn_out_buffer", scope)
+        forward = _undecorated(PLUGIN, "_forward", scope)
+        output = forward(model, hidden, None, cache, object(), rope)
+
+    scope["sparse_attn_v4_paged_2src"].assert_called_once()
+    # write_window(None) is the cache's no-op after an inline Decode store.
+    cache.write_window.assert_called_once_with(2, None if step.decode else kv, step)
+    model._fork_select.assert_called_once_with(
+        hidden, qr, scale, cache, step, rope, compressed=False
+    )
+    if case == "decode":
+        kernel.assert_called_once_with(
+            q=q_lora,
+            weight=weight,
+            q_norm_weight=norm.q_norm.weight,
+            kv_norm_weight=norm.k_norm.weight,
+            weight_scale=model.wq_b.weight_scale,
+            cos=rope.cos_cache,
+            sin=rope.sin_cache,
+            positions=step.positions,
+            kv=kv_pre,
+            pool=cache.pool,
+            batches=step.batch_ids,
+            cu=step.cu_seqlens_q,
+            slots=step.slots,
+            ring_start=window.ring_start,
+            slot_rows=window.slot_rows,
+        )
+        norm.assert_not_called()
+        model.wq_b.assert_not_called()
+        cache.rope_quant_window.assert_not_called()
+        assert torch.equal(output, rotated)
+    else:
+        kernel.assert_not_called()
+        norm.assert_called_once_with(q_lora, kv_pre)
+        model.wq_b.assert_called_once_with(qr, x_scale=scale)
+        cache.rope_quant_window.assert_called_once()
+        assert torch.equal(output, model.wq_b.return_value.unflatten(-1, (16, 512)))
+
+
 @pytest.mark.parametrize("native", [True, False])
 @pytest.mark.parametrize("decode", [False, True])
 @pytest.mark.parametrize("source", ["core", "plugin"])
@@ -546,6 +818,7 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
         owner.__dict__.update(
             heads=heads,
             head_dim=dim,
+            _decode_query_window_op=None,
             index_stream=None,
             compress_stream=None,
             _fork_compress=Mock(return_value=False),
@@ -731,6 +1004,7 @@ def test_plugin_fused_region_writes_capture_buffers_and_orders_ring(
         softmax_scale=0.5,
         _fork_compress=Mock(return_value=True),
         project_qkv=Mock(return_value=(q, kv)),
+        _decode_query_window_op=None,
         qk_norm=Mock(side_effect=AssertionError("norm should be fused")),
         _fork_select=lambda *a, **k: events.append("select"),
         wq_b=lambda q, **k: q,
