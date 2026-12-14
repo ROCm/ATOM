@@ -81,6 +81,12 @@ pub struct ParallelSwitchConfig {
     /// A decode switching to prefill is evacuated after its step (its streams
     /// go on on other decodes) instead of drained.
     pub evacuate: bool,
+    /// How long an evacuating switch waits for the other decodes to pull the
+    /// evacuated streams' KV before it moves the weights. Not needed with a
+    /// shared pool: the blocks still to pull are handed over locked, and the
+    /// stopped decode keeps serving them. Without one, the move would clear
+    /// what is not pulled yet, which those streams then recompute.
+    pub migrate_wait_ms: u64,
     /// Forecast-guided switching: each tick, predict the output tokens of the
     /// next `forecast_secs` for staying and for each possible switch (from the
     /// measured per-worker capacities, the decode backlog and the switch
@@ -120,6 +126,7 @@ impl Default for ParallelSwitchConfig {
             p_tokens_per_sec: 0.0,
             schedule: vec![],
             evacuate: false,
+            migrate_wait_ms: 0,
             balance: false,
             balance_margin: 0.03,
             balance_settle_secs: 30,
@@ -612,7 +619,8 @@ pub async fn switch_pair(
     drain: Duration,
     shared_kv: bool,
     warm: u64,
-    evacuate: bool,
+    // evacuate (instead of drain), waiting this long for the evacuated KV's pulls
+    evacuate: Option<Duration>,
 ) -> Result<(), String> {
     let (leaving, coming, layout) = match to {
         Side::Prefill => (&pair.owner_url, &pair.guest_url, "guest"),
@@ -670,7 +678,7 @@ pub async fn switch_pair(
                 }
             }
         }
-    } else if evacuate {
+    } else if let Some(wait) = evacuate {
         // The leaving decode stops after its step: each stream goes on on
         // another decode from the tokens it made (the router's `Evacuation`).
         let t = Instant::now();
@@ -681,17 +689,24 @@ pub async fn switch_pair(
             answer["results"]
         );
         // The decodes that carry its streams on pull their KV from it
-        // (D-to-D): its KV pool must stay until they did or gave up.
+        // (D-to-D). With a shared pool the move does not wait for that: the
+        // blocks still to pull are handed over locked, the stopped decode
+        // serves them, and the coming prefill gets each back once pulled.
         let t = Instant::now();
         loop {
             let status = client
                 .post(leaving, json!({"action": "evacuated_status"}))
                 .await?;
             let pinned = status["pinned"].as_u64().unwrap_or(0);
-            if pinned == 0 || t.elapsed() >= drain {
+            if pinned == 0 || t.elapsed() >= wait {
                 info!(
-                    "parallel switch: {leaving} KV migrated in {:?} ({pinned} left)",
-                    t.elapsed()
+                    "parallel switch: {leaving} KV migrated in {:?} ({pinned} left{})",
+                    t.elapsed(),
+                    if pinned > 0 && shared_kv {
+                        ", handed over locked"
+                    } else {
+                        ""
+                    }
                 );
                 break;
             }
@@ -703,7 +718,7 @@ pub async fn switch_pair(
     // its running requests finish (a stopped decode would hold them until
     // it serves again)
     let t0 = Instant::now();
-    while !evacuate && t0.elapsed() < drain {
+    while evacuate.is_none() && t0.elapsed() < drain {
         let busy = registry
             .and_then(|r| r.get_by_url(leaving))
             .map_or(0, |w| w.load());
@@ -940,7 +955,14 @@ pub fn spawn_controller(
                 Duration::from_secs(cfg.drain_secs),
                 cfg.shared_kv,
                 cfg.warm,
-                cfg.evacuate,
+                cfg.evacuate.then(|| {
+                    if cfg.shared_kv {
+                        Duration::from_millis(cfg.migrate_wait_ms)
+                    } else {
+                        // the move clears the pool: wait for the pulls
+                        Duration::from_secs(cfg.drain_secs)
+                    }
+                }),
             )
             .await
             {
@@ -1214,7 +1236,7 @@ mod tests {
             Duration::ZERO,
             false,
             0,
-            false,
+            None,
         )
         .await
         .unwrap();
@@ -1252,7 +1274,7 @@ mod tests {
             Duration::ZERO,
             true,
             32,
-            false,
+            None,
         )
         .await
         .unwrap();
@@ -1364,7 +1386,7 @@ mod tests {
             Duration::ZERO,
             false,
             0,
-            false
+            None
         )
         .await
         .is_err());
@@ -1390,7 +1412,7 @@ mod tests {
             Duration::from_secs(3600),
             false,
             0,
-            true,
+            Some(Duration::from_secs(3600)),
         )
         .await
         .unwrap();
@@ -1407,6 +1429,53 @@ mod tests {
         );
     }
 
+    /// Answers `evacuated_status` with streams still to pull, forever.
+    struct Pinned(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl EngineClient for Pinned {
+        async fn post(&self, _url: &str, body: Value) -> Result<Value, String> {
+            let action = body["action"].as_str().unwrap_or("").to_string();
+            self.0.lock().unwrap().push(action.clone());
+            Ok(if action == "evacuated_status" {
+                json!({"pinned": 6})
+            } else {
+                json!({})
+            })
+        }
+
+        async fn serving(&self, url: &str) -> Result<bool, String> {
+            Ok(url == "http://o")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_pool_moves_without_waiting_for_the_evacuated_pulls() {
+        let pair = &cfg().pairs[0];
+        let rec = Pinned(Mutex::new(vec![]));
+        let t = Instant::now();
+        switch_pair(
+            &rec,
+            None,
+            pair,
+            Side::Prefill,
+            Duration::from_secs(3600),
+            true,
+            0,
+            Some(Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let actions = rec.0.lock().unwrap().clone();
+        assert_eq!(
+            actions.iter().filter(|a| *a == "evacuated_status").count(),
+            1
+        );
+        let at = |x: &str| actions.iter().position(|a| a == x).unwrap();
+        assert!(at("evacuated_status") < at("stop") && at("stop") < at("move"));
+    }
+
     #[tokio::test]
     async fn back_to_decode_retires_the_prefill_instead_of_draining_it() {
         let pair = &cfg().pairs[0];
@@ -1419,7 +1488,7 @@ mod tests {
             Duration::ZERO,
             false,
             0,
-            false,
+            None,
         )
         .await
         .unwrap();

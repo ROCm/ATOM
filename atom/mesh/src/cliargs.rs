@@ -583,6 +583,10 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Parallel Switch")]
     pub parallel_switch_evacuate: bool,
 
+    /// With a shared KV pool, how long an evacuating switch waits for the evacuated streams' KV pulls before the move (the rest is handed over locked)
+    #[arg(long, default_value_t = 0, help_heading = "Parallel Switch")]
+    pub parallel_switch_migrate_wait_ms: u64,
+
     // ==================== Tokenizer ====================
     /// Model path for loading tokenizer (HuggingFace ID or local path)
     #[arg(long, help_heading = "Tokenizer")]
@@ -877,6 +881,7 @@ impl CliArgs {
                 schedule: ParallelSwitchConfig::parse_schedule(&self.parallel_switch_schedule)
                     .unwrap_or_else(|e| panic!("--parallel-switch-schedule: {e}")),
                 evacuate: self.parallel_switch_evacuate,
+                migrate_wait_ms: self.parallel_switch_migrate_wait_ms,
                 balance: self.parallel_switch_balance,
                 forecast_secs: self.parallel_switch_forecast_secs,
                 ..Default::default()
@@ -1443,6 +1448,7 @@ impl Default for CliArgs {
             parallel_switch_p_tokens_per_sec: 0.0,
             parallel_switch_schedule: String::new(),
             parallel_switch_evacuate: false,
+            parallel_switch_migrate_wait_ms: 0,
             parallel_switch_balance: false,
             parallel_switch_forecast_secs: 60,
             model_path: None,

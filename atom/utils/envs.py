@@ -302,7 +302,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_PD_STORE_RESUME_WAIT_S", "15")
     ),
     "ATOM_PD_EVACUATED_SOURCE_S": lambda: float(
-        os.getenv("ATOM_PD_EVACUATED_SOURCE_S", "60")
+        os.getenv("ATOM_PD_EVACUATED_SOURCE_S", "20")
     ),
     # Mooncake P/D producer of a parallel switch pair (set from
     # --parallel-switch-dir): while this file exists the server is retiring,
