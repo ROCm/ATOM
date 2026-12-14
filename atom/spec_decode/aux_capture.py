@@ -15,7 +15,7 @@ def _capture_current(get_tensor, write):
     ctx = get_forward_context().context
     if ctx.is_draft:
         return
-    tensor = get_tensor()
+    tensor = get_tensor(ctx)
     if tensor is None:
         return
     tokens = ctx.ubatch_token_order
@@ -38,10 +38,10 @@ def _buffer_writer(buffer):
 @torch_compile_guard(mutates_args=["buffer"], gen_fake=lambda tensor, buffer: None)
 def capture_aux(tensor: torch.Tensor, buffer: torch.Tensor) -> None:
     """Keep the live context read opaque to compiled fixed-buffer writes."""
-    _capture_current(lambda: tensor, _buffer_writer(buffer))
+    _capture_current(lambda ctx: tensor, _buffer_writer(buffer))
 
 
-def aux_hook(extract, destination):
+def aux_hook(extract, destination, *, writes_into=False):
     """Bind a fixed buffer or an eager callback once when installing a tap."""
     if isinstance(destination, torch.Tensor):
         write = _buffer_writer(destination)
@@ -52,11 +52,23 @@ def aux_hook(extract, destination):
                 if tensor is not None:
                     capture_aux(tensor, destination)
             else:
-                _capture_current(lambda: extract(output, module), write)
+
+                def eager_extract(ctx):
+                    # Offer contiguous rows only to eager fixed-buffer taps.
+                    if writes_into and ctx.ubatch_token_order is None:
+                        start = ctx.ubatch_token_offset
+                        return extract(
+                            output,
+                            module,
+                            out_for=lambda n: destination[start : start + n],
+                        )
+                    return extract(output, module)
+
+                _capture_current(eager_extract, write)
 
     else:
 
         def hook(module, _inputs, output):
-            _capture_current(lambda: extract(output, module), destination)
+            _capture_current(lambda ctx: extract(output, module), destination)
 
     return hook
