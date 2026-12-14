@@ -2921,6 +2921,7 @@ class Config:
         from atom.kv_transfer.disaggregation.pd_producer import (
             disaggregated_kv_role,
         )
+        from atom.process_env import expandable_segments
 
         pc = self.parallel_config
         dp = pc.data_parallel_size
@@ -2994,9 +2995,7 @@ class Config:
                 ),
             ),
             (
-                "expandable_segments:True"
-                in os.environ.get("PYTORCH_HIP_ALLOC_CONF", "")
-                + os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""),
+                expandable_segments(),
                 "expandable segments cannot be shared over CUDA IPC",
             ),
             (
@@ -3024,6 +3023,14 @@ class Config:
                 self.max_num_batched_tokens,
                 DWDP_MIN_BATCHED_TOKENS,
             )
+        # Mono's own deployment check (`data_parallel_size == 1`) keeps it off
+        # here; its programs would bypass the staging in FusedMoE.
+        if envs.is_set("ATOM_MONO_ENABLE") and envs.ATOM_MONO_ENABLE:
+            logger.warning(
+                "--enable-dwdp: ATOM_MONO_ENABLE=1 has no effect; mono needs DP = 1."
+            )
+        elif not envs.is_set("ATOM_MONO_ENABLE"):
+            logger.info("--enable-dwdp: mono stays off; it needs DP = 1.")
         # The workers default it to 0 (`process_env.gpu_worker_env`).
         if os.environ.get("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0") != "0":
             logger.warning(

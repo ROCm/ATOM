@@ -204,10 +204,62 @@ def test_plugin_mode_is_refused(monkeypatch):
         Config._init_dwdp(_dwdp())
 
 
-def test_expandable_segments_are_refused(monkeypatch):
-    monkeypatch.setenv("PYTORCH_HIP_ALLOC_CONF", "expandable_segments:True")
+@pytest.mark.parametrize(
+    "name", ["PYTORCH_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"]
+)
+def test_expandable_segments_are_refused(monkeypatch, name):
+    """Under any of the names torch reads it by, including the newer one."""
+    for other in (
+        "PYTORCH_ALLOC_CONF",
+        "PYTORCH_HIP_ALLOC_CONF",
+        "PYTORCH_CUDA_ALLOC_CONF",
+    ):
+        monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv(name, "expandable_segments:True")
     with pytest.raises(ValueError, match="expandable"):
         Config._init_dwdp(_dwdp())
+
+
+@pytest.mark.parametrize(
+    "conf,expandable",
+    [
+        ("expandable_segments:True", True),
+        ("max_split_size_mb:512, expandable_segments : true", True),
+        ("expandable_segments:False", False),
+        ("max_split_size_mb:512", False),
+        ("", False),
+    ],
+)
+def test_the_allocator_setting_is_read_as_torch_parses_it(
+    monkeypatch, conf, expandable
+):
+    """One reader for DWDP and Engram: the option among others, spaces around
+    it, and an explicit False."""
+    from atom.process_env import ALLOC_CONF_ENVS, expandable_segments
+
+    for name in ALLOC_CONF_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", conf)
+    assert expandable_segments() is expandable
+
+
+@pytest.mark.parametrize(
+    "value,said",
+    [(None, "mono stays off"), ("0", None), ("1", "ATOM_MONO_ENABLE=1 has no effect")],
+)
+def test_mono_is_off_under_dwdp_and_said_so(monkeypatch, caplog, value, said):
+    """Mono's own check needs DP = 1, so it is off here whatever the flag says:
+    the default is noted, an explicit 1 warned about (P/D recipes set it for
+    the whole container), an explicit 0 needs no word. Never refused."""
+    monkeypatch.delenv("ATOM_MONO_ENABLE", raising=False)
+    if value is not None:
+        monkeypatch.setenv("ATOM_MONO_ENABLE", value)
+    with caplog.at_level("INFO", logger="atom"):
+        Config._init_dwdp(_dwdp())
+    if said is None:
+        assert "mono" not in caplog.text
+    else:
+        assert said in caplog.text
 
 
 def test_a_dp_sharded_argmax_head_is_refused(monkeypatch):
@@ -513,6 +565,7 @@ def test_a_run_sees_the_whole_table_and_no_ep_map():
     rt.order = [p for p in range(world) if p != rank]
     rt.streams = {p: torch.cuda.Stream() for p in rt.order}
     rt.ready = [{p: torch.cuda.Event() for p in rt.order} for _ in range(2)]
+    rt.local_ready = [torch.cuda.Event() for _ in range(2)]
     rt.consumed = [torch.cuda.Event() for _ in range(2)]
     rt.schedule = dwdp.SlotSchedule(1)
     rt.stats, rt.waits = False, []
@@ -552,9 +605,99 @@ def test_static_input_scales_become_the_max_over_all_ranks(monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     rt = object.__new__(dwdp.DWDPRuntime)
-    rt.layers, rt.world = mine, 2
-    rt._share_input_scales(group=None)
+    rt.layers, rt.world, rt.local_experts = mine, 2, 3
+    rt._share_input_scales(group=None, table=5)
     assert [(float(x.w13_input_scale), float(x.w2_input_scale)) for x in mine] == [
         (3.0, 4.0),
         (2.0, 6.0),
     ]
+
+
+def test_a_per_expert_input_scale_covers_the_whole_staged_table(monkeypatch):
+    """A per-expert scale ([E_local], CompressedTensors FP8 static) gets one
+    entry per staged expert, so a kernel indexing it by global id stays in
+    range; a per-tensor scale keeps its shape."""
+    from atom.model_ops.fused_moe import dwdp
+
+    local, table = 3, 9
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w13_input_scale = torch.nn.Parameter(
+                torch.tensor([1.0, 5.0, 2.0]), requires_grad=False
+            )
+            self.w2_input_scale = torch.nn.Parameter(
+                torch.tensor(0.5), requires_grad=False
+            )
+
+    layer = Layer()
+    # A quant config built before the runtime keeps the objects it was given.
+    held = layer.w13_input_scale, layer.w2_input_scale
+
+    def gather(out, mine, group=None):
+        out[0], out[1] = mine, [[7.0, 0.25]]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    rt = object.__new__(dwdp.DWDPRuntime)
+    rt.layers, rt.world, rt.local_experts = [layer], 2, local
+    rt._share_input_scales(group=None, table=table)
+    assert layer.w13_input_scale is held[0] and layer.w2_input_scale is held[1]
+    assert torch.equal(held[0], torch.full((table,), 7.0))
+    assert held[1].shape == () and float(held[1]) == 0.5
+    assert dict(layer.named_parameters()).keys() == {
+        "w13_input_scale",
+        "w2_input_scale",
+    }
+
+
+def _moe_layer(**tensors):
+    return types.SimpleNamespace(
+        **{n: torch.empty(*s, dtype=d) for n, (s, d) in tensors.items()}
+    )
+
+
+def test_every_layer_stages_the_same_expert_tensors():
+    from atom.model_ops.fused_moe import dwdp
+
+    same = {
+        "w13_weight": ((8, 4), torch.uint8),
+        "w13_weight_scale": ((8, 1), torch.uint8),
+    }
+    layers = [_moe_layer(**same), _moe_layer(**same)]
+    assert dwdp.staged_names(layers) == ["w13_weight", "w13_weight_scale"]
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        # A tensor layer 0 does not have: it would not be staged.
+        {
+            "w13_weight": ((8, 4), torch.uint8),
+            "w13_weight_scale": ((8, 1), torch.uint8),
+            "w2_weight_scale": ((8, 1), torch.uint8),
+        },
+        # A tensor layer 0 has, missing.
+        {"w13_weight": ((8, 4), torch.uint8)},
+        # Same names and shapes, another dtype (another quantization).
+        {
+            "w13_weight": ((8, 4), torch.bfloat16),
+            "w13_weight_scale": ((8, 1), torch.uint8),
+        },
+        # Another shape.
+        {
+            "w13_weight": ((8, 8), torch.uint8),
+            "w13_weight_scale": ((8, 1), torch.uint8),
+        },
+    ],
+)
+def test_a_layer_with_other_expert_tensors_is_refused(later):
+    """The names, shapes and dtypes come from every layer, not from layer 0
+    alone: one staging layout serves them all."""
+    from atom.model_ops.fused_moe import dwdp
+
+    first = _moe_layer(
+        w13_weight=((8, 4), torch.uint8), w13_weight_scale=((8, 1), torch.uint8)
+    )
+    with pytest.raises(ValueError, match="stages one layout"):
+        dwdp.staged_names([first, _moe_layer(**later)])

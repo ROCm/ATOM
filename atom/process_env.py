@@ -58,6 +58,23 @@ _PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
 # 4 TiB: larger than any single copy. vLLM's ROCm platform sets the same value
 # (vllm-project/vllm#56343).
 _PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
+# The caching allocator's settings, under every name torch reads them by.
+ALLOC_CONF_ENVS = (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+)
+
+
+def expandable_segments() -> bool:
+    """Whether the caching allocator maps expandable segments: memory no CUDA
+    IPC handle exports. Spaces around a key or value are tolerated."""
+    for name in ALLOC_CONF_ENVS:
+        for option in os.environ.get(name, "").split(","):
+            key, _, value = option.partition(":")
+            if key.strip() == "expandable_segments" and value.strip().lower() == "true":
+                return True
+    return False
 
 
 def _apply(values: Mapping[str, str | None]) -> None:

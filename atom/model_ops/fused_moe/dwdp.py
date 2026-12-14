@@ -45,8 +45,8 @@ STATS_EVERY = 50
 
 _RUNTIME: DWDPRuntime | None = None
 # The target model's DWDP MoE layers in construction order, which is the order
-# they run in: a model wrapper (mono, SP) need not expose them through
-# `modules()`. Sealed once the target is built: a MoE layer built after it (a
+# they run in: a model wrapper need not expose them through `modules()`.
+# Sealed once the target is built: a MoE layer built after it (a
 # drafter's) would hold only its own slice with nothing staging the rest, so
 # it is refused as it is built.
 _LAYERS: list = []
@@ -111,6 +111,44 @@ def routed_slice(routed: int, world: int, local: int, shared: int) -> int:
     return per_rank
 
 
+def staged_names(layers) -> list[str]:
+    """The per-expert tensors to stage, in `EXPERT_TENSORS` order. Every layer
+    shares one staging layout, so every layer must hold the same tensors with
+    the same shapes and dtypes: one a later layer adds (its own quant scale, a
+    bias) would not be staged, and its kernel would read the local slice by
+    global id."""
+
+    def layout(layer):
+        return {
+            n: (tuple(t.shape), t.dtype)
+            for n in EXPERT_TENSORS
+            if (t := getattr(layer, n, None)) is not None
+        }
+
+    first = layout(layers[0])
+    for layer in layers[1:]:
+        if layout(layer) != first:
+            raise ValueError(
+                f"--enable-dwdp: MoE layer {getattr(layer, 'prefix', '?')} holds "
+                f"expert tensors {layout(layer)}, "
+                f"{getattr(layers[0], 'prefix', 'the first')} {first}; DWDP "
+                "stages one layout for every layer"
+            )
+    return list(first)
+
+
+def whole_table_scale(scale: torch.Tensor, value: float, local: int, table: int):
+    """A static activation scale set to `value` for the whole staged table. A
+    per-expert scale (one entry per local expert) gets one entry per staged
+    expert, so it stays in range if a kernel reads it by expert id (whether an
+    aiter path does is not established); a per-tensor scale keeps its shape."""
+    if scale.dim() >= 1 and scale.shape[0] == local:
+        return torch.full(
+            (table, *scale.shape[1:]), value, dtype=scale.dtype, device=scale.device
+        )
+    return torch.full_like(scale, value)
+
+
 class SlotSchedule:
     """Which layer each staging slot holds, by run count rather than layer
     index: layer i's run frees its slot for the layer `SLOTS` runs on, so the
@@ -163,7 +201,7 @@ class DWDPRuntime:
             self.local_experts,
             self.shared,
         )
-        self.names = [n for n in EXPERT_TENSORS if getattr(first, n, None) is not None]
+        self.names = staged_names(layers)
         for n in self.names:
             if getattr(first, n).shape[0] % self.local_experts:
                 raise ValueError(
@@ -177,9 +215,7 @@ class DWDPRuntime:
         # the table's tail, stays home), shared with the peers.
         own = []
         for i, layer in enumerate(layers):
-            if layer.local_num_experts != self.local_experts or any(
-                getattr(layer, n).shape != getattr(first, n).shape for n in self.names
-            ):
+            if layer.local_num_experts != self.local_experts:
                 raise ValueError("DWDP shares one staging layout across MoE layers")
             layer._dwdp_index = i
             own.append([reduce_tensor(self._routed(layer, n)) for n in self.names])
@@ -196,9 +232,9 @@ class DWDPRuntime:
             for p in range(world)
             if p != rank
         }
-        self._share_input_scales(group)
-
         table = self.per_rank * world + self.shared
+        self._share_input_scales(group, table)
+
         self.slots = []
         for _ in range(SLOTS):
             slot = {}
@@ -222,6 +258,8 @@ class DWDPRuntime:
             p: torch.cuda.Stream(device=device, priority=-1) for p in self.order
         }
         self.ready = [{p: torch.cuda.Event() for p in self.order} for _ in range(SLOTS)]
+        # This rank's slice and shared tail, copied on the issuing stream.
+        self.local_ready = [torch.cuda.Event() for _ in range(SLOTS)]
         self.consumed = [torch.cuda.Event() for _ in range(SLOTS)]
         self.schedule = SlotSchedule(len(layers))
         # (before, after) the compute stream's wait on a slot, recorded only
@@ -249,8 +287,9 @@ class DWDPRuntime:
     def _rows(self, name: str) -> int:
         return getattr(self.layers[0], name).shape[0] // self.local_experts
 
-    def _share_input_scales(self, group) -> None:
-        """Every rank's static activation scales become the max over all ranks'."""
+    def _share_input_scales(self, group, table: int) -> None:
+        """Every rank's static activation scales become the max over all ranks',
+        sized for the whole staged table (`whole_table_scale`)."""
         local = [
             [
                 float(getattr(layer, n).max())
@@ -266,7 +305,12 @@ class DWDPRuntime:
         for i, layer in enumerate(self.layers):
             names = [n for n in INPUT_SCALES if getattr(layer, n, None) is not None]
             for k, n in enumerate(names):
-                getattr(layer, n).data.fill_(max(r[i][k] for r in every))
+                # In place: whatever holds the scale (a quant config built
+                # before this runtime) sees the shared value too.
+                scale = getattr(layer, n)
+                scale.data = whole_table_scale(
+                    scale.data, max(r[i][k] for r in every), self.local_experts, table
+                )
 
     def issue(self, i: int, s: int) -> None:
         """Fill slot `s` with layer `i`'s table once its last user let go: the
@@ -299,6 +343,9 @@ class DWDPRuntime:
                     getattr(layer, n).narrow(0, local * rows, count * rows),
                     non_blocking=True,
                 )
+        # `run` waits on it too: the load a forward's last layers issue is
+        # consumed by the next forward, which need not be on this stream.
+        self.local_ready[s].record(compute)
 
     def run(self, layer, fn):
         i = getattr(layer, "_dwdp_index", None)
@@ -316,6 +363,7 @@ class DWDPRuntime:
             before.record(compute)
         for p in self.order:
             compute.wait_event(self.ready[s][p])
+        compute.wait_event(self.local_ready[s])
         if self.stats:
             after = torch.cuda.Event(enable_timing=True)
             after.record(compute)
