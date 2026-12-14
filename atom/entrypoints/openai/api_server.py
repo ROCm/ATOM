@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -4575,9 +4575,16 @@ async def stop_profile():
         raise HTTPException(status_code=500, detail=f"Failed to stop profiling: {e!s}")
 
 
+class PDOperation(BaseModel):
+    transaction: str = Field(min_length=1, max_length=128)
+    role: Literal["prefill", "decode"]
+    action: Literal["hold", "capture", "commit", "release"]
+
+
 class RecaptureRequest(BaseModel):
     """`timeout` bounds the drain, `capture_timeout` the capture itself (seconds)."""
 
+    pd: PDOperation | None = None
     timeout: float = Field(300.0, gt=0, le=3600)
     capture_timeout: float = Field(DEFAULT_CAPTURE_TIMEOUT_S, gt=0, le=3600)
 
@@ -4594,9 +4601,23 @@ async def recapture(request: RecaptureRequest | None = None):
     """
     request = request or RecaptureRequest()
     try:
-        report = await asyncio.to_thread(
-            engine.recapture, request.timeout, request.capture_timeout
-        )
+        if request.pd is not None:
+            pd = request.pd
+            report = await asyncio.to_thread(
+                engine.pd_hold.run,
+                engine,
+                pd.transaction,
+                pd.role,
+                pd.action,
+                request.timeout,
+                request.capture_timeout,
+            )
+            if pd.action != "capture":
+                return report
+        else:
+            report = await asyncio.to_thread(
+                engine.recapture, request.timeout, request.capture_timeout
+            )
     except TimeoutError as e:
         raise HTTPException(status_code=504, detail=f"recapture: {e}")
     except RuntimeError as e:

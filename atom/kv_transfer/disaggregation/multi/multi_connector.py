@@ -393,6 +393,11 @@ class MultiConnector(KVConnectorBase):
         for connector in self._connectors:
             connector.set_forward_stream(stream)
 
+    def recapture_pending(self) -> bool:
+        return any(
+            getattr(c, "recapture_pending", lambda: False)() for c in self._connectors
+        )
+
     def get_finished(self) -> KVConnectorOutput:
         recv: set = set()
         failed: set = set()
@@ -1003,6 +1008,11 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             callback = getattr(connector, "record_early_release", None)
             if callable(callback):
                 callback(count)
+
+    def recapture_pending(self) -> bool:
+        return any(
+            getattr(c, "recapture_pending", lambda: False)() for c in self._connectors
+        )
 
     def has_pending_work(self) -> bool:
         # A pending send is visible to the engine through the scheduler's

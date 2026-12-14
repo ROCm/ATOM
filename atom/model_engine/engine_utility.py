@@ -26,6 +26,7 @@ from atom.model_engine.collective_rpc import (
     RpcResult,
     checked_timeout,
 )
+from atom.model_engine.pd_recapture import pd_idle
 from atom.model_engine.sequence import BlockTable, SequenceStatus
 from atom.model_loader.weight_cache.relay import node_load
 from atom.utils import envs
@@ -1104,6 +1105,15 @@ class EngineUtilityHandler:
             # a 0 ms clock skew on one engine must not make `utility_rpc` skip
             # dispatching to its ranks while a peer engine dispatches and wedges.
             capture_timeout = max(capture_timeout, 1.0)
+        if args.get("finalize"):
+            reply = self._utility_on_every_rank(
+                RECAPTURE_CMD,
+                "finish_recapture",
+                args["finalize"],
+                timeout=capture_timeout,
+            )
+            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+            return reply
         # What keeps this engine from capturing is told to its ranks, not answered here:
         # every rank of every engine takes part in the vote that refuses, or its peers wait.
         blocked = None
@@ -1112,13 +1122,16 @@ class EngineUtilityHandler:
         else:
             try:
                 # The capture may rewrite the pool: nothing may be left that reads it.
+                if args.get("pd") and not pd_idle(self.engine):
+                    raise RuntimeError("PD handoff arrived after drain")
                 self.scheduler.release_held_kv()
             except Exception as exc:  # noqa: BLE001 - told to the ranks, which refuse
                 # Whatever it is: answering here instead would leave the ranks of the
                 # other engines waiting for this engine's in their first vote.
                 blocked = str(exc) or repr(exc)
         payload = RpcPayload(
-            request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}", args=(blocked,)
+            request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}",
+            args=(blocked, args["pd"]) if args.get("pd") else (blocked,),
         )
         try:
             replies = self.runner_mgr.utility_rpc(
@@ -1223,6 +1236,10 @@ class EngineUtilityHandler:
                         "refused": "cannot drain: the engine is held (paused, weights "
                         "offloaded, a weight sync)",
                     }
+                elif args.get("pd") and not pd_idle(engine):
+                    # The router stopped ingress. Let admitted legs finish before
+                    # closing this scheduler, including a waiting remote receive.
+                    reply = {"cmd": PAUSE_GENERATION_CMD, "drained": False}
                 else:
                     engine.scheduler.admission_closed = True
                     reply = {

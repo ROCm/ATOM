@@ -88,6 +88,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
 )
+from atom.model_engine.pd_recapture import CachedWeights
 from atom.model_engine.run_labels import build_run_label
 from atom.model_engine.scheduler import (
     ScheduledBatch,
@@ -1363,6 +1364,7 @@ class ModelRunner:
         """
         # A weight cache daemon's weights, if it can give them.
         model = load_from_cache(config, model_class, device, rank=self.rank)
+        self._mapped_weights = model is not None
         if model is not None:
             return model
         model = build_model(config, model_class, device)
@@ -5107,7 +5109,17 @@ class ModelRunner:
         self.attn_metadata_builder.reset_cache_after_capture()
         torch.cuda.empty_cache()
 
-    def recapture_graphs(self, blocked: str | None = None) -> dict:
+    def finish_recapture(self, transaction: str) -> bool:
+        """Release an extension's rollback snapshot after the global decision."""
+        hook = getattr(self.model, "on_recapture_commit", None)
+        if hook is None:
+            raise RuntimeError("no recapture participant on this rank")
+        hook(transaction)
+        return True
+
+    def recapture_graphs(
+        self, blocked: str | None = None, pd: str | None = None
+    ) -> dict:
         """Drop and re-record CUDA graphs over resident weights and KV pool.
 
         World ranks vote on preflight (``"refused"`` drops nothing) and at every
@@ -5132,13 +5144,45 @@ class ModelRunner:
         voter = _CaptureVoter(world.cpu_group if world.world_size > 1 else None)
         error = None
         dropped = False
+        eager_started = False
         self._capture_voter = voter
         try:
             eager, graphs = group_max_each(
                 (int(self.enforce_eager), int(not self.enforce_eager)),
                 voter.group,
             )
+            weights = None
+            if pd:
+                try:
+                    if blocked or getattr(self, "_cache_mapping_lost", False):
+                        raise RuntimeError(
+                            blocked or "weight cache mapping lost; restart required"
+                        )
+                    connector = get_kvconnector()
+                    pending = getattr(connector, "recapture_pending", None)
+                    if pending is not None and pending():
+                        raise RuntimeError("PD worker still has active KV transfers")
+                    if getattr(self, "_mapped_weights", False):
+                        weights = CachedWeights(self)
+                except Exception as exc:
+                    voter.failure = exc
+                if not group_agree(voter.failure is None, voter.group):
+                    raise voter.failure or RuntimeError("PD peer cannot capture")
             if not graphs:
+                if pd:
+                    # An eager producer has no graph warmup to run extension hooks.
+                    eager_started = True
+                    with voter.failure_told():
+                        torch.cuda.synchronize()
+                        voter.vote()
+                        try:
+                            hook = getattr(self.model, "on_pd_recapture", None)
+                            if hook is not None:
+                                hook(pd)
+                        finally:
+                            if weights:
+                                weights.check()
+                        voter.vote()
                 return {
                     "status": "ok",
                     "graphs": "eager",
@@ -5164,7 +5208,18 @@ class ModelRunner:
                 self.graphs_failed = None
                 self.graphs_off = self.enforce_eager
                 voter.vote()
-                self.capture_cudagraph(profile=False)
+                try:
+                    if pd:
+                        hook = getattr(self.model, "on_pd_recapture", None)
+                        if hook is not None:
+                            hook(pd)
+                        voter.vote()
+                    self.capture_cudagraph(profile=False)
+                finally:
+                    if weights:
+                        weights.check()
+                if pd:
+                    voter.vote()
         except Exception as exc:
             if dropped:
                 logger.exception(
@@ -5177,7 +5232,11 @@ class ModelRunner:
             self._reset_failed_capture(error, _release_graphs)
         self._graphs_released_for_sleep = marker
         return {
-            "status": "ok" if error is None else "failed" if dropped else "refused",
+            "status": "ok"
+            if error is None
+            else "failed"
+            if dropped or eager_started
+            else "refused",
             "graphs": (
                 "captured" if error is None else "failed" if dropped else "unchanged"
             ),
