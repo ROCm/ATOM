@@ -364,7 +364,9 @@ def test_the_startup_warmup_compiles_every_variant_a_serving_verify_launches(
             cache.update(entries)
 
 
-@pytest.mark.parametrize("top_k,top_p", [(None, None), (8, None), (None, 0.8), (8, 0.8)])
+@pytest.mark.parametrize(
+    "top_k,top_p", [(None, None), (8, None), (None, 0.8), (8, 0.8)]
+)
 @pytest.mark.parametrize("block", [False, True], ids=["token", "block"])
 def test_indexed_logits_match_gathered_logits_for_ragged_requests(top_k, top_p, block):
     torch.manual_seed(31)
