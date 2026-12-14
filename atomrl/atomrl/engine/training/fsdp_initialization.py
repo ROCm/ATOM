@@ -72,7 +72,7 @@ def hf_init_context(
     return init_empty_weights(include_buffers=False)
 
 
-def validate_model_layout(model: nn.Module) -> None:
+def validate_model_layout(model: nn.Module, *, require_source: bool = True) -> None:
     """Check structure and aliases before entering tensor collectives."""
     aliases: dict[int, str] = {}
     params = []
@@ -90,6 +90,8 @@ def validate_model_layout(model: nn.Module) -> None:
         raise ValueError(
             "FSDP2 model parameter/buffer layouts or aliases differ across ranks"
         )
+    if not require_source:
+        return
     invalid_source = [
         name
         for name, value in list(model.named_parameters()) + list(model.named_buffers())

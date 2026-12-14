@@ -260,3 +260,25 @@ bash examples/run.sh suite         # regression suite: unit tests and one-node s
 ## License
 
 MIT License
+
+### Optional FSDP2 actor initialization from DCP
+
+Run once with the same PyTorch version as training (tested locally with 2.10).
+Use a new output directory visible to every actor rank.
+
+```bash
+python -m atomrl.dcp_weights /shared/hf-model /shared/model-dcp
+```
+
+Keep the original HF model path for config, tokenizer and rollout. Set
+`policy.training.fsdp_cfg.dcp_path` to `/shared/model-dcp` for the actor.
+Omit it to keep rank-zero HF loading. Only load trusted checkpoints.
+Use unquantized safetensors with names and shapes matching the constructed
+model. Architecture-specific key remapping, adapters, optimizer state and
+training resume are outside this path.
+
+Conversion maps input files on CPU and writes one DCP chunk per tensor.
+Each rank builds on meta and loads into its own FSDP2 shards. The filesystem
+reader can deserialize an entire source tensor on each participating rank.
+Budget CPU memory for the largest tensor and measure shared storage traffic
+before scaling out. Conversion needs additional disk space for a full copy.

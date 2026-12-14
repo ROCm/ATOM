@@ -31,6 +31,7 @@ class FSDPEngineConfig:
     strategy: str = "fsdp2"
     fsdp_size: int = -1
     param_offload: bool = False
+    dcp_path: str | None = None
     optimizer_offload: bool = False
     grad_offload: bool = False
     reshard_after_forward: bool = True

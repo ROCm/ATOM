@@ -228,7 +228,10 @@ def _resolve_dtype(value: Any, default: torch.dtype = torch.bfloat16) -> torch.d
 
 
 def _load_hf_model(
-    model_name: str, torch_dtype: torch.dtype = torch.bfloat16
+    model_name: str,
+    torch_dtype: torch.dtype = torch.bfloat16,
+    *,
+    config_only: bool = False,
 ) -> nn.Module:
     """Load a HuggingFace causal LM with gradient checkpointing.
 
@@ -264,8 +267,16 @@ def _load_hf_model(
         "attn_implementation": "sdpa",
         "trust_remote_code": True,
     }
-    load_kwargs.update(_hf_load_overrides(model_name))
-    model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
+    if config_only:
+        from transformers import AutoConfig
+
+        hf_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
+        if getattr(hf_config, "quantization_config", None):
+            raise ValueError("DCP initialization requires unquantized HF weights")
+        model = AutoModelForCausalLM.from_config(hf_config, **load_kwargs)
+    else:
+        load_kwargs.update(_hf_load_overrides(model_name))
+        model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
     _unify_param_dtype(model, torch_dtype, rank)
 
     model.gradient_checkpointing_enable(
@@ -495,8 +506,9 @@ def _apply_fsdp2_sharding(
     )
 
     check_state_dict_api()
-    validate_model_layout(model)
-    full_state = model.state_dict() if rank == 0 else {}
+    dcp_path = fsdp_config.get("dcp_path")
+    validate_model_layout(model, require_source=not dcp_path)
+    full_state = model.state_dict() if rank == 0 and not dcp_path else {}
     mesh = init_device_mesh("cuda", (dist.get_world_size(),))
 
     from atomrl.engine.training.fsdp_chunk_cat_fallback import (
@@ -557,7 +569,14 @@ def _apply_fsdp2_sharding(
         offload_policy=offload_policy,
     )
 
-    load_full_state(model, full_state, cpu_offload=offload_policy is not None)
+    if dcp_path:
+        from atomrl.dcp_weights import load_weights
+
+        load_weights(
+            model, dcp_path, local_device, cpu_offload=offload_policy is not None
+        )
+    else:
+        load_full_state(model, full_state, cpu_offload=offload_policy is not None)
     model._atomrl_cpu_offload_policy = offload_policy is not None
 
     logger.info(
@@ -665,6 +684,32 @@ class FSDP2Backend:
     ) -> nn.Module:
         """Construct, transform and initialize a model for a FSDP2 consumer."""
         from atomrl.engine.training.fsdp_initialization import hf_init_context
+
+        if (fsdp_config or {}).get("dcp_path"):
+            from accelerate import init_empty_weights
+
+            from atomrl.engine.training.fsdp_initialization import uses_full_shard
+
+            cfg = config or {}
+            if (
+                not uses_full_shard(fsdp_config)
+                or not model_name
+                or cfg.get("use_tiny_lm")
+                or model_transform
+            ):
+                raise ValueError(
+                    "DCP requires distributed full_shard and a base HF model without adapters"
+                )
+            with init_empty_weights(include_buffers=False):
+                model = _load_hf_model(
+                    model_name, _resolve_dtype(cfg.get("model_dtype")), config_only=True
+                )
+                model = FSDP2Backend.apply_lumen_optimizations(model, quant_config)
+            # Accelerate's registration hook may break shared parameter identity.
+            model.tie_weights()
+            if not all(p.is_meta for p in model.parameters()):
+                raise RuntimeError("DCP requires meta parameter construction")
+            return FSDP2Backend.apply_fsdp2(model, fsdp_config)
 
         with hf_init_context(model_name, config or {}, fsdp_config):
             model = FSDP2Backend.build_model(model_name, config)
