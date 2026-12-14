@@ -363,29 +363,27 @@ impl CacheAwarePolicy {
         let tiers = self.kv_tiers.get()?;
         let weights = tiers.weights();
         let hits = tiers.tiered_hits(tokens, workers).await;
-        let scored: Vec<(usize, f64)> = healthy_indices
+        let cached = |idx: usize| Some(effective_cached(&hits[idx]?, weights));
+        let score = healthy_indices
             .iter()
-            .filter_map(|&idx| Some((idx, effective_cached(&hits[idx]?, weights))))
-            .collect();
-        let score = scored
-            .iter()
-            .map(|&(_, score)| score)
+            .filter_map(|&idx| cached(idx))
             .max_by(f64::total_cmp)?;
-        // The workers that would have the most of the prompt cached share its requests by
-        // load, and at equal load at random: the ranks of one share group score alike at a
-        // share weight of 1, and a maximum over the workers hands every tie to the last.
-        let best: Vec<usize> = scored
-            .iter()
-            .filter(|&&(_, cached)| cached.total_cmp(&score).is_eq())
-            .map(|&(idx, _)| idx)
-            .collect();
-        let idx = least_loaded(workers, &best)?;
-        let hit = hits[idx]?;
         let match_rate = score / tokens.len() as f64;
         // Below it, the tree, which learns every placement, may know where the prompt went.
+        // A prompt no worker has cached ends here, before the candidates are collected.
         if match_rate <= f64::from(self.config.cache_threshold) {
             return None;
         }
+        // The workers that would have the most of the prompt cached share its requests by
+        // load, and at equal load at random: the ranks of one share group score alike at a
+        // share weight of 1, and a maximum over the workers hands every tie to the last.
+        let best: Vec<usize> = healthy_indices
+            .iter()
+            .copied()
+            .filter(|&idx| cached(idx).is_some_and(|cached| cached.total_cmp(&score).is_eq()))
+            .collect();
+        let idx = least_loaded(workers, &best)?;
+        let hit = hits[idx]?;
         // The tree keeps learning, for requests without tokens.
         let tree = self.trees.get(model_id).map(|entry| entry.value().clone());
         if let (Some(text), Some(tree)) = (info.request_text, tree) {

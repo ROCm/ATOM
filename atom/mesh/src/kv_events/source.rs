@@ -63,24 +63,44 @@ fn always() -> bool {
     true
 }
 
+/// The share group of a rank's device pool: the ranks of one group copy from each other's
+/// pools. Its parts are compared as they are, so no address or group name can read as
+/// another group's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ShareGroup {
+    /// With the `ipc` transport: a group of one UMBP server on one node.
+    Ipc {
+        node: String,
+        address: String,
+        group: String,
+    },
+    /// With `fabric`: the group alone, which spans the trays whose servers peer.
+    Fabric { group: String },
+}
+
 impl KvEventSource {
     /// The share group of the rank: its node, UMBP server and group, or with the `fabric`
     /// transport its group alone, which spans the trays whose servers peer. A rank that
     /// does not copy in what its group shares (`fetch` off) is in one too: its pool still
     /// publishes its blocks, and the other ranks of the group copy from it.
-    pub(crate) fn share_group(&self) -> Option<String> {
+    pub(crate) fn share_group(&self) -> Option<ShareGroup> {
         let pool = self.kv_pool.as_ref()?;
         if pool.backend != "umbp_pool" || pool.group.is_empty() {
             return None;
         }
+        let group = pool.group.clone();
         if pool.transport == "fabric" {
-            return Some(format!("fabric|{}", pool.group));
+            return Some(ShareGroup::Fabric { group });
         }
         // A rank publishes on its own node, an IPC endpoint on the router's.
         let node = (self.endpoint.strip_prefix("tcp://"))
             .and_then(|bound| bound.rsplit_once(':'))
             .map_or("", |(host, _)| host);
-        Some(format!("{node}|{}|{}", pool.address, pool.group))
+        Some(ShareGroup::Ipc {
+            node: node.into(),
+            address: pool.address.clone(),
+            group,
+        })
     }
 
     /// Whether the rank keeps some of its blocks private. Its events do not say which of
@@ -254,10 +274,23 @@ mod tests {
         let pool = json!({"backend": "umbp_pool", "address": "unix:///tmp/umbp-l1/server.sock",
             "group": "atom-5f0e3c9a2b7d41e6"});
         let here = group("tcp://*:5557", "http://10.1.2.3:8000", pool.clone());
-        assert_eq!(
-            here.as_deref(),
-            Some("10.1.2.3|unix:///tmp/umbp-l1/server.sock|atom-5f0e3c9a2b7d41e6")
-        );
+        let ipc = |node: &str, address: &str, group: &str| {
+            Some(ShareGroup::Ipc {
+                node: node.into(),
+                address: address.into(),
+                group: group.into(),
+            })
+        };
+        let address = "unix:///tmp/umbp-l1/server.sock";
+        assert_eq!(here, ipc("10.1.2.3", address, "atom-5f0e3c9a2b7d41e6"));
+        // A delimiter in an address or a group does not make two groups one: the parts
+        // `a|b` + `c` and `a` + `b|c` are other groups.
+        let named = |address: &str, group: &str| {
+            let pool = json!({"backend": "umbp_pool", "address": address, "group": group});
+            group_of("http://10.1.2.3:8000", pool)
+        };
+        assert_ne!(named("a|b", "c"), named("a", "b|c"));
+        assert_eq!(named("a|b", "c"), ipc("10.1.2.3", "a|b", "c"));
         assert_ne!(
             group("tcp://*:5557", "http://10.1.2.4:8000", pool.clone()),
             here
@@ -286,7 +319,12 @@ mod tests {
             group_of(worker, pool)
         };
         let group_a = tray("http://10.0.0.10:8000", "10.0.0.10:29620", "v41:atom-5f0e");
-        assert_eq!(group_a.as_deref(), Some("fabric|v41:atom-5f0e"));
+        let fabric = ShareGroup::Fabric {
+            group: "v41:atom-5f0e".into(),
+        };
+        assert_eq!(group_a, Some(fabric));
+        // An `ipc` group named like a FABRIC one is another group.
+        assert_ne!(named("", "fabric"), group_a);
         let group_b = tray("http://10.0.0.11:8000", "10.0.0.11:29620", "v41:atom-5f0e");
         assert_eq!(group_b, group_a);
         let other = tray("http://10.0.0.11:8000", "10.0.0.11:29620", "v42:atom-5f0e");

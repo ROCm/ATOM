@@ -379,41 +379,51 @@ pub(crate) fn match_lanes(
     hits
 }
 
-/// The leading tokens of `tokens` the ranks of each share group hold between them, in the
-/// order of `groups`, each the lanes of a group's ranks in one partition: a block counts
-/// while any of them holds it. One hashing and one walk per partition.
+/// What a rank's engine copies in from its share group, as the walk asks it.
+pub(crate) struct Copies {
+    /// The lanes of the other ranks of its group it can copy from, in one partition.
+    pub peers: Vec<Lane>,
+    /// The rank's own lane, in that partition.
+    pub own: Lane,
+    /// The leading tokens its device cache holds.
+    pub device: u32,
+}
+
+/// The leading tokens of `tokens` each rank's device cache will hold once its engine has
+/// copied in what its share group holds, in the order of `ranks`: the blocks past its own
+/// that any of its `peers` holds, up to the first none does, where the engine's one probe
+/// of the group ends, and the blocks of its own after them. Never fewer than `device`. One
+/// hashing and one walk per partition.
 ///
-/// A group's lanes must all be lanes in the events of one partition, that of its first:
-/// their ids are read in that partition's index, where the id of another partition's lane
-/// is some other holder's. A caller whose share group has ranks in several partitions
-/// passes one group per partition, as `KvEventMonitor::shared_tokens` does. Debug builds
-/// assert that a group has one partition.
-pub(crate) fn match_groups(tokens: &[u32], groups: &[Vec<Lane>]) -> Vec<u32> {
+/// A rank's lanes must all be lanes in the events of one partition, that of its own: their
+/// ids are read in that partition's index, where the id of another partition's lane is
+/// some other holder's. Debug builds assert it.
+pub(crate) fn match_groups(tokens: &[u32], ranks: &[Copies]) -> Vec<u32> {
     debug_assert!(
-        (groups.iter()).all(|lanes| lanes.iter().all(|(p, _)| Arc::ptr_eq(p, &lanes[0].0))),
+        (ranks.iter()).all(|rank| rank.peers.iter().all(|(p, _)| Arc::ptr_eq(p, &rank.own.0))),
         "a group's lanes are in one partition"
     );
-    let mut hits = vec![0; groups.len()];
+    let mut hits: Vec<u32> = ranks.iter().map(|rank| rank.device).collect();
     let mut walked: Vec<&Arc<Partition>> = Vec::new();
-    for (partition, _) in groups.iter().filter_map(|lanes| lanes.first()) {
+    for (partition, _) in ranks.iter().map(|rank| &rank.own) {
         if walked.iter().any(|walked| Arc::ptr_eq(walked, partition)) {
             continue;
         }
         walked.push(partition);
-        let (at, masks): (Vec<usize>, Vec<u64>) = (groups.iter().enumerate())
-            .filter(|(_, lanes)| {
-                lanes
-                    .first()
-                    .is_some_and(|(p, _)| Arc::ptr_eq(p, partition))
+        let block_size = partition.block_size;
+        let (at, asked): (Vec<usize>, Vec<(u64, u64, u32)>) = (ranks.iter().enumerate())
+            .filter(|(_, rank)| Arc::ptr_eq(&rank.own.0, partition))
+            .map(|(r, rank)| {
+                let peers = rank.peers.iter().fold(0, |mask, (_, id)| mask | 1 << id.0);
+                (r, (peers, 1 << rank.own.1 .0, rank.device / block_size))
             })
-            .map(|(g, lanes)| (g, lanes.iter().fold(0, |mask, (_, id)| mask | 1 << id.0)))
             .unzip();
-        let prefix = reusable_prefix(tokens, partition.block_size);
-        for (g, blocks) in at
+        let prefix = reusable_prefix(tokens, block_size);
+        for (r, blocks) in at
             .into_iter()
-            .zip(partition.index.find_shared(&prefix, &masks))
+            .zip(partition.index.find_shared(&prefix, &asked))
         {
-            hits[g] = blocks * partition.block_size;
+            hits[r] = hits[r].max(blocks * block_size);
         }
     }
     hits
