@@ -302,6 +302,61 @@ fn the_group_followed_is_named_by_the_first_full_attention_store_of_the_sources_
     assert_eq!(render(&other_size.unwrap()), "rank 0: drop blocksize");
 }
 
+/// A store that is left out names no group: the first store of a stream, of a
+/// full-attention kind and of the source's block size, is malformed, of a LoRA adapter or
+/// of a multimodal prompt, and the group followed is the one the first store kept names,
+/// in a later batch or in the same. The store left out is dropped for its own reason, as
+/// one of the group followed is.
+#[test]
+fn a_store_that_is_left_out_names_no_group() {
+    let stored = |group: u32, hash: u32, fields: &str| {
+        format!(
+            r#"{{"type": "BlockStored", "block_hashes": [{hash}], "token_ids": [1, 2, 3, 4], "block_size": 4, "group_idx": {group}, "kv_cache_spec_kind": "mla_attention"{fields}}}"#
+        )
+    };
+    let batch = |events: &[String]| encode(&format!("[1.0, [{}], 0]", events.join(", ")));
+    for (left_out, reason) in [
+        // Seven tokens are not a block of 4 and its hash.
+        (
+            r#", "token_ids": [1, 2, 3, 4, 5, 6, 7]"#.to_string(),
+            "decode",
+        ),
+        (r#", "block_hashes": ["11"]"#.into(), "decode"),
+        (r#", "parent_block_hash": "11""#.into(), "decode"),
+        (r#", "extra_keys": 1"#.into(), "decode"),
+        (r#", "lora_name": "adapter""#.into(), "namespace"),
+        (r#", "extra_keys": ["image"]"#.into(), "namespace"),
+    ] {
+        // serde_json keeps the last of a field given twice.
+        let invalid = stored(2, 21, &left_out);
+        let mut followed = Followed::new(4);
+        let first = judged(&batch(std::slice::from_ref(&invalid)), &mut followed).unwrap();
+        assert_eq!(
+            render(&first),
+            format!("rank 0: drop {reason}"),
+            "{left_out}"
+        );
+        assert_eq!(followed.group(), None, "{left_out}");
+        let second = judged(&batch(&[stored(4, 41, "")]), &mut followed).unwrap();
+        assert_eq!(render(&second), "rank 0: stored 1", "{left_out}");
+        assert_eq!(decoded_keys(&second)[0].0, [41], "{left_out}");
+        assert_eq!(followed.group(), Some(4), "{left_out}");
+        // Group 4 named, a store of group 2 is of another group, kept or not.
+        let third = judged(&batch(&[invalid.clone(), stored(2, 22, "")]), &mut followed);
+        assert_eq!(render(&third.unwrap()), "rank 0: drop group; drop group");
+
+        // The same in one batch.
+        let mut followed = Followed::new(4);
+        let both = judged(&batch(&[invalid, stored(4, 41, "")]), &mut followed).unwrap();
+        assert_eq!(
+            render(&both),
+            format!("rank 0: stored 1; drop {reason}"),
+            "{left_out}"
+        );
+        assert_eq!(followed.group(), Some(4), "{left_out}");
+    }
+}
+
 /// The one-shot decoder reads a payload on its own, with no state of its stream: group 0
 /// alone, as before a hybrid model's group was followed. A store of another group names
 /// nothing for it, in the batch or after it.

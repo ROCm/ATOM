@@ -50,7 +50,7 @@ struct Opened {
 struct Group {
     idx: u32,
     /// Its event is a store of a full-attention kind, of blocks of the source's size: the
-    /// group is the one followed, unless a store before it named another.
+    /// group is the one followed, unless the store is left out or one before it named another.
     names: bool,
 }
 
@@ -63,7 +63,8 @@ impl OpenBatch {
 
     /// The events of the group `followed` follows, each judged in the order sent: a store
     /// that names the group does so for the events after it, in this batch and in those
-    /// judged later.
+    /// judged later. Only a store that is kept names it: one left out, as a malformed one,
+    /// is dropped for its own reason and leaves the group to the stores after it.
     pub fn judge(self, followed: &mut Followed) -> DecodedBatch {
         let mut batch = DecodedBatch {
             ts: self.ts,
@@ -73,7 +74,7 @@ impl OpenBatch {
         };
         for opened in self.events {
             let judged = opened.and_then(|Opened { group, event }| {
-                if group.is_some_and(|group| !followed.takes(group)) {
+                if group.is_some_and(|group| !followed.takes(group, event.is_ok())) {
                     return Err(DropReason::Group);
                 }
                 event
@@ -121,10 +122,15 @@ impl Followed {
         self.group = None;
     }
 
-    /// Whether an event of `group` is followed. The group followed is the first a store
-    /// names, group 0 until then.
-    fn takes(&mut self, group: Group) -> bool {
+    /// Whether an event of `group` is followed; `kept`: nothing but its group could leave
+    /// it out. The group followed is the first a store that is kept names, group 0 until
+    /// then. A store that would have named it but is left out names nothing, and is taken
+    /// here to be dropped for its own reason.
+    fn takes(&mut self, group: Group, kept: bool) -> bool {
         if group.names && self.group.is_none() {
+            if !kept {
+                return true;
+            }
             self.group = Some(group.idx);
         }
         group.idx == self.group.unwrap_or(0)
@@ -255,7 +261,7 @@ fn on_device(fields: &Fields) -> Result<(), DropReason> {
 /// group 0. vLLM gives every event its group, and a store the kind of its group's specs.
 /// An event of another kind, as of a hybrid model's sliding-window groups, is dropped
 /// here. A store of a full-attention kind and of the source's block size names its group,
-/// the one followed if it is the first to ([`Followed::takes`]). An event that names no
+/// the one followed if it is the first kept to ([`Followed::takes`]). An event that names no
 /// kind, as a removal, is of the group followed when its batch is judged: group 0 until a
 /// store has named one.
 fn group(fields: &Fields, of_size: bool) -> Result<Group, DropReason> {

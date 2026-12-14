@@ -1137,6 +1137,40 @@ mod tests {
         assert_eq!(status.dropped_events, BTreeMap::new());
     }
 
+    /// A store that is left out names no group: a rank's first store, of group 2 and of a
+    /// full-attention kind, is malformed, and its next, of group 4, is whole. Group 4 is the
+    /// one followed, its block indexed and matched, and the first store counted as dropped.
+    #[tokio::test]
+    async fn a_store_left_out_leaves_the_group_to_the_next_store() {
+        let endpoint = free_endpoint();
+        let mut publisher = bind(&endpoint).await;
+        let monitor = KvEventMonitor::start().unwrap();
+        let source = KvEventSource {
+            endpoint,
+            topic: "kv".into(),
+            block_size: 4,
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        let base = clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
+
+        // Seven tokens are not two blocks of 4.
+        let malformed = group_store(2, "[21, 22]", "[1, 2, 3, 4, 5, 6, 7]");
+        publish(&mut publisher, "kv", 1, &malformed, 1).await;
+        let status = status_once(&monitor, |s| s.last_seq == Some(1)).await;
+        assert_eq!(status.kv_cache_group, None);
+        let whole = group_store(4, "[41]", "[1, 2, 3, 4]");
+        publish(&mut publisher, "kv", 2, &whole, 1).await;
+
+        indexed(&monitor, 1, 4).await;
+        let status = status_once(&monitor, |s| s.last_seq == Some(2)).await;
+        assert_eq!(status.kv_cache_group, Some(4));
+        assert_eq!((status.trust, status.resets), (Trust::Exact, base.resets));
+        assert_eq!((status.stored_blocks, status.indexed_blocks), (1, Some(1)));
+        let dropped = BTreeMap::from([(DropReason::Decode, 1)]);
+        assert_eq!(status.dropped_events, dropped);
+    }
+
     /// A rank that starts over forgets the group its stores named: the engine that follows
     /// may give its full-attention group another index.
     #[tokio::test]

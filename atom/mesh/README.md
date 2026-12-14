@@ -485,7 +485,8 @@ where `--backend` says the engine serves it: vLLM's `/metrics`, ATOM's
 Of a hybrid model, whose KV cache has several groups (DeepSeek-V4.1 on vLLM has six),
 the router follows the full-attention group: the first group a store names with a
 full-attention kind (`full_attention`, `mla_attention` or `sink_full_attention`) and
-blocks of the size the server reports. `/kv_events/sources` shows it as
+blocks of the size the server reports. A store that is left out, as a malformed one or
+one of a LoRA adapter, names none. `/kv_events/sources` shows it as
 `kv_cache_group`, and counts the other groups' events in `dropped_events` as `group`.
 Until a store has named it, `kv_cache_group` is null and group 0 is followed, as of a
 server that names no kinds. A rank that starts over, after a restart, a lost connection
