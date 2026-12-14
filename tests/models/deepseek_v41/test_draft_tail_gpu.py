@@ -7,7 +7,8 @@
 - the BF16 draft attention reads its window and block where they lie
   (`sparse_attn_two_buffers`): below the wide-tile row count it is the
   concatenating `sparse_attn` bit for bit, from there on the 64-head tile sums
-  the same terms in another order;
+  the same terms in another order, and where that tile does not fit in LDS
+  the 16-head tile stays, bit for bit;
 - the lean greedy head drafts the V4 head's ids and confidences.
 
 A module-level guard: an import that raises during collection takes the whole
@@ -161,6 +162,11 @@ def test_the_draft_reads_window_and_block_in_place_bit_for_bit(batch, monkeypatc
     assert torch.equal(got, want)
 
 
+# Whether an arch's LDS holds the 64-head tile at this shape; an arch not
+# listed skips the wide-tile check where its answer is the 16-head tile.
+_WIDE_TILE_FITS = {"gfx950": True, "gfx942": False}
+
+
 # Rows 100, 200, 320: the 64-head tile.
 @pytest.mark.parametrize("batch", [20, 40, 64])
 def test_the_wide_tile_sums_the_same_terms(batch):
@@ -168,6 +174,14 @@ def test_the_wide_tile_sums_the_same_terms(batch):
     the score and value products), and no further from the fp32 result."""
     inputs = _attention_inputs(batch, seed=100 + batch)
     assert batch * WIDTH >= two_buffers._WIDE_ROWS
+    device = inputs[0].device
+    lds = two_buffers._lds_bytes(device)
+    wide = two_buffers._head_tile(batch * WIDTH, DIM, 16, 2, lds) == two_buffers._WIDE
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    if arch in _WIDE_TILE_FITS:
+        assert wide == _WIDE_TILE_FITS[arch], (arch, lds)
+    if not wide:
+        pytest.skip("the 64-head tile does not fit in this device's LDS")
     got = draft_attention(*inputs[:4], inputs[4], SCALE).float()
     narrow = _concatenating(*inputs).float()
     exact = _oracle(*inputs)
@@ -176,6 +190,17 @@ def test_the_wide_tile_sums_the_same_terms(batch):
     assert err_wide <= 1.05 * err_narrow + 1e-6, (err_wide, err_narrow)
     # Every element within a couple of bf16 steps of the 16-head result.
     torch.testing.assert_close(got, narrow, atol=4e-3, rtol=1.6e-2)
+
+
+# Rows 100, 320 where the 64-head tile does not fit (as on a 64 KiB part):
+# the 16-head tile, so the concatenating `sparse_attn` bit for bit.
+@pytest.mark.parametrize("batch", [20, 64])
+def test_past_the_wide_rows_without_lds_for_it_bit_for_bit(batch, monkeypatch):
+    inputs = _attention_inputs(batch, seed=200 + batch)
+    want = _concatenating(*inputs)
+    monkeypatch.setattr(two_buffers, "_lds_bytes", lambda device: 64 * 1024)
+    got = draft_attention(*inputs[:4], inputs[4], SCALE)
+    assert torch.equal(got, want)
 
 
 def test_the_draft_concatenates_off_the_triton_attention(monkeypatch):

@@ -9,7 +9,7 @@ The `atomrl.core.config` module defines structured dataclasses for YAML-driven t
 | `cluster` | `ClusterConfig` | Node / GPU layout and optional Ray address |
 | `policy` | `PolicyConfig` | Model id, backends, batching, sequence cap |
 | `algorithm` | `AlgorithmConfig` | Algorithm name and nested hyperparameters |
-| `reward` | `RewardConfig` | Reward channel selection (`function`, dataset, optional judge model) |
+| `reward` | `RewardConfig` | Reward scorer (`scorer`, `num_workers`), dataset, optional judge model |
 | `quantization` | `QuantizationConfig` | Rollout, training, and correction numerics |
 | `moe` | `MoEConfig` | MoE R3 knobs |
 | `checkpointing` | `CheckpointConfig` | Output directory, cadence, rotation |
@@ -123,7 +123,7 @@ same = load_config("configs/grpo_dense_bf16.yaml", overrides=["seed=123"])
 
 ### `RewardConfig`, `CheckpointConfig`, `LoggerConfig`, `WandbConfig`
 
-- `RewardConfig`: `type`, `function`, `dataset`, optional `model_name` for learned judges.
+- `RewardConfig`: `scorer` (the `REWARD_REGISTRY` scorer every trainer scores math rollouts with), `num_workers`, `dataset` and `dataset_split`.
 - `CheckpointConfig`: `checkpoint_dir`, `save_steps`, `save_total_limit`.
 - `LoggerConfig`: `wandb_enabled`, nested `wandb` (`project`, `name`, `entity`), `log_interval`, `num_val_samples_to_print`.
 

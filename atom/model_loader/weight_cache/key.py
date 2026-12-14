@@ -213,6 +213,28 @@ def compute_key(config, rank: int) -> dict:
     }
 
 
+def group_places() -> dict:
+    """This rank's place in each parallel group and the group's size, as
+    building its model reads them: the shard it builds goes by them."""
+    # Not at import: a launch's main process takes its keys without the GPU
+    # stack.
+    from aiter.dist import parallel_state as groups
+
+    places = {
+        "world": groups.get_world_group(),
+        "tp": groups.get_tp_group(),
+        "pcp": groups.get_pcp_group(),
+        "dcp": groups.get_dcp_group(),
+        "pp": groups.get_pp_group(),
+        "dp": groups.get_dp_group(),
+        "ep": groups.get_ep_group(),
+    }
+    return {
+        name: f"{group.rank_in_group} of {group.world_size}"
+        for name, group in places.items()
+    }
+
+
 def _diff_key(
     daemon: dict, client: dict, prefix: str = "", say: str = "daemon={} client={}"
 ) -> list[str]:

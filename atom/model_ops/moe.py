@@ -54,12 +54,14 @@ from atom.model_ops.fused_moe.config import (
 from atom.model_ops.fused_moe.expert_layout import (
     MoEExpertLayout,
     SharedExpertMode,
+    block_quantized_intermediate_size,
     count_local_base_experts,
     determine_expert_map,
     expert_region,
     expert_shard_dim,
     expert_shard_view,
     physical_expert_id,
+    shares_square_scale_block,
     zero_pad_tail,
     zero_unpacked_expert_padding,
 )
@@ -94,6 +96,7 @@ from atom.model_ops.utils import (
     normalize_e4m3fn_to_e4m3fnuz,
     padded_partition_size,
     per_tensor_dequantize,
+    shuffle_expert_slices,
     shuffle_weights,
 )
 from atom.plugin.vllm.moe import FusedMoEDecoratorForPluginMode
@@ -125,6 +128,15 @@ from atom.utils.tbo.ubatching import tbo_enabled, tbo_on_comm
 logger = logging.getLogger("atom")
 
 
+def _fp8_weight_block_shape(quant_type: QuantType) -> tuple[int, int]:
+    """Weight (N, K) blocks, distinct from the activation quantization group."""
+    if quant_type == QuantType.per_1x128:
+        return 128, 128
+    if quant_type == QuantType.per_1x32:
+        return 1, 32
+    raise ValueError(f"Not a block FP8 quantization type: {quant_type}")
+
+
 class MoEActivationQuant(Enum):
     BF16 = "bf16"
     FP8 = "fp8"
@@ -140,6 +152,24 @@ class MoEActivationQuant(Enum):
         if prefix in ("fp4", "uint8"):
             return MoEActivationQuant.FP4
         return MoEActivationQuant.BF16
+
+
+def declared_input_quant_dtype(config, root_config) -> str | None:
+    """The activation dtype a Quark checkpoint declares for its layers
+    (``global_quant_config.input_tensors.dtype``), or None. A model may pass a
+    sub-config (a VL wrapper's ``text_config``) that lacks the checkpoint's
+    ``quantization_config``, which then lives on the root config. A layer
+    built without a config keeps declaring none."""
+    qc = getattr(config, "quantization_config", None)
+    if qc is None and config is not None:
+        qc = getattr(root_config, "quantization_config", None)
+    try:
+        return (
+            qc.get("global_quant_config", "").get("input_tensors", "").get("dtype", "")
+        )
+    except AttributeError:
+        # global quant config does not exist, no activation loaded
+        return None
 
 
 class FusedMoeWeightScaleSupported(Enum):
@@ -2767,22 +2797,28 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
 
     @staticmethod
-    def mega_quant() -> str:
-        """Activation x weight format of the MegaMoEV2 instances: a8w4 (MXFP8
-        activations) unless ``ATOM_MEGA_MOE_QUANT`` picks a8w4 or a4w4. The
-        MXFP4 expert weights and their layout are the same for both; only the
-        activations MegaMoE quantizes in its dispatch change. Each process reads
-        its own environment, so the variable must be set the same on every
-        rank/node: EP ranks built with different formats cannot exchange
-        tokens."""
+    def mega_quant(moe: FusedMoEConfig | None = None) -> str:
+        """Activation x weight format of the MegaMoEV2 instances. An explicit
+        ``ATOM_MEGA_MOE_QUANT`` (a8w4 or a4w4) picks it; ``auto`` (the default)
+        takes the checkpoint's declared expert activation quant: a4w4 where it
+        declares MXFP4 activations, else a8w4 (FP8/MXFP8, none declared, or no
+        ``moe``). The declaration includes the root config, so a VL model's
+        experts built from its text_config count. The MXFP4 expert weights and
+        their layout are the same for both formats. Each process reads its own
+        environment, so the variable must be set the same on every rank/node:
+        EP ranks built with different formats cannot exchange tokens."""
         quant = envs.ATOM_MEGA_MOE_QUANT
-        if quant == "auto":
-            return "a8w4"
-        if quant not in _MEGA_MOE_QUANTS:
-            raise ValueError(
-                f"ATOM_MEGA_MOE_QUANT must be auto, a8w4 or a4w4, got {quant!r}"
-            )
-        return quant
+        if quant != "auto":
+            if quant not in _MEGA_MOE_QUANTS:
+                raise ValueError(
+                    f"ATOM_MEGA_MOE_QUANT must be auto, a8w4 or a4w4, got {quant!r}"
+                )
+            return quant
+        declared = getattr(moe, "checkpoint_a_quant_dtype", None)
+        if declared is None:
+            declared = getattr(moe, "a_quant_dtype", None)
+        act_quant = MoEActivationQuant.from_model_config(declared)
+        return "a4w4" if act_quant is MoEActivationQuant.FP4 else "a8w4"
 
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(quant_config, moe)
@@ -2813,6 +2849,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         so, and a layout AITER does not fuse takes only that one. The layout
         is the one ``MegaFusedExperts`` builds its instances for."""
         from atom.model_ops.fused_moe.flydsl_mega_experts import (
+            mega_act,
             mega_builds_fused_route,
             mega_swiglu_limit,
         )
@@ -2823,8 +2860,9 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             inter_dim=inter_dim,
             experts=moe.num_experts,
             topk=moe.experts_per_token,
-            quant=cls.mega_quant(),
+            quant=cls.mega_quant(moe),
             swiglu_limit=mega_swiglu_limit(layer),
+            act=mega_act(layer),
         )
 
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
@@ -2875,7 +2913,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             model_dim=self.hidden_size,
             inter_dim=self.intermediate_size,
             mtpr=self.moe.max_num_tokens,
-            quant=self.mega_quant(),
+            quant=self.mega_quant(self.moe),
         )
         # MegaMoE quantizes the bf16 rows itself, inside its dispatch.
         self.routed_rows_wire = None
@@ -2947,12 +2985,7 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
 
         # Block sizes for block quantization
         if self.block_quant:
-            if self.quant_type == QuantType.per_1x128:
-                self.block_n = 128
-                self.block_k = 128
-            elif self.quant_type == QuantType.per_1x32:
-                self.block_n = 1
-                self.block_k = 32
+            self.block_n, self.block_k = _fp8_weight_block_shape(self.quant_type)
 
     def create_weights(
         self,
@@ -2969,31 +3002,26 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
         layer.hidden_size = hidden_size
         layer.intermediate_size_per_partition = intermediate_size_per_partition
 
-        # Check block alignment for block quantization
-        if self.block_quant:
-            tp_size = get_tp_group().world_size
-            if intermediate_size_per_partition % self.block_n != 0:
-                raise ValueError(
-                    f"intermediate_size_per_partition={intermediate_size_per_partition} "
-                    f"must be divisible by block_n={self.block_n}"
-                )
-            if tp_size > 1 and intermediate_size_per_partition % self.block_k != 0:
-                raise ValueError(
-                    f"intermediate_size_per_partition={intermediate_size_per_partition} "
-                    f"must be divisible by block_k={self.block_k}"
-                )
-
-        # WEIGHTS
         logical_intermediate = intermediate_size_per_partition
-        if self.per_channel:
-            intermediate_size_per_partition = padded_partition_size(
+        intermediate_size_for_weight = logical_intermediate
+        if self.block_quant:
+            intermediate_size_for_weight = block_quantized_intermediate_size(
+                intermediate_size_per_partition,
+                self.block_n,
+                self.block_k,
+                get_tp_group().world_size,
+            )
+
+        elif self.per_channel:
+            intermediate_size_for_weight = padded_partition_size(
                 logical_intermediate, self.pad_align
             )
 
+        # WEIGHTS
         w13_weight = atom_parameter(
             torch.empty(
                 num_experts,
-                2 * intermediate_size_per_partition,
+                2 * intermediate_size_for_weight,
                 hidden_size,
                 dtype=params_dtype,
             )
@@ -3005,14 +3033,14 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
             torch.empty(
                 num_experts,
                 hidden_size,
-                intermediate_size_per_partition,
+                intermediate_size_for_weight,
                 dtype=params_dtype,
             )
         )
         layer.register_parameter("w2_weight", w2_weight)
         set_weight_attrs(w2_weight, extra_weight_attrs)
 
-        if intermediate_size_per_partition != logical_intermediate:
+        if intermediate_size_for_weight != logical_intermediate:
             # Byte initialization also works for FP8 storage. Loaders copy
             # logical TP slices into each physical gate/up half and W2's K
             # prefix, leaving the padding zero.
@@ -3026,19 +3054,19 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
             w13_weight_scale = atom_parameter(
                 torch.ones(
                     num_experts,
-                    2 * intermediate_size_per_partition,
+                    2 * intermediate_size_for_weight,
                     1,  # Important: dimension is 1, not omitted
                     dtype=torch.float32,
                 )
             )
             layer.register_parameter("w13_weight_scale", w13_weight_scale)
 
-            if intermediate_size_per_partition != logical_intermediate:
+            if intermediate_size_for_weight != logical_intermediate:
                 w13_weight_scale.data[
-                    :, logical_intermediate:intermediate_size_per_partition
+                    :, logical_intermediate:intermediate_size_for_weight
                 ].zero_()
                 w13_weight_scale.data[
-                    :, intermediate_size_per_partition + logical_intermediate :
+                    :, intermediate_size_for_weight + logical_intermediate :
                 ].zero_()
 
             w2_weight_scale = atom_parameter(
@@ -3065,7 +3093,7 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
                     num_experts,
                     2
                     * (
-                        (intermediate_size_per_partition + self.block_n - 1)
+                        (intermediate_size_for_weight + self.block_n - 1)
                         // self.block_n
                     ),
                     (hidden_size + self.block_k - 1) // self.block_k,
@@ -3078,8 +3106,7 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
                 torch.ones(
                     num_experts,
                     (hidden_size + self.block_n - 1) // self.block_n,
-                    (intermediate_size_per_partition + self.block_k - 1)
-                    // self.block_k,
+                    (intermediate_size_for_weight + self.block_k - 1) // self.block_k,
                     dtype=torch.float32,
                 )
             )
@@ -3313,6 +3340,28 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
             )
 
 
+def mxfp8_expert_layout(
+    weight: torch.Tensor, scale: torch.Tensor, experts: int, gate_up: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """MXFP8 experts as aiter's MoE kernels read them: w13's gate/up rows
+    interleaved, and the E8M0 scales, flattened to 2-D, shuffled to match.
+
+    *weight* is (experts, rows, K) and *scale* (experts, rows, K // 32), both
+    row-major. Each expert is permuted on its own, so one expert's slice comes
+    out as that expert's part of the whole buffer's layout.
+    """
+    weight = moe_shuffle_weight(
+        weight, experts_cnt=experts, is_guinterleave=True, gate_up=gate_up
+    )
+    scale = moe_shuffle_scale(
+        scale.reshape(-1, scale.shape[-1]),
+        experts,
+        is_guinterleave=True,
+        gate_up=gate_up,
+    )
+    return weight, scale
+
+
 class Fp8MoEMethod(FusedMoEMethodBase):
     """MoE method for FP8.
     Supports three quantization strategies:
@@ -3365,30 +3414,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         stream_online_quant = getattr(layer, "_stream_online_quant", False)
 
         if self.block_quant:
-            if self.quant_type == QuantType.per_1x128:
-                block_n = 128
-                block_k = 128
-            elif self.quant_type == QuantType.per_1x32:
-                block_n = 1
-                block_k = 32
-            tp_size = get_tp_group().world_size
-            # NOTE: To ensure proper alignment of the block-wise quantization
-            # scales, the output_size of the weights for both the gate and up
-            # layers must be divisible by block_n.
-            # Required by column parallel or enabling merged weights
-            if intermediate_size_per_partition % block_n != 0:
-                raise ValueError(
-                    f"The output_size of gate's and up's weight = "
-                    f"{intermediate_size_per_partition} is not divisible by "
-                    f"weight quantization block_n = {block_n}."
-                )
-            if tp_size > 1 and intermediate_size_per_partition % block_k != 0:
-                # Required by row parallel
-                raise ValueError(
-                    f"The input_size of down's weight = "
-                    f"{intermediate_size_per_partition} is not divisible by "
-                    f"weight quantization block_k = {block_k}."
-                )
+            block_n, block_k = _fp8_weight_block_shape(self.quant_type)
+            intermediate_size_for_weight = block_quantized_intermediate_size(
+                intermediate_size_per_partition,
+                block_n,
+                block_k,
+                get_tp_group().world_size,
+            )
+            if stream_online_quant:
+                intermediate_size_for_weight = intermediate_size_per_partition
             if self.quant_type == QuantType.per_1x32 and not stream_online_quant:
                 # aiter's GU-interleaved MXFP8 scale shuffle packs 8 scale
                 # columns, i.e. 256 weight columns for 1x32 scales. TP8 on
@@ -3419,7 +3453,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         )
         layer.register_parameter("w13_weight", w13_weight)
         # Only target buffers contain padding bytes.
-        if self.quant_type == QuantType.per_1x32 and not stream_online_quant:
+        if not stream_online_quant and (
+            self.quant_type == QuantType.per_1x32
+            or intermediate_size_for_weight != intermediate_size_per_partition
+        ):
             w13_weight.data.view(torch.uint8).zero_()
         set_weight_attrs(w13_weight, extra_weight_attrs)
 
@@ -3433,7 +3470,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
         )
         layer.register_parameter("w2_weight", w2_weight)
-        if self.quant_type == QuantType.per_1x32 and not stream_online_quant:
+        if not stream_online_quant and (
+            self.quant_type == QuantType.per_1x32
+            or intermediate_size_for_weight != intermediate_size_per_partition
+        ):
             w2_weight.data.view(torch.uint8).zero_()
         set_weight_attrs(w2_weight, extra_weight_attrs)
 
@@ -3552,43 +3592,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # isolated so the existing 1x128 FP8 path still uses shuffle_weights.
             # moe_shuffle_weight mirrors moe_shuffle_scale: arch-aware GUGU
             # handling (row interleave + WMMA tile shuffle on gfx1250).
-            layer.w13_weight.data = moe_shuffle_weight(
-                layer.w13_weight,
-                experts_cnt=self.num_experts,
-                is_guinterleave=True,
-                gate_up=True,
+            layer.w13_weight.data, w13_scale = mxfp8_expert_layout(
+                layer.w13_weight, layer.w13_weight_scale, self.num_experts, True
             )
-            layer.w2_weight.data = moe_shuffle_weight(
-                layer.w2_weight,
-                experts_cnt=self.num_experts,
-                is_guinterleave=True,
-                gate_up=False,
+            layer.w2_weight.data, w2_scale = mxfp8_expert_layout(
+                layer.w2_weight, layer.w2_weight_scale, self.num_experts, False
             )
             layer.w13_weight.is_shuffled = True
             layer.w2_weight.is_shuffled = True
-
-            w13_scale_2d = layer.w13_weight_scale.reshape(
-                -1, layer.w13_weight_scale.shape[-1]
-            )
-            w2_scale_2d = layer.w2_weight_scale.reshape(
-                -1, layer.w2_weight_scale.shape[-1]
-            )
-            layer.w13_weight_scale = atom_parameter(
-                moe_shuffle_scale(
-                    w13_scale_2d,
-                    self.num_experts,
-                    is_guinterleave=True,
-                    gate_up=True,
-                )
-            )
-            layer.w2_weight_scale = atom_parameter(
-                moe_shuffle_scale(
-                    w2_scale_2d,
-                    self.num_experts,
-                    is_guinterleave=True,
-                    gate_up=False,
-                )
-            )
+            layer.w13_weight_scale = atom_parameter(w13_scale)
+            layer.w2_weight_scale = atom_parameter(w2_scale)
             return
 
         shuffle_weights(layer.w13_weight, layer.w2_weight)
@@ -3665,12 +3678,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # V4-Flash-Base on gfx942 hits this: routed experts are FP8 e4m3
             # per_1x128 + UE8M0 block-scale.
             if self.block_quant:
-                if self.quant_type == QuantType.per_1x128:
-                    block_shape = [128, 128]
-                elif self.quant_type == QuantType.per_1x32:
-                    block_shape = [1, 32]
-                else:
-                    block_shape = None
+                block_shape = list(_fp8_weight_block_shape(self.quant_type))
             else:
                 block_shape = None
             return fp8_w8a8_moe_quant_config(
@@ -4075,17 +4083,15 @@ class FusedMoE(torch.nn.Module):
             # NVFP4 is currently always converted to MXFP4 by online
             # quantization; its input stages (FP4 values, FP8 scales) do not
             # describe the converted layer's activations.
-            a_quant_dtype = None
+            a_quant_dtype = checkpoint_a_quant_dtype = None
         else:
-            try:
-                a_quant_dtype = (
-                    config.quantization_config.get("global_quant_config", "")
-                    .get("input_tensors", "")
-                    .get("dtype", "")
-                )
-            except AttributeError:
-                # global quant config does not exist, no activation loaded
-                a_quant_dtype = None
+            # The layer's own config, as before: the Triton and AITER methods
+            # key their kernels on it. MegaMoE also reads the root config's
+            # declaration (M3.1's experts get the text_config, which has none).
+            a_quant_dtype = declared_input_quant_dtype(config, None)
+            checkpoint_a_quant_dtype = declared_input_quant_dtype(
+                config, getattr(atom_config, "hf_config", None)
+            )
 
         moe = FusedMoEConfig(
             num_experts=self.global_num_experts,
@@ -4096,6 +4102,7 @@ class FusedMoE(torch.nn.Module):
             expert_layout=self.expert_layout,
             in_dtype=atom_config.torch_dtype,
             a_quant_dtype=a_quant_dtype,
+            checkpoint_a_quant_dtype=checkpoint_a_quant_dtype,
             mxfp4_fp8_activations=mxfp4_fp8_activations,
             max_num_tokens=moe_token_capacity,
             has_bias=self.has_bias,
@@ -4664,6 +4671,15 @@ class FusedMoE(torch.nn.Module):
         self.w2_input_scale = None
 
         # Batch row-local formats; per-tensor and gathered formats stay expertwise.
+        # Gate and up own independent block scales, including sub-block halves.
+        # Flattening such halves together would cross their scale boundaries.
+        source_halves_are_batchable = (
+            source_quant_type != QuantType.per_1x128
+            or not shares_square_scale_block(
+                old_w13_data.shape[1] // 2,
+                *_fp8_weight_block_shape(source_quant_type),
+            )
+        )
         row_local_target = online_quant_type in (
             QuantType.per_Token,
             QuantType.per_1x32,
@@ -4676,6 +4692,7 @@ class FusedMoE(torch.nn.Module):
         if (
             not source_is_nvfp4
             and row_local_target
+            and source_halves_are_batchable
             and target_rows_are_batchable
             and not need_gather_w2
         ):
@@ -5273,13 +5290,30 @@ class FusedMoE(torch.nn.Module):
                 )
                 return True
             if quant_method in (QuantType.per_1x128, QuantType.per_1x32):
+                load_full = getattr(param, "load_full_w2", False)
+                if quant_method == QuantType.per_1x128 and not load_full:
+                    block_n, block_k = _fp8_weight_block_shape(quant_method)
+                    # Gate/up shard N; down shards K. Multi-rank group32 TP still
+                    # requires K alignment, outside this square-block path.
+                    shard_block = block_k if shard_id == "w2" else block_n
+                    if shares_square_scale_block(
+                        self.intermediate_size_per_partition, block_n, block_k
+                    ):
+                        # A scale block spans several equal TP shards.
+                        scale_index = (
+                            self.tp_rank
+                            * self.intermediate_size_per_partition
+                            // shard_block
+                        )
+                        loaded_weight = loaded_weight.narrow(shard_dim, scale_index, 1)
+                        load_full = True
                 self._load_model_weight_or_group_weight_scale(
                     shard_id=shard_id,
                     shard_dim=shard_dim,
                     loaded_weight=loaded_weight,
                     expert_data=expert_data,
                     tp_rank=self.tp_rank,
-                    load_full=getattr(param, "load_full_w2", False),
+                    load_full=load_full,
                 )
                 return True
             return False
@@ -5483,13 +5517,18 @@ class FusedMoE(torch.nn.Module):
         target.copy_(value[0])
         return True
 
-    # The FP8 schemes a weight sync can requantize an expert shard into. Both
-    # quantize w1, w3 and w2 on their own, keep their scales row-major, and lay
-    # the weights out with `shuffle_weights`' default, which is what
-    # `shuffle_expert_slices` re-establishes per slice. MXFP8 (per_1x32) is held
-    # gate/up-interleaved with shuffled E8M0 scales, and per_Tensor shares one
-    # scale between w1 and w3, so neither can be rewritten one shard at a time.
-    _SYNC_REQUANTIZED_TYPES = (QuantType.per_1x128, QuantType.per_Token)
+    # The FP8 schemes a weight sync can requantize an expert shard into. All
+    # quantize w1, w3 and w2 on their own. 1x128 and per-channel keep their
+    # scales row-major and lay the weights out with `shuffle_weights`' default;
+    # MXFP8 (per_1x32) holds them gate/up-interleaved with shuffled E8M0 scales
+    # (`mxfp8_expert_layout`). Either is re-established per expert once its
+    # shards are in (`relayout_synced_experts`). per_Tensor shares one scale
+    # between w1 and w3, so it cannot be rewritten one shard at a time.
+    _SYNC_REQUANTIZED_TYPES = (
+        QuantType.per_1x128,
+        QuantType.per_Token,
+        QuantType.per_1x32,
+    )
 
     def _holds_syncable_fp8_experts(self) -> bool:
         """Whether the experts are FP8 of a scheme a sync can requantize one
@@ -5507,6 +5546,17 @@ class FusedMoE(torch.nn.Module):
             and self.w13_weight.element_size() == 1
             and self.num_fused_shared_experts == 0
             and self.shared_expert_staging is None
+            and (not self._holds_mxfp8_experts() or self._mxfp8_scales_per_expert())
+        )
+
+    def _holds_mxfp8_experts(self) -> bool:
+        """Whether `Fp8MoEMethod` holds these experts as MXFP8: gate/up-
+        interleaved weights with shuffled 2-D E8M0 scales, the layout its
+        `mxfp8_expert_layout` builds. A sync's scale slots and relayout follow
+        from this one answer."""
+        method = self.quant_method
+        return (
+            isinstance(method, Fp8MoEMethod) and method.quant_type == QuantType.per_1x32
         )
 
     def _w2_scales_span_tp(self) -> bool:
@@ -5542,6 +5592,63 @@ class FusedMoE(torch.nn.Module):
             f"on their own, or run TP1"
         )
 
+    def _mxfp8_scales_per_expert(self) -> bool:
+        """Whether this layer's shuffled MXFP8 scales hold each expert as a
+        block of rows, which is what lets a sync relay out one expert.
+
+        gfx950's shuffle keeps (experts * rows, K // 32 padded to 8); gfx1250's
+        n32k4 one gives a 3-D scale, which the shape check refuses. A rank's w2
+        columns must also make whole 1x32 blocks: otherwise the load quantizes
+        the gathered row.
+        """
+        if self.intermediate_size_per_partition % 32:
+            return False
+        for weight, scale in (
+            (self.w13_weight, self.w13_weight_scale),
+            (self.w2_weight, self.w2_weight_scale),
+        ):
+            experts, rows, k = weight.shape
+            cols = -(-k // 32)
+            if tuple(scale.shape) != (experts * rows, -(-cols // 8) * 8):
+                return False
+        return True
+
+    def _synced_scale_slot(self, shard_id: str, expert_id: int) -> torch.Tensor:
+        """Where `requantize_expert_shard` writes an expert's row-major scale:
+        the expert's own slice, or for MXFP8 experts its block of rows of the
+        shuffled 2-D scale, as wide as the scale before the shuffle padded it.
+        """
+        gate_up = shard_id in ("w1", "w3")
+        weight = self.w13_weight if gate_up else self.w2_weight
+        scale = self.w13_weight_scale if gate_up else self.w2_weight_scale
+        if not self._holds_mxfp8_experts():
+            return scale.data[expert_id]
+        rows, k = weight.shape[1:]
+        return scale.data[expert_id * rows : (expert_id + 1) * rows, : -(-k // 32)]
+
+    def relayout_synced_experts(self, param_name: str, expert_ids: list[int]) -> None:
+        """Lay out, in place, experts a sync wrote row-major into *param_name*
+        (w13_weight or w2_weight) the way the load left them."""
+        weight = getattr(self, param_name)
+        if not self._holds_mxfp8_experts():
+            shuffle_expert_slices(weight, expert_ids)
+            return
+        gate_up = param_name == "w13_weight"
+        scale = self.w13_weight_scale if gate_up else self.w2_weight_scale
+        rows = weight.shape[1]
+        shard_id = "w1" if gate_up else "w2"
+        for expert_id in expert_ids:
+            block = slice(expert_id * rows, (expert_id + 1) * rows)
+            laid_out, laid_out_scale = mxfp8_expert_layout(
+                weight.data[expert_id : expert_id + 1],
+                self._synced_scale_slot(shard_id, expert_id).clone()[None],
+                1,
+                gate_up,
+            )
+            weight.data[expert_id].copy_(laid_out[0])
+            scale.data[block].copy_(laid_out_scale)
+        weight.is_shuffled = True
+
     def _write_online_quant_shard(
         self,
         expert_id: int,
@@ -5551,10 +5658,13 @@ class FusedMoE(torch.nn.Module):
         quant_dtype: torch.dtype,
         *,
         w2_full_row: bool = False,
+        synced: bool = False,
     ) -> None:
         """Quantize one expert shard as online quantization does and write its
         weight and scale in place: for the load (`_online_quant`) and for a
-        weight sync (`requantize_expert_shard`) alike.
+        weight sync (`requantize_expert_shard`, *synced*) alike. The load
+        writes the scale into the expert's own slice, before the layout; a
+        sync into `_synced_scale_slot`.
 
         *weight* is this rank's shard: w1 or w3 rows for their half of w13, or
         w2 -- unless *w2_full_row*, where it is the row gathered across the TP
@@ -5575,7 +5685,11 @@ class FusedMoE(torch.nn.Module):
                 load_full=True,
             )
             self._load_quant_weight_scale(
-                expert_data=self.w13_weight_scale.data[expert_id],
+                expert_data=(
+                    self._synced_scale_slot(shard_id, expert_id)
+                    if synced
+                    else self.w13_weight_scale.data[expert_id]
+                ),
                 shard_dim=0,
                 shard_id=shard_id,
                 loaded_weight=scale,
@@ -5593,7 +5707,11 @@ class FusedMoE(torch.nn.Module):
             load_full=not w2_full_row,
         )
         self._load_quant_weight_scale(
-            expert_data=self.w2_weight_scale.data[expert_id],
+            expert_data=(
+                self._synced_scale_slot("w2", expert_id)
+                if synced
+                else self.w2_weight_scale.data[expert_id]
+            ),
             shard_dim=1,
             shard_id="w2",
             loaded_weight=scale,
@@ -5642,6 +5760,7 @@ class FusedMoE(torch.nn.Module):
             loaded_weight.narrow(dim, 0, self.intermediate_size_per_partition),
             self.quant_method.quant_type,
             self.quant_method.quant_dtype,
+            synced=True,
         )
 
     def weight_loader(

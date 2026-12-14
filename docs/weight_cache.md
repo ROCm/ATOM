@@ -19,20 +19,35 @@ Checked on (MI355X, compile and graphs on):
   and back, `stop`, and `restore` under load; the daemon killed while the
   servers were stopped, and while a `restore` held them;
 - DeepSeek-V4.1-Flash, TP4 with DSpark: restart, `stop`, `restore` (a `load`
-  is refused).
+  is refused);
+- DeepSeek-V4-Flash, TP4, a prefill and a decode server on two nodes
+  (`mooncake` over TCP, `ATOM_MONO_ENABLE=0`): a restart of each; idle,
+  `stop`, `restore`, and `load` of another checkpoint and back on each, each
+  rank's weights then equal to a disk load's; under traffic, a `stop` and a
+  `load` refused on either, with no request ended;
+- DeepSeek-V4-Flash, DP attention + EP on 16 DP ranks across two nodes
+  (`--all2all-backend rccl`, `ATOM_MONO_ENABLE=0`): a first start and a
+  restart map every rank from its node's daemon, each rank's weights equal
+  to a disk load's; `load` of another checkpoint and back, written by both
+  nodes' daemons; `stop`, then a `load`; a `load` of a directory one node
+  lacks (refused); a node's daemon killed while the servers were stopped;
+  `ATOM_PRELOAD` on one node only (the launch fails, saying so). No request
+  was part of these runs: on the machines used that launch answers only its
+  first request, with the cache or without.
 
 Not run on this version: the acceptance rate of a drafter mapped from the
 daemon; a `restore` that has to write (the daemon's own rewrite after a
-launch was killed is the same write); a `stop` on a server with a KV
-connector. Other models and settings are
-untested. The server's log says when a daemon's weights cannot be used, and
-why.
+launch was killed is the same write); a `stop` or a `load` on a P/D server
+with a `moriio` connector, with KV over RDMA, or with several connectors
+(`multi`). Other models and settings are untested. The server's log says
+when a daemon's weights cannot be used, and why.
 
 Not refused, and not run with the cache: prefill or decode context
 parallelism, mixed prefill-decode scheduling, several API server processes
 (`--api-server-count`), the gRPC port, data parallelism without expert
 parallelism, online-quantized checkpoints, and mono kernels serving with
-EPLB.
+EPLB. Of a launch across nodes, one layout was run (above); not run: tensor
+parallelism inside a DP rank, a drafter, and more than two nodes.
 
 ## Switching it on
 
@@ -69,7 +84,8 @@ A launch goes without the cache, with a warning, and loads from disk:
 
 - with `--fake-eplb`, pipeline parallelism, sequence parallelism
   (`--sequence-parallel-size` above 1), streaming online quantization
-  (`ATOM_ONLINE_QUANT_STREAMING=1`), multi-node DP or TP, or a custom runner
+  (`ATOM_ONLINE_QUANT_STREAMING=1`), tensor parallelism across nodes, EPLB
+  or a KV connector with data parallelism across nodes, or a custom runner
   (`ATOM_PRELOAD=daemon` fails instead; a daemon already on those GPUs stays
   until it is stopped by hand);
 - when the server is its container's PID 1, whose exit stops the container and
@@ -156,7 +172,8 @@ Answers of the three POSTs:
 | 500 | as 400 | Failed after it began. `stopped` / `server_not_resumed` say which servers serve nothing until another `load` (but for a daemon that went meanwhile: see below). |
 
 A 400 has only `success` and `message` when no daemon holds the server's
-weights, and for a `load` without `model_path`.
+weights, for a `load` without `model_path`, and for a launch across nodes
+for a `restore`, and for a `load` once its servers serve nothing more.
 
 Three cases to know:
 
@@ -266,23 +283,100 @@ A `load` is refused:
 A server that takes no other weights still takes a `stop`, a `load` of the
 checkpoint held, and a `restore` that writes nothing.
 
-A server with a KV connector (P/D, an offload tier) takes no `stop` either:
-the requests it would end are not told to the node it exchanges KV with, and
-an offload tier cannot forget the KV of other weights. While one has a
-daemon's weights, a `stop`, a `load` of another checkpoint and a `restore`
-that has to write are refused for every server on that daemon. The `load`
-is refused before any server is told. The `restore` is refused once the
-servers have held their engines and undone their changes: no request ends,
-and they go on. The `stop` is refused only once the other servers on that
-daemon have ended their requests: they serve on, the requests they had are
-gone. A `restore` that finds nothing to write is done: it holds the engines
-and ends no request.
+A server with a KV connector ends no request for a `stop`, a `load` of
+another checkpoint or a `restore` that has to write: the node it exchanges
+KV with would not be told.
+
+- A prefill or decode server of a P/D deployment (a `moriio` or `mooncake`
+  connector as `kv_producer` or `kv_consumer`), whose connector only moves a
+  request's KV between servers, takes them while it has no request and no KV
+  transfer in flight (it waits up to 30 s for the transfers), and refuses
+  them otherwise: drain it at the router and ask again.
+- Any other takes none of them: an offload tier, alone or beside a P/D
+  connector, cannot forget the KV of other weights, and a shared KV pool
+  holds KV its other servers go on reading. Its `load` is refused before any
+  server is told.
+
+Such a refusal ends no request on any server of that daemon: those with a KV
+connector are told first. A `restore` is refused once the servers have held
+their engines and undone their changes, and they go on. A `restore` that
+finds nothing to write is done: it holds the engines and ends no request.
+
+### P/D on several servers
+
+Each server has the weights of its own daemon, and a `load` writes those
+only. Nothing checks that a prefill server and a decode server hold the same
+checkpoint: KV computed with one and decoded with the other gives wrong
+output and no error. The refusal above is no guard against that: a server
+under load takes a `load` in a gap between two requests. And the router sends
+a request to the decode server only after its prefill, so an idle decode
+server does not know of one that is being prefilled for it. To load another
+checkpoint:
+
+1. Take the traffic away at the router and wait until it has no request in
+   flight to these servers. Keep it so until step 4: a server's own check
+   sees the requests its scheduler has, not one it has taken and not yet
+   scheduled, nor one that comes later.
+2. `load` on every prefill server. One that still has a request or a transfer
+   in flight refuses: ask again. Once it is done, every KV that server handed
+   off has arrived whole.
+3. Then `load` on every decode server, the same way.
+4. Give the traffic back.
+
+A request that reaches a stopped P/D server waits, as on any server (see
+[Requests](#requests)), until the router gives up on it
+(`--request-timeout-secs`, 1800 s by default). A prefill server keeps the
+KV of a request until its decode server has read it, and refuses a `stop` or
+a `load` until then.
+
+## Data parallelism across nodes
+
+A launch whose DP ranks are on several nodes
+([distributed guide](distributed_guide.md), multi-node data parallelism and
+wide expert parallelism) has a daemon on each node, for the ranks that node
+runs. Each node's launch finds, starts or replaces its own, as a launch on
+one node does, and a restart maps each node's weights from its daemon.
+
+- Set `ATOM_PRELOAD` alike on every node. Every node's launch uses a daemon
+  or none does: a launch where only some do fails as its ranks load, and says
+  so (the main process of a node that goes without says why). For that, the
+  ranks of every launch across nodes, with the cache or without, agree once
+  on their process group before they load.
+- A daemon's ranks build their shards in the parallel groups of their own
+  node, told each rank's place in the launch's groups (see
+  [Known limits](#known-limits)). A server takes a daemon's weights only if
+  that daemon's rank was at the place the server's own rank is at.
+- A daemon of such a launch serves that launch alone, as with [EPLB](#eplb):
+  another launch on its GPUs fails, saying so; one that comes while the
+  launch before is still going waits for it. A node's daemon cannot always
+  tell the two apart, so the one that fails may wait up to a minute first.
+- The routes are those of the launch's API server, on its coordinator (the
+  node of DP rank 0). A `load` has every node's daemon write the checkpoint:
+  each gets ready with the servers serving on; once all are ready the
+  servers stop, on every node; every daemon writes; and the servers go on
+  once all have. `model_path` names a directory on every node.
+- If a node cannot get ready, the `load` is refused and every server serves
+  on (answered once every node's daemon has let go of it; a daemon waits up
+  to 10 minutes for the other nodes to get ready). If a node's write fails,
+  the servers stay stopped (status 500) until a `load` has that node write:
+  of either checkpoint, as after any failed write. Nothing else puts them to
+  use meanwhile.
+- A node's daemon that has gone is found by the next `load`. If the servers
+  are stopped then, they serve nothing more (`/health` answers 503): restart
+  the launch.
+- `stop` stops the servers on every node. A `restore` is refused: it would
+  reach the coordinator's daemon alone. A `load` of the checkpoint held puts
+  stopped servers to use again.
+- With EPLB, or with a KV connector, such a launch goes without the cache.
+- `status` says what the coordinator's daemon holds, and whether the
+  launch's servers are stopped.
 
 ## Requests
 
 - A server ends the requests it has when the weights stop: for a `stop`, for
   a `load` (once the checkpoint is ready to be written, not before) and for a
   `restore` that has to write. It finishes the forward step it is in first.
+  A server with a KV connector has none then (see above).
 - Each ended request is answered 503 and which of the three ended it; a
   streaming one, whose 200 went out when it was taken, gets an error event in
   its API's form (on the chat and completions routes with the code
@@ -356,9 +450,13 @@ come by itself:
   by a `load`);
 - `load` for a model with a post-load hook (the hook run again, and its
   graphs captured again, after the write);
-- `stop` and `load` with a KV connector;
+- `stop` and `load` on a P/D server that has requests (ended on both
+  servers), and on one with an offload tier; a check that a prefill and a
+  decode server hold the same weights;
 - the cache under pipeline parallelism and with streaming online
   quantization;
+- for a launch across nodes: `restore`, EPLB, a KV connector, and tensor
+  parallelism across nodes;
 - other ways to treat the requests a server has at a `load` than ending
   them;
 - one writer of served weights: an RL runner (`atom/rollout`) writes the
@@ -411,6 +509,15 @@ come by itself:
 - **One container.** A daemon and the servers that use it run in one
   container: its sockets are in that container's `/tmp`, and it is stopped by
   process id.
+- **Groups that span nodes.** The daemon of a launch across nodes has the
+  ranks of its own node only. Building and loading a model there may read
+  each rank's place in a parallel group that spans the nodes (world, DP, EP)
+  and the group's size. A model that uses such a group's process group (for
+  its size, or a collective) fails in the daemon, and its launch loads from
+  disk at every start: run it without `ATOM_PRELOAD`. GLM-4 MoE, GLM-5-Next
+  and Qwen3-Next read the EP group's process group when they are built.
+  Nothing else is checked: a group's list of ranks and torch's default
+  process group are the node's own in the daemon.
 - **Two launches seconds apart.** A daemon is seen once it holds its GPUs. A
   second launch on the same GPUs that starts before that starts a daemon of
   its own, and one of the two launches then gets no daemon's weights (it

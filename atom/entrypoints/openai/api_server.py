@@ -65,7 +65,7 @@ from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.engine_utility import DEFAULT_CAPTURE_TIMEOUT_S
 from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
 from atom.model_loader.weight_cache import session as weight_session
@@ -1216,12 +1216,14 @@ def _early_handoff_answer(transfer_id: str, dp_rank: int) -> dict[str, Any]:
 
 def _prefill_succeeded(finish_reason: str | None) -> bool:
     """Whether a finished prefill leg handed its KV off (see
-    `produced_no_handoff`, whose leave reason the engine reports)."""
+    `produced_no_handoff`, whose leave reason the engine reports). One the
+    server ended itself did not."""
     reason = finish_reason or ""
     return bool(reason) and not (
         reason == "aborted"
         or reason.startswith("unschedulable")
         or reason.endswith("_error")
+        or server_abort(reason) is not None
     )
 
 
@@ -1230,7 +1232,8 @@ async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) ->
     prefill (`_early_answers` posts `_EARLY_SCHEDULED`). A request that ends
     first and handed its KV off was scheduled, its notice still on the way:
     answer it, and line 2 follows at once. One that ends otherwise was never
-    prefilled: fail it like a prefill error. The router leaving aborts it."""
+    prefilled: fail it like a prefill error, or as the server answers a
+    request it ended itself. The router leaving aborts it."""
     ended = False
     try:
         while True:
@@ -1243,6 +1246,7 @@ async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) ->
                 if _prefill_succeeded(reason):
                     token_queue.put_nowait(item)  # line 2's
                     return
+                raise_for_server_abort(reason)  # 503 and why, as on any route
                 raise RuntimeError(
                     "P/D early handoff: prefill ended before it was scheduled "
                     f"({reason})"

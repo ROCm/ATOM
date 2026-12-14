@@ -28,9 +28,10 @@ from types import SimpleNamespace
 
 import torch
 from aiter import destroy_dist_env
+from aiter.dist.parallel_state import get_dp_group, get_ep_group, get_world_group
 from torch import nn
 
-from atom.config import local_device_index
+from atom.config import local_device_index, set_current_atom_config
 from atom.kv_transfer.disaggregation import kv_config_has_producer
 from atom.model_engine.engine_core_mgr import launch_ranks
 from atom.model_engine.llm_engine import prepare_config
@@ -64,6 +65,7 @@ from atom.model_loader.weight_cache.key import (
     _without_source,
     compute_key,
     exported_structure,
+    group_places,
     structure,
 )
 from atom.model_loader.weight_cache.preload import (
@@ -90,7 +92,11 @@ from atom.model_loader.weight_utils import (
     swap_param,
     zeroed_like,
 )
-from atom.process_env import setup_weight_cache_rank_process
+from atom.process_env import (
+    pageable_copy_env,
+    scoped_env,
+    setup_weight_cache_rank_process,
+)
 from atom.utils import (
     enable_orphan_reaping,
     get_hf_text_config,
@@ -98,6 +104,7 @@ from atom.utils import (
     shutdown_all_processes,
     worker_process_name,
 )
+from atom.utils.distributed.utils import dp_spans_nodes
 from atom.utils.gc_utils import tune_gc
 from atom.utils.numa_utils import numa_bind_to_node
 from atom.utils.pci_topology import gpu_pci_bdf
@@ -183,6 +190,9 @@ def _launch(held, model: str):
         )
     # As the engine's CoreManager hosts it.
     pc = config.parallel_config
+    if dp_spans_nodes(pc):
+        # The launch's is on another node: this daemon's ranks meet here.
+        pc.data_parallel_master_ip = "127.0.0.1"
     store = torch.distributed.TCPStore(
         pc.data_parallel_master_ip, 0, is_master=True, wait_for_workers=False
     )
@@ -229,6 +239,7 @@ def run_daemon(engine_args) -> None:
     moves = ranks[0][1].eplb_enable
     server = _Server(daemon_socket(os.getpid()), "daemon", ranks=n, moves=moves)
     server.model = model  # the checkpoint its weights are
+    server.across = dp_spans_nodes(config.parallel_config)
     server.watch_idle(_IDLE_TIMEOUT_S, lambda: idle.append(1), all_serving)
     # The GPU each rank holds, and the processes of a `load` under way.
     gpus, loaders = [None] * n, []
@@ -236,8 +247,10 @@ def run_daemon(engine_args) -> None:
         held, model, server, gpus, keys, loaders, only, said
     )
     server.restore = lambda said: _restore(server, gpus, said)
-    for p in procs:
-        p.start()
+    # They copy the checkpoint to their GPUs as a model runner does.
+    with scoped_env(**pageable_copy_env()):
+        for p in procs:
+            p.start()
     serving: set[int] = set()
     exited = []
     while not (signaled or idle):
@@ -376,8 +389,9 @@ def _load(held, model, server, gpus, keys, loaders, only=None, said=None) -> lis
         for i, (rank, cfg) in enumerate(ranks)
     ]
     try:
-        for p in loaders:
-            p.start()
+        with scoped_env(**pageable_copy_env()):
+            for p in loaders:
+                p.start()
         # Theirs alone from here: one that dies ends its pipe, so no send to
         # it waits for good.
         for _, theirs in pipes:
@@ -393,8 +407,11 @@ def _load(held, model, server, gpus, keys, loaders, only=None, said=None) -> lis
             return why
         # Every rank writes the same ones: a group's load may be collective.
         groups = None if only is None else sorted(set().union(*needs))
+        # A launch that stops its servers itself: once it says they are.
+        why = server.stopped_by_launch()
         t1 = time.monotonic()
-        why = [] if server.stopped else server.stop(load=model, restore=again)
+        if not (why or server.stopped):
+            why = server.stop(load=model, restore=again)
         if why:
             return ["a server that has the weights cannot stop using them:"] + why
         if said is not None:
@@ -836,10 +853,40 @@ class _DaemonLoad:
         return self.rec.model
 
 
+class _OtherNodes:
+    """In a daemon's rank, in place of the process groups of a parallel
+    group that spans the nodes: its other ranks are in other nodes' daemons."""
+
+    def __getattr__(self, name):
+        raise RuntimeError(
+            "the weight cache daemon of a launch across nodes has the ranks of "
+            "its own node only: this load uses a parallel group that spans the "
+            "nodes for more than its rank's place in it and its size"
+        )
+
+
 def _init_env(config, rank: int):
     """`init_model_env` for a process that only loads: without the device
-    communicators (several GiB per GPU)."""
-    return init_model_env(config, rank, device_communicators=False)
+    communicators (several GiB per GPU). The ranks of a launch across nodes
+    form the groups of their own node, whose daemon this is. The groups that
+    span the nodes are given each rank's place in the launch's and its size,
+    which is what building a model reads of them; their process groups
+    fail here (`_OtherNodes`), and the launch then loads from disk."""
+    pc = config.parallel_config
+    if not dp_spans_nodes(pc):
+        return init_model_env(config, rank, device_communicators=False)
+    node = copy.deepcopy(config)
+    node.parallel_config.data_parallel_size = pc.data_parallel_size_local
+    node.parallel_config.data_parallel_rank = pc.data_parallel_rank_local
+    device = init_model_env(node, rank, device_communicators=False)
+    set_current_atom_config(config)
+    first = pc.data_parallel_rank - pc.data_parallel_rank_local  # of this node
+    for group in (get_world_group(), get_dp_group(), get_ep_group()):
+        each = group.world_size // pc.data_parallel_size_local  # of one DP rank
+        group.rank_in_group += first * each
+        group.world_size = each * pc.data_parallel_size
+        group.cpu_group = group.device_group = _OtherNodes()
+    return device
 
 
 def _load_draft(config, device, target, rank: int) -> SimpleNamespace | None:
@@ -956,6 +1003,7 @@ def _load_and_serve(config, rank, device, conn, lock, t0, launch_key):
     parts = [export, process] + ([draft["export"], draft["process"]] if draft else [])
     keys = [list(p["views"]) for p in parts]
     views = {k: v for p in parts for k, v in p.pop("views").items()}
+    here = group_places()  # read while the groups stand
     pool = _release_other_memory(views, device, label)
     handles = share_storages(views)
     for p, ks in zip(parts, keys):
@@ -966,6 +1014,7 @@ def _load_and_serve(config, rank, device, conn, lock, t0, launch_key):
     load_extra = max(_own_device_memory(device) - total, 0)
     payload = {
         "key": load.key,
+        "group_places": here,
         "structure": exported_structure(rec.built, export),
         "export": export,
         "process": process,

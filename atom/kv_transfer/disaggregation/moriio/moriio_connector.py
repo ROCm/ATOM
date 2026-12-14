@@ -2224,6 +2224,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     4. Managing transfer_id <-> request_id mappings.
     """
 
+    only_moves_kv = True
+
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
         self.is_producer = (

@@ -124,8 +124,9 @@ class KVBlockPool(ABC):
         """How many of the first `n` of `block_ids` (distinct) are held."""
 
     @abstractmethod
-    def publish(self, block_id: int, h: int, token_ids: array.array) -> None:
-        """Index `block_id` under the content hash of the tokens it now holds."""
+    def publish(self, block_id: int, h: int, token_ids: array.array | bytes) -> None:
+        """Index `block_id` under the content hash of the tokens it now holds:
+        an `array("i")` slice or its int32 bytes, kept as `Block.token_bytes`."""
 
     @abstractmethod
     def clear_index(self) -> None:

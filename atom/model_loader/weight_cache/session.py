@@ -18,7 +18,11 @@ from typing import NamedTuple
 
 from atom.config import local_device_index
 from atom.model_engine.engine_core_mgr import launch_ranks
-from atom.model_engine.engine_utility import WEIGHTS_IN_USE_CMD, WEIGHTS_STOPPED_CMD
+from atom.model_engine.engine_utility import (
+    WEIGHTS_IN_USE_CMD,
+    WEIGHTS_NODE_CMD,
+    WEIGHTS_STOPPED_CMD,
+)
 from atom.model_engine.request import SERVER_ABORT_REASON
 from atom.model_loader.weight_cache.key import compute_key
 from atom.model_loader.weight_cache.preload import (
@@ -37,6 +41,7 @@ from atom.model_loader.weight_cache.preload import (
     unsupported,
     vram_used,
 )
+from atom.model_loader.weight_cache.relay import NodeLoad
 from atom.model_loader.weight_cache.transport import (
     PROTOCOL,
     _answered,
@@ -48,6 +53,7 @@ from atom.model_loader.weight_cache.transport import (
     gpu_path,
 )
 from atom.model_loader.weight_cache.values import _TAG, _Miss, logger
+from atom.utils.distributed.utils import dp_spans_nodes
 
 # The launch's connection to its daemon's socket: open, the launch uses the
 # daemon, from before its ranks take their weights.
@@ -55,7 +61,8 @@ _control: socket.socket | None = None
 # What this process's launch decided (_find_or_start), while it uses a
 # daemon: its ranks have it in their Config (weight_cache_session).
 _session: dict | None = None
-# The launch's servers are stopped by its daemon, and not resumed (_listen).
+# The launch's servers are stopped, and not resumed: as its daemon told it
+# (_listen), or by itself for a load across nodes (_load_across).
 _stopped = False
 # Why they serve nothing more: the daemon went while they were stopped.
 _lost: str | None = None
@@ -64,6 +71,23 @@ _mine: list = []
 # Where the daemon says the launch before left the experts it moved
 # (_Server._placement), for the launch's ranks.
 _placement: dict = {}
+# Whether the launch's engines have a KV connector, kept for serve_notices.
+_kv_connector = False
+# Whether the launch's ranks are on several nodes, each with a daemon of its
+# own. Its coordinator's main process tells every node's engines (``_tell``:
+# their utility command, from serve_notices), and a `load` asked there
+# reaches the other nodes' daemons through them (_load_across, one at a time).
+_across = False
+_tell = None
+_loading = threading.Lock()
+# The weights changed and the launch's engines have not gone on with them
+# yet: they are told so at the next `weights_in_use`, whatever that one says.
+_owed = False
+# A load across nodes began to write and not every node's daemon has said
+# it holds the checkpoint: the launch's servers go on with none until one has.
+_uneven = False
+# A load across nodes told the launch's engines to go on, and one could not.
+_unfollowed = False
 
 
 class _Rank(NamedTuple):
@@ -93,7 +117,7 @@ def open_session(config, model: str, kwargs: dict) -> bool:
     to serve (`serve_notices`) and to close (`close_session`). False: it goes
     without the cache, and calls neither. Raises when the daemon on the
     launch's GPUs would have to be replaced and other servers use it."""
-    global _session
+    global _session, _kv_connector, _across
     if _session is not None:
         # One launch a process: this engine's ranks must not take, or stop,
         # the daemon of the one that has it, whose session stays as it is.
@@ -117,14 +141,17 @@ def open_session(config, model: str, kwargs: dict) -> bool:
         _off(f"no weight cache daemon could be looked for or started ({e!r})")
         return False
     config.weight_cache_session = _session = session
+    _kv_connector = bool(config.kv_transfer_config)
+    _across = dp_spans_nodes(config.parallel_config)
     return True
 
 
 def close_session() -> None:
     """The launch uses its daemon no more: the engine whose session it is
     closes, or its ranks load from disk."""
-    global _control, _session, _stopped, _lost
-    _session, _stopped, _lost = None, False, None
+    global _control, _session, _stopped, _lost, _owed, _uneven, _unfollowed, _tell
+    _session, _stopped, _lost, _tell = None, False, None, None
+    _owed = _uneven = _unfollowed = False
     conn, _control = _control, None
     if conn is not None:
         with contextlib.suppress(OSError):
@@ -191,7 +218,11 @@ def serve_notices(tell) -> bool:
     **args)``: every engine's answer, raising why one could not): from here
     on they do what the daemon's `stop`, `load` and `restore` ask of the
     servers that have its weights. False: the session is closed, no longer
-    that engine's to close (the process's next engine may open one)."""
+    that engine's to close (the process's next engine may open one). Of a
+    launch across nodes its coordinator's engine calls this: ``tell`` reaches
+    the engines of every node."""
+    global _tell
+    _tell = tell
     if not all(session_holds(_session, p) for p in _session["paths"]):
         # No daemon to ask from here: its ranks could not use its weights and
         # stopped it (client), or it has gone since they took them.
@@ -227,7 +258,7 @@ def serve_notices(tell) -> bool:
         logger.info(f"{_TAG} this server will refuse a load of other weights: {why}")
     tell(WEIGHTS_IN_USE_CMD, changed=False)
     with contextlib.suppress(OSError):  # the daemon may have gone
-        _send(_control, {"serves": True, "rewrite": why})
+        _send(_control, {"serves": True, "rewrite": why, "kv_connector": _kv_connector})
     threading.Thread(
         target=_listen, args=(_control, tell), name="weight-cache", daemon=True
     ).start()
@@ -297,7 +328,9 @@ def change_weights(cmd: str, model: str | None, said: dict) -> list[str]:
     why it did not ([]: it did); ``said``: what else the daemon answered
     (`_Server._change`: what a restore did, whether the servers are stopped,
     ``failed`` for one not done after it began, ``busy`` while another one is
-    under way), or ``unreachable``: it could not be asked."""
+    under way), or ``unreachable``: it could not be asked. For a launch
+    across nodes a `load` asks every node's daemon and ``said`` is the
+    launch's own account (`_load_across`); a `restore` is refused."""
     what = f"{cmd} of {model}" if model else cmd
     logger.info(f"{_TAG} {what} asked for")
     started = time.monotonic()
@@ -316,12 +349,22 @@ def _change(cmd: str, model: str | None, said: dict) -> list[str]:
     session = _held()
     if session is None:
         return ["no weight cache daemon holds this server's weights (ATOM_PRELOAD)"]
+    if _across and cmd == "restore":
+        why = (
+            "this launch's ranks are on several nodes, each with a weight cache "
+            "daemon of its own, and a restore reaches only this node's: load "
+            "the checkpoint it holds instead"
+        )
+        return [why]
+    if _across and cmd == "load":
+        return [_lost] if _lost else _load_across(session, model, said)
+    before = _stopped, _unfollowed
     request = {"cmd": cmd, **({"model": model} if model else {})}
     try:
         reply = _ask(session, request, None)  # a load takes as long as loading
     except _Unanswered as e:
         # It may have stopped the servers, or begun to write: not a refusal.
-        said.update(failed=True, stopped=_stopped, unfollowed=False)
+        said.update(failed=True, stopped=_stopped, unfollowed=_unfollowed)
         why = f"the daemon has gone before it answered ({e})"
         if _stopped:  # what becomes of it, its listener finds after this answer
             why += ": this server was stopped then, its health check tells the rest"
@@ -330,7 +373,114 @@ def _change(cmd: str, model: str | None, said: dict) -> list[str]:
         said["unreachable"] = True
         return [f"the daemon does not answer: {e!r}"]
     said.update(reply)
-    return reply.get("why") or ([reply["error"]] if "error" in reply else [])
+    why = reply.get("why") or ([reply["error"]] if "error" in reply else [])
+    if _across and "stopped" in reply:
+        # A `stop`: its servers' state is this process's, not this daemon's.
+        now = _stopped, _unfollowed
+        failed = bool(why) and now != before
+        said.update(stopped=now[0], unfollowed=now[1], failed=failed)
+    return why
+
+
+def _nodes_said(here: NodeLoad, ready: bool) -> dict:
+    """What every node's daemon has answered to the launch's load, by node:
+    this node's (``here``) and the others' (an engine of each asked its own:
+    `relay.node_load`). Once each has answered, or with ``ready`` is ready
+    to write."""
+    while True:
+        said = {"this node": here.said or {}}
+        for rank, reply in enumerate(_tell(WEIGHTS_NODE_CMD, do="said")):
+            if reply["result"] is not None:
+                said[f"the node of DP rank {rank}"] = reply["result"]
+        nodes = said.values()
+        if all("why" in node or (ready and node.get("ready")) for node in nodes):
+            return said
+        time.sleep(0.5)
+
+
+def _why_not(nodes: dict) -> list[str]:
+    """Why a node's daemon did not do its part of a load, by node."""
+    return [f"{name}: {w}" for name, node in nodes.items() for w in node.get("why", ())]
+
+
+def _load_across(session: dict, model: str, said: dict) -> list[str]:
+    """`load` for a launch whose ranks are on several nodes, each with a
+    daemon of its own. Every node's daemon gets ready to write, the servers
+    serving on: this node's asked from here, the others' by an engine of
+    their node. Then the launch's servers stop, on every node, every daemon
+    writes, and the servers go on once all have. The daemons tell this
+    launch nothing meanwhile: it stops and resumes its engines itself. A
+    node that did not write leaves them stopped until a load every node does
+    (``_uneven``); one whose daemon has gone by then, for good (`_lose`)."""
+    global _stopped, _owed, _uneven, _unfollowed
+    if not _loading.acquire(blocking=False):
+        said["busy"] = True
+        return ["another load is under way"]
+    here = NodeLoad(session, model)
+    head, why, nodes = "a node of this launch cannot load it:", [], {}
+    changed = False  # whether anything is no longer as it was found
+    try:
+        _tell(WEIGHTS_NODE_CMD, do="load", model=model)
+        nodes = _nodes_said(here, ready=True)
+        why = _why_not(nodes)
+        # Refused as a node's daemon answered: busy, or not to be reached.
+        for kind in ("busy", "unreachable"):
+            if any(node.get(kind) for node in nodes.values()):
+                said[kind] = True
+        writes = not why and any(node.get("ready") for node in nodes.values())
+        if writes and not _stopped:
+            try:
+                _stop(_tell, False, _ENDED_BY_LOAD)
+                _stopped = changed = True
+            except Exception as e:  # noqa: BLE001 - an engine that cannot stop
+                why = [f"a server cannot stop using the weights: {e}"]
+                try:
+                    _tell(WEIGHTS_IN_USE_CMD, changed=False)  # those that did stop
+                except Exception as e:  # noqa: BLE001 - nor go on, then
+                    why.append(f"and one that did stop cannot go on: {e}")
+                    changed = _unfollowed = True
+        if writes and not why:
+            head = "not every node holds that checkpoint now, load again:"
+            changed = _owed = _uneven = True
+            here.go(True)
+            _tell(WEIGHTS_NODE_CMD, do="go", ok=True)
+            nodes = _nodes_said(here, ready=False)
+            why = _why_not(nodes)
+        if (_stopped or _unfollowed) and not why:
+            head = "the weights are loaded, but a server cannot go on:"
+            # Every node holds it; unfollowed until its engines have gone on.
+            changed, _uneven, _unfollowed = True, False, True
+            _tell(WEIGHTS_IN_USE_CMD, changed=_owed)
+            _stopped = _owed = _unfollowed = False
+    except Exception as e:  # noqa: BLE001 - its engines did not do as told
+        why = [str(e) or repr(e)]
+    finally:
+        here.go(False)  # given up, if it still waits to be told
+        with contextlib.suppress(Exception):
+            _tell(WEIGHTS_NODE_CMD, do="go", ok=False)
+            # Each has let go of the load: it can be asked again at once.
+            nodes = _nodes_said(here, ready=False)
+        _loading.release()
+    if _stopped and any(node.get("gone") for node in nodes.values()):
+        logger.error(
+            f"{_TAG} a node's weight cache daemon has gone while this launch's "
+            "servers were stopped: they serve nothing more, restart it"
+        )
+        _lose(_tell)
+    failed = bool(why) and changed
+    said.update(stopped=_stopped, unfollowed=_unfollowed, failed=failed)
+    return [head, *why] if why else []
+
+
+def _lose(tell) -> None:
+    """The launch's servers are stopped and a daemon whose weights they have
+    has gone: they serve nothing more (`lost`)."""
+    global _lost
+    _lost = _ENDED_BY_LOSS
+    try:  # no request waits for weights that never come back
+        _stop(tell, False, _ENDED_BY_LOSS, closed=True)
+    except Exception as e:  # noqa: BLE001 - its engines may be gone too
+        logger.error(f"{_TAG} its requests could not be ended: {e!r}")
 
 
 def server_state(said: dict) -> dict:
@@ -356,6 +506,8 @@ def weights_status() -> dict | None:
     except Exception as e:  # noqa: BLE001 - gone, e.g. stopped with --force
         return {"error": f"the daemon does not answer: {e!r}"}
     state = daemon_state(path) or {}
+    if _across:  # its servers stop and go on by this process (_load_across)
+        said = {**said, "stopped": _stopped, "unfollowed": _unfollowed}
     return {
         "model_path": state.get("model"),
         **server_state(said),
@@ -372,15 +524,14 @@ _ENDED_BY_LOSS = (
     "the server's model weights were stopped and their weight cache daemon has "
     "gone: the server serves nothing more until it is restarted"
 )
+_UNEVEN = "a load left this launch's nodes with different checkpoints: load one again"
 
 
 def _listen(conn: socket.socket, tell) -> None:
     """Do what the daemon tells this launch, and answer why it could not."""
-    global _stopped, _lost
-    # Weights that changed, which its engines could not go on with: they are
-    # told so again at the next `use`, whatever that one says.
-    owed = False
-    # In use until a restore's `undo` held it, with no stop done since.
+    global _stopped, _owed, _unfollowed
+    # Stopped only by a restore's `undo` or by a stop it refused, with no stop
+    # done since it was in use: the daemon has written nothing meanwhile.
     only_held = False
     while True:
         try:
@@ -390,12 +541,12 @@ def _listen(conn: socket.socket, tell) -> None:
                 # No stop has reached this launch since: the daemon has
                 # written nothing, and the weights are used again as they are.
                 try:
-                    tell(WEIGHTS_IN_USE_CMD, changed=owed)
-                    _stopped = False
+                    tell(WEIGHTS_IN_USE_CMD, changed=_owed)
+                    _stopped = _owed = _unfollowed = False
                     logger.warning(
-                        f"{_TAG} the weight cache daemon has gone during a restore "
-                        "that had written nothing: this server serves on, and its "
-                        "weights can no longer be stopped, loaded or restored"
+                        f"{_TAG} the weight cache daemon has gone having written "
+                        "nothing since this server used its weights: it serves on, "
+                        "and they can no longer be stopped, loaded or restored"
                     )
                 except Exception as e:  # noqa: BLE001 - closed below instead
                     logger.error(f"{_TAG} this server could not go on: {e!r}")
@@ -405,11 +556,7 @@ def _listen(conn: socket.socket, tell) -> None:
                     f"{_TAG} the weight cache daemon has gone while this server "
                     "was stopped: it serves nothing more, restart it"
                 )
-                _lost = _ENDED_BY_LOSS
-                try:  # no request waits for weights that never come back
-                    _stop(tell, False, _ENDED_BY_LOSS, closed=True)
-                except Exception as e:  # noqa: BLE001 - its engines may be gone too
-                    logger.error(f"{_TAG} its requests could not be ended: {e!r}")
+                _lose(tell)
             return
         stops, undone = told["event"] != "use", None
         # The checkpoint a stop is for, or the one the weights now are.
@@ -418,9 +565,12 @@ def _listen(conn: socket.socket, tell) -> None:
             what = f"a load of {model} starts" if model else "the weights are stopped"
             if told["restore"]:
                 what = "a restore writes the weights again"
+            does = "ends the requests it has"
+            if _kv_connector:  # it ends none: refused with any in flight
+                does = "takes it with no request in flight"
             logger.warning(
-                f"{_TAG} {what}: this server ends the requests it has, and new "
-                "ones wait until the weights are in use again"
+                f"{_TAG} {what}: this server {does}, and new ones wait until the "
+                "weights are in use again"
             )
         try:
             if told["event"] == "undo":
@@ -431,13 +581,20 @@ def _listen(conn: socket.socket, tell) -> None:
                 only_held = not was  # a stop before it may have written
             elif stops:
                 # Until a `use` its engines follow; held no more, done or not.
+                unwritten = only_held or not _stopped
                 _stopped, only_held = True, False
                 ended = _ENDED_BY_LOAD if model else _ENDED_BY_STOP
-                _stop(tell, False, _ENDED_BY_RESTORE if told["restore"] else ended)
+                try:
+                    _stop(tell, False, _ENDED_BY_RESTORE if told["restore"] else ended)
+                except Exception:
+                    only_held = unwritten  # refused: nothing is written since
+                    raise
             else:
-                owed = owed or told["changed"]
-                tell(WEIGHTS_IN_USE_CMD, changed=owed)
-                owed = _stopped = only_held = False
+                if _uneven:  # only a load across nodes puts them to use again
+                    raise RuntimeError(_UNEVEN)
+                _owed = _owed or told["changed"]
+                tell(WEIGHTS_IN_USE_CMD, changed=_owed)
+                _owed = _stopped = _unfollowed = only_held = False
             why = None
         except Exception as e:  # noqa: BLE001 - told to the daemon
             why = str(e) or repr(e)  # never empty: that reads as done

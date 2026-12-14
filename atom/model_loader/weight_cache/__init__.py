@@ -17,7 +17,10 @@ daemon holds: the servers that have them stop using them, and go on once
 another checkpoint of the model is written into them, or once they are as
 their load left them. The write in place is the daemon's (daemon.py: ``_load``,
 ``_restore``, a process a GPU that loads a group of modules at a time), and
-transport.py holds the stopping and resuming of the servers around it.
+transport.py holds the stopping and resuming of the servers around it. A
+launch whose DP ranks are on several nodes has a daemon on each node; its
+``load`` is asked of every one (relay.py), and its coordinator's main
+process stops and resumes the servers itself (``session._load_across``).
 
 What the rest of ATOM calls: ``daemon.run_daemon``, ``session.change_weights``,
 ``weights_status``, ``server_state`` and ``lost`` (the API server),
@@ -29,7 +32,8 @@ and from ``client`` (the model runner)
 ``load_from_cache`` and ``load_drafter_from_cache``: a rank's model and
 drafter with the daemon's weights (None: the runner reads the checkpoint);
 ``daemon_load_extra``: what that daemon's process holds on the GPU beside
-them.
+them; ``relay.node_load`` (an engine's utility command): its node's part of
+a ``load`` of a launch across nodes.
 
 What it calls: a load from the daemon hands EPLB, if it runs, a move listener
 that tells the daemon where the experts go, and the placement to start from
