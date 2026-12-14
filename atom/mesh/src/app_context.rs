@@ -609,6 +609,9 @@ mod tests {
             kv_events: true,
             kv_storage_weight: weight,
             mooncake_admin_port: port,
+            // The store answers within the test, however busy the host: a lookup past its
+            // deadline counts for nothing, and A would stand alone.
+            kv_storage_deadline_ms: 10_000,
             ..Default::default()
         };
         let pool_config = config(0.0).resolved_prepare_pool().unwrap();
