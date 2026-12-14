@@ -13,7 +13,7 @@ here as can_split=False.
 """
 
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -251,3 +251,97 @@ def test_compiled_aux_tap_replays_live_context_on_cpu(monkeypatch):
             assert buffer.tolist() == [[v, v] for v in [1, 1, 3, 2, 2, 3]]
         finally:
             torch._dynamo.reset()
+
+
+def test_pp_relay_installs_its_destination_callbacks(monkeypatch):
+    with atom_without_aiter() as load:
+        pp = load("atom.spec_decode.pp_aux_relay")
+        aux = load("atom.spec_decode.aux_capture")
+        monkeypatch.setattr(
+            pp, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False)
+        )
+        monkeypatch.setattr(
+            aux,
+            "get_forward_context",
+            lambda: SimpleNamespace(
+                context=SimpleNamespace(
+                    is_draft=False, ubatch_token_offset=0, ubatch_token_order=None
+                )
+            ),
+        )
+        target = torch.nn.Module()
+        target.layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+        spec = pp.AuxCaptureSpec(
+            layer_ids=(0, 1), hidden_size=2, extract=lambda output, module: output
+        )
+        relay = pp.PPAuxRelay(spec, target)
+        relay.arm(target)
+        for rows in (3, 1):
+            first = torch.arange(rows * 2, dtype=torch.float32).reshape(rows, 2)
+            target.layers[0](first)
+            target.layers[1](first + 10)
+            torch.testing.assert_close(
+                relay.pack(None, rows), torch.cat((first, first + 10), dim=-1)
+            )
+            assert relay._send is None
+
+
+def test_sglang_surface_installs_its_destination_callbacks(monkeypatch):
+    # The receiver and installer are real; only unused SGLang dependencies
+    # are replaced so this handshake also runs in the CPU lane.
+    pools = ModuleType("sglang.srt.model_executor.forward_context")
+    batch_info = ModuleType("sglang.srt.model_executor.forward_batch_info")
+    batch_info.ForwardMode = type("ForwardMode", (), {})
+
+    def unused_pool():
+        raise AssertionError("arming auxiliary taps must not query SGLang pools")
+
+    pools.get_req_to_token_pool = unused_pool
+    pools.get_token_to_kv_pool = unused_pool
+    # Drop ATOM modules bound to these substitutes even on a GPU runner.
+    with atom_under_stubs() as load, monkeypatch.context() as patch:
+        patch.setitem(sys.modules, pools.__name__, pools)
+        patch.setitem(sys.modules, batch_info.__name__, batch_info)
+        surface_module = load("atom.plugin.sglang.deepseek_v41_dspark")
+        drafter = load("atom.spec_decode.drafter")
+        aux = load("atom.spec_decode.aux_capture")
+        patch.setattr(
+            aux,
+            "get_forward_context",
+            lambda: SimpleNamespace(
+                context=SimpleNamespace(
+                    is_draft=False, ubatch_token_offset=0, ubatch_token_order=None
+                )
+            ),
+        )
+        wrapper = torch.nn.Module()  # weak-referenceable, like the plugin wrapper
+        wrapper.model = torch.nn.Module()
+        wrapper.model.replay = False
+        wrapper.model.layers = torch.nn.ModuleList(
+            [torch.nn.Identity(), torch.nn.Identity()]
+        )
+        wrapper.atom_config = SimpleNamespace(
+            hf_config=SimpleNamespace(dspark_target_layer_ids=(0, 1), hidden_size=2)
+        )
+        surface = surface_module.V41DSparkTargetSurface(wrapper)
+        surface.attach_draft(
+            SimpleNamespace(
+                target_aux_capture_spec=lambda ids, hidden: drafter.AuxCaptureSpec(
+                    layer_ids=ids,
+                    hidden_size=hidden,
+                    extract=lambda inputs, module: inputs[0],
+                    capture="input",
+                )
+            )
+        )
+        surface.set_layers_to_capture((0, 1))
+        assert wrapper.capture_aux_hidden_states and surface.aux_width == 4
+        for rows in (3, 1):
+            surface.begin_forward()
+            first = torch.arange(rows * 2, dtype=torch.float32).reshape(rows, 2)
+            wrapper.model.layers[0](first)
+            wrapper.model.layers[1](first + 10)
+            torch.testing.assert_close(
+                surface.take_aux(rows), torch.cat((first, first + 10), dim=-1)
+            )
+            assert not surface._rows

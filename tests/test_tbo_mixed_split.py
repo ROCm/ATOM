@@ -191,10 +191,19 @@ def test_runner_routes_the_collective_cut(runner_cut, mixed):
         num_scheduled_tokens=np.asarray(tokens),
     )
     runner = SimpleNamespace(config=SimpleNamespace(prefill_context_parallel_size=1))
-    result = runner_cut(runner, _Mode(sum(tokens)), batch)
+    # DP may pad the running shape. Mixed still cuts scheduled rows only.
+    running_tokens = 2 * sum(tokens) + 2
+    result = runner_cut(runner, _Mode(running_tokens), batch)
     assert len(result.ubatch_slices) == 2
     assert result.ubatch_slices[0].token_slice.start == 0
-    assert result.ubatch_slices[-1].token_slice.stop == sum(tokens)
+    assert result.ubatch_slices[-1].token_slice.stop == (
+        sum(tokens) if mixed else running_tokens
+    )
+    if mixed:
+        assert all(s.scheduled_tokens == s.running_tokens for s in result.ubatch_slices)
+    else:
+        assert result.ubatch_slices[-1].scheduled_tokens == 0
+        assert result.ubatch_slices[-1].running_bs == 1
     assert all(
         (s.num_prefill_tokens is not None) == mixed for s in result.ubatch_slices
     )
@@ -209,7 +218,10 @@ def test_runner_rejects_invalid_mixed_collective_cut(runner_cut):
         num_scheduled_tokens=np.asarray([1, 8, 8]),
     )
     with pytest.raises(RuntimeError, match="invalid mixed split"):
-        runner_cut(SimpleNamespace(), _Mode(17), batch)
+        runner = SimpleNamespace(
+            config=SimpleNamespace(prefill_context_parallel_size=1)
+        )
+        runner_cut(runner, _Mode(17), batch)
 
 
 def test_precompute_and_split_agree_on_random_batches():

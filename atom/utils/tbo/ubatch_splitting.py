@@ -191,6 +191,29 @@ def cut_prefill_ubatches(
     return slices
 
 
+def cut_prefill_batch_ubatches(batch, running_tokens: int):
+    """Cut a non-PCP prefill after the collective decision.
+
+    Ordinary prefill includes DP padding, even a padding-only child. Mixed
+    splits scheduled tokens only and must cut strictly inside prefill.
+    """
+    if batch.is_mixed:
+        slices = split_mixed_token_midpoint(
+            batch.total_seqs_num,
+            batch.total_seqs_num_prefill,
+            batch.total_tokens_num_prefill,
+            batch.num_scheduled_tokens,
+        )
+        if slices is None:
+            raise RuntimeError(
+                "collective TBO decision admitted an invalid mixed split"
+            )
+        return tuple(slices)
+    return cut_prefill_ubatches(
+        batch.total_seqs_num_prefill, batch.num_scheduled_tokens, running_tokens
+    )
+
+
 def split_mixed_token_midpoint(
     num_reqs: int,
     num_prefill_seqs: int,
