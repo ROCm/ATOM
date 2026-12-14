@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import ast
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
 import msgpack
+import numpy as np
 import pytest
 import torch
 from aiter_stub import stubbed_aiter
@@ -51,6 +53,20 @@ def connector_method(name: str, namespace: dict):
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name
     )
     scope = dict(namespace)
+    exec(compile(ast.Module([node], []), str(CONNECTOR), "exec"), scope)  # noqa: S102
+    return scope[name]
+
+
+def connector_symbol(name: str, namespace: dict):
+    """A module-level function or class of the connector source, by name."""
+    tree = ast.parse(CONNECTOR.read_text())
+    node = next(
+        n
+        for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name == name
+    )
+    # A dataclass resolves string annotations through its module.
+    scope = {"__name__": __name__, **namespace}
     exec(compile(ast.Module([node], []), str(CONNECTOR), "exec"), scope)  # noqa: S102
     return scope[name]
 
@@ -192,6 +208,133 @@ class FabricPoolMemoryTest(unittest.TestCase):
     def test_two_pools_that_own_their_memory_are_refused(self):
         with self.assertRaisesRegex(ValueError, "at most one"):
             self.multi_pool_memory(self.shared_pool(), self.shared_pool())
+
+
+class PageBatchTest(unittest.TestCase):
+    """`_page_batch` computes each PAGE region's offsets with one NumPy
+    expression; the batch must be exactly the per-(region, block) one."""
+
+    @classmethod
+    def setUpClass(cls):
+        types = pytest.importorskip(
+            "atom.kv_transfer.disaggregation.types", reason=_SKIP
+        )
+        sharded = pytest.importorskip(
+            "atom.kv_transfer.disaggregation.sharded_transfer", reason=_SKIP
+        )
+        cls.coalesce = staticmethod(sharded.coalesce_contiguous)
+        base = {
+            "Any": Any,
+            "np": np,
+            "dataclass": dataclass,
+            "KVTransferRegion": types.KVTransferRegion,
+        }
+        cls.Region = connector_symbol("_Region", base)
+        unit_offsets = connector_symbol(
+            "_unit_offsets", {**base, "_Region": cls.Region}
+        )
+        cls.page_batch = staticmethod(
+            connector_method(
+                "_page_batch",
+                {
+                    **base,
+                    "_Region": cls.Region,
+                    "_unit_offsets": unit_offsets,
+                    "repeated_blocks": fabric.repeated_blocks,
+                    "coalesce_contiguous": sharded.coalesce_contiguous,
+                },
+            )
+        )
+
+    def layout(self, reverse: bool):
+        """PAGE regions (one reverse-indexed when ``reverse``) and SLOT regions,
+        interleaved, laid end to end in one pool of 64 blocks and 4 slots."""
+        R = self.Region
+        n = 64
+        regions = [
+            R("page.0.k", "page", 0, 16 * n, 16, False, 16 * n),
+            R("page.0.idx", "page", 0, 8 * n, 8, reverse, 8 * n),
+            R("page.1.k", "page", 0, 16 * n, 16, False, 16 * n),
+            R("slot.0.ring", "slot", 0, 32 * 4, 32, False, 32 * 4),
+            R("page.2.v", "page", 0, 24 * n, 24, False, 24 * n),
+            R("slot.1.cursor", "slot", 0, 4 * 4, 4, False, 4 * 4),
+        ]
+        offsets, base = [], 0
+        for region in regions:
+            offsets.append(base)
+            base += region.total
+        return regions, offsets
+
+    def per_block(self, conn, local_ids, remote_ids, regions, offsets, slots):
+        """The batch built one (region, block) at a time, then coalesced."""
+        lo, ro, sz = [], [], []
+        for local, peer, l_base, r_base in zip(
+            conn._page_regions, regions, conn._page_offsets, offsets
+        ):
+            pairs = [slots] if local.kind == "slot" else zip(local_ids, remote_ids)
+            for lb, rb in pairs:
+                lo.append(l_base + local.offset(lb))
+                ro.append(r_base + peer.offset(rb))
+                sz.append(local.unit)
+        merged = self.coalesce(
+            np.asarray(lo, dtype=np.int64),
+            np.asarray(ro, dtype=np.int64),
+            np.asarray(sz, dtype=np.int64),
+        )
+        return tuple(a.tolist() for a in merged)
+
+    def test_matches_the_per_block_batch(self):
+        cases = (
+            ([2, 3, 4, 7, 0, 1, 63], [5, 6, 7, 0, 2, 3, 9]),  # runs and gaps
+            (list(range(10, 30)), list(range(40, 60))),  # one run per region
+            ([9, 8, 7, 6], [1, 2, 3, 4]),  # descending on one end
+            ([5, 6, 7, 8, 9], [20, 21, 22]),  # zip stops at the shorter list
+            ([], []),  # SLOT units alone
+        )
+        for reverse in (False, True):
+            regions, offsets = self.layout(reverse)
+            conn = SimpleNamespace(_page_regions=regions, _page_offsets=offsets)
+            # The peer's pool: shifted (regions stay adjacent) or spread out.
+            for peer_offsets in (
+                [o + 4096 for o in offsets],
+                [3 * o + 128 for o in offsets],
+            ):
+                for local_ids, remote_ids in cases:
+                    for into_remote in (True, False):
+                        with self.subTest(
+                            reverse=reverse,
+                            local_ids=local_ids,
+                            remote_ids=remote_ids,
+                            into_remote=into_remote,
+                        ):
+                            got = self.page_batch(
+                                conn,
+                                local_ids,
+                                remote_ids,
+                                regions,
+                                peer_offsets,
+                                into_remote,
+                                local_slot=1,
+                                remote_slot=3,
+                            )
+                            want = self.per_block(
+                                conn,
+                                local_ids,
+                                remote_ids,
+                                regions,
+                                peer_offsets,
+                                (1, 3),
+                            )
+                            self.assertEqual(got, want)
+
+    def test_a_block_out_of_range_is_refused(self):
+        regions, offsets = self.layout(True)
+        conn = SimpleNamespace(_page_regions=regions, _page_offsets=offsets)
+        for local_ids, remote_ids in (([1, 64], [2, 3]), ([1, 2], [2, -1])):
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                self.page_batch(
+                    conn, local_ids, remote_ids, regions, offsets, True, 0, 0
+                )
 
 
 class ConnectorWiringTest(unittest.TestCase):
