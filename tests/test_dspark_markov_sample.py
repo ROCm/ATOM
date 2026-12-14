@@ -373,6 +373,63 @@ def test_two_runs_and_a_graph_replay_store_and_draft_bit_for_bit_alike():
         assert torch.equal(a, b) and torch.equal(a, c)
 
 
+@pytest.mark.parametrize("rows", [65, 200])
+def test_rows_first_stage1_stores_and_drafts_the_v_tiles_first_bits(monkeypatch, rows):
+    """Past one row tile, stage 1 launches ``(row tiles, V tiles)`` (its
+    ``ROWS_FIRST``). Every program computes what it does under the
+    ``(V tiles, row tiles)`` grid, so the drafts, the scores and the store
+    are bit for bit those of that launch, a partial last row tile included."""
+    from atom.model_ops.dspark_markov_stage1 import markov_launch_geometry
+    from atom.model_ops.spec_sampling import dspark_markov_sample as op
+
+    vocab, rank, width = 163840, 64, 1024
+    geometry = markov_launch_geometry(rows, vocab)
+    assert geometry.row_tiles > 1
+    base, prev, w1, w2 = tables(rows, vocab, rank, seed=17)
+    temps, greedy, seed = draft_args(rows, temperature=0.8, step=9)
+    greedy[::5] = 1
+    top_k, top_p = filters(rows)
+    top_k[1::4] = 40
+    top_p[2::4] = 0.8
+    row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
+    row_base[3::7] = -1
+    kernel = op._markov_sample_stage1
+    launches = []
+
+    class Stage1:
+        """The stage-1 kernel as launched, or (``v_tiles_first``) relaunched
+        on the transposed grid without ``ROWS_FIRST``."""
+
+        def __init__(self, v_tiles_first):
+            self.v_tiles_first = v_tiles_first
+
+        def __getitem__(self, grid):
+            def launch(*args, ROWS_FIRST, **kwargs):
+                launches.append((tuple(grid), ROWS_FIRST))
+                if self.v_tiles_first and ROWS_FIRST:
+                    return kernel[(grid[1], grid[0])](*args, ROWS_FIRST=False, **kwargs)
+                return kernel[grid](*args, ROWS_FIRST=ROWS_FIRST, **kwargs)
+
+            return launch
+
+    results = []
+    for v_tiles_first in (False, True):
+        monkeypatch.setattr(op, "_markov_sample_stage1", Stage1(v_tiles_first))
+        store = empty_store(rows, width)
+        out, s = sample(
+            base, prev, w1, w2, store, row_base, 0, temps, greedy, seed, top_k, top_p
+        )
+        torch.cuda.synchronize()
+        results.append((out, s, *store))
+    rows_first = ((geometry.row_tiles, geometry.v_tiles), True)
+    assert launches == [rows_first, rows_first]
+    for a, b in zip(*results):
+        # bitwise, so the NaN scores of rows the call did not write compare too
+        assert torch.equal(
+            a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+        )
+
+
 @pytest.mark.parametrize("width", [7, 48])
 def test_sampled_ids_follow_the_q_they_publish(width):
     """Chi-square of the drafted ids against the stored probabilities, which
