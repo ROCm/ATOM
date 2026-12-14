@@ -2791,6 +2791,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
 
 _MEGA_MOE_QUANTS = ("a8w4", "a4w4")
+# Mega's weights (`build_mega_weights`) and the parameters that hold them.
+_MEGA_PARAMS = (
+    ("_mega_w1", "w13_weight"),
+    ("_mega_w1_scale", "w13_weight_scale"),
+    ("_mega_w2", "w2_weight"),
+    ("_mega_w2_scale", "w2_weight_scale"),
+)
 
 
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
@@ -2877,19 +2884,17 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
 
         build_mega_weights(layer)
 
-        # Mega reads only _mega_* weights. Release the raw AITER weight copies
-        # and skip the standard shuffle so both layouts are not retained.
-        layer.w13_weight.data = torch.empty(
-            0, dtype=layer.w13_weight.dtype, device=layer.w13_weight.device
-        )
-        layer.w2_weight.data = torch.empty(
-            0, dtype=layer.w2_weight.dtype, device=layer.w2_weight.device
-        )
+        # Mega reads only _mega_* weights. The parameters take their bytes (the
+        # raw layout is not retained, nor the standard shuffle run), so what
+        # holds a model's weights by its parameters (a weight arena) holds
+        # Mega's; `init_prepare_finalize` binds _mega_* to them again.
+        for mega, name in _MEGA_PARAMS:
+            getattr(layer, name).data = getattr(layer, mega)
         logger.info("Prepared MegaMoE weights for fused MoE layer")
 
     def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
-        """Mega's own copies (``build_mega_weights``): the parameters are
-        released. On gfx950 these are the bytes the FlyDSL path's shuffle
+        """Mega's weights (``build_mega_weights``), which the parameters
+        hold. On gfx950 these are the bytes the FlyDSL path's shuffle
         writes too (aiter's ``shuffle_weight`` / ``shuffle_scale``, gate / up
         interleaved, 16x16 tiles); on gfx1250 they are not."""
         return {
@@ -2907,6 +2912,12 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         # way it dispatches to the MORI modular kernel.
         from atom.model_ops.fused_moe.flydsl_mega_experts import MegaFusedExperts
 
+        # the parameters' storages may have moved since the weights were built
+        # (a parallel switch's arena): read them where they are now
+        for mega, name in _MEGA_PARAMS:
+            param = getattr(layer, name, None)
+            if hasattr(layer, mega) and param is not None:
+                setattr(layer, mega, param.data)
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         self.fused_experts = MegaFusedExperts(
             layer,

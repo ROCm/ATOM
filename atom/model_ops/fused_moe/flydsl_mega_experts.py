@@ -997,7 +997,7 @@ class MegaFusedExperts:
             raise NotImplementedError(
                 f"mega runs SiLU or SwiGLU-OAI gating; got activation={activation}"
             )
-        # w1/w2 are the emptied AITER staging buffers -- mega reads layer._mega_*.
+        # w1/w2: the parameters, which hold Mega's weights; mega reads layer._mega_*.
         # expert_map is intentionally unused: Mega consumes backend dispatch ids,
         # while expert_map belongs to EPLB's routed physical space.
         del w1, w2, expert_map
