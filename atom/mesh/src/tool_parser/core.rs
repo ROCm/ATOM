@@ -135,6 +135,14 @@ pub trait ToolParser: Send + Sync {
         None
     }
 
+    /// Take the normal text held back at end of stream.
+    /// Outside a tool call, parsers hold a trailing possible partial start
+    /// token (e.g. a `]` or `<`) until the next chunk decides it; when no
+    /// chunk follows, that text belongs to the content.
+    fn take_held_text(&mut self) -> String {
+        String::new()
+    }
+
     /// Reset the parser state for reuse across requests.
     /// This should clear all buffers and reset state to initial values.
     fn reset(&mut self) {

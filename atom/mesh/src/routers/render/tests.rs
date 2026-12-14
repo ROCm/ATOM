@@ -1648,6 +1648,69 @@ mod c3_chat_streaming_parsers {
             chat_streaming::process(stream, ctx_with(req, None, Some("deepseek_r1")), "regular");
         assert_eq!(resp.status(), StatusCode::OK);
     }
+
+    /// A reply with tools attached that ends in `]`: MiniMax holds the `]` as a
+    /// possible partial `]<]minimax[>[` until the stream ends, then sends it.
+    #[tokio::test]
+    async fn test_streaming_sends_text_the_tool_parser_held_at_end() {
+        let req = ChatCompletionRequest {
+            stream: true,
+            tools: Some(vec![tool_def()]),
+            ..Default::default()
+        };
+        let dir = test_mocks::tokenizer::byte_level_tokenizer_dir(
+            test_mocks::tokenizer::BYTE_LEVEL_MERGES,
+            false,
+            serde_json::json!({}),
+        );
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+            HuggingFaceTokenizer::from_file(dir.path().join("tokenizer.json").to_str().unwrap())
+                .unwrap(),
+        );
+        let mut ctx = ctx_with(req, Some("minimax"), None);
+        ctx.stop_decoder = create_stop_decoder(&tokenizer, None, None, true, false);
+        ctx.tokenizer = tokenizer;
+        // Byte-level ids are the bytes: `[1]`, one token a chunk.
+        let mut chunks: Vec<_> = b"[1]"
+            .iter()
+            .map(|&b| {
+                Ok(TokenChunk::Partial {
+                    token_ids: vec![b as u32],
+                    logprobs: None,
+                })
+            })
+            .collect();
+        chunks.push(Ok(TokenChunk::Complete {
+            token_ids: vec![],
+            finish_reason: FinishReason::Stop,
+            matched_stop: None,
+            usage: Usage {
+                prompt_tokens: 1,
+                completion_tokens: 3,
+                total_tokens: 4,
+            },
+            logprobs: None,
+            input_logprobs: None,
+            meta: meta(),
+        }));
+        let s = body_of(chat_streaming::process(
+            synthetic_single_stream(chunks),
+            ctx,
+            "regular",
+        ))
+        .await;
+        let content: String = s
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+            .filter_map(|v| {
+                v["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(content, "[1]", "{s}");
+    }
 }
 
 mod c4_chat_streaming_coverage {

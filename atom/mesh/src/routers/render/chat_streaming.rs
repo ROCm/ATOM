@@ -283,6 +283,20 @@ async fn run_chat_stream(
                 meta,
                 ..
             } => {
+                // Text the tool parser held for a possible partial start token
+                // precedes the stop decoder's held text.
+                if let Some(parser) = &tool_parser {
+                    let held = parser.lock().await.take_held_text();
+                    if !held.is_empty() {
+                        let chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                            .created(created)
+                            .add_choice_content(INDEX, "assistant", held)
+                            .maybe_system_fingerprint(system_fingerprint.clone())
+                            .build();
+                        format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
+                        send_bytes(tx, &sse_buffer, "held tool parser text")?;
+                    }
+                }
                 if let SequenceDecoderOutput::Text(text) = stop_decoder.flush() {
                     if !text.is_empty() {
                         let chunk = ChatCompletionStreamResponse::builder(request_id, model)
