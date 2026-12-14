@@ -7,7 +7,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    config::BackendType, core::worker_manager::get_text, kv_storage::OffloadReport,
+    core::{
+        backend_profile::{BackendProfile, BlockSizeSource},
+        worker_manager::get_text,
+    },
+    kv_storage::OffloadReport,
     observability::metrics::prometheus_text::PrometheusText,
 };
 
@@ -100,7 +104,7 @@ pub async fn fetch(
     client: &reqwest::Client,
     base_url: &str,
     api_key: Option<&str>,
-    backend: BackendType,
+    profile: BackendProfile,
 ) -> Result<BTreeMap<u32, KvEventSource>, String> {
     let url = format!("{}/kv_event_sources", base_url.trim_end_matches('/'));
     let mut request = client.get(&url).timeout(Duration::from_secs(5));
@@ -114,12 +118,14 @@ pub async fn fetch(
         .map_err(|e| format!("{url}: {e}"))?;
     let mut sources: BTreeMap<String, KvEventSource> =
         response.json().await.map_err(|e| format!("{url}: {e}"))?;
-    if backend == BackendType::Vllm && !sources.is_empty() {
+    if profile.block_size == BlockSizeSource::VllmMetrics && !sources.is_empty() {
         let block_size = vllm_block_size(client, base_url, api_key).await?;
-        for source in sources.values_mut() {
-            source.block_size = block_size;
-            source.first_batch_holds_events = true;
-        }
+        sources.values_mut().for_each(|s| s.block_size = block_size);
+    }
+    if profile.first_kv_batch_holds_events {
+        sources
+            .values_mut()
+            .for_each(|s| s.first_batch_holds_events = true);
     }
     parse(sources, base_url).map_err(|e| format!("{url}: {e}"))
 }
@@ -177,6 +183,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::config::BackendType;
 
     #[test]
     fn a_wildcard_host_is_the_workers() {
@@ -294,7 +301,7 @@ mod tests {
         let metrics = r#"vllm:cache_config_info{block_size="64",effective_attention_block_size="128",engine="0"} 1.0"#;
         let base_url = serve(sources.clone(), Some(metrics)).await;
         let client = reqwest::Client::new();
-        let found = fetch(&client, &base_url, None, BackendType::Vllm)
+        let found = fetch(&client, &base_url, None, BackendType::Vllm.into())
             .await
             .unwrap();
         let want = |endpoint: &str, replay: Option<&str>| KvEventSource {
@@ -314,17 +321,17 @@ mod tests {
         assert_eq!(found[&1], want("tcp://10.0.0.5:41234", None));
         assert_eq!(found.len(), 2);
         // Another backend reports its block size or none.
-        assert!(fetch(&client, &base_url, None, BackendType::Atom)
+        assert!(fetch(&client, &base_url, None, BackendType::Atom.into())
             .await
             .is_err());
         let no_metrics = serve(sources, None).await;
-        assert!(fetch(&client, &no_metrics, None, BackendType::Vllm)
+        assert!(fetch(&client, &no_metrics, None, BackendType::Vllm.into())
             .await
             .is_err());
         // An ATOM worker's sources carry their block size, and their seq 0 is a startup clear.
         let atom = json!({"0": {"endpoint": "tcp://*:5557", "topic": "kv", "block_size": 16}});
         let atom = serve(atom, None).await;
-        let atom = fetch(&client, &atom, None, BackendType::Atom)
+        let atom = fetch(&client, &atom, None, BackendType::Atom.into())
             .await
             .unwrap();
         assert_eq!(
@@ -333,7 +340,9 @@ mod tests {
         );
         // KV events off: nothing to follow, and no block size to read.
         let off = serve(json!({}), None).await;
-        let off = fetch(&client, &off, None, BackendType::Vllm).await.unwrap();
+        let off = fetch(&client, &off, None, BackendType::Vllm.into())
+            .await
+            .unwrap();
         assert!(off.is_empty());
     }
 
@@ -343,9 +352,14 @@ mod tests {
         // A blank inside the label block, which the parser does not take.
         let metrics = r#"vllm:cache_config_info{block_size="64", engine="0"} 1.0"#;
         let base_url = serve(sources, Some(metrics)).await;
-        let error = fetch(&reqwest::Client::new(), &base_url, None, BackendType::Vllm)
-            .await
-            .unwrap_err();
+        let error = fetch(
+            &reqwest::Client::new(),
+            &base_url,
+            None,
+            BackendType::Vllm.into(),
+        )
+        .await
+        .unwrap_err();
         let reason = "expected labelname at column 40 of `vllm_cache_config_info{block_size=\"64\", engine=\"0\"} 1.0`";
         assert_eq!(
             error,
