@@ -14,14 +14,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.mono.runtime.aux_taps import AuxTaps
 
-pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
+require_gpu_stack("flydsl", reason="importing the K3 mono runner needs FlyDSL")
 # the runner imports `aiter.dist.parallel_state` at module scope, so FlyDSL
 # alone is not enough to collect this file -- the same guard
 # `test_minimax_m3_mono_dispatch.py` puts before its own runner import.
-pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
+require_gpu_stack("aiter", reason="the K3 mono runner imports aiter.dist")
 
 from atom.models.kimi_k3.mono.runner import K3MonoDecodeRunner
 from atom.spec_decode.dspark_proposer import DSparkProposer
@@ -57,7 +58,7 @@ def _runner(tapped, *, mono):
     out = (torch.full((ROWS, HIDDEN), 2.0), torch.full((ROWS, HIDDEN), 3.0), None)
     if mono:
         runner._k1 = lambda *a, **k: None
-        runner._k2 = lambda launchers, step, plan, core, prefix, blocks: out[1]
+        runner._k2 = lambda launchers, step, plan, core, prefix, blocks, post: out[1]
     else:
         runner._fallback = lambda *a, **k: out
     return runner, out

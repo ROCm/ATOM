@@ -23,6 +23,40 @@ def _identity_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     return kwargs
 
 
+def _inert_form(placeholder: str) -> str:
+    """``placeholder`` spelled so no tokenizer reads it as a special token.
+
+    DeepSeek's image placeholder is written with full-width bars; with ASCII
+    bars the same characters tokenize as ordinary text. A placeholder with
+    nothing to swap gets a zero-width space after its first character.
+    """
+    inert = placeholder.replace("\uff5c", "|").replace("\u2581", "_")
+    if inert == placeholder:
+        inert = placeholder[:1] + "\u200b" + placeholder[1:]
+    return inert
+
+
+def _inert_blocks(blocks: Any, placeholder: str, inert: str) -> Any:
+    """``blocks`` with the placeholder defused in its text blocks only.
+
+    Image blocks are the one place the placeholder is meant to appear, and the
+    encoder writes it there itself, so they are left alone.
+    """
+    if not isinstance(blocks, list):
+        return blocks
+    out = []
+    for block in blocks:
+        if (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+            and placeholder in block["text"]
+        ):
+            block = {**block, "text": block["text"].replace(placeholder, inert)}
+        out.append(block)
+    return out
+
+
 def _copy_messages(
     messages: list[dict], _tools: list[dict] | None = None
 ) -> list[dict]:
@@ -79,6 +113,47 @@ class MessageEncoderAdapter:
     process_image_messages: Callable[[list[dict]], tuple[list[dict], list]] | None = (
         field(default=None, compare=False)
     )
+    # The literal this encoder reserves for an image slot (DeepSeek-V4.1's
+    # `IMAGE_PLACEHOLDER`), or ``None`` for an encoder with no such token.
+    # Its `encode_messages` refuses any message whose text contains it, so a
+    # tool result, a diff or a quoted file that merely mentions the token
+    # failed the whole request with a 400. See `neutralize_image_placeholder`.
+    image_placeholder: str | None = field(default=None, compare=False)
+
+    def neutralize_image_placeholder(self, messages: list[dict]) -> list[dict]:
+        """``messages`` with the image placeholder defused in their text.
+
+        The encoder's refusal is not noise: tokenized as it stands the literal
+        becomes the real image special token, with no image behind it. What a
+        message says is not an image, though, so the literal is respelled
+        rather than the request refused -- the model reads the same characters
+        and the tokenizer reads plain text. Applied to ``content``,
+        ``content_blocks`` and ``reasoning_content`` text, in every role;
+        image blocks are untouched. Returns ``messages`` itself when this
+        encoder reserves no placeholder or no message carries it, and never
+        mutates a message it was given.
+        """
+        placeholder = self.image_placeholder
+        if not placeholder:
+            return messages
+        inert = _inert_form(placeholder)
+        out = []
+        for message in messages:
+            changes = {}
+            for key in ("content", "content_blocks"):
+                value = message.get(key)
+                if isinstance(value, str):
+                    if placeholder in value:
+                        changes[key] = value.replace(placeholder, inert)
+                elif isinstance(value, list):
+                    scrubbed = _inert_blocks(value, placeholder, inert)
+                    if scrubbed != value:
+                        changes[key] = scrubbed
+            reasoning = message.get("reasoning_content")
+            if isinstance(reasoning, str) and placeholder in reasoning:
+                changes["reasoning_content"] = reasoning.replace(placeholder, inert)
+            out.append({**message, **changes} if changes else message)
+        return out
 
     def __call__(self, messages: list[dict], **kwargs: Any) -> str:
         """Render, passing on only the kwargs this encoder can take.
@@ -174,6 +249,7 @@ def build_message_encoder_adapter(
     defaults: dict[str, Any] | None = None,
     model_type: str | None = None,
     process_image_messages: Callable | None = None,
+    image_placeholder: str | None = None,
 ) -> MessageEncoderAdapter:
     """Build an adapter registered for ``module_name`` or an identity adapter.
 
@@ -198,4 +274,5 @@ def build_message_encoder_adapter(
         accepts=_accepted_kwargs(accepts_from or encoder),
         defaults=dict(defaults or {}),
         process_image_messages=process_image_messages,
+        image_placeholder=image_placeholder or None,
     )

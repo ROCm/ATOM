@@ -1,22 +1,25 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Mono invariants the host holds without a GPU: a hand-off read in the
+"""Mono invariants the host holds without launching a kernel: a hand-off read in the
 launch that writes it is uncached (``uncached.hand_off``); every region's
 mailbox tags fit their bits and stay apart (``peer_layout.tag_space_refusal``,
 a plan past them refused by its runner); a step begin's clear stays inside its buffers
 and off the epoch word (``step_begin.check_clear``); a step plan whose rows
 split over ranks covers every row (``step_meta.write_step_meta``); the
 prefilter is a DP attention build's alone; the dot's LDS layout falls back
-to one block a pass before refusing (``dot.dot_layout``)."""
+to one block a pass before refusing (``dot.dot_layout``). Their modules'
+imports reach aiter's Triton kernels, which probe a GPU's arch, so the module
+skips where the GPU stack cannot run."""
 
 import os
 from dataclasses import replace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 
 from atom.config import get_hf_config

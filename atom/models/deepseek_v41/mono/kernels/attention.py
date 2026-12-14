@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """K2a's decode sparse attention: the scores' tasks put raw scores, a merge
 task lands its values before one poll of them and runs the softmax itself, on
-the original path's arithmetic: ``qk_scale`` and ``exp2``, p rounded to bf16
+the original path's arithmetic: ``QK_SCALE_BITS`` and ``exp2``, p rounded to bf16
 before PV and the output to bf16 before the inverse RoPE. Only the sums' order
 differs from the original split + reduce (``_paged_decode_split_kernel`` /
 ``_paged_decode_reduce_kernel``).
@@ -19,7 +19,7 @@ pass's kind its position; ``c["sel_slots"]`` the build's selection slots).
 
 score (S x tiles x CHUNKS tasks, task (t, tile, chunk)): waves 0 .. 3 take 16
 slots each, their rows through the wave's LDS; C[key][head] = 16 chained
-16x16x32 bf16 MFMAs over D (A = kv rows, B = q), x qk_scale, NEG at a slot
+16x16x32 bf16 MFMAs over D (A = kv rows, B = q), x QK_SCALE_BITS, NEG at a slot
 without a key -> AS [t][tile][chunk][head][slot].
 
 merge (S x tiles x 16 / MH x 8 tasks, task (t, tile, head group, 64-dim
@@ -39,10 +39,14 @@ q quantized to MXFP8 by the KV row's rule once a CTA (``_q_shared``), 4 chained
 dequantized by their group's code (exact in bf16) into the same bf16 tiles.
 """
 
+import struct
+
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import T
+from flydsl.expr.typing import T, as_ir_value
 
 from atom.models.deepseek_v41.mono import attention_plan as aplan
 from atom.models.deepseek_v41.mono import index_plan as ip
@@ -152,6 +156,10 @@ def merge_tasks(tokens, tiles: Tiles) -> int:
 
 NEG = -3.4028234663852886e38
 LOG2E = 1.4426950408889634
+# the scores' scale, fp32 bits: the original path's (``Attention.softmax_scale``,
+# HEAD_DIM ** -0.5, which the runner holds its layers to) with log2(e) folded
+# in for exp2
+QK_SCALE_BITS = struct.unpack("<i", struct.pack("<f", HEAD_DIM**-0.5 * LOG2E))[0]
 ROW_BYTES = HEAD_DIM * 2
 
 
@@ -199,6 +207,39 @@ def _plane_ptr(c, row, scale=False):
     plane = a["kvrow"] + (kvrow_scale0(c["S"]) if scale else 0)
     step_row = plane + fx.Int64(-1 - row) * width
     return fx.Int64((row < 0).select(step_row, pool_row))
+
+
+def _step_cm(c):
+    """The cache policy of a key row read that may be one of this launch's
+    (``kvrow``): ``hand_cm`` (CM_DEV) where the launch rereads ``kvrow`` every
+    iteration -- the run kernel (``hand_cm`` set); else 0, the default policy
+    (the layer kernel reads it once past its launch's invalidation)."""
+    if const_expr(not c["fused"]):
+        return 0
+    return c["args"].get("hand_cm", 0)
+
+
+def _ld_step(addr, words, align):
+    """``words`` i32 (1, 2 or 4) at the 64-bit global address ``addr`` at device
+    scope: relaxed agent-scope atomic loads (gfx94x/95x: ``global_load`` sc1,
+    never a CU's resident line). Two words load as one i64; four as two (an
+    atomic access is at most 64 bits)."""
+    i32 = ir.IntegerType.get_signless(32)
+    if words == 4:
+        lo, hi = (fx.Vector(_ld_step(fx.Int64(addr) + 8 * h, 2, 8)) for h in range(2))
+        return fx.Vector.from_elements([lo[0], lo[1], hi[0], hi[1]], fx.Int32)
+    ty = {1: i32, 2: ir.IntegerType.get_signless(64)}[words]
+    ptr = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(addr)))
+    v = llvm.LoadOp(
+        ty,
+        ptr.result,
+        alignment=align,
+        ordering=llvm.AtomicOrdering.monotonic,
+        syncscope="agent",
+    ).result
+    if words == 2:
+        v = llvm.BitcastOp(ir.VectorType.get([2], i32), v).result
+    return v
 
 
 def _row_ptr(pool, row, byte, row_bytes):
@@ -400,29 +441,48 @@ def _rows_to_lds(c, pool, slot, kv):
     the compiler compute it there, on its lanes only)."""
     if const_expr(c["kv_fp8"]):
         data = _plane_ptr(c, slot)
+    # the run kernel: its rows of this step at device scope (``_step_cm``;
+    # the DMA's aux), else the default policy
+    cm = _step_cm(c)
     for r in range_constexpr(BK):
         if const_expr(c["kv_fp8"]):
             row_data = readlane64(data, r)
             if c["lane"] < HEAD_DIM // 16:
+                if const_expr(cm):
+                    rocdl.raw_ptr_buffer_load_lds(
+                        rsrc(row_data, HEAD_DIM),
+                        fx.to_llvm_ptr(kv + r * SCORE_LDS_ROW),
+                        16, c["lane"] * 16, 0, 0, cm,
+                    )  # fmt: skip
+                else:
+                    rocdl.buffer_load_to_lds(
+                        rsrc(row_data, HEAD_DIM),
+                        fx.to_llvm_ptr(kv + r * SCORE_LDS_ROW),
+                        c["lane"] * 16,
+                        size_bytes=16,
+                    )
+        else:
+            row = readlane(slot, r)
+            if const_expr(cm):
+                rocdl.raw_ptr_buffer_load_lds(
+                    rsrc(_key_base(c, pool, row, ROW_BYTES)),
+                    fx.to_llvm_ptr(kv + r * SCORE_LDS_ROW),
+                    16, c["lane"] * 16, 0, 0, cm,
+                )  # fmt: skip
+            else:
                 rocdl.buffer_load_to_lds(
-                    rsrc(row_data, HEAD_DIM),
+                    rsrc(_key_base(c, pool, row, ROW_BYTES)),
                     fx.to_llvm_ptr(kv + r * SCORE_LDS_ROW),
                     c["lane"] * 16,
                     size_bytes=16,
                 )
-        else:
-            row = readlane(slot, r)
-            rocdl.buffer_load_to_lds(
-                rsrc(_key_base(c, pool, row, ROW_BYTES)),
-                fx.to_llvm_ptr(kv + r * SCORE_LDS_ROW),
-                c["lane"] * 16,
-                size_bytes=16,
-            )
 
 
 def _row_codes(c, slot):
     """FP8 row ``slot``'s 16 E8M0 codes (a word a K step of 128), straight
     into this lane's registers: lane l's row is l % 16 (``_rows_to_lds``)."""
+    if const_expr(_step_cm(c)):
+        return fx.Vector(_ld_step(_plane_ptr(c, slot, scale=True), 4, 16))
     ptr = fx.inttoptr(
         fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16),
         _plane_ptr(c, slot, scale=True),
@@ -471,6 +531,12 @@ def _ld_row4(c, pool, row, col):
     """Row ``row``'s 8 columns from ``col``, as loaded (``_tile_words`` turns
     them into bf16 pairs where they are used, so the loads stay in flight):
     a BF16 row's 16 B, or an FP8 row's 8 B (their scale: ``_ld_codes``)."""
+    if const_expr(_step_cm(c)):
+        if const_expr(not c["kv_fp8"]):
+            return fx.Vector(
+                _ld_step(_key_base(c, pool, row, ROW_BYTES) + fx.Int64(col * 2), 4, 16)
+            )
+        return fx.Vector(_ld_step(_plane_ptr(c, row) + fx.Int64(col), 2, 8))
     if const_expr(not c["kv_fp8"]):
         ptr = fx.inttoptr(
             fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16),
@@ -487,6 +553,10 @@ def _ld_row4(c, pool, row, col):
 def _ld_codes(c, row, dc):
     """FP8 row ``row``'s E8M0 codes of column groups 4 (dc // 4) .. + 4, a byte
     each in one word: a PV task's consecutive groups take one load a row."""
+    if const_expr(_step_cm(c)):
+        return fx.Int32(
+            _ld_step(_plane_ptr(c, row, scale=True) + fx.Int64(dc // 4 * 4), 1, 4)
+        )
     ptr = fx.inttoptr(
         fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
         _plane_ptr(c, row, scale=True) + fx.Int64(dc // 4 * 4),
@@ -563,7 +633,7 @@ def _key_row(a, t, meta, slot):
     slot's (``_window_row``). For a slot whose kind is not known at trace time
     (the score's: its chunk is the task's); a pass over a known kind calls
     those directly."""
-    at = t * a["topk"] + fx.min(slot, a["topk"] - 1)
+    at = t * ip.TOPK + fx.min(slot, ip.TOPK - 1)
     word = _sel_word(a, meta[7] is not None, at)
     sel_slots = meta[6]
     return fx.Int32(
@@ -585,7 +655,7 @@ def _selected_row(meta, slot, word):
     """Selection slot ``slot``'s pool row (``word``: the selecting layer's
     indexer's ``(pool row, compressed index)``, ``index_score._selected_rows``),
     row 0 past the token's selection (its value masked; a layer without one
-    passes a dummy ``sel``). A compressing layer kernel's entry this launch
+    passes a dummy ``sel`` of ``TOPK`` words a row). A compressing layer kernel's entry this launch
     writes for the token (``fresh_entry``) is -1 - its ``kvrow`` row
     (``_key_base``)."""
     n_sel, fresh = meta[0], meta[7]
@@ -719,11 +789,10 @@ def _q_words(a, d, t, qh, g):
 @traced
 def _score_keys(c, t, tile, chunk, key0, qh, live, meta, kws, qws):
     """Key slots key0 .. key0 + 16 of token t, head tile ``tile``, on this wave
-    from its key and q operands: scores x qk_scale, NEG at a slot without a
-    key -> AS (lane (g, head): slots 4 g .. + 4 of its head, two pairs a
-    store)."""
+    from its key and q operands: scores x ``QK_SCALE_BITS``, NEG at a slot
+    without a key -> AS (lane (g, head): slots 4 g .. + 4 of its head, two
+    pairs a store)."""
     lane, d = c["lane"], c["d"]
-    a = c["args"]
     g = lane // 16
     ok = _slot_valid(meta, key0 + lane % 16)
     sc = fx.Vector.filled(4, 0.0, fx.Float32)
@@ -745,7 +814,7 @@ def _score_keys(c, t, tile, chunk, key0, qh, live, meta, kws, qws):
             )
             qw = qws[ch]
             sc = mfma_bf16(kw.bitcast(fx.BFloat16), qw.bitcast(fx.BFloat16), sc)
-    scale = fx.Int32(a["qk_scale"]).bitcast(fx.Float32)
+    scale = fx.Int32(QK_SCALE_BITS).bitcast(fx.Float32)
     sv = [
         fx.Float32(
             _slot_valid(meta, key0 + 4 * g + i).select(sc[i] * scale, fx.Float32(NEG))
@@ -821,7 +890,7 @@ def _sel_words(c, t):
     a, tid = c["args"], c["tid"]
     fresh = bool(c.get("cp_ratio"))
     return [
-        _sel_word(a, fresh, t * a["topk"] + fx.min(i * 64 + tid // 8, a["topk"] - 1))
+        _sel_word(a, fresh, t * ip.TOPK + fx.min(i * 64 + tid // 8, ip.TOPK - 1))
         for i in range(aplan.window_chunk(c["sel_slots"]))
     ]
 

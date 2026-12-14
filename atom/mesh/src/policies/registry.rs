@@ -264,42 +264,54 @@ impl PolicyRegistry {
 
     /// Get the prefill policy for PD mode, or default if not set (lock-free)
     pub fn get_prefill_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.prefill_policy
-            .get()
-            .map(Arc::clone)
-            .unwrap_or_else(|| self.get_default_policy())
+        self.policy_for(&WorkerType::Prefill {
+            bootstrap_port: None,
+        })
     }
 
     /// Get the decode policy for PD mode, or default if not set (lock-free)
     pub fn get_decode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.decode_policy
-            .get()
-            .map(Arc::clone)
-            .unwrap_or_else(|| self.get_default_policy())
+        self.policy_for(&WorkerType::Decode)
     }
 
     /// Get the encode policy for PD mode, or default if not set (lock-free)
     pub fn get_encode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.encode_policy
-            .get()
+        self.policy_for(&WorkerType::Encode)
+    }
+
+    /// The policy that selects a worker of `worker_type`: its PD pool's when set,
+    /// else the default (lock-free)
+    pub fn policy_for(&self, worker_type: &WorkerType) -> Arc<dyn LoadBalancingPolicy> {
+        self.pd_slot(worker_type)
+            .and_then(|slot| slot.get())
             .map(Arc::clone)
             .unwrap_or_else(|| self.get_default_policy())
+    }
+
+    /// The slot of a PD pool's policy; a regular worker has none
+    fn pd_slot(&self, worker_type: &WorkerType) -> Option<&OnceLock<Arc<dyn LoadBalancingPolicy>>> {
+        match worker_type {
+            WorkerType::Prefill { .. } => Some(&*self.prefill_policy),
+            WorkerType::Decode => Some(&*self.decode_policy),
+            WorkerType::Encode => Some(&*self.encode_policy),
+            WorkerType::Regular => None,
+        }
     }
 
     /// Each PD pool with the policy set for it: prefill, decode, then encode (lock-free)
     fn pd_policies(&self) -> impl Iterator<Item = (WorkerType, &Arc<dyn LoadBalancingPolicy>)> {
         [
-            (
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-                &self.prefill_policy,
-            ),
-            (WorkerType::Decode, &self.decode_policy),
-            (WorkerType::Encode, &self.encode_policy),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            WorkerType::Decode,
+            WorkerType::Encode,
         ]
         .into_iter()
-        .filter_map(|(pool, policy)| Some((pool, policy.get()?)))
+        .filter_map(|pool| {
+            let policy = self.pd_slot(&pool)?.get()?;
+            Some((pool, policy))
+        })
     }
 
     /// Get all PowerOfTwo policies that need load updates (lock-free)

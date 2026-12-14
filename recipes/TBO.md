@@ -28,6 +28,8 @@ The two ubatches' compute and communication are fully interleaved: while ubatch 
 
 Without DP attention, `--enable-tbo prefill` overlaps each ubatch's TP all-reduce with the other ubatch's compute. It covers models whose all-reduces are a `RowParallelLinear` reduce or a fused all-reduce + RMSNorm, except models whose config refuses it: DeepSeek-V4.1 (prefill TBO needs DP attention), GLM-5.3-Flash, and linear-attention hybrids (GDN / KDA), which refuse TBO in every mode.
 
+With `--moe-backend mega` (TP MegaMoE, MiniMax-M3 / M3.1) prefill TBO runs too; decode TBO (`--enable-tbo all`) is refused. MegaMoE's persistent kernel needs the whole GPU, so each of its launches runs alone: the compute stream waits for the comm stream before it, and the comm stream's later work waits for it, so the MoE layers themselves do not overlap. With `ATOM_M3_SP_PREFILL=1`, `ATOM_M3_SP_MEGA_MOE_TBO` picks the MoE path of an SP prefill step that is also a TBO step: `native` (default), SP prefill's own MoE path, whose collectives overlap the other ubatch; or `exclusive`, MegaMoE's sequence-parallel mode, each launch alone.
+
 ```bash
 --enable-tbo prefill
 ATOM_TBO_PREFILL_MIN_TOKENS=8192    # a prefill step splits from this many tokens (default 8192)

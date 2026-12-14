@@ -59,6 +59,8 @@ class OptimizerConfig:
     lr_scheduler_type: str = "cosine"
     lr_warmup_steps: int = 10
     lr_warmup_steps_ratio: float = 0.0
+    # PolicyConfig.lr_warmup_init; read by megatron_native only.
+    lr_warmup_init: float = 0.0
     total_training_steps: int = 1000
     min_lr_ratio: float = 0.0
     num_cycles: float = 0.5
@@ -169,6 +171,11 @@ class RayControllerConfig:
 
     enabled: bool = False
     fuse_actor_ref: bool = False
+    # Reference log-probs from the actors themselves: each keeps its shard of
+    # the initial weights on the GPU and swaps them in for a forward through the
+    # policy's own model, layout and packed log-prob path, as NeMo-RL does (it
+    # keeps them on the host). No reference workers start. megatron_native only.
+    ref_in_actor: bool = False
     actor: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
     ref: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
     rollout: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
@@ -230,6 +237,9 @@ class MegatronConfig:
     moe_shared_expert_intermediate_size: int | None = None
     moe_aux_loss_coeff: float = 0.0  # 0 keeps RL loss unchanged
     moe_router_bias_update_rate: float | None = None
+    # Keep the router at its initial weights (NeMo-RL's GRPO default).
+    # megatron_native only; other backends refuse it.
+    freeze_moe_router: bool = False
     moe_token_dispatcher_type: str = "alltoall"
     # Flex dispatcher backend when ``moe_token_dispatcher_type`` is ``flex``.
     # ``mori`` matches Megatron-LM ``ENABLE_MORI=true``
@@ -250,6 +260,11 @@ class MegatronConfig:
     # Long-sequence memory: flash attention (O(L) vs local O(L^2)) + memory-efficient
     # chunked/fused token log-prob. Both default off (unchanged smoke behavior).
     attention_backend: str = "unfused"  # "flash" | "unfused"
+    # Megatron native: TransformerEngine's attention backend, as Megatron's
+    # attention_backend (auto | flash | fused | unfused). None or auto: TE's own
+    # choice, on ROCm flash_attn's backend when that package is installed; the
+    # release configs set fused.
+    te_attention_backend: str | None = None
     use_packed_sequences: bool = (
         True  # varlen flash packing; disable for incompatible ROCm kernels
     )
@@ -393,6 +408,17 @@ class TrainingConfig:
     # lost to bf16 rounding. Use "bf16" for mixed precision (recommended) or
     # "fp32" for full FP32. Reduce dtype is always FP32 for stability.
     optimizer_dtype: str = "bf16"
+    # Cap on the actor's caching allocator, as a fraction of device memory. With a
+    # colocated rollout engine the uncapped cache grows into every free byte, and
+    # allocations it cannot reclaim (the engine's, RCCL's) then OOM. None = no cap.
+    max_memory_fraction: float | None = None
+
+    def __post_init__(self) -> None:
+        frac = self.max_memory_fraction
+        if frac is not None and not 0.0 < float(frac) <= 1.0:
+            raise ValueError(
+                f"policy.training.max_memory_fraction must be in (0, 1], got {frac}"
+            )
 
 
 @dataclass
@@ -410,6 +436,13 @@ class PolicyConfig:
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     max_total_sequence_length: int = 4096
     max_response_length: int = 20480
+    # Prompt tokens the rollout keeps; longer prompts are truncated. 0 keeps the
+    # old cap, min(max_total_sequence_length // 2, 1024). When set, a prompt that
+    # fills max_total_sequence_length is left out of the loss, as NeMo-RL does.
+    # RLTrainer's Ray ray_http and HF rollouts apply it (HF only below
+    # max_total_sequence_length); its fifo and non-Ray vLLM / ATOM rollouts,
+    # AsyncRLTrainer and OPDTrainer refuse it.
+    max_prompt_length: int = 0
     train_global_batch_size: int = 64
     # Number of *prompt* sequences sampled per generation round for DAPO dynamic
     # sampling (verl: data.gen_batch_size). 0 = same as the number of prompts
@@ -423,6 +456,9 @@ class PolicyConfig:
     optimizer_type: str = "adamw"
     learning_rate: float = 1e-6
     lr_warmup_steps: int = 10
+    # Learning rate the warmup starts from (NeMo-RL's lr_warmup_init). With 0
+    # the first update is a no-op. megatron_native only; other backends refuse it.
+    lr_warmup_init: float = 0.0
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
     sgd_momentum: float = 0.0
@@ -614,6 +650,71 @@ class DistillationConfig:
 
 
 @dataclass
+class ScoreCenteringConfig:
+    """Score centering (arXiv 2609.20807): REINFORCE + a correction that removes
+    the sampler/trainer drift term, from the sampler's top-k head.
+
+    See ``docs/score_centering.md``. Cross-config guards live in
+    ``atomrl.algorithms.score_centering.validate_score_centering``.
+    """
+
+    enabled: bool = False
+    # reinforce: REINFORCE + score centering (paper, verl, slime, Vime, Miles).
+    # ppo_clip_additive: keep the algorithm's clip loss (with controller token-IS
+    # weights) and add the score-centering correction on top (NeMo RL #4818).
+    base_objective: str = "reinforce"
+    top_k: int = 32  # sampler head size (paper's conservative default: 128)
+    is_mode: str = "tis"  # none | tis | icepop  (IS rule inside the correction)
+    tis_clip: float = 2.0  # tis:    f(r) = min(r, c)
+    icepop_low: float = 0.5  # icepop: f(r) = r * 1[lo <= r <= hi]
+    icepop_high: float = 5.0
+    eps: float = 1e-6  # floor on both tail masses
+    # rho := 1 when both tails are below this: on near-deterministic tokens the
+    # tail ratio is fp32 rounding noise (measured on Qwen3-8B rollouts: every
+    # rho < 0.5 came from tails < 1e-5), and the tail term is bounded by the
+    # tail mass anyway. 0 disables.
+    rho_pin_tail: float = 1e-5
+    chunk_rows: int = 4096  # trainer top-k op row chunk (fp32 rows x V workspace)
+    # Filtered sampling (vLLM top_k < top_k above, any top_p): the sampler's
+    # support always fits in the captured head, so the trainer renormalizes over
+    # it and the correction is exact (rho = 1, no tail model).
+    support_replay: bool = False
+    validate_rows: bool = True  # check captured rollout rows on the controller
+
+    def __post_init__(self) -> None:
+        if self.base_objective not in ("reinforce", "ppo_clip_additive"):
+            raise ValueError(
+                "score_centering.base_objective must be reinforce|ppo_clip_additive, got "
+                f"{self.base_objective!r}"
+            )
+        if self.top_k < 1:
+            raise ValueError(f"score_centering.top_k must be >= 1, got {self.top_k}")
+        if self.is_mode not in ("none", "tis", "icepop"):
+            raise ValueError(
+                f"score_centering.is_mode must be none|tis|icepop, got {self.is_mode!r}"
+            )
+        if self.tis_clip <= 0:
+            raise ValueError(
+                f"score_centering.tis_clip must be > 0, got {self.tis_clip}"
+            )
+        if not 0 <= self.icepop_low < self.icepop_high:
+            raise ValueError(
+                "score_centering needs 0 <= icepop_low < icepop_high, got "
+                f"[{self.icepop_low}, {self.icepop_high}]"
+            )
+        if self.eps <= 0:
+            raise ValueError(f"score_centering.eps must be > 0, got {self.eps}")
+        if self.rho_pin_tail < 0:
+            raise ValueError(
+                f"score_centering.rho_pin_tail must be >= 0, got {self.rho_pin_tail}"
+            )
+        if self.chunk_rows < 1:
+            raise ValueError(
+                f"score_centering.chunk_rows must be >= 1, got {self.chunk_rows}"
+            )
+
+
+@dataclass
 class AlgorithmConfig:
     name: str = AlgorithmName.GRPO.value
     adv_estimator: str = ""  # empty = auto-infer from algorithm.name
@@ -627,7 +728,10 @@ class AlgorithmConfig:
     distillation: DistillationConfig = field(default_factory=DistillationConfig)
     # KL controller settings (verl/trainer/ppo/core_algos.py L193-212)
     kl_ctrl_type: str = "fixed"  # "fixed" | "adaptive"
-    kl_penalty: str = "kl"  # kl, abs, mse, k3, k3+, etc.
+    # KL estimator. The KL in the reward (use_kl_in_reward) takes kl, abs, mse,
+    # k3, k3+, ...; the reference KL in the loss (kl_coeff > 0, every backend)
+    # takes kl / k1, mse / k2 or low_var_kl / k3, checked at setup.
+    kl_penalty: str = "kl"
     kl_target: float = 0.01  # target KL for adaptive controller
     kl_horizon: int = 10000  # horizon for adaptive controller
     use_kl_in_reward: bool = (
@@ -645,6 +749,41 @@ class AlgorithmConfig:
     clip_ratio_c: float = 3.0
     # Rollout correction (also available via quantization.rollout_correction)
     rollout_correction: RolloutCorrectionConfig | None = None
+    # Score centering; lives under ``algorithm`` so workers get it through
+    # ``meta["algo_config"]`` with no extra plumbing.
+    score_centering: ScoreCenteringConfig = field(default_factory=ScoreCenteringConfig)
+
+    # Use the training forward's own log-probs, detached, as the old log-probs
+    # and skip the separate old-log-prob forward (NeMo-RL's
+    # force_on_policy_ratio). Exact because the Ray path makes one optimizer
+    # step per batch, so the old policy is the one being trained. Ray path and
+    # megatron_native only; the non-Ray path refuses it at setup. Rollout IS
+    # stays, formed in the loss from exp(detached training logp - rollout logp)
+    # as NeMo-RL does, so it needs policy.generation.vllm_cfg.calculate_log_probs;
+    # refused are rollout_is_batch_normalize, rollout RS, bypass_mode and
+    # rollout_correction.enabled, which need the old log-probs before training
+    # or the whole batch's weights at once.
+    force_on_policy_ratio: bool = False
+
+    @property
+    def reference_kl_coeff(self) -> float:
+        """The configured algorithm's ``kl_coeff``, the weight of the reference
+        KL its loss adds: GRPO, DAPO and PPO carry one, OPD and SpecDistill add
+        none."""
+        name = str(self.name).lower()
+        carries = {
+            AlgorithmName.GRPO.value: self.grpo,
+            AlgorithmName.DAPO.value: self.dapo,
+            AlgorithmName.PPO.value: self.ppo,
+        }
+        if name in carries:
+            return float(carries[name].kl_coeff)
+        if name in (AlgorithmName.OPD.value, AlgorithmName.SPEC_DISTILL.value):
+            return 0.0
+        raise ValueError(
+            f"algorithm.name={self.name!r} is not one of "
+            f"{sorted([*carries, AlgorithmName.OPD.value, AlgorithmName.SPEC_DISTILL.value])}"
+        )
 
 
 @dataclass
@@ -758,11 +897,8 @@ class MoEConfig:
 
 @dataclass
 class RewardConfig:
-    type: str = "function"
-    function: str = "math_reward"
     dataset: str = ""
     dataset_split: str = "train"
-    model_name: str | None = None
     # verl alignment: verl's dataloader shuffles the training prompts with a
     # torch.Generator seeded by ``data.seed`` (RandomSampler). Lumen historically
     # read prompts sequentially, which fed a *different* prompt set per step and
@@ -771,6 +907,12 @@ class RewardConfig:
     # back to the top-level ``config.seed``.
     shuffle: bool = True
     shuffle_seed: int | None = None
+    # The REWARD_REGISTRY scorer every trainer scores math rollouts with
+    # (score_math_responses): "dapo" (math_reward.compute_score, string match on
+    # the last Answer: line or \boxed{}, +-1) or "hf_math_verify" (NeMo-RL's
+    # symbolic Math-Verify check, 1 / 0) in ``num_workers`` spawned processes.
+    scorer: str = "dapo"
+    num_workers: int = 8
 
 
 @dataclass
@@ -1042,6 +1184,63 @@ class ProfilerConfig:
 
 
 @dataclass
+class InsightEventBusConfig:
+    """Bounds on each Insight sink's queue."""
+
+    queue_size: int = 65536  # events per sink; a full queue drops the new event
+    max_queue_mb: float = 64.0  # estimated bytes per sink
+    shutdown_timeout_s: float = 5.0
+
+
+def _insight_sinks() -> dict[str, Any]:
+    return {"jsonl": {"enabled": True, "flush_interval_s": 2.0}}
+
+
+def _insight_collectors() -> dict[str, Any]:
+    return {
+        "engine": {
+            "enabled": True,
+            "backend": "auto",
+            "interval_s": 2.0,
+            "timeout_s": 5.0,
+        }
+    }
+
+
+def _insight_profilers() -> dict[str, Any]:
+    return {
+        "rtl": {
+            "enabled": False,
+            "roles": ["actor"],
+            "ranks": [0],  # an empty list traces every rank of the roles
+            "mode": "lite",  # lite, standard or hip; full only on ROCm 7.13+
+            "force": False,  # allow an environment that isn't validated
+            "max_steps": 50,
+            "max_trace_gb": 20.0,
+            "preflight_timeout_s": 180.0,
+        }
+    }
+
+
+@dataclass
+class InsightConfig:
+    """AtomRL Insight: RL observability, off by default.
+
+    Each plugin section is keyed by the plugin's name, so one override enables
+    a plugin: ``insight.profilers.rtl.enabled=true``. Analyzers and reporters
+    run offline and are chosen on ``python -m atomrl.insight``'s command line.
+    """
+
+    enabled: bool = False
+    output_dir: str = "outputs/insight"
+    run_id: str = ""  # empty: generated; an existing run's id continues it
+    event_bus: InsightEventBusConfig = field(default_factory=InsightEventBusConfig)
+    sinks: dict[str, Any] = field(default_factory=_insight_sinks)
+    collectors: dict[str, Any] = field(default_factory=_insight_collectors)
+    profilers: dict[str, Any] = field(default_factory=_insight_profilers)
+
+
+@dataclass
 class AtomRLConfig:
     """Top-level configuration for AtomRL."""
 
@@ -1062,6 +1261,7 @@ class AtomRLConfig:
     assembly: RuntimeAssemblyConfig = field(default_factory=RuntimeAssemblyConfig)
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
+    insight: InsightConfig = field(default_factory=InsightConfig)
     num_training_steps: int = 1000
     seed: int = 42
     val_dataset: str = ""
@@ -1073,14 +1273,17 @@ class AtomRLConfig:
         # single source of truth in ``r3_scope`` (imported directly, not via
         # ``atomrl.moe``, to avoid cycling through ``R3Manager``). Runs on
         # ``OmegaConf.to_object`` too, so ``from_yaml`` needs no extra check.
-        if not self.moe.r3.enabled:
-            return
-        from atomrl.moe.r3_scope import assert_supported_r3
+        if self.moe.r3.enabled:
+            from atomrl.moe.r3_scope import assert_supported_r3
 
-        assert_supported_r3(
-            replay_mode=self.moe.r3.replay_mode,
-            generation_backend=self.policy.generation_backend,
-        )
+            assert_supported_r3(
+                replay_mode=self.moe.r3.replay_mode,
+                generation_backend=self.policy.generation_backend,
+            )
+        if self.algorithm.score_centering.enabled:
+            from atomrl.algorithms.score_centering import validate_score_centering
+
+            validate_score_centering(self)
 
     @classmethod
     def from_yaml(

@@ -29,9 +29,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
+require_gpu_stack("flydsl", reason="importing the K3 mono runner needs FlyDSL")
+require_gpu_stack("aiter", reason="the K3 mono runner imports aiter.dist")
 
 import atom.models.kimi_k3.mono.runner as runner_mod
 from atom.models.kimi_k3.mono.runner import K3MonoDecodeRunner

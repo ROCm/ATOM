@@ -7,8 +7,9 @@ whose data_ptr is 0; its keys are all window rows and a masked one reads ring
 row 0, so the pool may be 0 there and nowhere else."""
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a

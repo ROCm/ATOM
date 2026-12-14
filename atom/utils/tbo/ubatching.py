@@ -539,6 +539,21 @@ def tbo_on_comm(fn: Callable, *args, hold: bool = True):
     return out
 
 
+def tbo_exclusive(fn: Callable, *args):
+    """`fn(*args)` with nothing else of this TBO step beside it, for a
+    persistent kernel that needs the whole GPU (MegaMoE); no yield inside."""
+    if not tbo_active():
+        return fn(*args)
+    ctx = _get_current_tbo_context()
+    compute, comm = ctx.compute_stream, ctx.comm_stream
+    if torch.cuda.current_stream() != compute:
+        raise RuntimeError("tbo_exclusive: called off the compute stream")
+    compute.wait_stream(comm)
+    out = fn(*args)
+    comm.wait_stream(compute)
+    return out
+
+
 def tbo_yield_and_switch_from_comm_to_compute():
     """Record comm-done event, yield to other thread, switch to compute stream."""
     _get_current_tbo_context().yield_and_switch_from_comm_to_compute()

@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """V4 cached/inverse RoPE: positions, batch layout and rounding boundaries."""
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="the cached RoPE is an AITER kernel")
+require_gpu_stack("aiter", reason="the cached RoPE is an AITER kernel")
 
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
 

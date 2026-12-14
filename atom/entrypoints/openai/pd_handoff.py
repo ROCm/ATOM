@@ -23,7 +23,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
 )
-from atom.model_engine.llm_engine import InputOutputProcessor
+from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 
 # Wire version of `early_handoff` / `chunked_receive`.
 EARLY_HANDOFF_VERSION = 1
@@ -60,8 +60,7 @@ def per_request_state_under_dcp(config: Any) -> bool:
     # Not checkable at startup on P: P learns D's DCP only from a request.
     return (
         config.decode_context_parallel_size > 1
-        and config.hf_config.model_type
-        in InputOutputProcessor._per_req_cache_model_types()
+        and config.hf_config.model_type in STATE_MODEL_TYPES
     )
 
 

@@ -3,14 +3,17 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Every K4 build parameter reaches FlyDSL's JIT cache key: a build that differs
 in any one field is compiled anew, not served another build's binary (the four TP
-ranks once all ran rank 3's kernel). Compile-only for gfx950, no GPU launch."""
+ranks once all ran rank 3's kernel). Compile-only for gfx950, no GPU launch; the
+kernels' imports take aiter's FP8 dtype, which probes a GPU's arch, so the module
+skips where the GPU stack cannot run."""
 
 import dataclasses
 import pathlib
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 
 from atom.models.minimax_m3.mono.kernels.dense_post import (

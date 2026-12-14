@@ -8,13 +8,15 @@ plain layer's does not, so K2b's regions sit elsewhere -- and one build's
 tagged pairs at another's queue offset start that count past zero: the launch
 skips its first units and waits for ever on what they would have written (the
 133K-context hang, 2026-11-20). The queues live outside every build's layout,
-a launch its own words. CPU only."""
+a launch its own words. No kernel runs; the kernels' modules import only
+where the GPU stack does."""
 
 import itertools
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("flydsl")
+require_gpu_stack("flydsl")
 
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import moe as k2b

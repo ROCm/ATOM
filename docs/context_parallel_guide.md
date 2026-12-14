@@ -637,11 +637,33 @@ With an **fp8 Q and an fp8 KV cache**, aiter serves gqa=64 only from the
 **persistent** decode kernel and aborts the process otherwise (`asm_mla.cu`:
 *"fp8/fp8 with gqa_ratio=64 only supports persistent mode"*).
 
-Native sparse MLA / DSA **decode** under DCP handles this, where aiter runs DCP
-decode persistent (`dcp_persistent_supported`; validated on gfx950), by rebuilding
-the persistent work/reduce metadata after each full IndexShare layer compacts its
-rank-local top-k. Following shared layers reuse its indices, compact indptr and
-work plan.
+Native sparse MLA / DSA **decode** and sparse MTP verify under DCP build one
+whole-row template per step on gfx950 when AITER confirms native support at 96
+or 128 gathered heads with BF16 or FP8 Q and KV, and the step has at least 32
+BF16 or 16 FP8 rows (`sparse_dcp_decode_template_min_rows`; a sparse verify
+counts the width its CUDA graph captured, so replay keeps the captured plan
+kind). From those rows an indexer-owner layer measured faster per layer and a
+shared IndexShare layer at most 0.8 us slower
+([#3622](https://github.com/ROCm/ATOM/pull/3622)). Fewer rows, other widths (64
+included), dtypes and arches keep the rebuild. The template uses nonempty
+placeholders and one item per workgroup, then each layer patches its current
+rank-local KV ranges. Shared IndexShare layers read the preceding owner's
+selection. Unqualified steps keep the existing rebuild path.
+
+Reuse is limited to 256 query rows and the exact geometry's workgroup capacity;
+the backing buffers cover the configured query-width range, including
+intermediate capture buckets. Every sparse DCP plan publishes only its active
+work-indptr prefix, whether it qualifies for reuse or not: AITER launches from
+that tensor's length, and its final GPU-written entry counts work items. This
+preserves the known [empty-item
+boundary](https://github.com/wuhuikx/LLM-Booster/issues/570) above 256 rows.
+Rebuilding is not an unconditional numerical reference for empty rows.
+
+A consumer with fewer query rows than the template (an unpadded drafter)
+rebuilds into one fallback set the builder preallocates at init, leaving the
+template for later layers. Every sparse consumer runs at the builder's gathered
+width and dtype; a mismatch is a bug and asserts. Steps whose builder cannot
+qualify a template rebuild in their preallocated buffers.
 
 Persistent **sparse prefill** builds a work plan at the selected prefill head
 width. An owning layer patches its KV ranges only when AITER confirms native,

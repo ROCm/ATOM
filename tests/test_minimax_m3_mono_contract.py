@@ -3,7 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The fused layer kernels' hand-off contract on real builds: traced compile-only
 for gfx950 (no GPU launch), every mailbox access checked against
-``layout.mailbox_regions``.
+``layout.mailbox_regions``. The kernels' imports take aiter's FP8 dtype, which
+probes a GPU's arch, so the module skips where the GPU stack cannot run.
 
 One build of the served model (one MTP-3 request, indexer CP across the TP
 ranks), each kernel traced once; the negative control checks the layer
@@ -12,8 +13,9 @@ kernel's trace against a wrong table instead of building again."""
 import dataclasses
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 
 from atom.models.minimax_m3.mono import contract

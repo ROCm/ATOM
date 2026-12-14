@@ -685,3 +685,24 @@ def test_a_served_prefill_is_not_timed_without_a_calibrator(fake_events):
     batch.is_dummy_run = False
 
     assert worker.start_sample(batch) is None
+
+
+def test_calibration_pause_is_nested_and_restores_after_failure(fake_events):
+    worker = DynamicChunkingWorker(_runner())
+    worker._calibrator = original = ChunkLatencyCalibrator(B, C)
+    batch = worker._dummy_batch(64, vocab_size=1024)
+    batch.is_dummy_run = False
+
+    with (
+        pytest.raises(RuntimeError, match="synthetic forward"),
+        worker.pause_calibration(),
+    ):
+        assert worker.start_sample(batch) is None
+        with worker.pause_calibration():
+            assert worker.start_sample(batch) is None
+        assert worker._calibrator is None
+        raise RuntimeError("synthetic forward")
+
+    assert worker._calibrator is original
+    assert not worker._pending and worker._requests_seen == 0
+    assert worker.start_sample(batch) is not None

@@ -17,8 +17,9 @@ dequantized weight, rounded to bf16.
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-aiter = pytest.importorskip("aiter")
+aiter = require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()

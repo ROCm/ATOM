@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.models.kimi_k3.mono import config as k3_config
 from atom.models.kimi_k3.mono import plan
@@ -71,7 +72,7 @@ def test_a_declined_width_is_logged_once_per_distinct_row_count(monkeypatch, cap
 # ---------------------------------------------------------------- the runner
 @pytest.fixture
 def runner_module():
-    pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
+    require_gpu_stack("flydsl", reason="importing the K3 mono runner needs FlyDSL")
     pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
     from atom.models.kimi_k3.mono import runner
 

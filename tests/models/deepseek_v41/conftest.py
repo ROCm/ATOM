@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.model_ops.deepseek_v41.fused_route import FusedRoute
 
@@ -27,7 +28,7 @@ def reference():
 @pytest.fixture
 def linear_modules(monkeypatch):
     """ATOM's real linear module, on a fake 4-rank TP group a test resizes."""
-    pytest.importorskip("aiter")
+    require_gpu_stack("aiter", reason="ATOM's linear module is AITER-backed")
     from atom.model_ops import linear
 
     group = SimpleNamespace(rank_in_group=0, world_size=4)
@@ -49,7 +50,7 @@ def single_rank(monkeypatch):
     # Every module patched here reaches AITER, so a test that asks for this
     # fixture cannot run without it; say so as a skip rather than letting the
     # import fail during setup.
-    pytest.importorskip("aiter", reason="the patched layers are AITER-backed")
+    require_gpu_stack("aiter", reason="the patched layers are AITER-backed")
     from atom.model_ops import embed_head, layernorm, linear
     from atom.model_ops import moe as fused_moe
     from atom.models.deepseek_v41 import attention, model

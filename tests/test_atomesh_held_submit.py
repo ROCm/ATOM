@@ -275,20 +275,20 @@ class HeldSubmitTest(unittest.TestCase):
         self.assertFalse(any(" scancel " in call for call in self.stop_calls()))
 
     def test_a_cell_cancelled_in_the_queue_withdraws_its_request(self):
-        # gpool withdraws a waiting request when its acquire gets TERM.
+        # gpool withdraws a waiting request when its acquire gets TERM. The
+        # request is queued once its TERM trap is in, and not before.
         gpool = self.bin / "gpool"
+        queued = Path(f"{self.calls}.queued")
         gpool.write_text(
             gpool.read_text().replace(
                 "acquire) [[",
                 'acquire) [[ "${GPOOL_QUEUE:-0}" == 1 ]] && '
                 '{ trap "echo withdrawn >> ${GPOOL_CALLS}; exit 130" TERM; '
-                "sleep 60 & wait; }\n           [[",
+                'touch "${GPOOL_CALLS}.queued"; sleep 60 & wait; }\n           [[',
             )
         )
         started = time.monotonic()
-        rc, log = self.cancel_held(
-            lambda: "acquire" in self.gpool_calls(), GPOOL_QUEUE="1"
-        )
+        rc, log = self.cancel_held(queued.exists, GPOOL_QUEUE="1")
         self.assertEqual(rc, 143, log)
         self.assertLess(time.monotonic() - started, 30)
         self.wait_for(lambda: "withdrawn" in self.gpool_calls(), seconds=10)

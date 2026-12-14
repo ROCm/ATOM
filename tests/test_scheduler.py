@@ -423,18 +423,60 @@ class TestScheduleTicksTheWindow:
 
 
 class TestGroupPrefillTick:
-    """An idle DP rank dummy-prefills beside a peer's prefill only when the
-    runners recorded prefill token graphs, whatever ATOM_TOKEN_GRAPH_SIZES
-    says: a backend without `supports_token_graph` records none, and its
-    dummy prefill would have no bucket to run on."""
+    """When a peer prefills, the scheduling mode determines who yields decode."""
 
     @pytest.mark.parametrize("recorded", [False, True])
-    def test_follows_recorded_graphs_not_the_env(self, monkeypatch, recorded):
+    @pytest.mark.parametrize("mixed", [False, True])
+    @pytest.mark.parametrize("local", [False, True])
+    def test_yields_only_for_separate_phases_with_group_delayer_and_graphs(
+        self, monkeypatch, recorded, mixed, local
+    ):
         monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "256,512")
-        sched = Scheduler(MockConfig(), prefill_token_graphs=recorded)
-        sched.set_prefill_delayer(SimpleNamespace(is_local=False))
+        sched = Scheduler(
+            MockConfig(enable_mixed_prefill_decode=mixed), prefill_token_graphs=recorded
+        )
+        sched.set_prefill_delayer(SimpleNamespace(is_local=local))
         decision = PrefillDecision(allow=True, prefillable_ranks=1)
-        assert sched._group_prefill_tick(decision) is recorded
+        assert sched._should_yield_decode_to_group_prefill(decision) is (
+            recorded and not mixed and not local
+        )
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    @pytest.mark.parametrize("has_prefill", [False, True])
+    @pytest.mark.parametrize("has_decode", [False, True])
+    def test_schedules_local_rows_on_group_prefill(
+        self, seq_factory, mixed, has_prefill, has_decode
+    ):
+        sched = Scheduler(
+            MockConfig(enable_mixed_prefill_decode=mixed), prefill_token_graphs=True
+        )
+        decode = seq_factory([10] * 4)
+        if has_decode:
+            sched.add(decode)
+            batch, _ = sched.schedule()
+            _step(sched, batch, batch.req_ids)
+
+        delayer = mock.Mock(spec=PrefillDelayer, is_local=False, max_queue_ms=None)
+        delayer.protects_decode.return_value = False
+        delayer.should_allow_prefill.return_value = PrefillDecision(
+            allow=True, prefillable_ranks=1
+        )
+        sched.set_prefill_delayer(delayer)
+        prompt = seq_factory([20] * 8)
+        if has_prefill:
+            sched.add(prompt)
+
+        result = sched.schedule()
+        prefills = [prompt.id] if has_prefill else []
+        decodes = [decode.id] if has_decode and mixed else []
+        if not (prefills or decodes):
+            assert result is None
+            return
+        assert result is not None
+        batch, _ = result
+        assert batch.req_ids == prefills + decodes
+        assert batch.total_tokens_num_prefill == 8 * len(prefills)
+        assert batch.total_tokens_num_decode == len(decodes)
 
 
 # ── add / extend / query ───────────────────────────────────────────────────
@@ -4972,7 +5014,7 @@ class TestMixedBatch:
             self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4]) for _ in range(6)
         ]
         assert sched._prefill_limits().tokens == 64 - 6
-        sched._pp_inflight_token_block.update(seq.id for seq in seqs[:3])
+        sched._inflight_token_block.update(seq.id for seq in seqs[:3])
         assert sched._prefill_limits().tokens == 64 - 3
 
     def test_an_in_progress_prompt_keeps_a_chunk_under_a_full_reserve(
@@ -5169,94 +5211,3 @@ class TestMixedSpecDecodeReserve:
         # 16 - one reserved row of 4 = 12 for prefill, and nothing left over.
         assert batch.num_scheduled_tokens[0] == 12
         assert batch.total_tokens_num == 16
-
-
-class TestSkipDoneDecodes:
-    """Deferred output on the DP engine: a request whose in-flight token is its
-    last is not decoded again; the next forward (a dummy) lands that token."""
-
-    @staticmethod
-    def _out(req_ids, token_ids):
-        return ScheduledBatchOutput(
-            req_ids=list(req_ids),
-            token_ids=list(token_ids),
-            num_rejected=np.zeros(len(req_ids), dtype=np.int32),
-            num_bonus=np.zeros(len(req_ids), dtype=np.int32),
-            draft_token_ids=None,
-            is_deferred_out=True,
-        )
-
-    def _prefilled(self, seq_factory, max_tokens, skip=True):
-        """Prefill one request per `max_tokens` entry in one step; their sampled
-        tokens are still in flight."""
-        sched = Scheduler(
-            MockConfig(
-                kv_cache_block_size=4,
-                num_kvcache_blocks=40,
-                max_num_seqs=4,
-                max_num_batched_tokens=256,
-                max_model_len=64,
-            )
-        )
-        sched.skip_done_decodes = skip
-        seqs = [
-            seq_factory([1, 2, 3, 4, 5], sampling_params=SamplingParams(max_tokens=n))
-            for n in max_tokens
-        ]
-        for seq in seqs:
-            sched.add(seq)
-        batch, _ = sched.schedule()
-        assert batch.total_seqs_num_prefill == len(seqs)
-        sched.postprocess(list(sched.running), self._out([], []), batch=batch)
-        return sched, seqs
-
-    def test_a_request_whose_last_token_is_in_flight_is_not_decoded(self, seq_factory):
-        sched, (seq,) = self._prefilled(seq_factory, [1])
-        batch, seqs = sched.schedule()
-        assert seqs == {}
-        assert batch.total_seqs_num == 0
-        assert list(sched.running) == [seq]
-
-        # `_execute_dummy_batch`: no seqs ran, the deferred token lands.
-        finished = sched.postprocess([], self._out([seq.id], [(7,)]), batch=None)
-        assert finished == [seq]
-        assert seq.leave_reason == "max_tokens"
-        assert list(seq.completion_token_ids) == [7]
-        assert not sched.running
-
-    def test_only_the_done_request_is_left_out(self, seq_factory):
-        sched, (done, more) = self._prefilled(seq_factory, [1, 4])
-        _, seqs = sched.schedule()
-        assert list(seqs) == [more.id]
-        assert {seq.id for seq in sched.running} == {done.id, more.id}
-
-    def test_a_request_with_tokens_left_is_decoded(self, seq_factory):
-        sched, (seq,) = self._prefilled(seq_factory, [2])
-        _, seqs = sched.schedule()
-        assert list(seqs) == [seq.id]
-
-    def test_off_unless_the_engine_turns_it_on(self, seq_factory):
-        sched, (seq,) = self._prefilled(seq_factory, [1], skip=False)
-        _, seqs = sched.schedule()
-        assert list(seqs) == [seq.id]
-
-    def test_the_delayer_counts_a_done_request_as_no_decode(self, seq_factory):
-        sched, _ = self._prefilled(seq_factory, [1, 1, 4])
-        seen = []
-
-        class Recording(_LocalDelayer):
-            def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
-                seen.append(kwargs["running_decode_batch"])
-                return super().should_allow_prefill(
-                    prefillable, pending_tokens, **kwargs
-                )
-
-        sched.set_prefill_delayer(Recording())
-        sched.schedule()
-        assert seen == [1]
-
-    def test_a_done_request_completes_no_decode(self, seq_factory):
-        sched, _ = self._prefilled(seq_factory, [1])
-        assert sched._next_decode_completion_steps() is None
-        sched, _ = self._prefilled(seq_factory, [1], skip=False)
-        assert sched._next_decode_completion_steps() is not None

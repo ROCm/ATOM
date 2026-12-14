@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Direct A8W4 attention through ATOM's quantized producers and CSR builder."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 pytest.importorskip("triton", reason="the V4.1 cache and CSR kernels need Triton")
-pytest.importorskip("aiter", reason="V4.1 device attention needs AITER")
+require_gpu_stack("aiter", reason="V4.1 device attention needs AITER")
 
 from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
     supports_a8w4_attention,

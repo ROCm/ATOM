@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which branches of a layer leave the main stream, and where each rejoins.
 
 `ATOM_DSV41_SIDE_STREAMS` picks between three arrangements, and every one of
@@ -21,8 +23,9 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="the attention module is built on AITER kernels")
+require_gpu_stack("aiter", reason="the attention module is built on AITER kernels")
 
 from atom.models.deepseek_v41.attention import Attention
 from atom.utils import envs, forward_context

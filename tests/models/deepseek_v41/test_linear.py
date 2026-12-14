@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Exercise ATOM's actual parallel loaders with nonuniform compact source scales."""
 
 from types import SimpleNamespace
@@ -56,7 +58,7 @@ def test_a_native_w4a8_linear_does_not_ask_for_the_group32_gemm(
     linear, group = linear_modules
     group.world_size = 1
 
-    def asked():
+    def asked(*_):
         raise AssertionError("an FP4 linear asked for the group32 FP8 GEMM")
 
     monkeypatch.setattr(linear, "native_group32_runs_bf16", asked)

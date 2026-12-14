@@ -12,9 +12,9 @@ table instead of building again."""
 import dataclasses
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
+require_gpu_stack("flydsl")
 
 from atom.models.deepseek_v41.mono import contract
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1

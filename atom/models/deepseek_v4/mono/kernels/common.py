@@ -161,13 +161,15 @@ def common_defs(ctx):
         its own global store back)."""
         return [(part + 1 + k) % TK_PARTS for k in range(TK_PARTS - 1)]
 
-    def part_keys(sbase, part, n_live, n_parts):
+    def part_keys(sbase, part, n_live, n_parts, trips=None):
         """(trip bases, unsigned order-preserving keys) of this thread's candidates in part
-        ``part``, held in registers. Bases are clamped and trips past ``n_live`` poll
-        candidate 0 (never unwritten); the caller masks on the unclamped index."""
+        ``part`` for the trips ``trips`` (default: all of them), held in registers. Bases
+        are clamped and trips past ``n_live`` poll candidate 0 (never unwritten); the caller
+        masks on the unclamped index. A trip polled again gives the same words: the
+        mailbox is complete once its first poll returned."""
         cbs = [
             ((fx.Int32(j) * n_parts + part) * THREADS + tid) * TK_PER
-            for j in range(TK_TRIPS)
+            for j in (range(TK_TRIPS) if trips is None else trips)
         ]
         specs = []
         ws = []

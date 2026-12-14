@@ -9,9 +9,9 @@ two-request steps took the original path."""
 import os
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
+require_gpu_stack("flydsl")
 
 from atom.config import get_hf_config
 from atom.models.deepseek_v41.mono import build_plan as bp

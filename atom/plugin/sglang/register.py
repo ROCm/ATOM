@@ -252,6 +252,11 @@ def register_plugin() -> None:
     """Install ATOM patches that must run before SGLang parses server args."""
 
     setup_sglang_plugin_process(_aiter_gpu_archs())
+    from atom.plugin.sglang.patches.rejection_sampling_opt_out_patch import (
+        register_rejection_sampling_opt_out,
+    )
+
+    register_rejection_sampling_opt_out()
     _install_model_config_quant_patch()
     _install_loader_quant_patch()
     _register_tc_piecewise_attention_split_ops()
@@ -283,6 +288,11 @@ def register_plugin() -> None:
     # Plugin-only; keeps Ling's Flash MTP adapter off atom/model_ops and
     # eagle3_llama.
     apply_qwen4_exp_rocm_patch()
+    from atom.plugin.sglang.patches.qwen4_exp_target_argmax_patch import (
+        register_qwen4_exp_target_argmax,
+    )
+
+    register_qwen4_exp_target_argmax()
     _keep_atom_full_attn_for_native_qwen4_exp()
     install_sglang_replayssm_commit()
     register_kimi_k3_text_only_processor()

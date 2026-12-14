@@ -17,9 +17,9 @@ import argparse
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-aiter = pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
+aiter = require_gpu_stack("flydsl", "aiter")
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName,

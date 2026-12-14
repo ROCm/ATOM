@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 import pytest
+from conftest import require_gpu_stack
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "atom" / "models" / "deepseek_v41" / "mono" / "hi"
@@ -110,8 +111,9 @@ ENTRIES = (
 
 
 def test_the_hook_and_its_entry_modules_import():
-    """The hook's modules and every package module it imports (FlyDSL needed: the blocks are FlyDSL code)."""
-    pytest.importorskip("flydsl")
+    """The hook's modules and every package module it imports (FlyDSL needed: the blocks are FlyDSL code; and the GPU
+    stack: their imports take aiter's FP8 dtype, which probes a GPU's arch)."""
+    require_gpu_stack("flydsl")
     pytest.importorskip(
         "aiter"
     )  # (the hi device code re-exports atom.mono.device's primitives)

@@ -70,7 +70,9 @@ from atom.entrypoints.openai.tool_parser.registry import (
     resolve_tool_call_parser,
 )
 from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
+from atom.model_engine.request import server_abort
 from atom.model_engine.segment_tokenizer import PrefixEncoding
+from atom.model_loader.weight_cache import session as weight_session
 from atom.structured_output.validation import tool_call_grammar_format
 from atom.utils import envs
 
@@ -265,17 +267,25 @@ class TokenBridge:
     def abort(self, keys: list[int]) -> None:
         """Stop the requests behind ``keys``; a finished or unknown key is a no-op."""
         for key in keys:
-            with self._lock:
-                seq_ids = self._seq_ids.pop(key, None)
-            if not seq_ids:
+            self._stop(key)
+
+    def _stop(self, key: int, ended: int | None = None) -> bool:
+        """Stop the request behind ``key``; False: it is finished or unknown.
+        ``ended``: the sequence the engine itself ended, which needs no abort."""
+        with self._lock:
+            seq_ids = self._seq_ids.pop(key, None)
+        if not seq_ids:
+            return False
+        for seq_id in seq_ids:
+            if seq_id == ended:
                 continue
-            for seq_id in seq_ids:
-                try:
-                    with self._engine_lock:
-                        self.engine.core_mgr.abort_request(seq_id)
-                except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
-                    logger.debug("abort_request(%s): %s", seq_id, exc)
-            self._forget(seq_ids)
+            try:
+                with self._engine_lock:
+                    self.engine.core_mgr.abort_request(seq_id)
+            except (AttributeError, KeyError, RuntimeError, ValueError) as exc:
+                logger.debug("abort_request(%s): %s", seq_id, exc)
+        self._forget(seq_ids)
+        return True
 
     def kv_transfer_info(self) -> str:
         """``GET /kv_transfer_info``, as JSON."""
@@ -286,7 +296,8 @@ class TokenBridge:
         )
 
     def is_healthy(self) -> bool:
-        return bool(self.engine.core_mgr.is_healthy())
+        # As /health: not once the weights are lost for good.
+        return bool(self.engine.core_mgr.is_healthy()) and weight_session.lost() is None
 
     def close(self) -> bool:
         self.engine.core_mgr._flush_stream_batch_fn = None
@@ -300,6 +311,15 @@ class TokenBridge:
         local = self._local
 
         def record(request_output: Any) -> None:
+            reason = request_output.finish_reason
+            why = None if reason is None else server_abort(reason)
+            if why is not None:
+                # A failure, not a finish: what the client has is not whole.
+                # Told once for the key (its siblings end the same way), and
+                # a sibling the engine had not taken in yet is stopped.
+                if self._stop(key, ended=request_output.request_id):
+                    self.sink.fail([key], why)
+                return
             pending = getattr(local, "pending", None)
             if pending is None:
                 pending = local.pending = []

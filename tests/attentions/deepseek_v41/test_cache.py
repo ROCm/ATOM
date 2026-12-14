@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Paging, sparse causality and exact state recovery across request lifetimes."""
 
 from dataclasses import replace
@@ -7,10 +9,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
 
-pytest.importorskip("aiter", reason="the paged cache and V4 kernels reach AITER")
+require_gpu_stack("aiter", reason="the paged cache and V4 kernels reach AITER")
 
 from atom.model_engine.page_unit_checkpoint import (
     CheckpointRestoreOp,

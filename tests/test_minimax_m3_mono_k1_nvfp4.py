@@ -23,8 +23,9 @@ import sys
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-aiter = pytest.importorskip("aiter")
+aiter = require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 KERNELS = os.environ.get("ATOM_NVFP4_AITER_KERNELS")
 VLLM_REF = os.environ.get("ATOM_NVFP4_VLLM_REF")

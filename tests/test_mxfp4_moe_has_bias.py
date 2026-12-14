@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 Regression test for the MXFP4 MoE uninitialized bias bug.
@@ -18,13 +19,14 @@ Fix:
 
 import unittest
 
-import pytest
+from conftest import require_gpu_stack
 
 # These tests load the real atom.config / atom.model_ops.moe, which import the
-# AITER GPU kernel library (e.g. `from aiter import QuantType`). AITER has no
-# CPU/PyPI build, so skip this module visibly on the non-GPU unit gate; it runs
-# in the GPU CI where AITER is present.
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+# AITER GPU kernel library (e.g. `from aiter import QuantType`) and bind its
+# kernels at import, which probes the GPU arch. AITER has no CPU/PyPI build,
+# so skip this module visibly on the non-GPU unit gate and on a host without
+# a GPU; it runs in the GPU CI.
+require_gpu_stack(reason="needs the AITER GPU kernel library")
 
 
 class TestFusedMoEDefaultHasBias(unittest.TestCase):

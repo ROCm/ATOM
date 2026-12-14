@@ -7,8 +7,9 @@ dense prefix, the dense layers' kernels; each key carries the plan's bound
 constants."""
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 pytest.importorskip("flydsl")
 
 from atom.models.minimax_m3.mono.build_plan import M3Plan

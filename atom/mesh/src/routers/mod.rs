@@ -15,7 +15,32 @@ use crate::protocols::{
     responses::ResponsesRequest,
 };
 
+#[cfg(feature = "python")]
 pub mod atom_bridge;
+/// Built without the `python` feature there is no token bridge, and so never
+/// a runtime of one. The server still threads an `Option` of the runtime
+/// through (`ServerConfig`, `AppContext`): this is its type there, which
+/// nothing can construct.
+#[cfg(not(feature = "python"))]
+pub mod atom_bridge {
+    use axum::response::Response;
+
+    pub struct AtomBridgeRuntime {
+        pub served_model_name: String,
+        never: std::convert::Infallible,
+    }
+
+    /// The bridge's `/kv_transfer_info`, which the server routes to a runtime: never here.
+    pub(crate) async fn kv_transfer_info(runtime: &AtomBridgeRuntime) -> Response {
+        match runtime.never {}
+    }
+
+    /// The bridge's `/server_info`: as `kv_transfer_info`.
+    pub(crate) async fn server_info(runtime: &AtomBridgeRuntime) -> Response {
+        match runtime.never {}
+    }
+}
+pub mod atom_worker;
 pub mod comm;
 pub mod factory;
 pub mod grpc;

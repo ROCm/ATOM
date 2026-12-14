@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which requests the sparse decode runs, under the MXFP4 index cache and the others,
 and that scorer's buffers (CPU; the scorer itself is in
 test_minimax_m3_mxfp4_index.py)."""
@@ -8,6 +10,7 @@ import types
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from conftest import require_gpu_stack
 
 HEADS = 2
 
@@ -230,7 +233,7 @@ def test_the_decode_row_rule_and_the_mxfp4_split_step(
 def test_the_caller_can_own_the_output(monkeypatch, planned):
     """`out=` is written in place and returned, planned or plan-free, in the caller's
     buffer (the pad rows past it untouched); another dtype is refused."""
-    pytest.importorskip("aiter")
+    require_gpu_stack()  # the module binds AITER kernels at import
     from atom.model_ops.minimax_m3 import sparse_attn_mxfp4 as m
 
     def pa_decode(out, q, *a, **kw):

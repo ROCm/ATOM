@@ -3,15 +3,18 @@
 # Copyright (c) 2024-2026 ATOM Project Contributors
 
 import importlib.machinery
+import importlib.util
 import sys
 import types
 from pathlib import Path
-from unittest.mock import NonCallableMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from aiter_stub import stubbed_aiter
+from aiter_stub import stubbed_aiter, stubbed_flydsl
 from conftest import _is_stand_in, _stand_in_state, _stand_ins_left
 
 from atom import quant_spec
@@ -41,10 +44,12 @@ def test_a_lazy_aiter_name_first_read_under_the_stub_is_put_back(monkeypatch):
     for name in [n for n in sys.modules if n == "aiter" or n.startswith("aiter.")]:
         monkeypatch.delitem(sys.modules, name)
     before = quant_spec.QuantType._value
+    served_under_the_stub = SimpleNamespace(No=0)
     with stubbed_aiter():
+        monkeypatch.setattr(sys.modules["aiter"], "QuantType", served_under_the_stub)
         quant_spec.QuantType._value = None
         quant_spec.QuantType.No  # noqa: B018 - resolves the lazy name
-        assert isinstance(quant_spec.QuantType._value, NonCallableMock)
+        assert quant_spec.QuantType._value is served_under_the_stub
     assert quant_spec.QuantType._value is before
 
 
@@ -93,20 +98,39 @@ def test_a_submodule_an_extension_module_made_is_no_stand_in():
     assert not _is_stand_in(ir)
 
 
+def test_a_submodule_of_an_extension_submodule_is_no_stand_in(monkeypatch):
+    """The bindings nest (Triton's ``_C.libtriton.amd.passes.ttgpuir``): a
+    submodule of an extension module's submodule is installed code too, and
+    only where each parent up to the extension holds it. ``torch._C`` stands
+    for the extension: torch's bindings are always a shared object."""
+    built = types.ModuleType(f"{torch._C.__name__}.built")
+    nested = types.ModuleType(f"{built.__name__}.nested")
+    del built.__spec__, nested.__spec__  # as ``def_submodule`` makes them
+    monkeypatch.setitem(sys.modules, built.__name__, built)
+    monkeypatch.setitem(sys.modules, nested.__name__, nested)
+    built.nested = nested
+    assert _is_stand_in(built) and _is_stand_in(nested)
+
+    monkeypatch.setattr(torch._C, "built", built, raising=False)
+    assert not _is_stand_in(built) and not _is_stand_in(nested)
+
+
 @pytest.mark.parametrize(
     "make",
     [
         # a hand-made module, and the stub's: its file names no file on disk
         lambda name: types.ModuleType(name),
         lambda name: _stub_module(name),
+        # passes `isinstance(_, ModuleType)` and has no `__name__`
+        lambda name: MagicMock(spec=types.ModuleType),
     ],
-    ids=["module_type", "stub_loader"],
+    ids=["module_type", "stub_loader", "mock_module"],
 )
 def test_a_stand_in_is_still_one(make, monkeypatch):
-    stand_in = make("triton.language.fake_for_the_check")
+    name = "triton.language.fake_for_the_check"
     before = _stand_in_state()
-    monkeypatch.setitem(sys.modules, stand_in.__name__, stand_in)
-    assert _stand_ins_left(before) == ["stand-in triton.language.fake_for_the_check"]
+    monkeypatch.setitem(sys.modules, name, make(name))
+    assert _stand_ins_left(before) == [f"stand-in {name}"]
 
 
 def _stub_module(name):
@@ -129,3 +153,44 @@ def test_a_stand_in_set_on_an_installed_parent_is_still_one(monkeypatch):
     monkeypatch.setitem(sys.modules, parent.__name__, parent)
     monkeypatch.setitem(sys.modules, stand_in.__name__, stand_in)
     assert _stand_ins_left(before) == ["stand-in triton.fake_parent.child"]
+
+
+def test_stubbed_flydsl_drops_the_atom_consumers_it_served(monkeypatch, tmp_path):
+    """Where FlyDSL is missing, an ATOM or AITER module first imported under
+    the stand-ins is dropped afterwards with its parent binding, as the
+    stand-ins are; a module imported before stays."""
+    import atom
+
+    pkg = tmp_path / "atom" / "_flydsl_consumer_pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("")
+    (pkg / "consumer.py").write_text("import flydsl.expr\nKERNEL = flydsl.expr\n")
+    monkeypatch.setattr(atom, "__path__", [*atom.__path__, str(tmp_path / "atom")])
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a: None if name == "flydsl" else real_find_spec(name, *a),
+    )
+    # On a host with FlyDSL, an earlier test may have imported it: hide those
+    # entries for the missing-package branch (monkeypatch restores them).
+    for name in [n for n in sys.modules if n == "flydsl" or n.startswith("flydsl.")]:
+        monkeypatch.delitem(sys.modules, name)
+    with stubbed_flydsl():
+        consumer = importlib.import_module("atom._flydsl_consumer_pkg.consumer")
+        assert isinstance(consumer.KERNEL, types.ModuleType)
+        # An AITER module first imported here that bound a stand-in (a FlyDSL
+        # kernel module an ATOM consumer pulls in) goes too; one that did not
+        # stays (dropping it would re-import a real AITER module).
+        bound = types.ModuleType("aiter._flydsl_consumer_probe")
+        bound.fx = sys.modules["flydsl.expr"]
+        monkeypatch.setitem(sys.modules, bound.__name__, bound)
+        plain = types.ModuleType("aiter._plain_probe")
+        monkeypatch.setitem(sys.modules, plain.__name__, plain)
+    assert "aiter._flydsl_consumer_probe" not in sys.modules
+    assert sys.modules["aiter._plain_probe"] is plain
+    assert "atom._flydsl_consumer_pkg.consumer" not in sys.modules
+    assert "atom._flydsl_consumer_pkg" not in sys.modules
+    assert not hasattr(atom, "_flydsl_consumer_pkg")
+    assert not any(n == "flydsl" or n.startswith("flydsl.") for n in sys.modules)
+    assert "atom" in sys.modules
