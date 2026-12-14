@@ -130,14 +130,15 @@ decision, the cost target and the long-prefill cap are untouched. The order is:
    bound, 0 = none) until its prefill is done;
 2. the requests with at most `N` new tokens left after prefix reuse;
 3. the long prompts. With a request of the two groups above waiting,
-   admission runs first, inside the step less
-   `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens and their cost, and the long
-   prompts in progress then take whatever it left of the step: what admission
-   will take is not predicted. A long prompt still waiting is admitted in
-   that same pass, after the short ones. With nobody of the two groups above
-   waiting, the long prompts in progress go first, as in arrival order. The
-   held tokens come out of the step's token budget and cost target, never on
-   top.
+   admission runs first, for the requests of those two groups only and inside
+   the step less `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens and their cost,
+   and the long prompts in progress then take whatever it left of the step:
+   what admission will take is not predicted. A long prompt still waiting is
+   not admitted in such a step, so it gets its first chunk after the ones in
+   progress, as in arrival order. With nobody of the two groups above
+   waiting, the long prompts in progress go first and admission takes every
+   request it can, as in arrival order. The held tokens come out of the
+   step's token budget and cost target, never on top.
 
 Arrival order holds inside each group and nothing overtakes a request that
 cannot be admitted now. A step overtakes a request when it gives prefill to a

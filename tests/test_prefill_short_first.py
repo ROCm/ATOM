@@ -9,8 +9,9 @@ With the switch on the order is a two-tier key: a preemption victim and a
 request that ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS steps have overtaken stay in
 arrival order at the front; the rest goes by the prefill work left, the
 requests with at most ATOM_PREFILL_SHORT_FIRST_ROWS new tokens left ahead of
-the longer prompts. The long prompts in progress keep
-ATOM_PREFILL_SHORT_FIRST_LONG_ROWS tokens of every step.
+the longer prompts. With one of those waiting, admission takes them and no
+other request, inside the step less ATOM_PREFILL_SHORT_FIRST_LONG_ROWS tokens,
+and the long prompts in progress take what is left.
 
 The schedulers below take 16 tokens a step, a long prompt 8 of them.
 """
@@ -153,10 +154,46 @@ def test_long_prompts_alone_go_as_in_arrival_order(monkeypatch, seq_factory):
     assert steps[1][1] == [(0, 8), (1, 8)] and steps[1][2] == [(0, 8), (1, 8), (2, 8)]
 
 
+def test_a_long_prompt_still_waiting_goes_after_the_ones_in_progress(
+    monkeypatch, seq_factory
+):
+    """With a short request waiting, Phase 2 admits the short requests and
+    stops at the first long prompt: the one in progress takes the rest of the
+    step, and the long prompt still waiting gets its first chunk once it is
+    done, as in arrival order. Here a step is 512 tokens, 64 are held for the
+    long prompt in progress and no chunk is capped."""
+    sched = _sched(
+        monkeypatch,
+        rows=64,
+        long_rows=64,
+        max_num_batched_tokens=512,
+        long_prefill_token_threshold=0,
+        max_model_len=2048,
+        num_kvcache_blocks=1000,
+    )
+    in_progress = _prompt(seq_factory, 10_000, 1408)
+    sched.add(in_progress)
+    assert _step(sched) == [(in_progress, 512)]
+    waiting_long = _prompt(seq_factory, 20_000, 1408)
+    shorts = [_prompt(seq_factory, 30_000 + 100 * i, 64) for i in range(3)]
+    sched.extend([waiting_long, shorts[0]])
+    assert _step(sched) == [(shorts[0], 64), (in_progress, 448)]
+    assert list(sched.waiting) == [waiting_long]
+    sched.add(shorts[1])
+    assert _step(sched) == [(shorts[1], 64), (in_progress, 448)]
+    # Both steps gave a later arrival prefill and the waiting prompt none.
+    assert _skips(sched, waiting_long) == 2
+    # No long prompt is in progress any more: nothing is held back.
+    sched.add(shorts[2])
+    assert _step(sched) == [(shorts[2], 64), (waiting_long, 448)]
+
+
 def test_long_prompts_in_progress_take_what_admission_leaves(monkeypatch, seq_factory):
     """With a short request waiting, Phase 2 admits inside the step less the
-    tokens held for the long prompts in progress: the short requests, then a
-    long one still waiting. The long prompts in progress take the rest."""
+    tokens held for the long prompts in progress, and only the requests that
+    go ahead of them. The long prompts in progress take the rest: here a
+    chunk of 8 each, their cap, of the 24 tokens left, and the long prompt
+    still waiting none of them."""
     sched = _sched(monkeypatch, rows=4, max_num_batched_tokens=32)
     p1 = _prompt(seq_factory, 1000, 40)
     p2 = _prompt(seq_factory, 2000, 40)
@@ -166,9 +203,27 @@ def test_long_prompts_in_progress_take_what_admission_leaves(monkeypatch, seq_fa
     s1 = _prompt(seq_factory, 4000, 4)
     s2 = _prompt(seq_factory, 5000, 4)
     sched.extend([waiting_long, s1, s2])
-    assert _step(sched) == [(s1, 4), (s2, 4), (waiting_long, 8), (p1, 8), (p2, 8)]
-    # Nobody waits now: all three go before admission, once each.
+    assert _step(sched) == [(s1, 4), (s2, 4), (p1, 8), (p2, 8)]
+    assert list(sched.waiting) == [waiting_long]
+    # Nobody waits to go ahead now: the two in progress, then admission.
     assert _step(sched) == [(p1, 8), (p2, 8), (waiting_long, 8)]
+
+
+def test_a_waiting_request_of_the_front_tier_goes_ahead_of_long_prompts_in_progress(
+    monkeypatch, seq_factory
+):
+    """A preemption victim waiting, and no short request: the long prompt in
+    progress is left for after admission all the same."""
+    sched = _sched(monkeypatch, rows=4)
+    in_progress = _prompt(seq_factory, 1000, 96)
+    sched.add(in_progress)
+    assert _step(sched) == [(in_progress, 8)]
+    victim = _prompt(seq_factory, 2000, 40)
+    sched.add(victim)
+    # A long prompt like the other, and nobody to go ahead: arrival order.
+    assert _step(sched) == [(in_progress, 8), (victim, 8)]
+    sched.preempt(victim)
+    assert _step(sched) == [(victim, 8), (in_progress, 8)]
 
 
 def test_long_prompt_in_progress_keeps_its_tokens_of_every_step(
@@ -727,7 +782,7 @@ def test_the_reordering_stops_at_a_request_that_is_not_admissible(
         monkeypatch.setattr(
             sched.block_manager, "shared_prefix_pending", lambda seq: seq is barrier
         )
-    assert sched.prefill_order._order_waiting(sched) is True
+    assert sched.prefill_order._order_waiting(sched) == 1
     assert list(sched.waiting) == [short, a, barrier, tail]
     assert tail not in seen
     assert sched._partial_prefill_count == 0
@@ -749,15 +804,18 @@ def test_key_is_the_work_left_after_the_prefix_hit(monkeypatch, seq_factory):
     assert _step(sched) == [(hot, 4), (cold, 8)]
 
 
-def _under_cost_target(monkeypatch, seq_factory, rows, others):
+def _under_cost_target(
+    monkeypatch, seq_factory, rows, others, long_prompts=1, shorts=2
+):
     """A rank under DP cost balancing whose own prefill costs more than the
     group's target: a long prompt 256 tokens in and two short requests of 64
     tokens waiting. A step is 1024 tokens, a long prompt's chunk at most 256
     of them, and 64 are held for it. A chunk costs new tokens * (context +
     new / 2): a short request 2,048, the long prompt's whole chunk 98,304, and
     the 64 held for it, sized one token up for the rounding, 18,752.5.
-    `others`: the cost each other rank reports. Returns the scheduler and the
-    tokens the step takes."""
+    `others`: the cost each other rank reports. `long_prompts`: that many in
+    progress, each 256 tokens further in than the next. Returns the scheduler
+    and the tokens the step takes."""
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT", "0")
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_SLACK", "0.1")
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", "1")
@@ -768,15 +826,18 @@ def _under_cost_target(monkeypatch, seq_factory, rows, others):
         max_num_batched_tokens=1024,
         long_prefill_token_threshold=256,
         max_model_len=2048,
+        num_kvcache_blocks=1000,
         enable_dp_attention=True,
         parallel_config=SimpleNamespace(data_parallel_size=1 + len(others)),
     )
     delayer = _Delayer(others=[1e12] * len(others))
     sched.set_prefill_delayer(delayer)
-    long_one = _prompt(seq_factory, 1000, 1024)
-    sched.add(long_one)
-    assert _step(sched) == [(long_one, 256)]
-    sched.extend([_prompt(seq_factory, 5000, 64), _prompt(seq_factory, 6000, 64)])
+    in_progress = []
+    for i in range(long_prompts):
+        in_progress.append(_prompt(seq_factory, 10_000 * (i + 1), 1024))
+        sched.add(in_progress[-1])
+        assert _step(sched) == [(seq, 256) for seq in in_progress]
+    sched.extend([_prompt(seq_factory, 50_000 + 1000 * i, 64) for i in range(shorts)])
     delayer.others = list(others)
     return sched, _tokens(_step(sched))
 
@@ -810,6 +871,49 @@ def test_the_held_tokens_keep_their_cost_under_a_narrow_target(
     # The 18,798.875 left are 65 tokens of the long prompt, 64 on the grid.
     assert taken == [49, 64]
     assert sched._tick_cost == pytest.approx(19632.5)
+
+
+def test_the_held_tokens_cost_what_the_first_long_prompt_would_pay(
+    monkeypatch, seq_factory
+):
+    """Two long prompts in progress, 512 and 256 tokens in, and four short
+    requests. The prompt further in goes first after admission and its tokens
+    cost more: Phase 2 runs under the target less the cost of the held tokens
+    at 512, not at 256."""
+    sched, taken = _under_cost_target(
+        monkeypatch,
+        seq_factory,
+        rows=64,
+        others=[3347.0] * 7,
+        long_prompts=2,
+        shorts=4,
+    )
+    # Own cost 163,840 + 98,304 + 4 * 2,048 = 270,336 against seven ranks at
+    # 3,347: the target is 1.1 * 293,765 / 8 = 40,392.6875. The 65 tokens held
+    # cost 35,392.5 at 512 (18,752.5 at 256), so Phase 2 has 5,000.1875 of the
+    # target: two of the four short requests (at 256, all four). The
+    # 36,296.6875 left are 66 tokens of the first long prompt, 64 on the chunk
+    # grid (64 * (512 + 32) = 34,816), and too little for the second.
+    assert taken == [64, 64, 64]
+    assert sched._tick_cost == pytest.approx(38912.0)
+    assert sched._tick_cost_limit == pytest.approx(40392.6875)
+
+
+def test_the_held_tokens_are_costed_from_where_the_forward_starts(
+    monkeypatch, seq_factory
+):
+    """A prompt in progress whose next forward replays rows below its progress
+    (`BlockManager.replay_start`) pays for its tokens from there, and so do
+    the tokens held for it."""
+    sched = _sched(monkeypatch, rows=4, long_rows=64, max_num_batched_tokens=1024)
+    long_one = _prompt(seq_factory, 1000, 96)
+    long_one.num_cached_tokens = 32
+    monkeypatch.setattr(
+        sched.block_manager, "replay_start", lambda seq, start, *, hit: start - 8
+    )
+    sched._tick_cost_limit = 10_000.0
+    sched.prefill_order._hold(sched, [long_one], 1)
+    assert sched._tick_cost_limit == 10_000.0 - sched._chunk_cost(24, 65)
 
 
 @pytest.mark.parametrize("rows", [0, 64])

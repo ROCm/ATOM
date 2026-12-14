@@ -6,11 +6,13 @@
 A `Scheduler` chooses one order object when it is built (`choose_prefill_order`)
 and calls it twice in `Scheduler._schedule`: for Phase 1 (`resume`), the partial
 prefills in progress, before Phase 2 admits from `waiting`; and once Phase 2 is
-done (`after_admission`). Those two calls, and the tokens `held` back from
-Phase 2 between them, are all the scheduler knows of it.
+done (`after_admission`). Those two calls, and what the order sets for the
+Phase 2 between them (`held`, `phase2_heads`), are all the scheduler knows of
+it.
 
 `ArrivalOrder`, the default, resumes the partial prefills in the order they run
-in, ahead of every waiting request, holds nothing back and keeps no state.
+in, ahead of every waiting request, bounds Phase 2 by nothing and keeps no
+state.
 
 `ShortFirstOrder` (ATOM_PREFILL_SHORT_FIRST_ROWS) puts the requests with little
 prefill left ahead of the long prompts, inside a step the DP group has already
@@ -38,6 +40,8 @@ class ArrivalOrder:
     # Tokens of the step that `resume` keeps out of Phase 2, for
     # `after_admission`.
     held = 0
+    # Heads of `waiting` that Phase 2 may take in the step.
+    phase2_heads: float = math.inf
 
     def resume(
         self,
@@ -106,15 +110,18 @@ class ShortFirstOrder(ArrivalOrder):
     A step that gives it prefill, or gives none to anybody after it, does not
     count: a queue of short requests alone never reaches the bound.
 
-    The long prompts in progress take what Phase 2 leaves of the step, in
-    tokens and in cost, and `long_rows` tokens of it at least. Nothing of
-    Phase 2 is foreseen: with a request waiting to go ahead of them, `resume`
-    resumes the front tier and the short prompts only and holds `long_rows`
-    tokens and their cost out of Phase 2, and `after_admission` gives the long
-    prompts whatever admission really left. That Phase 2 admits a long prompt
-    still waiting after the short ones, ahead of what the ones in progress
-    take beyond `long_rows`. With nobody waiting to go ahead, the long prompts
-    are resumed in `resume`, as in arrival order.
+    The long prompts in progress take what is left of the step, in tokens and
+    in cost. Nothing of Phase 2 is foreseen: with a request waiting to go
+    ahead of them, `resume` resumes the front tier and the short prompts only,
+    holds `long_rows` tokens and their cost out of Phase 2 and bounds it to
+    the waiting requests that go ahead (`phase2_heads`), and `after_admission`
+    gives the long prompts whatever is really left. The tokens are held back
+    from admission, not from the prompts `resume` serves, so a step can still
+    leave the long prompts nothing: the skip bound covers that. A long prompt
+    still waiting is not admitted in such a step: it gets its first chunk
+    after the ones in progress, as in arrival order. With nobody waiting to go
+    ahead, the long prompts are resumed in `resume` and Phase 2 is not
+    bounded, as in arrival order.
 
     All of its state is here, keyed by `Sequence.id`. What Phase 2 admitted and
     whom the scheduler preempted it reads off the requests themselves:
@@ -136,9 +143,9 @@ class ShortFirstOrder(ArrivalOrder):
         self._waited: list[tuple[Sequence, int]] = []
         self._idle: list[Sequence] = []
         self._latest_resumed = _NOBODY
-        # From `resume` to `after_admission` of one step: the long prompts in
-        # progress left for after Phase 2, and the group's cost target while
-        # Phase 2 runs under less.
+        # From `resume` to `after_admission` of one step, with `held` and
+        # `phase2_heads`: the long prompts in progress left for after Phase 2,
+        # and the group's cost target while Phase 2 runs under less.
         self._deferred: list[Sequence] = []
         self._cost_limit = math.inf
 
@@ -202,7 +209,7 @@ class ShortFirstOrder(ArrivalOrder):
             )
             self._note(front + short, scheduled_seqs)
         if long and ahead:
-            self._hold(sched, long)
+            self._hold(sched, long, ahead)
         elif long:
             # Nobody waits to go ahead of them: as in arrival order.
             counts = sched._resume_partial_prefills(
@@ -222,8 +229,9 @@ class ShortFirstOrder(ArrivalOrder):
         budget: int,
     ) -> tuple[int, int]:
         """The long prompts in progress that `resume` left for now take what
-        Phase 2 left of the step: `held` at least, and all of it where Phase 2
-        admitted less than it could have."""
+        is left of the step: the `held` tokens Phase 2 ran without, unless the
+        prompts resumed before it took them, and whatever it did not admit
+        into."""
         counts = num_seqs_prefill, num_batched_tokens
         deferred = self._deferred
         if deferred:
@@ -234,6 +242,7 @@ class ShortFirstOrder(ArrivalOrder):
             self._note(deferred, scheduled_seqs)
             self._deferred = []
             self.held = 0
+            self.phase2_heads = math.inf
         return counts
 
     def _note(self, seqs: list[Sequence], scheduled_seqs: dict[int, Sequence]) -> None:
@@ -245,14 +254,18 @@ class ShortFirstOrder(ArrivalOrder):
             else:
                 self._idle.append(seq)
 
-    def _hold(self, sched: Scheduler, long: list[Sequence]) -> None:
-        """Leave the long prompts in progress for after Phase 2, which runs
-        with `long_rows` tokens of the step, and their cost, held back for
-        them. Without that floor a rank with a standing queue of short requests
-        would leave its long prompts where they are. The floor comes out of
-        the step, never on top of it: the requests ahead get that much less."""
+    def _hold(self, sched: Scheduler, long: list[Sequence], ahead: int) -> None:
+        """Leave the long prompts in progress for after Phase 2, which takes
+        the `ahead` waiting requests that go before them and no other, with
+        `long_rows` tokens of the step, and their cost, held back. Without
+        those a rank with a standing queue of short requests would leave its
+        long prompts where they are. They come out of the step, never on top
+        of it: admission gets that much less. Without the bound on its heads
+        Phase 2 would go on to a long prompt still waiting, ahead of the ones
+        in progress."""
         self._deferred = long
         self.held = self.long_rows
+        self.phase2_heads = ahead
         self._cost_limit = limit = sched._tick_cost_limit
         if limit < math.inf:
             oldest = long[0]
@@ -260,8 +273,8 @@ class ShortFirstOrder(ArrivalOrder):
                 oldest, oldest.num_cached_tokens, hit=False
             )
             # One token more: `Scheduler._prefill_room` rounds the room down.
-            floor = sched._chunk_cost(start, self.long_rows + 1)
-            sched._tick_cost_limit = limit - floor
+            held_cost = sched._chunk_cost(start, self.long_rows + 1)
+            sched._tick_cost_limit = limit - held_cost
 
     def _forget_finished(self, sched: Scheduler) -> None:
         """Drop the counts of requests that have left the scheduler, once they
@@ -272,13 +285,13 @@ class ShortFirstOrder(ArrivalOrder):
         live = {seq.id for seq in itertools.chain(sched.running, sched.waiting)}
         self._overtaken = {k: v for k, v in self._overtaken.items() if k in live}
 
-    def _order_waiting(self, sched: Scheduler) -> bool:
+    def _order_waiting(self, sched: Scheduler) -> int:
         """Put the head of `waiting` in this step's order: front tier, short,
         long. Up to the first request that cannot be admitted now, which
         nothing overtakes, as in arrival order.
 
-        Returns whether a request of the front tier or a short one is among
-        them: one to go ahead of the long prompts in progress."""
+        Returns how many of them are of the front tier or short, now the
+        first of `waiting`: those go ahead of the long prompts in progress."""
         bm = sched.block_manager
         hbs = bm.hash_block_size
         front: list[Sequence] = []
@@ -319,7 +332,7 @@ class ShortFirstOrder(ArrivalOrder):
             for _ in range(len(front) + len(short) + len(late)):
                 sched.waiting.popleft()
             sched.waiting.extendleft(reversed(front + short + late))
-        return bool(front or short)
+        return len(front) + len(short)
 
 
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:

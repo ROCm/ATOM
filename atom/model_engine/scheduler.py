@@ -3099,6 +3099,9 @@ class Scheduler:
             prefill_budget -= self.prefill_order.held
 
         # ---- Phase 2: new requests from waiting ----
+        # As many of its heads as the prefill order leaves to this pass: all,
+        # in arrival order.
+        heads_left = self.prefill_order.phase2_heads
         prefix_waiters: deque[Sequence] = deque()
         prefix_bypass_left = self._prefix_bypass_limit()
         # Early-loading requests held in `prefix_waiters` (they keep their place
@@ -3108,6 +3111,7 @@ class Scheduler:
             delayer_allows
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
             and self.waiting
+            and heads_left > 0
             and num_seqs_prefill < self.max_num_seqs
             and num_batched_tokens < prefill_budget
             and self._tick_cost < self._tick_cost_limit
@@ -3124,6 +3128,7 @@ class Scheduler:
                         break
                     prefix_bypass_left -= 1
             seq = self.waiting.popleft()
+            heads_left -= 1
 
             # Client disconnected before this seq ever ran: it holds no KV yet
             # and needs no forward pass, so finish it outright and route via
