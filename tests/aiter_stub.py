@@ -389,6 +389,22 @@ def atom_under_stubs():
                 vars(existing_atom_modules[name]).update(namespace)
 
 
+def atom_without_aiter_skip_reason() -> str | None:
+    """Why `atom_without_aiter` skips here (AITER installed, no GPU), or None.
+
+    A test that enters `atom_without_aiter` only in a child process asks this
+    in the parent first: a child that exits on its own terms swallows the
+    skip, and the parent would see a failure instead.
+    """
+    missing = gpu_stack_missing()
+    if missing is None or _gpu_stack_import_error() is not None:
+        return None
+    return (
+        f"AITER is installed but cannot run here ({missing}); the CPU job "
+        "without AITER runs this under the stand-ins"
+    )
+
+
 @contextmanager
 def atom_without_aiter():
     """`importlib.import_module`, against the stand-ins only where AITER
@@ -406,15 +422,10 @@ def atom_without_aiter():
     AITER's, so a test would pass or fail by what its process imported
     first. The CPU job, with no AITER at all, runs these under the stand-ins.
     """
-    missing = gpu_stack_missing()
-    if missing is None:
+    if gpu_stack_missing() is None:
         yield importlib.import_module
-    elif _gpu_stack_import_error() is None:
-        pytest.skip(
-            f"AITER is installed but cannot run here ({missing}); the CPU job "
-            "without AITER runs this under the stand-ins",
-            allow_module_level=True,
-        )
+    elif (reason := atom_without_aiter_skip_reason()) is not None:
+        pytest.skip(reason, allow_module_level=True)
     else:
         with atom_under_stubs() as load:
             yield load
