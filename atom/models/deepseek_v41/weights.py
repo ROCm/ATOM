@@ -14,7 +14,11 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from atom.model_loader.weight_utils import SafetensorsShards, safetensors_header
+from atom.model_loader.weight_utils import (
+    SafetensorsShards,
+    local_model_dir,
+    safetensors_header,
+)
 from atom.model_ops.engram.tables import HostEmbeddingTable
 
 from .config import AttentionMode, build_attention_topology
@@ -90,12 +94,13 @@ class LocalWeight:
         return tuple(shape)
 
 
-def draft_linears_converted(directory) -> bool:
-    """Whether the local checkpoint in `directory` stores the draft's linears
-    as FP4PTPC's per-channel FP8 (`weight_scale`) instead of native blocks
-    (`scale`). False for anything that is not a local checkpoint directory."""
-    directory = Path(directory)
-    if not directory.is_dir():
+def draft_linears_converted(model) -> bool:
+    """Whether the checkpoint `model` (a directory, or a hub id resolved by
+    `local_model_dir`) stores the draft's linears as FP4PTPC's per-channel FP8
+    (`weight_scale`) instead of native blocks (`scale`). False when it is not a
+    local checkpoint, such as a hub id not downloaded yet."""
+    directory = local_model_dir(str(model))
+    if not directory or not Path(directory).is_dir():
         return False
     return "mtp.0.attn.wkv.weight_scale" in SafetensorsShards(directory).weight_map
 

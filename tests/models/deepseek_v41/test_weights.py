@@ -669,6 +669,29 @@ def test_draft_linears_converted_reads_the_checkpoint(tmp_path):
     assert get_hf_config(str(converted)).fp4ptpc_draft is True
 
 
+def test_draft_linears_converted_resolves_a_hub_id(tmp_path, monkeypatch):
+    """A hub id reads its snapshot in the hub cache; one not downloaded yet
+    reads as not converted, as `unquantized_layer_keys` does."""
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _checkpoint(snapshot, {"mtp.0.attn.wkv.weight_scale": torch.ones(512, 1)})
+    resolved = []
+
+    def snapshot_download(repo_id, **kwargs):
+        resolved.append((repo_id, kwargs.get("local_files_only")))
+        return str(snapshot)
+
+    monkeypatch.setattr(weight_utils, "snapshot_download", snapshot_download)
+    assert draft_linears_converted("org/converted")
+    assert resolved == [("org/converted", True)]
+
+    def not_downloaded(repo_id, **kwargs):
+        raise FileNotFoundError(repo_id)
+
+    monkeypatch.setattr(weight_utils, "snapshot_download", not_downloaded)
+    assert not draft_linears_converted("org/converted")
+
+
 @pytest.mark.parametrize("fused", [True, False])
 def test_draft_expert_mapping_covers_a_fused_shared_expert(fused):
     require_gpu_stack("aiter", reason="the draft module builds AITER-backed layers")
