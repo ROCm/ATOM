@@ -17,7 +17,9 @@ mod tests;
 use std::{fmt::Debug, sync::Arc};
 
 pub(crate) use backing::{match_backed, Backing, BackingIndex};
-pub(crate) use partition::{match_groups, match_lanes, Feed, Holder, Lane, Partition, Predictor};
+pub(crate) use partition::{
+    match_groups, match_lanes, Copies, Feed, Holder, Lane, Partition, Predictor,
+};
 
 use crate::{
     core::Worker,

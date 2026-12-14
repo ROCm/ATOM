@@ -274,23 +274,48 @@ impl PrefixIndex {
             .collect()
     }
 
-    /// The leading blocks of `prefix` the lanes of each of `groups` hold between them, in
-    /// their order: a block counts for a group while any of its lanes holds it. One walk,
+    /// How far into `prefix` an engine gets that holds its first `from` blocks itself and
+    /// copies in from the pools of `peers`, for each `(peers, own, from)` of `groups`, in
+    /// their order: the blocks from `from` on that any lane of `peers` holds, up to the
+    /// first that none does, which is where the engine's one probe of its group ends, and
+    /// then those its `own` lane holds after them, which its walk finds on its device. A
+    /// block of `peers` past a gap is not reached. One walk, from the earliest `from`,
     /// which stops when no group is left.
-    pub(super) fn find_shared(&self, prefix: &[PrefixHash], groups: &[u64]) -> Vec<u32> {
-        let mut depth: Vec<u32> = groups.iter().map(|_| prefix.len() as u32).collect();
-        let mut open: Vec<usize> = (0..groups.len()).collect();
-        self.walk(prefix, |i, held| {
-            open.retain(|&group| {
-                let holds = held & groups[group] != 0;
+    pub(super) fn find_shared(
+        &self,
+        prefix: &[PrefixHash],
+        groups: &[(u64, u64, u32)],
+    ) -> Vec<u32> {
+        let blocks = prefix.len() as u32;
+        let mut end: Vec<u32> = groups.iter().map(|g| blocks.max(g.2)).collect();
+        // (group, whether its probe of the peers has ended)
+        let mut open: Vec<(usize, bool)> = (0..groups.len())
+            .filter(|&g| groups[g].2 < blocks)
+            .map(|g| (g, false))
+            .collect();
+        let Some(first) = open.iter().map(|&(g, _)| groups[g].2).min() else {
+            return end;
+        };
+        self.walk(&prefix[first as usize..], |i, held| {
+            let at = first + i;
+            open.retain_mut(|(g, probed)| {
+                let (peers, own, from) = groups[*g];
+                if at < from {
+                    return true;
+                }
+                if !*probed && held & peers != 0 {
+                    return true;
+                }
+                *probed = true;
+                let holds = held & own != 0;
                 if !holds {
-                    depth[group] = i;
+                    end[*g] = at;
                 }
                 holds
             });
             !open.is_empty()
         });
-        depth
+        end
     }
 
     /// The blocks of `prefix` each of `runs` holds in a row from its start, in their order:

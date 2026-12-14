@@ -409,28 +409,44 @@ pub(crate) fn match_lanes(
     hits
 }
 
-/// The leading tokens of `tokens` the ranks of each share group hold between them, in the
-/// order of `groups`, each a partition and the lanes of a group's ranks in its events, by
-/// bit: a block counts while any of them holds it. One hashing and one walk per partition.
-/// A share group with ranks in several partitions is one group per partition.
-pub(crate) fn match_groups(tokens: &[u32], groups: &[(Arc<Partition>, u64)]) -> Vec<u32> {
-    let mut hits = vec![0; groups.len()];
+/// What a rank's engine copies in from its share group, as the walk asks it.
+pub(crate) struct Copies {
+    /// The rank's partition.
+    pub partition: Arc<Partition>,
+    /// The lanes of the other ranks of its group it can copy from, in that partition's
+    /// events, by bit.
+    pub peers: u64,
+    /// The rank's own lane there, by bit.
+    pub own: u64,
+    /// The leading tokens its device cache holds.
+    pub device: u32,
+}
+
+/// The leading tokens of `tokens` each rank's device cache will hold once its engine has
+/// copied in what its share group holds, in the order of `ranks`: the blocks past its own
+/// that any of its `peers` holds, up to the first none does, where the engine's one probe
+/// of the group ends, and the blocks of its own after them. Never fewer than `device`. One
+/// hashing and one walk per partition. A share group with ranks in several partitions is
+/// one group per partition.
+pub(crate) fn match_groups(tokens: &[u32], ranks: &[Copies]) -> Vec<u32> {
+    let mut hits: Vec<u32> = ranks.iter().map(|rank| rank.device).collect();
     let mut walked: Vec<&Arc<Partition>> = Vec::new();
-    for (partition, _) in groups {
+    for partition in ranks.iter().map(|rank| &rank.partition) {
         if walked.iter().any(|walked| Arc::ptr_eq(walked, partition)) {
             continue;
         }
         walked.push(partition);
-        let (at, masks): (Vec<usize>, Vec<u64>) = (groups.iter().enumerate())
-            .filter(|(_, (p, _))| Arc::ptr_eq(p, partition))
-            .map(|(g, (_, lanes))| (g, *lanes))
+        let block_size = partition.block_size;
+        let (at, asked): (Vec<usize>, Vec<(u64, u64, u32)>) = (ranks.iter().enumerate())
+            .filter(|(_, rank)| Arc::ptr_eq(&rank.partition, partition))
+            .map(|(r, rank)| (r, (rank.peers, rank.own, rank.device / block_size)))
             .unzip();
-        let prefix = reusable_prefix(tokens, partition.block_size);
-        for (g, blocks) in at
+        let prefix = reusable_prefix(tokens, block_size);
+        for (r, blocks) in at
             .into_iter()
-            .zip(partition.index.find_shared(&prefix, &masks))
+            .zip(partition.index.find_shared(&prefix, &asked))
         {
-            hits[g] = blocks * partition.block_size;
+            hits[r] = hits[r].max(blocks * block_size);
         }
     }
     hits
