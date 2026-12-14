@@ -44,6 +44,9 @@ pub enum PlacementPlan {
         decode_policy: &'static str,
         /// Prompt tokens charged to `prefill` until its prefill finishes.
         prefill_tokens: usize,
+        /// Prompt tokens charged to `decode` until its response finishes; `None`
+        /// when the request has no token count.
+        decode_tokens: Option<usize>,
     },
 }
 
