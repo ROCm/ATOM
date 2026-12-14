@@ -465,6 +465,68 @@ def test_a_vote_of_the_wrong_width_is_rejected(monkeypatch):
         _gather(monkeypatch, peers=[], vote=(1, 0, 0, 0, 0))
 
 
+def _peer_vote_and_greedy(flags, greedy):
+    """A peer whose vote rows are ``flags`` and whose greedy-verify row (past
+    them, ATOM_DP_LM_HEAD_PICKS_EXCHANGE) is ``greedy``."""
+
+    def make(local):
+        peer = local.clone()
+        n = len(ub.DP_VOTE_FLAGS)
+        peer[-n - 2] = 1
+        peer[-n - 1 : -1] = torch.tensor(flags, dtype=torch.int32)
+        peer[-1] = greedy
+        return peer
+
+    return make
+
+
+@pytest.mark.parametrize("vote_on", [False, True])
+@pytest.mark.parametrize(
+    "tbo_on,max_seqlen_q", [(False, None), (True, None), (True, 3)]
+)
+def test_the_greedy_verify_row_rides_past_the_vote_rows(
+    monkeypatch, vote_on, tbo_on, max_seqlen_q
+):
+    """With both the piggybacked state vote and the picks exchange's vote, the
+    greedy-verify row is the last one and AND-reduces, and the vote rows ahead
+    of it still MAX-reduce: neither reads the other's rows."""
+    ours = (1, 0, 0, 0, 0, 0)
+    if vote_on:
+        peers = [
+            _peer_vote_and_greedy((0, 0, 1, 0, 1, 0), 1),
+            _peer_vote_and_greedy((0, 1, 0, 0, 0, 1), 1),
+        ]
+    else:
+        peers = [_same, _same]
+    kw = {
+        "tbo_on": tbo_on,
+        "max_seqlen_q": max_seqlen_q,
+        "vote_on": vote_on,
+        "vote": ours,
+    }
+    r, width = _gather(monkeypatch, peers=peers, greedy_verify=True, **kw)
+    _, off_width = _gather(monkeypatch, peers=[_same], **kw)
+    assert width == off_width + 1
+    assert r.greedy_verify_across_dp is True
+    if vote_on:
+        assert r.vote_across_dp == (1, 1, 1, 0, 1, 1)
+    else:
+        assert r.vote_across_dp is None
+    assert r.max_bs_across_dp == 2
+    if max_seqlen_q is not None:
+        assert r.max_seqlen_q_across_dp == 3
+
+    # One peer vetoes the exchange: the AND is False, the votes are unchanged.
+    def veto(local):
+        peer = local.clone()
+        peer[-1] = 0
+        return peer
+
+    r, _ = _gather(monkeypatch, peers=[_same, veto], greedy_verify=True, **kw)
+    assert r.greedy_verify_across_dp is False
+    assert r.vote_across_dp == ((1, 0, 0, 0, 0, 0) if vote_on else None)
+
+
 # ---- ATOM_DP_STATE_GLOO_TIMEOUT_S ---------------------------------------------
 
 

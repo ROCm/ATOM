@@ -56,6 +56,7 @@ DURATION = {
     "draft forward": 70,
     "head GEMM": 45,
     "local head": 120,
+    "shard picks": 5,
     "picks": 5,
     "sampler": 50,
     "drafter": 600,
@@ -248,6 +249,10 @@ def _record(
     monkeypatch.setattr(eh, "get_forward_context", lambda: fwd_ctx)
     monkeypatch.setattr(eh.ParallelLMHead, "_a2a_exchange", staticmethod(a2a))
     monkeypatch.setattr(picks, "row_ids", picked("picks"))
+    # "exchange": ATOM_DP_LM_HEAD_PICKS_EXCHANGE, each shard's row picks
+    # all-gathered in place of the logits all_to_all
+    monkeypatch.setattr(picks, "shard_best", picked("shard picks"))
+    monkeypatch.setattr(picks, "source_winner", picked("picks"))
     lm_head = object.__new__(eh.ParallelLMHead)
     torch.nn.Module.__init__(lm_head)
     lm_head.num_embeddings = DP * VSHARD
@@ -259,7 +264,11 @@ def _record(
             rec.compute("local head")
             return "out"
         # "picks": ATOM_DP_LM_HEAD_PICKS, each row's pick off the receive
-        mode, row_ids = {"logits": ("all2all", False), "picks": ("all2all", True)}[head]
+        mode, row_ids = {
+            "logits": ("all2all", False),
+            "picks": ("all2all", True),
+            "exchange": ("picks", False),
+        }[head]
         return lm_head._dp_sharded_logits(hidden, mode, row_ids=row_ids)
 
     # the runner: its own order, each stage queuing its kernels
@@ -273,6 +282,8 @@ def _record(
             tbo_on=False,
             running_tokens_per_dp_rank=np.zeros(DP, dtype=np.int32),
             vote=getattr(batch, "dp_vote", None),
+            # every rank votes for the picks exchange where the head takes it
+            greedy_verify=True if head == "exchange" else None,
         )
         return None, None, None, None, True, False
 
@@ -525,7 +536,7 @@ SCENARIOS = _scenarios()
 def _expected_order(head, drafter):
     """The collectives every GPU takes up, a step after another: the step's
     metadata gather, the forward's MoE, the context pass's, the head's."""
-    head_colls = {"logits": 2, "picks": 2, "local": 0}[head]
+    head_colls = {"logits": 2, "picks": 2, "exchange": 2, "local": 0}[head]
     draft_colls = 1 if drafter == "eagle" else 0
     order, seq = [], Counter()
     for _ in range(STEPS):
@@ -544,6 +555,7 @@ def _expected_order(head, drafter):
     [
         ("logits", "dspark"),
         ("picks", "dspark"),
+        ("exchange", "dspark"),
         ("local", "dspark"),
         ("local", "eagle"),
         ("logits", "eagle"),
@@ -560,7 +572,7 @@ def test_every_rank_takes_the_collectives_in_one_order(
             assert rank.entered == expected, (name, rank.r, rank.entered)
 
 
-@pytest.mark.parametrize("head", ["logits", "picks"])
+@pytest.mark.parametrize("head", ["logits", "picks", "exchange"])
 def test_the_head_records_the_point_its_next_gather_waits_for(monkeypatch, mods, head):
     """In the recorded program: the step's last DP collective, then the point,
     then the head's copies and picks, the sampler and the drafter; the next
@@ -688,6 +700,7 @@ VOTES = [(1, 0, 0, 0, 1, 0), (0, 1, 1, 1, 0, 1)]
     [
         ("logits", "dspark"),
         ("picks", "dspark"),
+        ("exchange", "dspark"),
         ("local", "dspark"),
         ("local", "eagle"),
         ("logits", "eagle"),
