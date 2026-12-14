@@ -1587,6 +1587,23 @@ class ModelRunner:
         batch.dp_vote = dp_vote
         return self.forward(batch)
 
+    def wait_launched_steps(self) -> bool:
+        """Block until every step this runner launched has finished on the GPU:
+        an event recorded now on the current stream -- the one forwards, their
+        graph replays and heads run on; side streams a step uses rejoin it
+        before the step ends -- and waited for on the host, not a device-wide
+        sync. With deferred output a forward's RPC returns before the forward
+        finished (`TokenIDProcessor`); the DP engine core calls this before an
+        explicit RCCL state vote when aiter's megakernel may be in that forward,
+        because the vote's kernel must not share the GPU with the megakernel's
+        all-resident grid (aiter mega_moe_gfx1250/megakernel/__init__.py:12,
+        :50-53; `megakernel_coresidency`). True: a None reply is not sent, and
+        the engine core waits for one."""
+        done = torch.cuda.Event()
+        done.record()
+        done.synchronize()
+        return True
+
     def prefill_token_graphs(self) -> bool:
         """Whether a prefill step replays token graphs -- a bucket some prefill
         record pass captured -- which is what makes a DP rank with no prefill of

@@ -29,6 +29,10 @@ from atom.model_engine.dynamic_chunking import (
     ChunkSizePredictor,
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
+from atom.model_engine.megakernel_coresidency import (
+    check_vote_coresidency,
+    megakernel_requested,
+)
 from atom.model_engine.engine_utility import (
     EngineUtilityHandler,
     ask_what_runners_cannot_take,
@@ -1299,6 +1303,12 @@ class DPEngineCoreProc(EngineCore):
     # ATOM_DP_STATE_VOTE_PIGGYBACK and its _MAX_ROUNDS, read in __init__.
     _vote_piggyback = False
     _vote_pb_max_rounds = 0
+    # AITER_MEGAKERNEL with the vote on RCCL (`megakernel_coresidency`): an
+    # explicit vote first waits for the forward the last round launched, which
+    # `busy_loop` marks in `_forward_launched` and `_wait_launched_forward`
+    # clears.
+    _vote_waits_forward = False
+    _forward_launched = False
     # ATOM_DP_IDLE_SYNC_WAIT_S, read in __init__; 0 spins between idle syncs.
     _idle_sync_wait_s = 0.0
 
@@ -1311,13 +1321,32 @@ class DPEngineCoreProc(EngineCore):
 
         self._init_prefill_delayer(config, self.dp_group)
         self._idle_sync_wait_s = float(envs.ATOM_DP_IDLE_SYNC_WAIT_S)
+        self._vote_piggyback = bool(envs.ATOM_DP_STATE_VOTE_PIGGYBACK)
+        self._vote_pb_max_rounds = int(envs.ATOM_DP_STATE_VOTE_PIGGYBACK_MAX_ROUNDS)
+        # Before the vote's RCCL group exists: aiter's megakernel is an
+        # all-resident grid no other kernel may share the GPU with (aiter
+        # mega_moe_gfx1250/megakernel/__init__.py:12, :50-53), and the RCCL
+        # vote is a kernel on this rank's GPU. A configuration whose busy
+        # rounds would still launch it beside a running forward is refused
+        # here, on every rank alike (the env is the same).
+        self._vote_waits_forward = check_vote_coresidency(
+            megakernel=megakernel_requested(),
+            state_backend=envs.ATOM_DP_STATE_SYNC_BACKEND,
+            piggyback=self._vote_piggyback,
+            max_rounds=self._vote_pb_max_rounds,
+        )
+        if self._vote_waits_forward:
+            logger.info(
+                "%s: AITER_MEGAKERNEL with the RCCL state vote: busy rounds vote "
+                "with their forward, and every explicit vote waits for the "
+                "forward the last round launched",
+                self.label,
+            )
         # RCCL group for the state vote (ATOM_DP_STATE_SYNC_BACKEND=rccl).
         if envs.ATOM_DP_STATE_SYNC_BACKEND == "rccl":
             self._init_state_rccl_group(config)
         elif envs.ATOM_DP_STATE_GLOO_TIMEOUT_S > 0:
             self._init_state_gloo_group(config, envs.ATOM_DP_STATE_GLOO_TIMEOUT_S)
-        self._vote_piggyback = bool(envs.ATOM_DP_STATE_VOTE_PIGGYBACK)
-        self._vote_pb_max_rounds = int(envs.ATOM_DP_STATE_VOTE_PIGGYBACK_MAX_ROUNDS)
         # `share_cache` routing reads each rank's own prefill backlog.
         self._report_backlog = config.dp_load_balance == "share_cache"
         self._idle_when_blocked = self._resolve_idle_when_blocked(config)
@@ -1657,6 +1686,11 @@ class DPEngineCoreProc(EngineCore):
                 executed = self._process_engine_step()
                 if not executed:
                     self._execute_dummy_batch()
+                # Either way a forward is launched, and with deferred output it
+                # may still run on the GPU after its RPC returned: the next
+                # explicit RCCL vote waits for it (`_sync_dp_state`,
+                # `megakernel_coresidency`).
+                self._forward_launched = True
                 # After the pair, so the idle rank's dummy counts too: that is
                 # what keeps every rank's step number equal. See `bump_step`.
                 self.scheduler.engine_stats.bump_step()
@@ -1683,6 +1717,16 @@ class DPEngineCoreProc(EngineCore):
     def _take_forward_vote(self) -> tuple | None:
         vote, self._last_fwd_dp_vote = self._last_fwd_dp_vote, None
         return vote
+
+    def _wait_launched_forward(self) -> None:
+        """Block until the forward this rank's last round launched has finished
+        on its GPU (`ModelRunner.wait_launched_steps`: an event on the forward's
+        stream, not a device-wide sync), before an explicit RCCL vote. With the
+        piggyback and no periodic vote these are the idle, hold, shutdown and
+        utility-command rounds and the first round after busy -> idle: a few
+        rounds, not the busy ones (`megakernel_coresidency`)."""
+        self.runner_mgr.call_func("wait_launched_steps", wait_out=True)
+        self._forward_launched = False
 
     def _piggyback_round_ok(self, pb: tuple) -> bool:
         """Whether the group's flags from the last forward (`DP_VOTE_FLAGS`)
@@ -1835,6 +1879,16 @@ class DPEngineCoreProc(EngineCore):
             )
             if self._state_group is not None:
                 # ATOM_DP_STATE_SYNC_BACKEND=rccl: over the GPU fabric.
+                if getattr(self, "_vote_waits_forward", False) and getattr(
+                    self, "_forward_launched", False
+                ):
+                    # The all_reduce below is a kernel on this rank's GPU, from
+                    # this process: it must not run beside the megakernel
+                    # launches of the forward this rank's last round launched,
+                    # which deferred output lets still run (aiter
+                    # mega_moe_gfx1250/megakernel/__init__.py:12, :50-53;
+                    # `megakernel_coresidency`).
+                    self._wait_launched_forward()
                 buf = self._state_buf
                 buf.copy_(state_tensor)
                 torch.distributed.all_reduce(

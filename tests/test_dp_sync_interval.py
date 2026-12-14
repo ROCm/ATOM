@@ -78,6 +78,8 @@ def _loop_methods(scope):
         "_take_forward_vote",
         "_piggyback_round_ok",
         "_state_vote_gloo",
+        # AITER_MEGAKERNEL with the RCCL vote (`megakernel_coresidency`).
+        "_wait_launched_forward",
     }
     methods = [
         node
