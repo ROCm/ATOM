@@ -1485,7 +1485,9 @@ keyed per chunk; it needs to know nothing about `x`, heads, or paging.
   `get_num_tokens()` and `clear()` count opaque records for these objects, not
   covered request tokens. Lookup/retrieve token ranges still come from the token
   database, and the byte codec flattens each object without changing its payload,
-  size or key. LMCache's token-sliced P2P/PD modes are rejected for this layout.
+  size or key. `metadata.py` defines this record once (`opaque_record_shape`,
+  `opaque_record_format`) for every allocation site. `build_lmcache_config()`
+  rejects LMCache's token-sliced P2P/PD modes for this layout.
   Internally the bytes remain **segment-major, then block-major**:
   ```
   one MemoryObj  (= 1 chunk = nblocks blocks):
@@ -1600,8 +1602,8 @@ env var. This per-thread isolation is exactly why load and save never contend.
   servers derive the **same** ZMQ socket path, one per server
   (`server_instance_id`) and DP rank.
 - **`metadata.py`** — `ATOMRawBytesLMCacheMetadata` overrides LMCache's allocation
-  to hand out opaque `uint8` MemoryObjs (`get_shapes` returns
-  `nblocks × bytes_per_block`) and asserts
+  to hand out opaque `uint8` MemoryObjs (`get_shapes` returns the record shape
+  `(1, nblocks × bytes_per_block)`) and asserts
   `chunk_size % virtual_block_size == 0`. The
   dataclasses `LoadSpec` / `SaveSpec` / `LMCacheReqMeta` / `LMCacheOffloadMetadata`
   are the per-request descriptors that travel scheduler → worker each step.
@@ -1640,7 +1642,7 @@ LMCache version, these are what to re-check.**
 | **`DenseKVByteCodec`** | *(nothing — new component)* | LMCache has no concept of AITER's paged x-packed byte layout | Owned by `BlockGPUConnector`; does the actual block-byte gather/scatter via Triton |
 | **`DSV4PageSlotCodec`** | *(DSV4-specific component)* | DSV4 PAGE is explicit forward-indexed `block_regions`; SLOT is complete reverse-indexed request state | Selected at DSV4 registration. One codec builds both copy-plan types, but PAGE and SLOT remain separate storage objects with separate cadences |
 | **`DSV4CheckpointCodec` / `DSV4CheckpointStore`** | *(separate request-state checkpoint)* | Request state is one boundary snapshot, not token-chunked PAGE data | AOS1 uses the engine's `StorageManager` directly; it does not replace or fork `LMCacheEngine.store/retrieve` |
-| `engine.fmt = MemoryFormat.EC_TD` + `post_init()` | the format LMCache would pick for allocation | Each opaque uint8 blob has shape `(1, nbytes)` so allocator and cleanup share a valid record dimension; token coverage comes from the token database | `_offload_common.py` `build_offload_engine` |
+| `engine.fmt = opaque_record_format()` (`EC_TD`) + `post_init()` | the format LMCache would pick for allocation | Each opaque uint8 blob has shape `(1, nbytes)` so allocator and cleanup share a valid record dimension; token coverage comes from the token database | `_offload_common.py` `build_offload_engine`; the record itself is defined in `metadata.py` |
 | `get_or_create(…, lambda t,s: None, lambda o,s: o)` | LMCache's trailing token-processing / output-transform callbacks | We don't use LMCache's token-shaping hooks — our codec moves raw bytes | Passed as no-op / identity callables |
 | `cfg.lookup_server_worker_ids = [0]` | default: every rank answers lookup, client takes `min()` | At TP>1 a non-rank-0 shard returning 0 would zero out a real hit; rank 0 is made authoritative | `config.py` (see [TP > 1 Notes](#tp--1-notes)) |
 | `cfg.use_gds = False` | LMCache may enable cufile GDS | cufile init hangs without NVMe-GDS hardware here | `config.py` |
@@ -1935,7 +1937,8 @@ PAGE keys now use a deterministic model-name namespace containing an explicit
 ATOM PAGE layout version plus a config fingerprint. The fingerprint covers
 PAGE mode, KV/index dtype, the actual DSV4 `kv_head_dim` and `index_head_dim`,
 model/compression geometry, block/chunk, TP/DCP, and speculative configuration.
-Version 2 also binds the corrected virtual-DCP block mapping. Scheduler and
+Version 2 also binds the corrected virtual-DCP block mapping. Version 4 stores
+every LMCache object as one opaque `EC_TD` `(1, nbytes)` record. Scheduler and
 workers derive the same namespace; `worker_id` remains the rank-local
 `CacheEngineKey` dimension. Semantic PAGE packing changes must bump
 `PAGE_LAYOUT_VERSION`.

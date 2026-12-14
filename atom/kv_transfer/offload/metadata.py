@@ -3,10 +3,12 @@
 
 """Metadata helpers for the LMCache CPU/NVMe offload connector.
 
-``ATOMRawBytesLMCacheMetadata`` adapts LMCache's engine metadata so MemoryObjs
-are allocated as opaque uint8 buffers. The remaining classes are per-request
-transfer descriptors that travel from the scheduler-side connector to the
-worker-side connector inside :class:`LMCacheOffloadMetadata`.
+``opaque_record_shape`` and ``opaque_record_format`` define the one opaque
+uint8 record that raw KV chunks, K3/Qwen state images and DSV4 AOS1 sidecars
+are all allocated as. ``ATOMRawBytesLMCacheMetadata`` adapts LMCache's engine
+metadata so MemoryObjs are allocated as these records. The remaining classes
+are per-request transfer descriptors that travel from the scheduler-side
+connector to the worker-side connector inside :class:`LMCacheOffloadMetadata`.
 """
 
 from __future__ import annotations
@@ -27,6 +29,25 @@ from atom.kv_transfer.disaggregation.types import (
 
 def _cdiv(a: int, b: int) -> int:
     return -(-int(a) // int(b))
+
+
+def opaque_record_shape(nbytes: int) -> torch.Size:
+    """Shape of one opaque record: a singleton record axis, then its bytes."""
+    return torch.Size((1, nbytes))
+
+
+def opaque_record_format() -> Any:
+    """``MemoryFormat`` of an opaque record: ``EC_TD``.
+
+    ``EC_TD`` selects LMCache's pinned tensor allocator, and its token
+    dimension is the singleton axis of :func:`opaque_record_shape`, so
+    ``get_num_tokens()`` and ``LocalCPUBackend.clear()`` count one record per
+    object, never its bytes or the request tokens it covers.
+    """
+    # Imported on use: this module must load without LMCache installed.
+    from lmcache.v1.memory_management import MemoryFormat
+
+    return MemoryFormat.EC_TD
 
 
 class ATOMRawBytesLMCacheMetadata:
@@ -83,7 +104,7 @@ class ATOMRawBytesLMCacheMetadata:
         if num_tokens is None:
             num_tokens = int(self.chunk_size)
         nblocks = _cdiv(int(num_tokens), self.atom_block_size)
-        return [torch.Size((1, nblocks * self.atom_bytes_per_block))]
+        return [opaque_record_shape(nblocks * self.atom_bytes_per_block)]
 
     def get_num_groups(self) -> int:
         return 1

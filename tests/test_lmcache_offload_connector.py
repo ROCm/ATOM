@@ -562,8 +562,6 @@ def _install_registration_dependencies(monkeypatch) -> dict:
         max_local_disk_size=0,
         store_location=None,
         retrieve_locations=None,
-        enable_p2p=False,
-        enable_pd=False,
     )
     base_metadata = SimpleNamespace(chunk_size=cfg.chunk_size)
     base_metadata.is_first_rank = lambda: True
@@ -879,24 +877,32 @@ def test_state_record_uses_supported_pinned_td_format(monkeypatch):
 
 
 @pytest.mark.parametrize("option", ["enable_p2p", "enable_pd"])
-def test_raw_byte_engine_rejects_token_sliced_transports(monkeypatch, option):
-    from atom.kv_transfer.offload._offload_common import build_offload_engine
+def test_lmcache_config_rejects_token_sliced_transports(monkeypatch, option):
+    fake_config_module = types.ModuleType("lmcache.v1.config")
 
-    captured = _install_registration_dependencies(monkeypatch)
+    class _FakeEngineConfig:
+        @staticmethod
+        def from_env():
+            return SimpleNamespace(
+                chunk_size=256,
+                local_cpu=True,
+                max_local_cpu_size=1,
+                local_disk=None,
+                max_local_disk_size=0,
+                lookup_server_worker_ids=None,
+                enable_p2p=False,
+                enable_pd=False,
+            )
+
+    fake_config_module.LMCacheEngineConfig = _FakeEngineConfig
+    monkeypatch.setitem(sys.modules, "lmcache", types.ModuleType("lmcache"))
+    monkeypatch.setitem(sys.modules, "lmcache.v1", types.ModuleType("lmcache.v1"))
+    monkeypatch.setitem(sys.modules, "lmcache.v1.config", fake_config_module)
+
     with pytest.raises(ValueError, match=option):
-        build_offload_engine(
-            SimpleNamespace(),
-            engine_id="opaque-record-test",
-            block_size=4,
-            bytes_per_block=32,
-            gpu_connector_factory=lambda cfg, meta: None,
-            world=1,
-            rank=0,
-            cfg=SimpleNamespace(
-                **{"enable_p2p": False, "enable_pd": False, option: True}
-            ),
+        offcfg.build_lmcache_config(
+            {"kv_connector_extra_config": {f"lmcache.{option}": True}}
         )
-    assert "engine" not in captured
 
 
 def test_raw_bytes_metadata_shapes_are_block_rounded():
@@ -983,6 +989,8 @@ def test_build_lmcache_config_validates_extras_and_keeps_gds_disabled(monkeypatc
                 max_local_disk_size=0,
                 use_gds=True,
                 lookup_server_worker_ids=None,
+                enable_p2p=False,
+                enable_pd=False,
             )
 
     fake_config_module.LMCacheEngineConfig = _FakeEngineConfig
