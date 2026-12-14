@@ -36,7 +36,7 @@ use zeromq::{
 use super::{
     model::{DropReason, KvEvent},
     rank_state::{Admit, RankState, Trust},
-    source::{KvEventSource, ShareGroup as GroupKey},
+    source::{KvEventSource, ShareGroup},
     wire::{self, DecodedBatch},
 };
 use crate::{
@@ -75,11 +75,11 @@ pub struct KvEventMonitor {
     predictors: DashMap<String, Option<Predictor>>,
     partitions: DashMap<(String, &'static str, u32), Arc<Partition>>,
     /// The share groups of the followed ranks, by partition and group.
-    groups: DashMap<(PartitionKey, GroupKey), Arc<ShareGroup>>,
+    groups: DashMap<(PartitionKey, ShareGroup), Arc<Group>>,
     /// The stores under the pools of the share groups, by model and block size, a lane
     /// each, and each group's while a rank of it is followed.
     store_indexes: DashMap<(String, u32), Arc<BackingIndex>>,
-    stores: DashMap<(String, u32, GroupKey), Weak<Backing>>,
+    stores: DashMap<(String, u32, ShareGroup), Weak<Backing>>,
     threads: Handle,
     runtime: Option<Runtime>,
 }
@@ -105,7 +105,7 @@ type PartitionKey = (String, &'static str, u32);
 
 /// One share group in one partition, kept as its ranks are followed and let go.
 #[derive(Default)]
-struct ShareGroup {
+struct Group {
     /// The ranks the others copy from. Replaced whole when one joins or leaves, so a walk
     /// reads one set of them.
     donors: RwLock<Arc<Donors>>,
@@ -123,7 +123,7 @@ struct Donors {
 /// A rank the others of its share group copy from, while its stream is connected: it
 /// shares all its blocks, and has a lane.
 struct Donor {
-    group: Arc<ShareGroup>,
+    group: Arc<Group>,
     holder: Arc<Holder>,
     /// Set once the rank is no longer followed, under the group's lock: its stream's task
     /// may still be reporting a connection.
@@ -162,9 +162,13 @@ impl Donor {
     }
 }
 
+/// What holds the lanes a walk reads for a rank of a share group: the group's donors,
+/// which it copies from, and the holder of the rank's own lane.
+type Kept = (Arc<Donors>, Arc<Holder>);
+
 /// A rank's place in its share group.
 struct Member {
-    group: Arc<ShareGroup>,
+    group: Arc<Group>,
     /// The rank as the others of its group copy from it: none where it keeps some of its
     /// blocks private, as its events do not say which, or has no lane.
     donor: Option<Arc<Donor>>,
@@ -196,22 +200,28 @@ struct Subscription {
 }
 
 impl Subscription {
+    /// The holder of the rank's lane while its stream is followed.
+    fn followed(&self) -> Option<&Arc<Holder>> {
+        // A stream that could not start tells nothing of the rank's cache.
+        self.holder.as_ref().filter(|_| !self.task.is_finished())
+    }
+
     /// The rank's lane while its stream is followed, and whether its events are exact.
     fn events(&self) -> Option<(Lane, bool)> {
-        // A stream that could not start tells nothing of the rank's cache.
-        let holder = self.holder.as_ref().filter(|_| !self.task.is_finished())?;
+        let holder = self.followed()?;
         Some((holder.lane(), self.status.lock().trust == Trust::Exact))
     }
 
     /// What the rank's engine copies in from its share group, when its device cache holds
     /// `device` tokens of a prompt, while its stream is followed: its partition, its own
-    /// lane and those of the other ranks the group copies from, by bit. With it, the
-    /// group's donors, to be kept until the walk is done: they hold those lanes, so none
-    /// can go to another rank under the walk. None for a rank that copies nothing in, or
-    /// has no rank to copy from.
-    fn copies_from(&self, device: u32) -> Option<(Copies, Arc<Donors>)> {
+    /// lane and those of the other ranks the group copies from, by bit. With it, what
+    /// holds those lanes, to be kept until the walk is done, so that none can go to
+    /// another rank under the walk. None for a rank that copies nothing in, or has no
+    /// rank to copy from.
+    fn copies_from(&self, device: u32) -> Option<(Copies, Kept)> {
         let member = self.member.as_ref().filter(|member| member.fetches)?;
-        let ((partition, own), _) = self.events()?;
+        let holder = self.followed()?;
+        let (partition, own) = holder.lane();
         let donors = member.group.donors.read().clone();
         let copies = Copies {
             partition,
@@ -219,14 +229,14 @@ impl Subscription {
             own: own.bit(),
             device,
         };
-        (copies.peers != 0).then_some((copies, donors))
+        (copies.peers != 0).then(|| (copies, (donors, holder.clone())))
     }
 
     /// The store under the pools of the rank's share group, while the rank loads from it
     /// and its stream is followed.
     fn loads_from(&self) -> Option<Arc<Backing>> {
         let member = self.member.as_ref().filter(|member| member.fetches)?;
-        self.events().and(member.store.clone())
+        self.followed().and(member.store.clone())
     }
 }
 
@@ -388,7 +398,7 @@ impl KvEventMonitor {
     /// The store under the pools of a share group of a model's ranks on one UMBP server,
     /// `group` (`KvEventSource::store_group`), with the other groups' on the index of the
     /// model and block size; None, warned of, once all its 64 lanes are taken.
-    fn store(&self, model_id: &str, block_size: u32, group: &GroupKey) -> Option<Arc<Backing>> {
+    fn store(&self, model_id: &str, block_size: u32, group: &ShareGroup) -> Option<Arc<Backing>> {
         let key = (model_id.to_string(), block_size, group.clone());
         // Under the entry's lock, so that ranks attached at once make one store.
         let mut entry = self.stores.entry(key).or_default();
@@ -526,7 +536,7 @@ impl KvEventMonitor {
         hits: &mut [Option<TieredHit>],
     ) {
         // The workers whose rank copies in from another rank of its group, each with its
-        // partition, its own lane and those it copies from, and the donors that hold them.
+        // partition, its own lane and those it copies from, and what holds those lanes.
         let (asked, groups): (Vec<usize>, Vec<_>) = (workers.iter().enumerate())
             .filter_map(|(i, worker)| {
                 let device = hits[i]?.device;
@@ -537,8 +547,8 @@ impl KvEventMonitor {
         if asked.is_empty() {
             return;
         }
-        // The donors are kept to the end of the walk.
-        let (copies, _donors): (Vec<Copies>, Vec<Arc<Donors>>) = groups.into_iter().unzip();
+        // What holds the lanes is kept to the end of the walk.
+        let (copies, _kept): (Vec<Copies>, Vec<Kept>) = groups.into_iter().unzip();
         let held = match_groups(tokens, &copies);
         for (i, held) in asked.into_iter().zip(held) {
             if let Some(hit) = &mut hits[i] {
@@ -550,6 +560,10 @@ impl KvEventMonitor {
     /// Sets in `hits` the tokens of `tokens` each worker's engine will load from the store
     /// under the pools of its share group, in the order of `workers`: the blocks the store
     /// is counted to hold in a row past what `hits` has on the worker's device.
+    ///
+    /// The engine's one probe takes a block from a pool of its group or from the store
+    /// alike. Counted here as the pools' run and then the store's, that is the same run
+    /// while the store is counted to hold what the ranks of the group stored.
     fn count_backed(
         &self,
         tokens: &[u32],
@@ -677,6 +691,16 @@ struct Rank {
     holder: Option<Arc<Holder>>,
     /// The rank as the others of its share group copy from it, while it is connected.
     donor: Option<Arc<Donor>>,
+}
+
+/// The stream's task ends, stopped with the subscription or by a panic: the rank's pool is
+/// no longer followed, so the others of its share group stop copying from it.
+impl Drop for Rank {
+    fn drop(&mut self) {
+        if let Some(donor) = &self.donor {
+            donor.set(false);
+        }
+    }
 }
 
 impl Rank {
@@ -1508,6 +1532,19 @@ mod tests {
         }
         assert_eq!(grouped(&monitor), 3);
         connect(&monitor, &urls, true);
+        // A walk for rank 0 is handed what holds every lane it reads: the group's donors
+        // those it copies from, and its own holder its own, which is not among them as
+        // the rank keeps blocks private.
+        let subscription = monitor.subscriptions.get(&urls[0]).unwrap();
+        let (copies, (donors, own)) = subscription.copies_from(0).unwrap();
+        drop(subscription);
+        let held = (donors.holders.iter()).fold(0, |lanes, holder| lanes | holder.lane().1.bit());
+        assert_eq!((held, donors.lanes & copies.own), (copies.peers, 0));
+        assert_eq!(
+            (own.lane().1.bit(), copies.peers.count_ones()),
+            (copies.own, 2)
+        );
+        drop((copies, donors, own));
         let prompt: Vec<u32> = (1..=13).collect();
         let stored = |blocks: usize| KvEvent::Stored {
             parent: None,
@@ -1990,6 +2027,59 @@ mod tests {
         connect(&monitor, &urls, true);
         let (selected, decision) = policy.select_with_decision(&workers, &info).await;
         assert_eq!((selected, decision.branch), (Some(1), "kv_shared"));
+    }
+
+    /// The others of a share group copy from a rank while its stream is connected, as the
+    /// stream's own task tells its group: a lost connection takes the rank out of the
+    /// group's donors and the next one puts it back, the end of the task takes it out,
+    /// and a rank that is no longer followed stays out whatever its task still reports.
+    #[tokio::test]
+    async fn a_rank_is_copied_from_while_its_stream_is_connected() {
+        let partition = Partition::start(4, PREDICTION_TTL, &Handle::current());
+        let group = Arc::new(Group::default());
+        let followed = || {
+            let mut rank = rank();
+            let holder = Arc::new(partition.hold(rank.status.clone()).unwrap());
+            rank.donor = Some(Arc::new(Donor {
+                group: group.clone(),
+                holder,
+                left: AtomicBool::new(false),
+            }));
+            rank
+        };
+        let lane = |rank: &Rank| rank.donor.as_ref().unwrap().holder.lane().1.bit();
+        let donors = || {
+            let donors = group.donors.read().clone();
+            assert_eq!(donors.lanes.count_ones() as usize, donors.holders.len());
+            donors.lanes
+        };
+        let connected = || {
+            let endpoint = "tcp://127.0.0.1:5557".parse().unwrap();
+            SocketEvent::Connected(endpoint, PeerIdentity::new())
+        };
+        let lost = || SocketEvent::Disconnected(PeerIdentity::new());
+
+        let (first, second) = (followed(), followed());
+        let (a, b) = (lane(&first), lane(&second));
+        assert_ne!(a, b);
+        // Not before a rank's stream is connected.
+        assert_eq!(donors(), 0);
+        assert!(!first.lost_connection(connected()));
+        assert!(!second.lost_connection(connected()));
+        assert_eq!(donors(), a | b);
+        // A lost connection: the rank's lane is what its pool held then.
+        assert!(first.lost_connection(lost()));
+        assert_eq!(donors(), b);
+        assert!(!first.lost_connection(connected()));
+        assert_eq!(donors(), a | b);
+        // The task of the second ends.
+        drop(second);
+        assert_eq!(donors(), a);
+        // The first is no longer followed, and its task reports a connection after that.
+        first.donor.as_ref().unwrap().leave();
+        assert_eq!(donors(), 0);
+        assert!(!first.lost_connection(connected()));
+        assert_eq!(donors(), 0);
     }
 
     /// A worker is predicted from its registration to its detach: in the partition of its

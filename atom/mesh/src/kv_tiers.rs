@@ -11,10 +11,11 @@
 //!
 //! Two policies read the tiers, and not alike:
 //! - `cache_aware` routes by the weighted score, `effective_cached`: the device tokens,
-//!   the tokens the engine will copy in from its share group at `--kv-share-weight`, and
-//!   the tokens it will load from its store at `--kv-storage-weight`.
+//!   the tokens the engine will copy in from its share group at `--kv-share-weight`, the
+//!   tokens it will load from the store under the group's pools at `--kv-dram-weight`,
+//!   and the tokens it will load from the store it reads at `--kv-storage-weight`.
 //! - `agentic` reads the device component alone (`TieredHit::device`, from the index):
-//!   neither weight changes where it places a request.
+//!   no weight changes where it places a request.
 
 /// What the router knows of a prompt's leading tokens at one worker, by the tier its
 /// engine will take them from. Each tier holds the tokens past those of the tiers before
