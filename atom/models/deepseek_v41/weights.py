@@ -90,6 +90,16 @@ class LocalWeight:
         return tuple(shape)
 
 
+def draft_linears_converted(directory) -> bool:
+    """Whether the local checkpoint in `directory` stores the draft's linears
+    as FP4PTPC's per-channel FP8 (`weight_scale`) instead of native blocks
+    (`scale`). False for anything that is not a local checkpoint directory."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        return False
+    return "mtp.0.attn.wkv.weight_scale" in SafetensorsShards(directory).weight_map
+
+
 def checkpoint_schema(config) -> dict[str, WeightSpec]:
     """Build the exact parameter set from topology, independently of shard names."""
     specs = {}
@@ -129,6 +139,7 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
     # The format of a backbone linear the FP4PTPC conversion covers
     # (`layers.converted_linear_spec`).
     backbone_linear = per_channel_linear if config.fp4ptpc else linear
+    draft_converted = config.fp4ptpc and getattr(config, "fp4ptpc_draft", False)
     d, h, hd = config.hidden_size, config.num_attention_heads, config.head_dim
     hc, mid = config.hc_mult, config.moe_intermediate_size
     for name in ("embed", "head"):
@@ -141,8 +152,9 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
             layer.layer_id - config.num_hidden_layers if draft else layer.layer_id
         )
         prefix = f"{'mtp' if draft else 'layers'}.{layer_id}"
-        # The draft's linears stay native in an FP4PTPC checkpoint.
-        converted = linear if draft else backbone_linear
+        # The draft's linears stay native in the published FP4PTPC conversion;
+        # a checkpoint that converted them too says so (`fp4ptpc_draft`).
+        converted = backbone_linear if not draft or draft_converted else linear
         for sublayer in ("attn", "ffn"):
             add(f"{prefix}.{sublayer}_norm.weight", (d,), scope=scope)
             mixes = hc * (hc + 2)
@@ -251,7 +263,7 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
                 )
                 add(prefix + ".norm.weight", (d,), scope=scope)
             if layer_id == 0:
-                linear(
+                (backbone_linear if draft_converted else linear)(
                     prefix + ".main_proj",
                     d,
                     d * len(config.dspark_target_layer_ids),

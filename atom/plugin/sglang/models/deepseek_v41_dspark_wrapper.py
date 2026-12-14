@@ -280,11 +280,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
         target = self.target_atom_config
         speculative = target.speculative_config
+        # The draft's config is the checkpoint's, so it names the target's 384
+        # routed experts. The loader puts a fused shared expert in the slot after
+        # the model's routed experts: the draft's own 128.
+        draft_config = copy.copy(speculative.draft_model_hf_config)
+        draft_config.n_routed_experts = draft_config.dspark_n_routed_experts
         with plugin_runtime_scope(framework="sglang", atom_config=target):
             loaded = load_model(
                 self.model,
                 target.model,
-                speculative.draft_model_hf_config,
+                draft_config,
                 target.load_dummy,
                 True,
             )

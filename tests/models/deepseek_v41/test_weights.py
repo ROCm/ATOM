@@ -20,9 +20,10 @@ from atom.models.deepseek_v41.weights import (
     WeightSpec,
     build_weight_manifest,
     checkpoint_schema,
+    draft_linears_converted,
 )
 
-from .reference import FIXTURES, fp4ptpc_config
+from .reference import FIXTURES, FP4PTPC_QUANTIZATION, fp4ptpc_config
 
 
 @pytest.fixture(scope="module")
@@ -604,3 +605,79 @@ def test_packed_rules_claim_exactly_their_own_checkpoint_tensors(schema):
     assert "layers.2.attn.compressor.wkv.weight" not in claims["attn.wkv"]
     assert "layers.2.attn.wq_b.weight" in schema
     assert "layers.2.attn.wq_b.weight" not in claims["attn.wq_a"]
+
+
+def test_converted_draft_schema_follows_the_checkpoint():
+    """A checkpoint that converted the draft's linears too (`fp4ptpc_draft`) has
+    them per-channel; everything else, `wo_a` and the backbone included, is as
+    the published conversion."""
+    config = fp4ptpc_config()
+    assert config.fp4ptpc_draft is False
+    published = checkpoint_schema(config)
+    config.fp4ptpc_draft = True
+    converted = checkpoint_schema(config)
+    assert len(converted) == len(published)
+    draft_linears = (
+        "mtp.0.attn.wq_a",
+        "mtp.0.attn.wkv",
+        "mtp.0.attn.wq_b",
+        "mtp.0.attn.wo_b",
+        "mtp.0.ffn.shared_experts.w1",
+        "mtp.0.ffn.shared_experts.w2",
+        "mtp.0.main_proj",
+    )
+    for name in draft_linears:
+        weight, scale = converted[name + ".weight"], converted[name + ".weight_scale"]
+        assert weight.dtype == "F8_E4M3" and weight.block is None
+        assert scale.dtype == "F32" and scale.shape == (weight.shape[0], 1)
+        assert name + ".scale" not in converted
+        assert published[name + ".scale"].dtype == "F8_E8M0"
+    assert converted["mtp.0.attn.wo_a.scale"].dtype == "F8_E8M0"
+    assert all(
+        converted[name] == spec
+        for name, spec in published.items()
+        if not name.startswith("mtp.")
+    )
+    # A native checkpoint ignores the field.
+    native = get_hf_config(str(FIXTURES))
+    native.fp4ptpc_draft = True
+    assert checkpoint_schema(native) == checkpoint_schema(get_hf_config(str(FIXTURES)))
+
+
+def test_draft_linears_converted_reads_the_checkpoint(tmp_path):
+    native = tmp_path / "native"
+    converted = tmp_path / "converted"
+    for directory, scale in ((native, "scale"), (converted, "weight_scale")):
+        directory.mkdir()
+        _checkpoint(
+            directory,
+            {
+                "layers.0.attn.wkv.weight_scale": torch.ones(512, 1),
+                f"mtp.0.attn.wkv.{scale}": torch.ones(512, 1),
+            },
+        )
+    assert not draft_linears_converted(native)
+    assert draft_linears_converted(converted)
+    assert not draft_linears_converted(tmp_path / "not-a-directory")
+    # `get_hf_config` records it on an FP4PTPC checkpoint's text config.
+    raw = json.loads((FIXTURES / "config.json").read_text())
+    for directory in (native, converted):
+        (directory / "config.json").write_text(
+            json.dumps({**raw, "quantization_config": FP4PTPC_QUANTIZATION})
+        )
+    assert get_hf_config(str(native)).fp4ptpc_draft is False
+    assert get_hf_config(str(converted)).fp4ptpc_draft is True
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_draft_expert_mapping_covers_a_fused_shared_expert(fused):
+    require_gpu_stack("aiter", reason="the draft module builds AITER-backed layers")
+    from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
+
+    draft = SimpleNamespace(
+        config=SimpleNamespace(dspark_n_routed_experts=128, n_shared_experts=1),
+        disable_fused_shared_loading=not fused,
+    )
+    mapping = DeepseekV41DSpark.get_expert_mapping(draft)
+    expert_ids = {expert_id for _, _, expert_id, _ in mapping}
+    assert expert_ids == set(range(129 if fused else 128))

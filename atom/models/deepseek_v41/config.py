@@ -202,6 +202,10 @@ class DeepseekV41TextConfig(PretrainedConfig):
             self.max_position_embeddings = kwargs["max_position_embeddings"]
         # Whether the checkpoint is FP4PTPC (`normalize_hf_config`).
         kwargs.setdefault("fp4ptpc", False)
+        # Whether an FP4PTPC checkpoint also converted the draft's linears
+        # (`weights.draft_linears_converted`). The published conversion keeps
+        # `mtp.` native, so this is False unless the checkpoint says otherwise.
+        kwargs.setdefault("fp4ptpc_draft", False)
         super().__init__(**kwargs)
         # transformers >= 5.13 folds rope_theta into rope_parameters when
         # rope_scaling is present and drops the top-level attribute the model
