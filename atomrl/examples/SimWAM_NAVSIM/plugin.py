@@ -122,12 +122,12 @@ def install_lean_lumen_attention() -> None:
     ``hf_attn_patch`` copies unit scales from the host, which falls back to torch SDPA under capture.
     Inside ``action_velocity`` the masks are all True (checked per condition, outside capture), so a
     resident zero bias broadcast over the batch gives one launch for all samples; other calls go to
-    ``hf_attn_patch`` and are never captured. With ``aiter_backward`` those calls drop their masks
+    ``hf_attn_patch`` and are never captured. With ``dit_sdpa_efficient=aiter_backward`` those calls drop their masks
     before they reach it, so only the graphs' mask flag is kept and no wrapper is installed.
     """
     if not options.on("lean_attn"):
         return
-    if options.listed("aiter_backward"):
+    if options.listed(options.AITER_BACKWARD):
         _STATS["lean_attn"] = {"lean": 0}
 
         def flag(cond, action_len):
@@ -306,14 +306,14 @@ def _prefill_masks_all_true(video_context_payload, video_attention_mask) -> bool
 
 
 def install_drop_true_masks() -> None:
-    """With ``aiter_backward``: SimWAM's attention entry without the masks declared all True
+    """With ``dit_sdpa_efficient=aiter_backward``: SimWAM's attention entry without the masks declared all True
     (``attention.py``), so the DiT SDPA route takes those calls, and the declarations.
 
     The action expert's and the video prefill's masks are all True here; they are checked once per
     condition and per prefill, outside any CUDA graph, and the calls run inside
     ``attention.sdpa_masks_all_true(flag)``.
     """
-    if not options.listed("aiter_backward"):
+    if not options.listed(options.AITER_BACKWARD):
         return
     import torch
     from simwam.models.wan22.mot import MoT
@@ -1670,7 +1670,7 @@ def enable_lumen(model, kwargs):
     """Apply the ``LumenConfig`` arguments ``kwargs`` (``options.lumen_kwargs``) with one ``LumenConfig``.
 
     ``LumenConfig.enable`` installs the SDPA route (``hf_attn_patch``); ``install_lean_lumen_attention``
-    adds its wrapper around it later, and only without ``aiter_backward``, whose calls drop their masks
+    adds its wrapper around it later, and only without ``dit_sdpa_efficient=aiter_backward``, whose calls drop their masks
     at SimWAM's attention entry (``install_drop_true_masks``) for the DiT route.
     """
     kwargs = dict(kwargs)

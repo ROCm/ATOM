@@ -5,10 +5,11 @@
 """The optimization switches of this example: the ``LUMEN_PATCH`` list, as in FlowGRPO.
 
 ``LUMEN_PATCH`` names patches, ``,`` or ``:`` separated. ``default`` (also when it is unset),
-``bitexact`` and ``none`` stand for the lists in ``PRESETS``, and ``-name`` removes a patch named
-before it: ``LUMEN_PATCH=default:-cuda_graph`` is the default without CUDA graphs. Lumen entries
-become ``LumenConfig`` arguments (``lumen_kwargs``, applied by ``plugin.enable_lumen``); the others
-are the patches of this directory (``on``).
+``bitexact`` and ``none`` stand for the lists in ``PRESETS``, and ``-name`` removes an entry named
+before it: ``LUMEN_PATCH=default:-cuda_graph`` is the default without CUDA graphs. Lumen entries are
+``LumenConfig`` fields, by name (``True``) or as ``field=value`` (``lumen_norm=class``); they become
+``LumenConfig`` arguments (``lumen_kwargs``, applied by ``plugin.enable_lumen``). The others are the
+patches of this directory (``on``).
 """
 
 from __future__ import annotations
@@ -21,17 +22,20 @@ logger = logging.getLogger(__name__)
 
 _OFF = {"", "0", "false", "none", "off"}
 
-# Lumen entries besides LumenConfig's off-by-default switches, which are accepted by name
 LUMEN_ATTN = "hf_attn_patch"
-# dit_sdpa_efficient="aiter_backward"; with it, this example's attention entry (attention.py) drops
-# the masks it declares all True, so the DiT route takes those calls
-ENTRY_ATTN = ("aiter_backward",)
+# the DiT SDPA route with AITER's backward; with it, this example's attention entry (attention.py)
+# drops the masks it declares all True, so the route takes those calls
+AITER_BACKWARD = "dit_sdpa_efficient=aiter_backward"
+# the string values of LumenConfig fields this example accepts as field=value
+FIELD_VALUES = {"lumen_norm": ("class",), "dit_sdpa_efficient": ("aiter_backward",)}
+_ON = {"1", "true", "on", "yes"}
 # entries that are gone, with what replaces them
 RETIRED = {
-    "drop_true_masks": "it is part of aiter_backward now (dit_sdpa_efficient='aiter_backward'): "
-    "list aiter_backward instead",
+    "aiter_backward": f"write {AITER_BACKWARD}",
+    "layernorm_class": "write lumen_norm=class",
+    "drop_true_masks": f"it is part of {AITER_BACKWARD}",
+    "mask_fallback": "it is how hf_attn_patch handles bool masks now",
 }
-LUMEN_NORM_CLASS = "layernorm_class"
 
 # bit-identical to the same run without them
 EXACT = (
@@ -71,8 +75,8 @@ PRESETS = {
     "bitexact": (LUMEN_ATTN, *EXACT),
     "default": (
         LUMEN_ATTN,
-        "aiter_backward",
-        LUMEN_NORM_CLASS,
+        AITER_BACKWARD,
+        "lumen_norm=class",
         "aiter_conv",
         *EXACT,
         *INEXACT,
@@ -112,57 +116,69 @@ def _check_dependencies(on) -> None:
         )
 
 
+def _entry(token: str, lumen: set[str]) -> tuple[str, str]:
+    """``(field or patch name, canonical entry)`` for one ``LUMEN_PATCH`` token."""
+    name, eq, value = token.partition("=")
+    name, value = name.strip(), value.strip()
+    if name in RETIRED:
+        raise ValueError(f"LUMEN_PATCH: {name} is no longer an entry; {RETIRED[name]}")
+    if name in PATCHES and not eq:
+        return name, name
+    if name not in lumen:
+        raise ValueError(
+            f"LUMEN_PATCH: unknown entry {token!r}; presets {sorted(PRESETS)}, "
+            f"patches {list(PATCHES)}, LumenConfig fields {sorted(lumen)}"
+        )
+    if not eq or value.lower() in _ON:
+        return name, name
+    if value not in FIELD_VALUES.get(name, ()):
+        allowed = ", ".join(f"{name}={v}" for v in FIELD_VALUES.get(name, ())) or "none"
+        raise ValueError(
+            f"LUMEN_PATCH: {token!r}: {name} takes no value {value!r} here (by name it is True; "
+            f"values: {allowed}; -{name} removes it)"
+        )
+    return name, f"{name}={value}"
+
+
 def resolve(spec: str | None) -> dict:
     """The patches a ``LUMEN_PATCH`` value names, and the ``LumenConfig`` arguments of its Lumen entries.
 
-    Returns ``{"entries": [every listed name], "patches": [the patches of this directory],
-    "lumen": {LumenConfig argument: value}}``, in the order listed.
+    Returns ``{"entries": [every listed entry], "patches": [the patches of this directory],
+    "lumen": {LumenConfig argument: value}}``, in the order listed. An entry is a patch name, a
+    field name, or ``field=value``; a field is listed at most once.
     """
-    lumen = lumen_fields() | {LUMEN_NORM_CLASS, *ENTRY_ATTN}
-    names: list[str] = []
+    lumen = lumen_fields()
+    entries: dict[str, str] = {}
     for token in re.split(r"[,:]", "default" if spec is None else spec):
         token = token.strip()
         if not token:
             continue
         if token in PRESETS:
-            names += [n for n in PRESETS[token] if n not in names]
+            for preset_token in PRESETS[token]:
+                name, entry = _entry(preset_token, lumen)
+                entries.setdefault(name, entry)
             continue
-        name = token.removeprefix("-")
-        if name in RETIRED:
-            raise ValueError(
-                f"LUMEN_PATCH: {name} is no longer an entry; {RETIRED[name]}"
-            )
-        if name not in PATCHES and name not in lumen:
-            raise ValueError(
-                f"LUMEN_PATCH: unknown entry {name!r}; presets {sorted(PRESETS)}, "
-                f"patches {list(PATCHES)}, Lumen {sorted(lumen)}"
-            )
         if token.startswith("-"):
-            names = [n for n in names if n != name]
-        elif name not in names:
-            names.append(name)
+            name, _ = _entry(token[1:], lumen)
+            entries.pop(name, None)
+            continue
+        name, entry = _entry(token, lumen)
+        if entries.get(name, entry) != entry:
+            raise ValueError(
+                f"LUMEN_PATCH: {entries[name]} and {entry} both set {name}; "
+                f"remove one (-{name} removes it)"
+            )
+        entries[name] = entry
+    names = list(entries.values())
     listed = set(names)
     _check_dependencies(lambda key: key in listed)
+    if AITER_BACKWARD in listed and LUMEN_ATTN not in listed:
+        raise ValueError(f"LUMEN_PATCH: {AITER_BACKWARD} needs {LUMEN_ATTN}")
     kwargs = {}
-    needs_attn = [m for m in ENTRY_ATTN if m in listed]
-    if needs_attn and LUMEN_ATTN not in listed:
-        raise ValueError(f"LUMEN_PATCH: {', '.join(needs_attn)} need {LUMEN_ATTN}")
-    if "aiter_backward" in listed and "dit_sdpa_efficient" in listed:
-        raise ValueError(
-            "LUMEN_PATCH: aiter_backward is dit_sdpa_efficient='aiter_backward'; "
-            "list one of them"
-        )
-    if LUMEN_NORM_CLASS in listed and "lumen_norm" in listed:
-        raise ValueError(
-            f"LUMEN_PATCH: {LUMEN_NORM_CLASS} and lumen_norm are exclusive"
-        )
-    for name in names:
-        if name == LUMEN_NORM_CLASS:
-            kwargs["lumen_norm"] = "class"
-        elif name == "aiter_backward":
-            kwargs["dit_sdpa_efficient"] = "aiter_backward"
-        elif name in lumen and name not in ENTRY_ATTN:
-            kwargs[name] = True
+    for name, entry in entries.items():
+        if name in PATCHES:
+            continue
+        kwargs[name] = entry.partition("=")[2] or True
     return {
         "entries": names,
         "patches": [n for n in names if n in PATCHES],
@@ -196,7 +212,7 @@ def on(name: str) -> bool:
 
 
 def listed(name: str) -> bool:
-    """Whether ``name`` (a patch or a Lumen entry such as ``aiter_backward``) is listed."""
+    """Whether ``name`` (a patch or a Lumen entry such as ``lumen_norm=class``) is listed."""
     return name in load()["entries"]
 
 

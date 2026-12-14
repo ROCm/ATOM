@@ -198,17 +198,39 @@ def test_entries_add_and_remove():
     assert out["lumen"] == {"hf_attn_patch": True}
     # any off-by-default LumenConfig switch, by name
     assert options.resolve("none:fused_rope")["lumen"] == {"fused_rope": True}
+    # field=value, and -field removes it whatever its value
+    out = options.resolve("none:hf_attn_patch:lumen_norm=class:fused_rope=true")
+    assert out["lumen"] == {
+        "hf_attn_patch": True,
+        "lumen_norm": "class",
+        "fused_rope": True,
+    }
+    assert out["entries"] == ["hf_attn_patch", "lumen_norm=class", "fused_rope"]
+    out = options.resolve("default:-lumen_norm:-dit_sdpa_efficient")
+    assert "lumen_norm" not in out["lumen"] and "dit_sdpa_efficient" not in out["lumen"]
+    # a value can be set again only to itself
+    assert options.resolve("default:lumen_norm=class") == options.resolve("default")
 
 
 @pytest.mark.parametrize(
     "spec, match",
     [
         ("default:capture_oplog", "capture_oplog"),
-        ("none:mask_fallback", "unknown entry"),
-        ("none:aiter_backward", "need hf_attn_patch"),
-        ("none:hf_attn_patch:drop_true_masks", "part of aiter_backward"),
-        ("none:hf_attn_patch:aiter_backward:dit_sdpa_efficient", "list one"),
-        ("none:hf_attn_patch:layernorm_class:lumen_norm", "exclusive"),
+        # the former aliases point to the field=value spelling
+        ("none:mask_fallback", "how hf_attn_patch handles bool masks"),
+        ("default:layernorm_class", "write lumen_norm=class"),
+        ("default:-layernorm_class", "write lumen_norm=class"),
+        ("default:aiter_backward", "write dit_sdpa_efficient=aiter_backward"),
+        (
+            "none:hf_attn_patch:drop_true_masks",
+            "part of dit_sdpa_efficient=aiter_backward",
+        ),
+        ("none:dit_sdpa_efficient=aiter_backward", "needs hf_attn_patch"),
+        # one value per field
+        ("default:dit_sdpa_efficient", "both set dit_sdpa_efficient"),
+        ("default:lumen_norm", "both set lumen_norm"),
+        ("none:lumen_norm=module", "takes no value 'module'"),
+        ("none:aiter_conv=yes_please", "takes no value"),
         ("default:-batched_gemm", "together"),
     ],
 )
@@ -322,7 +344,7 @@ def _configure(monkeypatch, lumen_patch):
         "quant_config",
         property(lambda self: types.SimpleNamespace(is_quantized=False)),
     )
-    # aiter_conv and layernorm_class need a GPU and patch nn modules; the SDPA order does not depend on them
+    # aiter_conv and lumen_norm=class need a GPU and patch nn modules; the SDPA order does not depend on them
     monkeypatch.setenv("LUMEN_PATCH", lumen_patch)
     monkeypatch.setattr(plugin, "_LEAN_ATTN", {"on": False, "flag": None})
     mixin = _fake_simwam(monkeypatch)
@@ -336,7 +358,7 @@ def _configure(monkeypatch, lumen_patch):
 
 def test_sdpa_order_default(monkeypatch, load_hf_patch):
     load_hf_patch()
-    sdpa = _configure(monkeypatch, "default:-aiter_conv:-layernorm_class")
+    sdpa = _configure(monkeypatch, "default:-aiter_conv:-lumen_norm")
     # dit_sdpa_efficient="aiter_backward" -> _lumen_sdpa: the lean attention adds no wrapper, and
     # the declared calls drop their masks at SimWAM's attention entry
     assert sdpa._lumen_aiter_backward

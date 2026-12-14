@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""SimWAM's attention entry without the masks a caller declared all True, for ``aiter_backward``.
+"""SimWAM's attention entry without the masks declared all True (``dit_sdpa_efficient=aiter_backward``).
 
 SimWAM builds its attention masks per condition as 2-D bool tensors, checks them, and passes them
 through ``wan_video_dit.flash_attention`` (also imported by name into ``mot``) to

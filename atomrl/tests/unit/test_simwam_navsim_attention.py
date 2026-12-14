@@ -252,9 +252,12 @@ def test_bitexact_installs_no_entry(monkeypatch, simwam):
 @pytest.mark.parametrize(
     "spec, match",
     [
-        ("none:aiter_backward", "need hf_attn_patch"),
-        ("none:hf_attn_patch:drop_true_masks", "part of aiter_backward"),
-        ("default:-drop_true_masks", "part of aiter_backward"),
+        ("none:dit_sdpa_efficient=aiter_backward", "needs hf_attn_patch"),
+        (
+            "none:hf_attn_patch:drop_true_masks",
+            "part of dit_sdpa_efficient=aiter_backward",
+        ),
+        ("default:-drop_true_masks", "part of dit_sdpa_efficient=aiter_backward"),
     ],
 )
 def test_entry_dependencies(spec, match):
@@ -263,9 +266,9 @@ def test_entry_dependencies(spec, match):
 
 
 def test_entries_are_not_lumen_arguments():
-    out = options.resolve("none:hf_attn_patch:aiter_backward")
+    out = options.resolve("none:hf_attn_patch:dit_sdpa_efficient=aiter_backward")
     assert out["lumen"] == {
         "hf_attn_patch": True,
         "dit_sdpa_efficient": "aiter_backward",
     }
-    assert "aiter_backward" in out["entries"]
+    assert options.AITER_BACKWARD in out["entries"]
