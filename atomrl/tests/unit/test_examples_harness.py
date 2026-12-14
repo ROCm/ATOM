@@ -361,6 +361,27 @@ def test_custom_release_build_does_not_inherit_catalog_tag() -> None:
     assert "atomrl:release" not in str(exc.value)
 
 
+@pytest.mark.parametrize("build_ref", [None, "team:local"])
+def test_site_build_with_cli_ref(build_ref) -> None:
+    site = _site()
+    build = f"docker build -t {build_ref or 'team:rl'} ."
+    site.images = {"release": {"ref": "team:rl", "build": build}}
+    if build_ref:
+        site.images["release"]["build_ref"] = build_ref
+    opts = Options(images={"release": "team:other"})
+    runner = Runner(CATALOG, site, opts, None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, runner.image("release"), CATALOG.get("1"))
+    message = str(exc.value)
+    assert "docker pull team:other" in message
+    if build_ref:
+        assert build in message
+        assert "--image release=team:local" in message
+    else:
+        assert build not in message
+
+
 def test_missing_image_preserves_cli_alias() -> None:
     opts = Options(images={"dsv4-trainer": "@release"})
     runner = Runner(CATALOG, _site(), opts, None)
