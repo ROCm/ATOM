@@ -5,8 +5,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 # The conv body is adapted from atom/model_ops/mamba_ops/causal_conv1d.py
 # (Apache-2.0, itself adapted from https://github.com/Dao-AILab/causal-conv1d) and
-# the gating from atom/model_ops/attention_gdn.py (MIT, Copyright (C) 2024-2025,
-# Advanced Micro Devices, Inc.).
+# the gating from atom/model_ops/attention_gdn.py, which carries vLLM's
+# fused_gdn_gating_kernel (Apache-2.0; see qwen3_next.py in vLLM v0.12.0).
 """Fused front of the SGLang GDN verify step: conv, SiLU, q/k/v split and gating.
 
 Reached only through SGLangGatedDeltaNet's opt-in path
