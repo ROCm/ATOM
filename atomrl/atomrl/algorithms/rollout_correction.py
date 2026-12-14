@@ -403,6 +403,9 @@ def compute_rollout_correction_weights(
     # Metrics
     metrics: dict[str, float] = {}
     mask_bool = response_mask.bool()
+    # A response with no valid tokens contributes no sequence observation.
+    # Keep real responses even when IcePop rejects all their weights.
+    valid_rows = mask_bool.any(dim=-1)
     metrics["rollout_is_mean"] = _masked_mean(is_weights, response_mask).item()
 
     if rollout_is == "token":
@@ -425,6 +428,7 @@ def compute_rollout_correction_weights(
         )
     else:
         lr_sum_raw = _seq_log_ratio(log_ratio, response_mask, rollout_is_seq_reduction)
+        lr_sum_raw = lr_sum_raw[valid_rows]
         log_th_upper = torch.log(torch.tensor(threshold_upper, device=log_ratio.device))
         th_lower_eff = (
             threshold_lower if threshold_lower is not None else 1.0 / threshold_upper
@@ -463,7 +467,7 @@ def compute_rollout_correction_weights(
 
     # Sequence-level metrics
     if is_weights.dim() > 1:
-        seq_mean_w = _masked_mean(is_weights, response_mask, axis=-1)
+        seq_mean_w = _masked_mean(is_weights, response_mask, axis=-1)[valid_rows]
         metrics["rollout_is_seq_mean"] = seq_mean_w.mean().item()
         metrics["rollout_is_seq_std"] = (
             seq_mean_w.std().item() if seq_mean_w.numel() > 1 else 0.0
@@ -471,7 +475,7 @@ def compute_rollout_correction_weights(
         metrics["rollout_is_seq_max"] = seq_mean_w.max().item()
         metrics["rollout_is_seq_min"] = seq_mean_w.min().item()
         metrics["rollout_is_seq_max_deviation"] = (seq_mean_w - 1.0).abs().max().item()
-        raw_seq_mean = _masked_mean(raw_weights, response_mask, axis=-1)
+        raw_seq_mean = _masked_mean(raw_weights, response_mask, axis=-1)[valid_rows]
         metrics["rollout_is_seq_fraction_high"] = (
             (raw_seq_mean > threshold_upper).float().mean().item()
         )

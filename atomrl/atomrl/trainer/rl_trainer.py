@@ -5502,6 +5502,25 @@ class RLTrainer:
             compute_timing_metrics,
         )
 
+        if (
+            response_lengths
+            and self._megatron_native
+            and self.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs
+        ):
+            # Generation lengths precede loss masking. Give the dashboard its
+            # own view without adding columns to the actor's training batch.
+            mask = batch.tensors["response_mask"]
+            batch = DataProto(
+                tensors={
+                    **batch.tensors,
+                    "prompt_length": mask.new_tensor(prompt_lengths, dtype=torch.float),
+                    "response_length": mask.new_tensor(
+                        response_lengths, dtype=torch.float
+                    ),
+                },
+                meta=batch.meta,
+            )
+
         batch.meta["max_prompt_length"] = self._max_prompt_length()
         batch.meta["max_response_length"] = int(self.config.policy.max_response_length)
         metrics.update(

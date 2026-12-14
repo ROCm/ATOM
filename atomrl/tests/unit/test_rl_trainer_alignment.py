@@ -1214,3 +1214,56 @@ def test_native_rollout_is_metrics_after_masking(level, normalize, one_valid) ->
         assert metrics[ess] == pytest.approx(1.0)
     else:
         assert ess not in metrics
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+@pytest.mark.parametrize("last", [-1.5, -3.0])
+def test_empty_responses_do_not_change_weight_metrics(level, last) -> None:
+    from atomrl.algorithms.rollout_correction import compute_rollout_correction_weights
+
+    # The first row has no valid tokens. The other keeps a non-unit weight or
+    # is rejected by IcePop, which still counts as a real response.
+    mask = torch.tensor([[0, 0], [0, 1]])
+    ratios = torch.tensor([[0.0, -1.0], [0.0, -1.0 - last]])
+
+    def compute(ratio, valid):
+        return compute_rollout_correction_weights(
+            ratio, valid, rollout_is=level, rollout_is_threshold="0.5_2.0"
+        )
+
+    weights, metrics = compute(ratios, mask)
+    reference, expected = compute(ratios[1:], mask[1:])
+    assert torch.equal(weights[1:], reference)
+    assert torch.count_nonzero(weights[0]) == 0
+    assert metrics == pytest.approx(expected)
+
+
+def test_nonfinite_loss_mask_preserves_generation_metrics() -> None:
+    from atomrl.core.protocol import DataProto
+
+    trainer = _force_on_policy_trainer()
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    trainer._critic_worker = None
+    trainer._actor_dp_size = 1
+    rollout = torch.tensor([[0.0, float("nan"), float("-inf")], [0.0, -1.0, -1.0]])
+    tensors = trainer._rollout_batch_tensors(
+        sequences=torch.ones(2, 4, dtype=torch.long),
+        seq_mask=torch.ones(2, 4),
+        prompt_lengths=[2, 2],
+        response_mask=torch.tensor([[0, 1, 1], [0, 1, 1]]),
+        old_log_probs=rollout,
+        ref_log_probs=None,
+        rewards=torch.ones(2),
+        rollout_lp=rollout,
+        rollout_ragged={},
+    )
+    batch = DataProto(tensors=tensors)
+    metrics = {}
+    trainer._add_verl_metrics(metrics, batch, {"gen": 1.0}, [2, 2], [2, 2])
+
+    assert batch["response_mask"].tolist() == [[0, 0, 0], [0, 1, 1]]
+    assert metrics["response_length/mean"] == 2
+    assert metrics["prompt_length/mean"] == 2
+    assert metrics["response/aborted_ratio"] == 0
+    assert metrics["timing_per_token_ms/gen"] == 250
+    assert metrics["perf/total_num_tokens"] == 8
