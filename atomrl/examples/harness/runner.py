@@ -139,12 +139,20 @@ class Runner:
                         f"--image {key}={value}: no image {value[1:]!r}"
                     )
                 image = dataclasses.replace(other, key=key)
-            elif isinstance(value, str):
-                image = dataclasses.replace(image, ref=value)
-            elif isinstance(value, dict):
+                continue
+            if isinstance(value, str):
+                value = {"ref": value}
+            if isinstance(value, dict):
                 # A site's own build need not produce the catalog's local tag.
                 if "build" in value and "build_ref" not in value:
                     value = {**value, "build_ref": None}
+                elif (
+                    value.get("ref", image.ref) != image.ref
+                    and not value.get("build_ref", image.build_ref)
+                    and "build" not in value
+                ):
+                    # A ref override cannot retag an inherited build command.
+                    value = {**value, "build": None}
                 image = dataclasses.replace(image, **value)
         return image
 
