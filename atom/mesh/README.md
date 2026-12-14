@@ -534,26 +534,42 @@ reports none of it cached, while the router counts that one block.
 
 A declared rule is held to the engines. The KV events of a prompt a reader's device
 takes in from its first token, computed or loaded from the store, carry the engine's own
-hashes of its blocks, and the router hashes the first four by the rule. A reader whose
+hashes of its blocks, and the router hashes the first four by the rule, with as many
+blocks more as hold the fourth's lookahead tokens. A reader whose
 engine hashed them otherwise, as with another `seed`, `hash`, `hash_block_tokens` or
 `lookahead_tokens`, asks the store for other keys than the rule's: the store is not asked
 for it, and it counts as reading none, until a chain of its agrees again.
 `/kv_storage/sources` shows the store's `rule_check`: the chain starts that `agreed` and
 `disagreed`, one counted each time its batch is applied, a replayed one again, and the
 `disagreeing_readers`. Until a reader has taken in such a prompt its engine has told
-nothing, and the store is asked for it.
+nothing, and the store is asked for it. A chain shorter than a hash block with its
+lookahead tokens tells nothing either.
+
+What a reader's engine told holds for one registration of the worker and one run of its
+stream. A worker removed, registered again or registered under another model starts as
+a reader that has told nothing, and the chains of the stream it had before count for
+nothing. So does a reader whose stream starts over, after lost batches, a lost
+connection or seqs that start again: its engine may be another, restarted at the same
+address, and the store is asked for it until that one starts a chain. Only the streams
+of the workers that read a declared store are read for chain starts.
 
 Hashes that agree say nothing of `key_prefix` or `block_tokens`, nor of the engines'
-writes reaching the store. So `rule_check.written` gives, as the endpoint is read, how
-many of the first blocks of the chains the rule agreed with lately the store's pools
-answered for (`asked`) and hold (`held`): 16 chains at most, each from 5 s to 10 minutes
-after it first arrived, and none from a batch that was more than 10 minutes old as it
-arrived, as a replay's. Once 16 are kept a new chain takes the oldest one's place no
-sooner than a second after the last, so that under chain starts that never pause some
-are always old enough to ask for. Each pool has a second to answer. `held` staying at 0 while `agreed` grows
+writes reaching the store. So `rule_check.written` gives, as the endpoint is read, what
+the store's pools say of the first blocks of the chains the rule agreed with lately:
+16 chains at most, each from 5 s to 10 minutes after it first arrived, and none from a
+batch that was more than 10 minutes old as it arrived, as a replay's. Once 16 are kept a
+new chain takes the oldest one's place no sooner than a second after the last, so that
+under chain starts that never pause some are always old enough to ask for. A first
+stored block that comes in several stores, as one larger than the engine's blocks, is
+kept once the stores that continue the chain hold its tokens. Each pool is asked in
+requests of as many keys as a URL takes, each with a second to answer. Of the blocks
+asked for, `held` are those a pool holds, `missing` those every pool answered for and
+none holds, and `unanswered` those no pool that answered holds while a pool did not
+answer, all of them when none did: the store is not known to lack them. `asked` are
+those a pool answered for. `missing` growing with `agreed` while `held` stays at 0
 means the store does not hold what its readers take in: they write under another prefix
-or in blocks of another size, their writes fail, or they do not write. It is `null` with
-nothing to ask for, and when no pool answered.
+or in blocks of another size, their writes fail, or they do not write. `written` is
+`null` with nothing to ask for.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
