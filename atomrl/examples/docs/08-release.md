@@ -23,8 +23,9 @@ bash examples/run.sh prepare 1        # models and data, once (§8.4.3)
 bash examples/run.sh 1                # run example 1 and judge it against §8.5.1
 ```
 
-The image is built from this repository (§8.4.2 builds the same one locally). To switch
-examples, change the final digit; `bash examples/run.sh suite --tier t1`
+The examples use 261125 by default. Section 8.4.2 also shows how to build
+from your checkout with the 261209b dependencies. To switch examples,
+change the final digit. `bash examples/run.sh suite --tier t1`
 runs all eight one after another. `examples/run.sh` is the launcher for every example
 in this repository; [harness/README.md](../harness/README.md) describes it in full.
 
@@ -286,7 +287,8 @@ Pull it:
 docker pull rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125
 ```
 
-That is what `run.sh` uses. Or build the same image from this repository:
+For a local build, use the current checkout and the 261209b dependency pins
+in [`release/versions.env`](../../release/versions.env).
 
 ```bash
 git clone -b main https://github.com/ROCm/ATOM.git
@@ -295,7 +297,7 @@ TAG=atomrl:release-base bash release/build_image.sh       # 45-60 min, mostly Tr
 TAG=atomrl:release-base OUT_TAG=atomrl:release bash release/precompile_kernels.sh
 ```
 
-and pass `--image release=atomrl:release` to `run.sh` (or set
+Pass `--image release=atomrl:release` to `run.sh` to select the local build (or set
 `images: {release: atomrl:release}` in a site file).
 
 `precompile_kernels.sh` needs a GPU: aiter kernels are only compiled on first use and
