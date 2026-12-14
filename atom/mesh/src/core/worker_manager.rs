@@ -699,6 +699,16 @@ mod tests {
     use crate::core::{BasicWorkerBuilder, DPAwareWorkerBuilder};
     use crate::protocols::worker_spec::WorkerLoadInfo;
 
+    #[test]
+    fn a_sample_counts_requests_for_atom_and_vllm_and_tokens_for_sglang() {
+        // What `power_of_two` holds to the router's own in-flight requests: a vLLM load
+        // is `1000 * requests + KV per-mille`, an ATOM load a request count, SGLang's
+        // is `num_tokens` and has no request unit.
+        assert_eq!(sampled_request_unit(BackendType::Atom), Some(1));
+        assert_eq!(sampled_request_unit(BackendType::Vllm), Some(1000));
+        assert_eq!(sampled_request_unit(BackendType::Sglang), None);
+    }
+
     /// ATOM's `/metrics` of a DP2 engine under `--dp-load-balance round_robin`, as its
     /// exporter writes it, trimmed: rank 0 holds 4 requests and rank 1 holds 9, and the
     /// engine charges none of them to `atom:dp_inflight_requests`.

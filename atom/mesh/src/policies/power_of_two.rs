@@ -280,7 +280,8 @@ mod tests {
             assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
             workers[0].increment_load();
         }
-        // 7 in flight on w1 read as 7000, above w2's 6400: w2 is chosen from here on.
+        // 7 in flight on w1 read as 7250, its KV usage kept, above w2's 6400: w2 is
+        // chosen from here on.
         for _ in 0..5 {
             assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
         }
