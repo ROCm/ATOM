@@ -535,16 +535,18 @@ mod tests {
         let cached = sources.cached_tokens(&prompt, &workers).await;
         assert_eq!(cached, [Some(48), Some(48), Some(10)]);
         assert_eq!(admin.asked.load(Ordering::Relaxed), 1);
+        // It does not answer: what a loads is unknown, and b, which it could add nothing
+        // to, still holds its 48.
         admin.fail.store(true, Ordering::Relaxed);
         let cached = sources.cached_tokens(&prompt, &workers).await;
-        assert_eq!(cached, [None, None, Some(10)]);
+        assert_eq!(cached, [None, Some(48), Some(10)]);
     }
 
     /// A worker that reads two stores, the one it reports and a declared one that names
-    /// it, is credited the most either gives it, whichever the router heard of first, and
-    /// a store that does not answer leaves the other's answer.
+    /// it, is credited what the first that adds to its device gives it, in the order the
+    /// router heard of them; one that does not answer before it leaves no answer.
     #[tokio::test]
-    async fn a_worker_that_reads_two_stores_takes_the_most_either_gives() {
+    async fn a_worker_that_reads_two_stores_loads_from_the_first_that_adds() {
         let prompt: Vec<u32> = (0..64).collect();
         let workers = [("http://a:8000", 0)];
         for declared_first in [true, false] {
@@ -586,18 +588,134 @@ mod tests {
                 sources.declare(&declared);
             }
             sources.join("http://a:8000", "m");
-            // The store it reports holds three chunks, the declared one a block: 48.
+            // The store it reports holds three chunks, the declared one a block: the
+            // first's.
             admin.held.store(3, Ordering::Relaxed);
             let cached = sources.cached_tokens(&prompt, &workers).await;
-            assert_eq!(cached, [Some(48)], "{declared_first}");
+            let first = if declared_first { 16 } else { 48 };
+            assert_eq!(cached, [Some(first)], "{declared_first}");
             // The store it reports holds none: the declared one's 16.
             admin.held.store(0, Ordering::Relaxed);
             let cached = sources.cached_tokens(&prompt, &workers).await;
             assert_eq!(cached, [Some(16)], "{declared_first}");
-            // It does not answer: the declared one's answer stays.
+            // It does not answer: behind the declared one that adds, nothing changes;
+            // before it, what the engine loads is not known.
             admin.fail.store(true, Ordering::Relaxed);
             let cached = sources.cached_tokens(&prompt, &workers).await;
-            assert_eq!(cached, [Some(16)], "{declared_first}");
+            let known = declared_first.then_some(16);
+            assert_eq!(cached, [known], "{declared_first}");
+        }
+    }
+
+    /// A store declared for every worker of `m`, of blocks of `block` tokens, whose pool
+    /// answers as `admin`.
+    async fn declared_store(id: &str, block: u32, admin: Arc<Admin>) -> StorageSourceConfig {
+        let url = source(admin).await.admins.remove(0);
+        StorageSourceConfig {
+            id: id.into(),
+            model: "m".into(),
+            backend: StorageBackend::MooncakeAdmin(vec![url]),
+            key_rule: KeyRule::VllmBlock(VllmBlockRule {
+                key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
+                hash: Default::default(),
+                seed: "0".into(),
+                hash_block_tokens: block,
+                block_tokens: block,
+                lookahead_tokens: 0,
+            }),
+            readers: vec!["http://*".into()],
+        }
+    }
+
+    fn two_stores() -> StorageSources {
+        StorageSources::new(9003, Duration::from_millis(500), reqwest::Client::new())
+    }
+
+    /// vLLM's `MultiConnector` loads from the first of its connectors with a hit, not from
+    /// the one with the longest: of two declared stores, the first declared that adds to
+    /// the worker's device is the one counted.
+    #[tokio::test]
+    async fn of_two_declared_stores_the_first_that_adds_is_counted() {
+        let prompt: Vec<u32> = (0..64).collect();
+        for (first, second, device, want) in [
+            (1, 3, 0, 16),
+            (3, 1, 0, 48),
+            (0, 3, 0, 48),
+            // The first holds no more than the device does: the second adds.
+            (1, 3, 16, 48),
+            (0, 0, 16, 16),
+        ] {
+            let sources = two_stores();
+            for (id, held) in [("s1", first), ("s2", second)] {
+                let admin = Arc::new(Admin::default());
+                admin.held.store(held, Ordering::Relaxed);
+                sources.declare(&declared_store(id, 16, admin).await);
+            }
+            sources.join("http://a:8000", "m");
+            let cached = sources
+                .cached_tokens(&prompt, &[("http://a:8000", device)])
+                .await;
+            assert_eq!(cached, [Some(want)], "{first} {second} {device}");
+        }
+    }
+
+    /// A store that does not answer leaves unknown only what it could have added to: a
+    /// reader whose device holds all the store could give it keeps its device's tokens.
+    #[tokio::test]
+    async fn a_store_that_does_not_answer_says_nothing_of_a_reader_it_cannot_add_to() {
+        let prompt: Vec<u32> = (0..64).collect();
+        let workers = [
+            ("http://a:8000", 0),
+            ("http://b:8000", 48),
+            ("http://c:8000", 50),
+        ];
+        for late in [false, true] {
+            let admin = Arc::new(Admin::default());
+            admin.held.store(4, Ordering::Relaxed);
+            admin.fail.store(!late, Ordering::Relaxed);
+            admin
+                .delay_ms
+                .store(if late { 1000 } else { 0 }, Ordering::Relaxed);
+            let sources = two_stores();
+            sources.declare(&declared_store("s1", 16, admin.clone()).await);
+            for (worker, _) in workers {
+                sources.join(worker, "m");
+            }
+            let cached = sources.cached_tokens(&prompt, &workers).await;
+            assert_eq!(cached, [None, Some(48), Some(50)], "{late}");
+            assert_eq!(admin.asked.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    /// A store whose blocks are too long to add to the prompt is not asked, and does not
+    /// answer for another the worker reads that could add and did not answer: what the
+    /// engine loads is unknown, whichever was declared first.
+    #[tokio::test]
+    async fn a_store_that_cannot_add_does_not_answer_for_one_that_did_not() {
+        let prompt: Vec<u32> = (0..64).collect();
+        let workers = [("http://a:8000", 16)];
+        for wide_first in [true, false] {
+            let (wide, narrow) = (Arc::new(Admin::default()), Arc::new(Admin::default()));
+            wide.held.store(1, Ordering::Relaxed);
+            narrow.held.store(2, Ordering::Relaxed);
+            narrow.fail.store(true, Ordering::Relaxed);
+            let sources = two_stores();
+            // Blocks of 64: the prompt's only one ends it, and is left to compute.
+            let stores = [
+                declared_store("wide", 64, wide.clone()).await,
+                declared_store("narrow", 16, narrow.clone()).await,
+            ];
+            let order = if wide_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                sources.declare(&stores[i]);
+            }
+            sources.join("http://a:8000", "m");
+            let cached = sources.cached_tokens(&prompt, &workers).await;
+            assert_eq!(cached, [None], "{wide_first}");
+            narrow.fail.store(false, Ordering::Relaxed);
+            let cached = sources.cached_tokens(&prompt, &workers).await;
+            assert_eq!(cached, [Some(32)], "{wide_first}");
+            assert_eq!(wide.asked.load(Ordering::Relaxed), 0);
         }
     }
 

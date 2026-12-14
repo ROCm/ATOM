@@ -384,7 +384,12 @@ impl StorageSources {
     /// The tokens of `tokens` each worker's engine reports cached, given the tokens its
     /// device cache holds, after it loads what it will from the stores it reads, if any:
     /// of a worker that reads several, the one it reports and those declared that name
-    /// it, the most any of them gives it. None where none of them answers. Every store is
+    /// it, what the first of them that adds to its device gives it, in the order the
+    /// router heard of them (declared stores in the order they are declared), as vLLM's
+    /// `MultiConnector` loads from the first of its connectors with a hit. A store that
+    /// could add nothing to a worker's device even if it held the whole prompt says
+    /// nothing of that worker, answered or not. None where a store that could add does
+    /// not answer before one that does add. Every store is
     /// asked once a call, all at once: a request routed again, as on a retry, asks again.
     pub async fn cached_tokens(&self, tokens: &[u32], workers: &[(&str, u32)]) -> Vec<Option<u32>> {
         let reads: Vec<(Read, Vec<usize>)> = (self.sources.lock().iter())
@@ -407,15 +412,19 @@ impl StorageSources {
         let prompt = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
         let mut cached: Vec<Option<u32>> =
             workers.iter().map(|&(_, device)| Some(device)).collect();
-        let mut answered = vec![false; workers.len()];
+        let mut settled = vec![false; workers.len()];
         for ((read, readers), held) in reads.iter().zip(held) {
             for &i in readers {
-                let answer = held.map(|held| read.cached(held, prompt, workers[i].1));
-                // An answer counts above none, so one store that fails leaves the others'.
-                cached[i] = match std::mem::replace(&mut answered[i], true) {
-                    true => cached[i].max(answer),
-                    false => answer,
-                };
+                let device = workers[i].1;
+                // An earlier store decided it, or this one cannot add to its device.
+                if settled[i] || read.cached(prompt, prompt, device) == device {
+                    continue;
+                }
+                let answer = held.map(|held| read.cached(held, prompt, device));
+                // Unanswered, it may be the store the engine loads from.
+                if answer.is_none_or(|cached| cached > device) {
+                    (cached[i], settled[i]) = (answer, true);
+                }
             }
         }
         cached
