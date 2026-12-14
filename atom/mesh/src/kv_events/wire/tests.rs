@@ -23,9 +23,14 @@ dp_rank_2             | rank 2: stored 2
 loaded_prefix         | rank 0: stored 32
 "#;
 
+/// A payload opened and judged at once, as a batch applied the moment it arrives.
+fn judged(payload: &[u8], followed: &mut Followed) -> Result<DecodedBatch, DecodeError> {
+    Ok(open(payload, followed)?.judge(followed))
+}
+
 /// The payload decoded as the first of a source whose blocks hold `block_size` tokens.
 fn decode_first(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeError> {
-    decode(payload, &mut Followed::new(block_size))
+    judged(payload, &mut Followed::new(block_size))
 }
 
 fn render(batch: &DecodedBatch) -> String {
@@ -164,7 +169,7 @@ fn a_captured_dsv41_stream_is_followed_whole() {
         .map(|line| serde_json::from_str::<Json>(line).unwrap())
         .map(|sample| {
             let payload = unhex(sample["payload"].as_str().unwrap());
-            let batch = decode(&payload, &mut followed).unwrap();
+            let batch = judged(&payload, &mut followed).unwrap();
             (sample["name"].as_str().unwrap().to_string(), batch)
         })
         .collect();
@@ -215,7 +220,7 @@ fn dsv41(kind: &str, followed: &mut Followed) -> Vec<String> {
         .map(|line| serde_json::from_str::<Json>(line).unwrap())
         .filter(|sample| sample["full_attention_kind"] == kind)
         .map(|sample| {
-            let batch = decode(&unhex(sample["payload"].as_str().unwrap()), followed).unwrap();
+            let batch = judged(&unhex(sample["payload"].as_str().unwrap()), followed).unwrap();
             let name = sample["name"].as_str().unwrap().replace(kind, "");
             format!("{name} | {}", render(&batch))
         })
@@ -261,7 +266,7 @@ fn the_group_followed_is_named_by_the_first_full_attention_store_of_the_sources_
     let mut followed = Followed::new(4);
     let mut step = |events: &[String]| {
         let batch = format!("[1.0, [{}], 0]", events.join(", "));
-        let batch = decode(&encode(&batch), &mut followed).unwrap();
+        let batch = judged(&encode(&batch), &mut followed).unwrap();
         (render(&batch), followed.group())
     };
     // No store has named a kind: group 0 is followed, as ATOM's.
@@ -295,6 +300,50 @@ fn the_group_followed_is_named_by_the_first_full_attention_store_of_the_sources_
         4,
     );
     assert_eq!(render(&other_size.unwrap()), "rank 0: drop blocksize");
+}
+
+/// The one-shot decoder reads a payload on its own, with no state of its stream: group 0
+/// alone, as before a hybrid model's group was followed. A store of another group names
+/// nothing for it, in the batch or after it.
+#[test]
+fn the_one_shot_decoder_follows_group_0_alone() {
+    let stored = |group: u32| {
+        format!(
+            r#"{{"type": "BlockStored", "block_hashes": [{group}], "token_ids": [1, 2, 3, 4], "block_size": 4, "group_idx": {group}, "kv_cache_spec_kind": "mla_attention"}}"#
+        )
+    };
+    let removed = |group: u32| {
+        format!(r#"{{"type": "BlockRemoved", "block_hashes": [9], "group_idx": {group}}}"#)
+    };
+    let events = [stored(4), removed(4), stored(0), removed(0)].join(", ");
+    let payload = encode(&format!("[1.0, [{events}], 0]"));
+    let one_shot = decode(&payload, 4).unwrap();
+    assert_eq!(
+        render(&one_shot),
+        "rank 0: stored 1; removed 1; drop group; drop group"
+    );
+    assert_eq!(decoded_keys(&one_shot)[0].0, [0]);
+    // The stream's state follows the group its first store names.
+    let followed = decode_first(&payload, 4).unwrap();
+    assert_eq!(
+        render(&followed),
+        "rank 0: stored 1; removed 1; drop group; drop group"
+    );
+    assert_eq!(decoded_keys(&followed)[0].0, [4]);
+    // Every sample ATOM and a native vLLM worker publish names group 0 or none: the
+    // one-shot decoder and a stream's first batch read them alike.
+    for (samples, block_size) in [(SAMPLES, 4), (VLLM_SAMPLES, 128)] {
+        for sample in samples.lines() {
+            let sample: Json = serde_json::from_str(sample).unwrap();
+            let payload = unhex(sample["payload"].as_str().unwrap());
+            assert_eq!(
+                decode(&payload, block_size).unwrap(),
+                decode_first(&payload, block_size).unwrap(),
+                "{}",
+                sample["name"]
+            );
+        }
+    }
 }
 
 /// A batch is judged as it is applied, not as it arrives. One held behind a replay was

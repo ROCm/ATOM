@@ -131,10 +131,18 @@ impl Followed {
     }
 }
 
-/// A payload opened and judged at once, as a batch applied the moment it arrives.
-#[cfg(test)]
-pub fn decode(payload: &[u8], followed: &mut Followed) -> Result<DecodedBatch, DecodeError> {
-    Ok(open(payload, followed)?.judge(followed))
+/// Decodes one payload on its own, from a source whose blocks hold `block_size` tokens, at
+/// least 1: the device tier of the full-attention group 0, as before a hybrid model's
+/// group was followed. With no state of the stream no store names another group: of a
+/// hybrid model whose full-attention group is not group 0, every store and removal is
+/// dropped as `Group`. To follow such a stream, [`open`] its payloads and
+/// [`OpenBatch::judge`] them in order with the stream's [`Followed`].
+pub fn decode(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeError> {
+    let mut group_0 = Followed {
+        block_size,
+        group: Some(0),
+    };
+    Ok(open(payload, &group_0)?.judge(&mut group_0))
 }
 
 /// Opens a payload of the source `followed` is of, whose block size alone is read here.
