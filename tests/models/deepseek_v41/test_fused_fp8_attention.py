@@ -693,6 +693,8 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
 @torch.inference_mode()
 @pytest.mark.parametrize("tokens", [264, 288, 528])
 def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch, tokens):
+    from aiter.ops.fused_norm_rope_attn_rope_cast import FusedAttentionTailPlan
+
     from atom.model_ops.attentions.deepseek_v41 import fp8_attention
 
     slots = tokens // 6
@@ -739,7 +741,9 @@ def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch, tokens):
 
     expected = []
     with monkeypatch.context() as ordinary:
-        ordinary.setattr(fp8_attention, "FusedAttentionTailPlan", None)
+        ordinary.setattr(
+            FusedAttentionTailPlan, "is_supported", staticmethod(lambda *args: False)
+        )
         for live in (positions, short):
             step.positions.copy_(live)
             forward()
@@ -747,12 +751,11 @@ def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch, tokens):
             assert step.tail_plans is None
     assert not torch.equal(expected[0][-6:], expected[1][-6:])
 
-    missing = object()
     received = []
     fused = fp8_attention.fused_norm_rope_attn_rope_cast
 
     def record_plan(*args, **kwargs):
-        received.append(kwargs.get("tail_plan", missing))
+        received.append(kwargs["tail_plan"])
         return fused(*args, **kwargs)
 
     monkeypatch.setattr(fp8_attention, "fused_norm_rope_attn_rope_cast", record_plan)
@@ -760,11 +763,9 @@ def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch, tokens):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         forward()
-        if tokens == 288 or not hasattr(
-            fp8_attention.FusedAttentionTailPlan, "is_supported"
-        ):
+        if tokens == 288:
             assert step.tail_plans is None
-            assert received[-1] is missing
+            assert received[-1] is None
         else:
             plan = step.tail_plans[model.spec.ratio]
             attend()

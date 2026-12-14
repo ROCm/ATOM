@@ -818,8 +818,18 @@ class Attention(nn.Module):
                 # The window, this step's rows included, is read through the
                 # ring: the second source, beside the selection in the pool.
                 ring = cache.ring_view(self.spec.layer_id)
-                if fused and queries is None and self.heads == 64:
-                    kwargs["plan_context"] = (step, self.spec.ratio)
+                if fused and queries is None:
+                    kwargs["tail_plan"] = cache.tail_plan(
+                        step,
+                        self.spec.ratio,
+                        flat_query,
+                        pool,
+                        ring,
+                        prefix,
+                        prefix_indptr,
+                        second,
+                        second_indptr,
+                    )
                 output = attend(
                     attending,
                     pool,

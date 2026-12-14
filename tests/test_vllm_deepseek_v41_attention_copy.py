@@ -45,7 +45,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # Native decode can share AITER tail plans on its step. The vLLM capture break
 # does not own those CSR buffers and continues to use ordinary fused dispatch.
-CORE_FORWARD_DIGEST = "87f17166b6f4525f"
+CORE_FORWARD_DIGEST = "53c18170c92d7448"
 
 
 @pytest.fixture
@@ -290,6 +290,7 @@ def test_core_fused_output_scale_crosses_break_without_copy(core_attention, stag
         rope_positions=Mock(return_value=torch.zeros(2, dtype=torch.int64)),
         ring_view=Mock(return_value=object()),
         write_window=Mock(),
+        tail_plan=Mock(return_value=None),
         pool=object(),
         main_view=Mock(return_value=object()),
         packed=False,
@@ -299,7 +300,7 @@ def test_core_fused_output_scale_crosses_break_without_copy(core_attention, stag
         requests=() if stage == "idle" else (object(),), decode=stage == "decode"
     )
     attention = SimpleNamespace(
-        spec=SimpleNamespace(layer_id=0, kv_owner=0),
+        spec=SimpleNamespace(layer_id=0, kv_owner=0, ratio=1),
         heads=8,
         head_dim=4,
         groups=1,
@@ -753,7 +754,7 @@ def test_plugin_fused_region_writes_capture_buffers_and_orders_ring(
 
     def attend(query, pool, *args, **kwargs):
         events.append("attend")
-        assert "plan_context" not in kwargs
+        assert "tail_plan" not in kwargs
         assert query.shape == (rows, heads, dim) and query.dtype == torch.bfloat16
         assert pool is cache.main_view.return_value
         assert kwargs["out"] is values
