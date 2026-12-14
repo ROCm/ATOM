@@ -52,8 +52,8 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             return Ok(StepResult::Skip);
         };
         let api_key = first.api_key().as_deref();
-        let backend = app_context.router_config.backend;
-        let sources = source::fetch(&app_context.client, first.base_url(), api_key, backend)
+        let profile = app_context.backend_profile;
+        let sources = source::fetch(&app_context.client, first.base_url(), api_key, profile)
             .await
             .map_err(|message| {
                 warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");
