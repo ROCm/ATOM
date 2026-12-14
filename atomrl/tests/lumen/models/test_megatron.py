@@ -1337,6 +1337,65 @@ class TestEnableFP8ForParallelLinear:
 # ===================================================================
 
 
+@pytest.mark.parametrize("entry", ["sft", "qwen"])
+def test_sft_and_qwen_moe_entries(entry, monkeypatch):
+    from megatron.core import parallel_state
+    from megatron.training import utils
+
+    if entry == "sft":
+        from atomrl.lumen.models.llama2.megatron import sft as task
+
+        add_args = task.add_finetune_args
+    else:
+        from atomrl.lumen.models.llama31.megatron import pretrain as task
+        from atomrl.lumen.models.qwen3_30b_a3b.megatron import (
+            add_pretrain_args as add_args,
+        )
+
+    parser = argparse.ArgumentParser()
+    add_args(parser)
+    assert parser.parse_args(["--freeze-moe-router"]).freeze_moe_router
+
+    if hasattr(utils, "get_batch_on_this_cp_rank"):
+        assert task.get_batch_on_this_cp_rank is utils.get_batch_on_this_cp_rank
+        return
+
+    group = object()
+    monkeypatch.setattr(parallel_state, "get_context_parallel_group", lambda: group)
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda g: 2 if g is group else 1
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda g: 0)
+    batch = task.get_batch_on_this_cp_rank({"tokens": torch.arange(8).view(1, 8)})
+    assert batch["tokens"].tolist() == [[0, 1, 6, 7]]
+
+
+def test_provider_applies_moe_options_to_final_experts(monkeypatch):
+    from atomrl.lumen.config import LumenConfig
+    from atomrl.lumen.models import megatron
+
+    args = SimpleNamespace(moe_expert_probs_dtype="fp32")
+    monkeypatch.setattr(megatron, "get_args", lambda: args)
+    model = nn.Module()
+    model.layer = nn.Module()
+    model.layer.mlp = nn.Module()
+    original = model.layer.mlp.experts = nn.Identity()
+
+    class Experts(nn.Module):
+        def forward(self, hidden, tokens_per_expert, permuted_probs):
+            return permuted_probs
+
+    def replace_experts(self, model, dp_group):
+        model.layer.mlp.experts = Experts()
+        return None, model
+
+    monkeypatch.setattr(LumenConfig, "enable", replace_experts)
+    provider = megatron.make_lumen_model_provider(lambda *a, **kw: model)
+    experts = provider().layer.mlp.experts
+    assert not original._forward_pre_hooks
+    assert experts(None, [1], torch.ones(1, dtype=torch.float64)).dtype == torch.float32
+
+
 class TestModelProviderParallelLinearRecipe:
     """The native parallel linears must be configured from the resolved recipe.
 

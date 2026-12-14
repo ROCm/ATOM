@@ -154,9 +154,9 @@ Then: register → `--list` or unit test → update this catalog.
 | **IMPORT** | 20 | `runtime/megatron_import.py` (19), `runtime/moe_fused_router.py` (1) |
 | **ARGS** | 3 | `builders/megatron_args.py`, `builders/dsv4.py`, `builders/llama.py` |
 | **CONFIG_BUILD** | 4 | `builders/dsv4.py`, `builders/llama.py` |
-| **MODEL_BUILD** | 11 | `builders/dsv4.py`, `builders/megatron_model.py` |
+| **MODEL_BUILD** | 12 | `builders/dsv4.py`, `builders/megatron_model.py` |
 | **TRAINING** | 4 | `training/megatron_hooks.py` |
-| **Total** | **63** | |
+| **Total** | **64** | |
 
 IMPORT patches: **14 default-on**, **2 opt-in** (`split_along_dim`, `cross_entropy`).
 
@@ -404,6 +404,31 @@ apply_training_patches(
 | `legacy_input_norm_ckpt` | MODEL_BUILD | megatron, lumen, builder, model, checkpoint | `lumen_gpt_builder` (local spec) | Load fused TE `linear_qkv.layer_norm_weight` keys into `input_layernorm.weight` |
 | `parity_dump` | MODEL_BUILD | megatron, lumen, builder, model, debug | `lumen_gpt_builder` (local spec) | Dump layer-0 activations on rank 0 when `QWEN_PARITY_DUMP_DIR` is set |
 | `lora_layernorm_linear` | MODEL_BUILD | lora, lumen, megatron, model | `apply_lora` | LoRA forward fix for `LumenLayerNormLinear` base layers |
+
+### MoE training
+
+The `moe_training` MODEL_BUILD patch is opt-in. The shared Megatron model
+provider applies it after Lumen has replaced any expert modules. The DSV4
+builder and the native AtomRL engine apply it before DDP. All three use
+the same implementation in `patches/builders/moe.py`.
+
+| Megatron CLI | AtomRL `megatron_cfg` | Default | Effect |
+|---|---|---|---|
+| `--freeze-moe-router` | `freeze_moe_router` | false | Freeze router parameters and skip their weight gradient while keeping the input gradient. |
+| `--moe-expert-probs-dtype fp32` | `moe_expert_probs_dtype` | unset | Cast fp64 probabilities only as they enter the experts. Router logits, softmax and top-k retain their configured precision. |
+| `--moe-router-sorted-topk` | `moe_router_sorted_topk` | false | Use training order for Megatron's unfused top-k in no-grad forwards. |
+
+The probability hook belongs to the expert module. The gating backward
+and top-k wrappers install once per process. Trainable gates keep their
+weight gradients. AtomRL forward-only engines honor the probability and
+top-k options and skip freezing. DSV4's existing `--moe-router-freeze-gate`
+source option remains independent.
+
+`models/moe_expert_placement.py` shares routed-token counts and the
+load-balancing algorithm. `balanced_placement` returns the expert in
+each slot. Qwen3 uses its inverse for runtime dispatch. The existing
+`LUMEN_EXPERT_REMAP` workflow uses the first batch. AtomRL retains its
+load file, weight mapping, export and checkpoint rules.
 
 ### DSV4 builder (`lumen/patches/builders/dsv4.py`)
 
