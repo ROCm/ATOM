@@ -1158,6 +1158,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_MONO_FUSED_MOE_ZERO_PAD": lambda: int(
         os.getenv("ATOM_KIMI_MONO_FUSED_MOE_ZERO_PAD", "1")
     ),
+    # Kimi-K3 D's TP-sliced MoE section (ATOM_KIMI_MONO_DP_PARTS tpmoe): a step of
+    # up to this many gathered tokens (DP ranks x rows a rank) builds its fused
+    # MoE with build_moe's down_direct (a down tile of at most 16 picks stores
+    # straight out: bit-identical, -2.8% / -3.6% / -1.1% of the launch at 112 /
+    # 224 / 336 tokens, slower from 448). 0, the default, never does; 336
+    # covers DP16 at up to three 7-row requests a rank.
+    "ATOM_KIMI_MONO_DP_MOE_DIRECT_TOKENS": lambda: int(
+        os.getenv("ATOM_KIMI_MONO_DP_MOE_DIRECT_TOKENS", "0")
+    ),
     # 1, the default: Kimi-K3 gfx1250 mono runs K2's gathering all-reduce,
     # routed RMSNorm and replicated finalize as one resident launch
     # (k2_tail_gfx1250, the same bits) where the gathering all-reduce runs a

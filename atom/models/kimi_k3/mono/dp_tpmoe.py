@@ -66,6 +66,15 @@ MAX_RANK_ROWS = 35
 MX_BLOCK = 32
 # The fused MoE's M tiles a task at most (``build_moe``'s ``max_pick_tiles``).
 MAX_PICK_TILES = 3
+
+
+def moe_down_direct(tokens: int) -> int:
+    """``build_moe``'s ``down_direct`` for a step of ``tokens`` gathered tokens:
+    16 (every single-M-tile down tile stores straight out) up to
+    ``ATOM_KIMI_MONO_DP_MOE_DIRECT_TOKENS``, else 0."""
+    return 16 if tokens <= envs.ATOM_KIMI_MONO_DP_MOE_DIRECT_TOKENS else 0
+
+
 # One expert's slice planes, in bytes: gate | up FP4, their E8M0, down FP4,
 # its E8M0 (the fused MoE's w13, w13s, w2, w2s).
 PLANE_BYTES = (
@@ -495,7 +504,12 @@ class TpMoeSection:
                 ex.build_row_gather(ranks, rows, bank_rows=MAX_RANK_ROWS),
                 # a task's M tiles capped: past 48 tokens a hot expert's picks
                 # split into several union entries instead
-                self.moe.build_moe(tokens, group=group, max_pick_tiles=MAX_PICK_TILES),
+                self.moe.build_moe(
+                    tokens,
+                    group=group,
+                    max_pick_tiles=MAX_PICK_TILES,
+                    down_direct=moe_down_direct(tokens),
+                ),
                 ex.build_scatter_bulk(ranks, rows, group, bank_rows=MAX_RANK_ROWS),
             )
             # D's routing, the pack and the gather in one launch (``forward``'s

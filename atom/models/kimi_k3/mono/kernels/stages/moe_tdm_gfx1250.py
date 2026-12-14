@@ -1495,6 +1495,7 @@ def build_moe(
     staged_acts: bool | None = None,
     balanced: bool | None = None,
     dynamic: bool | None = None,
+    down_direct: int = 0,
 ) -> MoeKernel:
     """The routed experts of ``rows`` tokens in one resident 256-CTA launch,
     with no grid barrier and no queue: every CTA works out the same static,
@@ -1576,7 +1577,18 @@ def build_moe(
     equal cost. A CTA in its down phase found the claims exhausted, so every
     gate/up task it waits on is a running CTA's: no wait depends on a CTA
     that is not resident yet (another stream's kernels holding CUs), which
-    the dealt tasks' waits did."""
+    the dealt tasks' waits did.
+
+    ``down_direct`` (a staged build's; 0 = off): a down tile whose entry has at
+    most this many picks (16 at most: one M tile) stores its picks' pieces
+    straight to ``grouped``, as an unstaged build does, and skips that tile's
+    output barrier and LDS row round trip; larger entries keep the staged
+    output. The same values go to the same addresses. One GPU, one group,
+    uniform routes, us a layer at 16 against 0: 112 / 224 / 336 gathered
+    tokens (an expert has 2-6 picks) 61.8 -> 60.1 / 69.3 -> 66.8 / 71.6 ->
+    70.8; 448 / 560 (8-10 picks: more 16 B pieces than whole rows) 73.2 ->
+    74.4 / 74.6 -> 78.0. A threshold below 16 mixes the two store paths in a
+    CTA and gains nothing (2 / 4 / 6 at 112 tokens: 61.4 / 60.9 / 60.3)."""
     if rolled is None:
         rolled = envs.ATOM_KIMI_MONO_ROLLED_MOE
     if wide is None:
@@ -1637,6 +1649,10 @@ def build_moe(
         raise ValueError("staged activations need the wide gate/up's idle waves")
     if staged_acts and resident:
         raise ValueError("staged activations hold no latent K tile resident")
+    if not 0 <= down_direct <= 16:
+        raise ValueError("down_direct: an entry of at most 16 picks (one M tile)")
+    # an unstaged down stores its pieces straight out already
+    down_direct = down_direct if staged_acts else 0
     # a ring item's staged rows; the down's (after every gate/up item): its
     # picks' rows, then its output tile
     staged_slot_words = (STAGED_ROW_WORDS + STAGED_SCALE_WORDS) * tiles * 16
@@ -1707,6 +1723,7 @@ def build_moe(
         + ("_sa" if staged_acts else "")
         + ("_lb" if balanced else "")
         + ("_dy" if dynamic else "")
+        + (f"_dd{down_direct}" if down_direct else "")
     )
     sources = SOURCES
 
@@ -2678,6 +2695,26 @@ def build_moe(
                                 + step
                             ),
                         )
+                    if const_expr(staged_acts and down_direct > 0):  # noqa: SIM102
+                        # an entry of few picks (one M tile): its pieces straight
+                        # out, as an unstaged build's; no output barrier this tile
+                        if (count <= down_direct) & (down_index < count):
+                            direct_pick = fx.ptr_load(lds["picks"] + start + down_index)
+                            for half in range_constexpr(2):
+                                direct_packed = (
+                                    fx.Vector.from_elements(
+                                        [down_acc[half * 8 + e] for e in range(8)],
+                                        fx.Float32,
+                                    )
+                                    .to(fx.BFloat16)
+                                    .bitcast(fx.Int32)
+                                )
+                                bo.buffer_store(
+                                    direct_packed,
+                                    rsrc(grouped),
+                                    (direct_pick * LATENT + out + half * 16) // 2,
+                                    cache_modifier=_out_cm(fused),
+                                )
                     if const_expr(staged_acts):
                         # the tile's output, a pick's row, in LDS
                         for half in range_constexpr(2):
@@ -2710,7 +2747,7 @@ def build_moe(
                                     (down_pick * LATENT + out + half * 16) // 2,
                                     cache_modifier=_out_cm(fused),
                                 )
-                if const_expr(staged_acts):
+                if const_expr(staged_acts and down_direct == 0):
                     # Every wave's columns in: a pick's 512 bytes a wave store.
                     _lds_barrier()
                     row_at = [
@@ -2737,6 +2774,37 @@ def build_moe(
                                 + lane * 4,
                                 cache_modifier=_out_cm(fused),
                             )
+                if const_expr(staged_acts and down_direct > 0):  # noqa: SIM102
+                    # only the entries past ``down_direct`` picks staged their tile
+                    if count > down_direct:
+                        # Every wave's columns in: a pick's 512 bytes a wave store.
+                        _lds_barrier()
+                        late_row_at = [
+                            tid // 32 + r * (THREADS // 32)
+                            for r in range_constexpr(out_rounds)
+                        ]
+                        late_row_values = [
+                            fx.ptr_load(
+                                out_lds
+                                + fx.min(row, count - 1) * OUT_ROW_WORDS
+                                + lane * 4,
+                                result_type=fx.Vector.make_type(4, fx.Int32),
+                            )
+                            for row in late_row_at
+                        ]
+                        late_row_picks = [
+                            fx.ptr_load(lds["picks"] + start + fx.min(row, count - 1))
+                            for row in late_row_at
+                        ]
+                        for r in range_constexpr(out_rounds):
+                            if late_row_at[r] < count:
+                                bo.buffer_store(
+                                    fx.Vector(late_row_values[r]),
+                                    rsrc(grouped),
+                                    (late_row_picks[r] * LATENT + tile * TASK_ROWS) // 2
+                                    + lane * 4,
+                                    cache_modifier=_out_cm(fused),
+                                )
             for m in range_constexpr(0 if rolled else tiles):
                 if m == 0 or m * 16 < count:
                     index = m * 16 + lane % 16

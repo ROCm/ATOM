@@ -123,3 +123,21 @@ def test_layer_stride_parts(monkeypatch):
     monkeypatch.setenv("ATOM_KIMI_MONO_DP_PARTS", "tpmoe")
     assert dp_tpmoe.layer_stride() is None
     _ = envs
+
+
+@pytest.mark.parametrize(
+    "limit, tokens, expected",
+    [
+        (0, 112, 0),
+        (224, 112, 16),
+        (224, 224, 16),
+        (224, 336, 0),
+        (336, 336, 16),
+        (336, 448, 0),
+    ],
+)
+def test_the_dp_section_asks_for_direct_down_stores_up_to_its_switch(
+    limit, tokens, expected, monkeypatch
+):
+    monkeypatch.setenv("ATOM_KIMI_MONO_DP_MOE_DIRECT_TOKENS", str(limit))
+    assert dp_tpmoe.moe_down_direct(tokens) == expected
