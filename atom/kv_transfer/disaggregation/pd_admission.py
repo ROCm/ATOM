@@ -146,6 +146,13 @@ class PdAdmissionController:
         # Requests deferred, once per admission wait and limit, for the metrics
         # snapshot. `_deferred_by` holds the limits each waiting request hit.
         self.deferred = {"bytes": 0, "free_kv": 0}
+        # Decided once: a block manager placing blocks by residue class (a
+        # split index cache) also needs each class to hold its share.
+        self._has_kv_room = (
+            self._has_kv_room_by_class
+            if block_manager is not None and block_manager.residue_classes > 1
+            else self._has_kv_room_total
+        )
         self._deferred_by: dict[str, set[str]] = {}
         logger.info(
             "PD admission enabled: pending_kv_bytes=%s per D rank, "
@@ -212,8 +219,7 @@ class PdAdmissionController:
             demand = probe.num_new_blocks - self._block_manager.draft_lookahead_blocks(
                 len(seq)
             )
-            reserve = self._growth_reserve(seq, num_blocks, running)
-            if self._block_manager.kv.num_free - demand < reserve:
+            if not self._has_kv_room(seq, num_blocks, demand, running):
                 hit.append("free_kv")
         if not hit:
             return True, plan
@@ -228,6 +234,40 @@ class PdAdmissionController:
                 reasons.add(reason)
                 self.deferred[reason] += 1
         return False, plan
+
+    def _has_kv_room_total(self, seq, num_blocks, demand, running) -> bool:
+        """Whether the free list holds `demand` and the growth reserve."""
+        reserve = self._growth_reserve(seq, num_blocks, running)
+        return self._block_manager.kv.num_free - demand >= reserve
+
+    def _has_kv_room_by_class(self, seq, num_blocks, demand, running) -> bool:
+        """`_has_kv_room_total`, and every residue class its share: each block
+        comes from its position's class, so the total can hold while one class
+        runs dry, and that class's next decode block preempts."""
+        growth = self._growth_spans(seq, num_blocks, running)
+        reserve = sum(count for count, _ in growth)
+        bm = self._block_manager
+        return bm.kv.num_free - demand >= reserve and bm.classes_hold(
+            [(demand, (0, num_blocks)), *growth]
+        )
+
+    def _growth_spans(self, seq, num_blocks, running) -> list[tuple[int, tuple]]:
+        """`_growth_reserve`, as `(count, table positions)` per request."""
+        spans = []
+        for request, held in self._growing(seq, num_blocks, running):
+            count = self._growth_blocks(request, held)
+            spans.append((count, (held, held + count)))
+        return spans
+
+    def _growing(self, seq, num_blocks, running):
+        """`seq` and every admitted request, with the blocks each holds."""
+        growing = {s.id: s for s in running}
+        for entry in self.pending.values():
+            if not entry.cancelled:
+                growing.setdefault(entry.sequence.id, entry.sequence)
+        yield seq, num_blocks
+        for admitted in growing.values():
+            yield admitted, len(admitted.block_table)
 
     def _growth_reserve(self, seq, num_blocks, running) -> int:
         """Blocks `seq` and every admitted request need to grow by the reserve.

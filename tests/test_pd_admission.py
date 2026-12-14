@@ -126,6 +126,7 @@ def standalone(max_bytes, *, reserve_tokens=None, free_blocks=0):
         num_pool_blocks=lambda tokens: tokens,
         draft_lookahead_blocks=lambda tokens: 0,
         kv=SimpleNamespace(lookup=lambda h: -1, num_free=free_blocks),
+        residue_classes=1,
     )
     return PdAdmissionController(
         max_bytes, 1024, connector, block_manager, reserve_tokens=reserve_tokens
