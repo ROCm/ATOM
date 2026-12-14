@@ -31,6 +31,11 @@ pub enum KvEvent {
 /// Told the chains the ranks' devices start, as their batches are applied: a store whose
 /// key rule is checked against the engines' own block hashes.
 pub trait ChainWatch: Send + Sync {
+    /// Whether the chains `worker`'s device starts are wanted. Asked once for a stream, as
+    /// it is attached: the batches of a rank whose chains are not wanted are not read for
+    /// them, so what makes a worker's chains wanted is done before its stream is attached.
+    fn watches(&self, worker: &str) -> bool;
+
     /// `worker`'s device stored `blocks` from a prompt's first token on, each with its
     /// tokens, in a batch its engine made at `ts`, in seconds of its clock. Called from
     /// the rank's stream: it must not wait.

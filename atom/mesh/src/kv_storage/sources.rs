@@ -188,7 +188,7 @@ pub struct StorageSource {
     lookups: Arc<Lookups>,
     /// A declared store's rule against its readers' chains; a reported one has none.
     #[serde(skip)]
-    checks: Arc<Checks>,
+    checks: Option<Arc<Checks>>,
 }
 
 /// What a source reads: a store as its readers report it, or as the router is told.
@@ -214,7 +214,8 @@ impl StorageSource {
     /// Whether the store is asked for `worker`: it reads the store, and its engine has
     /// not hashed the latest chain it started otherwise than a declared store's rule.
     fn asked_for(&self, worker: &str) -> bool {
-        self.readers.contains(worker) && !self.checks.disagrees(worker)
+        let disagrees = |checks: &Arc<Checks>| checks.disagrees(worker);
+        self.readers.contains(worker) && !self.checks.as_ref().is_some_and(disagrees)
     }
 
     /// The store's pools, each as `/kv_storage/sources` names it and its admin service.
@@ -326,7 +327,7 @@ impl StorageSources {
             },
             readers: BTreeSet::from([worker.into()]),
             lookups: Arc::default(),
-            checks: Arc::default(),
+            checks: None,
         });
     }
 
@@ -354,7 +355,7 @@ impl StorageSources {
             },
             readers: BTreeSet::new(),
             lookups: Arc::default(),
-            checks: Arc::default(),
+            checks: Some(Arc::default()),
         });
     }
 
@@ -504,11 +505,12 @@ impl StorageSources {
         source: &StorageSource,
         pools: &[(String, String)],
     ) -> Option<RuleCheck> {
-        let Store::Declared { key_rule, .. } = &source.store else {
+        let (Store::Declared { key_rule, .. }, Some(checks)) = (&source.store, &source.checks)
+        else {
             return None;
         };
         let KeyRule::VllmBlock(rule) = key_rule;
-        let keys = source.checks.settled(check::now());
+        let keys = checks.settled(check::now());
         let batch = Rule::Vllm(rule.clone()).batch_keys();
         // A pool at a time, so that one that hangs does not take the others' answers.
         let answers = join_all(pools.iter().map(|(_, admin)| {
@@ -529,7 +531,7 @@ impl StorageSources {
             asked,
             held: count(|state| state.is_held()),
         });
-        Some(source.checks.status(written))
+        Some(checks.status(written))
     }
 
     async fn probe(&self, master: String, admin: String) -> PoolStatus {
@@ -557,14 +559,23 @@ fn remove_reader(sources: &mut Vec<StorageSource>, worker: &str) {
     sources.retain_mut(|source| {
         let declared = matches!(source.store, Store::Declared { .. });
         let read = source.readers.remove(worker);
-        if read {
-            source.checks.forget(worker);
+        if let Some(checks) = source.checks.as_ref().filter(|_| read) {
+            checks.forget(worker);
         }
         !read || !source.readers.is_empty() || declared
     });
 }
 
 impl ChainWatch for StorageSources {
+    /// Only a declared store is held to its readers' chains: a worker that reads none, as
+    /// every worker where the stores are all reported ones, is not watched.
+    fn watches(&self, worker: &str) -> bool {
+        let read = |source: &StorageSource| {
+            source.checks.is_some() && source.readers.contains(worker)
+        };
+        self.sources.lock().iter().any(read)
+    }
+
     fn chain_started(&self, worker: &str, ts: f64, blocks: &[StoredBlock]) {
         self.chain_started_at(check::now(), worker, ts, blocks);
     }
@@ -576,12 +587,12 @@ impl StorageSources {
     pub(super) fn chain_started_at(&self, now: f64, worker: &str, ts: f64, blocks: &[StoredBlock]) {
         let declared: Vec<_> = (self.sources.lock().iter())
             .filter(|source| source.readers.contains(worker))
-            .filter_map(|source| match &source.store {
-                Store::Declared { key_rule, .. } => {
+            .filter_map(|source| match (&source.store, &source.checks) {
+                (Store::Declared { key_rule, .. }, Some(checks)) => {
                     let KeyRule::VllmBlock(rule) = key_rule;
-                    Some((source.id.clone(), rule.clone(), source.checks.clone()))
+                    Some((source.id.clone(), rule.clone(), checks.clone()))
                 }
-                Store::Reported { .. } => None,
+                _ => None,
             })
             .collect();
         // Hashed out of the sources' lock, which every request takes.
@@ -897,6 +908,30 @@ mod tests {
         sources.join("http://p2:8000", "n");
         sources.leave_other_models("http://p2:8000", "n");
         assert_eq!(listed(&sources)[1].2, readers(&["http://p2:8000"]));
+    }
+
+    /// Only the readers of a declared store are watched for the chains they start. A
+    /// worker that reads the store it reports alone is not, and a reported store keeps no
+    /// check: where every store is a reported one, no stream is read for chain starts.
+    #[test]
+    fn only_the_readers_of_a_declared_store_are_watched() {
+        let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
+        sources.add("http://a:8000", "m", &store_report());
+        assert!(!sources.watches("http://a:8000"));
+        assert!(sources.sources.lock()[0].checks.is_none());
+        sources.declare(&declared("p-store", "m", &["http://p*"]));
+        assert!(sources.sources.lock()[1].checks.is_some());
+        assert!(!sources.watches("http://a:8000") && !sources.watches("http://p1:8000"));
+        // A reader of both kinds of store, and one of the declared store alone.
+        sources.add("http://p1:8000", "m", &store_report());
+        sources.join("http://p1:8000", "m");
+        sources.join("http://p2:8000", "m");
+        assert!(sources.watches("http://p1:8000") && sources.watches("http://p2:8000"));
+        assert!(!sources.watches("http://a:8000"));
+        // No longer once it reads the declared store no more.
+        sources.leave_other_models("http://p2:8000", "n");
+        sources.remove("http://p1:8000");
+        assert!(!sources.watches("http://p1:8000") && !sources.watches("http://p2:8000"));
     }
 
     fn store_report() -> OffloadReport {

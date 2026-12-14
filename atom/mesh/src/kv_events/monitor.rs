@@ -70,7 +70,8 @@ pub struct KvEventMonitor {
     predictors: DashMap<String, Option<Predictor>>,
     partitions: DashMap<(String, &'static str, u32), Arc<Partition>>,
     stores: OnceLock<(Arc<StorageSources>, f64)>,
-    /// Told the chains the ranks attached from now on start on their devices.
+    /// Told the chains the ranks attached from now on start on their devices, those of
+    /// the workers it wants.
     chain_watch: Option<Arc<dyn ChainWatch>>,
     threads: Handle,
     runtime: Option<Runtime>,
@@ -172,7 +173,8 @@ impl KvEventMonitor {
     }
 
     /// Tells `watch` the chains the ranks attached from now on start on their devices:
-    /// the stores declared to the router, which check their key rules against them.
+    /// the stores declared to the router, which check their key rules against them. It
+    /// is asked as a rank is attached whether it wants the rank's (`ChainWatch::watches`).
     pub fn with_chain_watch(mut self, watch: Arc<dyn ChainWatch>) -> Self {
         self.chain_watch = Some(watch);
         self
@@ -207,7 +209,10 @@ impl KvEventMonitor {
                 "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken"
             ),
         }
-        let watch = self.chain_watch.clone();
+        // A rank the watch does not want, as one that reads no declared store, is
+        // followed without it: its batches are not read for chain starts.
+        let wanted = |watch: &Arc<dyn ChainWatch>| watch.watches(worker);
+        let watch = self.chain_watch.clone().filter(wanted);
         let task = self.threads.spawn(follow(
             source,
             dp_rank,
@@ -882,20 +887,66 @@ mod tests {
         batch(&frames, &Followed::new(4), 1).unwrap()
     }
 
+    /// A watch that wants a worker's chains unless `unwanted`, and keeps those it is told.
+    #[derive(Default)]
+    struct Seen {
+        unwanted: std::sync::atomic::AtomicBool,
+        started: Mutex<Vec<(String, Vec<StoredBlock>)>>,
+    }
+
+    impl ChainWatch for Seen {
+        fn watches(&self, _worker: &str) -> bool {
+            !self.unwanted.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn chain_started(&self, worker: &str, ts: f64, blocks: &[StoredBlock]) {
+            assert!(ts > 0.0);
+            self.started.lock().push((worker.into(), blocks.to_vec()));
+        }
+    }
+
+    /// A rank whose chains the watch does not want as its stream is attached, as one that
+    /// reads no declared store, is followed without the watch: nothing is told of it.
+    /// Attached again once the watch wants them, as a worker registered again that reads
+    /// one now, its chains are told.
+    #[tokio::test]
+    async fn a_rank_the_watch_does_not_want_is_followed_without_it() {
+        let seen = Arc::new(Seen::default());
+        let unwanted = |unwanted| {
+            let order = std::sync::atomic::Ordering::Relaxed;
+            seen.unwanted.store(unwanted, order);
+        };
+        unwanted(true);
+        let endpoint = free_endpoint();
+        let monitor = KvEventMonitor::start()
+            .unwrap()
+            .with_chain_watch(seen.clone());
+        let source = KvEventSource {
+            endpoint: endpoint.clone(),
+            topic: "kv".into(),
+            block_size: 4,
+            ..Default::default()
+        };
+        let root = r#"[{"type": "BlockStored", "block_hashes": [11], "token_ids": [1, 2, 3, 4], "block_size": 4, "medium": "GPU"}]"#;
+        let mut publisher = bind(&endpoint).await;
+        for told in [0, 1] {
+            monitor.attach(WORKER, "model", "regular", 1, source.clone());
+            clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
+            publish(&mut publisher, "kv", 1, root, 1).await;
+            publish(&mut publisher, "kv", 2, CLEAR, 1).await;
+            let status = status_once(&monitor, |s| s.last_seq == Some(2)).await;
+            assert_eq!(status.stored_blocks, 1);
+            assert_eq!(seen.started.lock().len(), told);
+            unwanted(false);
+        }
+    }
+
     /// The chains a rank's device starts, a prompt's first blocks with their tokens, are
     /// told the monitor's watch as the rank's batches are applied: not the blocks that
     /// continue a chain. A block of another tier never reaches the watch: the decoder drops
     /// it, as its own tests show.
     #[tokio::test]
     async fn the_chains_a_rank_starts_on_its_device_are_told_the_watch() {
-        #[derive(Default)]
-        struct Seen(Mutex<Vec<(String, Vec<StoredBlock>)>>);
-        impl ChainWatch for Seen {
-            fn chain_started(&self, worker: &str, ts: f64, blocks: &[StoredBlock]) {
-                assert!(ts > 0.0);
-                self.0.lock().push((worker.into(), blocks.to_vec()));
-            }
-        }
         let seen = Arc::new(Seen::default());
         let endpoint = free_endpoint();
         let monitor = KvEventMonitor::start()
@@ -921,7 +972,7 @@ mod tests {
             tokens: tokens.into(),
         };
         let started = vec![block(11, [1, 2, 3, 4]), block(12, [5, 6, 7, 8])];
-        assert_eq!(*seen.0.lock(), [(WORKER.to_string(), started)]);
+        assert_eq!(*seen.started.lock(), [(WORKER.to_string(), started)]);
     }
 
     #[tokio::test]
