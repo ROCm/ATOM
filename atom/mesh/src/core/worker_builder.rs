@@ -246,6 +246,7 @@ pub struct DPAwareWorkerBuilder {
     api_key: Option<String>,
     dp_rank: usize,
     dp_size: usize,
+    first_rank: usize,
     worker_type: WorkerType,
     connection_mode: ConnectionMode,
     runtime_type: RuntimeType,
@@ -268,6 +269,7 @@ impl DPAwareWorkerBuilder {
             api_key: None,
             dp_rank,
             dp_size,
+            first_rank: 0,
             worker_type: WorkerType::Regular,
             connection_mode: ConnectionMode::Http,
             runtime_type: RuntimeType::default(),
@@ -295,6 +297,7 @@ impl DPAwareWorkerBuilder {
             api_key: None,
             dp_rank,
             dp_size,
+            first_rank: 0,
             worker_type,
             connection_mode: ConnectionMode::Http,
             runtime_type: RuntimeType::default(),
@@ -394,6 +397,12 @@ impl DPAwareWorkerBuilder {
         self
     }
 
+    /// Set the first DP rank of the worker's instance, when its ranks do not start at 0
+    pub fn first_rank(mut self, first_rank: usize) -> Self {
+        self.first_rank = first_rank;
+        self
+    }
+
     /// Build the DPAwareWorker instance
     pub fn build(self) -> DPAwareWorker {
         let worker_url = format!("{}@{}", self.base_url, self.dp_rank);
@@ -429,6 +438,7 @@ impl DPAwareWorkerBuilder {
 
         let base_worker = builder.build();
         DPAwareWorker::with_base_worker(base_worker, self.base_url, self.dp_rank, self.dp_size)
+            .with_first_rank(self.first_rank)
     }
 }
 

@@ -152,18 +152,69 @@ async fn engine_split_gives_each_rank_its_engine_and_a_rankless_worker_every_eng
 }
 
 #[tokio::test]
-async fn dp_discovery_counts_engines_from_zero() {
+async fn dp_discovery_takes_one_range_of_engines_from_its_first_rank() {
     let two = metrics_server(TWO_ENGINES).await;
     let info = vllm_dp_info(&two).await.unwrap();
-    assert_eq!(info.dp_size, 2);
+    assert_eq!((info.first_rank, info.dp_size), (0, 2));
 
+    // The API server of a later node: its engines are the deployment's ranks 2 and 3.
     let shifted = metrics_server(
         "vllm:engine_sleep_state{engine=\"2\",model_name=\"m\",sleep_state=\"awake\"} 1.0\n\
          vllm:engine_sleep_state{engine=\"3\",model_name=\"m\",sleep_state=\"awake\"} 1.0\n",
     )
     .await;
-    let err = vllm_dp_info(&shifted).await.unwrap_err();
-    assert!(err.contains("not 0..n"), "{err}");
+    let info = vllm_dp_info(&shifted).await.unwrap();
+    assert_eq!((info.first_rank, info.dp_size), (2, 2));
+
+    // Ranks with a gap, and labels that are no rank as vLLM writes one.
+    for engines in [
+        ["0", "2"],
+        ["9", "11"],
+        ["1", "x"],
+        ["1", "02"],
+        ["-1", "0"],
+    ] {
+        let body: String = engines
+            .iter()
+            .map(|engine| {
+                format!(
+                    "vllm:engine_sleep_state{{engine=\"{engine}\",model_name=\"m\",sleep_state=\"awake\"}} 1.0\n"
+                )
+            })
+            .collect();
+        let gap = metrics_server(Box::leak(body.into_boxed_str())).await;
+        let err = vllm_dp_info(&gap).await.unwrap_err();
+        assert!(err.contains("not one range of ranks"), "{engines:?}: {err}");
+    }
+}
+
+/// A worker of a later node's API server reads the load of the engine its rank names.
+#[tokio::test]
+async fn a_rank_of_a_later_nodes_api_server_reads_its_engines_load() {
+    const ENGINES_2_AND_3: &str = r#"
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="2",model_name="m"} 3.0
+vllm:num_requests_running{engine="3",model_name="m"} 2.0
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="2",model_name="m"} 1.0
+vllm:num_requests_waiting{engine="3",model_name="m"} 0.0
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine="2",model_name="m"} 0.5
+vllm:kv_cache_usage_perc{engine="3",model_name="m"} 0.25
+"#;
+    let server = metrics_server(ENGINES_2_AND_3).await;
+    let group: Vec<Arc<dyn Worker>> = (2..4)
+        .map(|rank| {
+            let worker = DPAwareWorkerBuilder::new(&server, rank, 2).first_rank(2);
+            Arc::new(worker.build()) as Arc<dyn Worker>
+        })
+        .collect();
+    let client = reqwest::Client::new();
+    let loads = fetch_base_loads(&client, &server, &group, LoadSource::VllmMetrics)
+        .await
+        .unwrap();
+    assert_eq!(loads[&format!("{server}@2")], 4500);
+    assert_eq!(loads[&format!("{server}@3")], 2250);
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@
 //! hold it.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -50,7 +50,8 @@ enum Verdict {
 /// engine names each by the chain's hash at its end, whatever the size of a stored block.
 /// An engine's block is a whole number of its hash blocks, so a rule whose hash block
 /// does not divide the blocks is not the engine's. None when they cannot tell: blocks
-/// without their tokens, or too few for a hash block's lookahead tokens.
+/// without their tokens, or too few for the first one's lookahead tokens, as the start of
+/// a chain no longer than those.
 fn verdict(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<Verdict> {
     let size = blocks.first()?.tokens.len();
     let hash_block = rule.hash_block_tokens as usize;
@@ -60,8 +61,11 @@ fn verdict(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<Verdict> {
     if size % hash_block != 0 {
         return Some(Verdict::Disagrees);
     }
-    // One block past those checked: the last one's lookahead tokens are of the next.
-    let taken = &blocks[..blocks.len().min(CHECK_BLOCKS + 1)];
+    // Past those checked, the blocks that hold the last one's lookahead tokens: a rule's
+    // lookahead is 64 tokens at most (`VllmBlockRule::check`), so at most 64 blocks more,
+    // and under 64 tokens past those of five blocks, copied for the time of the check.
+    let ahead = (rule.lookahead_tokens as usize).div_ceil(size);
+    let taken = &blocks[..blocks.len().min(CHECK_BLOCKS + ahead)];
     if taken.iter().any(|block| block.tokens.len() != size) {
         return None;
     }
@@ -87,7 +91,7 @@ fn verdict(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<Verdict> {
 /// its tokens and its lookahead tokens: as many of them as that takes, which may be more
 /// than the rule is held to.
 fn first_key(rule: &VllmBlockRule, blocks: &[StoredBlock], size: usize) -> Option<String> {
-    let needed = (rule.block_tokens as usize + rule.lookahead_tokens as usize).div_ceil(size);
+    let needed = rule.first_key_tokens().div_ceil(size);
     let held = blocks.get(..needed)?;
     if held.iter().any(|block| block.tokens.len() != size) {
         return None;
@@ -96,6 +100,21 @@ fn first_key(rule: &VllmBlockRule, blocks: &[StoredBlock], size: usize) -> Optio
         .flat_map(|block| block.tokens.iter().copied())
         .collect();
     rule.block_keys(&tokens, 1).pop()
+}
+
+/// The tokens of the prompt's first stored block and its lookahead tokens that `blocks`
+/// hold, where they are too few for its key: the blocks that continue the chain hold
+/// the rest. None where they hold them all, or not their tokens.
+fn first_tokens(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<First> {
+    let size = blocks.first()?.tokens.len();
+    let whole = blocks.len() * size >= rule.first_key_tokens();
+    if size == 0 || whole || blocks.iter().any(|block| block.tokens.len() != size) {
+        return None;
+    }
+    let tokens = (blocks.iter())
+        .flat_map(|block| block.tokens.iter().copied())
+        .collect();
+    Some(First { tokens, size })
 }
 
 /// A declared store's rule against its readers' chains, as `/kv_storage/sources` shows it.
@@ -109,17 +128,24 @@ pub struct RuleCheck {
     /// store is not asked for them.
     pub disagreeing_readers: Vec<String>,
     /// Of the first blocks of the chains the rule agreed with lately, those the store
-    /// holds as it is asked now: a key counts as asked when a pool answered for it within
-    /// a second, as held when one of them holds it. Null with none to ask for, and when
-    /// no pool answered.
+    /// holds as it is asked now, each of its pools given a second for each request.
+    /// Null with none to ask for.
     pub written: Option<Written>,
 }
 
-/// The blocks a store was asked for, and those it holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// The blocks a store was asked for now, by what its pools answered: each is `held`,
+/// `missing` or `unanswered`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Written {
+    /// Those a pool answered for, holding them or not.
     pub asked: usize,
+    /// Those a pool holds.
     pub held: usize,
+    /// Those every pool answered for and none holds: the store does not have them.
+    pub missing: usize,
+    /// Those no pool that answered holds, and a pool did not answer for: not known. All
+    /// of them where no pool answered.
+    pub unanswered: usize,
 }
 
 /// The checks of one declared store.
@@ -130,13 +156,42 @@ pub(super) struct Checks(Mutex<State>);
 struct State {
     agreed: u64,
     disagreed: u64,
-    disagreeing: BTreeSet<String>,
+    /// The store's readers, each as it was registered last.
+    readers: BTreeMap<String, Reader>,
     /// The key of the first stored block of each chain kept of those the rule agreed
     /// with, and when the chain first arrived, the oldest first.
     kept: VecDeque<(f64, String)>,
 }
 
+/// A reader of the store, from one registration to its removal or the next.
+#[derive(Debug)]
+struct Reader {
+    /// Which of the worker's registrations this is: a chain is held to the rule for the
+    /// reader its stream was attached for, and tells nothing of one registered since.
+    registration: u64,
+    /// Its engine hashed the latest chain it started otherwise than the rule.
+    disagrees: bool,
+    /// The start of the latest chain it started, where the rule agreed with it and its
+    /// batch held too few blocks for the first stored block's key: kept until the blocks
+    /// that continue the chain hold the rest, or the reader starts another chain.
+    first: Option<First>,
+}
+
+/// The first tokens of a chain, in blocks of `size`: fewer than the first stored block's
+/// and its lookahead tokens (`VllmBlockRule::first_key_tokens`), so 65,600 at most.
+#[derive(Debug)]
+struct First {
+    tokens: Vec<u32>,
+    size: usize,
+}
+
 impl State {
+    /// `worker` as a reader, if it still is the one registered as `registration`.
+    fn reader(&mut self, worker: &str, registration: u64) -> Option<&mut Reader> {
+        let reader = self.readers.get_mut(worker)?;
+        (reader.registration == registration).then_some(reader)
+    }
+
     /// Keeps `key`, the first stored block's of a chain that arrives at `now`, to ask the
     /// store for. A chain several readers start, as one loads what another stored, or one
     /// started over and over, is kept once, from when it first arrived: its key would
@@ -159,33 +214,63 @@ impl State {
 }
 
 impl Checks {
+    /// `worker` reads the store from now on, as registration `registration`: whatever a
+    /// worker at its URL told before, its engine has told nothing yet.
+    pub fn register(&self, worker: &str, registration: u64) {
+        let reader = Reader {
+            registration,
+            disagrees: false,
+            first: None,
+        };
+        self.0.lock().readers.insert(worker.into(), reader);
+    }
+
+    /// The registration `worker` reads the store as, if it reads it.
+    pub fn registration(&self, worker: &str) -> Option<u64> {
+        let state = self.0.lock();
+        state.readers.get(worker).map(|reader| reader.registration)
+    }
+
     /// Holds `rule` to the chain `worker`'s device started, which arrives at `now` of the
     /// router's clock in a batch its engine made at `ts` of its own, `source` naming the
-    /// store in the log and the metrics.
+    /// store in the log and the metrics. The chain is of the stream attached for the
+    /// worker's registration `registration`: it tells nothing, and counts for nothing,
+    /// once the worker reads the store no more or was registered again, also while the
+    /// chain is hashed. True when the rule agrees and the blocks are too few for the key
+    /// of the prompt's first stored block: the blocks that continue the chain are wanted
+    /// (`continued`).
     pub fn observe(
         &self,
         now: f64,
         source: &str,
         rule: &VllmBlockRule,
-        worker: &str,
+        (worker, registration): (&str, u64),
         ts: f64,
         blocks: &[StoredBlock],
-    ) {
+    ) -> bool {
+        // The chain the reader started before is continued no more.
+        match self.0.lock().reader(worker, registration) {
+            Some(reader) => reader.first = None,
+            None => return false,
+        }
+        // Hashed out of the lock, which every lookup for a reader takes.
         let Some(verdict) = verdict(rule, blocks) else {
-            return;
+            return false;
         };
-        let result = match verdict {
-            Verdict::Agrees(_) => "agreed",
-            Verdict::Disagrees => "disagreed",
+        let mut state = self.0.lock();
+        let Some(reader) = state.reader(worker, registration) else {
+            return false;
         };
+        let agrees = matches!(verdict, Verdict::Agrees(_));
+        let disagreed = std::mem::replace(&mut reader.disagrees, !agrees);
+        let result = if agrees { "agreed" } else { "disagreed" };
         let counted = source.to_string();
         metrics::counter!("mesh_kv_storage_rule_checks_total", "source" => counted, "result" => result)
             .increment(1);
-        let mut state = self.0.lock();
         match verdict {
             Verdict::Agrees(key) => {
                 state.agreed += 1;
-                if state.disagreeing.remove(worker) {
+                if disagreed {
                     info!(
                         source,
                         worker, "The engine hashes its blocks as the declared store's rule again"
@@ -196,13 +281,24 @@ impl Checks {
                         worker, "The declared store's rule gives the engine's block hashes"
                     );
                 }
-                if let Some(key) = key.filter(|_| now - ts <= FRESH_SECS) {
-                    state.keep(now, key);
+                if now - ts > FRESH_SECS {
+                    return false;
+                }
+                match key {
+                    Some(key) => state.keep(now, key),
+                    None => {
+                        let first = first_tokens(rule, blocks);
+                        let reader = state.reader(worker, registration);
+                        return reader.is_some_and(|reader| {
+                            reader.first = first;
+                            reader.first.is_some()
+                        });
+                    }
                 }
             }
             Verdict::Disagrees => {
                 state.disagreed += 1;
-                if state.disagreeing.insert(worker.into()) {
+                if !disagreed {
                     warn!(
                         source,
                         worker,
@@ -213,16 +309,81 @@ impl Checks {
                 }
             }
         }
+        false
+    }
+
+    /// `blocks` continue the chain `worker` started last, whose first blocks were too few
+    /// for the key of the prompt's first stored block (`observe` said so, or this for the
+    /// blocks before these): once they hold its tokens and its lookahead tokens the key
+    /// is kept, as of a chain that arrives at `now`. True while more blocks are wanted.
+    pub fn continued(
+        &self,
+        now: f64,
+        rule: &VllmBlockRule,
+        (worker, registration): (&str, u64),
+        blocks: &[StoredBlock],
+    ) -> bool {
+        let needed = rule.first_key_tokens();
+        let tokens = {
+            let mut state = self.0.lock();
+            let Some(reader) = state.reader(worker, registration) else {
+                return false;
+            };
+            let Some(mut first) = reader.first.take() else {
+                return false;
+            };
+            for block in blocks {
+                if block.tokens.len() != first.size {
+                    return false;
+                }
+                if first.tokens.len() < needed {
+                    first.tokens.extend_from_slice(&block.tokens);
+                }
+            }
+            if first.tokens.len() < needed {
+                reader.first = Some(first);
+                return true;
+            }
+            first.tokens
+        };
+        // Hashed out of the lock.
+        if let Some(key) = rule.block_keys(&tokens, 1).pop() {
+            let mut state = self.0.lock();
+            if state.reader(worker, registration).is_some() {
+                state.keep(now, key);
+            }
+        }
+        false
+    }
+
+    /// The stream of `worker`'s registration `registration` starts over, after lost
+    /// batches or a lost connection: its engine may be another, started at the same URL,
+    /// which has told nothing yet.
+    pub fn reset(&self, source: &str, worker: &str, registration: u64) {
+        let mut state = self.0.lock();
+        let Some(reader) = state.reader(worker, registration) else {
+            return;
+        };
+        reader.first = None;
+        if std::mem::take(&mut reader.disagrees) {
+            info!(
+                source,
+                worker,
+                "The worker's KV event stream started over: the store is asked for it again, \
+                 until its engine starts a chain"
+            );
+        }
     }
 
     /// Whether `worker`'s engine hashed the latest chain it started otherwise than the rule.
     pub fn disagrees(&self, worker: &str) -> bool {
-        self.0.lock().disagreeing.contains(worker)
+        let state = self.0.lock();
+        (state.readers.get(worker)).is_some_and(|reader| reader.disagrees)
     }
 
-    /// `worker` reads the store no more: the next engine at its URL is held to the rule anew.
+    /// `worker` reads the store no more: a chain of its still on its way tells nothing.
     pub fn forget(&self, worker: &str) {
-        self.0.lock().disagreeing.remove(worker);
+        self.0.lock().readers.remove(worker);
     }
 
     /// The keys kept whose blocks have had the time to reach the store by `now`, and
@@ -242,7 +403,10 @@ impl Checks {
         RuleCheck {
             agreed: state.agreed,
             disagreed: state.disagreed,
-            disagreeing_readers: state.disagreeing.iter().cloned().collect(),
+            disagreeing_readers: (state.readers.iter())
+                .filter(|(_, reader)| reader.disagrees)
+                .map(|(worker, _)| worker.clone())
+                .collect(),
             written,
         }
     }
@@ -390,6 +554,53 @@ pub(super) mod tests {
         assert_eq!(verdict(&ahead, &blocks[..2]), Some(Verdict::Agrees(first)));
     }
 
+    /// A hash block's lookahead tokens may span many of the engine's blocks, 64 tokens of
+    /// blocks of 4 here: the rule is held to four blocks and as many more as hold the
+    /// fourth's lookahead tokens, so that a reader whose engine hashes otherwise does not
+    /// stay asked for whatever the length of the chains it starts.
+    #[test]
+    fn a_rule_with_a_long_lookahead_is_held_to_blocks_enough_for_it() {
+        let tokens: Vec<u32> = (0..160).map(|i| i * 7919 % 150_000).collect();
+        let engine = rule(4, 4, 64);
+        let blocks = published(&engine, &tokens, 4);
+        // The engine has no hash of a block whose lookahead tokens it does not have yet.
+        assert_eq!(blocks.len(), 24);
+        let first = engine.block_keys(&tokens, 1).pop();
+        assert!(first.is_some());
+        assert_eq!(
+            verdict(&engine, &blocks),
+            Some(Verdict::Agrees(first.clone()))
+        );
+        let reseeded = VllmBlockRule {
+            seed: "1".into(),
+            ..engine.clone()
+        };
+        for other in [reseeded, rule(4, 4, 63), rule(4, 4, 0)] {
+            assert_eq!(
+                verdict(&other, &blocks),
+                Some(Verdict::Disagrees),
+                "{other:?}"
+            );
+        }
+        // All four blocks are compared: the fourth's lookahead tokens end in the 20th.
+        let mut altered = blocks.clone();
+        altered[3].hash = EngineHash(altered[3].hash.0 ^ 1);
+        assert_eq!(verdict(&engine, &altered), Some(Verdict::Disagrees));
+        altered[3] = blocks[3].clone();
+        altered[4].hash = EngineHash(altered[4].hash.0 ^ 1);
+        assert_eq!(verdict(&engine, &altered), Some(Verdict::Agrees(first)));
+        // 17 blocks hold the first block's lookahead tokens, 16 do not: nothing to tell.
+        assert_eq!(verdict(&engine, &blocks[..16]), None);
+        assert!(verdict(&engine, &blocks[..17]).is_some());
+        // The reader of such a store is left out once its engine hashes otherwise.
+        let checks = Checks::default();
+        checks.register("http://a:8000", 1);
+        let other = published(&rule(4, 4, 0), &tokens, 4);
+        let reader = ("http://a:8000", 1);
+        checks.observe(100.0, "p-store", &engine, reader, 100.0, &other);
+        assert!(checks.disagrees("http://a:8000"));
+    }
+
     /// The rule the engines were found to use gives the hashes a running engine's KV events
     /// carried, and its first key is the one the engine wrote.
     #[test]
@@ -483,8 +694,15 @@ pub(super) mod tests {
         let agreeing = published(&declared, &tokens, 16);
         let other = published(&rule(8, 16, 0), &tokens, 16);
         let checks = Checks::default();
+        checks.register("http://a:8000", 1);
+        checks.register("http://b:8000", 2);
+        let observe_as = |worker: &str, registration: u64, blocks: &[StoredBlock]| {
+            let reader = (worker, registration);
+            checks.observe(100.0, "p-store", &declared, reader, 100.0, blocks);
+        };
         let observe = |worker: &str, blocks: &[StoredBlock]| {
-            checks.observe(100.0, "p-store", &declared, worker, 100.0, blocks);
+            let registration = if worker == "http://a:8000" { 1 } else { 2 };
+            observe_as(worker, registration, blocks);
         };
         observe("http://a:8000", &agreeing);
         observe("http://b:8000", &other);
@@ -493,22 +711,118 @@ pub(super) mod tests {
         let status = checks.status(None);
         assert_eq!((status.agreed, status.disagreed), (1, 2));
         assert_eq!(status.disagreeing_readers, ["http://b:8000"]);
-        // Its engine started again as the rule says, or another one took its URL.
+        // Its engine started a chain as the rule says.
         observe("http://b:8000", &agreeing);
         assert!(!checks.disagrees("http://b:8000"));
         observe("http://b:8000", &other);
-        checks.forget("http://b:8000");
+        assert!(checks.disagrees("http://b:8000"));
+        // Its stream started over, as when another engine took its URL: that one has told
+        // nothing. A stream of an earlier registration starting over changes nothing.
+        checks.reset("p-store", "http://b:8000", 1);
+        assert!(checks.disagrees("http://b:8000"));
+        checks.reset("p-store", "http://b:8000", 2);
         assert!(!checks.disagrees("http://b:8000"));
+        assert_eq!(checks.registration("http://b:8000"), Some(2));
         // Blocks that cannot tell count for nothing.
         observe("http://a:8000", &[]);
         let status = checks.status(None);
         assert_eq!((status.agreed, status.disagreed), (2, 3));
+        assert!(status.disagreeing_readers.is_empty());
+        // Registered again, a worker is held to the rule anew, and the chains of the
+        // stream attached for its earlier registration tell nothing of it and count for
+        // nothing: neither those that would exclude it, nor those that would not.
+        observe("http://b:8000", &other);
+        checks.register("http://b:8000", 3);
+        assert!(!checks.disagrees("http://b:8000"));
+        observe_as("http://b:8000", 2, &other);
+        assert!(!checks.disagrees("http://b:8000"));
+        observe_as("http://b:8000", 3, &other);
+        observe_as("http://b:8000", 2, &agreeing);
+        assert!(checks.disagrees("http://b:8000"));
+        // So does a chain of a worker that reads the store no more.
+        checks.forget("http://b:8000");
+        observe_as("http://b:8000", 3, &other);
+        assert!(!checks.disagrees("http://b:8000"));
+        assert_eq!(checks.registration("http://b:8000"), None);
+        let status = checks.status(None);
+        assert_eq!((status.agreed, status.disagreed), (2, 5));
+        assert!(status.disagreeing_readers.is_empty());
         let rendered = handle.render();
-        for (result, count) in [("agreed", 2), ("disagreed", 3)] {
+        for (result, count) in [("agreed", 2), ("disagreed", 5)] {
             let line = format!(
                 r#"mesh_kv_storage_rule_checks_total{{source="p-store",result="{result}"}} {count}"#
             );
             assert!(rendered.contains(&line), "missing {line} in\n{rendered}");
+        }
+    }
+
+    /// The first stored block of a prompt may come in several stores, as blocks of 64
+    /// tokens from an engine that stores 16 at a time: its key is kept once the blocks
+    /// that continue the chain hold its tokens, and its lookahead tokens.
+    #[test]
+    fn a_first_stored_block_split_across_stores_is_kept_once_it_is_whole() {
+        let tokens: Vec<u32> = (0..200).map(|i| i * 7919 % 150_000).collect();
+        let a = ("http://a:8000", 1);
+        // The blocks of 16 that hold the first stored block with its lookahead tokens, and
+        // the fewest the rule can be held to: one, or two where a hash block has lookahead
+        // tokens, which are the next block's.
+        for (declared, whole, fewest) in [(rule(8, 64, 0), 4, 1), (rule(8, 32, 2), 3, 2)] {
+            let engine = VllmBlockRule {
+                block_tokens: 16,
+                ..declared.clone()
+            };
+            let blocks = published(&engine, &tokens, 16);
+            let key = declared.block_keys(&tokens, 1).pop().unwrap();
+            let read = || {
+                let checks = Checks::default();
+                checks.register(a.0, a.1);
+                checks
+            };
+            let started = |checks: &Checks, now: f64, blocks: &[StoredBlock]| {
+                checks.observe(now, "p-store", &declared, a, now, blocks)
+            };
+            // Whole in the chain's first store: nothing more is wanted.
+            let checks = read();
+            assert!(!started(&checks, 100.0, &blocks[..whole]));
+            assert_eq!(checks.settled(105.0), [key.as_str()]);
+            // A block at a time: wanted until the last one, and kept from its arrival.
+            let checks = read();
+            assert!(started(&checks, 100.0, &blocks[..fewest]));
+            for i in fewest..whole - 1 {
+                assert!(checks.continued(101.0, &declared, a, &blocks[i..=i]), "{i}");
+            }
+            assert!(checks.settled(200.0).is_empty());
+            assert!(!checks.continued(102.0, &declared, a, &blocks[whole - 1..]));
+            assert!(checks.settled(106.0).is_empty());
+            assert_eq!(checks.settled(107.0), [key.as_str()]);
+            // Nothing is kept of blocks no chain wanted, of another registration's, of a
+            // chain the reader started another after, or of blocks of another size.
+            let checks = read();
+            let rest = &blocks[fewest..];
+            assert!(!checks.continued(100.0, &declared, a, rest));
+            assert!(started(&checks, 100.0, &blocks[..fewest]));
+            assert!(!checks.continued(100.0, &declared, (a.0, 2), rest));
+            let reseeded = VllmBlockRule {
+                seed: "1".into(),
+                ..engine.clone()
+            };
+            let other = published(&reseeded, &tokens, 16);
+            assert!(started(&checks, 100.0, &blocks[..fewest]));
+            assert!(!started(&checks, 100.0, &other[..fewest]) && checks.disagrees(a.0));
+            assert!(!checks.continued(100.0, &declared, a, rest));
+            let half = StoredBlock {
+                hash: rest[0].hash,
+                tokens: rest[0].tokens[..8].into(),
+            };
+            assert!(started(&checks, 100.0, &blocks[..fewest]));
+            assert!(!checks.continued(100.0, &declared, a, &[half]));
+            assert!(!checks.continued(100.0, &declared, a, rest));
+            // Nor of a chain whose stream started over, or from a batch too old to keep.
+            assert!(started(&checks, 100.0, &blocks[..fewest]));
+            checks.reset("p-store", a.0, a.1);
+            assert!(!checks.continued(100.0, &declared, a, rest));
+            assert!(!checks.observe(1000.0, "p-store", &declared, a, 100.0, &blocks[..fewest]));
+            assert!(checks.settled(1100.0).is_empty() && !checks.disagrees(a.0));
         }
     }
 
@@ -518,9 +832,10 @@ pub(super) mod tests {
         let checks = Checks::default();
         let prompt = |n: u32| -> Vec<u32> { (n..n + 32).collect() };
         let key = |n: u32| declared.block_keys(&prompt(n), 1).pop().unwrap();
+        checks.register("http://a:8000", 1);
         let observe = |now: f64, n: u32, ts: f64, rule: &VllmBlockRule| {
             let blocks = published(rule, &prompt(n), 16);
-            checks.observe(now, "p-store", &declared, "http://a:8000", ts, &blocks);
+            checks.observe(now, "p-store", &declared, ("http://a:8000", 1), ts, &blocks);
         };
         // A block is given 5 s to reach the store from its chain's arrival, by the
         // router's clock: the engine's, here a minute ahead, only tells a replay.
@@ -563,11 +878,19 @@ pub(super) mod tests {
     fn chains_that_keep_arriving_still_leave_keys_to_ask_for() {
         let declared = rule(16, 16, 0);
         let checks = Checks::default();
+        checks.register("http://a:8000", 1);
         for i in 0..240u32 {
             let now = 100.0 + f64::from(i) * 0.25;
             let prompt: Vec<u32> = (i * 100..i * 100 + 32).collect();
             let blocks = published(&declared, &prompt, 16);
-            checks.observe(now, "p-store", &declared, "http://a:8000", now, &blocks);
+            checks.observe(
+                now,
+                "p-store",
+                &declared,
+                ("http://a:8000", 1),
+                now,
+                &blocks,
+            );
             if now >= 110.0 {
                 assert!(
                     checks.settled(now).len() >= 10,

@@ -403,7 +403,10 @@ fn forwarded_dp_rank(worker: &dyn Worker, route: &str) -> Option<usize> {
 }
 
 /// The rank `worker` is sent on `route` as the backend's rank header, when the
-/// backend takes it there.
+/// backend takes it there. The header carries the rank as the worker's instance counts
+/// it ([`Worker::dp_local_rank`]): vLLM's API server takes an index into the engines it
+/// manages, which on a later node of a deployment with an API server per node is not
+/// the engine's rank.
 pub(crate) fn dp_rank_header(
     carrier: RankCarrier,
     worker: &dyn Worker,
@@ -412,6 +415,7 @@ pub(crate) fn dp_rank_header(
     (carrier == RankCarrier::Header)
         .then(|| forwarded_dp_rank(worker, route))
         .flatten()
+        .and_then(|_| worker.dp_local_rank())
         .map(|rank| http::HeaderValue::from(rank as u64))
 }
 
