@@ -7,7 +7,7 @@ FlowGRPO for the action expert of [SimWAM](https://github.com/H-EmbodVis/SimWAM)
 | Piece | Where |
 |---|---|
 | GPU | 4× MI350X (gfx950). |
-| Image | The AtomRL release image (`rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119`); `launch_container.sh` mounts this checkout over the copy inside. |
+| Image | The AtomRL release image (`rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119`), on which this example is tested; `launch_container.sh` mounts this checkout over the copy inside (`IMAGE=` picks another). |
 | SimWAM | `$WORK/src/SimWAM` at `1433ee7`, with its `navsim` devkit; `setup_env.sh` clones it. |
 | Weights | Under `$WORK/src/SimWAM`, as SimWAM's README describes: `Wan-AI/Wan2.2-TI2V-5B` (with `Wan2.2_VAE.pth`), the Wan2.1 tokenizer from `Wan-AI/Wan2.1-T2V-1.3B`, `checkpoints/ActionDiT_linear_interp_Wan22_alphascale_1024hdim_3outdim.pt` and `weights/SimWAM.pt`. |
 | NAVSIM | nuPlan maps, navtrain logs, sensor blobs and the navtrain metric cache; the `NUPLAN_*` / `NAVSIM_*` variables in `run_grpo.sh`, by default under `$SIMWAM_ROOT/data`. |
@@ -25,7 +25,7 @@ SIMWAM_ROOT=$WORK/src/SimWAM NAVSIM_LOG_PATH=... NAVSIM_SENSOR_BLOBS_PATH=... NA
 ```
 
 - Host directories outside `$WORK` (symlinks do not resolve in the container) go in `EXTRA_MOUNTS`, mounted read-only at the same path.
-- `setup_env.sh` leaves the image's torch, triton and aiter alone. DeepSpeed (0.19.8) is only needed without `manual_dp`.
+- `setup_env.sh` leaves the image's torch, triton and aiter alone and never asks pip to resolve torch, so images with a local torch build (e.g. one built from `atomrl/docker/Dockerfile.dev`) work too. DeepSpeed (0.19.8) is only needed without `manual_dp`.
 - SimWAM's published hard filter lists frames missing from the OpenScene tarballs, which aborts startup. `tools/make_scene_filter.py` keeps the tokens whose CAM_F0 frames all exist and that have a metric cache: the 2784-token list of the reference runs, checked by count and SHA-256.
 
 ## Training

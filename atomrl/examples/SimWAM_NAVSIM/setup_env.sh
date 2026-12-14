@@ -21,7 +21,9 @@ git config --global --get-all safe.directory | grep -qx "$SRC/SimWAM" ||
   git config --global --add safe.directory "$SRC/SimWAM"
 git -C "$SRC/SimWAM" checkout -q --detach "$SIMWAM_COMMIT"
 
-# The image's ROCm stack and ATOM's pins stay as they are.
+# The image's ROCm stack and ATOM's pins stay as they are. Nothing below asks pip to resolve
+# torch: a local torch build's own requirements may not resolve, so, as in ATOM's Dockerfiles,
+# accelerate and DeepSpeed go in with --no-deps and their other requirements are listed.
 python3 - > "$WORK/env/constraints.txt" <<'PY'
 import importlib.metadata as m
 for p in ["torch", "torchvision", "torchaudio", "triton", "numpy", "transformers", "accelerate"]:
@@ -32,11 +34,15 @@ for p in ["torch", "torchvision", "torchaudio", "triton", "numpy", "transformers
 PY
 PIP=(python3 -m pip install -q --no-cache-dir -c "$WORK/env/constraints.txt")
 "${PIP[@]}" \
-  "hydra-core>=1.3" "omegaconf>=2.3" einops accelerate "deepspeed==0.19.8" \
+  "hydra-core>=1.3" "omegaconf>=2.3" einops \
   safetensors imageio imageio-ffmpeg "huggingface-hub>=0.29" modelscope \
   scipy matplotlib pandas pyquaternion tqdm pillow av tensorboard \
   "nuplan-devkit==1.1.1" shapely geopandas sqlalchemy pyogrio fiona rasterio \
-  affine pyproj aioboto3 retry
+  affine pyproj aioboto3 retry \
+  pyyaml hjson msgpack ninja packaging psutil py-cpuinfo "pydantic>=2"
+python3 -c "import accelerate" 2>/dev/null ||
+  "${PIP[@]}" --no-deps accelerate
+python3 -m pip install -q --no-cache-dir --no-deps "deepspeed==0.19.8"
 python3 -m pip install -q --no-cache-dir --no-deps -e "$SRC/SimWAM"
 python3 -m pip install -q --no-cache-dir --no-deps -e "$SRC/SimWAM/navsim"
 
@@ -45,7 +51,9 @@ import torch
 from aiter.ops.triton.conv.conv3d import conv3d  # noqa: F401  (aiter_conv)
 import atomrl.lumen.config  # noqa: F401
 import simwam, navsim
+import accelerate, deepspeed
 print("torch", torch.__version__, "cuda", torch.cuda.is_available(), "ndev", torch.cuda.device_count())
+print("accelerate", accelerate.__version__, "deepspeed", deepspeed.__version__)
 print("simwam", simwam.__file__, "navsim", navsim.__file__)
 print("SETUP OK")
 PY
