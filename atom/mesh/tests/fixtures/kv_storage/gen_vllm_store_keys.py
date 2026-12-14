@@ -21,6 +21,12 @@ which would need torch: the definitions below are executed from its source as it
     each stored chunk).
 The request is a stand-in with what the hasher reads of a text request: its ids, and no
 LoRA, media, cache salt or prompt embeddings.
+
+The vectors are of that one revision (vLLM commit 8a13616). The connector of another can key
+otherwise: vLLM 0b3ba88, the default VLLM_COMMIT of docker/Dockerfile, keys a stored block
+longer than a hash block by its hash blocks' hashes concatenated, not by the last, and keeps
+the connector in other files (mooncake/store/data.py, no layout.py), which the reads above
+would have to follow before this script writes that revision's vectors.
 """
 
 import ast
