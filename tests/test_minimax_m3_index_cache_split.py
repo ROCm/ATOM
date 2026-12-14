@@ -239,6 +239,33 @@ class TestResidueClasses:
         pool.allocate(survivor)  # off the protected list, content dropped
         assert survivor not in pool._protected and pool.lookup(200 + survivor) < 0
 
+    def test_next_release_and_clear_index_cover_every_class(self, monkeypatch):
+        # `next_reusable_release`: the oldest of the classes' cached fronts.
+        # `clear_index` (`/reset_prefix_cache`): every class's list emptied and
+        # every class's vacant heap redrawn, so each class pops lowest first
+        # and a block freed afterwards is its class list's only member.
+        from atom.model_engine import block_pool
+
+        pool = ResidueClassBlockPool(16, residue_classes=P)
+        pool.stamp_release = True
+        taken = [pool.pop(0), pool.pop(1), pool.pop(0)]  # 0, 1, 4
+        for block_id in taken:
+            pool.allocate(block_id)
+            pool.publish(block_id, 300 + block_id, array.array("i", [block_id]))
+        stamps = iter([20.0, 10.0, 30.0, 40.0])
+        monkeypatch.setattr(block_pool, "monotonic", lambda: next(stamps))
+        for block_id in taken:  # class 0 front at 20, class 1 front at 10
+            pool.free(block_id)
+        assert pool.next_reusable_release() == 10.0
+        pool.clear_index()
+        assert pool.num_reusable_free == 0 and pool.next_reusable_release() is None
+        popped = [[pool.pop(r) for _ in range(4)] for r in range(P)]
+        assert popped == [[r, r + 4, r + 8, r + 12] for r in range(P)]
+        pool.allocate(5)
+        pool.publish(5, 305, array.array("i", [5]))
+        pool.free(5)
+        assert [list(pool._cached.in_class(r)) for r in range(P)] == [[], [5], [], []]
+
     def test_pop_reads_only_its_own_class(self, monkeypatch):
         # One class spent, the others full of vacant and cached blocks: taking
         # from that class must not walk the others' free ids.
