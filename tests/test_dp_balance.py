@@ -460,3 +460,221 @@ def test_the_placement_is_least_in_flight_with_a_bounded_owner(clock):
                 assert before[rank] == min(before)
             owners[session] = rank
             live.append(i)
+
+
+# --- ATOM_DP_BALANCE_NEW_SESSIONS on a P/D consumer: balance, never move
+
+
+def _new_mgr(n, slack=None, global_n=None):
+    """A P/D consumer with session affinity and ATOM_DP_BALANCE_NEW_SESSIONS."""
+    mgr = _slack_mgr(n, slack, global_n)
+    mgr._dp_balance_new_sessions = True
+    return mgr
+
+
+def _loads(mgr):
+    return [
+        mgr._dp_balance.load(mgr._rank_reqs, r)
+        for r in range(mgr._routable_engine_count)
+    ]
+
+
+def test_new_sessions_spread_by_the_decodes_load_not_the_routers_rank(clock):
+    # The router names rank 0 for every request (its counts include requests
+    # still prefilling); the decode spreads the new sessions by its own load.
+    mgr = _new_mgr(8)
+    for i in range(16):
+        _place(mgr, _Seq(i, 1_000, f"s{i}"), 0)
+    assert mgr._rank_reqs == [2] * 8
+    counters = mgr._dp_route_counters
+    assert counters["affinity_new_total"] == 16
+    assert counters["explicit_total"] == 0
+    assert counters["new_session_hint_differed_total"] == 14
+    assert counters["explicit_overridden_total"] == 14
+    assert counters.get("owner_hint_differed_total", 0) == 0
+
+
+def test_a_new_session_goes_to_the_lightest_requests_plus_context(clock):
+    mgr = _new_mgr(2)
+    _place(mgr, _Seq(1, 3 * CTX), 0)  # rank 0: 1 request, load 4
+    _load(mgr, 1, 2, 10)  # rank 1: 2 requests, load ~2
+    assert _place(mgr, _Seq(2, 1_000, "new"), 0) == 1
+    assert mgr._dp_session_owners["new"] == 1
+
+
+@pytest.mark.parametrize("slack", [None, 0, 1])
+def test_an_owned_session_never_moves(clock, slack):
+    # However crowded its owner, whatever the router names, past the
+    # `dp_balance` cooldown, and whatever ATOM_DP_HINT_LOAD_SLACK says.
+    mgr = _new_mgr(4, slack)
+    owner = _place(mgr, _Seq(1, 50_000, "a"), 0)
+    mgr._release_load(1)
+    _load(mgr, owner, 10, 100)
+    light = (owner + 1) % 4
+    clock[0] += db.MOVE_COOLDOWN_S + 1
+    for i in range(3):
+        rank = _place(mgr, _Seq(2 + i, 50_100 + i, "a"), light)
+        assert rank == owner
+    counters = mgr._dp_route_counters
+    assert counters["affinity_owner_hit_total"] == 3
+    assert counters["affinity_moved_total"] == 0
+    assert counters["affinity_spill_total"] == 0
+    assert counters["owner_hint_differed_total"] == 3
+    # A kept turn has its prefix on the owner: only the growth is pushed.
+    assert mgr._seq_load[2] == (owner, 1, 100)
+
+
+def test_a_pool_sharing_margin_does_not_move_an_owned_session(clock):
+    mgr = _new_mgr(2)
+    mgr._session_migrate_margin = 0.1
+    owner = _place(mgr, _Seq(1, 1_000, "a"))
+    _load(mgr, owner, 6, 100)
+    assert _place(mgr, _Seq(2, 1_000, "a")) == owner
+    assert mgr._dp_route_counters["affinity_spill_total"] == 0
+
+
+def test_an_owner_outside_the_ranks_is_placed_as_a_new_session(clock):
+    mgr = _new_mgr(4)
+    mgr._dp_session_owners["a"] = 9
+    _load(mgr, 0, 1, 100)
+    _load(mgr, 1, 1, 200)
+    _load(mgr, 3, 1, 300)
+    assert _place(mgr, _Seq(1, 1_000, "a"), 0) == 2
+    assert mgr._dp_session_owners["a"] == 2
+    assert mgr._dp_route_counters["affinity_new_total"] == 1
+
+
+@pytest.mark.parametrize("slack, expected", [(None, 0), (0, 1)])
+def test_a_sessionless_request_keeps_its_explicit_rank(clock, slack, expected):
+    # No session, no owner to keep: the router's rank, bounded by the slack
+    # where one is set.
+    mgr = _new_mgr(2, slack)
+    _load(mgr, 0, 2, 100)
+    assert _place(mgr, _Seq(1, 1_000), 0) == expected
+    counters = mgr._dp_route_counters
+    assert counters["explicit_total"] == 2 + (expected == 0)
+    assert counters.get("new_session_hint_differed_total", 0) == 0
+
+
+def test_a_session_without_a_router_rank_is_placed_the_same(clock):
+    mgr = _new_mgr(2)
+    _load(mgr, 0, 1, 100)
+    assert _place(mgr, _Seq(1, 1_000, "a")) == 1
+    _load(mgr, 1, 3, 200)
+    assert _place(mgr, _Seq(2, 1_000, "a")) == 1
+    counters = mgr._dp_route_counters
+    assert counters["affinity_new_total"] == 1
+    assert counters["affinity_owner_hit_total"] == 1
+    assert counters.get("explicit_overridden_total", 0) == 0
+
+
+def test_default_off_the_routers_rank_binds_a_session(clock):
+    mgr = _slack_mgr(4, None)
+    assert not mgr._balances_new_sessions()
+    _place(mgr, _Seq(1, 1_000, "a"), 0)
+    _load(mgr, 0, 5, 100)
+    # The router's rank binds a new session and moves an owned one.
+    assert _place(mgr, _Seq(2, 1_000, "b"), 0) == 0
+    assert _place(mgr, _Seq(3, 1_000, "a"), 3) == 3
+    assert mgr._dp_session_owners == {"a": 3, "b": 0}
+    counters = mgr._dp_route_counters
+    assert counters["explicit_total"] == 8
+    assert counters["affinity_new_total"] == 0
+    assert counters.get("explicit_overridden_total", 0) == 0
+
+
+@pytest.mark.parametrize("what", ["no_balance", "no_affinity", "prefix_router"])
+def test_the_switch_needs_a_pd_decode_placing_sessions(clock, what):
+    # Elsewhere the switch changes nothing: the router's rank binds.
+    mgr = _new_mgr(2)
+    if what == "no_balance":
+        mgr._dp_balance = None
+    elif what == "no_affinity":
+        mgr._dp_session_affinity_enabled = False
+    else:
+        mgr._prefix_router = object()
+    assert not mgr._balances_new_sessions()
+    with mgr._lb_lock:
+        assert mgr._bounded_hint_locked(_Seq(1, 1_000, "a"), 1) == 1
+    if what != "prefix_router":
+        _load(mgr, 1, 3, 100)
+        assert _place(mgr, _Seq(1, 1_000, "a"), 1) == 1
+
+
+def test_a_coordinator_places_new_sessions_over_every_rank(clock):
+    # DEP8 over two trays: this node's engines are global ranks 0-3, the
+    # worker tray's 4-7; the coordinator places over all eight.
+    mgr = _new_mgr(4, global_n=8)
+    for r in range(8):
+        _load(mgr, r, 1 if r == 6 else 3, 100 * (r + 1))
+    assert _place(mgr, _Seq(1, 1_000, "a"), 0) == 6
+    mgr._dp_session_owners["b"] = 2
+    assert _place(mgr, _Seq(2, 1_000, "b"), 6) == 2
+
+
+def test_owners_hold_and_new_sessions_take_the_lightest(clock):
+    """A random arrival and finish sequence behind a random router: every
+    owned session lands on its owner, every new one on a lightest rank by the
+    decode's load, every sessionless request on its explicit rank; nothing
+    moves."""
+    import random
+
+    rng = random.Random(1214)
+    mgr = _new_mgr(8)
+    live, owners = [], {}
+    for i in range(3_000):
+        if live and rng.random() < 0.5:
+            mgr._release_load(live.pop(rng.randrange(len(live))))
+            continue
+        hint = rng.randrange(8)
+        before = _loads(mgr)
+        if rng.random() < 0.1:
+            assert _place(mgr, _Seq(i, rng.randrange(1, 200_000)), hint) == hint
+        else:
+            session = f"s{rng.randrange(400)}"
+            prev = owners.get(session)
+            rank = _place(mgr, _Seq(i, rng.randrange(1, 200_000), session), hint)
+            if prev is not None:
+                assert rank == prev
+            else:
+                assert before[rank] == min(before)
+            owners[session] = rank
+        live.append(i)
+    counters = mgr._dp_route_counters
+    assert counters["affinity_moved_total"] == counters["affinity_spill_total"] == 0
+    assert counters["affinity_new_total"] == len(owners)
+    assert mgr._dp_session_owners == owners
+
+
+def test_the_switch_reads_its_env(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.delenv("ATOM_DP_BALANCE_NEW_SESSIONS", raising=False)
+    assert envs.ATOM_DP_BALANCE_NEW_SESSIONS is False
+    monkeypatch.setenv("ATOM_DP_BALANCE_NEW_SESSIONS", "1")
+    assert envs.ATOM_DP_BALANCE_NEW_SESSIONS is True
+
+
+def test_the_exporter_publishes_the_hint_differed_counters():
+    exporter_mod = pytest.importorskip("atom.metrics.exporter", exc_type=ImportError)
+    snapshot = {
+        "enabled": True,
+        "dp_router": {
+            "new_session_hint_differed_total": 5,
+            "owner_hint_differed_total": 3,
+        },
+    }
+    collector = exporter_mod._AtomMetricsCollector(
+        SimpleNamespace(
+            read=lambda: (snapshot, 0, 0.0),
+            stream_silence=lambda: 0.0,
+            other_processes_gc=lambda: None,
+        )
+    )
+    families = {f.name: f for f in collector.collect()}
+    for name, value in (
+        ("atom:dp_new_session_hint_differed", 5.0),
+        ("atom:dp_owner_hint_differed", 3.0),
+    ):
+        samples = families[name].samples
+        assert [s.value for s in samples if s.name.endswith("_total")] == [value]

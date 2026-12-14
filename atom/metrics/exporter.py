@@ -220,9 +220,26 @@ class _AtomMetricsCollector:
                 "atom:dp_route_explicit_overridden",
                 (
                     "Number of requests with an explicit data-parallel rank that "
-                    "ATOM_DP_HINT_LOAD_SLACK placed on another rank."
+                    "ATOM_DP_HINT_LOAD_SLACK or ATOM_DP_BALANCE_NEW_SESSIONS "
+                    "placed on another rank."
                 ),
                 dp_router.get("explicit_overridden_total", 0),
+            ),
+            (
+                "atom:dp_new_session_hint_differed",
+                (
+                    "Number of new P/D decode sessions placed by the decode's "
+                    "load on another rank than the router's explicit rank."
+                ),
+                dp_router.get("new_session_hint_differed_total", 0),
+            ),
+            (
+                "atom:dp_owner_hint_differed",
+                (
+                    "Number of P/D decode session turns kept on their owner "
+                    "rank against another explicit rank from the router."
+                ),
+                dp_router.get("owner_hint_differed_total", 0),
             ),
             (
                 "atom:dp_route_load_balanced",

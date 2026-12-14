@@ -452,6 +452,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_HINT_LOAD_SLACK": lambda: _optional_int_env(
         "ATOM_DP_HINT_LOAD_SLACK", min_value=0
     ),
+    # P/D decode with ATOM_DP_SESSION_AFFINITY=1: balance without moving a
+    # session. The router's explicit rank is not used for a session; a turn of
+    # a session that has an owner rank stays there, and a session without one
+    # goes to the lightest rank by the decode's own load (requests plus context,
+    # `dp_balance`). No session moves, whatever ATOM_DP_HINT_LOAD_SLACK says;
+    # that still bounds a sessionless request's explicit rank
+    # (`CoreManager._balances_new_sessions`).
+    "ATOM_DP_BALANCE_NEW_SESSIONS": lambda: (
+        os.getenv("ATOM_DP_BALANCE_NEW_SESSIONS", "0").lower()
+        in {"1", "true", "yes", "on"}
+    ),
     # DP engine loop: a rank votes "unfinished" only when a scheduling pass
     # could produce a batch (`Scheduler.has_forward_work`). Finished requests
     # awaiting their KV send (`deferred_free_blocks`), tier loads and lookups
