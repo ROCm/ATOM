@@ -454,9 +454,10 @@ def compute_rollout_correction_weights(
     w_ess = is_weights.clamp(min=0.0, max=threshold_upper)
     m_ess = _masked_mean(w_ess, response_mask)
     w_norm = w_ess / (m_ess + 1e-8)
-    metrics["rollout_is_eff_sample_size"] = (
-        1.0 / _masked_mean(w_norm.square(), response_mask).item()
-    )
+    # IcePop can reject every weight even when the response mask is nonempty.
+    mean_square = _masked_mean(w_norm.square(), response_mask).item()
+    if mean_square != 0.0:
+        metrics["rollout_is_eff_sample_size"] = 1.0 / mean_square
 
     # Sequence-level metrics
     if is_weights.dim() > 1:

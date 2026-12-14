@@ -122,3 +122,38 @@ def test_trainer_side_is_fills_positions_the_rollout_did_not_report() -> None:
     weights = batch.tensors["rollout_is_weights"]
     assert weights[0, 1].item() == pytest.approx(1.0)
     assert weights[0, 2].item() == pytest.approx(math.exp(-0.2), rel=1e-6)
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize("reject_all", [False, True])
+def test_icepop_ess_requires_a_surviving_weight(level, normalize, reject_all) -> None:
+    # The first ratio exceeds the upper bound. The second is below the
+    # lower bound or exactly one. Both response tokens stay in the mask.
+    mask = torch.ones(2, 1, dtype=torch.long)
+    batch = DataProto(
+        tensors={
+            "old_log_probs": torch.tensor([[-1.0], [-3.0]]),
+            "rollout_log_probs": torch.tensor([[-3.0], [-1.0 if reject_all else -3.0]]),
+            "response_mask": mask.clone(),
+        }
+    )
+    config = RolloutCorrectionConfig(
+        rollout_is=level,
+        rollout_is_threshold="0.5_2.0",
+        rollout_is_batch_normalize=normalize,
+    )
+    batch, metrics = compute_rollout_correction_and_add_to_batch(batch, config)
+
+    assert torch.equal(batch["response_mask"], mask)
+    assert all(math.isfinite(value) for value in metrics.values())
+    ess = "rollout_corr/rollout_is_eff_sample_size"
+    oob = "rollout_corr/rollout_is_oob_ratio"
+    if reject_all:
+        assert torch.count_nonzero(batch["rollout_is_weights"]) == 0
+        assert ess not in metrics
+        assert metrics[oob] == 1.0
+        assert metrics["rollout_corr/rollout_is_mean"] == 0.0
+    else:
+        assert metrics[ess] == pytest.approx(0.5)
+        assert metrics[oob] == 0.5
