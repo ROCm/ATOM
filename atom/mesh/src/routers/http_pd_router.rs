@@ -79,6 +79,10 @@ pub struct PDRouter {
     /// the D leg at the same time as the P leg and send P's KV metadata as a
     /// late line.
     atom_pd_concurrent: bool,
+    /// `ATOM_MESH_PD_STORE_OWNERS=1` (ATOM backend, with `--kv-events`): D's KV metadata
+    /// carries where P's Mooncake Store holds each chunk of the prompt (`store_owners`),
+    /// so D loads its own node's chunks from the Store and pulls the rest from P.
+    store_owners: Option<Arc<crate::kv_storage::StorageSources>>,
 }
 
 /// D route that accepts a two-line body: the request, then `{"kv_transfer_params": ...}`.
@@ -135,6 +139,185 @@ impl std::fmt::Debug for PDRouter {
                 &self.atom_pd_rank_mapping_policy,
             )
             .finish()
+    }
+}
+
+/// What a parallel switch's evacuated decode answers (the engine's
+/// `PARALLEL_SWITCH_EVACUATED`); it contains `parallel_switch::STOPPED`.
+const EVACUATED: &str = "parallel switch: stopped (evacuated)";
+
+/// A streamed decode leg that a parallel switch may evacuate: the decode then
+/// ends its stream with an `atom_evacuated` frame carrying the tokens it made,
+/// and the stream goes on on another healthy decode, which resumes the request
+/// from those tokens (`atom_resume`: the prompt from the Store, the tokens
+/// recomputed) and streams only what follows. The client sees one stream.
+struct Evacuation {
+    client: Client,
+    registry: Arc<WorkerRegistry>,
+    route: String,
+    body: Value,
+    headers: HeaderMap,
+    tried: Vec<String>,
+    /// every token the evacuated decodes made, in order
+    made: Vec<Value>,
+    /// how many of `made` the client has the text of (the last evacuation
+    /// frame's `text_tokens`): the next decode sends the text of the rest
+    text_tokens: Option<u64>,
+    /// the last evacuated decode's handoff of the request's KV, which it
+    /// keeps for the next decode to pull (`atom_resume.handoff`)
+    handoff: Option<Value>,
+    /// the last evacuated decode had not started pulling the prompt's KV from
+    /// its prefill, which still holds it: with nothing made, the next decode
+    /// gets the request as it came and pulls it from there (no Store resume)
+    pull: bool,
+}
+
+type ByteStream = std::pin::Pin<
+    Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>,
+>;
+
+impl Evacuation {
+    /// The frames of `upstream`, and after an evacuation those of the decode
+    /// that carries the stream on.
+    fn carry(
+        self,
+        upstream: impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>>
+            + Send
+            + 'static,
+    ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static
+    {
+        let upstream: ByteStream = Box::pin(upstream);
+        futures_util::stream::unfold(
+            (
+                Some(upstream),
+                Vec::<u8>::new(),
+                self,
+                None::<WorkerLoadGuard>,
+            ),
+            |(upstream, mut buf, mut ev, guard)| async move {
+                let mut upstream = upstream?;
+                loop {
+                    match upstream.next().await {
+                        Some(Ok(chunk)) => {
+                            buf.extend_from_slice(&chunk);
+                            // whole frames only; the rest waits for more bytes
+                            let Some(end) = memmem::rfind(&buf, b"\n\n").map(|i| i + 2) else {
+                                continue;
+                            };
+                            let at = memmem::find(&buf[..end], b"data: {\"atom_evacuated\"");
+                            let Some(at) = at else {
+                                let out = bytes::Bytes::copy_from_slice(&buf[..end]);
+                                buf.drain(..end);
+                                return Some((Ok(out), (Some(upstream), buf, ev, guard)));
+                            };
+                            let before = bytes::Bytes::copy_from_slice(&buf[..at]);
+                            let frame_end =
+                                memmem::find(&buf[at..], b"\n\n").map_or(buf.len(), |i| at + i);
+                            let frame: Value =
+                                serde_json::from_slice(&buf[at + 6..frame_end]).unwrap_or_default();
+                            buf.clear();
+                            if let Some(ids) =
+                                frame["atom_evacuated"]["output_token_ids"].as_array()
+                            {
+                                ev.made.extend(ids.iter().cloned());
+                            }
+                            ev.text_tokens = frame["atom_evacuated"]["text_tokens"].as_u64();
+                            ev.handoff = frame["atom_evacuated"]
+                                .get("handoff")
+                                .filter(|h| h.is_object())
+                                .cloned();
+                            ev.pull = frame["atom_evacuated"]["pull"].as_bool() == Some(true);
+                            match ev.resume().await {
+                                Ok((next, g)) => {
+                                    return Some((Ok(before), (Some(next), buf, ev, Some(g))))
+                                }
+                                Err(e) => {
+                                    warn!("ATOM decode evacuated and not carried on: {e}");
+                                    let mut out = before.to_vec();
+                                    out.extend_from_slice(
+                                        format!(
+                                            "data: {}\n\ndata: [DONE]\n\n",
+                                            json!({"error": {"type": "server_error",
+                                                "code": "server_abort", "message": e}})
+                                        )
+                                        .as_bytes(),
+                                    );
+                                    return Some((Ok(out.into()), (None, buf, ev, guard)));
+                                }
+                            }
+                        }
+                        Some(Err(e)) => return Some((Err(e), (None, buf, ev, guard))),
+                        None => {
+                            if buf.is_empty() {
+                                return None;
+                            }
+                            let out = bytes::Bytes::from(std::mem::take(&mut buf));
+                            return Some((Ok(out), (None, buf, ev, guard)));
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    /// Send the request on to the healthy decode with the least load, as a
+    /// resume of what was made; its byte stream and load guard.
+    async fn resume(&mut self) -> Result<(ByteStream, WorkerLoadGuard), String> {
+        loop {
+            let next = self
+                .registry
+                .get_decode_workers()
+                .into_iter()
+                .filter(|w| w.is_healthy() && !self.tried.iter().any(|u| u == w.url()))
+                .min_by_key(|w| w.load())
+                .ok_or("every decode is switched away")?;
+            self.tried.push(next.url().to_string());
+            warn!(
+                to = %next.url(),
+                tokens = self.made.len(),
+                "ATOM decode evacuated by a parallel switch; carrying the stream on"
+            );
+            let mut body = self.body.clone();
+            if !(self.pull && self.made.is_empty()) {
+                body["atom_resume"] = json!({"output_token_ids": self.made});
+                if let Some(n) = self.text_tokens {
+                    body["atom_resume"]["text_tokens"] = json!(n);
+                }
+                if let Some(handoff) = &self.handoff {
+                    body["atom_resume"]["handoff"] = handoff.clone();
+                }
+            }
+            let body = next
+                .prepare_request(body)
+                .await
+                .map_err(|e| format!("{e:?}"))?;
+            let headers = header_utils::inference_request_headers(
+                &self.headers,
+                &self.route,
+                next.api_key().as_deref(),
+            )
+            .map_err(|_| "bad worker credentials".to_string())?;
+            let guard = WorkerLoadGuard::new(next.clone(), Some(&self.headers));
+            let res = self
+                .client
+                .post(next.endpoint_url(&self.route))
+                .headers(headers)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if res.status().is_success() {
+                return Ok((Box::pin(res.bytes_stream()), guard));
+            }
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            if status == StatusCode::SERVICE_UNAVAILABLE
+                && text.contains(crate::core::parallel_switch::STOPPED)
+            {
+                continue;
+            }
+            return Err(format!("decode {} answered {status}: {text}", next.url()));
+        }
     }
 }
 
@@ -431,6 +614,10 @@ struct PrefillEnd {
 /// A failed prefill leg and the client response it maps to: the one place
 /// that turns a prefill transport error or error status into a response.
 #[derive(Debug)]
+/// Marks a prefill error answer as P's parallel switch stopping the leg.
+#[derive(Clone, Copy)]
+struct PrefillSwitched;
+
 struct PrefillError {
     status: StatusCode,
     code: &'static str,
@@ -723,6 +910,10 @@ impl PDRouter {
             adapter,
             atom_pd_concurrent: ctx.router_config.atom_pd_concurrent_dispatch(),
             encode_timeout: ctx.router_config.mode.encode_timeout(),
+            store_owners: std::env::var("ATOM_MESH_PD_STORE_OWNERS")
+                .is_ok_and(|v| v == "1")
+                .then(|| ctx.kv_storage.clone())
+                .flatten(),
         })
     }
 
@@ -1579,6 +1770,8 @@ impl PDRouter {
         }
         .emit();
 
+        // kept to resend the prefill leg if a parallel switch stops this P
+        let prefill_retry_json = prefill_request_json.clone();
         let prefill_post = match self
             .build_worker_post_with_headers(
                 &self.client,
@@ -1609,6 +1802,20 @@ impl PDRouter {
             .await
         {
             Ok(answer) => answer,
+            Err(response) if response.extensions().get::<PrefillSwitched>().is_some() => match self
+                .redirect_switched_prefill(
+                    &prefill_retry_json,
+                    &prefill,
+                    &decode,
+                    context.route,
+                    headers,
+                    &correlation_for_log,
+                )
+                .await
+            {
+                Ok((kv, end, _ctx)) => (kv, end),
+                Err(response) => return response,
+            },
             Err(response) => return response,
         };
 
@@ -1622,6 +1829,9 @@ impl PDRouter {
             }
         };
         decode_obj.insert("kv_transfer_params".to_string(), kv_params);
+        // P holds this request's KV for whichever decode pulls it: kept to
+        // resend the decode leg if a parallel switch is draining this D.
+        let decode_retry_json = decode_request_json.clone();
 
         let decode_post = match self
             .build_worker_post_with_headers(
@@ -1671,9 +1881,224 @@ impl PDRouter {
                 );
             }
         };
+        let (res, decode, decode_guard) = match self
+            .redirect_switched_decode(
+                res,
+                decode,
+                decode_guard,
+                &decode_retry_json,
+                context.route,
+                headers,
+            )
+            .await
+        {
+            Ok(leg) => leg,
+            Err(response) => return response,
+        };
 
+        if context.is_stream && res.status().is_success() && context.route == "/v1/chat/completions"
+        {
+            // a parallel switch may evacuate this decode mid-stream: the
+            // stream then goes on on another decode (`Evacuation`)
+            let evacuation = Evacuation {
+                client: self.client.clone(),
+                registry: self.worker_registry.clone(),
+                route: context.route.to_string(),
+                body: decode_retry_json,
+                headers: headers.cloned().unwrap_or_default(),
+                tried: vec![decode.url().to_string()],
+                made: vec![],
+                text_tokens: None,
+                handoff: None,
+                pull: false,
+            };
+            let response_headers = header_utils::preserve_response_headers(res.headers());
+            let status = res.status();
+            return self.create_streaming_response(
+                evacuation.carry(res.bytes_stream()),
+                status,
+                None,
+                false,
+                None,
+                Some(response_headers),
+                decode_guard,
+            );
+        }
         self.finish_decode_response(res, context, decode, decode_guard)
             .await
+    }
+
+    /// `response`, marked as a prefill leg a parallel switch stopped.
+    fn prefill_switched(mut response: Response) -> Response {
+        response.extensions_mut().insert(PrefillSwitched);
+        response
+    }
+
+    /// The prefill leg of a request whose P a parallel switch stopped (before
+    /// or during its prefill) goes to the healthy P with the least load; the
+    /// computed chunks the stopped P saved are Store hits there.
+    async fn redirect_switched_prefill(
+        &self,
+        body: &Value,
+        stopped: &Arc<dyn Worker>,
+        decode: &Arc<dyn Worker>,
+        route: &str,
+        headers: Option<&HeaderMap>,
+        request_id: &str,
+    ) -> Result<(Value, Option<PrefillEnd>, PairCtx), Response> {
+        let mut tried = vec![stopped.url().to_string()];
+        loop {
+            let next = self
+                .worker_registry
+                .get_prefill_workers()
+                .into_iter()
+                .filter(|w| w.is_healthy() && !tried.iter().any(|u| u == w.url()))
+                .min_by_key(|w| w.load());
+            let Some(next) = next else {
+                return Err(error::create_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "prefill_error",
+                    "every prefill is switched away",
+                ));
+            };
+            warn!(
+                from = %stopped.url(),
+                to = %next.url(),
+                request_id,
+                "ATOM prefill stopped by a parallel switch; sending the prefill leg on"
+            );
+            tried.push(next.url().to_string());
+            let ctx = self
+                .adapter
+                .prepare_pair(next.as_ref(), decode.as_ref())
+                .map_err(Self::adapter_error_response)?;
+            let guard = WorkerLoadGuard::new(next.clone(), headers);
+            let post = self
+                .build_worker_post_with_headers(
+                    &self.client,
+                    next.as_ref(),
+                    route,
+                    body.clone(),
+                    headers,
+                    false,
+                )
+                .await?;
+            let pair = ReservedPair {
+                prefill: next.clone(),
+                decode: decode.clone(),
+                load: parking_lot::Mutex::new(None),
+                canceled: tokio::sync::watch::channel(false).0,
+            };
+            match self
+                .relay_prefill_kv(post, &pair, guard, headers, &ctx, request_id)
+                .await
+            {
+                Ok((kv, end)) => return Ok((kv, end, ctx)),
+                Err(r) if r.extensions().get::<PrefillSwitched>().is_some() => continue,
+                Err(r) => return Err(r),
+            }
+        }
+    }
+
+    /// A decode that a parallel switch is draining refuses the decode leg with
+    /// 503 "parallel switch: stopped", although the router picked it before the
+    /// drain and P has prefilled for it. P keeps the KV for any decode to pull,
+    /// so the leg goes to another healthy decode instead; failing the request
+    /// would leave P's send waiting for a pull that never comes. Every other
+    /// answer is returned as it is.
+    async fn redirect_switched_decode(
+        &self,
+        res: WorkerResponse,
+        decode: Arc<dyn Worker>,
+        decode_guard: WorkerLoadGuard,
+        body: &Value,
+        route: &str,
+        headers: Option<&HeaderMap>,
+    ) -> Result<(WorkerResponse, Arc<dyn Worker>, WorkerLoadGuard), Response> {
+        if res.status() != StatusCode::SERVICE_UNAVAILABLE {
+            return Ok((res, decode, decode_guard));
+        }
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        if !text.contains(crate::core::parallel_switch::STOPPED) {
+            return Err(Self::decode_error_holding(status, text, decode_guard).await);
+        }
+        drop(decode_guard);
+        // An evacuated decode had pulled P's KV, which P may have freed since:
+        // the next one loads the prompt from the Store instead (`atom_resume`).
+        let resumed;
+        // (only a chat decode leg understands `atom_resume`)
+        let body = if text.contains(EVACUATED) && route == "/v1/chat/completions" {
+            let mut b = body.clone();
+            b["atom_resume"] = json!({"output_token_ids": []});
+            resumed = b;
+            &resumed
+        } else {
+            body
+        };
+        let mut tried = vec![decode.url().to_string()];
+        loop {
+            let next = self
+                .worker_registry
+                .get_decode_workers()
+                .into_iter()
+                .filter(|w| w.is_healthy() && !tried.iter().any(|u| u == w.url()))
+                .min_by_key(|w| w.load());
+            let Some(next) = next else {
+                return Err(error::create_error(
+                    status,
+                    "decode_error",
+                    "every decode is switched away",
+                ));
+            };
+            warn!(
+                from = %decode.url(),
+                to = %next.url(),
+                "ATOM decode drained by a parallel switch; sending the decode leg on"
+            );
+            tried.push(next.url().to_string());
+            let guard = WorkerLoadGuard::new(next.clone(), headers);
+            let post = self
+                .build_worker_post_with_headers(
+                    &self.client,
+                    next.as_ref(),
+                    route,
+                    body.clone(),
+                    headers,
+                    false,
+                )
+                .await?;
+            let res = self
+                .send_worker(post, next.clone(), headers)
+                .await
+                .map_err(|e| error::bad_gateway("decode_server_error", e.to_string()))?;
+            if res.status() == StatusCode::SERVICE_UNAVAILABLE {
+                let text = res.text().await.unwrap_or_default();
+                if text.contains(crate::core::parallel_switch::STOPPED) {
+                    continue;
+                }
+                return Err(Self::decode_error_holding(status, text, guard).await);
+            }
+            return Ok((res, next, guard));
+        }
+    }
+
+    /// A decode's error answer whose body keeps the decode's load until it is
+    /// read, as a passed-through error response does.
+    async fn decode_error_holding(
+        status: StatusCode,
+        text: String,
+        guard: WorkerLoadGuard,
+    ) -> Response {
+        let (parts, body) = error::create_error(status, "decode_error", text).into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap_or_default();
+        let body = futures_util::stream::once(async move {
+            let _guard = guard;
+            Ok::<_, std::convert::Infallible>(bytes)
+        });
+        Response::from_parts(parts, axum::body::Body::from_stream(body))
     }
 
     /// P's leg of a relay, from the send to D's `kv_transfer_params`: P's
@@ -1712,6 +2137,15 @@ impl PDRouter {
         let prefill_status = prefill_resp.status();
         if !prefill_status.is_success() {
             let failure = PrefillError::from_response(prefill_resp).await;
+            // refused while switched away, or stopped mid-prefill by a
+            // retiring P (whose computed chunks are then Store hits)
+            if prefill_status == StatusCode::SERVICE_UNAVAILABLE
+                && failure
+                    .message
+                    .contains(crate::core::parallel_switch::STOPPED)
+            {
+                return Err(Self::prefill_switched(failure.into_response()));
+            }
             error!(
                 "PD prefill {} request_id={} status={}: {}",
                 prefill.url(),
@@ -1774,7 +2208,7 @@ impl PDRouter {
         };
 
         // ATOM's prefill answers without a handoff as `"kv_transfer_params": null`.
-        let kv_params = match self.adapter.decode_kv_from_prefill(&prefill_body, ctx) {
+        let mut kv_params = match self.adapter.decode_kv_from_prefill(&prefill_body, ctx) {
             Ok(kv) => kv,
             Err(AdapterError::MissingPrefillKv) => {
                 error!(
@@ -1809,7 +2243,52 @@ impl PDRouter {
                 ));
             }
         };
+        self.attach_store_owners(&mut kv_params, prefill.url(), request_id)
+            .await;
         Ok((kv_params, prefill_end))
+    }
+
+    /// `store_owners` for D (see the field): P's chunk owners of the prompt ids P
+    /// returned. Nothing when off, without the ids, or when the store does not answer.
+    async fn attach_store_owners(
+        &self,
+        kv_params: &mut Value,
+        prefill_url: &str,
+        request_id: &str,
+    ) {
+        let Some(storage) = self.store_owners.as_ref() else {
+            return;
+        };
+        if kv_params.get("chunked_transfer").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let Some(ids) = kv_params.get("prompt_token_ids").and_then(Value::as_array) else {
+            return;
+        };
+        let tokens: Vec<u32> = ids
+            .iter()
+            .filter_map(|v| v.as_u64().and_then(|t| u32::try_from(t).ok()))
+            .collect();
+        if tokens.len() != ids.len() {
+            return;
+        }
+        let started = Instant::now();
+        let owners = storage
+            .owners(prefill_url, &tokens, 8192, Duration::from_millis(500))
+            .await;
+        debug!(
+            "ATOM PD request_id={} store owners {} in {:?}",
+            request_id,
+            if owners.is_some() {
+                "found"
+            } else {
+                "unavailable"
+            },
+            started.elapsed()
+        );
+        if let (Some(owners), Some(obj)) = (owners, kv_params.as_object_mut()) {
+            obj.insert("store_owners".to_string(), owners);
+        }
     }
 
     /// Relay mode with D dispatched concurrently (`--atom-pd-concurrent`).
@@ -3778,6 +4257,228 @@ mod tests {
         }
     }
 
+    /// D mock of a pair's server a parallel switch is draining.
+    async fn switched_away_decode_mock(hits: Arc<std::sync::atomic::AtomicUsize>) -> String {
+        serve(axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({"error": {
+                            "message": crate::core::parallel_switch::STOPPED, "code": 503}})),
+                    )
+                }
+            }),
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_switch_drained_decode_sends_the_leg_to_another_decode() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 10, StatusCode::OK).await;
+        let drained_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drained = switched_away_decode_mock(drained_hits.clone()).await;
+        let other = decode_mock(state.clone(), LateRoute::Missing).await;
+        let router = atom_test_router(&p, false);
+        let other_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(other.as_str())
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        router.worker_registry.register(other_worker.clone());
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let r = run_atom_pd(&router, &p, &drained, body, LateKvRun::default()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+        assert_eq!(drained_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let st = state.lock().unwrap();
+        assert_eq!(st.plain_hits, 1);
+        // The other decode got P's kv params, as the drained one would have.
+        assert_eq!(
+            st.plain_bodies[0]["kv_transfer_params"]["transfer_id"],
+            "xfer-1"
+        );
+        assert_eq!(other_worker.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_switch_stopped_prefill_sends_the_leg_to_another_prefill() {
+        let state: Shared = Default::default();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stopped = switched_away_decode_mock(hits.clone()).await;
+        let other = prefill_mock(state.clone(), 10, StatusCode::OK).await;
+        let d = decode_mock(state.clone(), LateRoute::Missing).await;
+        let mut router = create_test_pd_router();
+        let mut info = AtomPrefillInfo::default();
+        info.tp_sizes.insert(stopped.clone(), 1);
+        info.tp_sizes.insert(other.clone(), 1);
+        let a = Arc::new(AtomAdapter::new(Arc::new(info)));
+        router.backend = BackendType::Atom;
+        router.adapter = a;
+        let other_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(other.as_str())
+                .worker_type(WorkerType::Prefill {
+                    bootstrap_port: None,
+                })
+                .build(),
+        );
+        router.worker_registry.register(other_worker.clone());
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let r = run_atom_pd(&router, &stopped, &d, body, LateKvRun::default()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let st = state.lock().unwrap();
+        // the other P got the same prefill leg, and D its kv params
+        assert_eq!(st.prefill_bodies.len(), 1);
+        assert_eq!(st.prefill_bodies[0]["max_tokens"], 1);
+        assert_eq!(st.plain_hits, 1);
+        assert_eq!(
+            st.plain_bodies[0]["kv_transfer_params"]["transfer_id"],
+            "xfer-1"
+        );
+        assert_eq!(other_worker.load(), 0);
+    }
+
+    /// D mock streaming `frames`, then (with `evacuated`) an evacuation frame
+    /// carrying `evacuated` instead of `[DONE]`; it keeps every body it got.
+    async fn streaming_decode_mock(
+        bodies: Arc<std::sync::Mutex<Vec<Value>>>,
+        frames: &'static [&'static str],
+        evacuated: Option<Value>,
+    ) -> String {
+        serve(axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let bodies = bodies.clone();
+                let evacuated = evacuated.clone();
+                async move {
+                    bodies.lock().unwrap().push(body);
+                    let mut sse = String::new();
+                    for f in frames {
+                        sse += &format!("data: {f}\n\n");
+                    }
+                    match evacuated {
+                        // an object: the evacuation frame's body as given
+                        Some(frame) if frame.is_object() => {
+                            sse += &format!("data: {}\n\n", json!({"atom_evacuated": frame}))
+                        }
+                        Some(ids) => {
+                            sse += &format!(
+                                "data: {}\n\n",
+                                json!({"atom_evacuated": {"output_token_ids": ids,
+                                                          "text_tokens": 1,
+                                                          "handoff": {"transfer_id": 9}}})
+                            )
+                        }
+                        None => sse += "data: [DONE]\n\n",
+                    }
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                }
+            }),
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_evacuated_stream_goes_on_on_another_decode() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 10, StatusCode::OK).await;
+        let first = Arc::new(std::sync::Mutex::new(vec![]));
+        let second = Arc::new(std::sync::Mutex::new(vec![]));
+        let evacuated = streaming_decode_mock(
+            first.clone(),
+            &["{\"a\":1}", "{\"a\":2}"],
+            Some(json!([5, 6])),
+        )
+        .await;
+        let other = streaming_decode_mock(second.clone(), &["{\"b\":3}"], None).await;
+        let router = atom_test_router(&p, false);
+        let other_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(other.as_str())
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        router.worker_registry.register(other_worker.clone());
+        let body = json!({"model": "m", "stream": true,
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let run = LateKvRun {
+            is_stream: true,
+            ..Default::default()
+        };
+        let r = run_atom_pd(&router, &p, &evacuated, body, run).await;
+        assert_eq!(r.status, StatusCode::OK);
+        // one stream: the first decode's frames, then the other's, no
+        // evacuation frame
+        assert_eq!(
+            r.out,
+            Value::String(
+                "data: {\"a\":1}\n\ndata: {\"a\":2}\n\ndata: {\"b\":3}\n\ndata: [DONE]\n\n".into()
+            )
+        );
+        let second = second.lock().unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["atom_resume"]["output_token_ids"], json!([5, 6]));
+        assert_eq!(second[0]["atom_resume"]["text_tokens"], json!(1));
+        assert_eq!(second[0]["atom_resume"]["handoff"]["transfer_id"], json!(9));
+        assert_eq!(second[0]["kv_transfer_params"]["transfer_id"], "xfer-1");
+        assert!(first.lock().unwrap()[0].get("atom_resume").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unreceived_evacuation_is_sent_on_as_it_came() {
+        // the evacuated decode had not started pulling P's KV: the next one
+        // gets the request unchanged and pulls it from P, no Store resume
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 10, StatusCode::OK).await;
+        let first = Arc::new(std::sync::Mutex::new(vec![]));
+        let second = Arc::new(std::sync::Mutex::new(vec![]));
+        let evacuated = streaming_decode_mock(
+            first.clone(),
+            &[],
+            Some(json!({"output_token_ids": [], "pull": true})),
+        )
+        .await;
+        let other = streaming_decode_mock(second.clone(), &["{\"b\":3}"], None).await;
+        let router = atom_test_router(&p, false);
+        let other_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(other.as_str())
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        router.worker_registry.register(other_worker.clone());
+        let body = json!({"model": "m", "stream": true,
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let run = LateKvRun {
+            is_stream: true,
+            ..Default::default()
+        };
+        let r = run_atom_pd(&router, &p, &evacuated, body, run).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let second = second.lock().unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(second[0].get("atom_resume").is_none());
+        assert_eq!(second[0]["kv_transfer_params"]["transfer_id"], "xfer-1");
+    }
+
+    #[tokio::test]
+    async fn a_switch_drained_decode_with_no_other_decode_fails_the_request() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 10, StatusCode::OK).await;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drained = switched_away_decode_mock(hits.clone()).await;
+        let router = atom_test_router(&p, false);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let r = run_atom_pd(&router, &p, &drained, body, LateKvRun::default()).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.out);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn late_kv_dispatches_decode_before_prefill_answers() {
         let state: Shared = Default::default();
@@ -4321,6 +5022,7 @@ mod tests {
             policies,
             adapter,
             encode_timeout: Duration::from_secs(1),
+            store_owners: None,
             atom_pd_concurrent: false,
         }
     }

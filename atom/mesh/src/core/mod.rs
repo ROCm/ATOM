@@ -17,6 +17,7 @@ pub mod error;
 pub mod job_queue;
 pub mod listener;
 pub mod model_profile;
+pub mod parallel_switch;
 pub mod placement;
 pub mod prepare_pool;
 pub mod retry;

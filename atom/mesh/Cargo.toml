@@ -36,6 +36,7 @@ name = "ext_proc_envoy"
 required-features = ["ext-proc"]
 
 [dependencies]
+libc = "0.2"
 http-body-util = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
 axum = { version = "0.8.6", features = ["macros", "ws", "tracing"] }

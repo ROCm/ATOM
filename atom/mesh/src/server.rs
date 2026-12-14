@@ -707,6 +707,13 @@ async fn serve_with_prepare_pool(
     let router_manager = RouterManager::from_config(&config, &app_context).await?;
     let router: Arc<dyn RouterTrait> = router_manager.clone();
 
+    if !config.router_config.parallel_switch.pairs.is_empty() {
+        let _controller = crate::core::parallel_switch::spawn_controller(
+            app_context.worker_registry.clone(),
+            config.router_config.parallel_switch.clone(),
+        );
+    }
+
     if !config.router_config.health_check.disable_health_check {
         let _health_checker = app_context
             .worker_registry

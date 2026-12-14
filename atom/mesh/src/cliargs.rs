@@ -6,7 +6,7 @@ use crate::{
         EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig,
         RoutingMode, TokenizerCacheConfig,
     },
-    core::ConnectionMode,
+    core::{parallel_switch::ParallelSwitchConfig, ConnectionMode},
     observability::metrics::PrometheusConfig,
     server::{ServerConfig, ServerTlsConfig},
 };
@@ -521,6 +521,68 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Health Checks")]
     pub disable_health_check: bool,
 
+    // ==================== Parallel Switch ====================
+    /// A decode server and a prefill server on the same GPUs, one serving at
+    /// a time: OWNER_URL=GUEST_URL (repeatable; both registered as workers)
+    #[arg(long, help_heading = "Parallel Switch")]
+    pub parallel_switch_pair: Vec<String>,
+
+    /// Least seconds a pair stays on one side
+    #[arg(long, default_value_t = 300, help_heading = "Parallel Switch")]
+    pub parallel_switch_min_dwell_secs: u64,
+
+    /// Pressure above which a side asks for a pair
+    #[arg(long, default_value_t = 0.85, help_heading = "Parallel Switch")]
+    pub parallel_switch_high: f64,
+
+    /// Pressure the other side must be below to give one
+    #[arg(long, default_value_t = 0.6, help_heading = "Parallel Switch")]
+    pub parallel_switch_low: f64,
+
+    /// Requests queued or running on one prefill worker at pressure 1
+    #[arg(long, default_value_t = 24.0, help_heading = "Parallel Switch")]
+    pub parallel_switch_p_capacity_requests: f64,
+
+    /// Requests one decode worker serves at pressure 1
+    #[arg(long, default_value_t = 64.0, help_heading = "Parallel Switch")]
+    pub parallel_switch_d_capacity_requests: f64,
+
+    /// The pairs share one KV pool (engines run --parallel-switch-share-kv)
+    #[arg(long, default_value_t = false, help_heading = "Parallel Switch")]
+    pub parallel_switch_shared_kv: bool,
+
+    /// Recent conversations a server warms up after it starts
+    #[arg(long, default_value_t = 0, help_heading = "Parallel Switch")]
+    pub parallel_switch_warm: u64,
+
+    /// No switch in the first seconds after the controller starts (a cold cache)
+    #[arg(long, default_value_t = 0, help_heading = "Parallel Switch")]
+    pub parallel_switch_warmup_secs: u64,
+
+    /// Decode pressure 1 at this time per output token (ms); 0 = running count only
+    #[arg(long, default_value_t = 0.0, help_heading = "Parallel Switch")]
+    pub parallel_switch_d_tpot_target_ms: f64,
+
+    /// Prompt tokens (cache hits excluded) one prefill worker computes per second at pressure 1; 0 = queue count
+    #[arg(long, default_value_t = 0.0, help_heading = "Parallel Switch")]
+    pub parallel_switch_p_tokens_per_sec: f64,
+
+    /// Throughput-guided switching: move toward the bottleneck side, only to a split not measured slower
+    #[arg(long, default_value_t = false, help_heading = "Parallel Switch")]
+    pub parallel_switch_balance: bool,
+
+    /// Forecast horizon (s) a switch must pay off in, with --parallel-switch-balance
+    #[arg(long, default_value_t = 60, help_heading = "Parallel Switch")]
+    pub parallel_switch_forecast_secs: u64,
+
+    /// Tests and measurements: switch pair 0 at SECS:decode|prefill,... after start (no load policy then)
+    #[arg(long, default_value = "", help_heading = "Parallel Switch")]
+    pub parallel_switch_schedule: String,
+
+    /// A decode switching to prefill is evacuated after its step (streams resume on other decodes) instead of drained
+    #[arg(long, default_value_t = false, help_heading = "Parallel Switch")]
+    pub parallel_switch_evacuate: bool,
+
     // ==================== Tokenizer ====================
     /// Model path for loading tokenizer (HuggingFace ID or local path)
     #[arg(long, help_heading = "Tokenizer")]
@@ -798,6 +860,26 @@ impl CliArgs {
                 check_interval_secs: self.health_check_interval_secs,
                 endpoint: self.health_check_endpoint.clone(),
                 disable_health_check: self.disable_health_check,
+            })
+            .parallel_switch(ParallelSwitchConfig {
+                pairs: ParallelSwitchConfig::parse_pairs(&self.parallel_switch_pair)
+                    .map_err(|reason| ConfigError::ValidationFailed { reason })?,
+                min_dwell_secs: self.parallel_switch_min_dwell_secs,
+                high: self.parallel_switch_high,
+                low: self.parallel_switch_low,
+                p_capacity_requests: self.parallel_switch_p_capacity_requests,
+                d_capacity_requests: self.parallel_switch_d_capacity_requests,
+                shared_kv: self.parallel_switch_shared_kv,
+                warm: self.parallel_switch_warm,
+                warmup_secs: self.parallel_switch_warmup_secs,
+                d_tpot_target_ms: self.parallel_switch_d_tpot_target_ms,
+                p_tokens_per_sec: self.parallel_switch_p_tokens_per_sec,
+                schedule: ParallelSwitchConfig::parse_schedule(&self.parallel_switch_schedule)
+                    .unwrap_or_else(|e| panic!("--parallel-switch-schedule: {e}")),
+                evacuate: self.parallel_switch_evacuate,
+                balance: self.parallel_switch_balance,
+                forecast_secs: self.parallel_switch_forecast_secs,
+                ..Default::default()
             })
             .tokenizer_cache(TokenizerCacheConfig {
                 enable_l0: self.tokenizer_cache_enable_l0,
@@ -1348,6 +1430,21 @@ impl Default for CliArgs {
             health_check_interval_secs: 60,
             health_check_endpoint: "/health".to_string(),
             disable_health_check: false,
+            parallel_switch_pair: Vec::new(),
+            parallel_switch_min_dwell_secs: 300,
+            parallel_switch_high: 0.85,
+            parallel_switch_low: 0.6,
+            parallel_switch_p_capacity_requests: 24.0,
+            parallel_switch_d_capacity_requests: 64.0,
+            parallel_switch_shared_kv: false,
+            parallel_switch_warm: 0,
+            parallel_switch_warmup_secs: 0,
+            parallel_switch_d_tpot_target_ms: 0.0,
+            parallel_switch_p_tokens_per_sec: 0.0,
+            parallel_switch_schedule: String::new(),
+            parallel_switch_evacuate: false,
+            parallel_switch_balance: false,
+            parallel_switch_forecast_secs: 60,
             model_path: None,
             tokenizer_path: None,
             chat_template: None,

@@ -185,6 +185,9 @@ pub struct RouterConfig {
     pub tool_call_parser: Option<String>,
     #[serde(default)]
     pub tokenizer_cache: TokenizerCacheConfig,
+    /// Prefill/decode pairs sharing GPUs (`core::parallel_switch`).
+    #[serde(default)]
+    pub parallel_switch: crate::core::parallel_switch::ParallelSwitchConfig,
 }
 
 /// Default `--prepare-queue-timeout-ms`.
@@ -736,6 +739,7 @@ impl Default for RouterConfig {
             reasoning_parser: None,
             tool_call_parser: None,
             tokenizer_cache: TokenizerCacheConfig::default(),
+            parallel_switch: Default::default(),
         }
     }
 }

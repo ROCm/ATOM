@@ -182,6 +182,91 @@ impl StorageSources {
         cached
     }
 
+    /// Where each chunk of `tokens` is held in the store `worker` reads, for
+    /// `ATOM_MESH_PD_STORE_OWNERS`: P's key layout and, per chunk and rank, the host of
+    /// the owner holding that rank's object (null where no pool holds it). The decode
+    /// instance loads from the Store what its own node holds and pulls the rest from P.
+    /// None when `worker` reads no store, or no pool answers within `timeout`.
+    pub async fn owners(
+        &self,
+        worker: &str,
+        tokens: &[u32],
+        max_chunks: usize,
+        timeout: Duration,
+    ) -> Option<serde_json::Value> {
+        let source = (self.sources.lock().iter())
+            .find(|source| source.chain_check_passed && source.readers.contains(worker))
+            .cloned()?;
+        let report = &source.report;
+        let chunk = report.chunk_tokens as usize;
+        let world = report.world.max(1);
+        let chunks = (tokens.len().checked_div(chunk).unwrap_or(0)).min(max_chunks);
+        if chunks == 0 {
+            return None;
+        }
+        let chain = keys::chunk_chain(&tokens[..chunks * chunk], chunk);
+        let keys = keys::rank_keys(&report.namespace, world, world, &chain);
+        // Per-NIC pools run several masters on one host: with
+        // ATOM_MESH_MOONCAKE_ADMIN_PORT_OFFSET, each master's admin port is its RPC
+        // port plus the offset, else `--mooncake-admin-port` for every master.
+        let offset: Option<u16> = std::env::var("ATOM_MESH_MOONCAKE_ADMIN_PORT_OFFSET")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        let admin_port = |master: &str| {
+            let rpc = master
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok());
+            match (offset, rpc) {
+                (Some(offset), Some(rpc)) => rpc.saturating_add(offset),
+                _ => self.admin_port,
+            }
+        };
+        let admins: Vec<String> = (report.masters.iter())
+            .map(|master| mooncake::admin_url(master, admin_port(master)))
+            .collect();
+        let batches: Vec<&[String]> = keys.chunks(mooncake::BATCH_KEYS).collect();
+        let asked = admins.iter().flat_map(|admin| {
+            (batches.iter())
+                .map(move |batch| mooncake::query_owners(&self.client, admin, batch, timeout))
+        });
+        let answers = join_all(asked).await;
+        let mut owner: Vec<Option<String>> = vec![None; keys.len()];
+        let mut answered = false;
+        for pool in answers.chunks(batches.len()) {
+            for (answer, first) in pool.iter().zip((0..).step_by(mooncake::BATCH_KEYS)) {
+                let Ok(found) = answer else { continue };
+                answered = true;
+                for (slot, found) in owner[first..].iter_mut().zip(found) {
+                    if slot.is_none() {
+                        *slot = found.clone();
+                    }
+                }
+            }
+        }
+        if !answered {
+            return None;
+        }
+        let host = |endpoint: &Option<String>| {
+            endpoint
+                .as_deref()
+                .map(|e| e.rsplit_once(':').map_or(e, |(host, _)| host).to_string())
+        };
+        // `keys` is rank-major: rank r's chunk c is at r * chunks + c.
+        let owners: Vec<Vec<Option<String>>> = (0..chunks)
+            .map(|c| {
+                (0..world as usize)
+                    .map(|r| host(&owner[r * chunks + c]))
+                    .collect()
+            })
+            .collect();
+        Some(serde_json::json!({
+            "namespace": report.namespace,
+            "world": world,
+            "chunk_tokens": report.chunk_tokens,
+            "owners": owners,
+        }))
+    }
+
     fn read(&self, source: &StorageSource) -> Read {
         Read {
             id: source.id.clone(),
