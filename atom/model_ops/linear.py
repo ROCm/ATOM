@@ -28,6 +28,7 @@ from aiter.utility import fp4_utils
 from torch import nn
 
 from atom.config import QuantizationConfig, get_current_atom_config
+from atom.model_ops.bf16_gemv import bf16_gemv, bf16_gemv_config
 from atom.model_ops.blockscale import dequantize_fp8_weight
 from atom.model_ops.communication_op import tensor_model_parallel_all_reduce
 from atom.model_ops.utils import (
@@ -1787,9 +1788,12 @@ class LinearBase(nn.Module):
             if self.bias is not None:
                 y += self.bias
         elif self.quant_type.value == QuantType.No.value:
+            gemv = bf16_gemv_config(x, self.weight, self.bias, otype, out)
+            if gemv is not None:
+                y = bf16_gemv(x, self.weight, gemv, out)
             # The AITER wheel used by RTP-LLM rejects an explicit out=None;
             # omit the keyword when no output buffer was requested.
-            if out is None:
+            elif out is None:
                 y = tgemm.mm(x, self.weight, self.bias, otype=otype)
             else:
                 y = tgemm.mm(x, self.weight, self.bias, otype=otype, out=out)

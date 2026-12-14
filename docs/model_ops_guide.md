@@ -6,7 +6,7 @@ ATOM (AiTer Optimized Model) wraps AITER kernels with model-level abstractions f
 
 | ATOM Class | File | AITER Kernel / Import | Purpose |
 |---|---|---|---|
-| `LinearBase` | `linear.py` | `tgemm.mm`, `gemm_a8w8`, `gemm_a8w8_bpreshuffle`, `gemm_a8w8_blockscale_bpreshuffle`, `gemm_a4w4` | Quantized linear dispatch |
+| `LinearBase` | `linear.py` | `tgemm.mm`, `gemm_a8w8`, `gemm_a8w8_bpreshuffle`, `gemm_a8w8_blockscale_bpreshuffle`, `gemm_a4w4`; Triton `bf16_gemv` (one gfx942 BF16 row) | Quantized linear dispatch |
 | `ColumnParallelLinear` | `linear.py` | (inherits `LinearBase`) | Column-sharded TP linear |
 | `RowParallelLinear` | `linear.py` | (inherits `LinearBase`) | Row-sharded TP linear |
 | `QKVParallelLinear` | `linear.py` | (inherits `ColumnParallelLinear`) | Fused Q/K/V projection |
@@ -24,7 +24,7 @@ ATOM (AiTer Optimized Model) wraps AITER kernels with model-level abstractions f
 | `GemmaRMSNorm` (per_1x32 FP8 mode) | `layernorm.py`, `gemma_rmsnorm_mxfp8.py` | Triton `_gemma_rmsnorm_mxfp8_kernel` | Gemma RMSNorm (`x * (1 + w)`, optional residual add) writing the MXFP8 input (E4M3 values, an E8M0 scale per 32 columns) of the native 1x32 FP8 linear it feeds; opted into with `mxfp8_out=True` and a per_1x32 FP8 quant config (a DSpark draft passes `mxfp8_input_config(linear)`); a per_1x32 config alone keeps the bf16 norm |
 | `SiluAndMul` | `activation.py` | `aiter.silu_and_mul` | SiLU gated activation |
 | `VocabParallelEmbedding` | `embed_head.py` | `F.embedding` + TP all-reduce | Vocab embedding |
-| `ParallelLMHead` | `embed_head.py` | `tgemm.mm` + `tensor_model_parallel_all_gather` | LM output head |
+| `ParallelLMHead` | `embed_head.py` | `tgemm.mm` (Triton `bf16_gemv` for one gfx942 row) + `tensor_model_parallel_all_gather` | LM output head |
 | `shared_peer_embedding` | `peer_embedding.py` | Triton `_peer_embedding_kernel` (HIP IPC) | A vocab-parallel embedding read from each row's owner rank's shard in one launch (a DSpark draft shares its target's). DeepSeek-V4.1's native DSpark draft reads its anchors through it inside the block-state launch (`deepseek_v41/dspark.py` `build_peer_block_state`) and its noise row once, never through the custom all-reduce |
 | `VerifyHead`, `ShardedPicks`, `ArgmaxVerifyHead`, `argmax_lm_head` | `verify_head.py`, `lm_head_argmax.py` | `tgemm.mm` + Triton `_lm_head_argmax_pack_kernel` | What `ModelRunner` asks of a verify head after the forward (`VerifyHead`: `sample_token_ids`, `samples_step`), a vocab-sharded head's picks (`ShardedPicks`), and a drafted model's Triton verify head (`ArgmaxVerifyHead`, behind the shared mono LM head launch `atom/mono/lm_head` where that serves): each row's id over the vocab shards (greedy, or a temperature row's Gumbel-max draw) and the verify on them, in place of the logits' gather, the sampler and the rejection sampler |
 | `IdVerifiers`, `IdVerifier`, `VerifyOutput`, `HeadDraw` | `verify_ids.py` | Triton `_verify_ids_kernel` | A verify's output ids and spec status from a head's ids (exact match, or forced acceptance), at fixed addresses per width; the step's draw parameters |
@@ -47,6 +47,7 @@ ATOM is a thin model-level inference engine. Every compute-heavy operation deleg
 | ATOM Wrapper | AITER Function / Import Path | Backend Type |
 |---|---|---|
 | `LinearBase.forward` (No quant) | `aiter.tuned_gemm.tgemm.mm` | hipBLASLt |
+| `LinearBase.forward` (No quant, one BF16 row of a `bf16_gemv` shape, gfx942) | `atom.model_ops.bf16_gemv.bf16_gemv` | Triton |
 | `LinearBase.forward` (per_Tensor FP8) | `aiter.tuned_gemm.tgemm.mm` with scales | hipBLASLt |
 | `LinearBase.forward` (per_Token INT8) | `aiter.gemm_a8w8` | CK |
 | `LinearBase.forward` (per_Token FP8) | `aiter.gemm_a8w8_bpreshuffle` | CK |
@@ -99,6 +100,9 @@ LinearBase (nn.Module)
 | `per_1x32` | MXFP4 (`fp4x2`) | `gemm_a4w4` (preshuffled: K a multiple of 256, see MXFP4 K alignment) | `[N, ceil(K/32)]` (e8m0) |
 
 When `x_scale` is not provided, the input is dynamically quantized via `get_hip_quant(quant_type)`.
+On gfx942, a `No` layer given one BF16 row, with no bias and a `(N, K, output dtype)` listed in
+`bf16_gemv._CONFIGS` (DeepSeek-V4.1-Flash TP4's compressors and indexer `weights_proj`), runs the
+Triton `bf16_gemv` instead of `tgemm.mm`; the LM head's vocab shard does the same.
 
 ### Tensor parallel sharding
 
@@ -457,7 +461,7 @@ Partitions the vocabulary across TP ranks. Each rank holds `num_embeddings / tp_
 Extends `VocabParallelEmbedding` for the output projection. Key differences:
 
 - **Forward** extracts only the last token per sequence during prefill (via `cu_seqlens_q[1:] - 1`).
-- Uses `tgemm.mm(x, self.weight, self.bias)` for the logit computation (not `F.linear`).
+- Uses `tgemm.mm(x, self.weight, self.bias)` for the logit computation (not `F.linear`), or on gfx942 `bf16_gemv` for one row of a listed shard shape.
 - Calls `tensor_model_parallel_all_gather()` to gather logits across TP ranks.
 
 ## Rotary position embedding (RoPE)
