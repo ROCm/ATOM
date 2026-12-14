@@ -58,7 +58,6 @@ INEXACT = (
     "batched_logp_nograd",
     "prefill_graph",
     "xattn_kv",
-    "aiter_rmsnorm",
 )
 # checks the lean attention, the no-grad graphs and the training graphs against eager on every call
 DEBUG = ("verify",)
