@@ -96,6 +96,7 @@ def test_the_in_actor_reference_is_refused_with_routing_replay() -> None:
     engine_config = worker._build_engine_config("megatron_native", {}, {})
     assert engine_config["moe_enable_routing_replay"] is True
     cfg = AtomRLConfig()
+    cfg.policy.generation_backend = "vllm"
     cfg.algorithm.name = "grpo"
     cfg.algorithm.grpo.kl_coeff = 0.01
     cfg.controller.ray.ref_in_actor = True
@@ -123,4 +124,27 @@ def test_routing_replay_needs_room_below_the_sequence_length(switch) -> None:
     with pytest.raises(ValueError, match="moe.r3 with policy.max_prompt_length"):
         check_setup(cfg, on_ray)
     cfg.policy.max_prompt_length = 4095
+    check_setup(cfg, on_ray)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [TrainerPath("rl", rollout="fifo"), TrainerPath("rl", rollout="engine")],
+    ids=["fifo", "engine"],
+)
+def test_only_the_ray_http_atom_rollout_takes_r3_or_a_dsv4_fp8_actor(path) -> None:
+    """The ATOM Ray servers return the routed experts and run the FP8 formats
+    the DSV4 actor's fake quant follows; the in-process AtomEngine does neither."""
+    on_ray = TrainerPath("rl", rollout="ray_http")
+    cfg = AtomRLConfig()
+    cfg.policy.generation_backend = "atom"
+    cfg.moe.r3.enabled = True
+    with pytest.raises(ValueError, match="moe.r3 with policy.generation_backend"):
+        check_setup(cfg, path)
+    check_setup(cfg, on_ray)
+    cfg.moe.r3.enabled = False
+    cfg.policy.training_backend = "megatron_lumen_dsv4"
+    cfg.quantization.training.fp8 = "e4m3"
+    with pytest.raises(ValueError, match="quantization.training.fp8 on megatron_lumen"):
+        check_setup(cfg, path)
     check_setup(cfg, on_ray)

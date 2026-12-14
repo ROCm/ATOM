@@ -32,6 +32,7 @@ def _sent_dtypes(monkeypatch) -> dict[str, torch.dtype]:
         _engine=SimpleNamespace(get_per_tensor_param=lambda: (iter(_PARAMS), None)),
         rank=0,
         _rdma_weight_group=object(),
+        _offload_exported_params=lambda: None,
     )
     AtomActorWorker.send_weights_rdma(worker, version=1, bucket_size_mb=1)
     return sent

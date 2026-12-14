@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""Parameter and gradient offload of the Megatron engine.
+
+Megatron's DDP buffers do the copying; these pin when the engine asks them
+to, which is what lets a colocated rollout engine use the memory.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from atomrl.core.protocol import DataProto
+from atomrl.engine.training.megatron_engine import MegatronEngine
+from atomrl.workers.actor_worker import AtomActorWorker
+
+
+class _Buffer:
+    """Records the calls a Megatron ``_ParamAndGradBuffer`` receives."""
+
+    def __init__(self, name, events):
+        self.name = name
+        self.events = events
+        self.param_data = torch.zeros(1)
+
+    def offload_to_cpu(self, move_params=True, move_grads=True):
+        self.events.append((self.name, "offload", move_params, move_grads))
+
+    def reload_from_cpu(self, move_params=True, move_grads=True):
+        self.events.append((self.name, "reload", move_params, move_grads))
+
+
+@pytest.fixture
+def events(monkeypatch):
+    events = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("synchronize"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    return events
+
+
+def _engine(events, param_offload=True):
+    engine = object.__new__(MegatronEngine)
+    engine.engine_config = {"param_offload": param_offload}
+    engine.mode = None
+    engine._ddp = SimpleNamespace(
+        buffers=[_Buffer("dense", events)],
+        expert_parallel_buffers=[_Buffer("expert", events)],
+    )
+    return engine
+
+
+def _moved(direction, move_grads):
+    return [
+        ("dense", direction, True, move_grads),
+        ("expert", direction, True, move_grads),
+        "synchronize",
+        "empty_cache",
+    ]
+
+
+def test_train_mode_reloads_params_and_grads_and_offloads_both_on_exit(events):
+    engine = _engine(events)
+
+    with engine.train_mode():
+        assert events == _moved("reload", move_grads=True)
+        assert engine.mode == "train"
+
+    assert events == _moved("reload", move_grads=True) + _moved(
+        "offload", move_grads=True
+    )
+
+
+def test_eval_mode_leaves_grads_offloaded(events):
+    engine = _engine(events)
+
+    with engine.eval_mode():
+        assert events == _moved("reload", move_grads=False)
+
+    assert events[4:] == _moved("offload", move_grads=True)
+
+
+def test_nothing_moves_without_param_offload(events):
+    engine = _engine(events, param_offload=False)
+    engine._save_dist_checkpoint = lambda path, step: True
+
+    with engine.train_mode():
+        pass
+    with engine.eval_mode():
+        pass
+    assert engine.save_dist_checkpoint("/ckpt")
+
+    assert events == []
+
+
+def test_offload_refuses_buffers_without_parameters(events):
+    # Without the distributed optimizer the parameters live outside the buffers.
+    engine = _engine(events)
+    engine._ddp.buffers[0].param_data = None
+
+    with (
+        pytest.raises(RuntimeError, match="distributed optimizer"),
+        engine.train_mode(),
+    ):
+        pass
+
+
+def test_checkpoint_save_runs_with_params_on_gpu(events):
+    engine = _engine(events)
+    engine._save_dist_checkpoint = (
+        lambda path, step: events.append(("save", path, step)) or True
+    )
+
+    assert engine.save_dist_checkpoint("/ckpt", global_step=3)
+
+    assert events == (
+        _moved("reload", move_grads=False)
+        + [("save", "/ckpt", 3)]
+        + _moved("offload", move_grads=True)
+    )
+
+
+def test_checkpoint_load_offloads_even_when_it_fails(events):
+    engine = _engine(events)
+
+    def fail(path):
+        events.append("load")
+        raise OSError("missing shard")
+
+    engine._load_dist_checkpoint = fail
+
+    with pytest.raises(OSError):
+        engine.load_dist_checkpoint("/ckpt")
+
+    assert events == _moved("reload", move_grads=False) + ["load"] + _moved(
+        "offload", move_grads=True
+    )
+
+
+def test_the_worker_runs_the_megatron_passes_with_the_params_on_the_gpu(
+    events, monkeypatch
+):
+    engine = _engine(events)
+    monkeypatch.setattr(
+        engine,
+        "engine_compute_log_probs",
+        lambda batch: events.append(("log_probs", engine.mode)) or batch,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        engine,
+        "engine_update_policy",
+        lambda batch: events.append(("update", engine.mode)) or {},
+        raising=False,
+    )
+    engine._tp_rank, engine._pp_rank, engine._pp_size = 0, 0, 1
+    worker = object.__new__(AtomActorWorker)
+    worker._engine = engine
+    batch = DataProto(tensors={"input_ids": torch.ones(1, 2, dtype=torch.long)})
+
+    worker.compute_log_probs(batch)
+    assert events == [
+        *_moved("reload", False),
+        ("log_probs", "eval"),
+        *_moved("offload", True),
+    ]
+    events.clear()
+    worker.update_policy(batch)
+    assert events == [
+        *_moved("reload", True),
+        ("update", "train"),
+        *_moved("offload", True),
+    ]

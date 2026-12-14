@@ -162,6 +162,33 @@ def scan_named_tensors(
     }
 
 
+def compare_digests(
+    before: dict[str, str],
+    after: dict[str, str],
+    *,
+    volatile: Iterable[str] = (),
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Tensors of ``before`` that are gone or differ in ``after``; ``volatile`` ones
+    (those that change without a weight update) are left out."""
+    skip = set(volatile)
+    names = sorted(set(before) - skip)
+    changed = [n for n in names if n in after and after[n] != before[n]]
+    missing = [n for n in names if n not in after]
+    added = sorted(set(after) - set(before) - skip)
+    return {
+        "tensors": len(names),
+        "volatile": len(skip & set(before)),
+        "changed_count": len(changed),
+        "changed": changed[:limit],
+        "missing_count": len(missing),
+        "missing": missing[:limit],
+        "added_count": len(added),
+        "added": added[:limit],
+        "identical": not changed and not missing and not added,
+    }
+
+
 @torch.no_grad()
 def sampled_tensor_integrity(
     name: str,

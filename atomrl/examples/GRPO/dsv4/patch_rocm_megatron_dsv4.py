@@ -3,23 +3,24 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Add DSV4 support to ROCm/Megatron-LM (rocm_dev branch).
+"""Patch ROCm/Megatron-LM for AtomRL's DSV4 trainer.
 
-Adds the minimal TransformerConfig fields and TransformerBlock/Layer hooks
-needed by Lumen's ``get_dsv4_spec()`` to construct the DSV4 model.  The actual
-DSV4 attention/compressor/indexer/HC layers come from the Lumen library — this
-patch only makes Megatron's config and block infrastructure accept them.
+The DSV4 model patches are Lumen's SOURCE patch set (``atomrl.lumen.patches.source``,
+tag ``dsv4``), the same code Lumen's pretraining runs. This script applies
+them, checks that each one actually wrote its code, and adds what only AtomRL
+needs:
 
-Changes:
-  1. TransformerConfig: add 'dsv4' to experimental_attention_variant Literal,
-     add dsv4_* fields (hc_mult, compress_ratios, window_size, etc.),
-     add dsv4_mode post_init flag.
-  2. TransformerBlock: add HCHeadParams on last PP rank when dsv4_mode.
-  3. TransformerLayer: add per-layer HC params (hc_attn_fn/base/scale,
-     hc_ffn_fn/base/scale) when dsv4_mode.
+  1. R3 routing replay: backward replay during activation-checkpoint
+     recompute, FIFO replay and forward/recompute diagnostics.
+  2. HybridDeviceOptimizer: foreach disabled, streamed full-offload Adam/SGD.
+  3. DistributedOptimizer: FP32 shard detach, offloaded grad copy, HDO
+     checkpoint ordering.
+
+The patch registry imports neither torch nor aiter, so patching runs before
+either is installed.
 
 Usage (inside container):
-    python3 examples/GRPO/dsv4/patch_rocm_megatron_dsv4.py /workspace/Megatron-LM
+    python3 atomrl/examples/GRPO/dsv4/patch_rocm_megatron_dsv4.py /workspace/Megatron-LM
 """
 
 from __future__ import annotations
@@ -28,11 +29,151 @@ import ast
 import os
 import re
 import sys
+from collections.abc import Callable
 
 CHECKPOINT_REPLAY_CAPABILITY = "ATOMRL_R3_CAPABILITY_CHECKPOINT_REPLAY_BACKWARD"
 ROUTER_REPLAY_FIFO_CAPABILITY = "ATOMRL_R3_CAPABILITY_ROUTER_REPLAY_FIFO"
 REPLAY_DIAGNOSTICS_CAPABILITY = "ATOMRL_R3_CAPABILITY_REPLAY_DIAGNOSTICS"
 STREAMED_ADAM_CAPABILITY = "ATOMRL_DSV4_CAPABILITY_STREAMED_ADAM"
+
+_CONFIG = "megatron/core/transformer/transformer_config.py"
+_MOE_UTILS = "megatron/core/transformer/moe/moe_utils.py"
+_ROUTER = "megatron/core/transformer/moe/router.py"
+_BLOCK = "megatron/core/transformer/transformer_block.py"
+_LAYER = "megatron/core/transformer/transformer_layer.py"
+
+# Code each Lumen DSV4 patch writes. Lumen's patches are string replacements
+# that skip silently when an anchor moved, so every one is checked afterwards.
+LUMEN_DSV4_PATCH_MARKERS: dict[str, tuple[tuple[str, str], ...]] = {
+    "dsv4_transformer_config": ((_CONFIG, "dsv4_mode: bool = False"),),
+    "moe_sqrtsoftplus": (
+        (_CONFIG, "Literal['softmax', 'sigmoid', 'sqrtsoftplus']"),
+        (_CONFIG, "only supports sigmoid or sqrtsoftplus score function"),
+        (_MOE_UTILS, 'elif score_function == "sqrtsoftplus":'),
+        # Scores of the sequence-wise balance loss.
+        (_MOE_UTILS, 'if fused and score_function != "sqrtsoftplus":'),
+    ),
+    "dsv4_training_config": ((_CONFIG, "moe_router_freeze_gate: bool = False"),),
+    "moe_router_freeze": ((_ROUTER, "if self.config.moe_router_freeze_gate:"),),
+    "dsv4_hash_routing": (
+        (
+            "megatron/core/models/gpt/gpt_model.py",
+            (
+                "            input_ids=input_ids,\n"
+                "            **(extra_block_kwargs or {}),"
+            ),
+        ),
+        (_BLOCK, "        input_ids: Optional[Tensor] = None,\n        *,"),
+        (_LAYER, 'input_ids = kwargs.pop("input_ids", None)'),
+        (
+            "megatron/core/transformer/moe/moe_layer.py",
+            (
+                "probs, routing_map = self.route(hidden_states, padding_mask, "
+                "input_ids=input_ids)"
+            ),
+        ),
+        (_ROUTER, "input_ids.transpose(0, 1).reshape(-1)"),
+        (_MOE_UTILS, "top_indices = tid2eid[input_ids].long()"),
+        # Hash layers look up tid2eid and never replay R3 routes.
+        (_MOE_UTILS, "if router_replay is None or tid2eid is not None:"),
+        # ... and carry no balance loss.
+        (_ROUTER, "            and self.tid2eid is None\n        ):"),
+        # The MTP layer is never hash-routed.
+        (_ROUTER, "            and not self.is_mtp_layer\n"),
+    ),
+    "skip_none_router_expert_bias": (
+        (
+            "megatron/core/distributed/finalize_model_grads.py",
+            "if getattr(module, 'expert_bias', None) is not None and getattr(",
+        ),
+    ),
+    "dist_ckpt_skip_dsv4_norms": (
+        (
+            "megatron/core/dist_checkpointing/strategies/torch.py",
+            "_LUMEN_OPTIONAL_MISSING_SUFFIXES",
+        ),
+    ),
+    "shared_expert_clamp": (
+        (
+            "megatron/core/transformer/moe/shared_experts.py",
+            "if not config.activation_func_clamp_shared_expert:",
+        ),
+    ),
+    "dsv4_transformer_block": (
+        (_BLOCK, "self.hc_util = DeepSeekV4HyperConnectionUtil(self.config)"),
+        (_BLOCK, "self.dsv4_mtp_hc_state = hidden_states"),
+    ),
+    "dsv4_mtp": (
+        (
+            "megatron/core/models/gpt/gpt_model.py",
+            '"dsv4_hc_state": self.decoder.__dict__.pop("dsv4_mtp_hc_state")',
+        ),
+    ),
+    "dsv4_transformer_layer": ((_LAYER, "self.hc_attn_fn = nn.Parameter("),),
+    "dsv4_eav_specs": (
+        (
+            "megatron/core/models/gpt/experimental_attention_variant_module_specs.py",
+            'elif config.experimental_attention_variant == "dsv4":',
+        ),
+    ),
+    "tp_layers_condition_init": (
+        (
+            "megatron/core/tensor_parallel/layers.py",
+            "def condition_init_method(config, init_method):",
+        ),
+    ),
+}
+# Code written by earlier Lumen versions that the current patches repair.
+LUMEN_DSV4_STALE_CODE: tuple[tuple[str, str], ...] = (
+    (_MOE_UTILS, "if scaling_factor and tid2eid is None:"),
+    (
+        _ROUTER,
+        ("input_ids.reshape(-1)\n" "                    if self.tid2eid is not None"),
+    ),
+)
+
+
+def apply_lumen_dsv4_patches(megatron_root: str) -> dict[str, bool]:
+    """Apply Lumen's DSV4 SOURCE patches; returns ``{patch name: changed}``."""
+    from atomrl.lumen.patches.cli import apply_megatron_source_patches
+
+    results = apply_megatron_source_patches(megatron_root, tags={"dsv4"})
+    skipped = {
+        name: result.reason for name, result in results.items() if result.skipped
+    }
+    if skipped:
+        raise RuntimeError(f"Lumen DSV4 patches were skipped: {skipped}")
+    return {name: bool(result.return_value) for name, result in results.items()}
+
+
+def _read_megatron_file(megatron_root: str, relpath: str) -> str:
+    try:
+        with open(os.path.join(megatron_root, relpath)) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _validate_lumen_patches(megatron_root: str, applied) -> list[str]:
+    problems = []
+    unknown = sorted(set(applied) - set(LUMEN_DSV4_PATCH_MARKERS))
+    if unknown:
+        problems.append(
+            f"Lumen DSV4 patches without a marker in this script: {unknown}"
+        )
+    missing = sorted(set(LUMEN_DSV4_PATCH_MARKERS) - set(applied))
+    if missing:
+        problems.append(f"Lumen DSV4 patches were not applied: {missing}")
+    for name, markers in LUMEN_DSV4_PATCH_MARKERS.items():
+        for relpath, marker in markers:
+            if marker not in _read_megatron_file(megatron_root, relpath):
+                problems.append(f"{name}: {relpath} lacks {marker!r}")
+    for relpath, stale in LUMEN_DSV4_STALE_CODE:
+        if stale in _read_megatron_file(megatron_root, relpath):
+            problems.append(
+                f"{relpath} still has {stale!r} from an earlier Lumen version"
+            )
+    return problems
 
 
 def _stamp_capabilities(content: str, markers: tuple[str, ...]) -> str:
@@ -54,19 +195,6 @@ def _stamp_capabilities(content: str, markers: tuple[str, ...]) -> str:
     return f"{content}{separator}\n{assignments}\n"
 
 
-def patch_file(path: str, replacements: list[tuple[str, str]]) -> bool:
-    with open(path) as f:
-        content = f.read()
-    original = content
-    for old, new in replacements:
-        content = content.replace(old, new)
-    if content != original:
-        with open(path, "w") as f:
-            f.write(content)
-        return True
-    return False
-
-
 def _top_level_source_extent(content: str, start: int) -> tuple[int, int]:
     """Return the extent of one top-level def/class starting at ``start``."""
     line_end = content.find("\n", start)
@@ -79,200 +207,38 @@ def _top_level_source_extent(content: str, start: int) -> tuple[int, int]:
     return start, end
 
 
-def _find_router_definition(
+def _checkpoint_function_extent(content: str) -> tuple[int, int] | None:
+    class_definition = re.search(r"(?m)^class CheckpointFunction\(", content)
+    if class_definition is None:
+        return None
+    return _top_level_source_extent(content, class_definition.start())
+
+
+def _patch_checkpoint_recompute(
     megatron_root: str,
-) -> tuple[str, str, int, int] | None:
-    """Find the preferred file that actually defines the routing function."""
-    moe_dir = os.path.join(megatron_root, "megatron", "core", "transformer", "moe")
-    for filename in ("moe_utils.py", "router.py"):
-        candidate = os.path.join(moe_dir, filename)
-        if not os.path.isfile(candidate):
-            continue
-        with open(candidate) as f:
-            content = f.read()
-        definition = re.search(
-            r"(?m)^def topk_routing_with_score_function\(",
-            content,
-        )
-        if definition is not None:
-            start, end = _top_level_source_extent(content, definition.start())
-            return candidate, content, start, end
-    return None
+    *,
+    marker: str,
+    wrap: Callable[[str], str],
+    is_patched: Callable[[str], bool],
+    capability: str,
+    name: str,
+) -> bool:
+    """Wrap ``CheckpointFunction``'s recompute in ``wrap(indent)`` and stamp ``capability``.
 
-
-def _literal_tokens(values: str) -> set[str]:
-    return set(re.findall(r"""["']([^"']+)["']""", values))
-
-
-def _config_has_exact_sqrtsoftplus(content: str) -> bool:
-    score_literal = re.search(
-        r"moe_router_score_function:\s*Literal\[(?P<values>[^\]]+)\]",
-        content,
-    )
-    return score_literal is not None and "sqrtsoftplus" in _literal_tokens(
-        score_literal.group("values")
-    )
-
-
-def patch_transformer_config(megatron_root: str) -> bool:
-    path = os.path.join(
-        megatron_root, "megatron", "core", "transformer", "transformer_config.py"
-    )
-
-    with open(path) as f:
-        content = f.read()
-    original = content
-
-    # 1. Add 'dsv4' to the Literal type
-    content = content.replace(
-        "Literal['gated_delta_net', 'dsa']",
-        "Literal['gated_delta_net', 'dsa', 'dsv4']",
-    )
-
-    # 2. Admit the DSV4 checkpoint's score function without changing defaults.
-    score_literal = re.compile(
-        r"(moe_router_score_function:\s*Literal\[)(?P<values>[^\]]+)(\])"
-    )
-
-    def add_sqrtsoftplus(match: re.Match[str]) -> str:
-        values = match.group("values")
-        if "sqrtsoftplus" in _literal_tokens(values):
-            return match.group(0)
-        quote = '"' if '"' in values else "'"
-        return (
-            f"{match.group(1)}{values}, {quote}sqrtsoftplus{quote}" f"{match.group(3)}"
-        )
-
-    content = score_literal.sub(add_sqrtsoftplus, content, count=1)
-
-    # 3. DSV4 uses its checkpoint expert bias with sqrtsoftplus. Megatron's
-    # upstream validation only admits expert bias with sigmoid.
-    expert_bias_guard = re.compile(
-        r"(self\.moe_router_enable_expert_bias\s+and\s+)"
-        r"self\.moe_router_score_function\s*!=\s*[\"']sigmoid[\"']"
-    )
-    content = expert_bias_guard.sub(
-        r'\1self.moe_router_score_function not in ("sigmoid", "sqrtsoftplus")',
-        content,
-        count=1,
-    )
-
-    # 4. Add DSV4 fields after the DSA section
-    # Find the right place — after the last DSA field
-    dsa_marker = "    ####################\n    # DSA\n    ####################"
-    if dsa_marker in content and "dsv4_mode: bool = False" not in content:
-        # Find end of DSA fields section (next ## or blank-line-then-field)
-        # Insert DSV4 fields after all dsa_ fields
-        # Find last dsa_ field
-        last_dsa_match = None
-        for m in re.finditer(r'    dsa_\w+:.*\n(?:    """.*?"""\n)?', content):
-            last_dsa_match = m
-        if last_dsa_match:
-            insert_pos = last_dsa_match.end()
-            dsv4_fields = """
-    ####################
-    # DSV4
-    ####################
-    dsv4_mode: bool = False
-    dsv4_hc_mult: Optional[int] = None
-    dsv4_hc_sinkhorn_iters: int = 20
-    dsv4_hc_eps: float = 1e-6
-    dsv4_compress_ratios: Optional[list] = None
-    dsv4_compress_rope_theta: float = 160000.0
-    dsv4_o_groups: Optional[int] = None
-    dsv4_o_lora_rank: Optional[int] = None
-    dsv4_n_hash_layers: int = 0
-    dsv4_window_size: int = 128
-
-"""
-            content = content[:insert_pos] + dsv4_fields + content[insert_pos:]
-
-    # 5. Add dsv4_mode = True in __post_init__ when variant == "dsv4"
-    dsa_post_init = '        if self.experimental_attention_variant == "dsa":'
-    if (
-        dsa_post_init in content
-        and 'if self.experimental_attention_variant == "dsv4":' not in content
-    ):
-        dsv4_post_init = """        if self.experimental_attention_variant == "dsv4":
-            self.dsv4_mode = True
-
-"""
-        # Insert before the dsa check
-        content = content.replace(dsa_post_init, dsv4_post_init + dsa_post_init)
-
-    if content != original:
-        with open(path, "w") as f:
-            f.write(content)
-        return True
-    return False
-
-
-def patch_moe_router_score_function(megatron_root: str) -> bool:
-    """Add sqrt-softplus routing while keeping expert bias selection-only."""
-    definition = _find_router_definition(megatron_root)
-    if definition is None:
-        return False
-    path, content, function_start, function_end = definition
-    function_source = content[function_start:function_end]
-    if 'elif score_function in ("sigmoid", "sqrtsoftplus"):' in function_source:
-        return False
-
-    branch = re.search(
-        r'(?m)^(?P<indent>[ \t]*)elif score_function == ["\']sigmoid["\']:\s*$',
-        function_source,
-    )
-    if branch is None:
-        return False
-    branch_start = function_start + branch.start()
-    branch_body_start = function_start + branch.end()
-    indent = branch.group("indent")
-    error_else = re.search(
-        rf"(?m)^{re.escape(indent)}else:\s*\n"
-        rf"{re.escape(indent)}    raise ValueError\(",
-        content[branch_body_start:function_end],
-    )
-    if error_else is None:
-        return False
-    branch_end = branch_body_start + error_else.start()
-    replacement = (
-        f'{indent}elif score_function in ("sigmoid", "sqrtsoftplus"):\n'
-        f'{indent}    if score_function == "sigmoid":\n'
-        f"{indent}        scores = torch.sigmoid(logits.float()).type_as(logits)\n"
-        f"{indent}    else:\n"
-        f"{indent}        scores = torch.nn.functional.softplus("
-        "logits.float()).sqrt().type_as(logits)\n"
-        f"{indent}    if expert_bias is not None:\n"
-        f"{indent}        scores_for_routing = scores + expert_bias\n"
-        f"{indent}        _, top_indices = compute_topk("
-        "scores_for_routing, topk, num_groups, group_topk)\n"
-        f"{indent}        scores = torch.gather("
-        "scores, dim=1, index=top_indices).type_as(logits)\n"
-        f"{indent}    else:\n"
-        f"{indent}        scores, top_indices = compute_topk("
-        "scores, topk, num_groups, group_topk)\n"
-        f"{indent}    probs = scores / "
-        "scores.sum(dim=-1, keepdim=True).clamp(min=1e-20) "
-        "if topk > 1 else scores\n"
-    )
-    content = content[:branch_start] + replacement + content[branch_end:]
-    with open(path, "w") as f:
-        f.write(content)
-    return True
-
-
-def patch_checkpoint_router_replay(megatron_root: str) -> bool:
-    """Scope backward routing replay to activation-checkpoint recomputation."""
+    The recompute is ``outputs = ctx.run_function(*detached_inputs)`` under
+    ``torch.enable_grad()``; it is wrapped unless ``marker`` is in the class already.
+    ``capability`` is stamped only once ``is_patched`` holds for the class source.
+    """
     path = os.path.join(
         megatron_root, "megatron", "core", "tensor_parallel", "random.py"
     )
     with open(path) as f:
         content = f.read()
     original = content
-    class_definition = re.search(r"(?m)^class CheckpointFunction\(", content)
-    if class_definition is None:
+    extent = _checkpoint_function_extent(content)
+    if extent is None:
         return False
-    class_start, class_end = _top_level_source_extent(content, class_definition.start())
-    marker = "router_replay_actions = ["
+    class_start, class_end = extent
     if marker not in content[class_start:class_end]:
         anchor = re.search(
             r"(?m)^(?P<indent>[ \t]*)with torch\.enable_grad\(\):\s*\n"
@@ -283,8 +249,29 @@ def patch_checkpoint_router_replay(megatron_root: str) -> bool:
             return False
         anchor_start = class_start + anchor.start()
         anchor_end = class_start + anchor.end()
-        indent = anchor.group("indent")
-        replacement = (
+        content = (
+            content[:anchor_start] + wrap(anchor.group("indent")) + content[anchor_end:]
+        )
+
+    class_start, class_end = _checkpoint_function_extent(content)
+    if not is_patched(content[class_start:class_end]):
+        raise RuntimeError(
+            f"CheckpointFunction {name} patch failed structural postconditions; "
+            "refusing to stamp its runtime capability"
+        )
+    content = _stamp_capabilities(content, (capability,))
+    if content == original:
+        return False
+    with open(path, "w") as f:
+        f.write(content)
+    return True
+
+
+def patch_checkpoint_router_replay(megatron_root: str) -> bool:
+    """Scope backward routing replay to activation-checkpoint recomputation."""
+
+    def wrap(indent: str) -> str:
+        return (
             f"{indent}from megatron.core.transformer.moe.router_replay import (\n"
             f"{indent}    RouterReplay,\n"
             f"{indent}    RouterReplayAction,\n"
@@ -309,30 +296,24 @@ def patch_checkpoint_router_replay(megatron_root: str) -> bool:
             f"{indent}        else:\n"
             f"{indent}            instance.set_router_replay_action(prior_action)"
         )
-        content = content[:anchor_start] + replacement + content[anchor_end:]
 
-    class_definition = re.search(r"(?m)^class CheckpointFunction\(", content)
-    class_start, class_end = _top_level_source_extent(content, class_definition.start())
-    checkpoint_source = content[class_start:class_end]
-    if not (
+    return _patch_checkpoint_recompute(
+        megatron_root,
+        marker="router_replay_actions = [",
+        wrap=wrap,
+        is_patched=_checkpoint_has_router_replay,
+        capability=CHECKPOINT_REPLAY_CAPABILITY,
+        name="replay",
+    )
+
+
+def _checkpoint_has_router_replay(checkpoint_source: str) -> bool:
+    return (
         "router_replay_actions = [" in checkpoint_source
         and "RouterReplayAction.REPLAY_BACKWARD" in checkpoint_source
         and "finally:" in checkpoint_source
         and "instance.set_router_replay_action(prior_action)" in checkpoint_source
-    ):
-        raise RuntimeError(
-            "CheckpointFunction replay patch failed structural postconditions; "
-            "refusing to stamp its runtime capability"
-        )
-    content = _stamp_capabilities(
-        content,
-        (CHECKPOINT_REPLAY_CAPABILITY,),
     )
-    if content == original:
-        return False
-    with open(path, "w") as f:
-        f.write(content)
-    return True
 
 
 def _router_replay_diagnostics_state(content: str) -> str:
@@ -720,341 +701,6 @@ def patch_router_replay_diagnostics(megatron_root: str) -> bool:
             REPLAY_DIAGNOSTICS_CAPABILITY,
         ),
     )
-    with open(path, "w") as f:
-        f.write(content)
-    return True
-
-
-def patch_transformer_block(megatron_root: str) -> bool:
-    path = os.path.join(
-        megatron_root, "megatron", "core", "transformer", "transformer_block.py"
-    )
-
-    with open(path) as f:
-        content = f.read()
-    original = content
-
-    # Add HC utility and head params after _build_layers() call.
-    build_layers_call = "        self._build_layers()"
-    old_hc_block = """
-        # DSV4 Hyper-Connection head params (last PP rank only)
-        if getattr(self.config, 'dsv4_mode', False):
-            from atomrl.lumen.models.dsv4.ops.hyper_connection import HCHeadParams
-            from megatron.core import parallel_state as mpu
-            if mpu.is_pipeline_last_stage():
-                self.hc_head_params = HCHeadParams(self.config)
-"""
-    hc_block = """
-        # DSV4 Hyper-Connection state and learned output contraction.
-        if getattr(self.config, 'dsv4_mode', False):
-            from atomrl.lumen.models.dsv4.ops.hyper_connection import (
-                DeepSeekV4HyperConnectionUtil,
-                HCHeadParams,
-            )
-            self.hc_util = DeepSeekV4HyperConnectionUtil(self.config)
-            if self.post_process:
-                self.hc_head_params = HCHeadParams(self.config)
-"""
-    if old_hc_block in content:
-        content = content.replace(old_hc_block, hc_block, 1)
-    elif build_layers_call in content and "self.hc_util =" not in content:
-        content = content.replace(
-            build_layers_call,
-            build_layers_call + hc_block,
-            1,
-        )
-
-    expand_anchor = (
-        "        hidden_states = make_viewless_tensor("
-        "inp=hidden_states, requires_grad=True, keep_graph=True)"
-    )
-    expand_block = """
-
-        # DSV4 mHC keeps four residual streams through every transformer layer.
-        if getattr(self.config, 'dsv4_mode', False) and self.pre_process:
-            hidden_states = self.hc_util.block_expand(hidden_states)
-"""
-    if (
-        expand_anchor in content
-        and "self.hc_util.block_expand(hidden_states)" not in content
-    ):
-        content = content.replace(expand_anchor, expand_anchor + expand_block, 1)
-
-    head_anchor = "        # Final layer norm."
-    head_block = """        # Collapse DSV4 mHC streams before the final norm and LM head.
-        if (
-            getattr(self.config, 'dsv4_mode', False)
-            and self.post_process
-            and hasattr(self, "hc_head_params")
-        ):
-            hidden_states = self.hc_util.block_head(
-                hidden_states,
-                self.hc_head_params.hc_head_fn,
-                self.hc_head_params.hc_head_scale,
-                self.hc_head_params.hc_head_base,
-            )
-
-"""
-    if head_anchor in content and "self.hc_util.block_head(" not in content:
-        content = content.replace(head_anchor, head_block + head_anchor, 1)
-
-    if content != original:
-        with open(path, "w") as f:
-            f.write(content)
-        return True
-    return False
-
-
-def patch_transformer_layer(megatron_root: str) -> bool:
-    path = os.path.join(
-        megatron_root, "megatron", "core", "transformer", "transformer_layer.py"
-    )
-
-    with open(path) as f:
-        content = f.read()
-    original = content
-
-    # Add per-layer HC params after self.mlp assignment in __init__
-    # Find a stable anchor point — after the mlp is built
-    if "dsv4_mode" not in content and "self.mlp = build_module" in content:
-        # Find the class __init__ and add HC params
-        # Look for the end of __init__ where self.mlp is assigned
-        anchor = "        self.bias_dropout_add_exec_handler = torch.enable_grad"
-        if anchor in content:
-            hc_layer = """
-        # DSV4 Hyper-Connection per-layer params
-        if getattr(self.config, 'dsv4_mode', False):
-            import torch.nn as nn
-            hc_mult = self.config.dsv4_hc_mult or 4
-            hc_dim = hc_mult * self.config.hidden_size
-            mix_size = (2 + hc_mult) * hc_mult
-            self.hc_attn_fn = nn.Parameter(torch.zeros(mix_size, hc_dim, dtype=torch.float32))
-            self.hc_attn_base = nn.Parameter(torch.zeros(mix_size, dtype=torch.float32))
-            self.hc_attn_scale = nn.Parameter(torch.zeros(3, dtype=torch.float32))
-            self.hc_ffn_fn = nn.Parameter(torch.zeros(mix_size, hc_dim, dtype=torch.float32))
-            self.hc_ffn_base = nn.Parameter(torch.zeros(mix_size, dtype=torch.float32))
-            self.hc_ffn_scale = nn.Parameter(torch.zeros(3, dtype=torch.float32))
-            for p in [self.hc_attn_fn, self.hc_attn_base, self.hc_attn_scale,
-                       self.hc_ffn_fn, self.hc_ffn_base, self.hc_ffn_scale]:
-                p._keep_fp32 = True
-
-"""
-            content = content.replace(anchor, hc_layer + anchor)
-
-    # Lumen's DSV4 attention returns a tensor, while Megatron BDA expects
-    # the standard (output, bias) pair.
-    attention_anchor = '        nvtx_range_pop(suffix="self_attention")'
-    attention_compat = """
-
-        if isinstance(attention_output_with_bias, torch.Tensor):
-            attention_output_with_bias = (attention_output_with_bias, None)
-"""
-    if (
-        attention_anchor in content
-        and "isinstance(attention_output_with_bias, torch.Tensor)" not in content
-    ):
-        content = content.replace(
-            attention_anchor, attention_anchor + attention_compat, 1
-        )
-
-    attention_residual = """        # Residual connection.
-        residual = hidden_states
-
-        # Optional Input Layer norm"""
-    attention_pre = """        # Residual connection.
-        residual = hidden_states
-
-        # DSV4 mHC contracts the residual streams for the attention sublayer.
-        if getattr(self.config, 'dsv4_mode', False):
-            from atomrl.lumen.models.dsv4.ops.hyper_connection import (
-                DeepSeekV4HyperConnectionUtil,
-            )
-            hc_util = DeepSeekV4HyperConnectionUtil(self.config)
-            hidden_states, hc_attn_post, hc_attn_comb = hc_util.layer_pre(
-                hidden_states,
-                self.hc_attn_fn,
-                self.hc_attn_scale,
-                self.hc_attn_base,
-            )
-
-        # Optional Input Layer norm"""
-    if (
-        attention_residual in content
-        and "hc_attn_post, hc_attn_comb = hc_util.layer_pre" not in content
-    ):
-        content = content.replace(attention_residual, attention_pre, 1)
-
-    attention_bda = """        nvtx_range_push(suffix="self_attn_bda")
-        if using_fused_tp_inference_kernel:"""
-    attention_hc_post = """        nvtx_range_push(suffix="self_attn_bda")
-        if getattr(self.config, 'dsv4_mode', False):
-            hidden_states = hc_util.layer_post(
-                attention_output_with_bias,
-                residual,
-                hc_attn_post,
-                hc_attn_comb,
-            )
-        elif using_fused_tp_inference_kernel:"""
-    if (
-        attention_bda in content
-        and "                hc_attn_post,\n                hc_attn_comb,"
-        not in content
-    ):
-        content = content.replace(attention_bda, attention_hc_post, 1)
-
-    mlp_pre_anchor = """        # Residual connection.
-        residual = hidden_states
-
-        # Optional Layer norm post the cross-attention."""
-    mlp_pre = """        # Residual connection.
-        residual = hidden_states
-
-        # DSV4 mHC contracts the residual streams for the MLP sublayer.
-        if getattr(self.config, 'dsv4_mode', False):
-            from atomrl.lumen.models.dsv4.ops.hyper_connection import (
-                DeepSeekV4HyperConnectionUtil,
-            )
-            hc_util = DeepSeekV4HyperConnectionUtil(self.config)
-            hidden_states, hc_ffn_post, hc_ffn_comb = hc_util.layer_pre(
-                hidden_states,
-                self.hc_ffn_fn,
-                self.hc_ffn_scale,
-                self.hc_ffn_base,
-            )
-
-        # Optional Layer norm post the cross-attention."""
-    if (
-        mlp_pre_anchor in content
-        and "hc_ffn_post, hc_ffn_comb = hc_util.layer_pre" not in content
-    ):
-        content = content.replace(mlp_pre_anchor, mlp_pre, 1)
-
-    post_call = "return self._forward_post_mlp(mlp_output_with_bias, residual)"
-    post_call_hc = """return self._forward_post_mlp(
-                mlp_output_with_bias,
-                residual,
-                hc_ffn_post=hc_ffn_post if getattr(self.config, 'dsv4_mode', False) else None,
-                hc_ffn_comb=hc_ffn_comb if getattr(self.config, 'dsv4_mode', False) else None,
-            )"""
-    if post_call in content and "hc_ffn_post=hc_ffn_post" not in content:
-        content = content.replace(post_call, post_call_hc, 1)
-
-    post_signature = "    def _forward_post_mlp(self, mlp_output_with_bias, residual):"
-    post_signature_hc = """    def _forward_post_mlp(
-        self,
-        mlp_output_with_bias,
-        residual,
-        *,
-        hc_ffn_post=None,
-        hc_ffn_comb=None,
-    ):"""
-    if post_signature in content:
-        content = content.replace(post_signature, post_signature_hc, 1)
-
-    mlp_bda = """        nvtx_range_push(suffix="mlp_bda")
-        if using_fused_tp_inference_kernel:"""
-    mlp_hc_post = """        nvtx_range_push(suffix="mlp_bda")
-        if getattr(self.config, 'dsv4_mode', False):
-            from atomrl.lumen.models.dsv4.ops.hyper_connection import (
-                DeepSeekV4HyperConnectionUtil,
-            )
-            hc_util = DeepSeekV4HyperConnectionUtil(self.config)
-            hidden_states = hc_util.layer_post(
-                mlp_output_with_bias,
-                residual,
-                hc_ffn_post,
-                hc_ffn_comb,
-            )
-        elif using_fused_tp_inference_kernel:"""
-    old_mlp_hc_post = """        nvtx_range_push(suffix="mlp_bda")
-        if getattr(self.config, 'dsv4_mode', False):
-            hidden_states = hc_util.layer_post(
-                mlp_output_with_bias,
-                residual,
-                hc_ffn_post,
-                hc_ffn_comb,
-            )
-        elif using_fused_tp_inference_kernel:"""
-    if old_mlp_hc_post in content:
-        content = content.replace(old_mlp_hc_post, mlp_hc_post, 1)
-    if (
-        mlp_bda in content
-        and "                hc_ffn_post,\n                hc_ffn_comb," not in content
-    ):
-        content = content.replace(mlp_bda, mlp_hc_post, 1)
-
-    if content != original:
-        with open(path, "w") as f:
-            f.write(content)
-        return True
-    return False
-
-
-def patch_eav_specs(megatron_root: str) -> bool:
-    """Add dsv4 branch to get_experimental_attention_variant_module_spec."""
-    path = os.path.join(
-        megatron_root,
-        "megatron",
-        "core",
-        "models",
-        "gpt",
-        "experimental_attention_variant_module_specs.py",
-    )
-    with open(path) as f:
-        content = f.read()
-    original = content
-
-    # Replace the else branch to handle dsv4 before raising.
-    # Lumen's get_dsv4_spec monkey-patches this at runtime, but the Literal
-    # type needs to accept 'dsv4' without erroring.
-    old_else = """    else:
-        raise ValueError(
-            f"Invalid experimental attention variant: {config.experimental_attention_variant}"
-        )"""
-    new_else = """    elif config.experimental_attention_variant == "dsv4":
-        # DSV4 spec is injected by Lumen's get_dsv4_spec() monkey-patch at runtime
-        raise ValueError(
-            "DSV4 attention variant requires Lumen's get_dsv4_spec() — "
-            "call it before get_experimental_attention_variant_module_spec()"
-        )
-    else:
-        raise ValueError(
-            f"Invalid experimental attention variant: {config.experimental_attention_variant}"
-        )"""
-    if old_else in content and "dsv4" not in content:
-        content = content.replace(old_else, new_else)
-
-    if content != original:
-        with open(path, "w") as f:
-            f.write(content)
-        return True
-    return False
-
-
-def patch_tp_layers(megatron_root: str) -> bool:
-    """Add condition_init_method to tensor_parallel/layers.py (needed by Lumen linears)."""
-    path = os.path.join(
-        megatron_root, "megatron", "core", "tensor_parallel", "layers.py"
-    )
-    with open(path) as f:
-        content = f.read()
-    if "def condition_init_method" in content:
-        return False
-    stub = '''
-
-def condition_init_method(config, init_method):
-    """Condition weight initialization on config (Lumen compatibility shim).
-
-    Returns the init_method unchanged — Lumen's LumenColumnParallelLinear calls
-    this during CPU initialization. Xavier-uniform override is not used for DSV4.
-    """
-    if getattr(config, "init_method_xavier_uniform", False):
-        import torch.nn.init as init
-        return init.xavier_uniform_
-    return init_method
-
-'''
-    content += stub
     with open(path, "w") as f:
         f.write(content)
     return True
@@ -1718,60 +1364,6 @@ def patch_distrib_optimizer_hdo_checkpoint(megatron_root: str) -> bool:
 
     if content == original:
         return False
-    with open(path, "w") as f:
-        f.write(content)
-    return True
-
-
-def patch_tp_copy_fp32_gradient_reduce(megatron_root: str) -> bool:
-    """Support Lumen's FP32 tensor-parallel gradient reduction option."""
-    path = os.path.join(
-        megatron_root, "megatron", "core", "tensor_parallel", "mappings.py"
-    )
-    with open(path) as f:
-        content = f.read()
-    old_signature = "def copy_to_tensor_model_parallel_region(input_, group=None):"
-    if old_signature not in content:
-        return False
-
-    content = content.replace(
-        old_signature,
-        "def copy_to_tensor_model_parallel_region("
-        "input_, group=None, all_reduce_grad_fp32=False):",
-        1,
-    )
-    content = content.replace(
-        "return _CopyToModelParallelRegion.apply(input_, group)",
-        "return _CopyToModelParallelRegion.apply("
-        "input_, group, all_reduce_grad_fp32)",
-        1,
-    )
-    content = content.replace(
-        "def symbolic(graph, input_, group):",
-        "def symbolic(graph, input_, group, all_reduce_grad_fp32=False):",
-        1,
-    )
-    content = content.replace(
-        "def forward(ctx, input_, group):",
-        "def forward(ctx, input_, group, all_reduce_grad_fp32=False):",
-        1,
-    )
-    content = content.replace(
-        "        ctx.group = group\n        return input_",
-        "        ctx.group = group\n"
-        "        ctx.all_reduce_grad_fp32 = all_reduce_grad_fp32\n"
-        "        return input_",
-        1,
-    )
-    content = content.replace(
-        "        return _reduce(grad_output, ctx.group), None",
-        "        if ctx.all_reduce_grad_fp32:\n"
-        "            grad_input = _reduce(grad_output.float(), ctx.group).to(grad_output.dtype)\n"
-        "        else:\n"
-        "            grad_input = _reduce(grad_output, ctx.group)\n"
-        "        return grad_input, None, None",
-        1,
-    )
     with open(path, "w") as f:
         f.write(content)
     return True
@@ -2801,54 +2393,11 @@ def patch_hybrid_optimizer_streaming_sgd(megatron_root: str) -> bool:
     return True
 
 
-def _validate_required_patches(megatron_root: str) -> str:
-    """Validate required DSV4 patches and return the router source path."""
+def _validate_r3_patches(megatron_root: str) -> list[str]:
     problems = []
-    config_path = os.path.join(
-        megatron_root,
-        "megatron",
-        "core",
-        "transformer",
-        "transformer_config.py",
+    random_content = _read_megatron_file(
+        megatron_root, "megatron/core/tensor_parallel/random.py"
     )
-    try:
-        with open(config_path) as f:
-            config_content = f.read()
-    except OSError:
-        config_content = ""
-    if not _config_has_exact_sqrtsoftplus(config_content):
-        problems.append(
-            "transformer_config.py moe_router_score_function lacks exact "
-            "'sqrtsoftplus' Literal token"
-        )
-
-    router_definition = _find_router_definition(megatron_root)
-    router_path = ""
-    if router_definition is None:
-        problems.append("topk_routing_with_score_function definition not found")
-    else:
-        router_path, router_content, router_start, router_end = router_definition
-        router_source = router_content[router_start:router_end]
-        required_router_markers = (
-            'elif score_function in ("sigmoid", "sqrtsoftplus"):',
-            "torch.nn.functional.softplus(logits.float()).sqrt().type_as(logits)",
-            "scores_for_routing = scores + expert_bias",
-            "scores.sum(dim=-1, keepdim=True).clamp(min=1e-20)",
-        )
-        if not all(marker in router_source for marker in required_router_markers):
-            problems.append(
-                "topk_routing_with_score_function has missing or incompatible "
-                "sqrtsoftplus patch anchors"
-            )
-
-    random_path = os.path.join(
-        megatron_root, "megatron", "core", "tensor_parallel", "random.py"
-    )
-    try:
-        with open(random_path) as f:
-            random_content = f.read()
-    except OSError:
-        random_content = ""
     checkpoint_definition = re.search(
         r"(?m)^class CheckpointFunction\(", random_content
     )
@@ -2869,19 +2418,9 @@ def _validate_required_patches(megatron_root: str) -> str:
     if f"{CHECKPOINT_REPLAY_CAPABILITY} = True" not in random_content:
         problems.append(f"tensor_parallel.random lacks {CHECKPOINT_REPLAY_CAPABILITY}")
 
-    replay_path = os.path.join(
-        megatron_root,
-        "megatron",
-        "core",
-        "transformer",
-        "moe",
-        "router_replay.py",
+    replay_content = _read_megatron_file(
+        megatron_root, "megatron/core/transformer/moe/router_replay.py"
     )
-    try:
-        with open(replay_path) as f:
-            replay_content = f.read()
-    except OSError:
-        replay_content = ""
     if _router_replay_diagnostics_state(replay_content) != "complete":
         problems.append(
             "RouterReplay lacks structurally complete forward/recompute "
@@ -2895,13 +2434,7 @@ def _validate_required_patches(megatron_root: str) -> str:
     ):
         if f"{capability} = True" not in replay_content:
             problems.append(f"router_replay.py lacks {capability}")
-
-    if problems:
-        raise RuntimeError(
-            "Required ROCm Megatron DSV4 patch validation failed: "
-            + "; ".join(problems)
-        )
-    return router_path
+    return problems
 
 
 def main(megatron_root: str) -> None:
@@ -2921,52 +2454,52 @@ def main(megatron_root: str) -> None:
                 "RouterReplay has a partial or malformed diagnostic patch; "
                 "refusing all writes"
             )
-        transformer_config_changed = patch_transformer_config(megatron_root)
-        router_changed = patch_moe_router_score_function(megatron_root)
-        checkpoint_changed = patch_checkpoint_router_replay(megatron_root)
-        replay_diagnostics_changed = patch_router_replay_diagnostics(megatron_root)
+        lumen_results = apply_lumen_dsv4_patches(megatron_root)
+        results = {f"Lumen {name}": changed for name, changed in lumen_results.items()}
+        results.update(
+            {
+                "tensor_parallel/random.py": patch_checkpoint_router_replay(
+                    megatron_root
+                ),
+                "transformer/moe/router_replay.py diagnostics": (
+                    patch_router_replay_diagnostics(megatron_root)
+                ),
+            }
+        )
     except OSError as exc:
         raise RuntimeError(
             f"Required ROCm Megatron patch inputs are unavailable: {exc}"
         ) from exc
-    router_path = _validate_required_patches(megatron_root)
-    router_label = os.path.relpath(
-        router_path,
-        os.path.join(megatron_root, "megatron", "core"),
-    ).replace(os.sep, "/")
-    results = {
-        "transformer_config.py": transformer_config_changed,
-        router_label: router_changed,
-        "tensor_parallel/random.py": checkpoint_changed,
-        "transformer/moe/router_replay.py diagnostics": replay_diagnostics_changed,
-        "transformer_block.py": patch_transformer_block(megatron_root),
-        "transformer_layer.py": patch_transformer_layer(megatron_root),
-        "experimental_attention_variant_module_specs.py": patch_eav_specs(
-            megatron_root
-        ),
-        "tensor_parallel/layers.py": patch_tp_layers(megatron_root),
-        "tensor_parallel/mappings.py": patch_tp_copy_fp32_gradient_reduce(
-            megatron_root
-        ),
-        "optimizer/hybrid_optimizer.py": patch_hybrid_optimizer_disable_foreach(
-            megatron_root
-        ),
-        "optimizer/hybrid_optimizer.py streaming Adam": patch_hybrid_optimizer_streaming_adam(
-            megatron_root
-        ),
-        "optimizer/hybrid_optimizer.py streaming SGD": patch_hybrid_optimizer_streaming_sgd(
-            megatron_root
-        ),
-        "optimizer/distrib_optimizer.py": patch_distrib_optimizer_fp32_detach(
-            megatron_root
-        ),
-        "optimizer/distrib_optimizer.py grad copy": patch_distrib_optimizer_grad_copy(
-            megatron_root
-        ),
-        "optimizer/distrib_optimizer.py HDO checkpoint": patch_distrib_optimizer_hdo_checkpoint(
-            megatron_root
-        ),
-    }
+    problems = _validate_lumen_patches(
+        megatron_root, lumen_results
+    ) + _validate_r3_patches(megatron_root)
+    if problems:
+        raise RuntimeError(
+            "Required ROCm Megatron DSV4 patch validation failed: "
+            + "; ".join(problems)
+        )
+    results.update(
+        {
+            "optimizer/hybrid_optimizer.py": patch_hybrid_optimizer_disable_foreach(
+                megatron_root
+            ),
+            "optimizer/hybrid_optimizer.py streaming Adam": patch_hybrid_optimizer_streaming_adam(
+                megatron_root
+            ),
+            "optimizer/hybrid_optimizer.py streaming SGD": patch_hybrid_optimizer_streaming_sgd(
+                megatron_root
+            ),
+            "optimizer/distrib_optimizer.py": patch_distrib_optimizer_fp32_detach(
+                megatron_root
+            ),
+            "optimizer/distrib_optimizer.py grad copy": patch_distrib_optimizer_grad_copy(
+                megatron_root
+            ),
+            "optimizer/distrib_optimizer.py HDO checkpoint": patch_distrib_optimizer_hdo_checkpoint(
+                megatron_root
+            ),
+        }
+    )
     print(f"Patched ROCm Megatron at {megatron_root}:")
     for name, ok in results.items():
         print(f"  {'PATCHED' if ok else 'skipped'}: {name}")

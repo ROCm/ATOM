@@ -168,6 +168,15 @@ def test_clear_kv_cache_still_zeroes_the_resident_pool():
     assert torch.count_nonzero(pool) == 0
 
 
+def test_clear_kv_cache_without_a_paged_pool_is_a_no_op():
+    """DeepSeek-V4's caches are per-request state, so the runner never gets a
+    `kv_cache`; the checkpoint-format sync's last bucket clears it anyway."""
+    runner = _Runner(enforce_eager=False, keep_resident=True)
+    del runner.kv_cache
+
+    assert runner.clear_kv_cache() is True
+
+
 def _as_if_released(runner, keys=(1,)):
     """The state a release leaves, for a test that cannot get there by calling
     one -- `sleep_keeps_memory_resident` declines to release at all.
@@ -305,6 +314,30 @@ def test_resident_sleep_keeps_the_graphs_on_a_kv_only_release():
     assert runner.kv_cache is pool
     assert runner.req_graph.keys() == {1, 2}
     assert runner.captures == 0
+
+
+def test_a_runner_without_a_paged_pool_recaptures_after_the_weights_move():
+    """DeepSeek-V4 has no `kv_cache` (per-request caches): nothing of the KV is
+    released or pending, so the wake recaptures once the weights are back."""
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    del runner.kv_cache
+    _as_if_released(runner)
+    _report_weights_on_device(runner)
+
+    runner._recapture_cudagraphs_if_needed()
+
+    assert runner.captures == 1
+
+
+def test_a_wake_with_the_kv_still_released_defers_the_recapture():
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.release_memory()
+    _report_weights_on_device(runner)
+
+    runner._recapture_cudagraphs_if_needed()
+
+    assert runner.captures == 0
+    assert runner._graphs_released_for_sleep is True
 
 
 def test_resident_wake_has_nothing_to_recapture():

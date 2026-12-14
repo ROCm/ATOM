@@ -18,6 +18,17 @@ def test_compute_score_accepts_last_boxed_answer_without_answer_prefix() -> None
     assert result == {"score": 1.0, "acc": True, "pred": "33"}
 
 
+@pytest.mark.parametrize(
+    "answer_line",
+    ["Answer: 16", "**Answer:** 16", "**Answer**: 16", "**Answer: 16**"],
+)
+def test_compute_score_reads_markdown_bold_answers(answer_line) -> None:
+    result = compute_score(f"so x = 16.\n{answer_line}", "16")
+
+    assert result == {"score": 1.0, "acc": True, "pred": "16"}
+    assert compute_score(answer_line.replace("16", "15"), "16")["score"] == -1.0
+
+
 def test_verl_score_raises_without_math_verify(monkeypatch) -> None:
     """It used to score every response 0.0 without a word."""
     from atomrl.rewards import math_verify_reward

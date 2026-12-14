@@ -289,7 +289,7 @@ def test_megatron_native_adds_the_configured_reference_kl(algo, kl_type) -> None
 
 
 def _megatron_engine_loss(algo, coeff, kl_type):
-    return MegatronEngine._row_policy_loss(
+    loss, _ = MegatronEngine._row_policy_loss(
         algo,
         _settings(coeff, kl_type),
         LOGP.clone(),
@@ -303,6 +303,7 @@ def _megatron_engine_loss(algo, coeff, kl_type):
         loss_agg_mode=MODE,
         global_batch_size=GBS,
     )
+    return loss
 
 
 @pytest.mark.parametrize("algo", ALGOS)

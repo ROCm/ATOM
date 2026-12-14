@@ -36,6 +36,7 @@ from atom.distributed.pcp_utils import (
     pcp_reduce_scatter,
 )
 from atom.distributed.ulysses_sp import sp_is_enabled
+from atom.model_engine.routed_experts import capture_routed_experts
 from atom.model_loader.weight_utils import set_weight_attrs
 from atom.model_ops.base_config import QuantizeMethodBase
 from atom.model_ops.eplb import (
@@ -3576,6 +3577,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         else:
             self._process_tensor_quant(layer)
 
+    def weight_sync_unsupported(self, layer: nn.Module) -> str | None:
+        """`atom.rollout.checkpoint_sync`: only the 128x128 block path keeps
+        its scales as loaded, leaving a layout `finish_weight_sync` restores."""
+        if self.quant_type.value != QuantType.per_1x128.value:
+            return f"{self.quant_type} FP8 experts are not restored by a checkpoint-format sync"
+        if self.need_normalize_e4m3fn_to_e4m3fnuz:
+            return "converted to e4m3fnuz at load, which doubles their scales"
+        return None
+
+    def finish_weight_sync(self, layer: nn.Module) -> None:
+        """The shuffle `_process_block_quant` gives a per_1x128 layer."""
+        shuffle_weights(layer.w13_weight, layer.w2_weight)
+
     def _process_block_quant(self, layer: nn.Module) -> None:
         assert self.quant_config.is_dynamic
         self._normalize_weights_and_scales(layer)
@@ -4288,6 +4302,41 @@ class FusedMoE(torch.nn.Module):
         if self.shared_expert_staging is not None:
             self.shared_expert_staging.fuse(self)
         self._validate_moe_backend()
+
+    def weight_sync_unsupported(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: what the expert layout at load
+        depends on that a sync does not redo."""
+        if self.expert_map is not None or self.num_redundant_experts:
+            return "expert-parallel or with redundant expert replicas"
+        if self.online_quant:
+            return "quantized online at load, so it holds ATOM's experts, not the checkpoint's"
+        if self.shared_mxfp8_into_mxfp4 is not None:
+            return "its shared expert is folded into MXFP4 at load"
+        check = getattr(self.quant_method, "weight_sync_unsupported", None)
+        if not callable(check):
+            return f"{type(self.quant_method).__name__} experts have no checkpoint-format sync"
+        return check(self)
+
+    def prepare_weight_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: post-processing rebinds the expert
+        parameters to new Parameters, which lose the loader the load wrote
+        them through.
+
+        Only the expert parameters (``w13_*`` / ``w2_*``, what the quant method
+        registers): the layer also holds the gate's ``e_score_correction_bias``
+        as an attribute, which registers it here too, and that one loads through
+        the default loader. Given ours, the sync's ``loader(param, tensor)`` call
+        for ``gate.bias`` reached the expert loader with no shard id."""
+        for name, param in self.named_parameters(recurse=False):
+            if not name.startswith(("w13_", "w2_")):
+                continue
+            if not hasattr(param, "weight_loader"):
+                param.weight_loader = self.weight_loader
+
+    def finish_weight_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the expert layout, once every
+        expert has been rewritten."""
+        self.quant_method.finish_weight_sync(self)
 
     def _validate_moe_backend(self) -> None:
         config = get_current_atom_config()
@@ -6247,6 +6296,7 @@ class FusedMoE(torch.nn.Module):
             router_logits,
             not use_dp_gather_scatter and not self.moe_parallel_config.pcp_merge,
         )
+        capture_routed_experts(self, topk_ids)
         x_scale = None
         if use_dp_gather_scatter:
             ctx = get_forward_context()
@@ -6347,6 +6397,7 @@ class FusedMoE(torch.nn.Module):
             router_logits,
             dp_repeat == 1 and not self.moe_parallel_config.pcp_merge,
         )
+        capture_routed_experts(self, topk_ids)
         local_rows = hidden_states.shape[0]
         if dp_repeat > 1:
             hidden_states, topk_weights, topk_ids = (

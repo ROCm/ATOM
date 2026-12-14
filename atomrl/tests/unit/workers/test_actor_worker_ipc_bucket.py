@@ -38,6 +38,8 @@ class _Sender:
 class _StreamEngine:
     """A Megatron engine's export: one-shot, and sized by the engine."""
 
+    is_param_offload_enabled = False
+
     def __init__(self, params):
         self.params = params
         self.asked = []

@@ -11,6 +11,8 @@ useful failure.
 
 import logging
 
+from torch import nn
+
 from atom.model_engine.capabilities import (
     COLLECTIVE_RPC_PROTOCOL_VERSION,
     RDMA_WEIGHT_RECEIVE_FEATURE,
@@ -49,6 +51,10 @@ class CapabilityProviderMixin:
             features.add("vocab_masking")
         if self._holds_fp8_weights():
             features.add("fp8_weight_update")
+        if self._takes_checkpoint_format_weights():
+            features.add("checkpoint_format_weight_update")
+        if getattr(self, "routed_experts", None) is not None:
+            features.add("return_routed_experts")
         # Engine-side (AsyncLLMEngine.pause_generation), reported here so a
         # caller has one place to ask what this ATOM supports.
         features.add("pause_generation")
@@ -93,3 +99,20 @@ class CapabilityProviderMixin:
             for module in modules()
             for name, param in module.named_parameters(recurse=False)
         )
+
+    def _takes_checkpoint_format_weights(self) -> bool:
+        """Whether every layer can restore its load-time state after a
+        checkpoint-format sync (`atom.rollout.checkpoint_sync`)."""
+        target = getattr(self, "_sync_target_model", None)
+        model = target() if callable(target) else getattr(self, "model", None)
+        if not isinstance(model, nn.Module):
+            return False
+        from atom.rollout.checkpoint_sync import unsupported_layouts
+
+        reasons = unsupported_layouts(model)
+        if reasons:
+            logger.debug(
+                "checkpoint-format weight sync unavailable:\n  %s",
+                "\n  ".join(reasons),
+            )
+        return not reasons

@@ -117,9 +117,8 @@ def test_hash_routing_flattens_input_ids_sequence_major_and_scales(
     assert not dsv4.patch_dsv4_hash_routing(str(tmp_path))
 
 
-def test_hash_layer_probs_are_normalized_and_scaled():
-    """verl ``_hash_routing``: probs = sqrtsoftplus at tid2eid[ids], normalized, * scaling factor."""
-    torch = pytest.importorskip("torch")
+def _patched_topk_routing():
+    pytest.importorskip("torch")
     moe_utils = pytest.importorskip("megatron.core.transformer.moe.moe_utils")
     route = getattr(moe_utils, "topk_routing_with_score_function", None)
     if route is None:
@@ -128,6 +127,13 @@ def test_hash_layer_probs_are_normalized_and_scaled():
         pytest.skip(
             "Megatron tree on the path does not carry the DSV4 hash-routing patch"
         )
+    return route
+
+
+def test_hash_layer_probs_are_normalized_and_scaled():
+    """Hash routing: probs = sqrtsoftplus at tid2eid[ids], normalized, * scaling factor."""
+    route = _patched_topk_routing()
+    import torch
 
     num_experts, topk, scaling = 16, 6, 1.5
     gen = torch.Generator().manual_seed(0)
@@ -153,3 +159,41 @@ def test_hash_layer_probs_are_normalized_and_scaled():
     )
     torch.testing.assert_close(probs, expected, rtol=0, atol=0)
     assert torch.equal(routing_map, expected > 0)
+
+
+def test_hash_layers_ignore_replayed_routes():
+    """R3 replays the rollout's experts on top-k layers; hash layers keep the tid2eid lookup."""
+    route = _patched_topk_routing()
+    router_replay = pytest.importorskip("megatron.core.transformer.moe.router_replay")
+    import torch
+
+    num_experts, topk, tokens = 16, 6, 12
+    gen = torch.Generator().manual_seed(0)
+    tid2eid = torch.stack(
+        [torch.randperm(num_experts, generator=gen)[:topk] for _ in range(50)]
+    ).int()
+    input_ids = torch.randint(0, 50, (tokens,), generator=gen)
+    logits = torch.randn(tokens, num_experts, generator=gen)
+    replayed = torch.arange(topk).expand(tokens, topk)
+    replay = router_replay.RouterReplay()
+    try:
+        replay.set_target_indices(replayed)
+        replay.set_router_replay_action(router_replay.RouterReplayAction.REPLAY_FORWARD)
+        kwargs = {
+            "scaling_factor": 1.5,
+            "score_function": "sqrtsoftplus",
+            "expert_bias": torch.randn(num_experts, generator=gen),
+            "router_replay": replay,
+        }
+        _, hash_map = route(
+            logits, topk, tid2eid=tid2eid, input_ids=input_ids, **kwargs
+        )
+        _, topk_map = route(logits, topk, **kwargs)
+    finally:
+        router_replay.RouterReplay.global_router_replay_instances.remove(replay)
+
+    looked_up = torch.zeros_like(hash_map).scatter(1, tid2eid[input_ids].long(), True)
+    replay_map = torch.zeros_like(topk_map).scatter(1, replayed, True)
+    assert not torch.equal(looked_up, replay_map)
+    assert torch.equal(hash_map, looked_up)
+    assert torch.equal(topk_map, replay_map)

@@ -112,5 +112,9 @@ class VLLMHttpEngine:
         self.manager.wake_all(tags)
         self._sleeping = False
 
+    def weight_digests(self) -> list[list[dict[str, str]]]:
+        """Per replica, per rank: digests of the resident tensors."""
+        return self.manager.weight_digests_all()
+
     def shutdown(self) -> None:
         self.manager.shutdown()

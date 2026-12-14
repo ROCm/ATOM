@@ -86,6 +86,41 @@ def test_shared_memory_roundtrip_across_multiple_buckets(tmp_path, no_cuda) -> N
     assert sender.stats["buckets"] > 2
 
 
+@pytest.mark.parametrize("double_buffer", [True, False])
+def test_a_tensor_after_an_odd_sized_one_is_still_viewable(
+    tmp_path, no_cuda, double_buffer
+) -> None:
+    """A checkpoint-format stream mixes 1-byte FP8 with FP32 and int64; the
+    receiver's ``.view(dtype)`` needs each offset aligned to the element size."""
+    handle = f"ipc://{tmp_path / 'weight-transfer.sock'}"
+    weights = [
+        ("a.weight", torch.randn(3, 5).to(torch.float8_e4m3fn)),
+        ("a.tid2eid", torch.arange(6, dtype=torch.int64).view(3, 2)),
+        ("b.weight", torch.randn(1).to(torch.float8_e4m3fn)),
+        ("b.scale", torch.rand(7)),
+        ("c.bias", torch.randn(3).bfloat16()),
+        ("c.ids", torch.arange(2, dtype=torch.int64)),
+    ]
+    offsets: list[int] = []
+    sender = BucketedWeightSender(
+        handle, bucket_size_mb=1, use_shm=True, double_buffer=double_buffer
+    )
+    orig_control = sender._control
+
+    def _control(meta, is_last, ack_early=False):
+        offsets.extend(m["offset"] for m in meta.values())
+        return orig_control(meta, is_last, ack_early)
+
+    sender._control = _control
+    receiver = BucketedWeightReceiver(handle, device=torch.device("cpu"), use_shm=True)
+    received = _roundtrip(sender, receiver, weights)
+    assert set(received) == {name for name, _ in weights}
+    for name, expected in weights:
+        assert received[name].dtype == expected.dtype
+        assert torch.equal(received[name].view(torch.uint8), expected.view(torch.uint8))
+    assert offsets and all(offset % 16 == 0 for offset in offsets)
+
+
 @pytest.mark.parametrize("gc_collect", [True, False])
 def test_gc_collect_is_optional_and_buffer_is_still_freed(
     tmp_path, no_cuda, monkeypatch, gc_collect

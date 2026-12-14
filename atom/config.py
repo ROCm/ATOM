@@ -2573,6 +2573,11 @@ class Config:
     index_cache_layout: str | None = None
     enable_prefix_caching: bool = True
     enable_chunked_prefill: bool = True
+    # Return, with each finished request, the experts every MoE layer routed
+    # its tokens to, [prompt + output - 1, num_hidden_layers, top_k] (uint8 up
+    # to 256 experts), for an RL trainer to replay
+    # (`atom/model_engine/routed_experts.py`).
+    enable_return_routed_experts: bool = False
     enable_log_stats: bool = True
     enable_request_context_metrics: bool = False
     # --sampler-independent-noise: draw a fresh exponential noise row per
@@ -3707,6 +3712,14 @@ class Config:
         self.state_rebuild = per_request_state.state_rebuild(self)
 
         self._validate_mixed_prefill_decode()
+        if self.enable_return_routed_experts:
+            from atom.model_engine.routed_experts import routed_experts_refusal
+
+            refusal = routed_experts_refusal(self)
+            if refusal is not None:
+                raise ValueError(
+                    f"enable_return_routed_experts does not support {refusal}"
+                )
 
     def _check_kv_cache_dtype(self) -> None:
         """Validate FP4 support and report performance guidance before sizing."""

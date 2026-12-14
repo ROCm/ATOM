@@ -1,0 +1,191 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# DeepSeek-V4-Flash FP8 GRPO -- Megatron-DSV4 FP8 training + ATOM FP8 rollout, colocated (4x MI355X nodes)
+#
+# DAPO math reward, 8k response cap, 64 prompts x 8 samples, rollout routing replay (R3).
+# The loss keeps GRPO's token-level clip rather than GSPO's sequence clip: with one update
+# per batch, a 3e-4/4e-4 sequence clip would only catch the noise between two forwards of
+# the same weights (the sparse indexer's top-k).
+#
+# Training: Megatron-DSV4 with Lumen FP8 linears and fake quant that follows the rollout's FP8
+#   rounding (TP=1, PP=4, EP=8, 256 experts, full recompute, parameters and optimizer offloaded
+#   to the host while the rollout generates; the image sets LUMEN_DSV4_INDEXER_CHUNKED=1, so the
+#   indexer scores by token chunks)
+# Rollout: ATOM (TP=8, one replica per node) loads the FP8 checkpoint as is
+#   (Hugging Face: PeterYang12/DeepSeek-V4-Flash-FP8-vllm), FP8 KV cache
+# Weight sync: after each step the trainer quantizes its weights into the checkpoint's own FP8
+#   layout and sends them over CUDA IPC; ATOM writes them into its parameters without
+#   quantizing again.
+#
+# Image: atomrl-dsv4:fp8-atom (examples/GRPO/docker/Dockerfile.dsv4-fp8-atom).
+
+cluster:
+  num_nodes: 4
+  gpus_per_node: 8
+  ray_address: auto
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    actor:
+      num_workers: 32
+      dispatch_mode: dp_compute_proto
+      # One rollout replica per node; a TP8 replica must not span nodes.
+      process_on_nodes: [8, 8, 8, 8]
+
+# Colocated with backend auto: CUDA IPC, FP8 quantized on the trainer.
+weight_sync:
+  backend: auto
+  fp8_quantization_location: trainer
+
+policy:
+  model_name: "${oc.env:DATA_ROOT}/models/DeepSeek-V4-Flash-FP8-vllm"
+  training_backend: megatron_lumen_dsv4
+  generation_backend: atom
+  max_total_sequence_length: 10240    # max_prompt_length + max_response_length
+  max_prompt_length: 2048
+  max_response_length: 8192
+  train_global_batch_size: 512       # 64 prompts x 8
+  train_micro_batch_size: 1
+  max_token_len_per_gpu: 10240
+  balance_batch: true
+  optimizer_type: adam
+  learning_rate: 1.0e-6
+  lr_warmup_steps: 0
+  lr_decay_style: constant
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  training:
+    optimizer_dtype: bf16
+    megatron_cfg:
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 4
+      context_parallel_size: 1
+      expert_model_parallel_size: 8
+      expert_tensor_parallel_size: 1
+      num_experts: 256
+      num_layers_in_first_pipeline_stage: 11
+      num_layers_in_last_pipeline_stage: 10
+      moe_grouped_gemm: true
+      moe_token_dispatcher_type: alltoall
+      use_distributed_optimizer: true
+      grad_reduce_in_fp32: true
+      attention_softmax_in_fp32: true
+      recompute_granularity: full
+      recompute_method: uniform
+      recompute_num_layers: 1
+      attention_backend: flash
+      use_packed_sequences: true
+      log_probs_chunk_size: 1024
+      numa_affinity: true
+      # Parameters and gradients stay in host memory while ATOM generates; the optimizer is always on the host.
+      param_offload: true
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+      use_precision_aware_optimizer: true
+      streamed_optimizer_mode: adam
+      streamed_optimizer_chunk_size_mib: 256
+      streamed_optimizer_moment_dtype: fp32
+  generation:
+    # For this FP8 actor AtomRL also gives ATOM FP8 KV and indexer caches and FP32 activation scales
+    # (ATOM_FP8_BLOCKSCALE_USE_E8M0_SCALE=0), the formats its fake quant follows.
+    atom_cfg:
+      transport: ray_http
+      tensor_parallel_size: 8
+      # ATOM counts everything on the GPU against this, the trainer's leftovers included.
+      gpu_memory_utilization: 0.7
+      enable_prefix_caching: true
+    # ATOM reads its sampling, length, batching, eager, log-prob, sleep, IPC-bucket and
+    # quantization settings here; the vLLM-only ones go unused.
+    vllm_cfg:
+      transport: ray_http
+      ray_http_start_server: false
+      tensor_parallel_size: 8
+      # Empty: ATOM builds the FP8 model from the checkpoint's quantization_config, with no online quantization.
+      quantization: ""
+      kv_cache_dtype: fp8_e4m3
+      dtype: bfloat16
+      enforce_eager: false
+      disable_custom_all_reduce: true
+      gpu_memory_utilization: 0.7
+      max_model_len: 10240
+      enable_chunked_prefill: true
+      enable_prefix_caching: true
+      max_num_batched_tokens: 8192
+      max_num_seqs: 256
+      calculate_log_probs: true
+      enable_sleep_mode: true
+      sleep_level: 2
+      update_weights_bucket_megabytes: 512
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+
+algorithm:
+  name: grpo
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  loss_agg_mode: seq-mean-token-mean
+  clip_ratio_high: 0.28
+  grpo:
+    num_generations: 8
+    kl_coeff: 0.0
+    clip_ratio: 0.2
+    num_ppo_epochs: 1
+    num_mini_batches: 1
+
+quantization:
+  rollout:
+    precision: fp8
+  training:
+    fp8: e4m3
+    fp8_recipe: blockwise
+  rollout_correction:
+    rollout_is: token
+    rollout_is_threshold: 2.0
+    rollout_is_batch_normalize: false
+
+# Rollout routing replay on the 40 non-hash layers; the 3 hash layers route by tid2eid.
+moe:
+  r3:
+    enabled: true
+    replay_mode: hard_assignment
+    record_router_logits: false
+
+reward:
+  type: function
+  function: atomrl.rewards.math_reward.dapo_math_reward
+  dataset: "${oc.env:DATA_ROOT}/raw/DAPO-Math-17k/data/dapo-math-17k.parquet"
+  shuffle: true
+  # torch.Generator()'s default seed: the order a sampler with no seed set shuffles this file in.
+  shuffle_seed: 67280421310721
+
+val_dataset: "${oc.env:DATA_ROOT}/raw/AIME-2024/data/aime-2024.parquet"
+val_steps: 10
+val_batch_size: 0
+# Read by validation every val_steps; enabled would add a second, interval-driven validation.
+eval:
+  enabled: false
+  num_samples: 0
+  # The AIME-2024 file repeats each of its 30 problems 32 times: 32 samples per problem.
+  num_generations: 1
+  temperature: 1.0
+  top_p: 0.7
+  top_k: -1
+
+# Off for short runs; set checkpointing.checkpoint_dir to save.
+checkpointing:
+  checkpoint_dir: ""
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 20
+seed: 10086

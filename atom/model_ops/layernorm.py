@@ -334,6 +334,18 @@ class RMSNorm(nn.Module):
         if self.use_fused_quant:
             self.online_quantize_activation()
 
+    def weight_sync_unsupported(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the post-load hook changes nothing
+        a sync writes, unless it followed an online quantization."""
+        quant_config = getattr(self, "quant_config", None)
+        if (
+            self.use_fused_quant
+            and quant_config is not None
+            and quant_config.online_quant
+        ):
+            return "its fused activation quant follows an online quantization"
+        return None
+
     def online_quantize_activation(self):
         """Realign the fused RMSNorm activation quant scheme with online quant.
 

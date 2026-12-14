@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import contextlib
+import hashlib
 import logging
 from collections.abc import Callable, Iterable
 from functools import wraps
@@ -96,6 +97,50 @@ def _synchronize(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
+# Odd 64-bit multipliers for the position weights of `_tensor_digest`.
+_DIGEST_K1 = -7046029254386353131  # 0x9E3779B97F4A7C15 as int64
+_DIGEST_K2 = -4658895280553007687  # 0xBF58476D1CE4E5B9 as int64
+
+
+def _tensor_digest(tensor: torch.Tensor, chunk_words: int = 1 << 26) -> str:
+    """A digest of a tensor's dtype, shape and every byte, computed where the
+    tensor lives; only two 64-bit sums cross to the host.
+
+    The bytes, zero-padded to whole 8-byte words, are summed twice with
+    per-position weights that are all odd (wrapping int64 arithmetic, i.e.
+    mod 2**64), the second time over the words mixed with their own high bits.
+    An odd weight is a unit mod 2**64, so changing any single word -- any bit
+    of it -- changes both sums. Not cryptographic: a validation digest for
+    comparing one model's bytes with themselves before and after a sync.
+    Copying every byte to the host and hashing it there took a full
+    DeepSeek-V4-Flash replica over ten minutes a pass.
+    """
+    value = tensor.detach()
+    meta = f"{value.dtype}{tuple(value.shape)}".encode()
+    h1 = h2 = None
+    if value.numel():
+        raw = value.contiguous().reshape(-1).view(torch.uint8)
+        pad = (-raw.numel()) % 8
+        if pad:
+            raw = torch.cat([raw, raw.new_zeros(pad)])
+        words = raw.view(torch.int64)
+        h1 = torch.zeros((), dtype=torch.int64, device=words.device)
+        h2 = torch.zeros((), dtype=torch.int64, device=words.device)
+        for start in range(0, words.numel(), chunk_words):
+            w = words[start : start + chunk_words]
+            pos = torch.arange(
+                start, start + w.numel(), dtype=torch.int64, device=w.device
+            )
+            weight1 = (pos * _DIGEST_K1 + _DIGEST_K2) | 1
+            weight2 = (pos * _DIGEST_K2 + _DIGEST_K1) | 1
+            h1 += (w * weight1).sum()
+            h2 += ((w ^ (w >> 29)) * weight2).sum()
+        h1, h2 = int(h1), int(h2)
+    digest = hashlib.blake2b(meta, digest_size=16)
+    digest.update(f"{h1}:{h2}".encode())
+    return digest.hexdigest()
+
+
 def _unwrap_once(module) -> torch.nn.Module | None:
     """The model inside one wrapper `ModelRunner` may have rebound onto itself,
     or None when *module* is not one. See `_sync_target_model`.
@@ -174,6 +219,24 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 return model
             model = inner
 
+    @torch.no_grad()
+    def weight_digests(self) -> dict[str, str]:
+        """A digest of every byte of each parameter and buffer, by name.
+
+        For a caller checking that a weight update left the model bit for bit
+        as it should be. Computed on the device (`_tensor_digest`), so one call
+        costs about one read of the model in GPU memory: a validation tool,
+        not a per-step check.
+        """
+        model = self._sync_target_model()
+        resident = dict(model.named_parameters())
+        resident.update(
+            (name, tensor)
+            for name, tensor in model.named_buffers()
+            if name not in resident
+        )
+        return {name: _tensor_digest(tensor) for name, tensor in resident.items()}
+
     def _warn_if_nothing_matched(self, updated: int, skipped: int) -> None:
         """A sync that matched nothing is the failure this whole path is about.
 
@@ -206,6 +269,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         self._packed_weight_accum.clear()
         self._expert_relayout_pending.clear()
         self._sync = None
+        self._checkpoint_sync = None
 
     def discard_failed_weight_sync(self) -> bool:
         """Worker RPC used to clear every peer after any one rank failed."""
@@ -1528,6 +1592,75 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         finally:
             shm.close()
 
+    def _checkpoint_format_sync(self):
+        """The checkpoint-format sync a bucket belongs to, begun on its first."""
+        sync = getattr(self, "_checkpoint_sync", None)
+        if sync is not None:
+            return sync
+        if getattr(self.config, "speculative_config", None) is not None:
+            raise NotImplementedError(
+                f"{self.label}: a checkpoint-format weight sync writes the "
+                f"target model only, so a draft model would keep its old weights"
+            )
+        from atom.model_loader.loader import (
+            default_weight_loader,
+            shared_expert_fusion_rule,
+        )
+        from atom.rollout.checkpoint_sync import (
+            CheckpointFormatSync,
+            checkpoint_tensors,
+        )
+
+        if getattr(self, "_checkpoint_tensors", None) is None:
+            self._checkpoint_tensors = checkpoint_tensors(self.config.model)
+        model = self._sync_target_model()
+        self._checkpoint_sync = CheckpointFormatSync(
+            model,
+            self.config.hf_config,
+            self._checkpoint_tensors,
+            default_weight_loader=default_weight_loader,
+            fuse_shared_expert=shared_expert_fusion_rule(model),
+            fence=self._await_readers_of,
+            param_to_module=self._get_param_to_module_mapping(),
+        )
+        return self._checkpoint_sync
+
+    def _release_ipc_buffer(self) -> None:
+        """After the last bucket: drop the IPC mapping and the KV cache."""
+        self._ipc_buffer = None
+        if self.device.type == "cuda":
+            try:
+                torch.cuda.ipc_collect()
+            except (AttributeError, RuntimeError) as e:
+                # ipc_collect may not be available on all platforms
+                logger.debug("torch.cuda.ipc_collect skipped: %s", e)
+        self.clear_kv_cache()
+
+    def _update_checkpoint_format_bucket(
+        self, buffer: torch.Tensor, bucket_meta: dict, is_last: bool
+    ) -> int:
+        """One bucket of a checkpoint-format sync; the last re-derives layouts."""
+        sync = self._checkpoint_format_sync()
+        for name, meta in bucket_meta.items():
+            dtype = getattr(torch, meta["dtype"].replace("torch.", ""))
+            offset = meta["offset"]
+            src = buffer[offset : offset + meta["nbytes"]].view(dtype=dtype)
+            # The loaders copy out of the buffer, so no clone of their own.
+            sync.apply(name, src.view(meta["shape"]).to(device=self.device))
+        if self.device.type == "cuda":
+            # The sender refills the buffer once this returns.
+            torch.cuda.synchronize(self.device)
+        if not is_last:
+            return len(bucket_meta)
+        finished = sync.finish()
+        self._checkpoint_sync = None
+        self._release_ipc_buffer()
+        logger.info(
+            f"{self.label}: checkpoint-format weight sync done, layouts "
+            f"re-derived for {finished} layer(s)"
+        )
+        return len(bucket_meta)
+
     @_one_update
     @_discard_sync_state_on_error
     def update_weights_from_ipc(
@@ -1537,6 +1670,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         is_last: bool = True,
         ipc_handles: dict | None = None,
         require_full: bool = False,
+        checkpoint_format: bool = False,
     ) -> int:
         """Update model weights by reading tensor data from a CUDA IPC shared buffer.
 
@@ -1565,6 +1699,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 When provided, each ModelRunner opens the handle for its own
                 GPU (same-GPU IPC, safe on ROCm).
             require_full: See ``_complete_sync``.
+            checkpoint_format: The buckets carry the checkpoint's own tensors
+                -- names, dtypes, FP8 weights with their scales -- for a model
+                loaded from that checkpoint; see `atom.rollout.checkpoint_sync`.
+                Every bucket of one sync has to say so.
 
         Returns:
             Number of parameters successfully updated in this bucket.
@@ -1603,7 +1741,14 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                         f"runner_device={self.device})"
                     )
 
-            views = decode_bucket(bucket_entries(bucket_meta), self._ipc_buffer)
+            if not checkpoint_format:
+                views = decode_bucket(bucket_entries(bucket_meta), self._ipc_buffer)
+
+        if checkpoint_format:
+            # Always a full sync: finish() refuses one missing a checkpoint tensor.
+            return self._update_checkpoint_format_bucket(
+                self._ipc_buffer, bucket_meta, is_last
+            )
 
         def copy(src: torch.Tensor) -> torch.Tensor:
             # One at a time, so the sender can overwrite its buffer without

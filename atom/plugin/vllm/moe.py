@@ -43,7 +43,18 @@ def FusedMoEDecoratorForPluginMode(cls: Type[T]) -> Type[T]:
         decorated_cls_cache["value"] = decorated
         return decorated
 
-    class LazyMoEWrapper(original_cls):
+    class _LazyMoEMeta(type(original_cls)):
+        # `__new__` below returns an instance of the decorated class,
+        # `original_cls`, not of this wrapper, which is the name the module
+        # exports. isinstance checks against that name (`_init_routed_experts`
+        # finding the MoE layers) answer for the class the instances have.
+        def __instancecheck__(cls, obj):
+            return isinstance(obj, original_cls)
+
+        def __subclasscheck__(cls, sub):
+            return issubclass(sub, original_cls)
+
+    class LazyMoEWrapper(original_cls, metaclass=_LazyMoEMeta):
         def __new__(cls, *args, **kwargs):
             decorated_cls = get_decorated_class()
             return decorated_cls(*args, **kwargs)

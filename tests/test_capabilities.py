@@ -192,6 +192,31 @@ def test_rdma_is_claimed_where_the_receiver_takes_a_stream():
     assert report["unavailable"]["rdma_weight_receive"] == "pipeline_parallel_size=2"
 
 
+def test_checkpoint_format_sync_is_claimed_only_where_every_layer_restores():
+    class _PostProcesses(nn.Module):
+        def process_weights_after_loading(self):
+            pass
+
+    runner = _Runner(fp8=True)
+    features = runner.get_worker_capabilities()["features"]
+    assert "checkpoint_format_weight_update" in features
+
+    runner.model.layer.extra = _PostProcesses()  # and says nothing of a sync
+    features = runner.get_worker_capabilities()["features"]
+    assert "checkpoint_format_weight_update" not in features
+
+    runner.model = None
+    features = runner.get_worker_capabilities()["features"]
+    assert "checkpoint_format_weight_update" not in features
+
+
+def test_routed_experts_are_claimed_only_where_the_runner_records_them():
+    runner = _Runner()
+    assert "return_routed_experts" not in runner.get_worker_capabilities()["features"]
+    runner.routed_experts = object()
+    assert "return_routed_experts" in runner.get_worker_capabilities()["features"]
+
+
 def test_the_report_is_plain_data():
     """It crosses the worker boundary, so it must not require both sides to
     share a class definition."""
@@ -200,6 +225,25 @@ def test_the_report_is_plain_data():
     report = _Runner(fp8=True).get_worker_capabilities()
     assert isinstance(report, dict)
     assert pickle.loads(pickle.dumps(report)) == report
+
+
+def test_weight_digests_cover_every_tensor_and_see_one_flipped_bit():
+    """A sync check compares them before and after an update, so one bit of
+    one tensor must show, under that tensor's name and no other."""
+
+    class _Digester(_Runner):
+        weight_digests = WeightUpdaterMixin.weight_digests
+        _sync_target_model = WeightUpdaterMixin._sync_target_model
+
+    runner = _Digester(fp8=True)
+    runner.model.layer.register_buffer("cos_cache", torch.arange(4.0))
+    before = runner.weight_digests()
+    assert set(before) == {"layer.weight", "layer.weight_scale", "layer.cos_cache"}
+    assert runner.weight_digests() == before
+    runner.model.layer.weight.data.view(torch.uint8)[1, 1] ^= 1
+    after = runner.weight_digests()
+    assert {name for name in before if after[name] != before[name]} == {"layer.weight"}
+    assert "weight_digests" in runner.get_worker_capabilities()["methods"]
 
 
 def test_the_provider_is_mixed_into_the_rlhf_runner():

@@ -180,7 +180,10 @@ class MemoryManagerMixin:
         return (m for m in self.model.modules() if hasattr(m, "resume_weight_memory"))
 
     def clear_kv_cache(self) -> bool:
-        kv = self.kv_cache
+        # A model whose attention keeps no shared paged pool (DeepSeek-V4: its
+        # caches are per-request state) never gets `kv_cache` set at all;
+        # `_release_kv_cache` / `_resume_kv_cache` already allow for that.
+        kv = getattr(self, "kv_cache", None)
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
         if kv is None:
@@ -417,8 +420,13 @@ class MemoryManagerMixin:
             return
         # Only recapture if both weights and KV cache are on GPU
         has_weights_on_gpu = any(p.is_cuda for p in self.model.parameters())
-        has_kv_cache = self.kv_cache is not None
-        if not has_weights_on_gpu or not has_kv_cache:
+        # Pending is what `_release_kv_cache` leaves and a successful
+        # `_resume_kv_cache` clears. Not `self.kv_cache is not None`: a model
+        # with no shared paged pool (DeepSeek-V4, per-request caches) never has
+        # one, never releases it, and its graphs still need recapturing after
+        # the weights move.
+        kv_cache_pending = getattr(self, "_kv_cache_num_blocks", None) is not None
+        if not has_weights_on_gpu or kv_cache_pending:
             return
         logger.info(f"{self.label}: Recapturing CUDA graphs after sleep/wake cycle")
         try:

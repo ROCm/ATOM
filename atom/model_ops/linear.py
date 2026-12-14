@@ -1623,6 +1623,46 @@ class LinearBase(nn.Module):
                     check_mxfp4_preshuffle_k(getattr(self, "prefix", ""), self.weight)
                 self.weight_scale.data = fp4_utils.e8m0_shuffle(self.weight_scale.data)
 
+    def weight_sync_unsupported(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: why `finish_weight_sync` cannot
+        restore the layout `process_weights_after_loading` gave this layer."""
+        if (
+            type(self).process_weights_after_loading
+            is not LinearBase.process_weights_after_loading
+        ):
+            return f"{type(self).__name__} post-processes its weights its own way"
+        if self.quant_config is not None and self.quant_config.online_quant:
+            return (
+                "quantized online at load, so it holds ATOM's FP8, not the checkpoint's"
+            )
+        if self.native_a8_group_rows is not None:
+            return "holds native group32 weights"
+        if getattr(self, "is_output_padded", False):
+            return "its output rows were padded at load"
+        if self.quant_type.value == QuantType.No.value:
+            return None
+        if self.quant_type.value != QuantType.per_1x128.value:
+            return f"{self.quant_type} weights are not restored by a checkpoint-format sync"
+        if self.need_normalize_e4m3fn_to_e4m3fnuz:
+            return "converted to e4m3fnuz at load, which doubles its scale"
+        return None
+
+    def finish_weight_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the layout the load gave this
+        weight, from the same decision, over the row-major bytes a sync wrote."""
+        if (
+            self.weight.numel()
+            and self.weight.dim() == 2
+            and weight_is_stored_preshuffled(
+                self.quant_type,
+                self.params_dtype,
+                needs_preshuffled_weight=getattr(
+                    self, "needs_preshuffled_weight", False
+                ),
+            )
+        ):
+            shuffle_weights(self.weight)
+
     def _maybe_pad_unquantized_output(self) -> bool:
         """Zero-pad an unquantised 2D weight's output rows to a multiple of
         `output_row_alignment` (and the bias with it). True if it padded; a

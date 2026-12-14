@@ -461,6 +461,14 @@ class AtomActorWorker(BaseWorker):
                 "fp8_num_last_layers_in_bf16": _layers_in_bf16(
                     self.config, "num_last_layers_in_bf16"
                 ),
+                # DSV4 FP8 training needs an ATOM rollout, whose rounding its fake
+                # quant follows; ATOM also takes the router buffers in the weight sync.
+                "generation_backend": str(
+                    get_nested_config(
+                        self.config, "policy", "generation_backend", default=""
+                    )
+                    or ""
+                ).lower(),
                 "param_offload": meg_cfg.get("param_offload", False),
                 "optimizer_cpu_offload": meg_cfg.get(
                     "optimizer_cpu_offload", meg_cfg.get("optimizer_offload", False)
@@ -607,7 +615,10 @@ class AtomActorWorker(BaseWorker):
 
         # Megatron backend owns its own (GPTModel) forward + logprob path.
         if hasattr(self._engine, "engine_compute_log_probs"):
-            with self._engine.reference_weights() if reference else nullcontext():
+            with (
+                self._engine.eval_mode(),
+                self._engine.reference_weights() if reference else nullcontext(),
+            ):
                 out = self._engine.engine_compute_log_probs(batch)
             src = getattr(self._engine, "is_mp_src_rank_with_outputs", None)
             if src is not None and not src():
@@ -772,7 +783,8 @@ class AtomActorWorker(BaseWorker):
 
         # Megatron backend owns its own (GPTModel) forward-backward + DAPO loss.
         if hasattr(self._engine, "engine_update_policy"):
-            return self._engine.engine_update_policy(batch)
+            with self._engine.train_mode():
+                return self._engine.engine_update_policy(batch)
 
         data: dict[str, Any] = {k: v for k, v in batch.tensors.items()}
         # per-row ragged payloads (R3 rollout routing); the engine slices these
@@ -1130,7 +1142,13 @@ class AtomActorWorker(BaseWorker):
                 continue
             full = param.full_tensor() if isinstance(param, DTensor) else param
             out[name] = full.detach().cpu()
+        self._offload_exported_params()
         return out
+
+    def _offload_exported_params(self) -> None:
+        """Offload parameters reloaded by ``get_per_tensor_param`` once its stream is consumed."""
+        if self._engine.is_param_offload_enabled:
+            self._engine.to("cpu", model=True, optimizer=False, grad=False)
 
     def get_rdma_rendezvous(self, interface: str) -> dict[str, Any]:
         """Return an interface address and free TCPStore port on this actor."""
@@ -1228,6 +1246,7 @@ class AtomActorWorker(BaseWorker):
             # collectives and FSDP2's all-gathers run as it advances.
             for _ in params:
                 pass
+            self._offload_exported_params()
             return {"writer": False}
 
         group = getattr(self, "_rdma_weight_group", None)
@@ -1280,6 +1299,7 @@ class AtomActorWorker(BaseWorker):
             bucket_size_bytes=int(bucket_size_mb) * 1024 * 1024,
             version=int(version),
         )
+        self._offload_exported_params()
         stats["writer"] = True
         stats["fp8_quantized"] = fp8_quantize
         logger.info("RDMA weight broadcast complete: %s", stats)
@@ -1358,6 +1378,7 @@ class AtomActorWorker(BaseWorker):
             current_bytes += tensor_bytes
             total_bytes += tensor_bytes
             num_params += 1
+        self._offload_exported_params()
         if is_writer:
             flush_shard()
 
@@ -1613,6 +1634,56 @@ class AtomActorWorker(BaseWorker):
                 torch.distributed.destroy_process_group(checkpoint_group)
         return global_step
 
+    def _rollout_fp8_checkpoint_layout(self):
+        """Layout of the block-FP8 checkpoint the rollout loads, or None when it quantizes online."""
+        if not hasattr(self, "_fp8_checkpoint_layout"):
+            from atomrl.engine.inference.checkpoint_fp8_export import (
+                CheckpointLayout,
+                is_fp8_block_checkpoint,
+            )
+
+            model_dir = str(
+                get_nested_config(self.config, "policy", "model_name", default="") or ""
+            )
+            online = get_nested_config(
+                self.config,
+                "policy",
+                "generation",
+                "vllm_cfg",
+                "quantization",
+                default=None,
+            )
+            if self._rollout_is_atom():
+                # As _setup_ray_atom_rollout: either one quantizes ATOM online.
+                online = online or get_nested_config(
+                    self.config,
+                    "policy",
+                    "generation",
+                    "atom_cfg",
+                    "online_quant_config",
+                    default=None,
+                )
+            self._fp8_checkpoint_layout = (
+                CheckpointLayout.from_dir(model_dir)
+                if not online and is_fp8_block_checkpoint(model_dir)
+                else None
+            )
+        return self._fp8_checkpoint_layout
+
+    def _rollout_is_atom(self) -> bool:
+        return (
+            str(
+                get_nested_config(
+                    self.config,
+                    "policy",
+                    "generation_backend",
+                    default="",
+                )
+                or ""
+            )
+            == "atom"
+        )
+
     @stage_marker(STAGE_UPDATE_WEIGHTS)
     def update_weights_ipc_send(
         self,
@@ -1624,11 +1695,14 @@ class AtomActorWorker(BaseWorker):
         """Stream full (all-gathered) weights to the colocated vLLM replica.
 
         With ``fp8_quantize=True`` the weights are cast to FP8 e4m3 with
-        per-128x128-block scales before they go on the wire, the same as
-        ``send_weights_rdma`` does for the separated topology: roughly 42% fewer
+        per-128x128-block scales before they go on the wire: roughly 42% fewer
         bytes, and the rollout loads them directly instead of re-quantizing BF16.
-        Requires a vLLM ``fp8_per_block`` model on the receiving end, which
-        ``WeightSyncConfig.validate_fp8_quantization_location`` enforces.
+        When the rollout loads a block-FP8 checkpoint the stream is that
+        checkpoint's own tensors (``export_like_checkpoint``); otherwise it is
+        ``.weight`` plus ``.weight_scale_inv`` for a vLLM ``fp8_per_block``
+        model, the same as ``send_weights_rdma`` sends.
+        ``WeightSyncConfig.validate_fp8_quantization_location`` checks that one
+        of the two receivers is configured.
 
 
         verl-aligned ZMQ CUDA-IPC weight sync. ``full_tensor()`` is an FSDP
@@ -1640,7 +1714,8 @@ class AtomActorWorker(BaseWorker):
         actors, actor ``rank`` owns TP rank ``rank % N`` of replica ``rank // N``
         -- the same order VLLMReplicaManager used to build the engine's
         ``CUDA_VISIBLE_DEVICES``, so each actor talks to the worker sitting on
-        its own GPU. Every worker receives the full tensors; vLLM's weight
+        its own GPU. ATOMReplicaManager orders a replica's GPUs the same way.
+        Every worker receives the full tensors; vLLM's and ATOM's weight
         loaders take their own slice.
 
         Returns a dict of sync-only timing and peak-memory metrics. The trainer
@@ -1661,6 +1736,7 @@ class AtomActorWorker(BaseWorker):
         )
 
         job_id = ray.get_runtime_context().get_job_id()
+        is_atom = self._rollout_is_atom()
         rollout_tp = max(
             1,
             int(
@@ -1668,7 +1744,7 @@ class AtomActorWorker(BaseWorker):
                     self.config,
                     "policy",
                     "generation",
-                    "vllm_cfg",
+                    "atom_cfg" if is_atom else "vllm_cfg",
                     "tensor_parallel_size",
                     default=1,
                 )
@@ -1681,7 +1757,13 @@ class AtomActorWorker(BaseWorker):
             f"ipc:///tmp/lumen-colocate-zmq-{job_id}"
             f"-replica-{replica_rank}-rank-{local_rank}.sock"
         )
-        keep_fp32 = os.environ.get("ATOMRL_SYNC_FP32") == "1"
+        checkpoint_layout = (
+            self._rollout_fp8_checkpoint_layout() if fp8_quantize else None
+        )
+        # The checkpoint layout fixes each tensor's dtype, FP32 ones included.
+        keep_fp32 = (
+            checkpoint_layout is not None or os.environ.get("ATOMRL_SYNC_FP32") == "1"
+        )
 
         gb = 1024.0**3
         alloc0 = 0.0
@@ -1699,18 +1781,6 @@ class AtomActorWorker(BaseWorker):
             # The training-peak cache is already back: the trainer calls
             # free_cached_memory on every actor before this send.
 
-        is_atom = (
-            str(
-                get_nested_config(
-                    self.config,
-                    "policy",
-                    "generation_backend",
-                    default="",
-                )
-                or ""
-            )
-            == "atom"
-        )
         # Expert stacks load as one copy per stack instead of vLLM's per-expert
         # loader; only vLLM's receiver understands the stacked names.
         stack_experts = (
@@ -1746,16 +1816,25 @@ class AtomActorWorker(BaseWorker):
         # bucket and needs no such floor.
         # The engine says how large that is: the Megatron engines hand out a
         # one-shot stream gathered by collectives, which only the send drains.
-        min_bucket_bytes = (
-            self._engine.largest_export_tensor_bytes(keep_fp32) if is_atom else 0
-        )
+        # A block-FP8 checkpoint's own tensors are sized by its layout.
+        min_bucket_bytes = 0
+        if is_atom and checkpoint_layout is not None:
+            min_bucket_bytes = checkpoint_layout.max_sent_nbytes()
+        elif is_atom:
+            min_bucket_bytes = self._engine.largest_export_tensor_bytes(keep_fp32)
 
         # ATOM's receive loop needs the whole bucket for its largest tensor
         # and one mapping per cycle, so it keeps the verl protocol.
         legacy = {"gc_collect": True, "double_buffer": False} if is_atom else {}
 
         stream = _gen()
-        if fp8_quantize:
+        if checkpoint_layout is not None:
+            from atomrl.engine.inference.checkpoint_fp8_export import (
+                export_like_checkpoint,
+            )
+
+            stream = export_like_checkpoint(stream, checkpoint_layout)
+        elif fp8_quantize:
             # After _gen(), not inside it: the quantizer needs the full (all-gathered),
             # device-resident tensor that _gen() produces.
             from atomrl.engine.inference.fp8_weight_quantizer import (
@@ -1786,6 +1865,7 @@ class AtomActorWorker(BaseWorker):
         t_send = time.perf_counter()
         asyncio.run(sender.async_send_weights(stream))
         total_s = time.perf_counter() - t_send
+        self._offload_exported_params()
         peak_alloc = 0.0
         if torch.cuda.is_available():
             peak_alloc = float(torch.cuda.max_memory_allocated())

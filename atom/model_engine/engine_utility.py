@@ -943,6 +943,9 @@ class EngineUtilityHandler:
 
         When ``ipc_handles`` (per-GPU dict) is present, each ModelRunner
         opens only its own GPU's handle — always same-GPU IPC, safe on ROCm.
+
+        ``checkpoint_format`` marks buckets that carry the checkpoint's own
+        tensors (`atom.rollout.checkpoint_sync`).
         """
         reply = self._update_on_every_rank(
             "update_weights_ipc",
@@ -953,6 +956,7 @@ class EngineUtilityHandler:
             args.get("is_last", True),
             args.get("ipc_handles"),
             barrier=True,
+            call_kwargs={"checkpoint_format": args.get("checkpoint_format", False)},
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply

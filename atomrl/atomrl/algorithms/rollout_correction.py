@@ -510,7 +510,8 @@ def compute_offpolicy_metrics(
     rollout_log_prob: Tensor | None,
     response_mask: Tensor,
 ) -> dict[str, Any]:
-    """Compute off-policy diagnostics: KL, PPL, chi-squared divergence."""
+    """Compute off-policy diagnostics: KL, PPL, chi-squared divergence, and the
+    token probability gap |p_train - p_rollout|."""
     metrics: dict[str, Any] = {}
 
     mean_lp_train = _masked_mean(old_log_prob, response_mask, axis=-1)
@@ -526,6 +527,16 @@ def compute_offpolicy_metrics(
         log_ratio = old_log_prob - rollout_log_prob
         k3 = torch.exp(log_ratio) - log_ratio - 1
         metrics["k3_kl"] = _masked_mean(k3, response_mask).detach().item()
+
+        # Bounded in [0, 1], so unlikely tokens, whose log-probs differ the most,
+        # barely move it, and a max near 1 is a confident token the two disagree on.
+        probs_diff = (old_log_prob.float().exp() - rollout_log_prob.float().exp()).abs()
+        metrics["probs_diff_mean"] = (
+            _masked_mean(probs_diff, response_mask).detach().item()
+        )
+        metrics["probs_diff_max"] = (
+            probs_diff.masked_fill(~response_mask.bool(), 0.0).max().detach().item()
+        )
 
         mean_lp_rollout = _masked_mean(rollout_log_prob, response_mask, axis=-1)
         metrics["rollout_ppl"] = torch.exp(-mean_lp_rollout).mean().detach().item()

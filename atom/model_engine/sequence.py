@@ -582,6 +582,8 @@ class Sequence:
         self.first_token_time = 0.0
         self.leave_time = 0.0
         self.leave_reason = ""
+        # Times the scheduler gave its KV back and recomputed it.
+        self.num_preempted = 0
 
         # kv_transfer params
         self.kv_transfer_params = kv_transfer_params

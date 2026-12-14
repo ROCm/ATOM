@@ -1844,6 +1844,8 @@ class DeepseekV4Attention(nn.Module):
         # Flipped by process_weights_after_loading when wo_a is eligible for the
         # mxscale BMM; off means the BF16 grouped-LoRA path.
         self._wo_a_mxscale = False
+        # Set when an FP8 wo_a was dequantized to BF16 at load.
+        self._wo_a_dequantized = False
         self._wo_a_fp8_dtype: torch.dtype | None = None
         self._wo_a_w_fp8: torch.Tensor | None = None
         self._wo_a_w_scale: torch.Tensor | None = None
@@ -2009,7 +2011,7 @@ class DeepseekV4Attention(nn.Module):
             # named the same bytes in the wrong layout. Nothing shuffles this
             # weight again -- `quant_type` is set to `No` below, which is also
             # what a weight sync reads -- so tracking is what is wanted here.
-            self._wo_a_w_fp8 = w.data.view(G, N, K)
+            self._wo_a_w_fp8 = self._wo_a_weight_view()
             self._wo_a_w_scale = w_scale
             self._wo_a_mxscale = True
             if self.layer_id == 0:
@@ -2035,6 +2037,7 @@ class DeepseekV4Attention(nn.Module):
         # Replace the weight tensor with BF16, drop the scale param so future
         # loads / introspection don't try to use a stale FP8 scale.
         self.wo_a.weight = atom_parameter(bf16)
+        self._wo_a_dequantized = True
         try:
             delattr(self.wo_a, "weight_scale")
         except AttributeError:
@@ -2050,6 +2053,56 @@ class DeepseekV4Attention(nn.Module):
         # subsequent LinearBase post-load a no-op for wo_a.
         self.wo_a.quant_type = QuantType.No
         self.wo_a.need_normalize_e4m3fn_to_e4m3fnuz = False
+
+    def weight_sync_unsupported(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the wo_a forms a sync cannot
+        re-derive from the FP8 weight and scale it writes."""
+        if self._wo_a_dequantized:
+            return (
+                "wo_a was dequantized to BF16 at load, which has no FP8 weight to write"
+            )
+        if self._wo_a_mxscale and self._is_preshuffle:
+            return "wo_a is preshuffled for the gfx1250 BMM, which a sync does not redo"
+        return None
+
+    def _wo_a_weight_view(self) -> torch.Tensor:
+        w = self.wo_a.weight
+        return w.data.view(self.n_local_groups, self.o_lora_rank, int(w.shape[1]))
+
+    def release_weight_memory(self) -> None:
+        """`MemoryManagerMixin`, after sleep discards the parameters: the mxscale
+        BMM's view of wo_a would keep the discarded weight alive, and a graph
+        captured from it would read those bytes instead of the next sync's."""
+        self._wo_a_w_fp8 = None
+
+    def resume_weight_memory(self) -> None:
+        """`MemoryManagerMixin`, after wake reallocates the parameters and before
+        the graphs are recaptured: view the new wo_a, which a sync then writes in
+        place, whether it comes before the recapture or after."""
+        if self._wo_a_mxscale:
+            self._wo_a_w_fp8 = self._wo_a_weight_view()
+
+    def finish_weight_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the mxscale BMM's e8m0 scale, from the
+        scale a sync wrote, rewritten in place where a captured graph reads it."""
+        if not self._wo_a_mxscale:
+            return
+        w = self.wo_a.weight
+        if self._wo_a_w_fp8 is None or self._wo_a_w_fp8.data_ptr() != w.data_ptr():
+            raise RuntimeError(
+                f"layer {self.layer_id}: the mxscale BMM does not read the wo_a "
+                f"weight this sync wrote; whatever reallocated the weight did not "
+                f"call resume_weight_memory()"
+            )
+        scale = _wo_a_block_scale_to_e8m0(
+            self.wo_a.weight_scale.data, self.n_local_groups
+        )
+        if scale is None:
+            raise ValueError(
+                f"layer {self.layer_id}: the synced wo_a block scale is not a power "
+                f"of two, so it has no e8m0 form for the mxscale BMM"
+            )
+        self._wo_a_w_scale.copy_(scale)
 
     def _compressors_async(self) -> bool:
         """Whether the compressors run on their side streams this forward: only
@@ -3624,6 +3677,26 @@ class Block(nn.Module):
             # Replace storage on the existing Parameter: retain no FP32 copy.
             fn.data = aiter.mhc_shuffle_fn(fn.data.contiguous().float())
 
+    def weight_sync_unsupported(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the packed mHC fn weights are
+        repacked as they arrive (`sync_weight`)."""
+        return None
+
+    def sync_weight(
+        self, param_name: str, tensor: torch.Tensor, shard_id: int | None = None
+    ) -> bool:
+        """`WeightUpdaterMixin`: an mHC fn packed at load is packed again,
+        into the storage it was packed into."""
+        if param_name not in ("hc_attn_fn", "hc_ffn_fn"):
+            return False
+        fn = getattr(self, param_name)
+        if fn.dtype != torch.int32:
+            return False
+        fn.data.copy_(
+            aiter.mhc_shuffle_fn(tensor.to(device=fn.device).contiguous().float())
+        )
+        return True
+
     def hc_pre(
         self,
         residual: torch.Tensor,  # [num_tokens, hc, dim]  mHC-widened residual
@@ -4058,6 +4131,25 @@ class DeepseekV4Model(nn.Module):
         self.hc_head_fn.data = aiter.mhc_shuffle_fn(
             self.hc_head_fn.data.contiguous().float()
         )
+
+    def weight_sync_unsupported(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the packed head fn is repacked as it
+        arrives (`sync_weight`)."""
+        return None
+
+    def sync_weight(
+        self, param_name: str, tensor: torch.Tensor, shard_id: int | None = None
+    ) -> bool:
+        """`WeightUpdaterMixin`: the head fn packed at load is packed again,
+        into the storage it was packed into."""
+        if param_name != "hc_head_fn" or self.hc_head_fn.dtype != torch.int32:
+            return False
+        self.hc_head_fn.data.copy_(
+            aiter.mhc_shuffle_fn(
+                tensor.to(device=self.hc_head_fn.device).contiguous().float()
+            )
+        )
+        return True
 
     def forward(
         self,

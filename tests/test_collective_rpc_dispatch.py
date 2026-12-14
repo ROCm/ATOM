@@ -268,14 +268,22 @@ _DIRECT_UPDATES = [
     ("update_weights_shm", {"shm_name": "s", "bucket_meta": {"w": 1}}),
     (
         "update_weights_ipc",
-        {"ipc_handle": "h", "bucket_meta": {"w": 1}, "is_last": False},
+        {
+            "ipc_handle": "h",
+            "bucket_meta": {"w": 1},
+            "is_last": False,
+            "checkpoint_format": True,
+        },
     ),
     ("receive_weights_rdma", {"group_name": "g", "version": 3}),
 ]
 _DIRECT_UPDATE_CALLS = {
     "update_weights": ("update_weights", (["t"], False)),
     "update_weights_shm": ("update_weights_from_shm", ("s", {"w": 1}, True)),
-    "update_weights_ipc": ("update_weights_from_ipc", ("h", {"w": 1}, False, None)),
+    "update_weights_ipc": (
+        "update_weights_from_ipc",
+        ("h", {"w": 1}, False, None),
+    ),
     "receive_weights_rdma": ("receive_weights_rdma", ("g", 3)),
 }
 
@@ -294,6 +302,8 @@ def test_a_direct_update_runs_on_every_rank(cmd, args):
     expected = {"require_full": False}
     if cmd == "receive_weights_rdma":
         expected["committed_version"] = None
+    if cmd == "update_weights_ipc":
+        expected["checkpoint_format"] = True
     assert payload.call_kwargs() == expected
     assert _responses(out) == [{"cmd": cmd, "result": 4}]
 

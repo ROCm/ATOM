@@ -66,6 +66,25 @@ def _never(_cfg: AtomRLConfig, _path: TrainerPath) -> bool:
     return False
 
 
+def _ray_http(_cfg: AtomRLConfig, path: TrainerPath) -> bool:
+    return path.rollout == "ray_http"
+
+
+def _atom_rollout(cfg: AtomRLConfig) -> bool:
+    return str(cfg.policy.generation_backend).lower() == "atom"
+
+
+def lumen_dsv4_fp8_actor(cfg: AtomRLConfig) -> bool:
+    """Whether the actor is Lumen's DSV4 engine training in FP8, whose fake quant
+    follows the rollout's FP8 formats."""
+    policy = getattr(cfg, "policy", None)
+    if str(getattr(policy, "training_backend", "")).lower() != "megatron_lumen_dsv4":
+        return False
+    quant = getattr(getattr(cfg, "quantization", None), "training", None)
+    fp8 = str(getattr(quant, "fp8", None) or "").strip().lower()
+    return fp8 not in ("", "bf16")
+
+
 def _rollout_log_probs(cfg: AtomRLConfig, path: TrainerPath) -> bool:
     return (
         path.trainer == "rl"
@@ -170,6 +189,22 @@ OPTIONS: dict[str, Option] = {
         "rollout routing for every row, which a prompt that fills "
         "policy.max_total_sequence_length, answered with an empty response, "
         "does not have; set max_prompt_length below it",
+    ),
+    "moe.r3 with policy.generation_backend='atom'": Option(
+        lambda cfg: bool(cfg.moe.r3.enabled or cfg.moe.r3.rollout_replay)
+        and _atom_rollout(cfg),
+        _ray_http,
+        "RLTrainer's Ray rollout with policy.generation.atom_cfg.transport="
+        "ray_http, whose ATOM servers return the routed experts; the "
+        "in-process AtomEngine does not",
+    ),
+    "quantization.training.fp8 on megatron_lumen_dsv4 with "
+    "policy.generation_backend='atom'": Option(
+        lambda cfg: lumen_dsv4_fp8_actor(cfg) and _atom_rollout(cfg),
+        _ray_http,
+        "RLTrainer's Ray rollout with policy.generation.atom_cfg.transport="
+        "ray_http, whose ATOM servers run in the FP8 formats the actor's fake "
+        "quant follows; the in-process AtomEngine does not",
     ),
 }
 

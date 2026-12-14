@@ -67,6 +67,58 @@ if not logger.handlers and not logging.getLogger().handlers:
     )
     logger.addHandler(_h)
 
+# The ATOM formats a Lumen DSV4 FP8 actor's fake quant follows: FP8 KV and indexer
+# caches, and FP32 activation scales on the 128x128 block-FP8 linears as Lumen's
+# FP8 linears use, where ATOM defaults to E8M0 for a ue8m0 checkpoint.
+DSV4_ATOM_ENGINE_KWARGS = {"kv_cache_dtype": "fp8", "index_cache_dtype": "fp8"}
+DSV4_ATOM_ENV = {"ATOM_FP8_BLOCKSCALE_USE_E8M0_SCALE": "0"}
+# What ATOMRayServer.rollout_formats reports for an engine set up so.
+DSV4_ATOM_FORMATS = {**DSV4_ATOM_ENGINE_KWARGS, "blockscale_e8m0_scale": False}
+
+
+def _one_bucket(controls: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
+    """The bucket every actor of a replica sent, which has to be the same one.
+
+    Each ATOM rank reads its own actor's buffer, so a bucket whose layout
+    differed between actors would load different weights on different ranks.
+    """
+
+    def layout(control: dict[str, Any]) -> tuple:
+        return bool(control["is_last"]), [
+            (name, tuple(meta["shape"]), str(meta["dtype"]), int(meta["offset"]))
+            for name, meta in control["bucket_meta"].items()
+        ]
+
+    first = layout(controls[0])
+    for tp_rank, control in enumerate(controls[1:], start=1):
+        if layout(control) != first:
+            raise RuntimeError(
+                f"the actor on TP rank {tp_rank} sent a different bucket than the "
+                f"one on TP rank 0; every actor streams the same full tensors"
+            )
+    for name, meta in controls[0]["bucket_meta"].items():
+        if meta.get("handle") is not None:
+            raise RuntimeError(
+                f"{name!r} arrived as a direct send, but ATOM maps one buffer per "
+                f"sync: the bucket has to hold the largest tensor "
+                f"(AtomActorWorker.update_weights_ipc_send sizes it so for ATOM)"
+            )
+    return controls[0]["bucket_meta"], first[0]
+
+
+def _completion_fields(out: Any) -> dict[str, Any]:
+    """What else an ATOM completion hands back: its preemptions and wall time.
+
+    ``latency`` runs from the request entering the engine to its last token,
+    so time spent queued behind the rest of the batch is part of it.
+    """
+    if not isinstance(out, dict):
+        return {"num_preempted": 0, "latency": 0.0}
+    return {
+        "num_preempted": int(out.get("num_preempted") or 0),
+        "latency": float(out.get("latency") or 0.0),
+    }
+
 
 class ATOMRayServer:
     """Ray actor hosting one ATOM AsyncLLMEngine on a colocated GPU."""
@@ -339,6 +391,12 @@ class ATOMRayServer:
             "prompt_token_ids": prompt_ids,
             "token_ids": token_ids,
             "logprobs": [float(x) for x in logprobs] if logprobs is not None else None,
+            # [prompt + response - 1, num_layers, top_k] expert ids, present when
+            # the engine runs with enable_return_routed_experts.
+            "routed_experts": (
+                out.get("routed_experts") if isinstance(out, dict) else None
+            ),
+            **_completion_fields(out),
         }
 
     async def generate_batch(
@@ -403,6 +461,10 @@ class ATOMRayServer:
                     "logprobs": (
                         [float(x) for x in logprobs] if logprobs is not None else None
                     ),
+                    "routed_experts": (
+                        out.get("routed_experts") if isinstance(out, dict) else None
+                    ),
+                    **_completion_fields(out),
                 }
             )
         return results
@@ -452,6 +514,7 @@ class ATOMRayServer:
                     "logprobs": (
                         [float(x) for x in logprobs] if logprobs is not None else None
                     ),
+                    **_completion_fields(out),
                 }
             )
         return results
@@ -459,11 +522,8 @@ class ATOMRayServer:
     def _log_kv_pressure(self) -> None:
         """Report how hard this batch leaned on the KV pool.
 
-        `timing_s/agent_loop/num_preempted` in the trainer metrics is a vLLM
-        agent-loop counter that nothing on the ATOM path ever writes, so it
-        reads 0 no matter what ATOM did -- which is how thousands of preemptions
-        per step went unnoticed while the rollout quality fell over. ATOM keeps
-        the real number; this is the one place that asks for it.
+        `timing_s/agent_loop/num_preempted` in the trainer metrics counts each
+        sample's preemptions; this is the replica's total and its pool beside it.
 
         Preemption is recompute: the sequence gives back the KV for everything
         it has generated so far and forwards the whole context again. A pool
@@ -552,29 +612,156 @@ class ATOMRayServer:
         )
 
     async def update_weights_from_ipc(
-        self, use_shm: bool = False, version: int | None = None
+        self,
+        use_shm: bool = False,
+        version: int | None = None,
+        prequantized_fp8: bool = False,
     ) -> bool:
+        """``prequantized_fp8``: the actors send the FP8 checkpoint's own
+        tensors, which ATOM writes without requantizing (its
+        ``checkpoint_format`` weight sync)."""
         if self.engine is None:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before weight sync."
             )
+        tp = int(self.engine_kwargs.get("tensor_parallel_size", 1) or 1)
+        if use_shm and (prequantized_fp8 or tp > 1):
+            raise ValueError(
+                "ATOM weight sync over shared memory takes BF16 into a TP=1 "
+                "replica only; set vllm_cfg.use_shm=false"
+            )
+        # ATOM takes the buckets before the last only inside a session, which
+        # keeps another sync from interleaving and a failed one from committing.
         # AsyncLLMEngine.weight_sync_session wraps the core manager's session;
         # the ATOM in the release image has only the core manager's.
         session = getattr(self.engine, "weight_sync_session", None)
         with (session or self.engine.core_mgr.weight_sync_session)():
             if use_shm:
                 self._update_weights_from_shm_sync(version)
+            elif prequantized_fp8 or tp > 1:
+                self._update_weights_per_gpu_ipc_sync(
+                    version, checkpoint_format=prequantized_fp8
+                )
             else:
                 self._update_weights_from_ipc_sync(version)
         self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
         return True
 
-    def _get_zmq_handle(self) -> str:
+    async def supports(self, name: str) -> bool:
+        """Whether every rank of this engine reports capability *name*."""
+        if self.engine is None:
+            raise RuntimeError("ATOMRayServer.launch() must be called first.")
+        get_capabilities = getattr(self.engine, "get_capabilities", None)
+        if get_capabilities is None:
+            return False
+        return bool(get_capabilities().supports(name))
+
+    async def rollout_formats(self) -> dict[str, Any]:
+        """The cache dtypes and FP8 block-scale format this engine resolved.
+
+        Read back rather than trusted from the engine kwargs: ATOM drops kwargs
+        its Config does not know, and reads the scale format from the environment.
+        """
+        if self.engine is None:
+            raise RuntimeError("ATOMRayServer.launch() must be called first.")
+        config = self.engine.config
+        return {
+            "kv_cache_dtype": getattr(config, "kv_cache_dtype", None),
+            "index_cache_dtype": getattr(config, "index_cache_dtype", None),
+            "blockscale_e8m0_scale": getattr(
+                getattr(config, "quant_config", None), "blockscale_e8m0_scale", None
+            ),
+        }
+
+    def _get_zmq_handle(self, tp_rank: int = 0) -> str:
         replica_rank = os.environ.get("LUMEN_REPLICA_RANK", "0")
         job_id = os.environ.get("LUMEN_RAY_JOB_ID", "0")
         return (
-            f"ipc:///tmp/lumen-colocate-zmq-{job_id}-replica-{replica_rank}-rank-0.sock"
+            f"ipc:///tmp/lumen-colocate-zmq-{job_id}-replica-{replica_rank}"
+            f"-rank-{tp_rank}.sock"
         )
+
+    def _update_weights_per_gpu_ipc_sync(
+        self, version: int | None, checkpoint_format: bool
+    ) -> None:
+        """Every actor of the replica sends from its own GPU to the ATOM rank on it.
+
+        The pairing of vLLM's per-worker sockets: actor ``k`` of the replica
+        and ATOM's TP rank ``k`` share a GPU (ATOMReplicaManager builds
+        ``CUDA_VISIBLE_DEVICES`` in actor order), and each rank reads the full
+        tensors out of the buffer on its own GPU, so nothing is copied across
+        GPUs. The actors stream the same buckets; one is applied once every
+        actor has filled it.
+        """
+        from atomrl.engine.inference.atom_moe_weight_sync import (
+            assert_bucket_fully_applied,
+        )
+        from atomrl.engine.inference.bucketed_weight_transfer import (
+            check_bucket_version,
+        )
+
+        if int(self.engine_kwargs.get("data_parallel_size", 1) or 1) != 1:
+            raise NotImplementedError(
+                "ATOM per-GPU weight sync pairs each actor with a TP rank; "
+                "data_parallel_size > 1 has no such pairing"
+            )
+        tp = int(self.engine_kwargs.get("tensor_parallel_size", 1) or 1)
+        ctx = zmq.Context()
+        sockets: list = []
+        stats = {"buckets": 0, "weights": 0}
+        try:
+            for tp_rank in range(tp):
+                sock = ctx.socket(zmq.REP)
+                sock.setsockopt(zmq.LINGER, 0)
+                sock.connect(self._get_zmq_handle(tp_rank))
+                sockets.append(sock)
+            # ATOM's rank k opens handle k on its own GPU.
+            ipc_handles = {
+                tp_rank: sock.recv_pyobj() for tp_rank, sock in enumerate(sockets)
+            }
+            for sock in sockets:
+                sock.send(b"")
+
+            while True:
+                controls = [sock.recv_pyobj() for sock in sockets]
+                for control in controls:
+                    check_bucket_version(control, version)
+                raw_bucket_meta, is_last = _one_bucket(controls)
+                bucket_meta, _ = self._bucket_meta(raw_bucket_meta)
+                responses = self.engine.core_mgr.broadcast_utility_command_sync(
+                    "update_weights_ipc",
+                    ipc_handle=None,
+                    ipc_handles=ipc_handles,
+                    bucket_meta=bucket_meta,
+                    is_last=is_last,
+                    checkpoint_format=checkpoint_format,
+                )
+                assert_bucket_fully_applied(
+                    responses,
+                    bucket_meta,
+                    context="ipc",
+                    exact=checkpoint_format or self._counts_are_exact(),
+                )
+                stats["buckets"] += 1
+                stats["weights"] += len(bucket_meta)
+                for sock in sockets:
+                    sock.send(b"")
+                if is_last:
+                    break
+            logger.info(
+                "ATOM per-GPU weight reload: tp=%d buckets=%d weights=%d checkpoint_format=%s",
+                tp,
+                stats["buckets"],
+                stats["weights"],
+                checkpoint_format,
+            )
+        finally:
+            for sock in sockets:
+                sock.close()
+            ctx.term()
+            gc.collect()
+            torch.cuda.ipc_collect()
+            torch.cuda.empty_cache()
 
     def _counts_are_exact(self) -> bool:
         """Whether ATOM's per-bucket ``updated`` can be compared for equality.
@@ -786,6 +973,19 @@ class ATOMRayServer:
                 shm.close()
             socket.close()
             ctx.term()
+
+    async def weight_digests(self) -> list[dict[str, str]]:
+        """Each rank's digests of its resident tensors, in DP-major then TP-rank order."""
+        replies = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: self.engine.collective_rpc("weight_digests", timeout=1800.0)
+        )
+        failed = [r for r in replies if not r.ok]
+        if failed:
+            raise RuntimeError(
+                "ATOM weight_digests failed on "
+                + "; ".join(f"tp{r.tp_rank}: {r.error}" for r in failed[:8])
+            )
+        return [r.value for r in replies]
 
     async def sleep(self, level: int = 2) -> bool:
         if self.engine is None:
@@ -1107,13 +1307,19 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         max_concurrency: int = 64,
         base_seed: int | None = None,
         launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
+        env_vars: dict[str, str] | None = None,
     ) -> None:
         self.actor_wg = actor_wg
         self.model_name = model_name
         self.engine_kwargs = dict(engine_kwargs)
         self.max_concurrency = int(max_concurrency)
         self.base_seed = base_seed
+        # Set in every server's environment, over anything forwarded from ours.
+        self.env_vars = dict(env_vars or {})
         self.num_replicas = actor_wg.num_workers
+        self.tensor_parallel_size = max(
+            1, int(self.engine_kwargs.get("tensor_parallel_size", 1) or 1)
+        )
         self.servers: list = []
         self.launch_hook = launch_hook
         self._graceful_exit_s: list[float] = []
@@ -1214,6 +1420,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             ):
                 if key in os.environ:
                     env_vars[key] = os.environ[key]
+            env_vars.update(self.env_vars)
 
             engine_kwargs = self._engine_kwargs_for_replica(r, job_id)
             if true_vocab_size is not None:
@@ -1343,6 +1550,11 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         import ray
 
         ray.get([s.wake_up.remote(tags) for s in self.servers])
+
+    def weight_digests_all(self) -> list[list[dict[str, str]]]:
+        import ray
+
+        return ray.get([s.weight_digests.remote() for s in self.servers])
 
     def drain_all(self) -> None:
         import ray

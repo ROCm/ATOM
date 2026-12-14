@@ -230,14 +230,13 @@ class PackedCopy:
         prefix[1].copy_(prefix[0], non_blocking=True)
         # 1024 words (8 KiB) a program.
         grid = (len(self.members), (largest + 8191) // 8192, 1)
-        if self.kernel is None:
-            self.kernel = self.launch[grid](
-                self.device, self.destinations, self.wide, WORDS=1024, num_warps=8
-            )
-        else:
-            # Both argument storages and their layouts are fixed for this
-            # binding. Reuse its compiled kernel; counts and grid stay dynamic.
-            self.kernel[grid](self.device, self.destinations, self.wide)
+        # Through the JIT function every time: calling the returned CompiledKernel
+        # directly relies on Triton >= 3.8 supplying the scratch arguments itself;
+        # Triton 3.6 (the vLLM 0.26 ROCm image) raises "function takes exactly 14
+        # arguments (13 given)". The JIT dispatch reuses the same compiled kernel.
+        self.kernel = self.launch[grid](
+            self.device, self.destinations, self.wide, WORDS=1024, num_warps=8
+        )
         return True
 
     def plan_rows(self, i, plan):
@@ -305,17 +304,13 @@ class PackedCopy:
             self.planned_prefixes[offset] = prefix
         prefix[1].copy_(prefix[0], non_blocking=True)
         grid = (len(self.members), (largest + 8191) // 8192, 1)
-        if self.row_kernel is None:
-            self.row_kernel = self.row_launch[grid](
-                self.device,
-                self.destinations,
-                self.wide,
-                self.pitches,
-                WORDS=1024,
-                num_warps=8,
-            )
-        else:
-            self.row_kernel[grid](
-                self.device, self.destinations, self.wide, self.pitches
-            )
+        # Through the JIT function every time, as in `submit`.
+        self.row_kernel = self.row_launch[grid](
+            self.device,
+            self.destinations,
+            self.wide,
+            self.pitches,
+            WORDS=1024,
+            num_warps=8,
+        )
         return True

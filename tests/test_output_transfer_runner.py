@@ -415,6 +415,7 @@ def cpu_processor(monkeypatch):
     processor.async_copy_stream = mock.Mock()
     processor._output_request_capacity = 4
     processor.num_spec_tokens = 2
+    processor.runner = mock.Mock(routed_experts=None)
     processor.clean()
     return processor
 

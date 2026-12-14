@@ -293,6 +293,9 @@ class MegatronConfig:
     build_optimizer: bool = True
     # Bind each Ray actor to CPUs on the NUMA node local to its assigned GPU.
     numa_affinity: bool = False
+    # Keep parameters and gradients in pinned host memory outside training,
+    # export and checkpointing. Needs the distributed optimizer.
+    param_offload: bool = False
     # Optimizer CPU offload: move Adam states (exp_avg/exp_avg_sq) to CPU memory.
     # Frees ~2x model-size GPU memory at the cost of slower optimizer steps.
     optimizer_cpu_offload: bool = False
@@ -882,8 +885,8 @@ class QuantizationConfig:
 
 @dataclass
 class R3Config:
-    # Production R3 is vLLM + hard_assignment only. ``assert_supported_r3``
-    # fail-closes ATOM backends and replay_mode=distribution.
+    # Production R3 is vLLM or ATOM + hard_assignment only. ``assert_supported_r3``
+    # fail-closes other backends and replay_mode=distribution.
     enabled: bool = False
     record_router_logits: bool = False
     replay_mode: str = "hard_assignment"
@@ -1067,8 +1070,14 @@ class WeightSyncConfig:
     def validate_fp8_quantization_location(
         self,
         rollout_quantization: str | None,
+        rollout_fp8_checkpoint: bool = False,
     ) -> None:
-        """Validate cross-component requirements for an explicit FP8 location."""
+        """Validate cross-component requirements for an explicit FP8 location.
+
+        ``rollout_fp8_checkpoint`` says the rollout model path is a block-FP8
+        checkpoint. Loaded as is (no ``vllm_cfg.quantization``), the rollout takes
+        the trainer's FP8 weights in that checkpoint's layout, over CUDA IPC only.
+        """
         location = self.fp8_quantization_location
         if location is None and not self.fp8_quantize:
             return
@@ -1079,10 +1088,19 @@ class WeightSyncConfig:
                 "weight_sync.backend='rdma' (separated) or 'auto' (colocated "
                 f"CUDA IPC), got {self.backend!r}"
             )
+        if rollout_fp8_checkpoint and not rollout_quantization:
+            if self.backend != "auto":
+                raise ValueError(
+                    "a rollout loading a block-FP8 checkpoint takes FP8 weight "
+                    "sync over colocated CUDA IPC only (weight_sync.backend='auto'), "
+                    f"got {self.backend!r}"
+                )
+            return
         if rollout_quantization != "fp8_per_block":
             raise ValueError(
                 "weight_sync.fp8_quantization_location requires "
-                "policy.generation.vllm_cfg.quantization='fp8_per_block'"
+                "policy.generation.vllm_cfg.quantization='fp8_per_block' or a "
+                "rollout model path that is a block-FP8 checkpoint"
             )
 
 

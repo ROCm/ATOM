@@ -5,6 +5,7 @@
 from collections.abc import Mapping
 
 import atomrl.engine.training.bridges.dsv4 as dsv4_bridge
+import pytest
 import torch
 from atomrl.engine.training.bridges.dsv4 import (
     DSV4Dims,
@@ -151,6 +152,188 @@ def test_missing_expert_bias_defaults_to_fp32_zeros():
 
     assert bias.dtype == torch.float32
     torch.testing.assert_close(bias, torch.zeros(4))
+
+
+def test_hash_layers_carry_no_expert_bias():
+    dims, checkpoint = _tiny_dsv4_checkpoint(num_layers=4)
+    for layer in range(dims.n_hash_layers):
+        del checkpoint[f"model.layers.{layer}.mlp.gate.e_score_correction_bias"]
+
+    megatron = hf_to_megatron(checkpoint, dims)
+    restored = dict(megatron_to_hf(megatron, dims))
+
+    assert [n for n in megatron if n.endswith("router.expert_bias")] == [
+        "decoder.layers.3.mlp.router.expert_bias"
+    ]
+    assert [n for n in restored if n.endswith("e_score_correction_bias")] == [
+        "model.layers.3.mlp.gate.e_score_correction_bias"
+    ]
+
+
+_MTP_OWN = {
+    "enorm.weight": "enorm.weight",
+    "hnorm.weight": "hnorm.weight",
+    "e_proj.weight": "e_proj.weight",
+    "h_proj.weight": "h_proj.weight",
+    "norm.weight": "final_layernorm.weight",
+    "hc_head_fn": "hc_head_params.hc_head_fn",
+    "hc_head_base": "hc_head_params.hc_head_base",
+    "hc_head_scale": "hc_head_params.hc_head_scale",
+}
+
+
+def _checkpoint_with_mtp():
+    """RedHat-format checkpoint whose ``mtp.0`` block is layer 3 plus 1000."""
+    dims, state = _tiny_dsv4_checkpoint(num_layers=4)
+    dims.compress_ratios = [0] * 5
+    checkpoint = {dsv4_bridge.denormalize_redhat_key(k): v for k, v in state.items()}
+    for key in list(checkpoint):
+        if key.startswith("layers.3."):
+            checkpoint["mtp.0." + key.removeprefix("layers.3.")] = (
+                checkpoint[key] + 1000
+            )
+    for i, name in enumerate(_MTP_OWN):
+        checkpoint["mtp.0." + name] = torch.tensor([float(i)], dtype=torch.bfloat16)
+    return dims, checkpoint
+
+
+def test_mtp_block_loads_only_when_the_model_has_it():
+    dims, checkpoint = _checkpoint_with_mtp()
+    without = hf_to_megatron(checkpoint, dims)
+    assert not any(k.startswith("mtp.") for k in without)
+
+    megatron = hf_to_megatron(checkpoint, dims, mtp=True)
+    mtp = {k: v for k, v in megatron.items() if k not in without}
+    assert all(k.startswith("mtp.layers.0.") for k in mtp)
+    block = {
+        k.removeprefix("decoder.layers.3."): v
+        for k, v in without.items()
+        if k.startswith("decoder.layers.3.")
+    }
+    inner = "mtp.layers.0.mtp_model_layer."
+    assert {k.removeprefix(inner) for k in mtp if k.startswith(inner)} == block.keys()
+    for suffix, value in block.items():
+        torch.testing.assert_close(
+            megatron["mtp.layers.0.mtp_model_layer." + suffix], value + 1000
+        )
+    # Not hash-routed: no tid2eid, expert bias like the decoder's non-hash layers.
+    assert "mtp.layers.0.mtp_model_layer.mlp.router.expert_bias" in mtp
+    for i, (hf_name, meg_name) in enumerate(_MTP_OWN.items()):
+        assert megatron["mtp.layers.0." + meg_name].item() == i
+    assert megatron["mtp.layers.0.hc_head_params.hc_head_fn"].dtype == torch.float32
+
+
+def test_mtp_block_sits_on_the_last_pipeline_stage():
+    dims, checkpoint = _checkpoint_with_mtp()
+    first = hf_to_megatron(
+        checkpoint, dims, pp_rank=0, pp_size=2, layers_per_pp_rank=[2, 2], mtp=True
+    )
+    last = hf_to_megatron(
+        checkpoint, dims, pp_rank=1, pp_size=2, layers_per_pp_rank=[2, 2], mtp=True
+    )
+    assert not any(k.startswith("mtp.") for k in first)
+    assert "mtp.layers.0.e_proj.weight" in last
+
+
+def test_mtp_model_needs_the_checkpoint_mtp_block():
+    dims, state = _tiny_dsv4_checkpoint(num_layers=4)
+    checkpoint = {dsv4_bridge.denormalize_redhat_key(k): v for k, v in state.items()}
+    with pytest.raises(KeyError, match="mtp.0"):
+        hf_to_megatron(checkpoint, dims, mtp=True)
+
+
+def _quantize_fp8_blocks(weight):
+    """E4M3 weight and power-of-two 128x128 block scales, as in the checkpoint."""
+    rows, cols = weight.shape
+    padded = torch.zeros(-(-rows // 128) * 128, -(-cols // 128) * 128)
+    padded[:rows, :cols] = weight.float()
+    blocks = padded.unflatten(0, (-1, 128)).unflatten(2, (-1, 128))
+    amax = blocks.abs().amax(dim=(1, 3))
+    scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+    expanded = scale.repeat_interleave(128, 0)[:rows].repeat_interleave(128, 1)[
+        :, :cols
+    ]
+    return (weight.float() / expanded).to(torch.float8_e4m3fn), scale
+
+
+def test_fp8_block_dequantization_is_exact_with_power_of_two_scales():
+    weight, scale = _quantize_fp8_blocks(torch.randn(200, 300) * 0.02)
+    expected = (
+        weight.float()
+        * scale.repeat_interleave(128, 0)[:200].repeat_interleave(128, 1)[:, :300]
+    )
+
+    dequantized = dsv4_bridge.dequantize_fp8_block_weight(weight, scale)
+
+    assert dequantized.dtype == torch.bfloat16
+    assert torch.equal(dequantized.float(), expected)
+    if hasattr(torch, "float8_e8m0fnu"):
+        e8m0 = dsv4_bridge.dequantize_fp8_block_weight(
+            weight, scale.to(torch.float8_e8m0fnu)
+        )
+        assert torch.equal(e8m0, dequantized)
+
+
+def test_hf_to_megatron_dequantizes_fp8_weights_with_their_scales():
+    dims, checkpoint = _tiny_dsv4_checkpoint(num_layers=1)
+    hp = "model.layers.0."
+    checkpoint[hp + "self_attn.wq_a.weight"] = torch.tensor([[1.5]]).to(
+        torch.float8_e4m3fn
+    )
+    checkpoint[hp + "self_attn.wq_a.scale"] = torch.tensor([[4.0]])
+    checkpoint[hp + "mlp.experts.2.gate_proj.weight"] = torch.tensor([[3.0]]).to(
+        torch.float8_e4m3fn
+    )
+    checkpoint[hp + "mlp.experts.2.gate_proj.scale"] = torch.tensor([[0.5]])
+
+    state = hf_to_megatron(checkpoint, dims, ep_rank=1, ep_size=2)
+
+    wq_a = state["decoder.layers.0.self_attention.wq_a.weight"]
+    assert wq_a.dtype == torch.bfloat16
+    assert wq_a.tolist() == [[6.0]]
+    assert state["decoder.layers.0.mlp.experts.linear_fc1.weight0"].tolist() == [
+        [1.5],
+        [22.0],
+    ]
+
+
+def test_fp8_scales_follow_their_weights_through_key_normalization():
+    weight = torch.tensor([[2.0]]).to(torch.float8_e4m3fn)
+    state = dsv4_bridge._DequantizedFP8State(
+        _normalize_hf_keys(
+            {
+                "layers.0.ffn.experts.3.w1.weight": weight,
+                "layers.0.ffn.experts.3.w1.scale": torch.tensor([[0.25]]),
+                "layers.0.hc_attn_scale": torch.tensor([1.0]),
+            }
+        )
+    )
+
+    assert set(state) == {
+        "model.layers.0.mlp.experts.3.gate_proj.weight",
+        "model.layers.0.hc_attn_scale",
+    }
+    assert state["model.layers.0.mlp.experts.3.gate_proj.weight"].tolist() == [[0.5]]
+
+
+@pytest.mark.parametrize(
+    ("scale", "error"),
+    [
+        (None, "has no model.layers.0.self_attn.wo_b.scale"),
+        (torch.ones(1, 1), "one scale per 128x128 block"),
+    ],
+)
+def test_fp8_weight_without_matching_scale_is_rejected(scale, error):
+    checkpoint = {
+        "model.layers.0.self_attn.wo_b.weight": torch.zeros(256, 128).to(
+            torch.float8_e4m3fn
+        )
+    }
+    if scale is not None:
+        checkpoint["model.layers.0.self_attn.wo_b.scale"] = scale
+
+    with pytest.raises(ValueError, match=error):
+        dsv4_bridge._DequantizedFP8State(checkpoint)
 
 
 def test_asymmetric_pipeline_round_trip_preserves_global_layers_and_hash_tables():

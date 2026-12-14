@@ -1128,6 +1128,10 @@ class InputOutputProcessor:
                 "token_ids": list(req.completion_token_ids),
                 # `list` for the same reason as `token_ids` above.
                 "logprobs": list(req.logprobs) if req.return_logprobs else None,
+                # [num_tokens - 1, num_hidden_layers, top_k] expert ids; None
+                # unless the engine has enable_return_routed_experts.
+                "routed_experts": getattr(req, "routed_experts", None),
+                "num_preempted": getattr(req, "num_preempted", 0),
                 "latency": req.leave_time - req.arrive_time,
                 "finish_reason": req.leave_reason,
                 "num_tokens_input": req.num_prompt_tokens,

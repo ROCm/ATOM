@@ -9,6 +9,7 @@ import math
 import pytest
 import torch
 from atomrl.algorithms.rollout_correction import (
+    compute_offpolicy_metrics,
     compute_rollout_correction_and_add_to_batch,
 )
 from atomrl.core.config import RolloutCorrectionConfig
@@ -122,3 +123,16 @@ def test_trainer_side_is_fills_positions_the_rollout_did_not_report() -> None:
     weights = batch.tensors["rollout_is_weights"]
     assert weights[0, 1].item() == pytest.approx(1.0)
     assert weights[0, 2].item() == pytest.approx(math.exp(-0.2), rel=1e-6)
+
+
+def test_offpolicy_metrics_report_the_token_probability_gap() -> None:
+    old = torch.log(torch.tensor([[0.9, 0.5, 1e-6, 0.2]]))
+    rollout = torch.log(torch.tensor([[0.8, 0.5, 1e-4, 0.9]]))
+    mask = torch.tensor([[1.0, 1.0, 1.0, 0.0]])
+
+    metrics = compute_offpolicy_metrics(old, rollout, mask)
+
+    assert metrics["probs_diff_max"] == pytest.approx(0.1, rel=1e-5)
+    assert metrics["probs_diff_mean"] == pytest.approx(
+        (0.1 + 0.0 + (1e-4 - 1e-6)) / 3, rel=1e-5
+    )

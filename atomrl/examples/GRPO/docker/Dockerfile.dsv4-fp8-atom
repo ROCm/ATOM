@@ -1,0 +1,222 @@
+# syntax=docker/dockerfile:1.7
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+#
+# DSV4-Flash FP8 image for AtomRL with the ATOM rollout on MI355X (gfx950): the
+# Lumen/Megatron trainer and the ATOM rollout share the GPUs, so one image carries both.
+#
+#   vLLM          0.26.0 (base image): torch, Triton and ROCm, and the DSV4 chat
+#                 encoder the trainer formats prompts with
+#   aiter         ROCm/aiter b0c5c0289, shared by ATOM and Lumen: the indexer query
+#                 scale layouts ATOM quantizes into (#7128) and swiglu_limit in the
+#                 CK FP8 per_1x128 MoE (#7019)
+#   Megatron-LM   ROCm/Megatron-LM fb45524 + Lumen's DSV4 patches
+#   ATOM          the build context (AtomRL and atomrl.lumen included)
+#
+# Build from a clean ATOM checkout (the label records its HEAD):
+#
+#   docker build -f atomrl/examples/GRPO/docker/Dockerfile.dsv4-fp8-atom \
+#     --build-arg ATOM_COMMIT=$(git rev-parse HEAD) \
+#     -t atomrl-dsv4:fp8-atom .
+
+ARG BASE_IMAGE=vllm/vllm-openai-rocm:v0.26.0
+ARG MEGATRON_COMMIT=fb4552449f9b33c6f72207a80e80045eadf5267e
+ARG AITER_COMMIT=b0c5c028969b0626e34a2c5b8f9661341943bce4
+
+# ---- Pinned sources, one stage each so that an ATOM change keeps their layers cached ----
+FROM alpine/git:latest AS megatron
+ARG MEGATRON_COMMIT
+RUN git init -q /src && \
+    git -C /src fetch -q --depth 1 https://github.com/ROCm/Megatron-LM.git "${MEGATRON_COMMIT}" && \
+    git -C /src checkout -q FETCH_HEAD && \
+    test "$(git -C /src rev-parse HEAD)" = "${MEGATRON_COMMIT}"
+
+FROM alpine/git:latest AS aiter
+ARG AITER_COMMIT
+RUN git init -q /src && \
+    git -C /src fetch -q --depth 1 https://github.com/ROCm/aiter.git "${AITER_COMMIT}" && \
+    git -C /src checkout -q FETCH_HEAD && \
+    test "$(git -C /src rev-parse HEAD)" = "${AITER_COMMIT}" && \
+    git -C /src submodule --quiet update --init --recursive --depth 1
+
+# ---- Image ----
+FROM ${BASE_IMAGE}
+
+ARG BASE_IMAGE
+ARG MEGATRON_COMMIT
+ARG AITER_COMMIT
+ARG ATOM_COMMIT=unknown
+ARG GPU_ARCH=gfx950
+ARG PREBUILD_KERNELS=1
+ARG MAX_JOBS
+ARG HSA_RUNTIME_URL=https://github.com/PeterYang12/Daily_LLM/releases/download/v0.0.1/libhsa-runtime64.so.1.18.0
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Disable ROCm apt source to avoid rccl version conflicts with the base image.
+RUN rm -f /etc/apt/sources.list.d/rocm.list /etc/apt/sources.list.d/amdgpu.list; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake git ninja-build && \
+    rm -rf /var/lib/apt/lists/*
+
+# ROCm 7.2.x keeps memory freed by large allocations while expandable_segments
+# is on. Swap in a libhsa-runtime64 built with the fix.
+RUN HSA_LIB=/opt/rocm-7.2.3/lib/libhsa-runtime64.so.1.18.70203 && \
+    test -f "${HSA_LIB}" && \
+    wget -q -O /tmp/libhsa-runtime64.so "${HSA_RUNTIME_URL}" && \
+    install -m 0644 /tmp/libhsa-runtime64.so "${HSA_LIB}" && \
+    rm /tmp/libhsa-runtime64.so
+
+RUN pip install --no-cache-dir \
+      "ray[default]==2.56.1" \
+      "transformers==5.12.1" \
+      "datasets>=5.0" \
+      "accelerate>=1.14" \
+      "safetensors>=0.8" \
+      "omegaconf==2.3.1" \
+      "tokenizers>=0.22" \
+      "math_verify>=0.3" \
+      "antlr4-python3-runtime==4.9.3" \
+      "wandb>=0.28" \
+      "einops" \
+      "pybind11>=3.0" \
+      "tilelang"
+
+# Megatron-LM via .pth. Megatron's pretraining compiles its dataset helpers
+# with make on rank 0 at startup; building them here fails early when the
+# base image lacks python3-config or the Python headers, and spares the ranks.
+COPY --from=megatron /src /workspace/Megatron-LM
+RUN SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])') && \
+    printf '%s\n' /workspace/Megatron-LM > "${SITE}/megatron-lm-source.pth" && \
+    make -C /workspace/Megatron-LM/megatron/core/datasets && \
+    compgen -G "/workspace/Megatron-LM/megatron/core/datasets/helpers_cpp*.so" >/dev/null
+
+# aiter loads aiter/jit/module_*.so without comparing them to the source, so
+# nothing of the base image's aiter may survive: package, JIT copies, caches.
+# AITER_USE_SYSTEM_TRITON keeps the base image's triton, which torch is built for.
+COPY --from=aiter /src /workspace/aiter
+RUN pip uninstall -y amd-aiter && \
+    rm -rf /root/.aiter /root/.triton && \
+    python3 -c 'import importlib.util; spec = importlib.util.find_spec("aiter"); assert spec is None, spec.origin' && \
+    pip install --no-cache-dir \
+      "flydsl==0.5.0" "pybind11>=3.0.1" ninja pandas einops psutil packaging setuptools_scm vcs_versioning && \
+    cd /workspace/aiter && \
+    env ${MAX_JOBS:+MAX_JOBS=${MAX_JOBS}} AITER_USE_SYSTEM_TRITON=1 \
+      PREBUILD_KERNELS=${PREBUILD_KERNELS} GPU_ARCHS=${GPU_ARCH} python3 setup.py develop && \
+    pip show amd-aiter | grep -x "Editable project location: /workspace/aiter"
+
+# Unified ATOM/AtomRL package (including atomrl.lumen). Its dependencies go in
+# next without the transformers pin, so the trainer and the rollout tokenize
+# with the transformers above. Lumen's HIP extensions are built for GPU_ARCH:
+# the build has no GPU to detect.
+COPY . /workspace/ATOM
+RUN LUMEN_BUILD_EXTENSIONS=1 PYTORCH_ROCM_ARCH=${GPU_ARCH} \
+      pip install --no-cache-dir --no-build-isolation --no-deps -e /workspace/ATOM
+
+# The Rust atomesh server is not built: AtomRL drives ATOM's engine in process.
+RUN python3 - <<'EOF'
+import importlib.metadata as md
+import subprocess
+import sys
+
+from packaging.requirements import Requirement
+
+needed = [
+    r for r in map(Requirement, md.requires("atom") or [])
+    if r.marker is None and r.name.lower() != "transformers"
+]
+subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *map(str, needed)])
+for r in needed:
+    found = md.version(r.name)
+    assert r.specifier.contains(found, prereleases=True), f"{r} but {found} is installed"
+EOF
+
+# Lumen's DSV4 patches and AtomRL's optimizer and router-replay patches.
+RUN python3 /workspace/ATOM/atomrl/examples/GRPO/dsv4/patch_rocm_megatron_dsv4.py /workspace/Megatron-LM
+
+ENV PYTHONPATH="/workspace/Megatron-LM:/workspace/ATOM/atomrl:/workspace/aiter" \
+    PYTHONUNBUFFERED=1 \
+    TOKENIZERS_PARALLELISM=false \
+    HIP_FORCE_DEV_KERNARG=1 \
+    HSA_NO_SCRATCH_RECLAIM=0 \
+    HSA_DISABLE_FRAGMENT_ALLOCATOR=0 \
+    PYTORCH_ALLOC_CONF=expandable_segments:True \
+    NCCL_TIMEOUT=7200 \
+    NCCL_CUMEM_ENABLE=0 \
+    NCCL_DMABUF_ENABLE=0 \
+    RAY_DEDUP_LOGS=0 \
+    RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0 \
+    RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 \
+    RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1 \
+    RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES=1 \
+    LUMEN_DISABLE_HF_ATTN_PATCH=1 \
+    USE_ROCM_AITER_ROPE_BACKEND=0 \
+    TORCHDYNAMO_DISABLE=1 \
+    LUMEN_DSV4_INDEXER_CHUNKED=1 \
+    ATOM_DISABLE_VLLM_PLUGIN=1
+
+RUN python3 - <<'EOF'
+import importlib.metadata as md
+import json
+import os
+import subprocess
+
+
+def head(path):
+    return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
+
+
+def version(*names):
+    for name in names:
+        try:
+            return md.version(name)
+        except md.PackageNotFoundError:
+            pass
+    return None
+
+
+info = {
+    "base_image": os.environ["BASE_IMAGE"],
+    "gpu_arch": os.environ["GPU_ARCH"],
+    "atom": os.environ["ATOM_COMMIT"],
+    "megatron": head("/workspace/Megatron-LM"),
+    "aiter": head("/workspace/aiter"),
+    "packages": {
+        "torch": version("torch"),
+        "triton": version("triton", "pytorch-triton-rocm"),
+        "vllm": version("vllm"),
+        "amd-aiter": version("amd-aiter"),
+        "flydsl": version("flydsl"),
+        "flash_attn": version("flash_attn", "flash-attn"),
+        "transformers": version("transformers"),
+        "ray": version("ray"),
+        "atom": version("atom"),
+    },
+}
+assert info["megatron"] == os.environ["MEGATRON_COMMIT"], info["megatron"]
+assert info["aiter"] == os.environ["AITER_COMMIT"], info["aiter"]
+json.dump(info, open("/workspace/SOURCE_VERSIONS.json", "w"), indent=1)
+print(json.dumps(info, indent=1))
+EOF
+
+RUN python3 -c "\
+import torch; print(f'torch: {torch.__version__}'); \
+import ray; print(f'ray: {ray.__version__}'); \
+import atom; assert atom.__file__.startswith('/workspace/ATOM/'), atom.__file__; print('atom: ok'); \
+import atomrl; print('atomrl: ok'); \
+from vllm.tokenizers.deepseek_v4_encoding import encode_messages; print('vllm DSV4 encoder: ok'); \
+from megatron.training import get_args; print('megatron.training: ok'); \
+print('image verification passed')"
+
+LABEL org.opencontainers.image.title="DSV4-Flash AtomRL FP8, ATOM rollout" \
+      org.opencontainers.image.description="Lumen/Megatron DSV4 trainer and ATOM rollout on shared MI355X GPUs" \
+      org.opencontainers.image.base.name="${BASE_IMAGE}" \
+      com.amd.atom.commit="${ATOM_COMMIT}" \
+      com.amd.megatron.commit="${MEGATRON_COMMIT}" \
+      com.amd.aiter.commit="${AITER_COMMIT}" \
+      com.amd.gpu_arch="${GPU_ARCH}"
+
+WORKDIR /workspace/ATOM/atomrl
+CMD ["/bin/bash"]

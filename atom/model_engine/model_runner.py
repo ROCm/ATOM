@@ -82,6 +82,12 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
 )
+from atom.model_engine.routed_experts import (
+    RoutedExpertsCapture,
+    RoutedExpertsShape,
+    RoutedExpertsTransfer,
+    set_routed_experts_capture,
+)
 from atom.model_engine.run_labels import build_run_label
 from atom.model_engine.scheduler import (
     ScheduledBatch,
@@ -477,6 +483,10 @@ class tokenIDProcessor:
 
     def clean(self):
         self._wait_for_pending_copies()
+        runner = getattr(self, "runner", None)
+        routed_experts = getattr(runner, "routed_experts", None)
+        if routed_experts is not None:
+            routed_experts.clean()
         self.token_ids_cpu: list[tuple] = []
         self.logprobs_cpu: list[torch.Tensor | None] = []
 
@@ -1006,6 +1016,8 @@ class ModelRunner:
     _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
+    # Set when the engine returns routed experts (`_init_routed_experts`).
+    routed_experts: RoutedExpertsTransfer | None = None
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -1208,12 +1220,21 @@ class ModelRunner:
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
         if installer is not None:
-            self.model = resolve_obj_by_qualname(installer)(
+            installed = resolve_obj_by_qualname(installer)(
                 self.model,
                 config,
                 drafter,
                 metadata_builder=self.attn_metadata_builder,
             )
+            if installed is not self.model and getattr(
+                config, "enable_return_routed_experts", False
+            ):
+                raise ValueError(
+                    "enable_return_routed_experts does not support the mono "
+                    "decode, whose MoE routes outside FusedMoE; set "
+                    "ATOM_MONO_ENABLE=0"
+                )
+            self.model = installed
         self._bind_verify_head()
         self._init_dp_argmax_head()
         # A model that can run a whole decode step itself (sampling and
@@ -1242,8 +1263,11 @@ class ModelRunner:
         # run any kernel: the reference every later point is compared with.
         # Written by every rank itself, so pipeline stages are covered too.
         self._diag_point("post_load")
+        # Before warmup and graph capture, which must record into it.
+        self.routed_experts = self._init_routed_experts()
         self._maybe_warmup()
         self._diag_point("post_warmup")
+        self._check_routed_experts_layers()
 
         # Restore the implicit CPU default. An explicit "cpu" leaves a
         # DeviceContext intercepting every torch call during serving, including
@@ -1357,6 +1381,54 @@ class ModelRunner:
         skips warmup since it imports weights/kvcache from prefill later."""
         self.warmup_model()
         logger.info(f"Model warmup done: {self.config.model}")
+
+    def _init_routed_experts(self) -> RoutedExpertsTransfer | None:
+        """The rows every MoE layer records its experts into, if returned."""
+        if not getattr(self.config, "enable_return_routed_experts", False):
+            return None
+        from atom.model_ops.moe import FusedMoE
+
+        shape = RoutedExpertsShape.from_hf_config(self.hf_text_config)
+        layer_ids = {
+            module.layer_id
+            for module in self.model.modules()
+            if isinstance(module, FusedMoE)
+        }
+        if None in layer_ids:
+            raise ValueError(
+                "enable_return_routed_experts needs every FusedMoE to have a "
+                "layer_id, to know which layer's experts it records"
+            )
+        self._routed_layer_ids = {i for i in layer_ids if i < shape.num_layers}
+        if not self._routed_layer_ids:
+            raise ValueError(
+                "enable_return_routed_experts found no MoE layers: "
+                f"{len(layer_ids)} FusedMoE layer ids {sorted(layer_ids)[:8]}, "
+                f"num_hidden_layers {shape.num_layers}, model "
+                f"{type(self.model).__name__}"
+            )
+        # As many rows as `input_ids` holds: no forward runs more.
+        capture = RoutedExpertsCapture(
+            shape, self.config.max_num_batched_tokens + 1, self.device
+        )
+        set_routed_experts_capture(capture)
+        return RoutedExpertsTransfer(
+            capture,
+            self.tokenID_processor.async_copy_stream,
+            self.tokenID_processor.is_deferred_out,
+        )
+
+    def _check_routed_experts_layers(self) -> None:
+        """Refuse to serve if a MoE layer routed warmup without recording it,
+        as one that selects its experts on its own path would."""
+        if self.routed_experts is None:
+            return
+        missing = self._routed_layer_ids - self.routed_experts.capture.layers_seen
+        if missing:
+            raise RuntimeError(
+                f"MoE layers {sorted(missing)} ran warmup without recording "
+                "their routed experts"
+            )
 
     def _kv_budget_extra_reserve(self, total_bytes: int) -> int:
         """Extra GPU bytes to hold back from the KV cache budget beyond the
@@ -4588,6 +4660,8 @@ class ModelRunner:
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
+        if self.routed_experts is not None:
+            self.routed_experts.send(batch)
         self._settle_target_pcp_split()
         # The drafter reads the relayed aux from here on (draft K/V, propose).
         self._finish_pp_aux()
@@ -4640,22 +4714,25 @@ class ModelRunner:
             # Mark this slot's GPU work (attention consumed its metadata) done.
             self._record_forward_vars_event()
             self._record_kv_cache_ready(batch)
+            output = None
             if not pp_non_last and batch.flush_prev:
                 # This step samples nothing and a held request's output is
                 # owed (`ScheduledBatch.flush_prev`): hand back the previous
                 # step's ids now (its forward only), so the hold is not kept
                 # waiting behind a run of middle chunks. Without a hold the
                 # ids stay on device, as before.
-                flushed = self._take_prev_output()
-                if flushed is not None:
-                    return flushed
-            return ScheduledBatchOutput(
-                req_ids=list(batch.req_ids),
-                token_ids=[],
-                num_rejected=None,
-                num_bonus=None,
-                draft_token_ids=None,
-            )
+                output = self._take_prev_output()
+            if output is None:
+                output = ScheduledBatchOutput(
+                    req_ids=list(batch.req_ids),
+                    token_ids=[],
+                    num_rejected=None,
+                    num_bonus=None,
+                    draft_token_ids=None,
+                )
+            if self.routed_experts is not None:
+                output.routed_experts = self.routed_experts.receive()
+            return output
 
         fwd_output = self.postprocess(
             batch,
@@ -4671,6 +4748,8 @@ class ModelRunner:
         reset_forward_context()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
+        if self.routed_experts is not None:
+            fwd_output.routed_experts = self.routed_experts.receive()
         return fwd_output
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:

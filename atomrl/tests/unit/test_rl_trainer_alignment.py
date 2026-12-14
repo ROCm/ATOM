@@ -165,7 +165,7 @@ def test_validation_uses_configured_miles_sampling(monkeypatch) -> None:
     monkeypatch.setattr(
         math_reward,
         "compute_math_reward",
-        lambda responses, ground_truths: (
+        lambda responses, ground_truths, **_: (
             torch.ones(len(responses)),
             [{"acc": True}] * len(responses),
         ),
@@ -834,7 +834,7 @@ def test_the_prompt_clip_metric_reads_the_rollouts_cap(monkeypatch) -> None:
         max_response_length=4096,
     )
     trainer._critic_worker = None
-    trainer._add_verl_metrics({}, SimpleNamespace(meta={}), {}, [], [])
+    trainer._add_verl_metrics({}, SimpleNamespace(meta={}, ragged={}), {}, [], [])
     assert seen["max_prompt_length"] == 512
 
 
