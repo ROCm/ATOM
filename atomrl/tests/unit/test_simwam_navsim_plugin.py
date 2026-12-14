@@ -100,8 +100,6 @@ def _old_effect(old):
         "aiter_conv": lumen["aiter_conv"],
     }
     on = {k: str(v).lower() not in options._OFF for k, v in simwam.items()}
-    # AITER RMSNorm is not one of this directory's patches
-    on.pop("aiter_rmsnorm")
     verify = [
         on.pop(k)
         for k in ("lean_attn_verify", "cuda_graph_verify", "train_graph_verify")

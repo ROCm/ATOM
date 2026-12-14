@@ -1432,6 +1432,20 @@ def install_parallel_pdm_reward() -> None:
     logger.info("PDM rewards are scored by %d worker processes", workers)
 
 
+def install_aiter_rmsnorm() -> None:
+    """SimWAM ``RMSNorm`` (width 3072) on AITER's CK ``rms_norm`` through ``rmsnorm.patch_rmsnorm_class``.
+
+    Not bit-identical; the backward is the RMSNorm formula in fp32. ``aiter_rmsnorm``.
+    """
+    if not options.on("aiter_rmsnorm"):
+        return
+    from simwam.models.wan22 import wan_video_dit as wvd
+
+    from examples.SimWAM_NAVSIM.rmsnorm import patch_rmsnorm_class
+
+    patch_rmsnorm_class(wvd.RMSNorm, widths=(3072,))
+
+
 def install_fused_lora_add() -> None:
     """``LoRALinear`` adds the scaled adapter output with one ``torch.add(alpha=)``.
 

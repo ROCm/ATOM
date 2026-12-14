@@ -32,6 +32,7 @@ from examples.SimWAM_NAVSIM import options
 from examples.SimWAM_NAVSIM.manual_dp import install_manual_data_parallel
 from examples.SimWAM_NAVSIM.plugin import (
     install_action_velocity_graphs,
+    install_aiter_rmsnorm,
     install_batched_logprobs,
     install_cross_attn_kv,
     install_drop_true_masks,
@@ -63,6 +64,7 @@ install_action_velocity_graphs()
 # after the no_grad graphs, which it falls through to
 install_train_graphs()
 install_parallel_pdm_reward()
+install_aiter_rmsnorm()
 install_cross_attn_kv()
 install_fused_lora_add()
 install_overlap_reward_logprobs()
