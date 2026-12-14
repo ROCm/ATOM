@@ -1318,9 +1318,10 @@ mod tests {
             route_with(&policy, &ranks, &headers("other")).await,
             (Some(1), "new")
         );
-        // The parent's rank is within the binding-count bound (it holds none once
-        // the parent expires), so only the expiry check keeps the child from
-        // inheriting: it is placed as new, on the rank with the fewest sessions.
+        // The expired parent's idle binding still counts until a sweep, so both
+        // ranks hold one and the parent's rank is within the binding-count bound:
+        // only the expiry check keeps the child from inheriting. It is placed as
+        // new, on the first of the tied ranks.
         expire(&policy, "parent");
         assert_eq!(
             route_with(&policy, &ranks, &child_headers("child", "parent")).await,

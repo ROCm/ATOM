@@ -220,8 +220,9 @@ its own table. A background sweep, every 30 seconds (or the TTL if shorter),
 drops idle bindings, so a session that returns after that counts as `new`, not
 `expired`, and its move to another worker is not counted in
 `mesh_session_worker_change_total`. A table over
-`--session-affinity-max-entries` bindings (1,000,000) at a sweep also drops the
-least recently used tenth of the table; between sweeps it can exceed the bound.
+`--session-affinity-max-entries` bindings (1,000,000) at a sweep also evicts the
+least recently used bindings down to 90% of the bound; between sweeps it can
+exceed the bound.
 A steadily rising `mesh_session_affinity_evicted_total` means the key is not
 stable per session.
 

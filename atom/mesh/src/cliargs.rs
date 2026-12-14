@@ -331,7 +331,8 @@ pub struct CliArgs {
 
     /// Most bindings each session table keeps. A background sweep, every 30 s
     /// or the TTL if shorter, drops idle bindings and, past it, the least
-    /// recently used tenth of the table; between sweeps the table can exceed it.
+    /// recently used bindings down to 90% of it; between sweeps the table can
+    /// exceed it.
     #[arg(
         long,
         default_value_t = DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,

@@ -371,7 +371,8 @@ impl SessionTable {
     }
 
     /// Drop idle bindings, then, past `max_entries`, the least recently used
-    /// tenth, so a full table does not evict on every sweep; report the size.
+    /// bindings down to 90% of `max_entries`, so a full table does not evict on
+    /// every sweep; report the size.
     /// Runs on the sweeper thread, off the request path. Returns how many
     /// bindings were evicted, idle ones not counted.
     fn maintain(&self, now: Instant, max_entries: usize) -> usize {
@@ -1094,6 +1095,14 @@ mod tests {
         table.assert_counts();
         // A session placed again does not count its own binding.
         assert_eq!(table.counts_for(&workers, Some("b")), [0, 0]);
+
+        // One sweep drops two bindings of one worker.
+        table.bind("d", identity(0), idle, AFFINITY_NEW, false, None);
+        table.bind("e", identity(0), idle, AFFINITY_NEW, false, None);
+        assert_eq!(table.counts_for(&workers, None), [2, 1]);
+        table.retain_live(now);
+        assert_eq!(table.counts_for(&workers, None), [0, 1]);
+        table.assert_counts();
     }
 
     #[tokio::test]
