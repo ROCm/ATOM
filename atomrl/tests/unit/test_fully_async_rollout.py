@@ -313,6 +313,7 @@ def _layout_trainer(
     atom=False,
     partial=False,
     r3=False,
+    indexer=False,
     pause_modes=(),
 ) -> RLTrainer:
     trainer = object.__new__(RLTrainer)
@@ -324,6 +325,11 @@ def _layout_trainer(
             )
         ),
         moe=SimpleNamespace(r3=SimpleNamespace(enabled=r3, rollout_replay=False)),
+        policy=SimpleNamespace(
+            training=SimpleNamespace(
+                megatron_cfg=SimpleNamespace(use_rollout_indexer_replay=indexer)
+            )
+        ),
     )
     trainer._rollout_wg = object()
     trainer._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
@@ -360,6 +366,7 @@ def test_layout_check_accepts_partial_rollout_on_an_atom_that_can_pause() -> Non
         ({"vllm": False}, "needs the Ray vLLM or ATOM rollout"),
         ({"vllm": False, "atom": True, "partial": True}, "an ATOM that can pause"),
         ({"r3": True}, "R3 rollout routing"),
+        ({"vllm": False, "atom": True, "indexer": True}, "indexer top-k"),
     ],
 )
 def test_layout_check_rejects_what_fully_async_cannot_run(kwargs, message) -> None:

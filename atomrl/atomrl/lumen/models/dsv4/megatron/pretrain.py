@@ -182,6 +182,7 @@ def dsv4_transformer_config_from_args(args, config=None):
         csa_mode=args.dsv4_csa_mode,
         indexer_loss_coeff=args.dsa_indexer_loss_coeff,
         sample_isolation=args.reset_attention_mask,
+        indexer_replay=args.use_indexer_replay,
     )
     return config
 

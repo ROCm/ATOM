@@ -53,8 +53,12 @@ class CapabilityProviderMixin:
             features.add("fp8_weight_update")
         if self._takes_checkpoint_format_weights():
             features.add("checkpoint_format_weight_update")
-        if getattr(self, "routed_experts", None) is not None:
+        if "routed_experts" in getattr(self, "token_rows", ()):
             features.add("return_routed_experts")
+        # From the config: one rank copies the selections out, every rank
+        # computes the same ones, and a caller needs every rank to agree.
+        if getattr(getattr(self, "config", None), "enable_return_indexer_topk", False):
+            features.add("return_indexer_topk")
         # Engine-side (AsyncLLMEngine.pause_generation), reported here so a
         # caller has one place to ask what this ATOM supports.
         features.add("pause_generation")

@@ -71,6 +71,8 @@ class TestBuilderPatches:
         apply_args_patches(parser, tags={"dsv4"})
         args = parser.parse_args(["--dsv4-dsa-topk-backend", "flashinfer"])
         assert args.dsv4_dsa_topk_backend == "flashinfer"
+        assert args.use_indexer_replay is False
+        assert parser.parse_args(["--use-indexer-replay"]).use_indexer_replay is True
 
     def test_common_megatron_args_registered(self):
         names = {

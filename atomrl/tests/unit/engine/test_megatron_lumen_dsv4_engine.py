@@ -163,6 +163,60 @@ def test_dsv4_linear_fp8_rejects_other_recipes(engine_config, error):
         dsv4_engine._dsv4_linear_fp8(engine_config)
 
 
+REPLAY_FLAGS = ["use_indexer_replay", "use_rollout_indexer_replay"]
+
+
+@pytest.mark.parametrize("flag", REPLAY_FLAGS)
+def test_dsv4_indexer_replay_follows_the_engine_config(flag):
+    assert dsv4_engine._dsv4_indexer_replay({}) is False
+    assert dsv4_engine._dsv4_indexer_replay(
+        {flag: True, "pipeline_model_parallel_size": 4}
+    )
+
+
+@pytest.mark.parametrize("flag", REPLAY_FLAGS)
+@pytest.mark.parametrize("pipeline", [{}, {"pipeline_model_parallel_size": 1}])
+def test_dsv4_indexer_replay_needs_the_pipeline_schedule(flag, pipeline):
+    with pytest.raises(
+        ValueError, match=f"DSV4 {flag} needs pipeline_model_parallel_size > 1"
+    ):
+        dsv4_engine._dsv4_indexer_replay({flag: True, **pipeline})
+
+
+def test_a_rank_places_its_c4_layers_among_the_models(monkeypatch):
+    class DeepSeekV4Attention(torch.nn.Module):
+        def __init__(self, layer_id):
+            super().__init__()
+            self.layer_id = layer_id
+
+    lumen = ModuleType("atomrl.lumen.models.dsv4.megatron.deepseek_v4")
+    lumen.DeepSeekV4Attention = DeepSeekV4Attention
+    monkeypatch.setitem(sys.modules, lumen.__name__, lumen)
+
+    engine = object.__new__(MegatronLumenDSV4Engine)
+    # Six layers, C4 at 2 and 4; the last ratio is the MTP layer's.
+    engine._dims = DSV4Dims(
+        num_layers=6, num_experts=0, compress_ratios=[0, 0, 4, 128, 4, 128, 4]
+    )
+    # The second of two pipeline stages.
+    engine.module = torch.nn.Sequential(
+        *(DeepSeekV4Attention(layer) for layer in (3, 4, 5))
+    )
+
+    assert engine.rollout_indexer_layers() == {4: 1}
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_dsv4_indexer_replay_reaches_the_model_config(lumen_training_config, on):
+    _, config = dsv4_engine._build_dsv4_transformer_config(
+        _tiny_dsv4_hf_config(),
+        {"use_indexer_replay": on, "pipeline_model_parallel_size": 2},
+        r3_enabled=False,
+    )
+    items = lumen_training_config.dsv4_training_config_items(config)
+    assert items["dsv4_indexer_replay"] is on
+
+
 def test_dsv4_fp8_linears_are_switched_on_the_gpu_model_before_ddp():
     source = inspect.getsource(MegatronLumenDSV4Engine.initialize)
     to_gpu = source.index("model = model.cuda()")

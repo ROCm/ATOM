@@ -213,8 +213,16 @@ def test_checkpoint_format_sync_is_claimed_only_where_every_layer_restores():
 def test_routed_experts_are_claimed_only_where_the_runner_records_them():
     runner = _Runner()
     assert "return_routed_experts" not in runner.get_worker_capabilities()["features"]
-    runner.routed_experts = object()
+    runner.token_rows = {"routed_experts": object()}
     assert "return_routed_experts" in runner.get_worker_capabilities()["features"]
+
+
+def test_returned_indexer_selections_are_claimed_from_the_config():
+    """One rank copies them out, and a caller needs every rank's agreement."""
+    runner = _Runner()
+    assert "return_indexer_topk" not in runner.get_worker_capabilities()["features"]
+    runner.config.enable_return_indexer_topk = True
+    assert "return_indexer_topk" in runner.get_worker_capabilities()["features"]
 
 
 def test_the_report_is_plain_data():

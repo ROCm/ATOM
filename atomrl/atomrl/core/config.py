@@ -214,6 +214,16 @@ class MegatronConfig:
     # num_stages=1 to stay within its 64 KiB LDS limit.
     v4_indexer_block_n: int | None = None
     v4_indexer_num_stages: int | None = None
+    # DSV4: the policy update attends to the compressed rows that the old log-prob
+    # forward of the same sample selected (the indexer's top-k), instead of
+    # selecting again. Needs pipeline_model_parallel_size > 1.
+    use_indexer_replay: bool = False
+    # DSV4: the old log-prob forward and the policy update attend to the compressed
+    # rows the rollout selected for each token, which ATOM returns with every
+    # completion, instead of selecting again. Needs an ATOM rollout over ray_http and
+    # pipeline_model_parallel_size > 1. The rows, 4 bytes x index_topk x C4 layers per
+    # token, wait in the Ray object store for the step: size it for a step's rollout.
+    use_rollout_indexer_replay: bool = False
     # ---- MoE / Expert Parallel ----
     # ``num_experts`` (a.k.a. num_moe_experts) is auto-detected from the HF config
     # when None; set it explicitly only to override. All the ``moe_*`` knobs below

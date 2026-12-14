@@ -978,6 +978,10 @@ class RLTrainer:
             # ATOM attaches [prompt + response - 1, num_layers, top_k] expert
             # ids to every completion; checked per replica below.
             engine_kwargs["enable_return_routed_experts"] = True
+        if self._rollout_indexer_replay:
+            # And the [prompt + response - 1, C4 layers, index_topk] compressed
+            # rows its indexers selected.
+            engine_kwargs["enable_return_indexer_topk"] = True
 
         extra = getattr(atom_cfg, "engine_kwargs", {}) or {}
         if extra:
@@ -1053,6 +1057,15 @@ class RLTrainer:
                     "(no return_routed_experts capability): the ATOM predates it, "
                     "or atom_cfg.engine_kwargs turned it off"
                 )
+        if self._rollout_indexer_replay:
+            missing = replicas_without("return_indexer_topk")
+            if missing:
+                raise RuntimeError(
+                    f"ATOM replicas {missing} cannot return the indexer top-k for "
+                    "megatron_cfg.use_rollout_indexer_replay (no return_indexer_topk "
+                    "capability): the ATOM predates it, or atom_cfg.engine_kwargs "
+                    "turned it off"
+                )
         self._ray_rollout_mgr = mgr
         self._ray_vllm_engine = VLLMHttpEngine(
             mgr,
@@ -1102,6 +1115,14 @@ class RLTrainer:
         """
         r3 = getattr(getattr(self.config, "moe", None), "r3", None)
         return bool(getattr(r3, "enabled", False)) or self._r3_rollout_replay
+
+    @property
+    def _rollout_indexer_replay(self) -> bool:
+        """Whether the rollout must return the compressed rows its DSV4 indexers
+        selected, for the old log-prob forward and the update to attend to."""
+        training = getattr(getattr(self.config, "policy", None), "training", None)
+        megatron = getattr(training, "megatron_cfg", None)
+        return bool(getattr(megatron, "use_rollout_indexer_replay", False))
 
     @property
     def _r3_print_train_rollout_mismatch(self) -> bool:
@@ -1246,6 +1267,7 @@ class RLTrainer:
         if want_lp is None:
             want_lp = bool(vcfg.calculate_log_probs)
         want_r3 = self._r3_wants_routes
+        want_indexer = self._rollout_indexer_replay
         backend = "ATOM" if getattr(self, "_ray_use_atom", False) else "vLLM"
         # Score centering: the sampler head rides as a per-row ragged payload
         # (so DAPO filtering / slicing reindex it with the rows) and is
@@ -1260,6 +1282,7 @@ class RLTrainer:
         resp_lps: list[list[float]] = []
         response_routes: list[torch.Tensor] = []
         response_topk: list[tuple[torch.Tensor, torch.Tensor]] = []
+        indexer_topk: list[list[Any]] = []
         num_preempted: list[int] = []
         latency: list[float] = []
         for row, res in enumerate(results):
@@ -1318,6 +1341,17 @@ class RLTrainer:
                         f"[{expected}, num_layers, top_k], got {tuple(routes.shape)}"
                     )
                 response_routes.append(routes.to(dtype=torch.int16, device="cpu"))
+            if want_indexer:
+                # Ray references, one per C4 layer: the rows stay in the object
+                # store until the rank that runs the layer fetches them.
+                refs = res.get("indexer_topk")
+                if refs is None:
+                    raise RuntimeError(
+                        "megatron_cfg.use_rollout_indexer_replay is on but the "
+                        f"{backend} rollout returned no indexer_topk; it must run "
+                        "with enable_return_indexer_topk"
+                    )
+                indexer_topk.append(list(refs))
 
         max_len = max(len(s) for s in seqs_tok)
         b = len(seqs_tok)
@@ -1360,6 +1394,8 @@ class RLTrainer:
             ragged["rollout_routing"] = response_routes
         if want_topk:
             ragged["rollout_topk"] = response_topk
+        if want_indexer:
+            ragged["rollout_indexer_topk"] = indexer_topk
         if backend == "ATOM":
             # Per sample, for the timing_s/agent_loop metrics.
             ragged["rollout_num_preempted"] = num_preempted
@@ -5168,7 +5204,14 @@ class RLTrainer:
         rollout_routed_experts: torch.Tensor | None = None,
         rollout_routing: list[Any] | None = None,
         reference: bool = False,
+        rollout_indexer_topk: list[Any] | None = None,
+        record_indexer_topk: bool = False,
     ):
+        """``record_indexer_topk`` (DSV4 ``use_indexer_replay``): each rank keeps the
+        indexer top-k of its samples for the update, which runs the same rows there.
+        ``rollout_indexer_topk`` (DSV4 ``use_rollout_indexer_replay``): per row, the
+        references to the rows the rollout selected, which the forward attends to.
+        """
         meta = {"calculate_entropy": True} if want_entropy else {}
         # verl-aligned packed forward on the worker needs the temperature (for
         # logits.div_) and a per-GPU token budget for chunking the flat forward.
@@ -5176,6 +5219,8 @@ class RLTrainer:
             getattr(self.config.policy.generation.vllm_cfg, "temperature", 1.0) or 1.0
         )
         meta["max_token_len_per_gpu"] = int(self.config.policy.max_token_len_per_gpu)
+        if record_indexer_topk:
+            meta["record_indexer_topk"] = True
         # Shard rows as the update will (``_update_actor_with_ray``), so each worker
         # packs the same micro batches in both. Packed differently, the GEMMs differ
         # in the last bit, which a MoE router amplifies: Qwen3-30B-A3B's reference
@@ -5188,6 +5233,8 @@ class RLTrainer:
                 rollout_routed_experts = rollout_routed_experts[perm]
             if rollout_routing is not None:
                 rollout_routing = [rollout_routing[i] for i in perm]
+            if rollout_indexer_topk is not None:
+                rollout_indexer_topk = [rollout_indexer_topk[i] for i in perm]
         req_tensors = {"input_ids": sequences.detach().cpu()}
         # CRITICAL: the worker must receive the padding mask, otherwise it runs the
         # forward over left-pad tokens with arange positions -> flat logits and
@@ -5206,6 +5253,8 @@ class RLTrainer:
                     f"got {len(rollout_routing)}, expected {sequences.shape[0]}"
                 )
             req_ragged["rollout_routing"] = list(rollout_routing)
+        if rollout_indexer_topk is not None:
+            req_ragged["rollout_indexer_topk"] = list(rollout_indexer_topk)
         req = DataProto(tensors=req_tensors, meta=meta, ragged=req_ragged)
         role_cfg = (
             self.config.controller.ray.actor
@@ -5928,6 +5977,12 @@ class RLTrainer:
                     want_entropy=True,
                     attention_mask=seq_mask,
                     rollout_routing=rollout_ragged.get("rollout_routing"),
+                    rollout_indexer_topk=rollout_ragged.get("rollout_indexer_topk"),
+                    # With the rollout's rows there is nothing to keep.
+                    record_indexer_topk=(
+                        self.config.policy.training.megatron_cfg.use_indexer_replay
+                        and not self._rollout_indexer_replay
+                    ),
                 )
             old_log_prob_time = time.time() - old_log_prob_t0
             self._insight_span(
@@ -6426,6 +6481,12 @@ class RLTrainer:
             raise ValueError(
                 "controller.ray.fully_async does not carry R3 rollout routing across "
                 "a weight sync yet; turn off moe.r3."
+            )
+        if self._rollout_indexer_replay:
+            raise ValueError(
+                "controller.ray.fully_async does not carry the rollout's indexer "
+                "top-k across a weight sync yet; turn off "
+                "megatron_cfg.use_rollout_indexer_replay."
             )
         return "fully_async"
 

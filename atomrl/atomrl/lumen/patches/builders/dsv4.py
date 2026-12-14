@@ -139,6 +139,13 @@ def _register_dsv4_pretrain_args(parser):
         "only the indexer trained on the KL, --dsa-indexer-loss-coeff > 0) or sparse (the indexer's "
         "top-k; trained on the KL over the selected rows when --dsa-indexer-loss-coeff > 0).",
     )
+    safe_add_argument(
+        group,
+        "--use-indexer-replay",
+        action="store_true",
+        help="C4 layers in sparse mode: the recomputation of a layer takes the top-k rows its "
+        "first forward selected instead of selecting again.",
+    )
     return parser
 
 

@@ -206,6 +206,24 @@ OPTIONS: dict[str, Option] = {
         "ray_http, whose ATOM servers run in the FP8 formats the actor's fake "
         "quant follows; the in-process AtomEngine does not",
     ),
+    "policy.training.megatron_cfg.use_rollout_indexer_replay": Option(
+        lambda cfg: cfg.policy.training.megatron_cfg.use_rollout_indexer_replay,
+        lambda cfg, path: _atom_rollout(cfg) and _ray_http(cfg, path),
+        "RLTrainer's Ray rollout with policy.generation_backend='atom' and "
+        "atom_cfg.transport=ray_http, whose ATOM servers return the indexer "
+        "top-k",
+    ),
+    "policy.training.megatron_cfg.use_indexer_replay with "
+    "rollout_correction.bypass_mode": Option(
+        lambda cfg: bool(
+            cfg.policy.training.megatron_cfg.use_indexer_replay
+            and not cfg.policy.training.megatron_cfg.use_rollout_indexer_replay
+            and cfg.quantization.rollout_correction.bypass_mode
+        ),
+        _never,
+        "the old log-prob forward, whose indexer top-k the update replays; "
+        "bypass_mode skips it",
+    ),
 }
 
 

@@ -12,9 +12,11 @@ import math
 import os
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial, wraps
+from types import MappingProxyType
 from typing import Any, ClassVar, NamedTuple
 
 import numpy as np
@@ -63,6 +65,11 @@ from atom.kv_transfer.disaggregation import (
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
+from atom.model_engine.indexer_topk import (
+    IndexerTopkCapture,
+    IndexerTopkShape,
+    set_indexer_topk_capture,
+)
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.mixed_budget import max_schedulable_decode_bs
@@ -85,7 +92,6 @@ from atom.model_engine.page_unit_checkpoint import (
 from atom.model_engine.routed_experts import (
     RoutedExpertsCapture,
     RoutedExpertsShape,
-    RoutedExpertsTransfer,
     set_routed_experts_capture,
 )
 from atom.model_engine.run_labels import build_run_label
@@ -118,6 +124,7 @@ from atom.model_engine.token_logprobs import (
     pack_token_logprobs,
     unpack_token_logprobs,
 )
+from atom.model_engine.token_rows import TokenRowsTransfer
 from atom.model_loader.weight_cache.client import (
     daemon_load_extra,
     load_drafter_from_cache,
@@ -484,9 +491,8 @@ class tokenIDProcessor:
     def clean(self):
         self._wait_for_pending_copies()
         runner = getattr(self, "runner", None)
-        routed_experts = getattr(runner, "routed_experts", None)
-        if routed_experts is not None:
-            routed_experts.clean()
+        for transfer in getattr(runner, "token_rows", {}).values():
+            transfer.clean()
         self.token_ids_cpu: list[tuple] = []
         self.logprobs_cpu: list[torch.Tensor | None] = []
 
@@ -1016,8 +1022,9 @@ class ModelRunner:
     _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
-    # Set when the engine returns routed experts (`_init_routed_experts`).
-    routed_experts: RoutedExpertsTransfer | None = None
+    # What moves the rows the engine returns with finished requests, by name
+    # ("routed_experts", "indexer_topk"; `_init_token_rows`).
+    token_rows: Mapping[str, TokenRowsTransfer] = MappingProxyType({})
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -1226,14 +1233,14 @@ class ModelRunner:
                 drafter,
                 metadata_builder=self.attn_metadata_builder,
             )
-            if installed is not self.model and getattr(
-                config, "enable_return_routed_experts", False
-            ):
-                raise ValueError(
-                    "enable_return_routed_experts does not support the mono "
-                    "decode, whose MoE routes outside FusedMoE; set "
-                    "ATOM_MONO_ENABLE=0"
-                )
+            if installed is not self.model:
+                for name in ("routed_experts", "indexer_topk"):
+                    if getattr(config, f"enable_return_{name}", False):
+                        raise ValueError(
+                            f"enable_return_{name} does not support the mono "
+                            "decode, which routes and selects outside the "
+                            "layers that record; set ATOM_MONO_ENABLE=0"
+                        )
             self.model = installed
         self._bind_verify_head()
         self._init_dp_argmax_head()
@@ -1264,7 +1271,7 @@ class ModelRunner:
         # Written by every rank itself, so pipeline stages are covered too.
         self._diag_point("post_load")
         # Before warmup and graph capture, which must record into it.
-        self.routed_experts = self._init_routed_experts()
+        self.token_rows = self._init_token_rows()
         self._maybe_warmup()
         self._diag_point("post_warmup")
         self._check_routed_experts_layers()
@@ -1382,7 +1389,23 @@ class ModelRunner:
         self.warmup_model()
         logger.info(f"Model warmup done: {self.config.model}")
 
-    def _init_routed_experts(self) -> RoutedExpertsTransfer | None:
+    def _init_token_rows(self) -> dict[str, TokenRowsTransfer]:
+        """What moves each kind of rows the engine returns to the host."""
+        captures = {
+            "routed_experts": self._init_routed_experts(),
+            "indexer_topk": self._init_indexer_topk(),
+        }
+        return {
+            name: TokenRowsTransfer(
+                capture,
+                self.tokenID_processor.async_copy_stream,
+                self.tokenID_processor.is_deferred_out,
+            )
+            for name, capture in captures.items()
+            if capture is not None
+        }
+
+    def _init_routed_experts(self) -> RoutedExpertsCapture | None:
         """The rows every MoE layer records its experts into, if returned."""
         if not getattr(self.config, "enable_return_routed_experts", False):
             return None
@@ -1412,18 +1435,51 @@ class ModelRunner:
             shape, self.config.max_num_batched_tokens + 1, self.device
         )
         set_routed_experts_capture(capture)
-        return RoutedExpertsTransfer(
-            capture,
-            self.tokenID_processor.async_copy_stream,
-            self.tokenID_processor.is_deferred_out,
+        return capture
+
+    def _init_indexer_topk(self) -> IndexerTopkCapture | None:
+        """The rows every indexer layer records its selection into, if returned.
+
+        On rank 0 alone: the ranks select the same rows, and only this rank's
+        output reaches the scheduler."""
+        if (
+            not getattr(self.config, "enable_return_indexer_topk", False)
+            or self.rank != 0
+        ):
+            return None
+        from atom.models.deepseek_v4 import DeepseekV4Attention
+
+        shape = IndexerTopkShape.from_hf_config(self.hf_text_config)
+        # The layers that record: a warmup forward returns before it selects,
+        # so the model is asked, not the forward.
+        layer_ids = sorted(
+            module.layer_id
+            for module in self.model.modules()
+            if isinstance(module, DeepseekV4Attention)
+            and module.indexer is not None
+            and not module.skip_topk
+            and module.layer_id < self.hf_text_config.num_hidden_layers
         )
+        if tuple(layer_ids) != shape.layer_ids:
+            raise ValueError(
+                "enable_return_indexer_topk needs an indexer that selects in "
+                f"every ratio-4 layer {list(shape.layer_ids)}; "
+                f"{type(self.model).__name__} has them in {layer_ids}"
+            )
+        # As many rows as `input_ids` holds: no forward runs more.
+        capture = IndexerTopkCapture(
+            shape, self.config.max_num_batched_tokens + 1, self.device
+        )
+        set_indexer_topk_capture(capture)
+        return capture
 
     def _check_routed_experts_layers(self) -> None:
         """Refuse to serve if a MoE layer routed warmup without recording it,
         as one that selects its experts on its own path would."""
-        if self.routed_experts is None:
+        transfer = self.token_rows.get("routed_experts")
+        if transfer is None:
             return
-        missing = self._routed_layer_ids - self.routed_experts.capture.layers_seen
+        missing = self._routed_layer_ids - transfer.capture.layers_seen
         if missing:
             raise RuntimeError(
                 f"MoE layers {sorted(missing)} ran warmup without recording "
@@ -4660,8 +4716,8 @@ class ModelRunner:
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
-        if self.routed_experts is not None:
-            self.routed_experts.send(batch)
+        for transfer in self.token_rows.values():
+            transfer.send(batch)
         self._settle_target_pcp_split()
         # The drafter reads the relayed aux from here on (draft K/V, propose).
         self._finish_pp_aux()
@@ -4730,8 +4786,7 @@ class ModelRunner:
                     num_bonus=None,
                     draft_token_ids=None,
                 )
-            if self.routed_experts is not None:
-                output.routed_experts = self.routed_experts.receive()
+            output.token_rows = self._receive_token_rows()
             return output
 
         fwd_output = self.postprocess(
@@ -4748,9 +4803,12 @@ class ModelRunner:
         reset_forward_context()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
-        if self.routed_experts is not None:
-            fwd_output.routed_experts = self.routed_experts.receive()
+        fwd_output.token_rows = self._receive_token_rows()
         return fwd_output
+
+    def _receive_token_rows(self) -> dict:
+        """Each kind's rows due with this forward's output."""
+        return {name: t.receive() for name, t in self.token_rows.items()}
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:
         """The previous step's deferred output as a step result, or None when

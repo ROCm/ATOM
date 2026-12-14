@@ -1131,6 +1131,10 @@ class InputOutputProcessor:
                 # [num_tokens - 1, num_hidden_layers, top_k] expert ids; None
                 # unless the engine has enable_return_routed_experts.
                 "routed_experts": getattr(req, "routed_experts", None),
+                # [num_tokens - 1, ratio-4 layers, index_topk] compressed-row
+                # ids (int32, -1 past the rows a token sees); None unless the
+                # engine has enable_return_indexer_topk.
+                "indexer_topk": getattr(req, "indexer_topk", None),
                 "num_preempted": getattr(req, "num_preempted", 0),
                 "latency": req.leave_time - req.arrive_time,
                 "finish_reason": req.leave_reason,

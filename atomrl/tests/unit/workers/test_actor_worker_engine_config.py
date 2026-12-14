@@ -380,6 +380,19 @@ def test_dsv4_indexer_launch_tuning_reaches_engine_config() -> None:
     assert engine_config["v4_indexer_num_stages"] == 1
 
 
+@pytest.mark.parametrize("flag", ["use_indexer_replay", "use_rollout_indexer_replay"])
+@pytest.mark.parametrize("on", [False, True])
+def test_dsv4_indexer_replay_reaches_engine_config(flag, on) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+
+    engine_config = worker._build_engine_config(
+        "megatron_lumen_dsv4", {"megatron_cfg": {flag: True} if on else {}}, {}
+    )
+
+    assert engine_config[flag] is on
+
+
 @pytest.mark.parametrize("worker_type", [AtomActorWorker])
 @pytest.mark.parametrize(
     ("backend", "expected"), [("ATOM", "atom"), ("vllm", "vllm"), (None, "")]

@@ -382,6 +382,29 @@ def _dsv4_linear_fp8(ec: Mapping[str, Any]) -> bool:
     return True
 
 
+def _dsv4_indexer_replay(ec: Mapping[str, Any]) -> bool:
+    """Whether a sample's forwards take indexer top-k rows instead of selecting: the
+    update those of the old log-prob forward (``use_indexer_replay``), or both those of
+    the rollout (``use_rollout_indexer_replay``).
+
+    The rows are per sample, and only the pipeline schedule runs one sample per
+    forward.
+    """
+    flags = [
+        flag
+        for flag in ("use_indexer_replay", "use_rollout_indexer_replay")
+        if ec.get(flag, False)
+    ]
+    if not flags:
+        return False
+    if int(ec.get("pipeline_model_parallel_size", 1)) <= 1:
+        raise ValueError(
+            f"DSV4 {flags[0]} needs pipeline_model_parallel_size > 1; got "
+            f"{ec.get('pipeline_model_parallel_size', 1)!r}"
+        )
+    return True
+
+
 def _optimizer_precision_kwargs(ec: Mapping[str, Any]) -> dict[str, Any]:
     enabled = bool(ec.get("use_precision_aware_optimizer", False))
     if not enabled:
@@ -838,6 +861,7 @@ def _build_dsv4_transformer_config(
         freeze_router_gate=True,
         freeze_expert_bias=True,
         vocab_size=hf["vocab_size"],
+        indexer_replay=_dsv4_indexer_replay(ec),
     )
     return dims, tfcfg
 
@@ -861,6 +885,10 @@ class MegatronLumenDSV4Engine(MegatronEngine):
         self._use_packed_sequences = bool(ec.get("use_packed_sequences", True))
         self._logprob_chunk_size = int(ec.get("log_probs_chunk_size") or 0)
         self._r3_enabled = bool(ec.get("moe_enable_routing_replay", False))
+        self._indexer_replay = _dsv4_indexer_replay(ec)
+        self._rollout_indexer_replay = self._indexer_replay and bool(
+            ec.get("use_rollout_indexer_replay", False)
+        )
         self._export_router_buffers = _dsv4_atom_rollout(ec)
 
         etp = ec.get("expert_tensor_parallel_size", None)
@@ -1181,6 +1209,21 @@ class MegatronLumenDSV4Engine(MegatronEngine):
         if self.is_param_offload_enabled:
             # A colocated rollout engine is created next and needs its share of free memory.
             self.to("cpu", model=True, optimizer=False, grad=True)
+
+    def rollout_indexer_layers(self) -> dict[int, int]:
+        """C4 layer of this rank -> its place among the model's C4 layers, the order
+        the rollout returns their rows in (``use_rollout_indexer_replay``)."""
+        from atomrl.lumen.models.dsv4.megatron.deepseek_v4 import DeepSeekV4Attention
+
+        ratios = self._dims.compress_ratios[: self._dims.num_layers]
+        c4_layers = [layer for layer, ratio in enumerate(ratios) if ratio == 4]
+        place = {layer: i for i, layer in enumerate(c4_layers)}
+        held = sorted(
+            module.layer_id
+            for module in self.module.modules()
+            if isinstance(module, DeepSeekV4Attention) and module.layer_id in place
+        )
+        return {layer: place[layer] for layer in held}
 
     # ---- weight sync: Megatron -> HF named tensors ----
     def get_per_tensor_param(self, **kwargs):

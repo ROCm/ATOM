@@ -64,6 +64,7 @@ from atom.distributed.pcp_utils import (
     pcp_pad_len,
     pcp_round_robin_split,
 )
+from atom.model_engine.indexer_topk import capture_indexer_topk
 from atom.model_loader.loader import WeightsMapper
 from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 
@@ -2672,6 +2673,7 @@ class DeepseekV4Attention(nn.Module):
                 pre_q_scale=idx_q_scale,
             )
             self._fill_csa_paged_compress(attn_md, topk_local, positions, num_tokens)
+            capture_indexer_topk(self, topk_local, attn_md)
 
         # ===== Sparse attention dispatch =====
         # Decode SWA write fires upstream of this dispatch via the

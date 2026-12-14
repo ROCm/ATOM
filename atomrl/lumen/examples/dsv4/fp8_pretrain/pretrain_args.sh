@@ -24,13 +24,14 @@
 # Checkpoints hold the model only, at the last step: the runs that start from one (LOAD_RUN) take a fresh optimizer
 # and lr schedule and count steps from 0 (--finetune), which also lets the optimizer cover other parameters when the
 # CSA mode changes. SAMPLE_ISOLATION=1 keeps the samples of a sequence apart (Megatron's reset of attention and
-# positions at each EOS, no loss on the EOS).
+# positions at each EOS, no loss on the EOS). USE_INDEXER_REPLAY=1 has the recomputation of a C4 layer in sparse
+# mode take the top-k rows its first forward selected instead of selecting again.
 #
 # Reads RUN_ID, and optionally STEPS (100), SEED (1234), GBS (256), SEQ_LEN (4096), LR (2.7e-4), MIN_LR (2.7e-5),
 # LR_DECAY_STYLE (cosine), WARMUP_STEPS (10), EVAL_INTERVAL (10), EVAL_ITERS (1), CSA_MODE (dense),
 # INDEXER_LOSS_COEFF (0), MTP_LOSS_WEIGHT (0.3, the weight before the lr decays), SAMPLE_ISOLATION (0),
-# SAVE (0: no checkpoint), LOAD_RUN (unset: random init), DIST_TIMEOUT_MIN (180), EXIT_STEP (unset: stop after
-# STEPS; a short run on the schedule of STEPS), PROFILE_STEPS and PROFILE_RANKS.
+# USE_INDEXER_REPLAY (0), SAVE (0: no checkpoint), LOAD_RUN (unset: random init), DIST_TIMEOUT_MIN (180),
+# EXIT_STEP (unset: stop after STEPS; a short run on the schedule of STEPS), PROFILE_STEPS and PROFILE_RANKS.
 MODEL_DIR=/model
 # The checkpoint's compress_ratios: one per layer, then the MTP layer's.
 FULL_COMPRESS_RATIOS=(
@@ -98,6 +99,9 @@ if [ "$PP" -gt 1 ]; then
 fi
 if [ "${SAMPLE_ISOLATION:-0}" = 1 ]; then
   PRETRAIN_ARGS+=(--reset-attention-mask --reset-position-ids --eod-mask-loss --no-create-attention-mask-in-dataloader)
+fi
+if [ "${USE_INDEXER_REPLAY:-0}" = 1 ]; then
+  PRETRAIN_ARGS+=(--use-indexer-replay)
 fi
 # run_pretrain.sh mounts the node's checkpoint directories at /ckpt and /load.
 if [ "${SAVE:-0}" = 1 ]; then

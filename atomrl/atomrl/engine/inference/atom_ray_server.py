@@ -120,6 +120,26 @@ def _completion_fields(out: Any) -> dict[str, Any]:
     }
 
 
+def _indexer_topk_refs(out: Any) -> list[Any] | None:
+    """The compressed rows a completion's DSV4 indexers selected, as Ray objects.
+
+    ATOM hands back ``[prompt + response - 1, C4 layers, index_topk]`` int32 when the
+    engine runs with enable_return_indexer_topk. A step's rows are too large to pass
+    through the driver, so they go to the object store here and the result carries
+    references, one object per C4 layer in layer order: a training rank fetches the
+    layers of its own pipeline stage.
+    """
+    rows = out.get("indexer_topk") if isinstance(out, dict) else None
+    if rows is None:
+        return None
+    import numpy as np
+    import ray
+
+    return [
+        ray.put(np.ascontiguousarray(rows[:, layer])) for layer in range(rows.shape[1])
+    ]
+
+
 class ATOMRayServer:
     """Ray actor hosting one ATOM AsyncLLMEngine on a colocated GPU."""
 
@@ -396,6 +416,7 @@ class ATOMRayServer:
             "routed_experts": (
                 out.get("routed_experts") if isinstance(out, dict) else None
             ),
+            "indexer_topk": _indexer_topk_refs(out),
             **_completion_fields(out),
         }
 
@@ -464,6 +485,7 @@ class ATOMRayServer:
                     "routed_experts": (
                         out.get("routed_experts") if isinstance(out, dict) else None
                     ),
+                    "indexer_topk": _indexer_topk_refs(out),
                     **_completion_fields(out),
                 }
             )

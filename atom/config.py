@@ -2578,6 +2578,11 @@ class Config:
     # to 256 experts), for an RL trainer to replay
     # (`atom/model_engine/routed_experts.py`).
     enable_return_routed_experts: bool = False
+    # Return, with each finished request, the compressed rows every
+    # DeepSeek-V4 indexer selected for its tokens, [prompt + output - 1,
+    # ratio-4 layers, index_topk] (int32, -1 past the rows a token sees), for
+    # an RL trainer to replay (`atom/model_engine/indexer_topk.py`).
+    enable_return_indexer_topk: bool = False
     enable_log_stats: bool = True
     enable_request_context_metrics: bool = False
     # --sampler-independent-noise: draw a fresh exponential noise row per
@@ -3719,6 +3724,14 @@ class Config:
             if refusal is not None:
                 raise ValueError(
                     f"enable_return_routed_experts does not support {refusal}"
+                )
+        if self.enable_return_indexer_topk:
+            from atom.model_engine.indexer_topk import indexer_topk_refusal
+
+            refusal = indexer_topk_refusal(self)
+            if refusal is not None:
+                raise ValueError(
+                    f"enable_return_indexer_topk does not support {refusal}"
                 )
 
     def _check_kv_cache_dtype(self) -> None:

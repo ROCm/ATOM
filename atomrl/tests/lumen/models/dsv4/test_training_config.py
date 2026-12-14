@@ -54,6 +54,7 @@ def test_apply_sets_the_dsv4_recipe(linear_fp8, monkeypatch):
     assert tc.dsv4_training_config_items(config) == {
         "dsv4_csa_mode": "sparse",
         "dsa_indexer_loss_coeff": 0.0,
+        "dsv4_indexer_replay": False,
         "dsv4_sample_isolation": False,
         "activation_func_clamp_value": 10.0,
         "activation_func_clamp_shared_expert": True,
@@ -189,6 +190,13 @@ def test_apply_sets_sample_isolation(monkeypatch):
     config = _megatron_config()
     tc.apply_dsv4_training_config(config, linear_fp8=False, sample_isolation=True)
     assert config.dsv4_sample_isolation is True
+
+
+def test_apply_sets_indexer_replay(monkeypatch):
+    monkeypatch.delenv("LUMEN_FUSED_SWIGLU_QUANT", raising=False)
+    config = _megatron_config()
+    tc.apply_dsv4_training_config(config, linear_fp8=False, indexer_replay=True)
+    assert config.dsv4_indexer_replay is True
 
 
 def _isolation_args(**overrides):

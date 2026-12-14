@@ -25,7 +25,7 @@ import logging
 import os
 import re
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -1539,6 +1539,56 @@ class MegatronEngine(BaseEngine):
         RouterReplay.clear_global_router_replay_action()
         RouterReplay.clear_global_indices()
 
+    # ---- DSV4 indexer replay ------------------------------------------
+    # Set by MegatronLumenDSV4Engine: the update takes the indexer top-k rows of the old
+    # log-prob forward (atomrl.lumen.models.dsv4.megatron.indexer_replay) ...
+    _indexer_replay = False
+    # ... or both take the rows the rollout selected.
+    _rollout_indexer_replay = False
+
+    @staticmethod
+    def _indexer_replay_state():
+        from atomrl.lumen.models.dsv4.megatron.indexer_replay import IndexerReplay
+
+        return IndexerReplay
+
+    def _indexer_replay_sample(
+        self,
+        ids: torch.Tensor,
+        *,
+        record: bool,
+        rollout: Mapping[int, Any] | None = None,
+        padded_length: int = 0,
+    ):
+        """The scope of one sample's forward: its C4 layers keep (``record``) or take
+        the indexer rows of the sample with these token ids. With ``rollout``, C4 layer
+        -> the ``[len(ids) - 1, k]`` rows the rollout selected, they take those, over
+        the ``padded_length`` positions the forward runs."""
+        state = self._indexer_replay_state()
+        rows = None
+        if rollout is not None:
+            rows = {
+                layer: state.rollout_rows(
+                    picked, layer, ids.numel(), padded_length, ids.device
+                )
+                for layer, picked in rollout.items()
+            }
+        return state.sequence(ids.cpu().numpy().tobytes(), record=record, rows=rows)
+
+    def _rollout_indexer_topk(self, batch: DataProto) -> list[Any] | None:
+        """Per row of ``batch``, C4 layer of this rank -> the rows the rollout selected
+        for the sample, or None for a pass that takes none: the reference's, which
+        selects its own."""
+        if not self._rollout_indexer_replay:
+            return None
+        rows = batch.ragged.get("rollout_indexer_topk")
+        if rows is not None and len(rows) != batch.batch_size:
+            raise ValueError(
+                "rollout_indexer_topk row count mismatch: "
+                f"got {len(rows)}, expected {batch.batch_size}"
+            )
+        return rows
+
     @staticmethod
     def _r3_reset_native_diagnostics() -> None:
         """Reset comparison state without mutating the backward replay FIFO."""
@@ -2100,6 +2150,13 @@ class MegatronEngine(BaseEngine):
         B = seqs.shape[0]
         is_last_pp = mpu.is_pipeline_last_stage()
         r3_routes = self._r3_routes(batch)
+        rollout_indexer = self._rollout_indexer_topk(batch)
+        # The trainer asks for it in the old log-prob pass, whose rows the update takes.
+        record_indexer_topk = self._indexer_replay and bool(
+            batch.meta.get("record_indexer_topk")
+        )
+        if record_indexer_topk:
+            self._indexer_replay_state().clear_records()
 
         micro_batches = []
         for r in range(B):
@@ -2190,7 +2247,19 @@ class MegatronEngine(BaseEngine):
                     length=L,
                     padded_length=padded_length,
                 )
-            out = model(input_ids=inp, position_ids=pos, attention_mask=None)
+            # A padding forward (row -1) is no sample of the rollout.
+            rollout = rollout_indexer[r] if rollout_indexer and r >= 0 else None
+            with (
+                self._indexer_replay_sample(
+                    ids,
+                    record=record_indexer_topk,
+                    rollout=rollout,
+                    padded_length=padded_length,
+                )
+                if record_indexer_topk or rollout is not None
+                else nullcontext()
+            ):
+                out = model(input_ids=inp, position_ids=pos, attention_mask=None)
             return out, _partial(
                 _logprob_loss_func, r, start, L, ids, temperature, want_ent
             )
@@ -2867,6 +2936,12 @@ class MegatronEngine(BaseEngine):
 
         mpu.is_pipeline_last_stage()
         r3_routes = self._r3_routes(batch)
+        rollout_indexer = self._rollout_indexer_topk(batch)
+        if self._rollout_indexer_replay and rollout_indexer is None:
+            raise RuntimeError(
+                "use_rollout_indexer_replay: the update's batch carries no "
+                "rollout_indexer_topk"
+            )
 
         micro_batches = []
         for r in range(B):
@@ -3008,7 +3083,17 @@ class MegatronEngine(BaseEngine):
                     length=L,
                     padded_length=padded_length,
                 )
-            out = model(input_ids=inp, position_ids=pos, attention_mask=None)
+            with (
+                self._indexer_replay_sample(
+                    ids,
+                    record=False,
+                    rollout=rollout_indexer[mb["row"]] if rollout_indexer else None,
+                    padded_length=padded_length,
+                )
+                if self._indexer_replay
+                else nullcontext()
+            ):
+                out = model(input_ids=inp, position_ids=pos, attention_mask=None)
             return out, _partial(_train_loss_func, mb)
 
         self.module.train()
@@ -3052,10 +3137,14 @@ class MegatronEngine(BaseEngine):
             if dsv4_acceptance:
                 # Capture before clear_indices() destroys native replay state.
                 r3_acceptance.update(self._r3_native_recompute_metrics())
+            if self._indexer_replay:
+                self._indexer_replay_state().check_recomputed()
         finally:
             config.timers = saved_timers
             if r3_routes is not None:
                 self._r3_clear()
+            if self._indexer_replay:
+                self._indexer_replay_state().clear_recompute()
 
         grad_norm = self._optimizer_step()
         lr = self._sched_step()

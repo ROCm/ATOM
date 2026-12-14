@@ -83,10 +83,12 @@ def _settings(
     csa_mode: str = "sparse",
     indexer_loss_coeff: float = 0.0,
     sample_isolation: bool = False,
+    indexer_replay: bool = False,
 ) -> dict:
     return {
         "dsv4_csa_mode": csa_mode,
         "dsa_indexer_loss_coeff": float(indexer_loss_coeff),
+        "dsv4_indexer_replay": bool(indexer_replay),
         "dsv4_sample_isolation": bool(sample_isolation),
         "activation_func_clamp_value": float(swiglu_limit),
         "activation_func_clamp_shared_expert": True,
@@ -119,6 +121,7 @@ def apply_dsv4_training_config(
     csa_mode: str = "sparse",
     indexer_loss_coeff: float | None = 0.0,
     sample_isolation: bool = False,
+    indexer_replay: bool = False,
 ) -> None:
     """Write the DSV4 model and quantization settings into ``config``.
 
@@ -129,7 +132,9 @@ def apply_dsv4_training_config(
     unpadded vocabulary the hash-routing table ``tid2eid`` is indexed with.
     ``csa_mode`` is the C4 layers' attention mode and ``indexer_loss_coeff`` the weight
     of the indexer KL (see ``indexer_training``); ``warmup`` also keeps the expert bias
-    fixed. ``sample_isolation`` lets the attention take several samples packed into one
+    fixed. ``indexer_replay`` has the C4 layers select a sample's top-k rows once and
+    take the same rows in its later forwards (see ``indexer_replay``).
+    ``sample_isolation`` lets the attention take several samples packed into one
     sequence (``atomrl.lumen.ops.dsv4.packed``). Values that differ from what the caller had set
     are logged, since these settings take precedence over CLI flags and engine configs.
     """
@@ -161,6 +166,7 @@ def apply_dsv4_training_config(
         csa_mode,
         indexer_loss_coeff,
         sample_isolation,
+        indexer_replay,
     )
     if vocab_size is not None:
         settings["vocab_size"] = int(vocab_size)

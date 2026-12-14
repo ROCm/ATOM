@@ -22,6 +22,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from torch import nn
 
+from atomrl.lumen.models.dsv4.megatron.indexer_replay import IndexerReplay
 from atomrl.lumen.models.dsv4.megatron.indexer_training import (
     attach_indexer_loss,
     dsv4_indexer_loss,
@@ -139,6 +140,7 @@ class DeepSeekV4Attention(MegatronModule):
         self.indexer_loss_coeff = float(
             getattr(config, "dsa_indexer_loss_coeff", None) or 0.0
         )
+        self.indexer_replay = getattr(config, "dsv4_indexer_replay", False)
 
         assert self.o_lora_rank == 1024
         assert self.head_dim == 512
@@ -371,7 +373,16 @@ class DeepSeekV4Attention(MegatronModule):
                         layout, ratio, kv_compress_offset
                     )
             else:
-                if indexer_kl:
+                replayed = None
+                if self.indexer_replay:
+                    replayed = IndexerReplay.reuse(
+                        self.layer_id, self.training, (bsz, seqlen_local), x.device
+                    )
+                if replayed is not None:
+                    # The rows an earlier forward of this sample selected; the KL of a
+                    # recomputation still scores them with the indexer above.
+                    compress_topk_idxs = replayed
+                elif indexer_kl:
                     compress_topk_idxs = indexer_topk_idxs
                 elif isinstance(self.indexer, V4Indexer):
                     compress_topk_idxs = self.indexer(
@@ -391,6 +402,8 @@ class DeepSeekV4Attention(MegatronModule):
                     compress_topk_idxs = self.indexer(
                         x_sbd, qr_sbd, mask=indexer_mask, packed_seq_params=None
                     )
+                if self.indexer_replay and replayed is None:
+                    IndexerReplay.keep(self.layer_id, self.training, compress_topk_idxs)
                 if layout is None:
                     q_first_invalid_group = (q_positions + 1).unsqueeze(1) // ratio
                     q_first_group = 0

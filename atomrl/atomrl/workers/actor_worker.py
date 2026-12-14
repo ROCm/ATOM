@@ -511,6 +511,10 @@ class AtomActorWorker(BaseWorker):
                 "max_tokens_per_gpu": meg_cfg.get("max_tokens_per_gpu", 0),
                 "v4_indexer_block_n": meg_cfg.get("v4_indexer_block_n"),
                 "v4_indexer_num_stages": meg_cfg.get("v4_indexer_num_stages"),
+                "use_indexer_replay": meg_cfg.get("use_indexer_replay", False),
+                "use_rollout_indexer_replay": meg_cfg.get(
+                    "use_rollout_indexer_replay", False
+                ),
                 "num_layers_in_first_pipeline_stage": meg_cfg.get(
                     "num_layers_in_first_pipeline_stage"
                 ),
@@ -582,6 +586,30 @@ class AtomActorWorker(BaseWorker):
         ``RLTrainer._megatron_native`` refuses the rest)."""
         self._engine.snapshot_reference_weights()
 
+    def _fetch_rollout_indexer_topk(self, batch: DataProto) -> None:
+        """Replace each row's Ray references to the rollout's indexer top-k, one per
+        C4 layer of the model, by the rows of the C4 layers this rank runs
+        (``megatron_cfg.use_rollout_indexer_replay``)."""
+        refs = batch.ragged.get("rollout_indexer_topk")
+        if refs is None:
+            return
+        import ray
+
+        layers = self._engine.rollout_indexer_layers()
+        num_layers = max(layers.values(), default=-1) + 1
+        short = [i for i, row in enumerate(refs) if len(row) < num_layers]
+        if short:
+            raise RuntimeError(
+                f"rollout_indexer_topk: rows {short[:8]} carry fewer than the "
+                f"{num_layers} C4 layers this rank's model runs up to"
+            )
+        fetched = iter(
+            ray.get([row[place] for row in refs for place in layers.values()])
+        )
+        batch.ragged["rollout_indexer_topk"] = [
+            {layer: next(fetched) for layer in layers} for _ in refs
+        ]
+
     @stage_marker(STAGE_OLD_LOG_PROB)
     def compute_log_probs(self, batch: DataProto) -> DataProto:
         """Return per-token log-probs (and optionally entropy) for the policy."""
@@ -615,6 +643,7 @@ class AtomActorWorker(BaseWorker):
 
         # Megatron backend owns its own (GPTModel) forward + logprob path.
         if hasattr(self._engine, "engine_compute_log_probs"):
+            self._fetch_rollout_indexer_topk(batch)
             with (
                 self._engine.eval_mode(),
                 self._engine.reference_weights() if reference else nullcontext(),
@@ -783,6 +812,7 @@ class AtomActorWorker(BaseWorker):
 
         # Megatron backend owns its own (GPTModel) forward-backward + DAPO loss.
         if hasattr(self._engine, "engine_update_policy"):
+            self._fetch_rollout_indexer_topk(batch)
             with self._engine.train_mode():
                 return self._engine.engine_update_policy(batch)
 

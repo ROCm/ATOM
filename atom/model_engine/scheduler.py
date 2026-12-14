@@ -53,11 +53,12 @@ from atom.model_engine.dynamic_chunking import (
 )
 from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
+from atom.model_engine.indexer_topk import IndexerTopkShape
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
 from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.request import RequestOutput
-from atom.model_engine.routed_experts import RoutedExpertsStore
+from atom.model_engine.routed_experts import RoutedExpertsShape
 from atom.model_engine.sequence import (
     Replay,
     Sequence,
@@ -71,6 +72,7 @@ from atom.model_engine.state_runtime import (
     StateMaintenanceOps,
     StateRuntime,
 )
+from atom.model_engine.token_rows import TokenRowsStore, row_slots
 from atom.observability import tracing
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import StructuredRequest, is_structured
@@ -535,7 +537,7 @@ class ScheduledBatch:
         # dummy) has no phase of its own: `ForwardMode.decide` gives it the
         # group's.
         self.has_prefill = False
-        # Each window's first position: where its rows file routed experts.
+        # Each window's first position: where its rows are filed (`row_slots`).
         self.window_starts: list[int] = []
         for i, (seq, num) in enumerate(zip(seqs.values(), num_scheduled_tokens)):
             if seq.type == SequenceType.PREFILL:
@@ -772,7 +774,7 @@ class ScheduledBatch:
             "detailed_sqsq",
             "detailed_sqsk",
             "detailed_sk",
-            "routed_slots",
+            "row_slots",
         )
     )
 
@@ -824,8 +826,8 @@ class ScheduledBatch:
         token_start = int(self.num_scheduled_tokens[:start].sum())
         token_stop = int(self.num_scheduled_tokens[:stop].sum())
         result.scheduled_tokens = self.scheduled_tokens[token_start:token_stop]
-        if "routed_slots" in self.__dict__:
-            result.routed_slots = self.routed_slots[token_start:token_stop]
+        if "row_slots" in self.__dict__:
+            result.row_slots = self.row_slots[token_start:token_stop]
         result.replaying = {
             i - start: v for i, v in self.replaying.items() if start <= i < stop
         }
@@ -931,8 +933,9 @@ class ScheduledBatchOutput:
         num_rejected: Per-request count of rejected speculative tokens.
         num_bonus: Per-request count of bonus accepted tokens.
         is_deferred_out: Whether output was deferred from a previous step.
-        routed_experts: (KV slots, expert ids) of a forward's rows, when the
-            engine returns routed experts; not necessarily this forward's.
+        token_rows: by name ("routed_experts", "indexer_topk"), (KV slots,
+            rows) of a forward's rows the engine returns with finished
+            requests; not necessarily this forward's.
 
     NumPy views are copied before the result enters the output queue. Views
     returned by asynchronous D2H copies otherwise keep pinned tensor storage
@@ -967,7 +970,7 @@ class ScheduledBatchOutput:
         # (main-process) scheduler so the NEXT step can size each request's
         # verification to ell_r+1. None when DSpark scheduling is off.
         self.dspark_ell = dspark_ell
-        self.routed_experts: tuple[np.ndarray, np.ndarray] | None = None
+        self.token_rows: dict[str, tuple[np.ndarray, np.ndarray] | None] = {}
         # O(1) lookup: req_id -> index (lazy-built on first access)
         self._req_id_to_idx: dict[int, int] | None = None
 
@@ -1070,11 +1073,16 @@ class Scheduler:
             kv_connector=self.kv_connector,
         )
         self.stages_state_on_finish = self.block_manager.num_state_transfer_slots > 0
-        self.routed_experts = (
-            RoutedExpertsStore.from_config(config)
-            if getattr(config, "enable_return_routed_experts", False)
-            else None
-        )
+        # The rows returned with finished requests, by the name they travel
+        # under: the runner's output, the sequence, the request's output.
+        self.token_rows = {
+            name: TokenRowsStore.from_config(config, shape)
+            for name, shape in (
+                ("routed_experts", RoutedExpertsShape),
+                ("indexer_topk", IndexerTopkShape),
+            )
+            if getattr(config, f"enable_return_{name}", False)
+        }
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.config = config
@@ -2870,10 +2878,15 @@ class Scheduler:
         # blocks reaches the pool's backend once, whichever return was taken.
         self.block_manager.kv.flush()
         self._record_throughput(num_prompt_tokens=_prompt_tokens_of(result))
-        if self.routed_experts is not None and result is not None:
+        if self.token_rows and result is not None:
             batch, seqs = result
             if batch is not None:
-                batch.routed_slots = self.routed_experts.slots(batch, seqs)
+                batch.row_slots = row_slots(
+                    batch.window_starts,
+                    batch.num_scheduled_tokens,
+                    [seqs[req_id].block_table for req_id in batch.req_ids],
+                    self.config.kv_cache_block_size,
+                )
         return result
 
     def _schedule(self) -> tuple[ScheduledBatch, dict[int, Sequence]] | None:
@@ -5643,27 +5656,29 @@ class Scheduler:
         return preempted
 
     @property
-    def _kept_routes(self) -> dict:
-        """Preempted requests' routed rows as their output was sampled, by seq id.
-        Created on first use, so schedulers built without `__init__` (test
-        doubles) work."""
-        return self.__dict__.setdefault("_kept_routes_by_id", {})
+    def _kept_rows(self) -> dict:
+        """Preempted requests' rows as their output was sampled, by seq id and
+        then by name. Created on first use, so schedulers built without
+        `__init__` (test doubles) work."""
+        return self.__dict__.setdefault("_kept_rows_by_id", {})
 
     def _keep_sampled_rows(self, seq: Sequence) -> None:
-        """Before a preempted request's blocks are freed: its routed rows so far, of
-        the forwards that sampled its output. Its recompute files its own over them;
+        """Before a preempted request's blocks are freed: its rows so far, of the
+        forwards that sampled its output. Its recompute files its own over them;
         the request returns these, as vLLM's routed experts do."""
-        num_rows = seq.num_tokens - 1
-        if self.routed_experts is not None:
-            self._kept_routes[seq.id] = self.routed_experts.read(
-                seq.block_table, num_rows, self._kept_routes.get(seq.id)
-            )
+        if not self.token_rows:
+            return
+        kept = self._kept_rows.get(seq.id, {})
+        self._kept_rows[seq.id] = {
+            name: store.read(seq.block_table, seq.num_tokens - 1, kept.get(name))
+            for name, store in self.token_rows.items()
+        }
 
     def _drop_kept_rows(self, seq: Sequence) -> None:
         """A request leaves without its rows read: what preempting it kept goes."""
         if not getattr(seq, "num_preempted", 0):
             return
-        self._kept_routes.pop(seq.id, None)
+        self._kept_rows.pop(seq.id, None)
 
     def preempt(self, seq: Sequence) -> bool:
         if not self._is_preemptable(seq):
@@ -5927,9 +5942,9 @@ class Scheduler:
         are still mid-prefill (partial chunks) so their sampled tokens can be
         discarded.
         """
-        if self.routed_experts is not None:
+        for name, store in self.token_rows.items():
             # Before the finishing below reads any back.
-            self.routed_experts.file(fwd_output.routed_experts)
+            store.file(fwd_output.token_rows.get(name))
         # Remember which seqs were already in the middle of chunked prefill
         # before this postprocess call mutates seq.is_partial_prefill below.
         #
@@ -6521,13 +6536,14 @@ class Scheduler:
             logger.debug("Freeing blocks for finished seq %s", seq.id)
             if seq.leave_reason in _UNSAMPLED_LEAVE_REASONS:
                 self._drop_kept_rows(seq)
-            elif self.routed_experts is not None:
-                # Every row but the last token's, which nothing forwarded.
-                seq.routed_experts = self.routed_experts.read(
-                    seq.block_table,
-                    seq.num_tokens - 1,
-                    self._kept_routes.pop(seq.id, None),
-                )
+            elif self.token_rows:
+                kept = self._kept_rows.pop(seq.id, {})
+                for name, store in self.token_rows.items():
+                    # Every row but the last token's, which nothing forwarded.
+                    rows = store.read(
+                        seq.block_table, seq.num_tokens - 1, kept.get(name)
+                    )
+                    setattr(seq, name, rows)
             if seq.is_partial_prefill:
                 seq.is_partial_prefill = False
                 self._partial_prefill_count -= 1
