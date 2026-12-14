@@ -37,11 +37,22 @@ def _bytes(t: torch.Tensor) -> torch.Tensor:
 
 
 def _hash(data: torch.Tensor, block: int) -> torch.Tensor:
+    """A 64-bit hash of each ``block`` bytes of ``data``, a chunk of blocks at
+    a time. Each word is mixed before the sum: a sum of words times
+    constants alone collides on low-entropy data (MX scales repeating a few
+    values), and then a larger block size fails for no reason."""
     words = data.view(-1, block).view(torch.int64)
     k = torch.arange(1, block // 8 + 1, dtype=torch.int64, device=data.device)
     k = k * -7046029254386353131 + 7809847782465536322
-    h = (words * k).sum(-1)
-    return h ^ (h >> 29)
+    out = torch.empty(words.shape[0], dtype=torch.int64, device=data.device)
+    step = max(1, _CHUNK // k.numel())
+    for a in range(0, words.shape[0], step):
+        x = words[a : a + step] * k
+        x ^= x >> 31
+        x *= -4658895280553007687
+        h = x.sum(-1)
+        out[a : a + step] = h ^ (h >> 29)
+    return out
 
 
 @dataclass
@@ -110,6 +121,11 @@ def compress(bmap: BlockMap) -> BlockMap:
             continue
         rows = full.view(-1, j)
         inner = rows[0] - rows[0, 0]
+        # a few rows first: most candidates fail there, without a pass over
+        # the whole map
+        few = rows[-4:]
+        if not torch.equal(few, few[:, :1] + inner[None, :]):
+            continue
         outer = rows[:, 0].clone()
         if torch.equal(rows, outer[:, None] + inner[None, :]):
             best = BlockMap(bmap.block, inner.clone(), outer, bmap.nbytes)
@@ -184,9 +200,7 @@ def find_block_map(
     return None
 
 
-def locate(
-    full: torch.Tensor, part: torch.Tensor, blocks=_BLOCKS, classes: dict | None = None
-) -> BlockMap | None:
+def locate(full: torch.Tensor, part: torch.Tensor, blocks=_BLOCKS) -> BlockMap | None:
     """Where ``part``'s blocks are in ``full`` (a slice of it, e.g. a TP shard
     of a tensor another layout holds whole): a map from ``part``'s blocks to
     ``full``'s (``nbytes`` the part's), at the largest block size that places
@@ -199,90 +213,397 @@ def locate(
         fh, ph = _hash(fb, block), _hash(pb, block)
         f_order = torch.argsort(fh, stable=True)
         sorted_f = fh[f_order]
-        p_order = torch.argsort(ph, stable=True)
-        sorted_p = ph[p_order]
-        lo = torch.searchsorted(sorted_f, sorted_p, side="left")
-        hi = torch.searchsorted(sorted_f, sorted_p, side="right")
+        lo = torch.searchsorted(sorted_f, ph, side="left")
+        hi = torch.searchsorted(sorted_f, ph, side="right")
         if bool((lo == hi).any()):
             continue
-        nth = torch.arange(sorted_p.numel(), device=sorted_p.device)
-        nth = nth - torch.searchsorted(sorted_p, sorted_p, side="left")
-        index = torch.empty_like(p_order)
-        index[p_order] = f_order[torch.minimum(lo + nth, hi - 1)]
+        index = _in_order(ph, f_order, lo, hi)
         if torch.equal(fb.view(-1, block)[index], pb.view(-1, block)):
             zero = torch.zeros(1, dtype=index.dtype, device=index.device)
-            got = compress(BlockMap(block, index, zero, pb.numel()))
-            if classes is not None:
-                # the full's blocks of equal bytes this part uses, each class
-                # by its members (`reshard_moves` shares them between parts)
-                dup = torch.unique(lo[(hi - lo) > 1])
-                for a in dup.tolist():
-                    b = int(torch.searchsorted(sorted_f, sorted_f[a], side="right"))
-                    classes[int(f_order[a])] = f_order[a:b].sort().values.cpu()
-            return got
+            return compress(BlockMap(block, index, zero, pb.numel()))
     return None
 
 
+def _in_order(ph, f_order, lo, hi) -> torch.Tensor:
+    """The full block of each part block (hashes ``ph``, matches
+    ``f_order[lo:hi]``): the n-th of equal part blocks to the n-th match."""
+    p_order = torch.argsort(ph, stable=True)
+    sorted_p = ph[p_order]
+    nth = torch.arange(sorted_p.numel(), device=sorted_p.device)
+    nth = nth - torch.searchsorted(sorted_p, sorted_p, side="left")
+    index = torch.empty_like(p_order)
+    index[p_order] = f_order[torch.minimum(lo[p_order] + nth, hi[p_order] - 1)]
+    return index
+
+
+def _place(fh, ph, f_order, lo, hi) -> torch.Tensor:
+    """The full block of each part block. A block whose bytes are once in the
+    full is placed there; one of equal blocks (padding, a scale repeated
+    over rows) continues the run of the nearest uniquely placed block before
+    it or after it, else takes the n-th equal one in order: a part that is
+    runs of the full (a TP slice of experts) keeps its runs. Between two
+    places where both continuations fit but differ (a run ends somewhere in
+    equal blocks), the run before ends at the parts' most common run length
+    (a layout's runs are alike: a slice's rows)."""
+    index = f_order[lo]
+    amb = (hi - lo) > 1
+    if not bool(amb.any()):
+        return index
+    nf, m = fh.numel(), ph.numel()
+    pos = torch.arange(m, device=ph.device)
+    before = torch.where(amb, -1, pos).cummax(0).values
+    after = torch.where(amb, m, pos).flip(0).cummin(0).values.flip(0)
+    fwd = index[before.clamp(min=0)] + (pos - before)
+    ok_f = amb & (before >= 0) & (fwd < nf)
+    ok_f &= fh[fwd.clamp(max=nf - 1)] == ph
+    bwd = index[after.clamp(max=m - 1)] - (after - pos)
+    ok_b = amb & (after < m) & (bwd >= 0)
+    ok_b &= fh[bwd.clamp(min=0)] == ph
+    rest = amb & ~ok_f & ~ok_b
+    if bool(rest.any()):
+        index = torch.where(rest, _in_order(ph, f_order, lo, hi), index)
+    index = torch.where(ok_f, fwd, torch.where(ok_b, bwd, index))
+    both = ok_f & ok_b & (fwd != bwd)
+    if bool(both.any()):
+        head = torch.ones(m, dtype=torch.bool, device=ph.device)
+        head[1:] = index[1:] != index[:-1] + 1
+        run_at = torch.where(head, pos, 0).cummax(0).values
+        heads = torch.nonzero(head).flatten()
+        lengths = torch.diff(torch.cat([heads, heads.new_tensor([m])]))
+        common = int(torch.mode(lengths).values)
+        a1 = before.clamp(min=0)
+        take_f = (pos - run_at[a1]) < common
+        index = torch.where(both & ~take_f, bwd, index)
+    return index
+
+
+def _runs_of(index: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``index`` (int64) as maximal runs of consecutive values: (first
+    value, length) of each, in order."""
+    n = index.numel()
+    cut = torch.nonzero(index[1:] != index[:-1] + 1).flatten() + 1
+    zero = torch.zeros(1, dtype=torch.int64, device=index.device)
+    at = torch.cat([zero, cut])
+    ln = torch.diff(torch.cat([at, zero + n]))
+    return index[at], ln
+
+
+def _from_runs(
+    block: int, first: torch.Tensor, length: torch.Tensor, nbytes: int
+) -> BlockMap:
+    """The block map whose concat-order blocks are the runs ``first[i]``,
+    ``first[i] + 1``, ... (``length[i]`` blocks each), back to back: in blocks
+    as wide as every run allows, compressed. Its size follows the runs, not
+    the bytes (a slice of 128 experts: a row a run, not one a 64 B block)."""
+    import numpy as np
+
+    first = first.to("cpu", torch.int64)
+    length = length.to("cpu", torch.int64)
+    keep = length > 0
+    first, length = first[keep], length[keep]
+    if first.numel() > 1:
+        # merge runs that continue each other
+        cont = first[1:] == first[:-1] + length[:-1]
+        head = torch.cat([torch.ones(1, dtype=torch.bool), ~cont])
+        gid = torch.cumsum(head.to(torch.int64), 0) - 1
+        length = torch.zeros(int(gid[-1]) + 1, dtype=torch.int64).index_add_(
+            0, gid, length
+        )
+        first = first[head]
+    g = 0
+    if first.numel():
+        g = int(np.gcd.reduce(np.concatenate([first.numpy(), length.numpy()])))
+    if g == 0:  # one run from block 0, or none
+        g = int(length.sum()) or 1
+    rep = length // g
+    total = int(rep.sum())
+    lead = torch.cumsum(rep, 0) - rep
+    coarse = torch.repeat_interleave(first // g, rep) + (
+        torch.arange(total) - torch.repeat_interleave(lead, rep)
+    )
+    zero = torch.zeros(1, dtype=torch.int64)
+    return compress(BlockMap(block * g, coarse, zero, nbytes))
+
+
+def compact(block: int, index: torch.Tensor, nbytes: int) -> BlockMap:
+    """``BlockMap`` of the full-order block ``index[k]`` of each part block
+    ``k``, as small as its runs make it."""
+    first, length = _runs_of(index.to(torch.int64))
+    return _from_runs(block, first, length, nbytes)
+
+
+def locate_part(
+    full: torch.Tensor, part: torch.Tensor, blocks=_BLOCKS
+) -> BlockMap | None:
+    """Where ``part``'s blocks are in ``full`` (``full`` the T parts back to
+    back, ``part`` a P layout's part of it, e.g. every expert's TP slice):
+    like `locate`, at the largest block size that places every block and
+    whose placed bytes compare equal, but equal blocks keep the part's runs
+    (`_place`) and the map is kept as runs (`compact`): a few KiB for an
+    expert tensor, not an index a block. Parts' maps that use a block twice
+    are made one permutation by `deal_parts`. None if some block is
+    nowhere."""
+    fb, pb = _bytes(full), _bytes(part)
+    for block in blocks:
+        if fb.numel() % block or pb.numel() % block:
+            continue
+        fh, ph = _hash(fb, block), _hash(pb, block)
+        f_order = torch.argsort(fh, stable=True)
+        sorted_f = fh[f_order]
+        lo = torch.searchsorted(sorted_f, ph, side="left")
+        hi = torch.searchsorted(sorted_f, ph, side="right")
+        if bool((lo == hi).any()):
+            continue
+        index = _place(fh, ph, f_order, lo, hi)
+        if _equal_rows(fb.view(-1, block), index, pb.view(-1, block)):
+            return compact(block, index, pb.numel())
+    return None
+
+
+def _equal_rows(fv: torch.Tensor, index: torch.Tensor, pv: torch.Tensor) -> bool:
+    """``fv[index] == pv``, a chunk of rows at a time."""
+    step = max(1, (_CHUNK * 16) // fv.shape[1])
+    for a in range(0, index.numel(), step):
+        if not torch.equal(fv[index[a : a + step]], pv[a : a + step]):
+            return False
+    return True
+
+
+def placed(full: torch.Tensor, part: torch.Tensor, bmap: BlockMap) -> bool:
+    """Whether ``bmap`` (e.g. another layer's `locate_part`) places
+    ``part``'s bytes in ``full``."""
+    fb, pb = _bytes(full), _bytes(part)
+    if pb.numel() != bmap.nbytes or fb.numel() % bmap.block:
+        return False
+    j = bmap.inner.numel()
+    fv, pv = fb.view(-1, bmap.block), pb.view(-1, bmap.block)
+    step = max(1, _CHUNK // j)
+    for k0 in range(0, bmap.outer.numel(), step):
+        k1 = min(k0 + step, bmap.outer.numel())
+        idx = bmap.index(k0, k1, fv.device)
+        if bool(((idx < 0) | (idx >= fv.shape[0])).any()):
+            return False
+        if not torch.equal(fv[idx], pv[k0 * j : k1 * j]):
+            return False
+    return True
+
+
+def _base_block(maps: list[BlockMap]) -> int:
+    import math
+
+    return math.gcd(*[m.block for m in maps])
+
+
+def _part_runs(maps: list[BlockMap], base: int):
+    """Every part's runs in ``base`` blocks: (part, offset in the part,
+    first full block, length), each int64 on the host."""
+    pid, at, first, length = [], [], [], []
+    for p, m in enumerate(maps):
+        f, n = _runs_of(m.index(device="cpu").to(torch.int64))
+        w = m.block // base
+        f, n = f * w, n * w
+        pid.append(torch.full_like(f, p))
+        at.append(torch.cumsum(n, 0) - n)
+        first.append(f)
+        length.append(n)
+    return torch.cat(pid), torch.cat(at), torch.cat(first), torch.cat(length)
+
+
+def tiles(maps: list[BlockMap], total_bytes: int) -> bool:
+    """Whether the parts' maps place the ``total_bytes`` of the full each
+    once (on their runs, not their blocks)."""
+    if not maps:
+        return False
+    base = _base_block(maps)
+    if total_bytes % base or sum(m.nbytes for m in maps) != total_bytes:
+        return False
+    _, _, first, length = _part_runs(maps, base)
+    o = torch.argsort(first)
+    first, length = first[o], length[o]
+    end = first + length
+    return bool(
+        first[0] == 0
+        and int(end[-1]) == total_bytes // base
+        and torch.equal(first[1:], end[:-1])
+    )
+
+
+def _expanded(m: BlockMap, base: int, device) -> torch.Tensor:
+    """``m``'s full-order blocks in ``base`` blocks (int64 on ``device``)."""
+    w = m.block // base
+    i = m.index(device=device).to(torch.int64)
+    return (i[:, None] * w + torch.arange(w, device=device)[None, :]).view(-1)
+
+
+def same_bytes(full: torch.Tensor, a: BlockMap, b: BlockMap) -> bool:
+    """Whether maps ``a`` and ``b`` of one part take the same bytes of
+    ``full`` (``b`` another layer's dealt map, ``a`` this layer's)."""
+    import math
+
+    fb = _bytes(full)
+    base = math.gcd(a.block, b.block)
+    if a.nbytes != b.nbytes or fb.numel() % base:
+        return False
+    ia, ib = _expanded(a, base, fb.device), _expanded(b, base, fb.device)
+    n = fb.numel() // base
+    if bool(((ib < 0) | (ib >= n)).any()):
+        return False
+    fv = fb.view(-1, base)
+    step = max(1, (_CHUNK * 16) // base)
+    return all(
+        torch.equal(fv[ia[k : k + step]], fv[ib[k : k + step]])
+        for k in range(0, ia.numel(), step)
+    )
+
+
+def deal_parts(
+    full: torch.Tensor, maps: list[BlockMap], tried: list | None = None
+) -> list[BlockMap] | None:
+    """The parts' maps made one permutation of ``full``'s blocks: a block
+    some parts use twice stays with the use that fits its part's runs best
+    (`_use_scores`), the others take the blocks no part uses, of equal
+    bytes, in order. ``tried``: maps
+    dealt before (other layers'), each taken whole if it places every part's
+    bytes (layers share one dealing, and its objects); a new dealing is
+    added to it. None if the parts' blocks are not ``full``'s once."""
+    for dealt in tried or ():
+        if len(dealt) == len(maps) and all(
+            same_bytes(full, m, d) for m, d in zip(maps, dealt)
+        ):
+            return dealt
+    got = _deal(full, maps)
+    if got is not None and tried is not None:
+        tried.append(got)
+    return got
+
+
+def _use_scores(index: torch.Tensor) -> torch.Tensor:
+    """Per block of one part's map (``index``, int64): 4 if it lies further
+    than the part's most common run length from its run's start or end, plus
+    the number of its neighbours (0-2) it does not continue."""
+    m = index.numel()
+    pos = torch.arange(m, device=index.device)
+    head = torch.ones(m, dtype=torch.bool, device=index.device)
+    head[1:] = index[1:] != index[:-1] + 1
+    tail = torch.ones(m, dtype=torch.bool, device=index.device)
+    tail[:-1] = head[1:]
+    heads = torch.nonzero(head).flatten()
+    common = int(
+        torch.mode(torch.diff(torch.cat([heads, heads.new_tensor([m])]))).values
+    )
+    run_at = torch.where(head, pos, 0).cummax(0).values
+    run_end = torch.where(tail, pos, m).flip(0).cummin(0).values.flip(0)
+    far = ((pos - run_at) >= common) | ((run_end - pos) >= common)
+    return far.to(torch.int64) * 4 + head.to(torch.int64) + tail.to(torch.int64)
+
+
+def _deal(full: torch.Tensor, maps: list[BlockMap]) -> list[BlockMap] | None:
+    fb = _bytes(full)
+    base = _base_block(maps)
+    if fb.numel() % base or sum(m.nbytes for m in maps) != fb.numel():
+        return None
+    n = fb.numel() // base
+    dev = fb.device
+    idx = [_expanded(m, base, dev) for m in maps]
+    flat = torch.cat(idx)
+    if bool(((flat < 0) | (flat >= n)).any()):
+        return None
+    counts = torch.bincount(flat, minlength=n)
+    if not bool((counts != 1).any()):
+        return list(maps)
+    # of a block's uses keep one inside a run of its part's common length
+    # (not where a run went on past its end into equal blocks), then one
+    # continuing a run
+    score = torch.cat([_use_scores(i) for i in idx])
+    one = torch.ones(1, dtype=torch.bool, device=dev)
+    order = torch.argsort(flat * 8 + score, stable=True)
+    sf = flat[order]
+    dup = torch.cat([~one, sf[1:] == sf[:-1]])
+    excess = order[dup].sort().values
+    free = torch.nonzero(counts == 0).flatten()
+    fh = _hash(fb, base)
+    eh, frh = fh[flat[excess]], fh[free]
+    eo, fo = torch.argsort(eh, stable=True), torch.argsort(frh, stable=True)
+    if excess.numel() != free.numel() or not torch.equal(eh[eo], frh[fo]):
+        return None
+    fv = fb.view(-1, base)
+    old = flat[excess[eo]]
+    if not torch.equal(fv[free[fo]], fv[old]):
+        return None
+    flat[excess[eo]] = free[fo]
+    out = []
+    for m, i in zip(maps, flat.split([i.numel() for i in idx])):
+        out.append(compact(base, i, m.nbytes))
+    return out
+
+
 def reshard_moves(
-    located: list[BlockMap], t_bytes: list[int], classes: dict | None = None
+    located: list[BlockMap], t_bytes: list[int]
 ) -> tuple[list[list[tuple[int, int, int, int]]], list[BlockMap], list[BlockMap]]:
     """Plan an all-to-all re-shard: P part ``p`` is the blocks
     ``located[p]`` of the concat of the T parts (``t_bytes`` each, in rank
-    order), the P parts together each of those blocks once (equal blocks,
-    ``classes`` by `locate`, dealt to the parts in order). Each T part is
-    permuted so that what goes to each P rank lies back to back in P rank
-    order, moved as one piece a pair of ranks, and each P part permuted from
-    source rank order to its own. Returns, per P rank, its moves ``(T rank,
-    offset in the permuted T part, offset in the P part before its permute,
-    bytes)``; the P permutes; the T permutes (concat order = the permuted
-    order). Raises ``ValueError`` if the parts are not one permutation."""
-    block = located[0].block
-    if any(m.block != block for m in located) or any(n % block for n in t_bytes):
-        raise ValueError("the parts were located at different block sizes")
-    nb = [n // block for n in t_bytes]
-    starts = torch.tensor([0] + nb).cumsum(0)
-    total = int(starts[-1])
-    idx = [m.index(device="cpu").to(torch.int64) for m in located]
-    flat = torch.cat(idx)
-    for members in (classes or {}).values():
-        members = members.to(torch.int64)
-        at = torch.nonzero(torch.isin(flat, members)).flatten()
-        if at.numel() != members.numel():
-            raise ValueError("equal blocks used more or fewer times than held")
-        flat[at] = members
-    if flat.numel() != total or not torch.equal(
-        flat.sort().values, torch.arange(total)
-    ):
+    order), the P parts together each of those blocks once (`deal_parts`).
+    Each T part is permuted so that what goes to each P rank lies back to
+    back in P rank order, moved as one piece a pair of ranks, and each P part
+    permuted from source rank order to its own. Returns, per P rank, its
+    moves ``(T rank, offset in the permuted T part, offset in the P part
+    before its permute, bytes)``; the P permutes; the T permutes (concat
+    order = the permuted order). Worked on the maps' runs, so its cost
+    follows them, not the bytes. Raises ``ValueError`` if the parts are not
+    one permutation."""
+    base = _base_block(located)
+    if any(n % base for n in t_bytes):
+        raise ValueError("the T parts are not whole blocks of the parts' maps")
+    nb = [n // base for n in t_bytes]
+    total = sum(nb)
+    if not tiles(located, total * base):
         raise ValueError("the parts are not the T parts' blocks, each once")
-    idx = list(flat.split([i.numel() for i in idx]))
-    zero = torch.zeros(1, dtype=torch.int64)
-    moves: list[list] = []
-    p_maps: list[BlockMap] = []
-    by_t: list[list[torch.Tensor]] = [[] for _ in nb]
-    for p, ip in enumerate(idx):
-        src = torch.searchsorted(starts, ip, right=True) - 1
-        order = torch.argsort(src, stable=True)
-        p_maps.append(compress(BlockMap(block, order, zero, ip.numel() * block)))
-        counts = torch.bincount(src, minlength=len(nb)).tolist()
-        mine, at_p = [], 0
-        for r, c in enumerate(counts):
-            local = ip[src == r] - starts[r]
-            by_t[r].append(local)
-            if c:
-                mine.append([r, None, at_p * block, c * block])
-            at_p += c
-        moves.append(mine)
-    t_maps = []
-    for r, parts in enumerate(by_t):
-        at_t = 0
-        for p, local in enumerate(parts):
-            for mv in moves[p]:
-                if mv[0] == r:
-                    mv[1] = at_t * block
-            at_t += local.numel()
-        inner = torch.cat(parts)
-        t_maps.append(compress(BlockMap(block, inner, zero, nb[r] * block)))
-    return [[tuple(mv) for mv in m] for m in moves], p_maps, t_maps
+    pid, at, first, _ = _part_runs(located, base)
+    o = torch.argsort(first)
+    pid, at, first = pid[o], at[o], first[o]
+    tb = torch.tensor([0] + nb, dtype=torch.int64).cumsum(0)
+    # the runs cut where a T part starts: each segment one P part's, one T's
+    seg = torch.unique(torch.cat([first, tb[:-1]]))
+    seg = seg[seg < total]
+    seg_n = torch.diff(torch.cat([seg, torch.tensor([total])]))
+    run = torch.searchsorted(first, seg, right=True) - 1
+    t = torch.searchsorted(tb, seg, right=True) - 1
+    p = pid[run]
+    p_at = at[run] + seg - first[run]
+    t_at = seg - tb[t]
+
+    def order(*keys):  # lexicographic, first key outermost
+        o = torch.arange(seg.numel())
+        for k in reversed(keys):
+            o = o[torch.argsort(k[o], stable=True)]
+        return o
+
+    nt = len(nb)
+    moves: list[list] = [[] for _ in located]
+    # each T part: what goes to P rank 0, then 1, ...; each in P order
+    t_maps, t_where = [], {}
+    o = order(t, p, p_at)
+    for r in range(nt):
+        sel = o[t[o] == r]
+        t_maps.append(_from_runs(base, t_at[sel], seg_n[sel], nb[r] * base))
+        c = 0
+        for q in range(len(located)):
+            n = int(seg_n[sel[p[sel] == q]].sum())
+            if n:
+                t_where[(q, r)] = (c, n)
+            c += n
+    p_maps = []
+    o = order(p, t, p_at)
+    for q, m in enumerate(located):
+        sel = o[p[o] == q]
+        p_maps.append(_from_runs(base, p_at[sel], seg_n[sel], m.nbytes))
+        c = 0
+        for r in range(nt):
+            if (q, r) in t_where:
+                ta, n = t_where[(q, r)]
+                moves[q].append((r, ta * base, c * base, n * base))
+                c += n
+    return moves, p_maps, t_maps
 
 
 def merge_located(full: torch.Tensor, parts: list[BlockMap]) -> BlockMap | None:

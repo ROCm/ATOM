@@ -49,10 +49,14 @@ from atom.parallel_switch.pairing import (
 )
 from atom.parallel_switch.reshard import (
     MapCache,
+    deal_parts,
     find_runs,
     locate,
+    locate_part,
     merge_located,
+    placed,
     reshard_moves,
+    tiles,
 )
 
 logger = logging.getLogger("atom")
@@ -320,14 +324,29 @@ def _p_specs(t_specs: list[dict], g_specs: list[dict]) -> tuple[list[PSpec], lis
 
 
 def _agree_on_slices(
-    directory: str, rank: int, world: int, layout: dict, made: list, own: list
+    directory: str,
+    rank: int,
+    world: int,
+    layout: dict,
+    made: list,
+    own: list,
+    unswitchable: list | None = None,
+    whole_of=None,
 ) -> None:
     """Every guest rank of a ``slice`` name takes its part from the owner's
     bytes, or none does (each keeps its own, the parts carry the owner's):
     each part located, and the parts the owner's copy's bytes once (not with
-    a TP layout's repeated KV heads or per-shard padding)."""
+    a TP layout's repeated KV heads or per-shard padding).
+
+    The ``reshard`` parts' maps go along (a few KiB each, as runs): where they
+    do not place the owner's parts' bytes once (equal blocks two parts both
+    took), every rank deals them alike (`reshard.deal_parts`, on the owner's
+    parts, ``whole_of(t)``) and keeps its own, so the owner plans on maps
+    that are one permutation and nothing else (no per-block classes)."""
     found = {t.name for t in made if t.kind == "slice" and not t.private}
-    _write(directory, f"located{rank}.pt", found)
+    # by name: a DP guest's ranks are "copies" by name only, each its own part
+    maps = {t.name: t.located for t in made if t.kind == "reshard"}
+    _write(directory, f"located{rank}.pt", {"slice": found, "reshard": maps})
     located = _wait(directory, [f"located{i}.pt" for i in range(world)])
     for t in made:
         if t.kind != "slice" or t.private:
@@ -339,10 +358,34 @@ def _agree_on_slices(
         ]
         whole = t.sources[0][2]
         if sum(sp.nbytes for sp in parts) != whole or any(
-            t.name not in located[sp.rank] for sp in parts
+            t.name not in located[sp.rank]["slice"] for sp in parts
         ):
             t.private, t.located = True, None
             own.append(f"{t.name}: its parts are not the owner's copy's bytes once")
+    checked: dict[tuple, bool] = {}
+    dealt_before: dict[tuple, list] = {}
+    for t in [t for t in made if t.kind == "reshard"]:
+        ranks = [i for i, loc in enumerate(located) if t.name in loc["reshard"]]
+        mine = ranks.index(rank)
+        parts = [located[i]["reshard"][t.name] for i in ranks]
+        total = sum(n for _, _, n in t.sources)
+        ids = tuple(id(m) for m in parts)
+        if ids not in checked:
+            checked[ids] = tiles(parts, total)
+        if checked[ids] or whole_of is None:
+            continue  # the owner refuses parts that are not one permutation
+        whole = whole_of(t)
+        sizes = (tuple(n for _, _, n in t.sources), tuple(m.nbytes for m in parts))
+        dealt = deal_parts(whole, parts, dealt_before.setdefault(sizes, []))
+        del whole
+        if dealt is None:
+            made.remove(t)
+            if unswitchable is not None:
+                unswitchable.append(
+                    f"{t.name}: the guest parts are not the owner parts' bytes once"
+                )
+        else:
+            t.located = dealt[mine].to_host()  # idempotent on a shared one
 
 
 def _map_peer_arenas(
@@ -511,6 +554,7 @@ def guest_after_load(
     unswitchable: list[str] = []  # a switch would lose owner bytes: refused
     own: list[str] = []  # the guest keeps its own copy
     cache = MapCache()
+    parts_seen: dict[tuple, list] = {}  # kind "reshard": maps by sizes
     for sp in layout["specs"]:
         if sp.rank != rank:
             continue
@@ -552,8 +596,19 @@ def guest_after_load(
             else:
                 # each layout splits it its own way (experts whole by EP rank,
                 # or every expert's TP slice): its blocks among the owner's
-                classes: dict = {}
-                got = locate(torch.cat(shards), full_b, classes=classes)
+                whole = torch.cat(shards)
+                # a layer's map is the one of the layers before it of these
+                # sizes, when that places its bytes (one object: pickled once)
+                key = (whole.numel(), full_b.numel())
+                got = next(
+                    (m for m in parts_seen.get(key, ()) if placed(whole, full_b, m)),
+                    None,
+                )
+                if got is None:
+                    got = locate_part(whole, full_b)
+                    if got is not None:
+                        parts_seen.setdefault(key, []).append(got.to_host())
+                del whole
                 if got is None:
                     unswitchable.append(
                         f"{sp.name}: owner parts differ and this part is not "
@@ -568,8 +623,7 @@ def guest_after_load(
                             "reshard",
                             srcs,
                             copy=sp.copy,
-                            located=got.to_host(),
-                            classes=classes,
+                            located=got,
                         )
                     )
             continue
@@ -626,7 +680,11 @@ def guest_after_load(
         made.append(
             PTensor(rank, sp.name, sp.nbytes, "split", srcs, bmap, copy=sp.copy)
         )
-    _agree_on_slices(directory, rank, world, layout, made, own)
+
+    def whole_of(t):  # the T parts back to back, of a reshard tensor
+        return torch.cat([arenas[s][o : o + n].to(device) for s, o, n in t.sources])
+
+    _agree_on_slices(directory, rank, world, layout, made, own, unswitchable, whole_of)
     own += [f"{n}: {why}" for p, n, why in layout["own"] if p == rank]
     for t in made:
         if t.bmap is not None:
@@ -700,26 +758,27 @@ def _slice_maps(state: SwitchState, layout: dict, p_tensors: list) -> list[str]:
 
 def _reshard_maps(p_tensors: list) -> list[str]:
     """Each ``reshard`` tensor's all-to-all (`reshard.reshard_moves`), on its
-    parts; what cannot be made so."""
+    parts; what cannot be made so. Layers whose parts share their maps (one
+    object each, `guest_after_load`) share it."""
     parts: dict[str, list] = {}
     for t in p_tensors:
         if t.kind == "reshard":
             parts.setdefault(t.name, []).append(t)
     bad = []
+    done: dict[tuple, tuple] = {}
     for name, ts in parts.items():
         ts.sort(key=lambda t: t.rank)
-        classes = {}
-        for t in ts:
-            classes.update(t.classes or {})
+        t_bytes = [n for _, _, n in ts[0].sources]
+        key = (tuple(id(t.located) for t in ts), tuple(t_bytes))
         try:
-            moves, p_maps, t_maps = reshard_moves(
-                [t.located for t in ts], [n for _, _, n in ts[0].sources], classes
-            )
+            if key not in done:
+                done[key] = reshard_moves([t.located for t in ts], t_bytes)
+            moves, p_maps, t_maps = done[key]
         except ValueError as e:
             bad.append(f"{name}: {e}")
             continue
         for t, mv, m in zip(ts, moves, p_maps):
-            t.moves, t.bmap, t.classes = mv, m, None
+            t.moves, t.bmap = mv, m
         ts[0].t_maps = t_maps
     return bad
 

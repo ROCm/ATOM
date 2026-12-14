@@ -256,12 +256,29 @@ def test_parts_located_in_a_whole_copy_make_one_permutation():
     assert locate(full, torch.full((64, 64), 7, dtype=torch.uint8)) is None
 
 
+def _all_to_all(ep, tp, located):
+    """Run `reshard_moves`' plan on the bytes: EP parts -> TP parts."""
+    from atom.parallel_switch.reshard import reshard_moves
+
+    moves, p_maps, t_maps = reshard_moves(located, [p.numel() for p in ep])
+    sent = [p.clone() for p in ep]
+    for r, m in enumerate(t_maps):
+        to_concat(sent[r], m, torch.empty_like(sent[r]))
+    for p, part in enumerate(tp):
+        got = torch.empty_like(part)
+        for r, t_at, p_at, n in moves[p]:
+            got[p_at : p_at + n] = sent[r][t_at : t_at + n]
+        to_full(got, p_maps[p], torch.empty_like(got))
+        assert torch.equal(got, part)
+    return moves, p_maps, t_maps
+
+
 def test_an_all_to_all_reshard_with_equal_blocks_in_every_part():
     """Experts whole a rank (EP) vs every expert's slice a rank (TP), zero
     padding in every expert: the TP parts located among the EP parts, equal
-    blocks dealt once each, then the permuted EP parts moved a piece a pair
-    of ranks and each TP part permuted back."""
-    from atom.parallel_switch.reshard import locate, reshard_moves
+    blocks keeping each part's runs, then the permuted EP parts moved a
+    piece a pair of ranks and each TP part permuted back."""
+    from atom.parallel_switch.reshard import locate_part, reshard_moves, tiles
 
     g = torch.Generator().manual_seed(4)
     full = torch.randint(0, 256, (8, 64, 128), dtype=torch.uint8, generator=g)
@@ -269,19 +286,147 @@ def test_an_all_to_all_reshard_with_equal_blocks_in_every_part():
     ep = [p.contiguous().view(-1) for p in full.chunk(4, 0)]
     tp = [p.contiguous().view(-1) for p in full.chunk(4, 2)]
     whole = torch.cat(ep)
-    classes = {}
-    located = [locate(whole, p, classes=classes) for p in tp]
-    assert classes
-    moves, p_maps, t_maps = reshard_moves(located, [p.numel() for p in ep], classes)
-    sent = [p.clone() for p in ep]
-    for r, m in enumerate(t_maps):
-        to_concat(sent[r], m, torch.empty_like(sent[r]))
-    for p, part in enumerate(tp):
-        got = torch.empty_like(part)
-        assert len(moves[p]) == 4  # one piece from each EP rank
-        for r, t_at, p_at, n in moves[p]:
-            got[p_at : p_at + n] = sent[r][t_at : t_at + n]
-        to_full(got, p_maps[p], torch.empty_like(got))
-        assert torch.equal(got, part)
+    located = [locate_part(whole, p) for p in tp]
+    assert tiles(located, whole.numel())
+    moves, _, _ = _all_to_all(ep, tp, located)
+    assert all(len(m) == 4 for m in moves)  # one piece from each EP rank
     with pytest.raises(ValueError):
-        reshard_moves(located[:3], [p.numel() for p in ep], classes)
+        reshard_moves(located[:3], [p.numel() for p in ep])
+
+
+def test_parts_taking_the_same_equal_blocks_are_dealt():
+    """Parts all of one value (a scale repeated over whole rows): every part
+    finds its blocks at the first equal ones; `deal_parts` gives each its
+    own, and the all-to-all is exact."""
+    from atom.parallel_switch.reshard import deal_parts, locate_part, tiles
+
+    g = torch.Generator().manual_seed(5)
+    full = torch.full((8, 32, 128), 119, dtype=torch.uint8)
+    full[:, :4] = torch.randint(0, 256, (8, 4, 128), dtype=torch.uint8, generator=g)
+    ep = [p.contiguous().view(-1) for p in full.chunk(4, 0)]
+    tp = [p.contiguous().view(-1) for p in full.chunk(4, 2)]
+    whole = torch.cat(ep)
+    located = [locate_part(whole, p) for p in tp]
+    assert all(m is not None for m in located)
+    assert not tiles(located, whole.numel())
+    dealt = deal_parts(whole, located)
+    assert dealt is not None and tiles(dealt, whole.numel())
+    _all_to_all(ep, tp, dealt)
+    # a part that is not the whole's: refused
+    bad = [m for m in located]
+    bad[1] = locate_part(whole, torch.full_like(tp[1], 119))
+    assert deal_parts(whole, bad) is None
+
+
+def _fp4(shape, g):
+    """Nibbles drawn like MXFP4 codes (small magnitudes more often)."""
+    p = torch.tensor([8, 7, 6, 4, 2, 1, 0.5, 0.25] * 2)
+    n = 1
+    for s in shape:
+        n *= s
+    c = torch.multinomial(p, n * 2, True, generator=g).view(-1, 2).to(torch.uint8)
+    return (c[:, 0] | (c[:, 1] << 4)).view(shape)
+
+
+def _scales(shape, g):
+    """E8M0 scales: an exponent a row (its norm), a few others."""
+    e, n, _ = shape
+    base = torch.randint(117, 121, (e, n, 1), generator=g, dtype=torch.uint8)
+    return (base + (torch.rand(shape, generator=g) < 0.02).to(torch.uint8)).contiguous()
+
+
+def _shuffle_w(w):
+    """aiter ``shuffle_weight`` (16, 16) of an [E, N, K/2] fp4 weight."""
+    e, n, k = w.shape
+    t = w.view(e, n // 16, 16, k // 32, 2, 16).permute(0, 1, 3, 4, 2, 5)
+    return t.contiguous().view(-1)
+
+
+def _shuffle_s(s):
+    """aiter ``e8m0_shuffle`` of an [E, N, K/32] scale."""
+    e, n, k = s.shape
+    t = s.view(e, n // 32, 2, 16, k // 8, 2, 4).permute(0, 1, 4, 6, 3, 5, 2)
+    return t.contiguous().view(-1)
+
+
+def _flash_like_layer(experts, hidden, inter, seed):
+    """One MoE layer's MXFP4 experts, preshuffled, as EP4 parts (experts
+    whole) and TP4 parts (gate/up rows, down columns): {name: (ep, tp)}."""
+    g = torch.Generator().manual_seed(seed)
+    w13 = _fp4((experts, 2 * inter, hidden // 2), g)
+    s13 = _scales((experts, 2 * inter, hidden // 32), g)
+    w2 = _fp4((experts, hidden, inter // 2), g)
+    s2 = _scales((experts, hidden, inter // 32), g)
+    out = {}
+    for name, t, sh, merged in (
+        ("w13", w13, _shuffle_w, True),
+        ("w13_scale", s13, _shuffle_s, True),
+        ("w2", w2, _shuffle_w, False),
+        ("w2_scale", s2, _shuffle_s, False),
+    ):
+        ep = [sh(x.contiguous()) for x in t.chunk(TP, 0)]
+        if merged:
+            gate, up = t.chunk(2, 1)
+            tp = [
+                sh(torch.cat([a, b], 1).contiguous())
+                for a, b in zip(gate.chunk(TP, 1), up.chunk(TP, 1))
+            ]
+        else:
+            tp = [sh(x.contiguous()) for x in t.chunk(TP, 2)]
+        out[name] = (ep, tp)
+    return out
+
+
+def test_flash_like_expert_plan_is_small(capsys):
+    """Preshuffled MXFP4 experts (a Flash layer scaled down: 16 experts,
+    hidden 1536, intermediate 1024), DEP4 vs TP4, two layers: the guest's
+    maps are runs, shared by the layers (one object), and what a guest rank
+    writes for the owner (``made``) and what the owner plans stay a few KiB
+    an expert tensor whatever the bytes; every part's all-to-all exact."""
+    import io
+    import time
+
+    from atom.parallel_switch.reshard import (
+        deal_parts,
+        locate_part,
+        placed,
+        tiles,
+    )
+
+    def size(obj):
+        buf = io.BytesIO()
+        torch.save(obj, buf)
+        return buf.tell()
+
+    t0 = time.perf_counter()
+    seen: dict = {}
+    per_rank = [[] for _ in range(TP)]
+    nbytes = 0
+    for layer in range(2):
+        for name, (ep, tp) in _flash_like_layer(16, 1536, 1024, layer).items():
+            whole = torch.cat(ep)
+            nbytes += whole.numel()
+            located = []
+            for p, part in enumerate(tp):
+                key = (name, p)
+                m = seen.get(key)
+                if m is None or not placed(whole, part, m):
+                    m = seen[key] = locate_part(whole, part)
+                assert m is not None
+                located.append(m)
+            if not tiles(located, whole.numel()):
+                located = deal_parts(whole, located)
+                assert located is not None
+            for p, m in enumerate(located):
+                per_rank[p].append(m)
+            _all_to_all(ep, tp, located)
+    took = time.perf_counter() - t0
+    made = max(size(m) for m in per_rank)
+    with capsys.disabled():
+        print(
+            f"\nparallel switch reshard maps (Flash-like, scaled): "
+            f"{nbytes / 2**20:.0f} MiB of experts, a guest rank's maps "
+            f"{made / 2**10:.1f} KiB, {took:.1f} s"
+        )
+    # the old per-block maps and equal-block classes: tens of MiB here
+    assert made < 256 << 10

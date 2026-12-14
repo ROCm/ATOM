@@ -61,12 +61,12 @@ class PTensor:
     # destination's GPU where one is)
     copy: bool = False
     # kind "slice": where this part's blocks are in the T copy (``reshard.
-    # locate``; None: the guest keeps its own, the part carries T's bytes)
+    # locate``; None: the guest keeps its own, the part carries T's bytes);
+    # kind "reshard": where they are in the T parts back to back (``reshard.
+    # locate_part``, the parts one permutation)
     located: BlockMap | None = None
-    # kind "reshard": the equal blocks `locate` found (by first member); then
-    # (planned) this part's moves ``(T rank, T offset, P offset, bytes)``,
-    # and on the first part each T rank's permute
-    classes: dict | None = None
+    # kind "reshard" (planned): this part's moves ``(T rank, T offset, P
+    # offset, bytes)``, and on the first part each T rank's permute
     moves: list | None = None
     t_maps: list | None = None
 
