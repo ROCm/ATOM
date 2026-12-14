@@ -20,12 +20,17 @@ if "atomrl.lumen" not in sys.modules:
 from atomrl.lumen.patches import PatchPhase, PatchRegistry
 
 
+@pytest.fixture
+def fresh_runtime(monkeypatch):
+    # Importing a replacement package also binds it on the parent. Restore
+    # both references so later dotted imports find the same installer.
+    monkeypatch.setattr(PatchRegistry, "_patches", {})
+    monkeypatch.delattr(sys.modules["atomrl.lumen.patches"], "runtime", raising=False)
+    monkeypatch.delitem(sys.modules, "atomrl.lumen.patches.runtime", raising=False)
+
+
 def _load_moe_fused_router():
-    for key in (
-        "atomrl.lumen.patches.runtime.moe_fused_router",
-        "atomrl.lumen.patches.runtime",
-    ):
-        sys.modules.pop(key, None)
+    sys.modules.pop("atomrl.lumen.patches.runtime.moe_fused_router", None)
     from atomrl.lumen.patches.runtime import moe_fused_router
 
     return moe_fused_router
@@ -33,8 +38,7 @@ def _load_moe_fused_router():
 
 class TestMegatronImportPatches:
     @pytest.fixture(autouse=True)
-    def _isolated_registry(self, monkeypatch):
-        monkeypatch.setattr(PatchRegistry, "_patches", {})
+    def _load_router(self, fresh_runtime):
         self.moe_fused_router = _load_moe_fused_router()
 
     def test_moe_fused_router_registered(self):
@@ -157,7 +161,6 @@ class TestMegatronImportPatches:
 def _load_megatron_import():
     for key in (
         "atomrl.lumen.patches.runtime.megatron_import",
-        "atomrl.lumen.patches.runtime",
         "atomrl.lumen.models.megatron_patches",
     ):
         sys.modules.pop(key, None)
@@ -166,11 +169,8 @@ def _load_megatron_import():
     return megatron_import
 
 
+@pytest.mark.usefixtures("fresh_runtime")
 class TestMegatronImportModuleLocation:
-    @pytest.fixture(autouse=True)
-    def _isolated_registry(self, monkeypatch):
-        monkeypatch.setattr(PatchRegistry, "_patches", {})
-
     def test_megatron_import_registers_core_patches(self):
         _load_megatron_import()
         names = {
