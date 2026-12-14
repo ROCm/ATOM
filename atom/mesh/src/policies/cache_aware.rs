@@ -58,10 +58,11 @@
     Maximum characters each worker may hold in a tree. Above it, that worker's
     LRU leaves are evicted during the next eviction cycle.
 
-    6. tier_weights: (two floats, 0.0 to 1.0)
     With --kv-events, what a token a worker's engine takes from a tier below its
-    device cache counts for in the match rate held against cache_threshold:
-    --kv-share-weight and --kv-storage-weight. At 0 a tier is not asked.
+    device cache counts for in the match rate held against cache_threshold is not
+    in this config: it is the weights of the KvTiers the policy is handed
+    (--kv-share-weight and --kv-storage-weight, two floats, 0.0 to 1.0). At 0 a
+    tier is not asked.
 
     With --kv-events, a request the router can tokenize goes to the worker whose
     device cache, as its KV events show, holds the largest share of its tokens,
@@ -206,10 +207,11 @@ impl CacheAwarePolicy {
         let _ = self.kv_tiers.set(tiers);
     }
 
-    /// What the KV tiers below a worker's device cache count for in this policy's config.
+    /// What the KV tiers below a worker's device cache count for here: the weights of the
+    /// tiers the policy was handed, None before it has any.
     #[cfg(test)]
-    pub(crate) fn tier_weights(&self) -> super::TierWeights {
-        self.config.tier_weights
+    pub(crate) fn tier_weights(&self) -> Option<super::TierWeights> {
+        self.kv_tiers.get().map(|tiers| *tiers.weights())
     }
 
     /// Initialize the tree with worker URLs (used only during initial setup)
@@ -344,7 +346,7 @@ impl CacheAwarePolicy {
     /// The tree's affinity branch, with the match rate of the KV tiers: the share of the
     /// request's tokens a worker's device cache holds, each token its engine will then copy
     /// in from its share group counted at `--kv-share-weight`, and each it will load from
-    /// its store at `--kv-storage-weight`, the config's `tier_weights`; the highest first,
+    /// its store at `--kv-storage-weight`, the weights of its `KvTiers`; the highest first,
     /// then the lower load. `kv_shared` where the worker counts copies. None leaves the
     /// request to the tree: it has no tokens or has media, or no candidate's match rate is
     /// above `cache_threshold`.
@@ -359,31 +361,29 @@ impl CacheAwarePolicy {
             .tokens
             .filter(|tokens| !tokens.is_empty() && !info.carries_media)?;
         let tiers = self.kv_tiers.get()?;
-        let weights = &self.config.tier_weights;
-        let hits = tiers.tiered_hits(tokens, workers, weights).await;
-        let scored: Vec<(usize, f64)> = healthy_indices
+        let weights = tiers.weights();
+        let hits = tiers.tiered_hits(tokens, workers).await;
+        let cached = |idx: usize| Some(effective_cached(&hits[idx]?, weights));
+        let score = healthy_indices
             .iter()
-            .filter_map(|&idx| Some((idx, effective_cached(&hits[idx]?, weights))))
-            .collect();
-        let score = scored
-            .iter()
-            .map(|&(_, score)| score)
+            .filter_map(|&idx| cached(idx))
             .max_by(f64::total_cmp)?;
-        // The workers that would have the most of the prompt cached share its requests by
-        // load, and at equal load at random: the ranks of one share group score alike at a
-        // share weight of 1, and a maximum over the workers hands every tie to the last.
-        let best: Vec<usize> = scored
-            .iter()
-            .filter(|&&(_, cached)| cached.total_cmp(&score).is_eq())
-            .map(|&(idx, _)| idx)
-            .collect();
-        let idx = least_loaded(workers, &best)?;
-        let hit = hits[idx]?;
         let match_rate = score / tokens.len() as f64;
         // Below it, the tree, which learns every placement, may know where the prompt went.
+        // A prompt no worker has cached ends here, before the candidates are collected.
         if match_rate <= f64::from(self.config.cache_threshold) {
             return None;
         }
+        // The workers that would have the most of the prompt cached share its requests by
+        // load, and at equal load at random: the ranks of one share group score alike at a
+        // share weight of 1, and a maximum over the workers hands every tie to the last.
+        let best: Vec<usize> = healthy_indices
+            .iter()
+            .copied()
+            .filter(|&idx| cached(idx).is_some_and(|cached| cached.total_cmp(&score).is_eq()))
+            .collect();
+        let idx = least_loaded(workers, &best)?;
+        let hit = hits[idx]?;
         // The tree keeps learning, for requests without tokens.
         let tree = self.trees.get(model_id).map(|entry| entry.value().clone());
         if let (Some(text), Some(tree)) = (info.request_text, tree) {
@@ -837,7 +837,7 @@ mod tests {
 
     /// The KV tiers of an index alone, as where no worker reads a store.
     fn index(index: impl PrefixMatchProvider + 'static) -> KvTiers {
-        KvTiers::new(Arc::new(index), None)
+        KvTiers::new(Arc::new(index), None, TierWeights::default())
     }
 
     /// Device hits of the KV event index, by worker URL.
@@ -904,7 +904,7 @@ mod tests {
         });
         policy.init_workers(&workers);
         let routed = Arc::new(Routed::default());
-        policy.set_kv_tiers(KvTiers::new(routed.clone(), None));
+        policy.set_kv_tiers(KvTiers::new(routed.clone(), None, TierWeights::default()));
         let tokens: Vec<u32> = (0..100).collect();
         let info = SelectWorkerInfo {
             request_text: Some("hello world"),
@@ -1061,11 +1061,10 @@ mod tests {
             .collect()
     }
 
-    /// A policy that counts the tiers at `tier_weights`, over `workers`.
-    fn weighing(tier_weights: TierWeights, workers: &[Arc<dyn Worker>]) -> CacheAwarePolicy {
+    /// A policy over `workers` that keeps no eviction task.
+    fn over(workers: &[Arc<dyn Worker>]) -> CacheAwarePolicy {
         let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
             eviction_interval_secs: 0,
-            tier_weights,
             ..Default::default()
         });
         policy.init_workers(workers);
@@ -1102,9 +1101,9 @@ mod tests {
                 stored: weight,
                 ..Default::default()
             };
-            let policy = weighing(weights, &workers);
+            let policy = over(&workers);
             let hits = Hits(URLS.into_iter().zip(devices).collect());
-            policy.set_kv_tiers(KvTiers::new(Arc::new(hits), Some(stores)));
+            policy.set_kv_tiers(KvTiers::new(Arc::new(hits), Some(stores), weights));
             let (selected, decision) = policy.select_with_decision(&workers, &info).await;
             let got = (decision.branch == "kv_affinity").then(|| {
                 let match_rate = decision.match_ratio.unwrap();
@@ -1158,8 +1157,8 @@ mod tests {
                 shared: weight,
                 ..Default::default()
             };
-            let policy = weighing(weights, &workers);
-            policy.set_kv_tiers(index(shared));
+            let policy = over(&workers);
+            policy.set_kv_tiers(KvTiers::new(Arc::new(shared), None, weights));
             let (selected, decision) = policy.select_with_decision(&workers, &info).await;
             let got = decision.branch.starts_with("kv_").then(|| {
                 let match_rate = decision.match_ratio.unwrap();
@@ -1196,9 +1195,9 @@ mod tests {
             pool.held.store(9, Ordering::Relaxed);
             // w1 reads no store.
             let stores = stores(pool, &URLS[1..], 10, min_load_tokens).await;
-            let policy = weighing(weights, &workers);
+            let policy = over(&workers);
             let shared = Shared(vec![(60, 60), (20, 60)]);
-            policy.set_kv_tiers(KvTiers::new(Arc::new(shared), Some(stores)));
+            policy.set_kv_tiers(KvTiers::new(Arc::new(shared), Some(stores), weights));
             let (selected, decision) = policy.select_with_decision(&workers, &info).await;
             let (match_rate, estimate) = (decision.match_ratio, decision.estimated_hit_ratio);
             let got = (
