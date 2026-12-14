@@ -822,6 +822,19 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         # processed.
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
 
+        if self.fused_experts is not None:
+            # Called again after the weights moved (a parallel switch adopts
+            # them into its arena): keep the transport and its buffers, take
+            # the quant config of the moved weights.
+            self.fused_experts.quant_config = self.moe_quant_config
+            pf = self.fused_experts.prepare_finalize
+            if hasattr(pf, "bind_mega_transport"):
+                pf.bind_mega_transport(layer, self)
+            comm_fused = getattr(layer, "_comm_fused_moe", None)
+            if comm_fused is not None:
+                comm_fused.initialize(layer)
+            return
+
         prepare_finalize = self.maybe_make_prepare_finalize()
 
         if prepare_finalize is not None:
