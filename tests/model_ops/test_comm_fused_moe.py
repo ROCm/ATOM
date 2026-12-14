@@ -713,9 +713,13 @@ def test_dsv41_override_matches_stage2_callback_contract():
         node
         for node in ast.walk(method)
         if isinstance(node, ast.Call)
-        and getattr(node.func, "attr", None) == "forward_maybe_comm_fused"
+        and getattr(node.func, "attr", None) == "routed_expert_forward"
     )
-    assert [keyword.arg for keyword in call.keywords] == callbacks
+    assert [keyword.arg for keyword in call.keywords] == [
+        "shared_partial",
+        "router_logits",
+        *callbacks,
+    ]
 
 
 @pytest.mark.parametrize("join_shared", [False, True])
@@ -776,8 +780,13 @@ def test_dsv4_dual_stream_hands_the_shared_output_to_the_combine(
     moe.experts = SimpleNamespace(
         combine_accepts_shared=lambda rows: rows == 4, _shared_in_expert=None
     )
+    order = []
+    logits = MagicMock(name="router_logits")
+    moe.router_logits = MagicMock(
+        side_effect=lambda _x: order.append("router") or logits
+    )
     moe.shared_experts = MagicMock()
-    moe.shared_experts.forward.return_value = shared
+    moe.shared_experts.forward.side_effect = lambda _x: order.append("shared") or shared
     moe.routed_expert_forward = MagicMock(return_value=(routed, False))
     combined = torch.randn_like(hidden_states)
     moe.combine_outputs = MagicMock(return_value=combined)
@@ -785,8 +794,12 @@ def test_dsv4_dual_stream_hands_the_shared_output_to_the_combine(
     result = atom_modules.deepseek_v4.MoE.dual_stream_moe_forward(moe, hidden_states)
 
     assert result is combined
+    # The router GEMM is captured ahead of the fork, so under graph replay the
+    # routed chain keeps the launch stream and the shared expert is the branch.
+    assert order == ["router", "shared"]
+    moe.router_logits.assert_called_once_with(hidden_states)
     moe.routed_expert_forward.assert_called_once_with(
-        hidden_states, shared_partial=shared, shared_ready=ready
+        hidden_states, shared_partial=shared, shared_ready=ready, router_logits=logits
     )
     ready.record.assert_called_once_with(alt_stream)
     shared.record_stream.assert_called_once_with(routed_stream)
@@ -794,6 +807,41 @@ def test_dsv4_dual_stream_hands_the_shared_output_to_the_combine(
         routed, None, prefix="model.layers.3.mlp.combine_outputs"
     )
     routed_stream.wait_stream.assert_not_called()
+
+
+def test_dsv2_dual_stream_captures_the_routed_chain_before_the_shared_fork(
+    monkeypatch, atom_modules
+):
+    """V2 issues the routed chain on the launch stream, then forks the shared
+    expert to the side stream, so under graph replay the routed chain keeps the
+    launch stream."""
+    v2 = atom_modules.deepseek_v2
+    moe = object.__new__(v2.DeepseekV2MoE)
+    torch.nn.Module.__init__(moe)
+    hidden_states = torch.randn(4, 8)
+    routed, shared, combined = (torch.randn(4, 8) for _ in range(3))
+    current, alt = MagicMock(name="current"), MagicMock(name="alt")
+    monkeypatch.setattr(v2.torch.cuda, "current_stream", lambda *a: current)
+    monkeypatch.setattr(
+        v2.torch.cuda, "stream", lambda _s: contextmanager(lambda: (yield))()
+    )
+    order = []
+    moe.alt_stream = alt
+    moe.routed_expert_forward = MagicMock(
+        side_effect=lambda _x: order.append("routed") or routed
+    )
+    moe.shared_experts = MagicMock(
+        side_effect=lambda _x: order.append("shared") or shared
+    )
+    moe.combine_outputs = MagicMock(return_value=combined)
+
+    result = v2.DeepseekV2MoE.dual_stream_moe_forward(moe, hidden_states)
+
+    assert order == ["routed", "shared"]
+    alt.wait_stream.assert_called_once_with(current)
+    current.wait_stream.assert_called_once_with(alt)
+    moe.combine_outputs.assert_called_once_with(routed, shared, hidden_states)
+    assert result.shape == hidden_states.shape
 
 
 def test_dsv4_single_stream_hands_the_shared_output_to_the_combine(
@@ -820,11 +868,66 @@ def test_dsv4_single_stream_hands_the_shared_output_to_the_combine(
 
     assert result is combined
     moe.routed_expert_forward.assert_called_once_with(
-        hidden_states, shared_partial=shared, shared_ready=ready
+        hidden_states, shared_partial=shared, shared_ready=ready, router_logits=None
     )
     ready.record.assert_called_once_with()
     moe.combine_outputs.assert_called_once_with(
         routed, None, prefix="model.layers.3.mlp.combine_outputs"
+    )
+
+
+def _new_v41_moe(monkeypatch):
+    # Imported inside `atom_modules`' stub window, which drops it again.
+    v41 = importlib.import_module("atom.models.deepseek_v41.moe")
+    monkeypatch.setattr(v41, "v41_record_tbo_expert_output", MagicMock())
+    moe = v41.MoE.__new__(v41.MoE)
+    torch.nn.Module.__init__(moe)
+    moe.prefix = "model.layers.3.mlp"
+    return moe
+
+
+@pytest.mark.parametrize("model", ["v4", "v41"])
+@pytest.mark.parametrize("passed", [True, False])
+def test_routed_expert_forward_uses_the_router_logits_it_is_given(
+    monkeypatch, atom_modules, model, passed
+):
+    """Logits issued by the caller reach the experts as they are; the router
+    GEMM runs only when none are passed."""
+    if model == "v4":
+        moe = _new_v4_moe(atom_modules)
+    else:
+        moe = _new_v41_moe(monkeypatch)
+    hidden_states = torch.randn(4, 8)
+    shared = torch.randn_like(hidden_states)
+    ready = MagicMock(name="shared_ready")
+    passed_logits = torch.randn(4, 16)
+    own_logits = torch.randn(4, 16)
+    moe.router_logits = MagicMock(return_value=own_logits)
+    routed = torch.randn_like(hidden_states)
+    moe.experts = MagicMock()
+    moe.experts.forward_maybe_comm_fused.return_value = (routed, False)
+
+    output, is_complete = type(moe).routed_expert_forward(
+        moe,
+        hidden_states,
+        shared_partial=shared,
+        shared_ready=ready,
+        router_logits=passed_logits if passed else None,
+    )
+
+    assert output is routed and is_complete is False
+    if passed:
+        moe.router_logits.assert_not_called()
+    else:
+        moe.router_logits.assert_called_once_with(hidden_states)
+    moe.experts.forward_maybe_comm_fused.assert_called_once_with(
+        hidden_states,
+        passed_logits if passed else own_logits,
+        shared,
+        before_stage2_for_rows=None,
+        before_shared_add=None,
+        stage2_stream=None,
+        shared_ready=ready,
     )
 
 

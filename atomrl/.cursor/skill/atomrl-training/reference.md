@@ -98,8 +98,7 @@ Compare effective runtime values, not just config files:
 
 ### Reward
 
-- reward type: function or model
-- reward function name
+- reward scorer (`reward.scorer`, a `REWARD_REGISTRY` name: `dapo` or `hf_math_verify`)
 - dataset name and version
 - dataset split
 

@@ -386,12 +386,13 @@ def test_ray_backend_sends_a_group_to_the_least_loaded_replica_and_filters_it(
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(calculate_log_probs=True)
             ),
+            max_total_sequence_length=64,
         )
     )
     trainer._ray_sampling_params = lambda want_lp: {"max_tokens": 4}
     trainer._get_prompts_range = lambda start, count: ([f"p{start}"], [f"gt{start}"])
     trainer._ray_rollout_prompt_ids = lambda prompts: [[7, 8]]
-    trainer._assemble_ray_rollout = lambda results: (
+    trainer._assemble_ray_rollout = lambda results, want_topk=False: (
         torch.zeros(2, 3),
         torch.ones(2, 3),
         [2, 2],

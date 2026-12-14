@@ -44,7 +44,12 @@ from atomrl.core.config import (
     HFModelConfig,
     OptimizerConfig,
 )
-from atomrl.engine.training.base_engine import BaseEngine, BaseEngineCtx, EngineRegistry
+from atomrl.engine.training.base_engine import (
+    BaseEngine,
+    BaseEngineCtx,
+    EngineRegistry,
+    _sent_itemsize,
+)
 from atomrl.engine.training.fsdp_backend import FSDP2Backend
 from atomrl.utils.fsdp_utils import (
     fsdp2_clip_grad_norm_,
@@ -389,6 +394,9 @@ class FSDP2Engine(BaseEngine):
             loss = torch.tensor(0.0, device=device)
             metrics = {}
 
+        # The score-centering head ([mb, S-1, k]) is only needed by the loss;
+        # keeping it in the per-step outputs would hold it for every micro.
+        model_output.pop("head_log_probs", None)
         meta = {
             "model_output": model_output,
             "loss": loss.detach().item(),
@@ -403,6 +411,11 @@ class FSDP2Engine(BaseEngine):
         micro_batch: dict[str, Any],
     ) -> dict[str, torch.Tensor]:
         """Compute log_probs (and optionally entropy / sum-pi-squared) from logits."""
+        if micro_batch.get("rollout_topk_ids") is not None:
+            raise NotImplementedError(
+                "score_centering is wired for the packed forward only "
+                "(use_packed_forward, the Ray actor default)"
+            )
         shift_logits = logits[:, :-1].contiguous()
         shift_labels = input_ids[:, 1:].contiguous()
 
@@ -434,6 +447,8 @@ class FSDP2Engine(BaseEngine):
         code expects. Applies verl's ``logits.div_(temperature)`` convention.
         """
         from atomrl.engine.training.packing import (
+            pack_shifted,
+            packed_selected_log_probs,
             packed_token_entropy,
             packed_token_log_probs,
             unpack_log_probs,
@@ -444,16 +459,40 @@ class FSDP2Engine(BaseEngine):
         temperature = float(micro_batch.get("temperature", 1.0) or 1.0)
         meta = micro_batch.get("meta", {}) if isinstance(micro_batch, dict) else {}
 
-        flat_lp = packed_token_log_probs(
-            logits,
-            packed.input_ids.squeeze(0),
-            packed.cu_seqlens,
-            temperature=temperature,
-            # The entropy below reads the same logits.
-            consume_logits=not meta.get("calculate_entropy", False),
-        )
+        head_ids = micro_batch.get("rollout_topk_ids")
+        result: dict[str, torch.Tensor] = {}
+        if head_ids is not None:
+            # Score centering: score [y, H] against one log-sum-exp per row.
+            # Not the fused CE path -- its in-place backward overwrites the
+            # logits buffer this op re-reads.
+            flat_head_ids = pack_shifted(head_ids.to(logits.device), packed.seq_lens)
+            flat_lp, flat_head = packed_selected_log_probs(
+                logits,
+                packed.input_ids.squeeze(0),
+                packed.cu_seqlens,
+                flat_head_ids,
+                # A Hugging Face head is never vocab-sharded.
+                vocab_size=None,
+                temperature=temperature,
+                chunk_rows=int(micro_batch.get("sc_chunk_rows", 4096) or 4096),
+            )
+            result["head_log_probs"] = unpack_log_probs(
+                flat_head,
+                packed.cu_seqlens,
+                packed.seq_lens,
+                S,
+            )
+        else:
+            flat_lp = packed_token_log_probs(
+                logits,
+                packed.input_ids.squeeze(0),
+                packed.cu_seqlens,
+                temperature=temperature,
+                # The entropy below reads the same logits.
+                consume_logits=not meta.get("calculate_entropy", False),
+            )
         log_probs = unpack_log_probs(flat_lp, packed.cu_seqlens, packed.seq_lens, S)
-        result: dict[str, torch.Tensor] = {"log_probs": log_probs}
+        result["log_probs"] = log_probs
 
         if meta.get("calculate_entropy", False):
             flat_ent = packed_token_entropy(
@@ -725,6 +764,15 @@ class FSDP2Engine(BaseEngine):
     # ------------------------------------------------------------------
     # Weight sync
     # ------------------------------------------------------------------
+
+    def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
+        return max(
+            (
+                t.numel() * _sent_itemsize(t.dtype, keep_fp32)
+                for t in self.module.state_dict().values()
+            ),
+            default=0,
+        )
 
     def get_per_tensor_param(self, **kwargs):
         assert self.module is not None
