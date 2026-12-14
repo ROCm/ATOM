@@ -10,7 +10,7 @@ Atomesh can also run in an **ATOM standalone** mode. In this mode, Python owns t
 - **Regular mode**: Single-pool routing as a performance baseline
 - **Dual protocol**: HTTP and gRPC through a shared reliability layer
 - **gRPC pipeline**: Rust-side tokenization, reasoning parsing, and tool-call execution for high throughput
-- **Load balancing**: Random, round-robin, cache-aware (prefix tree), power-of-two, and prefix-hash strategies, with DP-aware scheduling where applicable
+- **Load balancing**: Random, round-robin, cache-aware (prefix tree), power-of-two, prefix-hash, and PD-decode least-load strategies, with DP-aware scheduling where applicable
 - **Reliability**: Retries with exponential backoff, per-worker circuit breakers, rate limiting, and request queuing
 - **Observability**: 40+ Prometheus metrics and structured logging
 - **Multi-backend**: SGLang worker backend
@@ -433,6 +433,7 @@ port only atomesh can reach (see `docs/environment_variables.md`).
 | `power_of_two` | Chooses the lighter of two randomly sampled workers, by the load the monitor samples from each worker: `num_tokens` from `/get_load` for SGLang, `/metrics` requests for ATOM, and `/metrics` requests with the KV cache usage as a tie-break for vLLM, per `url@rank`. A worker whose read fails falls back, with its pair, to the router's in-flight request counts. A sampled request count (ATOM, vLLM) is held to at least the router's own in-flight requests on that worker, so between two reads, or while an engine hangs and keeps reporting its last value, a worker cannot read lighter than what this router has outstanding on it; vLLM's KV usage stays the tie-break of a load held up this way, and SGLang's token count is compared as sampled. The bound is this router's alone: with several routers in front of one pool a sample counts every router's requests and the floor only this one's. A sample is not aged either: a worker that drained since its read keeps the higher sample until the next read |
 | `prefix_hash` | Consistent prefix hashing |
 | `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. With `--kv-storage-weight`, a token its engine will load from the Mooncake Store it reads counts as held at that weight (0 by default). See [agentic routing](docs/agentic_cost.md) |
+| `least_load` | PD decode only. Lowest outstanding cost at `url@rank`: the prompt tokens charged to its decode (`mesh_worker_decode_kv_tokens`, from placement until the decode response ends; it uses tokens, so the router tokenizes each request it can), plus `--agentic-request-token-equivalent` (512, shared with `agentic`) per in-flight request. While this request or a healthy candidate's in-flight request has no token count, the choice compares in-flight counts. With prompts far longer than 512 tokens the choice is by tokens alone, which on a DP decode pool leaves the ranks' in-flight request counts apart (ITL +3.1 to 3.6% at AgentX C512 against the engine's own `least_requests` balancer) |
 
 In PD mode, use `--prefill-policy`, `--decode-policy` and `--encode-policy` for per-mode overrides.
 
