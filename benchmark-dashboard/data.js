@@ -1,53 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797265869184,
+  "lastUpdate": 1797265984935,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Felix Li",
-            "username": "coderfeli",
-            "email": "felix.li@amd.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "8713a5e974d99fdba48835a68fdcbbed07fa6150",
-          "message": "[mono] Keep FlyDSL's disk cache on for checked builds; no source locations for serving builds (#3348)\n\n* [mono] Keep FlyDSL's disk cache on for checked builds; no source locations for serving builds\n\nFlyDSL 0.5.0 traces a build before it looks it up in its disk cache (the key\nis the traced module), so a cached build is still traced, recorded and\nchecked. Stop forcing FLYDSL_RUNTIME_ENABLE_CACHE=0 in Qwen3.8's and the V4.1\nhi checked builds and in the V4.1 / MiniMax-M3 contract and gfx1250 trace\ntests, and fix the comments and docs that said a cached build is not traced.\n\nsrcloc: drop the 0.4-era fingerprinted location capture; scoped() keeps one\nframe a location for the checked builds, unlocated() captures none for the\nengine's builds (without debug info the binary and its cache key carry no\nlocations). CPU tests for both.\n\nThe first launch still traces each program again (COMPILE_ONLY returns no\ncallable); that belongs in aiter's _preload_compiled once its FlyDSL pin\nincludes FlyDSL#1392.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [mono] Say debug info brings the serving builds' source locations back\n\nsrcloc.unlocated() falls back to scoped() when FLYDSL_DEBUG_ENABLE_DEBUG_INFO\nis set; the hi compile_traced docstrings and the srcloc module docstring now\nsay so. compile_traced is annotated -> Record | None.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-17T15:58:06Z",
-          "url": "https://github.com/ROCm/ATOM/commit/8713a5e974d99fdba48835a68fdcbbed07fa6150"
-        },
-        "date": 1794957702638,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-SGLang::MiniMax-M3-MXFP4 TP4 accuracy (GSM8K)",
-            "value": 0.934,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/44122797883 | Threshold: 0.93 | BaselineModel: amd/MiniMax-M3-MXFP4 | BaselineNote: SGLang-ATOM MiniMax-M3-MXFP4 TP4 measured on GSM8K benchmark. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261117 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9333 | fewshot: 5 | Model: /models/amd/MiniMax-M3-MXFP4"
-          },
-          {
-            "name": "ATOM-SGLang::MiniMax-M3-MXFP8 EAGLE3 TP4 MTP3 accuracy (GSM8K)",
-            "value": 0.9469,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/44122797883 | Threshold: 0.93 | BaselineModel: MiniMaxAI/MiniMax-M3-MXFP8 + Inferact/MiniMax-M3-EAGLE3 | BaselineNote: SGLang-ATOM MiniMax-M3-MXFP8 TP4 with EAGLE3 speculative decoding; threshold follows the existing MiniMax-M3 GSM8K validation target. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261117 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9477 | fewshot: 5 | Model: /models/MiniMaxAI/MiniMax-M3-MXFP8"
-          },
-          {
-            "name": "ATOM-SGLang::MiniMax-M3-MXFP8 EAGLE3 TP4 MTP3 MTP acceptance (%)",
-            "value": 74.14,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/44122797883 | Threshold: 0.93 | BaselineModel: MiniMaxAI/MiniMax-M3-MXFP8 + Inferact/MiniMax-M3-EAGLE3 | BaselineNote: SGLang-ATOM MiniMax-M3-MXFP8 TP4 with EAGLE3 speculative decoding; threshold follows the existing MiniMax-M3 GSM8K validation target. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261117 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9477 | fewshot: 5 | Model: /models/MiniMaxAI/MiniMax-M3-MXFP8"
-          },
-          {
-            "name": "ATOM-SGLang::MiniMax-M3-MXFP8 EAGLE3 TP4 MTP3 avg toks/fwd (tok/fwd)",
-            "value": 3.22,
-            "unit": "tok/fwd"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -248820,6 +248775,538 @@ window.BENCHMARK_DATA = {
             "value": 0.9591,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49331208515 | Threshold: 0.83 | Baseline: 0.82 | BaselineModel: Qwen/Qwen3-235B-A22B-Instruct-2507 | BaselineNote: Threshold and baseline below are still the Qwen3-235B proxy and have NOT been re-derived; doing so needs a run under this entry's own extra_args. What is measured (2026-09-16, this branch, but with TP4 as the only server flag, gsm8k 3-shot, exact_match flexible-extract, n-samples 1319): 0.8506-0.8522 at lm-eval's default max_gen_toks=256 versus 0.9439-0.9568 at 2048, the 256 default truncating this model's reasoning (confirmed directly in the samples by the fraction with no '####' answer line). Those 256 runs also carried ATOM_DEBUG_KV_BOUNDS=1, so that step is not single-variable. The explicit client_command above is load-bearing: without it this cell falls back to the default lm-eval invocation in atom_oot_test.sh, which passes no max_gen_toks at all. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9613 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Hexiang Wang",
+            "username": "whx-sjtu",
+            "email": "56632993+whx-sjtu@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "2881755f7d3e591cc3b45a0aff941da263673f0f",
+          "message": "[Kimi-K3.1] Mono decode: K1 / K2 hand-offs (#3895)\n\n## Kimi-K3.1 mono decode: K1 / K2 hand-offs\n\nThe Kimi-K3 mono decode kernels K1 and K2\n(`atom/models/kimi_k3/mono/kernels`) hand their partial results between\nstages, CTAs and ranks in fewer round trips. Every sum keeps its\noperands and its order; only when and where the hand-offs happen moves.\nThe new paths are the only code of the K2 build (no switch, no\nenvironment variable). The width-dependent choices are code constants,\neach applied only at the widths and weight-plane dtype it was measured\nat (table below); every other width and dtype keeps main's behaviour.\n\n| part | what |\n|---|---|\n| K1 | At 20 rows at qlen 5 (`kda_plan.AHEAD_STAGING`, batch 4 at K4),\nbf16 or FP8 planes, the GEMV weights are issued two column groups ahead.\nKDA tail: a chunk task runs the head's q / k conv itself (the QK\nhand-off and its region are gone); f_b rows and ReplaySSM records are\nissued with the task's other inputs; a head split over parts writes its\nconv state after the norm's poll. |\n| K2 | Every pass's mailbox pairs in one poll\n(`ranks.sum_partials_batch`, the rank-order sum over a batch, and\n`ranks.poll_words`); the router's K parts go to every rank's RLOGP and\nthe route adds them in part order; the latent norm's sums of squares\ncome from the owner (LSQ); on bf16 planes up to `moe.LATQ_FIRST_ROWS =\n15` rows the latent is gathered before the route (`moe.latq_first`); two\nlatent passes a poll; on bf16 planes where `moe.yield_pays` (one token\ngroup, two or more x slabs) the shared gate/up stages its x after the\nrouter's and latent's (ESTG flags). The old per-pass paths and their\nregions (RLOG, RPART, LMSQ) are deleted. |\n\nRLOGP and LSQ are K2 peer regions inside `layer.peer_bytes`, so the DSA\nindexer's offset (`runner.ix_peer_offset`) stays past them.\n\n### Numerics\n\nDesigned identical: the same arithmetic, only the hand-offs reordered.\nEnd to end this is not observable bitwise (mono decode on main is not\nrun-to-run reproducible), so it is checked statistically. GSM8K 5-shot,\nfull set, FP8 dense projections (recipe `ptpc_fp8`), 8x MI355X, TP8 /\nDCP8, same node, main `e8f2357d2` vs main + this PR: main 97.73% vs this\nPR 97.35%; 35 questions differ (20 only main, 15 only this PR), exact\nMcNemar p 0.50.\n\n### Performance\n\nBatch-6 decode at 64K context, FP8 dense projections, 8x MI355X, TP8 /\nDCP8, DSpark K=4, mono on; main `e8f2357d2` vs main + this PR, 3\nalternating paired rounds on one node: mean decode step 23.18 -> 22.54\nms (-2.75%); per round -2.30 / -2.83 / -3.12%, every PR round below\nevery main round.\n\n<details><summary>Run details and BF16 planes</summary>\n\n- FP8 config: the recipe's `--online_quant_config` (`ptpc_fp8`) plus\n`*self_attn.fused_qkv_a_proj`, `*self_attn.indexer.wk`,\n`*self_attn.indexer.weights_proj` in `exclude_layer`: Kimi-K3.1's DSA\nlayers fuse the indexer projections into `fused_qkv_a_proj`, which main\nonly allows in BF16. K1 / K2's `in_proj`, `f_b_proj`, `o_proj` and\nshared experts run per-token FP8.\n- Step time = median window period of 15-19 steady windows per round\n(natural decode, agentx prompts, 6 requests with 64K-token prompts).\nRounds: main 23.12 / 23.25 / 23.17 ms, PR 22.59 / 22.60 / 22.45 ms.\n- Width rules on FP8 planes: 8x MI355X, TP8 / DCP8, DSpark K=4 forced\nacceptance, 64K context, batch 4 (20 rows) and batch 3 (15 rows) in one\nrun; K1 / K2 kernel time per decode step from 2 profiler windows a\nbatch, 3 rounds with the arm order rotated, against the same head with\none rule off.\n- The GSM8K and batch-6 runs had the latent-first and ESTG rules on FP8\nbuilds as well: those reorder hand-offs only (same sums), and batch 6\n(30 rows) reaches neither.\n- BF16 planes: decode step -1.98% (-2.19 / -1.67 / -2.07%); GSM8K 96.82%\nvs main 97.27%, 32 differ (19 only main, 13 only this PR), McNemar p\n0.38.\n\n</details>\n\nWidth rules, K4 (rows = 5 x batch), each against the same build with the\nrule off:\n\n| rule | applies at | bf16 planes | FP8 planes (3 paired rounds) |\n|---|---|---|---|\n| `kda_plan.AHEAD_STAGING`: K1 weights two column groups ahead | 20 rows\nat qlen 5, bf16 and FP8 | K1 -6.8% at S20 | K1 -3.2% at S20, every round\n|\n| `moe.latq_first`: latent gathered before the route | up to 15 rows,\nbf16 only | 0.8% faster at S15, 0.6% slower at S20 | no gain at S15 (K2\nwithin 0.05%, rounds of mixed sign): main's order |\n| `moe.yield_pays`: shared gate/up x after router / latent (ESTG) |\n10-16 rows, bf16 only | -0.67 us a layer at S10, 0 at S5, +0.8 at S35 /\nS45 | K2 2.6% slower with it at S15, every round: main's order |\n\nOther per-kernel numbers (bf16 planes, during development): the K1 tail\nhand-offs -1.0..-1.6 us a layer at S5-S50; K2 (8 ranks, C12-weighted)\n-1.29% for batched polls / RLOGP / LSQ / latent first, a further -0.31%\nfor the front staging.\n\n### Tests\n\n- New CPU (gfx950 AOT) tests compile the K1 and K2 builds and check that\nthey take the new paths without spilling:\n`test_kimi_k3_mono_k1_tail.py`, `test_kimi_k3_mono_k2_handoffs.py`,\n`test_kimi_k3_mono_k2_front.py`.\n- GPU (MI355X): `tests/test_dsa_indexer*.py` and\n`tests/models/test_kimi_k3_mono_*.py`.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T13:58:43Z",
+          "url": "https://github.com/ROCm/ATOM/commit/2881755f7d3e591cc3b45a0aff941da263673f0f"
+        },
+        "date": 1797265983983,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=16 throughput (tok/s)",
+            "value": 1338.62,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=16 Total Tput (tok/s)",
+            "value": 2691.5,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=16 TTFT (ms)",
+            "value": 165.23,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=16 TPOT (ms)",
+            "value": 11.52,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=16 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=16 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=32 throughput (tok/s)",
+            "value": 2106.92,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=32 Total Tput (tok/s)",
+            "value": 4207.17,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=32 TTFT (ms)",
+            "value": 191.4,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=32 TPOT (ms)",
+            "value": 14.63,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=32 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=32 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=4 throughput (tok/s)",
+            "value": 402.26,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=4 Total Tput (tok/s)",
+            "value": 808.45,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=4 TTFT (ms)",
+            "value": 137.65,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=4 TPOT (ms)",
+            "value": 9.48,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=4 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=4 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=64 throughput (tok/s)",
+            "value": 3262.44,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=64 Total Tput (tok/s)",
+            "value": 6526.35,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=64 TTFT (ms)",
+            "value": 216.56,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=64 TPOT (ms)",
+            "value": 18.86,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=8 throughput (tok/s)",
+            "value": 738.92,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=8 Total Tput (tok/s)",
+            "value": 1472.39,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=8 TTFT (ms)",
+            "value": 159.82,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=8 TPOT (ms)",
+            "value": 10.43,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=8 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/1024 c=8 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=16 throughput (tok/s)",
+            "value": 1510.87,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=16 Total Tput (tok/s)",
+            "value": 1700.43,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=16 TTFT (ms)",
+            "value": 162.92,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=16 TPOT (ms)",
+            "value": 10.26,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=16 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=16 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=32 throughput (tok/s)",
+            "value": 2643.14,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=32 Total Tput (tok/s)",
+            "value": 2971.31,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=32 TTFT (ms)",
+            "value": 171.6,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=32 TPOT (ms)",
+            "value": 11.77,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=32 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=32 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=4 throughput (tok/s)",
+            "value": 424.79,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=4 Total Tput (tok/s)",
+            "value": 479,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=4 TTFT (ms)",
+            "value": 273.98,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=4 TPOT (ms)",
+            "value": 9.22,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=4 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=4 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=64 throughput (tok/s)",
+            "value": 4453.26,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=64 Total Tput (tok/s)",
+            "value": 5009.29,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=64 TTFT (ms)",
+            "value": 203.39,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=64 TPOT (ms)",
+            "value": 13.89,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=8 throughput (tok/s)",
+            "value": 798.98,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=8 Total Tput (tok/s)",
+            "value": 899.11,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=8 TTFT (ms)",
+            "value": 160.22,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=8 TPOT (ms)",
+            "value": 9.71,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=8 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 1024/8192 c=8 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=16 throughput (tok/s)",
+            "value": 1206.35,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=16 Total Tput (tok/s)",
+            "value": 10886.99,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=16 TTFT (ms)",
+            "value": 323.79,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=16 TPOT (ms)",
+            "value": 12.45,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=16 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=16 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=32 throughput (tok/s)",
+            "value": 1876.61,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=32 Total Tput (tok/s)",
+            "value": 16781.24,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=32 TTFT (ms)",
+            "value": 451.3,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=32 TPOT (ms)",
+            "value": 16.08,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=32 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=32 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=4 throughput (tok/s)",
+            "value": 397.49,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=4 Total Tput (tok/s)",
+            "value": 3573.17,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=4 TTFT (ms)",
+            "value": 213.3,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=4 TPOT (ms)",
+            "value": 9.57,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=4 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=4 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=64 throughput (tok/s)",
+            "value": 2675.39,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=64 Total Tput (tok/s)",
+            "value": 24115.34,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=64 TTFT (ms)",
+            "value": 705.28,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=64 TPOT (ms)",
+            "value": 22.7,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=8 throughput (tok/s)",
+            "value": 725.92,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=8 Total Tput (tok/s)",
+            "value": 6457.43,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=8 TTFT (ms)",
+            "value": 250.56,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=8 TPOT (ms)",
+            "value": 10.54,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49324447573 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261213"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=8 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Flash-tp4 8192/1024 c=8 _tp",
+            "value": 4,
+            "unit": ""
           }
         ]
       }
