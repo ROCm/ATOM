@@ -221,6 +221,7 @@ def router_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """[T, 384] bf16 logits of ``x`` (``router_supported``)."""
     out = torch.empty((x.shape[0], EXPERTS), dtype=torch.bfloat16, device=x.device)
     if get_gfx() == "gfx942":
+        assert x.shape[0] == 1
         _gfx942_router_gemv[(EXPERTS // _GFX942_ROWS,)](
             x, weight, out, HIDDEN=HIDDEN, ROWS=_GFX942_ROWS, K=_GFX942_K, num_warps=4
         )

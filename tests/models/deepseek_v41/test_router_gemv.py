@@ -60,3 +60,5 @@ def test_the_gfx942_gemv_rounds_the_fp32_logits_once():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, got)
+    with pytest.raises(AssertionError):
+        router.router_logits(x.expand(2, -1).contiguous(), weight)
