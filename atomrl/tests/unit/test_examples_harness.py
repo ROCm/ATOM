@@ -27,7 +27,7 @@ from examples.harness.manifest import (
     MetricCheck,
     load,
 )
-from examples.harness.runner import Options, Outcome, Runner
+from examples.harness.runner import Options, Outcome, Runner, Skip
 from examples.harness.site import Host, Rdma, Result, Site, _split_rc, load_site
 
 CATALOG = load()
@@ -326,6 +326,28 @@ def test_a_single_host_example_that_names_the_sites_rdma_needs_it() -> None:
         )
         if "{rdma." in text:
             assert "rdma" in ex.needs, ex.id
+
+
+def test_missing_release_distinguishes_local_build() -> None:
+    runner = Runner(CATALOG, _site(), Options(), None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    image = runner.image("release")
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, image, CATALOG.get("1"))
+    message = str(exc.value)
+    assert f"docker pull {image.ref}" in message
+    assert "--image release=atomrl:release" in message
+    assert "or build it" not in message
+
+
+def test_missing_local_release_offers_its_own_build() -> None:
+    opts = Options(images={"release": "atomrl:release"})
+    runner = Runner(CATALOG, _site(), opts, None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, runner.image("release"), CATALOG.get("1"))
+    assert "build_image.sh" in str(exc.value)
+    assert "--image" not in str(exc.value)
 
 
 def test_only_a_running_container_of_the_image_blocks_a_run() -> None:

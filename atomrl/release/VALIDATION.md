@@ -242,7 +242,7 @@ twice the vLLM example's.
 
 ## Stability across builds
 
-DAPO `k3_kl` on every image built so far from the ATOM repository, against the reference:
+Historical DAPO `k3_kl` measurements through 261125, compared with the reference:
 
 | # | Reference (n runs) | 2026-11-16, local build | 2026-11-17, local build | 2026-11-17, published | 2026-11-19, published | 2026-11-26, local build |
 |---|---|---|---|---|---|---|
