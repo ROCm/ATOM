@@ -44,6 +44,11 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
         for worker in workers {
             monitor.register(worker.url());
+            // Registered again under another model, a worker reads no store of the model
+            // it served before, whatever the steps below come to.
+            if let Some(storage) = &app_context.kv_storage {
+                storage.leave_other_models(worker.url(), worker.model_id());
+            }
         }
         let Some(first) = workers
             .first()
@@ -109,7 +114,9 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
                         if let Some(offload) = &source.offload {
                             storage.add(worker.url(), worker.model_id(), offload);
                         }
-                        storage.join(worker.url(), worker.model_id());
+                        // The source followed is the rank's own only for a DP-aware worker.
+                        let rank = worker.dp_rank().filter(|_| worker.is_dp_aware());
+                        storage.join_rank(worker.url(), rank, worker.model_id());
                     }
                 }
                 None => warn!(

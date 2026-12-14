@@ -67,11 +67,54 @@ pub struct StorageSourceConfig {
 }
 
 /// Where a declared store is asked what it holds.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageBackend {
     /// The admin service of each of the store's pool masters, as `http://host:port`.
     MooncakeAdmin(Vec<String>),
+}
+
+/// A source with credentials in an admin URL is refused (`StorageSourceConfig::check`),
+/// so none is read or shown; one printed before it is checked is printed without them.
+impl std::fmt::Debug for StorageBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self::MooncakeAdmin(admins) = self;
+        let admins: Vec<String> = admins.iter().map(|admin| without_userinfo(admin)).collect();
+        f.debug_tuple("MooncakeAdmin").field(&admins).finish()
+    }
+}
+
+/// `admin` with `***` for what its authority has before an `@`, parsed as a URL or not.
+fn without_userinfo(admin: &str) -> String {
+    let start = admin.find("://").map_or(0, |at| at + 3);
+    let end = admin[start..]
+        .find(['/', '?', '#'])
+        .map_or(admin.len(), |at| start + at);
+    match admin[start..end].rfind('@') {
+        Some(at) => format!("{}***{}", &admin[..start], &admin[start + at..]),
+        None => admin.into(),
+    }
+}
+
+/// Why the lookup cannot ask the admin service at `admin`, if it cannot. It asks
+/// `{admin}/batch_query_keys?keys=...` with no credentials: the URL is parsed whole, and
+/// one with a user or password, a query or a fragment is refused. The reason never
+/// repeats the URL.
+fn check_admin(admin: &str) -> Result<(), &'static str> {
+    if !(admin.starts_with("http://") || admin.starts_with("https://")) {
+        return Err("must be an http(s) URL");
+    }
+    let url = url::Url::parse(admin).map_err(|_| "is not a URL")?;
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("must name a host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("must not carry a user or password: the lookup sends none");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("must not carry a query or a fragment: the lookup appends its own");
+    }
+    Ok(())
 }
 
 /// How a declared store's writer keys what it writes.
@@ -90,14 +133,25 @@ impl StorageSourceConfig {
             return Err("id must hold 1 to 64 bytes, and model be set".into());
         }
         let StorageBackend::MooncakeAdmin(admins) = &self.backend;
-        let http = |admin: &String| admin.starts_with("http://") || admin.starts_with("https://");
-        if !(1..=64).contains(&admins.len()) || !admins.iter().all(http) {
+        if !(1..=64).contains(&admins.len()) {
             return Err("backend.mooncake_admin must list 1 to 64 http(s) URLs".into());
+        }
+        for (i, admin) in admins.iter().enumerate() {
+            check_admin(admin).map_err(|why| format!("backend.mooncake_admin[{i}] {why}"))?;
         }
         if !(1..=1024).contains(&self.readers.len()) {
             return Err("readers must list 1 to 1024 worker URLs or patterns".into());
         }
         let KeyRule::VllmBlock(rule) = &self.key_rule;
+        // The lookup asks for `keys=k1,k2`: the admin service decodes the value and then
+        // splits it at every comma, so a key with one cannot be asked for, encoded or not.
+        if rule.key_prefix.contains(',') {
+            return Err(
+                "key_rule.vllm_block: key_prefix must not hold a comma: the store cannot \
+                 be asked for such a key"
+                    .into(),
+            );
+        }
         rule.check()
             .map_err(|e| format!("key_rule.vllm_block: {e}"))
     }
@@ -304,11 +358,17 @@ impl StorageSources {
         });
     }
 
-    /// Makes `worker` a reader of every declared store of its model that names it, beside
-    /// the store it reports, if any: a pattern matches its URL, or the URL a DP rank's
-    /// `url@rank` is of.
+    /// Makes `worker` a reader of every declared store of its model whose patterns name
+    /// its URL, beside the store it reports, if any.
     pub fn join(&self, worker: &str, model_id: &str) {
-        let base = worker.rsplit_once('@').map_or(worker, |(base, _)| base);
+        self.join_rank(worker, None, model_id);
+    }
+
+    /// As `join`, for a worker registered as rank `dp_rank` of a DP-aware worker: a
+    /// pattern names it by its own URL, `url@rank`, or by the URL it is a rank of. Only
+    /// that rank's suffix is taken off: an `@` elsewhere in a URL is part of it.
+    pub fn join_rank(&self, worker: &str, dp_rank: Option<usize>, model_id: &str) {
+        let base = dp_rank.and_then(|rank| worker.strip_suffix(&format!("@{rank}")));
         for source in self.sources.lock().iter_mut() {
             let Store::Declared {
                 reader_patterns, ..
@@ -316,11 +376,23 @@ impl StorageSources {
             else {
                 continue;
             };
-            let named = |pattern: &String| glob(pattern, worker) || glob(pattern, base);
+            let named = |pattern: &String| {
+                glob(pattern, worker) || base.is_some_and(|base| glob(pattern, base))
+            };
             if source.model_id == model_id && reader_patterns.iter().any(named) {
                 source.readers.insert(worker.into());
             }
         }
+    }
+
+    /// `worker` serves `model_id` now: it reads no store of another model, as one
+    /// registered again under another model did before.
+    pub fn leave_other_models(&self, worker: &str, model_id: &str) {
+        self.sources.lock().retain_mut(|source| {
+            let declared = matches!(source.store, Store::Declared { .. });
+            let left = source.model_id != model_id && source.readers.remove(worker);
+            !left || !source.readers.is_empty() || declared
+        });
     }
 
     pub fn remove(&self, worker: &str) {
@@ -330,7 +402,12 @@ impl StorageSources {
     /// The tokens of `tokens` each worker's engine reports cached, given the tokens its
     /// device cache holds, after it loads what it will from the stores it reads, if any:
     /// of a worker that reads several, the one it reports and those declared that name
-    /// it, the most any of them gives it. None where none of them answers. Every store is
+    /// it, what the first of them that adds to its device gives it, in the order the
+    /// router heard of them (declared stores in the order they are declared), as vLLM's
+    /// `MultiConnector` loads from the first of its connectors with a hit. A store that
+    /// could add nothing to a worker's device even if it held the whole prompt says
+    /// nothing of that worker, answered or not. None where a store that could add does
+    /// not answer before one that does add. Every store is
     /// asked once a call, all at once: a request routed again, as on a retry, asks again.
     /// A declared store is not asked for a reader whose engine hashes its blocks
     /// otherwise than the store's rule: it counts as reading none.
@@ -355,15 +432,19 @@ impl StorageSources {
         let prompt = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
         let mut cached: Vec<Option<u32>> =
             workers.iter().map(|&(_, device)| Some(device)).collect();
-        let mut answered = vec![false; workers.len()];
+        let mut settled = vec![false; workers.len()];
         for ((read, readers), held) in reads.iter().zip(held) {
             for &i in readers {
-                let answer = held.map(|held| read.cached(held, prompt, workers[i].1));
-                // An answer counts above none, so one store that fails leaves the others'.
-                cached[i] = match std::mem::replace(&mut answered[i], true) {
-                    true => cached[i].max(answer),
-                    false => answer,
-                };
+                let device = workers[i].1;
+                // An earlier store decided it, or this one cannot add to its device.
+                if settled[i] || read.cached(prompt, prompt, device) == device {
+                    continue;
+                }
+                let answer = held.map(|held| read.cached(held, prompt, device));
+                // Unanswered, it may be the store the engine loads from.
+                if answer.is_none_or(|cached| cached > device) {
+                    (cached[i], settled[i]) = (answer, true);
+                }
             }
         }
         cached
@@ -701,16 +782,16 @@ mod tests {
         sources.declare(&store);
         // It is there before any worker reads it.
         assert_eq!(listed(&sources), [("p-store".to_string(), true, vec![])]);
-        for (worker, model) in [
-            ("http://p1:8000", "m"),
+        for (worker, rank, model) in [
+            ("http://p1:8000", None, "m"),
             // A DP rank of a worker a pattern names.
-            ("http://p2:8000@1", "m"),
-            ("http://10.0.0.5:20301", "m"),
+            ("http://p2:8000@1", Some(1), "m"),
+            ("http://10.0.0.5:20301", None, "m"),
             // Not named, and another model's.
-            ("http://d1:8000", "m"),
-            ("http://p3:8000", "n"),
+            ("http://d1:8000", None, "m"),
+            ("http://p3:8000", None, "n"),
         ] {
-            sources.join(worker, model);
+            sources.join_rank(worker, rank, model);
         }
         let readers = |workers: &[&str]| workers.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         let read = readers(&[
@@ -752,6 +833,70 @@ mod tests {
         };
         sources.declare(&plain);
         assert_eq!(listed(&sources).len(), 1);
+    }
+
+    /// Only the suffix of the rank a worker is registered as is taken off its URL: what
+    /// else follows an `@` is the URL's own, and a pattern must name it whole.
+    #[test]
+    fn only_a_workers_own_rank_suffix_is_taken_off_its_url() {
+        let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
+        sources.declare(&declared("p-store", "m", &["http://p1:8000", "http://u"]));
+        for (worker, rank, reads) in [
+            ("http://p1:8000@3", Some(3), true),
+            ("http://p1:8000@12", Some(12), true),
+            // Not a worker registered by rank, another rank's suffix, and no rank at all.
+            ("http://p1:8000@1", None, false),
+            ("http://p1:8000@2", Some(1), false),
+            ("http://p1:8000@02", Some(2), false),
+            ("http://p1:8000@x", Some(0), false),
+            ("http://p1:8000@", Some(0), false),
+            // A URL with a user is not the URL before its `@`.
+            ("http://u@p9:8000", None, false),
+            ("http://u@p9:8000", Some(0), false),
+            ("http://u@p9:8000@0", Some(0), false),
+        ] {
+            sources.join_rank(worker, rank, "m");
+            let read = listed(&sources)[0].2.contains(&worker.to_string());
+            assert_eq!(read, reads, "{worker} {rank:?}");
+            sources.remove(worker);
+        }
+    }
+
+    /// A worker registered again under another model reads no store of the model it
+    /// served before, declared or reported, before anything is known of what it reads now.
+    #[test]
+    fn a_worker_of_another_model_now_leaves_the_stores_it_read() {
+        let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
+        sources.declare(&declared("m-store", "m", &["http://p*"]));
+        sources.declare(&declared("n-store", "n", &["http://p*"]));
+        for worker in ["http://p1:8000", "http://p2:8000"] {
+            sources.add(worker, "m", &store_report());
+            sources.join(worker, "m");
+        }
+        let readers = |workers: &[&str]| workers.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let both = readers(&["http://p1:8000", "http://p2:8000"]);
+        let read = |m: &[&str], own: &[&str]| {
+            [
+                ("m-store".to_string(), true, readers(m)),
+                ("n-store".to_string(), true, vec![]),
+                ("atom-mooncake-01234567".to_string(), true, readers(own)),
+            ]
+        };
+        // Still of its model, it reads what it read.
+        sources.leave_other_models("http://p1:8000", "m");
+        assert_eq!(listed(&sources)[0].2, both);
+        assert_eq!(listed(&sources)[2].2, both);
+        sources.leave_other_models("http://p1:8000", "n");
+        assert_eq!(
+            listed(&sources),
+            read(&["http://p2:8000"], &["http://p2:8000"])
+        );
+        // The reported store goes with its last reader, the declared ones stay.
+        sources.leave_other_models("http://p2:8000", "n");
+        assert_eq!(listed(&sources), read(&[], &[])[..2]);
+        sources.join("http://p2:8000", "n");
+        sources.leave_other_models("http://p2:8000", "n");
+        assert_eq!(listed(&sources)[1].2, readers(&["http://p2:8000"]));
     }
 
     fn store_report() -> OffloadReport {
@@ -814,6 +959,124 @@ mod tests {
             "key_rule": {"vllm_block": {"key_prefix": "m", "hash_block_tokens": 16, "block_tokens": 16}},
             "readers": ["*"]}"#;
         assert!(serde_json::from_str::<StorageSourceConfig>(unknown).is_err());
+    }
+
+    /// A declared admin URL is parsed whole. One with credentials is refused, and they are
+    /// in nothing the router says of the source: the refusal, the source printed, the
+    /// config printed, `/kv_storage/sources`.
+    #[tokio::test]
+    async fn an_admin_url_with_credentials_is_refused_and_never_shown() {
+        let with_admin = |admin: &str| StorageSourceConfig {
+            backend: StorageBackend::MooncakeAdmin(vec![
+                "http://10.0.0.9:9003".into(),
+                admin.into(),
+            ]),
+            ..declared("p-store", "m", &["*"])
+        };
+        for (admin, why) in [
+            ("http://10.0.0.9:9003/", None),
+            ("https://store.example:9003/admin", None),
+            ("http://[fd00::9]:9003", None),
+            ("http://", Some("is not a URL")),
+            ("http://:9003", Some("is not a URL")),
+            ("http://10.0.0.9:port", Some("is not a URL")),
+            ("http://10.0.0.9:99999", Some("is not a URL")),
+            ("http://10.0.0 .9:9003", Some("is not a URL")),
+            ("ftp://10.0.0.9:9003", Some("must be an http(s) URL")),
+            ("10.0.0.9:9003", Some("must be an http(s) URL")),
+            (
+                "http://10.0.0.9:9003?keys=a",
+                Some("must not carry a query"),
+            ),
+            ("http://10.0.0.9:9003/#top", Some("must not carry a query")),
+            ("http://admin@10.0.0.9:9003", Some("must not carry a user")),
+            (
+                "http://:s3cr3t@10.0.0.9:9003",
+                Some("must not carry a user"),
+            ),
+            (
+                "https://admin:s3cr3t@10.0.0.9:9003",
+                Some("must not carry a user"),
+            ),
+        ] {
+            let checked = with_admin(admin).check();
+            match why {
+                None => assert_eq!(checked, Ok(()), "{admin}"),
+                Some(why) => {
+                    let refusal = checked.unwrap_err();
+                    assert!(
+                        refusal.starts_with("backend.mooncake_admin[1] "),
+                        "{refusal}"
+                    );
+                    assert!(refusal.contains(why), "{admin}: {refusal}");
+                }
+            }
+        }
+
+        let secret = with_admin("https://opsuser:s3cr3t@10.0.0.9:9003/path@x");
+        let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
+        sources.declare(&secret);
+        sources.declare(&declared("q-store", "m", &["*"]));
+        sources.join("http://p1:8000", "m");
+        let status = sources.status().await;
+        let ids: Vec<&str> = status.iter().map(|s| s.source.id.as_str()).collect();
+        assert_eq!(ids, ["q-store"]);
+        let said = [
+            secret.check().unwrap_err(),
+            format!("{secret:?}"),
+            format!("{:?}", secret.backend),
+            format!("{status:?}"),
+            serde_json::to_string(&status).unwrap(),
+            format!("{:?}", sources),
+        ];
+        for said in &said {
+            assert!(
+                !said.contains("s3cr3t") && !said.contains("opsuser"),
+                "{said}"
+            );
+        }
+        // The config printed keeps the rest of the URL.
+        assert!(
+            said[1].contains(
+                r#"MooncakeAdmin(["http://10.0.0.9:9003", "https://***@10.0.0.9:9003/path@x"])"#
+            ),
+            "{}",
+            said[1]
+        );
+        for (admin, shown) in [
+            ("http://10.0.0.9:9003", "http://10.0.0.9:9003"),
+            ("http://u:p@h:1/a@b", "http://***@h:1/a@b"),
+            ("u:p@h:1", "***@h:1"),
+            ("http://u@h?x=@", "http://***@h?x=@"),
+            ("http://a@b@h", "http://***@h"),
+        ] {
+            assert_eq!(without_userinfo(admin), shown);
+        }
+    }
+
+    /// A key goes to the store in `keys=k1,k2`: a prefix that cannot be asked so is refused.
+    #[test]
+    fn a_key_prefix_the_lookup_cannot_ask_for_is_refused() {
+        let prefixed = |prefix: &str| {
+            let mut source = declared("p-store", "m", &["*"]);
+            let KeyRule::VllmBlock(rule) = &mut source.key_rule;
+            rule.key_prefix = prefix.into();
+            source.check()
+        };
+        for good in [
+            "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
+            "team/a+b%2C@DeepSeek-V4.1_Flash@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
+            "模型 v4@group:0",
+        ] {
+            assert_eq!(prefixed(good), Ok(()), "{good}");
+        }
+        for bad in ["a,b@group:0", ",", "m@group:0,"] {
+            let refusal = prefixed(bad).unwrap_err();
+            assert!(
+                refusal.contains("key_prefix must not hold a comma"),
+                "{bad:?}: {refusal}"
+            );
+        }
     }
 
     #[test]

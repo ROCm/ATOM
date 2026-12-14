@@ -497,9 +497,19 @@ hash block size: the same, unless the engine sets a `prefix_match_unit`. DeepSee
 with vLLM's defaults caches the prefix of one group, the fifth of its six: blocks and
 hash blocks of 128 tokens, and `group:0` in its keys. `lookahead_tokens`, 0 by default,
 is vLLM's `num_hash_lookahead_tokens`. `readers` lists the workers that read the store,
-by URL, `*` standing for any run of characters; only prefill and regular workers of the
-model are asked for. A text prompt's keys follow from its tokens; the engines must hash
-alike, so every one sets the same `PYTHONHASHSEED` or none. The connector's own events,
+by URL, `*` standing for any run of characters; a rank of a DP-aware worker is named by
+the worker's URL or by its own, `<url>@<rank>`; only prefill and regular workers of the
+model are asked for. An admin URL carries no user, password, query or fragment, and
+`key_prefix` no comma: the admin service is asked for `keys=k1,k2`, without
+credentials, and a source that has either is refused at startup. A text prompt's keys
+follow from its tokens; the engines must hash
+alike, so every one sets the same `PYTHONHASHSEED` or none. The rule is verified for
+vLLM `8a13616`, the DeepSeek-V4.1 image's, alone: the connector of another revision can
+key otherwise. vLLM `0b3ba88`, the default `VLLM_COMMIT` of `docker/Dockerfile`, keys a
+stored block longer than a hash block by its hash blocks' hashes concatenated and,
+without `PYTHONHASHSEED`, starts the hash chain from random bytes of each process: such
+engines' blocks are not found by this rule, and nothing reports an error. The connector's
+own events,
 of `medium` `cpu`, do not reach an engine's stream where it runs beside another
 connector, as the prefill engines of a P/D deployment have it; where they do, they stay
 dropped as `tier`.
@@ -510,12 +520,17 @@ object a block, under one prefix. An engine with a Store TP, a TP-sharded model 
 several prefix-cacheable groups loads a block only when every one of its prefixes holds
 it, and a rule names one: the router would count blocks that engine does not load.
 A request with a `cache_salt` is hashed by the engine with more than its tokens, and is
-asked by its tokens' keys, which the engine does not hold for it. A worker that reads
-several stores, the one it reports and those declared that name it, is counted the most
-any of them gives it. An engine may also let a short hit go: DeepSeek-V4.1's recomputes a
-hit, its device's and the store's together, that is no longer than the 128 tokens its
-sliding-window groups replay, and reports none of it cached, while the router counts that
-one block.
+asked by its tokens' keys, which the engine does not hold for it. A request that asks for
+prompt logprobs (`prompt_logprobs`, or `echo` with `logprobs` or `top_logprobs`) is served
+without the store, and is counted like any other. A worker that reads several stores, the
+one it reports and those declared that name it, is counted what the first of them that
+adds to its device gives it, in the order they are declared, as vLLM's `MultiConnector`
+loads from the first of its connectors with a hit: declare an engine's stores in its
+connectors' order. Where a store that could add gives no answer before one that adds,
+what the engine loads is not known and the request has no estimate. An engine may
+also let a short hit go: DeepSeek-V4.1's recomputes a hit, its device's and the store's
+together, that is no longer than the 128 tokens its sliding-window groups replay, and
+reports none of it cached, while the router counts that one block.
 
 A declared rule is held to the engines. The KV events of a prompt a reader's device
 takes in from its first token, computed or loaded from the store, carry the engine's own
