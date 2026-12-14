@@ -94,6 +94,22 @@ def keep_mask_to_bias(
     return view.expand(target)
 
 
+def _fully_masked_rows(
+    query: torch.Tensor, attn_mask: torch.Tensor | None
+) -> torch.Tensor | None:
+    """``(B?, H?, Sq?, 1)`` True where a bool keep-mask hides every key of a query row, or None.
+
+    The bias of such a row is the finite ``finfo.min`` everywhere, so the softmax still averages
+    the values; PyTorch SDPA returns zeros there.
+    """
+    if attn_mask is None or attn_mask.dtype != torch.bool:
+        return None
+    rows = ~attn_mask.to(query.device).any(dim=-1, keepdim=True)
+    while rows.dim() < 4:
+        rows = rows.unsqueeze(0)
+    return rows
+
+
 def patch_sdpa() -> None:
     """Route every PyTorch SDPA call through Lumen attention.
 
@@ -106,6 +122,7 @@ def patch_sdpa() -> None:
 def patch_sdpa_mask_fallback() -> None:
     """``patch_sdpa`` that converts a bool keep-mask to an additive bias and keeps
     masked calls that need a gradient, and calls with extra kwargs, on PyTorch.
+    Rows whose mask hides every key return zeros, as in PyTorch.
 
     The Lumen/AITER backward does not apply an additive bias (the Triton backward
     kernels have no bias argument, and CK's bias backward is wrong for short
@@ -235,7 +252,9 @@ def _install_sdpa(mask_fallback: bool) -> None:
                 bias=bias,
                 backend_type=backend,
             )
-        return output.transpose(1, 2)
+        output = output.transpose(1, 2)
+        dead = _fully_masked_rows(query, attn_mask)
+        return output if dead is None else output.masked_fill(dead, 0)
 
     F.scaled_dot_product_attention = _lumen_sdpa
     logger.info(

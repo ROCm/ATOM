@@ -160,6 +160,35 @@ def test_default_takes_enable_gqa_and_hands_other_kwargs_to_torch(hf_patch):
     assert len(hf_patch.calls) == 1
 
 
+def test_fully_masked_row_returns_zeros(hf_patch):
+    # zero logits, values 2 and 6: the finite bias alone gives their mean, 4, in the hidden row
+    q = torch.zeros(1, 1, 2, 4)
+    k = torch.zeros(1, 1, 2, 4)
+    v = torch.tensor([2.0, 6.0]).view(1, 1, 2, 1).expand(1, 1, 2, 4)
+    mask = torch.tensor([[True, False], [False, False]])
+    out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    torch.testing.assert_close(out, hf_patch._original_sdpa(q, k, v, attn_mask=mask))
+    assert out[0, 0, 1].eq(0).all() and out[0, 0, 0].eq(2).all()
+
+
+@pytest.mark.parametrize(
+    "shape, batches",
+    [((5, 7), [2]), ((2, 1, 5, 7), [1, 1])],
+    ids=["broadcast", "per_batch"],
+)
+def test_partial_and_fully_masked_rows_in_one_call(hf_patch, shape, batches):
+    q, k, v = _qkv()
+    mask = _bool_mask(shape)
+    mask[..., 1, :] = False
+    mask[..., 3, :] = False
+    mask[..., 3, 2] = True
+    out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    ref = hf_patch._original_sdpa(q, k, v, attn_mask=mask)
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    assert out[:, :, 1].eq(0).all() and out[:, :, 3].ne(0).any()
+    assert [c["batch"] for c in hf_patch.calls] == batches
+
+
 def test_bias_is_built_on_the_query_device(load_hf_patch):
     hf_patch = load_hf_patch()
     q = torch.empty(2, 2, 5, 8, device="meta")
