@@ -22,6 +22,10 @@ stopped" until it is switched to (a router sends it nothing meanwhile).
   python switch.py --owner http://host:8002 --guest http://host:8001 --to guest
   python switch.py --owner ... --guest ... --to owner
 
+``--guest`` more than once: several guests on the owner's GPUs (a DEP8
+owner, two PP4 guests with --parallel-switch-group 0 / 1), all switched
+with it.
+
 A switch: drain the serving server (/health 503: a router sends it nothing
 new) and wait ``--drain-s`` (a router's health interval), stop it (what runs
 waits, nothing more is scheduled), move the weights on the owner's ranks,
@@ -53,10 +57,10 @@ def post(url: str, body: dict, timeout: float = 900.0) -> dict:
         raise SystemExit(f"{url} {body}: {e.code} {e.read().decode(errors='replace')}")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--owner", required=True)
-    ap.add_argument("--guest", required=True)
+    ap.add_argument("--guest", required=True, action="append")
     ap.add_argument("--to", required=True, choices=["guest", "owner"])
     ap.add_argument("--drain-s", type=float, default=2.0)
     ap.add_argument(
@@ -76,37 +80,42 @@ def main() -> int:
         action="store_true",
         help="after the move, compare every tensor with its server's loaded bytes",
     )
-    a = ap.parse_args()
-    leaving, coming = (a.owner, a.guest) if a.to == "guest" else (a.guest, a.owner)
+    a = ap.parse_args(argv)
+    owner, guests = [a.owner], a.guest
+    leaving, coming = (owner, guests) if a.to == "guest" else (guests, owner)
     t0 = time.perf_counter()
 
     def step(name: str, url: str, body: dict) -> None:
         reply = post(url, body)
         print(f"{name:5s} {reply['seconds']:8.3f} s  {reply.get('results')}")
 
-    post(leaving, {"action": "drain"})
+    for url in leaving:
+        post(url, {"action": "drain"})
     time.sleep(a.drain_s)
-    step("stop", leaving, {"action": "stop"})
+    for url in leaving:
+        step("stop", url, {"action": "stop"})
     move = {"action": "move", "to": a.to, "check": a.check}
-    if a.shared_kv and leaving == a.owner:
+    if a.shared_kv and leaving == owner:
         # one engine runs one utility command at a time
-        step("clear", leaving, {"action": "clear"})
+        step("clear", a.owner, {"action": "clear"})
         step("move", a.owner, move)
-        step("clear", coming, {"action": "clear"})
+        for url in coming:
+            step("clear", url, {"action": "clear"})
     elif a.shared_kv:
-        # the leaving guest's KV transfers finish while the owner moves the
+        # the leaving guests' KV transfers finish while the owner moves the
         # weights
-        with concurrent.futures.ThreadPoolExecutor(2) as ex:
+        with concurrent.futures.ThreadPoolExecutor(len(leaving) + 1) as ex:
             jobs = [
-                ex.submit(step, "clear", leaving, {"action": "clear"}),
-                ex.submit(step, "move", a.owner, move),
+                ex.submit(step, "clear", url, {"action": "clear"}) for url in leaving
             ]
+            jobs.append(ex.submit(step, "move", a.owner, move))
             for j in jobs:
                 j.result()
-        step("clear", coming, {"action": "clear"})
+        step("clear", a.owner, {"action": "clear"})
     else:
         step("move", a.owner, move)
-    step("start", coming, {"action": "start", "warm": a.warm})
+    for url in coming:
+        step("start", url, {"action": "start", "warm": a.warm})
     print(f"total {time.perf_counter() - t0:8.3f} s")
     return 0
 
