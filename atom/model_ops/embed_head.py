@@ -20,7 +20,6 @@ from atom.plugin import is_plugin_mode
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
-from atom.utils.tbo.ubatching import mark_dp_sync_point
 
 
 @triton.jit
@@ -563,12 +562,6 @@ class ParallelLMHead(VocabParallelEmbedding):
           ``[local_rows, vocab]`` (the decode head); ``"all2all"`` with
           ``row_ids``: each row's greedy pick instead, int32 ``[local_rows]``
           (`dp_greedy_row_ids`).
-
-        Every mode records the DP sync point right after its last collective
-        (`mark_dp_sync_point`): the next step's DP metadata gather, on a
-        communicator of its own, waits for it on the GPU, so it never runs
-        beside these collectives, and the copies and picks that follow them
-        here do not hold it back.
         """
         dp_group = get_dp_group()
         dp_size = dp_group.world_size
@@ -597,7 +590,6 @@ class ParallelLMHead(VocabParallelEmbedding):
             gathered_packed = dp_group.all_gather(
                 packed, dim=0, use_custom=use_custom
             ).view(dp_size, dp_size * max_rows, 2)
-            mark_dp_sync_point()
             winner = gathered_packed[:, :, 0].argmax(dim=0)  # [Σrows] winning shard
             token = gathered_packed[:, :, 1].gather(0, winner.unsqueeze(0)).squeeze(0)
             return token[start : start + local_rows]  # keep own rows
@@ -606,7 +598,6 @@ class ParallelLMHead(VocabParallelEmbedding):
             # Send each destination rank only the rows it owns; receive this
             # rank's rows on every peer's vocab shard.
             recv = self._a2a_exchange(logits_shard, dp_group)
-            mark_dp_sync_point()
             if row_ids:
                 # each row's greedy pick off the receive itself (`dp_head_picks`)
                 return dp_head_picks.row_ids(recv, dp_size, max_rows, local_rows)
@@ -624,7 +615,6 @@ class ParallelLMHead(VocabParallelEmbedding):
         global_logits = dp_group.all_gather(
             logits_shard, dim=1, use_custom=use_custom
         )  # [Σrows, V]
-        mark_dp_sync_point()
         return global_logits[start : start + local_rows].contiguous()
 
     # Draft greedy argmax reuses `_dp_sharded_logits(mode="argmax")`: a draft's

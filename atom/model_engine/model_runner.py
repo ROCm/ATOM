@@ -4495,11 +4495,7 @@ class ModelRunner:
             self, batch, get_forward_context().spec_decode_metadata
         )
         hidden_states = self.run_model(input_ids, batch)
-        # rccl DP sync: the next step's metadata gather waits on the GPU for the
-        # last point a stage with cross-rank work records (`mark_dp_sync_point`):
-        # the forward's MoE dispatch / combine and replayed collectives here,
-        # the DP-sharded LM head's collectives right after the last of them
-        # (`ParallelLMHead._dp_sharded_logits`).
+        # rccl DP sync: the next step's metadata gather waits for this event only
         mark_dp_sync_point()
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
@@ -4564,27 +4560,13 @@ class ModelRunner:
                 draft_token_ids=None,
             )
 
-        # Under a DP-sharded head this holds the step's DP collectives (the
-        # hidden all-gather, the all_to_all), which record the DP sync point
-        # right after the last of them: the next step's metadata gather runs on
-        # a communicator of its own, so only that event orders it behind them
-        # (12-09: left at the forward's, the head's ALLTOALL_BASE and the next
-        # step's _ALLGATHER_BASE were in flight on every DEP4 rank at once, each
-        # waiting on the other). The head's copies and picks past its last
-        # collective do not hold the gather back, nor does a head with none.
-        lm_head_output = self.run_lm_head(batch, hidden_states, all_greedy)
-        if drafter is not None and drafter.draft_kv_duplicates_propose:
-            # The context K/V write is a draft forward (EAGLE's), which may
-            # carry cross-rank kernels of its own: the point after the head
-            # covers it.
-            mark_dp_sync_point()
         fwd_output = self.postprocess(
             batch,
             temperatures,
             top_ks,
             top_ps,
             all_greedy,
-            lm_head_output,
+            self.run_lm_head(batch, hidden_states, all_greedy),
             hidden_states,
             needs_independent_noise=needs_independent_noise,
         )
