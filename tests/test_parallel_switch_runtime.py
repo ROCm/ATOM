@@ -70,11 +70,13 @@ def _alloc(d, rank):
     return alloc
 
 
-def _dp_tp_models(role, rank, dp_side):
+def _dp_tp_models(role, rank, dp_side, odd=False):
     """A toy MoE layer stack laid out by DP attention (``dp_side``: whole
     non-expert tensors on every rank) or by TP (their shards: a merged
     column split, a row split, a vocab split); the experts EP-split alike
-    (a TP server with expert parallel), the norms whole on both."""
+    (a TP server with expert parallel), the norms whole on both. ``odd``:
+    also TP shards that are not the whole tensor's bytes once: a QKV whose
+    2 KV heads two TP ranks each repeat, a scale each shard pads."""
     sys.path.insert(0, os.path.dirname(__file__))
     from test_parallel_switch_pairing import _proc
 
@@ -92,8 +94,34 @@ def _dp_tp_models(role, rank, dp_side):
         tensors[f"l{l}.o"] = (w(64, 128), 1)
         tensors[f"l{l}.w13"] = (w(8, 64, 32), "ep")
         tensors[f"l{l}.norm"] = (w(512), None)
+        if odd:
+            q, k, v = w(128, 64), w(32, 64), w(32, 64)
+            tensors[f"l{l}.qkvr"] = ((q, k, v), "kv2")
+            tensors[f"l{l}.scale"] = (w(48, 64), "pad")
     for name, (full, dim) in tensors.items():
-        if dim is None:
+        if dim == "kv2":  # 2 KV heads of 16 rows over 4 TP ranks
+            q, k, v = full
+            t = (
+                torch.cat(full)
+                if dp_side
+                else torch.cat(
+                    [
+                        q.chunk(R, 0)[rank],
+                        k.chunk(2, 0)[rank // 2],
+                        v.chunk(2, 0)[rank // 2],
+                    ]
+                )
+            )
+            t = _proc(t)
+        elif dim == "pad":  # 12 rows a shard, padded to 16
+            t = (
+                full
+                if dp_side
+                else torch.cat(
+                    [full.chunk(R, 0)[rank], torch.full((4, 64), 127, dtype=torch.int8)]
+                )
+            )
+        elif dim is None:
             t = full
         elif dim == "ep":
             t = _proc(full.chunk(R, 0)[rank])
@@ -166,7 +194,8 @@ def _models_for(role, rank, layout):
     if layout in ("dep_puretp", "puretp_dep"):
         return _expert_models(role, rank, (role == "owner") == (layout == "dep_puretp"))
     # "dep_tp": a DEP owner, a TP guest; "tp_dep": the other way round
-    return _dp_tp_models(role, rank, (role == "owner") == (layout == "dep_tp"))
+    dp_side = (role == "owner") == (layout == "dep_tp")
+    return _dp_tp_models(role, rank, dp_side, odd=layout == "dep_tp")
 
 
 def _run(role, rank, port, d, q, layout="tp_owner"):

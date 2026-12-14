@@ -248,12 +248,14 @@ def pair(
         if t.kind == "slice":
             c = at[(t.name, t.rank)]
             own = {r: o for r, o, _ in t.sources}
-            to_p.append(Piece(t.nbytes, (t.rank, own[t.rank] + c), ((t.rank, base),)))
-            back.append(
-                Piece(
-                    t.nbytes, (t.rank, base), tuple((r, o + c) for r, o in own.items())
+            # parts of more bytes than the copy (a guest keeping its own)
+            # carry it up to its end
+            n = min(t.nbytes, t.sources[0][2] - c)
+            if n > 0:
+                to_p.append(Piece(n, (t.rank, own[t.rank] + c), ((t.rank, base),)))
+                back.append(
+                    Piece(n, (t.rank, base), tuple((r, o + c) for r, o in own.items()))
                 )
-            )
             if c == 0 and t.bmap is not None and not t.bmap.identity:
                 for r, o in own.items():
                     permutes.append(Permute(r, o, widen(t.bmap), t_side=True))

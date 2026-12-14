@@ -277,7 +277,48 @@ def _p_specs(t_specs: list[dict], g_specs: list[dict]) -> tuple[list[PSpec], lis
             seen.add((group, name))
             if group[0] == 0 and out and out[-1].name == name and out[-1].rank == p:
                 first.add(name)
+    # a name whose parts are fewer bytes than the owner's copy cannot carry it
+    # through a switch: the guest keeps its own, the copies stay the owner's
+    have: dict[tuple, int] = {}
+    for sp in out:
+        if sp.kind == "slice":
+            k = (sp.name, sp.copy)
+            have[k] = have.get(k, 0) + sp.nbytes
+    short = {
+        k
+        for k, n in have.items()
+        if n < next(sp.sources[0][1] for sp in out if (sp.name, sp.copy) == k)
+    }
+    for sp in [sp for sp in out if sp.kind == "slice" and (sp.name, sp.copy) in short]:
+        out.remove(sp)
+        own.append((sp.rank, sp.name, "its parts are fewer bytes than the owner's"))
     return out, own
+
+
+def _agree_on_slices(
+    directory: str, rank: int, world: int, layout: dict, made: list, own: list
+) -> None:
+    """Every guest rank of a ``slice`` name takes its part from the owner's
+    bytes, or none does (each keeps its own, the parts carry the owner's):
+    each part located, and the parts the owner's copy's bytes once (not with
+    a TP layout's repeated KV heads or per-shard padding)."""
+    found = {t.name for t in made if t.kind == "slice" and not t.private}
+    _write(directory, f"located{rank}.pt", found)
+    located = _wait(directory, [f"located{i}.pt" for i in range(world)])
+    for t in made:
+        if t.kind != "slice" or t.private:
+            continue
+        parts = [
+            sp
+            for sp in layout["specs"]
+            if sp.name == t.name and sp.copy == t.copy and sp.kind == "slice"
+        ]
+        whole = t.sources[0][2]
+        if sum(sp.nbytes for sp in parts) != whole or any(
+            t.name not in located[sp.rank] for sp in parts
+        ):
+            t.private, t.located = True, None
+            own.append(f"{t.name}: its parts are not the owner's copy's bytes once")
 
 
 def _map_peer_arenas(
@@ -561,6 +602,7 @@ def guest_after_load(
         made.append(
             PTensor(rank, sp.name, sp.nbytes, "split", srcs, bmap, copy=sp.copy)
         )
+    _agree_on_slices(directory, rank, world, layout, made, own)
     own += [f"{n}: {why}" for p, n, why in layout["own"] if p == rank]
     for t in made:
         if t.bmap is not None:
