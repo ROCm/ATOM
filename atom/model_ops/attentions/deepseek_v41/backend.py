@@ -195,6 +195,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             index_fp4=model_runner.config.index_cache_dtype == "fp4",
             index_layout=model_runner.config.index_cache_layout,
         )
+        self.mixed_decoder_window = (
+            self.geometry.window_size
+            if self._decoder_replays
+            and getattr(model_runner.config, "enable_mixed_prefill_decode", False)
+            else 0
+        )
         model_runner.forward_vars.update(
             self._compress_plan_buffers(
                 self.geometry, self.max_num_batched_tokens, self.max_bs, self.device
@@ -1036,8 +1042,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
 
     def _publish_decoder(self, step, rows, cache, running_bs, *, num_prefills=None):
         """The `ReplayPlan` of finishing prefill tails and appended decode
-        rows (`tail_spans`), laid out for ``running_bs`` requests (`lay_out_tail`)
-        as a step of their own in the `DECODER_ROWS` buffers -- one set of
+        rows (`tail_spans`), laid out at their live shape on a native mixed
+        step and at the request bucket on a pure prefill. Both use the
+        `DECODER_ROWS` buffers -- one set of
         addresses per request bucket, so its recording (`DecoderGraph`) reads
         what every replay publishes. No compress plan: the forward's
         compression ran over every row."""
@@ -1045,9 +1052,15 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         if num_prefills is None:
             num_prefills = len(step.requests)
         picks = tail_spans(step, window, num_prefills)
-        width = tail_width(running_bs, window, self.max_num_batched_tokens)
-        layout = lay_out_tail(picks, running_bs, width)
         lengths = np.asarray([n for _, n, _ in picks], dtype=np.int32)
+        if 0 < num_prefills < len(step.requests):
+            # Native mixed steps vote eager across DP. Only the last window
+            # of a finishing prompt and each decode's anchor reach the tail.
+            running_bs = len(picks)
+            width = int(lengths.sum())
+        else:
+            width = tail_width(running_bs, window, self.max_num_batched_tokens)
+        layout = lay_out_tail(picks, running_bs, width)
         spans = tuple(
             RequestSpan(span.request_id, span.end - n, int(offset), n, span.slot)
             for (span, n, _), offset in zip(picks, np.cumsum(lengths) - lengths)

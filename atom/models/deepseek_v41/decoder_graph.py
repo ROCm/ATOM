@@ -22,6 +22,7 @@ from .bounded_replay import (
     release_outer,
     rows_of,
     run_decoder_stages,
+    tail_width,
 )
 
 
@@ -77,13 +78,16 @@ class DecoderGraph:
 
         def decode(*rows):
             # Sized only where the stages run: a replay holds them recorded.
-            stages = decoder_stages(
-                forward,
-                self.model.parallel_config,
-                plan.tail.running_tokens,
-                requests,
-                replaying=True,
-            )
+            stages = (None, None)
+            if forward.dp_metadata is not None:
+                bucket = forward.context.running_bs
+                stages = decoder_stages(
+                    forward,
+                    self.model.parallel_config,
+                    tail_width(bucket, self.model.window, self.model.tail_capacity),
+                    bucket,
+                    replaying=True,
+                )
             return self._decode(forward, plan, stages, rows, fused)
 
         if forward.tr_graph == "record_req" and self.records:

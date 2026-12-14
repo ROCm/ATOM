@@ -92,6 +92,9 @@ class DPSyncResult:
     max_seqlen_q_across_dp: int | None = None
     # DP-MAX of the finishing prompts and decode requests on a rank.
     max_final_requests_across_dp: int = 0
+    # Per-rank (tail rows, final queries) when any rank runs a compact tail.
+    # A zero tail count leaves that peer on its usual prefill/decode shape.
+    mixed_decoder_rows: tuple[tuple[int, int], ...] | None = None
 
     @property
     def any_rank_has_prefill(self) -> bool:
@@ -109,6 +112,7 @@ def sync_dp_metadata(
     running_tokens_per_dp_rank: np.ndarray,
     needs_eager: bool = False,
     final_requests: int = 0,
+    mixed_tail_rows: int | None = None,
     local_meets_min_tokens: bool = False,
     local_can_split: bool = False,
     local_ub_tokens: tuple[int, int] = (0, 0),
@@ -123,7 +127,7 @@ def sync_dp_metadata(
     so the step issues one collective instead of two.
 
     One all_gather of ``n_fields`` int32 values per rank. When TBO is off
-    only the first 5 fields are exchanged.
+    only the first 5 fields are exchanged unless a model appends a field.
 
     Layout (``sync`` is ``[n_fields, dp_size]``):
 
@@ -137,6 +141,7 @@ def sync_dp_metadata(
       row 7 : ub0_tokens               -> ub_tokens_across_dp[0]  [TBO prefill only]
       row 8 : ub1_tokens               -> ub_tokens_across_dp[1]  [TBO prefill only]
       row k+0 : max_seqlen_q           -> max_seqlen_q_across_dp (MAX)  [DSpark only]
+      last row: live mixed decoder tail rows, paired with row 4 [V4.1 bounded mixed only]
 
     ``final_requests``: the finishing prompts and decode requests on this
     rank. A mixed step must run the bounded decoder for its decode rows
@@ -167,7 +172,7 @@ def sync_dp_metadata(
     """
     tbo_fields = 9 if tbo_on else 5
     dspark_on = max_seqlen_q is not None
-    n_fields = tbo_fields + (1 if dspark_on else 0)
+    n_fields = tbo_fields + int(dspark_on) + int(mixed_tail_rows is not None)
     local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
     local[0] = scheduled_tokens
     local[1] = scheduled_bs
@@ -181,6 +186,8 @@ def sync_dp_metadata(
         local[8] = local_ub_tokens[1]
     if dspark_on:
         local[tbo_fields + 0] = max_seqlen_q
+    if mixed_tail_rows is not None:
+        local[-1] = mixed_tail_rows
 
     # A group of one is its own row, with nothing to exchange.
     gathered = [local]
@@ -240,6 +247,11 @@ def sync_dp_metadata(
         ub_tokens_across_dp=ub_tokens_across_dp,
         max_seqlen_q_across_dp=max_seqlen_q_across_dp,
         max_final_requests_across_dp=int(sync[4].max()),
+        mixed_decoder_rows=(
+            tuple(zip(sync[-1].tolist(), sync[4].tolist()))
+            if mixed_tail_rows is not None and sync[-1].any()
+            else None
+        ),
     )
 
 

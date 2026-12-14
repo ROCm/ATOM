@@ -3464,6 +3464,9 @@ class ModelRunner:
             dp_group=get_dp_group().cpu_group if dp_size > 1 else None,
             enforce_eager=self.enforce_eager,
             step_needs_eager=self.attn_metadata_builder.step_needs_eager(batch),
+            mixed_decoder_window=getattr(
+                self.attn_metadata_builder, "mixed_decoder_window", 0
+            ),
             capture_sizes=self.capture_sizes_np,
             is_block_drafter=(
                 hasattr(self, "drafter") and self.drafter.is_block_drafter

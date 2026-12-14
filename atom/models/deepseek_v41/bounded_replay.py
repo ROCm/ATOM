@@ -289,9 +289,9 @@ def decoder_stages(forward, parallel_config, width: int, requests: int, replayin
     """The DP stages of layer 20's FFN through layer 38 and of layer 39, or
     ``(None, None)`` where every MoE layer runs the step's own rows.
 
-    A prefilling rank replays and runs ``width`` and ``requests`` rows -- the
-    same on every one, since the group's ``running_bs`` fixes both
-    (`tail_width`) -- and a rank still decoding runs its own rows. Every rank
+    A native mixed rank runs its live tail rows and output queries. Pure
+    prefill peers use ``width`` and ``requests`` from the common bucket
+    (`tail_width`), and a rank still decoding runs its own rows. Every rank
     of a step with no prefill or a TBO-split one runs its own rows, and so does
     a warmup's (``replaying`` False on a prefill: no rank replays). A capture
     context, which declares its shape, has every rank recording this one's
@@ -309,6 +309,23 @@ def decoder_stages(forward, parallel_config, width: int, requests: int, replayin
         prefill = mode.sync.prefill_across_dp
     if not any(prefill):
         return None, None
+
+    compact = mode.sync.mixed_decoder_rows if mode is not None else None
+    if compact is not None:
+        # Mixed ranks run their live widths. Pure prefill and idle peers
+        # retain the request bucket, and a pure decode peer its ordinary rows.
+        shapes = []
+        for (tail, query), is_prefill, tokens in zip(compact, prefill, across):
+            if tail:
+                shapes.append((tail, query))
+            elif is_prefill:
+                shapes.append((width, requests))
+            else:
+                shapes.append((tokens, tokens))
+        tails, queries = zip(*shapes)
+        return DPStage.make(parallel_config, tails), DPStage.make(
+            parallel_config, queries
+        )
 
     def stage(rows):
         tokens = [rows if p else n for p, n in zip(prefill, across)]

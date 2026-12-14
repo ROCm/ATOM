@@ -599,6 +599,7 @@ def _dp_forward(sizes, prefill, *, final=1, tbo=False, is_prefill=True, capture=
     per rank and ``final`` as its largest finishing-request count."""
     sync = SimpleNamespace(
         prefill_across_dp=tuple(prefill),
+        mixed_decoder_rows=None,
         any_rank_has_prefill=any(prefill),
         tbo_collective_active=tbo,
         max_final_requests_across_dp=final,
@@ -655,6 +656,18 @@ def test_a_capture_runs_every_rank_on_the_tail():
     forward = _dp_forward([384, 384], (True, True), capture=True)
     stages = decoder_stages(forward, PARALLEL, 384, 3, replaying=True)
     assert _tables(stages) == ((384, 384), (3, 3))
+
+
+def test_mixed_tail_stages_agree_with_pure_prefill_and_decode_peers():
+    forward = _dp_forward([130, 512, 7, 1], (True, True, False, True))
+    forward.context.forward_mode.sync.mixed_decoder_rows = (
+        (1, 1),
+        (0, 2),
+        (0, 7),
+        (0, 0),
+    )
+    stages = decoder_stages(forward, PARALLEL, 1024, 8, replaying=True)
+    assert _tables(stages) == ((1, 1024, 7, 1024), (1, 8, 7, 8))
 
 
 def test_a_decode_capture_runs_every_row():

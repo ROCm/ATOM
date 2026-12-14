@@ -887,6 +887,18 @@ class ScheduledBatch:
             if n and (finals is None or finals[i])
         )
 
+    def mixed_decoder_tail_rows(self, window: int) -> int:
+        """Live bounded-decoder rows on a native mixed step, zero on its peers."""
+        if not self.is_mixed or self.is_dummy_run:
+            return 0
+        lengths = self.num_scheduled_tokens[: self.total_seqs_num_prefill]
+        finals = self.is_final_chunk
+        return self.total_seqs_num_decode + sum(
+            min(int(n), window)
+            for i, n in enumerate(lengths)
+            if finals is None or finals[i]
+        )
+
 
 def _cut_floor(seq: Sequence, start: int, resume: int) -> int:
     """Where a checkpoint cut of a forward from `start` must land above: where
