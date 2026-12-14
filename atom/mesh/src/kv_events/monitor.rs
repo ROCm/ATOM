@@ -103,8 +103,9 @@ struct Subscription {
     /// lane is freed once both let go of it.
     holder: Option<Arc<Holder>>,
     task: JoinHandle<()>,
-    /// The share group of the rank's device pool, if it is in one.
-    share: Option<ShareGroup>,
+    /// The share group of the rank's device pool, if it is in one. Shared, so that a walk
+    /// that reads the groups copies none of their names.
+    share: Option<Arc<ShareGroup>>,
     /// Whether the rank keeps some of its blocks private: its events do not say which, so
     /// its group is not counted to hold any of them.
     shares_part: bool,
@@ -124,7 +125,7 @@ impl Subscription {
     /// and whether the other ranks of its group copy from it: it shares all its blocks,
     /// and its stream is connected, so that its lane is what its pool holds now and not
     /// what it held when the connection was lost.
-    fn shared(&self) -> Option<(&ShareGroup, Arc<Holder>, bool)> {
+    fn shared(&self) -> Option<(&Arc<ShareGroup>, Arc<Holder>, bool)> {
         let share = self.share.as_ref()?;
         let holder = self.holder.as_ref().filter(|_| !self.task.is_finished())?;
         let donates = !self.shares_part && self.status.lock().connected;
@@ -206,7 +207,7 @@ impl KvEventMonitor {
             ..Default::default()
         }));
         let partition = self.partition(model_id, pool, source.block_size);
-        let share = source.share_group();
+        let share = source.share_group().map(Arc::new);
         let shares_part = source.shares_part();
         let fetches = source.fetches();
         let holder = partition.hold(status.clone()).map(Arc::new);
@@ -382,7 +383,7 @@ impl KvEventMonitor {
         // Each rank's holder is kept until the walk is done: the lane of a rank detached
         // meanwhile stays its own, and its id cannot go to a rank of another group while
         // the walk reads it.
-        let ranks: Vec<(String, ShareGroup, Arc<Holder>, bool, bool)> = (self.subscriptions)
+        let ranks: Vec<(String, Arc<ShareGroup>, Arc<Holder>, bool, bool)> = (self.subscriptions)
             .iter()
             .filter_map(|s| {
                 let (share, holder, donates) = s.shared()?;

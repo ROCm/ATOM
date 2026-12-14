@@ -22,7 +22,9 @@
 pub(crate) struct TieredHit {
     /// The tokens the worker's device cache holds.
     pub device: u32,
-    /// The tokens its engine will copy in from the device pools of its share group.
+    /// The tokens its device cache gains once its engine has copied in from the device
+    /// pools of its share group: the blocks the other pools hold in a row past its own,
+    /// and the blocks of its own that follow them.
     pub shared: u32,
     /// The tokens its engine will load from the store it reads; None when that store was
     /// asked and did not answer.

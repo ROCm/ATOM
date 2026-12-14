@@ -665,10 +665,14 @@ not say which. With a `store`, a rank with `fetch` on also loads from it what
 no pool of its group holds any more, and when its probe finds a block in
 neither, it publishes a `BlockRemoved` for that block with `medium` `CPU`: the
 store evicts on its own and reports to nobody outside its server.
-An ATOMesh router counts for a rank with `fetch` on what its group holds, and
-at `--kv-share-weight` above 0 scores it by that. It counts the blocks of a
-rank with `fetch` off for the other ranks of its group, and none of the blocks
-of a rank with a `share_ratio` below 1.
+An ATOMesh router counts for a rank with `fetch` on what its engine will copy
+in from its group, as the engine does it: the blocks the other ranks' pools
+hold in a row from the first its own device misses (one probe; what a pool
+holds past a gap is not reached), and at `--kv-share-weight` above 0 scores it
+by that. It counts the blocks of a rank with `fetch` off for the other ranks of
+its group, none of the blocks of a rank with a `share_ratio` below 1, and none
+of a rank whose event stream it has lost, until the stream is back. It does not
+know how much room a rank's pool has for the copies.
 The report carries no identity of the UMBP server itself, so a router takes one
 server a node and `address`: engines on one node that reach different servers
 at the same `address` (separate containers on the host network, each with its
