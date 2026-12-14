@@ -500,6 +500,8 @@ class MiniMaxM3MoE(nn.Module):
             # padded intermediate avoids backend pad-skip precision issues.
             self.experts.quant_method.intermediate_pad = 0
         self.experts.swiglu_limit = getattr(config, "swiglu_limit", 7.0)
+        # Under moe_backend=mega: combine in bf16.
+        self.experts.mega_combine_wire = "bf16"
         self.fuse_shared_experts = (
             getattr(self.experts, "num_fused_shared_experts", 0) > 0
         )
@@ -1736,7 +1738,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         **_: object,
     ) -> torch.Tensor | IntermediateTensors:
         # Outside the compiled MiniMaxM3Model on purpose: a supported decode step of
-        # up to MAX_TOKENS tokens runs the mono kernels, everything else the
+        # up to MONO_MAX_ROWS tokens runs the mono kernels, everything else the
         # original model.
         if self._mono.supports(
             input_ids, positions, intermediate_tensors, inputs_embeds

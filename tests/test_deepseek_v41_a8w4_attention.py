@@ -377,10 +377,14 @@ def test_bounded_queries_do_not_reuse_full_step_a8w4_indptrs():
         a8w4_indptrs: dict = field(default_factory=dict)
         window_rows: object = None
 
+    gather = Mock(
+        side_effect=lambda rows, *tables: tuple(t.index_select(0, rows) for t in tables)
+    )
+
     scope = functions(
         "atom/models/deepseek_v41/bounded_replay.py",
         ["indices"],
-        {"replace": replace},
+        {"replace": replace, "_gather_rows": gather},
         class_name="QueryRows",
     )
     original = Step({0: object()}, {2: object()}, object())
@@ -390,6 +394,7 @@ def test_bounded_queries_do_not_reuse_full_step_a8w4_indptrs():
         attention_indices=Mock(return_value=(object(), pptr, object(), eptr))
     )
     _, pp, _, wp = scope["indices"](query, cache, object(), a8w4=True)
+    gather.assert_called_once_with(query.ptr_rows, pptr, eptr)
     child = cache.attention_indices.call_args.args[1]
     assert (
         child.group_indices == {}

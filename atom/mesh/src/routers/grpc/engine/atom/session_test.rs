@@ -418,6 +418,51 @@ async fn one_session_serves_both_ranks_and_each_request_gets_only_its_outputs_in
 }
 
 #[tokio::test]
+async fn an_entry_with_kv_transfer_params_before_its_end_is_the_prefills_early_handoff() {
+    let (ranks, mut calls) = instance().await;
+    let sessions = AtomSessions::default();
+    let prefill = sessions.submit(&ranks[0], spec("p"), vec![1, 2], false);
+    let (mut call, stream) = opening(&mut calls, PROTOCOL_VERSION, prefill).await;
+    let mut stream = stream.unwrap();
+    let seq_id = submitted(&mut call, 1).await["p"].0.seq_id;
+
+    let handoff = serde_json::json!({"transfer_id": "early-1", "dp_rank": 3});
+    let carried = request::value(&handoff).unwrap();
+    let batch = pb::StreamBatch {
+        seq_ids: vec![seq_id],
+        token_counts: vec![0],
+        finished: vec![false],
+        num_cached_tokens: vec![0],
+        kv_transfer_params_outputs: HashMap::from([(0, carried)]),
+        ..Default::default()
+    };
+    call.outbound
+        .send(frames(Body::Stream(batch), Vec::new()))
+        .unwrap();
+    // A request that does not stream reads it too, before its Complete.
+    let first = timeout(HANG, stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Some(Response::Chunk(chunk)) = first.response else {
+        panic!("the handoff is a chunk");
+    };
+    assert!(chunk.token_ids.is_empty());
+    let read: Json = serde_json::from_str(&chunk.kv_transfer_params_json.unwrap()).unwrap();
+    assert_eq!(read, handoff);
+
+    let ended = done(vec![(completion(seq_id, "length"), Vec::new())]);
+    call.outbound.send(ended).unwrap();
+    let last = timeout(HANG, stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(last.response, Some(Response::Complete(_))));
+}
+
+#[tokio::test]
 async fn a_request_that_does_not_stream_completes_with_the_ids_its_entries_carried() {
     let (ranks, mut calls) = instance().await;
     let sessions = AtomSessions::default();

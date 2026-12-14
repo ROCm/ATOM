@@ -9,6 +9,7 @@ at the wrong offset -- so each is pinned here rather than only inside a kernel
 that needs a GPU to run.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -386,3 +387,31 @@ def test_a_replay_buffer_too_long_for_the_lds_is_refused_by_name():
     assert k1.lds_refusal(key(16, 8)) == ""
     why = k1.lds_refusal(key(128, 8))
     assert "ReplaySSM" in why and "cache_len 128" in why
+
+
+def test_a_plan_folds_a_k2_s_mla_post_up_to_the_stage_s_width():
+    pytest.importorskip("flydsl", reason="K2 builds need FlyDSL")
+    from atom.models.kimi_k3.mono.build_plan import K2Constants, K3Plan
+    from atom.models.kimi_k3.mono.kernels.stages import mla_post_plan
+
+    post = K2Constants(
+        layer_id=3,
+        nblocks=2,
+        eps=1e-5,
+        out_eps=1e-5,
+        ln_eps=1e-5,
+        w8=False,
+        mla_post=True,
+    )
+    plan = K3Plan(
+        k1_layers=(),
+        k2_layers=(post, replace(post, layer_id=4, mla_post=False)),
+        state_len=10,
+        state16=False,
+        replay_cap=0,
+        replay_window=0,
+        diag=False,
+    )
+    rows = mla_post_plan.MAX_ROWS
+    assert plan.k2_keys(rows)[3].mla_post and not plan.k2_keys(rows)[4].mla_post
+    assert not plan.k2_keys(rows + 1)[3].mla_post
