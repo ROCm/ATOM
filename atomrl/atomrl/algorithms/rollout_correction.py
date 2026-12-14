@@ -220,6 +220,7 @@ def compute_rollout_rejection_mask(
     token_k3 = torch.exp(log_ratio_safe) - 1.0 - log_ratio_safe
 
     response_mask_bool = response_mask.bool()
+    seq_valid = response_mask_bool.any(dim=-1)
     combined_mask = torch.ones_like(response_mask, dtype=log_ratio.dtype)
     metrics: dict[str, float] = {}
 
@@ -291,15 +292,8 @@ def compute_rollout_rejection_mask(
         combined_mask = combined_mask * token_keep_mask
 
         token_mf = _masked_mean(1.0 - token_keep_mask, response_mask).item()
-        seq_valid = response_mask.sum(dim=-1) > 0
-        seq_keep_tensor = (~((~token_keep_bool) & response_mask_bool)).all(dim=-1)
-        sv_f = seq_valid.float()
-        if sv_f.sum() > 0:
-            seq_mf = (
-                ((1.0 - seq_keep_tensor.float()) * sv_f).sum() / sv_f.sum()
-            ).item()
-        else:
-            seq_mf = 0.0
+        rejected = ((~token_keep_bool) & response_mask_bool).any(dim=-1)
+        seq_mf = _masked_mean(rejected.float(), seq_valid).item()
         metrics[f"rollout_rs_{opt}_masked_fraction"] = token_mf
         metrics[f"rollout_rs_{opt}_seq_masked_fraction"] = seq_mf
 
@@ -308,7 +302,9 @@ def compute_rollout_rejection_mask(
     ).item()
     final_keep = (combined_mask > 0.5) & response_mask_bool
     seq_has_masked = (~final_keep & response_mask_bool).any(dim=-1)
-    metrics["rollout_rs_seq_masked_fraction"] = seq_has_masked.float().mean().item()
+    metrics["rollout_rs_seq_masked_fraction"] = _masked_mean(
+        seq_has_masked.float(), seq_valid
+    ).item()
 
     modified = (response_mask * combined_mask).to(dtype=response_mask.dtype)
     return modified, metrics
@@ -525,7 +521,13 @@ def compute_offpolicy_metrics(
     """Compute off-policy diagnostics: KL, PPL, chi-squared divergence."""
     metrics: dict[str, Any] = {}
 
-    mean_lp_train = _masked_mean(old_log_prob, response_mask, axis=-1)
+    # Empty rows have no likelihood or sequence ratio. Keep the existing
+    # zero-valued token KL metrics when the entire batch is masked.
+    valid_rows = response_mask.bool().any(dim=-1)
+    if not valid_rows.any():
+        return {} if rollout_log_prob is None else {"kl": 0.0, "k3_kl": 0.0}
+
+    mean_lp_train = _masked_mean(old_log_prob, response_mask, axis=-1)[valid_rows]
     training_ppl = torch.exp(-mean_lp_train).mean()
     metrics["training_ppl"] = training_ppl.detach().item()
     metrics["training_log_ppl"] = (-mean_lp_train).mean().detach().item()
@@ -539,7 +541,9 @@ def compute_offpolicy_metrics(
         k3 = torch.exp(log_ratio) - log_ratio - 1
         metrics["k3_kl"] = _masked_mean(k3, response_mask).detach().item()
 
-        mean_lp_rollout = _masked_mean(rollout_log_prob, response_mask, axis=-1)
+        mean_lp_rollout = _masked_mean(rollout_log_prob, response_mask, axis=-1)[
+            valid_rows
+        ]
         metrics["rollout_ppl"] = torch.exp(-mean_lp_rollout).mean().detach().item()
         metrics["rollout_log_ppl"] = (-mean_lp_rollout).mean().detach().item()
 
@@ -555,7 +559,7 @@ def compute_offpolicy_metrics(
         chi2_tok = _masked_mean(rho.square(), response_mask) - 1.0
         metrics["chi2_token"] = chi2_tok.detach().item()
 
-        lr_sum = _masked_sum(log_ratio, response_mask, axis=-1)
+        lr_sum = _masked_sum(log_ratio, response_mask, axis=-1)[valid_rows]
         lr_sum_safe = torch.clamp(lr_sum, min=-SAFETY_BOUND, max=SAFETY_BOUND)
         rho_sq_seq = torch.exp(2.0 * lr_sum_safe)
         chi2_seq = rho_sq_seq.mean() - 1.0

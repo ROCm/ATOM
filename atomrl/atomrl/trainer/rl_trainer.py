@@ -23,6 +23,7 @@ import math
 import os
 import shutil
 import time
+from collections import Counter
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, is_dataclass
@@ -104,6 +105,42 @@ _INSIGHT_LENGTH_EDGES = (
     32768,
     65536,
 )
+
+
+def _reduce_step_metrics(metrics: dict[str, float], device: torch.device) -> None:
+    """Reduce the same keys on all ranks, averaging only reporting ranks.
+
+    Empty shards and fully rejected IcePop weights can omit diagnostics such
+    as ESS. Entropy already has a separate token-weighted reduction.
+    """
+    dist = torch.distributed
+    local = tuple(key for key in metrics if key != "entropy")
+    reported: list[tuple[str, ...]] = [()] * dist.get_world_size()
+    dist.all_gather_object(reported, local)
+    counts = Counter(key for keys in reported for key in keys)
+
+    # Pack by operation to avoid per-key collectives and device readbacks.
+    groups: dict[str, list[str]] = {"max": [], "min": [], "mean": []}
+    for key in sorted(counts):
+        suffix = key.rsplit("/", 1)[-1] if "/" in key else ""
+        groups[suffix if suffix in ("min", "max") else "mean"].append(key)
+
+    for reduction, op, missing in (
+        ("max", dist.ReduceOp.MAX, -math.inf),
+        ("min", dist.ReduceOp.MIN, math.inf),
+        ("mean", dist.ReduceOp.SUM, 0.0),
+    ):
+        keys = groups[reduction]
+        if not keys:
+            continue
+        values = torch.tensor(
+            [metrics.get(key, missing) for key in keys],
+            dtype=torch.float64,
+            device=device,
+        )
+        dist.all_reduce(values, op=op)
+        for key, value in zip(keys, values.tolist()):
+            metrics[key] = value / counts[key] if reduction == "mean" else value
 
 
 def _insight_ids(first_group: int, rows: int, per_group: int) -> dict[str, list[int]]:
@@ -5076,20 +5113,7 @@ class RLTrainer:
                 torch.distributed.all_reduce(_et, op=torch.distributed.ReduceOp.SUM)
                 if float(_et[1].item()) > 0:
                     metrics["entropy"] = float(_et[0].item() / _et[1].item())
-                for k in list(metrics.keys()):
-                    if k == "entropy":
-                        continue  # already reduced (token-weighted) above
-                    if k.endswith("/max"):
-                        op = torch.distributed.ReduceOp.MAX
-                    elif k.endswith("/min"):
-                        op = torch.distributed.ReduceOp.MIN
-                    else:
-                        op = torch.distributed.ReduceOp.AVG
-                    t = torch.tensor(
-                        metrics[k], dtype=torch.float64, device=self._device
-                    )
-                    torch.distributed.all_reduce(t, op=op)
-                    metrics[k] = float(t.item())
+                _reduce_step_metrics(metrics, self._device)
 
             # Validation
             val_steps = getattr(self.config, "val_steps", 0)
@@ -5292,6 +5316,7 @@ class RLTrainer:
         rollout_log_probs: torch.Tensor,
         response_mask: torch.Tensor,
         *,
+        generation_mask: torch.Tensor | None = None,
         bucket_edges: tuple[int, ...] = (128, 512, 1024, 2048, 4096),
     ) -> dict[str, float]:
         """Measure rollout/train drift in response-relative position buckets."""
@@ -5312,7 +5337,11 @@ class RLTrainer:
         response_mask = response_mask[..., :width]
 
         mask = response_mask.bool()
-        positions = response_mask.long().cumsum(dim=-1) - 1
+        # Loss masking can leave holes. Count positions on the original
+        # generated response and compare only tokens retained by the loss.
+        if generation_mask is None:
+            generation_mask = response_mask
+        positions = generation_mask[..., :width].long().cumsum(dim=-1) - 1
         delta = rollout_log_probs.float() - old_log_probs.float()
         metrics: dict[str, float] = {}
         start = 0
@@ -5942,6 +5971,7 @@ class RLTrainer:
                 for i in range(response_mask.shape[0])
             ]
 
+            generation_mask = response_mask
             tensors = self._rollout_batch_tensors(
                 sequences=sequences,
                 seq_mask=seq_mask,
@@ -6041,6 +6071,7 @@ class RLTrainer:
                     old_log_probs,
                     _rlp_ray,
                     response_mask,
+                    generation_mask=generation_mask,
                 )
             if (
                 _rlp_ray is not None

@@ -1301,3 +1301,81 @@ def test_generation_metrics_follow_balanced_rows() -> None:
     assert metrics["timing_per_token_ms/gen"] == 250.0
     assert metrics["global_seqlen/max"] == 6.0
     assert batch["response_mask"].sum().item() == 2
+
+
+def _distributed_rollout_metrics_worker(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.rollout_correction import compute_rollout_correction_weights
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    try:
+        for empty, reject_all in ((False, False), (True, False), (False, True)):
+            mask = torch.ones(1, 2)
+            if empty and rank == 0:
+                mask.zero_()
+            ratio = torch.full_like(mask, 2.0 if rank == 0 or reject_all else 0.0)
+            _, stats = compute_rollout_correction_weights(
+                ratio, mask, rollout_is_threshold="0.5_2.0"
+            )
+            metrics = {
+                "loss": float(rank),
+                "len/max": 2.0 + rank,
+                "len/min": 2.0 + rank,
+            }
+            metrics.update(stats)
+            metrics["entropy"] = 0.75
+            if rank:
+                metrics = dict(reversed(metrics.items()))
+                metrics["only/min"] = 7.0
+            else:
+                metrics["only/max"] = -7.0
+            rl_trainer._reduce_step_metrics(metrics, torch.device("cpu"))
+            assert metrics["loss"] == 0.5
+            assert metrics["entropy"] == 0.75
+            assert metrics["len/max"] == 3.0
+            assert metrics["len/min"] == 2.0
+            assert metrics["only/min"] == 7.0
+            assert metrics["only/max"] == -7.0
+            ess = "rollout_is_eff_sample_size"
+            if reject_all:
+                assert ess not in metrics
+            else:
+                assert metrics[ess] == pytest.approx(1.0)
+            assert metrics["rollout_is_mean"] == (
+                0.0 if reject_all else 1.0 if empty else 0.5
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_distributed_rollout_metrics_allow_missing_ess(tmp_path) -> None:
+    torch.multiprocessing.spawn(
+        _distributed_rollout_metrics_worker,
+        args=((tmp_path / "init").as_uri(),),
+        nprocs=2,
+    )
+
+
+def test_position_buckets_keep_original_token_indices_after_filtering() -> None:
+    generated = torch.ones(1, 129, dtype=torch.long)
+    valid = generated.clone()
+    valid[0, 0] = 0
+    rollout = torch.zeros(1, 129)
+    rollout[0, 0] = float("nan")
+    rollout[0, -1] = 0.5
+    got = RLTrainer._mismatch_by_response_position(
+        torch.zeros(1, 130), rollout, valid, generation_mask=generated
+    )
+    assert got["rollout_corr/pos_0_127/tokens"] == 127
+    assert got["rollout_corr/pos_0_127/abs_diff"] == 0.0
+    assert got["rollout_corr/pos_128_511/tokens"] == 1
+    assert got["rollout_corr/pos_128_511/abs_diff"] == 0.5

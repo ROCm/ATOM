@@ -180,3 +180,32 @@ def test_large_sequence_weights_have_finite_ordered_extrema(length) -> None:
     maximum = metrics["rollout_corr/rollout_is_max"]
     assert math.isfinite(maximum)
     assert metrics["rollout_corr/rollout_is_min"] == maximum
+
+
+@pytest.mark.parametrize("rs", ["token_k1", "seq_sum_k1", "token_k1,seq_sum_k1"])
+def test_offpolicy_metrics_ignore_empty_rows(rs) -> None:
+    from atomrl.algorithms.rollout_correction import (
+        compute_rollout_correction_and_rejection_mask,
+    )
+
+    def compute(mask):
+        old = torch.full_like(mask, -1.0)
+        return compute_rollout_correction_and_rejection_mask(
+            old, old - 2.0, mask, rollout_rs=rs, rollout_rs_threshold=2.0
+        )
+
+    _, kept, got = compute(torch.tensor([[0.0], [1.0]]))
+    _, _, expected = compute(torch.ones(1, 1))
+    assert torch.count_nonzero(kept) == 0
+    assert got == pytest.approx(expected)
+    assert got["rollout_corr/rollout_rs_seq_masked_fraction"] == 1.0
+
+
+def test_offpolicy_metrics_omit_undefined_empty_diagnostics() -> None:
+    from atomrl.algorithms.rollout_correction import compute_offpolicy_metrics
+
+    old = torch.zeros(2, 1)
+    empty = torch.zeros_like(old)
+    assert compute_offpolicy_metrics(old, None, empty) == {}
+    metrics = compute_offpolicy_metrics(old, old, empty)
+    assert metrics == {"kl": 0.0, "k3_kl": 0.0}
