@@ -46,7 +46,7 @@ def _batch(*, seqs, tokens=None, prefill_tokens=0, q=1):
         # this stub's per-seq length the way `prepare_model` passes the shrink's.
         max_seqlen_q=q,
         is_dummy_run=False,
-        final_prefill_requests=lambda: 0,
+        decoder_output_requests=lambda: 0,
     )
 
 

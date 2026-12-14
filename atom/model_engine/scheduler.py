@@ -873,16 +873,30 @@ class ScheduledBatch:
             return True
         return any(self.is_final_chunk)
 
-    def final_prefill_requests(self) -> int:
-        """The requests whose prompt this batch's prefill finishes; none for a
-        dummy batch, whose rows belong to no request."""
-        if self.is_dummy_run or not self.total_seqs_num_prefill:
+    def decoder_output_requests(self) -> int:
+        """Finishing prompts and decode requests on this rank's step."""
+        if self.is_dummy_run:
             return 0
+        if not self.total_seqs_num_prefill:
+            return self.total_seqs_num_decode
         finals = self.is_final_chunk
-        return sum(
+        prefill_tokens = self.num_scheduled_tokens[: self.total_seqs_num_prefill]
+        return self.total_seqs_num_decode + sum(
             1
-            for i, n in enumerate(self.num_scheduled_tokens)
+            for i, n in enumerate(prefill_tokens)
             if n and (finals is None or finals[i])
+        )
+
+    def mixed_decoder_tail_rows(self, window: int) -> int:
+        """Live bounded-decoder rows on a native mixed step, zero on its peers."""
+        if not self.is_mixed or self.is_dummy_run:
+            return 0
+        lengths = self.num_scheduled_tokens[: self.total_seqs_num_prefill]
+        finals = self.is_final_chunk
+        return self.total_seqs_num_decode + sum(
+            min(int(n), window)
+            for i, n in enumerate(lengths)
+            if finals is None or finals[i]
         )
 
 

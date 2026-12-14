@@ -224,6 +224,7 @@ class ForwardMode:
         graph_shapes: Container[tuple[int, int]] | None = None,
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
+        mixed_decoder_window: int = 0,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
 
@@ -258,7 +259,12 @@ class ForwardMode:
             tbo_on=tbo_on,
             running_tokens_per_dp_rank=running_tokens_per_dp_rank,
             needs_eager=step_needs_eager,
-            final_requests=batch.final_prefill_requests(),
+            final_requests=batch.decoder_output_requests(),
+            mixed_tail_rows=(
+                batch.mixed_decoder_tail_rows(mixed_decoder_window)
+                if mixed_decoder_window
+                else None
+            ),
             local_meets_min_tokens=meets_min,
             local_can_split=can_split,
             local_ub_tokens=(ub0, ub1),

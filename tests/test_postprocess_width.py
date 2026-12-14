@@ -411,7 +411,7 @@ def test_prefill_really_does_run_wider_than_it_scheduled():
             total_tokens_num=9,
             total_seqs_num=3,
             is_dummy_run=False,
-            final_prefill_requests=lambda: 0,
+            decoder_output_requests=lambda: 0,
         ),
         dp_size=1,
         dp_group=None,
