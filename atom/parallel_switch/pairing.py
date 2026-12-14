@@ -17,7 +17,11 @@ a rank's own shards stay in place. A P tensor's bytes come from T as one of:
 - ``slice``: the P tensor is a part of a tensor T holds whole on every rank
   (a TP shard of a DP layout's copy): T -> P reads it from the T copy on its
   own GPU, P -> T writes every copy from the parts. Each T copy is permuted
-  so that the parts lie back to back ("T side" ``Permute``s).
+  so that the parts lie back to back ("T side" ``Permute``s);
+- ``reshard``: each layout splits the tensor its own way, rank for rank of
+  the same size (experts whole by EP rank vs every expert's TP slice): an
+  all-to-all (``reshard.reshard_moves``), each side's part permuted so that
+  what one rank sends another lies back to back.
 
 A switch T -> P is the byte moves (``relayout.Plan``), then the per-rank
 permutations; P -> T is the inverse permutations, then the reverse moves.
@@ -43,7 +47,7 @@ class PTensor:
     rank: int
     name: str
     nbytes: int
-    kind: str  # "split" | "replicated" | "runs" | "slice"
+    kind: str  # "split" | "replicated" | "runs" | "slice" | "reshard"
     sources: list[tuple[int, int, int]]
     bmap: BlockMap | None = None  # split only; None: concat order is full order
     # the guest keeps its own copy (its bytes are not a permutation of the
@@ -59,6 +63,12 @@ class PTensor:
     # kind "slice": where this part's blocks are in the T copy (``reshard.
     # locate``; None: the guest keeps its own, the part carries T's bytes)
     located: BlockMap | None = None
+    # kind "reshard": the equal blocks `locate` found (by first member); then
+    # (planned) this part's moves ``(T rank, T offset, P offset, bytes)``,
+    # and on the first part each T rank's permute
+    classes: dict | None = None
+    moves: list | None = None
+    t_maps: list | None = None
 
     def __post_init__(self):
         if self.kind == "runs":
@@ -70,6 +80,9 @@ class PTensor:
         elif self.kind == "replicated":
             if any(n != self.nbytes for _, _, n in self.sources):
                 raise ValueError(f"{self.name}: a copy's size differs")
+        elif self.kind == "reshard":
+            if sum(n for _, _, n in self.sources) < self.nbytes:
+                raise ValueError(f"{self.name}: T parts smaller than the tensor")
         elif self.kind == "slice":
             if any(n <= self.nbytes for _, _, n in self.sources):
                 raise ValueError(f"{self.name}: a part no smaller than the copy")
@@ -244,6 +257,19 @@ def pair(
             if c == 0 and t.bmap is not None and not t.bmap.identity:
                 for r, o in own.items():
                     permutes.append(Permute(r, o, widen(t.bmap), t_side=True))
+            continue
+        if t.kind == "reshard":
+            # every rank's part is its own (a DP guest's ranks are "copies"
+            # by name only): each written back
+            own = {r: o for r, o, _ in t.sources}
+            for r, t_at, p_at, n in t.moves:
+                to_p.append(Piece(n, (r, own[r] + t_at), ((t.rank, base + p_at),)))
+                to_t.append(Piece(n, (t.rank, base + p_at), ((r, own[r] + t_at),)))
+            if t.bmap is not None and not t.bmap.identity:
+                permutes.append(Permute(t.rank, base, widen(t.bmap)))
+            for r, m in enumerate(t.t_maps or ()):
+                if not m.identity:
+                    permutes.append(Permute(r, own[r], widen(m), t_side=True))
             continue
         if t.kind == "runs":
             shard_at = {s: off for s, off, _ in t.sources}

@@ -560,3 +560,35 @@ def test_flash_arena_per_gpu_dep4_and_tp4(capsys):
     # the TP4 side's slices leave holes too small for the largest copies
     # (embed, lm_head, dense MLP): ~2 GiB of them unused
     assert dep_bytes <= got["dep4_owner"] < dep_bytes + 5 * GIB // 2
+
+
+def test_flash_dep4_vs_pure_tp4_bytes_across_gpus(capsys):
+    """MiniMax-M3.1-Flash, DEP4 vs TP4 with its experts TP-split: the
+    experts' all-to-all (`reshard.reshard_moves`, here on 128 experts each a
+    block a TP slice) sends 3/4 of each GPU's 51.1 GiB of experts to the
+    others, both ways; the arena stays the DEP4 side's weights (each rank's
+    expert part the same size on both sides, in place)."""
+    from atom.parallel_switch.reshard import BlockMap, reshard_moves
+
+    experts = 128
+    # TP part p: block (e, p) of every expert; EP part r: experts 32r.. whole
+    located = []
+    for p in range(R):
+        idx = torch.arange(experts) * R + p
+        located.append(BlockMap(1, idx, torch.zeros(1, dtype=torch.int64), experts))
+    moves, _, _ = reshard_moves(located, [experts * R // R] * R)
+    cross = sum(n for p, mv in enumerate(moves) for r, _, _, n in mv if r != p)
+    share = cross / (experts * R)
+    assert share == 0.75
+    sizes, _ = _flash_sizes()
+    expert_gib = sum(n for n, k in sizes.values() if k == "expert") / R / GIB
+    non_expert_gib = sum(n for n, k in sizes.values() if k != "expert") / GIB
+    moved = share * expert_gib
+    with capsys.disabled():
+        print(
+            f"\nparallel switch DEP4 <-> pure TP4 (Flash): {moved:.1f} GiB of "
+            f"experts a GPU across GPUs each way, + {non_expert_gib * 3 / 4:.1f}"
+            f" GiB of non-expert gathered on the way to DEP4; at ~110 GiB/s a "
+            f"GPU: {moved / 110:.2f} s to TP4, "
+            f"{(moved + non_expert_gib * 3 / 4) / 110:.2f} s to DEP4"
+        )

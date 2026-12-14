@@ -113,9 +113,58 @@ def _dp_tp_models(role, rank, dp_side):
     return root, expect
 
 
+def _expert_models(role, rank, ep_side):
+    """MXFP4-like fused experts (packed fp4 bytes, e8m0 scales a 32-group)
+    laid out by EP (``ep_side``: each rank its experts whole) or by TP (each
+    rank every expert's slice of the intermediate dim: w13's gate and up
+    rows, w2's packed K), each rank's processed as aiter shuffles it."""
+    sys.path.insert(0, os.path.dirname(__file__))
+    from test_parallel_switch_mega import shuffle_scale, shuffle_weight
+
+    g = torch.Generator().manual_seed(9)
+    E, I, H = 8, 1024, 256
+
+    def u8(*s):
+        return torch.randint(0, 256, s, dtype=torch.uint8, generator=g)
+
+    def tp_rows(t):  # gate and up rows, each its slice
+        gate, up = t.chunk(2, 1)
+        return torch.cat([gate.chunk(R, 1)[rank], up.chunk(R, 1)[rank]], 1)
+
+    def mine(t, rows):
+        if ep_side:
+            return t.chunk(R, 0)[rank].contiguous()
+        return (tp_rows(t) if rows else t.chunk(R, 2)[rank]).contiguous()
+
+    root = nn.Module()
+    expect = {}
+    for l in range(2):
+        m = nn.Module()
+        w13, s13 = mine(u8(E, 2 * I, H // 2), True), mine(u8(E, 2 * I, H // 32), True)
+        w2, s2 = mine(u8(E, H, I // 2), False), mine(u8(E, H, I // 32), False)
+        e = w13.shape[0]
+        params = {
+            "w13_weight": shuffle_weight(w13, False, True),
+            "w13_weight_scale": shuffle_scale(
+                s13.reshape(-1, s13.shape[-1]), e, False, True
+            ),
+            "w2_weight": shuffle_weight(w2, False, False),
+            "w2_weight_scale": shuffle_scale(
+                s2.reshape(-1, s2.shape[-1]), e, False, False
+            ),
+        }
+        for n, t in params.items():
+            setattr(m, n, nn.Parameter(t.clone(), requires_grad=False))
+            expect[f"l{l}.{n}"] = t.clone()
+        setattr(root, f"l{l}", m)
+    return root, expect
+
+
 def _models_for(role, rank, layout):
     if layout in ("tp_owner", "dp_owner"):
         return _models(role, rank)
+    if layout in ("dep_puretp", "puretp_dep"):
+        return _expert_models(role, rank, (role == "owner") == (layout == "dep_puretp"))
     # "dep_tp": a DEP owner, a TP guest; "tp_dep": the other way round
     return _dp_tp_models(role, rank, (role == "owner") == (layout == "dep_tp"))
 
@@ -155,7 +204,7 @@ def _body(role, rank, port, d, q, layout):
     from atom.parallel_switch import runtime as rt
 
     model, expect = _models_for(role, rank, layout)
-    dp = layout in ("dp_owner", "dep_tp")
+    dp = layout in ("dp_owner", "dep_tp", "dep_puretp")
 
     def check():
         got = dict(model.named_parameters()) | dict(model.named_buffers())
@@ -195,12 +244,12 @@ def _body(role, rank, port, d, q, layout):
             nn.ModuleList([model]),
             torch.device("cpu"),
             rank,
-            1 if layout == "tp_dep" else R,  # a DP guest: an engine a GPU
+            1 if layout in ("tp_dep", "puretp_dep") else R,  # DP: an engine a GPU
             d,
             import_arena=lambda m: torch.from_file(
                 m[0], shared=True, size=m[1], dtype=torch.uint8
             ),
-            tp=R if layout == "dep_tp" else 1,
+            tp=R if layout in ("dep_tp", "dep_puretp") else 1,
         )
         assert not st.unswitchable, st.unswitchable
         rt._wait(d, [f"on_guest{i}" for i in range(R)])
@@ -209,11 +258,15 @@ def _body(role, rank, port, d, q, layout):
         q.put((role, rank, ok))
 
 
-@pytest.mark.parametrize("layout", ["tp_owner", "dp_owner", "dep_tp", "tp_dep"])
+@pytest.mark.parametrize(
+    "layout",
+    ["tp_owner", "dp_owner", "dep_tp", "tp_dep", "dep_puretp", "puretp_dep"],
+)
 def test_owner_guest_switch(tmp_path, layout):
     """``tp_owner`` / ``dp_owner``: a TP4 or DEP4 owner and a PP4 guest;
     ``dep_tp``: a DEP4 owner and a TP4 guest (experts EP-split on both);
-    ``tp_dep``: the other way round."""
+    ``tp_dep``: the other way round; ``dep_puretp`` / ``puretp_dep``: the
+    same with the TP4 side's experts TP-split (an all-to-all)."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]

@@ -254,3 +254,34 @@ def test_parts_located_in_a_whole_copy_make_one_permutation():
     assert torch.equal(region, torch.cat([p.view(-1) for p in parts]))
     # a part that is not in it
     assert locate(full, torch.full((64, 64), 7, dtype=torch.uint8)) is None
+
+
+def test_an_all_to_all_reshard_with_equal_blocks_in_every_part():
+    """Experts whole a rank (EP) vs every expert's slice a rank (TP), zero
+    padding in every expert: the TP parts located among the EP parts, equal
+    blocks dealt once each, then the permuted EP parts moved a piece a pair
+    of ranks and each TP part permuted back."""
+    from atom.parallel_switch.reshard import locate, reshard_moves
+
+    g = torch.Generator().manual_seed(4)
+    full = torch.randint(0, 256, (8, 64, 128), dtype=torch.uint8, generator=g)
+    full[:, :, 96:] = 0  # padding every expert has, in every TP slice
+    ep = [p.contiguous().view(-1) for p in full.chunk(4, 0)]
+    tp = [p.contiguous().view(-1) for p in full.chunk(4, 2)]
+    whole = torch.cat(ep)
+    classes = {}
+    located = [locate(whole, p, classes=classes) for p in tp]
+    assert classes
+    moves, p_maps, t_maps = reshard_moves(located, [p.numel() for p in ep], classes)
+    sent = [p.clone() for p in ep]
+    for r, m in enumerate(t_maps):
+        to_concat(sent[r], m, torch.empty_like(sent[r]))
+    for p, part in enumerate(tp):
+        got = torch.empty_like(part)
+        assert len(moves[p]) == 4  # one piece from each EP rank
+        for r, t_at, p_at, n in moves[p]:
+            got[p_at : p_at + n] = sent[r][t_at : t_at + n]
+        to_full(got, p_maps[p], torch.empty_like(got))
+        assert torch.equal(got, part)
+    with pytest.raises(ValueError):
+        reshard_moves(located[:3], [p.numel() for p in ep], classes)

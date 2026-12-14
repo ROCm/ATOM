@@ -184,7 +184,9 @@ def find_block_map(
     return None
 
 
-def locate(full: torch.Tensor, part: torch.Tensor, blocks=_BLOCKS) -> BlockMap | None:
+def locate(
+    full: torch.Tensor, part: torch.Tensor, blocks=_BLOCKS, classes: dict | None = None
+) -> BlockMap | None:
     """Where ``part``'s blocks are in ``full`` (a slice of it, e.g. a TP shard
     of a tensor another layout holds whole): a map from ``part``'s blocks to
     ``full``'s (``nbytes`` the part's), at the largest block size that places
@@ -209,8 +211,78 @@ def locate(full: torch.Tensor, part: torch.Tensor, blocks=_BLOCKS) -> BlockMap |
         index[p_order] = f_order[torch.minimum(lo + nth, hi - 1)]
         if torch.equal(fb.view(-1, block)[index], pb.view(-1, block)):
             zero = torch.zeros(1, dtype=index.dtype, device=index.device)
-            return compress(BlockMap(block, index, zero, pb.numel()))
+            got = compress(BlockMap(block, index, zero, pb.numel()))
+            if classes is not None:
+                # the full's blocks of equal bytes this part uses, each class
+                # by its members (`reshard_moves` shares them between parts)
+                dup = torch.unique(lo[(hi - lo) > 1])
+                for a in dup.tolist():
+                    b = int(torch.searchsorted(sorted_f, sorted_f[a], side="right"))
+                    classes[int(f_order[a])] = f_order[a:b].sort().values.cpu()
+            return got
     return None
+
+
+def reshard_moves(
+    located: list[BlockMap], t_bytes: list[int], classes: dict | None = None
+) -> tuple[list[list[tuple[int, int, int, int]]], list[BlockMap], list[BlockMap]]:
+    """Plan an all-to-all re-shard: P part ``p`` is the blocks
+    ``located[p]`` of the concat of the T parts (``t_bytes`` each, in rank
+    order), the P parts together each of those blocks once (equal blocks,
+    ``classes`` by `locate`, dealt to the parts in order). Each T part is
+    permuted so that what goes to each P rank lies back to back in P rank
+    order, moved as one piece a pair of ranks, and each P part permuted from
+    source rank order to its own. Returns, per P rank, its moves ``(T rank,
+    offset in the permuted T part, offset in the P part before its permute,
+    bytes)``; the P permutes; the T permutes (concat order = the permuted
+    order). Raises ``ValueError`` if the parts are not one permutation."""
+    block = located[0].block
+    if any(m.block != block for m in located) or any(n % block for n in t_bytes):
+        raise ValueError("the parts were located at different block sizes")
+    nb = [n // block for n in t_bytes]
+    starts = torch.tensor([0] + nb).cumsum(0)
+    total = int(starts[-1])
+    idx = [m.index(device="cpu").to(torch.int64) for m in located]
+    flat = torch.cat(idx)
+    for members in (classes or {}).values():
+        members = members.to(torch.int64)
+        at = torch.nonzero(torch.isin(flat, members)).flatten()
+        if at.numel() != members.numel():
+            raise ValueError("equal blocks used more or fewer times than held")
+        flat[at] = members
+    if flat.numel() != total or not torch.equal(
+        flat.sort().values, torch.arange(total)
+    ):
+        raise ValueError("the parts are not the T parts' blocks, each once")
+    idx = list(flat.split([i.numel() for i in idx]))
+    zero = torch.zeros(1, dtype=torch.int64)
+    moves: list[list] = []
+    p_maps: list[BlockMap] = []
+    by_t: list[list[torch.Tensor]] = [[] for _ in nb]
+    for p, ip in enumerate(idx):
+        src = torch.searchsorted(starts, ip, right=True) - 1
+        order = torch.argsort(src, stable=True)
+        p_maps.append(compress(BlockMap(block, order, zero, ip.numel() * block)))
+        counts = torch.bincount(src, minlength=len(nb)).tolist()
+        mine, at_p = [], 0
+        for r, c in enumerate(counts):
+            local = ip[src == r] - starts[r]
+            by_t[r].append(local)
+            if c:
+                mine.append([r, None, at_p * block, c * block])
+            at_p += c
+        moves.append(mine)
+    t_maps = []
+    for r, parts in enumerate(by_t):
+        at_t = 0
+        for p, local in enumerate(parts):
+            for mv in moves[p]:
+                if mv[0] == r:
+                    mv[1] = at_t * block
+            at_t += local.numel()
+        inner = torch.cat(parts)
+        t_maps.append(compress(BlockMap(block, inner, zero, nb[r] * block)))
+    return [[tuple(mv) for mv in m] for m in moves], p_maps, t_maps
 
 
 def merge_located(full: torch.Tensor, parts: list[BlockMap]) -> BlockMap | None:

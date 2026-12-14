@@ -47,7 +47,13 @@ from atom.parallel_switch.pairing import (
     joint_layout,
     pair,
 )
-from atom.parallel_switch.reshard import MapCache, find_runs, locate, merge_located
+from atom.parallel_switch.reshard import (
+    MapCache,
+    find_runs,
+    locate,
+    merge_located,
+    reshard_moves,
+)
 
 logger = logging.getLogger("atom")
 
@@ -479,9 +485,33 @@ def guest_after_load(
                     )
                 )
             else:
-                unswitchable.append(f"{sp.name}: owner copies differ")
+                # each layout splits it its own way (experts whole by EP rank,
+                # or every expert's TP slice): its blocks among the owner's
+                classes: dict = {}
+                got = locate(torch.cat(shards), full_b, classes=classes)
+                if got is None:
+                    unswitchable.append(
+                        f"{sp.name}: owner parts differ and this part is not "
+                        "made of their bytes (blocks of 8 B or more)"
+                    )
+                else:
+                    made.append(
+                        PTensor(
+                            rank,
+                            sp.name,
+                            sp.nbytes,
+                            "reshard",
+                            srcs,
+                            copy=sp.copy,
+                            located=got.to_host(),
+                            classes=classes,
+                        )
+                    )
             continue
         if sp.kind == "slice":
+            if not all(torch.equal(x, shards[0]) for x in shards[1:]):
+                unswitchable.append(f"{sp.name}: a part of owner parts that differ")
+                continue
             # where this part is in the owner's copy on this GPU; nowhere:
             # the guest keeps its own, the part carries the owner's bytes
             got = locate(shards[rank % len(shards)], full_b)
@@ -602,6 +632,32 @@ def _slice_maps(state: SwitchState, layout: dict, p_tensors: list) -> list[str]:
     return bad
 
 
+def _reshard_maps(p_tensors: list) -> list[str]:
+    """Each ``reshard`` tensor's all-to-all (`reshard.reshard_moves`), on its
+    parts; what cannot be made so."""
+    parts: dict[str, list] = {}
+    for t in p_tensors:
+        if t.kind == "reshard":
+            parts.setdefault(t.name, []).append(t)
+    bad = []
+    for name, ts in parts.items():
+        ts.sort(key=lambda t: t.rank)
+        classes = {}
+        for t in ts:
+            classes.update(t.classes or {})
+        try:
+            moves, p_maps, t_maps = reshard_moves(
+                [t.located for t in ts], [n for _, _, n in ts[0].sources], classes
+            )
+        except ValueError as e:
+            bad.append(f"{name}: {e}")
+            continue
+        for t, mv, m in zip(ts, moves, p_maps):
+            t.moves, t.bmap, t.classes = mv, m, None
+        ts[0].t_maps = t_maps
+    return bad
+
+
 def _make_plan(state: SwitchState) -> dict:
     d = state.directory
     (layout,) = _wait(d, ["layout.pt"])
@@ -609,6 +665,9 @@ def _make_plan(state: SwitchState) -> dict:
     p_tensors = [t for m in made for t in m["made"]]
     bad = [u for m in made for u in m["unswitchable"]]
     bad += _slice_maps(state, layout, p_tensors)
+    bad += _reshard_maps(p_tensors)
+    if bad:
+        return {"plan": None, "unswitchable": bad}  # refused, not planned
     t_off = {
         r: {n: (o, layout["t_sizes"][r][n]) for n, o in offs.items()}
         for r, offs in layout["t_off"].items()
