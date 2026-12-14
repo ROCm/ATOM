@@ -2502,3 +2502,61 @@ async fn moriio_write_prefill_failure_cancels_pending_decode_and_releases_load()
     wait_load(&p.worker, 0).await;
     wait_load(&d.worker, 0).await;
 }
+
+/// The P/D router built for `--backend vllm` (`PDRouter::new`, from the app context's
+/// backend profile) sends a rank in vLLM's `X-data-parallel-rank` header and leaves the
+/// body as it is. The worker is rank 3 of the deployment and the second engine of its
+/// own API server, whose ranks start at 2: the header carries that index, 1.
+#[tokio::test]
+async fn a_vllm_pd_router_names_a_ranks_local_index_in_the_rank_header() {
+    use crate::{
+        app_context::AppContext,
+        config::{BackendType, PolicyConfig, RouterConfig, RoutingMode, VllmKvConnector},
+        core::prepare_pool::PreparePoolRuntime,
+    };
+
+    let p = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let d = IngressBackend::start(WorkerType::Decode).await;
+    let config = RouterConfig {
+        mode: RoutingMode::PrefillDecode {
+            prefill_urls: vec![(p.worker.url().to_string(), None)],
+            decode_urls: vec![d.worker.url().to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        },
+        policy: PolicyConfig::RoundRobin,
+        backend: BackendType::Vllm,
+        vllm_kv_connector: VllmKvConnector::MoriioRead,
+        ..Default::default()
+    };
+    let pool = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+    let app = Arc::new(
+        AppContext::from_config(config, 5, pool.handle())
+            .await
+            .unwrap(),
+    );
+    app.worker_registry.register(p.worker.clone());
+    app.worker_registry.register(d.worker.clone());
+    let router = PDRouter::new(&app).await.unwrap();
+
+    let rank = DPAwareWorkerBuilder::new_with_type("http://decode:8000", 3, 2, WorkerType::Decode)
+        .first_rank(2)
+        .build();
+    let body = json!({"model": "m", "prompt": "hi"});
+    for route in ["/v1/completions", "/v1/chat/completions"] {
+        let (prepared, headers) = router
+            .prepare_worker_request(&rank, route, body.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(prepared, body, "{route}");
+        assert_eq!(
+            headers[super::super::ingress::DP_RANK_HEADER],
+            "1",
+            "{route}"
+        );
+    }
+}
