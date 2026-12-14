@@ -1022,12 +1022,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # serial one at verify windows >= ~12 tokens (measured on gfx950), so
     # "auto" keeps practical MTP windows on the serial route.
     "ATOM_REPLAYSSM_ROUTE": lambda: os.getenv("ATOM_REPLAYSSM_ROUTE", "auto").lower(),
-    # Set to 1 to run the SGLang plugin's GDN verify (MTP target-verify) conv,
-    # SiLU, q/k/v split and gating in one Triton launch instead of two. Only
-    # ReplaySSM's verify of 4 draft tokens on the TP2 shape (8 key / 24 value
-    # heads of dim 128, BF16 activations) with a 4-wide conv without bias and
-    # SiLU qualifies; anything else, or metadata the kernel does not accept,
-    # keeps the two-launch path. Read once at plugin import.
+    # Set to 1 to run the SGLang plugin's GDN verify under ReplaySSM (MTP
+    # target-verify) conv, SiLU, q/k/v split and gating in one Triton launch
+    # instead of two: causal_conv1d_update computes the gates in the conv
+    # launch. Read when each GDN layer is built.
     "ATOM_SGLANG_REPLAYSSM_FUSED_FRONT": lambda: _flag_env(
         "ATOM_SGLANG_REPLAYSSM_FUSED_FRONT", "0"
     ),
