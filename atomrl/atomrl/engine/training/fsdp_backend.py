@@ -577,6 +577,7 @@ def _apply_fsdp2_sharding(
         )
     else:
         load_full_state(model, full_state, cpu_offload=offload_policy is not None)
+    model._atomrl_fsdp_group = mesh.get_group()
     model._atomrl_cpu_offload_policy = offload_policy is not None
 
     logger.info(

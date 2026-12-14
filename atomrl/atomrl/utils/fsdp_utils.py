@@ -212,7 +212,7 @@ def clip_fsdp_model_grad_norm_(model: nn.Module, max_norm: float) -> torch.Tenso
             model,
             max_norm,
             torch.device("cuda", torch.cuda.current_device()),
-            dist.group.WORLD,
+            model._atomrl_fsdp_group,
         )
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
     return norm.full_tensor() if isinstance(norm, DTensor) else norm

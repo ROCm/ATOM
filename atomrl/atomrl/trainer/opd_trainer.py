@@ -253,6 +253,8 @@ class OPDTrainer:
         configured_fsdp = self.config.policy.training.fsdp_cfg
         if configured_fsdp:
             fsdp_cfg.update(configured_fsdp)
+        # The shared _load_hf_model enables non-reentrant gradient checkpointing
+        # before Lumen transforms and FSDP2 wrapping on every rank.
         self._student_model = FSDP2Backend.build_sharded_model(
             model_name, {}, fsdp_cfg, quant
         )

@@ -84,23 +84,22 @@ def validate_model_layout(model: nn.Module, *, require_source: bool = True) -> N
         for name, buf in sorted(model.named_buffers())
     ]
     layout = (params, buffers)
-    layouts = [None] * dist.get_world_size()
-    dist.all_gather_object(layouts, layout)
-    if any(other != layouts[0] for other in layouts[1:]):
+    invalid_source = []
+    if require_source and dist.get_rank() == 0:
+        invalid_source = [
+            name
+            for name, value in list(model.named_parameters())
+            + list(model.named_buffers())
+            if value.is_meta
+        ]
+    reports = [None] * dist.get_world_size()
+    dist.all_gather_object(reports, (layout, invalid_source))
+    if any(other != reports[0][0] for other, _ in reports[1:]):
         raise ValueError(
             "FSDP2 model parameter/buffer layouts or aliases differ across ranks"
         )
-    if not require_source:
-        return
-    invalid_source = [
-        name
-        for name, value in list(model.named_parameters()) + list(model.named_buffers())
-        if dist.get_rank() == 0 and value.is_meta
-    ]
-    errors = [None] * dist.get_world_size()
-    dist.all_gather_object(errors, invalid_source)
-    if errors[0]:
-        raise ValueError(f"Source rank has uninitialized meta tensors: {errors[0]}")
+    if reports[0][1]:
+        raise ValueError(f"Source rank has uninitialized meta tensors: {reports[0][1]}")
 
 
 @torch.no_grad()
@@ -130,8 +129,11 @@ def load_full_state(
     for _, buffer in sorted(model.named_buffers()):
         dist.broadcast(buffer, src=0)
     if cpu_offload:
-        model.to("cpu")
-        for buffer in model.buffers():
-            buffer.data = buffer.data.to(device)
+        # Go through FSDPModule._apply so FSDP refreshes its sharded parameter
+        # references. Keep both persistent and non-persistent buffers on device.
+        buffer_ids = {id(buffer) for buffer in model.buffers()}
+        model._apply(
+            lambda tensor: tensor if id(tensor) in buffer_ids else tensor.cpu()
+        )
     if any(param.is_meta for param in model.parameters()):
         raise RuntimeError("FSDP2 initialization left parameters on meta")
