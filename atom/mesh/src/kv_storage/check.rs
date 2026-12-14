@@ -50,7 +50,8 @@ enum Verdict {
 /// engine names each by the chain's hash at its end, whatever the size of a stored block.
 /// An engine's block is a whole number of its hash blocks, so a rule whose hash block
 /// does not divide the blocks is not the engine's. None when they cannot tell: blocks
-/// without their tokens, or too few for a hash block's lookahead tokens.
+/// without their tokens, or too few for the first one's lookahead tokens, as the start of
+/// a chain no longer than those.
 fn verdict(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<Verdict> {
     let size = blocks.first()?.tokens.len();
     let hash_block = rule.hash_block_tokens as usize;
@@ -60,8 +61,11 @@ fn verdict(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<Verdict> {
     if size % hash_block != 0 {
         return Some(Verdict::Disagrees);
     }
-    // One block past those checked: the last one's lookahead tokens are of the next.
-    let taken = &blocks[..blocks.len().min(CHECK_BLOCKS + 1)];
+    // Past those checked, the blocks that hold the last one's lookahead tokens: a rule's
+    // lookahead is 64 tokens at most (`VllmBlockRule::check`), so at most 64 blocks more,
+    // and under 64 tokens past those of five blocks, copied for the time of the check.
+    let ahead = (rule.lookahead_tokens as usize).div_ceil(size);
+    let taken = &blocks[..blocks.len().min(CHECK_BLOCKS + ahead)];
     if taken.iter().any(|block| block.tokens.len() != size) {
         return None;
     }
@@ -388,6 +392,51 @@ pub(super) mod tests {
         assert_eq!(verdict(&ahead, &blocks[..1]), None);
         let first = ahead.block_keys(&tokens, 1).pop();
         assert_eq!(verdict(&ahead, &blocks[..2]), Some(Verdict::Agrees(first)));
+    }
+
+    /// A hash block's lookahead tokens may span many of the engine's blocks, 64 tokens of
+    /// blocks of 4 here: the rule is held to four blocks and as many more as hold the
+    /// fourth's lookahead tokens, so that a reader whose engine hashes otherwise does not
+    /// stay asked for whatever the length of the chains it starts.
+    #[test]
+    fn a_rule_with_a_long_lookahead_is_held_to_blocks_enough_for_it() {
+        let tokens: Vec<u32> = (0..160).map(|i| i * 7919 % 150_000).collect();
+        let engine = rule(4, 4, 64);
+        let blocks = published(&engine, &tokens, 4);
+        // The engine has no hash of a block whose lookahead tokens it does not have yet.
+        assert_eq!(blocks.len(), 24);
+        let first = engine.block_keys(&tokens, 1).pop();
+        assert!(first.is_some());
+        assert_eq!(
+            verdict(&engine, &blocks),
+            Some(Verdict::Agrees(first.clone()))
+        );
+        let reseeded = VllmBlockRule {
+            seed: "1".into(),
+            ..engine.clone()
+        };
+        for other in [reseeded, rule(4, 4, 63), rule(4, 4, 0)] {
+            assert_eq!(
+                verdict(&other, &blocks),
+                Some(Verdict::Disagrees),
+                "{other:?}"
+            );
+        }
+        // All four blocks are compared: the fourth's lookahead tokens end in the 20th.
+        let mut altered = blocks.clone();
+        altered[3].hash = EngineHash(altered[3].hash.0 ^ 1);
+        assert_eq!(verdict(&engine, &altered), Some(Verdict::Disagrees));
+        altered[3] = blocks[3].clone();
+        altered[4].hash = EngineHash(altered[4].hash.0 ^ 1);
+        assert_eq!(verdict(&engine, &altered), Some(Verdict::Agrees(first)));
+        // 17 blocks hold the first block's lookahead tokens, 16 do not: nothing to tell.
+        assert_eq!(verdict(&engine, &blocks[..16]), None);
+        assert!(verdict(&engine, &blocks[..17]).is_some());
+        // The reader of such a store is left out once its engine hashes otherwise.
+        let checks = Checks::default();
+        let other = published(&rule(4, 4, 0), &tokens, 4);
+        checks.observe(100.0, "p-store", &engine, "http://a:8000", 100.0, &other);
+        assert!(checks.disagrees("http://a:8000"));
     }
 
     /// The rule the engines were found to use gives the hashes a running engine's KV events
