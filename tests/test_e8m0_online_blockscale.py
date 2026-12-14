@@ -192,7 +192,7 @@ def test_fp32_blockscale_weight_is_not_padded():
         (QuantType.per_Token, True, False),
     ],
 )
-def test_k3_fused_producers_stand_down_for_an_e8m0_consumer(
+def test_k3_fused_producers_emit_e8m0_for_an_e8m0_consumer(
     quant_type, switch, expected
 ):
     cfg = SimpleNamespace(blockscale_e8m0_scale=switch)
