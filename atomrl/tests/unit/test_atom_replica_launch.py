@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from atomrl.engine.inference.atom_ray_server import ATOMReplicaManager
@@ -44,3 +46,58 @@ def test_replicas_launch_together_when_asked(manager, monkeypatch):
     monkeypatch.setenv("ATOMRL_ATOM_PARALLEL_LAUNCH", "1")
     mgr._launch_servers()
     assert waits == [["launch-0", "launch-1", "launch-2"]]
+
+
+@pytest.mark.parametrize(
+    "tp, disable_ar, env_ar, env_ag, expected",
+    [
+        (2, None, None, None, "0"),
+        (4, True, "0", None, "0"),
+        (2, None, None, "1", "1"),
+        (2, True, None, "0", "0"),
+        (2, False, "1", None, None),
+        (2, None, "0", None, None),
+        (1, True, None, None, None),
+        (1, None, None, None, None),
+    ],
+)
+def test_atom_replica_all_gather_env(
+    monkeypatch, tp, disable_ar, env_ar, env_ag, expected
+):
+    name = "ATOM_USE_CUSTOM_ALL_GATHER"
+    for key, value in [(name, env_ag), ("ATOMRL_DISABLE_CUSTOM_AR", env_ar)]:
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+
+    remote = Mock()
+    ray = ModuleType("ray")
+    ray.remote = lambda cls: remote
+    ray.get_runtime_context = lambda: SimpleNamespace(
+        get_job_id=lambda: "job", get_node_id=lambda: "node"
+    )
+    monkeypatch.setitem(sys.modules, "ray", ray)
+    monkeypatch.setitem(
+        sys.modules,
+        "ray.util.scheduling_strategies",
+        SimpleNamespace(NodeAffinitySchedulingStrategy=Mock()),
+    )
+    group = SimpleNamespace(
+        num_workers=tp,
+        execute_all_sync=lambda method: [
+            {"node_id": "node", "gpu_ids": [i]} for i in range(tp)
+        ],
+    )
+    kwargs = {"tensor_parallel_size": tp}
+    if disable_ar is not None:
+        kwargs["disable_custom_all_reduce"] = disable_ar
+    mgr = ATOMReplicaManager(group, "test", kwargs)
+    monkeypatch.setattr(mgr, "_get_true_vocab_size", lambda: None)
+    monkeypatch.setattr(mgr, "_launch_servers", lambda: None)
+    mgr.create()
+
+    remote.options.assert_called_once()
+    env = remote.options.call_args.kwargs["runtime_env"]["env_vars"]
+    assert env.get(name) == expected
+    assert os.environ.get(name) == env_ag
