@@ -1124,11 +1124,22 @@ def test_atom_wake_budget_respects_the_engine_tp_override(tmp_path) -> None:
     assert trainer._atom_weight_wake_bytes() == 500 + 2 * bucket + (8 << 30)
 
 
-@pytest.mark.parametrize("mode", ["sequence", "token", "bypass", "force"])
-def test_native_masks_bad_rollout_before_is_and_token_count(mode) -> None:
+@pytest.mark.parametrize(
+    ("mode", "backend"),
+    [
+        ("sequence", "megatron_native"),
+        ("token", "megatron_native"),
+        ("bypass", "megatron_native"),
+        ("force", "megatron_native"),
+        ("sequence", "Megatron_Native"),
+        ("bypass", "Megatron-Native"),
+    ],
+)
+def test_native_masks_bad_rollout_before_is_and_token_count(mode, backend) -> None:
     from atomrl.algorithms.rollout_correction import rollout_is_weights
 
     trainer = _force_on_policy_trainer()
+    trainer.config.policy.training_backend = backend
     trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
     mask = torch.tensor([[0, 1, 1, 1]])
     rollout = torch.tensor([[float("inf"), -2.0, float("nan"), -3.0]])

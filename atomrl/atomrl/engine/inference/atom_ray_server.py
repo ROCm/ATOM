@@ -770,7 +770,14 @@ class ATOMRayServer:
                     if metadata["is_last"]:
                         return
 
-            self.engine.load_weights(weights(), mode="shm")
+            # The sender grows the bucket to fit its largest tensor. ATOM
+            # repacks it in a second SHM segment sized in whole MiB.
+            bucket_bytes = int(comm_metadata.get("size", shm.buf.nbytes))
+            self.engine.load_weights(
+                weights(),
+                bucket_size_mb=(bucket_bytes + (1 << 20) - 1) >> 20,
+                mode="shm",
+            )
             # The sender waits for a reply even on the final bucket. Only let
             # it release the shared buffer after the engine has consumed it.
             socket.send(b"")

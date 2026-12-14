@@ -5654,7 +5654,7 @@ class RLTrainer:
         update holds the reference policy in place and forms the old log-probs
         and the rollout IS in its own forward (``controller.ray.ref_in_actor``,
         ``algorithm.force_on_policy_ratio``)."""
-        backend = str(self.config.policy.training_backend).replace("-", "_")
+        backend = str(self.config.policy.training_backend).lower().replace("-", "_")
         return backend == "megatron_native"
 
     @functools.cached_property

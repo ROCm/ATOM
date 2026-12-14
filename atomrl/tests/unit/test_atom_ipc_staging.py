@@ -119,13 +119,19 @@ def test_each_bucket_is_staged_on_gpu_0_only(monkeypatch, allocations) -> None:
     assert socket.acks == 1 + len(buckets)
 
 
-def test_shm_acknowledges_the_last_bucket_after_loading(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("size_bytes", "expected_mb"),
+    [(2 << 20, 2), (2560 << 20, 2560), ((2048 << 20) + 1, 2049)],
+)
+def test_shm_acknowledges_the_last_bucket_after_loading(
+    monkeypatch, size_bytes, expected_mb
+) -> None:
     sender = torch.zeros(128, dtype=torch.uint8)
     values = torch.arange(4, dtype=torch.float32)
     socket = Socket(
         sender,
         [
-            ({"name": "test"}, None),
+            ({"name": "test", "size": size_bytes}, None),
             _bucket({"a": values}, False),
             _bucket({"b": values + 1}, True),
         ],
@@ -147,3 +153,4 @@ def test_shm_acknowledges_the_last_bucket_after_loading(monkeypatch) -> None:
     assert torch.equal(server.engine.received["a"], values)
     assert torch.equal(server.engine.received["b"], values + 1)
     assert socket.acks == 3
+    assert server.engine.kwargs == {"mode": "shm", "bucket_size_mb": expected_mb}
