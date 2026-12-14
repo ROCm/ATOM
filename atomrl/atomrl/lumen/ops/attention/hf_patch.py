@@ -200,10 +200,12 @@ def patch_sdpa() -> None:
             return _bool_masked(
                 query, key, value, attn_mask, dropout_p, is_causal, scale, _kwargs
             )
+        # The Triton fallback asserts contiguous (B, T, H, D) inputs; Hugging Face's
+        # q/k/v already are, so this copies nothing for them.
         output = lumen_attention(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
+            query.transpose(1, 2).contiguous(),
+            key.transpose(1, 2).contiguous(),
+            value.transpose(1, 2).contiguous(),
             dropout_p=dropout_p,
             softmax_scale=scale,
             causal=is_causal,

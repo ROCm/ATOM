@@ -183,10 +183,10 @@ def _main_call(
 
 
 def _same_call(got, want):
+    # the same values as main's call, made contiguous for Lumen's Triton fallback
     for name in ("q", "k", "v"):
         a, b = got[name], want[name]
-        assert a.shape == b.shape and a.stride() == b.stride() and torch.equal(a, b)
-        assert a.data_ptr() == b.data_ptr()
+        assert a.shape == b.shape and torch.equal(a, b) and a.is_contiguous()
     assert got["bias"] is want["bias"]
     assert {n: got[n] for n in got if n not in ("q", "k", "v", "bias")} == {
         n: want[n] for n in want if n not in ("q", "k", "v", "bias")
@@ -231,6 +231,32 @@ def test_float_and_no_mask_take_mains_route(
     ).transpose(1, 2)
     assert torch.equal(out, ref)
     assert hf_patch.stats() == {"routed": 0, "stock": 0}
+
+
+def test_contiguous_inputs_reach_lumen_without_a_copy(hf_patch):
+    # Hugging Face projects to (B, T, H, D) and transposes to SDPA's (B, H, T, D): the transpose
+    # back is contiguous, so Lumen gets the same memory, as on main
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(2, s, 2, 8).transpose(1, 2) for s in (5, 7, 7))
+    F.scaled_dot_product_attention(q, k, v)
+    F.scaled_dot_product_attention(q, k, v, attn_mask=torch.randn(5, 7))
+    for call in hf_patch.calls:
+        for name, x in (("q", q), ("k", k), ("v", v)):
+            assert call[name].data_ptr() == x.data_ptr()
+
+
+def test_non_contiguous_inputs_reach_lumen_contiguous(hf_patch):
+    # SimWAM's VAE attention: q / k / v are chunks of one tensor along the last dimension, so
+    # the (B, T, H, D) views are not contiguous; Lumen's Triton fallback asserts they are
+    torch.manual_seed(0)
+    q, k, v = torch.randn(1, 1, 9, 3 * 16).chunk(3, dim=-1)
+    assert not q.transpose(1, 2).is_contiguous()
+    out = F.scaled_dot_product_attention(q, k, v)
+    (call,) = hf_patch.calls
+    assert all(call[name].is_contiguous() for name in ("q", "k", "v"))
+    torch.testing.assert_close(
+        out, hf_patch._original_sdpa(q, k, v), rtol=1e-5, atol=1e-5
+    )
 
 
 @pytest.mark.parametrize(
