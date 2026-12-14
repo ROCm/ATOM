@@ -367,3 +367,35 @@ def test_shards_bigger_than_the_tensor_lay_out_without_overlap():
     for r in range(R):  # nothing overlaps on any rank
         iv = sorted((o, o + t_specs[r]["sizes"][n]) for n, o in t_off[r].items())
         assert all(a[1] <= b[0] for a, b in itertools.pairwise(iv))
+
+
+def test_import_arena_finds_the_gpu_by_uuid(monkeypatch):
+    """A guest that sees the owner's GPUs in another order (its own half
+    first) maps an arena on the GPU with the exporter's UUID, not on the
+    exporter's ordinal; a GPU it cannot see is an error, not another GPU."""
+    from atom.parallel_switch import runtime as rt
+
+    order = ["u4", "u5", "u6", "u7", "u0", "u1", "u2", "u3"]  # this process
+    monkeypatch.setattr(rt.torch.cuda, "device_count", lambda: len(order))
+    monkeypatch.setattr(rt, "device_uuid", lambda d: order[d])
+    opened = []
+
+    def new_shared(*args):
+        opened.append(args)
+        return torch.UntypedStorage(16)
+
+    monkeypatch.setattr(rt.torch.UntypedStorage, "_new_shared_cuda", new_shared)
+    meta = {
+        "share_cuda_args": (5, b"h", 16, 0),  # the exporter's ordinal 5 is u5
+        "dtype": torch.uint8,
+        "shape": (16,),
+        "stride": (1,),
+        "storage_offset": 0,
+        "uuid": "u5",
+    }
+    assert rt._import_arena(meta).numel() == 16
+    assert opened[-1] == (1, b"h", 16, 0)
+    rt._import_arena({**meta, "uuid": None})  # no UUID: the ordinal as given
+    assert opened[-1][0] == 5
+    with pytest.raises(RuntimeError, match="not visible"):
+        rt._import_arena({**meta, "uuid": "u9"})

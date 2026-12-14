@@ -158,10 +158,34 @@ def retire_path(d: str) -> str:
     return _path(d, RETIRE_FILE)
 
 
+def _export_arena(t: torch.Tensor) -> dict:
+    """``ipc_utils._export_tensor`` plus the GPU's UUID: the exporter's device
+    ordinal names another GPU in a process that sees the GPUs in another order
+    (a guest on half of a DEP8 owner's GPUs)."""
+    from atom.model_engine.ipc_utils import _export_tensor
+
+    meta = _export_tensor(t)
+    meta["uuid"] = device_uuid(t.device)
+    return meta
+
+
+def _local_ordinal(uuid: str) -> int:
+    for i in range(torch.cuda.device_count()):
+        if device_uuid(i) == uuid:
+            return i
+    raise RuntimeError(
+        f"parallel switch: GPU {uuid} is not visible here; a guest must see "
+        "every GPU of the owner (HIP_VISIBLE_DEVICES may reorder, not hide them)"
+    )
+
+
 def _import_arena(meta: dict) -> torch.Tensor:
     """Map an owner's arena from its CUDA IPC handle, on the GPU it lives on
-    (``ipc_utils._import_tensor`` builds on the current one)."""
-    storage = torch.UntypedStorage._new_shared_cuda(*meta["share_cuda_args"])
+    (``ipc_utils._import_tensor`` builds on the current one), found by UUID."""
+    args = tuple(meta["share_cuda_args"])
+    if meta.get("uuid") is not None:
+        args = (_local_ordinal(meta["uuid"]),) + args[1:]
+    storage = torch.UntypedStorage._new_shared_cuda(*args)
     t = torch.empty(0, dtype=meta["dtype"], device=storage.device)
     return t.set_(storage, meta["storage_offset"], meta["shape"], meta["stride"])
 
@@ -365,7 +389,7 @@ def owner_after_load(
     a guest maps it from (default: a CUDA IPC handle); ``alloc_arena(bytes)``
     makes the arena (default: ``adopt``'s own allocation)."""
     if export_arena is None:
-        from atom.model_engine.ipc_utils import _export_tensor as export_arena
+        export_arena = _export_arena
     _check_fresh(directory)
     sizes, tensors = storage_specs(modules, device)
     _write(
@@ -1074,8 +1098,6 @@ def owner_ready(state: SwitchState | None, kv_pool: torch.Tensor | None = None) 
     """The owner rank's pool and graphs are in place (see before_kv_sizing);
     with ``kv_pool`` a guest shares it."""
     if state is not None and state.role == OWNER:
-        from atom.model_engine.ipc_utils import _export_tensor
-
-        meta = _export_tensor(kv_pool) if kv_pool is not None else None
+        meta = _export_arena(kv_pool) if kv_pool is not None else None
         _write(state.directory, f"kvpool{state.rank}.pt", meta)
         _write(state.directory, f"owner_ready{state.rank}.pt", True)
