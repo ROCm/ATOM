@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use super::{
     session_affinity::SessionAffinityScope, AgenticConfig, AgenticCost, AgenticPolicy,
-    CacheAwareConfig, CacheAwarePolicy, DpStickyConfig, LoadBalancingPolicy, PowerOfTwoPolicy,
-    PrefixHashConfig, PrefixHashPolicy, RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy,
+    CacheAwareConfig, CacheAwarePolicy, DpStickyConfig, LeastLoadPolicy, LoadBalancingPolicy,
+    PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
+    SessionAffinityPolicy,
 };
 use crate::config::{PolicyConfig, SessionSettings};
 
@@ -82,6 +83,9 @@ impl PolicyFactory {
                 eviction_interval_secs: *eviction_interval_secs,
                 max_tree_size: *max_tree_size,
             })),
+            PolicyConfig::LeastLoad {
+                request_token_equivalent,
+            } => Arc::new(LeastLoadPolicy::new(*request_token_equivalent)),
         }
     }
 
@@ -102,6 +106,8 @@ impl PolicyFactory {
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
             "prefix_hash" | "prefixhash" => Some(Arc::new(PrefixHashPolicy::with_defaults())),
             "agentic" => Some(Arc::new(AgenticPolicy::default())),
+            // No least_load: it places PD decode only (`config::policy_pools`), and the
+            // worker-label path refuses it before reaching here.
             _ => None,
         }
     }
@@ -175,6 +181,7 @@ mod tests {
         assert!(by_name("PowerOfTwo").is_some());
         assert!(by_name("cache_aware").is_some());
         assert!(by_name("CacheAware").is_some());
+        assert!(by_name("least_load").is_none());
         assert!(by_name("unknown").is_none());
     }
 
@@ -238,6 +245,12 @@ mod tests {
                     request_token_equivalent: 512,
                     eviction_interval_secs: 60,
                     max_tree_size: 500,
+                },
+            ),
+            (
+                "least_load",
+                PolicyConfig::LeastLoad {
+                    request_token_equivalent: 512,
                 },
             ),
         ];
