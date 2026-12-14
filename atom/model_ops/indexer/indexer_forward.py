@@ -374,6 +374,11 @@ def sparse_attn_indexer(
     # base itself; decode, the DCP filter and the "kv" index read request-local
     # ids.
     single_rank_prefill = context.is_prefill and get_dcp_world_size() == 1
+    if rows.out_rows > topk_indices.shape[0]:
+        # A TP row split (an eager prefill's, `RowSplit` group "tp") gathers
+        # `world * ceil(rows / world)` rows in place too, past the DCP slack
+        # above; the conversion below reads only the step's rows.
+        topk_indices = topk_indices.new_empty(rows.out_rows, topk_tokens)
     topk_indices = score_topk(
         ((q_quant.unsqueeze(1), q_fp4_scale.unsqueeze(1)) if indexer_fp4 else q_quant),
         weights_mqa,

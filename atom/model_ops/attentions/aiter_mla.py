@@ -16,6 +16,10 @@ from aiter import (
     get_mla_metadata_info_v1,
     get_mla_metadata_v1,
 )
+from aiter.dist.parallel_state import (
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+)
 from aiter.ops.attention import (
     get_mla_decode_fwd_max_splits,
     get_mla_decode_shape_support,
@@ -95,7 +99,11 @@ from atom.model_ops.indexer.workspace import (
     concat_passes,
     dcp_gather_index,
 )
-from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace, plane_capacity
+from atom.model_ops.sparse_indexer_chunk import (
+    LogitsWorkspace,
+    indexer_qsplit_world,
+    plane_capacity,
+)
 from atom.model_ops.sparse_indexer_fp4 import (
     fp4_index_scale_rows,
     sparse_indexer_fp4_enabled,
@@ -619,6 +627,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         self.dcp_world_size = get_dcp_world_size()
         self.dcp_rank = get_dcp_rank()
+        # A collective on the TP group when the run splits: every TP rank
+        # builds this builder.
+        self._index_prefill_tp_world = self._prefill_indexer_tp_world(config)
+        if self._index_prefill_tp_world > 1:
+            self._warm_prefill_indexer_tp_gather()
         # dcp=1 rule: whole BF16 rows, else ordinary split granularity.
         self._sparse_prefill_local_kv_granularity = sparse_prefill_kv_granularity(
             self.dtype_q, self.dtype_kv, self.index_topk_out, self.block_size
@@ -3502,7 +3515,70 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata,
             cu_seqlens_q,
             attn_metadata.max_seqlen_q,
-            split,
+            self._prefill_fp4_row_split(rows, split),
+        )
+
+    def _prefill_indexer_tp_world(self, config) -> int:
+        """TP width the FP4 prefill indexer splits its rows over, 1 for none
+        (`indexer_qsplit_world`, ``ATOM_DSA_INDEXER_QSPLIT``). Only rows
+        scored off the step's own block tables take it -- FP4, no index pool,
+        no DCP (which splits its rows over DCP instead) -- since every TP rank
+        then holds the same rows and the whole replicated index cache. A P/D
+        decode instance is not told apart: the split is exact there too, it
+        only pays the startup gather for rare recompute prefills."""
+        if not (
+            envs.ATOM_DSA_INDEXER_QSPLIT
+            and self._indexer_fp4
+            and self.index_kpool == 1
+            and self.dcp_world_size == 1
+        ):
+            return 1
+        tp = get_tensor_model_parallel_world_size()
+        if tp <= 1:
+            return 1
+        return indexer_qsplit_world(
+            tp,
+            physical_tp=torch.distributed.get_world_size(get_tp_group().device_group),
+            enabled=True,
+            # `fp4_rows` bands this rank's rows on every layout.
+            gfx1250_opus=False,
+            dp_attention=bool(config.enable_dp_attention),
+            # A TBO ubatch's prefill rows stay whole, as V4's do.
+            tbo=bool(config.enable_tbo),
+            pcp=get_pcp_world_size(),
+            dcp=self.dcp_world_size,
+            kv_consumer=False,
+        )
+
+    def _warm_prefill_indexer_tp_gather(self) -> None:
+        """Gather once on the TP group, from this rank's own slot as the split
+        does (`score._gather_split`), before the memory profile: RCCL
+        allocates on a group's first all-gather (hundreds of MiB a GPU at
+        TP 8), counted here rather than taken past the KV budget by the first
+        long prefill. V4's builder warms its split the same way."""
+        world = self._index_prefill_tp_world
+        group = get_tp_group()
+        probe = torch.zeros(world, dtype=torch.int32, device=self.device)
+        torch.distributed.all_gather_into_tensor(
+            probe,
+            probe[group.rank_in_group : group.rank_in_group + 1],
+            group=group.device_group,
+        )
+
+    def _prefill_fp4_row_split(self, rows: int, dcp_split: RowSplit) -> RowSplit:
+        """This rank's share of an FP4 prefill's `rows` index rows: a
+        contiguous 1/TP of them under the TP split, else `dcp_split` (1/DCP
+        under DCP, all without). Contiguous shares gather back in place, row i
+        at row i (`score._gather_split`), so the selection keeps the unsplit
+        layout the slot conversion reads. Every TP rank stages the same
+        scheduled batch, so all agree on `rows` and on whether to split."""
+        if self._index_prefill_tp_world <= 1:
+            return dcp_split
+        return RowSplit.of(
+            rows,
+            get_tp_group().rank_in_group,
+            self._index_prefill_tp_world,
+            group="tp",
         )
 
     def _prefill_fp4_rows(
