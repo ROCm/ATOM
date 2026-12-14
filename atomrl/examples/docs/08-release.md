@@ -67,10 +67,10 @@ part of the public reproduction path.
 
 ### 8.1.1 Pinned versions
 
-The release build copies ATOM, AtomRL, and Lumen from the current checkout. AITER and
-MORI come from their official ROCm repositories at the exact commits in
-`release/versions.env`. A result is therefore identified by the image digest and the
-current checkout commit. Every run prints both.
+The table describes the 261125 image used by the examples in this chapter.
+For new builds, [`release/versions.env`](../../release/versions.env) pins the
+261209b base and AITER revision. The build takes ATOM, AtomRL and Lumen
+from the current checkout and inherits MORI from the base image.
 
 | Component | Repository | Branch | Commit |
 |---|---|---|---|
@@ -79,9 +79,8 @@ current checkout commit. Every run prints both.
 | AITER | `ROCm/aiter` | detached | `c813348adc36` |
 | MORI | `rocm/atom-dev:vllm-v0.31.0-nightly_20261119` | installed package | `amd_mori_nightly 1.2.6.dev20261119` |
 
-Both external dependencies are checked out by SHA before their submodules are
-initialized. Docker build arguments may override the repositories or SHAs explicitly;
-the defaults never follow mutable `main` or `HEAD`.
+The [validation record](../../release/VALIDATION.md) lists the two images and
+the tests run on each.
 
 ⚠️ **Swapping ATOM yourself needs two settings that AtomRL supplies rather than
 inherit**:
@@ -113,14 +112,13 @@ here; that pin was removed on 2026-09-16 after the failure it guarded against st
 reproducing. Releasing costs one graph recapture per step, about 1 s (2–3%), and does
 not move the published metrics.
 
-The base image is the published `rocm/atom-dev:vllm-v0.31.0-nightly_20261119`, with
+The 261125 image uses `rocm/atom-dev:vllm-v0.31.0-nightly_20261119`, with
 PyTorch `2.10.0+rocm7.2.4` and vLLM
 `0.31.1.dev0+gdb9527a46.d20261119.rocm724`. The validated additions are
 NVIDIA megatron-core `0.18.2`, ROCm Apex `daed8525`, ROCm
 TransformerEngine `6e541a10`, and flash-attention `2.8.3` (CK, built against the image's torch). On 261125 the base's own Apex 1.10.0 shadows the
 `daed8525` build, so that is the one imported
 ([VALIDATION](../../release/VALIDATION.md)).
-The full list is in [`release/versions.env`](../../release/versions.env).
 
 The container prints the HEAD of all four source trees at startup. To verify the
 software stack:

@@ -32,8 +32,11 @@ echo "    megatron    $MEGATRON_CORE_VERSION (WITH_MEGATRON=$WITH_MEGATRON)"
 echo "    flash_attn  $FLASH_ATTN_REF (source build)"
 
 cd "$REPO_ROOT"
-ATOM_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo unknown)
-git diff --quiet HEAD 2>/dev/null || ATOM_COMMIT="$ATOM_COMMIT-dirty"
+# A `git archive` export has no .git: pass its commit in ATOM_COMMIT.
+if [ -z "${ATOM_COMMIT:-}" ]; then
+  ATOM_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+  git diff --quiet HEAD 2>/dev/null || ATOM_COMMIT="$ATOM_COMMIT-dirty"
+fi
 echo "    commit      $ATOM_COMMIT"
 docker build -f atomrl/docker/Dockerfile.release -t "$TAG" \
   --build-arg ATOM_COMMIT="$ATOM_COMMIT" \

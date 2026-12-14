@@ -12,6 +12,25 @@ two-node tier.
 
 ## Current release
 
+The release recipe uses the dependencies from
+`rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b` (image ID `dce01c330c81`).
+Building from a checkout installs that checkout's ATOM, AtomRL and Lumen sources.
+When building from a `git archive` export, set `ATOM_COMMIT` to the exported
+revision so the image records its source.
+
+The 261209 build used `rocm/atom-dev:vllm-v0.31.0-nightly_20261208`. It reused
+the base's AITER checkout (`b50e5d39`), Triton 3.9.0, FlyDSL 0.5.5 and
+`amd_mori_nightly` 1.2.6.dev20261206. The AITER installation sets
+`AITER_USE_SYSTEM_TRITON=1` to keep that Triton build. The 261209b image
+retained this stack and updated the ATOM checkout to `05d76146e` with the
+recipe changes.
+
+On 8 MI355X GPUs, the 261209b unit suite passed 1,454 tests with 11 skipped.
+The quickstart also passed. The examples catalog still selects 261125.
+The results below belong to that earlier image.
+
+## Previous release: 261125
+
 | | |
 |---|---|
 | Image | `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125` (91.6 GB uncompressed) |

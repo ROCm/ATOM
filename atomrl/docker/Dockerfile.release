@@ -2,11 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-# AtomRL release image. This is the validated Dockerfile.dev stack with the
-# source revisions fixed for reproducibility. The root ATOM Dockerfile is built
-# first as rocm/atom-dev:latest; this file does not modify it.
+# The AtomRL release image starts from the dated atom-dev base in
+# release/versions.env. Keep the defaults here in sync for direct builds.
 
-ARG BASE_IMAGE=rocm/atom-dev:vllm-v0.31.0-nightly_20261119
+ARG BASE_IMAGE=rocm/atom-dev:vllm-v0.31.0-nightly_20261208
 FROM ${BASE_IMAGE}
 
 SHELL ["/bin/bash", "-lc"]
@@ -14,7 +13,7 @@ WORKDIR /opt/atomrl
 
 ARG PYTORCH_ROCM_ARCH=gfx950
 ARG AITER_REPO=https://github.com/ROCm/aiter.git
-ARG AITER_SHA=c813348adc360f077c9bd040ee8de68bb7ade0f7
+ARG AITER_SHA=b50e5d3988d887aa7c98f41bcb88aae921cf6ac7
 ARG AITER_DIR=/app/aiter-test
 ARG MEGATRON_CORE_VERSION=0.18.2
 ARG APEX_SHA=daed85255d51476425080e7e6203f0bee6d7e4cc
@@ -47,7 +46,9 @@ COPY . /opt/atomrl/ATOM
 
 # Reuse the ATOM image's AITER checkout when it is the validated revision;
 # otherwise update that checkout in place. No AITER or ATOM source is changed.
+# Keep the base's Triton when AITER runs its editable install.
 RUN set -eux; \
+    export AITER_USE_SYSTEM_TRITON=1; \
     current="$(git -C "${AITER_DIR}" rev-parse HEAD 2>/dev/null || true)"; \
     if [ "${current}" != "${AITER_SHA}" ]; then \
       if [ -d "${AITER_DIR}/.git" ]; then \
