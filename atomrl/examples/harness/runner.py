@@ -286,7 +286,15 @@ class Runner:
         name = self.container(image)
         r = self.docker(host, ["image", "inspect", "--format", "{{.Id}}", image.ref])
         if not r.ok:
-            hint = f" or build it: {image.build}" if image.build else ""
+            hint = ""
+            if image.build:
+                if image.build_ref and image.build_ref != image.ref:
+                    hint = (
+                        f". For a local alternative, run `{image.build}` and retry "
+                        f"with `--image {image.key}={image.build_ref}`"
+                    )
+                else:
+                    hint = f" or build it: {image.build}"
             raise Skip(
                 f"image {image.ref} is not on {host.name}: `docker pull {image.ref}`{hint}"
             )
