@@ -13,6 +13,7 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_engine.sequence import BlockTable
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.utils.h2d import PublicationOwner
@@ -179,7 +180,9 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
         plan = metadata.step.decoder
         tail = plan.tail
         real_rows = [5, 6, 7, 8, 9] if finishing else [9]
-        assert tail.running_tokens == 16 and plan.last.numel() == 4
+        assert ScheduledBatch.mixed_decoder_tail_rows(batch, 4) == len(real_rows)
+        assert tail.running_tokens == len(real_rows)
+        assert plan.last.numel() == (2 if finishing else 1)
         assert plan.filled == plan.filled_gpu.item() == len(real_rows)
         assert plan.tail_rows[: plan.filled].tolist() == real_rows
         assert plan.last_rows.tolist() == ([8, 9] if finishing else [9])
@@ -188,7 +191,7 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
         assert [s.slot for s in tail.requests] == ([0, 3] if finishing else [3])
         starts = [7, 0] if finishing else [0]
         assert tail.request_floors.tolist() == starts
-        assert tail.swa_replay_start.tolist() == starts + [0] * (4 - len(starts))
+        assert tail.swa_replay_start.tolist() == starts
         assert tail.block_tables[len(starts) - 1, 0].item() == 6
 
 
