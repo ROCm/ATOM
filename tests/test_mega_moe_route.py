@@ -75,6 +75,7 @@ def runtime(monkeypatch):
             in_hipgraph=False,
         ),
         ubatch=0,
+        tbo=False,
         capturing=False,
         heap_initialized=False,
         events=[],
@@ -146,6 +147,10 @@ def runtime(monkeypatch):
             )
             return max_tokens
 
+    def tbo_exclusive(fn, *args):
+        state.events.append(("exclusive", state.manager.rank, state.ubatch))
+        return fn(*args)
+
     def stub_module(name, **attrs):
         module = ModuleType(name)
         module.__dict__.update(attrs)
@@ -159,6 +164,8 @@ def runtime(monkeypatch):
     stub_module(
         "atom.utils.tbo.ubatching",
         tbo_current_ubatch_id=lambda: state.ubatch,
+        tbo_active=lambda: state.tbo,
+        tbo_exclusive=tbo_exclusive,
     )
     stub_module(
         "atom.distributed.pcp_utils",
@@ -275,6 +282,24 @@ def test_route_hint_is_the_dp_group_max_rows(runtime, context, rows, hint):
     runtime.run(context, rows=rows)
 
     assert _events(runtime, "hint") == [hint]
+
+
+def test_a_tbo_micro_batch_runs_alone_and_keeps_a_copy(runtime):
+    runtime.tbo = True
+    runtime.ubatch = 1
+    out = runtime.run(_context(64))
+
+    assert _events(runtime, "exclusive") == [1]
+    # A copy, not the view of the combine buffer the other micro-batch's next
+    # call overwrites.
+    combine = runtime.instances[0, LARGE_CAPACITY].combine
+    assert out.data_ptr() != combine.data_ptr()
+    assert torch.all(out == LARGE_CAPACITY)
+
+    runtime.tbo = False
+    out = runtime.run(_context(64))
+    assert _events(runtime, "exclusive") == [1]
+    assert out.data_ptr() == combine.data_ptr()
 
 
 def test_capture_hints_the_rows_as_eager_does(runtime):

@@ -643,22 +643,35 @@ def run_mega_moe(
     ids = topk_ids.to(torch.int32).contiguous()
     shared_expert = layer._shared_in_expert
 
-    with torch.inference_mode(False), torch.no_grad():
-        # swiglu_limit is NOT a forward arg -- it is baked into the instance at
-        # construction (see the cache key above). Routing sends a pad row's
-        # slots to -1, which AITER's combine skips.
-        if shared_expert is None:
-            return mega.forward(x, wts, ids, max_tokens=max_tokens)
-        # attach_mega_shared_expert: the output holds the shared expert too.
-        return mega.forward(
-            x,
-            wts,
-            ids,
-            max_tokens=max_tokens,
-            shared_in=_shared_expert_input(
-                shared_expert, x, _mega_shared_x_mxfp8(layer)
-            ),
-        )
+    from atom.utils.tbo.ubatching import tbo_active, tbo_exclusive
+
+    def forward():
+        with torch.inference_mode(False), torch.no_grad():
+            # swiglu_limit is NOT a forward arg -- it is baked into the instance
+            # at construction (see the cache key above). Routing sends a pad
+            # row's slots to -1, which AITER's combine skips.
+            if shared_expert is None:
+                return mega.forward(x, wts, ids, max_tokens=max_tokens)
+            # attach_mega_shared_expert: the output holds the shared expert too.
+            return mega.forward(
+                x,
+                wts,
+                ids,
+                max_tokens=max_tokens,
+                shared_in=_shared_expert_input(
+                    shared_expert, x, _mega_shared_x_mxfp8(layer)
+                ),
+            )
+
+    if not tbo_active():
+        return forward()
+    # The fused kernels keep every CTA resident and wait on the peer ranks, so
+    # under TBO each launch runs alone, with no comm-stream work of the other
+    # micro-batch beside it. The output is a view of the instance's combine
+    # buffer, which the other micro-batch's next call overwrites while this
+    # one may still hold it across a yield (e.g. a PCP reduce-scatter's comm
+    # phase): keep a copy.
+    return tbo_exclusive(forward).clone()
 
 
 class MegaFusedExperts:
