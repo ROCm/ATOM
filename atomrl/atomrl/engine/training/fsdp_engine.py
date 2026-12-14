@@ -751,6 +751,12 @@ class FSDP2Engine(BaseEngine):
     # ------------------------------------------------------------------
 
     def get_per_tensor_param(self, *, stage_on_gpu: bool = True, **kwargs):
+        """Return named tensors and adapter metadata.
+
+        With FSDP2 CPU offload, GPU staging yields a single-pass iterator
+        to keep only one shard in flight. For multiple passes (IPC sizing
+        and sending), pass stage_on_gpu=False and stage shards on send.
+        """
         assert self.module is not None
         if self.uses_fsdp2_cpu_offload_policy:
             params = self.module.state_dict().items()

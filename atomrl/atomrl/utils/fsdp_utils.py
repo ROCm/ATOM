@@ -200,7 +200,8 @@ def _clip_cpu_sharded_grad_norm_(
     total_norm.sqrt_()
     if grads:
         clip_coef = (max_norm / (total_norm.cpu() + 1e-6)).clamp_(max=1.0)
-        torch._foreach_mul_(grads, clip_coef)
+        for grad in grads:
+            grad.mul_(clip_coef)
     return total_norm
 
 

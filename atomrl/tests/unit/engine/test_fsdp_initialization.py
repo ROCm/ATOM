@@ -24,6 +24,21 @@ def test_repeated_model_loading_does_not_wrap_packing_itself(monkeypatch):
     assert ALL_ATTENTION_FUNCTIONS["sdpa"](None, None, None, None, None) == "original"
 
 
+def test_offload_ipc_can_size_then_send_without_gpu_staging():
+    from atomrl.engine.training.fsdp_engine import FSDP2Engine
+
+    engine = FSDP2Engine({}, {"param_offload": True}, {})
+    engine.module = torch.nn.Linear(2, 3)
+    engine.module._atomrl_cpu_offload_policy = True
+    params, _ = engine.get_per_tensor_param(stage_on_gpu=False)
+    assert sum(t.numel() for _, t in params) == 9
+    sent = dict(params)
+    assert list(sent) == ["weight", "bias"]
+    for name, param in engine.module.named_parameters():
+        assert sent[name].device.type == "cpu"
+        torch.testing.assert_close(sent[name], param)
+
+
 def test_offload_policy_tracks_wrapping_not_process_group(monkeypatch):
     from atomrl.engine.training import fsdp_engine
 

@@ -24,7 +24,9 @@ models still incur full CPU parameter storage on every rank.
 ## Requirements and migration
 
 - PyTorch 2.7 or newer is required for the native full-state broadcast loader.
-- Accelerate is a package dependency. No verl or miles installation is required.
+- Use Accelerate 1.16 or newer. With Transformers 5.16.1, Accelerate 1.12
+  passes `_is_hf_initialized` to the PyTorch Parameter constructor on meta
+  ranks and fails during loading. No verl or miles installation is required.
 - No loading flag is needed. Remove the former PR-only
   `policy.training.fsdp_cfg.load_hf_shards_from_cpu` setting from configurations.
 - `param_offload` remains an independent runtime setting. CPUOffloadPolicy owns
