@@ -386,6 +386,9 @@ pub fn build_app(
             .iter()
             .fold(Router::new(), |router, spec| spec.register(router))
     };
+    // Opt in only for a controlled HTTP ingress; Envoy bypasses this router.
+    let gate = (!ext_proc_enabled && std::env::var("ATOMESH_PD_RECAPTURE").as_deref() == Ok("1"))
+        .then(crate::recapture::Gate::default);
     let protected_routes = inference_routes
         .route("/v1/conversations", post(v1_conversations_create))
         .route(
@@ -416,6 +419,15 @@ pub fn build_app(
         .route("/get_model_info", get(get_model_info))
         .route("/get_server_info", get(get_server_info));
 
+    let routes = protected_routes.merge(public_routes);
+    let routes = match &gate {
+        Some(gate) => routes.route_layer(axum::middleware::from_fn_with_state(
+            gate.clone(),
+            crate::recapture::admit,
+        )),
+        None => routes,
+    };
+
     // Build admin routes with control plane auth if configured, otherwise use simple API key auth
     let admin_routes = Router::new()
         .route("/flush_cache", post(flush_cache))
@@ -438,6 +450,14 @@ pub fn build_app(
             get(v1_tokenizers_status),
         );
 
+    let admin_routes = match gate {
+        Some(gate) => admin_routes.route(
+            "/recapture/ingress",
+            post(crate::recapture::control).with_state(gate),
+        ),
+        None => admin_routes,
+    };
+
     // Build worker routes
     let worker_routes = Router::new()
         .route("/workers", post(create_worker).get(list_workers_rest))
@@ -447,8 +467,7 @@ pub fn build_app(
         );
 
     Router::new()
-        .merge(protected_routes)
-        .merge(public_routes)
+        .merge(routes)
         .merge(admin_routes)
         .merge(worker_routes)
         .layer(axum::extract::DefaultBodyLimit::max(max_payload_size))

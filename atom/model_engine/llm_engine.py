@@ -13,8 +13,10 @@ from typing import Any
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from atom.config import Config
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.engine_utility import DEFAULT_CAPTURE_TIMEOUT_S, RECAPTURE_CMD
+from atom.model_engine.pd_recapture import PDHold
 from atom.model_engine.per_request_state import holds_per_request_state
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
@@ -102,6 +104,7 @@ class LLMEngine:
         self.config = config
         # Holds the drain scope of a recapture that left the engines wedged: the hold stays.
         self._wedged_scope = None
+        self.pd_hold = PDHold(disaggregated_kv_role(config))
         # Whether this engine's launch uses a weight cache daemon: asked once,
         # before its engines start, whose ranks then map that daemon's weights.
         self._weight_session = (
@@ -322,6 +325,8 @@ class LLMEngine:
         self,
         timeout: float = 300.0,
         capture_timeout: float = DEFAULT_CAPTURE_TIMEOUT_S,
+        *,
+        _held: bool = False,
     ) -> dict:
         """Drain the engines (`CoreManager.drained`), record their CUDA graphs again over
         the KV pool they hold, and let the requests they held run.
@@ -349,6 +354,8 @@ class LLMEngine:
         capture, or a restart is required already, and ``TimeoutError`` when the drain
         missed its deadline (nothing changed).
         """
+        if _held and not (self.pd_hold.owner and self.pd_hold.lock.locked()):
+            raise RuntimeError("PD recapture requires a held transaction")
         if {"wedged", "blocked"} & set(self.graph_faults()):
             raise RuntimeError(
                 "restart required: an earlier recapture left an engine wedged or "
@@ -358,7 +365,8 @@ class LLMEngine:
         with contextlib.ExitStack() as scope:
             # Raises (admission reopened) when the running requests do not finish in time,
             # and when an engine cannot (held, P/D, pipeline parallelism).
-            scope.enter_context(self.core_mgr.drained(timeout))
+            if not _held:
+                scope.enter_context(self.core_mgr.drained(timeout))
             drained = time.perf_counter()
             # Every DP engine runs it in the same round of its loop: the capture runs the
             # model's collectives. `capture_timeout` is the command's timeout: each engine
@@ -371,6 +379,7 @@ class LLMEngine:
                     RECAPTURE_CMD,
                     timeout=capture_timeout,
                     dp_sync=True,
+                    **({"pd": self.pd_hold.owner} if _held else {}),
                 )
                 engines = [
                     {"engine": i, **reply["result"]} for i, reply in enumerate(replies)

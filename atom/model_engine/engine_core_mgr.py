@@ -2488,17 +2488,17 @@ class CoreManager:
         return self._broadcast_and_wait(cmd, timeout, **kwargs)
 
     @contextmanager
-    def drained(self, timeout: float = 300.0):
+    def drained(self, timeout: float = 300.0, *, pd: bool = False):
         """Run the body with every engine drained: the running requests have finished and the
         ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
-        exception. Raises ``RuntimeError`` when a drain is active, the deployment is P/D or
-        pipeline parallel (not supported), or an engine is held (paused, weights offloaded,
+        exception. Raises ``RuntimeError`` when a drain is active, the P/D role does not match or
+        pipeline parallelism is enabled, or an engine is held (paused, weights offloaded,
         a weight sync), and ``TimeoutError`` at *timeout*: admission is open again on every
         engine that had closed it. If the resume itself fails (an engine does not answer),
         that is what is raised, and the engines it did not reach keep admission closed
         until the next ``drained()`` scope ends.
         """
-        if not self.supports_drain or self.pp_size > 1 or self._pd:
+        if not self.supports_drain or self.pp_size > 1 or self._pd != pd:
             raise RuntimeError(f"{self.label}: a drain needs neither P/D nor PP")
         if not self._drain_lock.acquire(blocking=False):
             raise RuntimeError(f"{self.label}: a drain is already active")
@@ -2520,6 +2520,7 @@ class CoreManager:
                     PAUSE_GENERATION_CMD,
                     max(remaining, 1.0),
                     mode="drain",
+                    **({"pd": True} if pd else {}),
                 )
                 unknown = False
                 total_engines = len(replies)
