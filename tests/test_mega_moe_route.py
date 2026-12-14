@@ -487,10 +487,10 @@ class _SharedExpert:
 
 
 def test_an_attached_shared_expert_goes_into_the_routed_call(runtime, monkeypatch):
-    """attach_mega_shared_expert: the call's shared_in carries x's MXFP8 pair,
-    the layer's shared expert weights (gate_up and down each in its own
-    argument) and its dense run over this call's rows; without it the call
-    passes none."""
+    """attach_mega_shared_expert: the call's shared_in carries x's MXFP8 pair
+    and the layer's shared expert weights (gate_up and down each in its own
+    argument), and no dense run (AITER computes it in the fused kernels);
+    without it the call passes none."""
     pair = (torch.zeros(1), torch.ones(1))
 
     class SharedExpertInput:
@@ -511,7 +511,6 @@ def test_an_attached_shared_expert_goes_into_the_routed_call(runtime, monkeypatc
     layer._shared_in_expert = expert
     runtime.run(_context(32), layer=layer)
     kwargs = runtime.shared_in[-1].kwargs
-    dense = kwargs.pop("dense")
     gate_up, down = expert.gate_up_proj, expert.w2
     expected = {
         "x_fp8": pair[0],
@@ -524,8 +523,7 @@ def test_an_attached_shared_expert_goes_into_the_routed_call(runtime, monkeypatc
     assert {k: id(v) for k, v in kwargs.items()} == {
         k: id(v) for k, v in expected.items()
     }
-    assert torch.equal(dense(), torch.ones(32, 8, dtype=torch.bfloat16))
-    assert expert.rows == [32]
+    assert expert.rows == []
 
     # moe_forward_shared_mxfp8 holds the caller's MXFP8 pair of x on the
     # layer, keyed by TBO ubatch: this ubatch's call reads it in place of
