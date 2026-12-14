@@ -4,9 +4,15 @@
 //! The tiers a worker's engine takes a prompt's KV from, with `--kv-events`, nearest
 //! first: its device cache, and the store it reads. What the router knows of a prompt at
 //! one worker is one `TieredHit`, what a token of each tier counts for is one
-//! `TierWeights`, in the policy's config, and `effective_cached` is the one score of the
-//! two that the policies route by. Another tier is a field of each, and its term in the
-//! score.
+//! `TierWeights`, bound with the tiers when the router's context is built
+//! (`policies::KvTiers`), and `effective_cached` is the one score of the two. Another
+//! tier is a field of each, and its term in the score.
+//!
+//! Two policies read the tiers, and not alike:
+//! - `cache_aware` routes by the weighted score, `effective_cached`: the device tokens,
+//!   and the tokens the engine will load from its store at `--kv-storage-weight`.
+//! - `agentic` reads the device component alone (`TieredHit::device`, from the index):
+//!   `--kv-storage-weight` does not change where it places a request.
 
 /// What the router knows of a prompt's leading tokens at one worker, by the tier its
 /// engine will take them from. Each tier holds the tokens past those of the tiers before

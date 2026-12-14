@@ -32,6 +32,8 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
+#[cfg(test)]
+pub(crate) use tiers::testing as store_testing;
 pub(crate) use tiers::KvTiers;
 pub use tree::PrefixMatchResult;
 
@@ -182,9 +184,6 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
 #[derive(Debug, Clone)]
 pub struct CacheAwareConfig {
     pub cache_threshold: f32,
-    /// With `--kv-events`, what a token of each tier below a worker's device cache counts
-    /// for in the match rate held against `cache_threshold`.
-    pub tier_weights: TierWeights,
     pub balance_abs_threshold: usize,
     pub balance_rel_threshold: f32,
     pub eviction_interval_secs: u64,
@@ -195,7 +194,6 @@ impl Default for CacheAwareConfig {
     fn default() -> Self {
         Self {
             cache_threshold: 0.5,
-            tier_weights: TierWeights::default(),
             balance_abs_threshold: 32,
             balance_rel_threshold: 1.1,
             eviction_interval_secs: 30,

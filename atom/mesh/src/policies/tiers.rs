@@ -2,8 +2,10 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 //! Where the policies read the tiers a worker's engine takes a prompt's KV from, with
-//! `--kv-events`: the KV event index, for its device cache, and the stores the workers
-//! read, which a policy asks itself for what its engine will load.
+//! `--kv-events`: the KV event index, for its device cache, the stores the workers read,
+//! which a policy asks itself for what its engine will load, and what a token of each
+//! tier counts for. One `KvTiers` is made when the router's context is built, from the
+//! config it is built with, and every policy takes that one.
 
 use std::sync::Arc;
 
@@ -14,33 +16,44 @@ use crate::{
     kv_tiers::{TierWeights, TieredHit},
 };
 
-/// The KV event index and the stores the workers read, if any.
+/// The KV event index, the stores the workers read, if any, and what a token of each tier
+/// counts for in the router these are the tiers of.
 #[derive(Debug, Clone)]
 pub(crate) struct KvTiers {
     index: Arc<dyn PrefixMatchProvider>,
     stores: Option<Arc<StorageSources>>,
+    weights: TierWeights,
 }
 
 impl KvTiers {
     pub(crate) fn new(
         index: Arc<dyn PrefixMatchProvider>,
         stores: Option<Arc<StorageSources>>,
+        weights: TierWeights,
     ) -> Self {
-        Self { index, stores }
+        Self {
+            index,
+            stores,
+            weights,
+        }
+    }
+
+    /// What a token of each tier below a worker's device cache counts for.
+    pub(crate) fn weights(&self) -> &TierWeights {
+        &self.weights
     }
 
     /// What each worker's engine will take the leading tokens of `tokens` from, in the
-    /// order of `workers`; None for a worker the index knows nothing of. A tier `weights`
-    /// counts for nothing is not asked, and holds no tokens: the stores are asked, once a
+    /// order of `workers`; None for a worker the index knows nothing of. A tier the weights
+    /// count for nothing is not asked, and holds no tokens: the stores are asked, once a
     /// call, only where what they hold counts.
     pub(crate) async fn tiered_hits(
         &self,
         tokens: &[u32],
         workers: &[Arc<dyn Worker>],
-        weights: &TierWeights,
     ) -> Vec<Option<TieredHit>> {
         let mut hits = self.index.tiered_hits(tokens, workers);
-        if let (true, Some(stores)) = (weights.stored > 0.0, &self.stores) {
+        if let (true, Some(stores)) = (self.weights.stored > 0.0, &self.stores) {
             ask_stores(stores, tokens, workers, &mut hits).await;
         }
         hits
@@ -135,6 +148,31 @@ pub(crate) mod testing {
         Json(json!({"success": true, "data": data})).into_response()
     }
 
+    /// Serves `pool` as its master's admin service, on the port returned.
+    pub(crate) async fn serve(pool: Arc<Pool>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = Router::new()
+            .route("/batch_query_keys", get(answer))
+            .with_state(pool);
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        port
+    }
+
+    /// What an engine reports that reads the store in chunks of `chunk_tokens` and loads
+    /// no fewer than `min_load_tokens`.
+    pub(crate) fn report(chunk_tokens: u32, min_load_tokens: u32) -> OffloadReport {
+        OffloadReport {
+            backend: "mooncake_store".into(),
+            masters: vec!["127.0.0.1:50051".into()],
+            namespace: "atomkv1-0123456789abcdef01234567".into(),
+            chunk_tokens,
+            world: 1,
+            min_load_tokens,
+            chain_check: keys::chain_check(chunk_tokens),
+        }
+    }
+
     /// The store of `pool`, read by `readers` in chunks of `chunk_tokens`, each loading no
     /// fewer than `min_load_tokens`.
     pub(crate) async fn stores(
@@ -143,22 +181,9 @@ pub(crate) mod testing {
         chunk_tokens: u32,
         min_load_tokens: u32,
     ) -> Arc<StorageSources> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let service = Router::new()
-            .route("/batch_query_keys", get(answer))
-            .with_state(pool);
-        tokio::spawn(async move { axum::serve(listener, service).await });
+        let port = serve(pool).await;
         let stores = StorageSources::new(port, Duration::from_secs(10), reqwest::Client::new());
-        let report = OffloadReport {
-            backend: "mooncake_store".into(),
-            masters: vec!["127.0.0.1:50051".into()],
-            namespace: "atomkv1-0123456789abcdef01234567".into(),
-            chunk_tokens,
-            world: 1,
-            min_load_tokens,
-            chain_check: keys::chain_check(chunk_tokens),
-        };
+        let report = report(chunk_tokens, min_load_tokens);
         for reader in readers {
             stores.add(reader, "model", &report);
         }
@@ -227,10 +252,10 @@ mod tests {
         // the device, the 2 more are under the 4 it loads at least.
         pool.held.store(6, Ordering::Relaxed);
         let stores = stores(pool.clone(), &URLS, 2, 4).await;
-        let tiers = KvTiers::new(Arc::new(Index(hits.clone())), Some(stores));
         let weights = TierWeights { stored: 1.0 };
+        let tiers = KvTiers::new(Arc::new(Index(hits.clone())), Some(stores), weights);
         let prompt: Vec<u32> = (0..12).collect();
-        let got = tiers.tiered_hits(&prompt, &workers, &weights).await;
+        let got = tiers.tiered_hits(&prompt, &workers).await;
         let loaded = |hit: Option<TieredHit>, stored| hit.map(|hit| TieredHit { stored, ..hit });
         let want = vec![hits[0], None, loaded(hits[2], Some(10)), hits[3], hits[4]];
         assert_eq!(got, want);
@@ -244,7 +269,7 @@ mod tests {
 
         // A store that does not answer leaves its readers' loads unknown, not the others'.
         pool.fail.store(true, Ordering::Relaxed);
-        let got = tiers.tiered_hits(&prompt, &workers, &weights).await;
+        let got = tiers.tiered_hits(&prompt, &workers).await;
         let want = vec![
             hits[0],
             None,
@@ -265,7 +290,7 @@ mod tests {
         pool.held.store(6, Ordering::Relaxed);
         let stores = stores(pool.clone(), &URLS, 2, 4).await;
         let index = Arc::new(Index(hits.clone()));
-        let tiers = KvTiers::new(index.clone(), Some(stores));
+        let tiers = |weights| KvTiers::new(index.clone(), Some(stores.clone()), weights);
         let prompt: Vec<u32> = (0..12).collect();
         let lookups = || {
             recorder
@@ -274,20 +299,20 @@ mod tests {
                 .contains("mesh_kv_storage_lookups_total")
         };
 
-        let unweighed = TierWeights { stored: 0.0 };
-        assert_eq!(tiers.tiered_hits(&prompt, &workers, &unweighed).await, hits);
+        let unweighed = tiers(TierWeights { stored: 0.0 });
+        assert_eq!(unweighed.tiered_hits(&prompt, &workers).await, hits);
         assert_eq!(pool.asked.load(Ordering::Relaxed), 0);
         assert!(!lookups());
 
         let weighed = TierWeights { stored: 0.5 };
-        let got = tiers.tiered_hits(&prompt, &workers, &weighed).await;
+        let got = tiers(weighed).tiered_hits(&prompt, &workers).await;
         assert_eq!(got[2].and_then(|hit| hit.stored), Some(10));
         assert_eq!(pool.asked.load(Ordering::Relaxed), 1);
         assert!(lookups());
 
         // With no stores to ask, the index answers alone.
-        let alone = KvTiers::new(index, None);
-        assert_eq!(alone.tiered_hits(&prompt, &workers, &weighed).await, hits);
+        let alone = KvTiers::new(index.clone(), None, weighed);
+        assert_eq!(alone.tiered_hits(&prompt, &workers).await, hits);
         assert_eq!(pool.asked.load(Ordering::Relaxed), 1);
     }
 }
