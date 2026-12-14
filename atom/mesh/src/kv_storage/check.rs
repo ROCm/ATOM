@@ -661,7 +661,8 @@ pub(super) mod tests {
             let hex = sample["payload"].as_str().unwrap();
             let byte = |i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
             let payload: Vec<u8> = (0..hex.len()).step_by(2).map(byte).collect();
-            for event in open(&payload, &followed).unwrap().judge(&mut followed).events {
+            let batch = open(&payload, &followed).unwrap().judge(&mut followed);
+            for event in batch.events {
                 let KvEvent::Stored {
                     parent: None,
                     blocks,
