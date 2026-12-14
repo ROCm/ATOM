@@ -2882,9 +2882,18 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         super().create_weights(layer, *args, **kwargs)
 
     def _process_weight_layout_after_loading(self, layer) -> None:
-        from atom.model_ops.fused_moe.flydsl_mega_experts import build_mega_weights
+        from atom.model_ops.fused_moe.flydsl_mega_experts import (
+            build_mega_weights,
+            check_mega_shared_expert,
+        )
 
         build_mega_weights(layer)
+        # The shared expert's weights are loaded by now (their own processing
+        # keeps their sizes and dtypes): AITER's limits decide whether the
+        # routed call computes it.
+        check_mega_shared_expert(
+            layer, model_dim=self.hidden_size, inter_dim=self.intermediate_size
+        )
 
         # Mega reads only _mega_* weights. Release the raw AITER weight copies
         # and skip the standard shuffle so both layouts are not retained.

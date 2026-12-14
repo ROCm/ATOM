@@ -28,10 +28,11 @@ expert-major views in place.
 A target layer whose shared expert runs apart (DeepSeek-V4.1's MXFP8 one, not
 fused into the routed experts) can hand it to the routed call
 (``attach_mega_shared_expert``): with ``shared_in`` (ROCm/aiter#8878) AITER
-computes it inside the small-input kernel, or (large-input route) runs its
-dense FP8 chain first and lets the combine add the routed result to it, and
-otherwise runs it dense on the caller's stream; the call returns
-``routed + shared``. A caller that already has the MXFP8 pair of the layer's
+computes it inside the fused kernels (a large-input tune may run its dense FP8
+chain ahead of the kernel instead) and the combine adds the routed result to
+it; the call returns ``routed + shared``. A layer whose shared expert is past
+AITER's limits (``shared_in_limit_violation``: at construction, and on its
+loaded weights in ``check_mega_shared_expert``) keeps it apart. A caller that already has the MXFP8 pair of the layer's
 input (V4.1's FFN seam writes it with the norm) passes it through
 ``moe_forward_shared_mxfp8``, and the shared expert reads it instead of
 quantizing the rows.
@@ -39,7 +40,7 @@ quantizing the rows.
 Memory: MegaMoEV2 instances are shared across all MoE layers (process-level
 cache keyed by shape/quant/mtpr), built on all ranks at the first forward,
 before capture. Per-layer weights are swapped in before forward
-(``_s1_w1`` / ``_s1_w1_scale`` / ``w2`` / ``w2_scale`` are runtime pointer args,
+(``w1`` / ``w1_scale`` / ``w2`` / ``w2_scale`` are runtime pointer args,
 not baked into the kernel).
 """
 
@@ -128,11 +129,9 @@ def _shared_expert_layout_mismatch(shared_expert) -> str | None:
     alignment of a shuffled one, so AITER would read it through the wrong
     permutation.
 
-    Sizes, dtype width, contiguity and alignment are
-    ``SharedExpertInput.weights_fit``'s: AITER checks them on the loaded tensors
-    of every call (``shared_in_prepare`` / ``shared_in_ready``) and runs
-    ``dense()`` for weights that do not fit. They are not repeated here, at
-    construction, before the weights are loaded."""
+    Sizes, dtype width, contiguity and alignment are AITER's
+    (``shared_in_limit_violation``), asked once the weights are loaded
+    (``check_mega_shared_expert``); a call past them raises ValueError."""
     from atom.model_ops.linear import weight_is_stored_preshuffled
 
     for name in ("gate_up_proj", "w2"):
@@ -161,9 +160,46 @@ def _shared_expert_layout_mismatch(shared_expert) -> str | None:
 def _warn_shared_expert_layout(reason: str) -> None:
     logger.warning(
         "MegaMoE: the shared expert stays a dense pass beside the routed call "
-        "(shared_in needs preshuffled 32x32-block FP8 weights): %s",
+        "(shared_in needs preshuffled 32x32-block FP8 weights within AITER's "
+        "limits): %s",
         reason,
     )
+
+
+def _shared_in_limit_violation(layer, *, model_dim, inter_dim, weights=None):
+    """AITER's ``shared_in_limit_violation`` for ``layer``'s Mega instance (its
+    activation and clamp, the routed dims) and, given, the shared expert's
+    ``(gate_up, gate_up_scale, down, down_scale)``."""
+    from aiter.ops.flydsl.kernels.mega_moe.weights import shared_in_limit_violation
+
+    return shared_in_limit_violation(
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        act=mega_act(layer),
+        swiglu_limit=mega_swiglu_limit(layer),
+        weights=weights,
+        device=None if weights is None else weights[0].device,
+    )
+
+
+def check_mega_shared_expert(layer, *, model_dim: int, inter_dim: int) -> None:
+    """Once ``layer``'s weights are loaded (``MegaMxfp4MoEMethod``): detach its
+    attached shared expert (``attach_mega_shared_expert``; the model's forward
+    then runs it apart) when its weights are past AITER's limits
+    (``shared_in_limit_violation``), with a warning once per reason."""
+    shared_expert = layer.__dict__.get("_shared_in_expert")
+    if shared_expert is None:
+        return
+    gate_up, down = shared_expert.gate_up_proj, shared_expert.w2
+    reason = _shared_in_limit_violation(
+        layer,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        weights=(gate_up.weight, gate_up.weight_scale, down.weight, down.weight_scale),
+    )
+    if reason is not None:
+        _warn_shared_expert_layout(reason)
+        object.__setattr__(layer, "_shared_in_expert", None)
 
 
 def attach_mega_shared_expert(
@@ -185,7 +221,9 @@ def attach_mega_shared_expert(
     rank's own rows with nothing reduced after it: the Mega method, no
     comm-fused or sequence-parallel MegaMoE, no reduction after the combine
     (``FusedMoE.combine_output_is_reduced``); and only for weights in the
-    layout AITER reads (a warning, once per reason, where they are not).
+    layout AITER reads and a layer within its limits (a warning, once per
+    reason, where they are not; ``check_mega_shared_expert`` asks again of the
+    loaded weights).
     Returns whether it did; the caller's forward runs the shared expert itself
     otherwise.
     """
@@ -203,7 +241,13 @@ def attach_mega_shared_expert(
         or layer.combine_output_is_reduced()
     ):
         return False
-    reason = _shared_expert_layout_mismatch(shared_expert)
+    reason = _shared_expert_layout_mismatch(shared_expert) or (
+        _shared_in_limit_violation(
+            layer,
+            model_dim=layer.hidden_size,
+            inter_dim=layer.intermediate_size_per_partition,
+        )
+    )
     if reason is not None:
         _warn_shared_expert_layout(reason)
         return False
@@ -216,12 +260,11 @@ def attach_mega_shared_expert(
 
 def _shared_expert_input(shared_expert, x: torch.Tensor, x_mxfp8=None):
     """AITER's ``shared_in`` for this call: x's group-32 MXFP8 pair and the
-    shared expert's FP8 weights with their 32x32-block scales, and its dense
-    run over the same rows for a call AITER does not fuse.
+    shared expert's FP8 weights with their 32x32-block scales.
 
     ``x_mxfp8``: the ``(fp8, e8m0)`` pair of ``x`` the caller already has
     (bit for bit ``quantize_fp8(x)``, `moe_forward_shared_mxfp8`); the fused
-    call and the dense run both read it, and x is not quantized."""
+    call reads it, and x is not quantized."""
     from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
 
     from atom.model_ops.blockscale import quantize_fp8
@@ -229,12 +272,7 @@ def _shared_expert_input(shared_expert, x: torch.Tensor, x_mxfp8=None):
     gate_up, down = shared_expert.gate_up_proj, shared_expert.w2
     if x_mxfp8 is not None and x_mxfp8[0].shape[0] != x.shape[0]:
         x_mxfp8 = None  # not these rows: quantize x as without one
-    if x_mxfp8 is None:
-        x_fp8, x_scale = quantize_fp8(x)
-        pair = {}
-    else:
-        x_fp8, x_scale = x_mxfp8
-        pair = {"x_fp8": x_fp8, "x_scale": x_scale}
+    x_fp8, x_scale = quantize_fp8(x) if x_mxfp8 is None else x_mxfp8
     return SharedExpertInput(
         x_fp8=x_fp8,
         x_scale=x_scale,
@@ -242,7 +280,6 @@ def _shared_expert_input(shared_expert, x: torch.Tensor, x_mxfp8=None):
         gate_up_scale=gate_up.weight_scale,
         down=down.weight,
         down_scale=down.weight_scale,
-        dense=lambda: shared_expert(x, **pair),
     )
 
 
@@ -586,14 +623,14 @@ def get_or_build_mega_moe(
     # has no weight component, so ONE instance is shared by all MoE layers (they
     # are shape-identical) and a cache hit would otherwise keep running whichever
     # layer happened to build it. The kernels read these as runtime pointer args
-    # -- _s1_w1 / _s1_w1_scale are uint8 views and w2 / w2_scale tensors whose
+    # -- w1 / w1_scale are uint8 views and w2 / w2_scale tensors whose
     # data_ptr each fused launch (small- and large-input) binds.
     # CUDAGraph-safe: capture bakes each layer's own pointer into that layer's
     # launch, and EPLB rebalance mutates the weights in place, so the pointers
     # stay valid across replays. Do not switch these to freshly allocated
     # tensors without revisiting capture.
-    m._s1_w1 = w1.view(torch.uint8)
-    m._s1_w1_scale = w1_scale.view(torch.uint8)
+    m.w1 = w1.view(torch.uint8)
+    m.w1_scale = w1_scale.view(torch.uint8)
     m.w2 = w2
     m.w2_scale = w2_scale
     return m

@@ -4,8 +4,9 @@
 """The shared expert a Mega target layer hands to its routed call (AITER's
 ``shared_in``, ROCm/aiter#8878).
 
-CPU only, through ``atom_under_stubs``: AITER's ``SharedExpertInput`` is stood
-in by its constructor and dense fallback; the GPU kernels are not exercised.
+CPU only, through ``atom_under_stubs``: AITER's ``SharedExpertInput`` and
+``shared_in_limit_violation`` are stood in by their signatures; the GPU kernels
+are not exercised.
 """
 
 import importlib
@@ -31,18 +32,12 @@ def modules():
 
 
 class _SharedExpertInput:
-    """ROCm/aiter#8878's constructor and dense fallback."""
+    """ROCm/aiter#8878's constructor."""
 
-    def __init__(self, x_fp8, x_scale, gate_up, gate_up_scale, down, down_scale, dense):
+    def __init__(self, x_fp8, x_scale, gate_up, gate_up_scale, down, down_scale):
         self.x_fp8, self.x_scale = x_fp8, x_scale
         self.gate_up, self.gate_up_scale = gate_up, gate_up_scale
         self.down, self.down_scale = down, down_scale
-        self._dense = dense
-        self.used_dense = False
-
-    def dense(self):
-        self.used_dense = True
-        return self._dense()
 
 
 @pytest.fixture
@@ -50,9 +45,19 @@ def env(modules, monkeypatch):
     """AITER's mega_moe weights module with shared_in, a gfx950 whose group32
     weights are preshuffled by default, and a recording stand-in of ATOM's
     MXFP8 quantization."""
-    state = SimpleNamespace(quantized=[], sp=False)
+    state = SimpleNamespace(quantized=[], sp=False, limits=[], weight_violation=None)
     weights = ModuleType("aiter.ops.flydsl.kernels.mega_moe.weights")
     weights.SharedExpertInput = _SharedExpertInput
+
+    def shared_in_limit_violation(
+        *, model_dim, inter_dim, act, swiglu_limit, weights=None, device=None
+    ):
+        state.limits.append((model_dim, inter_dim, act, swiglu_limit, weights, device))
+        if act != "silu" or swiglu_limit <= 0:
+            return "the clamped SiLU-mul only"
+        return None if weights is None else state.weight_violation
+
+    weights.shared_in_limit_violation = shared_in_limit_violation
     monkeypatch.setitem(sys.modules, weights.__name__, weights)
 
     def quantize_fp8(x):
@@ -114,6 +119,9 @@ def _layer(modules, **overrides):
         "_comm_fused_moe": None,
         "reduce_results": False,
         "moe_parallel_config": SimpleNamespace(pcp_merge=False, dp_logical_ratio=1),
+        "hidden_size": 64,
+        "intermediate_size_per_partition": 32,
+        "swiglu_limit": 7.0,
     }
     values.update(overrides)
     for name, value in values.items():
@@ -152,10 +160,6 @@ def test_shared_in_carries_x_pair_and_each_weight_in_its_own_argument(modules, e
     assert shared_in.down is down.weight
     assert shared_in.down_scale is down.weight_scale
     assert expert.calls == []
-
-    assert torch.equal(shared_in.dense(), x * 2)
-    assert shared_in.used_dense and expert.calls == [6]
-    assert len(env.quantized) == 1
 
 
 def test_a_target_layer_attaches_without_registering_a_submodule(modules, env):
@@ -241,6 +245,50 @@ def test_weights_aiter_cannot_tell_apart_are_not_attached(modules, env, gate_up,
     assert layer._shared_in_expert is None
 
 
+@pytest.mark.parametrize(
+    "layer", [{"swiglu_limit": 0.0}, {"swiglu_limit": 7.0, "act": "swigluoai"}]
+)
+def test_a_layer_past_aiters_limits_is_not_attached(modules, env, monkeypatch, layer):
+    """AITER's limits (``shared_in_limit_violation``; e.g. the unclamped SiLU)
+    are asked at construction, of the routed dims, activation and clamp."""
+    layer = dict(layer)
+    act = layer.pop("act", "silu")
+    monkeypatch.setattr(modules.mega, "mega_act", lambda layer: act)
+    fused = _layer(modules, **layer)
+    assert not _attach(modules, fused, _Expert(modules))
+    assert fused._shared_in_expert is None
+    assert env.limits == [(64, 32, act, layer["swiglu_limit"], None, None)]
+
+
+@pytest.mark.parametrize("violation", [None, "down holds 4096 x 1 B"])
+def test_loaded_weights_past_aiters_limits_detach(modules, env, caplog, violation):
+    """Once the weights are loaded, AITER's limits are asked of the shared
+    expert's tensors: past them, the layer keeps its shared expert apart."""
+    layer, expert = _layer(modules), _Expert(modules)
+    assert _attach(modules, layer, expert)
+    env.limits.clear()
+    env.weight_violation = violation
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        modules.mega.check_mega_shared_expert(layer, model_dim=64, inter_dim=32)
+    (call,) = env.limits
+    gate_up, down = expert.gate_up_proj, expert.w2
+    assert call[:4] == (64, 32, "silu", 7.0)
+    assert call[4] == (
+        gate_up.weight,
+        gate_up.weight_scale,
+        down.weight,
+        down.weight_scale,
+    )
+    assert call[5] == gate_up.weight.device
+    assert (layer._shared_in_expert is None) == (violation is not None)
+    warned = [r for r in caplog.records if "shared_in" in r.getMessage()]
+    assert len(warned) == (violation is not None)
+    # A layer without an attached shared expert has nothing to check.
+    env.limits.clear()
+    modules.mega.check_mega_shared_expert(_layer(modules), model_dim=64, inter_dim=32)
+    assert env.limits == []
+
+
 def _built_v4_moe(monkeypatch, modules, layer_id, *, alt_stream=None):
     """A V4 `MoE` through its real `__init__`, GEMM / expert modules stubbed,
     recording its `attach_mega_shared_expert` call."""
@@ -299,21 +347,19 @@ class _PairExpert(_Expert):
 
 def test_the_callers_pair_replaces_the_quantize(modules, env):
     """A pair of x the caller already has (V4.1's FFN seam,
-    ``moe_forward_shared_mxfp8``) is what the kernel and the dense run read:
-    x is not quantized at all."""
+    ``moe_forward_shared_mxfp8``) is what the kernel reads: x is not quantized
+    at all."""
     expert, x = _PairExpert(modules), torch.randn(6, 64)
     pair = (x.to(torch.float8_e4m3fn), torch.zeros(6, 2))
 
     shared_in = modules.mega._shared_expert_input(expert, x, pair)
     assert shared_in.x_fp8 is pair[0] and shared_in.x_scale is pair[1]
-    assert torch.equal(shared_in.dense(), x * 2)
-    assert expert.pairs == [pair] and env.quantized == []
+    assert env.quantized == []
 
     # A pair of other rows is not x's: x is quantized as without one.
     other = modules.mega._shared_expert_input(expert, x, (pair[0][:5], pair[1][:5]))
     assert len(env.quantized) == 1 and other.x_fp8 is env.quantized[0][0]
-    other.dense()
-    assert expert.pairs[-1] == (None, None)
+    assert other.x_scale is env.quantized[0][1] and expert.pairs == []
 
 
 @pytest.mark.parametrize(

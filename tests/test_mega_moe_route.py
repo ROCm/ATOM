@@ -346,13 +346,13 @@ def test_cached_instance_rebinds_layer_weights_without_breaking_eplb_aliases(
 
     assert _built(runtime) == [LARGE_CAPACITY]
     instance = runtime.instances[0, LARGE_CAPACITY]
-    assert instance._s1_w1.data_ptr() == next_layer._mega_w1.data_ptr()
-    assert instance._s1_w1_scale.data_ptr() == next_layer._mega_w1_scale.data_ptr()
+    assert instance.w1.data_ptr() == next_layer._mega_w1.data_ptr()
+    assert instance.w1_scale.data_ptr() == next_layer._mega_w1_scale.data_ptr()
     assert instance.w2 is next_layer._mega_w2
     assert instance.w2_scale is next_layer._mega_w2_scale
 
     next_layer._mega_w1[0].fill_(9)
-    assert torch.all(instance._s1_w1[0] == 9)
+    assert torch.all(instance.w1[0] == 9)
 
 
 def test_each_layer_selects_the_slot_it_was_built_with(runtime):
