@@ -263,7 +263,7 @@ MIT License
 
 ### Optional FSDP2 actor initialization from DCP
 
-Run once with the same PyTorch version as training (tested locally with 2.10).
+Run once with the same PyTorch version as training (tested with 2.10).
 Use a new output directory visible to every actor rank.
 
 ```bash
@@ -279,6 +279,6 @@ training resume are outside this path.
 
 Conversion maps input files on CPU and splits tensors along dimension zero.
 Each rank builds on meta and loads into its own FSDP2 shards. The filesystem
-reader deserializes whole intersecting chunks. Use `--chunk-mib 64` (the default)
-to target 64 MiB per chunk, with a minimum of one row. Measure storage traffic
+reader deserializes whole intersecting chunks. Use `--chunk-mib 16` (the default)
+to target 16 MiB per chunk, with a minimum of one row. Measure storage traffic
 before scaling out. Conversion needs additional disk space for a full copy.

@@ -57,7 +57,7 @@ class RowChunkPlanner(dcp.DefaultSavePlanner):
         return tensor.narrow(0, chunk.offsets[0], chunk.sizes[0]).clone()
 
 
-def convert(source: Path, output: Path, *, chunk_bytes: int = 64 << 20) -> None:
+def convert(source: Path, output: Path, *, chunk_bytes: int = 16 << 20) -> None:
     """Keep input tensors file-backed during the single-process conversion."""
     from safetensors import safe_open
 
@@ -137,6 +137,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--chunk-mib", type=int, default=64)
+    parser.add_argument("--chunk-mib", type=int, default=16)
     args = parser.parse_args()
     convert(args.source, args.output, chunk_bytes=args.chunk_mib << 20)
