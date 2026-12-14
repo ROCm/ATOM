@@ -123,7 +123,6 @@ class LLMEngine:
 
     def _start(self, config, kwargs) -> None:
         """The rest of `__init__`, once the weight cache session is asked."""
-        self.data_parallel_size = config.parallel_config.data_parallel_size
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
         )
@@ -131,6 +130,9 @@ class LLMEngine:
             self.core_mgr = DisaggCoreManager(config)
         else:
             self.core_mgr = CoreManager(config)
+        # CoreManager.__init__ calls layout_engines(config), which folds TP into
+        # data_parallel_size under --enable-dp-attention.
+        self.data_parallel_size = config.parallel_config.data_parallel_size
         if self._weight_session:
             # The daemon's `stop`, `load` and `restore` reach the engines from
             # here on, unless the session is no longer this engine's.
@@ -300,13 +302,17 @@ class LLMEngine:
     def is_finished(self):
         return not self.io_processor.has_pending_requests()
 
+    def _engine_count(self) -> int:
+        sockets = getattr(self.core_mgr, "control_sockets", None)
+        return len(sockets) if sockets else self.data_parallel_size
+
     def graph_faults(self) -> list[str]:
         """What each engine's last recapture left it with, as it pushed it
         (`EngineUtilityHandler.graphs_fault`): "failed", "blocked", "wedged" or "". A
         recapture that left the hold in place (`_wedged_scope`) holds every engine, and
         one that is stuck cannot push anything: they all count as wedged."""
         if self._wedged_scope is not None:
-            return ["wedged"] * self.data_parallel_size
+            return ["wedged"] * self._engine_count()
         return [
             s.get("graphs_fault", "")
             for s in self.core_mgr.latest_metrics.copy().values()
@@ -381,7 +387,7 @@ class LLMEngine:
                         "error": f"no engine answered: {exc}",
                         "restart_required": True,
                     }
-                    for i in range(self.data_parallel_size)
+                    for i in range(self._engine_count())
                 ]
             if any(e["status"] == "wedged" for e in engines):
                 # The engines are stuck inside the capture: leaving the scope would reopen

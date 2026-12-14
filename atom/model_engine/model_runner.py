@@ -5054,6 +5054,11 @@ class ModelRunner:
                 f"{self._graph_pool_bytes / (1 << 30):.2f} GiB (about "
                 f"{needed / (1 << 30):.2f} GiB needed)"
             )
+        mono = getattr(
+            getattr(self, "attn_metadata_builder", None), "_mono_session", None
+        )
+        if mono is not None and mono.live_started:
+            raise RuntimeError("retire/reset live requests before recapturing V4 Mono")
 
     def _reset_failed_capture(self, error: Exception, release_graphs) -> None:
         """Degrade to eager and clear partial capture state after a failed recapture."""
@@ -5237,6 +5242,7 @@ class ModelRunner:
         if dp_size > 1:
             slope *= float(dp_size) ** 0.6
         free = torch.cuda.mem_get_info()[0]
+        self.capture_vote()
         for group in (get_dp_group(), get_pcp_group()):
             if group.world_size > 1:
                 free = group_min(free, group.cpu_group)
@@ -5411,8 +5417,19 @@ class ModelRunner:
             )
 
         self.h2d_owner.begin()
-        self.attn_metadata_builder.blank_cache_write_targets()
-        self.h2d_owner.finish()
+        try:
+            self.attn_metadata_builder.blank_cache_write_targets()
+        except BaseException:
+            try:
+                self.h2d_owner.finish()
+            except Exception:  # noqa: BLE001 - the owner is then failed, as it was
+                self.h2d_owner.fail()
+            raise
+        try:
+            self.h2d_owner.finish()
+        except BaseException:
+            self.h2d_owner.fail()
+            raise
 
         # Whether this backend's capture builder supports a dynamic (per-bucket)
         build_capture = self.attn_metadata_builder.build_for_cudagraph_capture

@@ -1094,6 +1094,11 @@ class EngineUtilityHandler:
         # The command's own budget, as for every other command: its sender waits a
         # little longer (`engine_budget`), so the answer below reaches it.
         capture_timeout = _remaining_timeout(args, DEFAULT_CAPTURE_TIMEOUT_S)
+        if args.get("dp_sync"):
+            # Every DP engine already committed to run this round in `_sync_dp_state`:
+            # a 0 ms clock skew on one engine must not make `utility_rpc` skip
+            # dispatching to its ranks while a peer engine dispatches and wedges.
+            capture_timeout = max(capture_timeout, 1.0)
         # What keeps this engine from capturing is told to its ranks, not answered here:
         # every rank of every engine takes part in the vote that refuses, or its peers wait.
         blocked = None

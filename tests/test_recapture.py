@@ -9,6 +9,8 @@ the engine class that drives it."""
 import contextlib
 import queue
 import sys
+import threading
+import time
 import types
 from types import SimpleNamespace
 
@@ -1407,3 +1409,324 @@ def test_the_capture_block_tells_a_failure_before_graph_capture_is_left():
         "self._capture_voter.failure_told()",
         "self.capture_profiler",
     ]
+
+
+# -- F2: TR_HYBRID _skip_token_bucket votes before group_min ---------------------------
+
+
+def test_tr_hybrid_skip_token_bucket_votes_before_group_min_on_mem_get_info_fault(
+    model_runner, monkeypatch
+):
+    """2-rank TR_HYBRID fault: when mem_get_info() raises on one rank, its healthy
+    peer stops at capture_vote() before calling group_min (both yield 'failed')."""
+    world_group = object()
+    dp_group = object()
+    lock = threading.Lock()
+    round_state = threading.local()
+    agree_rounds: dict[int, tuple[list[bool], threading.Barrier]] = {}
+    max_rounds: dict[int, tuple[list[tuple[int, int]], threading.Barrier]] = {}
+    group_min_calls: list[int] = []
+
+    def two_rank_agree(ok, group):
+        assert group is world_group
+        rnd = getattr(round_state, "agree", 0)
+        round_state.agree = rnd + 1
+        with lock:
+            votes, bar = agree_rounds.setdefault(
+                rnd, ([], threading.Barrier(2, timeout=5.0))
+            )
+            votes.append(bool(ok))
+        bar.wait()
+        return all(votes)
+
+    def two_rank_max_each(values, group):
+        assert group is world_group
+        rnd = getattr(round_state, "max_each", 0)
+        round_state.max_each = rnd + 1
+        with lock:
+            vals, bar = max_rounds.setdefault(
+                rnd, ([], threading.Barrier(2, timeout=5.0))
+            )
+            vals.append(tuple(values))
+        bar.wait()
+        return tuple(max(col) for col in zip(*vals, strict=True))
+
+    def fake_group_min(val, group):
+        group_min_calls.append(val)
+        return val
+
+    world = SimpleNamespace(
+        group=world_group,
+        group_agree=two_rank_agree,
+        group_max_each=two_rank_max_each,
+    )
+    runners = [_runner(model_runner, monkeypatch, world=world) for _ in range(2)]
+    monkeypatch.setattr(
+        model_runner,
+        "get_dp_group",
+        lambda: SimpleNamespace(world_size=2, cpu_group=dp_group),
+    )
+    monkeypatch.setattr(
+        model_runner,
+        "get_pcp_group",
+        lambda: SimpleNamespace(world_size=1, cpu_group=None),
+    )
+    monkeypatch.setattr(model_runner, "group_min", fake_group_min)
+
+    def mem_get_info():
+        if threading.current_thread().name == "rank-1":
+            raise RuntimeError("CUDA mem_get_info fault")
+        return (80 << 30, 100 << 30)
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", mem_get_info)
+
+    for rank, r in enumerate(runners):
+        r.rank = rank
+        r.rank_name = f"r{rank}"
+        r.config = SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_size=2),
+            hf_config=SimpleNamespace(hidden_size=1024),
+        )
+        r._skip_token_bucket = types.MethodType(
+            model_runner.ModelRunner._skip_token_bucket, r
+        )
+
+        def capture(profile=False, runner=r):
+            with runner._capture_voter.failure_told():
+                runner._skip_token_bucket(16)
+
+        r.capture_cudagraph = capture
+
+    reports: list[dict | None] = [None, None]
+    errors: list[BaseException | None] = [None, None]
+
+    def run_rank(idx: int) -> None:
+        try:
+            reports[idx] = model_runner.ModelRunner.recapture_graphs(runners[idx])
+        except BaseException as exc:  # noqa: BLE001
+            errors[idx] = exc
+
+    threads = [
+        threading.Thread(target=run_rank, args=(i,), name=f"rank-{i}") for i in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive(), f"{t.name} wedged"
+
+    assert errors == [None, None]
+    assert (
+        group_min_calls == []
+    ), "healthy peer must stop at capture_vote before group_min"
+    assert [r["status"] for r in reports] == ["failed", "failed"]
+    assert "a peer rank failed" in reports[0]["error"]
+    assert "CUDA mem_get_info fault" in reports[1]["error"]
+
+
+# -- F3: H2D sealing on blank_cache_write_targets + pre-drop live V4 Mono refusal ------
+
+
+def test_blank_cache_write_targets_failure_seals_h2d_owner(model_runner, monkeypatch):
+    from atom.utils.h2d import PublicationOwner
+
+    indexer_cp = types.ModuleType("atom.distributed.indexer_cp")
+    indexer_cp.warmup_exchange = lambda *a, **k: None
+    monkeypatch.setitem(sys.modules, "atom.distributed.indexer_cp", indexer_cp)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 0)
+
+    def make_runner(owner):
+        def failing_blank():
+            raise RuntimeError("blank failed")
+
+        return SimpleNamespace(
+            rank=0,
+            device=torch.device("cpu"),
+            sp_mega_moe=None,
+            _tr_hybrid_active=lambda: False,
+            config=SimpleNamespace(
+                capture_sizes=[1],
+                max_num_seqs=1,
+                max_num_batched_tokens=1,
+                enable_tbo_decode=False,
+            ),
+            forward_vars={
+                "input_ids": SimpleNamespace(gpu=None),
+                "positions": SimpleNamespace(gpu=None),
+                "outputs": None,
+            },
+            start_capture_profiler=lambda *a: None,
+            capture_vote=lambda: None,
+            warmup_kv_cache=lambda: False,
+            _dspark_capture_q_buckets=lambda q: [q],
+            h2d_owner=owner,
+            attn_metadata_builder=SimpleNamespace(
+                blank_cache_write_targets=failing_blank
+            ),
+        )
+
+    # Real PublicationOwner: must be sealed after blank failure so next begin() works.
+    real_owner = PublicationOwner("cpu")
+    with pytest.raises(RuntimeError, match="blank failed"):
+        model_runner.ModelRunner.capture_cudagraph(
+            make_runner(real_owner), profile=False
+        )
+    assert real_owner._state == "sealed"
+    real_owner.begin()
+    real_owner.finish()
+
+    # If finish() itself raises while sealing, fall back to fail() and propagate blank error.
+    log = []
+
+    def finish_fails():
+        log.append("finish")
+        raise RuntimeError("finish failed")
+
+    mock_owner = SimpleNamespace(
+        begin=lambda: log.append("begin"),
+        finish=finish_fails,
+        fail=lambda: log.append("fail"),
+    )
+    with pytest.raises(RuntimeError, match="blank failed"):
+        model_runner.ModelRunner.capture_cudagraph(
+            make_runner(mock_owner), profile=False
+        )
+    assert log == ["begin", "finish", "fail"]
+
+
+def test_live_v4_mono_session_refuses_recapture_before_dropping_graphs(
+    model_runner, monkeypatch
+):
+    gib = 1 << 30
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (80 * gib, 100 * gib))
+    runner = _runner(model_runner, monkeypatch)
+    runner._check_can_recapture = types.MethodType(
+        model_runner.ModelRunner._check_can_recapture, runner
+    )
+    mono = SimpleNamespace(live_started=True)
+    runner.attn_metadata_builder = SimpleNamespace(
+        _mono_session=mono, reset_cache_after_capture=lambda: None
+    )
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "refused"
+    assert "retire/reset live requests before recapturing V4 Mono" in report["error"]
+    assert report["graphs"] == "unchanged"
+    assert runner.released == 0 and runner.captures == 0
+    assert runner.req_graph is not None
+
+    # Once live requests are retired/reset, recapture proceeds normally.
+    mono.live_started = False
+    ok_report = model_runner.ModelRunner.recapture_graphs(runner)
+    assert ok_report["status"] == "ok" and runner.captures == 1
+
+
+# -- F4: Post-vote DP timeout skew must still dispatch to runners ----------------------
+
+
+def test_dp_sync_recapture_dispatches_to_runners_despite_zero_ms_clock_skew():
+    """Two DP engines that already committed in _sync_dp_state must both dispatch
+    recapture_graphs to their runners even if wall-clock skew leaves 0 ms on one."""
+
+    class _DeadlineAwareRunners(_Runners):
+        def utility_rpc(self, method, payload, timeout):
+            if timeout <= 0:
+                self.asked.append(method)
+                self.payloads.append(payload)
+                self.timeouts[method] = timeout
+                return [
+                    RpcResult(
+                        payload.request_id,
+                        rank,
+                        error="the deadline had passed before it was sent",
+                        refused_before_writing=True,
+                    )
+                    for rank in range(len(self.values))
+                ]
+            return super().utility_rpc(method, payload, timeout)
+
+    runners_0 = _DeadlineAwareRunners(_rank(), _rank())
+    runners_1 = _DeadlineAwareRunners(_rank(), _rank())
+
+    reply_0 = _recapture(
+        _engine(_idle()), runners_0, dp_sync=True, deadline=time.time() + 10.0
+    )
+    reply_1 = _recapture(
+        _engine(_idle()), runners_1, dp_sync=True, deadline=time.time() - 0.001
+    )
+
+    assert reply_0["result"]["status"] == "ok"
+    assert reply_1["result"]["status"] == "ok"
+    assert runners_1.timeouts["recapture_graphs"] >= 1.0
+    assert runners_1.asked == ["recapture_graphs"]
+
+    # Non-dp_sync expired deadline still refuses before writing as before.
+    runners_non_dp = _DeadlineAwareRunners(_rank(), _rank())
+    refused = _recapture(_engine(_idle()), runners_non_dp, deadline=time.time() - 0.001)
+    assert refused["refused_before_writing"] is True
+    assert runners_non_dp.timeouts["recapture_graphs"] == 0.0
+
+
+# -- F5: DP Attention engine count in LLMEngine ----------------------------------------
+
+
+def test_dp_attention_engine_count_covers_all_engines_in_graph_faults_and_timeout(
+    monkeypatch,
+):
+    from atom.model_engine import llm_engine as llm_engine_mod
+    from atom.model_engine.engine_core_mgr import layout_engines
+
+    config = SimpleNamespace(
+        enable_dp_attention=True,
+        enable_rapidserve=False,
+        fake_eplb=False,
+        tensor_parallel_size=4,
+        pipeline_parallel_size=1,
+        kv_cache_block_size=16,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            data_parallel_size_local=1,
+            data_parallel_rank=0,
+            is_multinode_dp=False,
+        ),
+    )
+
+    class _FakeCoreManager(_Mgr):
+        def __init__(self, cfg):
+            assignments = layout_engines(cfg)
+            super().__init__(fail=TimeoutError("no reply"))
+            self.control_sockets = [object() for _ in assignments]
+            self.structured_request_prepare = None
+
+    monkeypatch.setattr(
+        llm_engine_mod,
+        "InputOutputProcessor",
+        lambda *a, **k: SimpleNamespace(structured_admission=None),
+    )
+    monkeypatch.setattr(llm_engine_mod, "CoreManager", _FakeCoreManager)
+    monkeypatch.setattr(
+        llm_engine_mod,
+        "WorkerGrammarPreflight",
+        lambda *a, **k: SimpleNamespace(close=lambda: None),
+    )
+
+    engine = LLMEngine.__new__(LLMEngine)
+    engine.tokenizer = None
+    engine._weight_session = False
+    engine._wedged_scope = None
+    engine._start(config, {})
+
+    assert engine.data_parallel_size == 4
+    assert len(engine.core_mgr.control_sockets) == 4
+
+    report = engine.recapture()
+    assert report["recaptured"] is False and report["restart_required"] is True
+    assert [e["engine"] for e in report["engines"]] == [0, 1, 2, 3]
+    assert [e["status"] for e in report["engines"]] == ["wedged"] * 4
+    assert engine.graph_faults() == ["wedged"] * 4
+
+    # Even if data_parallel_size were stale, control_sockets still governs the count.
+    engine.data_parallel_size = 1
+    assert engine.graph_faults() == ["wedged"] * 4
