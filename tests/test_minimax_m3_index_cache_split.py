@@ -192,6 +192,53 @@ class TestResidueClasses:
         assert units == [0, 1, 2]
         assert _counts(pool) == [1, 1, 1, 2]
 
+    def test_free_many_and_claim_many_keep_each_block_in_its_class(self):
+        # `BlockPool.free_many` / `claim_many` (main's linked release order):
+        # a freed block is linked into its own class's list, a claimed one
+        # leaves it, and a class pops its cached blocks least recently freed
+        # first
+        pool = ResidueClassBlockPool(16, residue_classes=P)
+        taken = [pool.pop(r) for r in (0, 1, 0, 1, 2)]  # 0, 1, 4, 5, 2
+        for i, block_id in enumerate(taken):
+            pool.allocate(block_id)
+            pool.publish(block_id, 100 + i, array.array("i", [i]))
+        pool.free_many([4, 1, 0, 5, 2])
+        assert pool.num_reusable_free == 5
+        assert list(pool._cached.in_class(0)) == [4, 0]
+        assert list(pool._cached.in_class(1)) == [1, 5]
+        pool.claim_many([0, 5])  # prefix hits on blocks 0 and 5
+        assert list(pool._cached.in_class(0)) == [4]
+        assert list(pool._cached.in_class(1)) == [1]
+        assert _counts(pool) == [3, 3, 4, 4]
+        for residue in (0, 1):  # spend the vacant ids first
+            for _ in range(2):
+                pool.allocate(pool.pop(residue))
+        assert pool.pop(0) == 4 and pool.pop(1) == 1  # then the cached ones
+        with pytest.raises(AssertionError, match="No free blocks"):
+            pool.pop(0)
+
+    def test_slru_protects_and_trims_per_class(self):
+        # a reused block goes to its class's protected list; allocating it
+        # again unlinks it there (`BlockPool._unindex`); past the pool's bound
+        # the classes demote in turn
+        pool = ResidueClassBlockPool(
+            8, residue_classes=P, cache_policy="slru", protected_ratio=0.25
+        )
+        ids = [pool.pop(r) for r in range(P)]  # 0, 1, 2, 3
+        for block_id in ids:
+            pool.allocate(block_id)
+            pool.publish(block_id, 200 + block_id, array.array("i", [block_id]))
+            pool.claim(block_id)  # reused: protected on release
+        for block_id in ids:
+            pool.free(block_id)
+            pool.free(block_id)
+        # bound 2: two of the four were demoted to their classes' cached lists
+        assert len(pool._protected) == 2 and len(pool._cached) == 2
+        assert set(pool._protected) | set(pool._cached) == set(ids)
+        survivor = next(iter(pool._protected))
+        pool.allocate(survivor)  # off the protected list, content dropped
+        assert survivor not in pool._protected and pool.lookup(200 + survivor) < 0
+
     def test_pop_reads_only_its_own_class(self, monkeypatch):
         # One class spent, the others full of vacant and cached blocks: taking
         # from that class must not walk the others' free ids.

@@ -876,12 +876,84 @@ class _ResidueCountingSet(set):
         self.discard(block_id)
 
 
-class _NoEntries(OrderedDict):
-    """An empty container that refuses every entry: popping from it finds
-    nothing, and anything that would store in it fails."""
+class _ResidueReleaseOrder(ReleaseOrder):
+    """A `ReleaseOrder` holding one list per residue class in one set of links.
 
-    def __setitem__(self, key, value):
-        raise AssertionError("a residue-class pool keeps its entries per class")
+    Class `r`'s sentinel is slot ``capacity + r``. A block id belongs to one
+    class (``id % modulus``), so the lists never share a link, and unlinking an
+    id needs no class: `discard` and `BlockPool`'s inlined unlinks (`_take_named`,
+    `claim_many`) work as they are. Linking and taking the front are per class
+    (`put`, `popleft_in`). `size` counts every class's members together.
+    """
+
+    __slots__ = ("modulus",)
+
+    def __init__(self, capacity: int, modulus: int):
+        # `end` stays the first sentinel, so `__contains__` keeps them out.
+        self.end = capacity
+        self.modulus = modulus
+        self.prev = [-1] * (capacity + modulus)
+        self.next = [-1] * (capacity + modulus)
+        for sentinel in range(capacity, capacity + modulus):
+            self.prev[sentinel] = self.next[sentinel] = sentinel
+        self.times = array.array("d", [0.0]) * capacity
+        self.size = 0
+
+    def in_class(self, residue: int) -> Iterator[int]:
+        nxt, sentinel = self.next, self.end + residue
+        block_id = nxt[sentinel]
+        while block_id != sentinel:
+            yield block_id
+            block_id = nxt[block_id]
+
+    def __iter__(self) -> Iterator[int]:
+        for residue in range(self.modulus):
+            yield from self.in_class(residue)
+
+    def first(self) -> int:
+        raise TypeError("a per-class release order has a front per class")
+
+    def popleft(self) -> tuple[int, float]:
+        raise TypeError("a per-class release order has a front per class")
+
+    def has_class(self, residue: int) -> bool:
+        sentinel = self.end + residue
+        return self.next[sentinel] != sentinel
+
+    def put(self, block_id: int, released: float) -> None:
+        self.times[block_id] = released
+        prev = self.prev
+        if prev[block_id] < 0:
+            sentinel = self.end + block_id % self.modulus
+            back = prev[sentinel]
+            prev[block_id] = back
+            prev[sentinel] = block_id
+            nxt = self.next
+            nxt[block_id] = sentinel
+            nxt[back] = block_id
+            self.size += 1
+
+    def popleft_in(self, residue: int) -> tuple[int, float]:
+        """Remove and return class `residue`'s front id and its time."""
+        nxt, sentinel = self.next, self.end + residue
+        block_id = nxt[sentinel]
+        if block_id == sentinel:
+            raise KeyError(f"class {residue} of a ReleaseOrder is empty")
+        after = nxt[block_id]
+        nxt[sentinel] = after
+        prev = self.prev
+        prev[after] = sentinel
+        prev[block_id] = -1
+        self.size -= 1
+        return block_id, self.times[block_id]
+
+    def clear(self) -> None:
+        prev, nxt = self.prev, self.next
+        for block_id in list(self):
+            prev[block_id] = -1
+        for sentinel in range(self.end, self.end + self.modulus):
+            prev[sentinel] = nxt[sentinel] = sentinel
+        self.size = 0
 
 
 class ResidueClassBlockPool(BlockPool):
@@ -891,14 +963,17 @@ class ResidueClassBlockPool(BlockPool):
     b % residue_classes`` (a split index cache,
     `Config.kv_block_residue_classes`), so `pop(residue)` takes a block of one
     class. Every free container of `BlockPool` is kept per class, a block's
-    class being ``id % residue_classes``: taking a block of one class reads only
-    that class's containers, whatever the others hold. Within a class the order
-    is `BlockPool`'s: vacant before cached before protected, lowest vacant id
-    and least-recently-freed cached first.
+    class being ``id % residue_classes``: one vacant heap a class, and cached
+    and protected orders with one list a class (`_ResidueReleaseOrder`).
+    Taking a block of one class reads only that class's containers, whatever
+    the others hold. Within a class the order is `BlockPool`'s: vacant before
+    cached before protected, lowest vacant id and least-recently-freed cached
+    first.
 
     `make_block_pool` builds it only for more than one class, so the default
-    pool keeps `BlockPool`'s per-block path. Its single containers hold
-    nothing here (`_vacant`, `_cached` None, `_protected` refusing entries).
+    pool keeps `BlockPool`'s per-block path. Paths that only unlink an id
+    (`_take_named`, `claim_many`, `_unindex`) are `BlockPool`'s own; those
+    that link one or take a front are per class here. `_vacant` is None.
     """
 
     def __init__(self, num_blocks: int, *, residue_classes: int, **kwargs):
@@ -915,42 +990,30 @@ class ResidueClassBlockPool(BlockPool):
         for block_id in self._vacant:
             self._vacant_by_class[block_id % modulus].append(block_id)
         self._free = _ResidueCountingSet(self._vacant, modulus)
-        self._cached_by_class: list[OrderedDict[int, float]] = [
-            OrderedDict() for _ in range(modulus)
-        ]
-        self._protected_by_class: list[OrderedDict[int, float]] = [
-            OrderedDict() for _ in range(modulus)
-        ]
-        # The single containers go: a base path reading `_vacant` or `_cached`
-        # fails. `_protected` stays an empty container that takes no entry, so
-        # `BlockPool._unindex`'s pop from it is a no-op this pool reuses.
-        self._vacant = self._cached = None
-        self._protected = _NoEntries()
+        self._vacant = None
+        self._cached = _ResidueReleaseOrder(self.max_blocks, modulus)
+        self._protected = _ResidueReleaseOrder(
+            self.max_blocks if self.cache_policy == "slru" else 0, modulus
+        )
+        # The class `_trim_protected` demotes from next, round robin.
+        self._trim_class = 0
 
     def num_free_in_class(self, residue: int) -> int:
         """Free ids ``i`` with ``i % residue_classes == residue``."""
         return self._free.counts[residue]
 
-    @property
-    def num_reusable_free(self) -> int:
-        return sum(map(len, self._cached_by_class)) + sum(
-            map(len, self._protected_by_class)
-        )
-
-    def _first_live_release(self, container: OrderedDict[int, float]) -> float | None:
-        for block_id, released in container.items():
-            if block_id in self._free and self.blocks[block_id].hash != -1:
-                return released
-        return None
-
     def next_reusable_release(self) -> float | None:
         """`BlockPool.next_reusable_release` over every class: the oldest of
         each class's next cached block, else of its next protected one. Which
         class the next allocation takes from is the caller's."""
-        for containers in (self._cached_by_class, self._protected_by_class):
-            times = [
-                t for t in map(self._first_live_release, containers) if t is not None
-            ]
+        free, blocks = self._free, self.blocks
+        for order in (self._cached, self._protected):
+            times = []
+            for residue in range(self.residue_classes):
+                for block_id in order.in_class(residue):
+                    if block_id in free and blocks[block_id].hash != -1:
+                        times.append(order.released(block_id))
+                        break
             if times:
                 return min(times)
         return None
@@ -958,19 +1021,14 @@ class ResidueClassBlockPool(BlockPool):
     def clear_index(self) -> None:
         self._forget_free_hashes()
         # Every free block is vacant now (see `BlockPool.clear_index`).
-        for container in self._cached_by_class + self._protected_by_class:
-            container.clear()
+        self._cached.clear()
+        self._protected.clear()
         self._reused.clear()
         modulus = self.residue_classes
         for vacant in self._vacant_by_class:
             vacant.clear()
         for block_id in sorted(self._free):  # ascending: each is a heap
             self._vacant_by_class[block_id % modulus].append(block_id)
-
-    def _unindex(self, block_id: int) -> bool:
-        """`BlockPool._unindex`, off this block's class's protected queue."""
-        self._protected_by_class[block_id % self.residue_classes].pop(block_id, None)
-        return super()._unindex(block_id)
 
     def _take_free(self) -> int:
         """A free block of the class with the most free: a block taken without
@@ -994,12 +1052,9 @@ class ResidueClassBlockPool(BlockPool):
             if block_id in free and blocks[block_id].hash == -1:
                 free.discard(block_id)
                 return block_id
-        for container in (
-            self._cached_by_class[residue],
-            self._protected_by_class[residue],
-        ):
-            while container:
-                block_id, _ = container.popitem(last=False)
+        for order in (self._cached, self._protected):
+            while order.has_class(residue):
+                block_id, _ = order.popleft_in(residue)
                 if block_id in free and blocks[block_id].hash != -1:
                     free.discard(block_id)
                     return block_id
@@ -1018,13 +1073,8 @@ class ResidueClassBlockPool(BlockPool):
             raise AssertionError("No free blocks available")
         return block_id
 
-    def _take_named(self, block_id: int) -> None:
-        self._free.discard(block_id)
-        residue = block_id % self.residue_classes
-        self._cached_by_class[residue].pop(block_id, None)
-        self._protected_by_class[residue].pop(block_id, None)
-
     def free(self, block_id: int) -> None:
+        """`BlockPool.free`, linking the block into its class's list."""
         if block_id in self._raw_unit_owner:
             raise AssertionError(
                 f"block {block_id} is a reserved raw unit; use release_units"
@@ -1035,16 +1085,17 @@ class ResidueClassBlockPool(BlockPool):
             return
         self._used.remove(block_id)
         self._free.add(block_id)
-        modulus = self.residue_classes
-        residue = block_id % modulus
         if block.hash != -1:
-            released = monotonic() if self.stamp_release else 0.0
+            block_id = block.block_id  # the pool's own int; see `ReleaseOrder`
+            released = monotonic() if self._stamp_release else 0.0
             if block_id in self._reused:
-                self._protected_by_class[residue][block_id] = released
+                self._protected.put(block_id, released)
                 self._trim_protected()
             else:
-                self._cached_by_class[residue][block_id] = released
+                self._cached.put(block_id, released)
             return
+        modulus = self.residue_classes
+        residue = block_id % modulus
         vacant = self._vacant_by_class[residue]
         heappush(vacant, block_id)
         # Stale entries are skipped, not removed, so a heap can outgrow its
@@ -1057,18 +1108,27 @@ class ResidueClassBlockPool(BlockPool):
             ]
             heapify(vacant)
 
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        """`free` each of `block_ids`, in order."""
+        free = self.free
+        for block_id in block_ids:
+            free(block_id)
+
     def _trim_protected(self) -> None:
-        # `BlockPool._trim_protected`'s bound is the pool's; past it, the class
-        # protecting the most demotes its least recently released block.
+        # `BlockPool._trim_protected`'s bound is the pool's; past it, the
+        # classes demote their least recently released protected block in
+        # turn (round robin), each into its own class's cached list.
+        protected, cached = self._protected, self._cached
         limit = int(self.num_usable_blocks * self.protected_ratio)
-        protected = self._protected_by_class
-        total = sum(map(len, protected))
-        while total > limit:
-            residue = max(range(self.residue_classes), key=lambda r: len(protected[r]))
-            block_id, released = protected[residue].popitem(last=False)
+        modulus = self.residue_classes
+        while protected.size > limit:
+            residue = self._trim_class
+            self._trim_class = (residue + 1) % modulus
+            if not protected.has_class(residue):
+                continue
+            block_id, released = protected.popleft_in(residue)
             self._reused.discard(block_id)
-            self._cached_by_class[residue][block_id] = released
-            total -= 1
+            cached.put(block_id, released)
 
     def extend(self, count: int) -> int:
         taken = min(count, self.max_blocks - self.num_blocks)

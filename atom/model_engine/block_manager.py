@@ -4242,7 +4242,7 @@ class BlockManager:
 
     def _extend_table(self, table, length: int) -> None:
         """Append fresh blocks to `table` until it holds `length`."""
-        while len(table) < length:
+        for _ in range(len(table), length):
             table.append(self._fresh_block())
 
     def draft_writes_allocated(self, seq: Sequence) -> bool:

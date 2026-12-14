@@ -325,6 +325,9 @@ def test_decode_reserve_counts_each_growing_request_once():
     # without decoding. NEARLY_DONE may emit one more token.
     reserve = policy._growth_reserve(candidate, len(candidate), [ready, nearly_done])
     assert reserve == 4 + 1 + 4
+    # the per-class check's walk (`_growth_spans`) counts the same requests
+    spans = policy._growth_spans(candidate, len(candidate), [ready, nearly_done])
+    assert sum(count for count, _ in spans) == reserve
 
 
 def test_decode_reserve_starts_from_the_blocks_a_request_holds():
@@ -338,6 +341,10 @@ def test_decode_reserve_starts_from_the_blocks_a_request_holds():
     candidate = SizedSeq(id=4, block_table=[12])
     running = [ahead, lagging, spent]
     assert policy._growth_reserve(candidate, len(candidate), running) == 2 + 5 + 0 + 4
+    # the per-class check's walk (`_growth_spans`): the same counts, from the
+    # blocks each request holds
+    spans = policy._growth_spans(candidate, len(candidate), running)
+    assert spans == [(4, (1, 5)), (2, (6, 8)), (5, (2, 7)), (0, (3, 3))]
 
 
 @pytest.mark.parametrize(
