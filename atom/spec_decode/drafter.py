@@ -231,7 +231,11 @@ def install_aux_taps(
             if lid == -1
             else (layers[lid], spec.extract)
         )
-        hook = aux_hook(extract, destination_for(lid))
+        hook = aux_hook(
+            extract,
+            destination_for(lid),
+            writes_into=spec.writes_into and lid != -1,
+        )
         if lid != -1 and spec.capture == "input":
 
             def pre_hook(module, inputs, hook=hook):
