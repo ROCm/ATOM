@@ -44,7 +44,12 @@ from atomrl.core.config import (
     HFModelConfig,
     OptimizerConfig,
 )
-from atomrl.engine.training.base_engine import BaseEngine, BaseEngineCtx, EngineRegistry
+from atomrl.engine.training.base_engine import (
+    BaseEngine,
+    BaseEngineCtx,
+    EngineRegistry,
+    _sent_itemsize,
+)
 from atomrl.engine.training.fsdp_backend import FSDP2Backend
 from atomrl.utils.fsdp_utils import (
     fsdp2_clip_grad_norm_,
@@ -759,6 +764,15 @@ class FSDP2Engine(BaseEngine):
     # ------------------------------------------------------------------
     # Weight sync
     # ------------------------------------------------------------------
+
+    def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
+        return max(
+            (
+                t.numel() * _sent_itemsize(t.dtype, keep_fp32)
+                for t in self.module.state_dict().values()
+            ),
+            default=0,
+        )
 
     def get_per_tensor_param(self, **kwargs):
         assert self.module is not None
