@@ -438,7 +438,6 @@ def test_capture_priming_does_not_replay_released_decode_buckets(
 
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.device = "cpu"
-    runner._capture_voter = runner_module._CaptureVoter(None)
     runner.config = SimpleNamespace(
         capture_sizes=[1, 2, 4],
         max_num_seqs=4,
@@ -582,7 +581,6 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         warmup_draft_graphs=draft_capture,
     )
     monkeypatch.setattr(torch.cuda, "graph", default_capture)
-    runner._capture_voter = runner_module._CaptureVoter(None)
     runner.capture_profiler = nullcontext()
 
     runner.capture_cudagraph()

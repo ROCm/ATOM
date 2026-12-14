@@ -474,6 +474,7 @@ def _runner(
         rank_name="r0",
         enforce_eager=enforce_eager,
         graphs_failed=None,
+        graphs_off=enforce_eager,
         _capture_voter=model_runner._CaptureVoter(None),
         _graph_pool_bytes=0,
         sp_mega_moe=None,
@@ -604,7 +605,7 @@ def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_agai
     assert runner.graphs_failed == report["error"] and runner.enforce_eager is False
     assert runner.released == 2, "dropped, and again: no half-recorded set is left"
     assert runner.req_graph is None, "no recording is left to replay"
-    assert model_runner.ModelRunner.graphs_off.fget(runner)
+    assert runner.graphs_off
 
     # The next trigger records them again: the eager state is lifted.
     runner.fail = None
@@ -612,7 +613,24 @@ def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_agai
 
     assert report["status"] == "ok" and report["graphs"] == "captured"
     assert runner.graphs_failed is None
-    assert not model_runner.ModelRunner.graphs_off.fget(runner)
+    assert not runner.graphs_off
+
+
+def test_enforce_eager_setter_syncs_graphs_off_for_wake_fallback(model_runner):
+    runner = model_runner.ModelRunner.__new__(model_runner.ModelRunner)
+    runner.enforce_eager = False
+    assert runner.graphs_off is False
+    # Simulates RL wake fallback (`memory_manager.py`): setting `enforce_eager = True`
+    # keeps `graphs_off` synced without touching `graphs_failed`.
+    runner.enforce_eager = True
+    assert runner.graphs_off is True and runner.graphs_failed is None
+    # Failed recapture keeps `enforce_eager` separate from `graphs_failed`.
+    runner.enforce_eager = False
+    runner.graphs_failed = "RuntimeError('oom')"
+    runner.graphs_off = True
+    assert runner.enforce_eager is False and runner.graphs_off is True
+    runner.enforce_eager = False
+    assert runner.graphs_off is True, "graphs_failed keeps graphs_off True"
 
 
 def test_ranks_that_disagree_on_having_graphs_all_refuse_an_eager_one_too(
@@ -1007,20 +1025,28 @@ def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatc
 
     monkeypatch.setattr(model_runner, "group_agree", no_vote)
     boot, warmed = _drafter(model_runner, drafter, monkeypatch, None)
-    drafter.Drafter._warmup_draft_graphs(boot, _context, None)
+    boot_ctx = model_runner.ModelRunner._draft_capture_context(boot.runner, _context)
+    assert boot_ctx is _context, "boot passes the context builder through unwrapped"
+    drafter.Drafter._warmup_draft_graphs(boot, boot_ctx, None)
     assert warmed == [1]
 
     world = _World()
     monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
     recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
-    drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
+    recap_ctx = model_runner.ModelRunner._draft_capture_context(
+        recapture.runner, _context
+    )
+    drafter.Drafter._warmup_draft_graphs(recapture, recap_ctx, None)
     assert warmed == [1] and world.agree == [True], "before the pass's collectives"
 
     world = _World(peers_ok=False)
     monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
     recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
+    recap_ctx = model_runner.ModelRunner._draft_capture_context(
+        recapture.runner, _context
+    )
     with pytest.raises(RuntimeError, match="a peer rank failed"):
-        drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
+        drafter.Drafter._warmup_draft_graphs(recapture, recap_ctx, None)
     assert warmed == [], "a peer failed: no rank warms the pass"
 
 
@@ -1322,9 +1348,10 @@ def test_a_capture_step_that_cannot_be_built_is_sealed_and_keeps_the_owner(
 
 
 def test_the_capture_block_tells_a_failure_before_graph_capture_is_left():
-    """Where the capture's `with` puts `capture_failure_told()`: inside `graph_capture()`
-    (whose exit is a collective every rank must reach together) and outside the
-    profiler, so that a profiler that fails to start or to write a trace is told too."""
+    """Where the capture's `with` puts `_capture_voter.failure_told()`: inside
+    `graph_capture()` (whose exit is a collective every rank must reach together) and
+    outside the profiler, so that a profiler that fails to start or to write a trace
+    is told too."""
     import ast
     from pathlib import Path
 

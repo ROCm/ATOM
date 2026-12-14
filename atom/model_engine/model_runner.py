@@ -1000,6 +1000,20 @@ class ModelRunner:
     _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
+    # Recapture state defaults (class-level so __new__ stand-ins inherit boot no-op).
+    _capture_voter: _CaptureVoter = _CaptureVoter(None)
+    _enforce_eager: bool = False
+    graphs_failed: str | None = None
+    graphs_off: bool = False
+
+    @property
+    def enforce_eager(self) -> bool:
+        return self._enforce_eager
+
+    @enforce_eager.setter
+    def enforce_eager(self, value: bool) -> None:
+        self._enforce_eager = value
+        self.graphs_off = value or self.graphs_failed is not None
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -1022,12 +1036,10 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kv_cache_block_size
         self.kv_cache_dtype = config.kv_cache_dtype
-        self.enforce_eager = config.enforce_eager
         # Failed recapture reason (None when graphs are valid); keeps `enforce_eager`
         # untouched so the runner serves eagerly and the next recapture can retry.
-        self.graphs_failed: str | None = None
-        # Cross-rank vote active during `recapture_graphs` (no-op on boot capture).
-        self._capture_voter = _CaptureVoter(None)
+        self.graphs_failed = None
+        self.enforce_eager = config.enforce_eager
         # Last capture's graph-pool size (bytes), checked by `_check_can_recapture`.
         self._graph_pool_bytes = 0
         # world_size: the logical TP width, i.e. how many shards each weight is
@@ -5032,10 +5044,17 @@ class ModelRunner:
         """Cast this rank's recapture vote before a collective (no-op on boot)."""
         self._capture_voter.vote()
 
-    @property
-    def graphs_off(self) -> bool:
-        """True when steps run eagerly (user-configured or after a failed recapture)."""
-        return self.enforce_eager or self.graphs_failed is not None
+    def _draft_capture_context(self, build_context):
+        """Wrap draft warmup's context builder with a vote only during recapture."""
+        if self._capture_voter.group is None:
+            return build_context
+
+        def voting_context(*args, **kwargs):
+            ctx = build_context(*args, **kwargs)
+            self.capture_vote()
+            return ctx
+
+        return voting_context
 
     def _check_can_recapture(self) -> None:
         """Preflight device responsiveness and VRAM headroom before dropping graphs."""
@@ -5051,6 +5070,7 @@ class ModelRunner:
     def _reset_failed_capture(self, error: Exception, release_graphs) -> None:
         """Degrade to eager and clear partial capture state after a failed recapture."""
         self.graphs_failed = repr(error)
+        self.graphs_off = True
         if self.sp_mega_moe is not None:
             self.sp_mega_moe.after_warmup("a failed CUDA-graph capture")
         release_graphs()
@@ -5115,6 +5135,7 @@ class ModelRunner:
                 _release_graphs()
                 torch.cuda.empty_cache()
                 self.graphs_failed = None
+                self.graphs_off = self.enforce_eager
                 voter.vote()
                 self.capture_cudagraph(profile=False)
         except Exception as exc:
@@ -5570,7 +5591,7 @@ class ModelRunner:
                         self._capture_trace_tag = None
 
                     self.drafter.warmup_draft_graphs(
-                        (
+                        self._draft_capture_context(
                             partial(build_capture, max_q_len=full_q_len)
                             if supports_dynamic_q_len
                             else build_capture
