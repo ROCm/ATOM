@@ -154,7 +154,15 @@ fn hashes(fields: &Fields) -> Result<Vec<EngineHash>, DropReason> {
 }
 
 /// ATOM's xxh64 hashes are u64; negative ones, as vLLM's can be, are bit-cast.
+/// vLLM with `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` sends a hash as its bytes, whose
+/// integer form is their last 8 bytes, big-endian.
 fn engine_hash(value: &Value) -> Option<EngineHash> {
+    if let Value::Binary(bytes) = value {
+        let low = bytes.rchunks(8).next()?;
+        return Some(EngineHash(
+            low.iter().fold(0, |n, &b| (n << 8) | u64::from(b)),
+        ));
+    }
     let Value::Integer(n) = value else {
         return None;
     };
