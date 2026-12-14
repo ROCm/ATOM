@@ -2612,29 +2612,50 @@ mod tests {
 
     #[test]
     fn test_a_split_node_is_never_seen_with_its_new_text_below_its_old_parent() {
-        // While a split writes the node's text and parent, a reader of the node's place
-        // sees it under 'h' of the root or under 'l' of the node the split made.
-        for _ in 0..2000 {
-            let tree = Arc::new(Tree::new());
-            tree.insert("hello", "tenant1");
-            let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
-            let inserter = thread::spawn({
-                let tree = Arc::clone(&tree);
-                move || tree.insert("help", "tenant2")
-            });
-            while !inserter.is_finished() {
-                let (parent, first_char) = Tree::place_of(&node).unwrap();
-                assert_eq!(
-                    Arc::ptr_eq(&parent, &tree.root),
-                    first_char == 'h',
-                    "the node was read under {first_char:?} of the wrong parent"
-                );
-            }
-            inserter.join().unwrap();
-            let (parent, first_char) = Tree::place_of(&node).unwrap();
-            assert!(!Arc::ptr_eq(&parent, &tree.root));
-            assert_eq!(first_char, 'l');
+        let tree = Arc::new(Tree::new());
+        tree.insert("hello", "tenant1");
+        let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+
+        // The node's parent is held, as the root: a split of the node stops where it
+        // writes the parent. It must hold the node's text there, or the text it has
+        // written, "lo", is read below the root.
+        let parent = node.parent.read().unwrap();
+        let splitter = thread::spawn({
+            let tree = Arc::clone(&tree);
+            move || tree.insert("help", "tenant2")
+        });
+
+        // Until the split takes the text it reads as "hello"; from then on it must not
+        // be readable. A text that was only busy for a moment is read on a later try.
+        let text_of = || {
+            node.text
+                .try_read()
+                .ok()
+                .map(|text| text.as_str().to_string())
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut seen = text_of();
+        while seen.as_deref() == Some("hello") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+            seen = text_of();
         }
+        let started = seen.as_deref() != Some("hello");
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while seen.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+            seen = text_of();
+        }
+
+        drop(parent);
+        splitter.join().unwrap();
+        assert!(started, "the split never reached the node's text");
+        assert_eq!(
+            seen, None,
+            "the node's new text was read while its parent was still the root"
+        );
+        let (parent, first_char) = Tree::place_of(&node).unwrap();
+        assert!(!Arc::ptr_eq(&parent, &tree.root));
+        assert_eq!(first_char, 'l');
     }
 
     #[test]
