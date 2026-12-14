@@ -151,11 +151,13 @@ class ConnectorSourceTest(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         for call in calls:
             self.assertEqual(len(call.args), 3, ast.unparse(call))
-        # Side channel, and a producer rank's address (write requests and the
-        # early-failure notify or release), which also place a PP stage: the TP
-        # size strides the DP ranks, and the stage count strides the stages.
+        # Side channel, a producer rank's address (write requests and the
+        # early-failure notify or release), and the scheduler's release of a
+        # hand-off it will not receive (`release_handoff`), which also place a
+        # PP stage: the TP size strides the DP ranks, and the stage count
+        # strides the stages.
         staged = calls_to("side_channel_port_offset")
-        self.assertEqual(len(staged), 2)
+        self.assertEqual(len(staged), 3)
         for call in staged:
             self.assertGreaterEqual(len(call.args), 5, ast.unparse(call))
 
