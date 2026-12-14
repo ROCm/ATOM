@@ -131,8 +131,9 @@ decision, the cost target and the long-prefill cap are untouched. The order is:
 3. the long prompts: those in progress take what the requests above leave of
    the step, and at least `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens of it;
    the ones still waiting come after them. A waiting request above counts
-   only where the step can admit it, with a seat free in `running` and room
-   in the KV pool for it and those ahead of it, and the
+   only where the step can admit it: a seat free in `running`, room in the KV
+   pool for it and those ahead of it, and, for a request that prefills in one
+   piece, the whole of it left in the step. The
    tokens held for the long prompts come out of the step's token budget and
    cost target, never on top.
 
@@ -141,8 +142,8 @@ cannot be admitted now. A step overtakes a request when it gives prefill to a
 later arrival and none to the request, so a queue of short requests alone
 never reaches the bound, and a long prompt that reaches it goes ahead of the
 short ones until its prefill is done. A server with a KV connector, with
-`--enable-rapidserve` or with `--scheduler-delay-factor` does not start with
-the switch set.
+`--enable-rapidserve`, with `--scheduler-delay-factor` or with
+`--enable-mixed-prefill-decode` does not start with the switch set.
 
 `docs/environment_variables.md` lists these switches and
 `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank
@@ -526,7 +527,8 @@ def can_allocate(self, seq: Sequence, record: bool = True, *,
                  block_hashes: list[int] | None = None) -> int:
     """Return cache-hit hash blocks (>=0) if seq fits, else -1."""
 
-def can_allocate_memoized(self, seq: Sequence) -> int:
+def can_allocate_memoized(self, seq: Sequence,
+                          probe: AdmissionProbe | None = None) -> int:
     """can_allocate(seq, record=False) over a walk memoised per seq."""
 
 def record_allocation(self, seq: Sequence, num_cached_blocks: int,
@@ -561,7 +563,8 @@ already in use, and the fit. `allocate` claims the block ids the seq's last
 walk found, unless the index changed under them.
 
 The probes that run every tick (the delayer's head check and probe, the DP
-chunk-cost estimate) call `can_allocate_memoized`. It reuses a seq's walk until
+chunk-cost estimate, and with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
+order's walk of the waiting queue) call `can_allocate_memoized`. It reuses a seq's walk until
 a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.

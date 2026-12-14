@@ -83,6 +83,15 @@ def _tokens(taken):
     return [tokens for _, tokens in taken]
 
 
+def _ahead(sched, left=None):
+    """What the order counts for the requests ahead of the long prompts, with
+    `left` tokens of the step for them (the whole step by default): its walk
+    of `waiting`, then its count."""
+    order = sched.prefill_order
+    left = sched.max_num_batched_tokens if left is None else left
+    return order._ahead(sched, order._order_waiting(sched), left)
+
+
 def _two_long_two_short(sched, seq_factory):
     a = _prompt(seq_factory, 1000, 40)
     b = _prompt(seq_factory, 2000, 40)
@@ -379,6 +388,86 @@ def test_long_prompt_leaves_only_what_the_kv_pool_can_take(monkeypatch, seq_fact
     assert list(sched.waiting) == shorts[1:]
 
 
+def test_a_request_that_prefills_in_one_piece_is_left_all_or_nothing(
+    monkeypatch, seq_factory
+):
+    """Phase 2 puts a request that cannot be chunked back, and stops
+    admitting, when the step has less left than all of it. One at the front
+    that does not fit beside the tokens held for the long prompt is left
+    nothing, so the long prompt in progress takes its whole chunk, as in
+    arrival order. Here a step is 256 tokens, a long prompt's chunk 128 and
+    64 are held for it."""
+    sched = _sched(
+        monkeypatch,
+        rows=8,
+        long_rows=64,
+        max_skips=1,
+        max_num_batched_tokens=256,
+        long_prefill_token_threshold=128,
+        max_model_len=512,
+    )
+    long = _prompt(seq_factory, 1000, 400)
+    sched.add(long)
+    assert _step(sched) == [(long, 128)]
+    whole = seq_factory(
+        list(range(2000, 2200)), multimodal_data={"pixel_values": object()}
+    )
+    shorts = _shorts(seq_factory, 0, n=2)
+    sched.extend([whole, *shorts])
+    assert _step(sched) == [(long, 128), (shorts[0], 4), (shorts[1], 4)]
+    assert sched.prefill_order.skips(whole) == 1
+    # In the front tier now: 200 tokens in one piece, 192 beside the held 64.
+    assert _step(sched) == [(long, 128)]
+    assert list(sched.waiting) == [whole]
+
+
+def test_a_request_cut_short_is_left_what_lands_on_the_chunk_grid(
+    monkeypatch, seq_factory
+):
+    """Phase 2 floors a chunk it cuts short onto the 64-token chunk grid, and
+    admits none under one grid step into a batch that has tokens already."""
+    sched = _sched(
+        monkeypatch,
+        rows=200,
+        max_num_batched_tokens=256,
+        long_prefill_token_threshold=0,
+        max_model_len=512,
+    )
+    sched.add(_prompt(seq_factory, 1000, 200))
+    assert _ahead(sched, left=200) == (200, sched._chunk_cost(0, 200))
+    assert _ahead(sched, left=150) == (128, sched._chunk_cost(0, 128))
+    assert _ahead(sched, left=40) == (0, 0.0)
+
+
+def test_a_chunk_that_would_not_pass_the_hit_is_left_nothing(monkeypatch, seq_factory):
+    """A replayed hit starts its forward below the hit. A chunk cut so short
+    that it ends at or below the hit only recomputes rows the cache holds:
+    Phase 2 puts the request back for a step with more room."""
+    sched = _sched(
+        monkeypatch,
+        rows=200,
+        max_num_batched_tokens=256,
+        long_prefill_token_threshold=0,
+        max_model_len=512,
+        enable_prefix_caching=True,
+    )
+    bm = sched.block_manager
+    prefix = list(range(100, 228))
+    first = seq_factory(prefix)
+    bm.allocate(first, 0)
+    bm.hash_blocks(first, len(prefix))
+    bm.deallocate(first)
+    hot = seq_factory(prefix + list(range(500, 572)))
+    sched.add(hot)
+    assert _ahead(sched) == (72, sched._chunk_cost(128, 72))
+    # The whole hit is replayed: 200 rows from 0, of which 100 fit; 64 on the
+    # grid, which ends below the hit at 128.
+    monkeypatch.setattr(bm, "replay_start", lambda seq, start, *, hit: 0)
+    assert _ahead(sched, left=200) == (200, sched._chunk_cost(0, 200))
+    assert _ahead(sched, left=100) == (0, 0.0)
+    assert _ahead(sched, left=192) == (192, sched._chunk_cost(0, 192))
+
+
 def test_a_request_the_coalescer_makes_wait_is_left_nothing(monkeypatch, seq_factory):
     """Under the local coalescer Phase 2 defers a request whose prefix another
     request is still prefilling. Nothing is held for it or for those behind
@@ -398,12 +487,9 @@ def test_a_request_the_coalescer_makes_wait_is_left_nothing(monkeypatch, seq_fac
     monkeypatch.setattr(
         sched, "_waits_for_inflight_prefix", lambda seq, cached: seq is shorts[0]
     )
-    assert sched.prefill_order._order_waiting(sched) == (0, 0.0)
+    assert _ahead(sched) == (0, 0.0)
     monkeypatch.setattr(sched, "_waits_for_inflight_prefix", lambda seq, cached: False)
-    assert sched.prefill_order._order_waiting(sched) == (
-        16,
-        4 * sched._chunk_cost(0, 4),
-    )
+    assert _ahead(sched) == (16, 4 * sched._chunk_cost(0, 4))
 
 
 def test_a_drain_holds_the_waiting_requests_where_they_are(monkeypatch, seq_factory):
@@ -569,7 +655,9 @@ def test_request_that_cannot_be_admitted_is_not_overtaken(monkeypatch, seq_facto
     assert sched.prefill_order.skips(blocked) == 0
 
 
-@pytest.mark.parametrize("kind", ["aborted", "remote", "unschedulable", "kv"])
+@pytest.mark.parametrize(
+    "kind", ["aborted", "remote", "unschedulable", "kv", "prefix copy"]
+)
 def test_the_reordering_stops_at_a_request_that_is_not_admissible(
     monkeypatch, seq_factory, kind
 ):
@@ -597,7 +685,11 @@ def test_the_reordering_stops_at_a_request_that_is_not_admissible(
             "_unschedulable_reason",
             lambda seq: "blocked for test" if seq is barrier else reason(seq),
         )
-    ahead = sched.prefill_order._order_waiting(sched)
+    elif kind == "prefix copy":
+        monkeypatch.setattr(
+            sched.block_manager, "shared_prefix_pending", lambda seq: seq is barrier
+        )
+    ahead = _ahead(sched)
     assert list(sched.waiting) == [short, a, barrier, tail]
     assert tail not in seen
     # What the request ahead of the long prompts will ask for: 4 tokens.
@@ -681,13 +773,12 @@ def test_the_work_left_counts_the_rows_a_replayed_hit_recomputes(
     bm.deallocate(first)
     hot = seq_factory(prefix + [500, 501, 502, 503])
     sched.add(hot)
-    order = sched.prefill_order
-    assert order._order_waiting(sched) == (4, sched._chunk_cost(36, 4))
+    assert _ahead(sched) == (4, sched._chunk_cost(36, 4))
     # The hit replays its last block: 8 rows from 32, no longer a short request.
     monkeypatch.setattr(bm, "replay_start", lambda seq, start, *, hit: start - 4 * hit)
-    assert order._order_waiting(sched) == (0, 0.0)
-    order.rows = 8
-    assert order._order_waiting(sched) == (8, sched._chunk_cost(32, 8))
+    assert _ahead(sched) == (0, 0.0)
+    sched.prefill_order.rows = 8
+    assert _ahead(sched) == (8, sched._chunk_cost(32, 8))
 
 
 @pytest.mark.parametrize("rows", [0, 8])
@@ -762,12 +853,14 @@ def test_refuses_held_tokens_that_cannot_work(monkeypatch, long_rows):
     [
         ({"enable_rapidserve": True}, "--enable-rapidserve"),
         ({"scheduler_delay_factor": 0.5}, "--scheduler-delay-factor"),
+        ({"enable_mixed_prefill_decode": True}, "--enable-mixed-prefill-decode"),
     ],
 )
 def test_refuses_a_server_the_order_is_not_for(monkeypatch, config, what):
-    """RapidServe's engines run schedulers that ask no order, and with a delay
-    factor Phase 2 may admit nobody of those a step was held for: the server
-    does not start with the switch set, instead of ignoring it. Off, neither
+    """RapidServe's engines run schedulers that ask no order, with a delay
+    factor Phase 2 may admit nobody of those a step was held for, and the
+    order has not been written for a step that also decodes: the server does
+    not start with the switch set, instead of ignoring it. Off, none of them
     is looked at."""
     with pytest.raises(ValueError, match=f"does not apply with {what}"):
         _sched(monkeypatch, rows=4, **config)
