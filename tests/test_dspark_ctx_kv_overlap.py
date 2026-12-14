@@ -15,7 +15,8 @@ log what each is asked to do:
     the head and on one that returns before it;
   * off, or where the write may issue a collective or a KV connector fences the
     forward's writes, or under a stream capture, it stays on the forward's
-    stream, in order;
+    stream, in order; a composite connector fences them only through a
+    sub-connector that does (the P/D consumer with a UMBP pool does not);
   * the joins the draft pass and the context-only commit take come first;
   * the proposer and the MiniMax-M3.1 draft say when the write is
     collective-free.
@@ -45,6 +46,9 @@ def mods(monkeypatch):
             runner=load("atom.model_engine.model_runner"),
             proposer=load("atom.spec_decode.dspark_proposer"),
             m3_dspark=load("atom.models.minimax_m3.dspark"),
+            kv_base=load("atom.kv_transfer.disaggregation.base"),
+            multi=load("atom.kv_transfer.disaggregation.multi.multi_connector"),
+            offload=load("atom.kv_transfer.offload.connector"),
         )
 
 
@@ -182,13 +186,22 @@ def step(monkeypatch, mods, cuda):
         "mark_dp_sync_point",
         lambda: cuda.log.append(("sync point", cuda.log.stream_now())),
     )
-    connector = types.SimpleNamespace()
-    monkeypatch.setattr(rm, "get_kvconnector", lambda *a, **k: connector)
+    connector = [types.SimpleNamespace()]
+    monkeypatch.setattr(rm, "get_kvconnector", lambda *a, **k: connector[0])
 
-    def run(*, overlap, overlappable=True, middle_chunk=False, after_forward=False):
+    def run(
+        *,
+        overlap,
+        overlappable=True,
+        middle_chunk=False,
+        after_forward=False,
+        kv_connector=None,
+    ):
         monkeypatch.setenv("ATOM_DSPARK_CTX_KV_OVERLAP", "1" if overlap else "0")
+        if kv_connector is not None:
+            connector[0] = kv_connector
         if after_forward:
-            connector.after_forward = lambda: None
+            connector[0].after_forward = lambda: None
         cuda.log.clear()
         drafter = _Drafter(cuda.log, overlappable)
         runner = _runner(rm, cuda.log, drafter, middle_chunk=middle_chunk)
@@ -350,3 +363,77 @@ def test_the_m31_draft_write_is_collective_free_but_for_a_column_parallel_fc(
     monkeypatch.setattr(ds, "get_tensor_model_parallel_world_size", lambda: tp)
     me = types.SimpleNamespace(fc_column_parallel=fc_tp)
     assert ds.MiniMaxM3DSpark.context_kv_collective_free.fget(me) is expected
+
+
+# ---- 3. which connectors fence the forward ------------------------------------
+
+
+def _multi(mods, *subs):
+    """A worker-side `MultiConnector` over ``subs``, without building them."""
+    multi = object.__new__(mods.multi.MultiConnector)
+    multi._connectors = list(subs)
+    return multi
+
+
+def _offload(mods, *, impl_hook):
+    """The LMCache offload shell over an impl with or without the hook."""
+    shell = object.__new__(mods.offload.LMCacheOffloadConnector)
+    impl = types.SimpleNamespace()
+    if impl_hook:
+        impl.after_forward = lambda: None
+    shell._impl = impl
+    return shell
+
+
+def _hooked():
+    return types.SimpleNamespace(after_forward=lambda: None)
+
+
+@pytest.mark.parametrize(
+    ("make", "fences"),
+    [
+        (lambda m: None, False),  # no connector
+        (lambda m: types.SimpleNamespace(), False),  # moriio, umbp_pool: no hook
+        (lambda m: _hooked(), True),  # a connector with its own hook
+        (lambda m: _offload(m, impl_hook=False), False),
+        (lambda m: _offload(m, impl_hook=True), True),  # lmcache_mp
+        (lambda m: _multi(m), False),
+        # the P/D consumer with a UMBP pool: moriio + umbp_pool
+        (lambda m: _multi(m, types.SimpleNamespace(), types.SimpleNamespace()), False),
+        # the P/D producer with an LMCache tier: moriio + lmcache_offload
+        (
+            lambda m: _multi(m, types.SimpleNamespace(), _offload(m, impl_hook=True)),
+            True,
+        ),
+        (lambda m: _multi(m, _offload(m, impl_hook=False)), False),
+        (lambda m: _multi(m, _multi(m, _hooked())), True),  # nested
+    ],
+)
+def test_a_connector_fences_the_forward_only_where_its_hook_does_work(
+    mods, make, fences
+):
+    assert mods.kv_base.connector_runs_after_forward(make(mods)) is fences
+
+
+@pytest.mark.parametrize("fences", [False, True])
+def test_a_composite_connector_overlaps_unless_a_sub_connector_fences(
+    step, mods, cuda, fences
+):
+    """The D of a P/D deployment with a UMBP pool runs a composite connector
+    (moriio + umbp_pool) whose `after_forward` passes the hook on to none: the
+    write still forks. One whose sub-connector saves after the forward keeps it
+    on the forward's stream, ahead of that save."""
+    sub = _offload(mods, impl_hook=fences)
+    log, drafter, _ = step(
+        overlap=True, kv_connector=_multi(mods, types.SimpleNamespace(), sub)
+    )
+    assert len(drafter.calls) == 1
+    if fences:
+        assert not any(e[0] in ("wait_stream", "wait_event", "record") for e in log)
+        assert _at(log, ("draft kv", "main")) < _at(log, ("kv after forward", "main"))
+        assert not cuda.made
+    else:
+        write = _at(log, ("draft kv", "side"))
+        assert write < _at(log, ("head", "main"))
+        done = next(e for e in log if e[0] == "record" and e[2] == "side")
+        assert _at(log, ("wait_event", "main", done[1])) < _at(log, ("propose", "main"))

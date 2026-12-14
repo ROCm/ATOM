@@ -60,6 +60,7 @@ from atom.kv_transfer.disaggregation import (
     KVConnectorOutput,
     kv_config_has_producer,
 )
+from atom.kv_transfer.disaggregation.base import connector_runs_after_forward
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
@@ -4523,8 +4524,13 @@ class ModelRunner:
         (`context_kv_overlappable`): a collective on a second stream could meet
         the head's DP collectives in a different order on another rank (the
         12-09 DEP4 deadlock). Not where a KV connector fences the forward's KV
-        writes on the forward's stream (`after_forward`, e.g. an LMCache save):
-        that fence must cover the draft's pool too. Not under a stream capture.
+        writes on the forward's stream (`after_forward` that does work, e.g. an
+        LMCache save; `connector_runs_after_forward`): that fence must cover
+        the draft's pool too. A composite whose sub-connectors have no such hook
+        (the P/D consumer with a UMBP pool: moriio + umbp_pool) fences nothing
+        there; its later fences (`_record_kv_cache_ready`: the pool's
+        `writes_issued`, the ready events) come after the join. Not under a
+        stream capture.
         """
         if not envs.ATOM_DSPARK_CTX_KV_OVERLAP:
             return None
@@ -4533,11 +4539,22 @@ class ModelRunner:
             return None
         if torch.cuda.is_current_stream_capturing():
             return None
-        if callable(getattr(get_kvconnector(), "after_forward", None)):
+        if connector_runs_after_forward(get_kvconnector()):
+            if not getattr(self, "_draft_kv_fence_logged", False):
+                self._draft_kv_fence_logged = True
+                logger.info(
+                    "ATOM_DSPARK_CTX_KV_OVERLAP: the draft context K/V write "
+                    "stays on the forward's stream: the KV connector runs "
+                    "after_forward behind the forward's KV writes"
+                )
             return None
         stream = getattr(self, "_draft_kv_stream", None)
         if stream is None:
             stream = self._draft_kv_stream = torch.cuda.Stream(device=self.device)
+            logger.info(
+                "ATOM_DSPARK_CTX_KV_OVERLAP: the draft context K/V write runs on "
+                "a side stream beside the LM head"
+            )
         return stream
 
     def _compute_draft_kv(self, drafter, hidden_states, batch) -> None:

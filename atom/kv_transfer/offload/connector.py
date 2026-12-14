@@ -207,6 +207,11 @@ class LMCacheOffloadConnector(KVConnectorBase):
         if callable(callback):
             callback()
 
+    def runs_after_forward(self) -> bool:
+        """Whether `after_forward` does anything: the impl has the hook
+        (`connector_runs_after_forward`)."""
+        return callable(getattr(self._impl, "after_forward", None))
+
     def close(self) -> None:
         """Join the impl's save/load executors at worker teardown.
 

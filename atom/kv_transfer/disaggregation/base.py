@@ -27,6 +27,19 @@ if TYPE_CHECKING:
     from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
 
 
+def connector_runs_after_forward(connector: Any) -> bool:
+    """Whether ``connector``'s ``after_forward`` does work behind the forward's
+    KV writes (an lmcache_mp same-step save fenced on the forward's stream,
+    `ModelRunner._kv_after_forward`): a connector that only passes the hook on
+    (`MultiConnector`, the offload shell) answers for what it passes it to
+    (``runs_after_forward``); any other connector by having the hook at all.
+    None (no connector) runs nothing."""
+    if not callable(getattr(connector, "after_forward", None)):
+        return False
+    answer = getattr(connector, "runs_after_forward", None)
+    return bool(answer()) if callable(answer) else True
+
+
 class KVConnectorBase(ABC):
     """Worker-side KV connector interface (one instance per TP rank)."""
 

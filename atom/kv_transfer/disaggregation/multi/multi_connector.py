@@ -62,6 +62,7 @@ from typing import TYPE_CHECKING, Any
 from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
     KVConnectorSchedulerBase,
+    connector_runs_after_forward,
 )
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.types import (
@@ -362,6 +363,13 @@ class MultiConnector(KVConnectorBase):
             callback = getattr(connector, "after_forward", None)
             if callable(callback):
                 callback()
+
+    def runs_after_forward(self) -> bool:
+        """Whether `after_forward` does anything: some sub-connector's hook
+        does (`connector_runs_after_forward`). A composite of connectors with
+        none (a P/D consumer with a UMBP pool: moriio + umbp_pool) fences
+        nothing behind the forward, though it has the method."""
+        return any(connector_runs_after_forward(c) for c in self._connectors)
 
     def set_forward_stream(self, stream) -> None:
         """Tell every child which stream the forward runs on."""
