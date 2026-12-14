@@ -145,13 +145,19 @@ worker environments **before startup**:
 export ATOM_FLASH_PD_VERIFY_DIR=/tmp/flash-pd-checks
 ```
 
+For an FP8 target KV run, replace `--kv-cache-dtype bf16` with
+`--kv-cache-dtype fp8_e4m3 --speculative-draft-kv-cache-dtype bf16` on both
+workers. For a BF16 reference, use the same build, checkpoint, settings, and
+requests with the original BF16 flags and a fresh verification directory.
+
 P hashes every registered K/V and state buffer before its final send; D hashes
 the corresponding destination pages/slots after transfer and before its first
 decode. Every buffer is compared with SHA-256. A mismatch writes a diagnostic
 JSON file and raises; success logs `ATOM Flash PD byte verification passed`.
-For the 48-layer target plus one MTP layer, each rank checks 128 buffers,
-including SGLang's two auxiliary PLE buffers. Source and destination physical
-IDs may differ.
+For the 48-layer target plus one MTP layer, each rank checks 128 buffers with
+BF16 KV, including SGLang's two auxiliary PLE buffers. FP8 target KV adds 24
+scale buffers, one K and one V buffer per target QSA layer. Source and
+destination physical IDs may differ.
 
 This diagnostic synchronizes the GPU and copies selected data to the CPU.
 It is disabled by default; unset the variable on both sides and restart before

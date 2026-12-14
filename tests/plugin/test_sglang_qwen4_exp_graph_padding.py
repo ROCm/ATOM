@@ -1369,7 +1369,7 @@ def _flydsl_layout(extends, seqs, live_bs, num_tokens):
     return _flydsl_prefill_layout(fb, live_bs, num_tokens, tables, 64)
 
 
-def test_flydsl_prefill_layout_unprefixed_batch_has_no_context_slots():
+def test_flydsl_bf16_fresh_prefill_has_no_context_slots():
     assert _flydsl_layout([3, 5], [3, 5], 2, 8) == (((3, 5), (3, 5)), None)
 
 
