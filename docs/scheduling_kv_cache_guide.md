@@ -318,7 +318,7 @@ class BlockManager:
         )
 ```
 
-The block pool is pre-allocated at startup. [`BlockPool`](../atom/model_engine/block_pool.py) holds the blocks, their ref counts, a free list (a deque for O(1) pop/push plus a set for membership, since a cache hit can claim an id the queue still lists) and the content-hash index.
+The block pool is pre-allocated at startup. [`BlockPool`](../atom/model_engine/block_pool.py) holds the blocks, their ref counts, a free list (a heap of ids holding no content, a `ReleaseOrder` linked list of cached ids in release order for O(1) append/remove/pop, and a set for membership) and the content-hash index.
 
 `BlockManager` holds one, for the compressed KV. The sliding window used to hold a second — see **Sliding window: a ring, not a pool** below for why it no longer does.
 
@@ -446,8 +446,7 @@ Called when a sequence finishes or is preempted:
 
 ```python
 def deallocate(self, seq: Sequence):
-    for block_id in reversed(seq.block_table):
-        self.kv.free(block_id)
+    self.kv.free_many(reversed(seq.block_table))
     seq.num_cached_tokens = 0
     # ... checkpoint intents that describe this slot's bytes die with it:
     # `forget_pending` for a queued PAGE store, `cancel_midstep` for a

@@ -1,102 +1,11 @@
 # The maintainer's lens
 
-The judgement standard this pipeline automates, written by the ATOM maintainers.
-Moved here from `SKILL.md` when the bot pipeline took that path (ROCm/ATOM PR #2762).
-It was authored in #2871. The 435-line body below is byte-identical to that file; the
-only change is this header, which replaces the five-line skill frontmatter -- the file
-is no longer a skill entry point, so the frontmatter would have declared a second skill
-with the same name. The bot's
-`rules.md` is derived from this document and from `references/rule-catalog.md` --
-section 3 below is where the N-family rules come from.
-
-Read this to review a PR by hand. `SKILL.md` is how the bot does it.
-
-
-# ATOM PR Review
-
-ATOM consumes aiter kernels (attention, MoE, GEMM, norm, quant), plugs into
-vLLM / SGLang / RTP-LLM, and runs on MI300X / MI355X / gfx1250. A change here can
-break inference for every model on the affected path.
-
-Two sources drive this review:
-- **The maintainer's lens** (section 3): what the maintainer actually asks on ATOM
-  PRs, each item with the PR where they raised it (`#N`). Open that PR when a case
-  is borderline. Where the lens and the catalog differ, the lens wins.
-- **The rule catalog** (`references/rule-catalog.md`): the team checklist — PR
-  type → rules, backbone file risk, rules A–G, perf evidence, housekeeping and
-  AI-generated-code checks. Section 2 tells you which parts to open.
-
-## 1. Set up
-
-1. The first tool call reads what the user gave (PR URL, issue, CI run). Then
-   fetch the PR, its diff and every comment:
-   ```bash
-   bash /app/logs_claude/get_gh_token.sh gh pr view N --repo ROCm/ATOM --json title,body,number,labels,files,author,headRefOid,reviews,comments
-   bash /app/logs_claude/get_gh_token.sh gh api --paginate repos/ROCm/ATOM/pulls/N/comments
-   ```
-   Read the body, every review, every inline thread and the author's replies. A
-   point raised and answered is not re-raised; a point raised and ignored is, and
-   says so. Note what Copilot and other reviewers already raised.
-2. Check the PR out in a worktree **on the PR branch** — never `main`, never a
-   branch switch in `/app/ATOM`:
-   `git -C /app/ATOM fetch origin pull/N/head:prN --force`, then
-   `git -C /app/ATOM worktree add /tmp/prN_review prN`. For the next PR, switch
-   that clean worktree to the next branch instead of adding another. Read and grep
-   the worktree, not `git show`.
-3. Artefacts (fetched JSON, probes, the draft) go to `/app/logs_claude/prN_review/`.
-4. Record the head SHA and the merge base. If the author pushes while you review,
-   re-diff before posting and say which head each point is about.
-5. Start the tests now, in the background, and read the code while they run:
-   `python /app/ATOM/.claude/skills/review-pr/scripts/affected_tests.py /tmp/prN_review <merge-base> /app/logs_claude/prN_review/tests`.
-   It picks the diff's test files plus every existing test that imports a changed
-   module — a test the new code breaks is usually not in the diff — runs them the
-   way CI does (no aiter / triton / FlyDSL), then runs the files CI skips (GPU and
-   aiter-backed tests) in the real environment on HIP 4–7, and reruns every
-   head failure at the merge base. Read `tests/summary.txt`: a `REGRESSION` or
-   `NEW-TEST` line is a finding to trace; a failure that also fails at the
-   merge base predates the PR and needs at most one sentence, not an
-   investigation. Do not rerun the suite yourself.
-6. Classify every red CI check before blaming the PR: read the failed step; a
-   readthedocs build failing on a code-only or `.claude/`-only change is
-   unrelated infra (ATOM#1549); a job main also fails in the same window is baseline; logs
-   that return `410 Gone` are stale — ask for a rebase and a fresh run.
-
-Work in parallel throughout: independent reads and greps go out in the same turn.
-
-## 2. Understand before judging
-
-Answer these first, in your notes:
-1. What changed computationally — which kernel path, data flow, formula?
-2. Which archs (gfx942 / gfx950 / gfx1250) and model families, which TP / DP / EP?
-3. Which aiter ops are added, changed or removed, and with which new kwargs?
-4. If it claims performance, by what mechanism (fewer launches, fused round trips,
-   better tiling)?
-5. Does the description explain why, or only what?
-
-Then classify the PR with `references/rule-catalog.md` section 1 and open the
-rules it points to; if a Tier 1 or Tier 2 file changed, also its section 2.
-
-For every new field, flag, env var, class, RPC, guard, buffer, file or code path
-the diff adds:
-
-- **Should it exist?** Which existing component could not express the need — and
-  is that limit real, or an abstraction this same PR introduced? The usual answer
-  is an existing mechanism generalized by one parameter. Name it, and name what
-  goes away ("this flag, both call sites and the test stub disappear").
-- **Is it a second mechanism for one concept?** Prefill and decode, draft and
-  target, V4 and V4.1, DP and TP, native and plugin must not grow parallel
-  answers to the same question (#2116 "this file is for common path!!", #2686
-  align the mono drafter with other models). Two mechanisms is the defect even
-  when each half is correct.
-- **Is it a second implementation of logic that already exists?** An estimator
-  that predicts what Phase 2 admits instead of asking it (#2238), a Triton
-  re-implementation of an algorithm `dcp_ops.py` already runs on aiter kernels
-  (#2229). List where the two disagree.
-- **Does it patch an edge of a feature the PR itself added?** Then the question is
-  about that feature, not a licence for another guard.
-
-Never invent a constraint to defend or attack a design ("would be overwritten",
-"needs a kernel change", "h2d never takes that long") — check it first.
+The judgement standard `SKILL.md` applies, written by the ATOM maintainers (ROCm/ATOM
+#2871). Only its section 3 is kept, under its own number; K6 (`_rules_data.py`) and
+`REVIEW.md` point at its §3.4. Where it and `rule-catalog.md` differ, the lens wins;
+where it and SKILL.md or a rule body (`rules_expanded.txt`) differ, they win. It says
+what to look for; whether and how a finding is filed -- class, severity, basis,
+evidence -- is SKILL.md's (Steps 5-7.6a).
 
 ## 3. The maintainer's lens
 
@@ -169,8 +78,16 @@ written on an ATOM PR or corrected in development.
   Name the aiter PR / commit either way.
 
 ### 3.4 Performance: no lost perf, cost is cost
-"I don't like loss any perf" (#265). Every one of these is a finding, without
-weighing whether it is "worth it":
+"I don't like loss any perf" (#265). Memory (doubled weights, buffers outside the
+KV budget, caches that grow) and D2H syncs are findings at any size. Host time on
+the step is held to one threshold (the maintainer's rule; `_rules_data.py` K6 points
+here): a per-call host cost on a default path (eager, prefill, a decode the
+graph does not replay, the feature flag off) is a finding when its estimated
+per-step total -- per-call cost × calls per step, per-layer work × layers -- is
+about 1 µs or more; ns-level work is not raised. The finding is the added work shown
+at its line, the estimate beside it (K6); a cost with no added work shown is only a
+question asking for one same-node A/B. None of these -- memory and D2H syncs at any
+size, host time past that threshold -- is weighed against whether it is "worth it":
 - D2H syncs: `.cpu()`, `.item()`, `.tolist()`, Python reads of GPU tensors in the
   step (#286, #1142 "be careful with every .item()").
 - Per-step allocation or construction: `torch.zeros` / `fill(-1)` / `np.array` /
@@ -184,7 +101,8 @@ weighing whether it is "worth it":
   per-rank copy of a large store (#2582: 10 GiB/GPU out of the KV budget), a
   buffer reserved outside the KV budget (#2464).
 - Host traffic: pass a scalar, not a per-request tensor, scheduler → runner → GPU
-  (#227); compute `time.time()` only when it is used (#169).
+  (#227); an unused `time.time()` (#169) is ns-level, raised only where the calls
+  per step reach the threshold above.
 - Many small torch ops on a hot path → one Triton kernel (#2549, #2775). Small
   kernels sit at a ~5–7 µs dispatch floor: count launches, not bytes.
 - Per-shape JIT or per-shape caches that grow in serving (#2710: a planner
@@ -194,7 +112,8 @@ weighing whether it is "worth it":
 - A perf claim must come from measuring that exact change: kernel timing through
   `aiter.test_common.run_perftest`, e2e through the repo benchmark scripts, both
   arms on the same tree. A copied bench keeps its own `cuda.Event` timer. A
-  number in the PR that you cannot trace to output is `[unverified]`; a faster
+  number in the PR that you cannot trace to output or to the author's report of a run
+  is `[unverified]`; a faster
   shape you suggest is measured or labelled unmeasured.
 
 ### 3.5 Hardcoded dtype, arch and constants
@@ -223,7 +142,7 @@ weighing whether it is "worth it":
   `--enable-disagg` collides with multi-node disagg #860; `kv_scale` tensor vs a
   Python-float `one_scale` #346). A new name must not reuse a head word that
   already means something else in `atom/` (`block` = KV page / Triton tile,
-  `region` = memory layout, `seed` = RNG): `grep -rniow <word> atom/`. A name whose
+  `region` = memory layout, `seed` = RNG): `git grep -niw <word> <headRefOid> -- atom/`. A name whose
   behaviour changed in the diff is renamed in the same PR.
 - Readability of imports and aliases (#119).
 
@@ -332,117 +251,7 @@ weighing whether it is "worth it":
   (#752); duplicated paragraphs; docs tables that render (#2535).
 - No function-local imports (#2678); `ruff check` and `black --check` clean on
   every changed file — CI's reviewdog uses `diff_context`, so pre-existing
-  violations in a touched hunk fail the PR.
+  violations in a touched hunk fail the PR (CI's check, not a review finding:
+  REVIEW.md).
 - Process: title carries the area tag (#1046 `[atom-vllm]`), one feature per PR
   (#17), out-of-scope work taken out (#2582 "Please take out of this PR").
-
-## 4. Pre-existing defects
-
-Two columns for every finding: **is it a real defect** and **did this PR
-introduce it**. The second decides only how it is filed. "Not a regression" is
-always followed by its disposition in the same sentence ("…so not a regression,
-but worth stating that a failed post is fatal to the consumer"). Calling
-something pre-existing needs the same evidence as any other claim — check the
-merge base. A failure that "already fails on main" is said once, with the run.
-
-## 5. Verify every finding
-
-- Each finding is either **read** (traced end to end: callers outside the diff,
-  every sibling on the same axis, the aiter / vLLM / upstream source at the pinned
-  version) or **probed** (a script under `/app/logs_claude/prN_review/`, run on
-  the PR head and the merge base). The review says which. The diff shows changed
-  lines, not the whole story: synchronization, the other half of a scatter, or
-  the missing `else` often lives in a header or elsewhere in the function, so a
-  "no sync" or "missing branch" finding needs the full symbol family read.
-- Before calling anything a blocker, name the concrete input that triggers it
-  (rule-catalog "blocker gate"); without one it is worth checking, not a blocker.
-- A probe that shows no failure needs a positive control that breaks the
-  precondition and shows the failure.
-- Quantify impact with the PR's parameters (ticks, µs, bytes per GPU, requests),
-  not adjectives.
-- Probes are for must-change candidates whose impact the code alone cannot settle.
-  A side observation, a nit or something the PR got right does not need one.
-- Unit tests may use the GPUs (HIP 4–7 only). Servers, GSM8K and benchmarks run
-  only when the user asks; say which of these were and were not run.
-- Keep a "checked and cleared" list for candidates you refuted; mention the
-  load-bearing ones in one sentence so nobody re-chases them.
-- Unverifiable → drop it, or ask it as a question. Never state an inferred root
-  cause as fact.
-- Re-read each finding against the final worktree before writing: wrong line
-  numbers, a guard in a helper you missed, a reply that already settled it.
-- Group findings by root: several defects that are one change applied to some
-  but not all siblings, or one wrong owner, are written as one root with its
-  instances.
-- Last pass (rule-catalog section 7): is there a correctness risk, resource hazard
-  or edge case nothing above caught?
-
-## 6. Write the review
-
-English, plain declarative prose, one engineer to another. First review:
-
-```
-Thanks, <what is right about the change, specifically>. I reviewed <sha>
-[against <merge-base>] by <reading the code / running the unit tests / a probe>;
-<what was not run, e.g. "nothing end to end">. <the overall call, e.g. "Two
-things I'd fix before merge, then a few smaller ones." / "Nothing I'd call a
-correctness blocker.">
-
-## Must change
-**1. <the claim in one sentence>** (`file.py:LINE`). <mechanism, traced>.
-<impact with numbers>. <the concrete change — preferably the root-cause fix,
-naming the existing mechanism it reuses>.
-
-## Worth addressing
-**N. …**
-
-Smaller: <one line each>
-```
-
-Re-review (author pushed fixes):
-
-```
-Thanks for the round of fixes. I re-read at <sha>. <Confirm each fixed item in one
-line — checked against the code, not the commit message.> <Correct your own
-earlier argument if it was wrong, plainly.> <Only new points or ones still open,
-"not in the thread yet"; do not re-argue settled ones.>
-```
-
-When the author asked the maintainer questions, answer them first under
-`## Decisions`, one decision each (do it here / follow-up is fine / take it out).
-When asking to align with an external implementation (vLLM, SGLang, DeepInfer),
-link files pinned to a commit and mark which points to align.
-
-Rules:
-- Omit empty sections; if nothing blocks, say so.
-- Do not repeat what Copilot or another reviewer already raised; say you left it
-  out (#2112).
-- A claim about a runtime (HIP queues, allocator, ZMQ) is backed by its source at
-  the pinned version, cited by file:line (#2604).
-- Points on diff lines also go inline, one comment per point; points outside the
-  diff stay in the body.
-- Number findings continuously; refer back by number.
-- No emoji, no severity icons, no rule codes, no AI attribution or footer.
-- Credit what is right; be exact about what is wrong.
-
-## 7. Hand off and post
-
-1. Reply to the user **in Chinese**: the PR in one sentence, the numbered findings
-   (one line each: claim, verified how, section), the worktree path and the draft
-   path. Ask which numbers to post.
-2. Build `/app/logs_claude/prN_review/review.json` from the picked findings only,
-   renumbered:
-   `{"commit_id": <head sha>, "event": "COMMENT", "body": ..., "comments": [{"path", "line", "side": "RIGHT", "body"}]}`.
-3. Post only after the user picks:
-   `bash /app/logs_claude/get_gh_token.sh gh api repos/ROCm/ATOM/pulls/N/reviews --input /app/logs_claude/prN_review/review.json`.
-   `event` stays `COMMENT` unless the user says approve / request changes.
-4. Report on the current PR only; never remind the user about earlier reviews that
-   were not posted.
-
-## Keeping this skill current
-
-When the maintainer raises a point this skill missed, or rejects a finding it
-produced: a point about their judgement goes into the matching subsection of
-section 3 with the PR number; a mechanical rule (a pattern any reviewer would
-check) goes into `references/rule-catalog.md` with the PR as evidence. Commit as
-`review-pr: add <rule> from ATOM#<N> — <one line>`. Refresh the maintainer's
-comments from GitHub with `/app/logs_claude/atom_review_skill/fetch_valarlip_reviews.sh`.

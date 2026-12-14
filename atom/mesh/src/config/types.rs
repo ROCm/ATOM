@@ -536,6 +536,16 @@ pub enum PolicyConfig {
         #[serde(default = "default_agentic_max_tree_size")]
         max_tree_size: usize,
     },
+
+    /// Lowest outstanding decode cost at `url@rank`: prompt tokens charged to its
+    /// decode plus one request-equivalent per in-flight request.
+    #[serde(rename = "least_load")]
+    LeastLoad {
+        /// Cost of one in-flight request, in tokens. Same default as `agentic`
+        /// and the engine's `ATOM_DP_LB_REQ_EQUIV`.
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+    },
 }
 
 fn default_request_token_equivalent() -> u64 {
@@ -580,7 +590,26 @@ impl PolicyConfig {
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
             PolicyConfig::Agentic { .. } => "agentic",
+            PolicyConfig::LeastLoad { .. } => "least_load",
         }
+    }
+
+    /// The pools this policy can place; see [`policy_pools`].
+    pub fn pools(&self) -> (&'static [&'static str], &'static str) {
+        policy_pools(self.name())
+    }
+}
+
+/// The pools (`regular`, `prefill`, `decode`, `encode`) the policy named `name` can
+/// place, and why it cannot place the others. Config validation and the worker-label
+/// path both read it.
+pub fn policy_pools(name: &str) -> (&'static [&'static str], &'static str) {
+    match name {
+        // Decode has no prefill charge, so agentic would pin long sessions to it.
+        "agentic" => (&["regular", "prefill", "encode"], "places prefill only"),
+        // Its cost is the PD decode charge, which no other pool carries.
+        "least_load" => (&["decode"], "places PD decode only"),
+        _ => (&["regular", "prefill", "decode", "encode"], ""),
     }
 }
 
