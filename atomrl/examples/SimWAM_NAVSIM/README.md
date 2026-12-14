@@ -49,25 +49,24 @@ As in FlowGRPO, `LUMEN_PATCH` lists the patches, `,` or `:` separated; it is res
 bash run_grpo.sh ...                                    # default
 LUMEN_PATCH=bitexact bash run_grpo.sh ...               # bit-identical mode
 LUMEN_PATCH=default:-cuda_graph bash run_grpo.sh ...    # default without the no-grad CUDA graphs
-LUMEN_PATCH=none:hf_attn_patch:mask_fallback bash ...   # every patch of this directory off
+LUMEN_PATCH=none:hf_attn_patch bash ...   # every patch of this directory off
 ```
 
 ### Lumen entries
 
-They become the arguments of one `LumenConfig(...).enable(model)` after `configure_grpo`, as in FlowGRPO; no new `LumenConfig` fields: `mask_fallback` is a value of `hf_attn_patch`, `layernorm_class` is `lumen_norm="class"`, and `drop_true_masks` / `aiter_backward` are this example's own attention entry (`attention.py`). Any other off-by-default `LumenConfig` switch is accepted by name; `lumen_linear` is ignored (it binds its GEMM per `nn.Linear`, bypassing the per-step GEMM split of `batched_logp`).
+They become the arguments of one `LumenConfig(...).enable(model)` after `configure_grpo`, as in FlowGRPO; no new `LumenConfig` fields: `layernorm_class` is `lumen_norm="class"`, `aiter_backward` is `dit_sdpa_efficient="aiter_backward"`, and `drop_true_masks` is this example's own attention entry (`attention.py`). Any other off-by-default `LumenConfig` switch is accepted by name; `lumen_linear` is ignored (it binds its GEMM per `nn.Linear`, bypassing the per-step GEMM split of `batched_logp`).
 
 | Entry | `LumenConfig` | In `default` / `bitexact` | What it changes |
 |---|---|---|---|
-| `hf_attn_patch` | `hf_attn_patch=True` | yes / yes | SDPA through Lumen attention. Without it everything goes to torch SDPA, which changes the log-probs. |
-| `mask_fallback` | `hf_attn_patch="mask_fallback,..."` | yes / yes | Bool keep-masks become additive biases; masked calls that need a gradient stay on torch (Lumen's backward does not apply the bias). Without it every step logs `gnorm=inf`. |
+| `hf_attn_patch` | `hf_attn_patch=True` | yes / yes | SDPA through Lumen attention. SimWAM passes 2-D bool keep-masks; Lumen turns them into additive biases and keeps masked calls that need a gradient on torch (its backward does not apply the bias). Without it everything goes to torch SDPA, which changes the log-probs. |
 | `drop_true_masks` | none: `attention.py` | yes / no | SimWAM's attention entry (`wan_video_dit.flash_attention`, also in `mot`) calls torch SDPA without the masks this example declares all True (checked per condition and per prefill, outside any CUDA graph, `attention.sdpa_masks_all_true`), so torch takes its flash path in rollout and training. SimWAM's 2-D bool masks and their checks stay as they are; only the SDPA call drops them. Those calls skip the Lumen route, so `lean_attn` installs no wrapper of its own. Not bit-identical. Cycle 810 → 748 ms on Lumen-RL. |
-| `aiter_backward` | none: `attention.py` | yes / no | Those calls, when grad-enabled: torch's flash forward, AITER's flash-attention backward in its deterministic mode; -8.5% of GPU time on Lumen-RL. Needs `drop_true_masks`. |
+| `aiter_backward` | `dit_sdpa_efficient="aiter_backward"` | yes / no | Those calls, when grad-enabled: the entry hands them to SDPA without the mask, where Lumen's DiT route runs torch's flash forward and AITER's flash-attention backward in its deterministic mode; -8.5% of GPU time on Lumen-RL. Needs `drop_true_masks`. |
 | `layernorm_class` | `lumen_norm="class"` | yes / no | Affine `nn.LayerNorm` (the cross-attention input norm) on AITER's Triton `layer_norm`, patched on the class. Not bit-identical. |
 | `aiter_conv` | `aiter_conv=True` | yes / no | VAE `nn.Conv2d` / `nn.Conv3d` on AITER's Triton convolutions. Not bit-identical. |
 
 ### Patches of this directory, bit-identical
 
-In both `default` and `bitexact`. With `LUMEN_PATCH=bitexact` a run is bit-identical to `LUMEN_PATCH=none:hf_attn_patch:mask_fallback` (LoRA init, rollouts, rewards, log-probs, LoRA weights, loss, KL, grad norm; checked on Lumen-RL#51 over 8 steps on 4 GPUs).
+In both `default` and `bitexact`. With `LUMEN_PATCH=bitexact` a run is bit-identical to `LUMEN_PATCH=none:hf_attn_patch` (LoRA init, rollouts, rewards, log-probs, LoRA weights, loss, KL, grad norm; checked on Lumen-RL#51 over 8 steps on 4 GPUs).
 
 | Entry | What it does |
 |---|---|
@@ -96,7 +95,7 @@ In `default`, not in `bitexact`. With them the rollout's log-probs equal the fir
 |---|---|
 | `batched_gemm` | One GEMM over all batched steps instead of one per step (625.5 ms). |
 | `batched_logp_nograd` | The rollout's log-probs are batched the same way; listed with `batched_gemm` or not at all (606 ms). |
-| `aiter_rmsnorm` | SimWAM `RMSNorm` (width 3072) on AITER's CK `rms_norm` through Lumen's `patch_rmsnorm_class`; fp32 formula backward (563.5 ms). |
+| `aiter_rmsnorm` | SimWAM `RMSNorm` (width 3072) on AITER's CK `rms_norm` through `rmsnorm.py` (a class-level route on SimWAM's `RMSNorm`); fp32 formula backward (563.5 ms). |
 | `prefill_graph` | The frozen video prefill replays a CUDA graph (-4.2%). |
 | `xattn_kv` | Cross-attention K/V of the context once per condition (-8.9%, +0.76 GB per rank). |
 

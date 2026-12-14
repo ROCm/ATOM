@@ -112,99 +112,28 @@ def _fully_masked_rows(
 def patch_sdpa() -> None:
     """Route every PyTorch SDPA call through Lumen attention.
 
-    ``attn_mask`` goes to Lumen attention as it is; Lumen takes ``enable_gqa``
-    (fewer K/V heads) natively, and any other keyword goes to PyTorch.
+    A float ``attn_mask`` goes to Lumen attention as the additive bias it is,
+    and other keywords are dropped (Lumen takes fewer K/V heads natively). A
+    bool keep-mask (True = attend, what Hugging Face passes for padded
+    batches) becomes an additive bias; masked calls that need a gradient stay
+    on PyTorch, since the Lumen/AITER backward does not apply an additive bias
+    (the Triton backward kernels have no bias argument, and CK's bias backward
+    is wrong for short query lengths); rows whose mask hides every key return
+    zeros, as in PyTorch.
     """
-    _install_sdpa(mask_fallback=False)
-
-
-def patch_sdpa_mask_fallback() -> None:
-    """``patch_sdpa`` that converts a bool keep-mask to an additive bias and keeps
-    masked calls that need a gradient, and calls with extra kwargs, on PyTorch.
-    Rows whose mask hides every key return zeros, as in PyTorch.
-
-    The Lumen/AITER backward does not apply an additive bias (the Triton backward
-    kernels have no bias argument, and CK's bias backward is wrong for short
-    query lengths), so a mask that blocks keys gives wrong gradients that can
-    overflow in bf16.
-    """
-    _install_sdpa(mask_fallback=True)
-
-
-def _install_sdpa(mask_fallback: bool) -> None:
     if not _claim_mode("lumen"):
         return
     from atomrl.lumen.ops.attention import attention as lumen_attention
 
     backend = _resolve_backend()
+    torch_sdpa = _original_sdpa
 
-    if not mask_fallback:
-
-        def _plain_sdpa(
-            query: torch.Tensor,
-            key: torch.Tensor,
-            value: torch.Tensor,
-            attn_mask: torch.Tensor | None = None,
-            dropout_p: float = 0.0,
-            is_causal: bool = False,
-            scale: float | None = None,
-            enable_gqa: bool = False,
-            **kwargs,
-        ) -> torch.Tensor:
-            global _sdpa_calls
-            _sdpa_calls += 1
-            if kwargs:
-                # not an SDPA argument Lumen takes: PyTorch handles it (or rejects it) instead of dropping it
-                return _original_sdpa(
-                    query,
-                    key,
-                    value,
-                    attn_mask=attn_mask,
-                    dropout_p=dropout_p,
-                    is_causal=is_causal,
-                    scale=scale,
-                    enable_gqa=enable_gqa,
-                    **kwargs,
-                )
-            # enable_gqa needs nothing more: Lumen takes fewer K/V heads than query heads as GQA
-            output = lumen_attention(
-                query.transpose(1, 2),
-                key.transpose(1, 2),
-                value.transpose(1, 2),
-                dropout_p=dropout_p,
-                softmax_scale=scale,
-                causal=is_causal,
-                bias=attn_mask,
-                backend_type=backend,
-            )
-            return output.transpose(1, 2)
-
-        F.scaled_dot_product_attention = _plain_sdpa
-        logger.info(
-            "Patched SDPA with the general Lumen/AITER attention route (backend=%s)",
-            backend,
-        )
-        return
-
-    def _lumen_sdpa(
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_mask: torch.Tensor | None = None,
-        dropout_p: float = 0.0,
-        is_causal: bool = False,
-        scale: float | None = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        global _sdpa_calls
-        _sdpa_calls += 1
-        if kwargs or (
-            attn_mask is not None
-            and torch.is_grad_enabled()
-            and (query.requires_grad or key.requires_grad or value.requires_grad)
+    def _bool_masked(query, key, value, attn_mask, dropout_p, is_causal, scale, kwargs):
+        if torch.is_grad_enabled() and (
+            query.requires_grad or key.requires_grad or value.requires_grad
         ):
             _stats["stock"] += 1
-            return _original_sdpa(
+            return torch_sdpa(
                 query,
                 key,
                 value,
@@ -223,7 +152,7 @@ def _install_sdpa(mask_fallback: bool) -> None:
         # The Triton forward adds the head stride to the bias pointer and
         # ignores the batch stride, so a per-batch bias is launched one batch
         # at a time.
-        if bias is not None and q.shape[0] > 1 and bias.stride(0) != 0:
+        if q.shape[0] > 1 and bias.stride(0) != 0:
             output = torch.cat(
                 [
                     lumen_attention(
@@ -251,14 +180,41 @@ def _install_sdpa(mask_fallback: bool) -> None:
                 bias=bias,
                 backend_type=backend,
             )
-        output = output.transpose(1, 2)
-        dead = _fully_masked_rows(query, attn_mask)
-        return output if dead is None else output.masked_fill(dead, 0)
+        return output.transpose(1, 2).masked_fill(
+            _fully_masked_rows(query, attn_mask), 0
+        )
+
+    def _lumen_sdpa(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        dropout_p: float = 0.0,
+        is_causal: bool = False,
+        scale: float | None = None,
+        **_kwargs,
+    ) -> torch.Tensor:
+        global _sdpa_calls
+        _sdpa_calls += 1
+        if attn_mask is not None and attn_mask.dtype == torch.bool:
+            return _bool_masked(
+                query, key, value, attn_mask, dropout_p, is_causal, scale, _kwargs
+            )
+        output = lumen_attention(
+            query.transpose(1, 2),
+            key.transpose(1, 2),
+            value.transpose(1, 2),
+            dropout_p=dropout_p,
+            softmax_scale=scale,
+            causal=is_causal,
+            bias=attn_mask,
+            backend_type=backend,
+        )
+        return output.transpose(1, 2)
 
     F.scaled_dot_product_attention = _lumen_sdpa
     logger.info(
-        "Patched SDPA with the Lumen/AITER attention route "
-        "(mask fallback to PyTorch, backend=%s)",
+        "Patched SDPA with the general Lumen/AITER attention route (backend=%s)",
         backend,
     )
 
@@ -390,6 +346,138 @@ def install_triton_forward(min_seq: int = 1024) -> None:
     logger.info("Installed Lumen DiT SDPA route for sequence lengths >= %d", _min_seq)
 
 
+class FlashFwdAiterBwd(torch.autograd.Function):
+    """PyTorch's flash SDPA forward joined to AITER's flash-attention backward."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, scale, deterministic):
+        r = torch.ops.aten._scaled_dot_product_flash_attention(
+            q, k, v, 0.0, False, False, scale=scale
+        )
+        out, lse = r[0], r[1]
+        ctx.save_for_backward(q, k, v, out, lse)
+        ctx.scale = scale
+        ctx.deterministic = deterministic
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        from aiter.ops import mha
+
+        q, k, v, out, lse = ctx.saved_tensors
+
+        def t(x):
+            # aiter takes [B, S, H, D]
+            return x.transpose(1, 2)
+
+        dq = torch.empty(t(q).shape, dtype=q.dtype, device=q.device)
+        dk = torch.empty(t(k).shape, dtype=k.dtype, device=k.device)
+        dv = torch.empty(t(v).shape, dtype=v.dtype, device=v.device)
+        mha._flash_attn_backward(
+            t(dout),
+            t(q),
+            t(k),
+            t(v),
+            t(out),
+            lse,
+            dq,
+            dk,
+            dv,
+            None,
+            0.0,
+            ctx.scale,
+            False,
+            -1,
+            -1,
+            None,
+            None,
+            ctx.deterministic,
+        )
+        return t(dq), t(dk), t(dv), None, None
+
+
+_aiter_bwd_stats = {"aiter_backward": 0, "torch": 0}
+
+
+def _on_gpu(t) -> bool:
+    return t.is_cuda
+
+
+def _aiter_bwd_eligible(q, k, v, attn_mask, dropout_p, is_causal, kwargs):
+    # PyTorch's flash forward and AITER's backward: same head dim (at most 256)
+    # and head count for q, k and v, bf16 or fp16, and nothing to mask
+    return (
+        attn_mask is None
+        and not dropout_p
+        and not is_causal
+        and not set(kwargs) - {"scale"}
+        and q.dim() == 4
+        and q.dtype == k.dtype == v.dtype
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.shape[-1] == k.shape[-1] == v.shape[-1] <= 256
+        and q.shape[1] == k.shape[1] == v.shape[1]
+        and _on_gpu(q)
+    )
+
+
+def install_aiter_backward() -> None:
+    """DiT SDPA ``aiter_backward``: unmasked calls on PyTorch's flash forward, and
+    AITER's deterministic flash-attention backward when they need a gradient.
+
+    Wraps whatever ``F.scaled_dot_product_attention`` is installed instead of
+    claiming the SDPA mode, so it combines with ``patch_sdpa``; flash stays on
+    and no sequence length is required. A call it does not take (a mask,
+    dropout, ``is_causal``, other head dims or dtypes) goes to the route below.
+    """
+    prev = F.scaled_dot_product_attention
+    if getattr(prev, "_lumen_aiter_backward", False):
+        return
+    torch_sdpa = torch._C._nn.scaled_dot_product_attention
+
+    def sdpa(query, key, value, attn_mask=None, *args, **kwargs):
+        opts = dict(zip(("dropout_p", "is_causal", "scale"), args))
+        opts.update(kwargs)
+        dropout_p = opts.pop("dropout_p", 0.0)
+        is_causal = opts.pop("is_causal", False)
+        if not _aiter_bwd_eligible(
+            query, key, value, attn_mask, dropout_p, is_causal, opts
+        ):
+            return prev(query, key, value, attn_mask, *args, **kwargs)
+        scale = opts.get("scale")
+        if torch.is_grad_enabled() and (
+            query.requires_grad or key.requires_grad or value.requires_grad
+        ):
+            _aiter_bwd_stats["aiter_backward"] += 1
+            return FlashFwdAiterBwd.apply(
+                query,
+                key,
+                value,
+                scale if scale is not None else query.shape[-1] ** (-0.5),
+                True,
+            )
+        _aiter_bwd_stats["torch"] += 1
+        return torch_sdpa(query, key, value, None, scale=scale)
+
+    sdpa._lumen_aiter_backward = True
+    sdpa._lumen_inner = prev
+    F.scaled_dot_product_attention = sdpa
+    logger.info(
+        "DiT SDPA: unmasked calls on PyTorch's flash forward and AITER's deterministic backward"
+    )
+
+
+def uninstall_aiter_backward() -> None:
+    """Remove the ``install_aiter_backward`` wrapper if it is outermost."""
+    current = F.scaled_dot_product_attention
+    if getattr(current, "_lumen_aiter_backward", False):
+        F.scaled_dot_product_attention = current._lumen_inner
+
+
+def aiter_backward_stats() -> dict[str, int]:
+    """Calls ``install_aiter_backward`` took: AITER backward, and no-grad ones on PyTorch."""
+    return dict(_aiter_bwd_stats)
+
+
 def uninstall_sdpa_patch() -> None:
     """Restore PyTorch's original SDPA function."""
     global _active_mode, _original_sdpa
@@ -411,14 +499,18 @@ def stats() -> dict[str, int]:
 
 
 __all__ = [
+    "FlashFwdAiterBwd",
     "TritonFwdEfficientBwd",
+    "aiter_backward_stats",
     "dit_scaled_dot_product_attention",
+    "install_aiter_backward",
     "install_triton_forward",
     "keep_mask_to_bias",
     "patch_hf_sdpa",
     "patch_sdpa",
     "prefer_efficient_backend",
     "stats",
+    "uninstall_aiter_backward",
     "uninstall_sdpa_patch",
     "uninstall_triton_forward",
 ]

@@ -145,15 +145,16 @@ def _old_effect(old):
 def _new_effect(spec):
     out = options.resolve(spec)
     cfg = LumenConfig(**out["lumen"])
-    modes = cfg.hf_attn_modes
+    aiter = cfg.dit_sdpa_efficient == "aiter_backward"
     effect = {
         "lumen_sdpa": bool(cfg.hf_attn_patch),
-        "mask_fallback": "mask_fallback" in modes,
+        # the Lumen route's handling of bool masks now
+        "mask_fallback": bool(cfg.hf_attn_patch),
         # this example's attention entry, not LumenConfig
         "drop_true_masks": "drop_true_masks" in out["entries"],
-        "aiter_backward": "aiter_backward" in out["entries"],
+        "aiter_backward": aiter,
         # the AITER backward is always deterministic now
-        "aiter_backward_deterministic": "aiter_backward" in out["entries"],
+        "aiter_backward_deterministic": aiter,
         "layernorm_class": cfg.lumen_norm == "class",
         "aiter_conv": cfg.aiter_conv,
     }
@@ -178,11 +179,12 @@ def test_presets_equal_the_old_switch_files(spec, old):
 
 def test_default_lumen_arguments():
     assert options.resolve(None)["lumen"] == {
-        "hf_attn_patch": "mask_fallback",
+        "hf_attn_patch": True,
+        "dit_sdpa_efficient": "aiter_backward",
         "lumen_norm": "class",
         "aiter_conv": True,
     }
-    assert options.resolve("bitexact")["lumen"] == {"hf_attn_patch": "mask_fallback"}
+    assert options.resolve("bitexact")["lumen"] == {"hf_attn_patch": True}
     assert options.resolve("none") == {"entries": [], "patches": [], "lumen": {}}
 
 
@@ -200,7 +202,13 @@ def test_entries_add_and_remove():
     "spec, match",
     [
         ("default:capture_oplog", "capture_oplog"),
-        ("none:mask_fallback", "need hf_attn_patch"),
+        ("none:mask_fallback", "unknown entry"),
+        ("none:drop_true_masks", "need hf_attn_patch"),
+        ("none:hf_attn_patch:aiter_backward", "list both"),
+        (
+            "none:hf_attn_patch:drop_true_masks:aiter_backward:dit_sdpa_efficient",
+            "list one",
+        ),
         ("none:hf_attn_patch:layernorm_class:lumen_norm", "exclusive"),
         ("default:-batched_gemm", "together"),
     ],
@@ -223,10 +231,10 @@ def test_switches_that_need_batched_logp_are_refused_without_it():
 def test_lumen_patch_is_read_once(monkeypatch):
     monkeypatch.setenv("LUMEN_PATCH", "bitexact:-xattn_grouped")
     assert not options.on("xattn_kv") and not options.on("xattn_grouped")
-    assert options.on("cuda_graph") and options.listed("mask_fallback")
-    assert options.lumen_kwargs() == {"hf_attn_patch": "mask_fallback"}
+    assert options.on("cuda_graph") and options.listed("hf_attn_patch")
+    assert options.lumen_kwargs() == {"hf_attn_patch": True}
     with pytest.raises(KeyError):
-        options.on("mask_fallback")
+        options.on("hf_attn_patch")
 
 
 def test_unsupported_and_empty_apply_nothing(caplog):
@@ -330,9 +338,10 @@ def _configure(monkeypatch, lumen_patch):
 def test_sdpa_order_default(monkeypatch, load_hf_patch):
     load_hf_patch()
     sdpa = _configure(monkeypatch, "default:-aiter_conv:-layernorm_class")
-    # SDPA is the Lumen route itself: the lean attention adds no wrapper, and the declared calls
-    # skip SDPA routes at SimWAM's attention entry
-    assert sdpa.__name__ == "_lumen_sdpa"
+    # dit_sdpa_efficient="aiter_backward" -> _lumen_sdpa: the lean attention adds no wrapper, and
+    # the declared calls drop their masks at SimWAM's attention entry
+    assert sdpa._lumen_aiter_backward
+    assert sdpa._lumen_inner.__name__ == "_lumen_sdpa"
     from simwam.models.wan22 import mot, wan_video_dit
 
     assert wan_video_dit.flash_attention is mot.flash_attention

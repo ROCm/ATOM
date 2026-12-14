@@ -1433,14 +1433,15 @@ def install_parallel_pdm_reward() -> None:
 
 
 def install_aiter_rmsnorm() -> None:
-    """SimWAM ``RMSNorm`` (width 3072) on AITER's CK ``rms_norm`` through Lumen's ``patch_rmsnorm_class``.
+    """SimWAM ``RMSNorm`` (width 3072) on AITER's CK ``rms_norm`` through ``rmsnorm.patch_rmsnorm_class``.
 
     Not bit-identical; the backward is the RMSNorm formula in fp32. ``aiter_rmsnorm``.
     """
     if not options.on("aiter_rmsnorm"):
         return
-    from atomrl.lumen.ops.normalization.class_routes import patch_rmsnorm_class
     from simwam.models.wan22 import wan_video_dit as wvd
+
+    from examples.SimWAM_NAVSIM.rmsnorm import patch_rmsnorm_class
 
     patch_rmsnorm_class(wvd.RMSNorm, widths=(3072,))
 

@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""CPU tests for how ``patch_sdpa`` and ``patch_sdpa_mask_fallback`` hand masks to Lumen
-attention.
+"""CPU tests for how ``patch_sdpa`` hands masks to Lumen attention: bool keep-masks as additive
+biases, float masks and no mask as on main.
 
 ``hf_patch.py`` is loaded on its own and ``atomrl.lumen.ops.attention`` is a
 stand-in whose ``attention`` computes the same additive-bias softmax in fp32,
@@ -28,9 +28,14 @@ def _reference_attention(
     backend_type="auto",
 ):
     """(B, T, H, D) attention with an additive (B, H, Sq, Sk) bias."""
-    assert dropout_p == 0.0 and not causal
+    assert dropout_p == 0.0
     scale = softmax_scale or 1.0 / math.sqrt(q.shape[-1])
     scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k.float()) * scale
+    if causal:
+        sq, sk = scores.shape[-2:]
+        scores = scores.masked_fill(
+            torch.ones(sq, sk, dtype=torch.bool).triu(1), float("-inf")
+        )
     if bias is not None:
         scores = scores + bias.float()
     probs = scores.softmax(-1)
@@ -38,25 +43,18 @@ def _reference_attention(
 
 
 @pytest.fixture
-def hf_patch(request, load_hf_patch):
-    """``patch_sdpa_mask_fallback()``, or ``patch_sdpa()`` when parametrized with False."""
+def hf_patch(load_hf_patch):
     calls = []
 
     def attention(q, k, v, **kwargs):
-        calls.append({"batch": q.shape[0], "bias": kwargs.get("bias")})
+        calls.append({"q": q, "k": k, "v": v, **kwargs})
         return _reference_attention(q, k, v, **kwargs)
 
     module = load_hf_patch(attention)
-    if getattr(request, "param", True):
-        module.patch_sdpa_mask_fallback()
-    else:
-        module.patch_sdpa()
+    module.patch_sdpa()
     module.calls = calls
     yield module
     module.uninstall_sdpa_patch()
-
-
-plain = pytest.mark.parametrize("hf_patch", [False], indirect=True)
 
 
 def _qkv(b=2, h=2, sq=5, sk=7, d=8, requires_grad=False):
@@ -72,30 +70,42 @@ def _bool_mask(shape):
     return mask
 
 
+# bool keep-masks (True = attend), as Hugging Face passes them for padded batches
+
+
 @pytest.mark.parametrize(
-    "make_mask, batches",
+    "shape, batches",
     [
         # broadcast keep-mask: one launch, bias expanded with stride 0 over batch and heads
-        (lambda sq, sk: _bool_mask((sq, sk)), [2]),
-        # per-batch keep-mask: one launch per batch (the kernel ignores the bias batch stride)
-        (lambda sq, sk: _bool_mask((2, 1, sq, sk)), [1, 1]),
-        # additive bias, passed through
-        (lambda sq, sk: torch.randn(2, 2, sq, sk), [1, 1]),
+        ((5, 7), [2]),
+        # per-batch keep-mask, as transformers' sdpa_mask builds it: one launch per batch (the
+        # kernel ignores the bias batch stride)
+        ((2, 1, 5, 7), [1, 1]),
     ],
 )
-def test_masks_match_torch(hf_patch, make_mask, batches):
+def test_bool_masks_match_torch(hf_patch, shape, batches):
     q, k, v = _qkv()
-    mask = make_mask(q.shape[2], k.shape[2])
+    mask = _bool_mask(shape)
     out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
     ref = hf_patch._original_sdpa(q, k, v, attn_mask=mask)
     torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
-    assert [c["batch"] for c in hf_patch.calls] == batches
-    if mask.dtype == torch.bool:
-        assert all(c["bias"].stride(1) == 0 for c in hf_patch.calls)
+    assert [c["q"].shape[0] for c in hf_patch.calls] == batches
+    assert all(c["bias"].stride(1) == 0 for c in hf_patch.calls)
+
+
+def test_bool_mask_hides_keys(hf_patch):
+    # as a 0/1 additive bias (main before this change) the hidden key still got weight 1/(e+1)
+    q = torch.zeros(1, 1, 1, 4)
+    k = torch.zeros(1, 1, 2, 4)
+    v = torch.tensor([2.0, 6.0]).view(1, 1, 2, 1).expand(1, 1, 2, 4)
+    out = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=torch.tensor([[True, False]])
+    )
+    assert torch.equal(out, torch.full((1, 1, 1, 4), 2.0))
 
 
 @pytest.mark.parametrize("grad, routed", [(True, 0), (False, 1)])
-def test_masked_calls_need_no_grad_to_take_lumen(hf_patch, grad, routed):
+def test_bool_masked_calls_need_no_grad_to_take_lumen(hf_patch, grad, routed):
     q, k, v = _qkv(requires_grad=True)
     mask = torch.ones(q.shape[2], k.shape[2], dtype=torch.bool)
     with torch.set_grad_enabled(grad):
@@ -105,59 +115,6 @@ def test_masked_calls_need_no_grad_to_take_lumen(hf_patch, grad, routed):
     if grad:
         out.sum().backward()
         assert q.grad is not None
-
-
-def test_unmasked_call_with_grad_takes_lumen(hf_patch):
-    q, k, v = _qkv(requires_grad=True)
-    F.scaled_dot_product_attention(q, k, v)
-    (call,) = hf_patch.calls
-    assert call["bias"] is None
-
-
-def test_unsupported_kwargs_stay_on_torch(hf_patch):
-    q, k, v = _qkv()
-    F.scaled_dot_product_attention(q, k, v, enable_gqa=False)
-    assert hf_patch.calls == []
-
-
-def test_unbroadcastable_mask_is_rejected(hf_patch):
-    q, k, v = _qkv()
-    with pytest.raises(ValueError, match="not broadcastable"):
-        F.scaled_dot_product_attention(
-            q, k, v, attn_mask=torch.ones(3, q.shape[2], k.shape[2], dtype=torch.bool)
-        )
-
-
-# patch_sdpa keeps the route as it was on main: every call takes Lumen and the mask
-# is the bias as given.
-
-
-@plain
-def test_default_passes_the_mask_through_unchanged(hf_patch):
-    q, k, v = _qkv()
-    mask = torch.ones(q.shape[2], k.shape[2], dtype=torch.bool)
-    F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-    (call,) = hf_patch.calls
-    assert call["bias"] is mask and call["batch"] == q.shape[0]
-
-
-@plain
-def test_default_sends_masked_grad_calls_to_lumen(hf_patch):
-    q, k, v = _qkv(requires_grad=True)
-    bias = torch.zeros(q.shape[2], k.shape[2])
-    F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
-    assert len(hf_patch.calls) == 1
-
-
-@plain
-def test_default_takes_enable_gqa_and_hands_other_kwargs_to_torch(hf_patch):
-    q, k, v = _qkv()
-    F.scaled_dot_product_attention(q, k, v, enable_gqa=False)
-    assert len(hf_patch.calls) == 1
-    # not dropped: PyTorch gets it, and rejects an argument it does not know
-    with pytest.raises(TypeError):
-        F.scaled_dot_product_attention(q, k, v, not_an_sdpa_arg=True)
-    assert len(hf_patch.calls) == 1
 
 
 def test_fully_masked_row_returns_zeros(hf_patch):
@@ -186,7 +143,15 @@ def test_partial_and_fully_masked_rows_in_one_call(hf_patch, shape, batches):
     ref = hf_patch._original_sdpa(q, k, v, attn_mask=mask)
     torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
     assert out[:, :, 1].eq(0).all() and out[:, :, 3].ne(0).any()
-    assert [c["batch"] for c in hf_patch.calls] == batches
+    assert [c["q"].shape[0] for c in hf_patch.calls] == batches
+
+
+def test_unbroadcastable_bool_mask_is_rejected(hf_patch):
+    q, k, v = _qkv()
+    with pytest.raises(ValueError, match="not broadcastable"):
+        F.scaled_dot_product_attention(
+            q, k, v, attn_mask=torch.ones(3, q.shape[2], k.shape[2], dtype=torch.bool)
+        )
 
 
 def test_bias_is_built_on_the_query_device(load_hf_patch):
@@ -198,14 +163,83 @@ def test_bias_is_built_on_the_query_device(load_hf_patch):
         assert bias.device == q.device and bias.shape == (2, 2, 5, 7)
 
 
-@pytest.mark.parametrize("fallback", [False, True], ids=["plain", "mask_fallback"])
+# float masks and no mask: exactly main's route
+
+
+def _main_call(
+    query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None
+):
+    """What main's ``_lumen_sdpa`` hands Lumen attention, keywords other than these dropped."""
+    return {
+        "q": query.transpose(1, 2),
+        "k": key.transpose(1, 2),
+        "v": value.transpose(1, 2),
+        "dropout_p": dropout_p,
+        "softmax_scale": scale,
+        "causal": is_causal,
+        "bias": attn_mask,
+        "backend_type": "auto",
+    }
+
+
+def _same_call(got, want):
+    for name in ("q", "k", "v"):
+        a, b = got[name], want[name]
+        assert a.shape == b.shape and a.stride() == b.stride() and torch.equal(a, b)
+        assert a.data_ptr() == b.data_ptr()
+    assert got["bias"] is want["bias"]
+    assert {n: got[n] for n in got if n not in ("q", "k", "v", "bias")} == {
+        n: want[n] for n in want if n not in ("q", "k", "v", "bias")
+    }
+
+
+@pytest.mark.parametrize("grad", [False, True])
+@pytest.mark.parametrize(
+    "mask_kind, kwargs",
+    [
+        ("none", {}),
+        ("none", {"is_causal": True}),
+        ("none", {"scale": 0.25}),
+        # Hugging Face passes enable_gqa=True with fewer K/V heads; main drops it, as any keyword
+        ("none", {"enable_gqa": True}),
+        ("none", {"not_an_sdpa_arg": 1}),
+        ("float_broadcast", {}),
+        ("float_per_batch", {}),
+    ],
+)
+def test_float_and_no_mask_take_mains_route(
+    hf_patch, monkeypatch, mask_kind, kwargs, grad
+):
+    monkeypatch.delenv("LUMEN_ATTN_BACKEND", raising=False)
+    q, k, v = _qkv(requires_grad=grad)
+    mask = {
+        "none": None,
+        "float_broadcast": torch.randn(5, 7),
+        "float_per_batch": torch.randn(2, 2, 5, 7),
+    }[mask_kind]
+    out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, **kwargs)
+    (call,) = hf_patch.calls
+    main_kwargs = {n: kwargs[n] for n in ("is_causal", "scale") if n in kwargs}
+    _same_call(call, _main_call(q, k, v, attn_mask=mask, **main_kwargs))
+    ref = _reference_attention(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        softmax_scale=main_kwargs.get("scale"),
+        causal=main_kwargs.get("is_causal", False),
+        bias=mask,
+    ).transpose(1, 2)
+    assert torch.equal(out, ref)
+    assert hf_patch.stats() == {"routed": 0, "stock": 0}
+
+
 @pytest.mark.parametrize(
     "env, backend",
     [(None, "auto"), ("triton", "aiter_triton")],
     ids=["unset", "triton"],
 )
-def test_lumen_attn_backend_reaches_both_routes(
-    load_hf_patch, monkeypatch, fallback, env, backend
+def test_lumen_attn_backend_reaches_every_call(
+    load_hf_patch, monkeypatch, env, backend
 ):
     seen = []
 
@@ -218,15 +252,16 @@ def test_lumen_attn_backend_reaches_both_routes(
         monkeypatch.delenv("LUMEN_ATTN_BACKEND", raising=False)
     else:
         monkeypatch.setenv("LUMEN_ATTN_BACKEND", env)
-    (module.patch_sdpa_mask_fallback if fallback else module.patch_sdpa)()
+    module.patch_sdpa()
     try:
         q, k, v = _qkv()
         F.scaled_dot_product_attention(q, k, v)
-        # a per-sample keep-mask takes one launch per batch on the fallback route
+        F.scaled_dot_product_attention(q, k, v, attn_mask=torch.randn(5, 7))
+        # a per-sample keep-mask takes one launch per batch
         mask = torch.rand(2, 1, 5, 7, generator=torch.Generator().manual_seed(0)) > 0.3
         mask[..., 0] = True
         F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
     finally:
         module.uninstall_sdpa_patch()
-    assert len(seen) == (3 if fallback else 2)
+    assert len(seen) == 4
     assert set(seen) == {backend}

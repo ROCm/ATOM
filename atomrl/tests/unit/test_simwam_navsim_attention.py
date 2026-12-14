@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""CPU tests for the SimWAM NAVSIM example's attention entry (attention.py, ``drop_true_masks`` and
-``aiter_backward``)."""
+"""CPU tests for the SimWAM NAVSIM example's attention entry (attention.py, ``drop_true_masks``, and
+``aiter_backward``'s hand-off to Lumen's DiT route)."""
 
 import sys
 import types
@@ -138,14 +138,10 @@ def test_declaration_nests_and_restores(simwam):
     assert simwam.routed == [mask, mask]
 
 
-def test_aiter_backward_only_for_grad_enabled_dropped_calls(simwam, monkeypatch):
-    seen = []
-
-    def fake_apply(q, k, v, scale, deterministic):
-        seen.append((tuple(q.shape), scale, deterministic))
-        return torch._C._nn.scaled_dot_product_attention(q, k, v, None)
-
-    monkeypatch.setattr(attention.FlashFwdAiterBwd, "apply", fake_apply)
+def test_aiter_backward_hands_grad_enabled_dropped_calls_to_sdpa(simwam):
+    """With ``aiter_backward`` a dropped call that needs a gradient goes to SDPA without its mask,
+    where Lumen's ``dit_sdpa_efficient="aiter_backward"`` takes it; the others stay on PyTorch.
+    """
     attention.install_flash_attention_entry(aiter_backward=True)
     mask = torch.ones(8, 12, dtype=torch.bool)
     with attention.sdpa_masks_all_true():
@@ -154,23 +150,19 @@ def test_aiter_backward_only_for_grad_enabled_dropped_calls(simwam, monkeypatch)
             simwam.wvd.flash_attention(*_qkv(True), HEADS, ctx_mask=mask)
         out = simwam.wvd.flash_attention(*_qkv(True), HEADS, ctx_mask=mask)
     simwam.wvd.flash_attention(*_qkv(True), HEADS, ctx_mask=mask)
-    # [B, H, S, D], scale 1/sqrt(head_dim), deterministic
-    assert seen == [((2, HEADS, 8, 16), 16**-0.5, True)]
+    # the grad-enabled dropped call without its mask, then the undeclared call with it
+    assert [m is None for m in simwam.routed] == [True, False]
     assert attention.stats() == {"dropped": 3, "aiter_backward": 1, "masked": 1}
     assert torch.equal(out, _dropped_reference(*_qkv()))
 
 
-def test_aiter_backward_off_keeps_pytorch(simwam, monkeypatch):
-    def no_aiter(*args):
-        raise AssertionError("aiter_backward is off")
-
-    monkeypatch.setattr(attention.FlashFwdAiterBwd, "apply", no_aiter)
+def test_aiter_backward_off_keeps_pytorch(simwam):
     attention.install_flash_attention_entry(aiter_backward=False)
     with attention.sdpa_masks_all_true():
         simwam.wvd.flash_attention(
             *_qkv(True), HEADS, ctx_mask=torch.ones(8, 12, dtype=torch.bool)
         )
-    assert attention.stats()["aiter_backward"] == 0
+    assert simwam.routed == [] and attention.stats()["aiter_backward"] == 0
 
 
 class _OpaqueMask(torch.Tensor):
@@ -282,8 +274,9 @@ def test_entry_dependencies(spec, match):
 
 
 def test_entries_are_not_lumen_arguments():
-    out = options.resolve(
-        "none:hf_attn_patch:mask_fallback:drop_true_masks:aiter_backward"
-    )
-    assert out["lumen"] == {"hf_attn_patch": "mask_fallback"}
+    out = options.resolve("none:hf_attn_patch:drop_true_masks:aiter_backward")
+    assert out["lumen"] == {
+        "hf_attn_patch": True,
+        "dit_sdpa_efficient": "aiter_backward",
+    }
     assert {"drop_true_masks", "aiter_backward"} <= set(out["entries"])

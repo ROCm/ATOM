@@ -21,10 +21,10 @@ logger = logging.getLogger(__name__)
 
 _OFF = {"", "0", "false", "none", "off"}
 
-# Lumen entries besides LumenConfig's off-by-default switches, which are accepted by name:
-# hf_attn_patch with the modes LumenConfig.hf_attn_patch combines, and lumen_norm="class"
+# Lumen entries besides LumenConfig's off-by-default switches, which are accepted by name
 LUMEN_ATTN = "hf_attn_patch"
-# this example's attention entry (attention.py), not LumenConfig arguments
+# drop_true_masks: this example's attention entry (attention.py); aiter_backward:
+# dit_sdpa_efficient="aiter_backward", for the calls whose masks it drops
 ENTRY_ATTN = ("drop_true_masks", "aiter_backward")
 LUMEN_NORM_CLASS = "layernorm_class"
 
@@ -63,11 +63,10 @@ PDM_WORKERS = 8
 
 PRESETS = {
     "none": (),
-    # bit-identical to LUMEN_PATCH=none:hf_attn_patch:mask_fallback
-    "bitexact": (LUMEN_ATTN, "mask_fallback", *EXACT),
+    # bit-identical to LUMEN_PATCH=none:hf_attn_patch
+    "bitexact": (LUMEN_ATTN, *EXACT),
     "default": (
         LUMEN_ATTN,
-        "mask_fallback",
         "drop_true_masks",
         "aiter_backward",
         LUMEN_NORM_CLASS,
@@ -94,12 +93,6 @@ def lumen_fields() -> set[str]:
     return {f.name for f in dataclasses.fields(LumenConfig) if f.default is False}
 
 
-def _attn_modes() -> tuple[str, ...]:
-    from atomrl.lumen.config import HF_ATTN_MODES
-
-    return HF_ATTN_MODES
-
-
 def _check_dependencies(on) -> None:
     """Refuse switch combinations that run but train wrongly, instead of changing them silently."""
     if not on("batched_logp"):
@@ -122,8 +115,7 @@ def resolve(spec: str | None) -> dict:
     Returns ``{"entries": [every listed name], "patches": [the patches of this directory],
     "lumen": {LumenConfig argument: value}}``, in the order listed.
     """
-    modes = _attn_modes()
-    lumen = lumen_fields() | {LUMEN_NORM_CLASS, *modes, *ENTRY_ATTN}
+    lumen = lumen_fields() | {LUMEN_NORM_CLASS, *ENTRY_ATTN}
     names: list[str] = []
     for token in re.split(r"[,:]", "default" if spec is None else spec):
         token = token.strip()
@@ -145,24 +137,28 @@ def resolve(spec: str | None) -> dict:
     listed = set(names)
     _check_dependencies(lambda key: key in listed)
     kwargs = {}
-    attn = [m for m in modes if m in listed]
-    needs_attn = attn + [m for m in ENTRY_ATTN if m in listed]
+    needs_attn = [m for m in ENTRY_ATTN if m in listed]
     if needs_attn and LUMEN_ATTN not in listed:
         raise ValueError(f"LUMEN_PATCH: {', '.join(needs_attn)} need {LUMEN_ATTN}")
     if "aiter_backward" in listed and "drop_true_masks" not in listed:
         raise ValueError(
             "LUMEN_PATCH: aiter_backward applies to the calls drop_true_masks drops; list both"
         )
+    if "aiter_backward" in listed and "dit_sdpa_efficient" in listed:
+        raise ValueError(
+            "LUMEN_PATCH: aiter_backward is dit_sdpa_efficient='aiter_backward'; "
+            "list one of them"
+        )
     if LUMEN_NORM_CLASS in listed and "lumen_norm" in listed:
         raise ValueError(
             f"LUMEN_PATCH: {LUMEN_NORM_CLASS} and lumen_norm are exclusive"
         )
     for name in names:
-        if name == LUMEN_ATTN:
-            kwargs[name] = ",".join(attn) or True
-        elif name == LUMEN_NORM_CLASS:
+        if name == LUMEN_NORM_CLASS:
             kwargs["lumen_norm"] = "class"
-        elif name in lumen and name not in modes and name not in ENTRY_ATTN:
+        elif name == "aiter_backward":
+            kwargs["dit_sdpa_efficient"] = "aiter_backward"
+        elif name in lumen and name not in ENTRY_ATTN:
             kwargs[name] = True
     return {
         "entries": names,
