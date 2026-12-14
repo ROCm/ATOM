@@ -744,6 +744,42 @@ class BlockManager:
         self.kv.allocate(block_id)
         return block_id
 
+    def _append_fresh_blocks(self, block_table, count: int) -> None:
+        """Append `count` fresh blocks (`_fresh_block`) to `block_table`, in
+        ascending id order.
+
+        The pool hands out the same blocks in the same order as before, one
+        `_fresh_block` each, so which blocks an admission takes and what that
+        evicts do not change; only the table position each one takes does,
+        and none of them holds anything yet: the forward writes a position's
+        KV into whichever block sits there.
+
+        Left in pool order, an admission's fresh ids run whichever way the
+        pool's internals hand them out: vacant blocks lowest id first, cached
+        ones in release order, and `deallocate` frees a table tail first, so a
+        finished request's blocks come back as a descending run (broken where
+        a prefix hit took one back). A P/D transfer pairs the producer's table
+        with the consumer's by position and merges only pairs whose ids step by
+        +1 on both ends (MoRIIO's `merge_contiguous_blocks`, Mooncake's
+        `_block_runs`), so once a pool has recycled, a run that ascends on one
+        end where it descends on the other moves as one transfer segment per
+        block and region. With both tables ascending, a transfer needs at most
+        `1 + gaps(src ids) + gaps(dst ids)` segments a region (registered
+        memory chunk boundaries apart), where `gaps` counts the breaks between
+        consecutive ids of a set; no order of the same blocks needs fewer than
+        `1 + max` of the two, so this is within a factor of two of the best.
+        """
+        fresh: list[int] = []
+        try:
+            for _ in range(count):
+                fresh.append(self._fresh_block())
+        finally:
+            # What was taken goes into the table even when a later block could
+            # not be, as one append per block left it, so `deallocate` frees it.
+            # `extend` adds past the end: the table keeps its `version`.
+            fresh.sort()
+            block_table.extend(fresh)
+
     def disown_claimed_prefix(self, seq: Sequence, keep_blocks: int = 0) -> bool:
         """Make this seq's claimed canonical prefix private, in place.
 
@@ -2219,9 +2255,9 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
-        self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
-        for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
-            seq.block_table.append(self._fresh_block())
+        fresh = self.num_pool_blocks(len(seq)) - len(seq.block_table)
+        self.kv.prepare(fresh)
+        self._append_fresh_blocks(seq.block_table, fresh)
         seq.num_cached_tokens = num_cached_blocks * hbs
 
         # Per-request cache: claim this seq's slot indices from the
