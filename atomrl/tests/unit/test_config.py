@@ -44,6 +44,20 @@ def _example_config_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     monkeypatch.setenv("ROLLOUT_NODE_IPS", ROLLOUT_NODE_IPS)
 
 
+@pytest.mark.parametrize(
+    "path",
+    sorted((REPO_ROOT / "examples" / "DAPO" / "configs").glob("*.yaml")),
+    ids=lambda p: p.name,
+)
+def test_every_dapo_example_config_loads(
+    path: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The schema rejects a key it does not know, so a config that sets a
+    removed field fails at launch, before Ray starts."""
+    monkeypatch.setenv("SCRATCH_ROOT", str(tmp_path))
+    assert isinstance(AtomRLConfig.from_yaml(path), AtomRLConfig)
+
+
 def test_default_config() -> None:
     cfg = AtomRLConfig()
     assert cfg.num_training_steps == 1000
