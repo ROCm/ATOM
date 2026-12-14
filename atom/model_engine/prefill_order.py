@@ -27,6 +27,7 @@ from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.utils import envs
 
 if TYPE_CHECKING:
+    from atom.config import Config
     from atom.model_engine.scheduler import Scheduler
 
 
@@ -86,7 +87,9 @@ class ShortFirstOrder(ArrivalOrder):
     count: a queue of short requests alone never reaches the bound.
 
     The long prompts in progress take what the requests ahead of them leave of
-    the step, in tokens and in cost, and never less than `long_rows` tokens.
+    the step, in tokens and in cost, and `long_rows` tokens of it at least.
+    Ahead of them are the requests this step can admit: one a seat in
+    `running`, the front tier first.
 
     All of its state is here, keyed by `Sequence.id`. What Phase 2 admitted and
     whom the scheduler preempted it reads off the requests themselves:
@@ -168,9 +171,7 @@ class ShortFirstOrder(ArrivalOrder):
                 else:
                     long.append(seq)
         partials = front + short + long
-        ahead_tokens, ahead_cost = self._order_waiting(
-            sched, sched.max_num_seqs - len(partials)
-        )
+        ahead_tokens, ahead_cost = self._order_waiting(sched)
         counts = num_seqs_prefill, num_batched_tokens
         if front or short:
             counts = sched._resume_partial_prefills(
@@ -197,31 +198,34 @@ class ShortFirstOrder(ArrivalOrder):
 
     def _forget_finished(self, sched: Scheduler) -> None:
         """Drop the counts of requests that have left the scheduler, once they
-        outnumber those still in it."""
-        if len(self._overtaken) <= 4 * (len(sched.running) + len(self._waited)) + 256:
+        outnumber those still in it. A request keeps its count wherever it
+        waits, behind the part of `waiting` a step walks too."""
+        if len(self._overtaken) <= 4 * (len(sched.running) + len(sched.waiting)) + 256:
             return
-        live = {seq.id for seq in sched.running}
-        live.update(seq.id for seq, _ in self._waited)
+        live = {seq.id for seq in itertools.chain(sched.running, sched.waiting)}
         self._overtaken = {k: v for k, v in self._overtaken.items() if k in live}
 
-    def _order_waiting(self, sched: Scheduler, slots: int) -> tuple[int, float]:
+    def _order_waiting(self, sched: Scheduler) -> tuple[int, float]:
         """Put the head of `waiting` in this step's order: front tier, short,
         long. Up to the first request that cannot be admitted now, which
         nothing overtakes, as in arrival order.
 
-        Returns the tokens and the cost the first `slots` requests of the
-        front tier and the short ones will ask this step for: what the long
+        Returns the tokens and the cost that the requests Phase 2 admits ahead
+        of the long prompts will ask this step for: those of the front tier,
+        then the short ones, that find a seat in `running`. That much the long
         prompts in progress leave them (`_resume_long`)."""
         hbs = sched.block_manager.hash_block_size
         front: list[Sequence] = []
         short: list[Sequence] = []
         late: list[Sequence] = []
-        ahead_tokens, ahead_cost = 0, 0.0
+        asks: dict[int, tuple[int, float]] = {}
         moved = False
         for seq in itertools.islice(sched.waiting, sched.max_num_seqs):
             if (
                 seq.status
                 in (SequenceStatus.ABORTED, SequenceStatus.WAITING_FOR_REMOTE_KVS)
+                # A drain holds it: Phase 2 passes over it until the drain ends.
+                or sched._held_back(seq)
                 or sched._unschedulable_reason(seq) is not None
             ):
                 break
@@ -242,15 +246,16 @@ class ShortFirstOrder(ArrivalOrder):
             else:
                 late.append(seq)
                 continue
-            if len(front) + len(short) <= slots:
-                ask = sched._new_prefill_tokens(seq, cached)
-                ahead_tokens += ask
-                ahead_cost += sched._chunk_cost(cached, ask)
+            ask = sched._new_prefill_tokens(seq, cached)
+            asks[seq.id] = ask, sched._chunk_cost(cached, ask)
         if moved:
             for _ in range(len(front) + len(short) + len(late)):
                 sched.waiting.popleft()
             sched.waiting.extendleft(reversed(front + short + late))
-        return ahead_tokens, ahead_cost
+        # As Phase 2 and `Scheduler._probe_local_prefill_work` count them.
+        seats = sched.max_num_seqs - len(sched.running)
+        ahead = [asks[seq.id] for seq in (front + short)[: max(seats, 0)]]
+        return sum(tokens for tokens, _ in ahead), sum(cost for _, cost in ahead)
 
     def _resume_long(
         self,
@@ -266,29 +271,24 @@ class ShortFirstOrder(ArrivalOrder):
     ) -> tuple[int, int]:
         """The next chunks of the long prompts in progress, sized before
         Phase 2 admits the requests that go ahead of them: what those leave of
-        `budget` and of the step's cost target, and at least `long_rows` tokens
-        whatever they ask for. Without that floor a rank with a standing queue
-        of short requests would leave its long prompts where they are."""
+        `budget` and of the step's cost target, and `long_rows` tokens at
+        least, whatever they ask for. Without that floor a rank with a standing
+        queue of short requests would leave its long prompts where they are.
+        The floor comes out of the step, never on top of it: the requests
+        ahead get that much less, and under a cost target below the floor's
+        cost the long prompts get the target, as in arrival order."""
         room = max(self.long_rows, budget - num_batched_tokens - ahead_tokens)
         limit = sched._tick_cost_limit
-        if limit == math.inf:
-            return sched._resume_partial_prefills(
-                seqs,
-                scheduled_seqs,
-                num_scheduled_tokens,
-                num_seqs_prefill,
-                num_batched_tokens,
-                min(budget, num_batched_tokens + room),
+        if limit < math.inf:
+            spent = sched._tick_cost
+            oldest = seqs[0]
+            start = sched.block_manager.replay_start(
+                oldest, oldest.num_cached_tokens, hit=False
             )
-        spent = sched._tick_cost
-        share = max(limit - spent - ahead_cost, 0.0)
-        oldest = seqs[0]
-        start = sched.block_manager.replay_start(
-            oldest, oldest.num_cached_tokens, hit=False
-        )
-        # One token more: `Scheduler._prefill_room` rounds the room down.
-        floor = sched._chunk_cost(start, self.long_rows + 1)
-        sched._tick_cost_limit = spent + max(share, floor)
+            # One token more: `Scheduler._prefill_room` rounds the room down.
+            floor = sched._chunk_cost(start, self.long_rows + 1)
+            share = max(limit - spent - ahead_cost, floor)
+            sched._tick_cost_limit = min(limit, spent + share)
         counts = sched._resume_partial_prefills(
             seqs,
             scheduled_seqs,
@@ -297,33 +297,41 @@ class ShortFirstOrder(ArrivalOrder):
             num_batched_tokens,
             min(budget, num_batched_tokens + room),
         )
-        # The requests ahead keep the cost that was left for them: what the
-        # floor took beyond this rank's share rides on top of the target.
-        sched._tick_cost_limit = limit + max(sched._tick_cost - spent - share, 0.0)
+        sched._tick_cost_limit = limit
         return counts
 
 
-def choose_prefill_order(sched: Scheduler) -> ArrivalOrder:
+def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     """The order `sched` gives prefill out in: `ShortFirstOrder` with
     ATOM_PREFILL_SHORT_FIRST_ROWS set, `ARRIVAL_ORDER` otherwise. Refuses at
-    startup a setting that cannot work."""
+    startup a setting that cannot work, and a server the order is not for."""
     rows = envs.ATOM_PREFILL_SHORT_FIRST_ROWS
     if rows == 0:
         return ARRIVAL_ORDER
     long_rows = envs.ATOM_PREFILL_SHORT_FIRST_LONG_ROWS
-    max_skips = envs.ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS
-    if rows < 0 or max_skips < 0 or not 0 < long_rows < sched.max_num_batched_tokens:
+    if not 0 < long_rows < sched.max_num_batched_tokens:
         raise ValueError(
-            "ATOM_PREFILL_SHORT_FIRST_ROWS and ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS "
-            "must be non-negative, ATOM_PREFILL_SHORT_FIRST_LONG_ROWS positive "
-            f"and below --max-num-batched-tokens ({sched.max_num_batched_tokens}); "
-            f"got {rows}, {max_skips}, {long_rows}"
+            "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS must be positive and below "
+            f"--max-num-batched-tokens ({sched.max_num_batched_tokens}); "
+            f"got {long_rows}"
         )
     if sched.kv_connector is not None:
         # A connector parks, promotes and re-queues requests in `waiting` by
         # its own rules; this order has not been written for them.
+        refusal = "a KV connector (prefill/decode disaggregation, KV offload)"
+    elif config.enable_rapidserve:
+        # Both of its engines build a `Scheduler` first; neither of the
+        # schedulers they run (`PrefillScheduler`, `DecodeScheduler`) asks an
+        # order.
+        refusal = "--enable-rapidserve"
+    elif config.scheduler_delay_factor > 0:
+        # Phase 2 then decides on its own clock whether it admits at all: what
+        # a step holds for the requests ahead may be left to nobody.
+        refusal = "--scheduler-delay-factor"
+    else:
+        refusal = None
+    if refusal is not None:
         raise ValueError(
-            "ATOM_PREFILL_SHORT_FIRST_ROWS does not apply with a KV connector "
-            "(prefill/decode disaggregation, KV offload); unset it"
+            f"ATOM_PREFILL_SHORT_FIRST_ROWS does not apply with {refusal}; unset it"
         )
-    return ShortFirstOrder(rows, long_rows, max_skips)
+    return ShortFirstOrder(rows, long_rows, envs.ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS)

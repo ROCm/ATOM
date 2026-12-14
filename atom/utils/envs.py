@@ -219,16 +219,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS", 0
     ),
     "ATOM_DP_SESSION_PREFIX_OWNER_MAX_EXTRA_REQS": lambda: _nonnegative_int_env(
-        "ATOM_DP_SESSION_PREFIX_OWNER_MAX_EXTRA_REQS", 8
+        "ATOM_DP_SESSION_PREFIX_OWNER_MAX_EXTRA_REQS", 16
     ),
-    "ATOM_PREFILL_SHORT_FIRST_ROWS": lambda: int(
-        os.getenv("ATOM_PREFILL_SHORT_FIRST_ROWS", "0")
+    "ATOM_PREFILL_SHORT_FIRST_ROWS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_SHORT_FIRST_ROWS", 0
     ),
-    "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS": lambda: int(
-        os.getenv("ATOM_PREFILL_SHORT_FIRST_LONG_ROWS", "4096")
+    "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS", 4096
     ),
-    "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS": lambda: int(
-        os.getenv("ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS", "32")
+    "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS", 32
     ),
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()

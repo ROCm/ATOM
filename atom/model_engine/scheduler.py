@@ -1056,7 +1056,7 @@ class Scheduler:
         from atom.utils.forward_context import get_kvconnector
 
         self.kv_connector = get_kvconnector("scheduler", config)
-        self.prefill_order = choose_prefill_order(self)
+        self.prefill_order = choose_prefill_order(self, config)
         self.block_manager = BlockManager(
             config,
             state_runtime=state_runtime,

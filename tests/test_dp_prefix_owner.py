@@ -262,6 +262,22 @@ def test_reset_keeps_the_index_and_drops_the_sessions(monkeypatch):
     assert _route(mgr, _Seq(2, 70_000, session="child")) == owner
 
 
+def test_reset_forgets_a_prefill_in_flight(monkeypatch):
+    """A reset drops the request that was still prefilling with the rest of
+    the in-flight state: its prefix is nobody's, whatever it does later."""
+    mgr = _mgr(monkeypatch)
+    first = _Seq(1, 65536, session="parent")
+    owner = _route(mgr, first)
+    policy = mgr._get_dp_policy()
+    assert policy.prefilling(1)
+    mgr.reset_dp_router()
+    assert not policy.prefilling(1)
+    mgr._mark_seq_prefill_complete(1)  # late: the reset has forgotten it
+    mgr._rank_tokens[owner] = 20_000
+    assert _route(mgr, _Seq(2, 70_000, session="child")) == 1 - owner
+    assert policy.index.confirmed_hits(first, 2) == {}
+
+
 def test_a_session_with_nothing_to_gain_is_not_counted(monkeypatch):
     """No prefix anywhere, or the lightest rank already holds the longest."""
     mgr = _mgr(monkeypatch)

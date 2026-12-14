@@ -130,14 +130,18 @@ decision, the cost target and the long-prefill cap are untouched. The order is:
 2. the requests with at most `N` new tokens left after prefix reuse;
 3. the long prompts: those in progress take what the requests above leave of
    the step, and at least `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens of it;
-   the ones still waiting come after them.
+   the ones still waiting come after them. A waiting request above counts
+   only where the step can admit it, with a seat free in `running`, and the
+   tokens held for the long prompts come out of the step's token budget and
+   cost target, never on top.
 
 Arrival order holds inside each group and nothing overtakes a request that
 cannot be admitted now. A step overtakes a request when it gives prefill to a
 later arrival and none to the request, so a queue of short requests alone
 never reaches the bound, and a long prompt that reaches it goes ahead of the
-short ones until its prefill is done. A scheduler with a KV connector does not
-start with the switch set.
+short ones until its prefill is done. A server with a KV connector, with
+`--enable-rapidserve` or with `--scheduler-delay-factor` does not start with
+the switch set.
 
 `docs/environment_variables.md` lists these switches and
 `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank

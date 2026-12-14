@@ -415,7 +415,7 @@ class PrefixSpreadRouter:
         for one stays on that rank for good, so it moves only for a prefill
         that finished."""
         hits: dict[int, int] = {}
-        path = self._path(getattr(seq, "prompt_hash_chain", None))
+        path = self._path(seq.prompt_hash_chain)
         # Every ancestor on the same rank, completed prefills only.
         for _edge, hit, continuous in self._continuous_local_path(
             path, range(n_ranks), include_pending=False
@@ -427,7 +427,7 @@ class PrefixSpreadRouter:
     def record(self, seq: Any, rank: int) -> None:
         """Index `seq` on `rank`, where another policy placed it: its prefix
         becomes that rank's once its prefill completes (`prefill_complete`)."""
-        self._record(getattr(seq, "prompt_hash_chain", None), rank, seq.id, 0)
+        self._record(seq.prompt_hash_chain, rank, seq.id, 0)
 
     def _credit(self, seq, rank, hits, owner, path, in_tier=None):
         local = hits.get(rank, 0)
