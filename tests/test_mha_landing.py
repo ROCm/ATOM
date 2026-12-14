@@ -171,7 +171,9 @@ class Harness:
             send=lambda addr, parts: c._landing_credits.release(
                 "cpu:1", self.recv.epoch, msgpack.loads(parts[-1])["slots"]
             ),
-            finish=lambda req, failed: self.finished.append((req, failed)),
+            finish=lambda req, failed, started_writes: self.finished.append(
+                (req, failed)
+            ),
             table_segments=16,
         )
         if self.device.type == "cpu":
@@ -395,6 +397,42 @@ def test_reserves_are_gated_and_bounded(monkeypatch, workers):
         setattr(cfg, key, old)
     monkeypatch.setenv("ATOM_PD_MINIMAX_LANDING", "0")
     assert minimax_staging_reserve_bytes(cfg) == landing_reserve_bytes(cfg) == 0
+
+
+@pytest.mark.parametrize("slots", [False, True])
+def test_a_draft_ring_beside_the_pages_keeps_their_staging_and_landing(
+    monkeypatch, slots
+):
+    """The ring's slot regions are written direct beside the PAGEs, so a rank
+    holding them still builds the PAGE staging and the landing."""
+
+    class _DeviceView:
+        is_cuda = True
+        dtype = torch.uint8
+        device = torch.device("cpu")
+
+        def is_contiguous(self):
+            return True
+
+    c = object.__new__(mc.MooncakeConnector)
+    c._has_slot_regions = slots
+    c._page_staging_enabled = True
+    c._num_send_workers = 1
+    c._kv_staging_reserve = LANDING_SLOT_BYTES
+    region = mc.KVTransferRegion(0, 4 * 128, 128, semantic_role="mha.k")
+    tt = SimpleNamespace(block_regions=[region], block_tensor_views=[_DeviceView()])
+    assert c._build_kv_staging(tt) is not None
+    built = []
+    monkeypatch.setattr(
+        mc, "LandingReceiver", lambda **kwargs: built.append(kwargs) or "receiver"
+    )
+    c._landing_spec = LandingSpec(1, MINIMAX_SCATTER_SEGMENTS, PAGE_UNITS, True)
+    c._block_region_roles = ["mha.k"]
+    c._cuda_device, c.local_ip, c.rpc_port = "cpu", "test", 1
+    c.kv_caches_base_addr, c._per_block_bytes_list = [0], [128]
+    c._send_on_socket = c._complete_recv = lambda *args: None
+    assert c._build_landing() == "receiver"
+    assert built[0]["region_indices"] == [0]
 
 
 def test_off_path_records_ready_event_with_only_kv_staging(monkeypatch):

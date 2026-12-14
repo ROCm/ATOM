@@ -261,7 +261,7 @@ mod b_policy_apply {
     use super::super::types::PlacementError;
     use crate::core::{HashRing, Worker};
     use crate::policies::{
-        CacheAwarePolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig,
+        AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig,
         PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
     };
 
@@ -270,6 +270,18 @@ mod b_policy_apply {
             make_regular_http("http://w1:8000", "m"),
             make_regular_http("http://w2:8000", "m"),
         ]
+    }
+
+    #[tokio::test]
+    async fn test_policy_reports_its_prefill_estimate() {
+        let candidates = two_workers();
+        let tokens = [1u32, 2, 3];
+        let descriptor = make_descriptor(Some("m"), None, Some(&tokens), None);
+        let (round_robin, agentic) = (RoundRobinPolicy::new(), AgenticPolicy::default());
+        let placed = apply_policy(&candidates, &round_robin, &descriptor, None).await;
+        assert_eq!(placed.unwrap().prefill_tokens, None);
+        let placed = apply_policy(&candidates, &agentic, &descriptor, None).await;
+        assert_eq!(placed.unwrap().prefill_tokens, Some(3));
     }
 
     #[tokio::test]
@@ -282,7 +294,7 @@ mod b_policy_apply {
             .await
             .unwrap();
         assert_eq!(recorder.call_count(), 1);
-        assert!(candidates.iter().any(|w| Arc::ptr_eq(w, &chosen)));
+        assert!(candidates.iter().any(|w| Arc::ptr_eq(w, &chosen.worker)));
     }
 
     #[tokio::test]
@@ -295,7 +307,7 @@ mod b_policy_apply {
             .await
             .unwrap();
         assert_eq!(recorder.call_count(), 1);
-        assert!(candidates.iter().any(|w| Arc::ptr_eq(w, &chosen)));
+        assert!(candidates.iter().any(|w| Arc::ptr_eq(w, &chosen.worker)));
     }
 
     #[tokio::test]
@@ -308,7 +320,7 @@ mod b_policy_apply {
             .await
             .unwrap();
         assert_eq!(recorder.call_count(), 1);
-        assert!(candidates.iter().any(|w| Arc::ptr_eq(w, &chosen)));
+        assert!(candidates.iter().any(|w| Arc::ptr_eq(w, &chosen.worker)));
     }
 
     #[tokio::test]
@@ -366,7 +378,7 @@ mod b_policy_apply {
         let calls = recorder.calls();
         assert_eq!(calls.len(), 1);
         assert!(calls[0].hash_ring.is_none());
-        assert!(candidates.iter().any(|w| Arc::ptr_eq(w, &chosen)));
+        assert!(candidates.iter().any(|w| Arc::ptr_eq(w, &chosen.worker)));
     }
 
     #[tokio::test]
@@ -462,7 +474,7 @@ mod b_policy_apply {
             let chosen = apply_policy(&candidates, &policy, &descriptor, None)
                 .await
                 .unwrap();
-            assert!(candidate_urls.iter().any(|u| u == chosen.url()));
+            assert!(candidate_urls.iter().any(|u| u == chosen.worker.url()));
         }
     }
 }
@@ -739,7 +751,7 @@ mod d_pd_planning {
     use super::super::test_support::*;
     use super::super::traits::{PdPlanner, PolicySource, WorkerSource};
     use super::super::types::{PlacementError, PlacementPlan, Protocol, RequestDescriptor};
-    use crate::core::{DPAwareWorkerBuilder, Worker, WorkerType};
+    use crate::core::{ConnectionMode, DPAwareWorkerBuilder, RuntimeType, Worker, WorkerType};
     use crate::policies::{LoadBalancingPolicy, RandomPolicy, RoundRobinPolicy};
 
     fn make_planner(src: MockWorkerSource, policies: MockPolicySource) -> DefaultPlanner {
@@ -785,6 +797,181 @@ mod d_pd_planning {
         WorkerType::Prefill {
             bootstrap_port: None,
         }
+    }
+
+    /// Picks the least-loaded worker.
+    #[derive(Debug)]
+    struct LeastLoad;
+    #[async_trait::async_trait]
+    impl LoadBalancingPolicy for LeastLoad {
+        async fn select_with_decision(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            _info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, crate::policies::RouteDecision) {
+            let i = (0..workers.len()).min_by_key(|&i| workers[i].load());
+            (i, crate::policies::RouteDecision::branch("least"))
+        }
+        fn name(&self) -> &'static str {
+            "least_load_test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Picks the worker with the fewest prompt tokens in flight, as
+    /// `LeastPrefillLoadPolicy` weighs them.
+    #[derive(Debug)]
+    struct LeastPrefillTokens;
+    #[async_trait::async_trait]
+    impl LoadBalancingPolicy for LeastPrefillTokens {
+        async fn select_with_decision(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            _info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, crate::policies::RouteDecision) {
+            let i = (0..workers.len()).min_by_key(|&i| workers[i].prefill_tokens());
+            (i, crate::policies::RouteDecision::branch("least_tokens"))
+        }
+        fn name(&self) -> &'static str {
+            "least_prefill_tokens_test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Yields once, as a session table's lock does under a burst of new
+    /// sessions, then picks the worker its field names (none: no worker).
+    #[derive(Debug)]
+    struct Yielding(Option<usize>);
+    #[async_trait::async_trait]
+    impl LoadBalancingPolicy for Yielding {
+        async fn select_with_decision(
+            &self,
+            _workers: &[Arc<dyn Worker>],
+            _info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, crate::policies::RouteDecision) {
+            tokio::task::yield_now().await;
+            (self.0, crate::policies::RouteDecision::branch("yielding"))
+        }
+        fn name(&self) -> &'static str {
+            "yielding_test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A planner over `workers`, with `prefill` and `decode` as the pools' policies.
+    fn burst_planner(
+        workers: &[Arc<dyn Worker>],
+        prefill: impl LoadBalancingPolicy + 'static,
+        decode: impl LoadBalancingPolicy + 'static,
+    ) -> DefaultPlanner {
+        let source = workers
+            .iter()
+            .fold(MockWorkerSource::new(), |source, worker| {
+                source.add_worker(worker.clone())
+            });
+        let policies = MockPolicySource::new()
+            .with_prefill(Arc::new(prefill))
+            .with_decode(Arc::new(decode));
+        make_planner(source, policies)
+    }
+
+    /// Plans `n` pairs at once and reserves each as the routers do once `plan()`
+    /// returns: both workers, the prefill with the plan's prompt tokens.
+    async fn plan_burst(
+        planner: &DefaultPlanner,
+        descriptor: &RequestDescriptor<'_>,
+        n: usize,
+    ) -> Vec<Result<[crate::core::WorkerLoadGuard; 2], PlacementError>> {
+        futures::future::join_all((0..n).map(|_| async {
+            match planner.plan(descriptor).await? {
+                PlacementPlan::Pair {
+                    prefill,
+                    decode,
+                    prefill_tokens,
+                    ..
+                } => Ok([
+                    crate::core::WorkerLoadGuard::new(prefill, None)
+                        .with_prefill_tokens(prefill_tokens),
+                    crate::core::WorkerLoadGuard::new(decode, None),
+                ]),
+                other => panic!("expected Pair, got {other:?}"),
+            }
+        }))
+        .await
+    }
+
+    /// Prefill selected first: a burst of pairs spreads over the prefill pool by the
+    /// prompt tokens in flight, though the decode policy yields before each pair is
+    /// reserved. The selected prefill is charged, tokens included, meanwhile.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_burst_of_pairs_spreads_over_the_least_loaded_prefills() {
+        let prefills: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|i| dp_worker(&format!("http://p{i}"), 0, prefill()))
+            .collect();
+        let decode = dp_worker("http://d", 0, WorkerType::Decode);
+        let workers: Vec<_> = prefills.iter().cloned().chain([decode]).collect();
+        let planner = burst_planner(&workers, LeastPrefillTokens, Yielding(Some(0)));
+        let prompt = vec![1u32; 100];
+        let descriptor = make_descriptor(Some("m"), None, Some(&prompt), None);
+        let reserved = plan_burst(&planner, &descriptor, 8).await;
+        let charged: Vec<(usize, usize)> = prefills
+            .iter()
+            .map(|p| (p.load(), p.prefill_tokens()))
+            .collect();
+        assert_eq!(charged, vec![(2, 200); 4], "8 pairs over 4 prefills");
+        drop(reserved);
+        assert!(prefills
+            .iter()
+            .all(|p| p.load() == 0 && p.prefill_tokens() == 0));
+    }
+
+    /// Decode selected first (idx2idx): a burst of pairs spreads over the decode pool,
+    /// though the prefill policy yields before each pair is reserved.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_decode_first_burst_spreads_over_the_least_loaded_decodes() {
+        let worker = |base: &str, rank, worker_type| -> Arc<dyn Worker> {
+            let builder = DPAwareWorkerBuilder::new_with_type(base, rank, 4, worker_type);
+            Arc::new(builder.model_id("m").build())
+        };
+        let decodes: Vec<_> = (0..4)
+            .map(|rank| worker("http://d", rank, WorkerType::Decode))
+            .collect();
+        let prefills = (0..4).map(|rank| worker("http://p", rank, prefill()));
+        let workers: Vec<_> = decodes.iter().cloned().chain(prefills).collect();
+        let planner =
+            burst_planner(&workers, Yielding(Some(0)), LeastLoad).with_prefill_on_decode_rank(true);
+        let descriptor = make_descriptor(Some("m"), None, None, None);
+        let reserved = plan_burst(&planner, &descriptor, 8).await;
+        let loads: Vec<usize> = decodes.iter().map(|d| d.load()).collect();
+        assert_eq!(loads, vec![2, 2, 2, 2], "8 pairs over 4 decodes");
+        drop(reserved);
+        assert!(decodes.iter().all(|d| d.load() == 0));
+    }
+
+    /// A pair whose decode is not found leaves no charge behind on its prefill.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pair_without_a_decode_releases_its_prefill_charge() {
+        let prefills: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| dp_worker(&format!("http://p{i}"), 0, prefill()))
+            .collect();
+        let decode = dp_worker("http://d", 0, WorkerType::Decode);
+        let workers: Vec<_> = prefills.iter().cloned().chain([decode]).collect();
+        let planner = burst_planner(&workers, LeastPrefillTokens, Yielding(None));
+        let prompt = vec![1u32; 100];
+        let descriptor = make_descriptor(Some("m"), None, Some(&prompt), None);
+        let planned = plan_burst(&planner, &descriptor, 4).await;
+        assert!(planned
+            .iter()
+            .all(|p| matches!(p, Err(PlacementError::PolicyReturnedNone))));
+        assert!(prefills
+            .iter()
+            .all(|p| p.load() == 0 && p.prefill_tokens() == 0));
     }
 
     #[test]
@@ -943,7 +1130,7 @@ mod d_pd_planning {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
-        let dp_sticky = Arc::new(crate::policies::DpStickyPolicy::new());
+        let dp_sticky = Arc::new(crate::policies::SessionAffinityPolicy::dp_sticky());
         let cluster = Idx2IdxCluster::new(dp_sticky.clone());
         let mut headers = HeaderMap::new();
         headers.insert("x-session-id", http::HeaderValue::from_static("session-1"));
@@ -971,7 +1158,7 @@ mod d_pd_planning {
     /// moves the session's decode, and the prefill follows to the new rank.
     #[tokio::test]
     async fn test_idx2idx_decode_failure_moves_the_prefill_with_it() {
-        let decode_policy = Arc::new(crate::policies::DpStickyPolicy::new());
+        let decode_policy = Arc::new(crate::policies::SessionAffinityPolicy::dp_sticky());
         let source = [
             dp_worker("http://p", 0, prefill()),
             dp_worker("http://p", 1, prefill()),
@@ -981,7 +1168,7 @@ mod d_pd_planning {
         .into_iter()
         .fold(MockWorkerSource::new(), MockWorkerSource::add_worker);
         let policies = MockPolicySource::new()
-            .with_prefill(Arc::new(crate::policies::DpStickyPolicy::new()))
+            .with_prefill(Arc::new(crate::policies::SessionAffinityPolicy::dp_sticky()))
             .with_decode(decode_policy.clone());
         let planner = make_planner(source, policies).with_prefill_on_decode_rank(true);
         let mut headers = HeaderMap::new();
@@ -1338,6 +1525,127 @@ mod d_pd_planning {
             other => panic!("expected Pair, got {:?}", other),
         }
     }
+    fn encode_worker(url: &str, healthy: bool, connection_mode: ConnectionMode) -> Arc<dyn Worker> {
+        make_worker(
+            url,
+            WorkerType::Encode,
+            healthy,
+            Some("m"),
+            None,
+            connection_mode,
+            RuntimeType::Sglang,
+        )
+    }
+
+    #[tokio::test]
+    async fn plan_encode_selects_a_healthy_http_encode_worker_of_the_model() {
+        let src = one_p_one_d_http("m")
+            .add_worker(encode_worker(
+                "http://e-down:8000",
+                false,
+                ConnectionMode::Http,
+            ))
+            .add_worker(encode_worker(
+                "http://e-grpc:8000",
+                true,
+                ConnectionMode::Grpc { port: None },
+            ))
+            .add_worker(make_worker(
+                "http://e-other:8000",
+                WorkerType::Encode,
+                true,
+                Some("other"),
+                None,
+                ConnectionMode::Http,
+                RuntimeType::Sglang,
+            ))
+            .add_worker(encode_worker("http://e:8000", true, ConnectionMode::Http));
+        let planner = make_planner(src, MockPolicySource::new());
+        let req = RequestDescriptor {
+            model_id: Some("m"),
+            protocol: Some(Protocol::Http),
+            media_count: 1,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let encode = planner.plan_encode(&req).await.unwrap().unwrap();
+            assert_eq!(encode.worker.url(), "http://e:8000");
+        }
+    }
+
+    fn image_request() -> RequestDescriptor<'static> {
+        RequestDescriptor {
+            model_id: Some("m"),
+            protocol: Some(Protocol::Http),
+            media_count: 1,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_encode_without_encode_workers_has_no_encode_step() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let planner = make_planner(one_p_one_d_http("m"), MockPolicySource::new());
+
+        assert!(planner
+            .plan_encode(&image_request())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            !handle.render().contains(r#"pool="encode""#),
+            "{}",
+            handle.render()
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_encode_with_no_healthy_encode_worker_reports_the_empty_pool() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let src = one_p_one_d_http("m").add_worker(encode_worker(
+            "http://e-down:8000",
+            false,
+            ConnectionMode::Http,
+        ));
+        let planner = make_planner(src, MockPolicySource::new());
+
+        assert_eq!(
+            planner.plan_encode(&image_request()).await.unwrap_err(),
+            PlacementError::NoEncodeWorkers
+        );
+        assert!(
+            handle
+                .render()
+                .contains(r#"mesh_route_branch_total{pool="encode",policy="round_robin",branch="no_healthy_workers"}"#),
+            "{}",
+            handle.render()
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_encode_uses_the_encode_policy() {
+        let src = one_p_one_d_http("m")
+            .add_worker(encode_worker("http://e1:8000", true, ConnectionMode::Http))
+            .add_worker(encode_worker("http://e2:8000", true, ConnectionMode::Http));
+        let encode = Arc::new(RecordingPolicy::round_robin());
+        let calls = encode.calls.clone();
+        let mut policies = MockPolicySource::new();
+        policies.encode = encode;
+        let planner = make_planner(src, policies);
+        let req = RequestDescriptor {
+            model_id: Some("m"),
+            protocol: Some(Protocol::Http),
+            media_count: 1,
+            ..Default::default()
+        };
+        let plan = planner.plan_encode(&req).await.unwrap().unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(plan.policy_name, "round_robin");
+    }
 }
 
 mod e_adapter {
@@ -1567,6 +1875,102 @@ mod e_adapter {
         assert_eq!(body, before);
     }
 
+    /// The prefill leg must finish length-capped for vLLM's Mooncake connector to
+    /// send its KV: one token, no EOS, no stop tokens. Decode keeps the client's
+    /// stop settings.
+    #[test]
+    fn vllm_prefill_leg_finishes_length_capped() {
+        let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
+        let client = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 64,
+            "max_completion_tokens": 64,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "stop": ["\n"],
+            "stop_token_ids": [7],
+            "ignore_eos": false,
+            "min_tokens": 0,
+        });
+
+        let mut prefill = client.clone();
+        adapter.inject_prefill_fields(&mut prefill, &ctx).unwrap();
+        assert_eq!(prefill["max_tokens"], 1);
+        assert_eq!(prefill["max_completion_tokens"], 1);
+        assert_eq!(prefill["min_tokens"], 1);
+        assert_eq!(prefill["ignore_eos"], true);
+        assert_eq!(prefill["stream"], false);
+        for key in ["stop", "stop_token_ids", "stream_options"] {
+            assert!(prefill.get(key).is_none(), "prefill keeps {key}");
+        }
+        assert_eq!(prefill["messages"], client["messages"]);
+
+        let mut decode = client.clone();
+        adapter.inject_decode_fields(&mut decode, &ctx).unwrap();
+        for key in [
+            "stop",
+            "stop_token_ids",
+            "ignore_eos",
+            "min_tokens",
+            "max_tokens",
+        ] {
+            assert_eq!(decode[key], client[key], "decode changed {key}");
+        }
+    }
+
+    /// The Mooncake prefill body, key order included (serde_json preserve_order),
+    /// is exactly what #4240 produced: the shared `inject_prefill` applies the
+    /// same edits in the same order.
+    #[test]
+    fn vllm_prefill_leg_bytes_are_pinned() {
+        let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
+        let mut prefill = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 64,
+            "max_completion_tokens": 64,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "stop": ["\n"],
+            "stop_token_ids": [7],
+            "ignore_eos": false,
+            "min_tokens": 0,
+            "temperature": 0.5,
+        });
+        adapter.inject_prefill_fields(&mut prefill, &ctx).unwrap();
+        let transfer_id = prefill["kv_transfer_params"]["transfer_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"max_tokens\":1,\
+             \"max_completion_tokens\":1,\"stream\":false,\
+             \"kv_transfer_params\":{{\"do_remote_decode\":true,\"do_remote_prefill\":false,\
+             \"transfer_id\":\"{transfer_id}\"}},\
+             \"temperature\":0.5,\"min_tokens\":1,\"ignore_eos\":true}}"
+        );
+        assert_eq!(serde_json::to_string(&prefill).unwrap(), expected);
+    }
+
+    /// A client body without stop settings gets the same prefill fields, and the
+    /// batch path (one request per vLLM Mooncake prefill) matches it.
+    #[test]
+    fn vllm_prefill_leg_finishes_length_capped_without_client_stop_fields() {
+        let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
+        let mut prefill = json!({"prompt": "hi"});
+        adapter.inject_prefill_fields(&mut prefill, &ctx).unwrap();
+        assert_eq!(prefill["min_tokens"], 1);
+        assert_eq!(prefill["ignore_eos"], true);
+        assert!(prefill.get("max_completion_tokens").is_none());
+
+        let mut batch = json!({"prompt": "hi", "stop": ["x"]});
+        adapter
+            .inject_batch_prefill_fields(&mut batch, &ctx, 1)
+            .unwrap();
+        assert_eq!(batch["min_tokens"], 1);
+        assert_eq!(batch["ignore_eos"], true);
+        assert!(batch.get("stop").is_none());
+    }
+
     #[test]
     fn vllm_inject_decode_on_non_object_returns_body_not_object() {
         let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
@@ -1622,7 +2026,10 @@ mod f_atom_adapter {
 
     use serde_json::json;
 
-    use super::super::backend::atom::{AtomAdapter, AtomPairCtx, AtomPrefillInfo};
+    use super::super::backend::atom::{
+        early_handoff_enabled_from, offers_early_handoff, AtomAdapter, AtomChunkedReceive,
+        AtomPairCtx, AtomPrefillInfo,
+    };
     use super::super::backend::BackendAdapter;
     use super::super::test_support::*;
     use super::super::types::AdapterError;
@@ -1644,6 +2051,7 @@ mod f_atom_adapter {
             prefill_url: "http://p:8000".into(),
             prefill_dp_size: 2,
             prefill_dp_rank: Some(1),
+            decode_url: "http://decode:8000".into(),
             decode_dp_rank: None,
             carries_media: false,
         });
@@ -1671,6 +2079,182 @@ mod f_atom_adapter {
             assert!(body["kv_transfer_params"].get("chunked_transfer").is_none());
             assert!(decode.get("kv_transfer_params").is_none());
         }
+    }
+
+    /// P offers early handoff at `prefill_tp`; D answers `receive` (None: an old,
+    /// non-ATOM or unreachable D). Returns P's kv_transfer_params and D's body.
+    fn early_handoff_case(
+        prefill_tp: usize,
+        receive: Option<AtomChunkedReceive>,
+        tweak: impl FnOnce(&mut AtomPrefillInfo),
+        enabled: bool,
+        body: serde_json::Value,
+        media_count: usize,
+    ) -> (serde_json::Value, serde_json::Value) {
+        let prefill = make_prefill_http("http://p:8000", "m", None);
+        let decode = make_decode_http("http://decode:8000", "m");
+        let mut info = AtomPrefillInfo::default();
+        info.tp_sizes.insert(prefill.url().to_string(), prefill_tp);
+        info.early_handoff.insert(prefill.url().to_string());
+        if let Some(receive) = receive {
+            info.decode_receive
+                .insert(decode.url().to_string(), receive);
+        }
+        tweak(&mut info);
+        let adapter = AtomAdapter::new(Arc::new(info)).with_early_handoff(enabled);
+        let ctx = adapter
+            .prepare_pair_with_media(prefill.as_ref(), decode.as_ref(), media_count)
+            .unwrap();
+        let (mut p, mut d) = (body.clone(), body);
+        adapter.inject_prefill_fields(&mut p, &ctx).unwrap();
+        adapter.inject_decode_fields(&mut d, &ctx).unwrap();
+        (p["kv_transfer_params"].clone(), d)
+    }
+
+    fn accepts(tp_size: usize) -> Option<AtomChunkedReceive> {
+        Some(AtomChunkedReceive {
+            accepts: true,
+            tp_size,
+        })
+    }
+
+    #[test]
+    fn atom_early_handoff_decision_matrix() {
+        let text = || json!({"prompt": [1, 2, 3], "max_tokens": 8});
+        let rejecting = Some(AtomChunkedReceive {
+            accepts: false,
+            tp_size: 8,
+        });
+        // (name, P tp, D receive, kill switch on, body, media, expected flag)
+        let cases = [
+            ("offer+accept+tp ok", 4, accepts(8), true, text(), 0, true),
+            ("equal tp", 8, accepts(8), true, text(), 0, true),
+            (
+                "D accepts=false (Kimi-K3 DCP)",
+                4,
+                rejecting,
+                true,
+                text(),
+                0,
+                false,
+            ),
+            ("D tp not a multiple", 4, accepts(6), true, text(), 0, false),
+            ("D tp smaller", 8, accepts(4), true, text(), 0, false),
+            ("D unknown", 4, None, true, text(), 0, false),
+            ("media", 4, accepts(8), true, text(), 1, false),
+            (
+                "n=2",
+                4,
+                accepts(8),
+                true,
+                json!({"prompt": "x", "n": 2}),
+                0,
+                false,
+            ),
+            ("kill switch", 4, accepts(8), false, text(), 0, false),
+        ];
+        for (name, p_tp, receive, enabled, body, media, expected) in cases {
+            let before = body.clone();
+            let (p_kv, d) = early_handoff_case(p_tp, receive, |_| {}, enabled, body, media);
+            let flag = p_kv.get("early_handoff").cloned();
+            if expected {
+                assert_eq!(flag, Some(json!(true)), "{name}: {p_kv}");
+            } else {
+                assert_eq!(flag, None, "{name}: {p_kv}");
+            }
+            assert!(p_kv.get("chunked_transfer").is_none(), "{name}: {p_kv}");
+            // The decode body is untouched; the relay fills it from P's answer.
+            assert_eq!(d, before, "{name}");
+        }
+        // P without the offer, or with an unknown TP: no flag.
+        let (p_kv, _) = early_handoff_case(
+            4,
+            accepts(8),
+            |info| info.early_handoff.clear(),
+            true,
+            text(),
+            0,
+        );
+        assert!(p_kv.get("early_handoff").is_none(), "{p_kv}");
+        let (p_kv, _) =
+            early_handoff_case(4, accepts(8), |info| info.tp_sizes.clear(), true, text(), 0);
+        assert!(p_kv.get("early_handoff").is_none(), "{p_kv}");
+        // A P that also offers router-chunked transfer keeps today's chunked path.
+        let (p_kv, d) = early_handoff_case(
+            4,
+            accepts(8),
+            |info| {
+                info.chunked_transfer
+                    .insert("http://p:8000".into(), json!({"remote_host": "10.0.0.1"}));
+            },
+            true,
+            text(),
+            0,
+        );
+        assert!(p_kv.get("early_handoff").is_none(), "{p_kv}");
+        assert_eq!(p_kv["chunked_transfer"], true);
+        assert_eq!(d["kv_transfer_params"]["chunked_transfer"], true);
+    }
+
+    #[test]
+    fn atom_early_handoff_discovery_parsing() {
+        assert!(early_handoff_enabled_from(None));
+        assert!(early_handoff_enabled_from(Some("1")));
+        assert!(early_handoff_enabled_from(Some("")));
+        assert!(!early_handoff_enabled_from(Some("0")));
+        assert!(!early_handoff_enabled_from(Some(" 0 ")));
+
+        assert!(offers_early_handoff(
+            &json!({"kv_role": "kv_producer", "early_handoff": {"version": 1}})
+        ));
+        for no in [
+            json!({"kv_role": "kv_producer"}),
+            json!({"early_handoff": {"version": 2}}),
+            json!({"early_handoff": true}),
+        ] {
+            assert!(!offers_early_handoff(&no), "{no}");
+        }
+
+        let consumer = |receive: serde_json::Value| {
+            AtomChunkedReceive::from_kv_transfer_info(
+                &json!({"kv_role": "kv_consumer", "tp_size": 8, "chunked_receive": receive}),
+            )
+        };
+        assert_eq!(
+            consumer(json!({"version": 1, "accepts": true, "tp_size": 8,
+                "pp_size": 1, "dcp_size": 1, "reason": null})),
+            accepts(8)
+        );
+        // Kimi-K3 DCP decode: answers, but declines.
+        assert_eq!(
+            consumer(
+                json!({"version": 1, "accepts": false, "tp_size": 8, "pp_size": 1,
+                "dcp_size": 8, "reason": "DCP decode keeps per-request state"})
+            ),
+            Some(AtomChunkedReceive {
+                accepts: false,
+                tp_size: 8
+            })
+        );
+        for bad in [
+            json!(null),
+            json!({"version": 2, "accepts": true, "tp_size": 8}),
+            json!({"version": 1, "tp_size": 8}),
+            json!({"version": 1, "accepts": true}),
+            json!({"version": 1, "accepts": true, "tp_size": 0}),
+        ] {
+            assert_eq!(consumer(bad.clone()), None, "{bad}");
+        }
+        // A producer (or an old D without the key) is never a receiver.
+        assert_eq!(
+            AtomChunkedReceive::from_kv_transfer_info(&json!({"kv_role": "kv_producer",
+                "chunked_receive": {"version": 1, "accepts": true, "tp_size": 8}})),
+            None
+        );
+        assert_eq!(
+            AtomChunkedReceive::from_kv_transfer_info(&json!({"kv_role": "kv_consumer"})),
+            None
+        );
     }
 
     fn atom_info_with(prefill_url: &str, tp_size: usize) -> Arc<AtomPrefillInfo> {
@@ -1810,6 +2394,7 @@ mod f_atom_adapter {
             prefill_url: "http://p:8000".to_string(),
             prefill_dp_size: 4,
             prefill_dp_rank: Some(2),
+            decode_url: "http://decode:8000".into(),
             decode_dp_rank: Some(2),
             carries_media: false,
         });
@@ -1865,6 +2450,7 @@ mod f_atom_adapter {
             prefill_url: "http://unknown:8000".to_string(),
             prefill_dp_size: 1,
             prefill_dp_rank: None,
+            decode_url: "http://decode:8000".into(),
             decode_dp_rank: None,
             carries_media: false,
         });
@@ -1948,6 +2534,65 @@ mod f_atom_adapter {
         let mut kv = json!({});
         let err = adapter.enrich_decode_kv(&mut kv, &wrong).unwrap_err();
         assert_eq!(err, AdapterError::CtxTypeMismatch);
+    }
+    fn pair_ctx(carries_media: bool) -> super::super::backend::PairCtx {
+        Box::new(AtomPairCtx {
+            transfer_id: "id".into(),
+            prefill_url: "http://p:8000".into(),
+            prefill_dp_size: 1,
+            prefill_dp_rank: None,
+            decode_url: "http://d:8000".into(),
+            decode_dp_rank: None,
+            carries_media,
+        })
+    }
+
+    #[test]
+    fn atom_encode_request_is_a_non_streaming_chat_with_media() {
+        let adapter = AtomAdapter::new(Arc::default());
+        let body = json!({
+            "messages": [], "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let encode = adapter
+            .encode_request(&body, "/v1/chat/completions?x=1", 1)
+            .unwrap();
+        assert_eq!(encode, json!({"messages": [], "stream": false}));
+        assert!(adapter
+            .encode_request(&body, "/v1/chat/completions", 0)
+            .is_none());
+        assert!(adapter
+            .encode_request(&body, "/v1/completions", 1)
+            .is_none());
+    }
+
+    #[test]
+    fn atom_encode_output_reaches_prefill_and_never_decode() {
+        let adapter = AtomAdapter::new(Arc::default());
+        let params = json!({"kind": "atom.ec_transfer"});
+        let mut body = json!({"messages": []});
+        adapter
+            .inject_encode_output(&mut body, params.clone())
+            .unwrap();
+        assert_eq!(body["ec_transfer_params"], params);
+        let mut decode = body.clone();
+        adapter
+            .inject_decode_fields(&mut decode, &pair_ctx(true))
+            .unwrap();
+        assert!(decode.get("ec_transfer_params").is_none(), "{decode}");
+    }
+
+    #[test]
+    fn other_backends_run_no_encode_step() {
+        use super::super::backend::{sglang::SglangAdapter, vllm::VllmAdapter};
+        let body = json!({"messages": []});
+        let adapters: [&dyn BackendAdapter; 2] =
+            [&SglangAdapter, &VllmAdapter::new(Arc::default())];
+        for adapter in adapters {
+            assert!(adapter
+                .encode_request(&body, "/v1/chat/completions", 1)
+                .is_none());
+        }
     }
 }
 
@@ -2457,13 +3102,14 @@ mod i_route_metrics {
     use crate::core::Worker;
     use crate::policies::PolicyFactory;
 
-    const POLICIES: [&str; 6] = [
+    const POLICIES: [&str; 7] = [
         "random",
         "round_robin",
         "dp_sticky",
         "power_of_two",
         "cache_aware",
         "prefix_hash",
+        "agentic",
     ];
 
     fn unhealthy(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {

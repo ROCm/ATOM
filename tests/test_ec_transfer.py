@@ -28,6 +28,7 @@ class FakeEngine:
 
     def initialize(self, ip, metadata, protocol, ib_device):
         self.init_args = (ip, metadata, protocol, ib_device)
+        self.forced_tcp = os.environ.get("MC_FORCE_TCP")  # as Mooncake reads it
         self.port = 17000 + len(self.sessions)
         self.sessions[f"{ip}:{self.port}"] = self
         return 0
@@ -276,7 +277,16 @@ def test_engine_without_configured_device_uses_the_gpu_local_hca(engines, monkey
 def test_pool_on_tcp_registers_no_hca(engines, monkeypatch):
     writer(1024, protocol="tcp", clock=Clock())
     assert engines[0].init_args[2:] == ("tcp", "")
-    assert os.environ["MC_FORCE_TCP"] == "true"
+    # forced while it initializes, and only then: a later engine follows its own
+    assert engines[0].forced_tcp == "true"
+    assert "MC_FORCE_TCP" not in os.environ
+
+
+def test_an_engine_after_a_tcp_engine_keeps_its_own_transport(engines):
+    writer(1024, protocol="tcp", clock=Clock())
+    writer(1024, clock=Clock())
+    assert [e.init_args[2] for e in engines] == ["tcp", "rdma"]
+    assert [e.forced_tcp for e in engines] == ["true", None]
 
 
 def test_read_returns_none_when_p_reads_another_dtype(engines):

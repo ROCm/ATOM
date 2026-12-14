@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The ``mailbox`` DCP merge backend (aiter's FlyDSL ``dcp_lse_combine``):
 when a merge takes it, when it falls back to all-to-all, and -- across real
 ranks, in and out of a CUDA graph -- that it merges what all-to-all merges."""
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.config import DCPConfig
 
@@ -25,6 +27,7 @@ else:
 needs_dcp_ops = pytest.mark.skipif(
     _DCP_OPS_ERR is not None, reason=f"requires full atom import env: {_DCP_OPS_ERR}"
 )
+_MLA_REASON = "attention_mla imports the AITER runtime"
 
 
 def test_mailbox_is_a_comm_backend():
@@ -223,6 +226,7 @@ def test_max_tokens_is_the_widest_decode_step():
 @needs_dcp_ops
 @pytest.mark.parametrize("decode,expected", [(True, "mailbox"), (False, "a2a")])
 def test_only_decode_takes_the_mailbox(monkeypatch, decode, expected):
+    require_gpu_stack(reason=_MLA_REASON)
     from atom.model_ops.attention_mla import MLAAttention
 
     seen = []
@@ -262,6 +266,7 @@ _METADATA = SimpleNamespace(
 def _merge_layer(monkeypatch, seen):
     """An MLA layer under DCP whose attention and projections are stubs, with
     its merge recorded as (backend, quant dtype)."""
+    require_gpu_stack(reason=_MLA_REASON)
     from atom.model_ops.attention_mla import MLAAttention
 
     def fake_merge(
@@ -295,6 +300,9 @@ def _merge_layer(monkeypatch, seen):
     attn = (torch.zeros(2, 16, 128, dtype=torch.bfloat16), torch.zeros(2, 16))
     layer._forward_decode = lambda *a, **k: attn
     layer._forward_prefill_mla = lambda *a, **k: attn
+    # The real prefill tail selection; the stub attention takes no absorb pack.
+    layer.qrep_enabled = False
+    layer._configure_dcp_prefill_routes()
     return layer
 
 
@@ -319,6 +327,7 @@ def test_prefill_keeps_all_to_all_and_its_fused_quant(monkeypatch):
 def test_a_layer_without_a_workspace_merges_with_all_to_all(
     monkeypatch, prepared, backend
 ):
+    require_gpu_stack(reason=_MLA_REASON)
     from atom.model_ops import attention_mla
     from atom.model_ops.attention_mla import MLAAttention
 

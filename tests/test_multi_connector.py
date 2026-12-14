@@ -351,6 +351,14 @@ def test_pd_winner_inheriting_the_base_default_is_never_cancelled(monkeypatch):
     assert scheduler._load_winner[seq.id] is pd
 
 
+def test_state_is_supplied_when_any_sub_supplies_it():
+    seq = SimpleNamespace(id=19)
+    pd, offload = _InheritingPDSched((0, False)), _InheritingPDSched((0, False))
+    assert _sched([pd, offload]).supplies_state(seq) is False
+    pd.supplies_state = lambda request: request is seq
+    assert _sched([pd, offload]).supplies_state(seq) is True
+
+
 def _save_meta(*req_ids):
     """An offload-style metadata: .requests with save_spec set."""
     meta = ConnectorMetadata()

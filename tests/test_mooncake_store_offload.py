@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The native Mooncake Store offload connector (``mooncake_store``), on CPU.
 
@@ -18,23 +19,40 @@ import copy
 import ctypes
 import json
 import logging
+import math
 import shutil
-import sys
 import threading
 import time
-import types
 from collections import deque
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import kv_store_test_support
 import numpy as np
 import pytest
 import torch
 import zmq
 from conftest import MockConfig, with_min_load
+from kv_store_test_support import (
+    BLOCK,
+    CHUNK,
+    CHUNK_BYTES,
+    SLOT,
+    FakeGPUConnector,
+    chunk_key,
+    engine_config,
+    install_fake_aiter,
+    use_one_rank,
+)
+from kv_store_test_support import chunk_hashes as _hashes
+from kv_store_test_support import kv_caches as _kv_caches
+from kv_store_test_support import load_req as _load_req
+from kv_store_test_support import quiescent as _quiescent
+from kv_store_test_support import save_req as _save_req
+from kv_store_test_support import seq as _seq
+from kv_store_test_support import source_safe as _safe
+from kv_store_test_support import stored as _store
 
-from atom.config import KVCacheTensor
 from atom.distributed.pp_transport import PPStageTransport
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
@@ -42,11 +60,10 @@ from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
     KVConnectorOutput,
     LoadOperationId,
-    SaveOperationId,
-    SaveSourceGroupId,
 )
+from atom.kv_transfer.offload import _offload_common as offload_common_mod
+from atom.kv_transfer.offload import chunked_scheduler as chunked_scheduler_mod
 from atom.kv_transfer.offload import config as offcfg
-from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload.chunked_scheduler import (
     DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL,
     DENSE_PAGE_SOURCE_SAFE_CHANNEL,
@@ -62,9 +79,7 @@ from atom.kv_transfer.offload.kv_store import scheduler as store_scheduler_mod
 from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
 from atom.kv_transfer.offload.metadata import (
     LMCacheOffloadMetadata,
-    LMCacheReqMeta,
     LoadSpec,
-    SaveSpec,
 )
 from atom.kv_transfer.offload.mooncake_store import async_lookup as async_lookup_mod
 from atom.kv_transfer.offload.mooncake_store import client as store_client
@@ -99,11 +114,6 @@ from atom.sampling_params import SamplingParams
 
 MASTER = "10.0.0.1:26051"
 METADATA = "http://10.0.0.1:26080/metadata"
-BLOCK = 4  # tokens per KV block
-CHUNK = 8  # tokens per Store chunk: two blocks
-BYTES_PER_BLOCK = 16
-CHUNK_BYTES = BYTES_PER_BLOCK * CHUNK // BLOCK
-SLOT = 4096  # one slot's stride for CHUNK_BYTES
 NAMESPACE = "atomkv1-test"
 
 
@@ -302,128 +312,24 @@ class FakeStore:
         return 0
 
 
-class FakeGPUConnector:
-    """Packs each KV block as a byte pattern, as the block GPU connector would.
-
-    ``kv`` is the GPU KV as block id -> bytes; a block never written holds a
-    pattern derived from its id. A save packs tail-to-head and publishes one
-    source-safe group per chunk inside ``track_save_source``, as the real
-    connector does once a group's copy has fenced.
-    """
-
-    gpu_staging_chunk_bytes = CHUNK_BYTES
-    gpu_staging_buffer_bytes = 4 * CHUNK_BYTES
-    # The real token range -> KV block mapping, which in-place copies use.
-    block_size = BLOCK
-    _ranges_to_block_ids = BlockGPUConnector._ranges_to_block_ids
-    _range_block_ids = BlockGPUConnector._range_block_ids
-
-    def __init__(self, source_safe=None) -> None:
-        self.kv: dict[int, bytes] = {}
-        self.calls: list[tuple] = []
-        self.source_safe = source_safe
-        self.fail_from = False
-        self.fail_to = False
-        self.events: list = []
-        self.closed = False
-        self._operation = None
-
-    @contextmanager
-    def track_save_source(self, operation):
-        previous, self._operation = self._operation, operation
-        try:
-            yield
-        finally:
-            self._operation = previous
-
-    @staticmethod
-    def pattern(block: int) -> bytes:
-        return bytes((block * 7 + i) % 251 for i in range(BYTES_PER_BLOCK))
-
-    def batched_from_gpu(self, slots, starts, ends, *, block_ids, producer_event=None):
-        self.calls.append(("from", list(starts)))
-        self.events.append(producer_event)
-        if self.fail_from:
-            raise RuntimeError("pack failed")
-        for slot, start, end in sorted(
-            zip(slots, starts, ends, strict=True), key=lambda item: -item[1]
-        ):
-            blocks = block_ids[start // BLOCK : end // BLOCK]
-            data = b"".join(self.kv.get(b, self.pattern(b)) for b in blocks)
-            slot.tensor.copy_(torch.frombuffer(bytearray(data), dtype=torch.uint8))
-            if self._operation is not None and self.source_safe is not None:
-                self.source_safe(SaveSourceGroupId(self._operation, ((start, end),)))
-
-    def batched_to_gpu(self, slots, starts, ends, *, block_ids):
-        self.calls.append(("to", list(starts)))
-        if self.fail_to:
-            raise RuntimeError("unpack failed")
-        for slot, start, end in zip(slots, starts, ends, strict=True):
-            data = slot.tensor.numpy().tobytes()
-            for i, block in enumerate(block_ids[start // BLOCK : end // BLOCK]):
-                self.kv[block] = data[i * BYTES_PER_BLOCK : (i + 1) * BYTES_PER_BLOCK]
-
-    def close(self):
-        self.closed = True
-
-
-_AITER_FP8 = {"gfx942": torch.float8_e4m3fnuz, "gfx950": torch.float8_e4m3fn}
-
-
-class _FakeAiterDtypes:
-    """``aiter.dtypes`` as the arch in ``state`` resolves it."""
-
-    def __init__(self, state) -> None:
-        self._state = state
-
-    @property
-    def d_dtypes(self):
-        return {"fp8": _AITER_FP8[self._state.gfx], "bf16": torch.bfloat16}
-
-
 # Saves whose expected result is the serial path's own: the pipeline packs the
 # next window while a put is in flight, a GPU copy failure there drains and
 # claims after a fence, and it needs one save thread. Their pipelined
 # counterparts are in test_kv_store_save_pipeline.py.
-_SERIAL_SAVE_ONLY = {
+SERIAL_SAVE_ONLY = {
     "test_put_failure_is_quiescent_and_reports_every_chunk",
     "test_gpu_copy_failure_claims_nothing",
     "test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread",
 }
-
-
-@pytest.fixture(autouse=True, params=["serial", "pipelined"])
-def save_mode(request, monkeypatch):
-    """Every test once per save path (``ATOM_STORE_SAVE_BATCH_CHUNKS`` 0 / 64)."""
-    if request.param == "serial":
-        monkeypatch.delenv("ATOM_STORE_SAVE_BATCH_CHUNKS", raising=False)
-    elif request.node.originalname in _SERIAL_SAVE_ONLY:
-        pytest.skip("the serial save's contract")
-    else:
-        monkeypatch.setenv("ATOM_STORE_SAVE_BATCH_CHUNKS", "64")
-    return request.param
+# Every test once per save path; see `kv_store_test_support.save_mode`.
+save_mode = kv_store_test_support.save_mode
 
 
 @pytest.fixture(autouse=True)
 def aiter_arch(monkeypatch):
-    """AITER's dtype table and arch detection, as on gfx950 to start.
-
-    The namespace asks AITER what ``fp8`` is stored as; CPU runners have no
-    AITER. Setting ``aiter_arch.gfx = "gfx942"`` makes it an MI300X.
-    """
-    state = SimpleNamespace(gfx="gfx950")
-    package = types.ModuleType("aiter")
-    package.dtypes = _FakeAiterDtypes(state)
-    chip_info = types.ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx = lambda: state.gfx
-    for name, module in (
-        ("aiter", package),
-        ("aiter.jit", types.ModuleType("aiter.jit")),
-        ("aiter.jit.utils", types.ModuleType("aiter.jit.utils")),
-        ("aiter.jit.utils.chip_info", chip_info),
-    ):
-        monkeypatch.setitem(sys.modules, name, module)
-    return state
+    """AITER's dtype table and arch detection, as on gfx950 to start; setting
+    ``aiter_arch.gfx = "gfx942"`` makes it an MI300X."""
+    return install_fake_aiter(monkeypatch)
 
 
 @pytest.fixture
@@ -465,97 +371,19 @@ def _extra(**overrides):
 
 
 def _config(role="offload", *, pp=1, tp=1, layers=4, extra=None, **fields):
-    config = with_min_load(
-        SimpleNamespace(
-            kv_transfer_config={
-                "kv_connector": "mooncake_store",
-                "kv_role": role,
-                "kv_connector_extra_config": _extra() if extra is None else extra,
-            },
-            kv_cache_block_size=BLOCK,
-            decode_context_parallel_size=1,
-            tensor_parallel_size=tp,
-            pipeline_parallel_size=pp,
-            hf_config=SimpleNamespace(
-                num_hidden_layers=layers, model_type="glm_moe_dsa"
-            ),
-            model="test-model",
-            kv_cache_dtype="fp8",
-            speculative_config=None,
-        )
+    return engine_config(
+        "mooncake_store",
+        _extra() if extra is None else extra,
+        role,
+        pp=pp,
+        tp=tp,
+        layers=layers,
+        **fields,
     )
-    for name, value in fields.items():
-        setattr(config, name, value)
-    return config
-
-
-def _seq(req_id, num_prompt_tokens, *, offset=0, cached=0, **fields):
-    seq = SimpleNamespace(
-        id=req_id,
-        token_ids=array.array("i", range(offset, offset + num_prompt_tokens)),
-        num_prompt_tokens=num_prompt_tokens,
-        num_cached_tokens=cached,
-        block_table=list(range(-(-num_prompt_tokens // BLOCK))),
-        offload_loaded=False,
-        offload_load_failed=False,
-    )
-    for name, value in fields.items():
-        setattr(seq, name, value)
-    return seq
-
-
-def _hashes(num_tokens, offset=0):
-    return keys.chunk_hash_chain(list(range(offset, offset + num_tokens)), CHUNK)
 
 
 def _key(hashes, index, *, rank=0, world=1, namespace=NAMESPACE):
-    [key] = keys.chunk_keys(namespace, rank, world, hashes, index, index + 1)
-    return key
-
-
-def _save_req(req_id, num_tokens, *, skip=0, generation=0, offset=0, block_ids=None):
-    return LMCacheReqMeta(
-        req_id=req_id,
-        token_ids=[],
-        block_ids=(
-            list(range(num_tokens // BLOCK)) if block_ids is None else block_ids
-        ),
-        save_spec=SaveSpec(skip_leading_tokens=skip),
-        save_operation=SaveOperationId(req_id, generation),
-        chunk_hashes=_hashes(num_tokens, offset),
-    )
-
-
-def _load_req(req_id, *, hbm, lmc, block_ids, end=None, generation=0, num_tokens=None):
-    return LMCacheReqMeta(
-        req_id=req_id,
-        token_ids=[],
-        block_ids=block_ids,
-        load_spec=LoadSpec(
-            hbm_cached_tokens=hbm,
-            lmcache_cached_tokens=lmc,
-            can_load=True,
-            transfer_end_tokens=end,
-        ),
-        load_operation=LoadOperationId(req_id, generation),
-        chunk_hashes=_hashes(num_tokens or (end or lmc)),
-    )
-
-
-def _store(operation, succeeded=True):
-    return ConnectorCompletion(DENSE_PAGE_STORE_CHANNEL, operation, succeeded)
-
-
-def _quiescent(operation):
-    return ConnectorCompletion(DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL, operation, True)
-
-
-def _safe(operation, index):
-    return ConnectorCompletion(
-        DENSE_PAGE_SOURCE_SAFE_CHANNEL,
-        SaveSourceGroupId(operation, ((index * CHUNK, (index + 1) * CHUNK),)),
-        True,
-    )
+    return chunk_key(namespace, hashes, index, rank=rank, world=world)
 
 
 @pytest.fixture
@@ -607,10 +435,14 @@ def slow_calls(monkeypatch):
 def scheduler_clock(monkeypatch):
     """The scheduler module's monotonic clock, advanced by hand.
 
-    It starts at the real clock's reading: the workers compare a save's
-    dispatch stamp with their own ``time.monotonic()``.
+    It starts at the real clock's reading, floored to a whole second: the
+    workers compare a save's dispatch stamp with their own
+    ``time.monotonic()``, and a whole-second start keeps the tests' sums of
+    whole steps exact. Started at the raw reading (622.33...), ten steps of
+    30.0 could land at 299.99999999999994 since the stamp, short of a
+    300 s timeout, so a test failed for about one start in five.
     """
-    clock = SimpleNamespace(now=time.monotonic())
+    clock = SimpleNamespace(now=float(math.floor(time.monotonic())))
     for module in (scheduler_mod, store_scheduler_mod):
         monkeypatch.setattr(
             module,
@@ -764,8 +596,8 @@ def test_engine_compatibility_refuses_what_phase_one_does_not_move():
     cfg = parse_mooncake_store_config(_extra())
     check_engine_compatibility(cfg, _config())
     state_owning = _config()
-    state_owning.hf_config.model_type = "kimi_linear"
-    with pytest.raises(ValueError, match="M3 PAGE layout, and V4.1's replay PAGEs"):
+    state_owning.hf_config.model_type = "qwen3_next"
+    with pytest.raises(ValueError, match="this model resolves to 'qwen'"):
         check_engine_compatibility(cfg, state_owning)
     with pytest.raises(ValueError, match="decode context parallelism"):
         check_engine_compatibility(cfg, _config(decode_context_parallel_size=4))
@@ -1684,7 +1516,7 @@ def test_a_pool_that_cannot_connect_leaves_the_others_open(cluster, scheduler_cl
     up = cluster.store_of("10.0.0.1:26051")
     assert not up.closed
     # The pool that failed is tried again only after its pause.
-    scheduler_clock.now += scheduler_mod._RECONNECT_INTERVAL_S - 1.0
+    scheduler_clock.now += store_scheduler_mod.LOOKUP_RECONNECT_INTERVAL_S - 1.0
     assert _completed_lookup(lookup, _seq(0, 32)) == 32
     assert len(cluster.stores) == 2
     del cluster.setup_rc_of["10.0.0.1:26151"]
@@ -1801,7 +1633,7 @@ def test_a_failed_lookup_pauses_the_next_ones(cluster, scheduler_clock):
         calls = asked()
         # A healthy Store again, but each call could block the scheduler
         # thread: inside the pause no lookup reaches it.
-        scheduler_clock.now += scheduler_mod._LOOKUP_BACKOFF_S - 0.5
+        scheduler_clock.now += store_scheduler_mod.LOOKUP_BACKOFF_S - 0.5
         assert _completed_lookup(lookup, prompt) is None
         assert asked() == calls
         scheduler_clock.now += 1.0
@@ -2244,7 +2076,13 @@ def test_save_requests_carry_digests_not_tokens(cluster, make_worker):
     clock = scheduler_mod.monotonic_clock_id()
     assert clock is not None and first.dispatch_clock == clock
     worker, _ = make_worker()
-    assert worker._dispatch_time(first, time.monotonic()) == first.dispatched_at
+    received_at = time.monotonic()
+    assert (
+        worker._dispatch_time(
+            first.dispatched_at, first.dispatch_clock, received_at, "first"
+        )
+        == first.dispatched_at
+    )
     scheduler.save_finished(first.save_operation)
     seq.num_cached_tokens = 30
     [second] = scheduler.build_connector_meta().requests
@@ -2678,13 +2516,8 @@ def test_a_loaded_prefix_is_published_and_the_suffix_hashes_onto_it(
     again = Sequence(list(range(49)), BLOCK, sampling_params=SamplingParams())
     engine.add(again)
     # Arrival-time lookup is asynchronous; let its background query finish.
-    import time
-
-    for _ in range(100):
-        batch, _ = engine.schedule()
-        if again.status == SequenceStatus.RUNNING:
-            break
-        time.sleep(0.001)
+    _await_store_lookup(offload, again)
+    batch, _ = engine.schedule()
     assert again.status == SequenceStatus.RUNNING
     assert [r for r in batch.connector_meta_output.requests if r.load_spec] == []
     assert again.num_cached_tokens >= 40
@@ -3176,10 +3009,10 @@ def test_a_get_refused_before_mooncake_has_it_frees_its_slots(
     worker.get_finished()
     store = worker._client._store
 
-    def refused(keys):
+    def refused(*args):
         raise store_client.CallRefused("Mooncake Store batch keys must be unique")
 
-    monkeypatch.setattr(worker._client, "_check_unique", refused)
+    monkeypatch.setattr(store_client, "require_unique_keys", refused)
     request = _load_req(56, hbm=0, lmc=16, block_ids=list(range(4)))
     worker._do_load_req(request)
     assert [call for call in store.calls if call[0] == "get"] == []
@@ -4093,6 +3926,222 @@ def test_a_failed_save_the_base_retires_pauses_no_other_save(
     assert [r.req_id for r in scheduler.build_connector_meta().requests] == [48]
 
 
+class _ClockedTime:
+    """The ``time`` module with ``monotonic`` read from ``now``."""
+
+    def __init__(self, now):
+        self.monotonic = now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def _failing_save_step(scheduler, worker, clock, *, advance=60.0):
+    """Dispatch what the scheduler emits, store it, report it, move the clock.
+
+    The clock moves past the longest retry pause (`_SAVE_RETRY_MAX_S`), so a
+    retry the base sets up goes out on the next step.
+    """
+    requests = scheduler.build_connector_meta().requests
+    for request in requests:
+        worker._do_save_req(request)
+    scheduler.process_completions(worker.get_finished())
+    clock.now += advance
+    return len(requests)
+
+
+def test_a_save_the_store_keeps_failing_is_dropped_after_its_retries(
+    cluster, make_worker, scheduler_clock, monkeypatch
+):
+    # A client whose every put fails used to retry its saves forever: the
+    # request kept its blocks (and its state slot) for good.
+    monkeypatch.setenv("OFFLOAD_MAX_FAILED_SAVE_RETRIES", "3")
+    config = _config()
+    scheduler = MooncakeStoreOffloadScheduler(config)
+    worker, _ = make_worker(
+        config=config, namespace=keys.store_namespace(config, CHUNK)
+    )
+    seq = _seq(43, 44)
+    scheduler.update_state_after_alloc(seq)
+    seq.num_cached_tokens = 44
+    cluster.put_code = store_client.NO_AVAILABLE_HANDLE
+
+    sent = [_failing_save_step(scheduler, worker, scheduler_clock) for _ in range(8)]
+
+    # The first attempt and three retries, then nothing more.
+    assert sent == [1, 1, 1, 1, 0, 0, 0, 0]
+    assert "43" not in scheduler._save_tracker
+    assert not scheduler.should_defer_free(seq)
+    assert not scheduler.has_pending_work()
+    assert scheduler._failed_save_retries == {}
+    assert scheduler._save_progress == {}
+    # The store recovers: another request's save still goes out.
+    cluster.put_code = None
+    later = _seq(44, 20, offset=100)
+    scheduler.update_state_after_alloc(later)
+    later.num_cached_tokens = 20
+    assert _failing_save_step(scheduler, worker, scheduler_clock) == 1
+    assert scheduler._save_inflight == {}
+
+
+def test_a_stored_save_gives_the_request_its_retries_back(
+    cluster, make_worker, scheduler_clock, monkeypatch
+):
+    monkeypatch.setenv("OFFLOAD_MAX_FAILED_SAVE_RETRIES", "3")
+    config = _config()
+    scheduler = MooncakeStoreOffloadScheduler(config)
+    worker, _ = make_worker(
+        config=config, namespace=keys.store_namespace(config, CHUNK)
+    )
+    seq = _seq(45, 64)
+    scheduler.update_state_after_alloc(seq)
+    seq.num_cached_tokens = 32
+
+    # Two failures, then the store takes the save: no drop.
+    cluster.put_code = store_client.NO_AVAILABLE_HANDLE
+    assert _failing_save_step(scheduler, worker, scheduler_clock) == 1
+    assert _failing_save_step(scheduler, worker, scheduler_clock) == 1
+    assert scheduler._failed_save_retries["45"][1] == 2
+    cluster.put_code = None
+    assert _failing_save_step(scheduler, worker, scheduler_clock) == 1
+    assert "45" not in scheduler._failed_save_retries
+    assert scheduler._save_tracker["45"][1] == 32
+
+    # Three more failures on the next range: within a budget that started
+    # over (four retries in all would have dropped it otherwise).
+    seq.num_cached_tokens = 64
+    cluster.put_code = store_client.NO_AVAILABLE_HANDLE
+    for _ in range(3):
+        assert _failing_save_step(scheduler, worker, scheduler_clock) == 1
+    assert scheduler._save_tracker["45"][0] is seq
+    cluster.put_code = None
+    assert _failing_save_step(scheduler, worker, scheduler_clock) == 1
+    assert scheduler._save_tracker["45"][1] == 64
+    assert scheduler._save_inflight == {}
+    assert "45" not in scheduler._failed_save_retries
+
+
+def test_retries_of_one_range_cannot_outlive_the_abandon_timeout(
+    cluster, make_worker, scheduler_clock, monkeypatch
+):
+    # However many retries are allowed, a save that makes no progress -- no
+    # new range, nothing stored -- for `save_abandon_timeout_s` is dropped.
+    monkeypatch.setenv("OFFLOAD_MAX_FAILED_SAVE_RETRIES", "1000")
+    # The base's progress clock and the reclaim clock it restarts read the
+    # same hand-advanced clock as the store scheduler's pause.
+    for module in (chunked_scheduler_mod, offload_common_mod):
+        monkeypatch.setattr(
+            module, "time", _ClockedTime(lambda: scheduler_clock.now), raising=True
+        )
+    config = _config()
+    scheduler = MooncakeStoreOffloadScheduler(config)
+    assert scheduler.save_abandon_timeout_s() == 300.0
+    worker, _ = make_worker(
+        config=config, namespace=keys.store_namespace(config, CHUNK)
+    )
+    seq = _seq(46, 44)
+    scheduler.update_state_after_alloc(seq)
+    seq.num_cached_tokens = 44
+    # Parked as the engine parks a finished request whose save is pending.
+    start = scheduler_clock.now
+    seq._deferred_save_at = start
+    cluster.put_code = store_client.NO_AVAILABLE_HANDLE
+
+    stamps = []
+    elapsed = 0.0
+    while "46" in scheduler._save_tracker:
+        assert elapsed < 3600.0, "the failing save was never given up"
+        if _failing_save_step(scheduler, worker, scheduler_clock, advance=30.0):
+            stamps.append(seq._deferred_save_at - start)
+        elapsed = scheduler_clock.now - start
+
+    # Each retry still restarts the reclaim clock: the workers count its
+    # source read deadline from its own dispatch. But the retries stop once
+    # the first dispatch is a timeout old.
+    assert stamps == pytest.approx([30.0 * i for i in range(11)])
+    assert not scheduler.should_defer_free(seq)
+    assert scheduler._failed_save_retries == {}
+
+
+class _CannotNarrow:
+    """The store scheduler behind a composite whose other leg cannot narrow
+    its protection -- a P/D send in flight, as `MultiConnector` answers then.
+
+    The finished request is deferred whole, its state slot with it, and the
+    store never learns it finished (`_offload_finished`), so a failed save is
+    retried instead of retired.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def protected_block_ids(self, seq):
+        return None
+
+
+def test_a_request_whose_save_keeps_failing_gives_back_its_state_slot(
+    cluster, make_worker, scheduler_clock, monkeypatch
+):
+    from atom.model_engine.kv_block import STATE_SLOT_CLASS
+
+    monkeypatch.setenv("OFFLOAD_MAX_FAILED_SAVE_RETRIES", "3")
+    engine = Scheduler(
+        MockConfig(
+            max_num_seqs=2,
+            max_model_len=64,
+            max_num_batched_tokens=64,
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=32,
+            pool_entries={STATE_SLOT_CLASS: 1},
+        )
+    )
+    seq = Sequence(list(range(1, 17)), BLOCK, has_per_req_cache=True)
+    engine.add(seq)
+    batch, seqs = engine.schedule()
+    no_tokens = ScheduledBatchOutput(
+        req_ids=[],
+        token_ids=[],
+        num_rejected=None,
+        num_bonus=None,
+        draft_token_ids=None,
+        is_deferred_out=True,
+    )
+    engine.postprocess(list(seqs.values()), no_tokens, batch=batch)
+    assert seq.state_slot >= 0 and seq.block_table
+
+    config = _config()
+    store = MooncakeStoreOffloadScheduler(config)
+    worker, _ = make_worker(
+        config=config, namespace=keys.store_namespace(config, CHUNK)
+    )
+    store.update_state_after_alloc(seq)
+    seq.num_cached_tokens = 16
+    engine.kv_connector = _CannotNarrow(store)
+    cluster.put_code = store_client.NO_AVAILABLE_HANDLE
+
+    # The request finishes with its save still to store: deferred whole.
+    seq.status = SequenceStatus.ABORTED
+    assert engine.postprocess([], no_tokens) == [seq]
+    assert seq.id in engine.deferred_free_blocks
+    assert seq.state_slot >= 0
+
+    sent = 0
+    for _ in range(8):
+        for request in store.build_connector_meta().requests:
+            worker._do_save_req(request)
+            sent += 1
+        engine._update_from_kv_xfer_finished(worker.get_finished())
+        scheduler_clock.now += 60.0
+
+    assert sent == 4  # the first attempt and three retries
+    assert seq.id not in engine.deferred_free_blocks
+    assert seq.state_slot == -1 and not seq.block_table
+    assert not store.has_pending_work()
+
+
 @pytest.mark.parametrize("stored_last", [True, False])
 def test_a_save_stored_after_another_failed_ends_the_pause(
     cluster, make_worker, scheduler_clock, stored_last
@@ -4167,25 +4216,9 @@ def test_factory_builds_both_halves(cluster):
         worker.close()
 
 
-def _kv_caches(num_blocks=8):
-    # MLA-like: token-major rows, one plane per layer.
-    return {
-        f"layer_{i}": KVCacheTensor(
-            layer_num=i,
-            k_cache=torch.zeros((num_blocks * BLOCK, 1, 8), dtype=torch.uint8),
-            index_cache=None,
-        )
-        for i in range(2)
-    }
-
-
 @pytest.fixture
 def one_rank(monkeypatch):
-    monkeypatch.setattr(
-        store_worker_mod,
-        "_tp_group",
-        lambda: SimpleNamespace(world_size=1, rank_in_group=0),
-    )
+    use_one_rank(monkeypatch)
 
 
 def _registering_config():
@@ -4981,10 +5014,7 @@ def test_an_answer_taken_late_is_as_old_as_its_store_query(cluster):
     sid = str(seq.id)
     client = scheduler._lookup_client
     assert client.submit(seq, sid)
-    for _ in range(200):
-        if client.answered(sid):
-            break
-        time.sleep(0.005)
+    _wait_store_answer(client, sid)
     assert client.answered(sid)
     client.asked_at[sid] = time.monotonic() - 5.0  # answered 5 s ago
     scheduler._fresh_tier_lookup(seq, sid)
@@ -5158,6 +5188,33 @@ def test_store_codec_version_changes_only_its_own_namespace(monkeypatch, layout)
     monkeypatch.setattr(*other, "other-codec-next-version")
     assert keys.store_namespace(config, CHUNK) == namespace
     monkeypatch.setattr(*own, "own-codec-next-version")
+    assert keys.store_namespace(config, CHUNK) != namespace
+
+
+@pytest.mark.parametrize("ring", [False, True], ids=["pages", "ring"])
+def test_m3_keeps_a_draft_window_in_its_own_store_namespace(monkeypatch, ring):
+    """Kept as state, the draft's window drops its PAGE regions from the bytes,
+    so a ring and a paged server never read each other's objects."""
+    from types import SimpleNamespace
+
+    from atom.kv_transfer.offload.hybrid.m3 import codec as m3_codec
+
+    config = _config()
+    config.hf_config.model_type = "minimax_m3_vl"
+    draft = SimpleNamespace(
+        architectures=["DSparkMiniMaxDraftModel"], sliding_window=4096
+    )
+    config.speculative_config = SimpleNamespace(
+        draft_model_hf_config=draft, num_speculative_tokens=7
+    )
+    config.kv_cache_block_size = 128
+    config.dspark = SimpleNamespace(draft_window_state=ring)
+    monkeypatch.setattr(offcfg, "build_page_namespace", lambda *args: "same-page")
+    namespace = keys.store_namespace(config, CHUNK)
+    assert mooncake_codec_id(config) == (
+        m3_codec.M3_STATE_CODEC_ID if ring else m3_codec.M3_CODEC_ID
+    )
+    config.dspark.draft_window_state = not ring
     assert keys.store_namespace(config, CHUNK) != namespace
 
 

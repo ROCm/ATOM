@@ -670,6 +670,9 @@ class AttentionMetaData:
     # True for standard causal attention; False only for DSpark's bidirectional
     # draft block. The MLA asm decode kernel selects a different .co by this flag.
     causal: bool = True
+    # The MLA KV format's per-step metadata when it is not the FP8 pool's
+    # (`Nvfp4Step` under `--kv-cache-dtype nvfp4`).
+    kv_format_step: object | None = None
 
     state: AttnState = AttnState.PREFILL_NATIVE
     """One of `DECODE / PREFILL_NATIVE / PREFILL_PREFIX` — controls which
@@ -731,6 +734,9 @@ class AttentionMetaData:
     reduce_indptr: torch.Tensor | None = None
     reduce_final_map: torch.Tensor | None = None
     reduce_partial_map: torch.Tensor | None = None
+    # The step's native whole-row sparse DCP decode or verify template:
+    # (rows, heads, dtype_q, dtype_kv, fallback work buffers), else None.
+    sparse_dcp_decode_plan: tuple | None = None
 
     # The model's decode round's share of this step (`RoundService`): set once
     # by the attention builder; the builder, its cache, Engram staging, the
@@ -790,6 +796,7 @@ class AttentionMetaData:
         total_kv: int | None = None,
         num_cached_tokens: torch.Tensor | None = None,
         seq_starts: torch.Tensor | None = None,
+        sparse_dcp_decode_plan: tuple | None = None,
     ):
         self.has_cached = has_cached
         self.total_kv = total_kv
@@ -821,6 +828,7 @@ class AttentionMetaData:
         self.reduce_indptr = reduce_indptr
         self.reduce_final_map = reduce_final_map
         self.reduce_partial_map = reduce_partial_map
+        self.sparse_dcp_decode_plan = sparse_dcp_decode_plan
         self.sparse_cu_seqlens_q = sparse_cu_seqlens_q
         self.batch_id_per_q_token = batch_id_per_q_token
         # [total_kv] int32 — the KV-axis twin, over the gathered cached+new KV.

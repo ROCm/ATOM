@@ -71,6 +71,8 @@ def _mooncake(is_producer=True):
         dcp_size=1,
         hash_block_size=16,
         pp_size=1,
+        # Early handoff off: no early-handoff state may be touched.
+        _speculative=False,
     )
 
 
@@ -256,6 +258,7 @@ def test_nonchunked_decode_waits_for_successful_publication(monkeypatch):
     sched.update_state_after_alloc(seq)
     worker = MooncakeConnector.__new__(MooncakeConnector)
     worker.is_producer = True
+    worker.pp_size = 1
     worker._completed_prefills = {}
     worker._completed_prefills_lock = threading.Lock()
     worker._completed_prefills_cv = threading.Condition(worker._completed_prefills_lock)

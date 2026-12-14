@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from aiter_stub import importable
 
 from atom.config import KVCacheTensor
 from atom.kv_transfer.disaggregation.types import KVTransferRegion, SaveOperationId
@@ -39,7 +41,7 @@ _HAS_SUPPORTED_GPU = not (
     or not torch.cuda.is_available()
 )
 _LMCACHE_AVAILABLE = importlib.util.find_spec("lmcache") is not None
-_TRITON_AVAILABLE = importlib.util.find_spec("triton") is not None
+_TRITON_AVAILABLE = importable("triton")
 if _LMCACHE_AVAILABLE:
     from lmcache.v1.cache_engine import LMCacheEngineBuilder
     from lmcache.v1.config import LMCacheEngineConfig

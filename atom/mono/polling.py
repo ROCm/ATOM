@@ -5,9 +5,11 @@
 
 The value is read once, at import, from ``ATOM_MONO_POLL_SLEEP_UNITS`` (unset
 or empty: ``DEFAULT``), so it is a plain Python constant in every kernel build.
-Spawned workers inherit the environment: ``Config`` sets it to ``COPY_SAFE``
-before they spawn when a KV transfer or offload connector runs copies beside
-the Mono kernels and the variable is unset. It is not in this file's bytes, so every
+A model runner worker's entrypoint sets it to ``COPY_SAFE`` before anything
+imports this module when a KV transfer or offload connector runs copies beside
+the Mono kernels and the variable is unset (``Config.mono_poll_sleep_units``,
+``atom.process_env.setup_model_runner_process``). A plugin worker (vLLM,
+SGLang) has no such entrypoint: there it is as the host process sets it. It is not in this file's bytes, so every
 source digest that hashes this file also hashes ``CACHE_TAG``: builds with
 different values never share a JIT cache entry.
 

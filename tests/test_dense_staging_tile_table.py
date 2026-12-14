@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Contract for the chunk-major staging grid's tile table.
 
@@ -24,9 +25,10 @@ from pathlib import Path
 from types import ModuleType
 
 import torch
+from aiter_stub import importable
 
 _MODULE_NAME = "atom.kv_transfer.offload.dense.triton_kv_staging"
-_REAL_TRITON = importlib.util.find_spec("triton") is not None
+_REAL_TRITON = importable("triton")
 _CPU_MODULE = None
 
 

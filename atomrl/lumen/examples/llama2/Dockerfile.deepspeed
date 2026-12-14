@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1.7
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+ARG BASE_IMAGE=rocm/atom-dev:sglang-latest@sha256:d68905e4bdb62e9782953fc37f8ea421c43e4dd648855271eec34d91df1fe0ac
+FROM ${BASE_IMAGE}
+
+WORKDIR /workspace
+COPY . /workspace/ATOM
+
+ENV DS_BUILD_OPS=0 \
+    TOKENIZERS_PARALLELISM=false \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH="/workspace/ATOM/atomrl:${PYTHONPATH:-}"
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --no-cache-dir "hjson==3.1.0" && \
+    pip install --no-cache-dir --no-deps \
+        "accelerate==1.14.0" \
+        "deepspeed==0.19.8" && \
+    pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl && \
+    python -c "import deepspeed, torch; assert torch.version.hip is not None"
+
+WORKDIR /workspace/ATOM/atomrl/lumen/examples/llama2

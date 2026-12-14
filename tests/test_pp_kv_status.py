@@ -600,6 +600,10 @@ def test_which_deployments_push_load_terminals(pp, tp, pcp, connectors, pushes):
 def test_a_pp_engine_core_takes_the_push_choice_from_its_config(
     tp, connector, pushes, monkeypatch
 ):
+    # The stand-in config models only the push choice; the HIP IPC boundary
+    # (ATOM_PP_IPC, on by default) reads parallel sizes it does not carry.
+    monkeypatch.setenv("ATOM_PP_IPC", "0")
+
     def engine_core_init(self, config, input_address, output_address):
         self.label = "pp-head"
         self.scheduler = SimpleNamespace(

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -16,8 +18,10 @@ from atomrl.lumen.patches.registry import PatchPhase, register_patch
 
 GPT_LOCAL_SPEC_PATCHES = frozenset({"core_attention_spec", "norms_in_spec"})
 GPT_LUMEN_SPEC_PATCHES = frozenset({"mla_attention_spec"})
-GPT_LOCAL_MODEL_PATCHES = frozenset({"model_norms"})
-GPT_LUMEN_MODEL_PATCHES = frozenset({"fused_swiglu_mlp"})
+GPT_LOCAL_MODEL_PATCHES = frozenset(
+    {"legacy_input_norm_ckpt", "parity_dump", "model_norms", "qk_rmsnorm"}
+)
+GPT_LUMEN_MODEL_PATCHES = frozenset({"fused_swiglu_mlp", "qk_rmsnorm"})
 
 
 def patch_core_attention(spec) -> None:
@@ -98,8 +102,11 @@ _NORM_ATTRS = (
 _ATTN_NORM_ATTRS = ("q_layernorm", "k_layernorm")
 
 
-def patch_norms_in_spec(spec, norm_cls=None) -> None:
-    """Replace norm classes in a spec tree with Lumen norm factories."""
+def patch_norms_in_spec(spec, norm_cls=None, attn_norms: bool = True) -> None:
+    """Replace norm classes in a spec tree with Lumen norm factories.
+
+    ``attn_norms=False`` leaves the per-head Q/K norms on Megatron's module.
+    """
     from megatron.core.transformer.identity_op import IdentityOp
 
     if norm_cls is None:
@@ -116,7 +123,7 @@ def patch_norms_in_spec(spec, norm_cls=None) -> None:
             if cur is not None and cur is not IdentityOp:
                 setattr(spec.submodules, attr, norm_cls)
 
-        for attn_attr in ("self_attention", "cross_attention"):
+        for attn_attr in ("self_attention", "cross_attention") if attn_norms else ():
             attn_sub = getattr(
                 getattr(spec.submodules, attn_attr, None), "submodules", None
             )
@@ -138,7 +145,7 @@ def patch_norms_in_spec(spec, norm_cls=None) -> None:
         layer_specs = getattr(spec.submodules, "layer_specs", None)
     if layer_specs:
         for layer_spec in layer_specs:
-            patch_norms_in_spec(layer_spec, norm_cls)
+            patch_norms_in_spec(layer_spec, norm_cls, attn_norms)
 
 
 def patch_rmsnorm(model, grad_quant_type=None) -> None:
@@ -298,14 +305,123 @@ def patch_fused_swiglu_mlp(model) -> None:
     print_rank_0(f"Patched {patched} MLP modules with AITER fused SwiGLU forward")
 
 
+def patch_qk_rmsnorms(model) -> None:
+    """Replace the large Q per-head RMSNorm with the Triton implementation.
+
+    K has eight times fewer rows on Qwen3 GQA.  The native PyTorch kernel is
+    faster at that size, so it is intentionally left unchanged.
+    """
+    from megatron.training import print_rank_0
+
+    from atomrl.lumen.ops.normalization import LumenRMSNorm
+
+    count = 0
+    for module in model.modules():
+        child = getattr(module, "q_layernorm", None)
+        if child is None or isinstance(child, LumenRMSNorm):
+            continue
+        weight = getattr(child, "weight", None)
+        if weight is None or weight.ndim != 1:
+            continue
+        eps = getattr(child, "eps", getattr(child, "epsilon", 1e-6))
+        replacement = LumenRMSNorm(weight.shape[0], eps=eps)
+        # Keep the original Parameter object so checkpoint names, optimizer
+        # attributes, dtype, and sequence-parallel metadata are unchanged.
+        replacement.weight = weight
+        module.q_layernorm = replacement
+        count += 1
+
+    print_rank_0(f"> Replaced {count} Q RMSNorm modules with LumenRMSNorm")
+
+
+def install_legacy_input_norm_load_hook(model) -> None:
+    """Load checkpoints that stored local-spec input norms under fused TE keys."""
+    from megatron.training import print_rank_0
+
+    def remap_input_norms(_module, state_dict, _prefix, *_args):
+        suffix = ".self_attention.linear_qkv.layer_norm_weight"
+        remapped = 0
+        for old_key in [key for key in state_dict if key.endswith(suffix)]:
+            new_key = old_key[: -len(suffix)] + ".input_layernorm.weight"
+            if new_key not in state_dict:
+                state_dict[new_key] = state_dict[old_key]
+                remapped += 1
+            del state_dict[old_key]
+        if remapped:
+            print_rank_0(
+                f"> remapped {remapped} legacy fused input-norm checkpoint keys "
+                "to the local transformer spec"
+            )
+
+    model.register_load_state_dict_pre_hook(remap_input_norms)
+
+
+def install_parity_dump_hook(model) -> None:
+    """Dump layer-0 activations to ``QWEN_PARITY_DUMP_DIR`` on rank 0."""
+    dump_dir = os.environ.get("QWEN_PARITY_DUMP_DIR")
+    if not dump_dir or (
+        torch.distributed.is_initialized() and torch.distributed.get_rank() != 0
+    ):
+        return
+
+    os.makedirs(dump_dir, exist_ok=True)
+    state = {"written": False}
+
+    def dump_first_layer(_module, inputs, kwargs, output):
+        if state["written"]:
+            return
+        hidden_input = inputs[0] if inputs else kwargs["hidden_states"]
+        hidden_output = output[0] if isinstance(output, tuple) else output
+        torch.save(
+            {
+                "input": hidden_input.detach().cpu(),
+                "output": hidden_output.detach().cpu(),
+            },
+            os.path.join(dump_dir, "megatron-layer0.pt"),
+        )
+        state["written"] = True
+
+    layer = model.decoder.layers[0]
+    layer.register_forward_hook(dump_first_layer, with_kwargs=True)
+
+    def dump_component(name):
+        written = {"value": False}
+
+        def hook(_module, _inputs, output):
+            if written["value"]:
+                return
+            tensor = output[0] if isinstance(output, tuple) else output
+            torch.save(
+                tensor.detach().cpu(),
+                os.path.join(dump_dir, f"megatron-{name}.pt"),
+            )
+            written["value"] = True
+
+        return hook
+
+    layer.self_attention.register_forward_hook(dump_component("attention"))
+    layer.self_attention.linear_qkv.register_forward_hook(dump_component("linear-qkv"))
+    layer.self_attention.core_attention.register_forward_hook(
+        dump_component("core-attention")
+    )
+    layer.self_attention.linear_proj.register_forward_hook(
+        dump_component("linear-proj")
+    )
+    layer.mlp.register_forward_hook(dump_component("mlp"))
+
+
 def apply_core_attention_spec(*, spec=None, args=None, config=None, **kwargs) -> None:
-    if spec is not None:
-        patch_core_attention(spec)
+    if spec is None or os.environ.get("LUMEN_USE_MEGATRON_ATTENTION", "0") == "1":
+        return
+    patch_core_attention(spec)
 
 
 def apply_norms_in_spec(*, spec=None, args=None, config=None, **kwargs) -> None:
     if spec is not None:
-        patch_norms_in_spec(spec)
+        # LUMEN_QK_RMSNORM picks the Q/K norms itself (apply_qk_rmsnorm).
+        patch_norms_in_spec(
+            spec, attn_norms=os.environ.get("LUMEN_QK_RMSNORM", "0") != "1"
+        )
 
 
 def apply_mla_attention_spec(*, spec=None, args=None, config=None, **kwargs) -> None:
@@ -330,6 +446,29 @@ def apply_fused_swiglu_mlp(*, model=None, args=None, config=None, **kwargs) -> N
     if model is None or not getattr(args, "lumen_fused_mlp", False):
         return
     patch_fused_swiglu_mlp(model)
+
+
+def apply_qk_rmsnorm(*, model=None, args=None, config=None, **kwargs) -> None:
+    if model is None or os.environ.get("LUMEN_QK_RMSNORM", "0") != "1":
+        return
+    # The local-spec path already replaced every norm under --lumen-[rms]norm.
+    if not getattr(args, "lumen_linear", False) and (
+        getattr(args, "lumen_rmsnorm", False) or getattr(args, "lumen_norm", False)
+    ):
+        return
+    patch_qk_rmsnorms(model)
+
+
+def apply_legacy_input_norm_ckpt(
+    *, model=None, args=None, config=None, **kwargs
+) -> None:
+    if model is not None:
+        install_legacy_input_norm_load_hook(model)
+
+
+def apply_parity_dump(*, model=None, args=None, config=None, **kwargs) -> None:
+    if model is not None:
+        install_parity_dump_hook(model)
 
 
 def patch_lora_for_layernorm_linear(model) -> None:
@@ -445,6 +584,30 @@ register_patch(
 )(apply_fused_swiglu_mlp)
 
 register_patch(
+    "qk_rmsnorm",
+    PatchPhase.MODEL_BUILD,
+    description="Lumen Triton RMSNorm for Q per-head norms when LUMEN_QK_RMSNORM=1",
+    tags=frozenset({"megatron", "lumen", "builder", "model"}),
+    default=False,
+)(apply_qk_rmsnorm)
+
+register_patch(
+    "legacy_input_norm_ckpt",
+    PatchPhase.MODEL_BUILD,
+    description="Load fused-TE input-norm checkpoint keys into the local spec",
+    tags=frozenset({"megatron", "lumen", "builder", "model", "checkpoint"}),
+    default=False,
+)(apply_legacy_input_norm_ckpt)
+
+register_patch(
+    "parity_dump",
+    PatchPhase.MODEL_BUILD,
+    description="Dump layer-0 activations when QWEN_PARITY_DUMP_DIR is set",
+    tags=frozenset({"megatron", "lumen", "builder", "model", "debug"}),
+    default=False,
+)(apply_parity_dump)
+
+register_patch(
     "lora_layernorm_linear",
     PatchPhase.MODEL_BUILD,
     description="LoRA forward fix for LumenLayerNormLinear base layers",
@@ -460,4 +623,5 @@ _patch_layernorm = patch_layernorm
 _patch_all_norms = patch_all_norms
 _patch_mla_attention = patch_mla_attention
 _patch_fused_swiglu_mlp = patch_fused_swiglu_mlp
+_patch_qk_rmsnorms = patch_qk_rmsnorms
 _patch_lora_for_layernorm_linear = patch_lora_for_layernorm_linear

@@ -33,6 +33,7 @@ if (
 
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
+from atom.models.kimi_k3.mono.kda_plan import gemv_staging
 from atom.models.kimi_k3.mono.kernels.attention import kda as k1
 from atom.mono.runtime.uncached import uncached_bytes
 
@@ -110,7 +111,7 @@ def _case(requests, qlen, cap=0, h_rec=(), flush=(), pad=None, seed=0) -> Case:
         state_len=SL,
         replay_cap=cap,
         replay_window=qlen if cap else 0,
-        **k1.gemv_staging(s),
+        **gemv_staging(s, qlen, False),
     )
     pool = randn(slots, k1.NH, k1.HD, k1.HD, scale=0.5, dtype=torch.float16)
     return Case(key, weights, written, reads, pool, changed)
@@ -138,6 +139,7 @@ def _launch(case: Case, state16: bool) -> dict:
         "blk_sm": blocks.stride(0), "blk_sr": blocks.stride(1),
         "ares_nw": p(w["ares_nw"]), "ares_qk": p(w["ares_qk"]),
         "in_nw": p(w["in_nw"]), "w_in": p(w["w_in"]), "w_fb": p(w["w_fb"]),
+        "w_in_s": 0, "w_fb_s": 0,
         "conv_w": p(w["conv_w"]), "conv_st": p(conv),
         "cs_seq": conv.stride(0), "cs_dim": conv.stride(1), "cs_tok": conv.stride(2),
         "a_log": p(w["a_log"]), "dt_bias": p(w["dt_bias"]), "on_w": p(w["on_w"]),

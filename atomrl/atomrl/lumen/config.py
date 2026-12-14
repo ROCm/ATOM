@@ -44,6 +44,19 @@ def _rank0_print(msg: str) -> None:
     logger.info(msg)
 
 
+def _is_megatron_model(model) -> bool:
+    """True when *model* is (or wraps) a Megatron-Core module.
+
+    Looks at the outermost wrapper and the module it wraps, so it works for a
+    bare ``GPTModel`` and for ``DistributedDataParallel(GPTModel)`` without
+    importing Megatron.
+    """
+    for module in (model, getattr(model, "module", None)):
+        if module is not None and type(module).__module__.startswith("megatron."):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Arg-name mapping: LumenConfig field → argparse attribute name(s)
 # ---------------------------------------------------------------------------
@@ -81,6 +94,16 @@ _ARG_MAP: dict[str, tuple[str, ...]] = {
     "dit_sdpa_triton_forward": ("lumen_dit_sdpa_triton_forward",),
     "diffusers_rmsnorm_fuse": ("lumen_diffusers_rmsnorm_fuse",),
     "local_shard_adamw": ("lumen_local_shard_adamw",),
+    "sonic_moe": ("lumen_sonic_moe",),
+    "fused_router": ("lumen_fused_router",),
+    "moe_dispatch_overlap": (
+        "lumen_moe_dispatch_overlap",
+        "moe_dispatch_overlap",
+    ),
+    "moe_global_expert_layout": (
+        "lumen_moe_global_expert_layout",
+        "moe_global_expert_layout",
+    ),
     "fused_mlp": ("lumen_fused_mlp",),
     "fp8_activation_store": ("lumen_fp8_activation_store",),
     "cpu_offload": ("lumen_cpu_offload",),
@@ -160,6 +183,7 @@ class LumenConfig:
 
     # -- Tier 2: Attention FP8 --
     fp8_attn: str = "none"
+    # auto | triton | csrc | asm | opus  (see atomrl.lumen.models.megatron._BACKEND_MAP)
     attn_backend: str = "auto"
     attn_quant_type: str = "blockwise"
 
@@ -182,6 +206,16 @@ class LumenConfig:
 
     # -- Tier 3: FSDP2 local-shard optimizer fast path --
     local_shard_adamw: bool = False
+
+    # -- Tier 2: Megatron MoE expert replacement --
+    sonic_moe: bool = False
+
+    # -- Tier 2: Megatron fused router function patch --
+    fused_router: bool = False
+
+    # -- Tier 3: MoE dispatch metadata overlap --
+    moe_dispatch_overlap: bool = False
+    moe_global_expert_layout: bool = False
 
     # -- Tier 3: Execution / fusion --
     fused_mlp: bool = False
@@ -274,6 +308,10 @@ class LumenConfig:
             or self.dit_sdpa_triton_forward
             or self.diffusers_rmsnorm_fuse
             or self.local_shard_adamw
+            or self.sonic_moe
+            or self.fused_router
+            or self.moe_dispatch_overlap
+            or self.moe_global_expert_layout
             or self.fp8_param_manager
             or self.lora_rank > 0
             or self.fused_mlp
@@ -322,6 +360,12 @@ class LumenConfig:
                 "forward uses the matching efficient backward"
             )
 
+        if self.moe_dispatch_overlap and self.moe_global_expert_layout:
+            raise ValueError(
+                "moe_dispatch_overlap and moe_global_expert_layout are alternate "
+                "dispatcher modes and cannot be enabled together"
+            )
+
         # 0a. FP8 param storage (replaces weight.data with FP8, freezes)
         fp8pm_mgr = None
         if self.fp8_param_manager:
@@ -339,7 +383,19 @@ class LumenConfig:
         if self.hf_attn_patch:
             self._patch_sdpa()
 
-        # 1c. Linear GEMM patching (BF16 AITER Triton)
+        # 1c. HuggingFace RoPE patching. Megatron models rotate through the
+        # fused-RoPE import patch instead, and patching HF LLaMA here would pull
+        # all of transformers into the training process. On Qwen3-30B-A3B that
+        # import alone costs about 5% of the step (MoE all-to-all stops
+        # overlapping with expert compute).
+        if self.fused_rope and not _is_megatron_model(model):
+            self._patch_hf_rope()
+
+        # 1d. HuggingFace MLP activation patching
+        if self.fused_mlp:
+            self._patch_hf_mlp(model)
+
+        # 1e. Linear GEMM patching (BF16 AITER Triton)
         if self.lumen_linear:
             self._patch_linear(model)
 
@@ -363,6 +419,22 @@ class LumenConfig:
 
             install_local_shard_adamw()
 
+        # 1d. Megatron MoE expert replacement
+        if self.sonic_moe:
+            self._patch_sonic_moe(model)
+
+        # 1e. Megatron fused router function patch
+        if self.fused_router:
+            self._patch_fused_router(model)
+
+        # 1f. Model-local MoE dispatcher overlap
+        if self.moe_dispatch_overlap:
+            self._patch_moe_dispatch_overlap(model)
+
+        # 1g. Model-local expert-major MoE dispatch
+        if self.moe_global_expert_layout:
+            self._patch_moe_global_expert_layout(model)
+
         # 2. Pre-quant module attributes
         self._apply_pre_quant(model)
 
@@ -382,6 +454,10 @@ class LumenConfig:
                 backend=backend,
                 dp_group=dp_group if qcfg.reduce_amax else None,
             )
+
+        # 3b. SonicMoE expert FP8 (experts are not nn.Linear / parallel linear)
+        if self.sonic_moe and qcfg.is_quantized:
+            self._enable_sonic_moe_fp8(model, manager)
 
         # 4. Post-quant features
         self._apply_post_quant(model, manager)
@@ -461,6 +537,8 @@ class LumenConfig:
         return model
 
     def _patch_norms(self, model) -> None:
+        import types
+
         import torch
 
         from atomrl.lumen.ops.normalization import LumenLayerNorm, LumenRMSNorm
@@ -475,7 +553,25 @@ class LumenConfig:
                     "MistralRMSNorm",
                     "Qwen2RMSNorm",
                     "Qwen3RMSNorm",
+                    "Qwen3MoeRMSNorm",
                 ):
+                    if getattr(self, "_preserve_parameter_identity", False):
+                        from atomrl.lumen.ops.normalization.rmsnorm import rmsnorm
+
+                        def _rms_forward(module, hidden_states):
+                            module._lumen_norm_calls += 1
+                            eps = getattr(
+                                module,
+                                "eps",
+                                getattr(module, "variance_epsilon", 1e-6),
+                            )
+                            return rmsnorm(hidden_states, module.weight, eps)
+
+                        child._lumen_norm_original_forward = child.forward
+                        child._lumen_norm_calls = 0
+                        child.forward = types.MethodType(_rms_forward, child)
+                        count += 1
+                        continue
                     hidden = child.weight.shape[0]
                     eps = getattr(
                         child, "eps", getattr(child, "variance_epsilon", 1e-6)
@@ -496,6 +592,23 @@ class LumenConfig:
                     setattr(module, attr_name, repl)
                     count += 1
                 elif cls_name in ("LayerNorm",):
+                    if getattr(self, "_preserve_parameter_identity", False):
+                        from atomrl.lumen.ops.normalization.layernorm import layernorm
+
+                        def _layer_forward(module, hidden_states):
+                            module._lumen_norm_calls += 1
+                            return layernorm(
+                                hidden_states,
+                                module.weight,
+                                module.bias,
+                                module.eps,
+                            )
+
+                        child._lumen_norm_original_forward = child.forward
+                        child._lumen_norm_calls = 0
+                        child.forward = types.MethodType(_layer_forward, child)
+                        count += 1
+                        continue
                     hidden = (
                         child.weight.shape[0]
                         if child.weight is not None
@@ -534,6 +647,96 @@ class LumenConfig:
         from atomrl.lumen.ops.attention.hf_patch import patch_sdpa
 
         patch_sdpa()
+
+    @staticmethod
+    def _patch_hf_rope() -> None:
+        """Patch HuggingFace LLaMA RoPE with Lumen's autograd-safe wrapper."""
+        try:
+            from transformers.models.llama import modeling_llama
+        except ImportError as exc:
+            raise RuntimeError(
+                "fused_rope currently supports HuggingFace LLaMA models only"
+            ) from exc
+
+        if hasattr(modeling_llama, "_lumen_rope_original"):
+            return
+
+        from atomrl.lumen.ops.rope import apply_rotary_qk_autograd
+
+        original = modeling_llama.apply_rotary_pos_emb
+
+        def _lumen_rope(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+            if unsqueeze_dim != 1 or q.dim() != 4 or k.dim() != 4:
+                return original(q, k, cos, sin, position_ids, unsqueeze_dim)
+            modeling_llama._lumen_rope_calls += 1
+            return apply_rotary_qk_autograd(q, k, cos, sin)
+
+        modeling_llama._lumen_rope_original = original
+        modeling_llama._lumen_rope_calls = 0
+        modeling_llama.apply_rotary_pos_emb = _lumen_rope
+
+    @staticmethod
+    def _patch_hf_mlp(model) -> None:
+        """Patch HuggingFace LLaMA MLP activation without replacing parameters."""
+        from atomrl.lumen.ops.fused_swiglu import fused_swiglu_pair
+
+        for module in model.modules():
+            if type(module).__name__ != "LlamaMLP":
+                continue
+            if getattr(module, "_lumen_fused_mlp_patched", False):
+                continue
+            if not all(
+                hasattr(module, name) for name in ("gate_proj", "up_proj", "down_proj")
+            ):
+                continue
+            activation_name = (
+                getattr(module.act_fn, "__name__", "") or type(module.act_fn).__name__
+            ).lower()
+            if "silu" not in activation_name:
+                continue
+
+            def _make_fused_forward(mlp):
+                fused_quant_requested = (
+                    os.environ.get("LUMEN_FUSED_SWIGLU_QUANT", "0") == "1"
+                )
+
+                def _fused_forward(hidden_states):
+                    mlp._lumen_fused_mlp_calls += 1
+                    gate = mlp.gate_proj(hidden_states)
+                    up = mlp.up_proj(hidden_states)
+                    activated = fused_swiglu_pair(gate, up)
+                    cache_enabled = (
+                        fused_quant_requested
+                        and getattr(mlp.down_proj, "_quant_enabled", False)
+                        and getattr(
+                            mlp.down_proj,
+                            "_quant_scaling_type",
+                            None,
+                        )
+                        != "delayed"
+                    )
+                    if cache_enabled:
+                        from atomrl.lumen.models._swiglu_fp8_fuse import (
+                            try_fused_swiglu_fp8,
+                        )
+
+                        try_fused_swiglu_fp8(activated)
+                    try:
+                        return mlp.down_proj(activated)
+                    finally:
+                        if cache_enabled:
+                            from atomrl.lumen.models._swiglu_fp8_fuse import (
+                                discard_swiglu_fp8_cache,
+                            )
+
+                            discard_swiglu_fp8_cache()
+
+                return _fused_forward
+
+            module._lumen_fused_mlp_original_forward = module.forward
+            module._lumen_fused_mlp_calls = 0
+            module.forward = _make_fused_forward(module)
+            module._lumen_fused_mlp_patched = True
 
     @staticmethod
     def _auto_tune_bf16_gemm(model) -> None:
@@ -582,10 +785,13 @@ class LumenConfig:
 
                 def _make_aiter_forward(mod):
                     def _aiter_forward(input):
+                        mod._lumen_linear_calls += 1
                         return _GemmA16W16Fn.apply(input, mod.weight, mod.bias)
 
                     return _aiter_forward
 
+                module._lumen_linear_patched = True
+                module._lumen_linear_calls = 0
                 module.forward = _make_aiter_forward(module)
                 count += 1
 
@@ -604,6 +810,115 @@ class LumenConfig:
                 f"> Replaced {count_2d} Conv2d and {count_3d} Conv3d forwards "
                 "with Lumen AITER convolution"
             )
+
+    def _patch_sonic_moe(self, model) -> None:
+        """Replace Megatron MoE expert MLPs with AITER SonicMoE."""
+        from atomrl.lumen.modules.sonic_moe import replace_megatron_moe_experts
+
+        count = replace_megatron_moe_experts(model)
+        if count == 0:
+            raise ValueError(
+                "sonic_moe=True but no Megatron MoELayer modules were found"
+            )
+        _rank0_print(f"> Replaced {count} Megatron MoE expert modules with SonicMoE")
+
+    def _enable_sonic_moe_fp8(self, model, manager) -> None:
+        """Quantize SonicMoE expert GEMMs after ``quant.enable()``."""
+        from atomrl.lumen.modules.sonic_moe import SonicMoEExperts
+
+        qcfg = self.quant_config
+        scaling_type = (
+            qcfg.scaling.value if hasattr(qcfg.scaling, "value") else str(qcfg.scaling)
+        )
+        count = 0
+        for module in model.modules():
+            if not isinstance(module, SonicMoEExperts):
+                continue
+            module.enable_fp8(
+                scaling_manager=manager,
+                scaling_type=scaling_type,
+                fp8_dtype=qcfg.torch_dtype,
+                block_size=qcfg.block_size,
+            )
+            count += 1
+        if count:
+            _rank0_print(
+                f"> Enabled FP8 (scaling={scaling_type}) on {count} SonicMoE expert modules"
+            )
+
+    def _patch_fused_router(self, model) -> None:
+        """Enable model-local router hooks and Megatron patch points."""
+        local_patches = 0
+        for module in model.modules():
+            enable = getattr(module, "enable_lumen_fused_router", None)
+            if enable is not None:
+                enable()
+                local_patches += 1
+
+        try:
+            from megatron.core.transformer.moe import moe_utils
+        except ImportError:
+            _rank0_print(
+                f"> Lumen fused router enabled on {local_patches} model modules"
+            )
+            return
+
+        from atomrl.lumen.ops.moe.fused_router import (
+            fused_compute_score_for_moe_aux_loss,
+            fused_moe_aux_loss,
+            fused_topk_with_score_function,
+        )
+
+        moe_utils.fused_topk_with_score_function = fused_topk_with_score_function
+        moe_utils.fused_compute_score_for_moe_aux_loss = (
+            fused_compute_score_for_moe_aux_loss
+        )
+        moe_utils.fused_moe_aux_loss = fused_moe_aux_loss
+        try:
+            import megatron.core.extensions.transformer_engine as te_ext
+        except ImportError:
+            te_ext = None
+        if te_ext is not None:
+            te_ext.fused_topk_with_score_function = fused_topk_with_score_function
+            te_ext.fused_compute_score_for_moe_aux_loss = (
+                fused_compute_score_for_moe_aux_loss
+            )
+            te_ext.fused_moe_aux_loss = fused_moe_aux_loss
+        _rank0_print(
+            f"> Lumen fused router installed ({local_patches} model modules + Megatron)"
+        )
+
+    def _patch_moe_dispatch_overlap(self, model) -> None:
+        """Enable asynchronous dispatcher metadata exchange on supported modules."""
+        patched = 0
+        for module in model.modules():
+            enable = getattr(module, "enable_lumen_moe_dispatch_overlap", None)
+            if enable is not None:
+                enable()
+                patched += 1
+        if patched == 0:
+            raise ValueError(
+                "moe_dispatch_overlap=True but no compatible MoE dispatcher modules "
+                "were found"
+            )
+        _rank0_print(
+            f"> Enabled MoE dispatch metadata overlap on {patched} model modules"
+        )
+
+    def _patch_moe_global_expert_layout(self, model) -> None:
+        """Enable expert-major token layout on compatible MoE dispatchers."""
+        patched = 0
+        for module in model.modules():
+            enable = getattr(module, "enable_lumen_moe_global_expert_layout", None)
+            if enable is not None:
+                enable()
+                patched += 1
+        if patched == 0:
+            raise ValueError(
+                "moe_global_expert_layout=True but no compatible MoE dispatcher "
+                "modules were found"
+            )
+        _rank0_print(f"> Enabled global-expert MoE layout on {patched} model modules")
 
     def _apply_pre_quant(self, model) -> None:
         """Set module attributes that must exist before ``quant.enable()``.
@@ -770,6 +1085,14 @@ class LumenConfig:
             parts.append("dit_sdpa_triton_forward")
         if self.diffusers_rmsnorm_fuse:
             parts.append("diffusers_rmsnorm_fuse")
+        if self.sonic_moe:
+            parts.append("sonic_moe")
+        if self.fused_router:
+            parts.append("fused_router")
+        if self.moe_dispatch_overlap:
+            parts.append("moe_dispatch_overlap")
+        if self.moe_global_expert_layout:
+            parts.append("moe_global_expert_layout")
         if self.use_8bit_adam:
             parts.append("use_8bit_adam")
         tier3 = [

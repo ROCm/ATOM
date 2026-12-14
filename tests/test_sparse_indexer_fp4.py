@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The FP4 sparse indexer: the predicate, the ABI shapes, the KV pool, and one
 component cross-check against the bytes the production writer emits.
 
@@ -11,15 +14,16 @@ exactly what the writer produced, so a disagreement is a layout bug, not
 rounding. The FP8 default has to come out of all of it untouched.
 """
 
-import importlib
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 from atom.model_ops import sparse_indexer_fp4
 from atom.model_ops.attentions.mla_kv_pool import MlaKvPool
+from atom.model_ops.indexer.layout import fp4_scale_byte
 from atom.model_ops.sparse_indexer_chunk import qsplit_rows
 from atom.model_ops.sparse_indexer_fp4 import (
     FP4_KV_BLOCK_SIZE,
@@ -46,20 +50,6 @@ _E2M1_MAG = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 _E2M1 = torch.cat([_E2M1_MAG, -_E2M1_MAG])
 
 
-def _import_or_skip(name: str, reason: str | None = None):
-    """Import `name`, skipping the test where this box cannot.
-
-    Not `pytest.importorskip`: it warns on a plain `ImportError` rather than a
-    missing module -- which CI escalates, and pytest 9.1 will too -- and on a
-    CPU runner that is exactly how these fail, `aiter` importing but carrying no
-    `QuantType`.
-    """
-    try:
-        return importlib.import_module(name)
-    except ImportError as exc:
-        pytest.skip(reason or f"{name} is unavailable here: {exc}")
-
-
 def _pool(**overrides):
     args = {
         "layers": 2,
@@ -77,7 +67,7 @@ def _pool(**overrides):
 
 
 def test_index_cache_scale_exists_before_pool_allocation():
-    model = _import_or_skip("atom.models.deepseek_v2")
+    model = gpu_stack_import("atom.models.deepseek_v2")
     cache = model.DeepseekV32IndexerCache(
         head_dim=132, dtype=torch.uint8, prefix="indexer.k_cache", cache_config="fp8"
     )
@@ -600,7 +590,7 @@ def test_dcp_prefill_staging_keeps_every_key_with_its_own_exponent(monkeypatch):
     end-to-end accuracy run can pass with this broken; the random planes here
     remove that cover.
     """
-    indexer_forward = _import_or_skip("atom.model_ops.indexer.indexer_forward")
+    indexer_forward = gpu_stack_import("atom.model_ops.indexer.indexer_forward")
 
     torch.manual_seed(0)
     block, world, src_pages = _BLOCK, 2, 4
@@ -676,7 +666,7 @@ def test_decompose_slots_matches_torch(n_slots, n_iota):
     """decompose_slots_triton vs torch: tile tails, either input longer, negative slots."""
     if not torch.cuda.is_available():
         pytest.skip("requires a ROCm GPU")
-    block_convert = _import_or_skip("atom.utils.block_convert")
+    block_convert = gpu_stack_import("atom.utils.block_convert")
 
     g = torch.Generator().manual_seed(0)
     slots = torch.randint(-5 * _BLOCK, 40_000 * _BLOCK, (n_slots,), generator=g)
@@ -707,10 +697,8 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     """
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires a ROCm GPU")
-    aiter_mla = _import_or_skip(
-        "atom.model_ops.attentions.aiter_mla",
-        reason="the MLA builder imports triton at module scope",
-    )
+    # The MLA builder imports triton at module scope.
+    aiter_mla = gpu_stack_import("atom.model_ops.attentions.aiter_mla")
 
     build = aiter_mla.AiterMLAMetadataBuilder._build_dcp_indexer_fp4_prefill_meta
     block, bs, per_seq = 64, 2, 6
@@ -729,7 +717,7 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     g_cu = np.concatenate([[0], np.cumsum(g_lens)]).astype(np.int64)
     table = np.array([[7, 3, 0, 0], [11, 2, 9, 0]], dtype=np.int32)
     meta = SimpleNamespace()
-    build(builder, meta, bs, lpad, cu_pad, g_cu, g_lens, table)
+    build(builder, meta, bs, lpad, cu_pad, g_cu, g_lens, table, layout="preshuffle")
 
     read = torch.tensor(
         [7 * block + j for j in range(block)]
@@ -1003,7 +991,7 @@ def _fp4_decode_scorer(monkeypatch, rows, width, seed, max_bs=None):
 def test_v4_fp4_decode_graph_replays_every_layout_of_its_batch(
     on_gfx950, monkeypatch, running_bs, max_q
 ):
-    """The row-group launch is planned from the sequence count and the query
+    """The mqa_rowgroup launch is planned from the sequence count and the query
     span, so a captured scorer is valid for every step sharing both -- the key
     a request bucket (`ReqGraph`) uses: rectangular, ragged, DP/CG-padded with
     empty sequences, and all-empty."""
@@ -1210,7 +1198,7 @@ def test_pool_abi_is_explicitly_opt_in():
 
 
 def test_dcp_prefill_preserves_opus_rows_and_all_four_exponents(monkeypatch):
-    mod = _import_or_skip("atom.model_ops.indexer.indexer_forward")
+    mod = gpu_stack_import("atom.model_ops.indexer.indexer_forward")
 
     torch.manual_seed(17)
     data = torch.randint(0, 256, (4, 4, 64, 16), dtype=torch.uint8)
@@ -1235,9 +1223,13 @@ def test_dcp_prefill_preserves_opus_rows_and_all_four_exponents(monkeypatch):
         SimpleNamespace(
             dcp_indexer_fp4_read_page=src // 64,
             dcp_indexer_fp4_read_row=src % 64,
+            dcp_indexer_fp4_read_scale_at=fp4_scale_byte(src[:, None], torch.arange(4)),
             dcp_indexer_gather_index=gather,
             dcp_indexer_fp4_stage_page=dst // 64,
             dcp_indexer_fp4_stage_row=dst % 64,
+            dcp_indexer_fp4_stage_scale_at=fp4_scale_byte(
+                dst[:, None], torch.arange(4)
+            ),
             dcp_indexer_fp4_stage_pages=2,
         ),
         "mfma",
@@ -1265,7 +1257,7 @@ def test_dcp_prefill_preserves_opus_rows_and_all_four_exponents(monkeypatch):
 def test_hip_writer_adapter_preserves_outputs_and_dcp_semantics(
     monkeypatch, layout, rope, fp4, dcp
 ):
-    attention_mla = _import_or_skip("atom.model_ops.attention_mla")
+    attention_mla = gpu_stack_import("atom.model_ops.attention_mla")
 
     captured = []
     monkeypatch.setattr(attention_mla, "get_dcp_world_size", lambda: dcp)

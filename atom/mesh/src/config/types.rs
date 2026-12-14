@@ -3,7 +3,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, ConfigResult};
-use crate::core::{prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode};
+use crate::core::{
+    prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode, WorkerType,
+};
 
 /// Backend runtime type for inference workers.
 /// Determines PD-disaggregation protocol (SGLang dual-dispatch+bootstrap vs vLLM Mooncake kv_transfer_params).
@@ -16,6 +18,47 @@ pub enum BackendType {
     Vllm,
     #[serde(rename = "atom")]
     Atom,
+}
+
+/// Native vLLM HTTP P/D wire protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VllmKvConnector {
+    #[default]
+    Mooncake,
+    MoriioRead,
+    MoriioWrite,
+}
+
+impl VllmKvConnector {
+    pub fn is_moriio(self) -> bool {
+        matches!(self, Self::MoriioRead | Self::MoriioWrite)
+    }
+}
+
+/// Exact native MoRI endpoints for one HTTP worker with a node-local DP pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VllmMoriioPeer {
+    pub url: String,
+    pub host: String,
+    pub handshake_port: u16,
+    pub notify_port: u16,
+    pub tp_size: usize,
+    pub dp_size: usize,
+}
+
+impl std::str::FromStr for VllmKvConnector {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "mooncake" => Ok(Self::Mooncake),
+            "moriio-read" => Ok(Self::MoriioRead),
+            "moriio-write" => Ok(Self::MoriioWrite),
+            other => Err(format!("unsupported vLLM KV connector: {other}")),
+        }
+    }
 }
 
 /// How the ATOM PD router pairs prefill and decode DP ranks.
@@ -67,11 +110,19 @@ pub struct RouterConfig {
     #[serde(default)]
     pub backend: BackendType,
     #[serde(default)]
+    pub vllm_kv_connector: VllmKvConnector,
+    #[serde(default)]
+    pub vllm_moriio_peers: Vec<VllmMoriioPeer>,
+    #[serde(default)]
     pub connection_mode: ConnectionMode,
     #[serde(default)]
     pub atom_standalone: bool,
     #[serde(default)]
     pub atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy,
+    /// Send each request to an ATOM gRPC worker over its instance's Session, but one
+    /// sampling `n` above 1, which keeps its Generate call.
+    #[serde(default)]
+    pub atom_grpc_session: bool,
     /// ATOM PD relay: open D's leg together with P's and send P's KV metadata
     /// late (`--atom-pd-concurrent`; D needs `ATOM_PD_LATE_KV=1`).
     #[serde(default)]
@@ -85,6 +136,11 @@ pub struct RouterConfig {
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
+    /// With `dp_aware`, the pools (`WorkerType::as_str`) whose workers are registered
+    /// as their DP ranks; empty: every pool. A worker of a pool left out stays one
+    /// worker, and its engine places each request on a rank.
+    #[serde(default)]
+    pub dp_aware_pools: Vec<String>,
     /// Follow the KV cache events each worker reports at `/kv_event_sources`.
     #[serde(default)]
     pub kv_events: bool,
@@ -311,7 +367,39 @@ pub enum RoutingMode {
         prefill_policy: Option<PolicyConfig>,
         #[serde(skip_serializing_if = "Option::is_none")]
         decode_policy: Option<PolicyConfig>,
+        #[serde(default, skip_serializing_if = "EncodeConfig::is_empty")]
+        encode: EncodeConfig,
     },
+}
+
+/// Encode workers of PD mode: each runs a request's vision encoder ahead of prefill
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncodeConfig {
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Falls back to the main policy when unset
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyConfig>,
+    /// How long P waits for E before encoding the media itself
+    #[serde(default = "default_encode_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for EncodeConfig {
+    fn default() -> Self {
+        Self {
+            urls: Vec::new(),
+            policy: None,
+            timeout_secs: default_encode_timeout_secs(),
+        }
+    }
+}
+
+impl EncodeConfig {
+    /// Neither an encode worker nor an encode policy is set
+    pub fn is_empty(&self) -> bool {
+        self.urls.is_empty() && self.policy.is_none()
+    }
 }
 
 impl RoutingMode {
@@ -325,8 +413,9 @@ impl RoutingMode {
             RoutingMode::PrefillDecode {
                 prefill_urls,
                 decode_urls,
+                encode,
                 ..
-            } => prefill_urls.len() + decode_urls.len(),
+            } => prefill_urls.len() + decode_urls.len() + encode.urls.len(),
         }
     }
 
@@ -351,6 +440,26 @@ impl RoutingMode {
             _ => main_policy,
         }
     }
+
+    /// Get the effective encode policy for PD mode
+    /// Falls back to the main policy if no specific encode policy is set
+    pub fn get_encode_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {
+        match self {
+            RoutingMode::PrefillDecode { encode, .. } => {
+                encode.policy.as_ref().unwrap_or(main_policy)
+            }
+            _ => main_policy,
+        }
+    }
+
+    /// How long P waits for E in PD mode before encoding the media itself
+    pub fn encode_timeout(&self) -> Duration {
+        let secs = match self {
+            RoutingMode::PrefillDecode { encode, .. } => encode.timeout_secs,
+            _ => default_encode_timeout_secs(),
+        };
+        Duration::from_secs(secs)
+    }
 }
 
 /// Policy configuration for routing
@@ -364,9 +473,23 @@ pub enum PolicyConfig {
     RoundRobin,
 
     /// Session-affinity policy for data-parallel workers.
-    /// Requests with the same `X-Session-ID` are routed to the same healthy worker.
+    /// Requests with the same `X-Session-ID` are routed to the same healthy worker;
+    /// a new prefill session goes to the worker with the least prefill load.
     #[serde(rename = "dp_sticky")]
-    DpSticky,
+    DpSticky {
+        /// Prefill load of one in-flight request, in tokens (default: 512)
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// Move an established, not inherited prefill session at its next request
+        /// when its worker's prefill load exceeds `least load * factor + slack`
+        /// (default: unset, never)
+        #[serde(default)]
+        rebalance_factor: Option<f64>,
+        /// Prefill tokens a session's worker may carry above `least load * factor`
+        /// before the session moves (default: 0)
+        #[serde(default)]
+        rebalance_slack: u64,
+    },
 
     #[serde(rename = "cache_aware")]
     CacheAware {
@@ -395,6 +518,38 @@ pub enum PolicyConfig {
         #[serde(default = "default_load_factor")]
         load_factor: f64,
     },
+
+    /// Lowest prefill cost: in-flight prefill tokens, plus the prompt tokens the
+    /// worker's GPU cache does not hold, plus a token charge per in-flight request.
+    /// Cache hits come from the KV event index (`--kv-events`), or from a text tree
+    /// for requests the index cannot match. Prefill and regular pools only.
+    #[serde(rename = "agentic")]
+    Agentic {
+        /// Tokens charged per in-flight request; keep it equal to the engine's
+        /// `ATOM_DP_LB_REQ_EQUIV` (default: 512)
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// Seconds between text tree evictions (default: 120)
+        #[serde(default = "default_agentic_eviction_interval_secs")]
+        eviction_interval_secs: u64,
+        /// Size the text tree is evicted down to (default: 67108864)
+        #[serde(default = "default_agentic_max_tree_size")]
+        max_tree_size: usize,
+    },
+}
+
+fn default_request_token_equivalent() -> u64 {
+    crate::policies::AgenticConfig::default()
+        .cost
+        .request_token_equivalent
+}
+
+fn default_agentic_eviction_interval_secs() -> u64 {
+    crate::policies::AgenticConfig::default().eviction_interval_secs
+}
+
+fn default_agentic_max_tree_size() -> usize {
+    crate::policies::AgenticConfig::default().max_tree_size
 }
 
 fn default_prefix_token_count() -> usize {
@@ -406,14 +561,25 @@ fn default_load_factor() -> f64 {
 }
 
 impl PolicyConfig {
+    /// `dp_sticky` with its defaults: load-aware prefill placement, no rebalancing.
+    pub fn dp_sticky() -> Self {
+        let defaults = crate::policies::DpStickyConfig::default();
+        PolicyConfig::DpSticky {
+            request_token_equivalent: defaults.request_token_equivalent,
+            rebalance_factor: defaults.rebalance_factor,
+            rebalance_slack: defaults.rebalance_slack,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             PolicyConfig::Random => "random",
             PolicyConfig::RoundRobin => "round_robin",
-            PolicyConfig::DpSticky => "dp_sticky",
+            PolicyConfig::DpSticky { .. } => "dp_sticky",
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
+            PolicyConfig::Agentic { .. } => "agentic",
         }
     }
 }
@@ -511,6 +677,10 @@ fn default_mooncake_admin_port() -> u16 {
     9003
 }
 
+fn default_encode_timeout_secs() -> u64 {
+    30
+}
+
 fn default_kv_storage_deadline_ms() -> u64 {
     3
 }
@@ -526,6 +696,8 @@ impl Default for RouterConfig {
                 worker_urls: vec![],
             },
             backend: BackendType::Sglang,
+            vllm_kv_connector: VllmKvConnector::Mooncake,
+            vllm_moriio_peers: Vec::new(),
             policy: PolicyConfig::Random,
             host: "0.0.0.0".to_string(),
             port: 3001,
@@ -534,6 +706,7 @@ impl Default for RouterConfig {
             worker_startup_timeout_secs: 1800, // 30 minutes for large model loading
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
+            dp_aware_pools: Vec::new(),
             kv_events: false,
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
@@ -555,6 +728,7 @@ impl Default for RouterConfig {
             connection_mode: ConnectionMode::Http,
             atom_standalone: false,
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
+            atom_grpc_session: false,
             atom_pd_concurrent: false,
             model_path: None,
             tokenizer_path: None,
@@ -567,6 +741,44 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
+    /// Whether a worker of `worker_type` is registered as its DP ranks
+    /// (`url@rank`): under `dp_aware`, the workers of every pool, or of the
+    /// pools `dp_aware_pools` names.
+    pub fn addresses_dp_ranks(&self, worker_type: &WorkerType) -> bool {
+        self.dp_aware
+            && (self.dp_aware_pools.is_empty()
+                || (self.dp_aware_pools.iter()).any(|pool| pool == worker_type.as_str()))
+    }
+
+    /// What to tell the operator when `dp_aware_pools` names no pool this routing
+    /// mode starts workers in: no worker it starts with is addressed by DP rank,
+    /// as if `dp_aware` were off. Not an error, because workers of any pool can
+    /// be added through the worker API later. The server logs it at start-up,
+    /// once logging is up (validation runs before that).
+    pub fn dp_aware_pools_warning(&self) -> Option<String> {
+        if !self.dp_aware || self.dp_aware_pools.is_empty() {
+            return None;
+        }
+        // The pools the mode starts workers in: encode only with encode workers.
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let pools: &[WorkerType] = match &self.mode {
+            RoutingMode::Regular { .. } => &[WorkerType::Regular],
+            RoutingMode::PrefillDecode { encode, .. } if encode.urls.is_empty() => {
+                &[prefill, WorkerType::Decode]
+            }
+            RoutingMode::PrefillDecode { .. } => &[prefill, WorkerType::Decode, WorkerType::Encode],
+        };
+        (!pools.iter().any(|pool| self.addresses_dp_ranks(pool))).then(|| {
+            format!(
+                "--dp-aware-pools {} names no pool of this routing mode: no worker the \
+                 router starts with is addressed by DP rank",
+                self.dp_aware_pools.join(",")
+            )
+        })
+    }
+
     /// Preparation settings, with the legacy ext-proc options filling unset
     /// values when the external-processing transport is enabled.
     fn effective_prepare_pool(&self) -> PreparePoolConfig {
@@ -626,15 +838,20 @@ impl RouterConfig {
         })
     }
 
-    /// Whether the HTTP PD router's and ext-proc's planners select decode first and
-    /// prefill on the decode's DP rank: the ATOM backend with idx2idx rank mapping. gRPC
-    /// PD does not map ranks.
+    /// Whether the planner of the router that runs selects decode first and prefill on
+    /// the decode's DP rank. Over HTTP (the PD router and ext-proc): the ATOM backend with
+    /// idx2idx rank mapping. Over gRPC: idx2idx rank mapping alone, as the gRPC PD router
+    /// detects each worker's runtime instead of reading `--backend`; `AtomPairs` then
+    /// moves an ATOM pair's prefill to that rank.
     pub fn prefill_on_decode_rank(&self) -> bool {
-        matches!(self.backend, BackendType::Atom)
-            && matches!(
-                self.atom_pd_rank_mapping_policy,
-                AtomPdRankMappingPolicy::Idx2Idx
-            )
+        let idx2idx = matches!(
+            self.atom_pd_rank_mapping_policy,
+            AtomPdRankMappingPolicy::Idx2Idx
+        );
+        match self.connection_mode {
+            ConnectionMode::Grpc { .. } => idx2idx,
+            ConnectionMode::Http => idx2idx && matches!(self.backend, BackendType::Atom),
+        }
     }
 
     /// Whether the HTTP PD router dispatches an ATOM relay's decode leg
@@ -693,8 +910,11 @@ impl RouterConfig {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_atom_with_idx2idx_plans_prefill_on_the_decode_rank() {
+    /// `prefill_on_decode_rank` under `connection_mode`, for every backend and rank mapping.
+    fn plans_prefill_on_the_decode_rank(
+        connection_mode: ConnectionMode,
+    ) -> Vec<(BackendType, AtomPdRankMappingPolicy, bool)> {
+        let mut plans = Vec::new();
         for backend in [BackendType::Sglang, BackendType::Vllm, BackendType::Atom] {
             for mapping in [
                 AtomPdRankMappingPolicy::None,
@@ -703,18 +923,109 @@ mod tests {
                 let config = RouterConfig {
                     backend,
                     atom_pd_rank_mapping_policy: mapping,
+                    connection_mode: connection_mode.clone(),
                     ..Default::default()
                 };
-                assert_eq!(
-                    config.prefill_on_decode_rank(),
-                    matches!(
-                        (backend, mapping),
-                        (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
-                    ),
-                    "{backend:?} {mapping}"
-                );
+                plans.push((backend, mapping, config.prefill_on_decode_rank()));
             }
         }
+        plans
+    }
+
+    #[test]
+    fn over_http_only_atom_with_idx2idx_plans_prefill_on_the_decode_rank() {
+        for (backend, mapping, plans) in plans_prefill_on_the_decode_rank(ConnectionMode::Http) {
+            let atom_idx2idx = matches!(
+                (backend, mapping),
+                (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
+            );
+            assert_eq!(plans, atom_idx2idx, "{backend:?} {mapping}");
+        }
+    }
+
+    #[test]
+    fn over_grpc_idx2idx_plans_prefill_on_the_decode_rank_for_every_backend() {
+        let grpc = ConnectionMode::Grpc { port: None };
+        for (backend, mapping, plans) in plans_prefill_on_the_decode_rank(grpc) {
+            let idx2idx = mapping == AtomPdRankMappingPolicy::Idx2Idx;
+            assert_eq!(plans, idx2idx, "{backend:?} {mapping}");
+        }
+    }
+
+    #[test]
+    fn dp_ranks_are_addressed_on_the_named_pools() {
+        let config = |dp_aware, pools: &[&str]| RouterConfig {
+            dp_aware,
+            dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+            ..Default::default()
+        };
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let types = [
+            WorkerType::Regular,
+            prefill,
+            WorkerType::Decode,
+            WorkerType::Encode,
+        ];
+        for worker_type in &types {
+            assert!(config(true, &[]).addresses_dp_ranks(worker_type));
+            assert!(!config(false, &[]).addresses_dp_ranks(worker_type));
+            assert!(!config(false, &["prefill"]).addresses_dp_ranks(worker_type));
+            assert_eq!(
+                config(true, &["prefill", "encode"]).addresses_dp_ranks(worker_type),
+                matches!(worker_type, WorkerType::Prefill { .. } | WorkerType::Encode),
+                "{worker_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pool_list_that_names_no_pool_of_the_mode_is_a_warning() {
+        let pd = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://p:8000".to_string(), None)],
+            decode_urls: vec!["http://d:8000".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        };
+        let regular = RoutingMode::Regular {
+            worker_urls: vec!["http://w:8000".to_string()],
+        };
+        let warning = |mode: &RoutingMode, dp_aware, pools: &[&str]| {
+            let config = RouterConfig {
+                mode: mode.clone(),
+                // Encode workers need the ATOM backend.
+                backend: BackendType::Atom,
+                dp_aware,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                ..Default::default()
+            };
+            // Never an error: workers of any pool can be added later.
+            assert_eq!(
+                config.validate().map_err(|e| e.to_string()),
+                Ok(()),
+                "{pools:?}"
+            );
+            config.dp_aware_pools_warning()
+        };
+        let message = warning(&regular, true, &["prefill", "decode"]).unwrap();
+        assert!(
+            message.contains("--dp-aware-pools prefill,decode names no pool"),
+            "{message}"
+        );
+        assert!(warning(&pd, true, &["regular"]).is_some());
+        assert_eq!(warning(&regular, true, &["regular", "prefill"]), None);
+        // Encode is a pool of the mode only where it starts encode workers.
+        assert!(warning(&pd, true, &["encode"]).is_some());
+        let mut pd_encode = pd.clone();
+        if let RoutingMode::PrefillDecode { encode, .. } = &mut pd_encode {
+            encode.urls = vec!["http://e:8000".to_string()];
+        }
+        assert_eq!(warning(&pd_encode, true, &["encode"]), None);
+        assert_eq!(warning(&pd, true, &["decode", "encode"]), None);
+        assert_eq!(warning(&regular, true, &[]), None);
+        assert_eq!(warning(&regular, false, &[]), None);
     }
 
     #[test]
@@ -875,6 +1186,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         assert!(pd.is_pd_mode());
     }
@@ -902,6 +1214,7 @@ mod tests {
             ],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         assert_eq!(pd.worker_count(), 5);
 
@@ -925,6 +1238,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         let json = serde_json::to_string(&pd).unwrap();
         assert!(json.contains("\"type\":\"prefill_decode\""));
@@ -936,7 +1250,7 @@ mod tests {
     fn test_policy_config_name() {
         assert_eq!(PolicyConfig::Random.name(), "random");
         assert_eq!(PolicyConfig::RoundRobin.name(), "round_robin");
-        assert_eq!(PolicyConfig::DpSticky.name(), "dp_sticky");
+        assert_eq!(PolicyConfig::dp_sticky().name(), "dp_sticky");
 
         let cache_aware = PolicyConfig::CacheAware {
             cache_threshold: 0.8,
@@ -951,6 +1265,17 @@ mod tests {
             load_check_interval_secs: 60,
         };
         assert_eq!(power_of_two.name(), "power_of_two");
+
+        let agentic: PolicyConfig = serde_json::from_str(r#"{"type":"agentic"}"#).unwrap();
+        assert_eq!(agentic.name(), "agentic");
+        assert!(matches!(
+            agentic,
+            PolicyConfig::Agentic {
+                request_token_equivalent: 512,
+                eviction_interval_secs: 120,
+                max_tree_size: 67108864,
+            }
+        ));
     }
 
     #[test]
@@ -959,9 +1284,15 @@ mod tests {
         let json = serde_json::to_string(&random).unwrap();
         assert_eq!(json, r#"{"type":"random"}"#);
 
-        let dp_sticky = PolicyConfig::DpSticky;
+        let dp_sticky = PolicyConfig::dp_sticky();
         let json = serde_json::to_string(&dp_sticky).unwrap();
-        assert_eq!(json, r#"{"type":"dp_sticky"}"#);
+        assert_eq!(
+            json,
+            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0}"#
+        );
+        // A config written before dp_sticky had settings takes their defaults.
+        let parsed: PolicyConfig = serde_json::from_str(r#"{"type":"dp_sticky"}"#).unwrap();
+        assert_eq!(format!("{parsed:?}"), format!("{dp_sticky:?}"));
 
         let cache_aware = PolicyConfig::CacheAware {
             cache_threshold: 0.8,
@@ -1228,6 +1559,7 @@ mod tests {
             decode_policy: Some(PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 60,
             }),
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::Random;
@@ -1256,6 +1588,7 @@ mod tests {
                 max_tree_size: 1000,
             }),
             decode_policy: None,
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::RoundRobin;
@@ -1280,6 +1613,7 @@ mod tests {
             decode_policy: Some(PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 60,
             }),
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::Random;
@@ -1302,6 +1636,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::CacheAware {

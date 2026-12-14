@@ -648,6 +648,11 @@ impl MeshMetrics {
         .increment(1);
     }
 
+    /// Record a request with media that fell back from E/P/D to PD.
+    pub fn record_encode_fallback(reason: &'static str) {
+        counter!(names::ENCODE_FALLBACKS_TOTAL, "reason" => reason).increment(1);
+    }
+
     /// Record retries exhausted.
     pub fn record_worker_retries_exhausted(worker_type: &'static str, endpoint: &'static str) {
         counter!(

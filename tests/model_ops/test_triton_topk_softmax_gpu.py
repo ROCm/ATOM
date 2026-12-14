@@ -7,6 +7,8 @@ would route a token differently in a long prefill than in a short pass."""
 
 import functools
 import inspect
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -88,6 +90,14 @@ def _triton(logits, k, shared, num_valid_rows=None):
     return w, ids
 
 
+@functools.lru_cache
+def _retained_underflow_rows():
+    # Exact BF16 rows retained from AITER/Triton mismatches: both routed
+    # softmax weights and sigmoid shared scores reached FP32 subnormals.
+    path = Path(__file__).with_name("data") / "topk_softmax_underflow_rows.json"
+    return json.loads(path.read_text())
+
+
 def _rows(experts, k, shared):
     return topK.triton_topk_softmax_rows(
         experts, k, True, shared, "sigmoid" if shared else None
@@ -109,10 +119,23 @@ def test_every_supported_shape_matches_aiter(experts, k, shared, dtype, gpu):
             _logits(16, width, 8.0, dtype=dtype),
         ]
     )
+    retained = _retained_underflow_rows().get(f"{experts}/{k}/{shared}", [])
+    retained_start = logits.shape[0]
+    if retained:
+        bits = torch.tensor(
+            [row["input_bf16_bits"] for row in retained],
+            dtype=torch.int16,
+            device="cuda",
+        )
+        logits = torch.cat([logits, bits.view(torch.bfloat16).to(dtype)])
     w_ref, ids_ref = _aiter(logits, k, shared)
     w, ids = _triton(logits, k, shared)
     assert torch.equal(ids, ids_ref)
     assert torch.equal(_bits(w), _bits(w_ref))
+    for offset, row in enumerate(retained):
+        columns = row["zero_weight_columns"]
+        assert bool((_bits(w_ref[retained_start + offset, columns]) == 0).all())
+        assert bool((_bits(w[retained_start + offset, columns]) == 0).all())
 
 
 @pytest.mark.parametrize(
@@ -292,7 +315,7 @@ def _record_kernels(monkeypatch):
         (EXPERTS, 0, None, True, "triton"),
         (EXPERTS + 1, 1, "sigmoid", True, "triton"),
         (EXPERTS, 1, None, True, "triton"),  # unscored shared: prefilled
-        (EXPERTS, 0, None, False, "aiter"),
+        (EXPERTS, 0, None, False, "triton"),
         # MoRI all2all fusion leaves a scored shared logit to the dispatch.
         (EXPERTS + 1, 0, "sigmoid", True, "aiter"),
     ],

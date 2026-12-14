@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """SDMA setup over a 2-rank gloo group with a stand-in aiter `SdmaComm`: a
 failure on one rank makes every rank fall back to RCCL, in step (no rank left
 in a collective the others skipped), with mori's queues freed where they were
 set up."""
 
-import socket
 import sys
 import types
 
@@ -12,7 +13,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from conftest import gpu_stack_import
+from conftest import gpu_stack_import, require_gpu_stack
 
 WORLD = 2
 
@@ -73,9 +74,9 @@ def _fake_comm_module(fail: str, events: list) -> types.ModuleType:
     return module
 
 
-def _rank(rank, port, fail, results):
+def _rank(rank, init_file, fail, results):
     dist.init_process_group(
-        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=WORLD
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD
     )
     events = []
     sys.modules["aiter.ops.communication"] = _fake_comm_module(fail, events)
@@ -94,12 +95,6 @@ def _rank(rank, port, fail, results):
     dist.destroy_process_group()
 
 
-def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @pytest.mark.parametrize(
     "fail,events",
     [
@@ -111,11 +106,14 @@ def _port():
         ("uid", []),
     ],
 )
-def test_one_rank_failing_falls_back_on_all(monkeypatch, fail, events):
+def test_one_rank_failing_falls_back_on_all(monkeypatch, tmp_path, fail, events):
+    # The setup takes the rank's device before the stand-in SdmaComm.
+    require_gpu_stack()
     gpu_stack_import("atom.model_ops.qwen4_exp.sp_sdma")
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
     results = mp.Manager().dict()
-    ctx = mp.spawn(_rank, args=(_port(), fail, results), nprocs=WORLD, join=False)
+    init_file = tmp_path / "init"
+    ctx = mp.spawn(_rank, args=(init_file, fail, results), nprocs=WORLD, join=False)
     for _ in range(60):  # a hang shows up as a timeout, not a stuck run
         if ctx.join(timeout=1):
             break

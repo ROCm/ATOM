@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Tensor parallelism across nodes.
 
@@ -21,6 +22,7 @@ import time
 import uuid
 from datetime import timedelta
 
+from atom.process_env import gpu_worker_env, scoped_env
 from atom.utils import envs, get_mp_context, shutdown_all_processes
 
 logger = logging.getLogger("atom")
@@ -214,7 +216,7 @@ def serve_remote_tp_ranks(engine_args) -> int:
             name=label,
             args=(
                 label,
-                [None, None],
+                None,  # the primary output channel is rank 0's, on the engine's node
                 info["handle"],
                 info["runner"],
                 rank,
@@ -228,7 +230,8 @@ def serve_remote_tp_ranks(engine_args) -> int:
                 "is_remote": True,
             },
         )
-        proc.start()
+        with scoped_env(**gpu_worker_env()):
+            proc.start()
         procs.append(proc)
     logger.info("TP ranks %d-%d started for the engine at %s", start, ranks[-1], ip)
     return _supervise(procs, ip, port, engine_id)

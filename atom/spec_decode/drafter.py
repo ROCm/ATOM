@@ -1,9 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import abc
 import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 import torch
@@ -34,6 +37,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger("atom")
 
 
+class WritingAuxExtract(Protocol):
+    """An ``AuxCaptureSpec.extract`` of a spec with ``writes_into``: also
+    called with ``out_for``, where ``out_for(rows)`` is the ``[rows,
+    hidden_size]`` capture rows it writes into and returns (the hook's copy of
+    those rows onto themselves is a no-op). It may be called without it, and
+    must then return a new tensor as a plain extract does.
+
+    Level 0 only: the hook offers ``out_for`` in an eager forward on a slice
+    of tokens. A traced forward (``--level`` above 0) and a TBO micro-batch
+    with a packed token order (``ubatch_token_order``) call the extract
+    without it and keep the hook's copy into the capture buffer."""
+
+    def __call__(
+        self,
+        output: Any,
+        module: nn.Module,
+        out_for: Callable[[int], torch.Tensor] | None = None,
+    ) -> torch.Tensor | None: ...
+
+
 @dataclass(frozen=True)
 class AuxCaptureSpec:
     """Declarative spec for drafter-owned target aux-hidden-state capture.
@@ -47,9 +70,14 @@ class AuxCaptureSpec:
 
     layer_ids: tuple[int, ...]
     hidden_size: int
-    # (layer_output, layer_module) -> [N, hidden_size], or None to skip this call.
-    extract: Callable[[Any, nn.Module], torch.Tensor | None]
+    # (layer_output, layer_module) -> [N, hidden_size], or None to skip this
+    # call; with `writes_into`, a `WritingAuxExtract`.
+    extract: Callable[[Any, nn.Module], torch.Tensor | None] | WritingAuxExtract
     capture: Literal["output", "input"] = "output"
+    # `extract` also takes `out_for=f`, where f(rows) is the [rows, hidden]
+    # destination it writes into and returns (the hook's copy of those rows
+    # onto themselves is a no-op).
+    writes_into: bool = False
 
     def __post_init__(self):
         if self.capture not in ("output", "input"):
@@ -168,10 +196,20 @@ def _identity_extract(output: Any, _module: nn.Module) -> torch.Tensor:
     return output[0] if isinstance(output, tuple) else output
 
 
-def _aux_hook(extract, write):
+def _aux_hook(
+    extract: Callable[[Any, nn.Module], torch.Tensor | None] | WritingAuxExtract,
+    write: Callable[[torch.Tensor, slice | torch.Tensor], None],
+    dest: Callable[[slice], torch.Tensor] | None = None,
+):
     """A target-layer forward hook handing ``write(tensor, tokens)`` the tap's
     aux tensor and the step's tokens it is for (a slice, or a split decode
-    micro-batch's packed positions), on target forwards only."""
+    micro-batch's packed positions), on target forwards only. With ``dest``
+    (``dest(tokens)`` -> the destination rows) an ``extract`` that writes into
+    a destination is offered the contiguous rows of a slice -- in an eager
+    forward only (level 0), and not to a TBO micro-batch with a packed token
+    order (``ubatch_token_order``): there, and under
+    ``torch.compiler.is_compiling()``, it is called without them and
+    ``write`` copies as for any other spec."""
 
     def _hook(module, _inputs, output):
         ctx = get_forward_context().context
@@ -180,7 +218,19 @@ def _aux_hook(extract, write):
         # rows with noise-token embeddings.
         if ctx.is_draft:
             return
-        tensor = extract(output, module)
+        # One read: the rows offered to the extract and the rows written below
+        # come from the same offset.
+        offset = ctx.ubatch_token_offset
+        if (
+            dest is not None
+            and ctx.ubatch_token_order is None
+            and not torch.compiler.is_compiling()
+        ):
+            tensor = extract(
+                output, module, out_for=lambda n: dest(slice(offset, offset + n))
+            )
+        else:
+            tensor = extract(output, module)
         if tensor is None:
             return
         # Under TBO this hook fires once per micro-batch on its own tokens --
@@ -188,7 +238,6 @@ def _aux_hook(extract, write):
         # each other.
         tokens = ctx.ubatch_token_order
         if tokens is None:
-            offset = ctx.ubatch_token_offset
             tokens = slice(offset, offset + tensor.shape[0])
         write(tensor, tokens)
 
@@ -235,6 +284,9 @@ def install_aux_taps(
 
             module.register_forward_pre_hook(pre_hook)
         else:
+            # Also reads ``(hidden + residual, None)``: a model may hand the
+            # layer's summed output to a hook marked so a second time.
+            hook.takes_summed_output = True
             module.register_forward_hook(hook)
 
 
@@ -257,6 +309,7 @@ support_draft_model_arch_dict = {
     "K3DSparkModel": "atom.models.kimi_k3_dspark.KimiK3DSpark",
     "DSparkMiniMaxDraftModel": "atom.models.minimax_m3.dspark.MiniMaxM3DSpark",
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
+    "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
 }
 
 
@@ -290,6 +343,9 @@ class Drafter(abc.ABC):
     # Whether a serial draft's steps 1+ reuse step 0's sparse top-k
     # (`EagleProposer`); read once by the attention builder.
     share_mtp_indices = False
+    # Whether the draft reads the target's decode `kv_indices` and FlyDSL work
+    # plan; read once by the attention builder, which skips them for no reader.
+    reads_dense_decode_metadata = True
 
     def __init__(self, atom_config: Config, device: torch.device, runner):
         self.config = atom_config
@@ -345,6 +401,12 @@ class Drafter(abc.ABC):
         """Arm lossless speculative sampling, or return None and keep the
         greedy pair. Only a DSpark drafter arms it."""
         return None
+
+    def stage_sampling(self, batch, bs: int, group) -> None:
+        """Stage this drafter's own members of the runner's `sampling`
+        publication for ``batch``'s ``bs`` requests into their host buffers and
+        claim their counts in ``group`` (`ModelRunner.prepare_sample`). Base:
+        none."""
 
     # ---- draft passes ----
     def _declare_draft_graphs(self) -> tuple[DraftGraph, ...]:
@@ -420,11 +482,14 @@ class Drafter(abc.ABC):
                 # running counts are the same number.
                 running_tokens = bs * self.draft_tokens_per_seq
                 runner.running_tokens_per_dp_rank.fill(running_tokens)
+                # A captured pass warms and records inside this context, as the
+                # target's capture loop does under in_hipgraph.
                 set_forward_context(
                     attn_metadata=attn_metadata,
                     atom_config=self.config,
                     context=context,
                     running_tokens_per_dp_rank=runner.running_tokens_per_dp_rank,
+                    in_hipgraph=pass_.will_capture,
                 )
                 self._publish_draft_shape(
                     get_forward_context(),
@@ -573,6 +638,13 @@ class Drafter(abc.ABC):
         if spec is None:
             return
         self.aux_extract = spec.extract
+        # A target that runs some layers on a subset of rows (V4.1 bounded
+        # replay) refuses taps whose rows the draft could not read.
+        check_taps = _descend_wrappers(
+            target_model, lambda m: getattr(m, "check_aux_taps", None)
+        )
+        if check_taps is not None:
+            check_taps(tuple(spec.layer_ids))
         layers = _resolve_decoder_layers(target_model)
         # A tap on an earlier PP stage reaches `take_relayed_aux` instead, so it
         # gets no rows and no hook. install_aux_taps still rejects bad ids.
@@ -591,19 +663,13 @@ class Drafter(abc.ABC):
             spec,
             own,
             lambda lid, extract: self._make_aux_hook(
-                spec.layer_ids.index(lid), extract
+                spec.layer_ids.index(lid),
+                extract,
+                # The `-1` (embedding) tap takes its tensor verbatim.
+                writes_into=spec.writes_into and lid != -1,
             ),
         )
         self._captures_aux = True
-        # A target that runs some layers on a subset of rows (V4.1 bounded
-        # replay) moves those layers' captures to their forward rows itself.
-        # The hooks above bind these buffers now, so the target gets the same
-        # tensors.
-        rows_hook = _descend_wrappers(
-            target_model, lambda m: getattr(m, "set_aux_hidden_state_rows", None)
-        )
-        if rows_hook is not None:
-            rows_hook(tuple(spec.layer_ids), tuple(self._aux_buffers))
         logger.info(
             f"{type(self).__name__} aux capture on target layers: {spec.layer_ids}"
         )
@@ -613,14 +679,23 @@ class Drafter(abc.ABC):
         """Did `arm_aux_capture` tap target layers for this drafter?"""
         return self._captures_aux
 
-    def _make_aux_hook(self, buf_idx: int, extract):
+    def _make_aux_hook(
+        self,
+        buf_idx: int,
+        extract: Callable[[Any, nn.Module], torch.Tensor | None] | WritingAuxExtract,
+        writes_into: bool = False,
+    ):
         buffer = self._aux_buffers[buf_idx]
 
         def write(tensor, tokens):
-            # In-place write into the fixed buffer (cudagraph-safe).
+            # In-place write into the fixed buffer (cudagraph-safe). When a
+            # `writes_into` extract returns the buffer rows themselves, this
+            # copies them onto themselves: `copy_` returns early for the same
+            # view, so nothing is copied.
             buffer[tokens] = tensor
 
-        return _aux_hook(extract, write)
+        dest = (lambda tokens: buffer[tokens]) if writes_into else None
+        return _aux_hook(extract, write, dest)
 
     def aux_for(self, target_hidden_states: torch.Tensor) -> list[torch.Tensor] | None:
         """The target aux hidden states captured during the last forward,

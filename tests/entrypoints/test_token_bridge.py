@@ -18,7 +18,7 @@ from atom.entrypoints.openai.protocol import (
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
 )
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import SERVER_ABORT_REASON, RequestOutput
 
 
 class _Seq:
@@ -295,6 +295,29 @@ def test_a_step_rust_could_not_take_ends_its_requests_with_an_error():
     assert bridge._seq_ids == {}
 
 
+def test_a_request_the_server_ended_fails_instead_of_finishing():
+    # A weight cache daemon's `stop` or `load`: no reply cut short as whole.
+    bridge = _bridge()
+    bridge.submit(7, [1, 2], {"n": 3, "temperature": 0.5})
+    a, b, c = bridge.engine.added[0]
+    # One sibling finished before, so the key's list no longer starts with the
+    # first one: it is the sequence the engine ended that needs no abort.
+    a.callback(_output(a, [11], finished=True, reason="eos"))
+    b.callback(_output(b, [], finished=True, reason=SERVER_ABORT_REASON + "why"))
+    bridge._flush()
+    # Only what finished before is passed on, nothing of the ended one.
+    passed = [[(7, 0, [11], True, "eos", 0)]]
+    assert bridge.sink.failed == [([7], "why")] and bridge.sink.pushes == passed
+    # Its sibling may not have reached the engine by then: stopped as well.
+    assert bridge.engine.aborted == [c.id]
+    assert bridge._seq_ids == {} and bridge.engine.io_processor.requests == {}
+    # A stop ends the sibling too: Rust is told of the key once.
+    c.callback(_output(c, [], finished=True, reason=SERVER_ABORT_REASON + "why"))
+    bridge._flush()
+    assert bridge.sink.failed == [([7], "why")] and bridge.sink.pushes == passed
+    assert bridge.engine.aborted == [c.id]
+
+
 # ── tool calls the OpenAI server holds to a grammar ───────────────────────
 
 _TOOLS = [
@@ -345,6 +368,14 @@ def test_a_k3_chat_with_tools_the_server_would_hold_is_refused(monkeypatch):
     # tool_choice "none" or no tools: nothing to hold, nothing refused.
     refuse(_TOOLS, "none")
     refuse([])
+
+
+def test_the_bridge_is_unhealthy_once_the_weights_are_lost(monkeypatch):
+    # As /health: its daemon went while the launch was stopped.
+    bridge = _bridge()
+    assert bridge.is_healthy()
+    monkeypatch.setattr(token_bridge.weight_session, "lost", lambda: "gone")
+    assert not bridge.is_healthy()
 
 
 @pytest.mark.parametrize("parser", ["k3_grammar_off", "dsml"])

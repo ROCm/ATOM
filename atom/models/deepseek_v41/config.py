@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """HF normalization and immutable CSA2 topology, without GPU dependencies."""
 
 from copy import deepcopy
@@ -430,7 +432,9 @@ def validate_runtime_config(config):
             # publish.
             # P/D with CPU offload composes one Mooncake leg and one offload tier.
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
-            # like the Store; it provides the pool, so it stands alone.
+            # like the Store; it provides the pool, so it stands alone. The UMBP
+            # offload tier (`umbp_offload`, which `umbp_pool` at share_ratio 0
+            # resolves to) stores PAGEs like the Store and likewise stands alone.
             # MoRIIO with `moriio_backend` fabric moves the PAGE units and the
             # STATE slot in one batch, like Mooncake; it also provides the pool.
             # Beside the Store it may only produce: the Store allocates its own
@@ -449,6 +453,7 @@ def validate_runtime_config(config):
                     "lmcache_mp",
                     "mooncake",
                     "mooncake_store",
+                    "umbp_offload",
                     "umbp_pool",
                     "moriio",
                 )
@@ -498,6 +503,16 @@ def validate_runtime_config(config):
             and not config.enable_encoder_swa_bounded_replay,
         ),
         (
+            # The UMBP offload tier stores PAGEs like the Store, so the same
+            # holds; `names` already names the tier a share_ratio of 0 resolves to.
+            (
+                "the UMBP offload (umbp_pool with share_ratio=0) "
+                "without encoder SWA bounded replay"
+            ),
+            "umbp_offload" in (names or ())
+            and not config.enable_encoder_swa_bounded_replay,
+        ),
+        (
             # Another rank's blocks carry PAGE only, like the Store's: a hit on
             # one rebuilds its state by replay.
             "a shared UMBP L1 pool without encoder SWA bounded replay",
@@ -521,7 +536,7 @@ def validate_runtime_config(config):
             ),
         ),
         (
-            # The plane the paged scorer reads: FP8, or FP4 in the row-group
+            # The plane the paged scorer reads: FP8, or FP4 in the mqa_rowgroup
             # scorer's page-8 layout (`index_plane`). The main pool stays
             # independent of it and takes bf16, fp8 or fp4 either way.
             "an index plane other than fp8 or fp4",

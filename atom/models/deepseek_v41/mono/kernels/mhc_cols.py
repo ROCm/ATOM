@@ -43,8 +43,15 @@ def settled8(res, sub, hidden, t, col, mix):
     [rows, HC, hidden] and ``sub`` [rows, hidden] bf16."""
     rw = [words4(res, ((t * HC + h) * hidden + col) // 2) for h in range(HC)]
     xw = words4(sub, (t * hidden + col) // 2)
-    out = [[None] * 8 for _ in range(HC)]
-    for k in range_constexpr(8):
+    return settled_words(rw, xw, mix, 8)
+
+
+def settled_words(rw, xw, mix, cols):
+    """``settled8`` on ``cols`` columns already loaded: ``rw`` each stream's
+    and ``xw`` the sublayer output's bf16 pair words -> [HC][cols] f32, each
+    bf16-rounded."""
+    out = [[None] * cols for _ in range(HC)]
+    for k in range_constexpr(cols):
         x = bf2_f32(xw[k // 2])[k % 2]
         r = [bf2_f32(rw[h][k // 2])[k % 2] for h in range(HC)]
         for o in range_constexpr(HC):
@@ -55,11 +62,11 @@ def settled8(res, sub, hidden, t, col, mix):
     return out
 
 
-def collapsed8(streams, mix):
-    """The settled streams (``settled8``) collapsed by the next pre: 8 f32,
-    bf16-rounded."""
+def collapsed(streams, mix):
+    """The settled streams (``settled8`` / ``settled_words``) collapsed by the
+    next pre: a f32 a column, bf16-rounded."""
     out = []
-    for k in range_constexpr(8):
+    for k in range_constexpr(len(streams[0])):
         acc = fx.Float32(0.0)
         for o in range_constexpr(HC):
             acc = acc + mix.pre[o] * streams[o][k]

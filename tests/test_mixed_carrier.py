@@ -324,6 +324,10 @@ def test_mixed_prefill_banks_exist_before_the_first_mixed_step(monkeypatch):
 def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
     from unittest.mock import Mock
 
+    # The stand-in config has no PP fields; keep the HIP IPC boundary
+    # (ATOM_PP_IPC, on by default) out of this runner.
+    monkeypatch.setenv("ATOM_PP_IPC", "0")
+
     from atom.model_engine import model_runner as mr
     from atom.model_engine import model_setup
     from atom.model_ops.attentions.deepseek_v4_attn import (

@@ -3,15 +3,16 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Every V4.1 mono build parameter reaches FlyDSL's JIT cache key: a build that
 differs in any one field is compiled anew, not served another build's binary.
-Compile-only for gfx950, no GPU launch."""
+Compile-only for gfx950, no GPU launch; the kernels' modules import only where
+the GPU stack does."""
 
 import dataclasses
 import pathlib
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
+require_gpu_stack("aiter", "flydsl")
 
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
@@ -22,6 +23,7 @@ from atom.models.deepseek_v41.mono.kernels import draft_head as dh
 from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
+from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN
 from atom.models.deepseek_v41.mono.kernels.moe_shape import MoeBuild
 from atom.mono.runtime.compile import compile_only
 
@@ -35,14 +37,15 @@ BUILDS = {
         k1.build_attn_pre, k1.ABI, k1.AttnPreBuild(tokens=12),
         {"tokens": 24, "fold": False, "feeds_index": True, "index_fp4": True,
          "aux": True, "tp": 2, "timeline": True, "diag_off": DIAG,
-         "tok_par": True, "kv_fp8": True, "numa": NUMA % "lin",
-         "shard": True, "embed_in": True},
+         "tok_par": True, "normed_out": True, "kv_fp8": True,
+         "numa": NUMA % "lin", "shard": True, "embed_in": True, "tap_plane": 1},
     ),
     "k2a": (
         k2a.build_attn_post, k2a.ABI, k2a.AttnPostBuild(tokens=12),
         {"tokens": 24, "index_bound_max": 65536, "index_fp4": True, "index_mfma": True, "tp": 2,
          "timeline": True, "diag_off": DIAG, "tok_par": True, "kv_fp8": True,
-         "numa": NUMA % "as", "attn_sel": False, "block_rows": 5, "staged_answer": True},
+         "numa": NUMA % "as", "attn_sel": False, "block_rows": 5,
+         "attn_mla_rowgroup": True, "ring_slots": 133},
     ),
     "k2b": (
         k2b.build_moe, k2b.ABI, MoeBuild(tokens=6, tp=1),
@@ -57,34 +60,41 @@ BUILDS = {
          "topk": 3, "tp": 2, "timeline": True, "diag_off": DIAG, "ug_groups": 1,
          "tok_par": True, "ep": 2, "moe_tp": 2, "kv_fp8": True,
          "numa": NUMA % "as", "shard": True, "attn_sel": False,
-         "block_rows": 5, "staged_answer": True},
+         "block_rows": 5,
+         "experts_mega": True, "attn_mla_rowgroup": True, "collapse_out": True,
+         "ring_slots": 133},
     ),
     "cg": (
-        # taps a settle's pushes fill whole waves with (``ColGatherBuild``)
-        cg.build_col_gather, cg.ABI, cg.ColGatherBuild(rows=6, taps=4),
-        {"rows": 12, "taps": 2, "state": cg.State.SETTLE, "tp": 2},
+        cg.build_col_gather, cg.ABI, cg.ColGatherBuild(rows=6),
+        {"rows": 12, "state": cg.State.SETTLE, "tp": 2, "taps": 2},
     ),
     "eg": (
         eg.build_engram, eg.ABI, eg.EngramBuild(rows=6, tp=4, eps=1e-20),
-        {"rows": 12, "tp": 2, "eps": 1e-6, "split": False},
+        {"rows": 12, "tp": 2, "eps": 1e-6, "split": False, "mode": 2, "ctas": 128},
     ),
     "cp": (
         cp.build_compress, cp.ABI,
-        cp.CompressBuild(rows=6, ratio=2, eps=1e-6, k_eps=1e-6),
+        cp.CompressBuild(
+            rows=6, ratio=2, eps=1e-6, k_eps=1e-6, page_rows=64, ring=7,
+            table_cols=8192,
+        ),
         {"rows": 12, "ratio": 1, "eps": 1e-5, "k_eps": 1e-5, "kv_fp8": True,
-         "timeline": True, "quarters": 2},
+         "timeline": True, "quarters": 2, "page_rows": 128, "ring": 6,
+         "table_cols": 4096},
     ),
     "dh": (
         dh.build_draft_head, dh.ABI,
         dh.DraftHeadBuild(requests=1, positions=5, vocab=2048, hidden=4096, rank_r=256),
         {"requests": 2, "positions": 4, "vocab": 1024, "hidden": 2048,
-         "rank_r": 128, "tp": 2, "prefetch": 8, "from_state": True, "eps": 1e-5,
-         "confidence": True, "timeline": True},
+         "rank_r": 128, "tp": 2, "prefetch": 8, "from_state": True,
+         "gather_cols": True, "layer_pushes": True, "eps": 1e-5,
+         "confidence": True, "timeline": True, "ep": 2, "moe_tp": 2},
     ),
     "dc": (
         dc.build_draft_ctx, dc.ABI,
         dc.DraftCtxBuild(rows=6, tp=8, mnorm_eps=1e-20, kv_eps=1e-20),
-        {"rows": 12, "tp": 4, "mnorm_eps": 1e-6, "kv_eps": 1e-6},
+        {"rows": 12, "tp": 4, "mnorm_eps": 1e-6, "kv_eps": 1e-6, "ep": 2,
+         "moe_tp": 2, "taps_from_peers": True},
     ),
 }  # fmt: skip
 CASES = [(b, f) for b, (_, _, _, other) in BUILDS.items() for f in sorted(other)]
@@ -107,6 +117,27 @@ def cache(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture(scope="module")
+def base_entries(tmp_path_factory):
+    """(build, key) -> the cache entries its compile writes into a cache of its
+    own, each key compiled once a module: an entry is named by its key alone
+    (relative to the cache), the same in every cache."""
+    entries = {}
+
+    def of(build, key):
+        if (build, key) not in entries:
+            own = tmp_path_factory.mktemp(f"base_{build}")
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setenv("ARCH", "gfx950")
+                mp.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(own))
+                _compile(build, key)
+            entries[build, key] = _entries(own)
+            assert len(entries[build, key]) == 1, entries[build, key]
+        return entries[build, key]
+
+    return of
+
+
 @pytest.mark.parametrize("build", sorted(BUILDS))
 def test_every_field_is_listed(build):
     _, _, base, other = BUILDS[build]
@@ -122,18 +153,38 @@ def test_a_rebuild_hits_the_cache(cache, build):
 
 
 @pytest.mark.parametrize(("build", "name"), CASES)
-def test_one_field_changed_is_a_new_binary(cache, build, name):
+def test_one_field_changed_is_a_new_binary(cache, base_entries, build, name):
     _, _, base, other = BUILDS[build]
     if (build, name) in (("dh", "eps"), ("dh", "confidence")):
         # the epsilon is code only in a build that makes its rows, and the
         # confidence head reads a row its CTA made
         base = dataclasses.replace(base, from_state=True)
-    if name == "staged_answer":
-        # code only where the FULL layers' long rows split over the ranks
+    if (build, name) == ("dh", "gather_cols"):
+        # the tail's rows gathered through CG, laid out at the model's width
+        base = dataclasses.replace(base, from_state=True, hidden=HIDDEN)
+    if (build, name) == ("dh", "layer_pushes"):
+        # the last stage's pushes landed as gathered columns
         base = dataclasses.replace(
-            base, index_fp4=True, index_mfma=True, index_bound_max=65536, tp=4
+            base, from_state=True, hidden=HIDDEN, gather_cols=True
         )
-        assert base.index_split
+    if name == "experts_mega":
+        # MegaMoE is expert parallel (``LayerPostBuild.experts_mega``)
+        base = dataclasses.replace(base, ep=8)
+    if name == "collapse_out":
+        # a sharded residual's own columns (``LayerPostBuild.collapse_out``)
+        base = dataclasses.replace(base, tp=4, shard=True)
+    if build in ("dh", "dc") and name in ("ep", "moe_tp"):
+        # the MoE's ranks under DP attention: attention TP 1 (``PeerKey.of``)
+        base = dataclasses.replace(base, tp=1)
+    if (build, name) == ("k1", "tap_plane"):
+        # a sharded tap layer pushes its tap (``AttnPreBuild.tap_plane``)
+        base = dataclasses.replace(base, aux=True, shard=True)
+    if (build, name) == ("cg", "taps"):
+        # the taps landed alone (``ColGatherBuild.taps``)
+        base = dataclasses.replace(base, state=cg.State.NONE, taps=3)
+    if (build, name) == ("k1", "normed_out"):
+        # an indexer layer's normed rows (``AttnPreBuild.normed_out``)
+        base = dataclasses.replace(base, feeds_index=True)
     if (build, name) == ("k1", "embed_in"):
         # layer 0 reads the embedding: it owes no post to fold
         base = dataclasses.replace(base, fold=False)
@@ -142,9 +193,9 @@ def test_one_field_changed_is_a_new_binary(cache, build, name):
             "a draft block's rows are code only in the layer kernel's attention "
             "(``kernels.layer``), whose builds this test does not compile"
         )
-    _compile(build, base)
     _compile(build, dataclasses.replace(base, **{name: other[name]}))
-    assert len(_entries(cache)) == 2
+    changed = _entries(cache)
+    assert len(changed) == 1 and changed != base_entries(build, base)
 
 
 @pytest.mark.parametrize("build", ["k1", "k2a", "k2"])
@@ -153,3 +204,18 @@ def test_fp8_attention_build_compiles(cache, build):
     key = dataclasses.replace(BUILDS[build][2], tokens=6, tp=4, kv_fp8=True)
     _compile(build, key)
     assert _entries(cache)
+
+
+@pytest.mark.parametrize(
+    "fields, tag",
+    [
+        ({"tp": 8}, {"tp": 8}),
+        ({"tp": 8, "dp_attention": True}, {"dtp": 8}),
+        ({"tp": 1, "ep": 8, "dp_attention": True}, {"dep": 8}),
+        ({"tp": 8, "ep": 8}, {"tep": 8}),
+    ],
+)
+def test_moe_symbol_names_its_parallel_program(fields, tag):
+    """A standalone K2b's symbol tells apart the programs its key does: the MoE
+    TP under DP attention (``dtp``) is not the TP attention's (``tp``)."""
+    assert MoeBuild(tokens=6, **fields).parallel == tag

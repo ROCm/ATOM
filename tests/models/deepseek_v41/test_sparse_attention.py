@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Unmodified V4 BF16 kernels with V4.1's dimensions and sparse inputs."""
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
 
-pytest.importorskip("aiter", reason="the V4 kernels import the AITER runtime")
+require_gpu_stack("aiter", reason="the V4 kernels import the AITER runtime")
 
 from atom.model_ops.v4_kernels import (
     sparse_attn_v4_paged_2src,

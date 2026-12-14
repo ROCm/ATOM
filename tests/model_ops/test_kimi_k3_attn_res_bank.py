@@ -6,9 +6,10 @@ layer copies its prefix into a slot. Every layer's output matches the loop that
 grew the candidates by `torch.cat`, bit for bit."""
 
 import ast
+from collections.abc import Mapping
 from contextlib import nullcontext
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 import torch
@@ -512,15 +513,32 @@ def _mono_methods(modules):
         "torch": torch,
         "nullcontext": nullcontext,
         "MonoUnsupported": RuntimeError,
-        "width_key": lambda *args: None,
         "kda_metadata": lambda ctx: None,
         "get_forward_context": lambda: None,
         "layer_block": layer_block,
+        "Mapping": Mapping,
+        "MappingProxyType": MappingProxyType,
     }
-    # This is the checked-in production code, with only GPU imports omitted.
-    exec(  # noqa: S102
-        compile(ast.Module(body=[cls], type_ignores=[]), str(path), "exec"), namespace
+    # The runner's base: no fold bound, and its step start (binding a fold
+    # needs the FlyDSL stages).
+    folds = path.parent / "folds.py"
+    base = next(
+        n
+        for n in ast.parse(folds.read_text(), filename=str(folds)).body
+        if isinstance(n, ast.ClassDef) and n.name == "MlaFolds"
     )
+    base.body = [
+        n
+        for n in base.body
+        if isinstance(n, (ast.Assign, ast.AnnAssign))
+        or (isinstance(n, ast.FunctionDef) and n.name == "_fold_step")
+    ]
+    # This is the checked-in production code, with only GPU imports omitted.
+    for tree, src in ((base, folds), (cls, path)):
+        exec(  # noqa: S102
+            compile(ast.Module(body=[tree], type_ignores=[]), str(src), "exec"),
+            namespace,
+        )
     return namespace["K3MonoDecodeRunner"]()
 
 
@@ -533,7 +551,7 @@ def test_mono_fallback_reuses_forward_with_one_aux_tap(monkeypatch, modules):
     x = model.get_input_embeddings(ids)
     reference = _cat_reference(layers, x)
     runner = _mono_methods(modules)
-    runner.inner, runner.widths, runner.ix = model, {None: None}, None
+    runner.inner, runner.kernels, runner.ix = model, {(4, 1): None}, None
     runner.plans = [
         SimpleNamespace(layer_id=i, mono=False, ffn_only=False) for i in range(LAYERS)
     ]
