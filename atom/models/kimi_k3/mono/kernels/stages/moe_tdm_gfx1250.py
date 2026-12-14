@@ -1572,7 +1572,8 @@ def build_moe(
     a group's split launch, the DP section's): the gate/up
     tasks are claimed, not dealt -- a CTA takes the next one from ``state[0]``
     as it starts a task (the claim's round trip under three items; the first
-    under the plan), the union's
+    under the plan; a CTA's claims and its count of them are in registers,
+    read from LDS once a task), the union's
     entries numbered heaviest first -- and the down tiles keep static runs of
     equal cost. A CTA in its down phase found the claims exhausted, so every
     gate/up task it waits on is a running CTA's: no wait depends on a CTA
@@ -1883,30 +1884,29 @@ def build_moe(
                 )
             _lds_barrier()
 
-        def task_count():
-            """The CTA's gate/up tasks: dealt, or (dynamic) claimed so far --
-            ``TASKS_OPEN`` until a claim has come back empty."""
+        # The CTA's gate/up tasks (``have``): dealt, or (dynamic) claimed so
+        # far -- ``TASKS_OPEN`` until a claim has come back empty -- and
+        # (dynamic) the claims of the task it is at and of the next (``claim``,
+        # ``claim_next``). Held in registers and read from LDS once a task,
+        # past the claimer's store: read at every use (several an item, every
+        # wave) they cost 2-3 us a layer (one GPU, one group, uniform routes,
+        # 112 / 224 / 336 / 448 gathered tokens: 61.6 -> 59.9 / 69.2 -> 66.3 /
+        # 71.4 -> 68.7 / 73.0 -> 70.2 us; the same bytes out).
+        have = mine
+        claim = fx.Int32(0)
+        if const_expr(dynamic):
+            have = uniform(fx.ptr_load(claims + 3))
+            claim = uniform(fx.ptr_load(claims))
+        claim_next = claim
+
+        def flat_of(have):
+            return have * k_tiles + downs
+
+        def task_and_expert(n, at, claim, claim_next):
+            """The CTA's ``n``-th gate/up task and its expert (dynamic: from
+            the claim of the task it is at, ``at``, or of the next)."""
             if const_expr(dynamic):
-                return uniform(fx.ptr_load(claims + 3))
-            return mine
-
-        def up_items_now():
-            return task_count() * k_tiles
-
-        def flat_now():
-            return up_items_now() + downs
-
-        def task_of(n):
-            """The CTA's ``n``-th gate/up task (dynamic: the claim of it, one
-            of two in LDS: the current and the next)."""
-            if const_expr(dynamic):
-                return uniform(fx.ptr_load(claims + n % 2)) >> CLAIM_SHIFT
-            return _cta_task(bid, n, ups, balanced)
-
-        def task_and_expert(n):
-            """``task_of(n)`` and its expert: one LDS word (dynamic)."""
-            if const_expr(dynamic):
-                word = uniform(fx.ptr_load(claims + n % 2))
+                word = (n == at).select(claim, claim_next)
                 return word >> CLAIM_SHIFT, word & ((1 << CLAIM_SHIFT) - 1)
             return _cta_task(bid, n, ups, balanced), task_expert(n)
 
@@ -1948,12 +1948,12 @@ def build_moe(
         def expert_lane(i, slot):
             return (i < early).select(8 + slot - first_slot, 24 + slot - late_slot)
 
-        def issue(item, stage):
+        def issue(item, stage, have, at, claim, claim_next):
             buffer = smem.stages.ptr + stage * (SLOT_BYTES // 4)
             scale_buffer = smem.item_scales.ptr + stage * SCALE_WORDS
-            if item < up_items_now():
+            if item < have * k_tiles:
                 n = item // k_tiles
-                task, expert = task_and_expert(n)
+                task, expert = task_and_expert(n, at, claim, claim_next)
                 group0 = expert * (2 * 384 // 16) + task % blocks * UP_GROUPS
                 if wave == WEIGHT_ISSUER:
                     gemv_tdm.load_rows(
@@ -1992,8 +1992,8 @@ def build_moe(
                     if gathers_acts():
                         gather_acts(item, task, stage)
             else:
-                slot, tile = down_tile(item - up_items_now())
-                expert = readlane(experts, expert_lane(item - up_items_now(), slot))
+                slot, tile = down_tile(item - have * k_tiles)
+                expert = readlane(experts, expert_lane(item - have * k_tiles, slot))
                 if wave == WEIGHT_ISSUER:
                     gemv_tdm.load_rows(
                         w2
@@ -2023,27 +2023,27 @@ def build_moe(
                         width=DOWN_STEPS * 64,
                     )
 
-        def ring_wait(item):
-            if item + ring - 2 < flat_now():
+        def ring_wait(item, have):
+            if item + ring - 2 < flat_of(have):
                 rocdl.s_wait_tensorcnt(ring - 2)
             else:
                 rocdl.s_wait_tensorcnt(0)
 
-        def wait_for(item):
+        def wait_for(item, have):
             if const_expr(staged_acts):
                 if gathers_acts():
                     # two gathers a gate/up item issued past this one, none a
                     # down item's
-                    ahead = fx.min(up_items_now() - 1 - item, ring - 2)
+                    ahead = fx.min(have * k_tiles - 1 - item, ring - 2)
                     if ahead <= 0:
                         rocdl.s_wait_tensorcnt(0)
                     for k in range_constexpr(1, ring - 1):
                         if ahead == k:
                             rocdl.s_wait_tensorcnt(2 * k)
                 else:
-                    ring_wait(item)
+                    ring_wait(item, have)
             else:
-                ring_wait(item)
+                ring_wait(item, have)
 
         def acts_slot(stage):
             """Ring slot ``stage``'s staged rows: its picks' latent K tile rows
@@ -2103,20 +2103,20 @@ def build_moe(
         # covers them. A CTA with no gate/up task (whose down tiles reuse
         # this LDS) loads none.
         if const_expr(fused is None):  # noqa: SIM102
-            if task_count() > 0:
+            if have > 0:
                 issue_latent()
         if const_expr(fused is not None):  # noqa: SIM102
-            if task_count() == 0:
+            if have == 0:
                 # Its down rows land where the latent does.
                 rocdl.s_wait_tensorcnt(0)
         if const_expr(rolled):
             for first_item in range(fx.Int32(0), fx.Int32(ring - 1), unroll=1):
-                if first_item < flat_now():
-                    issue(first_item, first_item)
+                if first_item < flat_of(have):
+                    issue(first_item, first_item, have, 0, claim, claim_next)
         else:
             for ahead in range_constexpr(ring - 1):
-                if ahead < flat_now():
-                    issue(fx.Int32(ahead), ahead)
+                if ahead < flat_of(have):
+                    issue(fx.Int32(ahead), ahead, have, 0, claim, claim_next)
         if const_expr(profile):  # noqa: SIM102
             if tid == 0:
                 st_dev(fx.Int32(_realtime()), state, MOE_STATE_WORDS + 256 * 11 + bid)
@@ -2140,8 +2140,10 @@ def build_moe(
 
         up_start = clock()
         n = fx.Int32(0)
-        while n < task_count():
-            task = task_of(n)
+        while n < have:
+            task = _cta_task(bid, n, ups, balanced)
+            if const_expr(dynamic):
+                task = claim >> CLAIM_SHIFT
             # dynamic: the next task's claim out now, stored three items on
             next_claim = fx.Int32(0)
             if const_expr(dynamic):  # noqa: SIM102
@@ -2164,15 +2166,22 @@ def build_moe(
                 for k_tile in range(fx.Int32(0), fx.Int32(resident), unroll=1):
                     k_item = n * k_tiles + k_tile
                     k_before = clock()
-                    wait_for(k_item)
+                    wait_for(k_item, have)
                     if k_tile == publish_at:
                         rocdl.s_wait_storecnt(0)
                     _lds_barrier()
                     up_wait = up_wait + since(k_before)
                     if (k_tile == publish_at) & (tid == 0) & (pending >= 0):
                         publish(pending)
-                    if k_item + ring - 1 < flat_now():
-                        issue(k_item + ring - 1, (k_item + ring - 1) % ring)
+                    if k_item + ring - 1 < flat_of(have):
+                        issue(
+                            k_item + ring - 1,
+                            (k_item + ring - 1) % ring,
+                            have,
+                            n,
+                            claim,
+                            claim_next,
+                        )
                     k_stage = smem.stages.ptr + (k_item % ring) * (SLOT_BYTES // 4)
                     if const_expr(wide):  # noqa: SIM102
                         if wave < UP_ROWS // 64:
@@ -2270,17 +2279,30 @@ def build_moe(
                 for g_tile in range(fx.Int32(resident), fx.Int32(k_tiles), unroll=1):
                     g_item = n * k_tiles + g_tile
                     g_before = clock()
-                    wait_for(g_item)
+                    wait_for(g_item, have)
                     if const_expr(publish_at >= resident):  # noqa: SIM102
                         if g_tile == publish_at:
                             rocdl.s_wait_storecnt(0)
                     _lds_barrier()
                     up_wait = up_wait + since(g_before)
+                    if const_expr(dynamic):  # noqa: SIM102
+                        # the claimer's stores of K tile 3, a barrier on: the
+                        # next task's claim, or that there is none
+                        if g_tile == 4:
+                            have = uniform(fx.ptr_load(claims + 3))
+                            claim_next = uniform(fx.ptr_load(claims + (n + 1) % 2))
                     if const_expr(publish_at >= resident):  # noqa: SIM102
                         if (g_tile == publish_at) & (tid == 0) & (pending >= 0):
                             publish(pending)
-                    if g_item + ring - 1 < flat_now():
-                        issue(g_item + ring - 1, (g_item + ring - 1) % ring)
+                    if g_item + ring - 1 < flat_of(have):
+                        issue(
+                            g_item + ring - 1,
+                            (g_item + ring - 1) % ring,
+                            have,
+                            n,
+                            claim,
+                            claim_next,
+                        )
                     if const_expr(dynamic):  # noqa: SIM102
                         # the next task's claim in LDS a barrier before its first
                         # item issues (ring - 1 items ahead, from K tile 4 on)
@@ -2412,7 +2434,7 @@ def build_moe(
             for tile_k in range_constexpr(0 if rolled else k_tiles):
                 item = n * k_tiles + tile_k
                 before = clock()
-                wait_for(item)
+                wait_for(item, have)
                 if const_expr(tile_k == publish_at):
                     rocdl.s_wait_storecnt(0)
                 _lds_barrier()
@@ -2420,8 +2442,15 @@ def build_moe(
                 if const_expr(tile_k == publish_at):  # noqa: SIM102
                     if (tid == 0) & (pending >= 0):
                         publish(pending)
-                if item + ring - 1 < flat_now():
-                    issue(item + ring - 1, (item + ring - 1) % ring)
+                if item + ring - 1 < flat_of(have):
+                    issue(
+                        item + ring - 1,
+                        (item + ring - 1) % ring,
+                        have,
+                        n,
+                        claim,
+                        claim_next,
+                    )
                 stage = smem.stages.ptr + (item % ring) * (SLOT_BYTES // 4)
                 # One branch a wave (6 and 7 hold no rows), then every K step's
                 # weights and scales loaded ahead of the first tile's WMMA chain:
@@ -2566,6 +2595,7 @@ def build_moe(
                     _lds_barrier()
             up_epilogue = up_epilogue + since(before)
             pending = slot * FLAG_WORDS + block
+            claim = claim_next
             n = n + 1
         rocdl.s_wait_storecnt(0)
         _lds_barrier()
@@ -2647,13 +2677,20 @@ def build_moe(
                             + at % INTER_ROW_WORDS,
                         )
             current = slot
-            item = up_items_now() + i
+            item = have * k_tiles + i
             before = clock()
-            wait_for(item)
+            wait_for(item, have)
             _lds_barrier()
             down_wait = down_wait + since(before)
-            if item + ring - 1 < flat_now():
-                issue(item + ring - 1, (item + ring - 1) % ring)
+            if item + ring - 1 < flat_of(have):
+                issue(
+                    item + ring - 1,
+                    (item + ring - 1) % ring,
+                    have,
+                    n,
+                    claim,
+                    claim_next,
+                )
             stage = smem.stages.ptr + (item % ring) * (SLOT_BYTES // 4)
             item_scale = (
                 smem.item_scales.ptr
