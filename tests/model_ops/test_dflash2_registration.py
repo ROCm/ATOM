@@ -103,6 +103,20 @@ def test_atom_adapter_source_contains_no_kernel_or_registration(module_path):
     assert "@triton.jit" not in source
 
 
+def test_atom_selector_kernel_remains_an_explicitly_owned_runtime_boundary():
+    source = (ROOT / "atom/spec_decode/dflash2_selector.py").read_text(encoding="utf-8")
+
+    assert "import triton" in source
+    assert "@triton.jit" in source
+    assert "_dflash2_philox_select_kernel" in source
+    assert "DFLASH2_DRAW_SEED" in source
+    assert "self.seeds" in source
+    assert "self.positions" in source
+    assert "self.q_store" in source
+    assert "sample_and_publish" in source
+    assert "direct_register_custom_op" not in source
+
+
 @pytest.mark.parametrize(
     ("module_path", "wrapper_name", "arg_count"),
     [
