@@ -1,19 +1,18 @@
 //! vLLM load read: `/metrics` gauges per engine, the LoadMonitor round into
 //! `power_of_two`, and `dp_size` discovery from the same `/metrics`.
-use super::*;
+use super::{tests::metrics_server, *};
 use crate::{
-    core::{steps::worker::local::get_dp_info, BasicWorkerBuilder, DPAwareWorkerBuilder},
+    config::BackendType,
+    core::{
+        backend_profile::DpSizeSource, steps::worker::local::get_dp_info, BasicWorkerBuilder,
+        DPAwareWorkerBuilder,
+    },
     policies::{LoadBalancingPolicy, PowerOfTwoPolicy, SelectWorkerInfo},
 };
 
-/// Serves `body` at `/metrics` only and returns the server's base URL.
-async fn metrics_server(body: &'static str) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let app =
-        axum::Router::new().route("/metrics", axum::routing::get(move || async move { body }));
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    url
+/// The DP info of the vLLM server at `url`, as `--backend vllm` discovers it.
+async fn vllm_dp_info(url: &str) -> Result<crate::core::steps::worker::local::DpInfo, String> {
+    get_dp_info(url, None, None, DpSizeSource::VllmMetrics).await
 }
 
 /// Engine 0: 3 running, 1 waiting, KV 0.5. Engine 1: 2 running, 0 waiting, KV 0.25.
@@ -101,9 +100,12 @@ async fn loads_by_url(workers: &[Arc<dyn Worker>]) -> (WorkerLoadsResult, HashMa
     for worker in workers {
         registry.register(Arc::clone(worker));
     }
-    let result =
-        WorkerManager::get_all_worker_loads(&registry, &reqwest::Client::new(), BackendType::Vllm)
-            .await;
+    let result = WorkerManager::get_all_worker_loads(
+        &registry,
+        &reqwest::Client::new(),
+        BackendType::Vllm.into(),
+    )
+    .await;
     let loads = result
         .loads
         .iter()
@@ -152,7 +154,7 @@ async fn engine_split_gives_each_rank_its_engine_and_a_rankless_worker_every_eng
 #[tokio::test]
 async fn dp_discovery_counts_engines_from_zero() {
     let two = metrics_server(TWO_ENGINES).await;
-    let info = get_dp_info(&two, None, None).await.unwrap();
+    let info = vllm_dp_info(&two).await.unwrap();
     assert_eq!(info.dp_size, 2);
 
     let shifted = metrics_server(
@@ -160,20 +162,20 @@ async fn dp_discovery_counts_engines_from_zero() {
          vllm:engine_sleep_state{engine=\"3\",model_name=\"m\",sleep_state=\"awake\"} 1.0\n",
     )
     .await;
-    let err = get_dp_info(&shifted, None, None).await.unwrap_err();
+    let err = vllm_dp_info(&shifted).await.unwrap_err();
     assert!(err.contains("not 0..n"), "{err}");
 }
 
 #[tokio::test]
 async fn dp_discovery_counts_engines_before_any_request() {
     let idle = metrics_server(DP2_BEFORE_ANY_REQUEST).await;
-    assert_eq!(get_dp_info(&idle, None, None).await.unwrap().dp_size, 2);
+    assert_eq!(vllm_dp_info(&idle).await.unwrap().dp_size, 2);
 }
 
 #[tokio::test]
 async fn dp_discovery_counts_an_engine_that_has_served_no_request() {
     let partial = metrics_server(DP2_AFTER_ENGINE_0_SERVED).await;
-    assert_eq!(get_dp_info(&partial, None, None).await.unwrap().dp_size, 2);
+    assert_eq!(vllm_dp_info(&partial).await.unwrap().dp_size, 2);
 }
 
 #[tokio::test]
@@ -185,7 +187,7 @@ async fn dp_discovery_tells_why_the_parser_rejects_the_engines() {
          vllm:engine_sleep_state{engine=\"0\",model_name=\"m\",sleep_state=\"awake\"} 1.0\n",
     )
     .await;
-    let err = get_dp_info(&twice, None, None).await.unwrap_err();
+    let err = vllm_dp_info(&twice).await.unwrap_err();
     let reason = format!(
         "Cannot parse vllm:engine_sleep_state at {twice}/metrics: Found two metrics with the same labelset"
     );
@@ -199,7 +201,7 @@ async fn a_histogram_with_a_negative_sum_costs_neither_the_load_nor_the_dp_size(
     let (result, loads) = loads_by_url(std::slice::from_ref(&worker)).await;
     assert_eq!(loads[worker.url()], 3250);
     assert_eq!((result.successful, result.failed), (1, 0));
-    assert_eq!(get_dp_info(&server, None, None).await.unwrap().dp_size, 1);
+    assert_eq!(vllm_dp_info(&server).await.unwrap().dp_size, 1);
 }
 
 #[tokio::test]
@@ -220,17 +222,18 @@ async fn failed_read_drops_the_stale_value_and_falls_back_to_request_counts() {
     let (up, down, partial) = (&workers[0], &workers[1], &workers[2]);
     // By the stale cache the down worker is lighter; by router-local counts it is not.
     let policy = PowerOfTwoPolicy::new();
-    policy.update_loads(&HashMap::from([
-        (up.url().to_string(), 9000),
-        (down.url().to_string(), 0),
-    ]));
+    let stale = HashMap::from([(up.url().to_string(), 9000), (down.url().to_string(), 0)]);
+    policy.update_loads(&SampledLoads::new(stale, Some(1000)));
     for _ in 0..3 {
         down.increment_load();
     }
 
     let (result, loads) = loads_by_url(&workers).await;
     assert_eq!((loads[down.url()], loads[partial.url()]), (-1, -1));
-    policy.update_loads(&cacheable_loads(&result.loads));
+    policy.update_loads(&SampledLoads::new(
+        cacheable_loads(&result.loads),
+        Some(1000),
+    ));
 
     let pair = [Arc::clone(up), Arc::clone(down)];
     let (selected, decision) = policy

@@ -17,7 +17,7 @@ use crate::{
         model_profile::{ModelProfile, ModelProfiles},
         prepare_pool::PrepareHandle,
         steps::WorkflowEngines,
-        JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
+        BackendProfile, JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
     },
     kv_events::KvEventMonitor,
     kv_storage::StorageSources,
@@ -54,6 +54,9 @@ pub struct AppContext {
     pub prepare_pool: PrepareHandle,
     pub client: Client,
     pub router_config: RouterConfig,
+    /// What `router_config.backend` means for a worker's load, DP size, KV event block
+    /// size and DP rank: read here, not from the backend, by whoever needs one of them.
+    pub backend_profile: BackendProfile,
     pub rate_limiter: Option<Arc<TokenBucket>>,
     pub admission: Arc<crate::core::admission::AdmissionController>,
     pub tokenizer_registry: Arc<TokenizerRegistry>,
@@ -345,6 +348,7 @@ impl AppContextBuilder {
                 .ok_or(AppContextBuildError("prepare_pool"))?,
             admission,
             client,
+            backend_profile: BackendProfile::of(router_config.backend),
             router_config,
             rate_limiter: self.rate_limiter,
             tokenizer_registry: self
@@ -501,7 +505,7 @@ impl AppContextBuilder {
                 .expect("policy_registry must be set")
                 .clone(),
             client.clone(),
-            config.backend,
+            BackendProfile::of(config.backend),
             config.load_sample_interval_secs(),
         )));
         self
