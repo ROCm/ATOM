@@ -132,6 +132,21 @@ def test_rmsnorm_class_route_filters_widths_and_dtypes(fake_ck):
     assert fake_ck == [(2, 16)]
 
 
+def test_rmsnorm_class_route_hands_rows_to_the_kernel(fake_ck):
+    # AITER sends 2-D input to its tuned HIP kernel and other ranks to a generic one
+    routes.patch_rmsnorm_class(_Norm)
+    norm = _Norm(16).bfloat16()
+    x = torch.randn(2, 3, 16, dtype=torch.bfloat16)
+    out = norm(x)
+    assert fake_ck == [(6, 16)]
+    assert out.shape == x.shape
+    assert torch.equal(out, _ref_rms_norm(x, norm.weight, norm.eps))
+    xg = x.clone().requires_grad_(True)
+    norm(xg).sum().backward()
+    assert fake_ck == [(6, 16), (6, 16)]
+    assert xg.grad.shape == x.shape and norm.weight.grad.shape == (16,)
+
+
 def test_rmsnorm_class_route_backward_is_the_fp32_formula(fake_ck):
     routes.patch_rmsnorm_class(_Norm)
     norm = _Norm(16).bfloat16()

@@ -90,7 +90,7 @@ def torch_layernorm_stats() -> dict[str, int]:
 
 
 class _CKRMSNorm(torch.autograd.Function):
-    """AITER CK ``rms_norm`` forward; the backward is the RMSNorm formula in fp32."""
+    """AITER ``rms_norm`` forward; the backward is the RMSNorm formula in fp32."""
 
     @staticmethod
     def forward(ctx, x, weight, eps, fn):
@@ -117,13 +117,15 @@ class _CKRMSNorm(torch.autograd.Function):
 
 
 def patch_rmsnorm_class(cls, widths=None) -> bool:
-    """Route ``cls.forward`` (an RMSNorm with ``weight`` and ``eps``) to AITER's CK ``rms_norm``.
+    """Route ``cls.forward`` (an RMSNorm with ``weight`` and ``eps``) to AITER's ``rms_norm``.
 
     For models whose RMSNorm class only the caller knows; ``widths`` limits the route to
     those hidden sizes. bf16 input and weight on the GPU only; other calls keep the original forward.
-    The kernel normalizes and multiplies by the weight in one pass without the bf16
-    rounding in between, so it is not bit-identical to the eager formula. It has no
-    backward: grad-enabled calls compute the gradients from the formula in fp32.
+    The input goes to the kernel as ``(rows, n)``: AITER sends 2-D bf16 input to its tuned
+    HIP kernel and any other rank to a slower generic one. The kernel normalizes and
+    multiplies by the weight in one pass without the bf16 rounding in between, so it is
+    not bit-identical to the eager formula. It has no backward: grad-enabled calls
+    compute the gradients from the formula in fp32.
     Returns False if ``cls`` was already patched.
     """
     if getattr(cls.forward, "_lumen_ck_rmsnorm", False):
@@ -145,15 +147,18 @@ def patch_rmsnorm_class(cls, widths=None) -> bool:
             from aiter.ops.rmsnorm import rms_norm
 
             state["rms"] = rms_norm
-        x = x.contiguous()
+        shape = x.shape
+        rows = x.contiguous().view(-1, shape[-1])
         if torch.is_grad_enabled() and (x.requires_grad or self.weight.requires_grad):
-            return _CKRMSNorm.apply(x, self.weight, float(self.eps), state["rms"])
-        return state["rms"](x, self.weight, float(self.eps))
+            y = _CKRMSNorm.apply(rows, self.weight, float(self.eps), state["rms"])
+        else:
+            y = state["rms"](rows, self.weight, float(self.eps))
+        return y.view(shape)
 
     forward._lumen_ck_rmsnorm = True
     forward._lumen_previous = previous
     cls.forward = forward
-    logger.info("%s runs on AITER's CK rms_norm", cls.__name__)
+    logger.info("%s runs on AITER's rms_norm", cls.__name__)
     return True
 
 
