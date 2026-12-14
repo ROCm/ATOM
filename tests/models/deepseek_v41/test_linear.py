@@ -249,12 +249,66 @@ def test_one_token_takes_the_fused_quant_gemv(
     linear_modules, per_channel_config, monkeypatch
 ):
     """One unquantized token on the preshuffled weight runs AITER's quant +
-    GEMV launch; more tokens, a quantized input or an AITER without the op keep
-    the per-token quant and the GEMM."""
+    GEMV launch, with the layer's own weight and scale."""
+    _, module, seen = _fused_dispatch_case(
+        linear_modules, per_channel_config, monkeypatch
+    )
+    token = torch.randn(1, 1, 256, dtype=torch.bfloat16)
+    assert torch.equal(module(token), torch.ones(1, 1, 512))
+    assert seen == [("fused", (1, 256))]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "two_tokens",
+        "quantized_input",
+        "bias",
+        "fp16_output",
+        "unshuffled_weight",
+        "unsupported_shape",
+        "aiter_without_the_op",
+    ],
+)
+def test_the_fused_quant_gemv_leaves_every_other_call_alone(
+    linear_modules, per_channel_config, monkeypatch, case
+):
+    """Each condition the fused launch does not cover keeps the per-token quant
+    and the GEMM; a bias still reaches the output."""
+    linear, module, seen = _fused_dispatch_case(
+        linear_modules, per_channel_config, monkeypatch, bias=case == "bias"
+    )
+    x = torch.randn(1, 1, 256, dtype=torch.bfloat16)
+    args, kwargs, calls = (x,), {}, ["quant", "gemm"]
+    if case == "two_tokens":
+        args = (torch.randn(2, 256, dtype=torch.bfloat16),)
+    elif case == "quantized_input":
+        args, calls = (x, torch.ones(1, 1, 1)), ["gemm"]
+    elif case == "fp16_output":
+        kwargs["otype"] = torch.float16
+    elif case == "unshuffled_weight":
+        module.weight.is_shuffled = False
+    elif case == "unsupported_shape":
+        monkeypatch.setattr(
+            linear, "gemm_a8w8_bpreshuffle_fused_quant_supported", lambda x, w: False
+        )
+    elif case == "aiter_without_the_op":
+        monkeypatch.setattr(linear, "gemm_a8w8_bpreshuffle_fused_quant", None)
+    y = module(*args, **kwargs)
+    assert [name for name, *_ in seen] == calls
+    if case == "bias":
+        assert torch.equal(y, torch.full((1, 1, 512), 3.0))
+
+
+def _fused_dispatch_case(linear_modules, per_channel_config, monkeypatch, bias=False):
+    """A per-channel FP8 linear whose quant, GEMM and fused launch record
+    their calls; the fused one is available and accepts any shape."""
     linear, group = linear_modules
     group.world_size = 1
     module = linear.ReplicatedLinear(256, 512, quant_config=per_channel_config)
     module.weight.is_shuffled = True
+    if bias:
+        module.bias = torch.nn.Parameter(torch.full((512,), 3.0), requires_grad=False)
     seen = []
 
     def quant(x, quant_dtype, scale=None):
@@ -277,20 +331,7 @@ def test_one_token_takes_the_fused_quant_gemv(
     monkeypatch.setattr(
         linear, "gemm_a8w8_bpreshuffle_fused_quant_supported", lambda x, w: True
     )
-    token = torch.randn(1, 1, 256, dtype=torch.bfloat16)
-    assert torch.equal(module(token), torch.ones(1, 1, 512))
-    assert seen == [("fused", (1, 256))]
-    for args, calls in (
-        ((torch.randn(2, 256, dtype=torch.bfloat16),), ["quant", "gemm"]),
-        ((token, torch.ones(1, 1, 1)), ["gemm"]),
-    ):
-        seen.clear()
-        module(*args)
-        assert [name for name, *_ in seen] == calls
-    monkeypatch.setattr(linear, "gemm_a8w8_bpreshuffle_fused_quant", None)
-    seen.clear()
-    module(token)
-    assert [name for name, *_ in seen] == ["quant", "gemm"]
+    return linear, module, seen
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
