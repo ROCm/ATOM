@@ -1098,3 +1098,64 @@ def test_a_group_whose_prompt_fills_the_sequence_never_reaches_a_server() -> Non
     assert groups.finish(handle) is not None
     assert [r["token_ids"] for r in assembled] == [[], []]
     assert [r["prompt_token_ids"] for r in assembled] == [[1] * 6] * 2
+
+
+def test_atom_tp2_rejects_trainer_fp8_before_starting_receivers() -> None:
+    from atomrl.core.config import WeightSyncConfig
+
+    trainer = _force_on_policy_trainer()
+    trainer._ray_use_atom = True
+    trainer._ray_rollout_mgr = SimpleNamespace(num_replicas=1, tensor_parallel_size=2)
+    trainer._actor_wg = SimpleNamespace(num_workers=2)
+    trainer.config.weight_sync = WeightSyncConfig(fp8_quantize=True)
+    with pytest.raises(RuntimeError, match="fp8_quantize.*vLLM"):
+        trainer._sync_weights_ipc()
+
+
+def test_atom_wake_budget_respects_the_engine_tp_override(tmp_path) -> None:
+    trainer = _force_on_policy_trainer()
+    trainer._ray_use_atom = True
+    trainer.config.policy.model_name = str(tmp_path)
+    (tmp_path / "model.safetensors").write_bytes(bytes(800))
+    gen = trainer.config.policy.generation
+    gen.atom_cfg.tensor_parallel_size = 1
+    gen.atom_cfg.engine_kwargs = {"tensor_parallel_size": 2}
+    bucket = gen.vllm_cfg.update_weights_bucket_megabytes << 20
+    assert trainer._atom_weight_wake_bytes() == 500 + 2 * bucket + (8 << 30)
+
+
+@pytest.mark.parametrize("mode", ["sequence", "token", "bypass", "force"])
+def test_native_masks_bad_rollout_before_is_and_token_count(mode) -> None:
+    from atomrl.algorithms.rollout_correction import rollout_is_weights
+
+    trainer = _force_on_policy_trainer()
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    mask = torch.tensor([[0, 1, 1, 1]])
+    rollout = torch.tensor([[float("inf"), -2.0, float("nan"), -3.0]])
+    old = torch.tensor([[0.0, -2.0, -1.0, -3.0]])
+    if mode == "bypass":
+        old = rollout
+    elif mode == "force":
+        old = None
+    batch = trainer._rollout_batch_tensors(
+        sequences=torch.ones(1, 5, dtype=torch.long),
+        seq_mask=torch.ones(1, 5),
+        prompt_lengths=[2],
+        response_mask=mask,
+        old_log_probs=old,
+        ref_log_probs=None,
+        rewards=torch.ones(1),
+        rollout_lp=rollout,
+        rollout_ragged={},
+    )
+    assert mask.sum() == 3  # original denominator for the dropped-token metric
+    updated = batch["response_mask"]
+    assert updated.tolist() == [[0, 1, 0, 1]]
+    assert int(updated.sum()) == 2
+    assert torch.isfinite(batch["rollout_log_probs"]).all()
+    if old is not None:
+        ratio = batch["old_log_probs"] - batch["rollout_log_probs"]
+        weights, _ = rollout_is_weights(
+            ratio, updated, "sequence" if mode == "sequence" else "token"
+        )
+        assert weights.tolist() == [[0, 1, 0, 1]]

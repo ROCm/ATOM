@@ -13,7 +13,7 @@ from atomrl.utils.ib_devices import ib_devices_matching
 @pytest.fixture
 def root(tmp_path):
     for name in ("ionic_0", "ionic_1", "ionic_7", "mlx5_0"):
-        (tmp_path / name).mkdir()
+        (tmp_path / name / "ports" / "1").mkdir(parents=True)
     return tmp_path
 
 
@@ -37,3 +37,11 @@ def test_the_value_selects_devices_as_nccl_ib_hca_does(root, spec, devices):
 
 def test_no_rdma_class_selects_nothing(tmp_path):
     assert ib_devices_matching("ionic", tmp_path / "missing") == []
+
+
+def test_port_filters_match_at_least_one_selected_port(root):
+    (root / "mlx5_0" / "ports" / "2").mkdir()
+    assert ib_devices_matching("=mlx5_0:3", root) == []
+    assert ib_devices_matching("mlx5:2", root) == ["mlx5_0"]
+    assert "mlx5_0" in ib_devices_matching("^=mlx5_0:1", root)
+    assert "mlx5_0" not in ib_devices_matching("^=mlx5_0:1,mlx5_0:2", root)

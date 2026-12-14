@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import functools
 import gc
 import logging
 import os
@@ -113,6 +114,14 @@ def _whole_tensors(params):
 
     for name, param in params:
         yield name, param.full_tensor() if isinstance(param, DTensor) else param
+
+
+@functools.lru_cache(maxsize=1)
+def _warn_vram_fallback() -> None:
+    logger.warning(
+        "Cannot read driver VRAM usage. Falling back to mem_get_info, which "
+        "can report memory as free before the driver has cleared it."
+    )
 
 
 def _drop_rope_tables() -> None:
@@ -917,7 +926,7 @@ class AtomActorWorker(BaseWorker):
         torch.cuda.empty_cache()
         after = float(torch.cuda.memory_reserved())
         if drain and getattr(self, "_vram_count_offset", None) is not None:
-            wait_s = self._wait_until_cleared()
+            wait_s = self._wait_until_cleared(free_before, before - after)
         else:
             wait_s = self._wait_until_free(
                 used_before, free_before, before - after, need_free_bytes
@@ -968,14 +977,21 @@ class AtomActorWorker(BaseWorker):
                 ):
                     return True
                 return used <= used_before - released + (2 << 30)
-            return torch.cuda.mem_get_info()[0] >= free_before + released - (1 << 30)
+            _warn_vram_fallback()
+            free, total = torch.cuda.mem_get_info()
+            target = min(total, free_before + released - (1 << 30))
+            if need_free_bytes is not None:
+                target = min(target, need_free_bytes)
+            return free >= target
 
         start = time.monotonic()
         while not freed() and time.monotonic() - start < timeout_s:
             time.sleep(0.1)
         return time.monotonic() - start
 
-    def _wait_until_cleared(self, timeout_s: float = 30.0) -> float:
+    def _wait_until_cleared(
+        self, free_before: float, released: float, timeout_s: float = 30.0
+    ) -> float:
         """Wait until the driver has cleared everything this device released.
 
         The runtime counts released memory free at once and the driver's used
@@ -986,9 +1002,10 @@ class AtomActorWorker(BaseWorker):
 
         def cleared() -> bool:
             used = self._device_vram_used()
-            if used is None:
-                return True
             free, total = torch.cuda.mem_get_info()
+            if used is None:
+                _warn_vram_fallback()
+                return free >= min(total, free_before + released - (1 << 30))
             return used - (total - free) <= self._vram_count_offset + (1 << 30)
 
         start = time.monotonic()
@@ -1826,31 +1843,20 @@ class AtomActorWorker(BaseWorker):
         is_atom = (
             str(
                 get_nested_config(
-                    self.config,
-                    "policy",
-                    "generation_backend",
-                    default="",
+                    self.config, "policy", "generation_backend", default=""
                 )
-                or ""
-            )
+            ).lower()
             == "atom"
         )
-        # Each backend sizes its replicas from its own section; an ATOM run's
-        # vllm_cfg keeps the default TP of 1.
-        rollout_tp = max(
-            1,
-            int(
-                get_nested_config(
-                    self.config,
-                    "policy",
-                    "generation",
-                    "atom_cfg" if is_atom else "vllm_cfg",
-                    "tensor_parallel_size",
-                    default=1,
-                )
-                or 1
-            ),
-        )
+        section = "atom_cfg" if is_atom else "vllm_cfg"
+        path = ("policy", "generation", section)
+        tp = get_nested_config(self.config, *path, "tensor_parallel_size", default=1)
+        if is_atom:
+            # The replica manager applies engine_kwargs last.
+            tp = get_nested_config(
+                self.config, *path, "engine_kwargs", "tensor_parallel_size", default=tp
+            )
+        rollout_tp = max(1, int(tp or 1))
         replica_rank = self.rank // rollout_tp
         local_rank = self.rank % rollout_tp
         handle = (
@@ -1899,12 +1905,13 @@ class AtomActorWorker(BaseWorker):
                 if isinstance(param, DTensor):
                     param.full_tensor()
             gather_s = time.perf_counter() - t0
+            peak = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0
             return {
                 "gather_s": gather_s,
                 "send_s": 0.0,
                 "total_s": gather_s,
-                "peak_alloc_gb": 0.0,
-                "peak_extra_gb": 0.0,
+                "peak_alloc_gb": peak / gb,
+                "peak_extra_gb": max(0.0, peak - alloc0) / gb,
             }
 
         def _gen():

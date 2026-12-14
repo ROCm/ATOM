@@ -162,3 +162,23 @@ def test_release_drops_the_cached_rope_tables_first(monkeypatch):
     object.__new__(AtomActorWorker).free_cached_memory()
 
     assert order == ["rope", "empty"]
+
+
+def test_drain_falls_back_to_runtime_when_sysfs_disappears(monkeypatch) -> None:
+    _fake_cuda(monkeypatch, [20 * GB, 60 * GB, 190 * GB], [270 * GB, 100 * GB])
+    _no_sysfs(monkeypatch)
+    sleeps = []
+    _fake_clock(monkeypatch, sleeps.append)
+    actor = object.__new__(AtomActorWorker)
+    actor._vram_count_offset = 0
+    actor.free_cached_memory(drain=True)
+    assert len(sleeps) == 1
+
+
+def test_runtime_fallback_respects_the_next_wake_target(monkeypatch) -> None:
+    _fake_cuda(monkeypatch, [20 * GB, 60 * GB, 190 * GB], [270 * GB, 100 * GB])
+    _no_sysfs(monkeypatch)
+    sleeps = []
+    _fake_clock(monkeypatch, sleeps.append)
+    object.__new__(AtomActorWorker).free_cached_memory(need_free_bytes=50 * GB)
+    assert not sleeps

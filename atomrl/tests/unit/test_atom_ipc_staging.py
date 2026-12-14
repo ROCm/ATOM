@@ -117,3 +117,33 @@ def test_each_bucket_is_staged_on_gpu_0_only(monkeypatch, allocations) -> None:
     for name, values in weights.items():
         assert torch.equal(server.engine.received[name], values)
     assert socket.acks == 1 + len(buckets)
+
+
+def test_shm_acknowledges_the_last_bucket_after_loading(monkeypatch) -> None:
+    sender = torch.zeros(128, dtype=torch.uint8)
+    values = torch.arange(4, dtype=torch.float32)
+    socket = Socket(
+        sender,
+        [
+            ({"name": "test"}, None),
+            _bucket({"a": values}, False),
+            _bucket({"b": values + 1}, True),
+        ],
+    )
+    monkeypatch.setattr(
+        atom_ray_server.zmq,
+        "Context",
+        lambda: SimpleNamespace(socket=lambda kind: socket, term=lambda: None),
+    )
+    monkeypatch.setattr(
+        atom_ray_server.shared_memory,
+        "SharedMemory",
+        lambda name: SimpleNamespace(buf=sender.numpy(), close=lambda: None),
+    )
+    server = object.__new__(ATOMRayServer)
+    server._get_zmq_handle = lambda: "ipc://test"
+    server.engine = Engine()
+    server._update_weights_from_shm_sync(VERSION)
+    assert torch.equal(server.engine.received["a"], values)
+    assert torch.equal(server.engine.received["b"], values + 1)
+    assert socket.acks == 3

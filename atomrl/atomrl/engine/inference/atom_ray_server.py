@@ -771,6 +771,9 @@ class ATOMRayServer:
                         return
 
             self.engine.load_weights(weights(), mode="shm")
+            # The sender waits for a reply even on the final bucket. Only let
+            # it release the shared buffer after the engine has consumed it.
+            socket.send(b"")
         finally:
             if shm is not None:
                 shm.close()

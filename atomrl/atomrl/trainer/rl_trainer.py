@@ -942,7 +942,14 @@ class RLTrainer:
             else:
                 total = float(sum(p.stat().st_size for p in root.glob("*.safetensors")))
             if total > 0:
-                tp = int(getattr(gen.atom_cfg, "tensor_parallel_size", 1) or 1)
+                extra = getattr(gen.atom_cfg, "engine_kwargs", None) or {}
+                tp = int(
+                    extra.get(
+                        "tensor_parallel_size",
+                        getattr(gen.atom_cfg, "tensor_parallel_size", 1),
+                    )
+                    or 1
+                )
                 bucket = float(gen.vllm_cfg.update_weights_bucket_megabytes) * (1 << 20)
                 value = 1.25 * total / tp + 2 * bucket + 8.0 * (1 << 30)
         except (OSError, KeyError, TypeError, ValueError):
@@ -1342,6 +1349,20 @@ class RLTrainer:
         if ref_log_probs is not None:
             tensors["ref_log_probs"] = ref_log_probs
         if rollout_lp is not None:
+            if (
+                self._megatron_native
+                and self.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs
+            ):
+                # Sequence IS reduces a whole row before the actor sees it.
+                # Remove bad tokens here so both IS and the global token count
+                # see the same mask. Bypass mode aliases old and rollout LPs.
+                bad = ~torch.isfinite(rollout_lp)
+                response_mask = response_mask.masked_fill(bad, 0)
+                tensors["response_mask"] = response_mask
+                clean_lp = rollout_lp.masked_fill(bad, 0.0)
+                if old_log_probs is rollout_lp:
+                    tensors["old_log_probs"] = clean_lp
+                rollout_lp = clean_lp
             tensors["rollout_log_probs"] = rollout_lp
         self._attach_score_centering_head(
             tensors, rollout_ragged, seq_mask, prompt_lengths, response_mask
@@ -1494,6 +1515,11 @@ class RLTrainer:
             self._sync_weights_safetensors(mgr)
             return
 
+        if fp8_sync and getattr(self, "_ray_use_atom", False):
+            raise RuntimeError(
+                "weight_sync.fp8_quantize requires a vLLM FP8 rollout. "
+                "ATOM IPC accepts unquantized weights only."
+            )
         vcfg = self.config.policy.generation.vllm_cfg
         bmb = int(vcfg.update_weights_bucket_megabytes)
         use_shm = bool(vcfg.use_shm)
@@ -5905,6 +5931,14 @@ class RLTrainer:
                 rollout_lp=rollout_lp,
                 rollout_ragged=rollout_ragged,
             )
+            dropped_fraction = None
+            if tensors["response_mask"] is not response_mask:
+                count = response_mask.sum()
+                response_mask = tensors["response_mask"]
+                dropped_fraction = float(
+                    (count - response_mask.sum()) / count.clamp_min(1)
+                )
+                old_log_probs = tensors.get("old_log_probs")
             batch = DataProto(
                 tensors=tensors,
                 meta={
@@ -6074,6 +6108,11 @@ class RLTrainer:
                 _t = metrics.pop(f"{_src}_tok", None)
                 if _s is not None and _t:
                     metrics[_dst] = _s / _t
+            if dropped_fraction is not None:
+                # The actor only sees sanitized log-probs on this path.
+                metrics["rollout_corr/nonfinite_rollout_logprob_frac"] = (
+                    dropped_fraction
+                )
             self._finalize_score_centering_metrics(metrics)
             self._finalize_mismatch_metrics(metrics)
 

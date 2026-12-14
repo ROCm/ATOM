@@ -26,11 +26,23 @@ def ib_devices_matching(spec: str, root: Path | None = None) -> list[str]:
     spec = spec.removeprefix("^")
     exact = spec.startswith("=")
     spec = spec.removeprefix("=")
-    names = [e.split(":")[0].strip() for e in spec.split(",") if e.strip()]
-    if not names:
+    entries = [item.strip().partition(":") for item in spec.split(",") if item.strip()]
+    if not entries:
         return devices
 
-    def listed(device: str) -> bool:
-        return any(device == n if exact else device.startswith(n) for n in names)
+    def selected(device: str) -> bool:
+        ports = {
+            port
+            for name, _, port in entries
+            if (device == name if exact else device.startswith(name))
+        }
+        if not ports or "" in ports:
+            return bool(ports) != exclude
+        # A negative filter excludes ports, not the entire HCA. Another
+        # physical port can still qualify on the same device.
+        directory = root / device / "ports"
+        if not directory.is_dir():
+            return False
+        return any((p.name in ports) != exclude for p in directory.iterdir())
 
-    return [d for d in devices if listed(d) != exclude]
+    return [device for device in devices if selected(device)]

@@ -462,6 +462,17 @@ class MegatronNativeEngine(MegatronBaseEngine):
     _dsv4_align = 1
 
     @staticmethod
+    def _warn_unused_native_options(family, stages, fusions):
+        unused = sorted(stages.keys() | fusions.keys())
+        if unused:
+            logger.warning(
+                "%s builds its own TransformerConfig and ignores these native "
+                "options: %s",
+                family,
+                ", ".join(unused),
+            )
+
+    @staticmethod
     def _fp8_kwargs(ec, num_layers: int, pp: int) -> dict:
         """TransformerConfig FP8 fields for this run, or ``{}`` for BF16.
 
@@ -720,6 +731,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 pp_stage_kwargs[key] = int(ec[key])
 
         if self._spec.build_config is not None:
+            self._warn_unused_native_options(
+                self._spec.name, pp_stage_kwargs, fusion_kwargs
+            )
             det = ec.get("deterministic_mode")
             tfcfg = self._spec.build_config(
                 hf,

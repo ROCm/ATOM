@@ -119,3 +119,34 @@ def test_the_export_is_read_by_the_replicas_first_ranks_only(worker, rank) -> No
     # TP2 replicas over 4 actors: ranks 0 and 2 send.
     assert seen == [frozenset({0, 2})]
     assert engine.export_consumer_ranks is None
+
+
+@pytest.mark.parametrize("backend", ["atom", "ATOM"])
+def test_sender_uses_the_managers_tp_override(worker, backend) -> None:
+    policy = worker.config["policy"]
+    policy["generation_backend"] = backend
+    policy["generation"]["atom_cfg"] = {
+        "tensor_parallel_size": 1,
+        "engine_kwargs": {"tensor_parallel_size": 2},
+    }
+    worker.rank = 2
+    worker._engine = SimpleNamespace(
+        get_per_tensor_param=lambda *a, **kw: ([], None),
+        largest_export_tensor_bytes=lambda keep_fp32=False: 8,
+    )
+    worker.update_weights_ipc_send()
+    [kwargs] = _Sender.built
+    assert kwargs["zmq_handle"].endswith("-replica-1-rank-0.sock")
+
+
+def test_non_sender_counts_gather_memory(worker, monkeypatch) -> None:
+    worker.rank = 1
+    worker._engine = SimpleNamespace(get_per_tensor_param=lambda **kw: ([], None))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 2 << 30)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 6 << 30)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 7 << 30)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    stats = worker.update_weights_ipc_send()
+    assert stats["peak_alloc_gb"] == 6.0
+    assert stats["peak_extra_gb"] == 4.0
