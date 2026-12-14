@@ -2851,15 +2851,17 @@ class Scheduler:
             delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0
         )
         # Short-first (ATOM_PREFILL_SHORT_FIRST_TOKENS=S > 0): with a partial to
-        # resume, Phase 2 runs first and admits only fresh waiting prefills that
-        # finish whole within S tokens (an offload resume takes a chunk of what
-        # is left of S, whatever its length); the partials then resume on the
-        # rest, at least `prefill_budget - S`. A tick whose budget (less mixed
-        # mode's decode reserve) leaves them under one aligned chunk keeps the
-        # default order: `_chunked_prefill_size` would give them 0, and short
-        # arrivals would starve the long prompt.
+        # resume, Phase 2 runs first on at most S tokens, admitting fresh waiting
+        # prefills that finish whole within them and an offload resume's next
+        # chunk from what is left; the partials then resume on what the shorts
+        # leave of `prefill_budget` and, under DP cost balancing, of the cost
+        # floor. Only on a tick where the first partial would still get a chunk
+        # with all of S and the cost target spent; otherwise the default order,
+        # so short arrivals never stall a long prompt.
         short_first = self.prefill_short_first_tokens if resume_partials else 0
-        if short_first and prefill_budget - short_first < self._chunk_alignment():
+        if short_first and not self._short_first_leaves_a_chunk(
+            short_first, prefill_budget
+        ):
             short_first = 0
         if resume_partials and not short_first:
             num_seqs_prefill, num_batched_tokens = self._resume_partial_prefills(
@@ -2876,7 +2878,7 @@ class Scheduler:
         # Early-loading requests held in `prefix_waiters` (they keep their place
         # but bound nothing: they are not waiting on a lookup).
         early_waiting = 0
-        # Short-first leaves the partials at least one chunk, so S < budget.
+        # The gate above leaves the partial a chunk, so S < prefill_budget.
         admit_budget = short_first or prefill_budget
         while (
             delayer_allows
@@ -4686,6 +4688,36 @@ class Scheduler:
             scheduled_seqs[seq.id] = seq
             num_scheduled_tokens.append(chunk)
         return num_seqs_prefill, num_batched_tokens
+
+    def _short_first_leaves_a_chunk(
+        self, short_first: int, prefill_budget: int
+    ) -> bool:
+        """Whether the first partial `_resume_partial_prefills` would resume
+        still gets a chunk behind a short-first pass that spent all of
+        `short_first` tokens and this tick's cost target: the least that pass
+        can leave it. A probe like `_local_prefill_pending_work`, which changes
+        nothing. False with no partial to resume."""
+        counts = self._dynamic_chunking_counts.copy()
+        tick_cost = self._tick_cost
+        self._tick_cost = self._tick_cost_limit
+        try:
+            for seq in self.running:
+                if seq.is_partial_prefill and seq.id not in self._checkpoint_holds:
+                    resume = seq.num_cached_tokens
+                    start = self.block_manager.replay_start(seq, resume, hit=False)
+                    chunk = self._partial_prefill_chunk(
+                        seq,
+                        start,
+                        resume,
+                        short_first,
+                        cap_from=max(resume, seq.replay_until),
+                        budget=prefill_budget,
+                    )
+                    return chunk > 0
+            return False
+        finally:
+            self._tick_cost = tick_cost
+            self._dynamic_chunking_counts = counts
 
     def _allocate_admitted_prefill(
         self, seq: Sequence, hbm_probe: AdmissionProbe, num_cached_blocks: int

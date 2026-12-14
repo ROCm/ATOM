@@ -448,11 +448,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", 4096
     ),
     # Short-first admission, 0 (default) off. S > 0: while a chunked prefill is
-    # mid-prompt, fresh waiting prefills that finish whole within S tokens are
-    # admitted ahead of its next chunk, which takes the rest of the step's
-    # prefill budget (at least budget - S). A step whose prefill budget
-    # (max_num_batched_tokens less the mixed decode reserve) is under S plus
-    # one chunk alignment keeps the default order.
+    # mid-prompt, fresh waiting prefills that finish whole within S tokens (and
+    # an offload resume's next chunk, cut to what is left of S) are admitted
+    # ahead of its next chunk, which takes what they leave of the step's
+    # prefill budget and, under DP cost balancing, of the cost floor. A step on
+    # which that would leave the partial no chunk keeps the default order.
     "ATOM_PREFILL_SHORT_FIRST_TOKENS": lambda: _int_env(
         "ATOM_PREFILL_SHORT_FIRST_TOKENS", 0, min_value=0
     ),

@@ -1754,6 +1754,36 @@ class TestPrefillShortFirst:
         assert list(batch.num_scheduled_tokens) == [100, 128]
         assert list(sched.waiting) == [long]
 
+    def test_a_prompt_over_s_waits_though_the_budget_fits_it(
+        self, monkeypatch, seq_factory
+    ):
+        # 200 tokens fit the 256 budget but not S: on the whole budget it would
+        # leave the partial 56, aligned to 0.
+        sched, partial = self._sched(monkeypatch, seq_factory, 128)
+        mid = seq_factory(list(range(2000, 2200)))
+        sched.add(mid)
+        batch, _ = sched.schedule()
+        assert batch.req_ids == [partial.id]
+        assert list(batch.num_scheduled_tokens) == [256]
+        assert list(sched.waiting) == [mid]
+
+    def test_a_short_behind_held_prompts_still_goes_first(
+        self, monkeypatch, seq_factory
+    ):
+        # Held long prompts spend no lookup bypass (4 here, max_num_seqs), so
+        # the short behind five of them is still reached.
+        sched, partial = self._sched(monkeypatch, seq_factory, 128)
+        longs = [
+            seq_factory(list(range(3000 + 500 * i, 3400 + 500 * i))) for i in range(5)
+        ]
+        short = seq_factory(list(range(2000, 2100)))
+        for seq in [*longs, short]:
+            sched.add(seq)
+        batch, _ = sched.schedule()
+        assert batch.req_ids == [short.id, partial.id]
+        assert list(batch.num_scheduled_tokens) == [100, 128]
+        assert list(sched.waiting) == longs
+
     def test_falls_back_when_budget_minus_s_is_under_one_chunk(
         self, monkeypatch, seq_factory
     ):
