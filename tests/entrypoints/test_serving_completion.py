@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,6 +27,8 @@ from atom.entrypoints.openai.serving_completion import (
     stream_completion_response,
     stream_completion_response_fanout,
 )
+from atom.model_engine.request import RequestOutput
+from atom.sampling_params import SamplingParams
 
 # Everything `scheduler.py` assigns to `leave_reason`, which is what reaches
 # these builders. `stop_<token_id>` is not exotic: `stop_token_ids` is
@@ -227,3 +230,41 @@ class TestThePrefixCacheHitIsReported:
             "r", "m", _Collector(chunks), [0, 1], 100, _noop, _noop
         )
         assert _streamed_usage(stream)["prompt_tokens_details"] == {"cached_tokens": 64}
+
+    def test_the_non_streaming_fan_out_gets_the_hit_from_the_engine(self, monkeypatch):
+        """`generate_async_fanout`, which non-streaming `n > 1` requests take,
+        has to hand the builders the hit the engine reported."""
+        from atom.entrypoints.openai import api_server
+
+        seqs = [
+            SimpleNamespace(id=i, num_prompt_tokens=100, max_tokens=2) for i in (1, 2)
+        ]
+        callbacks = []
+
+        def preprocess_fanout(_prompt, _sampling, stream_callbacks=None, **_kw):
+            callbacks[:] = stream_callbacks
+            return seqs
+
+        def add_request(submitted):
+            for callback, seq in zip(callbacks, submitted):
+                callback(RequestOutput(seq.id, [1], False, num_cached_tokens=64))
+                # As in `generate_async`, a later 0 does not erase the hit.
+                callback(RequestOutput(seq.id, [2], True, "eos"))
+
+        engine = SimpleNamespace(
+            io_processor=SimpleNamespace(
+                preprocess_fanout=preprocess_fanout,
+                requests={seq.id: seq for seq in seqs},
+            ),
+            core_mgr=SimpleNamespace(add_request=add_request, abort_request=_noop),
+        )
+        monkeypatch.setattr(api_server, "engine", engine)
+        monkeypatch.setattr(api_server, "_validate_sequence_context_length", _noop)
+
+        sampling = SamplingParams(max_tokens=2, n=2, temperature=0.5)
+        outputs = asyncio.run(
+            api_server.generate_async_fanout([1, 2, 3], sampling, "r", decode=False)
+        )
+        assert [out.get("num_cached_tokens") for out in outputs] == [64, 64]
+        resp = build_completion_response_multi("r", "m", outputs)
+        assert resp.usage["prompt_tokens_details"] == {"cached_tokens": 64}
