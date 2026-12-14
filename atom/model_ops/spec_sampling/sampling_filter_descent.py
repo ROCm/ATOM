@@ -23,6 +23,7 @@ from atom.model_ops.spec_sampling.sampling_filter import (
     _FILTER_SPLIT,
     RowFilters,
     _counted_row,
+    _floor_survives,
     _is_filtered,
     _key_logit,
     _logit_key,
@@ -57,7 +58,7 @@ def _descended_row(temp, top_k, top_p, vocab_size, greedy_temperature, MAX_K):
 
 @triton.jit
 def _left_to_descend(resolved_ptr, row, SKIP_RESOLVED: tl.constexpr):
-    """Whether a histogram left this row for radix to resolve."""
+    """Whether the histogram or shortlist left this row for radix to resolve."""
     if SKIP_RESOLVED:
         left = tl.load(resolved_ptr + row) == 0
     else:
@@ -80,7 +81,9 @@ def _filter_pick(counts, masses, above_n, above_m, top_k, top_p, BINS: tl.conste
     bins = tl.arange(0, BINS)
     n_higher = tl.sum(counts, axis=0) - tl.cumsum(counts, axis=0)
     m_higher = tl.cumsum(masses, axis=0, reverse=True) - masses
-    alive = (counts > 0) & (above_n + n_higher < top_k) & (above_m + m_higher < top_p)
+    alive = (counts > 0) & _floor_survives(
+        above_n + n_higher, above_m + m_higher, top_k, top_p
+    )
     pick = tl.min(tl.where(alive, bins, BINS), axis=0)
     # The top bin always survives but on a NaN mass; keep it then, so the
     # floor never passes the max.
@@ -246,7 +249,7 @@ def _ratio_filter_pass_kernel(
     and writes its own bins beside that state and the new state beside those
     bins.
 
-    ``SKIP_RESOLVED``: a row resolved by the histogram is skipped.
+    ``SKIP_RESOLVED``: a row resolved by the histogram or shortlist is skipped.
     """
     BINS: tl.constexpr = 1 << DIGIT_BITS
     row = tl.program_id(0)
@@ -449,7 +452,7 @@ def _ratio_filter_floor_kernel(
 
     `_PREFIX_ZERO` (unweighted bf16) instead counts every id by the key's top
     ``LAST_BITS``, which `_ratio_filter_byte_pick_kernel` picks from.
-    ``SKIP_RESOLVED``: a row resolved by the histogram is skipped."""
+    ``SKIP_RESOLVED``: a row resolved by the histogram or shortlist is skipped."""
     BINS: tl.constexpr = 1 << DIGIT_BITS
     LAST_BINS: tl.constexpr = 1 << LAST_BITS
     row = tl.program_id(0)
@@ -583,7 +586,7 @@ def _ratio_filter_cut_kernel(
     counting weighs it too (count times that logit's p) and the floor is
     exact. p_f's normalizer is the mass at or above the floor. An unfiltered
     row's floor is -inf and its p is left as it was. ``SKIP_RESOLVED``: a row
-    resolved by the histogram keeps the floor and 1/Z it wrote."""
+    resolved by the histogram or shortlist keeps the floor and 1/Z it wrote."""
     BINS: tl.constexpr = 1 << DIGIT_BITS
     LAST_BINS: tl.constexpr = 1 << LAST_BITS
     row = tl.program_id(0)
@@ -661,9 +664,9 @@ def descend_floor(
     rows: tuple[torch.Tensor, ...],
     parts: tuple[torch.Tensor, ...],
     counted: int,
-    logits_rows: torch.Tensor | None = None,
-    *,
     resolved: torch.Tensor | None = None,
+    *,
+    logits_rows: torch.Tensor | None = None,
 ) -> None:
     """Each descended row's floor and renormalized ``row_inv_z``, in ``rows =
     (row_max, row_inv_z, row_floor)``, through ``parts = (filter_f32,

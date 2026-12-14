@@ -16,6 +16,7 @@ import triton.language as tl
 from atom.model_ops.sampler import SAMPLER_EPS
 from atom.model_ops.spec_sampling.sampling_filter import (
     _BATCH_COUNTS,
+    _BF16_HISTOGRAM_BINS,
     _FILTER_COUNT_GROUPS,
     _FILTER_COUNT_MAX_K,
     FilterScratch,
@@ -33,6 +34,7 @@ from atom.model_ops.spec_sampling.sampling_filter_bf16_histogram import (
 )
 from atom.model_ops.spec_sampling.sampling_filter_count import count_floor
 from atom.model_ops.spec_sampling.sampling_filter_descent import descend_floor
+from atom.model_ops.spec_sampling.sampling_filter_shortlist import shortlist_floor
 from atom.model_ops.spec_sampling.sampling_scratch import Region
 from atom.model_ops.spec_sampling.softmax_tiles import (
     softmax_combine_kernel,
@@ -169,10 +171,10 @@ def filter_floor(
     work: FilterScratch,
     runs: tuple[torch.Tensor, torch.Tensor] | None,
     stats_block_v: int,
-    logits_rows: torch.Tensor | None = None,
+    part_max: torch.Tensor,
     *,
+    logits_rows: torch.Tensor | None = None,
     row_argmax: torch.Tensor | None = None,
-    part_max: torch.Tensor | None = None,
 ) -> None:
     """Each filtered draft row's floor, and its p's normalizer renormalized
     over the survivors.
@@ -181,7 +183,9 @@ def filter_floor(
     row_inv_z, row_floor)``, through ``work``. ``runs`` (`CountRuns`, given
     when the batch counts) are what the stats pass kept per ``stats_block_v``
     tile in a ``COUNT`` launch; ``row_max`` and ``row_inv_z`` are its combined
-    statistics."""
+    statistics. ``part_max`` (its per-tile max of ``l / T``) lets a top-p
+    batch skip tiles in the histogram or shortlist. The descent finds the
+    floors of the rows those paths leave unresolved."""
     if filters.counts:
         count_floor(
             target_logits,
@@ -195,17 +199,17 @@ def filter_floor(
             logits_rows,
         )
     if filters.descends:
+        counted = _FILTER_COUNT_MAX_K if filters.counts else 0
         resolved = None
         if (
             logits_rows is not None
             and row_argmax is not None
-            and part_max is not None
             and filters.key_bits == 16
             and not filters.k_rows
             and filters.args[1] <= 0
             and not filters.p_rows
             and 0.0 < filters.args[3] < 1.0
-            and work.bf16_histogram.histograms.shape[-1] != 0
+            and work.shortlist.logits.shape[-1] * 2 >= _BF16_HISTOGRAM_BINS
         ):
             bf16_histogram_floor(
                 target_logits,
@@ -215,11 +219,25 @@ def filter_floor(
                 rows,
                 row_argmax,
                 part_max,
-                work.bf16_histogram,
+                work.shortlist,
                 stats_block_v,
                 logits_rows,
             )
-            resolved = work.bf16_histogram.resolved
+            resolved = work.shortlist.resolved
+        elif filters.weigh:
+            shortlist_floor(
+                target_logits,
+                cu_num_draft_tokens,
+                temperatures,
+                filters,
+                rows,
+                part_max,
+                work.shortlist,
+                stats_block_v,
+                counted,
+                logits_rows,
+            )
+            resolved = work.shortlist.resolved
         descend_floor(
             target_logits,
             cu_num_draft_tokens,
@@ -227,9 +245,9 @@ def filter_floor(
             filters,
             rows,
             (work.filter_f32, work.floor_mass, work.filter_i32, work.floor_counts),
-            _FILTER_COUNT_MAX_K if filters.counts else 0,
-            logits_rows,
-            resolved=resolved,
+            counted,
+            resolved,
+            logits_rows=logits_rows,
         )
 
 
@@ -315,8 +333,8 @@ def _ratio_target_p(
         work.filter,
         runs,
         _RATIO_BLOCK_V,
-        logits_rows,
+        work.part_max,
+        logits_rows=logits_rows,
         row_argmax=work.row_argmax,
-        part_max=work.part_max,
     )
     return True

@@ -8,6 +8,7 @@ the window is below the floor. Count order is exact. Near a floating-point
 threshold, or when both windows run out of mass, leave the row to radix.
 """
 
+import torch
 import triton
 import triton.language as tl
 
@@ -183,7 +184,7 @@ def bf16_histogram_floor(
     batch_size = offsets.numel()
     search_steps = batch_size.bit_length() + 1
     n_tiles = triton.cdiv(vocab_size, stats_block)
-    histograms = scratch.histograms
+    histograms = scratch.logits.view(torch.int16)
     row_max, row_inv_z, row_floor = rows
     args = (logits, logits_rows, offsets, temperatures, *filters.args)
     shape = (

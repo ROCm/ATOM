@@ -146,6 +146,15 @@ def _counted_row(temp, top_k, top_p, vocab_size, greedy_temperature, MAX_K):
 
 
 @triton.jit
+def _floor_survives(n_above, mass_above, top_k, top_p):
+    """Does a key survive the filter, with ``n_above`` ids of ``mass_above``
+    strictly above it? Fewer than top_k and less than top_p of them: the one
+    rule both floor finders (`sampling_filter_descent`,
+    `sampling_filter_shortlist`) apply."""
+    return (n_above < top_k) & (mass_above < top_p)
+
+
+@triton.jit
 def _logit_key(x, KEY_BITS: tl.constexpr):
     """The top ``KEY_BITS`` of an unsigned key that orders logits as their
     values do. -0 keys as +0, so the two tie as they compare; NaN keys as
@@ -247,11 +256,17 @@ class CountRuns(NamedTuple):
     ids: torch.Tensor  # [cells] int32
 
 
-class BF16HistogramScratch(NamedTuple):
-    """Per-tile BF16 counts and which rows have a known top-p floor."""
+class Shortlist(NamedTuple):
+    """A top-p row's shortlist (`sampling_filter_shortlist`): per stats tile,
+    how many of its ids it keeps and their logits, the key at or below which
+    a tile with more than it can keep dropped its ids (0: none dropped), and
+    whether the shortlist resolved the row (else the radix descent finds its
+    floor). The histogram path reuses the logit storage and resolved flags."""
 
-    histograms: torch.Tensor
-    resolved: torch.Tensor
+    count: torch.Tensor  # [rows, stats tiles] int32
+    logits: torch.Tensor  # fp32 backing storage for logits or int16 counts
+    resolved: torch.Tensor  # [rows] int32
+    dropped: torch.Tensor  # [rows, stats tiles] int32, a uint32 key's bits
 
 
 class FilterScratch(NamedTuple):
@@ -263,7 +278,13 @@ class FilterScratch(NamedTuple):
     #: A row of last-digit counts per (row, split) of the last count.
     floor_counts: torch.Tensor
     runs: CountRuns
-    bf16_histogram: BF16HistogramScratch
+    shortlist: Shortlist
+
+
+# Logits one stats tile may put on a row's shortlist; a tile with more keeps
+# its highest this many and drops the rest, and the row resolves only if its
+# floor lies above every dropped id (`sampling_filter_shortlist`).
+_SHORTLIST_TILE_CAP = 128
 
 
 _BF16_HISTOGRAM_BINS = 512
@@ -286,7 +307,8 @@ def filter_scratch(
     stats pass over ``stats_block_v`` tiles included."""
     f32, i32 = torch.float32, torch.int32
     cells = _count_run_cells(num_tokens, vocab_size, stats_block_v)
-    bins = _bf16_histogram_bins()
+    # Two int16 histogram counts fit in each float32 scratch element.
+    storage_width = max(_SHORTLIST_TILE_CAP, _bf16_histogram_bins() // 2)
     stats_tiles = triton.cdiv(vocab_size, stats_block_v)
     return FilterScratch(
         Region((2, num_tokens, _FILTER_F32_WIDTH), f32),
@@ -294,8 +316,14 @@ def filter_scratch(
         Region((2, num_tokens, _FILTER_I32_WIDTH), i32),
         Region((max(num_tokens, _FILTER_FLOOR_PROGRAMS) * _FILTER_LAST_BINS,), i32),
         CountRuns(Region((cells,), i32), Region((cells,), i32)),
-        BF16HistogramScratch(
-            Region((num_tokens, stats_tiles, bins), torch.int16),
-            Region((num_tokens if bins else 0,), i32),
+        # This storage is 4 * ((storage_width + 2) * stats_tiles + 1) bytes
+        # per draft row. The shortlist and histogram use it in separate
+        # dispatches. `ratio_verify_scratch` allocates it before sizing the
+        # KV cache, for max_num_seqs * mtp_k draft rows per rank.
+        Shortlist(
+            Region((num_tokens, stats_tiles), i32),
+            Region((num_tokens, stats_tiles, storage_width), f32),
+            Region((num_tokens,), i32),
+            Region((num_tokens, stats_tiles), i32),
         ),
     )
