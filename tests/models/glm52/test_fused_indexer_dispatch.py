@@ -171,10 +171,15 @@ def test_is_full_indexer_layer_matches_refresh_indexer_guard(
     assert _is_full_indexer_layer(layer) is expected_full
     if expected_full:
         with pytest.raises(AttributeError):
-            Glm52MonoRunner._refresh_indexer(layer, state=None, positions=None)
+            Glm52MonoRunner._refresh_indexer(
+                layer, state=None, positions=None, quantize_q=False
+            )
     else:
         assert (
-            Glm52MonoRunner._refresh_indexer(layer, state=None, positions=None) is None
+            Glm52MonoRunner._refresh_indexer(
+                layer, state=None, positions=None, quantize_q=False
+            )
+            is None
         )
 
 
@@ -186,12 +191,21 @@ def test_is_full_indexer_layer_matches_refresh_indexer_guard(
 
 def _fake_mono_layer(layer_idx, *, full):
     """A layer `mono_layers` accepts (``mlp.experts`` present): "full" when it
-    carries an indexer and is not skip_topk, "shared" otherwise."""
+    carries an indexer and is not skip_topk, "shared" otherwise. It also
+    carries what ``_refresh_quantizes_q`` reads when ``_build`` makes the
+    layer's op (the indexer's ``quantized_q``, the attention's ``quant_dtype``
+    and the input norm's fused-quant flags), set so the refresh does not
+    quantize q."""
     return SimpleNamespace(
         layer_idx=layer_idx,
         mlp=SimpleNamespace(experts=object()),
+        input_layernorm=SimpleNamespace(
+            _aiter_transpose_scale=False, _aiter_e8m0_scale=False
+        ),
         self_attn=SimpleNamespace(
-            indexer=(object() if full else None), skip_topk=False
+            indexer=(SimpleNamespace(quantized_q=False) if full else None),
+            skip_topk=False,
+            quant_dtype=None,
         ),
     )
 

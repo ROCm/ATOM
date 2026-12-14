@@ -4,6 +4,8 @@
 import functools
 import logging
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -264,3 +266,94 @@ def test_native_fp8_attention_asks_aiter_once_per_device_and_shape(
     (record,) = [r for r in caplog.records if "FP8 KV attention" in r.getMessage()]
     assert ("BF16 query" in record.getMessage()) is (backend is None)
     assert dtypes["unified_kv_scale_dtype"] == torch.float8_e8m0fnu
+
+
+def test_decode_tail_plan_follows_step_csr(monkeypatch):
+    with atom_without_aiter() as load:
+        cache_ops = load("atom.model_ops.attentions.deepseek_v41.cache")
+        metadata = load("atom.model_ops.attentions.deepseek_v41.metadata")
+        attention = load("atom.models.deepseek_v41.attention")
+
+    indices = torch.zeros(1, dtype=torch.int32)
+    step = metadata.BatchStep(
+        (metadata.RequestSpan(0, 0, 0, 1, 0),),
+        positions=indices,
+        cu_seqlens_q=indices,
+        slots=indices,
+        batch_ids=indices,
+        block_tables=indices,
+    )
+    cache = object.__new__(cache_ops.PagedAttentionCache)
+    cache.geometry = SimpleNamespace()
+    cache.indptr_buffers = {
+        ratio: (indices.clone(), indices.clone(), 0) for ratio in (1, 2)
+    }
+    monkeypatch.setattr(
+        cache_ops, "fill_step_indptrs", lambda step, geo, buffers: buffers
+    )
+    cache.packed = False
+    cache.kv_fp8 = True
+    pool = (
+        torch.empty(1, 512, dtype=torch.uint8),
+        torch.empty(1, 16, dtype=torch.uint8),
+    )
+    empty_pool = tuple(plane[:0] for plane in pool)
+    cache.main_view = lambda owner: empty_pool if owner == 3 else pool
+    cache.ring_view = Mock(return_value=pool)
+    cache.write_window = Mock()
+    cache.rope_positions = Mock(return_value=step.positions)
+
+    def attention_indices(spec, step, **kwargs):
+        pptr, eptr, _ = cache.indptrs(step)[spec.ratio]
+        return indices, pptr, indices, eptr
+
+    cache.attention_indices = attention_indices
+
+    class Plan:
+        @staticmethod
+        def is_supported(query, pool, ring, prefix, extend):
+            assert pool[0].dtype == ring[0].dtype == cache_ops.FP8_DTYPE
+            assert pool[1].dtype == ring[1].dtype == torch.float8_e8m0fnu
+            return pool[0].size(0) > 0
+
+        def __init__(self, pptr, eptr):
+            self.ptrs = (pptr, eptr)
+
+    monkeypatch.setattr(cache_ops, "FusedAttentionTailPlan", Plan)
+    fused = Mock()
+    monkeypatch.setattr(attention, "fused_sparse_attn_v41_paged_2src", fused)
+
+    def attend(layer, ratio, *, queries=None):
+        spec = SimpleNamespace(layer_id=layer, kv_owner=layer, ratio=ratio)
+        owner = SimpleNamespace(spec=spec, attn_sink=None, softmax_scale=1)
+        attention.Attention._attend(
+            owner,
+            torch.empty(1, 1, 64, 512, dtype=torch.bfloat16),
+            cache,
+            step,
+            queries,
+            (False, None, pool, None),
+            fused=True,
+            out=torch.empty(1),
+            out_scale=torch.empty(1, dtype=torch.uint8),
+        )
+        return fused.call_args.kwargs.get("tail_plan")
+
+    first = attend(0, 1)
+    assert isinstance(first, Plan)
+    assert first.ptrs[0] is cache.indptr_buffers[1][0]
+    assert first.ptrs[1] is cache.indptr_buffers[1][1]
+    assert attend(1, 1) is first
+    other = attend(2, 2)
+    assert isinstance(other, Plan) and other is not first
+    assert attend(3, 1) is None
+    assert attend(1, 1) is first
+    bounded = SimpleNamespace(
+        positions=indices, indices=Mock(return_value=(indices,) * 4)
+    )
+    assert attend(0, 1, queries=bounded) is None
+    step.begin_forward()
+    rebuilt = attend(0, 1)
+    assert isinstance(rebuilt, Plan) and rebuilt is not first
+    step.is_prefill = True
+    assert attend(0, 1) is None
