@@ -5,6 +5,7 @@
 # Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py
 
 
+import functools
 from typing import NamedTuple
 
 import torch
@@ -856,8 +857,8 @@ def _gdn_gate(
     """GDN gates of one row of heads, stored at `offs` in g's and beta's dtypes.
 
     g = -exp(A_log) * softplus(a + dt_bias) and beta = sigmoid(b): the gate math
-    of vLLM's fused_gdn_gating_kernel, shared by fused_gdn_gating_kernel and the
-    FUSE_GATING path of _causal_conv1d_update_kernel.
+    of vLLM's fused_gdn_gating_kernel, shared by fused_gdn_gating_kernel and
+    _causal_conv1d_update_gating_kernel.
     """
     # If the model is loaded in fp16, without the .float() here, A might be -inf
     x = a.to(tl.float32) + dt_bias.to(tl.float32)
@@ -944,54 +945,10 @@ def _causal_conv1d_update_kernel(
     NP2_STATELEN: tl.constexpr,
     USE_PAD_SLOT: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    # GDN gates of the same rows, read only with FUSE_GATING
-    A_log_ptr,  # (num_gate_heads,)
-    a_ptr,  # (num_tokens, num_gate_heads)
-    b_ptr,  # (num_tokens, num_gate_heads)
-    dt_bias_ptr,  # (num_gate_heads,)
-    g_ptr,  # (1, num_tokens, num_gate_heads), out
-    beta_ptr,  # (1, num_tokens, num_gate_heads), out
-    stride_a_token: tl.constexpr,
-    stride_b_token: tl.constexpr,
-    FUSE_GATING: tl.constexpr,
-    NUM_GATE_HEADS: tl.constexpr,
-    BLOCK_GATE_HEADS: tl.constexpr,
-    GATE_BETA: tl.constexpr,
-    GATE_THRESHOLD: tl.constexpr,
 ):
     idx_seq = tl.program_id(0)
     if idx_seq >= batch:
         return
-
-    if FUSE_GATING:  # noqa: SIM102
-        # One program per sequence writes the gates of its rows, ahead of the
-        # pad-slot return below, so padded rows get them too.
-        if tl.program_id(1) == 0:
-            if IS_VARLEN:
-                gate_start = tl.load(query_start_loc_ptr + idx_seq).to(tl.int64)
-                gate_end = tl.load(query_start_loc_ptr + (idx_seq + 1)).to(tl.int64)
-            else:
-                gate_start = idx_seq.to(tl.int64)
-                gate_end = gate_start + 1
-            heads = tl.arange(0, BLOCK_GATE_HEADS)
-            head_mask = heads < NUM_GATE_HEADS
-            gate_A_log = tl.load(A_log_ptr + heads, mask=head_mask)
-            gate_dt_bias = tl.load(dt_bias_ptr + heads, mask=head_mask)
-            for token in tl.range(gate_start, gate_end):
-                gate_a = tl.load(a_ptr + token * stride_a_token + heads, mask=head_mask)
-                gate_b = tl.load(b_ptr + token * stride_b_token + heads, mask=head_mask)
-                _gdn_gate(
-                    g_ptr,
-                    beta_ptr,
-                    token * NUM_GATE_HEADS + heads,
-                    head_mask,
-                    gate_a,
-                    gate_b,
-                    gate_A_log,
-                    gate_dt_bias,
-                    GATE_BETA,
-                    GATE_THRESHOLD,
-                )
 
     # [BLOCK_N,] elements along the feature-dimension (channel)
     idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1306,6 +1263,161 @@ def _causal_conv1d_update_kernel(
         tl.store(v_ptrs, acc, mask=mask_token & is_v_block)
 
 
+@triton.jit()
+def _causal_conv1d_update_gating_kernel(
+    # _causal_conv1d_update_kernel's arguments
+    x_ptr,
+    w_ptr,
+    bias_ptr,
+    conv_state_ptr,
+    conv_state_in_ptr,
+    conv_state_indices_ptr,
+    conv_state_indices_in_ptr,
+    num_accepted_tokens_ptr,
+    query_start_loc_ptr,
+    block_idx_last_scheduled_token,
+    initial_state_idx,
+    query_ptr,
+    key_ptr,
+    value_ptr,
+    batch: int,
+    dim: tl.constexpr,
+    seqlen: tl.constexpr,
+    k_dim_size: tl.constexpr,
+    v_dim_size: tl.constexpr,
+    state_len: tl.constexpr,
+    num_cache_lines: tl.constexpr,
+    stride_x_seq: tl.constexpr,
+    stride_x_dim: tl.constexpr,
+    stride_x_token: tl.constexpr,
+    stride_w_dim: tl.constexpr,
+    stride_w_width: tl.constexpr,
+    stride_conv_state_seq: tl.constexpr,
+    stride_conv_state_dim: tl.constexpr,
+    stride_conv_state_tok: tl.constexpr,
+    stride_conv_state_in_seq: tl.constexpr,
+    stride_conv_state_in_dim: tl.constexpr,
+    stride_conv_state_in_tok: tl.constexpr,
+    stride_state_indices: tl.constexpr,
+    stride_q_seq: tl.constexpr,
+    stride_q_token: tl.constexpr,
+    stride_q_dim: tl.constexpr,
+    stride_k_seq: tl.constexpr,
+    stride_k_token: tl.constexpr,
+    stride_k_dim: tl.constexpr,
+    stride_v_seq: tl.constexpr,
+    stride_v_token: tl.constexpr,
+    stride_v_dim: tl.constexpr,
+    pad_slot_id: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    KERNEL_WIDTH: tl.constexpr,
+    SILU_ACTIVATION: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    IS_APC_ENABLED: tl.constexpr,
+    IS_SPEC_DECODING: tl.constexpr,
+    NP2_STATELEN: tl.constexpr,
+    USE_PAD_SLOT: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    # GDN gates of the same rows
+    A_log_ptr,  # (num_gate_heads,)
+    a_ptr,  # (num_tokens, num_gate_heads)
+    b_ptr,  # (num_tokens, num_gate_heads)
+    dt_bias_ptr,  # (num_gate_heads,)
+    g_ptr,  # (1, num_tokens, num_gate_heads), out
+    beta_ptr,  # (1, num_tokens, num_gate_heads), out
+    stride_a_token: tl.constexpr,
+    stride_b_token: tl.constexpr,
+    NUM_GATE_HEADS: tl.constexpr,
+    BLOCK_GATE_HEADS: tl.constexpr,
+    GATE_BETA: tl.constexpr,
+    GATE_THRESHOLD: tl.constexpr,
+):
+    """_causal_conv1d_update_kernel, plus the GDN gates of the same rows."""
+    idx_seq = tl.program_id(0)
+    # One program per sequence writes the gates of its rows, padded rows too:
+    # the conv's early returns end only the inlined conv.
+    if (idx_seq < batch) & (tl.program_id(1) == 0):
+        if IS_VARLEN:
+            gate_start = tl.load(query_start_loc_ptr + idx_seq).to(tl.int64)
+            gate_end = tl.load(query_start_loc_ptr + (idx_seq + 1)).to(tl.int64)
+        else:
+            gate_start = idx_seq.to(tl.int64)
+            gate_end = gate_start + 1
+        heads = tl.arange(0, BLOCK_GATE_HEADS)
+        head_mask = heads < NUM_GATE_HEADS
+        gate_A_log = tl.load(A_log_ptr + heads, mask=head_mask)
+        gate_dt_bias = tl.load(dt_bias_ptr + heads, mask=head_mask)
+        for token in tl.range(gate_start, gate_end):
+            gate_a = tl.load(a_ptr + token * stride_a_token + heads, mask=head_mask)
+            gate_b = tl.load(b_ptr + token * stride_b_token + heads, mask=head_mask)
+            _gdn_gate(
+                g_ptr,
+                beta_ptr,
+                token * NUM_GATE_HEADS + heads,
+                head_mask,
+                gate_a,
+                gate_b,
+                gate_A_log,
+                gate_dt_bias,
+                GATE_BETA,
+                GATE_THRESHOLD,
+            )
+    _causal_conv1d_update_kernel(
+        x_ptr=x_ptr,
+        w_ptr=w_ptr,
+        bias_ptr=bias_ptr,
+        conv_state_ptr=conv_state_ptr,
+        conv_state_in_ptr=conv_state_in_ptr,
+        conv_state_indices_ptr=conv_state_indices_ptr,
+        conv_state_indices_in_ptr=conv_state_indices_in_ptr,
+        num_accepted_tokens_ptr=num_accepted_tokens_ptr,
+        query_start_loc_ptr=query_start_loc_ptr,
+        block_idx_last_scheduled_token=block_idx_last_scheduled_token,
+        initial_state_idx=initial_state_idx,
+        query_ptr=query_ptr,
+        key_ptr=key_ptr,
+        value_ptr=value_ptr,
+        batch=batch,
+        dim=dim,
+        seqlen=seqlen,
+        k_dim_size=k_dim_size,
+        v_dim_size=v_dim_size,
+        state_len=state_len,
+        num_cache_lines=num_cache_lines,
+        stride_x_seq=stride_x_seq,
+        stride_x_dim=stride_x_dim,
+        stride_x_token=stride_x_token,
+        stride_w_dim=stride_w_dim,
+        stride_w_width=stride_w_width,
+        stride_conv_state_seq=stride_conv_state_seq,
+        stride_conv_state_dim=stride_conv_state_dim,
+        stride_conv_state_tok=stride_conv_state_tok,
+        stride_conv_state_in_seq=stride_conv_state_in_seq,
+        stride_conv_state_in_dim=stride_conv_state_in_dim,
+        stride_conv_state_in_tok=stride_conv_state_in_tok,
+        stride_state_indices=stride_state_indices,
+        stride_q_seq=stride_q_seq,
+        stride_q_token=stride_q_token,
+        stride_q_dim=stride_q_dim,
+        stride_k_seq=stride_k_seq,
+        stride_k_token=stride_k_token,
+        stride_k_dim=stride_k_dim,
+        stride_v_seq=stride_v_seq,
+        stride_v_token=stride_v_token,
+        stride_v_dim=stride_v_dim,
+        pad_slot_id=pad_slot_id,
+        HAS_BIAS=HAS_BIAS,
+        KERNEL_WIDTH=KERNEL_WIDTH,
+        SILU_ACTIVATION=SILU_ACTIVATION,
+        IS_VARLEN=IS_VARLEN,
+        IS_APC_ENABLED=IS_APC_ENABLED,
+        IS_SPEC_DECODING=IS_SPEC_DECODING,
+        NP2_STATELEN=NP2_STATELEN,
+        USE_PAD_SLOT=USE_PAD_SLOT,
+        BLOCK_N=BLOCK_N,
+    )
+
+
 class GDNGating(NamedTuple):
     """The arguments of `fused_gdn_gating`, for `causal_conv1d_update(gating=...)`."""
 
@@ -1315,25 +1427,6 @@ class GDNGating(NamedTuple):
     dt_bias: torch.Tensor
     beta: float = 1.0
     threshold: float = 20.0
-
-
-# None, not placeholder tensors: None arguments specialize away, so a launch
-# without gating compiles to the plain conv kernel.
-_NO_GATING = {
-    "A_log_ptr": None,
-    "a_ptr": None,
-    "b_ptr": None,
-    "dt_bias_ptr": None,
-    "g_ptr": None,
-    "beta_ptr": None,
-    "stride_a_token": 0,
-    "stride_b_token": 0,
-    "FUSE_GATING": False,
-    "NUM_GATE_HEADS": 0,
-    "BLOCK_GATE_HEADS": 1,
-    "GATE_BETA": 1.0,
-    "GATE_THRESHOLD": 20.0,
-}
 
 
 def causal_conv1d_update(
@@ -1498,9 +1591,7 @@ def causal_conv1d_update(
     query = torch.empty([num_tokens, k_dim_size, 1], dtype=x.dtype, device=x.device)
     key = torch.empty([num_tokens, k_dim_size, 1], dtype=x.dtype, device=x.device)
     value = torch.empty([num_tokens, v_dim_size, 1], dtype=x.dtype, device=x.device)
-    if gating is None:
-        gate_args = _NO_GATING
-    else:
+    if gating is not None:
         heads = gating.a.size(1)
         if validate_data:
             assert gating.a.shape == gating.b.shape == (num_tokens, heads)
@@ -1520,7 +1611,6 @@ def causal_conv1d_update(
             "beta_ptr": beta_output,
             "stride_a_token": gating.a.stride(0),
             "stride_b_token": gating.b.stride(0),
-            "FUSE_GATING": True,
             "NUM_GATE_HEADS": heads,
             "BLOCK_GATE_HEADS": triton.next_power_of_2(heads),
             "GATE_BETA": gating.beta,
@@ -1569,7 +1659,13 @@ def causal_conv1d_update(
             triton.cdiv(dim, META["BLOCK_N"]),
         )
 
-    _causal_conv1d_update_kernel[grid](
+    if gating is None:
+        launch = _causal_conv1d_update_kernel[grid]
+    else:
+        launch = functools.partial(
+            _causal_conv1d_update_gating_kernel[grid], **gate_args
+        )
+    launch(
         # Pointers to matrices
         x,
         weight,
@@ -1627,7 +1723,6 @@ def causal_conv1d_update(
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
         BLOCK_N=256,
-        **gate_args,
     )
     query = query.squeeze(-1)
     key = key.squeeze(-1)
