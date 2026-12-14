@@ -245,6 +245,89 @@ def test_per_channel_linear_restores_leading_dims(
     assert seen == [("gemm", (6, 256), (6, 1))]
 
 
+def test_one_token_takes_the_fused_quant_gemv(
+    linear_modules, per_channel_config, monkeypatch
+):
+    """One unquantized token on the preshuffled weight runs AITER's quant +
+    GEMV launch; more tokens, a quantized input or an AITER without the op keep
+    the per-token quant and the GEMM."""
+    linear, group = linear_modules
+    group.world_size = 1
+    module = linear.ReplicatedLinear(256, 512, quant_config=per_channel_config)
+    module.weight.is_shuffled = True
+    seen = []
+
+    def quant(x, quant_dtype, scale=None):
+        seen.append(("quant", tuple(x.shape)))
+        return x, torch.ones(x.shape[0], 1)
+
+    def gemm(x, weight, x_scale, weight_scale, dtype=None):
+        seen.append(("gemm", tuple(x.shape)))
+        return torch.zeros(x.shape[0], 512)
+
+    def fused(x, weight, w_scale):
+        assert weight is module.weight and w_scale is module.weight_scale
+        seen.append(("fused", tuple(x.shape)))
+        return torch.ones(1, 512)
+
+    module.quant_func = quant
+    monkeypatch.setattr(linear, "use_triton_gemm", lambda: False)
+    monkeypatch.setattr(linear, "gemm_a8w8_bpreshuffle", gemm)
+    monkeypatch.setattr(linear, "gemm_a8w8_bpreshuffle_fused_quant", fused)
+    monkeypatch.setattr(
+        linear, "gemm_a8w8_bpreshuffle_fused_quant_supported", lambda x, w: True
+    )
+    token = torch.randn(1, 1, 256, dtype=torch.bfloat16)
+    assert torch.equal(module(token), torch.ones(1, 1, 512))
+    assert seen == [("fused", (1, 256))]
+    for args, calls in (
+        ((torch.randn(2, 256, dtype=torch.bfloat16),), ["quant", "gemm"]),
+        ((token, torch.ones(1, 1, 1)), ["gemm"]),
+    ):
+        seen.clear()
+        module(*args)
+        assert [name for name, *_ in seen] == calls
+    monkeypatch.setattr(linear, "gemm_a8w8_bpreshuffle_fused_quant", None)
+    seen.clear()
+    module(token)
+    assert [name for name, *_ in seen] == ["quant", "gemm"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
+def test_fused_quant_gemv_matches_the_two_launches(
+    linear_modules, per_channel_config, monkeypatch
+):
+    """On a loaded wo_b-shaped linear, the one-launch result is the per-token
+    quant + GEMM result up to the GEMV's summation order."""
+    linear, group = linear_modules
+    if linear.gemm_a8w8_bpreshuffle_fused_quant is None:
+        pytest.skip("this AITER has no gemm_a8w8_bpreshuffle_fused_quant")
+    group.world_size = 1
+    torch.manual_seed(5)
+    module = linear.ReplicatedLinear(2048, 5120, quant_config=per_channel_config).cuda()
+    module.weight_loader(
+        module.weight, (torch.randn(5120, 2048) * 8).to(torch.float8_e4m3fn)
+    )
+    module.weight_loader(module.weight_scale, torch.rand(5120, 1) * 1e-3 + 1e-4)
+    module.process_weights_after_loading()
+    x = torch.randn(1, 2048, dtype=torch.bfloat16, device="cuda")
+    if not linear.gemm_a8w8_bpreshuffle_fused_quant_supported(x, module.weight):
+        pytest.skip("the fused quant + GEMV does not take this layer here")
+    calls = []
+    fused_op = linear.gemm_a8w8_bpreshuffle_fused_quant
+    monkeypatch.setattr(
+        linear,
+        "gemm_a8w8_bpreshuffle_fused_quant",
+        lambda *a: calls.append(1) or fused_op(*a),
+    )
+    fused = module(x)
+    monkeypatch.setattr(linear, "gemm_a8w8_bpreshuffle_fused_quant", None)
+    ref = module(x)
+    assert calls == [1]
+    assert (fused != ref).float().mean().item() <= 1e-3
+    torch.testing.assert_close(fused, ref, rtol=2**-7, atol=0)
+
+
 @pytest.mark.parametrize("shard_ids", [None, (0, 1)])
 def test_merged_column_splits_compact_scale_rows(linear_modules, shard_ids):
     linear, group = linear_modules
