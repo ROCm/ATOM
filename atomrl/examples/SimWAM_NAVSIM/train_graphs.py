@@ -22,6 +22,7 @@ from examples.SimWAM_NAVSIM.plugin import (
     _KV_TRAIN_SLOTS,
     _LEAN_ATTN,
     _STATS,
+    _TRAIN_GRAPH_OFF,
     _XKV,
     _copy_changed,
     _freqs_to,
@@ -43,6 +44,11 @@ def install_train_graphs() -> None:
 
     Needs ``install_manual_data_parallel`` (the backward capture segfaults under DeepSpeed 0.19.8,
     ROCm 7.14). Install after ``install_action_velocity_graphs``. ``train_graph``.
+
+    A graph holds the activations of one forward until its backward, so it serves only callers that
+    run one forward per backward: the batched log-probs. Calls ``install_batched_logprobs`` hands back
+    to SimWAM (bridge SDE, merged SDE window, fewer than two steps, gradient checkpointing) call
+    ``action_velocity`` once per step before one backward, and run as without this patch.
     """
     if not options.on("train_graph"):
         return
@@ -68,6 +74,7 @@ def install_train_graphs() -> None:
     stats = {
         "graphed": 0,
         "eager": 0,
+        "fallback": 0,
         "captures": 0,
         "out_mismatch": 0,
         "grad_mismatch": 0,
@@ -277,6 +284,9 @@ def install_train_graphs() -> None:
         }
 
     def action_velocity(self, latents_action, timestep_action, cond, use_ref=False):
+        if _TRAIN_GRAPH_OFF["depth"] and torch.is_grad_enabled() and not use_ref:
+            stats["fallback"] += 1
+            return inner(self, latents_action, timestep_action, cond, use_ref=use_ref)
         if use_ref or not torch.is_grad_enabled() or not latents_action.is_cuda:
             return inner(self, latents_action, timestep_action, cond, use_ref=use_ref)
         params = [p for p in self.action_expert.parameters() if p.requires_grad]

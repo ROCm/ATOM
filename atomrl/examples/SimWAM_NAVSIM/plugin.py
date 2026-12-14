@@ -780,6 +780,10 @@ _KV_SHARE = {"ptrs": set()}
 # install_batched_logprobs with kv_slot_train, read by the training graphs' capture
 _KV_TRAIN_SLOTS = {}
 
+# > 0 while install_batched_logprobs hands a grad-enabled call back to SimWAM, which calls
+# action_velocity once per step before one backward; the training graphs (one per shape) let it run eagerly
+_TRAIN_GRAPH_OFF = {"depth": 0}
+
 
 # train_grad_flat: the manual-DP optimizer's flat bf16 gradient buffer and id(param) -> (offset,
 # numel, shape) inside it; the training graphs' backward writes the LoRA gradients there
@@ -1033,6 +1037,7 @@ def install_batched_logprobs() -> None:
     stats = {
         "batched": 0,
         "batched_nograd": 0,
+        "fallback": 0,
         "shared_bufs": 0,
         "shared_fills": 0,
     }
@@ -1207,16 +1212,23 @@ def install_batched_logprobs() -> None:
             or len(steps) < 2
             or (self.training and getattr(expert, "use_gradient_checkpointing", False))
         ):
-            return original(
-                self,
-                cond,
-                chain,
-                timesteps,
-                deltas,
-                stoch_idx=stoch_idx,
-                use_ref=use_ref,
-                return_terms=return_terms,
-            )
+            if grad:
+                stats["fallback"] += 1
+                _TRAIN_GRAPH_OFF["depth"] += 1
+            try:
+                return original(
+                    self,
+                    cond,
+                    chain,
+                    timesteps,
+                    deltas,
+                    stoch_idx=stoch_idx,
+                    use_ref=use_ref,
+                    return_terms=return_terms,
+                )
+            finally:
+                if grad:
+                    _TRAIN_GRAPH_OFF["depth"] -= 1
         stats["batched" if grad else "batched_nograd"] += 1
         return batched(
             self, cond, chain, timesteps, deltas, steps, use_ref, return_terms

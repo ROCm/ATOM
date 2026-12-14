@@ -84,7 +84,7 @@ In both `default` and `bitexact`. With `LUMEN_PATCH=bitexact` a run is bit-ident
 | `overlap_reward`, `pdm_prefetch` | PDM scoring overlaps the rollout's log-probs; the next batch's metric caches load while the current one trains (cycle 509 to 425 ms). |
 | `fused_lora` | The LoRA output is added with one `torch.add(alpha=scaling)`. |
 | `manual_dp` | Multi-GPU without DeepSpeed: one all-reduced bf16 gradient buffer and `MasterAdamW`, bit-identical to ZeRO-1. `SimWAMGRPOTrainer.__init__` is rebuilt without its DeepSpeed check (an error if the check is not found exactly once). Checkpoints are not interchangeable with DeepSpeed's. |
-| `train_graph` | Needs `manual_dp`. The grad-enabled forward and backward replay from CUDA graphs. |
+| `train_graph` | Needs `manual_dp`. The grad-enabled forward and backward replay from CUDA graphs. Only the calls `batched_logp` scores in one forward (rigorous SDE, unmerged window, two or more steps, no gradient checkpointing) replay; calls it hands back to SimWAM, which calls `action_velocity` once per step before one backward, run eagerly. |
 | `train_grad_flat` | The training graphs write the LoRA gradients into `MasterAdamW`'s flat buffer (-6 ms). |
 | `verify` | Not in either preset: `lean_attn`, `cuda_graph` and `train_graph` compare each call with the eager path. |
 

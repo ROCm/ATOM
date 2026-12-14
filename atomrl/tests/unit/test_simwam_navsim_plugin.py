@@ -333,6 +333,127 @@ def test_train_graphs_off_installs_nothing(monkeypatch):
     assert train_graphs.install_train_graphs() is None
 
 
+def _logprob_model(monkeypatch, seen):
+    """A SimWAM stand-in for ``install_batched_logprobs``; ``seen`` gets, per ``action_velocity``
+    call, the caller (``original`` or ``batched``) and whether the training graphs were off.
+    """
+
+    class ActionGRPOMixin(torch.nn.Module):
+        device = torch.device("cpu")
+        torch_dtype = torch.float32
+        grpo_logprob_clamp_mode = "relative"
+        grpo_logprob_clamp_width = 1.0
+        infer_action_scheduler = types.SimpleNamespace(num_train_timesteps=1000)
+
+        def __init__(self, sde_mode, merge):
+            super().__init__()
+            self.grpo_sde_mode, self.grpo_merge_sde_window = sde_mode, merge
+            self.action_expert = types.SimpleNamespace(use_gradient_checkpointing=False)
+            self.caller = "batched"
+
+        @staticmethod
+        def _normalize_stoch_idx(stoch_idx, num_steps):
+            return list(range(num_steps - 1))
+
+        def _sde_mean_std(self, x, v, sigma, delta):
+            return (x + v * delta).float(), 0.5
+
+        def action_velocity(self, latents_action, timestep_action, cond, use_ref=False):
+            seen.append((self.caller, plugin._TRAIN_GRAPH_OFF["depth"] > 0))
+            return latents_action * 2
+
+        def action_chain_logprobs(self, cond, chain, timesteps, deltas, **kwargs):
+            # SimWAM's own path: one action_velocity call per step before the backward
+            self.caller = "original"
+            try:
+                for k in range(chain.shape[1] - 1):
+                    self.action_velocity(chain[:, k], timesteps[k], cond)
+            finally:
+                self.caller = "batched"
+            return chain.sum()
+
+    names = ("simwam", "simwam.models", "simwam.models.wan22")
+    for name in names:
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    grpo = types.ModuleType("simwam.models.wan22.simwam_grpo")
+    grpo.ActionGRPOMixin = ActionGRPOMixin
+    monkeypatch.setitem(sys.modules, grpo.__name__, grpo)
+    monkeypatch.setattr(plugin, "_install_chunked_ops", lambda: None)
+    monkeypatch.setitem(plugin._STATS, "batched_logp", None)
+    monkeypatch.setitem(plugin._KV_SHARE, "ptrs", set())
+    monkeypatch.setenv("LUMEN_PATCH", "default")
+    plugin.install_batched_logprobs()
+    return ActionGRPOMixin
+
+
+@pytest.mark.parametrize(
+    "sde_mode, merge, caller",
+    [
+        ("rigorous", False, "batched"),
+        ("bridge", False, "original"),
+        ("rigorous", True, "original"),
+    ],
+)
+def test_training_graphs_follow_the_path_action_chain_logprobs_takes(
+    monkeypatch, sde_mode, merge, caller
+):
+    seen = []
+    model = _logprob_model(monkeypatch, seen)(sde_mode, merge)
+    chain = torch.randn(2, 4, 3, 2, requires_grad=True)
+    cond = {
+        "video_kv_cache": [],
+        "context": torch.zeros(2, 1, 4),
+        "context_mask": torch.ones(2, 1, dtype=torch.bool),
+    }
+    model.action_chain_logprobs(
+        cond, chain, torch.tensor([900.0, 600.0, 300.0, 0.0]), torch.full((4,), 0.3)
+    )
+    # SimWAM's per-step calls never replay a training graph; the one batched call may
+    assert seen == (
+        [("batched", False)] if caller == "batched" else [(caller, True)] * 3
+    )
+    assert plugin._TRAIN_GRAPH_OFF["depth"] == 0
+    stats = plugin._STATS["batched_logp"]
+    assert (stats["batched"], stats["fallback"]) == (
+        (1, 0) if caller == "batched" else (0, 1)
+    )
+
+
+def test_training_graphs_let_fallback_calls_run_eagerly(monkeypatch):
+    calls = []
+
+    class ActionGRPOMixin:
+        def action_velocity(self, latents_action, timestep_action, cond, use_ref=False):
+            calls.append(latents_action)
+            return latents_action
+
+    grpo = types.ModuleType("simwam.models.wan22.simwam_grpo")
+    grpo.ActionGRPOMixin = ActionGRPOMixin
+    for name in ("simwam", "simwam.models", "simwam.models.wan22"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, grpo.__name__, grpo)
+    monkeypatch.setenv("LUMEN_PATCH", "default")
+    monkeypatch.setenv("ACCELERATE_USE_DEEPSPEED", "false")
+    monkeypatch.setitem(plugin._STATS, "train_graph", None)
+    from examples.SimWAM_NAVSIM import train_graphs
+
+    train_graphs.install_train_graphs()
+
+    class OnGpu(torch.Tensor):
+        is_cuda = True
+
+    x = torch.zeros(2, 3).as_subclass(OnGpu)
+    plugin._TRAIN_GRAPH_OFF["depth"] += 1
+    try:
+        # the model has no action_expert: a graph capture would fail at once
+        ActionGRPOMixin().action_velocity(x, torch.zeros(2), {})
+    finally:
+        plugin._TRAIN_GRAPH_OFF["depth"] -= 1
+    assert calls == [x]
+    assert plugin._STATS["train_graph"]["fallback"] == 1
+    assert plugin._STATS["train_graph"]["graphed"] == 0
+
+
 def test_masks_all_true_is_cached_per_action_length():
     mask = torch.ones(6, 6, dtype=torch.bool)
     mask[4, 5] = False
