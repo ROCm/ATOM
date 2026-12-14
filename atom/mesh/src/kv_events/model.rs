@@ -31,15 +31,22 @@ pub enum KvEvent {
 /// Told the chains the ranks' devices start, as their batches are applied: a store whose
 /// key rule is checked against the engines' own block hashes.
 pub trait ChainWatch: Send + Sync {
-    /// Whether the chains `worker`'s device starts are wanted. Asked once for a stream, as
-    /// it is attached: the batches of a rank whose chains are not wanted are not read for
-    /// them, so what makes a worker's chains wanted is done before its stream is attached.
-    fn watches(&self, worker: &str) -> bool;
+    /// The registration of `worker` its chains are wanted for, if they are. Asked once for
+    /// a stream, as it is attached: the batches of a rank whose chains are not wanted are
+    /// not read for them, so what makes a worker's chains wanted is done before its
+    /// stream is attached. The stream gives the registration back with all it tells, and
+    /// what it tells once the worker is registered again counts for nothing.
+    fn watches(&self, worker: &str) -> Option<u64>;
 
     /// `worker`'s device stored `blocks` from a prompt's first token on, each with its
     /// tokens, in a batch its engine made at `ts`, in seconds of its clock. Called from
     /// the rank's stream: it must not wait.
-    fn chain_started(&self, worker: &str, ts: f64, blocks: &[StoredBlock]);
+    fn chain_started(&self, worker: &str, registration: u64, ts: f64, blocks: &[StoredBlock]);
+
+    /// `worker`'s stream starts over at the batch being applied, after lost batches or a
+    /// lost connection: its engine may be another, restarted at the same address. Called
+    /// before the chains of that batch are told, from the rank's stream.
+    fn stream_reset(&self, worker: &str, registration: u64);
 }
 
 /// Why an event was left out, as `/kv_events/sources` counts them.

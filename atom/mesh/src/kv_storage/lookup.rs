@@ -775,8 +775,12 @@ mod tests {
             seed: "1".into(),
             ..rule.clone()
         };
-        sources.chain_started(a, now(), &published(&rule, &prompt, 16));
-        sources.chain_started(b, now(), &published(&reseeded, &prompt, 16));
+        let told = |worker: &str, rule: &VllmBlockRule| {
+            let registration = sources.watches(worker).unwrap();
+            sources.chain_started(worker, registration, now(), &published(rule, &prompt, 16));
+        };
+        told(a, &rule);
+        told(b, &reseeded);
         let cached = sources.cached_tokens(&prompt, &[(a, 0), (b, 16)]).await;
         assert_eq!(cached, [Some(48), Some(16)]);
         // For b alone the store is not asked at all.
@@ -784,17 +788,21 @@ mod tests {
         assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(16)]);
         assert_eq!(asked.load(Ordering::Relaxed), before);
         // b's engine hashes as the rule again.
-        sources.chain_started(b, now(), &published(&rule, &prompt, 16));
+        told(b, &rule);
         let cached = sources.cached_tokens(&prompt, &[(a, 0), (b, 16)]).await;
         assert_eq!(cached, [Some(48), Some(48)]);
         // A reader removed and registered again is held to the rule anew.
-        sources.chain_started(b, now(), &published(&reseeded, &prompt, 16));
+        told(b, &reseeded);
         assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(16)]);
+        let before = sources.watches(b).unwrap();
         sources.remove(b);
         sources.join(b, "m");
         assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(48)]);
-        // A worker that has not joined the store tells nothing of it.
-        sources.chain_started("http://c:8000", now(), &published(&reseeded, &prompt, 16));
+        // A worker that has not joined the store tells nothing of it, nor does a chain of
+        // the stream b had before it was registered again.
+        sources.chain_started("http://c:8000", 1, now(), &published(&reseeded, &prompt, 16));
+        sources.chain_started(b, before, now(), &published(&reseeded, &prompt, 16));
+        assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(48)]);
         let checks = sources.status().await.remove(0).rule_check.unwrap();
         assert_eq!((checks.agreed, checks.disagreed), (2, 2));
         assert!(checks.disagreeing_readers.is_empty());
@@ -829,7 +837,8 @@ mod tests {
         assert_eq!(checks().await, <[RuleCheck; 3]>::default());
 
         // Just stored, the blocks are not asked for yet.
-        sources.chain_started(a, now(), &published(&rule, &chain(500), 16));
+        let a_as = (a, sources.watches(a).unwrap());
+        sources.chain_started(a, a_as.1, now(), &published(&rule, &chain(500), 16));
         let fresh = RuleCheck {
             agreed: 1,
             ..Default::default()
@@ -837,8 +846,8 @@ mod tests {
         assert_eq!(checks().await, [fresh.clone(), fresh.clone(), fresh]);
         // Two chains that arrived ten seconds ago: the pool holds the first block of one.
         let ago = now() - 10.0;
-        sources.chain_started_at(ago, a, ago, &published(&rule, &chain(0), 16));
-        sources.chain_started_at(ago, a, ago, &published(&rule, &chain(1000), 16));
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(0), 16));
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(1000), 16));
         let [named, misnamed, down] = checks().await;
         let written = |asked, held| Some(Written { asked, held });
         assert_eq!((named.agreed, named.written), (3, written(2, 1)));
@@ -884,9 +893,10 @@ mod tests {
         let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
         declare(&sources, "p-store", &rule, &[&hanging, &holding]);
         sources.join(a, "m");
+        let a_as = (a, sources.watches(a).unwrap());
         let ago = now() - 10.0;
-        sources.chain_started_at(ago, a, ago, &published(&rule, &chain(0), 16));
-        sources.chain_started_at(ago, a, ago, &published(&rule, &chain(1000), 16));
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(0), 16));
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(1000), 16));
         let started = Instant::now();
         let check = sources.status().await.remove(0).rule_check.unwrap();
         assert_eq!(check.written, Some(Written { asked: 2, held: 1 }));

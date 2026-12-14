@@ -3,7 +3,14 @@
 //! is told of (`--kv-storage-source`), read by the model's workers it names, while their
 //! engines hash their blocks as its rule does.
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use futures::future::join_all;
 use parking_lot::Mutex;
@@ -267,6 +274,8 @@ pub struct StorageSources {
     deadline: Duration,
     client: reqwest::Client,
     sources: Mutex<Vec<StorageSource>>,
+    /// The last registration given a reader of a declared store.
+    registrations: AtomicU64,
 }
 
 impl StorageSources {
@@ -276,6 +285,7 @@ impl StorageSources {
             deadline,
             client,
             sources: Mutex::new(Vec::new()),
+            registrations: AtomicU64::new(0),
         }
     }
 
@@ -367,9 +377,12 @@ impl StorageSources {
 
     /// As `join`, for a worker registered as rank `dp_rank` of a DP-aware worker: a
     /// pattern names it by its own URL, `url@rank`, or by the URL it is a rank of. Only
-    /// that rank's suffix is taken off: an `@` elsewhere in a URL is part of it.
+    /// that rank's suffix is taken off: an `@` elsewhere in a URL is part of it. Each call
+    /// is a registration of its own: the stores it joins hold their rule to the worker
+    /// anew, by the chains of the stream attached after it alone.
     pub fn join_rank(&self, worker: &str, dp_rank: Option<usize>, model_id: &str) {
         let base = dp_rank.and_then(|rank| worker.strip_suffix(&format!("@{rank}")));
+        let registration = self.registrations.fetch_add(1, Ordering::Relaxed) + 1;
         for source in self.sources.lock().iter_mut() {
             let Store::Declared {
                 reader_patterns, ..
@@ -382,6 +395,9 @@ impl StorageSources {
             };
             if source.model_id == model_id && reader_patterns.iter().any(named) {
                 source.readers.insert(worker.into());
+                if let Some(checks) = &source.checks {
+                    checks.register(worker, registration);
+                }
             }
         }
     }
@@ -392,6 +408,9 @@ impl StorageSources {
         self.sources.lock().retain_mut(|source| {
             let declared = matches!(source.store, Store::Declared { .. });
             let left = source.model_id != model_id && source.readers.remove(worker);
+            if let Some(checks) = source.checks.as_ref().filter(|_| left) {
+                checks.forget(worker);
+            }
             !left || !source.readers.is_empty() || declared
         });
     }
@@ -569,23 +588,28 @@ fn remove_reader(sources: &mut Vec<StorageSource>, worker: &str) {
 impl ChainWatch for StorageSources {
     /// Only a declared store is held to its readers' chains: a worker that reads none, as
     /// every worker where the stores are all reported ones, is not watched.
-    fn watches(&self, worker: &str) -> bool {
-        let read = |source: &StorageSource| {
-            source.checks.is_some() && source.readers.contains(worker)
-        };
-        self.sources.lock().iter().any(read)
+    fn watches(&self, worker: &str) -> Option<u64> {
+        let sources = self.sources.lock();
+        let read = sources.iter().filter(|source| source.readers.contains(worker));
+        read.filter_map(|source| source.checks.as_ref()?.registration(worker))
+            .max()
     }
 
-    fn chain_started(&self, worker: &str, ts: f64, blocks: &[StoredBlock]) {
-        self.chain_started_at(check::now(), worker, ts, blocks);
+    fn chain_started(&self, worker: &str, registration: u64, ts: f64, blocks: &[StoredBlock]) {
+        self.chain_started_at(check::now(), (worker, registration), ts, blocks);
+    }
+
+    fn stream_reset(&self, worker: &str, registration: u64) {
+        for (id, _, checks) in self.checked(worker) {
+            checks.reset(&id, worker, registration);
+        }
     }
 }
 
 impl StorageSources {
-    /// The declared stores `worker` reads hold their rules to the chain its device
-    /// started, which arrives at `now` of the router's clock.
-    pub(super) fn chain_started_at(&self, now: f64, worker: &str, ts: f64, blocks: &[StoredBlock]) {
-        let declared: Vec<_> = (self.sources.lock().iter())
+    /// The declared stores `worker` reads, each with its rule and its checks.
+    fn checked(&self, worker: &str) -> Vec<(String, VllmBlockRule, Arc<Checks>)> {
+        (self.sources.lock().iter())
             .filter(|source| source.readers.contains(worker))
             .filter_map(|source| match (&source.store, &source.checks) {
                 (Store::Declared { key_rule, .. }, Some(checks)) => {
@@ -594,10 +618,22 @@ impl StorageSources {
                 }
                 _ => None,
             })
-            .collect();
+            .collect()
+    }
+
+    /// The declared stores `reader`, a worker and the registration its stream was
+    /// attached for, reads hold their rules to the chain its device started, which
+    /// arrives at `now` of the router's clock.
+    pub(super) fn chain_started_at(
+        &self,
+        now: f64,
+        reader: (&str, u64),
+        ts: f64,
+        blocks: &[StoredBlock],
+    ) {
         // Hashed out of the sources' lock, which every request takes.
-        for (id, rule, checks) in declared {
-            checks.observe(now, &id, &rule, worker, ts, blocks);
+        for (id, rule, checks) in self.checked(reader.0) {
+            checks.observe(now, &id, &rule, reader, ts, blocks);
         }
     }
 }
@@ -917,21 +953,84 @@ mod tests {
     fn only_the_readers_of_a_declared_store_are_watched() {
         let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
         sources.add("http://a:8000", "m", &store_report());
-        assert!(!sources.watches("http://a:8000"));
+        let watched = |worker: &str| sources.watches(worker).is_some();
+        assert!(!watched("http://a:8000"));
         assert!(sources.sources.lock()[0].checks.is_none());
         sources.declare(&declared("p-store", "m", &["http://p*"]));
         assert!(sources.sources.lock()[1].checks.is_some());
-        assert!(!sources.watches("http://a:8000") && !sources.watches("http://p1:8000"));
+        assert!(!watched("http://a:8000") && !watched("http://p1:8000"));
         // A reader of both kinds of store, and one of the declared store alone.
         sources.add("http://p1:8000", "m", &store_report());
         sources.join("http://p1:8000", "m");
         sources.join("http://p2:8000", "m");
-        assert!(sources.watches("http://p1:8000") && sources.watches("http://p2:8000"));
-        assert!(!sources.watches("http://a:8000"));
+        assert!(watched("http://p1:8000") && watched("http://p2:8000"));
+        assert!(!watched("http://a:8000"));
         // No longer once it reads the declared store no more.
         sources.leave_other_models("http://p2:8000", "n");
         sources.remove("http://p1:8000");
-        assert!(!sources.watches("http://p1:8000") && !sources.watches("http://p2:8000"));
+        assert!(!watched("http://p1:8000") && !watched("http://p2:8000"));
+    }
+
+    /// A reader's verdict is its registration's. One that leaves the store, removed or
+    /// registered under another model, is no longer shown as disagreeing, and comes back
+    /// as a reader that has told nothing; so does one registered again in place. A chain
+    /// of the stream attached before tells nothing of the worker registered since, and
+    /// a stream that starts over, as an engine restarted at the same URL, tells anew.
+    #[test]
+    fn a_readers_verdict_does_not_outlive_its_registration() {
+        let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
+        sources.declare(&declared("p-store", "m", &["http://p*"]));
+        let p1 = "http://p1:8000";
+        // A chain an engine with another seed starts.
+        let tokens: Vec<u32> = (0..64).collect();
+        let block = |i: usize| StoredBlock {
+            hash: crate::kv_events::model::EngineHash(i as u64),
+            tokens: tokens[i * 16..][..16].into(),
+        };
+        let other: Vec<StoredBlock> = (0..4).map(block).collect();
+        let disagreeing = || {
+            let sources = sources.sources.lock();
+            let checks = sources[0].checks.as_ref().unwrap().status(None);
+            (checks.disagreed, checks.disagreeing_readers)
+        };
+        let excluded = |disagreed: u64| (disagreed, vec![p1.to_string()]);
+        let told = |registration: u64| sources.chain_started(p1, registration, 1.0, &other);
+
+        sources.join(p1, "m");
+        let first = sources.watches(p1).unwrap();
+        told(first);
+        assert_eq!(disagreeing(), excluded(1));
+        // Removed and registered again; the old stream's chains count for nothing.
+        sources.remove(p1);
+        assert_eq!(disagreeing(), (1, vec![]));
+        told(first);
+        sources.join(p1, "m");
+        let second = sources.watches(p1).unwrap();
+        assert_ne!(first, second);
+        told(first);
+        assert_eq!(disagreeing(), (1, vec![]));
+        told(second);
+        assert_eq!(disagreeing(), excluded(2));
+        // Registered again in place.
+        sources.join(p1, "m");
+        let third = sources.watches(p1).unwrap();
+        assert_eq!(disagreeing(), (2, vec![]));
+        told(second);
+        assert_eq!(disagreeing(), (2, vec![]));
+        told(third);
+        assert_eq!(disagreeing(), excluded(3));
+        // Its stream starts over: an earlier registration's changes nothing.
+        sources.stream_reset(p1, second);
+        assert_eq!(disagreeing(), excluded(3));
+        sources.stream_reset(p1, third);
+        assert_eq!(disagreeing(), (3, vec![]));
+        told(third);
+        // Registered under another model.
+        sources.leave_other_models(p1, "n");
+        assert_eq!(disagreeing(), (4, vec![]));
+        assert_eq!(sources.watches(p1), None);
+        sources.join(p1, "m");
+        assert_eq!(disagreeing(), (4, vec![]));
     }
 
     fn store_report() -> OffloadReport {

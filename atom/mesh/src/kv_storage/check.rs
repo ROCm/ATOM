@@ -9,7 +9,7 @@
 //! hold it.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -134,13 +134,30 @@ pub(super) struct Checks(Mutex<State>);
 struct State {
     agreed: u64,
     disagreed: u64,
-    disagreeing: BTreeSet<String>,
+    /// The store's readers, each as it was registered last.
+    readers: BTreeMap<String, Reader>,
     /// The key of the first stored block of each chain kept of those the rule agreed
     /// with, and when the chain first arrived, the oldest first.
     kept: VecDeque<(f64, String)>,
 }
 
+/// A reader of the store, from one registration to its removal or the next.
+#[derive(Debug)]
+struct Reader {
+    /// Which of the worker's registrations this is: a chain is held to the rule for the
+    /// reader its stream was attached for, and tells nothing of one registered since.
+    registration: u64,
+    /// Its engine hashed the latest chain it started otherwise than the rule.
+    disagrees: bool,
+}
+
 impl State {
+    /// `worker` as a reader, if it still is the one registered as `registration`.
+    fn reader(&mut self, worker: &str, registration: u64) -> Option<&mut Reader> {
+        let reader = self.readers.get_mut(worker)?;
+        (reader.registration == registration).then_some(reader)
+    }
+
     /// Keeps `key`, the first stored block's of a chain that arrives at `now`, to ask the
     /// store for. A chain several readers start, as one loads what another stored, or one
     /// started over and over, is kept once, from when it first arrived: its key would
@@ -163,33 +180,58 @@ impl State {
 }
 
 impl Checks {
+    /// `worker` reads the store from now on, as registration `registration`: whatever a
+    /// worker at its URL told before, its engine has told nothing yet.
+    pub fn register(&self, worker: &str, registration: u64) {
+        let reader = Reader {
+            registration,
+            disagrees: false,
+        };
+        self.0.lock().readers.insert(worker.into(), reader);
+    }
+
+    /// The registration `worker` reads the store as, if it reads it.
+    pub fn registration(&self, worker: &str) -> Option<u64> {
+        let state = self.0.lock();
+        state.readers.get(worker).map(|reader| reader.registration)
+    }
+
     /// Holds `rule` to the chain `worker`'s device started, which arrives at `now` of the
     /// router's clock in a batch its engine made at `ts` of its own, `source` naming the
-    /// store in the log and the metrics.
+    /// store in the log and the metrics. The chain is of the stream attached for the
+    /// worker's registration `registration`: it tells nothing, and counts for nothing,
+    /// once the worker reads the store no more or was registered again, also while the
+    /// chain is hashed.
     pub fn observe(
         &self,
         now: f64,
         source: &str,
         rule: &VllmBlockRule,
-        worker: &str,
+        (worker, registration): (&str, u64),
         ts: f64,
         blocks: &[StoredBlock],
     ) {
+        if self.0.lock().reader(worker, registration).is_none() {
+            return;
+        }
+        // Hashed out of the lock, which every lookup for a reader takes.
         let Some(verdict) = verdict(rule, blocks) else {
             return;
         };
-        let result = match verdict {
-            Verdict::Agrees(_) => "agreed",
-            Verdict::Disagrees => "disagreed",
+        let mut state = self.0.lock();
+        let Some(reader) = state.reader(worker, registration) else {
+            return;
         };
+        let agrees = matches!(verdict, Verdict::Agrees(_));
+        let disagreed = std::mem::replace(&mut reader.disagrees, !agrees);
+        let result = if agrees { "agreed" } else { "disagreed" };
         let counted = source.to_string();
         metrics::counter!("mesh_kv_storage_rule_checks_total", "source" => counted, "result" => result)
             .increment(1);
-        let mut state = self.0.lock();
         match verdict {
             Verdict::Agrees(key) => {
                 state.agreed += 1;
-                if state.disagreeing.remove(worker) {
+                if disagreed {
                     info!(
                         source,
                         worker, "The engine hashes its blocks as the declared store's rule again"
@@ -206,7 +248,7 @@ impl Checks {
             }
             Verdict::Disagrees => {
                 state.disagreed += 1;
-                if state.disagreeing.insert(worker.into()) {
+                if !disagreed {
                     warn!(
                         source,
                         worker,
@@ -219,14 +261,33 @@ impl Checks {
         }
     }
 
-    /// Whether `worker`'s engine hashed the latest chain it started otherwise than the rule.
-    pub fn disagrees(&self, worker: &str) -> bool {
-        self.0.lock().disagreeing.contains(worker)
+    /// The stream of `worker`'s registration `registration` starts over, after lost
+    /// batches or a lost connection: its engine may be another, started at the same URL,
+    /// which has told nothing yet.
+    pub fn reset(&self, source: &str, worker: &str, registration: u64) {
+        let mut state = self.0.lock();
+        let Some(reader) = state.reader(worker, registration) else {
+            return;
+        };
+        if std::mem::take(&mut reader.disagrees) {
+            info!(
+                source,
+                worker,
+                "The worker's KV event stream started over: the store is asked for it again, \
+                 until its engine starts a chain"
+            );
+        }
     }
 
-    /// `worker` reads the store no more: the next engine at its URL is held to the rule anew.
+    /// Whether `worker`'s engine hashed the latest chain it started otherwise than the rule.
+    pub fn disagrees(&self, worker: &str) -> bool {
+        let state = self.0.lock();
+        (state.readers.get(worker)).is_some_and(|reader| reader.disagrees)
+    }
+
+    /// `worker` reads the store no more: a chain of its still on its way tells nothing.
     pub fn forget(&self, worker: &str) {
-        self.0.lock().disagreeing.remove(worker);
+        self.0.lock().readers.remove(worker);
     }
 
     /// The keys kept whose blocks have had the time to reach the store by `now`, and
@@ -246,7 +307,10 @@ impl Checks {
         RuleCheck {
             agreed: state.agreed,
             disagreed: state.disagreed,
-            disagreeing_readers: state.disagreeing.iter().cloned().collect(),
+            disagreeing_readers: (state.readers.iter())
+                .filter(|(_, reader)| reader.disagrees)
+                .map(|(worker, _)| worker.clone())
+                .collect(),
             written,
         }
     }
@@ -434,8 +498,10 @@ pub(super) mod tests {
         assert!(verdict(&engine, &blocks[..17]).is_some());
         // The reader of such a store is left out once its engine hashes otherwise.
         let checks = Checks::default();
+        checks.register("http://a:8000", 1);
         let other = published(&rule(4, 4, 0), &tokens, 4);
-        checks.observe(100.0, "p-store", &engine, "http://a:8000", 100.0, &other);
+        let reader = ("http://a:8000", 1);
+        checks.observe(100.0, "p-store", &engine, reader, 100.0, &other);
         assert!(checks.disagrees("http://a:8000"));
     }
 
@@ -532,8 +598,15 @@ pub(super) mod tests {
         let agreeing = published(&declared, &tokens, 16);
         let other = published(&rule(8, 16, 0), &tokens, 16);
         let checks = Checks::default();
+        checks.register("http://a:8000", 1);
+        checks.register("http://b:8000", 2);
+        let observe_as = |worker: &str, registration: u64, blocks: &[StoredBlock]| {
+            let reader = (worker, registration);
+            checks.observe(100.0, "p-store", &declared, reader, 100.0, blocks);
+        };
         let observe = |worker: &str, blocks: &[StoredBlock]| {
-            checks.observe(100.0, "p-store", &declared, worker, 100.0, blocks);
+            let registration = if worker == "http://a:8000" { 1 } else { 2 };
+            observe_as(worker, registration, blocks);
         };
         observe("http://a:8000", &agreeing);
         observe("http://b:8000", &other);
@@ -542,18 +615,44 @@ pub(super) mod tests {
         let status = checks.status(None);
         assert_eq!((status.agreed, status.disagreed), (1, 2));
         assert_eq!(status.disagreeing_readers, ["http://b:8000"]);
-        // Its engine started again as the rule says, or another one took its URL.
+        // Its engine started a chain as the rule says.
         observe("http://b:8000", &agreeing);
         assert!(!checks.disagrees("http://b:8000"));
         observe("http://b:8000", &other);
-        checks.forget("http://b:8000");
+        assert!(checks.disagrees("http://b:8000"));
+        // Its stream started over, as when another engine took its URL: that one has told
+        // nothing. A stream of an earlier registration starting over changes nothing.
+        checks.reset("p-store", "http://b:8000", 1);
+        assert!(checks.disagrees("http://b:8000"));
+        checks.reset("p-store", "http://b:8000", 2);
         assert!(!checks.disagrees("http://b:8000"));
+        assert_eq!(checks.registration("http://b:8000"), Some(2));
         // Blocks that cannot tell count for nothing.
         observe("http://a:8000", &[]);
         let status = checks.status(None);
         assert_eq!((status.agreed, status.disagreed), (2, 3));
+        assert!(status.disagreeing_readers.is_empty());
+        // Registered again, a worker is held to the rule anew, and the chains of the
+        // stream attached for its earlier registration tell nothing of it and count for
+        // nothing: neither those that would exclude it, nor those that would not.
+        observe("http://b:8000", &other);
+        checks.register("http://b:8000", 3);
+        assert!(!checks.disagrees("http://b:8000"));
+        observe_as("http://b:8000", 2, &other);
+        assert!(!checks.disagrees("http://b:8000"));
+        observe_as("http://b:8000", 3, &other);
+        observe_as("http://b:8000", 2, &agreeing);
+        assert!(checks.disagrees("http://b:8000"));
+        // So does a chain of a worker that reads the store no more.
+        checks.forget("http://b:8000");
+        observe_as("http://b:8000", 3, &other);
+        assert!(!checks.disagrees("http://b:8000"));
+        assert_eq!(checks.registration("http://b:8000"), None);
+        let status = checks.status(None);
+        assert_eq!((status.agreed, status.disagreed), (2, 5));
+        assert!(status.disagreeing_readers.is_empty());
         let rendered = handle.render();
-        for (result, count) in [("agreed", 2), ("disagreed", 3)] {
+        for (result, count) in [("agreed", 2), ("disagreed", 5)] {
             let line = format!(
                 r#"mesh_kv_storage_rule_checks_total{{source="p-store",result="{result}"}} {count}"#
             );
@@ -567,9 +666,10 @@ pub(super) mod tests {
         let checks = Checks::default();
         let prompt = |n: u32| -> Vec<u32> { (n..n + 32).collect() };
         let key = |n: u32| declared.block_keys(&prompt(n), 1).pop().unwrap();
+        checks.register("http://a:8000", 1);
         let observe = |now: f64, n: u32, ts: f64, rule: &VllmBlockRule| {
             let blocks = published(rule, &prompt(n), 16);
-            checks.observe(now, "p-store", &declared, "http://a:8000", ts, &blocks);
+            checks.observe(now, "p-store", &declared, ("http://a:8000", 1), ts, &blocks);
         };
         // A block is given 5 s to reach the store from its chain's arrival, by the
         // router's clock: the engine's, here a minute ahead, only tells a replay.
@@ -612,11 +712,12 @@ pub(super) mod tests {
     fn chains_that_keep_arriving_still_leave_keys_to_ask_for() {
         let declared = rule(16, 16, 0);
         let checks = Checks::default();
+        checks.register("http://a:8000", 1);
         for i in 0..240u32 {
             let now = 100.0 + f64::from(i) * 0.25;
             let prompt: Vec<u32> = (i * 100..i * 100 + 32).collect();
             let blocks = published(&declared, &prompt, 16);
-            checks.observe(now, "p-store", &declared, "http://a:8000", now, &blocks);
+            checks.observe(now, "p-store", &declared, ("http://a:8000", 1), now, &blocks);
             if now >= 110.0 {
                 assert!(
                     checks.settled(now).len() >= 10,
