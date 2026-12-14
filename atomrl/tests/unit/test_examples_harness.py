@@ -350,6 +350,28 @@ def test_missing_local_release_offers_its_own_build() -> None:
     assert "--image" not in str(exc.value)
 
 
+def test_custom_release_build_does_not_inherit_catalog_tag() -> None:
+    site = _site()
+    site.images = {"release": {"ref": "team:rl", "build": "docker build -t team:rl ."}}
+    runner = Runner(CATALOG, site, Options(), None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, runner.image("release"), CATALOG.get("1"))
+    assert "docker build -t team:rl" in str(exc.value)
+    assert "atomrl:release" not in str(exc.value)
+
+
+def test_missing_image_preserves_cli_alias() -> None:
+    opts = Options(images={"dsv4-trainer": "@release"})
+    runner = Runner(CATALOG, _site(), opts, None)
+    image = runner.image("dsv4-trainer")
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, image, CATALOG.get("1"))
+    assert f"docker pull {image.ref}" in str(exc.value)
+    assert "--image dsv4-trainer=atomrl:release" not in str(exc.value)
+
+
 def test_only_a_running_container_of_the_image_blocks_a_run() -> None:
     # A stopped container, such as another site's that its last run stopped,
     # holds no GPU memory; `docker ps -a` listed it and refused the run.

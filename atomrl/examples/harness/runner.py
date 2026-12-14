@@ -142,6 +142,9 @@ class Runner:
             elif isinstance(value, str):
                 image = dataclasses.replace(image, ref=value)
             elif isinstance(value, dict):
+                # A site's own build need not produce the catalog's local tag.
+                if "build" in value and "build_ref" not in value:
+                    value = {**value, "build_ref": None}
                 image = dataclasses.replace(image, **value)
         return image
 
@@ -287,7 +290,10 @@ class Runner:
         r = self.docker(host, ["image", "inspect", "--format", "{{.Id}}", image.ref])
         if not r.ok:
             hint = ""
-            if image.build:
+            # A CLI alias selects mounts and environment as well as the tag.
+            # Replacing it with a plain ref would drop those settings.
+            cli_ref = self.opts.images.get(image.key, "")
+            if image.build and not cli_ref.startswith("@"):
                 if image.build_ref and image.build_ref != image.ref:
                     hint = (
                         f". For a local alternative, run `{image.build}` and retry "
