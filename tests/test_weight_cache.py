@@ -1123,16 +1123,34 @@ def test_zero_byte_cuda_buffer_is_rebuilt_locally():
     assert client.e.shape == (0, 5) and client.e.is_cuda
 
 
+def _free_in_segment(t: torch.Tensor) -> int:
+    """Free bytes in the caching allocator's segment that holds `t`'s storage."""
+    p = t.untyped_storage().data_ptr()
+    (seg,) = (
+        s
+        for s in torch.cuda.memory_snapshot()
+        if s["address"] <= p < s["address"] + s["total_size"]
+    )
+    return sum(b["size"] for b in seg["blocks"] if b["state"] == "inactive")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_compact_moves_weights_out_of_segments_with_gaps():
     daemon = gpu_stack_import("atom.model_loader.weight_cache.daemon")
 
-    torch.cuda.empty_cache()
-    torch.empty(
-        100 << 20, dtype=torch.uint8, device="cuda"
-    )  # freed; its segment stays cached
-    kept = torch.arange(30 << 18, dtype=torch.float32, device="cuda")  # lands in it
+    # Laid out in a pool of the test's own. In the shared pool, a segment an
+    # earlier test still holds can have a free block of 30 to 100 MiB: a
+    # better fit for `kept` than the 100 MiB block, which leaves no gap
+    # beside it to move it out of.
+    setup = torch.cuda.MemPool()
+    with torch.cuda.use_mem_pool(setup):
+        torch.empty(
+            100 << 20, dtype=torch.uint8, device="cuda"
+        )  # freed; its segment stays in the pool
+        kept = torch.arange(30 << 18, dtype=torch.float32, device="cuda")  # lands in it
     small = torch.ones(1000, device="cuda")
+    assert _free_in_segment(kept) == 70 << 20
+    assert _free_in_segment(small) < 20 << 20  # a 2 MiB small-block segment
     views = {
         i: torch.empty(0, dtype=torch.uint8, device="cuda").set_(
             t.untyped_storage(), 0, (t.untyped_storage().nbytes(),), (1,)
@@ -1142,9 +1160,12 @@ def test_compact_moves_weights_out_of_segments_with_gaps():
     expected = {k: v.cpu() for k, v in views.items()}
     pool = daemon._compact(views, "test")
     assert all(torch.equal(views[k].cpu(), expected[k]) for k in views)
-    assert kept.untyped_storage().nbytes() == 0  # moved out of the 70 MiB gap
-    assert small.untyped_storage().nbytes() > 0  # no gap worth moving it for
-    del views, pool
+    # Read first: pytest's explanation of a failed assert would otherwise print
+    # the 30 MiB storage one byte at a time, each a device read (minutes).
+    kept_bytes, small_bytes = (t.untyped_storage().nbytes() for t in (kept, small))
+    assert kept_bytes == 0  # moved out of the 70 MiB gap
+    assert small_bytes > 0  # no gap worth moving it for
+    del views, pool, setup
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
