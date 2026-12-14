@@ -91,13 +91,15 @@ def test_reapply_after_registry_reset_with_other_phases_loaded(monkeypatch):
     from atomrl.lumen.patches.builders import dsv4, llama, megatron_args, megatron_model
 
     model = _model()
-    _apply(model, Namespace())
     # A registry reset reloads builders in place. Restore their globals so
     # previously imported functions and norm classes keep the same identity.
     with ExitStack() as stack:
         for builder in (dsv4, llama, megatron_args, megatron_model):
             stack.enter_context(patch.dict(vars(builder)))
         monkeypatch.setattr(PatchRegistry, "_patches", {})
+        # Even the first apply can reload a builder if the registry was empty.
+        _apply(model, Namespace())
+        PatchRegistry.clear()
         register_patch("unrelated", PatchPhase.IMPORT)(lambda: None)
         for _ in range(2):
             parser = ArgumentParser()
