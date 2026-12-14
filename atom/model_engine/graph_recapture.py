@@ -31,7 +31,7 @@ class CaptureVoter:
     ``failure_told()`` are no-ops and run no collectives.
     """
 
-    __slots__ = ("group", "failure")
+    __slots__ = ("failure", "group")
 
     def __init__(self, group=None) -> None:
         self.group = group
