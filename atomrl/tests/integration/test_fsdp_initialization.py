@@ -219,6 +219,8 @@ def run_consumers(path, device):
                 owner.setup()
                 model = owner._actor_model if role == "async" else owner._student_model
                 optimizer = owner._optimizer
+            if role == "opd":
+                assert model.is_gradient_checkpointing
             assert model._atomrl_cpu_offload_policy == offload
             assert all(
                 p.device.type == ("cpu" if offload else "cuda")

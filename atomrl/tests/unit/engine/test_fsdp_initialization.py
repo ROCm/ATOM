@@ -107,6 +107,8 @@ def test_layout_mismatch_fails_before_tensor_broadcast(monkeypatch):
 
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
 
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+
     def gather(target, layout):
         target[:] = [layout, ([], [])]
 
@@ -200,3 +202,35 @@ def test_async_optimizer_reload_keeps_cpu_parameter_state_on_cpu():
     before = param.detach().clone()
     optimizer.step()
     assert not torch.equal(param, before)
+
+
+def test_offload_clipping_uses_model_mesh_group(monkeypatch):
+    from atomrl.utils import fsdp_utils
+
+    model = torch.nn.Linear(2, 2)
+    model._atomrl_cpu_offload_policy = True
+    model._atomrl_fsdp_group = object()
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        fsdp_utils,
+        "_clip_cpu_sharded_grad_norm_",
+        lambda model, norm, device, group: group,
+    )
+    assert fsdp_utils.clip_fsdp_model_grad_norm_(model, 1.0) is model._atomrl_fsdp_group
+
+
+def test_layout_reports_source_meta_in_one_gather(monkeypatch):
+    from atomrl.engine.training.fsdp_initialization import validate_model_layout
+
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    calls = []
+
+    def gather(target, report):
+        calls.append(report)
+        target[:] = [(report[0], ["weight"]), report]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    with pytest.raises(ValueError, match="Source rank.*weight"):
+        validate_model_layout(torch.nn.Linear(2, 2, device="meta"))
+    assert len(calls) == 1
