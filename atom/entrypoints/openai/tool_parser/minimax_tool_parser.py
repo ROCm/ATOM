@@ -25,7 +25,7 @@ import json
 import re
 from typing import Any, ClassVar
 
-from .schema import build_param_types, coerce_json_or_raw
+from .schema import build_param_types, coerce_by_types, coerce_json_or_raw, schema_types
 from .tool_parser import (
     RegionParse,
     ToolCall,
@@ -167,18 +167,18 @@ def _container(schema: Any):
 
 def _convert(value: Any, schema: Any, top_level: bool) -> Any:
     """`value` by `schema`. A leaf without one is inferred at the top level and
-    kept as written below it, as vLLM keeps it."""
+    kept as written below it, as vLLM keeps it. Every leaf, top-level or
+    nested, goes through here, so one schema gives one value on both paths."""
     schema = schema if isinstance(schema, dict) else None
     container = _container(schema)
     if isinstance(value, str):
         if schema is None:
             return coerce_json_or_raw(value, None) if top_level else value
-        t = schema.get("type")
-        types = t if isinstance(t, list) else [t]
+        types = schema_types(schema)
         # `to_xml` renders an empty list or dict as an empty element.
         if container and "string" not in types and not value.strip():
             return [] if container[0] == "array" else {}
-        return coerce_json_or_raw(value, t if isinstance(t, str) else None)
+        return coerce_by_types(value, types)
     if container and container[0] == "array":
         items = container[1].get("items")
         return [_convert(v, items, False) for _, v in value]
@@ -310,7 +310,6 @@ class MiniMaxParser(ToolCallParser):
                 name, body, param_types, at_end=at_end
             ):
                 continue
-            types = param_types.get(name, {})
             props = (getattr(param_types, "schemas", {}).get(name) or {}).get(
                 "properties"
             ) or {}
@@ -344,10 +343,7 @@ class MiniMaxParser(ToolCallParser):
                         if tree is not _TOO_DEEP:
                             args[k] = _convert(tree, props.get(k), True)
                         continue
-                if not value.strip():  # `[]` / `{}` for a container schema
-                    args[k] = _convert(value, props.get(k), True)
-                    continue
-                args[k] = coerce_json_or_raw(value, types.get(k))
+                args[k] = _convert(value, props.get(k), True)
             spans.append(
                 (cls.markup_begin(region, m.start()), cls.markup_end(region, m.end()))
             )

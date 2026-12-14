@@ -1174,6 +1174,68 @@ class TestMiniMaxNestedParameters:
         assert self._args(text) == {"project": "atlas", "count": 3, "q": "a < b"}
 
 
+class TestMiniMaxLeafTypesAgreeOnBothPaths:
+    """A leaf's types are resolved one way at the top level and nested inside
+    an object: `type` as a name or a list, `enum` values, `anyOf`/`oneOf`/
+    `allOf` alternatives, `string` when none -- as vLLM and atomesh read them.
+    A list `type` used to keep the top-level value a string while the nested
+    one was JSON-inferred, and an `anyOf` [string, null] turned "02139" into
+    2139."""
+
+    NS = "]<]minimax[>["
+
+    def _both(self, leaf: dict, value: str) -> tuple:
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "v": leaf,
+                            "o": {"type": "object", "properties": {"v": leaf}},
+                        },
+                    },
+                },
+            }
+        ]
+        ns = self.NS
+        text = (
+            f'{ns}<tool_call>{ns}<invoke name="f">'
+            f"{ns}<v>{value}{ns}</v>{ns}<o>{ns}<v>{value}{ns}</v>{ns}</o>"
+            f"{ns}</invoke>{ns}</tool_call>"
+        )
+        _, calls = parse_tool_calls(text, tools, MiniMaxParser)
+        args = json.loads(calls[0].function["arguments"])
+        return args["v"], args["o"]["v"]
+
+    def test_a_type_list(self):
+        assert self._both({"type": ["integer", "null"]}, "5") == (5, 5)
+        assert self._both({"type": ["integer", "null"]}, "null") == (None, None)
+
+    def test_an_enum_gives_its_values_type(self):
+        assert self._both({"enum": [1, 2, 3]}, "2") == (2, 2)
+        assert self._both({"enum": ["1", "2"]}, "2") == ("2", "2")
+
+    def test_an_any_of_string_or_null_keeps_a_zip_a_string(self):
+        leaf = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        assert self._both(leaf, "02139") == ("02139", "02139")
+        assert self._both(leaf, "12345") == ("12345", "12345")
+        assert self._both(leaf, "null") == (None, None)
+
+    def test_an_any_of_array_or_null(self):
+        leaf = {
+            "anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]
+        }
+        assert self._both(leaf, "[1, 2]") == ([1, 2], [1, 2])
+        # Read as an array, as a declared `type: array` is, not inferred.
+        assert self._both(leaf, "['a', 'b']") == (["a", "b"], ["a", "b"])
+        ns = self.NS
+        items = f"{ns}<item>1{ns}</item>{ns}<item>2{ns}</item>"
+        assert self._both(leaf, items) == ([1, 2], [1, 2])
+
+
 class TestTheAnswerAheadOfACallThatWasCutOff:
     """DSML anchored a truncated `<invoke>` at the region's start.
 
