@@ -103,8 +103,20 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
                 // counts requests. The branch keeps its label, a metric label value,
                 // from when every sample was a token count.
                 let unit = self.request_unit.load(Ordering::Relaxed);
-                let floor = |worker: &Arc<dyn Worker>| unit.saturating_mul(worker.load() as isize);
-                (s1.max(floor(worker1)), s2.max(floor(worker2)), "token_load")
+                // What a sample holds below its request count (vLLM's KV usage, in
+                // thousandths) stays in the floor, so two workers at one request count
+                // are still told apart by it.
+                let floored = |sample: isize, worker: &Arc<dyn Worker>| {
+                    if unit <= 0 {
+                        return sample;
+                    }
+                    let below_a_request = if unit > 1 { sample.rem_euclid(unit) } else { 0 };
+                    let floor = unit
+                        .saturating_mul(worker.load() as isize)
+                        .saturating_add(below_a_request);
+                    sample.max(floor)
+                };
+                (floored(s1, worker1), floored(s2, worker2), "token_load")
             }
             _ => {
                 // If One or both are missing a sampled load.
@@ -275,6 +287,40 @@ mod tests {
         // Without the unit the frozen sample wins every pair, as before.
         policy.set_request_unit(None);
         assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_floored_vllm_load_keeps_its_kv_usage_as_the_tie_break() {
+        let info = SelectWorkerInfo::default();
+        // Both samples count 2 requests and this router has 5 in flight on each: both
+        // read as 5 requests, and the lower KV usage (w2's 10%) still decides.
+        let (policy, workers) = sampled_pair(1000, [2000 + 700, 2000 + 100]);
+        for worker in &workers {
+            for _ in 0..5 {
+                worker.increment_load();
+            }
+        }
+        for _ in 0..5 {
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        }
+
+        // w1 is floored from 2 requests to 5, w2 was sampled at 5 and is not: at an equal
+        // count w1's KV usage (70%) must not read as 0 and beat w2's 10%.
+        let (policy, workers) = sampled_pair(1000, [2000 + 700, 5000 + 100]);
+        for _ in 0..5 {
+            workers[0].increment_load();
+        }
+        for _ in 0..5 {
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        }
+        // And with the lower KV usage the floored worker is chosen.
+        let (policy, workers) = sampled_pair(1000, [2000 + 50, 5000 + 100]);
+        for _ in 0..5 {
+            workers[0].increment_load();
+        }
+        for _ in 0..5 {
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+        }
     }
 
     #[tokio::test]
