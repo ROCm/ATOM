@@ -40,9 +40,9 @@ idx2idx the planner selects decode first, so `agentic` chooses among the
 prefill workers on its rank. For a request the index can match, `agentic`
 predicts the selected worker's blocks (`on_routed`) and reports an estimated
 hit ratio, reconciled with the cached tokens the engine reports: what the
-worker holds and loads, over the prompt. Where the stores the selected worker
-reads were asked and none gave an answer, what its engine loads is not known
-and the decision carries no estimate.
+worker holds and loads, over the prompt. Where a store the selected worker reads
+that could add to its device gave no answer, and none before it adds, what its
+engine loads is not known and the decision carries no estimate.
 
 ## Branches
 
