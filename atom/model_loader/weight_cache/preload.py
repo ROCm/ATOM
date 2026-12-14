@@ -37,6 +37,7 @@ from atom.model_loader.weight_cache.transport import (
 )
 from atom.model_loader.weight_cache.values import _TAG, _Miss, logger
 from atom.utils import envs
+from atom.utils.distributed.utils import dp_spans_nodes
 from atom.utils.pci_topology import PCI_SYSFS_ROOT
 
 # Starts the daemon in a new session and exits at once, so the daemon is no
@@ -189,7 +190,12 @@ def unsupported(config) -> list[str]:
     weights: a runner of another class may write them in place (RLHF
     updates) or share them its own way (RapidServe); EPLB moves experts in
     them, and has its daemon to itself (`_Server.moves`). A daemon serves
-    the GPUs of its own node. A daemon has no device
+    the GPUs of its own node (a launch whose DP ranks are on several nodes
+    has one on each, to itself: `_Server.across`): a TP group across nodes
+    loads together, two nodes' daemons could not tell a move of experts one
+    of them missed, and servers with a KV connector, which refuse a stop
+    with requests in flight, were not run across nodes.
+    A daemon has no device
     communicators (sequence parallelism builds on them), a server builds
     its model without its weights (--fake-eplb makes a tensor from one), and
     streaming online quantization swaps parameters the daemon's diff holds.
@@ -197,19 +203,19 @@ def unsupported(config) -> list[str]:
     started as."""
     default_runner = "atom.model_engine.model_runner.ModelRunner"
     streams = envs.ATOM_ONLINE_QUANT_STREAMING and config.online_quant_config
-    pc = config.parallel_config
+    across = dp_spans_nodes(config.parallel_config)
     checks = (
         (config.runner_qualname, config.runner_qualname != default_runner),
         ("--fake-eplb", config.fake_eplb),
         ("streaming online quantization", bool(streams)),
         ("pipeline parallelism", config.pipeline_parallel_size > 1),
         ("sequence parallelism", config.sequence_parallel_size > 1),
-        # Not is_multinode_dp, which is also true of a worker's own rank > 0.
-        (
-            "data parallelism across nodes",
-            pc.data_parallel_size_local < pc.data_parallel_size,
-        ),
         ("tensor parallelism across nodes", config.is_multinode_tp),
+        ("EPLB with data parallelism across nodes", across and config.eplb_enable),
+        (
+            "a KV connector with data parallelism across nodes",
+            across and bool(config.kv_transfer_config),
+        ),
     )
     return [name for name, used in checks if used]
 

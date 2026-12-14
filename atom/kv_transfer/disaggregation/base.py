@@ -121,6 +121,10 @@ class KVConnectorSchedulerBase(ABC):
     """
 
     is_offload = False
+    # True where it only moves a request's KV to or from another server and
+    # keeps none past the request: its engine takes a stop of its weights
+    # with nothing in flight (`EngineCore.weights_stop_refusal`).
+    only_moves_kv = False
     # True only when `cancel_undispatched_load` can return True; the engine
     # skips the call for an aborted in-flight load unless this is True.
     cancels_undispatched_loads = False

@@ -20,7 +20,7 @@ from typing import Any, NamedTuple
 import torch
 from torch import nn
 
-from atom.distributed.group_agreement import group_agree
+from atom.distributed.group_agreement import group_agree, group_max_each
 from atom.model_loader.weight_cache.export import (
     _leftover_meta,
     _run_prepare_finalize,
@@ -32,6 +32,7 @@ from atom.model_loader.weight_cache.key import (
     _diff_key,
     compute_key,
     exported_structure,
+    group_places,
     structure,
 )
 from atom.model_loader.weight_cache.preload import (
@@ -57,6 +58,7 @@ from atom.model_loader.weight_cache.transport import (
 from atom.model_loader.weight_cache.values import _TAG, _Miss, logger
 from atom.model_loader.weight_utils import params_on_meta
 from atom.utils import worker_process_name
+from atom.utils.distributed.utils import dp_spans_nodes
 
 # [the drafter part] of the payload this process took its model from, for
 # load_drafter_from_cache, which runs after the model's.
@@ -122,6 +124,7 @@ class _Runner(NamedTuple):
     path: str  # its GPU's name (gpu_path)
     device: torch.device
     group: Any  # every runner of the launch: they decide together
+    group_places: dict  # its place in the parallel groups (key.group_places)
 
 
 def build_model(config, model_class, device):
@@ -138,13 +141,18 @@ def construct_drafter(config, device, runner):
     return model_setup.construct_drafter(config, device, runner)
 
 
-def _runner(config, device, rank: int) -> _Runner:
+def _launch_group():
+    """Every runner of the launch, on every node."""
     # init_model_env made the groups before anything loads.
     from aiter.dist.parallel_state import get_world_group
 
-    group = get_world_group().cpu_group
+    return get_world_group().cpu_group
+
+
+def _runner(config, device, rank: int) -> _Runner:
     path = gpu_path(gpu_identity(device))
-    return _Runner(worker_process_name(config, rank), path, device, group)
+    label = worker_process_name(config, rank)
+    return _Runner(label, path, device, _launch_group(), group_places())
 
 
 class _Unfit(Exception):
@@ -269,14 +277,19 @@ def _fetch(me: _Runner, launch: str) -> tuple[socket.socket, dict]:
     return sock, payload
 
 
-def _check_payload(payload: dict, key: dict) -> list[str]:
+def _check_payload(payload: dict, key: dict, where: dict) -> list[str]:
     """Why this payload cannot be used here (empty: it can), as far as it
-    shows before this server builds its model. ``key``: this server's."""
+    shows before this server builds its model. ``key``, ``where``: this
+    server's key and `group_places`."""
     diffs = _diff_key(payload["key"], key)
     if diffs:
         return [
             "the checkpoint, the shard or a setting that decides it differ:"
         ] + diffs
+    # A daemon across nodes builds in the groups of its own node (_init_env).
+    diffs = _diff_key(payload["group_places"], where)
+    if diffs:
+        return ["its rank was at another place in the parallel groups:"] + diffs
     return []
 
 
@@ -296,7 +309,7 @@ def _probe(me: _Runner, session: dict, key: dict):
                 f"(pid {session['pid']})"
             )
         sock, payload = _fetch(me, session["launch"])
-        reasons = _check_payload(payload, key)
+        reasons = _check_payload(payload, key, me.group_places)
     except _Miss as e:
         reasons = [str(e)]
     except Exception as e:  # noqa: BLE001 - every rank must reach the agreement
@@ -388,6 +401,20 @@ def _apply_process(me: _Runner, export: dict) -> int:
     return mapped
 
 
+def _same_on_every_node(uses: bool, group, label: str) -> None:
+    """Each node's part of a launch across nodes looks for a daemon by itself
+    (``uses``: this rank's found one), and the ranks decide together from
+    here on (``group``: all of them): every node uses one, or none does."""
+    without, using = group_max_each((not uses, uses), group)
+    if without and using:
+        raise RuntimeError(
+            f"{_TAG} {label}: only some nodes of this launch use a weight cache "
+            "daemon. The main process of a node that goes without one says why "
+            "in its log (ATOM_PRELOAD is not set there, or its launch cannot "
+            "use one): launch every node with one, or none"
+        )
+
+
 def load_from_cache(config, model_class, device, *, rank: int) -> nn.Module | None:
     """This rank's model with the weights of the daemon the launch's main
     process found or started; None: load from disk (no such daemon, or its
@@ -395,6 +422,9 @@ def load_from_cache(config, model_class, device, *, rank: int) -> nn.Module | No
     launch takes the same decisions."""
     global _draft, _load_extra, _daemon
     session = config.weight_cache_session  # the launch's (session.open_session)
+    if dp_spans_nodes(config.parallel_config):
+        label = worker_process_name(config, rank)
+        _same_on_every_node(session is not None, _launch_group(), label)
     if session is None:
         return None
     t0 = time.perf_counter()

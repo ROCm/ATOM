@@ -325,16 +325,20 @@ def test_what_a_stop_runs_on_the_workers_is_the_engines_alone_to_run():
 
 
 class Tier:
-    """A scheduler's KV connector, of any kind: told only by its name."""
+    """A scheduler's KV connector that keeps KV: an offload tier, or a KV
+    pool the servers of a group share."""
+
+    only_moves_kv = False
 
     def drop_cached_kv(self):
         pytest.fail("dropped what it keeps")
 
 
 @pytest.mark.parametrize("stop", [{"rewrite": True}, {"abort": "server_abort: x"}])
-def test_an_engine_with_a_kv_connector_takes_no_stop_of_its_weights(stop):
-    # Its connector exchanges KV with a node a stop does not reach, or keeps
-    # it in an offload tier: refused before it pauses, asks or ends anything.
+def test_an_engine_whose_kv_connector_keeps_kv_takes_no_stop_of_its_weights(stop):
+    # What it keeps cannot be forgotten, or is read by other servers: refused
+    # before it pauses, asks or ends anything (one that only moves KV, and
+    # which connectors do: test_weight_cache_pd.py).
     sched, seqs = _running(2)
     engine = _engine(sched)
     sched.kv_connector = Tier()
@@ -350,7 +354,7 @@ def test_an_engine_with_a_kv_connector_takes_no_stop_of_its_weights(stop):
     assert "error" not in held and engine._generation_paused
     # An engine without one takes a stop.
     sched.kv_connector = None
-    assert engine.weights_stop_refusal() is None
+    assert engine.weights_stop_refusal(True, 0.0) is None
 
 
 def test_a_launch_tells_its_engines_why_and_logs_how_many_requests_ended(monkeypatch):
@@ -422,7 +426,8 @@ def test_a_dp_engine_syncs_its_state_while_its_runners_work_with_other_engines()
 @pytest.fixture
 def launch(monkeypatch):
     """`LLMEngine` built with its engines and its weight cache session stood
-    in: (order of what it did, what its session was told)."""
+    in: (order of what it did, what its session was told); ``coordinator``:
+    whether its node is its launch's."""
     session = llm_engine.weight_session
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=1),
@@ -430,10 +435,13 @@ def launch(monkeypatch):
         enable_rapidserve=False,
     )
     order, served = [], []
+    state = SimpleNamespace(order=order, served=served, session=session)
+    state.coordinator = True
 
     class Core:
         def __init__(self, config):
             order.append("engines")
+            self.is_coordinator = state.coordinator
 
         def broadcast_utility_command_sync(self, cmd, **kw):
             pytest.fail("the session is stood in: it tells the engines nothing")
@@ -451,7 +459,7 @@ def launch(monkeypatch):
     serve = lambda *told: served.append(told) or True  # the session stays its own
     monkeypatch.setattr(session, "serve_notices", serve)
     monkeypatch.setattr(session, "close_session", lambda: order.append("closed"))
-    return SimpleNamespace(order=order, served=served, session=session)
+    return state
 
 
 @pytest.mark.parametrize("preload", ["1", "0", "daemon"])
@@ -482,6 +490,22 @@ def test_an_engine_finds_its_daemon_first_and_hears_it_once_it_serves(
     assert launch.served == [(engine.core_mgr.broadcast_utility_command_sync,)]
     # Closed, it is none of its daemon's servers any more.
     engine.close()
+    assert launch.order[-2:] == ["closed", "engines closed"]
+
+
+def test_only_the_coordinator_of_a_launch_across_nodes_hears_its_daemon(
+    monkeypatch, launch
+):
+    # Another node's engines hear the coordinator's main process; its own
+    # gets here once they have gone, and tells them nothing.
+    monkeypatch.setenv("ATOM_PRELOAD", "1")
+    monkeypatch.setattr(launch.session, "open_session", lambda *a: True)
+    launch.coordinator = False
+
+    engine = llm_engine.LLMEngine("m")
+
+    assert launch.order == ["engines"] and not launch.served
+    engine.close()  # the session is still its own to close
     assert launch.order[-2:] == ["closed", "engines closed"]
 
 

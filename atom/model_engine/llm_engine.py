@@ -127,9 +127,10 @@ class LLMEngine:
             self.core_mgr = DisaggCoreManager(config)
         else:
             self.core_mgr = CoreManager(config)
-        if self._weight_session:
+        if self._weight_session and self.core_mgr.is_coordinator:
             # The daemon's `stop`, `load` and `restore` reach the engines from
-            # here on, unless the session is no longer this engine's.
+            # here on, unless the session is no longer this engine's. Of a
+            # launch across nodes, every node's engines hear its coordinator.
             self._weight_session = weight_session.serve_notices(
                 self.core_mgr.broadcast_utility_command_sync
             )
