@@ -11,6 +11,7 @@ import types
 from pathlib import Path
 
 import pytest
+import torch
 
 from atom import extensions
 
@@ -29,6 +30,7 @@ def clean_extension_state(monkeypatch):
     )
     monkeypatch.delenv("ATOM_EXTENSIONS", raising=False)
     monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
 
 
 def _point(name, fn, version="1.0"):
@@ -131,6 +133,81 @@ def test_sglang_scope_compile_cache_noop_when_unset_and_idempotent_when_loaded(
     assert tag2.startswith("ext_") and tag2 != tag1
 
 
+def test_sglang_compile_hash_patch_isolates_inductor_and_triton_caches(
+    monkeypatch, tmp_path
+):
+    """Piecewise SGLang compilation overrides both TORCHINDUCTOR_CACHE_DIR and
+    TRITON_CACHE_DIR from `InductorAdaptor.compute_hash()`. Folding extension
+    factors into `compute_hash()` isolates both cache directories."""
+    from atom.plugin.sglang import register as sgl_reg
+
+    class FakeInductorAdaptor:
+        def compute_hash(self) -> str:
+            return "abcdef0123"
+
+        def initialize_cache(
+            self, cache_dir: str, disable_cache: bool = False, prefix: str = ""
+        ) -> None:
+            if not disable_cache:
+                os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(
+                    cache_dir, "inductor"
+                )
+                os.environ["TRITON_CACHE_DIR"] = os.path.join(cache_dir, "triton")
+
+    fake_sglang = types.ModuleType("sglang")
+    fake_srt = types.ModuleType("sglang.srt")
+    fake_comp = types.ModuleType("sglang.srt.compilation")
+    fake_iface = types.ModuleType("sglang.srt.compilation.compiler_interface")
+    fake_iface.InductorAdaptor = FakeInductorAdaptor
+    monkeypatch.setitem(sys.modules, "sglang", fake_sglang)
+    monkeypatch.setitem(sys.modules, "sglang.srt", fake_srt)
+    monkeypatch.setitem(sys.modules, "sglang.srt.compilation", fake_comp)
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.compilation.compiler_interface", fake_iface
+    )
+
+    adaptor = FakeInductorAdaptor()
+    orig_compute_hash = FakeInductorAdaptor.compute_hash
+
+    # Flag-off: no extensions loaded -> InductorAdaptor untouched.
+    sgl_reg._scope_sglang_compile_cache()
+    assert FakeInductorAdaptor.compute_hash is orig_compute_hash
+    assert adaptor.compute_hash() == "abcdef0123"
+
+    # Extension loaded with factor "r1" -> patches compute_hash idempotently,
+    # even when TORCHINDUCTOR_CACHE_DIR already ends with the env tag.
+    _installed(
+        monkeypatch,
+        _point("a", lambda: extensions.set_compile_cache_factor("a", "r1")),
+    )
+    monkeypatch.setenv("ATOM_EXTENSIONS", "a")
+    extensions.load_extensions()
+
+    sgl_reg._scope_sglang_compile_cache()
+    patched = FakeInductorAdaptor.compute_hash
+    assert patched is not orig_compute_hash
+    sgl_reg._scope_sglang_compile_cache()
+    assert FakeInductorAdaptor.compute_hash is patched
+
+    h1 = adaptor.compute_hash()
+    assert len(h1) == 10 and h1 != "abcdef0123"
+    adaptor.initialize_cache(str(tmp_path / h1))
+    inductor_1 = os.environ["TORCHINDUCTOR_CACHE_DIR"]
+    triton_1 = os.environ["TRITON_CACHE_DIR"]
+
+    # Different extension factor -> distinct hash, Inductor dir, and Triton dir.
+    monkeypatch.setattr(extensions, "_keyed", False)
+    monkeypatch.setattr(extensions, "_factors", {"a": "r2"})
+    h2 = adaptor.compute_hash()
+    assert len(h2) == 10 and h2 not in ("abcdef0123", h1)
+    adaptor.initialize_cache(str(tmp_path / h2))
+    inductor_2 = os.environ["TORCHINDUCTOR_CACHE_DIR"]
+    triton_2 = os.environ["TRITON_CACHE_DIR"]
+
+    assert inductor_2 != inductor_1
+    assert triton_2 != triton_1
+
+
 # -- RTP-LLM plugin mode -------------------------------------------------------------
 
 
@@ -224,17 +301,23 @@ def test_plugin_mode_entrypoints_call_load_extensions(rel_path, func_name):
     assert "extensions.load_extensions()" in calls, (rel_path, func_name)
 
 
-def test_apply_v41_eager_break_installs_on_extension_swapped_attention(monkeypatch):
-    """When an extension swaps DeepSeek-V4.1's `Attention` class in vLLM plugin mode,
-    `apply_v41_eager_break(True, attention_cls=SwappedAttn)` marks and patches the
-    swapped class idempotently."""
-    from aiter_stub import stubbed_aiter
+def _install_fake_breakable(monkeypatch):
+    break_calls = []
 
-    with stubbed_aiter():
-        from atom.plugin.vllm import v41_core_overrides as overrides
+    def fake_eager_break(fn):
+        def wrapped(*args, **kwargs):
+            # Mirror vLLM's weak-ref restriction: float8_e8m0fnu must not cross
+            # the break boundary raw.
+            for val in (*args, *kwargs.values()):
+                if isinstance(val, torch.Tensor):
+                    assert val.dtype != torch.float8_e8m0fnu
+            break_calls.append(fn.__name__)
+            return fn(*args, **kwargs)
+
+        return wrapped
 
     fake_breakable = types.ModuleType("vllm.compilation.breakable_cudagraph")
-    fake_breakable.eager_break_during_capture = lambda fn: (lambda *a, **k: fn(*a, **k))
+    fake_breakable.eager_break_during_capture = fake_eager_break
     fake_comp = types.ModuleType("vllm.compilation")
     fake_comp.breakable_cudagraph = fake_breakable
     fake_vllm = types.ModuleType("vllm")
@@ -244,12 +327,161 @@ def test_apply_v41_eager_break_installs_on_extension_swapped_attention(monkeypat
     monkeypatch.setitem(
         sys.modules, "vllm.compilation.breakable_cudagraph", fake_breakable
     )
+    return break_calls
 
-    class SwappedAttn:
-        def forward(self, *args, **kwargs):
-            return "orig"
 
-    assert overrides.apply_v41_eager_break(True, attention_cls=SwappedAttn) is True
-    assert getattr(SwappedAttn, overrides._EAGER_BREAK_MARKER, False) is True
-    assert SwappedAttn.forward is overrides._forward
-    assert overrides.apply_v41_eager_break(True, attention_cls=SwappedAttn) is False
+def test_apply_v41_eager_break_preserves_independent_custom_attention(monkeypatch):
+    """An independent replacement Attention class (e.g. `Dep8Attention` with a
+    custom `wqb_rope_fq` path) keeps its own `forward` wrapped in an eager break
+    instead of being clobbered with native `_forward`."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        overrides = load("atom.plugin.vllm.v41_core_overrides")
+
+    break_calls = _install_fake_breakable(monkeypatch)
+    seen = []
+
+    class Dep8Attention:
+        def __init__(self):
+            self.wqb_rope_fq = True
+
+        def _forward_wqb_rope(self, hidden):
+            return hidden * 3.0 + 1.0
+
+        def forward(
+            self,
+            hidden,
+            hidden_scale,
+            cache,
+            step,
+            rope,
+            queries=None,
+            *,
+            hidden_fp8=None,
+        ):
+            seen.append(
+                (
+                    hidden_scale.dtype if hidden_scale is not None else None,
+                    step,
+                    hidden_fp8,
+                )
+            )
+            out = self._forward_wqb_rope(hidden) if self.wqb_rope_fq else hidden
+            if queries is not None:
+                return out[..., : queries.rows.numel(), :]
+            return out
+
+    assert overrides.apply_v41_eager_break(True, attention_cls=Dep8Attention) is True
+    assert overrides._EAGER_BREAK_MARKER in Dep8Attention.__dict__
+    assert Dep8Attention.forward is not overrides._forward
+    assert overrides.apply_v41_eager_break(True, attention_cls=Dep8Attention) is False
+
+    attn = Dep8Attention()
+    hidden = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]], dtype=torch.bfloat16)
+    hidden_scale = torch.full((1, 2, 1), 127, dtype=torch.uint8).view(
+        torch.float8_e8m0fnu
+    )
+    hidden_fp8 = torch.zeros_like(hidden)
+    frozen_step = object()
+    live_step = object()
+    cache = types.SimpleNamespace(current_step=live_step)
+
+    out = attn.forward(
+        hidden, hidden_scale, cache, frozen_step, None, hidden_fp8=hidden_fp8
+    )
+    assert break_calls == ["_run_custom_forward"]
+    assert seen == [(torch.float8_e8m0fnu, live_step, hidden_fp8)]
+    assert torch.equal(out, hidden * 3.0 + 1.0)
+
+    queries = types.SimpleNamespace(rows=torch.tensor([0]))
+    q_out = attn.forward(
+        hidden, None, types.SimpleNamespace(), frozen_step, None, queries
+    )
+    assert q_out.shape == (1, 1, 2)
+    assert torch.equal(q_out, (hidden * 3.0 + 1.0)[..., :1, :])
+
+
+def test_apply_v41_eager_break_handles_native_attention_and_subclasses(monkeypatch):
+    """Native `Attention` keeps the fine-grained `_attend_block` + `_forward`
+    break; a subclass without a `forward` override is skipped cleanly; a subclass
+    that overrides `forward` is NOT falsely skipped by inheriting the base class's
+    marker and keeps its own `forward` inside an eager break."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        overrides = load("atom.plugin.vllm.v41_core_overrides")
+
+    break_calls = _install_fake_breakable(monkeypatch)
+
+    class Attention:
+        def forward(
+            self,
+            hidden,
+            hidden_scale,
+            cache,
+            step,
+            rope,
+            queries=None,
+            *,
+            hidden_fp8=None,
+        ):
+            return hidden
+
+    Attention.__module__ = "atom.models.deepseek_v41.attention"
+    Attention.__qualname__ = "Attention"
+    Attention.forward.__module__ = "atom.models.deepseek_v41.attention"
+    Attention.forward.__qualname__ = "Attention.forward"
+
+    fake_attn_mod = types.ModuleType("atom.models.deepseek_v41.attention")
+    fake_attn_mod.Attention = Attention
+    monkeypatch.setitem(
+        sys.modules, "atom.models.deepseek_v41.attention", fake_attn_mod
+    )
+
+    # 1. Native Attention gets the fine-grained _attend_block + _forward break.
+    assert overrides.apply_v41_eager_break(True) is True
+    assert overrides._EAGER_BREAK_MARKER in Attention.__dict__
+    assert Attention.forward is overrides._forward
+    assert overrides.apply_v41_eager_break(True, attention_cls=Attention) is False
+
+    # 2. Subclass that does NOT override forward already inherits _forward -> skipped.
+    class SubNoOverride(Attention):
+        pass
+
+    assert overrides.apply_v41_eager_break(True, attention_cls=SubNoOverride) is False
+    assert overrides._EAGER_BREAK_MARKER not in SubNoOverride.__dict__
+    assert SubNoOverride.forward is overrides._forward
+
+    # 3. Subclass that overrides forward inherits the marker via getattr(), so the
+    # own-class __dict__ check must still install an eager break preserving its override.
+    override_calls = []
+
+    class SubWithOverride(Attention):
+        def forward(
+            self,
+            hidden,
+            hidden_scale,
+            cache,
+            step,
+            rope,
+            queries=None,
+            *,
+            hidden_fp8=None,
+        ):
+            override_calls.append(step)
+            return hidden + 5.0
+
+    assert getattr(SubWithOverride, overrides._EAGER_BREAK_MARKER, False) is True
+    assert overrides._EAGER_BREAK_MARKER not in SubWithOverride.__dict__
+    assert overrides.apply_v41_eager_break(True, attention_cls=SubWithOverride) is True
+    assert overrides._EAGER_BREAK_MARKER in SubWithOverride.__dict__
+    assert SubWithOverride.forward is not overrides._forward
+    assert overrides.apply_v41_eager_break(True, attention_cls=SubWithOverride) is False
+
+    hidden = torch.tensor([[2.0, 4.0]], dtype=torch.bfloat16)
+    step = object()
+    out = SubWithOverride().forward(hidden, None, types.SimpleNamespace(), step, None)
+    assert break_calls == ["_run_custom_forward"]
+    assert override_calls == [step]
+    assert torch.equal(out, hidden + 5.0)

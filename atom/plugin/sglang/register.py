@@ -252,14 +252,44 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
     qsa_config._atom_keep_full_attn = True
 
 
+def _install_sglang_compile_hash_patch() -> None:
+    """Fold ``atom.extensions.compile_cache_key()`` into SGLang's
+    ``InductorAdaptor.compute_hash`` so piecewise compilation isolates both
+    ``TORCHINDUCTOR_CACHE_DIR`` and ``TRITON_CACHE_DIR`` per extension set and
+    compile-cache factors, without modifying SGLang's source."""
+    try:
+        from sglang.srt.compilation.compiler_interface import InductorAdaptor
+    except ImportError:
+        return
+
+    if getattr(InductorAdaptor, "_atom_ext_compile_hash_patched", False):
+        return
+
+    original_compute_hash = InductorAdaptor.compute_hash
+
+    def compute_hash_with_extensions(self, *args, **kwargs) -> str:
+        base_hash = original_compute_hash(self, *args, **kwargs)
+        if (ext_key := extensions.compile_cache_key()) is None:
+            return base_hash
+        return hashlib.md5(
+            str((base_hash, ("extensions", ext_key))).encode(),
+            usedforsecurity=False,
+        ).hexdigest()[:10]
+
+    InductorAdaptor.compute_hash = compute_hash_with_extensions
+    InductorAdaptor._atom_ext_compile_hash_patched = True
+
+
 def _scope_sglang_compile_cache() -> None:
-    """Isolate SGLang's Inductor cache per extension set and compile-cache factors
-    without modifying SGLang's source. No-op when no extension is loaded."""
+    """Isolate SGLang's Inductor and Triton caches per extension set and
+    compile-cache factors without modifying SGLang's source. No-op when no
+    extension is loaded."""
     # Guard before `compile_cache_key()`, which freezes `_keyed` in this process.
     if not extensions.loaded_extensions():
         return
     if (ext_key := extensions.compile_cache_key()) is None:
         return
+    _install_sglang_compile_hash_patch()
     tag = (
         "ext_"
         + hashlib.md5(
