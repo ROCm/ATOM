@@ -250,6 +250,9 @@ class _StageTransfer:
     # When the stage's write window ends (time.monotonic()), from its ack;
     # None until the stage acknowledged the request.
     window_end: float | None = None
+    # The pages this stage writes when it writes only some of the request's
+    # (a per-stage keep list, `begin`); its units count from them. None: all.
+    dst_block_ids: np.ndarray | None = None
 
 
 @dataclass
@@ -471,11 +474,14 @@ class LandingReceiver:
         nonce: int,
         dst_block_ids: list[int],
         stage_addrs: dict[int, str],
+        stage_dst_block_ids: dict[int, list[int]] | None = None,
     ) -> None:
         """Track a request before any write request for it goes out.
 
         ``stage_addrs`` maps every prefill stage that writes the request to
         its endpoint; the request settles only after each one's write-done.
+        ``stage_dst_block_ids`` gives a stage that writes only some of
+        ``dst_block_ids`` its own pages, in the order its units count them.
         Records an event on the compute stream: the request's fresh pages may
         still be read by their previous owner's queued forward, and the
         scatter must not overwrite them before that finished.
@@ -484,8 +490,15 @@ class LandingReceiver:
         if self.device.type == "cuda":
             event = torch.cuda.Event()
             event.record(torch.cuda.current_stream(self.device))
+        own = stage_dst_block_ids or {}
         stages = {
-            pp: _StageTransfer(addr, frozenset(self._partitions.get(addr, ())))
+            pp: _StageTransfer(
+                addr,
+                frozenset(self._partitions.get(addr, ())),
+                dst_block_ids=(
+                    None if pp not in own else np.asarray(own[pp], dtype=np.int64)
+                ),
+            )
             for pp, addr in stage_addrs.items()
         }
         with self._lock:
@@ -894,7 +907,10 @@ class LandingReceiver:
         for task, request in live:
             items = np.asarray(task.items, dtype=np.int64).reshape(-1, 4)
             region, row_start, row_count, offset = items.T
-            rows = request.dst_block_ids.size * self.units_per_page
+            pages = request.stages[task.pp_rank].dst_block_ids
+            if pages is None:
+                pages = request.dst_block_ids
+            rows = pages.size * self.units_per_page
             # Upper bounds subtract from local sizes rather than add READY
             # values: such a sum can wrap past int64 and pass.
             if (
@@ -927,7 +943,7 @@ class LandingReceiver:
                     task.slot * self.slot_bytes + offset,
                     self._region_bases[region],
                     self._region_block_bytes[region],
-                    request.dst_block_ids,
+                    pages,
                     self.units_per_page,
                     self._dst_origin,
                 )

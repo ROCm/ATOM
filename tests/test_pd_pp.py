@@ -3325,3 +3325,40 @@ def test_a_tp1_producer_slot_is_the_head_split_regions_k_times_wider():
     # A producer that predates the field publishes no TP: read as equal.
     assert mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1).tp_size is None
     assert mc.producer_slot_bps(mine, segments, replicated, 4, None) == mine
+
+
+@pytest.mark.parametrize("pp_rank", [0, 1])
+def test_pp_stage_writes_only_the_blocks_its_stage_keep_index_lists(pp_rank):
+    captured = []
+    conn = _make_transfer_connector({}, captured)
+    conn.pp_size = 2
+    conn.pp_rank = pp_rank
+
+    conn._execute_transfer(
+        _stateful_write_request(
+            src_block_ids=[3, 4, 5],
+            dst_block_ids=[9, 10, 11],
+            stage_keep_index=[[1], [0, 2]],
+        )
+    )
+
+    [(_, _, src, dst, *_)] = captured
+    assert (src, dst) == ([[4], [3, 5]][pp_rank], [[10], [9, 11]][pp_rank])
+
+
+def test_pp_stage_keeping_no_block_sends_write_done_without_writing():
+    captured, done = [], []
+    conn = _make_transfer_connector({}, captured)
+    conn.pp_size = 2
+    conn.pp_rank = 1
+    conn._execute_block_transfer = lambda *a, **k: captured.append(a)
+    conn._send_write_done = lambda *a, **k: done.append(k["success"])
+    request = _stateful_write_request(
+        src_block_ids=[3], dst_block_ids=[9], stage_keep_index=[[0], []]
+    )
+    request["has_slot_regions"] = False
+
+    conn._execute_transfer(request)
+
+    assert captured == []
+    assert done == [True]

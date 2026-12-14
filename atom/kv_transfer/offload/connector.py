@@ -291,6 +291,12 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
     def should_defer_free(self, seq) -> bool:
         return self._impl.should_defer_free(seq)
 
+    def store_confirmed(self, seq) -> bool | None:
+        # Reached through the multi composite, which the scheduler sweep does
+        # not see, and the base default (None: cannot tell) would hide a gap.
+        callback = getattr(self._impl, "store_confirmed", None)
+        return callback(seq) if callable(callback) else None
+
     def send_finished(self, req_id) -> None:
         self._impl.send_finished(req_id)
 

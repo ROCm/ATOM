@@ -1115,3 +1115,17 @@ def test_admission_state_is_exported_from_the_metrics_snapshot(build):
     assert exported() == pending(cancel_draining=1) | {pending_bytes: 2048, **counters}
     sched._update_from_kv_xfer_finished(KVConnectorOutput(failed_recving={str(b.id)}))
     assert exported() == pending() | {pending_bytes: 0, **counters}
+
+
+def test_a_handed_over_stream_passes_the_soft_limits():
+    # An evacuated decode holds the stream's KV, and its switch, until this
+    # pull: a byte budget other receives filled must not hold it back.
+    policy = standalone(3072, reserve_tokens=1000, free_blocks=0)
+    first = SizedSeq(id="a", block_table=[0, 1], kv_transfer_params={})
+    assert try_admit(policy, first)
+    plain = SizedSeq(id="b", block_table=list(range(16)), kv_transfer_params={})
+    assert not try_admit(policy, plain)
+    handed = SizedSeq(
+        id="c", block_table=list(range(16)), kv_transfer_params={"pd_evacuated": True}
+    )
+    assert try_admit(policy, handed)

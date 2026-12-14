@@ -1101,3 +1101,44 @@ def test_stage_before_registration_has_nothing_to_send():
     stage = send_stage()
     assert stage._send_process is None
     stage.record_kv_cache_ready(["warmup-0"])
+
+
+# -- what the stage tells its send process besides READY / SAVED ---------------
+
+
+class _Pipe:
+    def __init__(self, msgs):
+        self._msgs = list(msgs)
+
+    def recv(self):
+        if not self._msgs:
+            raise EOFError
+        return self._msgs.pop(0)
+
+
+def test_the_send_process_takes_the_store_saved_set_and_warms_its_peers():
+    """A retiring producer's give-up and refusals run in the send process:
+    without the Store-saved set it counts every source saved and refuses a
+    decode's pull of one whose save is behind."""
+    warmed = []
+    conn = SimpleNamespace(
+        _unpulled_lock=threading.Lock(),
+        _store_saved_sources=None,
+        connect_peers=warmed.append,
+    )
+    peers = [{"host": "10.0.0.1", "handshake_port": 1}]
+    sp._follow_stage(conn, _Pipe([(sp.STORE_SAVED, [3, 5]), (sp.WARM, peers)]))
+    assert conn._store_saved_sources == frozenset({3, 5})
+    assert warmed == [peers]
+
+
+def test_the_stage_forwards_the_saved_set_and_the_peers():
+    told = []
+    link = SimpleNamespace(
+        store_saved=lambda ids: told.append(("saved", list(ids))),
+        warm=lambda peers: told.append(("warm", peers)),
+    )
+    stage = object.__new__(sp.stage_class())
+    stage._send_process = link
+    stage.connect_peers([{"host": "h", "handshake_port": 1}])
+    assert told == [("warm", [{"host": "h", "handshake_port": 1}])]

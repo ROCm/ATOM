@@ -42,6 +42,36 @@ DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL = "dense.page.source_quiescent"
 DENSE_PAGE_STORE_CHANNEL = "dense.page.store"
 
 
+def _note_store_window(seq, operation, start: int, end: int) -> None:
+    """A save window ``[start, end)`` of ``seq`` was dispatched as
+    ``operation``. What lies below its start need not be in the Store: a save
+    floor may stand on an HBM prefix hit (`detach_lookup`)."""
+    windows = getattr(seq, "_store_windows", None)
+    if windows is None:
+        windows = {}
+        seq._store_windows = windows
+    windows[operation] = (int(start), int(end))
+
+
+def _note_store_hit(seq, tokens: int) -> None:
+    """The Store answered a lookup for ``seq`` with ``tokens`` contiguous
+    prompt tokens: what `store_confirmed` counts from."""
+    seq._store_hit_floor = max(0, int(tokens))
+
+
+def _confirm_store_window(seq, operation) -> None:
+    """``operation``'s window of ``seq`` is in the Store (`store_confirmed`)."""
+    windows = getattr(seq, "_store_windows", None) if seq is not None else None
+    window = windows.pop(operation, None) if windows else None
+    if window is None:
+        return
+    confirmed = getattr(seq, "_store_confirmed", None)
+    if confirmed is None:
+        confirmed = []
+        seq._store_confirmed = confirmed
+    confirmed.append(window)
+
+
 class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     """Transport- and layout-neutral policy for chunk-aligned KV offload."""
 
@@ -118,6 +148,9 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         # prefix is stored to LMCache once prefill computes it
         # (seq.prefix_hashes_published flips True), chunk by chunk.
         self._save_tracker: dict[str, list] = {}
+        # Requests whose remaining saves were dropped (`drop_queued_saves`)
+        # while one was in flight: forgotten once it lands.
+        self._saves_dropped: set[str] = set()
         # The save tracker as it was before the last admission, `(sid, frontier
         # or None)`: a take-back (`cancel_preadmission`) restores it.
         self._admission_undo: tuple[str, int | None] | None = None
@@ -411,6 +444,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         detached = self._detached_lookups
         for sid, hit in hits.items():
             seq = detached.pop(sid, None)
+            if seq is not None:
+                _note_store_hit(seq, self._chunk_floor(max(0, int(hit))))
             if seq is not None and self._lower_save_floor(
                 sid, seq, self._chunk_floor(max(0, int(hit)))
             ):
@@ -496,6 +531,11 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     # unaligned HBM hit (`BlockManager.lower_hit_to_chunk`) instead of handing
     # off through a prefill to the next chunk boundary.
     lowers_hbm_hit_to_chunk = False
+
+    def hbm_hit_chunk(self, seq) -> int:
+        """A per-request chunk grid for the HBM hit; none here (0): the tier's
+        own `chunk_size` applies."""
+        return 0
 
     def held_tier_hit(self, seq) -> int:
         """The tier hit armed for `seq`'s coming load, 0 when none.
@@ -649,6 +689,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                 self._hit_save_floors.pop(sid, None)
                 return 0, False
         self._hit_save_floors[sid] = hit
+        _note_store_hit(seq, self._chunk_floor(hit))
         need = hit - frontier
         if need <= 0:
             self._clear_pending_load(sid)
@@ -690,6 +731,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._lmcache_hit_save_floor(ls),
             int(self._hit_save_floors.get(sid, 0)),
         )
+        if self._lmcache_hit_save_floor(ls) > int(getattr(seq, "_store_hit_floor", 0)):
+            _note_store_hit(seq, self._lmcache_hit_save_floor(ls))
         if self._do_save:
             entry = self._save_tracker.get(sid)
             if entry is None or entry[0] is not seq:
@@ -1026,8 +1069,16 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         if tracker_sids and self._save_rr_last in self._save_tracker:
             start = (tracker_sids.index(self._save_rr_last) + 1) % len(tracker_sids)
             tracker_sids = tracker_sids[start:] + tracker_sids[:start]
+        dropped = getattr(self, "_saves_dropped", ())
         for sid in tracker_sids:
             entry = self._save_tracker[sid]
+            if sid in dropped:
+                # Its last window landed: nothing more is saved for it.
+                if sid not in self._save_inflight:
+                    self._save_tracker.pop(sid, None)
+                    self._forget_save_retries(sid, entry[0])
+                    dropped.discard(sid)
+                continue
             if not self._do_save:
                 continue
             if not self._may_emit_save():
@@ -1091,6 +1142,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._save_previous_frontier[save_operation] = saved
             self._save_previous_owner[save_operation] = seq
             self._save_inflight[sid] = save_operation
+            _note_store_window(seq, save_operation, saved, aligned)
             self._note_save_dispatch(sid, seq, aligned)
             # Every dispatch, a retry too: the workers count a save's source
             # read deadline from its own dispatch, so the reclaim may not
@@ -1134,6 +1186,56 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             return self.build_connector_meta()
         finally:
             self._do_save = do_save
+
+    def pending_work_summary(self) -> dict:
+        """Saves dispatched and not reported yet (and the tokens they
+        carry), and requests with a save still to dispatch."""
+        inflight = self._save_inflight.values()
+        tokens = getattr(self, "_save_inflight_tokens", {})
+        return {
+            "saves": len(self._save_inflight),
+            "save_tokens": sum(int(tokens.get(op, 0)) for op in inflight),
+            "queued_saves": sum(
+                1
+                for sid, entry in self._save_tracker.items()
+                if sid not in self._save_inflight and self._has_pending_save(entry[0])
+            ),
+        }
+
+    def drop_queued_saves(self, seqs) -> int:
+        """Save no more of ``seqs`` (a retiring P's finished prefills that a
+        decode pulls instead, `Scheduler.pd_retire_sources`): their saves not
+        dispatched yet are dropped, a window in flight lands and is the last,
+        so their blocks wait only for the pull. How many were dropped now."""
+        dropped = 0
+        for seq in seqs:
+            sid = str(seq.id)
+            entry = self._save_tracker.get(sid)
+            if entry is None or entry[0] is not seq:
+                continue
+            if sid in self._save_inflight:
+                self._saves_dropped.add(sid)
+                continue
+            self._save_tracker.pop(sid, None)
+            self._forget_save_retries(sid, seq)
+            dropped += 1
+        return dropped
+
+    def store_confirmed(self, seq) -> bool:
+        """Whether the Store confirmed it holds every full chunk of ``seq``'s
+        prompt: the prefix a Store lookup answered (not a save floor, which may
+        stand on an HBM prefix the Store lost) and every save window since,
+        each counted once its store reported success. Nothing in flight
+        or queued is not enough (a window can be emitted, or dropped, after
+        that looks true), so a retiring P gives a source up to the Store only
+        on this (`Scheduler._unsaved_sources`)."""
+        target = self._chunk_floor(int(getattr(seq, "num_prompt_tokens", 0)))
+        end = int(getattr(seq, "_store_hit_floor", 0))
+        for start, stop in sorted(getattr(seq, "_store_confirmed", ())):
+            if start > end:
+                break
+            end = max(end, stop)
+        return end >= target
 
     def should_defer_free(self, seq) -> bool:
         if self._has_active_load(seq):
@@ -1326,6 +1428,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._finish_retired_request(sid)
             return
         if isinstance(active, SaveOperationId):
+            _confirm_store_window(self._save_previous_owner.get(active), active)
             self._save_stored(sid, self._save_previous_owner.get(active))
             self._save_previous_frontier.pop(active, None)
             self._save_previous_owner.pop(active, None)
@@ -1451,6 +1554,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._save_inflight.pop(sid, None)
         self._source_safe_waiting_for_store.pop(operation, None)
         if succeeded:
+            _confirm_store_window(self._save_previous_owner.get(operation), operation)
             self._save_stored(sid, self._save_previous_owner.get(operation))
             self._save_previous_frontier.pop(operation, None)
             self._save_previous_owner.pop(operation, None)

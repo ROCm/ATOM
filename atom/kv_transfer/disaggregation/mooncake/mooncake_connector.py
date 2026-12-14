@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import itertools
 import logging
 import math
 import os
@@ -62,6 +63,16 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
     LandingReceiver,
 )
 from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEnginePool
+from atom.kv_transfer.disaggregation.mooncake.store_local_load import (
+    StoreLocalLoader,
+    StoreResumeLookup,
+    producer_pp_partition,
+    store_local_load_extra,
+    store_plan,
+    store_resume_loaded_whole,
+    store_resume_plan,
+    store_resume_record,
+)
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
     producer_chunked_transfer,
@@ -106,11 +117,20 @@ from atom.kv_transfer.disaggregation.types import (
     KVTransferRegion,
     PageUnitSpec,
     ReqId,
+    ReqMeta,
     TransferId,
     pair_units,
     produced_no_handoff,
 )
-from atom.model_engine.sequence import Sequence, SequenceStatus
+from atom.model_engine.request import PARALLEL_SWITCH_EVACUATED
+from atom.model_engine.sequence import (
+    PD_RESUME,
+    PD_STREAM,
+    Sequence,
+    SequenceStatus,
+    leaves_media_on_prefill,
+    resume_outputs,
+)
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
@@ -236,6 +256,27 @@ def _write_window_s() -> float:
     a sync write within ``MC_TRANSFER_TIMEOUT`` plus about 1 s per GB.
     """
     return PD_TRANSFER_DEADLINE_S + _mc_transfer_timeout_s() + PD_WRITE_WINDOW_SLACK_S
+
+
+def _int_or(value: Any, default: int) -> int:
+    """``value`` as an int, else ``default`` (a missing or malformed field)."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _source_release_targets(
+    tp_rank: int, tp_size: int, producer_tp_size: int
+) -> list[tuple[int, int]]:
+    """``(producer TP rank, releases it counts)`` this consumer rank sends a
+    retired source's release to: each producer rank hears from the consumer
+    ranks that pull from it (``tp_rank % producer_tp_size``, as a receive),
+    and counts that many; a producer rank no consumer rank pulls from (a
+    wider producer) hears from rank ``r % tp_size`` alone."""
+    if tp_size >= producer_tp_size:
+        return [(tp_rank % producer_tp_size, tp_size // producer_tp_size)]
+    return [(r, 1) for r in range(tp_rank, producer_tp_size, tp_size)]
 
 
 def _swa_ring_ids(seq) -> list[int]:
@@ -386,6 +427,22 @@ class MooncakeAgentMetadata(
     transfers_state: bool | None = None
 
 
+def _pool_spans(meta) -> list[tuple[int, int]]:
+    """The byte spans of a peer's KV regions, from its bootstrap metadata:
+    each region's base and bytes per block (slot layouts), or the bases
+    alone (each region runs to the next base; the last, whose size is not
+    told, is left out). Each span is one registered region: a read never
+    crosses into the next."""
+    n = int(meta.num_blocks or 0)
+    if meta.block_base_addrs and meta.block_bpb:
+        return [
+            (int(b), int(b) + int(w) * n)
+            for b, w in zip(meta.block_base_addrs, meta.block_bpb)
+        ]
+    bases = sorted({int(b) for b in (meta.kv_caches_base_addr or []) if b})
+    return list(itertools.pairwise(bases))
+
+
 def producer_slot_bps(
     consumer_bps: list[int],
     tp_segments: list | None,
@@ -456,6 +513,57 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self.block_size = config.kv_cache_block_size
         self.dcp_size = config.decode_context_parallel_size
         self.hash_block_size = self.block_size * self.dcp_size
+        store_extra = None if self.is_producer else store_local_load_extra()
+        self._store_local_load = store_extra is not None
+        # Store resume (ATOM_PD_STORE_LOCAL_LOAD): a request preempted after its
+        # receive loads the leading prompt chunks the Store still holds when
+        # admitted again, and prefills the rest. Read per request by the
+        # scheduler (`resumes_prefill_after_load`).
+        self.store_resumes = self._store_local_load
+        self._store_resume_lookup = (
+            StoreResumeLookup(store_extra) if store_extra is not None else None
+        )
+        self._store_partition = (
+            producer_pp_partition(store_extra) if store_extra is not None else None
+        )
+        # A per-request state a prefill rebuilds from its last `tokens`
+        # positions (a DSpark draft ring); the Store holds no state.
+        rebuild = getattr(config, "state_rebuild", None)
+        self._store_rebuild_tokens = None if rebuild is None else int(rebuild.tokens)
+        # req id -> (leading chunks found, when): the lookup of an admission
+        # not yet allocated, reused for a while by the passes it waits.
+        # (hit, when, chunks searched)
+        self._store_resume_hits: dict[ReqId, tuple[int, float, int]] = {}
+        # req id -> when its resume began waiting for P's saves to land
+        # (`lookup_pending`, ATOM_PD_STORE_RESUME_WAIT_S).
+        self._store_resume_waits: dict[ReqId, float] = {}
+        # Requests whose current admission loads from the Store, and the
+        # park decision of the last allocation (`should_park_for_load_after_alloc`).
+        self._store_resuming: set[ReqId] = set()
+        self._store_resume_park: dict[ReqId, bool] = {}
+        self._store_resume_recvs: dict[ReqId, tuple[Any, list[int], dict]] = {}
+        # A producer's Mooncake Store key layout ({namespace, world,
+        # chunk_tokens}), set by the `multi` composite it runs in beside a
+        # `mooncake_store` offload; sent to D in the handoff (`store_layout`)
+        # so D can resume a request from P's objects (store resume).
+        self.store_layout: dict | None = None
+        # `source_retired`: the producer sources of retired requests, each
+        # released to P by every worker rank at the next metadata build.
+        self._pending_source_releases: list[dict] = []
+        # Receives P refused before writing (``pd_recv_refused``), taken by
+        # the scheduler's failure handling (`take_refused_receive`).
+        self._refused_recvs: set[str] = set()
+        # ATOM_PD_EVACUATE_PULL: a parallel switch's evacuation of this
+        # decode keeps each streamed request's KV for the decode that carries
+        # the stream on (`_claim_evacuated`); its sources, to send the workers,
+        # and the requests whose blocks they still pin.
+        self.serves_evacuated = (not self.is_producer) and envs.ATOM_PD_EVACUATE_PULL
+        self._evacuated_to_serve: dict[ReqId, dict] = {}
+        self._evacuated_pinned: set[str] = set()
+        # A producer beside a Store: its sources whose save finished, as last
+        # sent the workers, and the update not sent yet (`set_store_saved`).
+        self._store_saved: frozenset | None = None
+        self._store_saved_update: list | None = None
         # Early handoff (ATOM_PD_EARLY_HANDOFF) drives the same chunked
         # machinery from P's own early answer; the router asks for it per
         # request, only for a D that declared it can receive chunked transfer.
@@ -618,7 +726,336 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         if params.get("do_remote_prefill"):
             return len(seq.prompt_token_ids), True
 
+        self._resume_record(params)
+        if getattr(self, "store_resumes", False) and params.get("store_resume"):
+            # No tokens counted: the load is decided against the HBM hit after
+            # allocation (`_queue_store_resume`), outside any joint boundary.
+            return 0, self._store_resume_hit(seq) > 0
+
         return 0, False
+
+    def hbm_hit_chunk(self, seq: Sequence) -> int:
+        """The Store chunk a store resume of ``seq`` loads in, when its lookup
+        found chunks to load; else 0. The scheduler lowers an HBM hit off this
+        grid to its floor, so the load starts there: `_queue_store_resume`
+        otherwise recomputes the whole prompt (a 99k-token one took a decode
+        5 s under load, holding up the receives queued behind it)."""
+        params = seq.kv_transfer_params or {}
+        record = params.get("store_resume")
+        if params.get("do_remote_prefill") or not record:
+            return 0
+        if not self._store_resume_hits.get(seq.id, (0,))[0]:
+            return 0
+        return int(record["chunk_tokens"])
+
+    def held_tier_hit(self, seq: Sequence) -> int:
+        """Tokens a store resume of ``seq`` would load (its lookup's hit)."""
+        chunk = self.hbm_hit_chunk(seq)
+        return chunk * self._store_resume_hits[seq.id][0] if chunk else 0
+
+    def _resume_record(self, params: dict) -> None:
+        """An evacuated decode leg (`atom_resume`) never pulls from P: its
+        store resume takes P's key layout from the router's owners or P's
+        own handoff."""
+        if (
+            getattr(self, "store_resumes", False)
+            and params.get(PD_RESUME)
+            and not params.get("do_remote_prefill")
+            and "store_resume" not in params
+            and self.dcp_size == 1
+        ):
+            layout = params.get("store_owners") or params.get("store_layout")
+            params["store_resume"] = (
+                None
+                if layout is None
+                else store_resume_record(layout, self._store_partition)
+            )
+
+    def lookup_pending(self, seq: Sequence) -> bool:
+        """Whether ``seq``'s store resume waits for P's saves: its source
+        retired, refused it or was evacuated (``pd_source_retired``,
+        ``pd_resume``), so P may still be putting the chunks its lookup did
+        not find. Passed over by admission until the lookup finds every
+        chunk it searched for or ``ATOM_PD_STORE_RESUME_WAIT_S`` passes since
+        the first short one; then it loads what is there."""
+        return self._resume_waits(seq, start=True)
+
+    def lookup_would_defer(self, seq: Sequence) -> bool:
+        return self._resume_waits(seq, start=False)
+
+    def _resume_waits(self, seq: Sequence, *, start: bool) -> bool:
+        if not getattr(self, "store_resumes", False):
+            return False
+        params = seq.kv_transfer_params or {}
+        if params.get("do_remote_prefill") or not (
+            params.get("pd_source_retired") or params.get(PD_RESUME)
+        ):
+            return False
+        self._resume_record(params)
+        if not params.get("store_resume"):
+            return False
+        hit = self._store_resume_hit(seq)
+        searched = self._store_resume_hits[seq.id][2]
+        if hit >= searched:
+            self._store_resume_waits.pop(seq.id, None)
+            return False
+        now = time.monotonic()
+        since = self._store_resume_waits.get(seq.id)
+        if since is None:
+            if not start:
+                return envs.ATOM_PD_STORE_RESUME_WAIT_S > 0
+            since = self._store_resume_waits[seq.id] = now
+            logger.info(
+                "[PD-STORE-RESUME] seq=%s: %d of %d chunks in the Store; waiting "
+                "up to %.0fs for its source's saves",
+                seq.id,
+                hit,
+                searched,
+                envs.ATOM_PD_STORE_RESUME_WAIT_S,
+            )
+        if now - since < envs.ATOM_PD_STORE_RESUME_WAIT_S:
+            return True
+        if start:
+            logger.warning(
+                "[PD-STORE-RESUME] seq=%s: waited %.0fs, %d of %d chunks in the "
+                "Store; loading those",
+                seq.id,
+                now - since,
+                hit,
+                searched,
+            )
+        return False
+
+    # Seconds a re-admission's Store lookup is reused while it waits.
+    _STORE_RESUME_LOOKUP_TTL_S = 2.0
+
+    def _store_resume_hit(self, seq: Sequence) -> int:
+        """Leading prompt chunks of a preempted ``seq`` every P object of which
+        the Store holds, short enough that the prefill after them rebuilds the
+        request's per-request state (`StateRebuild.tokens`); 0 for none."""
+        now = time.monotonic()
+        cached = self._store_resume_hits.get(seq.id)
+        if cached is not None and now - cached[1] < self._STORE_RESUME_LOOKUP_TTL_S:
+            return cached[0]
+        record = seq.kv_transfer_params["store_resume"]
+        chunk = int(record["chunk_tokens"])
+        # One token at least is prefilled: its logits are the next decode's.
+        limit = min(seq.num_prompt_tokens, seq.num_tokens - 1) // chunk
+        if seq.has_per_req_cache:
+            if self._store_rebuild_tokens is None or self.dcp_size != 1:
+                limit = 0
+            else:
+                limit = min(
+                    limit, (seq.num_tokens - self._store_rebuild_tokens) // chunk
+                )
+        hit = 0
+        if limit > 0 and self.dcp_size == 1 and chunk % self.block_size == 0:
+            if "hashes" not in record:
+                # The prompt is immutable: hashed once, at the first resume.
+                from atom.kv_transfer.offload.kv_store.keys import (
+                    chain_seed,
+                    chunk_hash_chain,
+                )
+
+                record["hashes"] = chunk_hash_chain(
+                    seq.token_ids[: seq.num_prompt_tokens],
+                    chunk,
+                    seed=chain_seed(getattr(seq, "cache_seed", None)),
+                ).hex()
+            hit = self._store_resume_lookup.leading_chunks(
+                record["namespace"],
+                int(record["world"]),
+                bytes.fromhex(record["hashes"]),
+                limit,
+            )
+        logger.info(
+            "[PD-STORE-RESUME] seq=%s lookup: %d of %d prompt chunks in the Store "
+            "(searched %d, num_tokens=%d)",
+            seq.id,
+            hit,
+            seq.num_prompt_tokens // chunk,
+            max(limit, 0),
+            seq.num_tokens,
+        )
+        self._store_resume_hits[seq.id] = (hit, now, max(limit, 0))
+        return hit
+
+    def _queue_store_resume(self, seq: Sequence) -> None:
+        """After a re-admission's allocation: queue the Store load of the hit
+        past the HBM hit, or decide not to park (a hit the HBM covers, or an
+        HBM hit off the chunk grid, which a chunk load cannot continue)."""
+        self._store_resuming.discard(seq.id)
+        self._store_resume_waits.pop(seq.id, None)
+        found = self._store_resume_hits.pop(seq.id, None)
+        if found is None:
+            return
+        record = seq.kv_transfer_params["store_resume"]
+        chunk = int(record["chunk_tokens"])
+        end = found[0] * chunk
+        cached = seq.num_cached_tokens
+        park = end > cached and cached % chunk == 0
+        self._store_resume_park[seq.id] = park
+        if not park:
+            logger.info(
+                "[PD-STORE-RESUME] seq=%s: prefills from its HBM hit %d "
+                "(Store hit %d)",
+                seq.id,
+                cached,
+                end,
+            )
+            return
+        plan = store_resume_plan(
+            record, bytes.fromhex(record["hashes"]), cached // chunk, found[0]
+        )
+        self._store_resume_recvs[seq.id] = (seq, list(seq.block_table), plan)
+        self._store_resuming.add(seq.id)
+        # The scheduler's wake marks these cached (`_mark_offload_load_ready`).
+        seq.offload_loaded_tokens = end
+        logger.info(
+            "[PD-STORE-RESUME] seq=%s: loads tokens [%d, %d) from the Store, "
+            "prefills [%d, %d)",
+            seq.id,
+            cached,
+            end,
+            end,
+            seq.num_tokens,
+        )
+
+    def source_retired(
+        self, host: str, handshake_port: int, seqs=(), still_served=()
+    ) -> dict:
+        """Stop pulling from the producer at ``host``:``handshake_port`` (the
+        ``remote_host`` / ``remote_handshake_port`` its handoff names,
+        `producer_endpoint`) every request of ``seqs`` (the scheduler's
+        waiting queue) whose write request has not gone out: one still
+        waiting for its allocation, whose ``do_remote_prefill`` is still set
+        (allocation clears it and queues the write request, which the
+        workers send in that step).
+
+        Such a request becomes a local one: with ``ATOM_PD_STORE_LOCAL_LOAD``
+        and the router's ``store_owners`` a store resume (the leading run of
+        P's prompt chunks the Store holds loads, the rest prefills), else a
+        plain recompute. P's source is released at the next metadata build
+        (``MSG_RELEASE`` from every worker rank to P's stage 0, as after a
+        receive), so P frees its blocks and refuses a late write request.
+
+        Kept pulling (``pulling``): requests already allocated (their write
+        request is out), chunked transfers (P streams them as it prefills) and
+        decode legs whose prefill kept the media (they cannot prefill here).
+        A write request P refuses for a retired source turns into the same
+        local prefill (`take_refused_receive`). Also kept pulling: the
+        transfer ids of ``still_served``, which the retiring P still serves
+        (their Store save is in flight; `EngineCore.pd_retire`)."""
+        resumed: list[str] = []
+        pulling: list[str] = []
+        if self.is_producer:
+            return {"resumed": resumed, "pulling": pulling}
+        served = {str(tid) for tid in still_served or ()}
+        for seq in seqs:
+            params = seq.kv_transfer_params or {}
+            if str(params.get("remote_host")) != str(host) or int(
+                handshake_port
+            ) != _int_or(params.get("remote_handshake_port"), -1):
+                continue
+            if not params.get("do_remote_prefill"):
+                if (
+                    seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                    and seq.id not in self._store_resuming
+                ):
+                    pulling.append(str(seq.id))
+                continue
+            if (
+                params.get("chunked_transfer")
+                or leaves_media_on_prefill(params)
+                or str(params.get("transfer_id")) in served
+            ):
+                pulling.append(str(seq.id))
+                continue
+            self._retire_receive(seq, params)
+            resumed.append(str(seq.id))
+        logger.warning(
+            "[PD-SOURCE-RETIRED] producer %s:%s retired: %d waiting request(s) "
+            "no longer pull from it (%s), %d keep pulling",
+            host,
+            handshake_port,
+            len(resumed),
+            "store resume" if self.store_resumes else "recompute",
+            len(pulling),
+        )
+        return {"resumed": resumed, "pulling": pulling}
+
+    def take_refused_receive(self, seq: Sequence) -> bool:
+        """Whether ``seq``'s failed receive is one P refused before writing
+        (a source it retired or gave up, ``pd_recv_refused``); then ``seq``
+        becomes a local prefill, a store resume where P's key layout is
+        known, which the scheduler re-admits instead of aborting it."""
+        key = str(seq.id)
+        params = seq.kv_transfer_params
+        resumed = bool((params or {}).get(PD_RESUME))
+        if key not in self._refused_recvs and not resumed:
+            return False
+        self._refused_recvs.discard(key)
+        if params is None:
+            return True
+        if resumed and params.get("first_token_id") is not None:
+            # A pull from an evacuated decode: the client has its first
+            # token already, so it is an output of the recompute, not one to
+            # sample again.
+            resume_outputs(seq, [params.pop("first_token_id")])
+        params["do_remote_prefill"] = False
+        params["pd_source_retired"] = True
+        params.pop("store_plan", None)
+        if not getattr(self, "store_resumes", False):
+            params.pop("store_resume", None)
+        return True
+
+    def _retire_receive(self, seq: Sequence, params: dict) -> None:
+        """Turn ``seq``'s unsent P/D receive into a local prefill (a store
+        resume where P's key layout is known) and queue P's release."""
+        self._queue_source_release(seq, params)
+        params["do_remote_prefill"] = False
+        params["pd_source_retired"] = True
+        owners = params.pop("store_owners", None)
+        layout = owners if owners is not None else params.get("store_layout")
+        params.pop("store_plan", None)
+        if (
+            getattr(self, "store_resumes", False)
+            and layout is not None
+            and self.dcp_size == 1
+        ):
+            record = store_resume_record(layout, self._store_partition)
+            if record is not None:
+                params["store_resume"] = record
+
+    def _queue_source_release(self, seq: Sequence, params: dict) -> None:
+        """Queue the release of ``seq``'s unpulled source, which every worker
+        rank sends at the next metadata build (`_release_retired_sources`)."""
+        self._pending_source_releases.append(
+            {
+                "transfer_id": params.get("transfer_id", seq.id),
+                "host": str(params.get("remote_host")),
+                "handshake_port": _int_or(params.get("remote_handshake_port"), 0),
+                "dp_rank": _int_or(params.get("remote_dp_rank"), 0),
+                "dp_size": max(1, _int_or(params.get("remote_dp_size"), 1)),
+                "tp_size": max(
+                    1,
+                    _int_or(params.get("tp_size", params.get("remote_tp_size")), 1),
+                ),
+                "pp_size": max(1, _int_or(params.get("remote_pp_size"), 1)),
+            }
+        )
+
+    def has_pending_source_releases(self) -> bool:
+        """Whether a retired source still waits for its release to go out."""
+        return bool(getattr(self, "_pending_source_releases", None))
+
+    def resumes_prefill_after_load(self, seq: Sequence) -> bool:
+        """Whether ``seq``'s pending load is a store resume: its completion
+        resumes a suffix prefill, not a P/D receive's first decode."""
+        return seq.id in self._store_resuming
+
+    def should_park_for_load_after_alloc(self, seq: Sequence) -> bool:
+        return self._store_resume_park.pop(seq.id, True)
 
     def _prompt_block_ids(self, seq: Sequence, block_ids: list[int]) -> list[int]:
         """The pages of `block_ids` that hold `seq`'s prompt, all D allocates.
@@ -653,6 +1090,33 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 kv_transfer_params=req.kv_transfer_params,
                 local_swa_block_ids=_swa_ring_ids(req),
             )
+        resumes = getattr(self, "_store_resume_recvs", None)
+        if resumes:
+            for req_id, (_, block_ids, plan) in resumes.items():
+                meta.reqs_to_recv[req_id] = ReqMeta(
+                    local_block_ids=block_ids,
+                    remote_block_ids=[],
+                    remote_host="",
+                    remote_port=0,
+                    remote_handshake_port=0,
+                    remote_engine_id="",
+                    tp_size=1,
+                    remote_dp_size=1,
+                    store_plan=plan,
+                    store_resume=True,
+                )
+            resumes.clear()
+        releases = getattr(self, "_pending_source_releases", None)
+        if releases:
+            meta.sources_to_release = list(releases)
+            releases.clear()
+        evacuated = getattr(self, "_evacuated_to_serve", None)
+        if evacuated:
+            meta.evacuated_sources = dict(evacuated)
+            evacuated.clear()
+        if getattr(self, "_store_saved_update", None) is not None:
+            meta.store_saved_sources = {"ids": self._store_saved_update}
+            self._store_saved_update = None
 
         # Producer side: pass completed prefill block_ids to worker
         for req_id, (req, block_ids, slot_idx) in self._reqs_need_save.items():
@@ -810,6 +1274,36 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 )
             params["num_computed_blocks"] = num_computed_blocks
             params["src_block_skip_factor"] = src_block_skip_factor
+            # The router's chunk owners (ATOM_PD_STORE_LOCAL_LOAD): what this
+            # node's Store holds past the prefix cache, loaded before P sends.
+            owners = params.pop("store_owners", None)
+            # P's key layout: the router's owners, else P's own handoff.
+            layout = owners if owners is not None else params.get("store_layout")
+            if (
+                layout is not None
+                and getattr(self, "_store_local_load", False)
+                and not params.get("chunked_transfer")
+                and src_block_skip_factor == 1
+            ):
+                # P's key layout, for a store resume after a preemption.
+                record = store_resume_record(layout, self._store_partition)
+                if record is not None and self.dcp_size == 1:
+                    params["store_resume"] = record
+            if (
+                owners is not None
+                and getattr(self, "_store_local_load", False)
+                and not params.get("chunked_transfer")
+                and src_block_skip_factor == 1
+            ):
+                plan = store_plan(
+                    owners,
+                    seq.token_ids[: seq.num_prompt_tokens],
+                    num_computed_blocks * self.block_size,
+                    self.block_size,
+                    getattr(seq, "cache_seed", None),
+                )
+                if plan is not None:
+                    params["store_plan"] = plan
             logger.debug(
                 "[SCHEDULER-CONSUMER] Queued req %s for remote KV recv "
                 "(%d blocks, %d locally cached, dst_slot=%d, src_slot=%d), "
@@ -823,6 +1317,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 params.get("remote_host"),
                 params.get("remote_handshake_port"),
             )
+        elif not self.is_producer and getattr(self, "store_resumes", False):
+            # A re-admission (a request preempted after its receive).
+            self._queue_store_resume(seq)
 
         # Producer side: queue block_ids for the write listener to look up
         if params.get("do_remote_decode") and params.get("chunked_transfer"):
@@ -932,6 +1429,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
+        if self.is_producer and getattr(self, "store_layout", None):
+            seq.kv_transfer_params_output["store_layout"] = dict(self.store_layout)
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
             seq.id,
@@ -942,12 +1441,141 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             transfer_id = self.request_id_to_transfer_id.pop(seq.id, None)
             if transfer_id is not None:
                 self.transfer_id_to_request_id.pop(transfer_id, None)
+            if params.get("do_remote_prefill") and params.get("pd_evacuated"):
+                # Ended before its pull went out (aborted while waiting):
+                # the evacuated decode that keeps its KV need not wait for it.
+                self._queue_source_release(seq, params)
+            if getattr(self, "serves_evacuated", False):
+                self._claim_evacuated(seq)
+            if getattr(self, "store_resumes", False):
+                self._store_resume_hits.pop(seq.id, None)
+                self._store_resume_waits.pop(seq.id, None)
+                self._store_resuming.discard(seq.id)
+                self._store_resume_park.pop(seq.id, None)
+
+    def _claim_evacuated(self, seq: Sequence) -> None:
+        """A streamed request a parallel switch evacuates (its finish reason)
+        keeps its KV for the decode that carries its stream on: its blocks
+        stay pinned (`should_defer_free`) and the workers serve them as a
+        prefill serves its KV (`MooncakeConnector._serve_evacuated`) until
+        that decode's pull ends, is refused or times out
+        (``ATOM_PD_EVACUATED_SOURCE_S``). Its handoff, in
+        ``kv_transfer_params_output``, is what a prefill's is, with the KV
+        of the prompt and every made token but the last, which is its first
+        token (`evacuation_handoff`)."""
+        params = seq.kv_transfer_params or {}
+        reason = seq.leave_reason or ""
+        if not (
+            reason.endswith(PARALLEL_SWITCH_EVACUATED)
+            and params.get(PD_STREAM)
+            and seq.block_table
+            and self.dcp_size == 1
+            and self.pp_size == 1
+        ):
+            return
+        handoff = self.evacuation_handoff(seq)
+        if handoff is None:
+            return
+        key = str(seq.id)
+        self._awaiting_send.add(key)
+        self._evacuated_pinned.add(key)
+        self._evacuated_to_serve[seq.id] = {
+            "block_ids": list(handoff["remote_block_ids"]),
+            "swa_block_ids": list(handoff["remote_swa_block_ids"]),
+            "slot_index": handoff["remote_slot_index"],
+        }
+        seq.kv_transfer_params_output = handoff
+
+    def evacuation_handoff(self, seq: Sequence) -> dict | None:
+        """What a decode needs to pull ``seq``'s KV from this one and decode
+        on, as a prefill's handoff: the KV of the prompt and of every made
+        token but the last (the blocks covering them), that last token as the
+        first token, the state slot and SWA ring; None with no made token.
+        Taken while ``seq`` still holds its placeholders (`_mark_finished`)."""
+        real = seq.num_tokens - seq.num_placeholder_tokens
+        made = list(seq.output_tokens[: max(0, real - seq.num_prompt_tokens)])
+        if not made:
+            return None
+        context = real - 1  # the last made token has no KV yet
+        blocks = list(seq.block_table[: -(-context // self.block_size)])
+        return {
+            "do_remote_prefill": True,
+            "do_remote_decode": False,
+            "remote_block_ids": blocks,
+            "remote_swa_block_ids": _swa_ring_ids(seq),
+            "remote_engine_id": self.engine_id,
+            **producer_endpoint(
+                host=self.host_ip,
+                handshake_port=self.base_handshake_port,
+                pp_size=self.pp_size,
+                block_size=self.block_size,
+                dcp_size=self.dcp_size,
+            ),
+            "remote_port": self.handshake_port,
+            "tp_size": self.tp_size,
+            "remote_tp_size": self.tp_size,
+            "dp_rank": self.dp_rank,
+            "remote_dp_rank": self.dp_rank,
+            "remote_dp_size": self.dp_size,
+            "hash_block_size": self.hash_block_size,
+            "transfer_id": seq.id,
+            "first_token_id": int(made[-1]),
+            # The next decode verifies padding first, as after a prefill.
+            "draft_token_ids": [],
+            "local_slot_index": seq.state_slot,
+            "remote_slot_index": seq.state_slot,
+            "prefix_cache_hit_tokens": 0,
+            "pd_evacuated": True,
+            # The tokens the stream carried: the next decode checks them.
+            "num_output_tokens": len(made),
+        }
+
+    def evacuated_pinned(self) -> int:
+        """Evacuated requests whose KV still waits for (or is in) its pull."""
+        return len(getattr(self, "_evacuated_pinned", ()))
+
+    def has_idle_work(self) -> bool:
+        """Work the workers need even when no step runs: retired sources to
+        release, evacuated KV to serve."""
+        return self.has_pending_source_releases() or bool(
+            getattr(self, "_evacuated_to_serve", None)
+        )
+
+    def kv_endpoint(self) -> dict:
+        """Where another server's connector reaches this one's ranks (its
+        side channels): what `MooncakeConnector.connect_peers` takes."""
+        return {
+            "host": self.host_ip,
+            "handshake_port": self.base_handshake_port,
+            "tp_size": self.tp_size,
+            "pp_size": self.pp_size,
+            "dp_rank": self.dp_rank,
+            "dp_size": self.dp_size,
+        }
+
+    def set_store_saved(self, transfer_ids) -> None:
+        """The sources whose Store save finished: a retiring producer gives
+        up only those (the decode loads them from the Store) and serves the
+        others' pulls. Sent the workers when it changes."""
+        if not self.is_producer:
+            return
+        saved = frozenset(transfer_ids)
+        if saved != getattr(self, "_store_saved", None):
+            self._store_saved = saved
+            self._store_saved_update = sorted(saved, key=str)
 
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send
 
+    def pending_work_summary(self) -> dict:
+        """Sends a decode has not finished pulling yet."""
+        if not self.is_producer:
+            return {}
+        return {"pull_reqs": frozenset(self._awaiting_send)}
+
     def send_finished(self, req_id) -> None:
         self._awaiting_send.discard(str(req_id))
+        getattr(self, "_evacuated_pinned", set()).discard(str(req_id))
         self._unpin(req_id)
         self._forget_early_source(req_id)
 
@@ -1206,6 +1834,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             if completion.channel == "pd_source_safe":
                 output.finished_sending.add(completion.operation_id)
                 output.connector_completions.discard(completion)
+            elif completion.channel == "pd_recv_refused":
+                # Before the failure it comes with: `take_refused_receive`.
+                self._refused_recvs.add(str(completion.operation_id))
+                output.connector_completions.discard(completion)
             elif completion.channel == "pd_admission_ready":
                 # A source allocated before this report no longer waits on D
                 # (or, on failure, was already retired by the worker).
@@ -1399,6 +2031,11 @@ class MooncakeConnector(KVConnectorBase):
             kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer"
         )
         self.is_consumer = not self.is_producer
+        # ATOM_PD_STORE_LOCAL_LOAD: this node's Store chunks, loaded before the
+        # write request (store_local_load); built in register_kv_caches.
+        self._store_local_extra = store_local_load_extra() if self.is_consumer else None
+        self._store_loader: StoreLocalLoader | None = None
+        self._store_config = config
 
         # Networking config
         self.http_port = kv_transfer_config.get("http_port", 8000)
@@ -1522,12 +2159,39 @@ class MooncakeConnector(KVConnectorBase):
             # Producer side channels whose slot layout was checked
             # (`_verify_producer`).
             self._verified_producers: set[str] = set()
+            # ATOM_PD_EVACUATE_PULL: this decode serves an evacuated request's
+            # KV to the decode that carries it on, as a prefill serves its
+            # KV: a write listener and send workers of its own.
+            self._serves_evacuated = envs.ATOM_PD_EVACUATE_PULL
+            if self._serves_evacuated:
+                self._num_send_workers = send_worker_count(kv_transfer_config)
+                self._send_executor = self._make_send_executor()
 
         self._init_transfer_state()
 
     def _init_transfer_state(self) -> None:
         """What registration and the transfers fill in, from defaults that read no
         config: the P->D send process builds it too."""
+        # --- Producer: finished prefills no decode has asked for yet ---
+        # transfer_id -> when its KV was reported complete; and those given up
+        # (`_expire_unpulled_sources`), whose late write requests are refused.
+        self._unpulled_lock = threading.Lock()
+        self._unpulled: OrderedDict[TransferId, float] = OrderedDict()
+        self._given_up_sources: OrderedDict[TransferId, None] = OrderedDict()
+        # Asked for, maybe before its completion was reported (the send
+        # process hears of both on different channels): never clocked.
+        self._asked_sources: OrderedDict[TransferId, None] = OrderedDict()
+        # An evacuating decode's sources (`_serve_evacuated`): transfer id ->
+        # when it is given up, and those whose transfer runs now.
+        self._evacuated_lock = threading.Lock()
+        # A producer beside a Store (`set_store_saved`): the sources whose save
+        # finished; None until the scheduler first says, and then a retiring
+        # producer gives up every unpulled source, as before.
+        self._store_saved_sources: frozenset | None = None
+        self._evacuated_deadlines: dict[TransferId, float] = {}
+        self._evacuated_inflight: set[TransferId] = set()
+        # (when last looked, whether ATOM_PD_RETIRE_FILE existed then)
+        self._retire_seen: tuple[float, bool] = (0.0, False)
         # --- KV cache state (populated in register_kv_caches) ---
         self.kv_caches: dict[str, Any] | None = None
         self.kv_caches_base_addr: list[int] = []
@@ -1631,6 +2295,11 @@ class MooncakeConnector(KVConnectorBase):
         # Requests a failed producer rank may have written (any failure
         # write-done but one saying it never started): only they hold the pages.
         self._pending_recv_started_writes: set[ReqId] = set()
+        # Receives a producer rank refused before writing (``refused`` in its
+        # write-done: a retired or given-up source), and those failed so,
+        # reported as ``pd_recv_refused`` beside their failure.
+        self._refused_recv_marks: set[ReqId] = set()
+        self._refused_recving: set[ReqId] = set()
         # Per-request nonce for write-done corruption detection.
         self._pending_recv_nonce: dict[ReqId, int] = {}
         # Producer ranks that acknowledged a request, and when each one's write
@@ -1796,7 +2465,12 @@ class MooncakeConnector(KVConnectorBase):
 
         ``register_kv_caches`` allocates both after the KV cache is sized.
         """
-        return staging_reserve_bytes(config) + landing_reserve_bytes(config)
+        reserve = staging_reserve_bytes(config) + landing_reserve_bytes(config)
+        extra = store_local_load_extra()
+        kvc = getattr(config, "kv_transfer_config", None) or {}
+        if extra is not None and kvc.get("kv_role", "kv_producer") != "kv_producer":
+            reserve += StoreLocalLoader.kv_budget_reserve_bytes(config, extra)
+        return reserve
 
     def register_kv_caches(
         self,
@@ -1806,6 +2480,11 @@ class MooncakeConnector(KVConnectorBase):
     ) -> None:
         """Register KV cache tensors with the Mooncake TransferEngine."""
         self.kv_caches = kv_caches
+        store_extra = getattr(self, "_store_local_extra", None)
+        if store_extra is not None and transfer_tensors is not None:
+            loader = StoreLocalLoader(self._store_config, store_extra)
+            loader.register_kv_caches(kv_caches, transfer_tensors, num_blocks)
+            self._store_loader = loader
 
         if transfer_tensors is None:
             logger.warning(
@@ -2062,6 +2741,17 @@ class MooncakeConnector(KVConnectorBase):
         # peer simply never hears back, and every request hangs until the client
         # gives up.
         self._await_listener()
+        if not self.is_producer and getattr(self, "_serves_evacuated", False):
+            # Where the decode that carries an evacuated stream on asks for
+            # its KV, at the side-channel port a prefill's would be on.
+            self._listener_bound.clear()
+            self._write_listener_thread = threading.Thread(
+                target=self._write_listener,
+                daemon=True,
+                name="mooncake-evacuated-write-listener",
+            )
+            self._write_listener_thread.start()
+            self._await_listener()
 
     def _build_kv_staging(self, tt) -> KVTransferRegion | None:
         """One bounded pool for every eligible byte-layout adapter on this P rank."""
@@ -2215,8 +2905,144 @@ class MooncakeConnector(KVConnectorBase):
                     state.publish(int(batch.context_lens[i]), event)
         self._dispatch_ready_chunked_requests()
 
+    def _track_unpulled(self, transfer_ids) -> None:
+        """Start the clock of finished prefills no decode has asked for yet."""
+        if not hasattr(self, "_unpulled") or (
+            envs.ATOM_PD_UNPULLED_SOURCE_S <= 0 and not envs.ATOM_PD_RETIRE_FILE
+        ):
+            return
+        now = time.monotonic()
+        with self._unpulled_lock:
+            for tid in transfer_ids:
+                if tid not in self._given_up_sources and tid not in self._asked_sources:
+                    self._unpulled.setdefault(tid, now)
+
+    def _retiring(self, fresh: bool = False) -> bool:
+        """Whether a parallel switch retires this producer
+        (``ATOM_PD_RETIRE_FILE`` exists); looked up at most every 0.2s unless
+        ``fresh``."""
+        path = envs.ATOM_PD_RETIRE_FILE
+        if not path:
+            return False
+        now = time.monotonic()
+        seen_at, retiring = getattr(self, "_retire_seen", (0.0, False))
+        if fresh or now - seen_at >= 0.2:
+            retiring = os.path.exists(path)
+            self._retire_seen = (now, retiring)
+        return retiring
+
+    def _claim_unpulled(self, transfer_id) -> bool:
+        """A decode asks for ``transfer_id``: stop its clock. False if given up,
+        or if it waits unasked while this producer retires: every stage refuses
+        it alike, as each looks at the same file."""
+        if not hasattr(self, "_unpulled"):  # a producer built without transfer state
+            return True
+        retiring = self._retiring(fresh=True)
+        refused_now = False
+        with self._unpulled_lock:
+            if (
+                retiring
+                and transfer_id in self._unpulled
+                and not self._serves_while_retiring(transfer_id)
+            ):
+                del self._unpulled[transfer_id]
+                self._given_up_sources[transfer_id] = None
+                refused_now = True
+            else:
+                self._unpulled.pop(transfer_id, None)
+            if transfer_id not in self._given_up_sources:
+                self._asked_sources[transfer_id] = None
+                while len(self._asked_sources) > KV_CACHE_READY_EXPIRED_MAX:
+                    self._asked_sources.popitem(last=False)
+                return True
+        if refused_now:
+            logger.info(
+                "[PRODUCER] retiring: refused a decode's pull of %s (its Store "
+                "save counted finished) and released it",
+                transfer_id,
+            )
+            # Given up by this ask rather than by its clock: released as an
+            # expired source is (`_expire_unpulled_sources`), or its blocks
+            # stay held -- and the retiring P still names it served -- with
+            # no pull left to end it.
+            self._release_given_up([transfer_id])
+        return False
+
+    def _serves_while_retiring(self, transfer_id) -> bool:
+        """Whether a retiring producer keeps serving the unpulled
+        ``transfer_id``: its Store save has not finished (`set_store_saved`),
+        so a decode pulling it beats one waiting for the Store. Once the save
+        finishes it is given up as every other. Caller holds _unpulled_lock."""
+        saved = getattr(self, "_store_saved_sources", None)
+        return saved is not None and transfer_id not in saved
+
+    def _expire_unpulled_sources(self) -> None:
+        """Give up the finished prefills no decode asked for in
+        ``ATOM_PD_UNPULLED_SOURCE_S``: a decode leg the router never sent (a
+        decode a parallel switch drained) would hold their blocks forever.
+
+        Each stage refuses a later write request for them; the stage that frees
+        the source (stage 0, which counts the decode's releases, or the only
+        one) reports it sent, so the scheduler releases its blocks. Requests no
+        decode was ever meant to pull (no P/D) are reported too, which the
+        scheduler ignores.
+        """
+        limit = envs.ATOM_PD_UNPULLED_SOURCE_S
+        if not hasattr(self, "_unpulled"):
+            return
+        if self._retiring():
+            limit = 0.0
+        elif limit <= 0:
+            return
+        now = time.monotonic()
+        expired = []
+        with self._unpulled_lock:
+            if limit <= 0:  # retiring: all but those it still serves
+                # Served while retiring, though no longer than any unpulled
+                # source waits (ATOM_PD_UNPULLED_SOURCE_S).
+                bound = envs.ATOM_PD_UNPULLED_SOURCE_S
+                expired = [
+                    tid
+                    for tid, since in self._unpulled.items()
+                    if not self._serves_while_retiring(tid)
+                    or (bound > 0 and now - since >= bound)
+                ]
+                for tid in expired:
+                    del self._unpulled[tid]
+                    self._given_up_sources[tid] = None
+            while limit > 0 and self._unpulled:
+                tid, since = next(iter(self._unpulled.items()))
+                if now - since < limit:
+                    break
+                del self._unpulled[tid]
+                self._given_up_sources[tid] = None
+                expired.append(tid)
+            while len(self._given_up_sources) > KV_CACHE_READY_EXPIRED_MAX:
+                self._given_up_sources.popitem(last=False)
+        if not expired:
+            return
+        logger.warning(
+            "[PRODUCER] no decode asked for %d finished prefill(s) %s; "
+            "giving them up: %s",
+            len(expired),
+            f"in {limit:.0f}s" if limit > 0 else "before this producer retired",
+            expired[:8],
+        )
+        self._release_given_up(expired)
+
+    def _release_given_up(self, transfer_ids) -> None:
+        """Report given-up sources sent, so the scheduler frees their blocks:
+        the stage that frees a source (stage 0, or the only one) does."""
+        if getattr(self, "pp_rank", 0) == 0:
+            for tid in transfer_ids:
+                with self._completion_lock:
+                    self._mark_done_sending(tid)
+                self._drop_completed_prefill(tid)
+
     def record_kv_cache_ready(self, req_ids: list[ReqId]) -> None:
         """Record when this prefill batch's KV writes become visible to staging."""
+        if self.is_producer and req_ids:
+            self._track_unpulled(req_ids)
         if (
             not self.is_producer
             or (self._index_staging_pool_size == 0 and self._kv_staging is None)
@@ -2300,6 +3126,10 @@ class MooncakeConnector(KVConnectorBase):
         # Producer: admit chunked transfers; at TP-TP cache each save's
         # block_ids + slot_index.
         if self.is_producer:
+            saved = getattr(metadata, "store_saved_sources", None)
+            if saved is not None and hasattr(self, "_unpulled_lock"):
+                with self._unpulled_lock:
+                    self._store_saved_sources = frozenset(saved["ids"])
             with self._completed_prefills_lock:
                 for req_id, transfer_id in metadata.chunked_admissions.items():
                     if req_id not in self._chunked_local_ids:
@@ -2395,17 +3225,385 @@ class MooncakeConnector(KVConnectorBase):
             self._dispatch_ready_chunked_requests()
             return
 
-        # Consumer: send write requests to producer
-        if not metadata.reqs_to_recv:
+        # Consumer: release retired sources, serve evacuated ones, send
+        # write requests to producer
+        releases = getattr(metadata, "sources_to_release", None)
+        if releases:
+            self._release_retired_sources(releases)
+        evacuated = getattr(metadata, "evacuated_sources", None)
+        if evacuated:
+            self._serve_evacuated(evacuated)
+        recvs = self._store_local_split(metadata.reqs_to_recv)
+        if not recvs:
             return
 
         logger.debug(
             "[CONSUMER] start_load_kv: %d reqs_to_recv, id_map=%s",
-            len(metadata.reqs_to_recv),
+            len(recvs),
             metadata.request_id_to_transfer_id,
         )
+        self._send_recv_requests(recvs)
 
-        for req_id, meta in metadata.reqs_to_recv.items():
+    def _serve_evacuated(self, sources: dict) -> None:
+        """Serve each evacuated request's KV (request id -> its blocks, SWA
+        ring and state slot) to the decode that carries it on, keyed by the
+        transfer id its handoff names (the request id), until that pull ends
+        or ``ATOM_PD_EVACUATED_SOURCE_S`` passes (`_expire_evacuated_sources`).
+        """
+        if not getattr(self, "_serves_evacuated", False):
+            return
+        deadline = time.monotonic() + envs.ATOM_PD_EVACUATED_SOURCE_S
+        with self._evacuated_lock:
+            for req_id in sources:
+                self._evacuated_deadlines[req_id] = deadline
+        self.cache_saved_prefills(dict(sources))
+        logger.info(
+            "[EVACUATED] serving the KV of %d evacuated request(s) for %.0fs",
+            len(sources),
+            envs.ATOM_PD_EVACUATED_SOURCE_S,
+        )
+
+    def _execute_evacuated_transfer(self, request_data: dict) -> None:
+        """`_execute_transfer` for an evacuated source: done, the source is
+        released (`_mark_done_sending` there); failed, it is released once a
+        failed write can no longer land (``ATOM_PD_FAILED_WRITE_HOLD_S``),
+        the decode that asked recomputing it."""
+        transfer_id = request_data.get("transfer_id")
+        try:
+            self._execute_transfer(request_data)
+        finally:
+            with self._completed_prefills_lock:
+                served = transfer_id not in self._completed_prefills
+            with self._evacuated_lock:
+                self._evacuated_inflight.discard(transfer_id)
+                if served:
+                    self._evacuated_deadlines.pop(transfer_id, None)
+                elif transfer_id in self._evacuated_deadlines:
+                    hold = time.monotonic() + envs.ATOM_PD_FAILED_WRITE_HOLD_S
+                    self._evacuated_deadlines[transfer_id] = min(
+                        self._evacuated_deadlines[transfer_id], hold
+                    )
+
+    def _claim_evacuated_pull(self, transfer_id) -> bool | None:
+        """A decode asks for ``transfer_id``: None if it is no evacuated
+        source here; else whether it is still served (False: given up)."""
+        with self._evacuated_lock:
+            if transfer_id not in self._evacuated_deadlines:
+                return None
+            self._evacuated_inflight.add(transfer_id)
+            return True
+
+    # ----------------------------------------------------------------------
+    # Warm-up of the transfer paths to other servers (D-to-D pulls)
+    # ----------------------------------------------------------------------
+    def connect_peers(self, peers) -> int:
+        """Open, in the background, the transfer paths to ``peers`` (other
+        servers' `kv_endpoint`s): their metadata, their segment and an RDMA
+        endpoint, so the first transfer to one (an evacuated decode's KV
+        pulled by another decode) does not pay the first contact. Idempotent
+        (a peer already warmed or warming is skipped); a failure is logged and
+        the peer tried again by the next call. How many it started."""
+        if not hasattr(self, "_warm_lock"):
+            self._warm_lock = threading.Lock()
+            self._warmed: set = set()
+        started = 0
+        for peer in peers or ():
+            try:
+                key = (
+                    str(peer["host"]),
+                    int(peer["handshake_port"]),
+                    int(peer.get("dp_rank", 0)),
+                )
+            except (KeyError, TypeError, ValueError):
+                logger.warning("[WARM] not a peer endpoint: %r", peer)
+                continue
+            if key == (
+                self.local_ip,
+                getattr(self, "base_handshake_port", None),
+                self.dp_rank,
+            ):
+                continue  # this server
+            for rank in self._warm_ranks(peer):
+                rank_key = key + rank
+                with self._warm_lock:
+                    if rank_key in self._warmed:
+                        continue
+                    self._warmed.add(rank_key)
+                started += 1
+                threading.Thread(
+                    target=self._warm_peer,
+                    args=(dict(peer), rank_key, rank),
+                    daemon=True,
+                    name="mooncake-warm-peer",
+                ).start()
+        return started
+
+    def _warm_ranks(self, peer: dict) -> list[tuple[int, int]]:
+        """The ``(tp, pp)`` ranks of ``peer`` this rank warms: the ones whose
+        transfers with it ride this rank's device's NIC (each goes on the NIC
+        of the decode side's device). A pipeline (a PP prefill): every stage,
+        each writing this rank's share of its layers. Otherwise the peer rank
+        on the same device index: a decode's rank its own index, a PP stage
+        the decode rank it shares a NIC with."""
+        tp = max(1, int(peer.get("tp_size", 1) or 1))
+        pp = max(1, int(peer.get("pp_size", 1) or 1))
+        if pp > 1:
+            return [(self.tp_rank % tp, stage) for stage in range(pp)]
+        index = self.tp_rank if getattr(self, "pp_size", 1) <= 1 else self.pp_rank
+        return [(index % tp, 0)]
+
+    def _warm_buffer(self):
+        """A small registered buffer on this rank's device the warm-up reads
+        into (never the KV pool), or None if it cannot be registered."""
+        with self._warm_lock:
+            got = getattr(self, "_warm_buf", None)
+            if got is None:
+                if getattr(self, "transfer_engine", None) is None:
+                    return None  # its transfers run in a send process
+                buf = torch.empty(4096, dtype=torch.uint8, device=self._cuda_device)
+                if self.transfer_engine.register_memory(buf.data_ptr(), buf.numel()):
+                    logger.warning("[WARM] registering the warm-up buffer failed")
+                    return None
+                self._warm_buf = got = buf
+            return got
+
+    def _sweep_peer_pool(self, engine, target, meta, buf) -> None:
+        """Read 64 B of every ``ATOM_PD_WARM_SWEEP_MIB`` (or, when set,
+        ``ATOM_PD_WARM_SWEEP_KIB``) of the peer's KV
+        regions (never writing them): the first transfer touching a page of a
+        registered pool pays its translation on the NIC once per process, ~3x
+        a pull's time (an evacuated decode's first pulls) to ~20x (a decode's
+        first receives). Paid here, in the background, instead."""
+        kib = int(envs.ATOM_PD_WARM_SWEEP_KIB)
+        stride = kib << 10 if kib > 0 else int(envs.ATOM_PD_WARM_SWEEP_MIB) << 20
+        batch = getattr(engine, "batch_transfer_sync_read", None)
+        if stride <= 0 or not callable(batch) or not meta.num_blocks:
+            return
+        spans = _pool_spans(meta)
+        if not spans:
+            return
+        t0 = time.monotonic()
+        addrs = [a for lo, hi in spans for a in range(lo, hi - 64 + 1, stride)]
+        failed, first_error = 0, None
+        step = 256
+        for i in range(0, len(addrs), step):
+            part = addrs[i : i + step]
+            ret = batch(target, [buf.data_ptr()] * len(part), part, [64] * len(part))
+            if ret != 0:
+                failed += 1
+                if first_error is None:
+                    first_error = (ret, hex(part[0]), hex(part[-1]))
+                if failed >= 8 and failed * step > len(addrs) // 2:
+                    break  # every batch fails: the reads are refused, stop
+        logger.info(
+            "[WARM] rank %d: swept %d pages of %s's pool (%d regions) in %.3fs%s",
+            self.tp_rank,
+            len(addrs),
+            target,
+            len(spans),
+            time.monotonic() - t0,
+            (
+                f", {failed} batch(es) of {step} failed, first {first_error}"
+                if failed
+                else ""
+            ),
+        )
+
+    def _warm_peer(self, peer: dict, key, rank=None) -> None:
+        t0 = time.monotonic()
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.set_device(self._cuda_device)
+            tp = max(1, int(peer.get("tp_size", self.tp_size)))
+            tp_index, pp_index = rank if rank is not None else (self.tp_rank % tp, 0)
+            port = int(peer["handshake_port"]) + _port_offset(
+                int(peer.get("dp_rank", 0)),
+                tp_index,
+                tp,
+                pp_index,
+                max(1, int(peer.get("pp_size", 1))),
+                max(1, int(peer.get("dp_size", 1))),
+            )
+            addr = make_zmq_path("tcp", str(peer["host"]), port)
+            sock = self.zmq_context.socket(zmq.DEALER)
+            try:
+                sock.setsockopt(zmq.LINGER, 0)
+                sock.connect(addr)
+                sock.send_multipart([MSG_GET_META])
+                if not sock.poll(PD_META_TIMEOUT_MS):
+                    raise TimeoutError(f"no metadata from {addr}")
+                meta = self._decoder.decode(sock.recv_multipart()[-1])
+            finally:
+                sock.close()
+            target = (
+                meta.engine_id
+                if meta.engine_id and meta.engine_id != "None"
+                else f"{peer['host']}:{meta.rpc_port}"
+            )
+            engine = self.transfer_engine
+            remote = 0
+            if hasattr(engine, "get_first_buffer_address"):
+                remote = int(engine.get_first_buffer_address(target) or 0)
+            if not remote:
+                remote = int((meta.kv_caches_base_addr or [0])[0] or 0)
+            read = None
+            buf = self._warm_buffer() if remote else None
+            if buf is not None and hasattr(engine, "transfer_sync_read"):
+                # a read (it writes nothing of the peer's) opens the endpoint
+                read = engine.transfer_sync_read(target, buf.data_ptr(), remote, 64)
+            logger.info(
+                "[WARM] rank %d: transfer path to %s (%s) open in %.3fs%s",
+                self.tp_rank,
+                target,
+                addr,
+                time.monotonic() - t0,
+                "" if read is None else f", endpoint read ret={read}",
+            )
+            if buf is not None and int(peer.get("pp_size", 1) or 1) <= 1:
+                # A pipeline prefill's transfers run in its send process,
+                # which registers the pool at addresses its metadata does not
+                # name: reading them is refused, so only decodes are swept.
+                self._sweep_peer_pool(engine, target, meta, buf)
+        except Exception as exc:  # noqa: BLE001 - a warm-up is best effort
+            logger.warning(
+                "[WARM] rank %d: warming the path to %s failed: %r",
+                self.tp_rank,
+                peer.get("host"),
+                exc,
+            )
+            with self._warm_lock:
+                self._warmed.discard(key)
+
+    def _expire_evacuated_sources(self) -> None:
+        """Give up the evacuated sources no pull ended in time: each rank
+        reports its source sent, so the scheduler frees its blocks once every
+        rank did; a later write request for it is refused (the asking decode
+        recomputes). One whose transfer runs now waits for it."""
+        if not getattr(self, "_evacuated_deadlines", None):
+            return
+        now = time.monotonic()
+        with self._evacuated_lock:
+            expired = [
+                tid
+                for tid, deadline in self._evacuated_deadlines.items()
+                if deadline <= now and tid not in self._evacuated_inflight
+            ]
+            for tid in expired:
+                del self._evacuated_deadlines[tid]
+        if not expired:
+            return
+        with self._unpulled_lock:
+            for tid in expired:
+                self._given_up_sources[tid] = None
+        logger.warning(
+            "[EVACUATED] %d evacuated source(s) not pulled in time; released: %s",
+            len(expired),
+            expired[:8],
+        )
+        for tid in expired:
+            with self._completion_lock:
+                self._mark_done_sending(tid)
+            self._drop_completed_prefill(tid)
+
+    def _release_retired_sources(self, releases: list[dict]) -> None:
+        """Release the sources of receives the scheduler retired before their
+        write request went out (`MooncakeConnectorScheduler.source_retired`):
+        an ``MSG_RELEASE`` to the stage-0 listener of each producer rank this
+        rank would have pulled from, counted as a finished receive's release
+        (`_record_release`), so P frees the source and refuses a late write
+        request for it. Best effort: an unreachable P gives the source up on
+        its own (``ATOM_PD_UNPULLED_SOURCE_S``)."""
+        if getattr(self, "pp_rank", 0) != 0:
+            return  # one release per consumer TP rank
+        for release in releases:
+            producer_tp = max(1, int(release["tp_size"]))
+            for producer_rank, count in _source_release_targets(
+                self.tp_rank, self.tp_size, producer_tp
+            ):
+                port = int(release["handshake_port"]) + _port_offset(
+                    int(release["dp_rank"]),
+                    producer_rank,
+                    producer_tp,
+                    0,
+                    int(release["pp_size"]),
+                    int(release["dp_size"]),
+                )
+                addr = make_zmq_path("tcp", release["host"], port)
+                payload = msgpack.dumps(
+                    {
+                        "transfer_id": release["transfer_id"],
+                        "consumer_tp_size": count,
+                    }
+                )
+                try:
+                    self._send_on_socket(addr, [MSG_RELEASE, payload])
+                except Exception:
+                    logger.exception(
+                        "[CONSUMER] releasing retired source %s at %s failed",
+                        release["transfer_id"],
+                        addr,
+                    )
+            logger.info(
+                "[CONSUMER] released retired source transfer_id=%s of %s:%s",
+                release["transfer_id"],
+                release["host"],
+                release["handshake_port"],
+            )
+
+    def _store_local_split(self, reqs_to_recv: dict) -> list:
+        """``(req_id, meta, loaded)`` of every receive to request from P now:
+        those whose Store loads ended (``loaded`` the destination block indices
+        they filled), then the new ones without a plan. The new ones with a
+        plan load on the Store loader first (ATOM_PD_STORE_LOCAL_LOAD)."""
+        loader = getattr(self, "_store_loader", None)
+        recvs = self._take_store_loads(loader)
+        for req_id, meta in reqs_to_recv.items():
+            if getattr(meta, "store_resume", False):
+                # No producer: the load is the whole receive.
+                if loader is None or not loader.submit_resume(req_id, meta):
+                    self._finish_store_resume(req_id, meta, None)
+                continue
+            if (
+                loader is not None
+                and meta.store_plan
+                and not meta.chunked_transfer
+                and loader.submit(req_id, meta)
+            ):
+                continue
+            recvs.append((req_id, meta, None))
+        return recvs
+
+    def _take_store_loads(self, loader) -> list:
+        """The receives whose Store loads ended, to request the rest of from P;
+        a store resume's end is reported here instead."""
+        if loader is None:
+            return []
+        recvs = []
+        for req_id, meta, loaded in loader.take_done():
+            if getattr(meta, "store_resume", False):
+                self._finish_store_resume(req_id, meta, loaded)
+            else:
+                recvs.append((req_id, meta, loaded))
+        return recvs
+
+    def _finish_store_resume(self, req_id, meta, loaded) -> None:
+        """Report a store resume: received when every planned block loaded,
+        else failed (the scheduler then prefills from the HBM hit; a failure on
+        any rank fails the request's quorum)."""
+        loader = getattr(self, "_store_loader", None)
+        ok = (
+            loader is not None
+            and loaded is not None
+            and store_resume_loaded_whole(meta.store_plan, loaded, loader.block_size)
+        )
+        logger.info(
+            "[PD-STORE-RESUME] req=%s Store load %s", req_id, "done" if ok else "failed"
+        )
+        with self._completion_lock:
+            (self.done_recving if ok else self.failed_recving).add(req_id)
+
+    def _send_recv_requests(self, recvs: list) -> None:
+        for req_id, meta, store_loaded in recvs:
             write_requests: list[tuple[str, list[bytes]]] = []
             remote_tp_size = meta.tp_size
             if meta.chunked_transfer and not chunked_topology_supported(
@@ -2444,6 +3642,46 @@ class MooncakeConnector(KVConnectorBase):
             )
             dst_block_ids = meta.local_block_ids[off:]
             src_block_ids = remote_block_ids[off * src_block_skip_factor :]
+            # Blocks the Store load filled are not requested from P: P sends
+            # src_keep_index of its blocks past the offset (src_block_skip_factor
+            # 1; the plan is only made for P's own layout).
+            src_keep_index = stage_keep_index = None
+            if isinstance(store_loaded, dict):
+                # Per producer stage (a PP x TP1 P, `stage_cuts`): the blocks
+                # that stage's objects filled here are not asked of it. Every
+                # stage gets the whole src/dst lists and keeps its own indices.
+                # Under KV landing each stage's units count from its own
+                # pages (`LandingReceiver.begin`'s stage_dst_block_ids).
+                if store_loaded and src_block_skip_factor == 1 and remote_pp_size > 1:
+                    stage_keep_index = [
+                        [
+                            i
+                            for i in range(len(dst_block_ids))
+                            if off + i not in store_loaded.get(stage, ())
+                        ]
+                        for stage in range(remote_pp_size)
+                    ]
+                    logger.info(
+                        "[CONSUMER] req %s: blocks requested per P stage %s of %d",
+                        req_id,
+                        [len(keep) for keep in stage_keep_index],
+                        len(dst_block_ids),
+                    )
+            elif store_loaded and src_block_skip_factor == 1:
+                src_keep_index = [
+                    i for i in range(len(dst_block_ids)) if off + i not in store_loaded
+                ]
+                dst_block_ids = [dst_block_ids[i] for i in src_keep_index]
+                src_block_ids = [
+                    src_block_ids[i] for i in src_keep_index if i < len(src_block_ids)
+                ]
+                logger.info(
+                    "[CONSUMER] req %s: %d blocks loaded from this node's Store, "
+                    "%d requested from P",
+                    req_id,
+                    len(store_loaded),
+                    len(dst_block_ids),
+                )
 
             # Build the (stage-independent) write_request payload once.
             request_body = {
@@ -2471,6 +3709,9 @@ class MooncakeConnector(KVConnectorBase):
                 # the TP-TP path (where it uses its own cache, not src above).
                 "num_computed_blocks": off,
                 "src_block_skip_factor": src_block_skip_factor,
+                "src_keep_index": src_keep_index,
+                # Per PP stage: the indices of dst/src_block_ids it writes.
+                "stage_keep_index": stage_keep_index,
                 "notify_host": self.local_ip,
                 "notify_port": self.notification_port,
                 "consumer_tp_size": self.tp_size,
@@ -2558,6 +3799,10 @@ class MooncakeConnector(KVConnectorBase):
             # landing partition it may write (see landing.py).
             stage_requests: dict[int, bytes] = {}
             landing = self._landing
+            # An evacuated decode has no staging to land through: it writes
+            # the pages directly, as it holds them (same layout and TP).
+            if getattr(meta, "evacuated_source", False):
+                landing = None
             if landing is not None and (
                 not meta.chunked_transfer
                 or (
@@ -2591,7 +3836,20 @@ class MooncakeConnector(KVConnectorBase):
                         self._pending_handoffs[req_id] = _PendingHandoff(
                             landing_nonce=write_nonce, expected=remote_pp_size
                         )
-                landing.begin(req_id, write_nonce, dst_block_ids, stage_addrs)
+                landing.begin(
+                    req_id,
+                    write_nonce,
+                    dst_block_ids,
+                    stage_addrs,
+                    stage_dst_block_ids=(
+                        None
+                        if stage_keep_index is None
+                        else {
+                            stage: [dst_block_ids[i] for i in keep]
+                            for stage, keep in enumerate(stage_keep_index)
+                        }
+                    ),
+                )
             else:
                 with self._completion_lock:
                     self._pending_recv_expected[req_id] = remote_pp_size
@@ -2880,6 +4138,9 @@ class MooncakeConnector(KVConnectorBase):
             self._landing.sweep()
         self._expire_pending_recvs()
         self._report_held_failures()
+        ready = self._take_store_loads(getattr(self, "_store_loader", None))
+        if ready:
+            self._send_recv_requests(ready)
         if self.is_producer:
             # Also when prefill goes idle and records no new batch.
             with self._completed_prefills_lock:
@@ -2909,6 +4170,14 @@ class MooncakeConnector(KVConnectorBase):
             self.done_sending.clear()
             self.done_recving.clear()
             self.failed_recving.clear()
+            refused = getattr(self, "_refused_recving", None)
+            if refused:
+                # With their failure, so the scheduler reads both in one step.
+                source_completions |= {
+                    ConnectorCompletion("pd_recv_refused", req_id, True)
+                    for req_id in refused
+                }
+                refused.clear()
         if ds or dr or failed:
             logger.debug(
                 "[%s] get_finished: sending=%s, recving=%s, failed_recving=%s",
@@ -2982,6 +4251,8 @@ class MooncakeConnector(KVConnectorBase):
                     # Expire queued lookups without depending on scheduler polling
                     # or another incoming message to wake this listener.
                     self._dispatch_ready_chunked_requests()
+                    self._expire_unpulled_sources()
+                    self._expire_evacuated_sources()
                     if not sock.poll(timeout=1000):
                         continue
                     parts = sock.recv_multipart()
@@ -3030,6 +4301,21 @@ class MooncakeConnector(KVConnectorBase):
                                     (request_data, time.monotonic())
                                 )
                             self._dispatch_ready_chunked_requests()
+                        elif not self._claim_unpulled(request_data.get("transfer_id")):
+                            # Given up: its blocks may be reused already.
+                            self._send_executor.submit(
+                                self._notify_transfer_result,
+                                request_data,
+                                success=False,
+                                started_writes=False,
+                                refused=True,
+                            )
+                        elif self._claim_evacuated_pull(
+                            request_data.get("transfer_id")
+                        ):
+                            self._send_executor.submit(
+                                self._execute_evacuated_transfer, request_data
+                            )
                         else:
                             self._send_executor.submit(
                                 self._execute_transfer, request_data
@@ -3107,6 +4393,17 @@ class MooncakeConnector(KVConnectorBase):
             self._release_count.pop(transfer_id, None)
             self._released_transfers.add(transfer_id)
             self._mark_done_sending(transfer_id)
+        if hasattr(self, "_unpulled"):
+            # A source released with no write request (a decode retired it,
+            # `_release_retired_sources`, or declined an evacuated one's
+            # pull): its clocks stop, so it is not reported sent twice, and a
+            # late write request is refused.
+            with self._unpulled_lock:
+                self._unpulled.pop(transfer_id, None)
+                if transfer_id not in self._asked_sources:
+                    self._given_up_sources[transfer_id] = None
+            with self._evacuated_lock:
+                self._evacuated_deadlines.pop(transfer_id, None)
         self._drop_completed_prefill(transfer_id)
         logger.debug(
             "[PRODUCER] All %d decode ranks released transfer_id=%s; page freed",
@@ -3189,6 +4486,16 @@ class MooncakeConnector(KVConnectorBase):
                 }
 
             src_block_ids = prefill_data["block_ids"]
+            # The consumer loaded the others of this stage's layers from its
+            # node's Store (ATOM_PD_STORE_LOCAL_LOAD); a stage that keeps no
+            # block writes nothing but its write-done.
+            stage_keep = request_data.get("stage_keep_index")
+            nothing_to_write = False
+            if self.pp_size > 1 and stage_keep is not None:
+                keep = stage_keep[self.pp_rank]
+                src_block_ids = [src_block_ids[i] for i in keep]
+                dst_block_ids = [dst_block_ids[i] for i in keep]
+                nothing_to_write = not dst_block_ids and not has_slot_data
             kv_cache_ready_event = self._get_kv_cache_ready_event(transfer_id)
             src_block_skip_factor = max(
                 1, request_data.get("src_block_skip_factor", consumer_dcp_size)
@@ -3201,6 +4508,10 @@ class MooncakeConnector(KVConnectorBase):
                 off = request_data.get("num_computed_blocks", 0) * src_block_skip_factor
                 if 0 < off < len(src_block_ids):
                     src_block_ids = src_block_ids[off:]
+                # The consumer loaded the other blocks from its node's Store.
+                keep = request_data.get("src_keep_index")
+                if keep is not None:
+                    src_block_ids = [src_block_ids[i] for i in keep]
             expected_dst_blocks = -(-len(src_block_ids) // src_block_skip_factor)
             if len(dst_block_ids) != expected_dst_blocks:
                 logger.error(
@@ -3267,7 +4578,9 @@ class MooncakeConnector(KVConnectorBase):
                         target,
                     )
 
-            if has_slot_data:
+            if nothing_to_write:
+                transfer_ok = True
+            elif has_slot_data:
                 transfer_ok = self._execute_block_slot_transfer(
                     request_data,
                     target,
@@ -4830,10 +6143,12 @@ class MooncakeConnector(KVConnectorBase):
         *,
         success: bool,
         started_writes: bool | None = None,
+        refused: bool = False,
     ) -> None:
         """Send this rank's write-done. A failure says whether it started
         writing: by default, whether this send worker's transfer posted any
-        RDMA write; outside a transfer, that it may have."""
+        RDMA write; outside a transfer, that it may have. ``refused``: the
+        source is given up (retired), so D prefills the request itself."""
         if started_writes is None:
             started_writes = success or self._send_transfer.posted
         host = request_data.get("notify_host")
@@ -4859,6 +6174,7 @@ class MooncakeConnector(KVConnectorBase):
             ),
             handoff=request_data.get("prefill_handoff"),
             started_writes=started_writes,
+            refused=refused,
         )
 
     def _send_write_done(
@@ -4873,6 +6189,7 @@ class MooncakeConnector(KVConnectorBase):
         landed_slots: list[int] | None = None,
         handoff: dict | None = None,
         started_writes: bool = True,
+        refused: bool = False,
     ) -> None:
         """Send write-done notification to consumer via persistent socket.
 
@@ -4897,6 +6214,8 @@ class MooncakeConnector(KVConnectorBase):
         }
         if not success:
             message["started_writes"] = started_writes
+            if refused:
+                message["refused"] = True
         notification = msgpack.dumps(message)
         self._send_on_socket(path, [MSG_WRITE_DONE, notification], repeat=3)
         logger.debug(
@@ -4929,6 +6248,8 @@ class MooncakeConnector(KVConnectorBase):
                         try:
                             data = msgpack.loads(parts[2])
                             success = data.get("success", True)
+                            if not success and data.get("refused"):
+                                self._note_refused_recv(data["request_id"])
                             self._record_write_done(
                                 data["request_id"],
                                 data.get("pp_rank", 0),
@@ -5254,6 +6575,7 @@ class MooncakeConnector(KVConnectorBase):
                 self._received_handoffs[req_id] = PrefillHandoff.from_wire(req_id, info)
             self.done_recving.add(req_id)
             self._pending_recv.discard(req_id)
+            getattr(self, "_refused_recv_marks", set()).discard(req_id)
         logger.debug(
             "[CONSUMER] Write-done received for req %s (all stages), "
             "done_recving now: %s",
@@ -5277,6 +6599,12 @@ class MooncakeConnector(KVConnectorBase):
                 # The other held requests still have to be reported.
                 logger.exception("[CONSUMER] reporting failed req %s failed", req_id)
 
+    def _note_refused_recv(self, req_id: str) -> None:
+        """A producer rank refused ``req_id``'s write request before writing."""
+        with self._completion_lock:
+            if req_id in self._pending_recv and hasattr(self, "_refused_recv_marks"):
+                self._refused_recv_marks.add(req_id)
+
     def _fail_recv(self, req_id: str) -> None:
         """Publish a failed receive and let stage-0 free its page table."""
         # Return the staging row to the pool. The scatter is deliberately
@@ -5292,5 +6620,9 @@ class MooncakeConnector(KVConnectorBase):
         with self._completion_lock:
             self.failed_recving.add(req_id)
             self._pending_recv.discard(req_id)
+            marks = getattr(self, "_refused_recv_marks", None)
+            if marks and req_id in marks:
+                marks.discard(req_id)
+                self._refused_recving.add(req_id)
         logger.error("[CONSUMER] Producer reported transfer failure for req %s", req_id)
         self._send_release(req_id)
