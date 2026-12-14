@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """HF normalization and immutable CSA2 topology, without GPU dependencies."""
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import groupby
@@ -355,6 +355,23 @@ def normalize_hf_config(raw: dict) -> DeepseekV41TextConfig:
     root_data["vision_config"] = DeepseekV41VisionConfig(**vision)
     config._multimodal_config = DeepseekV41Config(**root_data)
     return config
+
+
+def draft_load_config(hf_config):
+    """The draft's HF config as the weight loader reads it.
+
+    A V4.1 DSpark draft's config is the checkpoint's, so `n_routed_experts`
+    names the target's routed experts (384). The loader puts a fused shared
+    expert in the slot after the model's routed experts, which for the draft
+    is after its own `dspark_n_routed_experts` (128); with 384 the slot is
+    outside the draft's experts and never loads. Any other config is returned
+    as is."""
+    experts = getattr(hf_config, "dspark_n_routed_experts", None)
+    if experts is None or getattr(hf_config, "n_routed_experts", None) == experts:
+        return hf_config
+    draft = copy(hf_config)
+    draft.n_routed_experts = experts
+    return draft
 
 
 def validate_speculative_config(config):

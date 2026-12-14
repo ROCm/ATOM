@@ -277,19 +277,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         SGLang's iterator is not read."""
         del weights
         from atom.model_loader.loader import load_model
+        from atom.models.deepseek_v41.config import draft_load_config
 
         target = self.target_atom_config
         speculative = target.speculative_config
-        # The draft's config is the checkpoint's, so it names the target's 384
-        # routed experts. The loader puts a fused shared expert in the slot after
-        # the model's routed experts: the draft's own 128.
-        draft_config = copy.copy(speculative.draft_model_hf_config)
-        draft_config.n_routed_experts = draft_config.dspark_n_routed_experts
         with plugin_runtime_scope(framework="sglang", atom_config=target):
             loaded = load_model(
                 self.model,
                 target.model,
-                draft_config,
+                draft_load_config(speculative.draft_model_hf_config),
                 target.load_dummy,
                 True,
             )

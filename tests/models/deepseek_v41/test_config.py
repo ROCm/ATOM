@@ -4,6 +4,7 @@
 import json
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
 
 import pytest
 from conftest import require_gpu_stack
@@ -12,6 +13,7 @@ from atom.config import SpeculativeConfig, get_hf_config
 from atom.models.deepseek_v41.config import (
     AttentionMode,
     build_attention_topology,
+    draft_load_config,
     normalize_hf_config,
     quantization_format,
 )
@@ -210,3 +212,18 @@ def test_native_draft_config_preserves_v41_architecture():
     assert config.head_dim == 512 and config.qk_rope_head_dim == 64
     assert config.dspark_n_routed_experts == 128
     assert config.n_routed_experts == 384
+
+
+def test_draft_load_config_names_the_drafts_own_routed_experts():
+    """The loader places a fused shared expert after the routed experts it is
+    told about: the draft's 128, not the target's 384 its config names."""
+    config = get_hf_config(str(FIXTURES))
+    SpeculativeConfig.hf_config_override(config, model_path=None)
+    loaded = draft_load_config(config)
+    assert loaded.n_routed_experts == 128 and loaded.dspark_n_routed_experts == 128
+    # The draft's config itself, which other readers share, keeps the target's.
+    assert config.n_routed_experts == 384
+    # Already the draft's, or no DSpark field: the config as is.
+    assert draft_load_config(loaded) is loaded
+    plain = SimpleNamespace(n_routed_experts=256)
+    assert draft_load_config(plain) is plain
