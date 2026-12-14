@@ -1,0 +1,329 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Who gets the prefill tokens of a step first.
+
+A `Scheduler` chooses one order object when it is built (`choose_prefill_order`)
+and hands it Phase 1 of `Scheduler._schedule` (`resume`): the partial prefills
+in progress, before Phase 2 admits from `waiting`. That one call is all the
+scheduler knows of it.
+
+`ArrivalOrder`, the default, resumes the partial prefills in the order they run
+in, ahead of every waiting request, and keeps no state.
+
+`ShortFirstOrder` (ATOM_PREFILL_SHORT_FIRST_ROWS) puts the requests with little
+prefill left ahead of the long prompts, inside a step the DP group has already
+agreed on: the delayer's decision, the step's cost target and the long-prefill
+cap are not its to change.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+from typing import TYPE_CHECKING
+
+from atom.model_engine.sequence import Sequence, SequenceStatus
+from atom.utils import envs
+
+if TYPE_CHECKING:
+    from atom.model_engine.scheduler import Scheduler
+
+
+class ArrivalOrder:
+    """Partial prefills in the order they run in, then `waiting` as it stands."""
+
+    def resume(
+        self,
+        sched: Scheduler,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+        budget: int,
+    ) -> tuple[int, int]:
+        """Give the partial prefills in progress their next chunks; returns the
+        sequences and tokens in the step's prefill so far."""
+        # The steady decode state has none: skip the scan of `running`.
+        if sched._partial_prefill_count > 0:
+            return sched._resume_partial_prefills(
+                sched.running,
+                scheduled_seqs,
+                num_scheduled_tokens,
+                num_seqs_prefill,
+                num_batched_tokens,
+                budget,
+            )
+        return num_seqs_prefill, num_batched_tokens
+
+
+ARRIVAL_ORDER = ArrivalOrder()
+
+# Before every request's arrival.
+_NOBODY = (-math.inf, -1)
+
+
+def _arrival(seq: Sequence) -> tuple[float, int]:
+    """When `seq` arrived. Its id is not that: every frontend worker numbers
+    its own requests. It only orders two requests whose clocks tie."""
+    return seq.arrive_time, seq.id
+
+
+class ShortFirstOrder(ArrivalOrder):
+    """Requests with at most `rows` new tokens left ("short") ahead of the
+    longer prompts, on this rank, in every prefill step.
+
+    A two-tier key. The front tier is not ordered by length: a preemption
+    victim, and a request that `max_skips` steps have overtaken, which bounds
+    how long a long prompt can be starved. The rest goes by the prefill work
+    left, short ahead of long. Arrival order (`Sequence.arrive_time`) holds
+    inside each group. "Left" is after prefix reuse: a waiting request is asked what the
+    cache serves it now, a partial prefill has its own progress.
+
+    A step overtakes a request when it gives prefill to a later arrival and
+    none to the request, which had prefill left and could have been admitted.
+    A step that gives it prefill, or gives none to anybody after it, does not
+    count: a queue of short requests alone never reaches the bound.
+
+    The long prompts in progress take what the requests ahead of them leave of
+    the step, in tokens and in cost, and never less than `long_rows` tokens.
+
+    All of its state is here, keyed by `Sequence.id`. What Phase 2 admitted and
+    whom the scheduler preempted it reads off the requests themselves:
+    `Sequence.num_forwards` counts the batches a request has been in, so a
+    waiting request that has been in one is a preemption victim, and one whose
+    count has grown since the last step was given prefill in it.
+    """
+
+    def __init__(self, rows: int, long_rows: int, max_skips: int) -> None:
+        self.rows = rows
+        self.long_rows = long_rows
+        self.max_skips = max_skips
+        # Steps that overtook each request still on its way.
+        self._overtaken: dict[int, int] = {}
+        # The last step, settled at the start of the next (`_settle`): the
+        # requests it found waiting, each with the forwards it had had; the
+        # partial prefills it resumed none of; and the latest arrival among
+        # those it did resume.
+        self._waited: list[tuple[Sequence, int]] = []
+        self._idle: list[Sequence] = []
+        self._latest_resumed = _NOBODY
+
+    def skips(self, seq: Sequence) -> int:
+        """Steps that have overtaken `seq`, the last one included."""
+        latest, unserved = self._last_step()
+        last = _arrival(seq) < latest and any(seq is other for other in unserved)
+        return self._overtaken.get(seq.id, 0) + last
+
+    def _last_step(self) -> tuple[tuple[float, int], list[Sequence]]:
+        """The arrival of the latest request the last step gave prefill, and
+        the requests with prefill left that it gave none."""
+        latest = self._latest_resumed
+        unserved = list(self._idle)
+        for seq, forwards in self._waited:
+            if seq.num_forwards > forwards:
+                # Phase 2 admitted it: it has been in the step's batch.
+                latest = max(latest, _arrival(seq))
+            else:
+                unserved.append(seq)
+        return latest, unserved
+
+    def _settle(self) -> None:
+        """Charge the last step's overtakes: every request it left without
+        prefill while a later arrival got some."""
+        latest, unserved = self._last_step()
+        overtaken = self._overtaken
+        for seq in unserved:
+            if _arrival(seq) < latest:
+                overtaken[seq.id] = overtaken.get(seq.id, 0) + 1
+        self._waited = []
+        self._idle = []
+        self._latest_resumed = _NOBODY
+
+    def _aged(self, seq_id: int) -> bool:
+        return 0 < self.max_skips <= self._overtaken.get(seq_id, 0)
+
+    def resume(
+        self,
+        sched: Scheduler,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+        budget: int,
+    ) -> tuple[int, int]:
+        self._settle()
+        front: list[Sequence] = []
+        short: list[Sequence] = []
+        long: list[Sequence] = []
+        if sched._partial_prefill_count > 0:
+            holds = sched._checkpoint_holds
+            for seq in sched.running:
+                if not seq.is_partial_prefill or seq.id in holds:
+                    continue
+                if seq.num_tokens - seq.num_cached_tokens <= self.rows:
+                    short.append(seq)
+                elif self._aged(seq.id):
+                    front.append(seq)
+                else:
+                    long.append(seq)
+        partials = front + short + long
+        ahead_tokens, ahead_cost = self._order_waiting(
+            sched, sched.max_num_seqs - len(partials)
+        )
+        counts = num_seqs_prefill, num_batched_tokens
+        if front or short:
+            counts = sched._resume_partial_prefills(
+                front + short, scheduled_seqs, num_scheduled_tokens, *counts, budget
+            )
+        if long:
+            counts = self._resume_long(
+                sched,
+                long,
+                ahead_tokens,
+                ahead_cost,
+                scheduled_seqs,
+                num_scheduled_tokens,
+                *counts,
+                budget,
+            )
+        for seq in partials:
+            if seq.id in scheduled_seqs:
+                self._latest_resumed = max(self._latest_resumed, _arrival(seq))
+            else:
+                self._idle.append(seq)
+        self._forget_finished(sched)
+        return counts
+
+    def _forget_finished(self, sched: Scheduler) -> None:
+        """Drop the counts of requests that have left the scheduler, once they
+        outnumber those still in it."""
+        if len(self._overtaken) <= 4 * (len(sched.running) + len(self._waited)) + 256:
+            return
+        live = {seq.id for seq in sched.running}
+        live.update(seq.id for seq, _ in self._waited)
+        self._overtaken = {k: v for k, v in self._overtaken.items() if k in live}
+
+    def _order_waiting(self, sched: Scheduler, slots: int) -> tuple[int, float]:
+        """Put the head of `waiting` in this step's order: front tier, short,
+        long. Up to the first request that cannot be admitted now, which
+        nothing overtakes, as in arrival order.
+
+        Returns the tokens and the cost the first `slots` requests of the
+        front tier and the short ones will ask this step for: what the long
+        prompts in progress leave them (`_resume_long`)."""
+        hbs = sched.block_manager.hash_block_size
+        front: list[Sequence] = []
+        short: list[Sequence] = []
+        late: list[Sequence] = []
+        ahead_tokens, ahead_cost = 0, 0.0
+        moved = False
+        for seq in itertools.islice(sched.waiting, sched.max_num_seqs):
+            if (
+                seq.status
+                in (SequenceStatus.ABORTED, SequenceStatus.WAITING_FOR_REMOTE_KVS)
+                or sched._unschedulable_reason(seq) is not None
+            ):
+                break
+            # The exact probe's answer; the walk is memoised across steps.
+            cached_blocks = sched.block_manager.can_allocate_memoized(seq)
+            if cached_blocks < 0:
+                break
+            self._waited.append((seq, seq.num_forwards))
+            cached = cached_blocks * hbs
+            # Waiting after a batch it has been in: `Scheduler.preempt` put it
+            # back.
+            if seq.num_forwards or self._aged(seq.id):
+                front.append(seq)
+                moved = moved or bool(short or late)
+            elif seq.num_tokens - cached <= self.rows:
+                short.append(seq)
+                moved = moved or bool(late)
+            else:
+                late.append(seq)
+                continue
+            if len(front) + len(short) <= slots:
+                ask = sched._new_prefill_tokens(seq, cached)
+                ahead_tokens += ask
+                ahead_cost += sched._chunk_cost(cached, ask)
+        if moved:
+            for _ in range(len(front) + len(short) + len(late)):
+                sched.waiting.popleft()
+            sched.waiting.extendleft(reversed(front + short + late))
+        return ahead_tokens, ahead_cost
+
+    def _resume_long(
+        self,
+        sched: Scheduler,
+        seqs: list[Sequence],
+        ahead_tokens: int,
+        ahead_cost: float,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+        budget: int,
+    ) -> tuple[int, int]:
+        """The next chunks of the long prompts in progress, sized before
+        Phase 2 admits the requests that go ahead of them: what those leave of
+        `budget` and of the step's cost target, and at least `long_rows` tokens
+        whatever they ask for. Without that floor a rank with a standing queue
+        of short requests would leave its long prompts where they are."""
+        room = max(self.long_rows, budget - num_batched_tokens - ahead_tokens)
+        limit = sched._tick_cost_limit
+        if limit == math.inf:
+            return sched._resume_partial_prefills(
+                seqs,
+                scheduled_seqs,
+                num_scheduled_tokens,
+                num_seqs_prefill,
+                num_batched_tokens,
+                min(budget, num_batched_tokens + room),
+            )
+        spent = sched._tick_cost
+        share = max(limit - spent - ahead_cost, 0.0)
+        oldest = seqs[0]
+        start = sched.block_manager.replay_start(
+            oldest, oldest.num_cached_tokens, hit=False
+        )
+        # One token more: `Scheduler._prefill_room` rounds the room down.
+        floor = sched._chunk_cost(start, self.long_rows + 1)
+        sched._tick_cost_limit = spent + max(share, floor)
+        counts = sched._resume_partial_prefills(
+            seqs,
+            scheduled_seqs,
+            num_scheduled_tokens,
+            num_seqs_prefill,
+            num_batched_tokens,
+            min(budget, num_batched_tokens + room),
+        )
+        # The requests ahead keep the cost that was left for them: what the
+        # floor took beyond this rank's share rides on top of the target.
+        sched._tick_cost_limit = limit + max(sched._tick_cost - spent - share, 0.0)
+        return counts
+
+
+def choose_prefill_order(sched: Scheduler) -> ArrivalOrder:
+    """The order `sched` gives prefill out in: `ShortFirstOrder` with
+    ATOM_PREFILL_SHORT_FIRST_ROWS set, `ARRIVAL_ORDER` otherwise. Refuses at
+    startup a setting that cannot work."""
+    rows = envs.ATOM_PREFILL_SHORT_FIRST_ROWS
+    if rows == 0:
+        return ARRIVAL_ORDER
+    long_rows = envs.ATOM_PREFILL_SHORT_FIRST_LONG_ROWS
+    max_skips = envs.ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS
+    if rows < 0 or max_skips < 0 or not 0 < long_rows < sched.max_num_batched_tokens:
+        raise ValueError(
+            "ATOM_PREFILL_SHORT_FIRST_ROWS and ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS "
+            "must be non-negative, ATOM_PREFILL_SHORT_FIRST_LONG_ROWS positive "
+            f"and below --max-num-batched-tokens ({sched.max_num_batched_tokens}); "
+            f"got {rows}, {max_skips}, {long_rows}"
+        )
+    if sched.kv_connector is not None:
+        # A connector parks, promotes and re-queues requests in `waiting` by
+        # its own rules; this order has not been written for them.
+        raise ValueError(
+            "ATOM_PREFILL_SHORT_FIRST_ROWS does not apply with a KV connector "
+            "(prefill/decode disaggregation, KV offload); unset it"
+        )
+    return ShortFirstOrder(rows, long_rows, max_skips)

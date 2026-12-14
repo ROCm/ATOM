@@ -404,14 +404,19 @@ class PrefixSpreadRouter:
     # -- index only (session affinity with ATOM_DP_SESSION_PREFIX_OWNER_TOKENS) --
 
     def confirmed_hits(self, seq: Any, n_ranks: int) -> dict[int, int]:
-        """Longest prefix of `seq`'s prompt each rank holds from a prefill that
-        has completed: what a request placed there now finds in that rank's
-        cache. Read-only. Unlike `_rank_hits` it offers no rank a prefix that
-        is still being prefilled: a session that moves for the hit stays on
-        that rank for good, so the hit has to be there."""
+        """Longest prefix of `seq`'s prompt this index lists on each rank from
+        a prefill that has completed. Read-only.
+
+        The router's record, not the rank's cache. The index is an LRU with a
+        token budget, kept on the router side, and hears nothing of a rank's
+        KV evictions: a rank may no longer hold what it is listed with, and
+        the request then prefills what it was routed for. Unlike `_rank_hits`
+        it lists no prefix that is still being prefilled: a session that moves
+        for one stays on that rank for good, so it moves only for a prefill
+        that finished."""
         hits: dict[int, int] = {}
         path = self._path(getattr(seq, "prompt_hash_chain", None))
-        # Preserve the newer index's ancestor-continuity and completed-only rules.
+        # Every ancestor on the same rank, completed prefills only.
         for _edge, hit, continuous in self._continuous_local_path(
             path, range(n_ranks), include_pending=False
         ):
