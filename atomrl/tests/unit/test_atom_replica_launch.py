@@ -57,6 +57,11 @@ def test_replicas_launch_together_when_asked(manager, monkeypatch):
         (2, True, None, "0", "0"),
         (2, False, "1", None, None),
         (2, None, "0", None, None),
+        # Enabling custom all-reduce must not discard an explicit gather setting.
+        (2, None, "0", "0", "0"),
+        (2, None, "0", "1", "1"),
+        (4, False, "1", "0", "0"),
+        (1, None, None, "0", None),
         (1, True, None, None, None),
         (1, None, None, None, None),
     ],

@@ -1217,12 +1217,14 @@ class ATOMReplicaManager(EngineStatsPollMixin):
                 "disable_custom_all_reduce",
                 disable_custom_ar in ("1", "true", "True"),
             )
-            # AITER's custom all-gather needs the same communicator as
-            # custom all-reduce. Set the replica default before ATOM imports.
-            if atom_tp > 1 and engine_kwargs["disable_custom_all_reduce"]:
-                env_vars["ATOM_USE_CUSTOM_ALL_GATHER"] = os.environ.get(
-                    "ATOM_USE_CUSTOM_ALL_GATHER", "0"
-                )
+            if atom_tp > 1:
+                # Forward the driver's choice even when custom all-reduce is on.
+                # Without its communicator, default to RCCL for all-gather too.
+                gather_key = "ATOM_USE_CUSTOM_ALL_GATHER"
+                if gather_key in os.environ:
+                    env_vars[gather_key] = os.environ[gather_key]
+                elif engine_kwargs["disable_custom_all_reduce"]:
+                    env_vars[gather_key] = "0"
 
             _dbg = os.environ.get("ATOMRL_DEBUG", "0") in ("1", "true", "True")
             if _dbg:
