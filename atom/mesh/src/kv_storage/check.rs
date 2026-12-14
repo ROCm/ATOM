@@ -425,7 +425,7 @@ pub(super) mod tests {
     use super::*;
     use crate::kv_events::{
         model::{EngineHash, KvEvent},
-        wire::{decode, Followed},
+        wire::{open, Followed},
     };
 
     /// Keys an engine wrote, with the hashes its KV events carried of the same blocks
@@ -661,7 +661,7 @@ pub(super) mod tests {
             let hex = sample["payload"].as_str().unwrap();
             let byte = |i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
             let payload: Vec<u8> = (0..hex.len()).step_by(2).map(byte).collect();
-            for event in decode(&payload, &mut followed).unwrap().events {
+            for event in open(&payload, &followed).unwrap().judge(&mut followed).events {
                 let KvEvent::Stored {
                     parent: None,
                     blocks,
