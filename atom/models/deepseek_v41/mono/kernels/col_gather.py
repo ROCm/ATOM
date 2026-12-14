@@ -65,7 +65,7 @@ from atom.mono.device.ops import (
 from atom.mono.device.ranks import group_view
 from atom.mono.device.sync import Mailbox, preg
 from atom.mono.plan.arith import pick
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
@@ -265,8 +265,9 @@ def build_col_gather(key: ColGatherBuild):
     peer = peer_layout(key.peer)
     attn_ranks = key.peer.ranks(WriterGroup.ATTN)
     name = kernel_symbol(
-        "v41_col_gather", s=key.rows, st=int(key.state), tap=key.taps, tp=key.tp
-    )
+        "v41_col_gather", s=key.rows, st=int(key.state), tap=key.taps,
+        **parallel_tag(key.tp),
+    )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def col_gather(

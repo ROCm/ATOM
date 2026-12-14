@@ -12,11 +12,13 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 
-pytest.importorskip("triton", reason="MegaMoE imports its Triton row-zeroing kernel")
-
-from atom.model_ops.fused_moe import flydsl_mega_experts as mega
-from atom.plugin import prepare as plugin_prepare
+with atom_without_aiter() as _load:
+    mega = _load("atom.model_ops.fused_moe.flydsl_mega_experts")
+    modular_kernel = _load("atom.model_ops.fused_moe.modular_kernel")
+    moe = _load("atom.model_ops.moe")
+    plugin_prepare = _load("atom.plugin.prepare")
 
 LARGE_CAPACITY = 16384
 SMALL_M_MTPR = 32
@@ -39,13 +41,24 @@ def _context(rows, **overrides):
     return SimpleNamespace(**values)
 
 
-def _layer(value=0, layer_id=0, *, pcp_merge=False, num_redundant_experts=0):
+def _layer(
+    value=0,
+    layer_id=0,
+    *,
+    pcp_merge=False,
+    num_redundant_experts=0,
+    global_num_experts=384,
+    top_k=6,
+):
     return SimpleNamespace(
         layer_id=layer_id,
         prefix=f"model.layers.{layer_id}.ffn.experts",
         moe_parallel_config=SimpleNamespace(pcp_merge=pcp_merge),
         _shared_in_expert=None,
         num_redundant_experts=num_redundant_experts,
+        global_num_experts=global_num_experts,
+        local_num_experts=48,
+        top_k=top_k,
         **{
             name: torch.full((48, 4), value, dtype=torch.uint8)
             for name in ("_mega_w1", "_mega_w1_scale", "_mega_w2", "_mega_w2_scale")
@@ -137,6 +150,12 @@ def runtime(monkeypatch):
             state.events.append(("hint", self.rank, max_tokens))
             return torch.full_like(x, self.capacity)
 
+        def m_tile(self, max_tokens, run_tokens=None):
+            state.events.append(
+                ("m_tile", self.rank, (self.capacity, max_tokens, run_tokens))
+            )
+            return max_tokens
+
     def stub_module(name, **attrs):
         module = ModuleType(name)
         module.__dict__.update(attrs)
@@ -166,29 +185,49 @@ def runtime(monkeypatch):
         experts=384,
         mtpr=LARGE_CAPACITY,
         layer=None,
+        **kwargs,
     ):
         state.manager.rank = rank
         state.manager.world_size = world
         state.forward_context.context = context
         if rows is None:
             rows = context.running_tokens
-        return mega.run_mega_moe(
-            state.layer if layer is None else layer,
-            torch.zeros(rows, 8, dtype=torch.bfloat16),
-            torch.ones(rows, 6, dtype=torch.float32),
-            torch.zeros(rows, 6, dtype=torch.int64),
+        layer = state.layer if layer is None else layer
+        route = mega.mega_route(
+            layer,
             model_dim=8,
             inter_dim=8,
             experts=experts,
             topk=6,
             mtpr=mtpr,
-            swiglu_limit=0.0,
+            **{"swiglu_limit": 0.0, **kwargs},
         )
+        return mega.run_mega_moe(
+            layer,
+            torch.zeros(rows, 8, dtype=torch.bfloat16),
+            torch.ones(rows, 6, dtype=torch.float32),
+            torch.zeros(rows, 6, dtype=torch.int64),
+            route=route,
+        )
+
+    def forward(backend, context, *, experts=384, topk=6):
+        """One call of ``backend`` (a `MegaFusedExperts`), rank 0 of 8."""
+        state.forward_context.context = context
+        rows = context.running_tokens
+        return backend(
+            hidden_states=torch.zeros(rows, 8, dtype=torch.bfloat16),
+            topk_weights=torch.ones(rows, topk, dtype=torch.float32),
+            topk_ids=torch.zeros(rows, topk, dtype=torch.int64),
+            global_num_experts=experts,
+        )
+
+    stub_module("aiter", ActivationType=SimpleNamespace(Silu="silu", Swiglu="swiglu"))
 
     # Target layers, then the draft model's: both are built before any forward.
     for layer_id in range(N_LAYERS + N_DRAFT):
         mega.register_mega_layer(_layer(layer_id=layer_id))
     state.run = run
+    state.forward = forward
     return state
 
 
@@ -726,7 +765,11 @@ def test_fused_route_is_decided_by_aiter_query(monkeypatch, arch, fused):
     )
 
     assert mega.mega_builds_fused_route(**layout) is fused
-    assert queried == [layout]
+    # the activation is part of the query: AITER fuses a layout per activation
+    assert queried == [{**layout, "act": "silu"}]
+    queried.clear()
+    assert mega.mega_builds_fused_route(**layout, act="swigluoai") is fused
+    assert queried == [{**layout, "act": "swigluoai"}]
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -836,3 +879,126 @@ def test_an_attached_shared_expert_goes_into_the_routed_call(runtime, monkeypatc
     runtime.run(_context(32), layer=layer)
     kwargs = runtime.shared_in[-1].kwargs
     assert kwargs["x_fp8"] is pair[0] and kwargs["x_scale"] is pair[1]
+
+
+def test_without_model_settings_the_build_is_upstreams(runtime):
+    runtime.run(_context(64))
+
+    assert runtime.instances
+    for instance in runtime.instances.values():
+        assert instance.kwargs["act"] == "silu"
+        # An aiter before combine_wire takes the build unchanged.
+        assert "combine_wire" not in instance.kwargs
+
+
+def test_cache_key_separates_activations_limits_and_wires(runtime):
+    builds = [
+        ("silu", 7.0, "auto"),
+        ("swigluoai", 7.0, "auto"),
+        ("swigluoai", 10.0, "auto"),
+        ("swigluoai", 7.0, "bf16"),
+    ]
+    for act, limit, wire in builds * 2:
+        runtime.run(
+            _context(64),
+            world=4,
+            experts=128,
+            act=act,
+            swiglu_limit=limit,
+            combine_wire=wire,
+        )
+
+    # One instance per (act, limit, wire), each built once and reused after.
+    assert len(_built(runtime)) == len(builds)
+    assert sorted(
+        (
+            m.kwargs["act"],
+            m.kwargs["swiglu_limit"],
+            m.kwargs.get("combine_wire", "auto"),
+        )
+        for m in mega._MEGA_CACHE.values()
+    ) == sorted(builds)
+
+
+def _backend(layer, **kwargs):
+    return mega.MegaFusedExperts(
+        layer, model_dim=8, inter_dim=8, mtpr=LARGE_CAPACITY, **kwargs
+    )
+
+
+def test_decode_m_tile_reads_the_instance_a_forward_built(runtime):
+    # experts=192 does not match the decode-capacity switch's layout (8 ranks,
+    # 48 experts/rank): the configured capacity alone answers, at this rank's
+    # own (max_tokens, run_tokens) rows. Before any forward the query answers
+    # None and builds nothing.
+    backend = _backend(_layer())
+
+    assert backend.decode_m_tile(64, dp_size=8) is None
+    assert runtime.events == []
+
+    runtime.forward(backend, _context(64), experts=192)
+    built = _built(runtime)
+    assert backend.decode_m_tile(64, dp_size=8) == 64
+    assert backend.decode_m_tile(0, dp_size=8) is None
+    assert backend.decode_m_tile(-5, dp_size=8) is None
+    assert _built(runtime) == built == [LARGE_CAPACITY]
+    assert _events(runtime, "m_tile") == [(LARGE_CAPACITY, 64, 64)]
+
+
+def test_decode_m_tile_follows_the_decode_capacity_switch(runtime):
+    # experts=384, 8 ranks: the switch applies, and rows at or below
+    # _MEGA_DECODE_MTPR (128) read the decode instance.
+    backend = _backend(runtime.layer)
+    runtime.forward(backend, _context(64))
+    built = _built(runtime)
+    assert 128 in built and LARGE_CAPACITY in built
+
+    assert backend.decode_m_tile(64, dp_size=8) == 64
+    assert _events(runtime, "m_tile") == [(128, 64, 64)]
+    # Above the decode bucket: the configured capacity answers instead.
+    assert backend.decode_m_tile(200, dp_size=8) == 200
+    assert _events(runtime, "m_tile")[-1] == (LARGE_CAPACITY, 200, 200)
+    assert _built(runtime) == built
+
+
+def test_decode_m_tile_reads_the_route_the_forward_fixed(runtime, monkeypatch):
+    # The route is fixed at the first forward from its own arguments: a
+    # routing width past layer.top_k (an EPLB-routed fused shared expert) and
+    # the call's expert count, not the layer's. Later calls reuse it, so the
+    # forward no longer re-reads the EP group or re-decides the capacity.
+    layer = _layer(top_k=6)
+    backend = _backend(layer)
+    runtime.forward(backend, _context(64), experts=192, topk=7)
+    route = backend._route
+    assert (route.key_args["topk"], route.key_args["experts"]) == (7, 192)
+    assert backend.decode_m_tile(64, dp_size=8) == 64
+
+    def no_route(*args, **kwargs):
+        raise AssertionError("the route is fixed at the first forward")
+
+    monkeypatch.setattr(mega, "mega_route", no_route)
+    runtime.forward(backend, _context(64), experts=192, topk=7)
+    assert backend._route is route
+
+
+def test_a_moe_method_asks_its_fused_experts_for_the_decode_tile(runtime):
+    # FusedMoEMethodBase forwards to whichever fused_experts it holds: none
+    # answers None, a plain modular kernel has no tile model, and the Mega
+    # backend answers from the route its forward fixed.
+    method = object.__new__(moe.Mxfp4MoEMethod)
+    method.fused_experts = None
+    assert method.decode_m_tile(64, dp_size=8) is None
+
+    method.fused_experts = modular_kernel.FusedMoEModularKernel(None)
+    assert method.decode_m_tile(64, dp_size=8) is None
+    # Both arguments reach the backend (mori-v2 reads dp_size).
+    method.fused_experts = SimpleNamespace(
+        decode_m_tile=lambda rows, *, dp_size: (rows, dp_size)
+    )
+    assert method.decode_m_tile(64, dp_size=8) == (64, 8)
+
+    method = object.__new__(moe.MegaMxfp4MoEMethod)
+    method.fused_experts = _backend(runtime.layer)
+    runtime.forward(method.fused_experts, _context(64))
+    assert method.decode_m_tile(64, dp_size=8) == 64
+    assert _events(runtime, "m_tile") == [(128, 64, 64)]

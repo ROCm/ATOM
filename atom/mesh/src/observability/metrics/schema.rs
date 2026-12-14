@@ -210,6 +210,7 @@ pub mod labels {
     pub const AFFINITY_INHERIT: &str = "inherit";
     pub const AFFINITY_REBIND: &str = "rebind";
     pub const AFFINITY_EXPIRED: &str = "expired";
+    pub const AFFINITY_REBALANCE: &str = "rebalance";
     pub const WORKER_CHANGE_RANK_MAPPING: &str = "rank_mapping";
     pub const DP_RANK_NONE: &str = "none";
     pub const CACHE_PROMPT: &str = "prompt";

@@ -799,6 +799,181 @@ mod d_pd_planning {
         }
     }
 
+    /// Picks the least-loaded worker.
+    #[derive(Debug)]
+    struct LeastLoad;
+    #[async_trait::async_trait]
+    impl LoadBalancingPolicy for LeastLoad {
+        async fn select_with_decision(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            _info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, crate::policies::RouteDecision) {
+            let i = (0..workers.len()).min_by_key(|&i| workers[i].load());
+            (i, crate::policies::RouteDecision::branch("least"))
+        }
+        fn name(&self) -> &'static str {
+            "least_load_test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Picks the worker with the fewest prompt tokens in flight, as
+    /// `LeastPrefillLoadPolicy` weighs them.
+    #[derive(Debug)]
+    struct LeastPrefillTokens;
+    #[async_trait::async_trait]
+    impl LoadBalancingPolicy for LeastPrefillTokens {
+        async fn select_with_decision(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            _info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, crate::policies::RouteDecision) {
+            let i = (0..workers.len()).min_by_key(|&i| workers[i].prefill_tokens());
+            (i, crate::policies::RouteDecision::branch("least_tokens"))
+        }
+        fn name(&self) -> &'static str {
+            "least_prefill_tokens_test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Yields once, as a session table's lock does under a burst of new
+    /// sessions, then picks the worker its field names (none: no worker).
+    #[derive(Debug)]
+    struct Yielding(Option<usize>);
+    #[async_trait::async_trait]
+    impl LoadBalancingPolicy for Yielding {
+        async fn select_with_decision(
+            &self,
+            _workers: &[Arc<dyn Worker>],
+            _info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, crate::policies::RouteDecision) {
+            tokio::task::yield_now().await;
+            (self.0, crate::policies::RouteDecision::branch("yielding"))
+        }
+        fn name(&self) -> &'static str {
+            "yielding_test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A planner over `workers`, with `prefill` and `decode` as the pools' policies.
+    fn burst_planner(
+        workers: &[Arc<dyn Worker>],
+        prefill: impl LoadBalancingPolicy + 'static,
+        decode: impl LoadBalancingPolicy + 'static,
+    ) -> DefaultPlanner {
+        let source = workers
+            .iter()
+            .fold(MockWorkerSource::new(), |source, worker| {
+                source.add_worker(worker.clone())
+            });
+        let policies = MockPolicySource::new()
+            .with_prefill(Arc::new(prefill))
+            .with_decode(Arc::new(decode));
+        make_planner(source, policies)
+    }
+
+    /// Plans `n` pairs at once and reserves each as the routers do once `plan()`
+    /// returns: both workers, the prefill with the plan's prompt tokens.
+    async fn plan_burst(
+        planner: &DefaultPlanner,
+        descriptor: &RequestDescriptor<'_>,
+        n: usize,
+    ) -> Vec<Result<[crate::core::WorkerLoadGuard; 2], PlacementError>> {
+        futures::future::join_all((0..n).map(|_| async {
+            match planner.plan(descriptor).await? {
+                PlacementPlan::Pair {
+                    prefill,
+                    decode,
+                    prefill_tokens,
+                    ..
+                } => Ok([
+                    crate::core::WorkerLoadGuard::new(prefill, None)
+                        .with_prefill_tokens(prefill_tokens),
+                    crate::core::WorkerLoadGuard::new(decode, None),
+                ]),
+                other => panic!("expected Pair, got {other:?}"),
+            }
+        }))
+        .await
+    }
+
+    /// Prefill selected first: a burst of pairs spreads over the prefill pool by the
+    /// prompt tokens in flight, though the decode policy yields before each pair is
+    /// reserved. The selected prefill is charged, tokens included, meanwhile.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_burst_of_pairs_spreads_over_the_least_loaded_prefills() {
+        let prefills: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|i| dp_worker(&format!("http://p{i}"), 0, prefill()))
+            .collect();
+        let decode = dp_worker("http://d", 0, WorkerType::Decode);
+        let workers: Vec<_> = prefills.iter().cloned().chain([decode]).collect();
+        let planner = burst_planner(&workers, LeastPrefillTokens, Yielding(Some(0)));
+        let prompt = vec![1u32; 100];
+        let descriptor = make_descriptor(Some("m"), None, Some(&prompt), None);
+        let reserved = plan_burst(&planner, &descriptor, 8).await;
+        let charged: Vec<(usize, usize)> = prefills
+            .iter()
+            .map(|p| (p.load(), p.prefill_tokens()))
+            .collect();
+        assert_eq!(charged, vec![(2, 200); 4], "8 pairs over 4 prefills");
+        drop(reserved);
+        assert!(prefills
+            .iter()
+            .all(|p| p.load() == 0 && p.prefill_tokens() == 0));
+    }
+
+    /// Decode selected first (idx2idx): a burst of pairs spreads over the decode pool,
+    /// though the prefill policy yields before each pair is reserved.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_decode_first_burst_spreads_over_the_least_loaded_decodes() {
+        let worker = |base: &str, rank, worker_type| -> Arc<dyn Worker> {
+            let builder = DPAwareWorkerBuilder::new_with_type(base, rank, 4, worker_type);
+            Arc::new(builder.model_id("m").build())
+        };
+        let decodes: Vec<_> = (0..4)
+            .map(|rank| worker("http://d", rank, WorkerType::Decode))
+            .collect();
+        let prefills = (0..4).map(|rank| worker("http://p", rank, prefill()));
+        let workers: Vec<_> = decodes.iter().cloned().chain(prefills).collect();
+        let planner =
+            burst_planner(&workers, Yielding(Some(0)), LeastLoad).with_prefill_on_decode_rank(true);
+        let descriptor = make_descriptor(Some("m"), None, None, None);
+        let reserved = plan_burst(&planner, &descriptor, 8).await;
+        let loads: Vec<usize> = decodes.iter().map(|d| d.load()).collect();
+        assert_eq!(loads, vec![2, 2, 2, 2], "8 pairs over 4 decodes");
+        drop(reserved);
+        assert!(decodes.iter().all(|d| d.load() == 0));
+    }
+
+    /// A pair whose decode is not found leaves no charge behind on its prefill.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pair_without_a_decode_releases_its_prefill_charge() {
+        let prefills: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| dp_worker(&format!("http://p{i}"), 0, prefill()))
+            .collect();
+        let decode = dp_worker("http://d", 0, WorkerType::Decode);
+        let workers: Vec<_> = prefills.iter().cloned().chain([decode]).collect();
+        let planner = burst_planner(&workers, LeastPrefillTokens, Yielding(None));
+        let prompt = vec![1u32; 100];
+        let descriptor = make_descriptor(Some("m"), None, Some(&prompt), None);
+        let planned = plan_burst(&planner, &descriptor, 4).await;
+        assert!(planned
+            .iter()
+            .all(|p| matches!(p, Err(PlacementError::PolicyReturnedNone))));
+        assert!(prefills
+            .iter()
+            .all(|p| p.load() == 0 && p.prefill_tokens() == 0));
+    }
+
     #[test]
     fn test_idx2idx_moves_keeps_or_reports_a_dp_size_mismatch() {
         let decode = |rank| dp_worker("http://d", rank, WorkerType::Decode);
@@ -1698,6 +1873,102 @@ mod e_adapter {
         let err = adapter.inject_prefill_fields(&mut body, &ctx).unwrap_err();
         assert_eq!(err, AdapterError::BodyNotObject);
         assert_eq!(body, before);
+    }
+
+    /// The prefill leg must finish length-capped for vLLM's Mooncake connector to
+    /// send its KV: one token, no EOS, no stop tokens. Decode keeps the client's
+    /// stop settings.
+    #[test]
+    fn vllm_prefill_leg_finishes_length_capped() {
+        let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
+        let client = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 64,
+            "max_completion_tokens": 64,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "stop": ["\n"],
+            "stop_token_ids": [7],
+            "ignore_eos": false,
+            "min_tokens": 0,
+        });
+
+        let mut prefill = client.clone();
+        adapter.inject_prefill_fields(&mut prefill, &ctx).unwrap();
+        assert_eq!(prefill["max_tokens"], 1);
+        assert_eq!(prefill["max_completion_tokens"], 1);
+        assert_eq!(prefill["min_tokens"], 1);
+        assert_eq!(prefill["ignore_eos"], true);
+        assert_eq!(prefill["stream"], false);
+        for key in ["stop", "stop_token_ids", "stream_options"] {
+            assert!(prefill.get(key).is_none(), "prefill keeps {key}");
+        }
+        assert_eq!(prefill["messages"], client["messages"]);
+
+        let mut decode = client.clone();
+        adapter.inject_decode_fields(&mut decode, &ctx).unwrap();
+        for key in [
+            "stop",
+            "stop_token_ids",
+            "ignore_eos",
+            "min_tokens",
+            "max_tokens",
+        ] {
+            assert_eq!(decode[key], client[key], "decode changed {key}");
+        }
+    }
+
+    /// The Mooncake prefill body, key order included (serde_json preserve_order),
+    /// is exactly what #4240 produced: the shared `inject_prefill` applies the
+    /// same edits in the same order.
+    #[test]
+    fn vllm_prefill_leg_bytes_are_pinned() {
+        let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
+        let mut prefill = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 64,
+            "max_completion_tokens": 64,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "stop": ["\n"],
+            "stop_token_ids": [7],
+            "ignore_eos": false,
+            "min_tokens": 0,
+            "temperature": 0.5,
+        });
+        adapter.inject_prefill_fields(&mut prefill, &ctx).unwrap();
+        let transfer_id = prefill["kv_transfer_params"]["transfer_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"max_tokens\":1,\
+             \"max_completion_tokens\":1,\"stream\":false,\
+             \"kv_transfer_params\":{{\"do_remote_decode\":true,\"do_remote_prefill\":false,\
+             \"transfer_id\":\"{transfer_id}\"}},\
+             \"temperature\":0.5,\"min_tokens\":1,\"ignore_eos\":true}}"
+        );
+        assert_eq!(serde_json::to_string(&prefill).unwrap(), expected);
+    }
+
+    /// A client body without stop settings gets the same prefill fields, and the
+    /// batch path (one request per vLLM Mooncake prefill) matches it.
+    #[test]
+    fn vllm_prefill_leg_finishes_length_capped_without_client_stop_fields() {
+        let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
+        let mut prefill = json!({"prompt": "hi"});
+        adapter.inject_prefill_fields(&mut prefill, &ctx).unwrap();
+        assert_eq!(prefill["min_tokens"], 1);
+        assert_eq!(prefill["ignore_eos"], true);
+        assert!(prefill.get("max_completion_tokens").is_none());
+
+        let mut batch = json!({"prompt": "hi", "stop": ["x"]});
+        adapter
+            .inject_batch_prefill_fields(&mut batch, &ctx, 1)
+            .unwrap();
+        assert_eq!(batch["min_tokens"], 1);
+        assert_eq!(batch["ignore_eos"], true);
+        assert!(batch.get("stop").is_none());
     }
 
     #[test]

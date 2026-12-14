@@ -21,10 +21,13 @@ use futures::Stream;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
-use crate::routers::token_handle::{
-    engine_error::EngineError,
-    token_chunk::{FinishReason, SeqTiming, TokenChunk, Usage, WorkerMeta},
-    token_handle::TokenSource,
+use crate::routers::{
+    atom_worker::finish_reason,
+    token_handle::{
+        engine_error::EngineError,
+        token_chunk::{SeqTiming, TokenChunk, Usage, WorkerMeta},
+        token_handle::TokenSource,
+    },
 };
 
 /// One engine step of one of a request's sequences, or the end of its
@@ -310,20 +313,6 @@ impl SeqEventSource {
     }
 }
 
-/// The engine's reason (`Sequence.leave_reason`) in OpenAI's terms, as the
-/// Python server's `openai_stop_reason` maps it: a length cap is `length`,
-/// and every other end -- `eos`, `stop_sequence`, `stop_<token_id>` (a model
-/// with more than one EOS), `aborted`, `rejected`, `unschedulable: ...`, or
-/// none -- is `stop`. Passing an unknown reason through would reach the
-/// client as a `finish_reason` it does not know, and the render upgrades
-/// only `stop` to `tool_calls` when the reply called a tool.
-pub(crate) fn finish_reason(reason: Option<&str>) -> FinishReason {
-    match reason {
-        Some("max_tokens" | "max_new_tokens" | "length") => FinishReason::Length,
-        _ => FinishReason::Stop,
-    }
-}
-
 impl Stream for SeqEventSource {
     type Item = Result<TokenChunk, EngineError>;
 
@@ -371,6 +360,7 @@ mod tests {
     use futures::StreamExt;
 
     use super::*;
+    use crate::routers::token_handle::token_chunk::FinishReason;
 
     #[derive(Default)]
     struct CountingAborter(AtomicUsize);

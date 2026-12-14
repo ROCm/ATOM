@@ -28,6 +28,7 @@ import logging
 
 from atom.model_engine.model_hooks import DecodeRound
 from atom.models.deepseek_v41.mono.round import lean_host
+from atom.models.deepseek_v41.mono.weight_refresh import refresh_pending_noise_rows
 from atom.utils.forward_context import RoundService
 
 logger = logging.getLogger("atom")
@@ -50,7 +51,10 @@ class HiRound(DecodeRound):
         query bucket (``HiLayers.serves_width``), no image rows; ``LEAN`` / ``DEVICE`` on top of it (module
         docstring). Host-side and TP-uniform (the scheduler's batch and the forward's shape). A ragged decode at a
         batch width raises (``lean_host.check_batch_layout``). A served step's sampling rows go up with it
-        (``_publish_sampling``)."""
+        (``_publish_sampling``). First the draft's noise row a weight update marked
+        (``weight_refresh.refresh_pending_noise_rows``): this runs on every step, before its draft.
+        """
+        refresh_pending_noise_rows()
         hook = self.hook
         if not is_prefill:
             lean_host.check_batch_layout(hook, spans, running_tokens, max_q_len)

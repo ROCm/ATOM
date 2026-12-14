@@ -13,3 +13,9 @@ class StepOverrideModel:
 
     def step_override(self, input_ids, running_bs: int, batch):
         raise NotImplementedError
+
+    def settle_outputs(self, deferred: bool) -> None:
+        """``ModelRunner.postprocess``, just before it hands token ids out (every forward, served by this model or
+        not): raise if the step those ids belong to is known to be invalid -- the previous forward's when ``deferred``
+        (the ids are handed out a forward late), this one's otherwise. The default has nothing to check.
+        """

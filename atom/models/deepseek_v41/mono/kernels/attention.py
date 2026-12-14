@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """K2a's decode sparse attention: the scores' tasks put raw scores, a merge
 task lands its values before one poll of them and runs the softmax itself, on
-the original path's arithmetic: ``qk_scale`` and ``exp2``, p rounded to bf16
+the original path's arithmetic: ``QK_SCALE_BITS`` and ``exp2``, p rounded to bf16
 before PV and the output to bf16 before the inverse RoPE. Only the sums' order
 differs from the original split + reduce (``_paged_decode_split_kernel`` /
 ``_paged_decode_reduce_kernel``).
@@ -19,7 +19,7 @@ pass's kind its position; ``c["sel_slots"]`` the build's selection slots).
 
 score (S x tiles x CHUNKS tasks, task (t, tile, chunk)): waves 0 .. 3 take 16
 slots each, their rows through the wave's LDS; C[key][head] = 16 chained
-16x16x32 bf16 MFMAs over D (A = kv rows, B = q), x qk_scale, NEG at a slot
+16x16x32 bf16 MFMAs over D (A = kv rows, B = q), x QK_SCALE_BITS, NEG at a slot
 without a key -> AS [t][tile][chunk][head][slot].
 
 merge (S x tiles x 16 / MH x 8 tasks, task (t, tile, head group, 64-dim
@@ -38,6 +38,8 @@ q quantized to MXFP8 by the KV row's rule once a CTA (``_q_shared``), 4 chained
 16x16x128 scaled MFMAs over D on the rows as stored; merge: a row's 8 columns
 dequantized by their group's code (exact in bf16) into the same bf16 tiles.
 """
+
+import struct
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -154,6 +156,10 @@ def merge_tasks(tokens, tiles: Tiles) -> int:
 
 NEG = -3.4028234663852886e38
 LOG2E = 1.4426950408889634
+# the scores' scale, fp32 bits: the original path's (``Attention.softmax_scale``,
+# HEAD_DIM ** -0.5, which the runner holds its layers to) with log2(e) folded
+# in for exp2
+QK_SCALE_BITS = struct.unpack("<i", struct.pack("<f", HEAD_DIM**-0.5 * LOG2E))[0]
 ROW_BYTES = HEAD_DIM * 2
 
 
@@ -627,7 +633,7 @@ def _key_row(a, t, meta, slot):
     slot's (``_window_row``). For a slot whose kind is not known at trace time
     (the score's: its chunk is the task's); a pass over a known kind calls
     those directly."""
-    at = t * a["topk"] + fx.min(slot, a["topk"] - 1)
+    at = t * ip.TOPK + fx.min(slot, ip.TOPK - 1)
     word = _sel_word(a, meta[7] is not None, at)
     sel_slots = meta[6]
     return fx.Int32(
@@ -649,7 +655,7 @@ def _selected_row(meta, slot, word):
     """Selection slot ``slot``'s pool row (``word``: the selecting layer's
     indexer's ``(pool row, compressed index)``, ``index_score._selected_rows``),
     row 0 past the token's selection (its value masked; a layer without one
-    passes a dummy ``sel``). A compressing layer kernel's entry this launch
+    passes a dummy ``sel`` of ``TOPK`` words a row). A compressing layer kernel's entry this launch
     writes for the token (``fresh_entry``) is -1 - its ``kvrow`` row
     (``_key_base``)."""
     n_sel, fresh = meta[0], meta[7]
@@ -783,11 +789,10 @@ def _q_words(a, d, t, qh, g):
 @traced
 def _score_keys(c, t, tile, chunk, key0, qh, live, meta, kws, qws):
     """Key slots key0 .. key0 + 16 of token t, head tile ``tile``, on this wave
-    from its key and q operands: scores x qk_scale, NEG at a slot without a
-    key -> AS (lane (g, head): slots 4 g .. + 4 of its head, two pairs a
-    store)."""
+    from its key and q operands: scores x ``QK_SCALE_BITS``, NEG at a slot
+    without a key -> AS (lane (g, head): slots 4 g .. + 4 of its head, two
+    pairs a store)."""
     lane, d = c["lane"], c["d"]
-    a = c["args"]
     g = lane // 16
     ok = _slot_valid(meta, key0 + lane % 16)
     sc = fx.Vector.filled(4, 0.0, fx.Float32)
@@ -809,7 +814,7 @@ def _score_keys(c, t, tile, chunk, key0, qh, live, meta, kws, qws):
             )
             qw = qws[ch]
             sc = mfma_bf16(kw.bitcast(fx.BFloat16), qw.bitcast(fx.BFloat16), sc)
-    scale = fx.Int32(a["qk_scale"]).bitcast(fx.Float32)
+    scale = fx.Int32(QK_SCALE_BITS).bitcast(fx.Float32)
     sv = [
         fx.Float32(
             _slot_valid(meta, key0 + 4 * g + i).select(sc[i] * scale, fx.Float32(NEG))
@@ -885,7 +890,7 @@ def _sel_words(c, t):
     a, tid = c["args"], c["tid"]
     fresh = bool(c.get("cp_ratio"))
     return [
-        _sel_word(a, fresh, t * a["topk"] + fx.min(i * 64 + tid // 8, a["topk"] - 1))
+        _sel_word(a, fresh, t * ip.TOPK + fx.min(i * 64 + tid // 8, ip.TOPK - 1))
         for i in range(aplan.window_chunk(c["sel_slots"]))
     ]
 

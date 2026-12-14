@@ -1,6 +1,8 @@
 pub mod atom;
 pub mod sglang;
 pub mod vllm;
+pub mod vllm_moriio;
+pub mod vllm_moriio_write;
 
 use std::any::Any;
 
@@ -11,7 +13,34 @@ use crate::core::Worker;
 
 pub type PairCtx = Box<dyn Any + Send + Sync>;
 
+/// How the router runs a P/D pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdFlow {
+    /// P and D receive the request at once, and D finds P's KV through P's
+    /// bootstrap server (SGLang).
+    Dual,
+    /// P runs in the background and its KV reaches D without P's answer; D's
+    /// answer goes back to the client (vLLM Mooncake, vLLM MoRI-IO WRITE).
+    Push,
+    /// P runs first; D's `kv_transfer_params` come from P's answer through
+    /// [`BackendAdapter::decode_kv_from_prefill`] (ATOM, vLLM MoRI-IO READ).
+    PullAfterPrefill,
+}
+
+/// What the router needs to know about an adapter to run its pairs, set once
+/// by the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdProfile {
+    pub flow: PdFlow,
+    /// Both workers receive [`BackendAdapter::correlation_id`] as
+    /// `x-request-id`, replacing the caller's. vLLM's MoRI-IO connector reads
+    /// peer addresses from request IDs, so a caller's ID must not reach it.
+    pub owns_worker_request_id: bool,
+}
+
 pub trait BackendAdapter: Send + Sync {
+    fn profile(&self) -> PdProfile;
+
     fn prepare_pair(
         &self,
         prefill: &dyn Worker,
@@ -42,6 +71,18 @@ pub trait BackendAdapter: Send + Sync {
 
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String>;
 
+    /// D's `kv_transfer_params`, from P's answer `prefill_body`, for a
+    /// [`PdFlow::PullAfterPrefill`] adapter.
+    fn decode_kv_from_prefill(
+        &self,
+        _prefill_body: &Value,
+        _ctx: &PairCtx,
+    ) -> Result<Value, AdapterError> {
+        Err(AdapterError::UnsupportedTopology(
+            "this backend does not take decode KV from the prefill answer".into(),
+        ))
+    }
+
     /// The body an encode worker receives for a request to `route` with
     /// `media_count` media items, or `None` when this backend runs no encode
     /// step for it and P encodes any media itself.
@@ -53,4 +94,14 @@ pub trait BackendAdapter: Send + Sync {
     fn inject_encode_output(&self, _body: &mut Value, _params: Value) -> Result<(), AdapterError> {
         Ok(())
     }
+}
+
+/// P's `kv_transfer_params`; a missing or null one is
+/// [`AdapterError::MissingPrefillKv`].
+fn prefill_kv(prefill_body: &Value) -> Result<Value, AdapterError> {
+    prefill_body
+        .get("kv_transfer_params")
+        .filter(|kv| !kv.is_null())
+        .cloned()
+        .ok_or(AdapterError::MissingPrefillKv)
 }

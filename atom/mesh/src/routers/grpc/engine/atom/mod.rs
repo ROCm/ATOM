@@ -148,14 +148,59 @@ pub(crate) async fn server_info_within(
         .map_err(|_| ServerInfoError::TimedOut(deadline))?
 }
 
+/// atomesh's tool-call parser for ATOM's tool-call format (its parser's NAME); None
+/// leaves the model-name mapping to choose, as for GLM's two dialects, one ATOM parser.
+pub(crate) fn tool_call_parser(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "dsml" => "dsml",
+        "dsml_v41" => "dsml_v41",
+        "kimi" => "kimik2",
+        "kimi_k3" => "kimi_k3",
+        "minimax" => "minimax",
+        "qwen" => "qwen_xml", // ATOM's qwen is the XML syntax
+        _ => return None,
+    })
+}
+
+/// atomesh's reasoning parser for the marker that ends ATOM's reasoning channel: kimi_k3
+/// for Kimi-K3's channel, else one read from the marker itself, `</think>` included.
+pub(crate) fn reasoning_parser(end_marker: &str) -> Option<String> {
+    match end_marker {
+        "<|close|>think<|sep|>" => Some("kimi_k3".to_string()),
+        _ => crate::reasoning::marker_parser_name(end_marker),
+    }
+}
+
 /// One ATOM instance's `AtomEngine` service.
 #[derive(Clone)]
 pub struct AtomClient {
     client: AtomEngineClient<Channel>,
 }
 
+/// A stream's HTTP/2 receive window: the Session carries every request of an instance
+/// on one stream, in messages of any size.
+const STREAM_WINDOW: u32 = 16 * 1024 * 1024;
+/// A connection's. h2 0.4.19 or later sizes its budget from this window: it ends a
+/// connection with GOAWAY too_many_data_frames once DATA frames under 256 bytes, which a
+/// token chunk is, have spent a budget of half this window, each the bytes it is short
+/// of 256: a frame held unread, until it is read; a frame that arrives on a stream the
+/// router has already reset (a cancelled request, a health check that timed out), for
+/// good (hyperium/h2#1015; hyperium/h2#1016 stops charging those). A frame of 256 bytes
+/// or more gives its excess back. That is about a million small frames here, against
+/// about 128 at 65,535 bytes, where an adaptive window starts both windows whatever is
+/// set; that is why this client does not use one.
+///
+/// The size is for a whole instance's token streams left unread for seconds, and, until
+/// h2 stops charging them, for what cancelled requests leave behind over a connection's
+/// life: 1024 streams of up to 250 chunks a second each are 256,000 frames a second,
+/// which this window holds for about 4 s (128 MiB would for 1 s). It is a bound for each
+/// connection and allocates nothing: this much payload unread at most, or about half of
+/// it in h2's bookkeeping where the frames are small.
+const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
+
 impl AtomClient {
-    /// Connects as the SGLang and vLLM clients do; `grpc://` is read as `http://`.
+    /// Connects with keepalive and fixed flow-control windows; `grpc://` is read as
+    /// `http://`.
     pub async fn connect(url: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let endpoint = match url.strip_prefix("grpc://") {
             Some(addr) => format!("http://{addr}"),
@@ -167,9 +212,8 @@ impl AtomClient {
             .keep_alive_while_idle(true)
             .tcp_keepalive(Some(Duration::from_secs(60)))
             .tcp_nodelay(true)
-            .http2_adaptive_window(true)
-            .initial_stream_window_size(Some(16 * 1024 * 1024))
-            .initial_connection_window_size(Some(32 * 1024 * 1024))
+            .initial_stream_window_size(Some(STREAM_WINDOW))
+            .initial_connection_window_size(Some(CONNECTION_WINDOW))
             .connect()
             .await?;
         // ATOM's server sends messages of any size (grpc's default send limit).

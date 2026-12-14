@@ -497,6 +497,7 @@ class LLMEngine:
                 "joint_boundaries",
                 "state_hbm",
                 "state_tier",
+                "state_rebuilt",
             )
         }
         # `reusable`, not `full`: a request's trailing block is never a reuse
