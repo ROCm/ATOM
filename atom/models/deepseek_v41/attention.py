@@ -108,6 +108,14 @@ def _log_woa_quant_path(fused: bool, why: str, *, final: bool = True) -> None:
     logger.info("dsv41 wo_a quant: %s (%s)", "fused" if fused else "unfused", why)
 
 
+def _log_indexer_query_path(fused: bool, why: str) -> None:
+    """Log once per process which path a decode token's indexer query takes."""
+    if getattr(_log_indexer_query_path, "logged", False):
+        return
+    _log_indexer_query_path.logged = True
+    logger.info("dsv41 indexer query: %s (%s)", "fused" if fused else "unfused", why)
+
+
 class Indexer(nn.Module):
     def __init__(self, config, spec):
         super().__init__()
@@ -129,12 +137,22 @@ class Indexer(nn.Module):
         self.fuse_weights_proj = envs.ATOM_DSV41_FUSE_WEIGHTS_PROJ
         # gfx942 projects one decode token's FP8 query in one AITER launch;
         # the arch and the shape are read once, for the same reason.
+        on_gfx942 = get_gfx_runtime() == "gfx942"
         self.fuse_query = (
-            dsv41_indexer_query is not None
+            on_gfx942
+            and dsv41_indexer_query is not None
             and (self.heads, self.head_dim, config.q_lora_rank)
             == DSV41_INDEXER_QUERY_SHAPE[:3]
-            and get_gfx_runtime() == "gfx942"
         )
+        if on_gfx942 and not self.fuse_query:
+            _log_indexer_query_path(
+                False,
+                (
+                    "aiter has no dsv41_indexer_query"
+                    if dsv41_indexer_query is None
+                    else "not the kernel's shape"
+                ),
+            )
         if spec.mode == AttentionMode.FULL:
             self.wk = ReplicatedLinear(config.head_dim, self.head_dim, bias=False)
             self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
@@ -230,17 +248,27 @@ class Indexer(nn.Module):
 
     def _takes_fused_query(self, qr, qr_scale, rope, positions):
         """Past `fuse_query` (gfx942, the kernel's shape): one quantized decode
-        row against the preshuffled per-channel FP8 `wq_b`."""
+        row against the preshuffled per-channel FP8 `wq_b`. The first row the
+        kernel takes logs which path it ran."""
         wq_b = self.wq_b
-        return (
-            qr_scale is not None
-            and wq_b.quant_type.value == QuantType.per_Token.value
-            and wq_b.bias is None
-            and getattr(wq_b.weight, "is_shuffled", False)
-            and dsv41_indexer_query_supported(
-                qr, wq_b.weight, rope.cos_cache, positions
-            )
-        )
+        if not dsv41_indexer_query_supported(
+            qr, wq_b.weight, rope.cos_cache, positions
+        ):
+            return False
+        for failed, why in (
+            (qr_scale is None, "qr has no scale"),
+            (
+                wq_b.quant_type.value != QuantType.per_Token.value,
+                "wq_b is not per-token FP8",
+            ),
+            (wq_b.bias is not None, "wq_b has a bias"),
+            (not getattr(wq_b.weight, "is_shuffled", False), "wq_b is not preshuffled"),
+        ):
+            if failed:
+                _log_indexer_query_path(False, why)
+                return False
+        _log_indexer_query_path(True, "one decode token")
+        return True
 
     def score(self, query, weights, cache, step):
         """This layer's top-k rows, out of the paged plane, into `step`.
