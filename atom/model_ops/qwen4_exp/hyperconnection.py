@@ -53,8 +53,38 @@ HC_ROWS_MAX = 2
 HC_QUANT_ROWS_MAX = 1024
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
+
+
+@functools.cache
+def _aiter_gr():
+    """aiter's FlyDSL gated-residual op, if it takes packed decode weights."""
+    try:
+        from aiter.ops.flydsl.kernels import hyper_connection_gated_residual as gr
+    except ImportError:
+        return None
+    return gr if hasattr(gr, "pack_gr_decode_weights") else None
+
+
+@functools.cache
+def _aiter_gr_fits(hidden_size: int, hc_count: int, hc_lowrank: int) -> bool:
+    """Whether aiter's op covers this geometry here. Its split-K decode path
+    is routed on 80-CU gfx942 (MI308X) only."""
+    if torch.version.hip is None or not torch.cuda.is_available():
+        return False
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+
+    return (
+        get_gfx() == "gfx942"
+        and get_cu_num() == 80
+        and hc_count in (1, 2, 4)
+        and hidden_size % 512 == 0
+        and hc_lowrank % 32 == 0
+        and 0 < hc_lowrank <= 512
+        and _aiter_gr() is not None
+    )
 
 
 @functools.cache
@@ -104,6 +134,11 @@ class Qwen4ExpHyperConnection(nn.Module):
         self.rows_max = HC_ROWS_MAX if self.row_chunks else 0
         if not self.row_chunks:
             _log_no_row_kernel(hidden_size, hc_count)
+        # (rows_max, aiter_rows_max] take aiter's op; see `_mix_aiter`.
+        rows = envs.ATOM_QWEN4_EXP_AITER_HC_ROWS
+        fits = rows and _aiter_gr_fits(hidden_size, hc_count, hc_lowrank)
+        self.aiter_rows_max = rows if fits else 0
+        self.aiter_weights = None
         self.hc_norm = Qwen4ExpGroupedRMSNorm(
             self.hc_dim, group_size=hidden_size, eps=eps
         )
@@ -174,6 +209,27 @@ class Qwen4ExpHyperConnection(nn.Module):
             self.block_inject_weight.weight.data = fused[rank:]
         self.fused_w_cat = fused
         self.fused_rank = rank
+        if self.aiter_rows_max and fused.dtype == torch.bfloat16:
+            # The folded merged weight and its packed copies, ~15 MB at
+            # hidden 2048: the op reads only these.
+            gr = _aiter_gr()
+            folded = gr.fold_norm_weight(
+                gr.merge_gr_two_stage_weight(
+                    self.input_mix_weight_down.weight,
+                    (
+                        None
+                        if self.block_inject_weight is None
+                        else self.block_inject_weight.weight
+                    ),
+                    self.hc_count,
+                ),
+                self.hc_norm.weight,
+                self.hc_count,
+            )
+            packed = gr.pack_gr_decode_weights(
+                folded, self.input_mix_weight_up.weight, self.hc_count
+            )
+            self.aiter_weights = (folded, packed)
 
     def mix_fused(
         self,
@@ -239,6 +295,13 @@ class Qwen4ExpHyperConnection(nn.Module):
 
     def _mix_fused(self, hyper_input, pending, quant_dtype, h_out=None, mixed_out=None):
         block_out, raw_prev = pending if pending is not None else (None, None)
+        if (
+            self.aiter_weights is not None
+            and self.rows_max < hyper_input.shape[0] <= self.aiter_rows_max
+            and h_out is None
+            and mixed_out is None
+        ):
+            return self._mix_aiter(hyper_input, block_out, raw_prev)
         has_inject = self.block_inject_weight is not None
         w_up = self.input_mix_weight_up.weight
         eps = self.hc_norm.variance_epsilon
@@ -279,6 +342,30 @@ class Qwen4ExpHyperConnection(nn.Module):
             quantized = (mixed_q, mixed_scale)
         raw = d[:, rank : rank + self.hc_count] if has_inject else None
         return mixed, quantized, (h, raw)
+
+    def _mix_aiter(self, hyper_input, block_out, raw_prev):
+        """`_mix_fused` as aiter's gated-residual op: the pending combine, norm,
+        both low-rank GEMMs and the gated mean in two or three launches. The
+        consumer quantizes the mixed activation itself."""
+        gr = _aiter_gr()
+        folded, packed = self.aiter_weights
+        inject = self.block_inject_weight
+        args = (
+            self.hc_norm.weight,
+            self.input_mix_weight_down.weight,
+            self.input_mix_weight_up.weight,
+            None if inject is None else inject.weight,
+            self.hc_count,
+            self.hc_norm.variance_epsilon,
+        )
+        kwargs = {"w_down_merged": folded, "fold_w": True, "packed_weights": packed}
+        if block_out is None:
+            h, mixed, raw = gr.flydsl_gr_two_stage_mix(hyper_input, *args, **kwargs)
+        else:
+            h, mixed, raw = gr.flydsl_gr_two_stage_combine_and_mix(
+                hyper_input, block_out.contiguous(), raw_prev, *args, **kwargs
+            )
+        return mixed, None, (h, raw)
 
     def apply_pending(
         self, hyper_input: torch.Tensor, pending: tuple[torch.Tensor, torch.Tensor]
