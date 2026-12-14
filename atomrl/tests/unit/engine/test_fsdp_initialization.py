@@ -2,6 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
+import sys
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -61,9 +63,33 @@ def test_offload_policy_tracks_wrapping_not_process_group(monkeypatch):
     assert not calls
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Lumen queries GPU capability"
+)
+@pytest.mark.parametrize("norm", [torch.nn.RMSNorm, torch.nn.LayerNorm])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_lumen_norm_preserves_meta_layout(norm, dtype):
+    from atomrl.lumen.config import LumenConfig
+
+    for device in ("cpu", "meta"):
+        model = torch.nn.Sequential(norm(8, device=device, dtype=dtype))
+        LumenConfig()._patch_norms(model)
+        assert type(model[0]) is not norm
+        assert model[0].weight.dtype == dtype
+        assert model[0].weight.device.type == device
+
+
 @pytest.mark.parametrize("strategy", ["replicate", "full_shard"])
 def test_non_distributed_factory_is_materialized(strategy, monkeypatch):
     from atomrl.engine.training.fsdp_backend import FSDP2Backend
+
+    # A preceding GPU test may have installed Lumen's process-wide SDPA.
+    hf_patch = sys.modules.get("atomrl.lumen.ops.attention.hf_patch")
+    if hf_patch is not None and hf_patch._original_sdpa is not None:
+        monkeypatch.setattr(
+            torch.nn.functional, "scaled_dot_product_attention", hf_patch._original_sdpa
+        )
 
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
