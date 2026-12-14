@@ -37,6 +37,19 @@ pub struct SwitchPair {
     pub owner_url: String,
     /// The prefill server on the same GPUs.
     pub guest_url: String,
+    /// More prefill servers on the owner's other GPUs (an owner of 8 GPUs,
+    /// two PP4 guests): every guest switches with the owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_guest_urls: Vec<String>,
+}
+
+impl SwitchPair {
+    /// Every guest of the pair, the first one first.
+    pub fn guests(&self) -> Vec<&String> {
+        std::iter::once(&self.guest_url)
+            .chain(&self.more_guest_urls)
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -160,17 +173,31 @@ impl ParallelSwitchConfig {
         Ok(out)
     }
 
-    /// `OWNER_URL=GUEST_URL` arguments.
+    /// `OWNER_URL=GUEST_URL[,GUEST_URL...]` arguments.
     pub fn parse_pairs(args: &[String]) -> Result<Vec<SwitchPair>, String> {
         args.iter()
-            .map(|a| match a.split_once('=') {
-                Some((o, g)) if !o.is_empty() && !g.is_empty() => Ok(SwitchPair {
-                    owner_url: o.to_string(),
-                    guest_url: g.to_string(),
-                }),
-                _ => Err(format!(
-                    "--parallel-switch-pair wants OWNER_URL=GUEST_URL, got {a}"
-                )),
+            .map(|a| {
+                let bad = || {
+                    format!(
+                        "--parallel-switch-pair wants OWNER_URL=GUEST_URL[,GUEST_URL...], got {a}"
+                    )
+                };
+                let (o, g) = a.split_once('=').ok_or_else(bad)?;
+                let mut guests = g.split(',').map(str::to_string);
+                match guests.next() {
+                    Some(first) if !o.is_empty() && !first.is_empty() => {
+                        let more: Vec<String> = guests.collect();
+                        if more.iter().any(String::is_empty) {
+                            return Err(bad());
+                        }
+                        Ok(SwitchPair {
+                            owner_url: o.to_string(),
+                            guest_url: first,
+                            more_guest_urls: more,
+                        })
+                    }
+                    _ => Err(bad()),
+                }
             })
             .collect()
     }
@@ -514,7 +541,18 @@ pub async fn initial_sides(
     let mut sides = Vec::with_capacity(pairs.len());
     for pair in pairs {
         let owner = client.serving(&pair.owner_url).await?;
-        let guest = client.serving(&pair.guest_url).await?;
+        let mut guest = None;
+        for g in pair.guests() {
+            let serving = client.serving(g).await?;
+            if guest.is_some_and(|other| other != serving) {
+                return Err(format!(
+                    "{}: its guests do not all serve or all stop",
+                    pair.owner_url
+                ));
+            }
+            guest = Some(serving);
+        }
+        let guest = guest.unwrap_or(false);
         if owner == guest {
             return Err(format!(
                 "{} and {}: {} serving, want exactly one",
@@ -523,7 +561,9 @@ pub async fn initial_sides(
                 if owner { "both" } else { "neither" }
             ));
         }
-        for (url, healthy) in [(&pair.owner_url, owner), (&pair.guest_url, guest)] {
+        let urls = std::iter::once((&pair.owner_url, owner))
+            .chain(pair.guests().into_iter().map(|g| (g, guest)));
+        for (url, healthy) in urls {
             if let Some(w) = registry.and_then(|r| r.get_by_url(url)) {
                 w.set_healthy(healthy);
             }
@@ -608,9 +648,77 @@ fn serving_decodes(registry: Option<&WorkerRegistry>) -> Vec<String> {
         .collect()
 }
 
-/// Switch one pair to `to`: the leaving server stops being routed at once
-/// (health false) and is drained and stopped, the owner moves the weights,
-/// the coming server starts and is routed again.
+/// `body` posted to each of `urls` together; their answers, or the first
+/// error.
+async fn post_each(
+    client: &dyn EngineClient,
+    urls: &[&String],
+    body: Value,
+) -> Result<Vec<Value>, String> {
+    futures::future::join_all(urls.iter().map(|u| client.post(u, body.clone())))
+        .await
+        .into_iter()
+        .collect()
+}
+
+/// A leaving P (a guest) stops after its step: what it had not prefilled
+/// goes to another P, and what it prefilled but no decode asked for yet, the
+/// decodes now load from the Store. ``coming``: the pair's own servers, not
+/// told.
+async fn retire_prefill(
+    client: &dyn EngineClient,
+    registry: Option<&WorkerRegistry>,
+    leaving: &str,
+    coming: &[&String],
+) -> Result<(), String> {
+    let t = Instant::now();
+    let answer = client.post(leaving, json!({"action": "retire"})).await?;
+    info!(
+        "parallel switch: {leaving} retired in {:?}: {}",
+        t.elapsed(),
+        answer["results"]
+    );
+    if let Some(mut source) = answer.get("source").filter(|s| s.is_object()).cloned() {
+        // what P still serves (its save was not done): those decodes
+        // keep pulling it instead of loading it from the Store
+        let still: Vec<Value> = answer["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["still_served"].as_array())
+            .flatten()
+            .cloned()
+            .collect();
+        source["still_served"] = Value::Array(still);
+        let decodes: Vec<String> = registry
+            .map(|r| r.get_decode_workers())
+            .unwrap_or_default()
+            .iter()
+            .map(|w| w.url().to_string())
+            .filter(|u| !coming.iter().any(|c| *c == u))
+            .collect();
+        let body = json!({"action": "source_retired", "source": source});
+        let told =
+            futures::future::join_all(decodes.iter().map(|u| client.post(u, body.clone()))).await;
+        for (u, r) in decodes.iter().zip(told) {
+            match r {
+                Ok(a) => info!(
+                    "parallel switch: {u} told {leaving} retired: {}",
+                    a["results"]
+                ),
+                Err(e) => {
+                    warn!("parallel switch: telling {u} that {leaving} retired failed: {e}")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Switch one pair to `to`: the leaving server (or every guest) stops being
+/// routed at once (health false) and is drained and stopped, the owner moves
+/// the weights, the coming server (or every guest) starts and is routed
+/// again.
 pub async fn switch_pair(
     client: &dyn EngineClient,
     registry: Option<&WorkerRegistry>,
@@ -622,65 +730,31 @@ pub async fn switch_pair(
     // evacuate (instead of drain), waiting this long for the evacuated KV's pulls
     evacuate: Option<Duration>,
 ) -> Result<(), String> {
+    let owner = vec![&pair.owner_url];
     let (leaving, coming, layout) = match to {
-        Side::Prefill => (&pair.owner_url, &pair.guest_url, "guest"),
-        Side::Decode => (&pair.guest_url, &pair.owner_url, "owner"),
+        Side::Prefill => (owner, pair.guests(), "guest"),
+        Side::Decode => (pair.guests(), owner, "owner"),
     };
     let set = |url: &str, healthy: bool| {
         if let Some(w) = registry.and_then(|r| r.get_by_url(url)) {
             w.set_healthy(healthy);
         }
     };
-    set(leaving, false);
+    for u in &leaving {
+        set(u, false);
+    }
     if to == Side::Decode {
-        // The leaving P stops after its step: what it had not prefilled goes
-        // to another P, and what it prefilled but no decode asked for yet,
-        // the decodes now load from the Store.
-        let t = Instant::now();
-        let answer = client.post(leaving, json!({"action": "retire"})).await?;
-        info!(
-            "parallel switch: {leaving} retired in {:?}: {}",
-            t.elapsed(),
-            answer["results"]
-        );
-        if let Some(mut source) = answer.get("source").filter(|s| s.is_object()).cloned() {
-            // what P still serves (its save was not done): those decodes
-            // keep pulling it instead of loading it from the Store
-            let still: Vec<Value> = answer["results"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| r["still_served"].as_array())
-                .flatten()
-                .cloned()
-                .collect();
-            source["still_served"] = Value::Array(still);
-            let decodes: Vec<String> = registry
-                .map(|r| r.get_decode_workers())
-                .unwrap_or_default()
+        let retired = futures::future::join_all(
+            leaving
                 .iter()
-                .map(|w| w.url().to_string())
-                .filter(|u| u != coming)
-                .collect();
-            let body = json!({"action": "source_retired", "source": source});
-            let told =
-                futures::future::join_all(decodes.iter().map(|u| client.post(u, body.clone())))
-                    .await;
-            for (u, r) in decodes.iter().zip(told) {
-                match r {
-                    Ok(a) => info!(
-                        "parallel switch: {u} told {leaving} retired: {}",
-                        a["results"]
-                    ),
-                    Err(e) => {
-                        warn!("parallel switch: telling {u} that {leaving} retired failed: {e}")
-                    }
-                }
-            }
-        }
+                .map(|u| retire_prefill(client, registry, u, &coming)),
+        )
+        .await;
+        retired.into_iter().collect::<Result<Vec<()>, String>>()?;
     } else if let Some(wait) = evacuate {
         // The leaving decode stops after its step: each stream goes on on
         // another decode from the tokens it made (the router's `Evacuation`).
+        let leaving = leaving[0];
         let t = Instant::now();
         let answer = client.post(leaving, json!({"action": "evacuate"})).await?;
         info!(
@@ -713,48 +787,64 @@ pub async fn switch_pair(
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     } else {
-        client.post(leaving, json!({"action": "drain"})).await?;
+        post_each(client, &leaving, json!({"action": "drain"})).await?;
     }
     // its running requests finish (a stopped decode would hold them until
     // it serves again)
     let t0 = Instant::now();
     while evacuate.is_none() && t0.elapsed() < drain {
-        let busy = registry
-            .and_then(|r| r.get_by_url(leaving))
-            .map_or(0, |w| w.load());
+        let busy: usize = leaving
+            .iter()
+            .map(|u| {
+                registry
+                    .and_then(|r| r.get_by_url(u))
+                    .map_or(0, |w| w.load())
+            })
+            .sum();
         if busy == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    info!("parallel switch: {leaving} drained in {:?}", t0.elapsed());
+    info!("parallel switch: {leaving:?} drained in {:?}", t0.elapsed());
     let t = Instant::now();
-    client.post(leaving, json!({"action": "stop"})).await?;
-    info!("parallel switch: {leaving} stopped in {:?}", t.elapsed());
+    post_each(client, &leaving, json!({"action": "stop"})).await?;
+    info!("parallel switch: {leaving:?} stopped in {:?}", t.elapsed());
     let t = Instant::now();
     // on failure the leaving server's weights may be half moved: it stays
     // unrouted and nothing starts
     let mv = client.post(&pair.owner_url, json!({"action": "move", "to": layout}));
-    if shared_kv && leaving == &pair.owner_url {
+    let clear = json!({"action": "clear"});
+    if shared_kv && to == Side::Prefill {
         // one engine runs one utility command at a time: clear, then move;
-        // the coming guest (stopped, its KV transfers ended) drops its stale
-        // KV beside the move, which touches only the weights
-        let c = client.post(leaving, json!({"action": "clear"})).await?;
-        info!("parallel switch: {leaving} cleared: {}", c["handover"]);
-        let (m, c) = tokio::join!(mv, client.post(coming, json!({"action": "clear"})));
+        // the coming guests (stopped, their KV transfers ended) drop their
+        // stale KV beside the move, which touches only the weights
+        let c = client.post(&pair.owner_url, clear.clone()).await?;
+        info!(
+            "parallel switch: {} cleared: {}",
+            pair.owner_url, c["handover"]
+        );
+        let (m, c) = tokio::join!(mv, post_each(client, &coming, clear));
         m?;
-        info!("parallel switch: {coming} cleared: {}", c?["handover"]);
+        for (u, c) in coming.iter().zip(c?) {
+            info!("parallel switch: {u} cleared: {}", c["handover"]);
+        }
     } else if shared_kv {
-        // the leaving guest's KV transfers in flight finish beside the
+        // the leaving guests' KV transfers in flight finish beside the
         // owner's move; the coming one drops its stale KV index before it
         // serves
         // (its clear returns at once: what they still use stays locked on
         // the coming side, `kv_handover`)
-        let (c, m) = tokio::join!(client.post(leaving, json!({"action": "clear"})), mv);
-        info!("parallel switch: {leaving} cleared: {}", c?["handover"]);
+        let (c, m) = tokio::join!(post_each(client, &leaving, clear.clone()), mv);
+        for (u, c) in leaving.iter().zip(c?) {
+            info!("parallel switch: {u} cleared: {}", c["handover"]);
+        }
         m?;
-        let c = client.post(coming, json!({"action": "clear"})).await?;
-        info!("parallel switch: {coming} cleared: {}", c["handover"]);
+        let c = client.post(&pair.owner_url, clear).await?;
+        info!(
+            "parallel switch: {} cleared: {}",
+            pair.owner_url, c["handover"]
+        );
     } else {
         mv.await?;
     }
@@ -769,11 +859,11 @@ pub async fn switch_pair(
         t.elapsed()
     );
     let t = Instant::now();
-    client
-        .post(coming, json!({"action": "start", "warm": warm}))
-        .await?;
-    set(coming, true);
-    info!("parallel switch: {coming} started in {:?}", t.elapsed());
+    post_each(client, &coming, json!({"action": "start", "warm": warm})).await?;
+    for u in &coming {
+        set(u, true);
+    }
+    info!("parallel switch: {coming:?} started in {:?}", t.elapsed());
     Ok(())
 }
 
@@ -985,17 +1075,19 @@ pub fn spawn_controller(
                     // the pair's GPUs idle.
                     let back = &cfg.pairs[i];
                     let leaving = match to {
-                        Side::Prefill => &back.owner_url,
-                        Side::Decode => &back.guest_url,
+                        Side::Prefill => vec![&back.owner_url],
+                        Side::Decode => back.guests(),
                     };
-                    match client.post(leaving, json!({"action": "start"})).await {
-                        Ok(_) => {
-                            if let Some(w) = registry.get_by_url(leaving) {
-                                w.set_healthy(true);
+                    for leaving in leaving {
+                        match client.post(leaving, json!({"action": "start"})).await {
+                            Ok(_) => {
+                                if let Some(w) = registry.get_by_url(leaving) {
+                                    w.set_healthy(true);
+                                }
+                                warn!("parallel switch: pair {i} serves again from {leaving}");
                             }
-                            warn!("parallel switch: pair {i} serves again from {leaving}");
+                            Err(e) => warn!("parallel switch: pair {i} not restarted: {e}"),
                         }
-                        Err(e) => warn!("parallel switch: pair {i} not restarted: {e}"),
                     }
                 }
             }
@@ -1014,6 +1106,7 @@ mod tests {
             pairs: vec![SwitchPair {
                 owner_url: "http://o".into(),
                 guest_url: "http://g".into(),
+                more_guest_urls: vec![],
             }],
             min_dwell_secs: 60,
             ewma_alpha: 1.0,
@@ -1057,6 +1150,19 @@ mod tests {
         assert_eq!(p[0].owner_url, "http://a:1");
         assert_eq!(p[0].guest_url, "http://b:2");
         assert!(ParallelSwitchConfig::parse_pairs(&["nope".into()]).is_err());
+        assert!(p[0].more_guest_urls.is_empty());
+        // several guests on the owner's GPUs
+        let p = ParallelSwitchConfig::parse_pairs(&["http://a=http://b,http://c".into()]).unwrap();
+        assert_eq!(
+            p[0].guests(),
+            [&"http://b".to_string(), &"http://c".to_string()]
+        );
+        for bad in ["http://a=http://b,", "http://a=,http://c", "=http://b"] {
+            assert!(
+                ParallelSwitchConfig::parse_pairs(&[bad.into()]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -1300,6 +1406,123 @@ mod tests {
         assert!(mid.contains(&("http://g".to_string(), "clear".to_string())));
         assert_eq!(calls[5], ("http://g".into(), "start".into()));
         assert_eq!(rec.0.lock().unwrap()[5].1["warm"], 32);
+    }
+
+    fn two_guests() -> SwitchPair {
+        SwitchPair {
+            more_guest_urls: vec!["http://g2".into()],
+            ..cfg().pairs[0].clone()
+        }
+    }
+
+    fn actions(rec: &Recorder) -> Vec<(String, String)> {
+        rec.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(u, b)| (u.clone(), b["action"].as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn two_guests_both_switch_with_the_owner() {
+        let pair = &two_guests();
+        let at = |calls: &[(String, String)], u: &str, a: &str| {
+            calls
+                .iter()
+                .position(|c| c.0 == u && c.1 == a)
+                .unwrap_or_else(|| panic!("no {a} on {u}: {calls:?}"))
+        };
+        // to prefill: the owner leaves; both guests clear beside the move and
+        // start after it
+        let rec = Recorder(Mutex::new(vec![]), None);
+        switch_pair(
+            &rec,
+            None,
+            pair,
+            Side::Prefill,
+            Duration::ZERO,
+            true,
+            8,
+            None,
+        )
+        .await
+        .unwrap();
+        let calls = actions(&rec);
+        assert_eq!(calls.len(), 8, "{calls:?}");
+        let mv = at(&calls, "http://o", "move");
+        assert!(at(&calls, "http://o", "stop") < at(&calls, "http://o", "clear"));
+        assert!(at(&calls, "http://o", "clear") < mv);
+        for g in ["http://g", "http://g2"] {
+            at(&calls, g, "clear");
+            assert!(at(&calls, g, "start") > mv);
+        }
+        // back to decode: both guests retire and stop before the move, the
+        // owner starts after it
+        let rec = Recorder(Mutex::new(vec![]), None);
+        switch_pair(
+            &rec,
+            None,
+            pair,
+            Side::Decode,
+            Duration::ZERO,
+            false,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        let calls = actions(&rec);
+        let mv = at(&calls, "http://o", "move");
+        for g in ["http://g", "http://g2"] {
+            assert!(at(&calls, g, "retire") < at(&calls, g, "stop"));
+            assert!(at(&calls, g, "stop") < mv);
+        }
+        assert!(at(&calls, "http://o", "start") > mv);
+        assert_eq!(calls.len(), 6, "{calls:?}");
+        // a guest that fails to stop: nothing moves, nothing starts
+        let rec = Recorder(Mutex::new(vec![]), Some("stop"));
+        assert!(switch_pair(
+            &rec,
+            None,
+            pair,
+            Side::Decode,
+            Duration::ZERO,
+            false,
+            0,
+            None
+        )
+        .await
+        .is_err());
+        assert!(!actions(&rec)
+            .iter()
+            .any(|c| c.1 == "move" || c.1 == "start"));
+    }
+
+    struct Serving(&'static [&'static str]);
+
+    #[async_trait::async_trait]
+    impl EngineClient for Serving {
+        async fn post(&self, _url: &str, _body: Value) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+
+        async fn serving(&self, url: &str) -> Result<bool, String> {
+            Ok(self.0.contains(&url))
+        }
+    }
+
+    #[tokio::test]
+    async fn two_guests_serve_or_stop_together() {
+        let pairs = [two_guests()];
+        let both: &'static [&'static str] = &["http://g", "http://g2"];
+        let got = initial_sides(&Serving(&["http://o"]), None, &pairs).await;
+        assert_eq!(got.unwrap(), [Side::Decode]);
+        let got = initial_sides(&Serving(both), None, &pairs).await;
+        assert_eq!(got.unwrap(), [Side::Prefill]);
+        assert!(initial_sides(&Serving(&["http://g"]), None, &pairs)
+            .await
+            .is_err());
     }
 
     struct Endpoints(Mutex<Vec<(String, Value)>>);

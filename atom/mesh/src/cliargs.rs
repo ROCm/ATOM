@@ -523,7 +523,9 @@ pub struct CliArgs {
 
     // ==================== Parallel Switch ====================
     /// A decode server and a prefill server on the same GPUs, one serving at
-    /// a time: OWNER_URL=GUEST_URL (repeatable; both registered as workers)
+    /// a time: OWNER_URL=GUEST_URL (repeatable; both registered as workers);
+    /// OWNER_URL=GUEST_URL,GUEST_URL...: several guests on the owner's GPUs
+    /// (e.g. two PP4 prefills of a DEP8 decode), all switched with it
     #[arg(long, help_heading = "Parallel Switch")]
     pub parallel_switch_pair: Vec<String>,
 
