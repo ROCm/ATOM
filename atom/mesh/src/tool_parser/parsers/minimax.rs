@@ -1096,6 +1096,116 @@ mod tests {
         );
     }
 
+    fn one_tool(parameters: serde_json::Value) -> Vec<Tool> {
+        vec![Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "f".to_string(),
+                description: None,
+                parameters,
+                strict: None,
+            },
+        }]
+    }
+
+    /// An `Optional[list]` schema (`anyOf` [array, null]) reads its `<item>`s as a
+    /// list, typed by the array alternative's `items`.
+    #[tokio::test]
+    async fn an_optional_list_reads_its_items_by_the_array_alternative() {
+        let tools = one_tool(json!({"type": "object", "properties": {
+            "ids": {"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]}
+        }}));
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="f">"#,
+            "<ids>",
+            "<item>1",
+            "</item>",
+            "<item>2",
+            "</item>",
+            "</ids>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(complete_args(&output, &tools).await, json!({"ids": [1, 2]}));
+    }
+
+    /// A schema without `type` is a list by its `items` and an object by its
+    /// `properties`.
+    #[tokio::test]
+    async fn a_schema_without_type_is_a_container_by_items_or_properties() {
+        let tools = one_tool(json!({"type": "object", "properties": {
+            "ids": {"items": {"type": "integer"}},
+            "point": {"properties": {"x": {"type": "integer"}}}
+        }}));
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="f">"#,
+            "<ids>",
+            "<item>1",
+            "</item>",
+            "<item>2",
+            "</item>",
+            "</ids>",
+            "<point>",
+            "<x>3",
+            "</x>",
+            "</point>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(
+            complete_args(&output, &tools).await,
+            json!({"ids": [1, 2], "point": {"x": 3}})
+        );
+    }
+
+    /// An `enum` of integers types its value, as vLLM's `extract_types_from_schema`.
+    #[tokio::test]
+    async fn an_enum_of_integers_reads_an_integer() {
+        let tools = one_tool(json!({"type": "object", "properties": {
+            "level": {"enum": [1, 2, 3]}
+        }}));
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="f">"#,
+            "<level>2",
+            "</level>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(complete_args(&output, &tools).await, json!({"level": 2}));
+    }
+
+    /// Names an object's `properties` do not list are typed by its
+    /// `additionalProperties` schema.
+    #[tokio::test]
+    async fn undeclared_names_take_the_additional_properties_schema() {
+        let tools = one_tool(json!({"type": "object", "properties": {
+            "limits": {"type": "object", "additionalProperties": {"type": "integer"}}
+        }}));
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="f">"#,
+            "<limits>",
+            "<cpu>4",
+            "</cpu>",
+            "<mem>16",
+            "</mem>",
+            "</limits>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(
+            complete_args(&output, &tools).await,
+            json!({"limits": {"cpu": 4, "mem": 16}})
+        );
+    }
+
     #[tokio::test]
     async fn a_nested_leaf_without_schema_stays_text() {
         let output = m3(&[
