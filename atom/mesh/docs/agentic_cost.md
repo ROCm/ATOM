@@ -16,7 +16,7 @@ with no extra bonus, as in the engine's `least_tokens` DP balancer.
 | Input | Source |
 | --- | --- |
 | `prompt_tokens` | The request's tokens (`--model-path` or `--tokenizer-path`, prompts up to `--prepare-max-tokenize-bytes`); without them, its text bytes / 4. |
-| `cached_tokens` | The KV event index (`--kv-events`): the leading prompt tokens each worker's GPU cache holds. A request the index cannot match (no tokens, media, or no candidate's events indexed) uses a text tree of past placements: the healthy candidate with the longest text match is credited its bytes / 4. The tree shares `--eviction-interval` and `--max-tree-size` (a per-worker cap) with `cache_aware`. |
+| `cached_tokens` | The KV event index (`--kv-events`): the leading prompt tokens each worker's GPU cache holds. A request the index cannot match (no tokens, media, or no candidate's events indexed) uses a text tree of past placements: the healthy candidate with the longest text match is credited `prompt_tokens` times the share of the text it matched. The tree shares `--eviction-interval` and `--max-tree-size` (a per-worker cap) with `cache_aware`. |
 | `inflight_prefill_tokens` | Tokens charged to the worker whose prefill has not finished, `mesh_worker_prefill_tokens{worker}`. |
 | `inflight_requests` | `mesh_worker_requests_active{worker}`. |
 | `request_token_equivalent` | `--agentic-request-token-equivalent` (512). Keep it equal to the engine's `ATOM_DP_LB_REQ_EQUIV`. |
@@ -42,7 +42,10 @@ hit ratio, reconciled with the cached tokens the engine reports.
 
 - Prefill and regular pools only: configuration rejects `agentic` for decode,
   including `--policy agentic` in P/D mode without `--decode-policy`.
-- DP engines need `--dp-aware` for their KV events to be followed. Messages and
+- DP engines need `--dp-aware` for their KV events to be followed. With
+  `--dp-aware-pools` (say `prefill`) an engine of a pool left out stays one worker and
+  places requests on its own ranks: where it has several, none of their KV events is
+  followed (a worker follows one rank; an engine of a single rank still is). Messages and
   Responses requests carry `data_parallel_rank` only with the `mesh.apis` label;
   otherwise the engine picks a rank and the router charges `agentic`'s choice.
 - Token routing wants `--prepare-max-tokenize-bytes` around 4 MiB and

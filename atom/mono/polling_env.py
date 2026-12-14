@@ -3,8 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """``ATOM_MONO_POLL_SLEEP_UNITS``: its name, its values and their parse, read
 from no environment. ``atom.mono.polling`` reads this process's value once,
-at import; ``Config`` sets the variable before anything imports it, so it
-needs the name without the read."""
+at import; ``Config`` decides the value a model runner's entrypoint sets
+before anything imports it, so it needs the name without the read."""
 
 ENV = "ATOM_MONO_POLL_SLEEP_UNITS"
 # without concurrent KV copies (the evidence in ``polling`` is about them only)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """KV blocks through a real Mooncake Store and back, on a real GPU.
 
@@ -27,6 +28,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from aiter_stub import importable
 
 torch = pytest.importorskip("torch")
 
@@ -70,7 +72,7 @@ def _skip_reason() -> str:
         )
     ):
         return "a ROCm or CUDA GPU is required"
-    if importlib.util.find_spec("triton") is None:
+    if not importable("triton"):
         return "Triton is required for the dense staging kernels"
     if (
         importlib.util.find_spec("mooncake") is None

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """GLM-5.2 mono: the fused/non-fused dispatch the runner builds per layer.
 
-Covers, all CPU-only, without a GPU, a real model, or a real TP group:
+Covers, launching no kernel, without a real model or a real TP group:
   - the opt-in defaults to off, so the full/shared split always collapses to
     "every layer uses the existing non-fused path" unless both the env var
     and ``fused_indexer_refusal`` agree;
@@ -28,7 +30,7 @@ Covers, all CPU-only, without a GPU, a real model, or a real TP group:
     of which has any other test coverage. A real differential/oracle run
     against either shared converter's own ``@triton.jit`` kernel would need a
     GPU (see ``tests/model_ops/test_triton_dynamic_shapes.py`` for how this
-    repo gates that). These tests instead prove two separate things CPU-only:
+    repo gates that). These tests instead prove two separate things on the host:
     (1) the exact already-used-in-production function for the step's actual
     ``max_seqlen_q`` is called, in the documented argument order, publishing
     in place into ``shared_indices``; and (2) C-B specifically --
@@ -56,10 +58,12 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from conftest import require_gpu_stack
 
 # `mono.runner` binds the TP group through `aiter.dist.parallel_state` at
-# module load.  Skip on the non-GPU unit gate; runs wherever AITER is present.
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+# module load.  Skip on the non-GPU unit gate; runs wherever the AITER stack
+# runs.
+require_gpu_stack("aiter", reason="needs the AITER GPU kernel library")
 import torch
 
 import atom.models.glm52.mono.runner as runner_mod
@@ -167,10 +171,15 @@ def test_is_full_indexer_layer_matches_refresh_indexer_guard(
     assert _is_full_indexer_layer(layer) is expected_full
     if expected_full:
         with pytest.raises(AttributeError):
-            Glm52MonoRunner._refresh_indexer(layer, state=None, positions=None)
+            Glm52MonoRunner._refresh_indexer(
+                layer, state=None, positions=None, quantize_q=False
+            )
     else:
         assert (
-            Glm52MonoRunner._refresh_indexer(layer, state=None, positions=None) is None
+            Glm52MonoRunner._refresh_indexer(
+                layer, state=None, positions=None, quantize_q=False
+            )
+            is None
         )
 
 
@@ -182,12 +191,21 @@ def test_is_full_indexer_layer_matches_refresh_indexer_guard(
 
 def _fake_mono_layer(layer_idx, *, full):
     """A layer `mono_layers` accepts (``mlp.experts`` present): "full" when it
-    carries an indexer and is not skip_topk, "shared" otherwise."""
+    carries an indexer and is not skip_topk, "shared" otherwise. It also
+    carries what ``_refresh_quantizes_q`` reads when ``_build`` makes the
+    layer's op (the indexer's ``quantized_q``, the attention's ``quant_dtype``
+    and the input norm's fused-quant flags), set so the refresh does not
+    quantize q."""
     return SimpleNamespace(
         layer_idx=layer_idx,
         mlp=SimpleNamespace(experts=object()),
+        input_layernorm=SimpleNamespace(
+            _aiter_transpose_scale=False, _aiter_e8m0_scale=False
+        ),
         self_attn=SimpleNamespace(
-            indexer=(object() if full else None), skip_topk=False
+            indexer=(SimpleNamespace(quantized_q=False) if full else None),
+            skip_topk=False,
+            quant_dtype=None,
         ),
     )
 
@@ -431,6 +449,9 @@ def test_fused_layer_op_forwards_width_and_stride_to_the_kernel_not_its_defaults
             pass
 
     monkeypatch.setattr(tp4_op, "Glm5TP4MonoKernel", _FakeKernel)
+    # The build gate compiles the kernel's launcher, which the fake has none
+    # of; what is asked here is only what the op hands the kernel.
+    monkeypatch.setattr(runner_mod, "_gate", lambda op: None)
     monkeypatch.setattr(runner_mod, "get_tensor_model_parallel_rank", lambda: 2)
     monkeypatch.setattr(runner_mod, "get_tensor_model_parallel_world_size", lambda: 4)
     monkeypatch.setattr(

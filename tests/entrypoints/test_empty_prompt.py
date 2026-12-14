@@ -15,13 +15,14 @@ import httpx
 import pytest
 
 from atom.entrypoints.openai import api_server
+from atom.model_engine.llm_engine import InputOutputProcessor
 
 
 @pytest.fixture
 def engine(monkeypatch):
     """The route's real `InputOutputProcessor`, with a tokenizer that adds no
     BOS, and an engine that records what reaches it."""
-    proc = api_server.InputOutputProcessor.__new__(api_server.InputOutputProcessor)
+    proc = InputOutputProcessor.__new__(InputOutputProcessor)
     proc.config = MagicMock()
     proc.config.enable_rapidserve = False
     proc.config.kv_transfer_config = None

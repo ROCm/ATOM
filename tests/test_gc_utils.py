@@ -141,11 +141,16 @@ def test_freezing_twice_is_additive_and_harmless():
     exists -- it is built later in `DecodeEngineCore.__init__`, after the base
     freeze has already run."""
     freeze_gc_heap("first")
-    first = gc.get_freeze_count()
     later = [object() for _ in range(64)]
+    assert any(o is later for o in gc.get_objects())
     freeze_gc_heap("second")
 
-    assert gc.get_freeze_count() > first, "the second freeze caught nothing"
+    # Not `get_freeze_count() > first`: any frozen object that dies in between (a
+    # pytest-xdist worker's other thread frees some) shrinks the count. A frozen
+    # object is outside every generation `gc.get_objects()` lists.
+    assert not any(
+        o is later for o in gc.get_objects()
+    ), "the second freeze caught nothing"
     assert len(later) == 64  # and did not disturb what it froze
 
 

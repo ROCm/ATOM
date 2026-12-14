@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The engine loop hands the GIL to its process's other threads (`yield_gil`).
+# Copyright (c) 2024-2026 ATOM Project Contributors
+"""The engine loop offers the GIL to its process's other threads (`yield_gil`).
 
 `EngineCore.busy_loop` blocks nowhere while it has nothing to schedule, and
 nothing blocks between queuing a step's outputs and the loop's next blocking
@@ -28,6 +29,7 @@ def _idle_engine(passes):
         pull_and_process_input_queue=lambda: next(passes),
         _is_engine_held=lambda: False,
         has_pending_kv_work=lambda: False,
+        _wait_for_input=lambda: None,
         _drain_kv_work_at_exit=lambda: None,
         scheduler=SimpleNamespace(
             heartbeat_throughput=lambda _: None,

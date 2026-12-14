@@ -73,6 +73,57 @@ def _sort_v4_experts(sel):
 
 
 @triton.jit
+def _sqrtsoftplus(g):
+    # AITER compute_score<SCORE_SQRTSOFTPLUS>: +Inf clamped to FLT_MAX, softplus
+    # through exp2/log2, and the rounded sqrt (an approximate sqrt can change
+    # downstream FP4 quantization).
+    g = tl.where(g > 3.4028234663852886e38, 3.4028234663852886e38, g)
+    sp = tl.where(
+        g > 20.0, g, tl.log2(1.0 + tl.exp2(g * 1.4426950408889634)) * 0.6931471805599453
+    )
+    return libdevice.sqrt(sp)
+
+
+@triton.jit
+def _route_scores(g, bias, e_mask):
+    """A row's `(sel, w)`: selection values `score + bias` and the unbiased
+    weights `score`. A NaN score is never selected (-inf) and weighs nothing,
+    as are the lanes past the experts."""
+    score = _sqrtsoftplus(g)
+    sel = score + bias
+    sel = tl.where(e_mask & (sel == sel), sel, float("-inf"))  # noqa: PLR0124
+    w = tl.where(e_mask & (score == score), score, 0.0)  # noqa: PLR0124
+    return sel, w
+
+
+@triton.jit
+def _v4_topk(sel, w, e_mask, offs_e, offs_k, TOPK: tl.constexpr):
+    """AITER topk_gating_kernel_opt's top-k of a 384-expert row (BLOCK_E 512):
+    `(ids, weights, weight sum)`, the sum in pick order. Ties break as AITER's
+    wave does: each lane sorts its six experts (`_sort_v4_experts`), the
+    ballot takes the first set lane. A picked slot leaves the candidates even
+    at -inf, so a row of NaN logits picks slot after slot as AITER does."""
+    sel, expert_ids = _sort_v4_experts(sel)
+    priority = (offs_e % 64) * 8 + offs_e // 64
+    alive = e_mask
+    top_ids = tl.zeros(offs_k.shape, dtype=tl.int32)
+    top_w = tl.zeros(offs_k.shape, dtype=tl.float32)
+    weight_sum = tl.full((), 0.0, tl.float32)
+    for k in tl.static_range(TOPK):
+        best = tl.max(tl.where(alive, sel, float("-inf")), 0)
+        winner = tl.min(tl.where(alive & (sel == best), priority, 2147483647), 0)
+        selected = priority == winner
+        idx = tl.sum(tl.where(selected, expert_ids, 0), 0)
+        # Weight comes from the UNBIASED score at the selected expert.
+        wk = tl.sum(tl.where(offs_e == idx, w, 0.0), axis=0)
+        top_ids = tl.where(offs_k == k, idx.to(tl.int32), top_ids)
+        top_w = tl.where(offs_k == k, wk, top_w)
+        weight_sum += wk
+        alive = alive & ~selected
+    return top_ids, top_w, weight_sum
+
+
+@triton.jit
 def _mm_topk_kernel(
     ids_ptr,  # [N] token ids; only needed for sentinels or hash routing
     image_mask_ptr,
@@ -119,43 +170,28 @@ def _mm_topk_kernel(
     g = tl.load(
         gating_ptr + t * stride_g_row + offs_e * stride_g_col, mask=e_mask, other=0.0
     ).to(tl.float32)
-    # Match AITER compute_score<SCORE_SQRTSOFTPLUS>, including the rounded
-    # sqrt; an approximate sqrt can change downstream FP4 quantization.
-    sp = tl.where(
-        g > 20.0, g, tl.log2(1.0 + tl.exp2(g * 1.4426950408889634)) * 0.6931471805599453
-    )
-    scores = libdevice.sqrt(sp)
 
     # ---- selection bias: per-token choice between the two vectors ----
     b_base = tl.load(bias_ptr + offs_e, mask=e_mask, other=0.0).to(tl.float32)
     b_alt = tl.load(bias_alt_ptr + offs_e, mask=e_mask, other=0.0).to(tl.float32)
-    sel = scores + tl.where(is_image, b_alt, b_base)
-    sel = tl.where(e_mask, sel, float("-inf"))
-
-    if V4_TIES:
-        sel, expert_ids = _sort_v4_experts(sel)
-        priority = (offs_e % 64) * 8 + offs_e // 64
+    sel, scores = _route_scores(g, tl.where(is_image, b_alt, b_base), e_mask)
 
     # ---- top-k by repeated argmax (TOPK is ~6; a full sort would cost more) ----
-    top_ids = tl.zeros([BLOCK_TOPK], dtype=tl.int32)
-    top_w = tl.zeros([BLOCK_TOPK], dtype=tl.float32)
     # V4 sums in selection order and multiplies by scaling / sum once.
-    weight_sum = tl.full((), 0.0, tl.float32)
-    for k in tl.static_range(TOPK):
-        if V4_TIES:
-            # AITER resolves equal maxima with ballot + first set lane.
-            winner = tl.min(tl.where(sel == tl.max(sel, 0), priority, 2147483647), 0)
-            selected = priority == winner
-            idx = tl.sum(tl.where(selected, expert_ids, 0), 0)
-        else:
+    if V4_TIES:
+        top_ids, top_w, weight_sum = _v4_topk(sel, scores, e_mask, offs_e, offs_k, TOPK)
+    else:
+        top_ids = tl.zeros([BLOCK_TOPK], dtype=tl.int32)
+        top_w = tl.zeros([BLOCK_TOPK], dtype=tl.float32)
+        weight_sum = tl.full((), 0.0, tl.float32)
+        for k in tl.static_range(TOPK):
             idx = tl.argmax(sel, axis=0)
-            selected = offs_e == idx
-        # Weight comes from the UNBIASED score at the selected expert.
-        wk = tl.sum(tl.where(offs_e == idx, scores, 0.0), axis=0)
-        top_ids = tl.where(offs_k == k, idx.to(tl.int32), top_ids)
-        top_w = tl.where(offs_k == k, wk, top_w)
-        weight_sum += wk
-        sel = tl.where(selected, float("-inf"), sel)
+            # Weight comes from the UNBIASED score at the selected expert.
+            wk = tl.sum(tl.where(offs_e == idx, scores, 0.0), axis=0)
+            top_ids = tl.where(offs_k == k, idx.to(tl.int32), top_ids)
+            top_w = tl.where(offs_k == k, wk, top_w)
+            weight_sum += wk
+            sel = tl.where(offs_e == idx, float("-inf"), sel)
 
     if IS_HASH:
         # Text tokens on a hash layer bypass the gate entirely: their experts
@@ -173,12 +209,7 @@ def _mm_topk_kernel(
             mask=k_mask,
             other=0.0,
         ).to(tl.float32)
-        hsp = tl.where(
-            hg > 20.0,
-            hg,
-            tl.log2(1.0 + tl.exp2(hg * 1.4426950408889634)) * 0.6931471805599453,
-        )
-        hash_w = tl.where(k_mask, libdevice.sqrt(hsp), 0.0)
+        hash_w = tl.where(k_mask, _sqrtsoftplus(hg), 0.0)
         out_ids = tl.where(is_image, top_ids, eid.to(tl.int32))
         out_w = tl.where(is_image, top_w, hash_w)
     else:

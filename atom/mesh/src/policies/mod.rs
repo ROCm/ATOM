@@ -19,11 +19,12 @@ mod prefix_hash;
 mod random;
 mod registry;
 mod round_robin;
+mod session_affinity;
 pub mod tree;
 pub(crate) mod utils;
 pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
 pub use cache_aware::CacheAwarePolicy;
-pub use dp_sticky::DpStickyPolicy;
+pub use dp_sticky::DpStickyConfig;
 pub use factory::PolicyFactory;
 pub use least_load::LeastLoadPolicy;
 pub use power_of_two::PowerOfTwoPolicy;
@@ -31,7 +32,15 @@ pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
+pub use session_affinity::SessionAffinityPolicy;
 pub use tree::PrefixMatchResult;
+
+/// Tokens one in-flight request counts as in a worker's load, for the policies
+/// that weigh load in tokens (`agentic`, `dp_sticky` prefill). Equal to the
+/// engine's default `ATOM_DP_LB_REQ_EQUIV`.
+pub const DEFAULT_REQUEST_TOKEN_EQUIVALENT: u64 = 512;
+/// Text bytes standing in for one token when a request's tokens are unknown.
+pub(crate) const TEXT_BYTES_PER_TOKEN: usize = 4;
 
 /// Branch for selections that found no healthy candidate.
 pub const NO_HEALTHY_WORKERS: &str = "no_healthy_workers";
@@ -44,16 +53,13 @@ pub struct RouteDecision {
     pub match_ratio: Option<f64>,
     /// Expected prefix cache hit ratio on the selected worker, reconciled with the
     /// cached tokens its response reports. `cache_aware`'s tree branches set it only
-    /// when the selected worker is the best candidate, its KV event branches always;
-    /// `agentic` sets it when it knows the selected worker's hit; other policies leave
-    /// it None.
+    /// when the selected worker is the best candidate, its KV event branch unless the
+    /// store the worker loads from does not answer; `agentic` sets it when it knows the
+    /// selected worker's hit; other policies leave it None.
     pub estimated_hit_ratio: Option<f64>,
     /// Prompt tokens the selected worker still has to prefill, for policies that
     /// estimate its cache reuse. `None` charges the whole prompt.
     pub prefill_tokens: Option<usize>,
-    /// Id of a load reservation `least_load` already charged. The placement
-    /// layer takes it so a dropped plan releases the charge.
-    pub reservation_id: Option<u64>,
 }
 
 impl RouteDecision {
@@ -63,7 +69,6 @@ impl RouteDecision {
             match_ratio: None,
             estimated_hit_ratio: None,
             prefill_tokens: None,
-            reservation_id: None,
         }
     }
 }
@@ -119,6 +124,23 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for policies that do not track sessions
     }
 
+    /// Called when a request sent to `worker` fails with a server error or
+    /// never gets a response. Client errors are not failures. The HTTP and PD
+    /// routers and the ext_proc ingress report it; the gRPC routers do not.
+    /// `worker` is the worker the request was sent to, after DP rank mapping.
+    /// Under ATOM PD idx2idx rank mapping, a failed prefill is also reported to
+    /// the decode policy for the decode worker, although the decode was never
+    /// sent.
+    ///
+    /// A response body that breaks after a successful status is not reported by
+    /// the HTTP and PD routers. The worker still records that failure for its
+    /// circuit breaker, and a worker that died fails the session's next
+    /// request, which is reported. The ext_proc ingress also reports an
+    /// upstream reset or timeout after the response started.
+    fn on_dispatch_failed(&self, _headers: Option<&http::HeaderMap>, _worker: &Arc<dyn Worker>) {
+        // Default: no-op for policies that do not track sessions
+    }
+
     /// Get policy name for metrics and debugging
     fn name(&self) -> &'static str;
 
@@ -153,11 +175,6 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
 
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
-
-    /// Take a load reservation recorded by [`RouteDecision::reservation_id`].
-    fn take_load_reservation(&self, _id: u64) -> Option<crate::core::LoadReservation> {
-        None
-    }
 }
 
 /// Configuration for cache-aware policy
@@ -187,7 +204,7 @@ pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usi
     workers
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.is_healthy() && w.circuit_breaker().can_execute())
+        .filter(|(_, w)| w.is_available())
         .map(|(idx, _)| idx)
         .collect()
 }
@@ -215,6 +232,9 @@ pub struct SelectWorkerInfo<'a> {
     pub tokens: Option<&'a [u32]>,
     /// HTTP headers for header-based routing policies
     pub headers: Option<&'a http::HeaderMap>,
+    /// Live sessions bound to each of the candidate workers, in their order.
+    /// Set by the session layer when it places a session.
+    pub session_counts: Option<&'a [usize]>,
     /// Pre-computed hash ring for O(log n) consistent hashing
     /// Built and cached by WorkerRegistry, passed through to avoid per-request rebuilds
     pub hash_ring: Option<Arc<HashRing>>,

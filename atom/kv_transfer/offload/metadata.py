@@ -223,6 +223,10 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         # generation) is what the source-release and index reports carry back to
         # settle the pin and index the hash.
         self.state_stores: list[tuple] = []
+        # When and on which clock the scheduler took this step's state stores
+        # and loads, as a KV save's `dispatched_at`: their deadline counts from it.
+        self.state_dispatched_at: float | None = None
+        self.state_dispatch_clock: str | None = None
         # StateTouchId per voted state image, refreshed and reported by each
         # worker.
         self.state_touches: list[StateTouchId] = []

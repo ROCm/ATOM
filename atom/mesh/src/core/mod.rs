@@ -16,6 +16,7 @@ pub mod circuit_breaker;
 pub mod error;
 pub mod job_queue;
 pub mod listener;
+pub mod model_profile;
 pub mod placement;
 pub mod prepare_pool;
 pub mod retry;
@@ -35,8 +36,8 @@ pub use error::{WorkerError, WorkerResult};
 pub use job_queue::{Job, JobQueue, JobQueueConfig};
 pub use retry::{is_retryable_status, RetryExecutor};
 pub use worker::{
-    AttachedBody, BasicWorker, ConnectionMode, HealthConfig, LoadReservation, RuntimeType, Worker,
-    WorkerLoadGuard, WorkerType,
+    AttachedBody, BasicWorker, ConnectionMode, HealthConfig, RuntimeType, Worker, WorkerLoadGuard,
+    WorkerType,
 };
 pub use worker_builder::{BasicWorkerBuilder, DPAwareWorkerBuilder};
 pub use worker_manager::{LoadMonitor, WorkerManager};

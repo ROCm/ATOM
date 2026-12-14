@@ -1,10 +1,15 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """PP verify: each row's drafts land right after its anchor in `input_ids`."""
 
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import require_gpu_stack
 
+require_gpu_stack(reason="requires AITER to import model_runner")
 # On the module, not on "aiter" -- see tests/test_verify_ctx_lens.py.
 runner_module = pytest.importorskip(
     "atom.model_engine.model_runner",

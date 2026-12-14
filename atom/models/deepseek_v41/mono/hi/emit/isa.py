@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The final ISA of a built kernel (a ``MonoKernel``): its code object, disassembly and a normalized hash
 (``isa_hash``: the instructions without addresses or label names), and the ``.text`` range.
 """
@@ -10,7 +11,9 @@ import re
 import subprocess
 import tempfile
 
-from .compile import _code_object, code_bytes  # noqa: F401 - code_bytes: re-exported
+from atom.mono.runtime.code_objects import code_objects
+
+from .compile import code_bytes  # noqa: F401 - code_bytes: re-exported
 
 
 def _objdump() -> str:
@@ -36,8 +39,7 @@ def _objdump() -> str:
 def disassemble(kern, mcpu: str | None = None) -> str:
     """Disassembly of ``kern``'s (a ``MonoKernel``) code object for its program's target
     (``mcpu``: override)."""
-    artifact = next(iter(kern.launcher._mem_cache.values()))
-    elf = _code_object(artifact._ir_text)
+    elf = code_object(kern)
     mcpu = mcpu or kern.program.target.mcpu
     with tempfile.NamedTemporaryFile(suffix=".co") as f:
         f.write(elf)
@@ -70,8 +72,10 @@ def isa_hash(kern) -> str:
 
 
 def code_object(kern) -> bytes:
-    """``kern``'s (a ``MonoKernel``) code object (the ELF the runtime loads)."""
-    return _code_object(next(iter(kern.launcher._mem_cache.values()))._ir_text)
+    """``kern``'s (a ``MonoKernel``) code object (the ELF the runtime loads): its
+    binary's one object."""
+    (elf,) = code_objects(next(iter(kern.launcher._mem_cache.values()))._ir_text)
+    return elf
 
 
 def text_range(elf: bytes) -> tuple[int, int]:

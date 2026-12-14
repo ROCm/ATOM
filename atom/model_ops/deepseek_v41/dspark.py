@@ -10,6 +10,7 @@ the *context* KV write: the target rows the drafter absorbs after every target
 forward.
 """
 
+import os
 from functools import cache
 
 import torch
@@ -23,6 +24,7 @@ from atom.model_ops.deepseek_v41.mhc import (
     write_peer_stream_state,
     write_stream_state,
 )
+from atom.model_ops.sparse_attn_two_buffers import sparse_attn_two_buffers
 from atom.model_ops.sparse_attn_v4 import sparse_attn
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
 
@@ -33,11 +35,24 @@ def draft_attention(query, context_kv, draft_kv, sink, step, scale):
     With `step.src_indices` (`draft_src_indices`), the window and the block
     are the two sources of `sparse_attn_v4_paged_2src`, the sparse kernel the
     target's BF16 path uses: it reads both where they lie, so there is no
-    concatenated copy. Without `step.src_indices`, joins the two by
-    concatenating. Neither touches `context_kv`.
+    concatenated copy. Without `step.src_indices`, the index list addresses
+    the concatenation of the two (`draft_step`: the ring slots, their own
+    index or -1, then the block rows); the Triton path reads that virtual
+    concatenation where it lies (`sparse_attn_two_buffers`), any other joins
+    the two by concatenating. None touches `context_kv`.
     """
     src = step.src_indices
     if src is None:
+        if _two_buffer_ok(query, context_kv, draft_kv):
+            return sparse_attn_two_buffers(
+                query,
+                context_kv,
+                draft_kv,
+                sink,
+                step.indices,
+                scale,
+                first_only=context_kv.shape[1],
+            )
         keys = torch.cat((context_kv, draft_kv), dim=1)
         return sparse_attn(query, keys, sink, step.indices, scale)
     # `DraftAttention.forward` hands over a GEMM output, the gathered window
@@ -61,6 +76,18 @@ def draft_attention(query, context_kv, draft_kv, sink, step, scale):
         scale,
     )
     return output.view(batch, width, heads, dim)
+
+
+def _two_buffer_ok(query, context_kv, draft_kv) -> bool:
+    """Whether `sparse_attn` on the concatenation would be the Triton kernel
+    (`ATOM_USE_TRITON_ATTN`, its default), which `sparse_attn_two_buffers`
+    reproduces without the copy."""
+    return (
+        query.is_cuda
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and context_kv.dtype == draft_kv.dtype == query.dtype
+        and os.environ.get("ATOM_USE_TRITON_ATTN", "1") == "1"
+    )
 
 
 @cache

@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The HTTP routes' engine calls when their caller goes away early: a cancel while
+the request preprocesses, or a submission that fails part way, leaves no seq."""
+
+import asyncio
+import itertools
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from atom import SamplingParams
+from atom.entrypoints.openai import api_server
+from atom.entrypoints.openai.streaming_dispatch import StreamBatchDispatcher
+
+
+class Engine:
+    """Preprocesses as ATOM's io_processor does, registering each seq, once
+    `release` is set; `add_request` is CoreManager's."""
+
+    def __init__(self):
+        self.ids, self.made, self.aborted = itertools.count(1), [], []
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.io_processor = SimpleNamespace(
+            requests={}, preprocess=self.preprocess, preprocess_fanout=self.fanout
+        )
+        self.config = SimpleNamespace(max_model_len=1 << 20)
+        self.core_mgr = SimpleNamespace(
+            add_request=lambda seqs: None, abort_request=self.aborted.append
+        )
+
+    def preprocess(self, prompt, params, **kwargs):
+        return self.fanout(prompt, params, stream_callbacks=[None], **kwargs)[0]
+
+    def fanout(self, prompt, params, *, stream_callbacks, **kwargs):
+        self.entered.set()
+        self.release.wait(10)
+        seqs = []
+        for _ in stream_callbacks:
+            seq = SimpleNamespace(
+                id=next(self.ids), num_prompt_tokens=len(prompt), max_tokens=4
+            )
+            self.io_processor.requests[seq.id] = seq
+            self.made.append(seq.id)
+            seqs.append(seq)
+        return seqs
+
+
+async def _call(name, params):
+    """`name`, one of the routes' engine calls, run to its first answer."""
+    call = getattr(api_server, name)([1, 2], params, "r")
+    if name == "generate_async":  # an async generator
+        async for _ in call:
+            return
+    else:
+        await call
+
+
+async def _until(condition):
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition never held")
+
+
+CALLS = [
+    ("generate_async", 1),
+    ("generate_async_fanout", 2),
+    ("setup_streaming_request", 1),
+    ("setup_streaming_request_fanout", 2),
+]
+
+
+@pytest.fixture
+def engine(monkeypatch):
+    engine = Engine()
+    monkeypatch.setattr(api_server, "engine", engine)
+    monkeypatch.setattr(
+        api_server, "_stream_batch_dispatcher", StreamBatchDispatcher(None)
+    )
+    monkeypatch.setattr(api_server, "custom_message_encoder", None)
+    yield engine
+    assert api_server._seq_id_to_request_id == {}
+    assert api_server._request_start_times == {}
+
+
+@pytest.mark.parametrize("name, n", CALLS)
+def test_a_call_cancelled_while_preprocessing_leaves_no_seq(engine, name, n):
+    async def run():
+        call = asyncio.create_task(_call(name, SamplingParams(n=n, temperature=1.0)))
+        await _until(engine.entered.is_set)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        engine.release.set()  # preprocessing goes on, past the cancel
+        await _until(lambda: len(engine.made) == n)
+        await asyncio.sleep(0.05)  # its done callback
+
+    asyncio.run(run())
+    assert engine.io_processor.requests == {}
+
+
+@pytest.mark.parametrize("name, n", CALLS)
+def test_a_submission_failing_part_way_aborts_every_seq(engine, name, n):
+    engine.release.set()
+
+    def dispatch_then_fail(seqs):  # as CoreManager when a later rank's send fails
+        raise RuntimeError("the second rank's send failed")
+
+    engine.core_mgr.add_request = dispatch_then_fail
+    with pytest.raises(RuntimeError, match="second rank"):
+        asyncio.run(_call(name, SamplingParams(n=n, temperature=1.0)))
+    assert engine.aborted == engine.made and len(engine.made) == n
+    assert engine.io_processor.requests == {}

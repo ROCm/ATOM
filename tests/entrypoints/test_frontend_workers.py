@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """``--api-server-count``: the hub / worker plumbing in
 ``atom.entrypoints.openai.frontend_workers``, over real ZMQ sockets in one
@@ -89,11 +90,13 @@ def test_outputs_reach_the_worker_that_sent_the_request(hub_and_worker):
     seq.stream_callback = got.append
     worker.add_request([seq])
 
-    assert _wait(lambda: len(got) == 2)
+    # The worker flushes after a message's callbacks, so both are waited for.
+    assert _wait(
+        lambda: len(got) == 2 and flushes
+    ), "worker must flush its stream batch after each hub message"
     assert core.added == [seq.id]
     assert [o.output_tokens for o in got] == [[7], [8]]
     assert got[-1].finished
-    assert flushes, "worker must flush its stream batch after each hub message"
     # The finished output released the worker's callback.
     assert seq.id not in worker._seq_id_to_callback
     assert worker.max_pool_tokens == 1234
@@ -372,10 +375,12 @@ def test_hub_close_does_not_wait_for_a_reply_in_flight():
     # and its late reply is dropped instead of touching a closed socket.
     started = threading.Event()
     release = threading.Event()
+    returned = threading.Event()
 
     def prepare(params, kv_transfer, multimodal):
         started.set()
         release.wait(5)
+        returned.set()
 
     core = _FakeCoreManager()
     hub = fw.FrontendHub(core, num_workers=1, prepare_structured=prepare)
@@ -395,9 +400,10 @@ def test_hub_close_does_not_wait_for_a_reply_in_flight():
     try:
         caller.start()
         assert started.wait(5)
-        t0 = time.monotonic()
         hub.close()
-        assert time.monotonic() - t0 < 2.0
+        # Nothing releases the preflight before this line, so close() came
+        # back with it still running.
+        assert not returned.is_set(), "close() waited for the reply in flight"
         release.set()  # the late reply finds the sockets closed
         caller.join(5)
         # The caller gave up on its own timeout; no reply ever reached it.

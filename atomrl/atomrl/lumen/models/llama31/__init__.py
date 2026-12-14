@@ -9,7 +9,7 @@
 
 """LLaMA 3.1 pretraining components for Lumen.
 
-Two training backends are available:
+Three training backends are available:
 
 - **Megatron** (``atomrl.lumen.models.llama31.megatron``)
   Pretraining using Megatron-LM-AMD with TP/PP/CP/VP/SP parallelism,
@@ -18,6 +18,9 @@ Two training backends are available:
 - **FSDP** (``atomrl.lumen.models.llama31.fsdp``)
   Pretraining using PyTorch FSDP + HuggingFace LlamaForCausalLM,
   with LoRA (PEFT), FP8 training, and a standard PyTorch training loop.
+
+- **DeepSpeed** (``atomrl.lumen.models.llama31.deepspeed``)
+  HuggingFace pretraining with ZeRO-1/2/3 and Lumen BF16/FP8 compute.
 
 Both backends share the same :class:`PretrainTextDataset`.
 

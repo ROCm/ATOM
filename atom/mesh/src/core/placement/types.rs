@@ -3,7 +3,7 @@ use std::sync::Arc;
 use http::HeaderMap;
 use thiserror::Error;
 
-use crate::core::{LoadReservation, Worker};
+use crate::core::Worker;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -44,9 +44,17 @@ pub enum PlacementPlan {
         decode_policy: &'static str,
         /// Prompt tokens charged to `prefill` until its prefill finishes.
         prefill_tokens: usize,
-        /// Reservation `least_load` took on the decode worker, if it selected it.
-        decode_load: Option<LoadReservation>,
+        /// Prompt tokens charged to `decode` until its response finishes; `None`
+        /// when the request has no token count.
+        decode_tokens: Option<usize>,
     },
+}
+
+/// The encode worker of a request with media, and the policy that chose it.
+#[derive(Debug)]
+pub struct EncodePlan {
+    pub worker: Arc<dyn Worker>,
+    pub policy_name: &'static str,
 }
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -59,6 +67,8 @@ pub enum PlacementError {
     NoPrefillWorkers,
     #[error("no decode workers available")]
     NoDecodeWorkers,
+    #[error("no encode workers available")]
+    NoEncodeWorkers,
     #[error("policy returned None")]
     PolicyReturnedNone,
     #[error("model not found: {model_id}")]
@@ -77,4 +87,15 @@ pub enum AdapterError {
     TpSizeMissing { prefill_url: String },
     #[error("PairCtx type does not match adapter")]
     CtxTypeMismatch,
+    /// The request asks for something the backend cannot serve (a client error).
+    #[error("unsupported request: {0}")]
+    UnsupportedRequest(String),
+    /// The deployment cannot serve this pair (a configuration error).
+    #[error("unsupported P/D topology: {0}")]
+    UnsupportedTopology(String),
+    #[error("prefill response missing kv_transfer_params")]
+    MissingPrefillKv,
+    /// P answered with `kv_transfer_params` D cannot use.
+    #[error("invalid prefill kv_transfer_params: {0}")]
+    InvalidPrefillKv(String),
 }

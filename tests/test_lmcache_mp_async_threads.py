@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """LMCache MP lookup driver, transfer thread and same-step saves."""
 
@@ -17,7 +18,7 @@ from test_lmcache_mp import (  # noqa: F401
     _WorkerAdapter,
     fake_lmcache_modules,
 )
-from test_lmcache_mp_async_lookup import CHUNK, _Adapter, _Client, _Future
+from test_lmcache_mp_async_lookup import CHUNK, _Adapter, _Client
 
 from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
 from atom.kv_transfer.offload.metadata import (
@@ -67,9 +68,23 @@ class _PerRequestClient(_Client):
 
     def query_prefetch_status(self, request_id):
         self.status_queries.append(request_id)
-        if not self.ready.is_set():
-            return _Future(None, done=False)
-        return _Future(self.chunks)
+        return _StatusInFlight(self.ready, self.chunks)
+
+
+class _StatusInFlight:
+    """A status query in flight until `ready` is set, then answered: the
+    same future completes, as the server's does."""
+
+    def __init__(self, ready: threading.Event, chunks: int):
+        self._ready = ready
+        self._chunks = chunks
+
+    def query(self):
+        return self._ready.is_set()
+
+    def result(self, timeout=None):
+        assert self._ready.is_set(), "result() of a status still in flight"
+        return self._chunks
 
 
 # ── lookup driver ────────────────────────────────────────────────────────

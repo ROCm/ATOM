@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The draft heads' kernels: a bounded Group64 W4/A8 screen of the vocabulary, refined on the original BF16 rows.
 
 The head weight is packed once (``prepare_weight``: signed 4-bit values ``q + 8`` in 32-bit words, a scale, an error
@@ -16,6 +17,8 @@ certificates and interval reductions are rounded outwards by gamma bounds (arith
 import torch
 import triton
 import triton.language as tl
+
+from atom.mono.runtime.consensus import MonoUnsupported
 
 GROUP = 64
 BLOCK_N = 32
@@ -565,7 +568,8 @@ def prepare_weight(weight):
     for begin in range(0, n, 1024):
         stop = min(n, begin + 1024)
         w = weight[begin:stop].float().reshape(-1, groups, GROUP)
-        assert bool(torch.isfinite(w).all()), "finite checkpoint head weight required"
+        if not bool(torch.isfinite(w).all()):
+            raise MonoUnsupported("a checkpoint head weight not finite")
         s = w.abs().amax(-1) / 7.0
         q = (w / torch.where(s > 0, s, 1.0)[..., None]).round().clamp(-7, 7)
         restored = q.double() * s.double()[..., None]

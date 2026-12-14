@@ -131,6 +131,54 @@ def test_reasoning_end_is_matched_as_text(controller):
     assert not controller.errors
 
 
+@pytest.fixture
+def special_marker_controller(monkeypatch):
+    """A tiktoken vocabulary, which keeps its specials out of text rules; the
+    reasoning end marker `</t>` is one of them, token 126."""
+    info = llg.LLTokenizer.from_tiktoken(
+        encoder={bytes([i]): i for i in range(126)},
+        special_tokens={"</t>": 126, "<eos>": 127},
+        pattern=r"[\s\S]",
+        eos_token=[127],
+        n_vocab=128,
+        slices=[],
+    )
+    monkeypatch.setattr(xgr, "grammar_tokenizer", lambda *args: info)
+    return StructuredOutput(None, 128, [127])
+
+
+def _next_token_mask(controller, history, request_id):
+    logits = torch.zeros(1, 128)
+    b = batch(controller, history, marker="</t>", request_id=request_id)
+    controller.apply(logits, b, None)
+    assert not controller.errors
+    return logits[0]
+
+
+@pytest.mark.parametrize("reasoning", ["abc", ""], ids=["after-text", "first"])
+def test_reasoning_end_that_is_a_special_token_is_matched_as_that_token(
+    special_marker_controller, reasoning
+):
+    closed = [*map(ord, reasoning), 126]
+    mask = _next_token_mask(special_marker_controller, closed, 11)
+    assert torch.isneginf(mask[ord("x")])
+    assert torch.isfinite(mask[ord("{")])
+
+
+def test_reasoning_cannot_spell_out_a_special_token_end_marker(
+    special_marker_controller,
+):
+    """The API reads the reasoning end as text, so the characters of the
+    marker would end it there while the grammar still waits for the token."""
+    mask = _next_token_mask(special_marker_controller, map(ord, "abc</t"), 11)
+    assert torch.isneginf(mask[ord(">")])
+    assert torch.isfinite(mask[ord("x")])
+    assert torch.isfinite(mask[126])
+    # Anything short of the whole marker is ordinary reasoning.
+    mask = _next_token_mask(special_marker_controller, map(ord, "abc</tx"), 12)
+    assert torch.isfinite(mask[ord(">")])
+
+
 def test_reasoning_end_inside_speculative_branch_rolls_back(controller):
     b = batch(controller, map(ord, "abc</t"), marker="</t>")
     md = prepare_reference(controller, b, list(map(ord, ">{")))
@@ -143,6 +191,26 @@ def test_reasoning_end_inside_speculative_branch_rolls_back(controller):
     logits = torch.zeros(1, 128)
     controller.apply(
         logits, batch(controller, start=6, initial=False, marker="</t>"), None
+    )
+    assert torch.isfinite(logits[0, ord("x")])
+    assert torch.isneginf(logits[0, 127])
+
+
+def test_special_token_reasoning_end_inside_speculative_branch_rolls_back(
+    special_marker_controller,
+):
+    controller = special_marker_controller
+    b = batch(controller, map(ord, "abc"), marker="</t>")
+    md = prepare_reference(controller, b, [126, ord("{")])
+    logits = torch.zeros(3, 128)
+    p = controller.apply(logits, b, md)
+    assert torch.isfinite(logits[0, ord("x")])
+    assert torch.isneginf(logits[1, ord("x")])
+    assert torch.isfinite(logits[2, ord('"')])
+    controller.commit(torch.tensor([[ord("x"), -1, -1]]), b, p)
+    logits = torch.zeros(1, 128)
+    controller.apply(
+        logits, batch(controller, start=3, initial=False, marker="</t>"), None
     )
     assert torch.isfinite(logits[0, ord("x")])
     assert torch.isneginf(logits[0, 127])

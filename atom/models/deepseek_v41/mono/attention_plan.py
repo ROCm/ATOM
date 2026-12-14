@@ -18,7 +18,8 @@ ints (``index_plan``'s rules: non-negative ``//`` operands only).
 """
 
 from atom.models.deepseek_v41.mono import index_plan as ip
-from atom.models.deepseek_v41.mono.config import ATTENTION_KEYS_MAX
+from atom.models.deepseek_v41.mono.config import ATTENTION_KEYS_MAX, MAX_ROWS
+from atom.models.deepseek_v41.mono.kernels.dims import Q_HEADS
 from atom.mono.plan.arith import sel
 
 CH = 64  # keys a chunk: a score task's, four waves of 16
@@ -31,6 +32,33 @@ def selection_slots(attn_sel: bool) -> int:
     selection (``AttnPostBuild.attn_sel``), else none (the DSpark draft's
     window-only attention: every slot the window's)."""
     return ip.TOPK if attn_sel else 0
+
+
+# the rows a rank from which a layer kernel takes ``sparse_mla_rowgroup``'s
+# units as its attention core instead of its own, by its keys' selection slots
+# (``selection_slots``) and whether its launch runs the indexer, then the
+# rank's heads; a shape absent keeps its own attention, which starts a head
+# tile's scores as K1 ends
+MLA_ROWGROUP_FROM: dict[tuple[int, bool], dict[int, int]] = {
+    (0, False): {8: 20, 16: 10, 32: 1},
+    (ip.TOPK, False): {8: 23, 16: 15, 32: 4},
+    (ip.TOPK, True): {16: 22},
+}
+
+
+def uses_mla_rowgroup(
+    rows: int, heads: int, sel_slots: int, indexes: bool, compresses: bool
+) -> bool:
+    """Whether an s-row layer kernel (or under DP attention its K2) of
+    ``heads`` heads a rank takes the units as its attention core: every
+    head on the rank (DP attention, whose own core is slower at every
+    width), else not with its compressor in the launch, else from
+    ``MLA_ROWGROUP_FROM`` rows."""
+    if heads == Q_HEADS:
+        return True
+    if compresses:
+        return False
+    return rows >= MLA_ROWGROUP_FROM[sel_slots, indexes].get(heads, MAX_ROWS + 1)
 
 
 def window_chunk(sel_slots):
@@ -87,7 +115,27 @@ def merge_one_test(tokens, merges, ctas):
     return merges <= ctas and 4 <= tokens <= 6
 
 
-def merge_heads(tokens):
-    """Heads a merge task (of a 16-head tile): four up to 6 rows and eight up
-    to 12, so a step's merge spreads over more CTAs, the whole tile above."""
-    return 4 if tokens <= 6 else 8 if tokens <= 12 else 16
+def merge_heads(tokens, tiles, slices, ctas, live=16):
+    """Heads a merge task (of a tile's ``live`` heads: 16, a ragged tile's
+    fewer, whose dead heads get no group): four up to 6 rows and eight up to
+    12, so a step's merge spreads over more CTAs, the live heads above;
+    doubled while the step's (token, tile, head group, slice) tasks would take
+    a second round of the ``ctas`` (a rank of several tiles: wider groups
+    share a key's value slice, which narrow ones each reread)."""
+    heads = min(live, 4 if tokens <= 6 else 8 if tokens <= 12 else 16)
+    while heads < live and tokens * tiles * (live // heads) * slices > ctas:
+        heads *= 2
+    return heads
+
+
+def merge_slices(tokens, tiles, slices, ctas, live=16):
+    """Dim slices a merge task (of ``slices`` a token's head group, of a
+    tile's ``live`` heads: ``merge_heads``): one,
+    doubled while the step's tasks, ``merge_heads``' head groups as wide as
+    they go, would take a second round of the ``ctas``. A task's slices share
+    one softmax, which a task a slice would compute again each."""
+    groups = live // merge_heads(tokens, tiles, slices, ctas, live)
+    n = 1
+    while n < slices and tokens * tiles * groups * (slices // n) > ctas:
+        n *= 2
+    return n

@@ -15,9 +15,6 @@ use super::{
 };
 use crate::{core::Worker, kv_index::PrefixMatchProvider};
 
-/// Text bytes standing in for one token when a request's tokens are unknown.
-const TEXT_BYTES_PER_TOKEN: usize = 4;
-
 /// The agentic cost's weight:
 ///
 /// ```text
@@ -36,7 +33,7 @@ pub struct AgenticCost {
 impl Default for AgenticCost {
     fn default() -> Self {
         Self {
-            request_token_equivalent: 512,
+            request_token_equivalent: super::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
         }
     }
 }
@@ -56,6 +53,18 @@ pub struct Candidate {
     pub inflight_requests: usize,
 }
 
+impl Candidate {
+    /// `worker`'s in-flight prefill tokens and requests, at `worker_index`.
+    pub fn of(worker_index: usize, worker: &dyn Worker, cached_tokens: Option<usize>) -> Self {
+        Self {
+            worker_index,
+            cached_tokens,
+            inflight_prefill_tokens: worker.prefill_tokens(),
+            inflight_requests: worker.load(),
+        }
+    }
+}
+
 /// A candidate's cost and the prefill charge to report on placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
@@ -67,15 +76,21 @@ pub struct Selection {
 }
 
 impl AgenticCost {
+    /// The cost's in-flight term: `inflight_prefill_tokens +
+    /// request_token_equivalent * inflight_requests`. `dp_sticky` places
+    /// prefill sessions by it too.
+    pub fn inflight_load(&self, candidate: &Candidate) -> u128 {
+        candidate.inflight_prefill_tokens as u128
+            + u128::from(self.request_token_equivalent) * candidate.inflight_requests as u128
+    }
+
     /// Score one candidate.
     pub fn score(&self, prompt_tokens: usize, candidate: &Candidate) -> Selection {
         let uncached_tokens = prompt_tokens.saturating_sub(candidate.cached_tokens.unwrap_or(0));
         Selection {
             worker_index: candidate.worker_index,
             uncached_tokens,
-            cost: candidate.inflight_prefill_tokens as u128
-                + uncached_tokens as u128
-                + u128::from(self.request_token_equivalent) * candidate.inflight_requests as u128,
+            cost: self.inflight_load(candidate) + uncached_tokens as u128,
         }
     }
 
@@ -205,28 +220,32 @@ impl Default for AgenticPolicy {
 
 /// Tokens estimated for the first `bytes` bytes of a request's text.
 fn estimated_tokens(bytes: usize) -> usize {
-    bytes.div_ceil(TEXT_BYTES_PER_TOKEN)
+    bytes.div_ceil(super::TEXT_BYTES_PER_TOKEN)
 }
 
 /// Each worker's hit in `tree`: the healthy candidate holding the longest text match
-/// holds its tokens, estimated from its bytes, and every other worker none.
+/// holds the prompt's tokens in proportion to the text it matched, and every other
+/// worker none. The routing text omits `tools` and `tool_calls`, so a byte estimate of
+/// the match would not be in the prompt's units.
 fn text_hits(
     tree: &Tree,
     text: &str,
+    prompt_tokens: usize,
     workers: &[Arc<dyn Worker>],
     healthy: &[usize],
 ) -> Vec<Option<usize>> {
     let candidates: Vec<&str> = healthy.iter().map(|&idx| workers[idx].url()).collect();
     let matched = tree.prefix_match_among(text, &candidates);
-    let bytes = text
-        .char_indices()
-        .nth(matched.matched_char_count)
-        .map_or(text.len(), |(byte, _)| byte);
+    let cached = if matched.input_char_count == 0 {
+        0
+    } else {
+        prompt_tokens * matched.matched_char_count / matched.input_char_count
+    };
     workers
         .iter()
         .map(|worker| {
-            let holds = bytes > 0 && worker.url() == matched.tenant.as_ref();
-            Some(if holds { estimated_tokens(bytes) } else { 0 })
+            let holds = matched.matched_char_count > 0 && worker.url() == matched.tenant.as_ref();
+            Some(if holds { cached } else { 0 })
         })
         .collect()
 }
@@ -264,17 +283,21 @@ impl LoadBalancingPolicy for AgenticPolicy {
                     .map(|hit| hit.map(|tokens| tokens as usize))
                     .collect(),
             ),
-            (None, Some((text, tree))) => (Hits::Text, text_hits(tree, text, workers, &healthy)),
+            (None, Some((text, tree))) => (
+                Hits::Text,
+                text_hits(tree, text, prompt_tokens, workers, &healthy),
+            ),
             (None, None) => (Hits::Unmatched, vec![None; workers.len()]),
         };
 
         let candidates: Vec<Candidate> = healthy
             .iter()
-            .map(|&idx| Candidate {
-                worker_index: idx,
-                cached_tokens: hits[idx].map(|cached| cached.min(prompt_tokens)),
-                inflight_prefill_tokens: workers[idx].prefill_tokens(),
-                inflight_requests: workers[idx].load(),
+            .map(|&idx| {
+                Candidate::of(
+                    idx,
+                    workers[idx].as_ref(),
+                    hits[idx].map(|cached| cached.min(prompt_tokens)),
+                )
             })
             .collect();
         let Some(selection) = self.cost.select_worker(prompt_tokens, &candidates) else {
@@ -314,7 +337,6 @@ impl LoadBalancingPolicy for AgenticPolicy {
                 .flatten(),
             estimated_hit_ratio,
             prefill_tokens: Some(selection.uncached_tokens),
-            reservation_id: None,
         };
         (Some(selection.worker_index), decision)
     }
@@ -605,6 +627,16 @@ mod tests {
         let tree_hit = (Some(1), "text_hit", Some(1.0), Some(0));
         assert_eq!(decide(&policy, &workers, &unindexed).await, tree_hit);
         assert_eq!(index.routed.lock().unwrap().len(), 1);
+        // The credit is the prompt's tokens in the matched share of the text, not the
+        // matched bytes / 4: 20 tokens, half the text matched, 10 left to prefill.
+        let more_tokens: Vec<u32> = (0..20).collect();
+        let next_turn = SelectWorkerInfo {
+            tokens: Some(&more_tokens),
+            request_text: Some(&longer),
+            ..Default::default()
+        };
+        let share = (Some(1), "text_hit", Some(0.5), Some(10));
+        assert_eq!(decide(&policy, &workers, &next_turn).await, share);
 
         let nothing = (Some(1), "unmatched", None, Some(0));
         assert_eq!(

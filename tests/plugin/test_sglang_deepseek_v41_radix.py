@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """CPU contract of the DeepSeek-V4.1 radix (prefix) cache on the SGLang plugin.
 
@@ -776,7 +777,8 @@ class TestLaunchPolicy:
         calls = []
         stubs = {
             register: (
-                "_ensure_aiter_gpu_archs_env",
+                "_aiter_gpu_archs",
+                "setup_sglang_plugin_process",
                 "_install_model_config_quant_patch",
                 "_install_loader_quant_patch",
                 "_register_tc_piecewise_attention_split_ops",

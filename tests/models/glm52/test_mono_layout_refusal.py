@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """GLM-5.2 mono: the two layout refusals Task 6 rescued from being silently
 dropped. Each is a negative-path check: a fake model whose layer list
 violates exactly one condition, cheap ``SimpleNamespace`` layers, no real
@@ -7,11 +9,12 @@ model build.
 
 from types import SimpleNamespace
 
-import pytest
+from conftest import require_gpu_stack
 
 # `mono.dispatch` reaches `mono.weights`, which takes its dtypes from AITER at
-# module load.  Skip on the non-GPU unit gate; runs wherever AITER is present.
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+# module load.  Skip on the non-GPU unit gate; runs wherever the AITER stack
+# runs.
+require_gpu_stack("aiter", reason="needs the AITER GPU kernel library")
 
 from atom.models.glm52.mono.dispatch import _layout_refusal
 

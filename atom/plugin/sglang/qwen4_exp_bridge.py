@@ -728,6 +728,19 @@ def _fill_block_tables_into(
     mask the unallocated tail using the request's context length.
     """
     req_to_token = pool.req_to_token
+    if out.is_cuda:
+        from atom.plugin.sglang.qsa_page_metadata import try_fill_qsa_block_tables
+
+        if try_fill_qsa_block_tables(
+            out,
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            table_tokens=table_tokens,
+            block_size=block_size,
+            live_bs=live_bs,
+            seq_lens=seq_lens,
+        ):
+            return
     bs = int(req_pool_indices.shape[0])
     live = max(min(int(live_bs), bs), 0)
     max_blocks = max(1, (int(table_tokens) + block_size - 1) // block_size)
@@ -1668,6 +1681,20 @@ def bind_qsa_caches(model: Any, forward_batch: Any, atom_config: Any) -> None:
     getter = getattr(pool, "get_kv_buffer", None)
     if not callable(getter):
         raise TypeError("Flash QSA requires a SGLang KV pool with get_kv_buffer")
+
+    # SGLang reserves a padding page beyond pool.size. Native index pages use
+    # the same physical IDs as K/V, so include that page in both side caches;
+    # sizing only from usable tokens leaves the final allocatable page OOB.
+    first_layer_id = 0 if is_draft else int(qsa_layers[0].layer_num)
+    try:
+        first_k, _ = getter(first_layer_id)
+    except (KeyError, IndexError) as exc:
+        raise RuntimeError(
+            f"Flash QSA KV mapping missing for layer {first_layer_id} "
+            f"(draft={is_draft}, pool={type(pool).__name__})"
+        ) from exc
+    if torch.is_tensor(first_k) and first_k.ndim == 3:
+        num_pages = int(first_k.shape[0]) // block_size
 
     device = next(model.parameters()).device
     raw = torch.zeros(

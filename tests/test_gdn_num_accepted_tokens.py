@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`prepare_num_accepted_tokens` publishes the row in one copy, not one per seq.
 
 Each element assignment from a host scalar into a device tensor is a blocking
@@ -13,6 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import gpu_stack_import
 from torch.utils._python_dispatch import TorchDispatchMode
 
 
@@ -21,14 +24,16 @@ def _import_gdn_attn():
 
     AITER's Triton helpers read the GPU arch at import (FP8 dtype choice), and
     with no device the probe fails. Nothing here launches a kernel, so lend it
-    an arch for the import and put the probe back afterwards.
+    an arch for the import and put the probe back afterwards. An AITER that
+    picked its FP8 dtype from the device at its own import has none to lend
+    to; `gpu_stack_import` skips the module there.
     """
     arch_info = pytest.importorskip("aiter.ops.triton.utils._triton.arch_info")
     lent = arch_info._CACHED_ARCH is None
     if lent:
         arch_info._CACHED_ARCH = "gfx950"
     try:
-        return pytest.importorskip("atom.model_ops.attentions.gdn_attn")
+        return gpu_stack_import("atom.model_ops.attentions.gdn_attn")
     finally:
         if lent:
             arch_info._CACHED_ARCH = None

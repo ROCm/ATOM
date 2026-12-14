@@ -382,7 +382,8 @@ def _layer_states(pool: Any, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]
 
 
 class _GDNStep:
-    """What every GDN layer of one forward reads after its compute.
+    """What every GDN layer of one forward reads: the verify route and, after
+    its compute, the radix-track inputs.
 
     `SGLangGDNForwardContext.build` makes one per forward and `bind` publishes
     it for the forward batch it was built from (`current`). For an extend with
@@ -539,22 +540,36 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             self.conv1d.weight.size(0), self.conv1d.weight.size(-1)
         )
 
-        verify = (
-            self._verify_replayssm if replayssm_enabled() else self._verify_batched_ssm
-        )
-        verify(
-            layer_cache=layer_cache,
-            conv_states=conv_states,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-            mixed_blocks=mixed_blocks,
-            a_blocks=a_blocks,
-            b_blocks=b_blocks,
-            output_blocks=output_blocks,
-            conv_weights=conv_weights,
-            bs=bs,
-            draft_token_num=draft_token_num,
-        )
+        replay = replayssm_enabled()
+        if replay:
+            self._verify_replayssm(
+                req_to_token_pool=req_to_token_pool,
+                layer_cache=layer_cache,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                mixed_blocks=mixed_blocks,
+                a_blocks=a_blocks,
+                b_blocks=b_blocks,
+                output_blocks=output_blocks,
+                conv_weights=conv_weights,
+                bs=bs,
+                draft_token_num=draft_token_num,
+            )
+        else:
+            self._verify_batched_ssm(
+                layer_cache=layer_cache,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                mixed_blocks=mixed_blocks,
+                a_blocks=a_blocks,
+                b_blocks=b_blocks,
+                output_blocks=output_blocks,
+                conv_weights=conv_weights,
+                bs=bs,
+                draft_token_num=draft_token_num,
+            )
 
         return core_attn_out
 
@@ -605,6 +620,7 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
     def _verify_replayssm(
         self,
         *,
+        req_to_token_pool: Any,
         layer_cache: Any,
         conv_states: torch.Tensor,
         ssm_states: torch.Tensor,
@@ -646,9 +662,9 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             bs=bs,
             draft_token_num=draft_token_num,
         )
-        buf_k, buf_u, buf_g, write_pos = prepare_layer(
+        buf_k, buf_u, buf_g, flush_arrivals, write_pos, flush_wait = prepare_layer(
             self.layer_num,
-            ckpt,
+            req_to_token_pool,
             num_v_heads=self.num_v_heads // self.tp_size,
             head_k_dim=self.head_k_dim,
             head_v_dim=self.head_v_dim,
@@ -675,6 +691,8 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             buf_k=buf_k,
             buf_u=buf_u,
             buf_g=buf_g,
+            flush_arrivals=flush_arrivals,
+            flush_wait=flush_wait,
             write_pos=write_pos,
             slot_idx=slot_idx,
             cu_seqlens=self._spec_cu_seqlens(bs, draft_token_num, mixed_blocks.device),

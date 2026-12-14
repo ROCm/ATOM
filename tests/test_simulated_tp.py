@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Unit tests for the simulated-TP collective wrappers.
 
@@ -28,31 +29,35 @@ def _unpatched(*args, **kwargs):
 
 
 @pytest.fixture
-def group():
-    """A stub TP coordinator backed by a real single-rank gloo group."""
+def group(tmp_path):
+    """A stub TP coordinator backed by a real single-rank gloo group, met
+    through a file under the test's own directory (no port to collide on
+    under pytest-xdist) and destroyed after the test if it created it."""
     if not dist.is_available():
         pytest.skip("torch.distributed is unavailable")
     created = not dist.is_initialized()
     if created:
         dist.init_process_group(
             backend="gloo",
-            init_method="tcp://127.0.0.1:29591",
+            init_method=(tmp_path / "rendezvous").as_uri(),
             world_size=1,
             rank=0,
         )
-    grp = types.SimpleNamespace(
-        device_group=dist.group.WORLD,
-        rank_in_group=0,
-        ranks=[0],
-        world_size=PHYSICAL,
-        # Raises so the tests below prove the patch replaced it: a lone rank has
-        # no communicator to dispatch to.
-        all_reduce=_unpatched,
-    )
-    _patch_group(grp, LOGICAL, PHYSICAL)
-    yield grp
-    if created:
-        dist.destroy_process_group()
+    try:
+        grp = types.SimpleNamespace(
+            device_group=dist.group.WORLD,
+            rank_in_group=0,
+            ranks=[0],
+            world_size=PHYSICAL,
+            # Raises so the tests below prove the patch replaced it: a lone rank has
+            # no communicator to dispatch to.
+            all_reduce=_unpatched,
+        )
+        _patch_group(grp, LOGICAL, PHYSICAL)
+        yield grp
+    finally:
+        if created:
+            dist.destroy_process_group()
 
 
 def test_world_size_reports_logical(group):

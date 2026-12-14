@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """
 Regression test for DeepseekV4Attention.process_weights_after_loading's wo_a
@@ -19,12 +20,12 @@ Float8_e4m3fnuz`). This test locks in that fix for both dialects.
 
 import unittest
 
-import pytest
+from conftest import require_gpu_stack
 
 # process_weights_after_loading lives on DeepseekV4Attention, whose import
 # chain pulls atom.model_ops -> AITER (GPU-only). Skip on the non-GPU unit
-# gate; runs in GPU CI (and locally on the box) where AITER is present.
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+# gate; runs in GPU CI (and locally on the box) where AITER and a GPU are.
+require_gpu_stack(reason="needs the AITER GPU kernel library")
 
 
 def _make_wo_a(dtype, out_features=256, in_features=128, block=128):

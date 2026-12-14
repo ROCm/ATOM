@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """What the ATOMesh workflows run on a pull request."""
 
@@ -51,7 +52,6 @@ def test_atomesh_accuracy_uses_required_heavy_ci_gate():
     assert gate_env["CI_GATE_WORKFLOW"] == "atomesh-accuracy-validation.yaml"
     assert gate_env["CI_GATE_LABELS"] == "ci:full,ci:mesh"
     assert "atom/mesh/**" in gate_env["CI_GATE_PATHS_INCLUDE"]
-    assert ".github/benchmark/models_accuracy.json" in gate_env["CI_GATE_PATHS_INCLUDE"]
 
     assert jobs["check-signal"]["needs"] == ["ci-gate"]
     assert jobs["download_aiter_wheel"]["needs"] == ["ci-gate", "check-signal"]
@@ -137,7 +137,9 @@ def test_a_pull_request_checks_one_model_standalone_and_1p1d(tmp_path):
     assert check["env"]["MODEL_NAME"] == "${{ matrix.model_name }}"
 
 
-def test_the_accuracy_scope_matches_the_push_paths():
+def test_main_runs_the_accuracy_for_every_change_a_pr_runs_it_for():
+    # A PR runs it for ATOMesh's own code and workflow; its CI files are left
+    # to the runs on main.
     workflow = _workflow("atomesh-accuracy-validation.yaml")
     events = workflow.get("on", workflow.get(True))
     gate_env = next(
@@ -145,8 +147,10 @@ def test_the_accuracy_scope_matches_the_push_paths():
         for step in workflow["jobs"]["ci-gate"]["steps"]
         if step.get("id") == "gate"
     )
-    assert gate_env["CI_GATE_PATHS_INCLUDE"].split() == events["push"]["paths"]
-    assert ".github/scripts/atomesh_pd_accuracy.sh" in events["push"]["paths"]
+    push_paths = events["push"]["paths"]
+    assert set(gate_env["CI_GATE_PATHS_INCLUDE"].split()) <= set(push_paths)
+    assert ".github/scripts/atomesh_pd_accuracy.sh" in push_paths
+    assert ".github/benchmark/models_accuracy.json" in push_paths
 
 
 def test_every_accuracy_case_reaches_the_dashboard_with_its_models_threshold(
@@ -509,12 +513,29 @@ def test_the_unit_test_scope_matches_the_push_paths():
 def test_the_unit_test_scope_follows_the_changed_files(tmp_path):
     scope = _jobs("atomesh-mocker-benchmark.yaml")["unit-test-scope"]["steps"][0]
     gh = tmp_path / "gh"
-    # Answers the step's two gh api calls through the step's own --jq.
+    # Answers the step's two gh api calls through the step's own --jq where
+    # the host has jq; without it, as those two queries print, and a query it
+    # does not know fails the step.
     gh.write_text(
-        "#!/bin/sh\n"
-        'case "$*" in */files*) body="$FILES_JSON" ;; *) body="$PULL_JSON" ;; esac\n'
-        'while [ "$1" != "--jq" ]; do shift; done\n'
-        'printf "%s" "$body" | jq -r "$2"\n'
+        f"#!{sys.executable}\n"
+        "import json, os, shutil, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "query = args[args.index('--jq') + 1]\n"
+        "url = next(arg for arg in args if arg.startswith('repos/'))\n"
+        "raw = os.environ['FILES_JSON' if url.endswith('/files') else 'PULL_JSON']\n"
+        "body = json.loads(raw)\n"
+        "if shutil.which('jq'):\n"
+        "    sys.exit(subprocess.run(['jq', '-r', query], input=raw, text=True)"
+        ".returncode)\n"
+        "elif query == '.draft':\n"
+        "    print(json.dumps(body['draft']))\n"
+        "elif query == '.[] | .filename, (.previous_filename // empty)':\n"
+        "    for entry in body:\n"
+        "        print(entry['filename'])\n"
+        "        if entry.get('previous_filename'):\n"
+        "            print(entry['previous_filename'])\n"
+        "else:\n"
+        "    sys.exit(f'gh stub: no answer for --jq {query!r}')\n"
     )
     gh.chmod(0o755)
     mesh = {"filename": "atom/mesh/src/lib.rs"}

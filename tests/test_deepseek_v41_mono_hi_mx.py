@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The mono hi MX codecs (``mono/hi/weights/mx.py``) read every E8M0 scale code exactly.
 
 ``code_values`` turns a scale code into its fp32 power of two. If that value is off by one
 ulp, a weight made of MXFP4 values does not survive its own round trip and
 ``pack_mxfp4_exact`` rejects it. The scales below cover the ranges where the old fp32
 ``torch.ldexp`` build of the value was one ulp low on gfx950 (torch 2.10 / ROCm 7.2.4),
-plus a few ordinary ones. The tests run on the CPU and, when there is one, on the GPU.
+plus a few ordinary ones. The tests run on the CPU and, when there is one, on the GPU;
+``pack_mxfp4_exact`` is FlyDSL module code whose imports need the GPU stack, so its test
+skips where that stack cannot run.
 """
 
 import math
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.models.deepseek_v41.mono.hi.weights import mx
 
@@ -74,7 +78,7 @@ def test_mxfp8_round_trip_is_exact_at_every_scale(device):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_pack_mxfp4_exact_accepts_mxfp4_weights_at_every_scale(device):
-    pytest.importorskip("flydsl")
+    require_gpu_stack("flydsl")
     from atom.models.deepseek_v41.mono.hi.blocks.gfx950.hc import pack_mxfp4_exact
 
     w = _mxfp4_weight(device)

@@ -49,7 +49,7 @@ from atom.model_ops.dcp_ops import dcp_prefill_slot_mapping
 from atom.utils import CpuGpuBuffer
 from atom.utils.block_convert import kv_indices_generate_triton
 from atom.utils.block_tables import block_table_state
-from atom.utils.forward_context import AttentionMetaData, AttnState
+from atom.utils.forward_context import AttentionMetaData, AttnState, Context
 from atom.utils.h2d import h2d_producer
 from atom.utils.tbo.ubatch_splitting import (
     NUM_TBO_UBATCHES,
@@ -112,6 +112,14 @@ class AttentionBackend(ABC):
 
 class AttentionMetadataBuilder(ABC, Generic[T]):
     """Abstract class for attention metadata builders."""
+
+    # Whether the builder keeps state it read from the checkpoint itself: a
+    # write of other weights in place (a weight cache `load`) leaves it.
+    keeps_checkpoint_state = False
+
+    #: The builder holding the per-request state when this one does not: a
+    #: draft's, set by `ModelRunner` once every builder exists.
+    state_owner = None
 
     @abstractmethod
     def __init__(self, block_size: int) -> None:
@@ -580,6 +588,18 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         declarations. A rollout sleep frees the runner's paged buffer, and a
         pool's views would hold it alive; `allocate_kv_cache_tensors` puts the
         backing back. A builder that holds no pool has nothing to drop.
+        """
+
+    def keeps_request_state(self) -> bool:
+        """Whether this builder keeps state per request that only
+        `release_requests` frees. Reported to the engine through
+        `ModelRunner.get_num_blocks`, which then sends finished requests."""
+        return False
+
+    def release_requests(self, request_ids) -> None:
+        """Free what this builder keeps per request for the finished
+        `request_ids`, after the last forward that carries them. A builder
+        that keeps nothing per request has nothing to free.
         """
 
     def build_kv_cache_tensor(self, module):
@@ -1693,12 +1713,14 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         the LM head runs every running token, and `postprocess` cuts back to
         the scheduled ones, the one place it does.
         """
-        # Run state maintenance on the compute stream before the forward.
+        # Run state maintenance on the compute stream before the forward, on
+        # whichever builder holds the state.
         state_ops = batch.state_maintenance_ops
+        owner = self.state_owner or self
         if state_ops.relocations:
-            self.relocate_state_slots(state_ops.relocations)
+            owner.relocate_state_slots(state_ops.relocations)
         if state_ops.checkpoint_stores or state_ops.checkpoint_restores:
-            self.execute_paged_state_copies(
+            owner.execute_paged_state_copies(
                 state_ops.checkpoint_stores, state_ops.checkpoint_restores
             )
         if state_ops.block_copies:
@@ -1713,6 +1735,9 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             built = self.prepare_decode(
                 batch, running_bs, running_tokens, max_seqlen_q, ubatch_slices
             )
+        if owner is not self:
+            # Its step addressing reads the positions and rows staged above.
+            owner.stage_step(batch, running_bs, running_tokens)
         attn_metadata = built[0]
         if attn_metadata.batch_id_per_q_token is None:
             # Published with the query prefix (`prepare_query_metadata`).
@@ -1725,6 +1750,33 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
     # launch outside the model's eager regions is sized by the token count
     # alone.
     supports_token_graph = False
+
+    def build_for_token_graph_capture(
+        self, tokens: int
+    ) -> tuple[AttentionMetaData, Context]:
+        """A request-less prefill of ``tokens`` rows for recording that
+        token-graph bucket. A dummy step: the model's eager regions hand back
+        a tensor of their output's shape (Kimi-K3's split regions, zeros) and
+        write no KV or state -- a replay runs them on the live step -- and the
+        segments need only its shape."""
+        limit = self.model_runner.config.max_num_batched_tokens
+        if not 0 < tokens <= limit:
+            raise ValueError(
+                f"token-graph bucket {tokens} is outside "
+                f"(0, max_num_batched_tokens={limit}]"
+            )
+        positions = self.model_runner.forward_vars["positions"].gpu[:tokens]
+        positions.zero_()
+        context = Context(
+            positions=positions,
+            is_prefill=True,
+            is_dummy_run=True,
+            scheduled_bs=1,
+            scheduled_tokens=tokens,
+            running_bs=1,
+            running_tokens=tokens,
+        )
+        return AttentionMetaData(max_seqlen_q=tokens, max_seqlen_k=tokens), context
 
     # The `running_bs` a prefill's model records some of its layers at as
     # `ReqGraph`s, each on `build_for_req_graph_capture`'s step

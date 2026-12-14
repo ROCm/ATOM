@@ -7,7 +7,6 @@ frontend; defer that work until the vision worker is actually constructed.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from rtp_llm.multimodal.multimodal_mixin_register import register_multimodal_mixin
@@ -25,11 +24,16 @@ class Qwen4ExpVisionMixin:
     def _vision_parameter_count(mm_related_params) -> int:
         from safetensors import safe_open
 
-        checkpoint_path = Path(mm_related_params.config["ckpt_path"])
-        with (checkpoint_path / "model.safetensors.index.json").open(
-            encoding="utf-8"
-        ) as stream:
-            weight_map = json.load(stream)["weight_map"]
+        from atom.model_loader.weight_utils import (
+            local_model_dir,
+            safetensors_weight_map,
+        )
+
+        # The shard index, else the shard headers, of a directory or a hub id.
+        checkpoint_path = Path(
+            local_model_dir(str(mm_related_params.config["ckpt_path"]))
+        )
+        weight_map = safetensors_weight_map(checkpoint_path)
         vision_weights = {
             name: shard
             for name, shard in weight_map.items()

@@ -84,6 +84,8 @@ def _load_encoder_from_dir(model_path: str) -> MessageEncoderAdapter | None:
     # Its own message processing, for text placed after the render (an
     # assistant prefix); see `MessageEncoderAdapter.process_image_messages`.
     process = getattr(mod, "process_image_messages", None)
+    # The token the encoder reserves for an image slot and refuses in text.
+    placeholder = getattr(mod, "IMAGE_PLACEHOLDER", None)
     # Handed to the adapter rather than applied in a wrapper here. A wrapper
     # runs *after* the adapter has filtered kwargs against the encoder's
     # signature, so the one kwarg it adds is the one the filter cannot remove:
@@ -98,6 +100,7 @@ def _load_encoder_from_dir(model_path: str) -> MessageEncoderAdapter | None:
         defaults={"thinking_mode": "thinking"},
         model_type=model_type,
         process_image_messages=process if callable(process) else None,
+        image_placeholder=placeholder if isinstance(placeholder, str) else None,
     )
 
 
@@ -360,13 +363,13 @@ def template_needs_tool_call_argument_strings(
 
     Arguments are parsed into a mapping by default because most templates
     iterate them; DeepSeek-R1/V3's concatenates them as a string and raises
-    ``TypeError`` on a mapping, failing every turn after a tool call.
+    ``TypeError`` on a mapping, failing every turn after a tool call, and
+    DeepSeek-V3.2's / V4's encoders read the string too.
     """
-    # Custom encoders are model-scoped Python with their own message preparation,
-    # not Jinja; their argument handling stays theirs (DeepSeek-V4.1's takes the
-    # mapping).
+    # Custom encoders are model-scoped Python, not Jinja: their adapter says
+    # (DeepSeek-V3.2's and V4's take the string, V4.1's either form).
     if custom_encoder is not None:
-        return False
+        return custom_encoder.preserve_tool_call_arguments
 
     def renders(arguments: Any) -> bool:
         call = {"name": "get_weather", "arguments": arguments}
@@ -425,6 +428,8 @@ def apply_chat_template(
                 custom_encoder.name,
             )
         messages = custom_encoder.prepare_messages(messages, tools)
+        # After preparation, so it sees the shape the encoder will validate.
+        messages = custom_encoder.neutralize_image_placeholder(messages)
         return custom_encoder(messages, **kwargs)
 
     kwargs["tokenize"] = False

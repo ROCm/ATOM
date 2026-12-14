@@ -1,4 +1,12 @@
-# Copyright 2025 The AtomRL Authors (originally derived from verl).
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2024 Bytedance Ltd. and/or its affiliates
+# Copyright 2022 The HuggingFace Team. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://github.com/verl-project/verl/blob/8357f1e0a7ce4c06dc970c2c637d49b33815f5cc/verl/trainer/ppo/core_algos.py
+
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -173,6 +181,54 @@ def compute_grpo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
         adv_flat.mean().item(),
         adv_flat.std().item(),
     )
+    return batch
+
+
+@register_adv_est("grpo_leave_one_out")
+def compute_grpo_leave_one_out_advantage(
+    batch: DataProto, config: AtomRLConfig
+) -> DataProto:
+    """NeMo-RL's GRPO advantage (``use_leave_one_out_baseline`` and
+    ``normalize_rewards``).
+
+    Each sample is measured against the other ``g - 1`` of its group: its
+    baseline is their mean and its scale their sample std. The difference is
+    divided by ``std + 1e-6`` only where those others vary; when they all share
+    one reward (e.g. the single correct answer of a group) it stays unscaled. A
+    group of one has no baseline and gets zero advantage.
+    """
+    if "rewards" not in batch.tensors:
+        raise KeyError("GRPO requires tensor key 'rewards' on the batch.")
+    rewards = batch.tensors["rewards"]
+    if rewards.dim() > 1:
+        rewards = rewards.squeeze(-1)
+    g = config.algorithm.grpo.num_generations
+    if rewards.shape[0] % g != 0:
+        raise ValueError(
+            f"Batch size {rewards.shape[0]} not divisible by num_generations={g}."
+        )
+    grouped = rewards.to(dtype=torch.float32).view(-1, g)
+    if g == 1:
+        batch.tensors["advantages"] = torch.zeros_like(grouped).reshape(-1)
+        return batch
+
+    others = g - 1
+    baseline = (grouped.sum(dim=1, keepdim=True) - grouped) / others
+    others_sq = (grouped.square().sum(dim=1, keepdim=True) - grouped.square()) / others
+    if others > 1:
+        var = (others_sq - baseline.square()) * (others / (others - 1))
+        std = var.clamp_min(0.0).sqrt()
+    else:
+        std = torch.zeros_like(baseline)
+    self_mask = torch.eye(g, dtype=torch.bool, device=grouped.device)
+    pairs = grouped.unsqueeze(1).expand(-1, g, -1)
+    others_min = pairs.masked_fill(self_mask, float("inf")).amin(dim=-1)
+    others_max = pairs.masked_fill(self_mask, float("-inf")).amax(dim=-1)
+    scale = (std > 0) & (others_min != others_max)
+
+    adv = grouped - baseline
+    adv = torch.where(scale, adv / (std + 1e-6), adv)
+    batch.tensors["advantages"] = adv.reshape(-1)
     return batch
 
 

@@ -555,7 +555,7 @@ impl MeshMetrics {
         .set(count as f64);
     }
 
-    /// Set KV tokens reserved on a worker until its decode response finishes.
+    /// Set prompt tokens charged to a worker's decode until its response finishes.
     pub fn set_worker_decode_kv_tokens(worker: &str, tokens: usize) {
         let worker_interned = intern_string(worker);
         gauge!(
@@ -656,6 +656,11 @@ impl MeshMetrics {
             "endpoint" => endpoint
         )
         .increment(1);
+    }
+
+    /// Record a request with media that fell back from E/P/D to PD.
+    pub fn record_encode_fallback(reason: &'static str) {
+        counter!(names::ENCODE_FALLBACKS_TOTAL, "reason" => reason).increment(1);
     }
 
     /// Record retries exhausted.

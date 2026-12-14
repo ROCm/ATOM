@@ -11,12 +11,13 @@ use tracing::error;
 use crate::{
     protocols::{
         chat::{ChatChoice, ChatCompletionMessage, ChatCompletionRequest, ChatCompletionResponse},
-        common::{FunctionCallResponse, ToolCall, ToolChoice, ToolChoiceValue, Usage},
+        common::{FunctionCallResponse, Tool, ToolCall, ToolChoice, ToolChoiceValue, Usage},
     },
     reasoning_parser::{ParserFactory as ReasoningParserFactory, ParserResult},
     routers::{
         comm::error,
         prepare::{
+            dialect::ReplyDialect,
             parser_factory_lookup::{
                 check_reasoning_parser_availability, create_reasoning_parser, get_reasoning_parser,
             },
@@ -27,10 +28,10 @@ use crate::{
         },
         render::{
             atom_usage::{self, AtomUsage},
+            chat_reading::{read_piece, uses_json_schema},
             logprob_conversion::token_logprobs_to_chat,
         },
         token_handle::{
-            engine_error::EngineError,
             token_chunk::{FinishReason, MatchedStop, TokenChunk},
             token_handle::TokenHandle,
         },
@@ -119,6 +120,7 @@ async fn aggregate(
             })
             .unwrap_or(false);
 
+    let literal_answer = ctx.reads_answer_literally();
     let mut stop_decoder = ctx.stop_decoder;
     let mut choices = Vec::with_capacity(completes.len());
     for (idx, complete) in completes.iter().enumerate() {
@@ -136,6 +138,8 @@ async fn aggregate(
             ctx.configured_tool_parser.as_deref(),
             ctx.configured_reasoning_parser.as_deref(),
             ctx.prompt_opener.as_deref(),
+            &ctx.dialect,
+            literal_answer,
         )
         .await;
         match res {
@@ -173,7 +177,7 @@ async fn collect_completes(mut stream: TokenHandle) -> Result<Vec<TokenChunk>, R
         match item {
             Ok(chunk @ TokenChunk::Complete { .. }) => completes.push(chunk),
             Ok(TokenChunk::Partial { .. }) => continue,
-            Err(e) => return Err(engine_error_to_response(e)),
+            Err(e) => return Err(e.into()),
         }
     }
     stream.mark_completed();
@@ -195,6 +199,8 @@ async fn process_choice(
     configured_tool_parser: Option<&str>,
     configured_reasoning_parser: Option<&str>,
     prompt_opener: Option<&str>,
+    dialect: &ReplyDialect,
+    literal_answer: bool,
 ) -> Result<ChatChoice, String> {
     let (token_ids, finish_reason, matched_stop, logprobs) = match complete {
         TokenChunk::Complete {
@@ -233,7 +239,8 @@ async fn process_choice(
     let mut reasoning_text: Option<String> = None;
     let mut processed_text = final_text;
 
-    if reasoning_available {
+    // A literal answer the prompt opened no reasoning before is all answer.
+    if reasoning_available && (prompt_opener.is_some() || !literal_answer) {
         if let Some(factory) = reasoning_parser_factory {
             let result = split_reasoning(
                 factory,
@@ -242,6 +249,8 @@ async fn process_choice(
                 &pieces,
                 &processed_text,
                 prompt_opener,
+                literal_answer,
+                dialect.reasoning.split_as_written,
             )
             .await
             .map_err(|e| format!("Reasoning parsing error: {}", e))?;
@@ -259,12 +268,8 @@ async fn process_choice(
     );
 
     if tool_choice_enabled && chat_request.tools.is_some() {
-        let used_json_schema = match &chat_request.tool_choice {
-            Some(ToolChoice::Function { .. }) => true,
-            Some(ToolChoice::Value(ToolChoiceValue::Required)) => true,
-            Some(ToolChoice::AllowedTools { mode, .. }) => mode == "required",
-            _ => false,
-        };
+        let used_json_schema =
+            uses_json_schema(&chat_request.tool_choice, dialect.forced_tool_choice);
 
         if used_json_schema {
             (tool_calls, processed_text) = parse_json_schema_response(
@@ -279,6 +284,7 @@ async fn process_choice(
                     factory,
                     configured_tool_parser,
                     &processed_text,
+                    chat_request.tools.as_deref().unwrap_or_default(),
                     &chat_request.model,
                     history_tool_calls_count,
                 )
@@ -307,11 +313,9 @@ async fn process_choice(
         index,
         message: ChatCompletionMessage {
             role: "assistant".to_string(),
-            content: if processed_text.is_empty() {
-                None
-            } else {
-                Some(processed_text)
-            },
+            // None leaves the key out.
+            content: (dialect.empty_content_as_string || !processed_text.is_empty())
+                .then_some(processed_text),
             tool_calls,
             reasoning_content: reasoning_text,
         },
@@ -325,14 +329,16 @@ async fn process_choice(
 /// Every reasoning parser's `max_buffer_size`: `detect_and_parse_reasoning`
 /// refuses a longer text outright.
 const ONE_SHOT_MAX_BYTES: usize = 65536;
+/// A piece no reasoning marker continues (`split_reasoning`).
+const FLUSH: &str = "\u{0}";
 
 /// A whole reply (`text`, decoded as `pieces`) split into content and
 /// reasoning; `opener`, the prompt's own, is read before it.
 ///
-/// A reply the one-shot parse would refuse goes through a fresh parser's
-/// streaming path a piece at a time, as a streamed reply does, so its buffer
-/// holds only what one piece leaves pending; the result is trimmed as the
-/// one-shot parse trims it.
+/// A reply the one-shot parse would refuse, or ATOM's (`as_written`), goes through a fresh
+/// parser's streaming path a piece at a time, as a streamed reply does, so its buffer
+/// holds only what one piece leaves pending; the result is trimmed as the one-shot parse
+/// trims it, but for ATOM's.
 async fn split_reasoning(
     factory: &ReasoningParserFactory,
     configured: Option<&str>,
@@ -340,12 +346,14 @@ async fn split_reasoning(
     pieces: &[String],
     text: &str,
     opener: Option<&str>,
+    literal: bool,
+    as_written: bool,
 ) -> Result<ParserResult, String> {
     let opened: Cow<str> = match opener {
         Some(opener) => format!("{opener}{text}").into(),
         None => text.into(),
     };
-    if opened.len() <= ONE_SHOT_MAX_BYTES {
+    if opened.len() <= ONE_SHOT_MAX_BYTES && !as_written {
         let pooled = get_reasoning_parser(factory, configured, model);
         let mut parser = pooled.lock().await;
         return parser
@@ -356,17 +364,33 @@ async fn split_reasoning(
         return Ok(ParserResult::normal(text.to_string()));
     };
     let (mut normal, mut reasoning, mut entered) = (String::new(), String::new(), false);
-    for piece in opener.into_iter().chain(pieces.iter().map(String::as_str)) {
-        let result = parser
-            .parse_reasoning_streaming_incremental(piece)
-            .map_err(|e| e.to_string())?;
+    // The opener is parsed, no answer of its own; a literal answer is read as written.
+    let opener = opener.into_iter().map(|opener| (opener, false, false));
+    let reply = pieces.iter().map(|piece| (piece.as_str(), literal, true));
+    for (piece, literal, answers) in opener.chain(reply) {
+        let result = read_piece(parser.as_mut(), piece, literal).map_err(|e| e.to_string())?;
         entered |= parser.is_in_reasoning() || !result.reasoning_text.is_empty();
-        normal.push_str(&result.normal_text);
+        if answers {
+            normal.push_str(&result.normal_text);
+        }
         reasoning.push_str(&result.reasoning_text);
     }
+    // The parser holds an end that may start a marker (`<`) and has no flush: a piece no
+    // marker continues releases it, and is dropped again.
+    let flushed = parser
+        .parse_reasoning_streaming_incremental(FLUSH)
+        .map_err(|e| e.to_string())?;
+    let released = |text: &str| text.strip_suffix(FLUSH).unwrap_or(text).to_string();
+    normal.push_str(&released(&flushed.normal_text));
+    reasoning.push_str(&released(&flushed.reasoning_text));
     if !entered {
-        // The one-shot parse hands back a reply without reasoning untouched.
-        return Ok(ParserResult::normal(text.to_string()));
+        // The one-shot parse hands back a reply without reasoning as is, here but for a
+        // declining closer the parser dropped.
+        return Ok(ParserResult::normal(normal));
+    }
+    if as_written {
+        // ATOM's split: each half as the model wrote it, but for the markers.
+        return Ok(ParserResult::new(normal, reasoning));
     }
     // It trims the text after the opener, and then what follows the closer.
     let reasoning = if parser.is_in_reasoning() {
@@ -384,13 +408,15 @@ async fn parse_tool_calls(
     factory: &ToolParserFactory,
     configured: Option<&str>,
     text: &str,
+    tools: &[Tool],
     model: &str,
     history_tool_calls_count: usize,
 ) -> (Option<Vec<ToolCall>>, String) {
     let pooled = get_tool_parser(factory, configured, model);
     let result = {
         let parser = pooled.lock().await;
-        parser.parse_complete(text).await
+        // The declared types, as the streamed reply reads it (`parse_incremental`).
+        parser.parse_complete_with_tools(text, tools).await
     };
     match result {
         Ok((normal_text, parsed)) => {
@@ -451,32 +477,6 @@ fn finish_reason_to_str(r: &FinishReason) -> &'static str {
     }
 }
 
-fn engine_error_to_response(err: EngineError) -> Response {
-    match err {
-        EngineError::Transport(s) => {
-            error::service_unavailable("engine_transport_error", format!("transport error: {}", s))
-        }
-        EngineError::Prefill(m) => {
-            error::internal_error("engine_prefill_error", format!("prefill error: {}", m))
-        }
-        EngineError::DecodeError(m) => {
-            error::internal_error("engine_decode_error", format!("decode error: {}", m))
-        }
-        EngineError::PrefillEarlyClose => error::internal_error(
-            "engine_prefill_early_close",
-            "prefill stream closed without Complete",
-        ),
-        EngineError::DecodeIncomplete => error::internal_error(
-            "engine_decode_incomplete",
-            "decode stream closed without Complete",
-        ),
-        EngineError::ConnectionAcquireFailed(r) => {
-            error::service_unavailable("engine_connection_failed", r)
-        }
-        EngineError::RequestBuildFailed(r) => error::bad_request("engine_request_build_failed", r),
-    }
-}
-
 #[cfg(test)]
 mod split_reasoning_tests {
     use super::*;
@@ -502,9 +502,59 @@ mod split_reasoning_tests {
     async fn split(parts: &[&str], opener: Option<&str>) -> ParserResult {
         let factory = ReasoningParserFactory::new();
         let text = parts.concat();
-        split_reasoning(&factory, Some("qwen3"), "m", &pieces(parts), &text, opener)
-            .await
-            .unwrap()
+        split_reasoning(
+            &factory,
+            Some("qwen3"),
+            "m",
+            &pieces(parts),
+            &text,
+            opener,
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A reply declining to think drops its closer at any length.
+    #[tokio::test]
+    async fn a_long_reply_declining_to_think_drops_its_closer() {
+        let factory = ReasoningParserFactory::new();
+        let name = crate::reasoning::marker_parser_name("</mm:think>").unwrap();
+        crate::reasoning::register_marker_parser(&factory, &name);
+        for len in [100, ONE_SHOT_MAX_BYTES + 1000] {
+            let answer = "x".repeat(len);
+            let parts = ["</mm:think>", answer.as_str()];
+            let (text, read) = (parts.concat(), pieces(&parts));
+            let split =
+                split_reasoning(&factory, Some(&name), "m", &read, &text, None, false, false);
+            let result = split.await.unwrap();
+            assert_eq!(result.reasoning_text, "", "len {len}");
+            assert_eq!(result.normal_text, answer, "len {len}");
+        }
+    }
+
+    /// A long reply declining to think drops only its first closer, whatever follows.
+    #[tokio::test]
+    async fn a_long_reply_of_closers_drops_only_the_first() {
+        let factory = ReasoningParserFactory::new();
+        let name = crate::reasoning::marker_parser_name("</mm:think>").unwrap();
+        crate::reasoning::register_marker_parser(&factory, &name);
+        let count = ONE_SHOT_MAX_BYTES / "</mm:think>".len() + 2;
+        let text = "</mm:think>".repeat(count);
+        let read = pieces(&["</mm:think>", &text["</mm:think>".len()..]]);
+        let split = split_reasoning(&factory, Some(&name), "m", &read, &text, None, false, false);
+        let result = split.await.unwrap();
+        assert_eq!(result.normal_text, "</mm:think>".repeat(count - 1));
+    }
+
+    /// A long reply that never enters reasoning keeps a tail the parser still holds.
+    #[tokio::test]
+    async fn a_long_reply_keeps_a_held_tail() {
+        let answer = format!("{}<", "x".repeat(ONE_SHOT_MAX_BYTES + 1000));
+        let result = split(&[&answer], None).await;
+        let read = (result.reasoning_text.as_str(), result.normal_text.as_str());
+        assert_eq!(read, ("", answer.as_str()));
     }
 
     #[tokio::test]
