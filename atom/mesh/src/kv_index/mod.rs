@@ -46,13 +46,14 @@ pub(crate) trait PrefixMatchProvider: Send + Sync + Debug {
     /// of `workers`; `None` for a worker it knows nothing of. `device` is what the
     /// worker's device cache holds, `Some(0)` when none of them: by its KV events when
     /// they are exact, raised to the prompts routed to it when they are partial, and by
-    /// those prompts alone when it has none indexed. `shared` is what its engine will then
-    /// copy in from the pools of the other ranks of its share group: 0 where none can,
-    /// and where `weights` counts the tier for nothing, as the groups are then left out
-    /// of the walk. `dram` is what its engine will then load from the store under the
-    /// pools of its share group, counted and left out alike. `stored` is not the index's
-    /// to tell, and `Some(0)`. The walk
-    /// read-locks the shards of the partitions it reads.
+    /// those prompts alone when it has none indexed. `shared` is what its device cache
+    /// gains once its engine has copied in from the pools of the other ranks of its share
+    /// group, as the engine does it: the blocks they hold in a row past its own, and the
+    /// blocks of its own that follow them; 0 where none can, and where `weights` counts
+    /// the tier for nothing, as the groups are then left out of the walk. `dram` is what
+    /// its engine will then load from the store under the pools of its share group,
+    /// counted and left out alike. `stored` is not the index's to tell, and `Some(0)`.
+    /// The walk read-locks the shards of the partitions it reads.
     fn tiered_hits(
         &self,
         tokens: &[u32],

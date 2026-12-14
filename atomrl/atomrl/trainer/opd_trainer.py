@@ -33,6 +33,7 @@ from atomrl.core.config import AtomRLConfig
 from atomrl.core.protocol import DataProto
 from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.trainer.callbacks import Callback, LoggingCallback
+from atomrl.trainer.option_paths import TrainerPath, check_setup
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +191,7 @@ class OPDTrainer:
     """
 
     def __init__(self, config: AtomRLConfig) -> None:
+        check_setup(config, TrainerPath("opd"))
         self.config = config
         self.global_step: int = 0
         self.last_metrics: dict[str, float] = {}

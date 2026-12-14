@@ -160,6 +160,11 @@ class KVBlockPool(ABC):
     def free(self, block_id: int) -> None:
         """Drop one share of `block_id`."""
 
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        """`free` each of `block_ids`, in order."""
+        for block_id in block_ids:
+            self.free(block_id)
+
     # ------------------------------ raw units ------------------------------ #
     @abstractmethod
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None: ...

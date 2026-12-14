@@ -4056,12 +4056,10 @@ class BlockManager:
         one lease -- calling this twice for the same ID double-frees the block,
         same as calling `BlockPool.free` twice would.
         """
-        for block_id in block_ids:
-            self.kv.free(block_id)
+        self.kv.free_many(block_ids)
 
     def deallocate(self, seq: Sequence):
-        for block_id in reversed(seq.block_table):
-            self.kv.free(block_id)
+        self.kv.free_many(reversed(seq.block_table))
         seq.num_cached_tokens = 0
         # The block table is gone, so nothing of this seq is hashed any more.
         # Covers preemption too, which frees through here and re-prefills.

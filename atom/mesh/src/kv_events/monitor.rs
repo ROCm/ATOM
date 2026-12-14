@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Weak,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -103,13 +103,12 @@ impl Drop for KvEventMonitor {
 
 type PartitionKey = (String, &'static str, u32);
 
-/// The ranks of one share group in one partition, kept as they are followed and let go.
+/// One share group in one partition, kept as its ranks are followed and let go.
 #[derive(Default)]
 struct ShareGroup {
     /// The ranks the others copy from. Replaced whole when one joins or leaves, so a walk
     /// reads one set of them.
     donors: RwLock<Arc<Donors>>,
-    ranks: AtomicUsize,
 }
 
 /// The ranks of a share group the others copy from: their lanes, by bit, and the holders
@@ -181,7 +180,6 @@ impl Drop for Member {
         if let Some(donor) = &self.donor {
             donor.leave();
         }
-        self.group.ranks.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -333,7 +331,6 @@ impl KvEventMonitor {
         let member = share.map(|share| {
             let key = (model_id.to_string(), pool, source.block_size);
             let group = self.groups.entry((key, share)).or_default().clone();
-            group.ranks.fetch_add(1, Ordering::Relaxed);
             // The others copy from it once its stream is connected.
             let donor = (holder.clone().filter(|_| shares_all)).map(|holder| {
                 Arc::new(Donor {
@@ -1383,10 +1380,8 @@ mod tests {
 
     /// The followed ranks that are in a share group.
     fn grouped(monitor: &KvEventMonitor) -> usize {
-        let ranks = |group: dashmap::mapref::multiple::RefMulti<'_, _, Arc<ShareGroup>>| {
-            group.ranks.load(Ordering::Relaxed)
-        };
-        monitor.groups.iter().map(ranks).sum()
+        let subscriptions = monitor.subscriptions.iter();
+        subscriptions.filter(|s| s.member.is_some()).count()
     }
 
     /// Where a share group's tokens count, a rank's engine copies in what the other
