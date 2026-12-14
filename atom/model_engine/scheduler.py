@@ -911,6 +911,9 @@ class Scheduler:
     :meth:`_update_from_kv_xfer_finished` (both sides).
     """
 
+    # ATOM_POOL_ASK_ASYNC (`_early_copy_on_arrival`); set in `__init__`.
+    _early_copy_at_arrival = False
+
     _ENGINE_LABEL = ""
     _METRICS_ROLE = ""
     # A preempted sequence recomputes its prompt here, which a KV change relies
@@ -1271,6 +1274,10 @@ class Scheduler:
         self._early_pool_copy = envs.ATOM_POOL_EARLY_COPY
         self._early_copy_scan = max(0, envs.ATOM_POOL_EARLY_COPY_SCAN)
         self._early_copy_fifo = envs.ATOM_POOL_EARLY_COPY_FIFO
+        # ATOM_POOL_ASK_ASYNC: an ask no longer blocks, so the early copy also
+        # runs as requests arrive (`add`), and a probe is answered before the
+        # pass that would wait for it.
+        self._early_copy_at_arrival = envs.ATOM_POOL_ASK_ASYNC
         # How long a pass with nothing to run anywhere in the group waits for
         # this rank's copies in flight (`_await_arriving_copies`); 0 = never.
         self._pool_copy_wait_s = max(0, envs.ATOM_POOL_COPY_WAIT_MS) / 1000.0
@@ -2171,6 +2178,16 @@ class Scheduler:
                     f"({window['empty_seconds'] * 1e3:.1f} ms in the asks "
                     f"that copied nothing)"
                 )
+                if "offthread_probe_seconds" in window:
+                    # ATOM_POOL_ASK_ASYNC: the time above is the asks' submit
+                    # and commit on this thread; their RPCs ran on the ask
+                    # threads.
+                    line += (
+                        f", off the scheduler's thread: probe "
+                        f"{window['offthread_probe_seconds'] * 1e3:.1f} ms, "
+                        f"block grant "
+                        f"{window['offthread_grant_seconds'] * 1e3:.1f} ms"
+                    )
             if self._short_lane > 0:
                 reserved, unused = self._short_lane_reported
                 line += (
@@ -2469,6 +2486,7 @@ class Scheduler:
         self._register_connector_admission(seq)
         self.waiting.append(seq)
         self._arrived_requests += 1
+        self._early_copy_on_arrival()
 
     def extend(self, seqs: list[Sequence]):
         tracing.enqueue_many(seqs)
@@ -2478,6 +2496,19 @@ class Scheduler:
             self._register_connector_admission(seq)
         self.waiting.extend(seqs)
         self._arrived_requests += len(seqs)
+        self._early_copy_on_arrival()
+
+    def _early_copy_on_arrival(self) -> None:
+        """ATOM_POOL_ASK_ASYNC: start the early copies now, between passes,
+        with the same window, budget and bound as a pass does
+        (`_early_copy_shared_prefixes`). Asking only hands the probe and the
+        grant to the pool's ask threads, so this costs the arrival nothing,
+        and by the pass that would admit a request other pools hold nothing
+        for its probe has answered: the pass does not wait for it
+        (`_land_arriving_copies`). Not with synchronous asks, which would make
+        their RPCs here, while the pipeline may wait for the next pass."""
+        if self._early_copy_at_arrival:
+            self._early_copy_shared_prefixes()
 
     def _register_connector_admission(self, seq: Sequence) -> None:
         # Register every logical P request, including those behind a capacity
@@ -5334,6 +5365,13 @@ class Scheduler:
     # How many ticks in a row the group holds its prefill for this rank's
     # copies in flight.
     _ARRIVING_MAX_TICKS = 8
+
+    def advance_pool_asks(self) -> None:
+        """ATOM_POOL_ASK_ASYNC: called by the PP head while its pipeline is
+        full. The pool takes in the asks of other pools that have answered and
+        starts the copies they allow (`advance_asks`), instead of at the next
+        pass's poll."""
+        self.block_manager.kv.advance_asks()
 
     def _early_copy_window(self):
         """The waiting requests the early pool copy looks at: the first

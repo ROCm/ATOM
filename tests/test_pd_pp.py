@@ -2174,11 +2174,17 @@ def _pp_engine_core_cls():
     return PPEngineCoreProc
 
 
-def _fake_head(batch, *, launches=1, pp_size=4, pp_max_inflight=4):
+def _fake_head(
+    batch, *, launches=1, pp_size=4, pp_max_inflight=4, in_flight=0, asks_in_wait=False
+):
     PPEngineCoreProc = _pp_engine_core_cls()
 
     head = SimpleNamespace(
-        _in_flight=deque(),
+        # `in_flight` batches already in the pipeline, none completing.
+        _in_flight=deque(
+            (_fake_batch([f"r{i}"], None), {}, True) for i in range(in_flight)
+        ),
+        _asks_in_wait=asks_in_wait,
         _defer_prefix_hash=False,
         pp_size=pp_size,
         pp_max_inflight=pp_max_inflight,
@@ -2232,6 +2238,54 @@ def test_the_head_fills_its_inflight_cap_past_the_stage_count():
     head = _fake_head(chunk, launches=8, pp_size=2, pp_max_inflight=4)
     assert len(head._in_flight) == 4
     assert head.scheduler.schedule.call_count == 4
+
+
+def test_the_head_takes_in_answered_asks_while_its_pipeline_is_full():
+    """ATOM_POOL_ASK_ASYNC: with every slot in flight the head schedules
+    nothing and only waits for the last stage; the asks other pools have
+    answered start their copies there, before it polls the stage."""
+    PPEngineCoreProc = _pp_engine_core_cls()
+    head = _fake_head(
+        None, launches=0, pp_size=2, pp_max_inflight=2, in_flight=2, asks_in_wait=True
+    )
+    head.scheduler.schedule.assert_not_called()
+    head.scheduler.advance_pool_asks.assert_called_once_with()
+
+    order = []
+    head.scheduler.advance_pool_asks.side_effect = lambda: order.append("answers")
+    head.pp_transport.recv_completion.side_effect = lambda timeout_ms: order.append(
+        ("poll", timeout_ms)
+    )
+    PPEngineCoreProc._pp_head_step(head)
+
+    assert order == ["answers", ("poll", 1)]
+
+
+@pytest.mark.parametrize(
+    "in_flight, launches, switched_on", [(1, 0, True), (0, 2, True), (2, 0, False)]
+)
+def test_the_head_takes_in_answers_only_while_it_waits_with_the_option_on(
+    in_flight, launches, switched_on
+):
+    """A free slot is scheduled at once, and the pass's poll takes the answers
+    in; a round that launched goes back to scheduling without waiting. Off, a
+    full pipeline does nothing more either, as before."""
+    chunk = SimpleNamespace(
+        req_ids=["r1"], connector_meta_output=None, produces_output=lambda: False
+    )
+    head = _fake_head(
+        chunk if launches else None,
+        launches=launches,
+        pp_size=2,
+        pp_max_inflight=2,
+        in_flight=in_flight,
+        asks_in_wait=switched_on,
+    )
+
+    assert head.scheduler.schedule.call_count == (
+        0 if in_flight == 2 else max(1, launches)
+    )
+    head.scheduler.advance_pool_asks.assert_not_called()
 
 
 @pytest.mark.parametrize("env, cap", [("0", 2), ("16", 16), ("-1", None)])

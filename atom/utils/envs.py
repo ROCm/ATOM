@@ -2290,6 +2290,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # copy is in flight out of the prefillable count. 0 starts the copy when
     # admission or the prefillable probe first reaches the request.
     "ATOM_POOL_EARLY_COPY": lambda: os.getenv("ATOM_POOL_EARLY_COPY", "1") == "1",
+    # A UMBP pool: asking other pools for a prefix (the probe, then the grant
+    # of destination blocks, which UMBP makes room for by evicting) runs on the
+    # pool's ask threads, and a later pass commits the answer and starts the
+    # copy (`UmbpL1Pool.advance_asks`). The scheduler then never waits for
+    # either RPC. Until the commit the blocks the grant may take are not free
+    # here (and count in ATOM_POOL_COPY_BUDGET at that bound), and a block
+    # taken here meanwhile is no destination. On a PP head the answers are
+    # also committed while the pipeline is full. 0 (default): the ask runs on
+    # the scheduler's thread.
+    "ATOM_POOL_ASK_ASYNC": lambda: _flag_env("ATOM_POOL_ASK_ASYNC"),
     # With the early copy: a rank whose waiting requests are all mid-copy has
     # the group hold its prefill for it (within the delayer's bounds). 0 counts
     # that rank as blocked, so the group fires and it runs a dummy prefill.

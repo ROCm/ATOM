@@ -634,3 +634,36 @@ def test_pass_times_line_is_silent_for_an_idle_window(monkeypatch, seq_factory, 
         sched._log_pass_times(busy=False)
 
     assert "Scheduling passes" not in caplog.text
+
+
+def test_the_head_s_answers_go_to_the_pool(monkeypatch, seq_factory):
+    """ATOM_POOL_ASK_ASYNC: what the PP head calls while it waits."""
+    sched, _, _, _ = _make(monkeypatch, seq_factory)
+    calls = []
+    monkeypatch.setattr(sched.block_manager.kv, "advance_asks", lambda: calls.append(1))
+    sched.advance_pool_asks()
+    assert calls == [1]
+
+
+def test_with_the_ask_off_the_thread_requests_are_asked_for_as_they_arrive(
+    monkeypatch, seq_factory
+):
+    """ATOM_POOL_ASK_ASYNC: asking costs the arrival nothing, so the early copy
+    runs as requests arrive, before any pass."""
+    _, _, pool, seqs = _make(monkeypatch, seq_factory, n=3, ATOM_POOL_ASK_ASYNC=1)
+    assert pool.asked == [seq.id for seq in seqs]
+
+
+def test_asked_for_on_arrival_within_the_budget(monkeypatch, seq_factory):
+    monkeypatch.setenv("ATOM_POOL_ASK_ASYNC", "1")
+    sched, _, pool, _ = _budgeted(monkeypatch, seq_factory, 0, 10, 25)
+    seqs = [seq_factory(list(range(16))) for _ in range(5)]
+    for seq in seqs:
+        sched.add(seq)
+    # 10 + 10 is under 25, the third takes it past: no fourth, as in a pass.
+    assert pool.asked == [seq.id for seq in seqs[:3]]
+
+
+def test_switched_off_requests_are_asked_for_by_the_passes(monkeypatch, seq_factory):
+    _, _, pool, _ = _make(monkeypatch, seq_factory, n=3)
+    assert pool.asked == []

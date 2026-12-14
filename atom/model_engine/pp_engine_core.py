@@ -48,6 +48,9 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
 class PPEngineCoreProc(EngineCore):
     # Its own stage loops run no step hooks.
     runs_step_hooks = False
+    # ATOM_POOL_ASK_ASYNC, read in `__init__`: the head takes in the pool's
+    # answered asks while its pipeline is full (`_pp_head_step`).
+    _asks_in_wait = False
 
     def __init__(self, config, input_address, output_address):
         pc = config.parallel_config
@@ -57,6 +60,7 @@ class PPEngineCoreProc(EngineCore):
         self.is_last = self.pp_rank == self.pp_size - 1
         ipc = pp_ipc_enabled(config)
         self.pp_max_inflight = pp_max_inflight(self.pp_size, ipc)
+        self._asks_in_wait = self.is_head and envs.ATOM_POOL_ASK_ASYNC
         # Over the IPC boundary the last stage collects a batch's sampled ids
         # after launching the next forward (`_downstream_busy_loop`).
         self.pp_last_async_out = self.is_last and ipc
@@ -273,6 +277,16 @@ class PPEngineCoreProc(EngineCore):
         # that adopts a model calibrated from the prefills it launched.
         self._poll_dynamic_chunking_calibration()
 
+        if (
+            not launched
+            and len(self._in_flight) >= self.pp_max_inflight
+            and self._asks_in_wait
+        ):
+            # The pipeline is full and the head only waits for the last
+            # stage: the asks of other pools that have answered
+            # (ATOM_POOL_ASK_ASYNC) start their copies now, not at the next
+            # pass.
+            self.scheduler.advance_pool_asks()
         self._collect_pp_completions(0 if launched else _PP_IDLE_POLL_MS)
 
     def _collect_pp_completions(self, poll_ms: int) -> None:

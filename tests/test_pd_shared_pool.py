@@ -843,6 +843,114 @@ class TestPrefillEngine:
         producer = engine(multi("kv_producer", "p"), speculative_config=spec)
         assert not producer.use_spec and producer.mtp_k == 0
 
+    # --- ATOM_POOL_ASK_ASYNC: no pool RPC of the ask on the scheduler ------
+
+    def asking_producer(self, engine, monkeypatch, wait_ms=20):
+        monkeypatch.setenv("ATOM_POOL_ASK_ASYNC", "1")
+        prefill = self.loaded_producer(engine, monkeypatch, wait_ms, delayer=False)
+        calls = []
+        client = prefill.block_manager.kv.umbp._client
+
+        class Recorded:
+            def __getattr__(self, name):
+                method = getattr(client, name)
+                if not callable(method):
+                    return method
+
+                def call(*args, **kwargs):
+                    calls.append(
+                        (
+                            name,
+                            kwargs.get("probe_only", False),
+                            threading.current_thread() is threading.main_thread(),
+                        )
+                    )
+                    return method(*args, **kwargs)
+
+                return call
+
+        prefill.block_manager.kv.umbp._client = Recorded()
+        return prefill, calls
+
+    def test_off_the_thread_the_ask_is_no_rpc_of_the_pass_and_the_hit_is_the_same(
+        self, engine, seq_factory, monkeypatch
+    ):
+        prefill, calls = self.asking_producer(engine, monkeypatch)
+        bm = prefill.block_manager
+        self.previous_turn(engine, seq_factory)
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+
+        for _ in range(50):
+            _, seqs = prefill.schedule()
+            if seq.id in seqs:
+                break
+            land(bm, seq)
+        assert seq.prefix_cache_hit_tokens == 24 and bm.kv.umbp.blocks_fetched == 6
+        # The probe and the grant of the ask ran on the pool's ask threads; the
+        # scheduler's own thread made only its grants for fresh blocks.
+        assert [c for c in calls if c[1]] and not [c for c in calls if c[1] and c[2]]
+        assert ("allocate", False, False) in calls
+
+    def held_asks(self, prefill, monkeypatch):
+        """The pool's ask threads, run when the test says."""
+        from test_umbp_ask_async import _Jobs
+
+        jobs = _Jobs()
+        monkeypatch.setattr(prefill.block_manager.kv.umbp, "_ask_executor", jobs)
+        return jobs
+
+    def test_a_request_is_asked_for_as_it_arrives_and_admitted_once_answered(
+        self, engine, seq_factory, monkeypatch
+    ):
+        prefill, _ = self.asking_producer(engine, monkeypatch, wait_ms=0)
+        jobs = self.held_asks(prefill, monkeypatch)
+        seq = self.request(seq_factory, TOKENS)
+
+        prefill.add(seq)
+        # Asked on arrival, before any pass: the pass finds it answered.
+        assert len(jobs.jobs) == 1
+        jobs.run()
+        _, seqs = prefill.schedule()
+        assert seq.id in seqs
+
+    def test_an_unanswered_ask_holds_its_request_and_not_the_queue(
+        self, engine, seq_factory, monkeypatch
+    ):
+        prefill, _ = self.asking_producer(engine, monkeypatch, wait_ms=0)
+        jobs = self.held_asks(prefill, monkeypatch)
+        first = self.request(seq_factory, TOKENS)
+        later = self.request(seq_factory, [t + 1000 for t in TOKENS])
+        prefill.add(first)
+        prefill.add(later)
+        assert len(jobs.jobs) == 2
+        jobs.jobs.reverse()  # the later request's probe answers first
+        jobs.run()
+
+        _, seqs = prefill.schedule()
+        assert later.id in seqs and first.id not in seqs
+        assert first.status == SequenceStatus.WAITING and not first.block_table
+        jobs.run()
+        _, seqs = prefill.schedule()
+        assert first.id in seqs
+
+    @pytest.mark.parametrize("asked_on_arrival", [True, False])
+    def test_the_pass_s_wait_covers_an_ask_made_in_the_pass(
+        self, engine, seq_factory, monkeypatch, asked_on_arrival
+    ):
+        """Asked by the pass itself (no ask on arrival, as when the early copy's
+        window or budget left the request out then), a request other pools hold
+        nothing for is admitted in that pass once its probe answers within the
+        pass's wait."""
+        prefill, _ = self.asking_producer(engine, monkeypatch, wait_ms=20)
+        if not asked_on_arrival:
+            monkeypatch.setattr(prefill, "_early_copy_at_arrival", False)
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+
+        _, seqs = prefill.schedule()
+        assert seq.id in seqs
+
 
 class TestShareGroup:
     """Both engines have to land in one group, each rank under its own name."""

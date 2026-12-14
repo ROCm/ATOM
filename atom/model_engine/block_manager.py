@@ -10,7 +10,7 @@ from itertools import islice
 from math import inf, isinf
 from time import monotonic
 from typing import Any
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 import numpy as np
 
@@ -347,6 +347,9 @@ class BlockManager:
         self._shared_prefix_blocks: WeakKeyDictionary[Sequence, int] = (
             WeakKeyDictionary()
         )
+        # Those whose ask was still out when recorded (ATOM_POOL_ASK_ASYNC):
+        # counted at the most it may be given until the pool has the answer.
+        self._shared_prefix_asking: WeakSet[Sequence] = WeakSet()
         self._shared_copy_budget = min(1.0, max(0.0, envs.ATOM_POOL_COPY_BUDGET))
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
@@ -1656,6 +1659,8 @@ class BlockManager:
             # while it is in flight (`shared_prefix_pending`).
             if self.kv.fetch_async(seq.id, chain[local:], tokens_of):
                 self._shared_prefix_blocks[seq] = self.kv.fetch_size(seq.id)
+                if self.kv.ask_pending(seq.id):
+                    self._shared_prefix_asking.add(seq)
             return
         self.kv.fetch(chain[local:], tokens_of)
 
@@ -1709,6 +1714,7 @@ class BlockManager:
             return False
         del self._shared_prefix_asked[seq]
         self._shared_prefix_blocks.pop(seq, None)
+        self._shared_prefix_asking.discard(seq)
         self.shared_prefix_reasks += 1
         logger.info(
             "Request %s: prefix asked for again at admission, %.1f s after the "
@@ -1733,10 +1739,19 @@ class BlockManager:
             return 0
         # One holding blocks was admitted before (preempted, or parked for a
         # receive): its copy is in its block table, not among the free blocks.
-        return sum(blocks.get(seq, 0) for seq in waiting if not seq.block_table)
+        return sum(
+            self.shared_copy_blocks(seq)
+            for seq in waiting
+            if seq in blocks and not seq.block_table
+        )
 
     def shared_copy_blocks(self, seq: Sequence) -> int:
-        """Blocks `seq`'s last copy was given (0: none started)."""
+        """Blocks `seq`'s last copy was given (0: none started); while its
+        ask is out (ATOM_POOL_ASK_ASYNC), the most it may be given."""
+        if seq in self._shared_prefix_asking and not self.kv.ask_pending(seq.id):
+            # Answered since: what the copy was given, or 0.
+            self._shared_prefix_asking.discard(seq)
+            self._shared_prefix_blocks[seq] = self.kv.fetch_size(seq.id)
         return self._shared_prefix_blocks.get(seq, 0)
 
     @property
@@ -4145,6 +4160,8 @@ class BlockManager:
 
     def deallocate(self, seq: Sequence):
         self.kv.release_landed(seq.id)
+        # Aborted or preempted while asking other pools: no copy for it.
+        self.kv.cancel_fetch(seq.id)
         for block_id in reversed(seq.block_table):
             self.kv.free(block_id)
         seq.num_cached_tokens = 0

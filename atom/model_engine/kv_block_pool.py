@@ -218,15 +218,26 @@ class KVBlockPool(ABC):
         return False
 
     def fetch_size(self, owner: Hashable) -> int:
-        """How many blocks `owner`'s background copy in flight was given."""
+        """How many blocks `owner`'s background copy in flight was given;
+        while its ask of other pools is still out (ATOM_POOL_ASK_ASYNC), the
+        most it may be given."""
         return 0
+
+    def ask_pending(self, owner: Hashable) -> bool:
+        """Whether `owner`'s ask of other pools is still out
+        (ATOM_POOL_ASK_ASYNC): its copy, if any, is not on its way yet."""
+        return False
 
     def copy_ask_stats(self) -> dict[str, float]:
         """What `fetch_async` cost its caller's thread so far, cumulative:
         `asks` and those that copied nothing (`asks_empty`), the seconds spent
         asking what other pools hold (`probe_seconds`) and getting blocks to
         copy into (`grant_seconds`), and the seconds of the asks that copied
-        nothing (`empty_seconds`). Empty for a pool that never copies."""
+        nothing (`empty_seconds`). Empty for a pool that never copies. With
+        ATOM_POOL_ASK_ASYNC the two RPCs run off the caller's thread: then
+        `probe_seconds` and `grant_seconds` are the asks' submit and commit
+        on it, and `offthread_probe_seconds` / `offthread_grant_seconds` the
+        RPCs on the ask threads."""
         return {}
 
     def wait_fetch(self, owner: Hashable, timeout_s: float) -> bool:
@@ -244,6 +255,15 @@ class KVBlockPool(ABC):
         """Let go of blocks a landed background copy keeps held for `owner`
         until its admission (ATOM_POOL_COPY_KEEP_LANDED_S). A no-op where
         nothing is kept."""
+
+    def advance_asks(self) -> None:
+        """Take in the answers of asks running off this thread
+        (ATOM_POOL_ASK_ASYNC) and start the copies they allow. `poll_fetches`
+        does it too; a no-op where asking is synchronous."""
+
+    def cancel_fetch(self, owner: Hashable) -> None:
+        """`owner` no longer needs its prefix: an ask of other pools still in
+        flight for it starts no copy. A no-op where there is none."""
 
     def take_block_copies(self) -> tuple[tuple[int, int], ...]:
         """Whole-block copies (source id, destination id) the batch being
