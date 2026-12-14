@@ -519,6 +519,16 @@ class ParallelLMHead(VocabParallelEmbedding):
             or not getattr(context, "running_tokens_are_unified", False)
         ):
             return False
+        # The shard's GEMM runs dp x running_tokens rows and its exchange moves
+        # dp x running_tokens x V/dp logits, both at the padded height of the
+        # busiest rank; the replicated head runs this rank's running_tokens rows
+        # over the whole vocab, a weight read that does not grow with the height.
+        # Past ATOM_DP_LM_HEAD_SHARD_MAX_ROWS (0: no bound) the replicated head is
+        # the cheaper of the two. `running_tokens` is DP-agreed here
+        # (`running_tokens_are_unified`), so every rank answers alike.
+        bound = envs.ATOM_DP_LM_HEAD_SHARD_MAX_ROWS
+        if bound > 0 and int(context.running_tokens) > bound:
+            return False
         return get_forward_context().dp_metadata is not None
 
     @staticmethod

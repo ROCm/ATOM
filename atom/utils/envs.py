@@ -1750,6 +1750,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_LM_HEAD_WIDE_SHARD_MAX_ROWS": lambda: int(
         os.getenv("ATOM_LM_HEAD_WIDE_SHARD_MAX_ROWS", "192")
     ),
+    # The DP-sharded decode head (ATOM_DP_LM_HEAD_MODE allgather / all2all /
+    # argmax) serves a step only while its DP-agreed padded height (each rank's
+    # running_tokens) is at most this many rows; a taller step runs the
+    # replicated head on the rank's own rows. 0 (default): no bound.
+    "ATOM_DP_LM_HEAD_SHARD_MAX_ROWS": lambda: max(
+        0, int(os.getenv("ATOM_DP_LM_HEAD_SHARD_MAX_ROWS", "0"))
+    ),
     # An all-greedy verify (`dp_greedy_verify`: no logprobs, structured output,
     # required channel, relaxed acceptance or context parallelism) that reaches
     # the logits path (no verify head, the DP picks off or not this head) takes
