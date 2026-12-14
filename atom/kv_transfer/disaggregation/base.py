@@ -112,6 +112,11 @@ class KVConnectorBase(ABC):
         """
         return None
 
+    def connect_peers(self, peers: Any) -> int:
+        """Warm the transfer paths to other servers' KV endpoints in the
+        background (a P/D connector's); how many it started. None here."""
+        return 0
+
 
 class KVConnectorSchedulerBase(ABC):
     """Scheduler-side KV connector interface.
@@ -131,6 +136,69 @@ class KVConnectorSchedulerBase(ABC):
     chunk_size: int = 0
     lowers_hbm_hit_to_chunk: bool = False
     supports_early_load: bool = False
+    # Whether some loads of a connector that is no offload tier resume a
+    # suffix prefill when they end, decided per request by
+    # `resumes_prefill_after_load` (a P/D consumer's store resume).
+    store_resumes: bool = False
+    # Whether this connector serves a parallel switch's evacuated requests'
+    # KV to the decode that carries them on (a Mooncake consumer's,
+    # ATOM_PD_EVACUATE_PULL): its sent reports then free blocks too.
+    serves_evacuated: bool = False
+
+    def evacuated_pinned(self) -> int:
+        """Evacuated requests whose KV still waits for its pull."""
+        return 0
+
+    # Whether this connector holds both a P/D producer's sources and an
+    # offload tier's saves of them (a `multi` P with a Store): a retiring P
+    # then keeps serving the sources whose save has not finished
+    # (`Scheduler.publish_source_saves`).
+    tracks_store_saves: bool = False
+
+    def offload_holds(self, seq: Any) -> bool:
+        """Whether an offload tier still saves ``seq``'s blocks."""
+        return bool(self.is_offload and self.should_defer_free(seq))
+
+    def store_confirmed(self, seq: Any) -> bool | None:
+        """Whether an offload tier confirmed the Store holds all of ``seq``'s
+        full prompt chunks; None if this connector cannot tell."""
+        return None
+
+    def source_claims(self, seq: Any) -> bool:
+        """Whether a P/D producer still serves ``seq``'s blocks to a decode."""
+        return bool(not self.is_offload and self.should_defer_free(seq))
+
+    def drop_queued_saves(self, seqs: Any) -> int:
+        """Save no more of ``seqs``: their saves not dispatched yet are
+        dropped (an offload tier's); how many."""
+        return 0
+
+    def pending_work_summary(self) -> dict:
+        """What this connector's pending work is, for a log line: counts
+        (ints) and, for P/D sends awaiting their pull, ``pull_reqs`` (the
+        request ids). Merged across a MultiConnector's members."""
+        return {}
+
+    def set_store_saved(self, transfer_ids: Any) -> None:
+        """The P/D sources whose Store save finished (all of their chunks a
+        retiring P may give up, the decode loading them from the Store)."""
+
+    def resumes_prefill_after_load(self, seq: Any) -> bool:
+        """Whether `seq`'s pending load resumes its prefill when it ends (the
+        scheduler's offload-wake path) rather than its first decode. Read only
+        while `store_resumes`; an offload tier's every load does."""
+        return False
+
+    def source_retired(self, host: str, handshake_port: int, seqs: Any = ()) -> dict:
+        """A P/D producer retired: the receives of ``seqs`` that have not
+        asked it yet prefill locally (a Mooncake consumer's). Ids of those
+        (``resumed``) and of the ones still pulling (``pulling``)."""
+        return {"resumed": [], "pulling": []}
+
+    def take_refused_receive(self, seq: Any) -> bool:
+        """Whether `seq`'s failed receive was refused by a retired producer,
+        so it prefills locally instead of aborting (a Mooncake consumer's)."""
+        return False
 
     def lookup_ready(self, seq: Any) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip."""
@@ -144,6 +212,10 @@ class KVConnectorSchedulerBase(ABC):
     def lookup_would_defer(self, seq: Any) -> bool:
         """`lookup_pending` without starting the window, for probes."""
         return False
+
+    def hbm_hit_chunk(self, seq: Any) -> int:
+        """The chunk grid a store resume of `seq` loads in, 0 when none."""
+        return 0
 
     def held_tier_hit(self, seq: Any) -> int:
         """The tier hit armed for `seq`'s coming load, 0 when none."""

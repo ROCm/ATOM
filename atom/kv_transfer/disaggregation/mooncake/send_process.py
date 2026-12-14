@@ -33,6 +33,10 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 READY, SAVED, STOP = "ready", "saved", "stop"
+# The stage's Store-saved sources (a retiring producer serves the others'
+# pulls) and KV peers to warm the paths to: what the stage's own connector
+# would act on, were its transfers not here.
+STORE_SAVED, WARM = "store_saved", "warm"
 BOUND, DONE, FATAL = "bound", "done", "fatal"
 # Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
 # staging, warm-up and bind. A child that dies is seen at once (EOF).
@@ -91,9 +95,13 @@ def _ipc_handle(base: int, handles: dict[int, bytes]) -> bytes:
     maps a handle once (`_open`), so every region of one allocation must name it
     by the same bytes."""
     from atom.mono.runtime.hip_ipc import get_ipc_handle
+    from atom.parallel_switch.runtime import shared_pool_handle
 
     if base not in handles:
-        handles[base] = get_ipc_handle(base)
+        # a parallel switch guest's KV pool is its owner's, mapped: the
+        # owner's handle names it (a mapped allocation exports none)
+        shared = shared_pool_handle(base)
+        handles[base] = shared if shared is not None else get_ipc_handle(base)
     return handles[base]
 
 
@@ -219,6 +227,12 @@ class StageLink:
     def saved(self, entries: dict) -> None:
         self._queue.put((SAVED, entries))
 
+    def store_saved(self, transfer_ids) -> None:
+        self._queue.put((STORE_SAVED, list(transfer_ids)))
+
+    def warm(self, peers: list) -> None:
+        self._queue.put((WARM, list(peers)))
+
     def ready(self, event, req_ids: list) -> None:
         self._queue.put((READY, (event, list(req_ids))))
 
@@ -324,6 +338,21 @@ def stage_class():
 
         def cache_saved_prefills(self, entries: dict) -> None:
             self._send_process.saved(entries)
+
+        def start_load_kv(self, metadata) -> None:
+            super().start_load_kv(metadata)
+            # The retire decisions run in the send process: it needs the set.
+            saved = getattr(metadata, "store_saved_sources", None)
+            if saved is not None and self._send_process is not None:
+                self._send_process.store_saved(saved["ids"])
+
+        def connect_peers(self, peers) -> int:
+            """The send process opens the P->D paths (and reads the decodes'
+            pools), with the engine the transfers use."""
+            if self._send_process is None or not peers:
+                return 0
+            self._send_process.warm(list(peers))
+            return len(peers)
 
         def get_finished(self):
             released = self._send_process.poll_done()  # raises once it is gone
@@ -606,7 +635,16 @@ def _follow_stage(connector, from_stage) -> None:
             return
         if kind == READY:
             connector._ready.mark(payload)
+            connector._track_unpulled(payload)
         elif kind == SAVED:
             connector.cache_saved_prefills(payload)
+        elif kind == STORE_SAVED:
+            with connector._unpulled_lock:
+                connector._store_saved_sources = frozenset(payload)
+        elif kind == WARM:
+            try:
+                connector.connect_peers(payload)
+            except Exception:
+                logger.warning("warming the P->D paths failed", exc_info=True)
         else:
             return

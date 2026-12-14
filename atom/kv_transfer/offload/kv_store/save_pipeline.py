@@ -80,7 +80,8 @@ class RequestResult:
     native_ms: float = 0.0
     problem: str | None = None
     kind: str = "put_failed"
-    read_from: int | None = None  # the save's lowest chunk read or found held
+    # the save's chunks neither read nor found held (None: not noted yet)
+    unread: range | None = None
 
 
 class Lookahead:
@@ -331,13 +332,13 @@ class Sender:
                 self.condition.wait()
             return state
 
-    def note_read_from(self, req: LMCacheReqMeta, read_from: int) -> None:
+    def note_unread(self, req: LMCacheReqMeta, unread: range) -> None:
         with self.lock:
-            self.results[self._key(req)].read_from = read_from
+            self.results[self._key(req)].unread = unread
 
-    def read_from(self, req: LMCacheReqMeta) -> int | None:
+    def unread(self, req: LMCacheReqMeta) -> range | None:
         with self.lock:
-            return self.results[self._key(req)].read_from
+            return self.results[self._key(req)].unread
 
     def forget_request(self, req: LMCacheReqMeta) -> None:
         with self.lock:

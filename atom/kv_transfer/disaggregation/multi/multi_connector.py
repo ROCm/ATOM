@@ -299,6 +299,14 @@ class MultiConnectorMetadata(ConnectorMetadata):
 class MultiConnector(KVConnectorBase):
     """Worker-side composite connector (one instance per TP rank)."""
 
+    def connect_peers(self, peers) -> int:
+        """Every member's `connect_peers` (the P/D one warms its paths)."""
+        return sum(
+            int(fn(peers))
+            for fn in (getattr(c, "connect_peers", None) for c in self._connectors)
+            if callable(fn)
+        )
+
     def __init__(self, config: Any) -> None:
         self._connectors = _build_subconnectors(config, role="worker")
         # Producer if any sub is a producer (moriio kv_producer drives the
@@ -451,6 +459,24 @@ class MultiConnector(KVConnectorBase):
 # ---------------------------------------------------------------------------
 
 
+def _store_layout(config: Any) -> dict | None:
+    """The ``{namespace, world, chunk_tokens}`` of the Mooncake Store this
+    server's ``mooncake_store`` sub writes, as the router reads it
+    (`offload_report`); None without one, or when it cannot be computed."""
+    try:
+        from atom.kv_transfer.offload.report import offload_report
+
+        report = offload_report(config)
+    except Exception:
+        logger.warning("no Mooncake Store layout for the P/D handoff", exc_info=True)
+        return None
+    if report is None:
+        return None
+    layout = {k: report[k] for k in ("namespace", "world", "chunk_tokens")}
+    logger.info("P/D handoff names the Mooncake Store layout %s", layout)
+    return layout
+
+
 class MultiConnectorScheduler(KVConnectorSchedulerBase):
     """Scheduler-side composite connector."""
 
@@ -477,6 +503,10 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def lowers_hbm_hit_to_chunk(self):
         tier = self._prefetch_tier()
         return tier is not None and tier.lowers_hbm_hit_to_chunk
+
+    def hbm_hit_chunk(self, seq):
+        tier = self._prefetch_tier()
+        return 0 if tier is None else int(tier.hbm_hit_chunk(seq))
 
     def held_tier_hit(self, seq):
         tier = self._prefetch_tier()
@@ -602,6 +632,23 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         # belong to whichever sub armed the load, not to whichever sub hosts the
         # state tier -- see `_load_owner` (review round 5, finding 1).
         self._load_winner: dict = {}
+        # A P/D producer beside an offload tier: a retiring P keeps serving
+        # the sources whose save has not finished (`set_store_saved`).
+        self.tracks_store_saves = any(c.is_offload for c in self._connectors) and any(
+            getattr(c, "is_producer", False) and not c.is_offload
+            for c in self._connectors
+        )
+        # A P/D producer beside a `mooncake_store` offload names the Store key
+        # layout in its handoff, so a decode can resume from P's objects.
+        producers = [
+            c
+            for c in self._connectors
+            if getattr(c, "is_producer", False) and hasattr(c, "store_layout")
+        ]
+        if producers:
+            layout = _store_layout(config)
+            for connector in producers:
+                connector.store_layout = layout
 
     def _load_owner(self, seq: Any):
         """The sub that armed this request's KV load, or None.
@@ -927,6 +974,51 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         if c is not None and hasattr(c, "should_park_partial_prefill_for_load"):
             return c.should_park_partial_prefill_for_load(seq)
         return False
+
+    def offload_holds(self, seq: Any) -> bool:
+        return any(c.is_offload and c.should_defer_free(seq) for c in self._connectors)
+
+    def store_confirmed(self, seq: Any) -> bool | None:
+        """The offload members' answer (all must confirm); None if none can
+        tell."""
+        answers = [
+            fn(seq)
+            for c in self._connectors
+            if getattr(c, "is_offload", False)
+            and callable(fn := getattr(c, "store_confirmed", None))
+        ]
+        answers = [a for a in answers if a is not None]
+        return all(answers) if answers else None
+
+    def source_claims(self, seq: Any) -> bool:
+        return any(
+            not c.is_offload and c.should_defer_free(seq) for c in self._connectors
+        )
+
+    def drop_queued_saves(self, seqs: Any) -> int:
+        return sum(int(drop(seqs)) for drop in self._sub_methods("drop_queued_saves"))
+
+    def kv_endpoint(self) -> dict | None:
+        """The first member's that has one (the P/D connector's)."""
+        for fn in self._sub_methods("kv_endpoint"):
+            got = fn()
+            if got:
+                return got
+        return None
+
+    def pending_work_summary(self) -> dict:
+        merged: dict = {}
+        for summary in self._sub_methods("pending_work_summary"):
+            for key, value in summary().items():
+                if isinstance(value, (set, frozenset)):
+                    merged[key] = frozenset(merged.get(key, ())) | value
+                else:
+                    merged[key] = merged.get(key, 0) + value
+        return merged
+
+    def set_store_saved(self, transfer_ids: Any) -> None:
+        for update in self._sub_methods("set_store_saved"):
+            update(transfer_ids)
 
     def should_defer_free(self, seq: Any) -> bool:
         # Defer if ANY sub wants to defer (so neither a pending save nor a

@@ -66,7 +66,14 @@ from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.segment_tokenizer import PrefixEncoding
-from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
+from atom.model_engine.sequence import (
+    PD_RESUME,
+    PD_RESUME_OUTPUT_IDS,
+    PD_RESUME_TEXT_TOKENS,
+    PD_STREAM,
+    leaves_media_on_prefill,
+    new_token_ids,
+)
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.processing import prepare_multimodal_inputs
 from atom.multimodal.registry import get_native_multimodal_processor
@@ -207,6 +214,7 @@ from .streaming_dispatch import (
     call_soon_unless_closed,
     enable_delta_reuse,
     oldest_waiting_since,
+    prime_resumed,
 )
 from .tool_parser import (
     ToolCallStreamParser,
@@ -999,6 +1007,9 @@ def _abort_submitted(seqs) -> None:
 
 
 async def _submit_engine_requests(seqs):
+    if _recent_prompts is not None:  # a parallel switch server's warm-up list
+        for seq in seqs:
+            _recent_prompts.record(seq.prompt_token_ids)
     if not any(is_structured(seq) for seq in seqs):
         try:
             engine.core_mgr.add_request(seqs)
@@ -1797,6 +1808,145 @@ def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     check_media_handoff(params, _get_engine_max_model_len())
 
 
+def resume_engine_params(request, n: int) -> dict[str, Any]:
+    """`_resume_engine_params`; a leg that will not pull the KV an evacuated
+    decode kept for it (a refused leg, a handoff of other tokens) tells that
+    decode at once (`release_declined_pull`), which would otherwise hold it
+    until ATOM_PD_EVACUATED_SOURCE_S."""
+    try:
+        params = _resume_engine_params(request, n)
+    except ValueError:
+        release_declined_pull(request)
+        raise
+    if not params.get("do_remote_prefill"):
+        release_declined_pull(request)
+    return params
+
+
+# The Mooncake side channel's release message (mooncake_connector.MSG_RELEASE),
+# spelled here so the frontend does not import the transfer engine.
+_MSG_RELEASE = b"release"
+
+
+def release_declined_pull(request, send=None) -> None:
+    """Release the KV of ``request.atom_resume.handoff`` on the evacuated
+    decode that keeps it: a release to each of its ranks, counted as all its
+    readers' (`MooncakeConnector._record_release`). Best effort, off the
+    caller's thread."""
+    handoff = (request.atom_resume or {}).get("handoff")
+    if not isinstance(handoff, dict) or not handoff.get("pd_evacuated"):
+        return
+    import threading
+
+    import msgpack
+
+    try:
+        from atom.kv_transfer.disaggregation.port_offset import (
+            side_channel_port_offset,
+        )
+
+        tp = max(1, int(handoff.get("tp_size") or 1))
+        dp_rank = int(handoff.get("remote_dp_rank") or 0)
+        dp_size = max(1, int(handoff.get("remote_dp_size") or 1))
+        base = int(handoff["remote_handshake_port"])
+        host = str(handoff["remote_host"])
+        payload = msgpack.dumps(
+            {"transfer_id": handoff["transfer_id"], "consumer_tp_size": 1}
+        )
+        addrs = [
+            f"tcp://{host}:{base + side_channel_port_offset(dp_rank, r, tp, 0, 1, dp_size)}"
+            for r in range(tp)
+        ]
+    except (KeyError, TypeError, ValueError):
+        logger.warning("evacuated handoff without a source endpoint: not released")
+        return
+    logger.info(
+        "declining the pull of evacuated transfer %s: releasing it on %s",
+        handoff.get("transfer_id"),
+        addrs,
+    )
+    if send is None:
+        send = _send_releases
+    threading.Thread(target=send, args=(addrs, payload), daemon=True).start()
+
+
+def _send_releases(addrs: list[str], payload: bytes) -> None:
+    import zmq
+
+    context = zmq.Context.instance()
+    for addr in addrs:
+        sock = context.socket(zmq.DEALER)
+        try:
+            sock.setsockopt(zmq.LINGER, 5000)
+            sock.connect(addr)
+            sock.send_multipart([_MSG_RELEASE, payload])
+        except Exception:
+            logger.exception("releasing an evacuated transfer on %s failed", addr)
+        finally:
+            sock.close()
+
+
+def _resume_engine_params(request, n: int) -> dict[str, Any]:
+    """The engine's ``kv_transfer_params`` for a decode leg a parallel switch
+    evacuated from another decode (``request.atom_resume``): no P/D receive,
+    P's Store key layout (a store resume of the prompt, or a recompute), and
+    the tokens the evacuated decode made, which the frontend makes the
+    request's first outputs (`resume_outputs`)."""
+    made = (request.atom_resume or {}).get("output_token_ids") or []
+    if not isinstance(made, list) or not all(
+        isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in made
+    ):
+        raise ValueError("atom_resume.output_token_ids must list token ids")
+    if n != 1:
+        raise ValueError("a resumed decode leg has one choice (n=1)")
+    if made and not request.stream:
+        raise ValueError("only a stream resumes after tokens it already sent")
+    if made and request.logprobs:
+        raise ValueError("a stream with logprobs cannot resume after its tokens")
+    handoff = request.kv_transfer_params or {}
+    if leaves_media_on_prefill(handoff):
+        raise ValueError(
+            "an image decode leg cannot resume: its prefill kept the image"
+        )
+    params: dict[str, Any] = {PD_RESUME: True, PD_RESUME_OUTPUT_IDS: list(made)}
+    text_tokens = (request.atom_resume or {}).get("text_tokens")
+    if text_tokens is not None:
+        if isinstance(text_tokens, bool) or not isinstance(text_tokens, int):
+            raise ValueError("atom_resume.text_tokens must be an integer")
+        params[PD_RESUME_TEXT_TOKENS] = text_tokens
+    for key in ("store_layout", "store_owners"):
+        if key in handoff:
+            params[key] = handoff[key]
+    pull = _evacuated_pull(request, made)
+    if pull is not None:
+        # The evacuated decode kept the KV: a P/D receive from it, the last
+        # made token its first token; the Store resume above if it fails.
+        params.update(pull)
+        params["do_remote_prefill"] = True
+        params["first_token_id"] = made[-1]
+    return params
+
+
+def _evacuated_pull(request, made: list[int]) -> dict[str, Any] | None:
+    """The handoff of the decode that kept this stream's KV
+    (``atom_resume.handoff``), if it describes exactly the tokens made."""
+    handoff = (request.atom_resume or {}).get("handoff")
+    if not isinstance(handoff, dict) or not handoff.get("pd_evacuated"):
+        return None
+    if not made or handoff.get("num_output_tokens") != len(made):
+        logger.warning(
+            "evacuated handoff names %s tokens, the stream carried %d: "
+            "recomputing instead of pulling",
+            handoff.get("num_output_tokens"),
+            len(made),
+        )
+        return None
+    if handoff.get("first_token_id") != made[-1]:
+        logger.warning("evacuated handoff's last token differs: recomputing")
+        return None
+    return dict(handoff)
+
+
 def _engine_kv_transfer_params(
     kv_transfer_params: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
@@ -1949,6 +2099,14 @@ async def setup_streaming_request(
     assert _stream_batch_dispatcher is not None
     detokenizer = _stream_batch_dispatcher.new_state(
         decode=decode and not sampling_params.logprobs
+    )
+    # A stream another decode began: decode its tokens here first, so the
+    # deltas continue where it stopped.
+    prime_resumed(
+        stream_collector,
+        detokenizer.detokenizer,
+        list((kv_transfer_params or {}).get(PD_RESUME_OUTPUT_IDS) or ()),
+        (kv_transfer_params or {}).get(PD_RESUME_TEXT_TOKENS),
     )
 
     def stream_callback(request_output: RequestOutput) -> None:
@@ -2915,6 +3073,23 @@ async def _chat_completions(
                 preserve_tool_call_arguments=preserve_tool_call_arguments,
                 **merged_kwargs,
             )
+
+        if request.atom_resume is not None:
+            # Evacuated from another decode: never a pull from P, which may
+            # have freed this KV long ago.
+            kv_transfer_params = resume_engine_params(request, effective_n)
+        if (
+            request.stream
+            and envs.ATOM_PD_EVACUATE_PULL
+            and kv_transfer_params
+            and (
+                kv_transfer_params.get("do_remote_prefill")
+                or kv_transfer_params.get(PD_RESUME)
+            )
+        ):
+            # A streamed decode leg: an evacuation keeps its KV for the
+            # decode that carries the stream on (ATOM_PD_EVACUATE_PULL).
+            kv_transfer_params = {**kv_transfer_params, PD_STREAM: True}
 
         # The K3 template may open the reasoning channel in text or token IDs.
         _reasoning = reasoning_channel(
@@ -4258,12 +4433,56 @@ async def list_models():
     ).model_dump(exclude_none=True)
 
 
+# A parallel switch pair's server that is not the one serving (the guest until
+# its first start) answers /health 503 with this, so a router sends it nothing,
+# and refuses requests sent to it anyway. Whether a server serves is a file in
+# the pair's directory, so every front-end process of it reads the same.
+PARALLEL_SWITCH_STOPPED = "parallel switch: stopped"
+# The latest prompt of each recent conversation (`parallel_switch.prefetch`);
+# made on the first /parallel_switch call, kept from then on.
+_recent_prompts = None
+_warm_ups: set = set()
+
+
+def _parallel_switch_serving(role: str) -> bool:
+    from atom.parallel_switch.runtime import read_text, serving_file
+
+    d = engine.config.parallel_switch_dir
+    return read_text(d, serving_file(role), "1" if role == "owner" else "0") == "1"
+
+
+def _parallel_switch_stopped() -> bool:
+    config = getattr(engine, "config", None)
+    if not getattr(config, "parallel_switch_dir", ""):
+        return False
+    return not _parallel_switch_serving(config.parallel_switch_role)
+
+
+@app.middleware("http")
+async def _refuse_requests_while_switched_away(request: Request, call_next):
+    """A parallel switch pair's server not serving runs no request: its weights
+    may be in the other server's layout. /v1/models only describes the
+    server, so a router can register it while it is stopped."""
+    if (
+        request.url.path.startswith("/v1/")
+        and request.url.path != "/v1/models"
+        and _parallel_switch_stopped()
+    ):
+        return JSONResponse(
+            status_code=503,
+            content={"error": {"message": PARALLEL_SWITCH_STOPPED, "code": 503}},
+        )
+    return await call_next(request)
+
+
 def health_problem() -> str | None:
     """/health's 503 detail, or None while it answers 200; HealthCheck reads it too."""
     if encoder is not None:
         return None
     if engine is None or not engine.core_mgr.is_healthy():
         return "Engine workers unavailable"
+    if _parallel_switch_stopped():
+        return PARALLEL_SWITCH_STOPPED
     if (lost := weight_session.lost()) is not None:
         return lost
     dead = _frontend_hub.dead_workers() if _frontend_hub is not None else []
@@ -4542,6 +4761,316 @@ async def model_weight_status():
     return status
 
 
+def _parallel_switch_warm_up(body: dict) -> int:
+    """After a start: one-token requests for the conversations to warm up
+    (``body["prompts"]``: token id lists from the router, else this server's
+    ``body["warm"]`` most recent ones), a few at a time in the background.
+    Their KV loads as any request's does; the server serves meanwhile."""
+    from atom.parallel_switch.prefetch import warm_up
+
+    prompts = body.get("prompts") or _recent_prompts.latest(int(body.get("warm") or 0))
+    if not prompts:
+        return 0
+    tag = uuid.uuid4().hex[:8]
+
+    async def run_one(tokens: list[int], i: int) -> None:
+        params = SamplingParams(max_tokens=1, temperature=0.0)
+        async for _ in generate_async(tokens, params, f"ps-warm-{tag}-{i}"):
+            pass
+
+    task = asyncio.create_task(
+        warm_up(prompts, run_one, int(body.get("warm_concurrency") or 4))
+    )
+    _warm_ups.add(task)
+    task.add_done_callback(_warm_ups.discard)
+    return len(prompts)
+
+
+def _pd_producer_endpoint() -> dict | None:
+    """This P/D producer's address as its handoffs name it to a decode
+    (`producer_endpoint`): the host and the base handshake port."""
+    from atom.utils.network import get_ip
+
+    cfg = getattr(engine.config, "kv_transfer_config", None) or {}
+    subs = cfg.get("connectors") if cfg.get("kv_connector") == "multi" else [cfg]
+    for sub in subs or []:
+        if (
+            sub.get("kv_connector") == "mooncake"
+            and sub.get("kv_role") == "kv_producer"
+        ):
+            return {"host": get_ip(), "handshake_port": int(sub["handshake_port"])}
+    return None
+
+
+async def _parallel_switch_retire(d: str, role: str) -> dict:
+    """Retire this P/D producer (a pair's guest), the first step of a switch
+    to decode: no request comes any more (/health and /v1 answer 503); after
+    its step, each prefill not done ends with a 503 the router resends to
+    another P (`EngineCore.pd_retire`), its computed chunks saved to the
+    Store; a finished prefill no decode has asked for yet is given up, which
+    the router tells the decodes (``source_retired``) so they load it from the
+    Store. The answer's ``source`` is this producer as those decodes know it.
+    The "stop" that follows waits for what is in flight."""
+    from atom.model_engine.engine_utility import PD_RETIRE_CMD
+    from atom.model_engine.request import SERVER_ABORT_REASON
+    from atom.parallel_switch.runtime import RETIRE_FILE, serving_file, write_text
+
+    write_text(d, serving_file(role), "0")
+    await asyncio.to_thread(write_text, d, RETIRE_FILE, "1")
+    t0 = time.perf_counter()
+    try:
+        replies = await asyncio.to_thread(
+            engine.core_mgr.broadcast_utility_command_sync,
+            PD_RETIRE_CMD,
+            900.0,
+            reason=SERVER_ABORT_REASON + PARALLEL_SWITCH_STOPPED,
+        )
+    except Exception as e:
+        logger.exception("parallel switch retire failed")
+        raise HTTPException(status_code=500, detail=f"retire failed: {e!s}") from e
+    return {
+        "action": "retire",
+        "seconds": time.perf_counter() - t0,
+        "results": [r.get("result") for r in replies],
+        "source": _pd_producer_endpoint(),
+    }
+
+
+async def _parallel_switch_evacuate(d: str, role: str) -> dict:
+    """Take this P/D decode (a pair's owner) away, the first step of a switch
+    to prefill: no request comes any more, and after its step every request it
+    has ends; a stream with an ``atom_evacuated`` frame carrying the tokens it
+    made, which the router resumes on another decode, any other with a 503 the
+    router resends (`EngineCore.pd_evacuate`). The "stop" that follows waits
+    for what is in flight."""
+    from atom.entrypoints.openai.protocol import PARALLEL_SWITCH_EVACUATED
+    from atom.model_engine.engine_utility import PD_EVACUATE_CMD
+    from atom.model_engine.request import SERVER_ABORT_REASON
+    from atom.parallel_switch.runtime import serving_file, write_text
+
+    write_text(d, serving_file(role), "0")
+    t0 = time.perf_counter()
+    try:
+        replies = await asyncio.to_thread(
+            engine.core_mgr.broadcast_utility_command_sync,
+            PD_EVACUATE_CMD,
+            900.0,
+            reason=SERVER_ABORT_REASON + PARALLEL_SWITCH_EVACUATED,
+        )
+    except Exception as e:
+        logger.exception("parallel switch evacuate failed")
+        raise HTTPException(status_code=500, detail=f"evacuate failed: {e!s}") from e
+    return {
+        "action": "evacuate",
+        "seconds": time.perf_counter() - t0,
+        "results": [r.get("result") for r in replies],
+    }
+
+
+async def _parallel_switch_source_retired(body: dict) -> dict:
+    """On a decode: the P/D producer ``body["source"]`` retires. What waits
+    for its KV and has not asked for it yet loads it from the Store at its
+    next step; what is pulling it goes on."""
+    from atom.model_engine.engine_utility import PD_SOURCE_RETIRED_CMD
+
+    source = body.get("source") if isinstance(body, dict) else None
+    if not isinstance(source, dict):
+        raise HTTPException(status_code=400, detail='body needs {"source": {...}}')
+    t0 = time.perf_counter()
+    try:
+        replies = await asyncio.to_thread(
+            engine.core_mgr.broadcast_utility_command_sync,
+            PD_SOURCE_RETIRED_CMD,
+            60.0,
+            **source,
+        )
+    except Exception as e:
+        logger.exception("parallel switch source_retired failed")
+        raise HTTPException(
+            status_code=500, detail=f"source_retired failed: {e!s}"
+        ) from e
+    return {
+        "action": "source_retired",
+        "seconds": time.perf_counter() - t0,
+        "results": [r.get("result") for r in replies],
+    }
+
+
+async def _parallel_switch_kv_peers(body: dict) -> dict:
+    """``{"action": "kv_endpoint"}``: where this server's KV connector is
+    reached (``endpoint``); ``{"action": "connect_peers", "peers": [...]}``:
+    warm the transfer paths to those endpoints in the background (a decode
+    then pulls an evacuated decode's KV without a first-contact handshake)."""
+    from atom.model_engine.engine_utility import (
+        KV_CONNECT_PEERS_CMD,
+        KV_ENDPOINT_CMD,
+    )
+
+    action = body["action"]
+    t0 = time.perf_counter()
+    if action == "kv_endpoint":
+        cmd, kwargs = KV_ENDPOINT_CMD, {}
+    else:
+        peers = body.get("peers")
+        if not isinstance(peers, list):
+            raise HTTPException(status_code=400, detail='body needs {"peers": [...]}')
+        cmd, kwargs = KV_CONNECT_PEERS_CMD, {"peers": peers}
+    try:
+        replies = await asyncio.to_thread(
+            engine.core_mgr.broadcast_utility_command_sync, cmd, 60.0, **kwargs
+        )
+    except Exception as e:
+        logger.exception(f"parallel switch {action} failed")
+        raise HTTPException(status_code=500, detail=f"{action} failed: {e!s}") from e
+    results = [r.get("result") for r in replies]
+    answer = {
+        "action": action,
+        "seconds": time.perf_counter() - t0,
+        "results": results,
+    }
+    if action == "kv_endpoint":
+        # one per DP engine: a peer warms the path to each
+        answer["endpoints"] = [r for r in results if isinstance(r, dict)]
+    return answer
+
+
+@_engine_route("/parallel_switch", methods=["POST"])
+async def parallel_switch(raw_request: Request):
+    """One step of a switch between the two servers that share this server's
+    GPUs and weight arenas (``--parallel-switch-dir``): ``{"action": "drain"}``
+    (answer /health 503 so a router sends nothing new), ``{"action": "stop"}``
+    (serve nothing; what runs waits), ``{"action": "start"}`` (serve again),
+    or, on the owner, ``{"action": "move", "to": "guest" | "owner"}`` (move
+    the weights to that server's layout; both servers stopped). A switch to
+    the guest: stop the owner, move to guest, start the guest; back: stop
+    the guest, move to owner, start the owner."""
+    from atom.model_engine.engine_utility import (
+        PARALLEL_SWITCH_CMD,
+        PAUSE_GENERATION_CMD,
+        RESUME_GENERATION_CMD,
+        WEIGHTS_IN_USE_CMD,
+        WEIGHTS_STOPPED_CMD,
+    )
+    from atom.parallel_switch.runtime import (
+        LAYOUT_FILE,
+        read_text,
+        serving_file,
+        write_text,
+    )
+
+    config = engine.config
+    try:
+        body = await raw_request.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and body.get("action") == "source_retired":
+        # any P/D decode, in a pair or not
+        return await _parallel_switch_source_retired(body)
+    if isinstance(body, dict) and body.get("action") in (
+        "kv_endpoint",
+        "connect_peers",
+    ):
+        # any P/D server, in a pair or not
+        return await _parallel_switch_kv_peers(body)
+    if not getattr(config, "parallel_switch_dir", ""):
+        raise HTTPException(status_code=404, detail="no --parallel-switch-dir")
+    d, role = config.parallel_switch_dir, config.parallel_switch_role
+    other = "guest" if role == "owner" else "owner"
+    global _recent_prompts
+    if _recent_prompts is None:
+        from atom.parallel_switch.prefetch import RecentPrompts
+
+        _recent_prompts = RecentPrompts()
+    action = body.get("action") if isinstance(body, dict) else None
+    if action == "drain":
+        # /health answers 503 from now on, so a router stops sending; what
+        # was sent still runs (the "stop" that follows holds it)
+        write_text(d, serving_file(role), "0")
+        return {"action": action, "seconds": 0.0, "results": []}
+    if action == "retire":
+        return await _parallel_switch_retire(d, role)
+    if action == "evacuate":
+        return await _parallel_switch_evacuate(d, role)
+    if action == "evacuated_status":
+        # how many evacuated requests' KV still waits for its pull
+        from atom.model_engine.engine_utility import PD_EVACUATED_PINNED_CMD
+
+        replies = await asyncio.to_thread(
+            engine.core_mgr.broadcast_utility_command_sync,
+            PD_EVACUATED_PINNED_CMD,
+            60.0,
+        )
+        results = [r.get("result") for r in replies]
+        pinned = sum(int((r or {}).get("pinned", 0)) for r in results)
+        return {"action": action, "pinned": pinned, "results": results}
+    if action == "start" and (now := read_text(d, LAYOUT_FILE, "owner")) != role:
+        raise HTTPException(
+            status_code=409, detail=f"the weights are in the {now} layout, not {role}'s"
+        )
+    if action == "move" and _parallel_switch_serving(other):
+        raise HTTPException(
+            status_code=409, detail=f"stop the {other} first: it is serving"
+        )
+    # A PP head drains its pipeline on a pause (`_pp_head_first`); without PP
+    # weights_stopped also waits for what the runners already launched.
+    pp = engine.config.pipeline_parallel_size > 1
+    if action == "stop":
+        cmd, kwargs = (PAUSE_GENERATION_CMD if pp else WEIGHTS_STOPPED_CMD), {}
+    elif action == "start":
+        cmd, kwargs = (RESUME_GENERATION_CMD if pp else WEIGHTS_IN_USE_CMD), {}
+    elif action == "clear":
+        # a shared KV pool: what this server cached is gone once the other
+        # writes the pool (drops its prefix index). With nothing to recompute
+        # it does not wait for its KV transfers in flight: it publishes the
+        # pool bytes they still use, and locks the blocks over what the other
+        # server's still use (`atom/parallel_switch/kv_handover.py`)
+        cmd, kwargs = "clear_kv_cache", {}
+    elif action == "move":
+        cmd = PARALLEL_SWITCH_CMD
+        kwargs = {"to": body.get("to"), "check": bool(body.get("check"))}
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                'body must be {"action": "drain" | "stop" | "clear" | "start" | '
+                '"move"}'
+            ),
+        )
+    t0 = time.perf_counter()
+    try:
+        replies = await asyncio.to_thread(
+            engine.core_mgr.broadcast_utility_command_sync, cmd, 900.0, **kwargs
+        )
+    except Exception as e:
+        logger.exception(f"parallel switch {action} failed")
+        raise HTTPException(status_code=500, detail=f"{action} failed: {e!s}") from e
+    if action == "stop":
+        write_text(d, serving_file(role), "0")
+    elif action == "start":
+        write_text(d, serving_file(role), "1")
+        if role == "guest":
+            from atom.parallel_switch.runtime import retire_path
+
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(retire_path(d))
+        warm = _parallel_switch_warm_up(body)
+        if warm:
+            replies.append({"result": {"warming": warm}})
+    answer = {
+        "action": action,
+        "seconds": time.perf_counter() - t0,
+        "results": [r.get("result") for r in replies],
+    }
+    if action == "clear":
+        # a shared pool's handover (`kv_handover`): bytes this server's
+        # transfers still use, blocks of it locked for the other's
+        keys = ("published_bytes", "locked_blocks", "locked_pct", "locked_slots")
+        answer["handover"] = [
+            {k: r[k] for k in keys if k in r} for r in replies if isinstance(r, dict)
+        ]
+    return answer
+
+
 @_engine_route("/start_profile", methods=["POST"])
 async def start_profile():
     """Start profiling the engine."""
@@ -4729,6 +5258,11 @@ def main():
             parser.error(refusal)
 
     engine_args = EngineArgs.from_cli_args(args)
+    if engine_args.parallel_switch_dir:
+        from atom.parallel_switch.runtime import retire_path
+        from atom.process_env import setup_parallel_switch_server
+
+        setup_parallel_switch_server(retire_path(engine_args.parallel_switch_dir))
     if engine_args.encoder_only:
         if args.api_server_count > 1:
             parser.error("--encoder-only serves from one process")

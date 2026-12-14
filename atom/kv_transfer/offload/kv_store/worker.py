@@ -27,7 +27,7 @@ Completion protocol, per worker and operation:
   reports the failure without the quiescent claim. A pipelined save instead
   first waits for its native puts, then, only if a fresh device fence proves
   the source idle, claims the source quiescent and reports source-safe every
-  chunk below the lowest one read (on the staged path that can repeat a group
+  chunk it never reached (on the staged path that can repeat a group
   already reported before a later one raised; the aggregators drop repeats).
 * A chunk the store already holds when a save reaches its window is neither
   read nor put: it is source-safe at once and counts as stored, so a save
@@ -54,6 +54,7 @@ answers (``_put_chunks`` / ``_settle_put``, ``_get_chunks`` /
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import Counter
@@ -141,17 +142,49 @@ def _tail_first_windows(start: int, end: int, size: int) -> list[range]:
     return windows
 
 
+def _save_windows(start: int, end: int, size: int, head_first: bool) -> list[range]:
+    """A save's windows: the lowest first when ``head_first``, else the highest."""
+    return (_head_first_windows if head_first else _tail_first_windows)(
+        start, end, size
+    )
+
+
+def _saves_head_first() -> bool:
+    """Whether a save starting now goes in prefix order.
+
+    Tail first by default: the source blocks then become reusable highest
+    first, the order the block manager frees a request's blocks in, so the
+    HBM prefix cache keeps its prefixes longest. Head first while a parallel
+    switch retires this producer (``ATOM_PD_RETIRE_FILE`` exists), or always
+    with ``ATOM_STORE_SAVE_HEAD_FIRST``: a save cut short then leaves the
+    chunks below where it stopped, a prefix a later lookup hits, where tail
+    first leaves a suffix nothing reaches.
+    """
+    if envs.ATOM_STORE_SAVE_HEAD_FIRST:
+        return True
+    path = envs.ATOM_PD_RETIRE_FILE
+    return bool(path) and os.path.exists(path)
+
+
+def _unread_after(unread: range, segment: range) -> range:
+    """``unread`` less ``segment``, read from either of its ends."""
+    if segment.stop >= unread.stop:
+        return range(unread.start, min(unread.stop, segment.start))
+    return range(max(unread.start, segment.stop), unread.stop)
+
+
 def _stream_chunks(
     segments: Iterable[tuple[range, bool, list[str], float | None]],
     batch_chunks: int,
     reserve: Callable[[], None],
+    head_first: bool = False,
 ) -> Iterator[tuple[range, bool, list[str], float | None]]:
-    """Split each segment into batches, highest first, reusing its lookup.
+    """Split each segment into batches, in the save's order, reusing its lookup.
 
     ``reserve`` runs before each batch the store does not hold is yielded.
     """
     for segment, held, keys, lookup_ms in segments:
-        for run in _tail_first_windows(segment.start, segment.stop, batch_chunks):
+        for run in _save_windows(segment.start, segment.stop, batch_chunks, head_first):
             if not held:
                 reserve()
             offset = run.start - segment.start
@@ -164,8 +197,11 @@ def _head_first_windows(start: int, end: int, size: int) -> list[range]:
     return [range(low, min(end, low + size)) for low in range(start, end, size)]
 
 
-def _held_runs(window: range, held: list[bool]) -> list[tuple[range, bool]]:
-    """``window`` in maximal runs of chunks alike in ``held``, the highest first.
+def _held_runs(
+    window: range, held: list[bool], head_first: bool = False
+) -> list[tuple[range, bool]]:
+    """``window`` in maximal runs of chunks alike in ``held``, the highest
+    first (the lowest when ``head_first``).
 
     ``held[i]`` is chunk ``window[i]``'s.
     """
@@ -178,7 +214,7 @@ def _held_runs(window: range, held: list[bool]) -> list[tuple[range, bool]]:
             low -= 1
         runs.append((range(low, high), state))
         high = low
-    return runs
+    return runs[::-1] if head_first else runs
 
 
 class KVStoreOffloadConnector(DenseOffloadConnector):
@@ -636,8 +672,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         client: KVStoreClient,
         req: LMCacheReqMeta,
         windows: list[range],
+        head_first: bool = False,
     ) -> Iterator[tuple[range, bool, list[str], float | None]]:
-        """``windows`` in runs of chunks the store holds or not, highest first.
+        """``windows`` in runs of chunks the store holds or not, in the save's
+        order (each window's highest first, its lowest when ``head_first``).
 
         Per run: its chunks, whether the store holds them, their keys and the
         milliseconds the lookup took, on a window's first run only (None on
@@ -669,7 +707,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             lookup_ms = (time.perf_counter() - t0) * 1000
             with self._stats_lock:
                 self._save_counts["lookups"] += 1
-            for run, run_held in _held_runs(window, held):
+            for run, run_held in _held_runs(window, held, head_first):
                 offset = run.start - window.start
                 yield run, run_held, keys[offset : offset + len(run)], lookup_ms
                 lookup_ms = None
@@ -702,10 +740,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             else:
                 start = int(req.save_spec.skip_leading_tokens) // self.chunk_size
                 end = len(req.chunk_hashes or b"") // DIGEST_BYTES
-                read_from = sender.read_from(req)
-                self._abort_save(
-                    req, range(start, end if read_from is None else read_from)
-                )
+                unread = sender.unread(req)
+                self._abort_save(req, range(start, end) if unread is None else unread)
         finally:
             sender.forget_request(req)
 
@@ -722,12 +758,15 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             return
         pool, client, gpu_connector = self._registered()
         deadline = self._source_read_deadline(req)
-        windows = _tail_first_windows(
-            start, end, pool.window("save", self.save_workers)
+        # Prefix order while this producer retires: a save the switch cuts
+        # short still leaves a prefix in the store (`_saves_head_first`).
+        head_first = _saves_head_first()
+        windows = _save_windows(
+            start, end, pool.window("save", self.save_workers), head_first
         )
-        # The lowest chunk handed to the GPU or found held so far; [start,
-        # read_from) is unread.
-        read_from = end
+        # The chunks neither handed to the GPU nor found held so far: the
+        # windows go from one end, so they stay one range.
+        unread = range(start, end)
         sender = self._sender
         failure = detail = None
         segments_run = put_bytes = in_place_segments = 0
@@ -738,10 +777,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             client if sender is None else sender.lookahead(req, windows),
             req,
             windows,
+            head_first,
         )
         if sender is not None:
             segments = _stream_chunks(
-                segments, self._save_batch_chunks, partial(sender.reserve, req)
+                segments,
+                self._save_batch_chunks,
+                partial(sender.reserve, req),
+                head_first,
             )
         try:
             for segment, held, keys, lookup_ms in segments:
@@ -750,9 +793,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     exists_ms += lookup_ms
                 if held:
                     # Already in the store: neither read nor put, and source-safe
-                    # at once, highest first like the rest.
-                    self._chunks_source_safe(req.save_operation, reversed(segment))
-                    read_from = segment.start
+                    # at once, in the save's order like the rest.
+                    self._chunks_source_safe(
+                        req.save_operation, segment if head_first else reversed(segment)
+                    )
+                    unread = _unread_after(unread, segment)
                     held_chunks += len(segment)
                     continue
                 try:
@@ -796,11 +841,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 pack_ms += (time.perf_counter() - t_pack0) * 1000
                 # Both paths return after their final stream sync: no GPU work of
                 # this segment still reads the source or writes the slots.
-                read_from = segment.start
+                unread = _unread_after(unread, segment)
                 if run is not None:
                     in_place_segments += 1
-                    # Highest first, as the block GPU connector reports them.
-                    self._chunks_source_safe(req.save_operation, reversed(segment))
+                    # In the save's order; tail first, as the block GPU
+                    # connector reports them.
+                    self._chunks_source_safe(
+                        req.save_operation, segment if head_first else reversed(segment)
+                    )
                 if sender is not None:
                     sender.submit(req, segment, keys, slots)
                     continue
@@ -828,7 +876,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             failure, detail = "stream_stopped", str(exc)
         finally:
             if sender is not None:
-                sender.note_read_from(req, read_from)
+                sender.note_unread(req, unread)
         if sender is not None:
             sender.release_preparing()
             completed = sender.drain_request(req)
@@ -884,7 +932,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         if failure is None:
             self._record_store_terminal(req, True)
         else:
-            self._abort_save(req, range(start, read_from))
+            self._abort_save(req, unread)
 
     def _abort_save(self, req: LMCacheReqMeta, unread: range) -> None:
         """End a save whose GPU reads have all finished, as a failure.

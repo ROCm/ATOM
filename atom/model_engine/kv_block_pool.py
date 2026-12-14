@@ -172,6 +172,25 @@ class KVBlockPool(ABC):
         self, unit_ids: Iterable[int], old_owner: Hashable, new_owner: Hashable
     ) -> None: ...
 
+    # ------------------------------- locking ------------------------------- #
+    #: Whether `lock` / `unlock` work: a parallel switch hands a shared pool
+    #: over only to a pool that can keep the other server's blocks out.
+    supports_lock: bool = False
+
+    def lock(self, block_ids: Iterable[int]) -> int:
+        """Keep `block_ids` out of allocation until `unlock`: a free one leaves
+        the free list now (its content dropped), a held one when its last
+        holder frees it. How many left the free list now."""
+        raise NotImplementedError(f"{type(self).__name__} cannot lock blocks")
+
+    def unlock(self, block_ids: Iterable[int]) -> int:
+        """Give locked `block_ids` back; how many returned to the free list."""
+        raise NotImplementedError(f"{type(self).__name__} cannot lock blocks")
+
+    @property
+    def num_locked(self) -> int:
+        return 0
+
     # ------------------------------ resizing ------------------------------- #
     @abstractmethod
     def extend(self, count: int) -> int:

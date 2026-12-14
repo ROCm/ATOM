@@ -356,6 +356,14 @@ impl RouterConfigBuilder {
 
     // ==================== Tokenizer Cache ====================
 
+    pub fn parallel_switch(
+        mut self,
+        cfg: crate::core::parallel_switch::ParallelSwitchConfig,
+    ) -> Self {
+        self.config.parallel_switch = cfg;
+        self
+    }
+
     pub fn tokenizer_cache(mut self, cache: TokenizerCacheConfig) -> Self {
         self.config.tokenizer_cache = cache;
         self

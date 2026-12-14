@@ -189,6 +189,35 @@ def resumes_offload_prefill(seq) -> bool:
     return (seq.offload_loaded or seq.offload_load_failed) and len(seq.block_table) > 0
 
 
+# The `kv_transfer_params` key of a decode leg a parallel switch evacuated from
+# another decode (`atom_resume`): the tokens that decode made. Taken by
+# `resume_outputs` when the Sequence is built, never sent to the engine core.
+PD_RESUME_OUTPUT_IDS = "pd_resume_output_token_ids"
+# How many of those tokens the client has the text of (the rest's text is
+# held on an unfinished character); read by the frontend's stream priming.
+PD_RESUME_TEXT_TOKENS = "pd_resume_text_tokens"
+# Set on a P/D decode leg that streams: a parallel switch's evacuation keeps
+# its KV for the decode that carries the stream on (ATOM_PD_EVACUATE_PULL).
+PD_STREAM = "pd_stream"
+# Set on such a leg: it never pulls from P, it is a store resume (P's prompt
+# chunks from the Mooncake Store, the rest prefilled) or a recompute.
+PD_RESUME = "pd_resume"
+
+
+def resume_outputs(seq, token_ids) -> None:
+    """Make ``token_ids``, which another decode generated for ``seq`` before
+    it was evacuated, ``seq``'s first outputs: they count toward its
+    ``max_tokens``, and its first forward prefills prompt and them together
+    (as a preempted request's recompute does)."""
+    for token_id in token_ids:
+        token_id = int(token_id)
+        seq.append_token(token_id)
+        if seq.required_channel is not None:
+            seq.required_channel_state = seq.required_channel.step(
+                seq.required_channel_state, token_id
+            )
+
+
 def leaves_media_on_prefill(kv_transfer_params: dict | None) -> bool:
     """True for a remote-prefill decode leg whose prefill kept the media.
 

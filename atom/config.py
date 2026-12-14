@@ -2615,6 +2615,11 @@ class Config:
     # (LLMEngine.add_request for step / generate, and asyncio_mode).
     keep_finished_outputs: bool = False
     mark_trace: bool = False
+    # Two servers on one GPU group, one weight arena a GPU (atom/parallel_switch)
+    parallel_switch_dir: str = ""
+    parallel_switch_role: str = ""
+    # One paged KV pool for both servers (the owner's, mapped by the guest)
+    parallel_switch_share_kv: bool = False
     load_dummy: str | None = None
     enable_expert_parallel: bool = False
     fake_eplb: bool = False

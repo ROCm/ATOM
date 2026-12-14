@@ -1,0 +1,842 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Two ATOM servers on one GPU group, one weight arena a GPU: the runtime side.
+
+The "owner" server (e.g. TP4) and the "guest" server (e.g. PP4) run on the
+same GPUs; one serves while the other is stopped (``weights_stopped``). Each
+GPU holds one arena, allocated by the owner and mapped by the guest over CUDA
+IPC; a switch re-lays it out from one server's layout to the other's
+(``pairing``), run by the owner's ranks over its device group.
+
+They meet in a directory (``--parallel-switch-dir``), one file a step:
+
+1. after its load, every rank of both writes its weight storages
+   (``spec_{owner|guest}{i}.pt``: names, bytes, device uuid);
+2. owner rank 0 lays both out together (``joint_layout``) -> ``layout.pt``;
+3. each owner rank moves its weights into its arena at its offsets and
+   exports the arena (``arena{i}.pt``);
+4. each guest rank maps every owner arena, finds how each of its tensors is
+   made of the owner's (replicated, or split with a block map), rebinds its
+   weights to its arena at its offsets without copying, and writes that
+   (``made{i}.pt``); its own weights are freed;
+5. on the first switch owner rank 0 plans both directions (``pair``) ->
+   ``plan.pt``.
+
+Rank i of the owner and rank i of the guest must hold the same GPU (checked by
+device uuid). The arena starts in the owner's layout: the guest's weights are
+valid only after a switch to it (it must not run before).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+
+import torch
+import torch.distributed as dist
+from torch import nn
+
+from atom.parallel_switch.arena import _module_tensors, adopt, plan_table
+from atom.parallel_switch.pairing import (
+    PSpec,
+    PTensor,
+    SwitchPlan,
+    joint_layout,
+    pair,
+)
+from atom.parallel_switch.reshard import MapCache, find_runs
+
+logger = logging.getLogger("atom")
+
+OWNER, GUEST = "owner", "guest"
+CHUNK_BYTES = 16 << 20
+SCRATCH_SLOTS = 2
+
+
+def _prefetch_slots() -> int:
+    """The most prefetch slots a plan takes of the re-shard buffer
+    (``ATOM_PARALLEL_SWITCH_PREFETCH_SLOTS``)."""
+    from atom.utils import envs
+
+    return max(0, int(envs.ATOM_PARALLEL_SWITCH_PREFETCH_SLOTS))
+
+
+def _sync_every() -> int:
+    from atom.utils import envs
+
+    return max(1, int(envs.ATOM_PARALLEL_SWITCH_SYNC_ROUNDS))
+
+
+def _peer_chunks() -> int:
+    """Chunks a rank sends to (and takes from) one peer in a round
+    (``ATOM_PARALLEL_SWITCH_PEER_MIB``, default 64 MiB)."""
+    from atom.utils import envs
+
+    return max(1, (int(envs.ATOM_PARALLEL_SWITCH_PEER_MIB) << 20) // CHUNK_BYTES)
+
+
+def _path(d: str, name: str) -> str:
+    return os.path.join(d, name)
+
+
+def _write(d: str, name: str, obj) -> None:
+    tmp = _path(d, f".{name}.{os.getpid()}.tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, _path(d, name))  # readers never see a partial file
+
+
+def _wait(d: str, names: list[str], timeout_s: float = 3600.0) -> list:
+    t0 = time.monotonic()
+    while not all(os.path.exists(_path(d, n)) for n in names):
+        if time.monotonic() - t0 > timeout_s:
+            missing = [n for n in names if not os.path.exists(_path(d, n))]
+            raise TimeoutError(f"parallel switch: no {missing} in {d}")
+        time.sleep(0.2)
+    return [torch.load(_path(d, n), weights_only=False) for n in names]
+
+
+def _process_start() -> float:
+    import psutil
+
+    return psutil.Process().create_time()
+
+
+def _check_fresh(d: str) -> None:
+    """Refuse a directory holding an earlier run's files: a stale layout,
+    arena handle or plan would be read as this run's. Only the ``spec`` files
+    may predate this process (the other server writes them first)."""
+    t0 = _process_start() - 5.0
+    for name in os.listdir(d):
+        if name.startswith(("spec_", ".")):
+            continue
+        if os.path.getmtime(_path(d, name)) < t0:
+            raise RuntimeError(
+                f"parallel switch: {d} holds {name} from an earlier run; start "
+                "both servers on an empty directory"
+            )
+
+
+def read_text(d: str, name: str, default: str = "") -> str:
+    try:
+        with open(_path(d, name)) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return default
+
+
+def write_text(d: str, name: str, text: str) -> None:
+    tmp = _path(d, f".{name}.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, _path(d, name))
+
+
+# Which server's layout the arenas hold ("owner" until the first switch; "broken"
+# after a switch that failed half way), and whether each server serves.
+LAYOUT_FILE = "layout_now"
+
+
+def serving_file(role: str) -> str:
+    return f"serving_{role}"
+
+
+# Present while a parallel switch retires the pair's P/D producer (the
+# connector's ``ATOM_PD_RETIRE_FILE``): it gives up what no decode asked for.
+RETIRE_FILE = "pd_retire"
+
+
+def retire_path(d: str) -> str:
+    return _path(d, RETIRE_FILE)
+
+
+def _import_arena(meta: dict) -> torch.Tensor:
+    """Map an owner's arena from its CUDA IPC handle, on the GPU it lives on
+    (``ipc_utils._import_tensor`` builds on the current one)."""
+    storage = torch.UntypedStorage._new_shared_cuda(*meta["share_cuda_args"])
+    t = torch.empty(0, dtype=meta["dtype"], device=storage.device)
+    return t.set_(storage, meta["storage_offset"], meta["shape"], meta["stride"])
+
+
+def fingerprint(data: torch.Tensor) -> int:
+    """A checksum of a flat uint8 tensor (each 8-byte word times a position
+    weight, summed with int64 wrap-around), in chunks."""
+    total = 0
+    n8 = data.numel() // 8 * 8
+    step = 64 << 20
+    for a in range(0, n8, step):
+        w = data[a : min(a + step, n8)].view(torch.int64)
+        k = torch.arange(a // 8, a // 8 + w.numel(), device=w.device) % 65521 + 1
+        total = (total + int((w * k).sum())) & ((1 << 64) - 1)
+    if n8 < data.numel():
+        total = (total + int(data[n8:].to(torch.int64).sum())) & ((1 << 64) - 1)
+    return total
+
+
+def storage_specs(modules: nn.Module, device):
+    """Each weight storage on ``device`` by its canonical (smallest) name: its
+    bytes; and the (name, tensor) pairs they come from. ``modules``: one
+    ``nn.ModuleList`` of what holds weights (the model, then a drafter), so
+    both servers name a tensor alike. Parameters only: buffers and plain
+    tensor attributes may be state a forward writes (in the arena such a write
+    lands in the other server's bytes); they stay each server's own."""
+    tensors = [
+        (n, t)
+        for n, t in _module_tensors(modules)
+        if isinstance(t, nn.Parameter) and t.device == device and t.numel()
+    ]
+    table, _ = plan_table(tensors)
+    return {min(r.names): r.nbytes for r in table.regions}, tensors
+
+
+def device_uuid(device) -> str:
+    if torch.device(device).type != "cuda":
+        return str(device)  # CPU tests
+    return str(torch.cuda.get_device_properties(device).uuid)
+
+
+def _member(tensors):
+    ids = {id(t) for _, t in tensors}
+    return lambda _name, t: id(t) in ids
+
+
+@dataclass
+class SwitchState:
+    role: str
+    rank: int
+    world: int
+    directory: str
+    arena: torch.Tensor
+    group: dist.ProcessGroup | None = None
+    plan: SwitchPlan | None = None
+    # the re-shard permutations' buffer, allocated before the KV pool is sized
+    tmp: torch.Tensor | None = None
+    scratch: list[torch.Tensor] = field(default_factory=list)
+    unswitchable: list[str] = field(default_factory=list)
+    layout_now: str = OWNER
+    # the owner's paged KV pool, mapped (a guest sharing it), else None
+    kv_pool: torch.Tensor | None = None
+    # name -> (offset, bytes, fingerprint) of this rank's tensors in each layout
+    check: dict = field(default_factory=dict)
+    # an owner rank's peers' arenas mapped here (CUDA IPC) and every rank's
+    # arena address: the moves then copy over the GPUs' links, not NCCL
+    peer_arenas: list = field(default_factory=list)
+    peers: dict[int, int] | None = None
+
+
+def _p_specs(t_specs: list[dict], g_specs: list[dict]) -> tuple[list[PSpec], list]:
+    """Guest storages as made of owner storages, by name and size alone; and
+    the names left the guest's own (with why)."""
+    out, own, seen = [], [], set()
+    for p, gs in enumerate(g_specs):
+        for name, nbytes in gs["sizes"].items():
+            shards = [ts["sizes"].get(name) for ts in t_specs]
+            if any(n is None for n in shards):
+                own.append((p, name, "guest only"))
+            elif name in seen:
+                # one owner tensor makes one guest tensor (a buffer every stage
+                # holds is the first stage's; the others keep theirs)
+                own.append((p, name, "held by an earlier stage too"))
+            elif all(n == nbytes for n in shards):
+                out.append(
+                    PSpec(p, name, nbytes, "replicated", tuple(enumerate(shards)))
+                )
+            elif sum(shards) == nbytes:
+                out.append(PSpec(p, name, nbytes, "split", tuple(enumerate(shards))))
+            elif sum(shards) > nbytes and len(set(shards)) == 1:
+                # equal shards repeating some bytes (a part every rank holds)
+                out.append(
+                    PSpec(p, name, nbytes, "split_dup", tuple(enumerate(shards)))
+                )
+            else:
+                # e.g. a per-rank padding: the shards are not the tensor's bytes
+                own.append((p, name, f"shards {shards} B vs {nbytes} B"))
+            seen.add(name)
+    return out, own
+
+
+def _map_peer_arenas(
+    directory: str, rank: int, world: int, arena: torch.Tensor
+) -> tuple[list, dict[int, int] | None]:
+    """Every other owner rank's arena mapped in this process, on its own GPU
+    (ATOM_PARALLEL_SWITCH_PEER_COPY); none when off or not possible."""
+    from atom.utils import envs
+
+    if world < 2 or not arena.is_cuda or not envs.ATOM_PARALLEL_SWITCH_PEER_COPY:
+        return [], None
+    metas = _wait(directory, [f"arena{i}.pt" for i in range(world)])
+    mapped, peers = [], {rank: arena.data_ptr()}
+    try:
+        for i, meta in enumerate(metas):
+            if i == rank:
+                continue
+            peer = _import_arena(meta)
+            if peer.device == arena.device:
+                raise RuntimeError(f"rank {i}'s arena maps on this rank's GPU")
+            mapped.append(peer)
+            peers[i] = peer.data_ptr()
+    except Exception as e:  # noqa: BLE001 - the NCCL moves still work
+        logger.warning(
+            f"parallel switch: owner rank {rank} cannot map its peers' arenas "
+            f"({type(e).__name__}: {e}); the weight moves go over NCCL"
+        )
+        return [], None
+    return mapped, peers
+
+
+def owner_after_load(
+    modules: nn.ModuleList,
+    device,
+    rank: int,
+    world: int,
+    directory: str,
+    group: dist.ProcessGroup | None = None,
+    export_arena=None,
+    alloc_arena=None,
+) -> SwitchState:
+    """Steps 1-3 on an owner rank: returns its state, the weights now in its
+    arena (before anything takes views of them). ``export_arena(arena)``: what
+    a guest maps it from (default: a CUDA IPC handle); ``alloc_arena(bytes)``
+    makes the arena (default: ``adopt``'s own allocation)."""
+    if export_arena is None:
+        from atom.model_engine.ipc_utils import _export_tensor as export_arena
+    _check_fresh(directory)
+    sizes, tensors = storage_specs(modules, device)
+    _write(
+        directory, f"spec_owner{rank}.pt", {"sizes": sizes, "uuid": device_uuid(device)}
+    )
+    if rank == 0:
+        t_specs = _wait(directory, [f"spec_owner{i}.pt" for i in range(world)])
+        g_specs = _wait(directory, [f"spec_guest{i}.pt" for i in range(world)])
+        for i, (t, g) in enumerate(zip(t_specs, g_specs)):
+            if t["uuid"] != g["uuid"]:
+                raise RuntimeError(
+                    f"parallel switch: owner rank {i} and guest rank {i} are on "
+                    f"different GPUs ({t['uuid']} vs {g['uuid']})"
+                )
+        specs, own = _p_specs(t_specs, g_specs)
+        t_off, p_off, arena_bytes = joint_layout(
+            specs, {i: t["sizes"] for i, t in enumerate(t_specs)}
+        )
+        _write(
+            directory,
+            "layout.pt",
+            {
+                "t_off": t_off,
+                "p_off": p_off,
+                "arena_bytes": arena_bytes,
+                "specs": specs,
+                "t_sizes": {i: t["sizes"] for i, t in enumerate(t_specs)},
+                "own": own,
+            },
+        )
+    (layout,) = _wait(directory, ["layout.pt"])
+    arena, _ = adopt(
+        modules,
+        device=device,
+        arena_bytes=layout["arena_bytes"],
+        offsets=layout["t_off"][rank],
+        include=_member(tensors),
+        arena=alloc_arena(layout["arena_bytes"]) if alloc_arena else None,
+    )
+    _write(directory, f"arena{rank}.pt", export_arena(arena))
+    need = max(
+        (sp.nbytes for sp in layout["specs"] if sp.rank == rank and sp.kind == "split"),
+        default=0,
+    )
+    tmp = torch.empty(need, dtype=torch.uint8, device=arena.device)
+    # the moves' chunk buffers too, before the KV pool is sized (a plan needs
+    # one or two; more are allocated at the switch)
+    scratch = [
+        torch.empty(CHUNK_BYTES, dtype=torch.uint8, device=arena.device)
+        for _ in range(SCRATCH_SLOTS)
+    ]
+    if group is not None:
+        from atom.parallel_switch.executor import connect_peers
+
+        connect_peers(group, arena.device)
+    peer_arenas, peers = _map_peer_arenas(directory, rank, world, arena)
+    if group is not None:
+        # every rank copies over the links, or none does
+        both = torch.tensor([int(peers is None)], device=arena.device)
+        dist.all_reduce(both, group=group)
+        if both.item():
+            peer_arenas, peers = [], None
+    logger.info(
+        f"parallel switch: owner rank {rank} weights in a "
+        f"{arena.numel() / 2**30:.2f} GiB arena, {need / 2**30:.2f} GiB re-shard buffer"
+    )
+    if rank == 0:
+        write_text(directory, LAYOUT_FILE, OWNER)
+    owner_fp = {
+        n: fingerprint(arena[o : o + sizes[n]])
+        for n, o in layout["t_off"][rank].items()
+        if n in sizes
+    }
+    return SwitchState(
+        OWNER,
+        rank,
+        world,
+        directory,
+        arena,
+        group,
+        tmp=tmp,
+        scratch=scratch,
+        check={"owner_fp": owner_fp},
+        peer_arenas=peer_arenas,
+        peers=peers,
+    )
+
+
+def guest_after_load(
+    modules: nn.ModuleList,
+    device,
+    rank: int,
+    world: int,
+    directory: str,
+    import_arena=None,
+) -> SwitchState:
+    """Steps 1 and 4 on a guest rank. ``import_arena(meta)`` maps an owner's
+    exported arena (default: CUDA IPC)."""
+    if import_arena is None:
+        import_arena = _import_arena
+    _check_fresh(directory)
+    sizes, tensors = storage_specs(modules, device)
+    _write(
+        directory, f"spec_guest{rank}.pt", {"sizes": sizes, "uuid": device_uuid(device)}
+    )
+    (layout,) = _wait(directory, ["layout.pt"])
+    metas = _wait(directory, [f"arena{i}.pt" for i in range(world)])
+    arenas = [import_arena(m) for m in metas]
+    t_off = layout["t_off"]
+    by_name = {}
+    for n, t in tensors:
+        by_name.setdefault(n, t)
+    made: list[PTensor] = []
+    unswitchable: list[str] = []  # a switch would lose owner bytes: refused
+    own: list[str] = []  # the guest keeps its own copy
+    cache = MapCache()
+    for sp in layout["specs"]:
+        if sp.rank != rank:
+            continue
+        full = by_name[sp.name]
+        full_b = torch.empty(0, dtype=torch.uint8, device=device).set_(
+            full.untyped_storage()
+        )
+        srcs = [(s, t_off[s][sp.name], n) for s, n in sp.sources]
+        shards = [arenas[s][o : o + n].to(device) for s, o, n in srcs]
+        if sp.kind == "replicated":
+            if all(torch.equal(x, full_b) for x in shards):
+                made.append(PTensor(rank, sp.name, sp.nbytes, "replicated", srcs))
+            elif all(torch.equal(x, shards[0]) for x in shards[1:]):
+                # processed otherwise by the guest (the owner's copies agree):
+                # the guest keeps its own, one owner copy rides through its place
+                own.append(f"{sp.name}: replicated, processed otherwise")
+                made.append(
+                    PTensor(rank, sp.name, sp.nbytes, "replicated", srcs, private=True)
+                )
+            else:
+                unswitchable.append(f"{sp.name}: owner copies differ")
+            continue
+        if sp.kind == "split_dup":
+            runs = find_runs(full_b, shards)
+            if runs is None:
+                unswitchable.append(
+                    f"{sp.name}: shards repeat bytes that cannot be placed by runs"
+                )
+            else:
+                made.append(PTensor(rank, sp.name, sp.nbytes, "runs", srcs, runs=runs))
+            continue
+        bmap = cache.find(full_b, shards)
+        if bmap is None:
+            # processing that depends on the layout: the guest keeps its own
+            # copy; the owner's shards still go to (and come back from) this
+            # tensor's place, so the owner's bytes survive a round trip
+            own.append(
+                f"{sp.name}: {tuple(full.shape)} {full.dtype} is not a permutation "
+                "of the owner's shards"
+            )
+            made.append(PTensor(rank, sp.name, sp.nbytes, "split", srcs, private=True))
+            continue
+        made.append(PTensor(rank, sp.name, sp.nbytes, "split", srcs, bmap))
+    own += [f"{n}: {why}" for p, n, why in layout["own"] if p == rank]
+    for t in made:
+        if t.bmap is not None:
+            t.bmap.to_host()
+    # the bytes a switch to this server must give back, to check it
+    fps = {}
+    for t in made:
+        if not t.private:
+            st = by_name[t.name].untyped_storage()
+            fps[t.name] = fingerprint(
+                torch.empty(0, dtype=torch.uint8, device=device).set_(st)
+            )
+    _write(
+        directory,
+        f"made{rank}.pt",
+        {"made": made, "unswitchable": unswitchable, "own": own, "fp": fps},
+    )
+    # only what a switch writes moves into the arena; the rest (guest-only,
+    # or not made of the owner's bytes) stays this server's own
+    table, _ = plan_table(tensors)
+    canonical = {n: min(r.names) for r in table.regions for n in r.names}
+    made_names = {t.name for t in made if not t.private}
+    arena, _ = adopt(
+        modules,
+        device=device,
+        arena=arenas[rank],
+        offsets=layout["p_off"][rank],
+        copy=False,
+        include=_member([(n, t) for n, t in tensors if canonical[n] in made_names]),
+    )
+    own_bytes = sum(n for name, n in sizes.items() if name not in made_names)
+    logger.info(
+        f"parallel switch: guest rank {rank}: {len(made_names)} storages from "
+        f"the arena, {len(sizes) - len(made_names)} kept as its own "
+        f"({own_bytes / 2**30:.2f} GiB), {len(cache.maps)} block map shapes"
+    )
+    if own:
+        logger.warning(f"parallel switch: guest rank {rank} keeps its own: {own[:8]}")
+    if unswitchable:
+        logger.warning(
+            f"parallel switch: guest rank {rank}: {len(unswitchable)} tensors "
+            f"cannot be switched to: {unswitchable[:8]}"
+        )
+    return SwitchState(GUEST, rank, world, directory, arena, None, None, unswitchable)
+
+
+def _make_plan(state: SwitchState) -> dict:
+    d = state.directory
+    (layout,) = _wait(d, ["layout.pt"])
+    made = _wait(d, [f"made{i}.pt" for i in range(state.world)])
+    p_tensors = [t for m in made for t in m["made"]]
+    bad = [u for m in made for u in m["unswitchable"]]
+    t_off = {
+        r: {n: (o, layout["t_sizes"][r][n]) for n, o in offs.items()}
+        for r, offs in layout["t_off"].items()
+    }
+    # a rank sends to and receives from every peer in a round (a full mesh),
+    # up to PEER_CHUNKS chunks over each link: few, large rounds (each ends
+    # in a device synchronize), contiguous chunks merged into one transfer
+    links = max(state.world - 1, 1)
+    peer = _peer_chunks()
+    # the re-shard buffer is idle while the moves run: prefetch slots in it
+    tmp_bytes = [
+        max(
+            (
+                sp.nbytes
+                for sp in layout["specs"]
+                if sp.rank == r and sp.kind == "split"
+            ),
+            default=0,
+        )
+        for r in range(state.world)
+    ]
+    prefetch = min(min(tmp_bytes) // CHUNK_BYTES, _prefetch_slots())
+    plan = pair(
+        t_off,
+        p_tensors,
+        layout["p_off"],
+        layout["arena_bytes"],
+        CHUNK_BYTES,
+        max_sends=links * peer,
+        max_recvs=links * peer,
+        peer_chunks=peer,
+        stage_all=True,
+        coalesce=True,
+        prefetch_slots=prefetch,
+    )
+    for name, p in (("to guest", plan.to_p), ("to owner", plan.to_t)):
+        ops = sum(len(r) for r in p.rounds)
+        logger.info(f"parallel switch: plan {name}: {p.summary()}, {ops} ops")
+    if plan.t_uncovered:
+        # owner bytes no guest tensor carries sit where no guest tensor is
+        # (joint_layout); nothing to refuse, but say what they are
+        logger.info(f"parallel switch: owner-only storages: {plan.t_uncovered[:8]}")
+    return {"plan": plan, "unswitchable": bad}
+
+
+def owner_plan(state: SwitchState) -> SwitchPlan:
+    """Step 5 (once): both directions, from every guest rank's ``made``."""
+    if state.plan is not None:
+        return state.plan
+    d = state.directory
+    if state.rank == 0:
+        try:
+            got = _make_plan(state)
+        except Exception as e:  # noqa: BLE001 - every rank fails alike
+            got = {"error": f"{type(e).__name__}: {e}"}
+        _write(d, "plan.pt", got)
+    (got,) = _wait(d, ["plan.pt"])
+    if "error" in got:
+        raise RuntimeError(f"parallel switch: planning failed: {got['error']}")
+    if got["unswitchable"]:
+        state.unswitchable = got["unswitchable"]
+        raise RuntimeError(
+            f"parallel switch refused: {len(state.unswitchable)} guest tensors "
+            f"cannot be made by moving bytes: {state.unswitchable[:8]}"
+        )
+    plan = got["plan"]
+    for p in plan.permutes:
+        p.bmap.to_host()  # int32 on the host; streamed a chunk at a time
+    state.plan = plan
+    return plan
+
+
+def owner_switch(state: SwitchState, to: str, tmp: torch.Tensor | None = None) -> float:
+    """Re-lay this owner rank's arena out to ``to`` ("guest" or "owner");
+    every owner rank calls it together. Returns the seconds it took."""
+    from atom.parallel_switch.executor import run_switch
+
+    if state.role != OWNER:
+        raise RuntimeError("only the owner's ranks run a switch")
+    if to not in (OWNER, GUEST):
+        raise ValueError(f"no layout {to!r}")
+    if state.layout_now == "broken":
+        raise RuntimeError(
+            "parallel switch: an earlier switch failed half way; the weights "
+            "are neither layout (restart both servers)"
+        )
+    if to == state.layout_now:
+        return 0.0  # already there: a repeated request moves nothing
+    plan = owner_plan(state)
+    if state.peers is not None:
+        from atom.parallel_switch.executor import check_pullable
+
+        try:
+            check_pullable(plan.to_p)
+            check_pullable(plan.to_t)
+        except ValueError as e:  # every rank has the same plan: all fall back
+            logger.warning(f"parallel switch: {e}; the weight moves go over NCCL")
+            state.peer_arenas, state.peers = [], None
+    need = plan.to_p.scratch_slots if to == GUEST else plan.to_t.scratch_slots
+    while len(state.scratch) < need:
+        logger.warning("parallel switch: a scratch buffer past the preallocated ones")
+        state.scratch.append(torch.empty_like(state.scratch[0]))
+    if state.arena.is_cuda:
+        torch.cuda.synchronize(state.arena.device)
+    t0 = time.perf_counter()
+    state.layout_now = "broken"
+    if state.rank == 0:
+        write_text(state.directory, LAYOUT_FILE, "broken")
+    took = run_switch(
+        plan,
+        state.arena,
+        "p" if to == GUEST else "t",
+        state.group,
+        tmp if tmp is not None else state.tmp,
+        state.scratch,
+        _sync_every(),
+        state.peers,
+    )
+    if state.arena.is_cuda:
+        torch.cuda.synchronize(state.arena.device)
+    t_barrier = time.perf_counter()
+    dist.barrier(state.group)  # every rank's part is done
+    state.layout_now = to
+    if state.rank == 0:
+        write_text(state.directory, LAYOUT_FILE, to)
+    seconds = time.perf_counter() - t0
+    moves = plan.to_p if to == GUEST else plan.to_t
+    logger.info(
+        f"parallel switch: rank {state.rank} moved to {to} in {seconds:.3f}s: "
+        f"moves {took.get('moves', 0.0):.3f}s ({len(moves.rounds)} rounds, "
+        f"{moves.moved_bytes / 2**30:.2f} GiB over all ranks, "
+        f"{'peer copies' if state.peers is not None else 'NCCL'}), permutes "
+        f"{took.get('permutes', 0.0):.3f}s, barrier "
+        f"{time.perf_counter() - t_barrier:.3f}s"
+    )
+    return seconds
+
+
+def check_layout(state: SwitchState, which: str) -> list[str]:
+    """Names of this owner rank's tensors in layout ``which`` whose arena
+    bytes differ from the ones that layout's server loaded."""
+    if which not in state.check:
+        d = state.directory
+        (layout,) = _wait(d, ["layout.pt"])
+        if which == OWNER:
+            ref = state.check.setdefault("owner_fp", {})
+            offs = {
+                n: (o, layout["t_sizes"][state.rank][n])
+                for n, o in layout["t_off"][state.rank].items()
+            }
+        else:
+            (made,) = _wait(d, [f"made{state.rank}.pt"])
+            ref = made["fp"]
+            offs = {
+                t.name: (layout["p_off"][state.rank][t.name], t.nbytes)
+                for t in made["made"]
+                if not t.private
+            }
+        state.check[which] = (offs, ref)
+    offs, ref = state.check[which]
+    a = state.arena
+    return [n for n, (o, k) in offs.items() if fingerprint(a[o : o + k]) != ref[n]]
+
+
+def attach_runner(runner) -> SwitchState:
+    """A ModelRunner's part, after its model (and drafter) loaded and before
+    anything takes views of the weights. The owner's ranks are its TP group;
+    a guest rank is ``pp_rank * tp_size + tp_rank`` of its own world."""
+    from aiter.dist.parallel_state import get_tp_group
+
+    config = runner.config
+    modules = [runner.model]
+    drafter = getattr(runner, "drafter", None)
+    if drafter is not None:
+        modules.append(drafter.model)
+    modules = nn.ModuleList(modules)
+    tp = get_tp_group()
+    before = torch.cuda.memory_allocated(runner.device)
+    if config.parallel_switch_role == OWNER:
+        if config.pipeline_parallel_size > 1:
+            raise ValueError("the parallel switch owner runs without PP")
+        state = owner_after_load(
+            modules,
+            runner.device,
+            tp.rank_in_group,
+            tp.world_size,
+            config.parallel_switch_dir,
+            tp.device_group,
+        )
+    elif config.parallel_switch_role == GUEST:
+        pp_rank = config.parallel_config.pipeline_parallel_rank
+        state = guest_after_load(
+            modules,
+            runner.device,
+            pp_rank * tp.world_size + tp.rank_in_group,
+            config.pipeline_parallel_size * tp.world_size,
+            config.parallel_switch_dir,
+        )
+    else:
+        raise ValueError(
+            f"--parallel-switch-role must be owner or guest, not "
+            f"{config.parallel_switch_role!r}"
+        )
+    # What modules made of their weights at load (pointer tables, chains,
+    # MoE prepare/finalize) points at the storages just freed: make it again
+    # over the arena, as a weight-cache client does over mapped weights.
+    from atom.model_loader.weight_cache.export import (
+        _run_prepare_finalize,
+        run_post_load_hooks,
+    )
+
+    for m in modules:
+        _run_prepare_finalize(m)
+        run_post_load_hooks(m)
+    from atom.parallel_switch.arena import views_in_arena
+
+    outside = views_in_arena(modules, state.arena) if state.role == OWNER else []
+    if outside:
+        logger.warning(
+            f"parallel switch: {len(outside)} owner tensors are not in the arena "
+            f"(left out of the walk): {outside[:8]}"
+        )
+    torch.cuda.empty_cache()
+    # the adopt's transient double copy is not this server's working peak
+    torch.cuda.reset_peak_memory_stats(runner.device)
+    after = torch.cuda.memory_allocated(runner.device)
+    if state.role == GUEST:
+        _write(state.directory, f"attached{state.rank}.pt", True)
+    logger.info(
+        f"parallel switch: {state.role} rank {state.rank}: weights in the arena; "
+        f"allocated {before / 2**30:.2f} -> {after / 2**30:.2f} GiB (a weight "
+        "kept alive by an earlier view shows as no drop)"
+    )
+    return state
+
+
+class SharedPoolMemory:
+    """A guest's paged pool: the owner's on the same GPU, mapped (one pool, two
+    layouts; a switch clears the index of the one leaving, the
+    ``clear_kv_cache`` utility). A ``KVPoolMemory``."""
+
+    counted_by_torch = False
+    shares_blocks = False
+    single_allocation = True
+
+    def __init__(self, pool: torch.Tensor):
+        self.pool = pool
+
+    def allocate(self, nbytes: int, device) -> torch.Tensor:
+        if nbytes > self.pool.numel():
+            raise ValueError(
+                f"the shared KV pool holds {self.pool.numel()} B, {nbytes} B asked"
+            )
+        return self.pool[:nbytes]
+
+    def bind_layout(self, buf, block_regions, num_blocks) -> None:
+        pass
+
+    def writes_issued(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def shared_kv_pool(state: SwitchState | None) -> torch.Tensor | None:
+    """A guest sharing the owner's KV pool: map it (after the owner allocated
+    it, `before_kv_sizing`) and return it; else None."""
+    if state is None or state.role != GUEST:
+        return None
+    if state.kv_pool is None:
+        (meta,) = _wait(state.directory, [f"kvpool{state.rank}.pt"])
+        if meta is None:
+            return None  # the owner does not share its pool
+        state.kv_pool = _import_arena(meta)
+        from atom.mono.runtime.hip_ipc import get_allocation_base
+
+        # a P/D send process maps the pool by the owner's own handle (a mapped
+        # allocation has none of its own to give)
+        _SHARED_POOLS[get_allocation_base(state.kv_pool.data_ptr())] = bytes(
+            meta["share_cuda_args"][1]
+        )
+    return state.kv_pool
+
+
+# A guest's mapped shared pools: its allocation base -> the owner's IPC
+# handle of that allocation.
+_SHARED_POOLS: dict[int, bytes] = {}
+
+
+def shared_pool_handle(base: int) -> bytes | None:
+    """For the allocation at ``base``: the owner's IPC handle when it is a
+    guest's mapping of an owner's KV pool, else None."""
+    return _SHARED_POOLS.get(base)
+
+
+def before_kv_sizing(state: SwitchState) -> None:
+    """Size the KV pool against what the other server holds for good: the
+    owner after every guest rank freed its own weights, a guest after the
+    owner rank on its GPU allocated its pool (and captured its graphs)."""
+    if state.role == OWNER:
+        _wait(state.directory, [f"attached{i}.pt" for i in range(state.world)])
+        # plan both directions now (every guest rank has written what its
+        # tensors are made of), not on the first switch
+        try:
+            plan = owner_plan(state)
+        except RuntimeError as e:
+            logger.warning(f"parallel switch: switching refused: {e}")
+        else:
+            # the plan's scratch slots too, before the KV pool takes the
+            # memory (not at the first switch)
+            need = max(plan.to_p.scratch_slots, plan.to_t.scratch_slots)
+            while state.scratch and len(state.scratch) < need:
+                state.scratch.append(torch.empty_like(state.scratch[0]))
+    else:
+        _wait(state.directory, [f"owner_ready{state.rank}.pt"])
+
+
+def owner_ready(state: SwitchState | None, kv_pool: torch.Tensor | None = None) -> None:
+    """The owner rank's pool and graphs are in place (see before_kv_sizing);
+    with ``kv_pool`` a guest shares it."""
+    if state is not None and state.role == OWNER:
+        from atom.model_engine.ipc_utils import _export_tensor
+
+        meta = _export_tensor(kv_pool) if kv_pool is not None else None
+        _write(state.directory, f"kvpool{state.rank}.pt", meta)
+        _write(state.directory, f"owner_ready{state.rank}.pt", True)

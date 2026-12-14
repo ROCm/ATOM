@@ -417,6 +417,19 @@ class StreamOutputCollector:
         self.request_id = request_id
         self._pending: dict[Any, dict] = {}
         self._ready = Event()
+        # A stream another decode began (``atom_resume``): how many tokens it
+        # made, the text of theirs it sent, and the text of theirs it did not
+        # (`prime_resumed`).
+        self.resumed_tokens = 0
+        self.resumed_text = ""
+        self.resumed_unsent_text = ""
+        # This stream's decoder: which of its tokens the client has the text
+        # of (an evacuation's `text_tokens`).
+        self.detokenizer: IncrementalStreamDetokenizer | None = None
+        # The last chunk's kv_transfer_params, kept when it ends the stream
+        # as a server abort (an evacuation's handoff).
+        self.final_kv_transfer_params: dict | None = None
+        self.final_token_ids: list[int] = []
 
     def put_nowait(self, payload: dict | tuple[int, dict]) -> None:
         """Accept one prepared chunk. Called on the event loop, never off it."""
@@ -447,6 +460,11 @@ class StreamOutputCollector:
         # For every stream alike: its generator tells the client in its own
         # API's words (`ServerAborted`).
         if chunk.get("finish_reason") is not None:
+            # An evacuated decode's handoff rides its last chunk, and so may
+            # its last tokens, merged into it while the reader lagged: the
+            # client never got their text, but they were made.
+            self.final_kv_transfer_params = chunk.get("kv_transfer_params")
+            self.final_token_ids = list(chunk.get("token_ids") or ())
             raise_for_server_abort(chunk["finish_reason"])
         state = chunk.pop("_detokenizer", None)
         if state is not None:
@@ -463,6 +481,30 @@ class StreamOutputCollector:
                 # a later update can decode them without appending them twice.
                 chunk["text"] = ""
         return chunk if tag is None else (tag, chunk)
+
+
+def prime_resumed(
+    collector: StreamOutputCollector,
+    detokenizer: IncrementalStreamDetokenizer | None,
+    made: list[int],
+    text_tokens: int | None,
+) -> None:
+    """Start ``collector``'s stream where an evacuated decode's stopped: its
+    ``made`` tokens go through ``detokenizer`` first. The text of the first
+    ``text_tokens`` of them the client has (``resumed_text``); that of the
+    rest is still to send (``resumed_unsent_text``). Without ``text_tokens``
+    (an older router) they are decoded one by one, as a stream does."""
+    collector.resumed_tokens = len(made)
+    collector.detokenizer = detokenizer
+    if detokenizer is None or not made:
+        return
+    if text_tokens is None:
+        collector.resumed_text = "".join(detokenizer.update([t], False) for t in made)
+        return
+    cut = min(max(int(text_tokens), 0), len(made))
+    collector.resumed_text = detokenizer.update(list(made[:cut]), False)
+    if cut < len(made):
+        collector.resumed_unsent_text = detokenizer.update(list(made[cut:]), False)
 
 
 class FrameWait:

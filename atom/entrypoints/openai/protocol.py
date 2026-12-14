@@ -26,7 +26,14 @@ from pydantic import (
     model_validator,
 )
 
-from atom.model_engine.request import server_abort
+# A parallel switch evacuates a P/D decode (`EngineCore.pd_evacuate`): a
+# stream ends with `evacuated_frame` instead (the router carries it on on
+# another decode), any other answer is a 503 naming the switch.
+from atom.model_engine.request import (  # noqa: F401
+    PARALLEL_SWITCH_EVACUATED,
+    PARALLEL_SWITCH_UNRECEIVED,
+    server_abort,
+)
 
 from .sse import data_frame
 
@@ -184,6 +191,7 @@ class ServerAborted(HTTPException):
 
     def __init__(self, why: str):
         super().__init__(status_code=503, detail=f"Request aborted: {why}")
+        self.why = why
 
     def __str__(self) -> str:
         return self.detail
@@ -193,6 +201,38 @@ def raise_for_server_abort(finish_reason) -> None:
     why = server_abort(finish_reason)
     if why is not None:
         raise ServerAborted(why)
+
+
+def evacuated_frame(
+    output_token_ids,
+    text_tokens: int | None = None,
+    handoff: dict | None = None,
+    pull: bool = False,
+) -> str:
+    """The last frame of a stream a parallel switch evacuated: the tokens it
+    made so far, and no ``[DONE]``. Only the router reads it.
+
+    ``text_tokens``: how many leading tokens of the whole stream (those of the
+    decodes evacuated before this one too) the client has the text of; the
+    rest's text waits on a character their tokens have not finished. The
+    router hands it on in ``atom_resume``, so the next decode sends that text.
+
+    ``handoff``: where the next decode pulls the request's KV from (this one,
+    which keeps it; ATOM_PD_EVACUATE_PULL), handed on as
+    ``atom_resume.handoff``.
+
+    ``pull``: it had not started receiving its prompt's KV from its prefill,
+    which still holds it: the router sends the request on as it came, so the
+    next decode pulls it from there (no Store resume).
+    """
+    body: dict = {"output_token_ids": list(output_token_ids)}
+    if text_tokens is not None:
+        body["text_tokens"] = int(text_tokens)
+    if handoff is not None:
+        body["handoff"] = handoff
+    if pull:
+        body["pull"] = True
+    return data_frame({"atom_evacuated": body})
 
 
 def server_aborted_frames(exc: ServerAborted) -> str:
@@ -414,6 +454,11 @@ class ChatCompletionRequest(BaseModel):
     n: int | None = 1
     # Optional KV-transfer metadata for P/D disaggregation.
     kv_transfer_params: dict[str, Any] | None = None
+    # A decode leg a parallel switch evacuated from another decode, sent on
+    # by the router: {"output_token_ids": [...]}, every token the evacuated
+    # decode(s) made, and "text_tokens", how many of them the client has the
+    # text of. It never pulls from P (`resume_engine_params`).
+    atom_resume: dict[str, Any] | None = None
     # Where an encoder-only server keeps this request's image embeddings.
     ec_transfer_params: dict[str, Any] | None = None
     data_parallel_rank: int | None = None

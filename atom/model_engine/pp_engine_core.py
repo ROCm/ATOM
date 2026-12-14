@@ -106,6 +106,8 @@ class PPEngineCoreProc(EngineCore):
         try:
             while True:
                 self.utility_handler.process_queue(self.utility_queue, self)
+                if getattr(self, "_kv_handover", None) is not None:
+                    self.poll_kv_handover()  # a shared pool's handover
                 now = time.monotonic()
                 if now >= next_metrics_push:
                     next_metrics_push = now + metrics_interval
@@ -164,14 +166,16 @@ class PPEngineCoreProc(EngineCore):
         if self.is_head:
             self._drain_pipeline(deadline)
 
-    def prepare_kv_change(self, *, weights: bool, deadline: float) -> None:
+    def prepare_kv_change(
+        self, *, weights: bool, deadline: float, handover: bool = False
+    ) -> None:
         """A KV change also waits for an empty pipeline: a batch in flight
         still writes KV into blocks the change would zero or free. The later
         stages run the change only once the head has answered, so until then
         they forward what it sent."""
         if self.is_head:
             self._drain_pipeline(deadline)
-        super().prepare_kv_change(weights=weights, deadline=deadline)
+        super().prepare_kv_change(weights=weights, deadline=deadline, handover=handover)
 
     def _drain_pipeline(self, deadline: float) -> None:
         """Retire the batches in the pipeline; raise if some are left at
@@ -192,7 +196,13 @@ class PPEngineCoreProc(EngineCore):
 
     def _pp_head_step(self):
         launched = 0
-        while len(self._in_flight) < self.pp_max_inflight:
+        # Each launch waits for the head stage's forward: on a long context a
+        # step that fills the pipeline takes seconds. A utility command (a
+        # parallel switch's retire) is read at the top of the loop, so it
+        # stops further launches here rather than waiting for all of them.
+        while len(self._in_flight) < self.pp_max_inflight and not getattr(
+            self, "_has_pending_utility", False
+        ):
             result = self.scheduler.schedule()
 
             rejected = self.scheduler.take_rejected()

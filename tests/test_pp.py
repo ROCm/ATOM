@@ -1475,3 +1475,26 @@ def test_hold_is_released_even_if_hashing_raises():
     with pytest.raises(RuntimeError, match="boom"):
         sched.register_prefill_hashes(batch, by_id.values())
     assert not sched._checkpoint_holds
+
+
+def test_head_launches_no_more_once_a_utility_command_is_pending():
+    # A parallel switch's retire is read at the top of the loop: a step that
+    # filled the pipeline first (each launch waits for a forward) delayed it.
+    from aiter_stub import stubbed_aiter
+
+    with stubbed_aiter():
+        from atom.model_engine.pp_engine_core import PPEngineCoreProc
+
+    scheduled = []
+    core = types.SimpleNamespace(
+        _in_flight=deque(),
+        pp_max_inflight=4,
+        _has_pending_utility=True,
+        scheduler=types.SimpleNamespace(schedule=lambda: scheduled.append(1)),
+        runner_mgr=types.SimpleNamespace(call_func=lambda *a, **k: None),
+        _poll_kv_transfer_progress=lambda: None,
+        _poll_dynamic_chunking_calibration=lambda: None,
+        _collect_pp_completions=lambda poll_ms: None,
+    )
+    PPEngineCoreProc._pp_head_step(core)
+    assert scheduled == []

@@ -24,13 +24,20 @@ async fn try_http_health_check(
     let clean_url = strip_protocol(url);
     let health_url = format!("{}://{}/health", protocol, clean_url);
 
-    client
+    let r = client
         .get(&health_url)
         .timeout(Duration::from_secs(timeout_secs))
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("Health check failed: {}", e))?;
+    if let Err(e) = r.error_for_status_ref() {
+        // a parallel switch pair's server that is not serving is up: it is
+        // registered, and the switch controller routes it once it serves
+        let body = r.text().await.unwrap_or_default();
+        if !crate::core::parallel_switch::is_stopped_answer(e.status(), &body) {
+            return Err(format!("Health check failed: {}", e));
+        }
+    }
 
     Ok(())
 }

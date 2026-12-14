@@ -44,7 +44,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let router_config = cli_args.to_router_config(prefill_urls)?;
     router_config.validate()?;
     let server_config = cli_args.to_server_config(router_config);
+    raise_open_files_limit();
     let runtime = build_runtime()?;
     runtime.block_on(async move { server::startup(server_config).await })?;
     Ok(())
+}
+
+/// Raise the soft open-files limit to the hard one. The router holds a client
+/// connection, a prefill connection and a decode connection per request in
+/// flight: at 512 concurrent requests the common 1024 soft limit runs out, and
+/// every decode leg after it fails to connect, leaving its prefilled KV held
+/// on P.
+fn raise_open_files_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit/setrlimit only read and write the struct passed.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
+            let before = lim.rlim_cur;
+            lim.rlim_cur = lim.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) == 0 {
+                println!("Open files limit: {before} -> {}", lim.rlim_cur);
+            }
+        }
+    }
 }

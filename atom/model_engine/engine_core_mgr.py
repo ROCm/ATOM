@@ -64,6 +64,7 @@ from atom.model_engine.engine_utility import (
     DRAIN_EXCLUSIVE_UTILITY_CMDS,
     FIRE_AND_FORGET_UTILITY_CMDS,
     PAUSE_GENERATION_CMD,
+    PD_RETIRE_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
     RESUME_GENERATION_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
@@ -98,7 +99,7 @@ def _pp_head_first(cmd: str, args: dict) -> bool:
     which holds them."""
     return (
         cmd in WEIGHT_UPDATE_UTILITY_CMDS
-        or cmd == PAUSE_GENERATION_CMD
+        or cmd in (PAUSE_GENERATION_CMD, PD_RETIRE_CMD)
         or kv_change(cmd, args) is not None
     )
 
@@ -1913,6 +1914,11 @@ class CoreManager:
         # null`, which the OpenAI schema reserves for a choice still being
         # generated -- so a client would keep waiting on a finished stream.
         reason = seq.leave_reason or "rejected"
+        # An evacuated decode's handoff of the request's KV (the stream's last
+        # frame carries it to the decode that goes on).
+        handoff = getattr(seq, "kv_transfer_params_output", None)
+        if not (isinstance(handoff, dict) and handoff.get("pd_evacuated")):
+            handoff = None
         try:
             callback(
                 RequestOutput(
@@ -1920,6 +1926,7 @@ class CoreManager:
                     output_tokens=[],
                     finished=True,
                     finish_reason=reason,
+                    kv_transfer_params_output=handoff,
                 )
             )
         except Exception as e:

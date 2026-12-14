@@ -188,6 +188,13 @@ class PdAdmissionController:
         if offset is None:
             return True, None
         plan = ReceivePlan(offset, num_blocks)
+        params = getattr(seq, "kv_transfer_params", None) or {}
+        if params.get("pd_evacuated"):
+            # A stream an evacuated decode hands over: that decode holds its
+            # KV, and its parallel switch, until this pull. Behind the soft
+            # limits it waited on a 99k-token load here for 6 s. The allocator
+            # still enforces the hard capacity.
+            return True, plan
         # The normal allocator still enforces the hard capacity and lookahead
         # checks past either soft limit.
         hit = []

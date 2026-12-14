@@ -356,6 +356,10 @@ class BlockManager:
                 self.num_state_slots + self.num_state_transfer_slots,
             )
         )
+        # Transfer slots a parallel switch's other server still uses
+        # (`lock_shared`), and of those the ones out of the list for that alone.
+        self._locked_transfer_slots: set[int] = set()
+        self._parked_transfer_slots: set[int] = set()
         # Finished requests moved to a transfer slot, and those that kept
         # their live slot because every transfer slot was taken.
         self.transfer_slot_moves = 0
@@ -4130,7 +4134,10 @@ class BlockManager:
         """Hand back live slots to the pool, transfer slots to their own list."""
         for slot in slots or ():
             if slot >= self.num_state_slots:
-                self._free_transfer_slots.append(slot)
+                if slot in self._locked_transfer_slots:
+                    self._parked_transfer_slots.add(slot)
+                else:
+                    self._free_transfer_slots.append(slot)
             elif slot >= 0:
                 self.state.release(slot)
 
@@ -4221,6 +4228,67 @@ class BlockManager:
             return []
         self._event_log, events = [], self._event_log
         return events
+
+    # ----------------------- parallel switch: shared pool ----------------------- #
+    @property
+    def num_all_state_slots(self) -> int:
+        """Live and P/D transfer slots: the ids a slot region indexes."""
+        return self.num_state_slots + self.num_state_transfer_slots
+
+    def lock_shared(self, blocks, slots=()) -> tuple[int, int]:
+        """Keep ``blocks`` and state ``slots`` out of allocation (the other
+        server of a shared pool still uses their bytes) until `unlock_shared`.
+        How many blocks and slots left the free lists now."""
+        taken = self.kv.lock(blocks)
+        live = [s for s in slots if s < self.num_state_slots]
+        taken_slots = self.state.lock(live) if live else 0
+        for slot in slots:
+            if slot < self.num_state_slots or slot in self._locked_transfer_slots:
+                continue
+            self._locked_transfer_slots.add(slot)
+            if slot in self._free_transfer_slots:
+                self._free_transfer_slots.remove(slot)
+                self._parked_transfer_slots.add(slot)
+                taken_slots += 1
+        return taken, taken_slots
+
+    def unlock_shared(self, blocks, slots=()) -> tuple[int, int]:
+        """Give locked ``blocks`` / ``slots`` back; how many returned."""
+        returned = self.kv.unlock(blocks)
+        live = [s for s in slots if s < self.num_state_slots]
+        returned_slots = self.state.unlock(live) if live else 0
+        for slot in slots:
+            if slot not in self._locked_transfer_slots:
+                continue
+            self._locked_transfer_slots.discard(slot)
+            if slot in self._parked_transfer_slots:
+                self._parked_transfer_slots.discard(slot)
+                self._free_transfer_slots.append(slot)
+                returned_slots += 1
+        return returned, returned_slots
+
+    def units_in_use(self) -> tuple[set[int], set[int]]:
+        """Blocks and state slots something of this server still holds (not
+        free, and not locked for the other server)."""
+        kv = self.kv
+        used = getattr(kv, "_used", None)
+        if used is None:
+            used = {b for b in range(kv.num_blocks) if kv.is_used(b)}
+        # a locked block sits outside both: only a held one is this server's
+        blocks = set(used)
+        slots: set[int] = set()
+        if self.num_state_slots:
+            state = self.state
+            out = state._free | state._lock_parked
+            slots = {s for s in range(self.num_state_slots) if s not in out}
+        if self.num_state_transfer_slots:
+            out = set(self._free_transfer_slots) | self._parked_transfer_slots
+            slots |= {
+                s
+                for s in range(self.num_state_slots, self.num_all_state_slots)
+                if s not in out
+            }
+        return blocks, slots
 
     def clear_cache(self) -> None:
         """Drop every prefix-cache entry. Used by `/reset_prefix_cache`-style

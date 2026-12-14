@@ -219,6 +219,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},
     "ATOM_TRACE_VERSION": lambda: os.getenv("ATOM_TRACE_VERSION", "unknown"),
+    # A decode's D-to-D warm-up (`connect_peers`) reads 64 B of every this
+    # many MiB of each peer's KV pool, so no pull pays a page's first NIC
+    # translation (0: open the path only).
+    "ATOM_PD_WARM_SWEEP_MIB": lambda: _int_env("ATOM_PD_WARM_SWEEP_MIB", 2),
+    # The same stride in KiB, finer than a MiB; when above 0 it takes the
+    # place of ATOM_PD_WARM_SWEEP_MIB.
+    "ATOM_PD_WARM_SWEEP_KIB": lambda: _int_env("ATOM_PD_WARM_SWEEP_KIB", 0),
+    # Bytes (MiB) a parallel switch owner rank moves to and from each peer in
+    # one round of its weight move. Small rounds pipeline better: on a TP4 <->
+    # PP4 move, 64 MiB took 0.61 s to the owner where 256 took 0.80, 1024 1.13.
+    "ATOM_PARALLEL_SWITCH_PEER_MIB": lambda: _int_env(
+        "ATOM_PARALLEL_SWITCH_PEER_MIB", 64
+    ),
+    # Slots (16 MiB each) of its idle re-shard buffer a parallel switch owner
+    # rank reads blocked moves' sources into ahead of time (0: none).
+    "ATOM_PARALLEL_SWITCH_PREFETCH_SLOTS": lambda: _int_env(
+        "ATOM_PARALLEL_SWITCH_PREFETCH_SLOTS", 128
+    ),
+    # A parallel switch owner rank maps its peers' weight arenas (CUDA IPC)
+    # and moves weights by direct copies over the GPU links, not NCCL: a TP4
+    # <-> PP4 move took 0.30/0.37 s where NCCL took 0.63/0.82 (0: NCCL).
+    "ATOM_PARALLEL_SWITCH_PEER_COPY": lambda: _flag_env(
+        "ATOM_PARALLEL_SWITCH_PEER_COPY", "1"
+    ),
+    # Rounds of the weight move queued between two device synchronizes.
+    "ATOM_PARALLEL_SWITCH_SYNC_ROUNDS": lambda: _int_env(
+        "ATOM_PARALLEL_SWITCH_SYNC_ROUNDS", 8
+    ),
     # Opt-in single-HCA engine pool: "auto" or explicit comma-separated HCAs.
     "ATOM_MOONCAKE_MATCHED_RAILS": lambda: os.getenv("ATOM_MOONCAKE_MATCHED_RAILS", ""),
     # Mooncake HCAs this server's engines register on, comma-separated. Unset =
@@ -252,6 +280,35 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
+    # Mooncake P/D producer: a finished prefill no decode has asked for within this
+    # many seconds is given up -- its source blocks are released and a write
+    # request that still comes for it is refused (the decode fails it). Covers a
+    # decode leg the router never sent (a decode drained by a parallel switch).
+    # 0 = wait forever.
+    "ATOM_PD_UNPULLED_SOURCE_S": lambda: float(
+        os.getenv("ATOM_PD_UNPULLED_SOURCE_S", "600")
+    ),
+    # Mooncake P/D decode: a parallel switch's evacuation keeps each streamed
+    # request's KV and serves it to the decode that carries the stream on (a
+    # D-to-D pull, `atom_resume.handoff`), as a prefill serves its KV. 1 = on.
+    "ATOM_PD_EVACUATE_PULL": lambda: os.getenv("ATOM_PD_EVACUATE_PULL", "0") == "1",
+    # How long an evacuated request's KV waits for its pull before it is
+    # given up (its blocks freed; a late pull is refused and recomputes).
+    # A store resume of a request whose source retired, refused it or was
+    # evacuated (its saves may still be in flight) that finds fewer of its
+    # prompt chunks in the Store than it searched for waits this long for the
+    # rest, its admission deferred, before it loads what is there.
+    "ATOM_PD_STORE_RESUME_WAIT_S": lambda: float(
+        os.getenv("ATOM_PD_STORE_RESUME_WAIT_S", "15")
+    ),
+    "ATOM_PD_EVACUATED_SOURCE_S": lambda: float(
+        os.getenv("ATOM_PD_EVACUATED_SOURCE_S", "60")
+    ),
+    # Mooncake P/D producer of a parallel switch pair (set from
+    # --parallel-switch-dir): while this file exists the server is retiring,
+    # and every finished prefill no decode has asked for yet is given up at
+    # once (the decode loads it from the Store instead).
+    "ATOM_PD_RETIRE_FILE": lambda: os.getenv("ATOM_PD_RETIRE_FILE", ""),
     # Mooncake P/D consumer: order each receive's write request after the GPU
     # work pending on its destination memory (pages and staging row) with one
     # event on the compute stream per receive, recorded once that memory is
@@ -324,6 +381,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_KV_OFFLOAD_EXTRA_CONFIG", ""
     ),
     "ATOM_STORE_SAVE_BATCH_CHUNKS": lambda: _int_env("ATOM_STORE_SAVE_BATCH_CHUNKS", 0),
+    # Store offload saves in prefix order (lowest chunks first) always, not
+    # only while a parallel switch retires the producer: a save cut short then
+    # leaves a prefix a lookup hits. Off: tail first, so early-released source
+    # blocks come back highest first, as the block manager frees them.
+    "ATOM_STORE_SAVE_HEAD_FIRST": lambda: _flag_env("ATOM_STORE_SAVE_HEAD_FIRST"),
+    # On a Mooncake P/D decode instance: a JSON object of `mooncake_store.*`
+    # settings (as ATOM_KV_OFFLOAD_EXTRA_CONFIG). With it, chunks the router's
+    # `store_owners` place on this node are loaded from the Store, read only,
+    # and P sends the rest. Unset = off.
+    "ATOM_PD_STORE_LOCAL_LOAD": lambda: os.getenv("ATOM_PD_STORE_LOCAL_LOAD", ""),
     # --- Data Parallelism ---
     "ATOM_DP_RANK": lambda: int(os.getenv("ATOM_DP_RANK", "0")),
     "ATOM_DP_RANK_LOCAL": lambda: int(os.getenv("ATOM_DP_RANK_LOCAL", "0")),

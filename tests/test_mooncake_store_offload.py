@@ -2804,6 +2804,116 @@ def test_held_runs_split_a_window_highest_first():
     assert store_worker_mod._held_runs(range(2, 3), [False]) == [(range(2, 3), False)]
 
 
+def test_held_runs_go_lowest_first_head_first():
+    runs = store_worker_mod._held_runs(
+        range(4, 9), [True, False, False, True, True], head_first=True
+    )
+    assert runs == [(range(4, 5), True), (range(5, 7), False), (range(7, 9), True)]
+
+
+def test_unread_shrinks_from_the_end_a_save_reads():
+    unread_after = store_worker_mod._unread_after
+    assert unread_after(range(10), range(8, 10)) == range(8)
+    assert unread_after(range(10), range(2)) == range(2, 10)
+    assert unread_after(range(2, 10), range(2, 10)) == range(2, 2)
+
+
+def test_saves_go_head_first_while_retiring_or_when_set(tmp_path, monkeypatch):
+    monkeypatch.delenv("ATOM_STORE_SAVE_HEAD_FIRST", raising=False)
+    monkeypatch.delenv("ATOM_PD_RETIRE_FILE", raising=False)
+    assert not store_worker_mod._saves_head_first()
+    retire = tmp_path / "retire"
+    monkeypatch.setenv("ATOM_PD_RETIRE_FILE", str(retire))
+    assert not store_worker_mod._saves_head_first()
+    retire.touch()
+    assert store_worker_mod._saves_head_first()
+    retire.unlink()
+    monkeypatch.setenv("ATOM_STORE_SAVE_HEAD_FIRST", "1")
+    assert store_worker_mod._saves_head_first()
+
+
+def _retiring(tmp_path, monkeypatch):
+    retire = tmp_path / "retire"
+    retire.touch()
+    monkeypatch.setenv("ATOM_PD_RETIRE_FILE", str(retire))
+
+
+def test_a_retiring_producer_saves_in_prefix_order(
+    cluster, make_worker, tmp_path, monkeypatch
+):
+    _retiring(tmp_path, monkeypatch)
+    worker, gpu = make_worker(save_slots=8)
+    request = _save_req(47, 40)
+    operation = request.save_operation
+    worker._do_save_req(request, producer_event="fence")
+
+    # Windows of two chunks, the lowest first.
+    assert gpu.calls == [("from", [0, 8]), ("from", [16, 24]), ("from", [32])]
+    objects = cluster.objects[MASTER]
+    for index in range(5):
+        expected = gpu.pattern(2 * index) + gpu.pattern(2 * index + 1)
+        assert objects[_key(request.chunk_hashes, index)] == expected
+    assert worker.get_finished().connector_completions == {
+        _store(operation),
+        _quiescent(operation),
+        *(_safe(operation, index) for index in range(5)),
+    }
+
+
+@pytest.mark.parametrize("windows_done", [1, 2])
+def test_a_head_first_save_cut_short_leaves_a_prefix(
+    cluster, make_worker, tmp_path, monkeypatch, windows_done
+):
+    """Interrupted after k windows of w chunks: chunks [0, k*w) are stored,
+    none above, and every chunk is source-safe once."""
+    _retiring(tmp_path, monkeypatch)
+    worker, gpu = make_worker(save_slots=8)
+    request = _save_req(48 + windows_done, 48)
+    hashes = request.chunk_hashes
+    width = 2
+    cut = windows_done * width
+    # Every put from window k on fails (its first is refused, the rest
+    # would have stored), as when the switch takes the store away.
+    for index in range(cut, 6):
+        worker._client._store.put_codes[_key(hashes, index)] = (
+            store_client.NO_AVAILABLE_HANDLE
+        )
+    reported = _counting_source_safe(worker, gpu)
+    worker._do_save_req(request)
+
+    objects = cluster.objects.get(MASTER, {})
+    stored = sorted(i for i in range(6) if _key(hashes, i) in objects)
+    assert stored == list(range(cut))
+    assert sorted(reported) == list(range(6))
+    operation = request.save_operation
+    assert worker.get_finished().connector_completions == {
+        _store(operation, False),
+        _quiescent(operation),
+        *(_safe(operation, index) for index in range(6)),
+    }
+    assert worker._pool.quarantined("save") == 0
+
+
+def test_a_head_first_save_skips_a_held_prefix_and_reports_each_chunk_once(
+    cluster, make_worker, tmp_path, monkeypatch
+):
+    _retiring(tmp_path, monkeypatch)
+    worker, gpu = make_worker(save_slots=8)
+    request = _save_req(51, 48)
+    hashes = request.chunk_hashes
+    objects = cluster.objects.setdefault(MASTER, {})
+    for index in (0, 1, 2):
+        objects[_key(hashes, index)] = b"held" * (CHUNK_BYTES // 4)
+    worker._client._store.put_codes[_key(hashes, 4)] = store_client.NO_AVAILABLE_HANDLE
+    reported = _counting_source_safe(worker, gpu)
+    worker._do_save_req(request)
+    # 0-2 held, 3 put, 4 refused (5, in the same put, is stored): the prefix
+    # [0, 4) survives.
+    assert sorted(i for i in range(6) if _key(hashes, i) in objects) == [0, 1, 2, 3, 5]
+    assert sorted(reported) == list(range(6))
+    assert worker._save_counts["held_chunks"] == 3
+
+
 def test_the_save_profile_counts_windows_and_segments_apart(
     cluster, make_worker, monkeypatch, caplog
 ):

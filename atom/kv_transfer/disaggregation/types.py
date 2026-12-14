@@ -639,6 +639,15 @@ class ReqMeta:
     prefill_handoff: dict | None = None
     prefill_aborted: bool = False
     prompt_digest: str | None = None
+    # ATOM_PD_STORE_LOCAL_LOAD: the chunks each rank loads from its node's
+    # Mooncake Store owners instead of receiving them from P (store_local_load).
+    store_plan: dict | None = None
+    # A store resume: ``store_plan``'s chunks are the whole load, from the
+    # Store and no producer; its end is reported as a receive's.
+    store_resume: bool = False
+    # A pull from a decode a parallel switch evacuated (``pd_resume`` with a
+    # handoff): no KV landing, its source writes straight into the pages.
+    evacuated_source: bool = False
 
 
 @dataclass
@@ -684,6 +693,9 @@ class ConnectorMetadata:
         "reqs_in_batch",
         "reqs_not_processed",
         "chunked_admissions",
+        "sources_to_release",
+        "evacuated_sources",
+        "store_saved_sources",
     )
 
     def __init__(self) -> None:
@@ -696,6 +708,16 @@ class ConnectorMetadata:
         # Register P logical requests before allocating source blocks. Workers
         # report D readiness through the existing TP/PP completion channel.
         self.chunked_admissions: dict[ReqId, TransferId] = {}
+        # Producer sources of receives retired before their write request
+        # went out (a consumer's `source_retired`), to release to P.
+        self.sources_to_release: list[dict] = []
+        # A decode's evacuated requests whose KV it serves to the decode that
+        # carries each stream on: request id -> {block_ids, swa_block_ids,
+        # slot_index} (`MooncakeConnectorScheduler._claim_evacuated`).
+        self.evacuated_sources: dict[ReqId, dict] = {}
+        # A P's sources whose Store save finished, when that set changed:
+        # {"ids": [...]} (`MooncakeConnectorScheduler.set_store_saved`).
+        self.store_saved_sources: dict | None = None
 
     def has_work(self) -> bool:
         """Whether the worker has anything to do with this snapshot."""
@@ -737,6 +759,9 @@ class ConnectorMetadata:
             prefill_handoff=kv_transfer_params.get("prefill_handoff"),
             prefill_aborted=kv_transfer_params.get("prefill_aborted", False),
             prompt_digest=kv_transfer_params.get("prompt_digest"),
+            store_plan=kv_transfer_params.get("store_plan"),
+            # `atom.model_engine.sequence.PD_RESUME`
+            evacuated_source=bool(kv_transfer_params.get("pd_resume")),
         )
 
     def add_new_req_to_save(

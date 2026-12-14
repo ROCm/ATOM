@@ -105,6 +105,54 @@ pub async fn query(
     states(answer, keys).map_err(|e| format!("{url}: {e}"))
 }
 
+/// The owner (`transport_endpoint`, `host:port`) of the first in-memory replica of each
+/// of `keys`, in their order, as the service at `admin` answers; None where the key has
+/// none. For `ATOM_MESH_PD_STORE_OWNERS`: D loads what its own node holds.
+pub async fn query_owners(
+    client: &reqwest::Client,
+    admin: &str,
+    keys: &[String],
+    timeout: Duration,
+) -> Result<Vec<Option<String>>, String> {
+    let url = format!("{admin}/batch_query_keys");
+    let response = (client.get(&url).query(&[("keys", keys.join(","))]))
+        .timeout(timeout)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("{url}: {e}"))?;
+    let answer: OwnerAnswer = response.json().await.map_err(|e| format!("{url}: {e}"))?;
+    if !answer.success {
+        return Err(format!("{url}: no success"));
+    }
+    let owner = |key: &String| {
+        let replicas = answer.data.get(key).filter(|r| r.ok)?;
+        let values = replicas.values.as_ref()?;
+        values.iter().find_map(|v| v.transport_endpoint_.clone())
+    };
+    Ok(keys.iter().map(owner).collect())
+}
+
+#[derive(Deserialize)]
+struct OwnerAnswer {
+    success: bool,
+    #[serde(default)]
+    data: HashMap<String, OwnerReplicas>,
+}
+
+#[derive(Deserialize)]
+struct OwnerReplicas {
+    ok: bool,
+    #[serde(default)]
+    values: Option<Vec<Descriptor>>,
+}
+
+#[derive(Deserialize)]
+struct Descriptor {
+    #[serde(default)]
+    transport_endpoint_: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct Answer {
     success: bool,
@@ -280,5 +328,33 @@ mod tests {
             json!({"success": false, "error": "No keys provided. Use ?keys=key1,key2,..."});
         let failed = states(serde_json::from_value(failed).unwrap(), &keys).unwrap_err();
         assert!(failed.starts_with("No keys"), "{failed}");
+    }
+
+    #[tokio::test]
+    async fn owners_are_each_keys_first_memory_replica() {
+        let answer = |Query(query): Query<HashMap<String, String>>| async move {
+            let data: Map<String, Value> = (query["keys"].split(','))
+                .map(|key| {
+                    let replicas = match key {
+                        "a" => json!({"ok": true, "values": [
+                            {"size_": 1, "transport_endpoint_": "10.0.0.2:15000"}]}),
+                        "b" => json!({"ok": true, "disk_values": [{}]}),
+                        _ => json!({"ok": false, "error": "OBJECT_NOT_FOUND"}),
+                    };
+                    (key.to_string(), replicas)
+                })
+                .collect();
+            Json(json!({"success": true, "data": data}))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let service = Router::new().route("/batch_query_keys", get(answer));
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        let keys: Vec<String> = ["a", "b", "c"].iter().map(|k| k.to_string()).collect();
+        let client = reqwest::Client::new();
+        let owners = query_owners(&client, &url, &keys, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(owners, vec![Some("10.0.0.2:15000".to_string()), None, None]);
     }
 }

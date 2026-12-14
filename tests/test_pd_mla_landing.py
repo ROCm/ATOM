@@ -1736,3 +1736,36 @@ def test_mooncake_answers_the_runner_kv_budget_reserve(monkeypatch):
     )
     monkeypatch.setenv("ATOM_PD_MLA_LANDING", "0")
     assert reserve(consumer) == 0
+
+
+def test_a_stage_writing_only_some_pages_lands_its_units_on_its_own_pages():
+    # ATOM_PD_STORE_LOCAL_LOAD's per-stage keep list: stage 1 writes only the
+    # pages the Store did not fill, its units counted from them; stage 0
+    # keeps none and still ends with its write-done.
+    dest = _Dest()
+    dest.recv.advertise("stage0", 2)
+    slots = dest.recv.advertise("stage1", 2)["slots"]
+    dest.recv.begin("r", 5, [5, 9, 13], {0: "stage0", 1: "stage1"}, {0: [], 1: [9, 13]})
+    rows = torch.randint(0, 256, (2 * BLOCK_SIZE, TOKEN_BYTES), dtype=torch.uint8)
+    dest.recv.on_ready(
+        _ready("r", slots[0], 0, _land(dest, slots[0], 0, 0, rows), pp=1)
+    )
+    dest.pump()
+    assert dest.recv.stage_done("r", 0, 5, True, [])
+    assert dest.recv.stage_done("r", 1, 5, True, [slots[0]])
+    assert dest.finished == [("r", False)]
+    region = dest.regions[0].view(-1, TOKEN_BYTES)
+    for j in range(2 * BLOCK_SIZE):
+        token = [9, 13][j // BLOCK_SIZE] * BLOCK_SIZE + j % BLOCK_SIZE
+        assert torch.equal(region[token], rows[j])
+
+
+def test_a_stage_landing_past_its_own_pages_fails_the_request():
+    dest = _Dest()
+    slots = dest.recv.advertise("stage0", 1)["slots"]
+    dest.recv.begin("r", 5, [5, 9], {0: "stage0"}, {0: [9]})
+    rows = torch.zeros((BLOCK_SIZE + 1, TOKEN_BYTES), dtype=torch.uint8)
+    dest.recv.on_ready(_ready("r", slots[0], 0, _land(dest, slots[0], 0, 0, rows)))
+    dest.pump()
+    dest.recv.stage_done("r", 0, 5, True, [slots[0]])
+    assert dest.finished == [("r", True)]
