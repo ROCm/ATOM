@@ -306,21 +306,27 @@ def _prefill_masks_all_true(video_context_payload, video_attention_mask) -> bool
 
 
 def install_drop_true_masks() -> None:
-    """Declare the all-True masks to Lumen's ``drop_true_masks`` mode (installed by ``enable_lumen``).
+    """``drop_true_masks``: SimWAM's attention entry without the masks declared all True
+    (``attention.py``), and the declarations.
 
     The action expert's and the video prefill's masks are all True here; they are checked once per
     condition and per prefill, outside any CUDA graph, and the calls run inside
-    ``hf_patch.sdpa_masks_all_true(flag)``.
+    ``attention.sdpa_masks_all_true(flag)``.
     """
     if not options.listed("drop_true_masks"):
         return
     import torch
-    from atomrl.lumen.ops.attention.hf_patch import sdpa_masks_all_true
     from simwam.models.wan22.mot import MoT
     from simwam.models.wan22.simwam_grpo import ActionGRPOMixin
 
+    from examples.SimWAM_NAVSIM.attention import (
+        install_flash_attention_entry,
+        sdpa_masks_all_true,
+    )
+
     if getattr(ActionGRPOMixin.action_velocity, "_drop_masks", False):
         return
+    install_flash_attention_entry(aiter_backward=options.listed("aiter_backward"))
     build = ActionGRPOMixin.build_action_condition
     expand = ActionGRPOMixin.expand_condition
 
@@ -1676,9 +1682,9 @@ def install_overlap_reward_logprobs() -> None:
 def enable_lumen(model, kwargs):
     """Apply the ``LumenConfig`` arguments ``kwargs`` (``options.lumen_kwargs``) with one ``LumenConfig``.
 
-    ``LumenConfig.enable`` installs the SDPA routes in a fixed order: ``hf_attn_patch``, then its
-    ``drop_true_masks`` wrapper around it. ``install_lean_lumen_attention`` adds its wrapper later,
-    and only when the drop wrapper is off.
+    ``LumenConfig.enable`` installs the SDPA route (``hf_attn_patch``); ``install_lean_lumen_attention``
+    adds its wrapper around it later, and only without ``drop_true_masks``, whose calls skip SDPA routes
+    at SimWAM's attention entry (``install_drop_true_masks``).
     """
     kwargs = dict(kwargs)
     if kwargs.pop("lumen_linear", False):

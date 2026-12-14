@@ -34,7 +34,7 @@ from dataclasses import dataclass, field, fields
 logger = logging.getLogger(__name__)
 
 # The modes a string ``LumenConfig.hf_attn_patch`` can combine.
-HF_ATTN_MODES = ("mask_fallback", "drop_true_masks", "aiter_backward")
+HF_ATTN_MODES = ("mask_fallback",)
 
 
 def _rank0_print(msg: str) -> None:
@@ -201,10 +201,6 @@ class LumenConfig:
     # ``:`` separated) also installs that route, with:
     #   mask_fallback   - bool keep-masks become additive biases; masked calls
     #                     that need a gradient stay on PyTorch SDPA
-    #   drop_true_masks - bool masks declared all True with
-    #                     ``hf_patch.sdpa_masks_all_true()`` are dropped
-    #   aiter_backward  - those dropped grad-enabled calls run PyTorch's flash
-    #                     forward and AITER's deterministic flash backward
     hf_attn_patch: bool | str = False
 
     # -- Tier 2: Linear GEMM patching (BF16) --
@@ -381,12 +377,8 @@ class LumenConfig:
                 "which requires BF16/FP32 masters. Disable fp8_param_manager; "
                 "MXFP4 already caches packed FP4 weights per master-weight version."
             )
-        modes = self.hf_attn_modes
-        if "aiter_backward" in modes and "drop_true_masks" not in modes:
-            raise ValueError(
-                "hf_attn_patch: aiter_backward applies to the calls drop_true_masks "
-                "drops; list both"
-            )
+        # refuses unknown modes before anything is patched
+        _ = self.hf_attn_modes
         if isinstance(self.lumen_norm, str) and self.lumen_norm != "class":
             raise ValueError(
                 f"lumen_norm must be True, False or 'class', not {self.lumen_norm!r}"
@@ -457,11 +449,6 @@ class LumenConfig:
             )
 
             patch_torch_layernorm()
-        # after every SDPA route above, so it wraps them
-        if "drop_true_masks" in modes:
-            from atomrl.lumen.ops.attention.hf_patch import install_drop_true_masks
-
-            install_drop_true_masks(aiter_backward="aiter_backward" in modes)
         if self.local_shard_adamw:
             from atomrl.lumen.quantize.local_adamw import install_local_shard_adamw
 

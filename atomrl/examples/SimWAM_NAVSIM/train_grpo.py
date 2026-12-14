@@ -56,7 +56,7 @@ install_batched_logprobs()
 install_ref_logprob_cache()
 # before the CUDA graphs, which capture its attention path
 install_lean_lumen_attention()
-# after the lean attention (its SDPA wrapper must be outermost), before the graphs that capture it
+# after the lean attention, before the graphs that capture its attention entry and declarations
 install_drop_true_masks()
 # outside the mask check of the prefill, which must not run under capture
 install_prefill_graph()

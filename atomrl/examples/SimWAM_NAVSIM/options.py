@@ -24,6 +24,8 @@ _OFF = {"", "0", "false", "none", "off"}
 # Lumen entries besides LumenConfig's off-by-default switches, which are accepted by name:
 # hf_attn_patch with the modes LumenConfig.hf_attn_patch combines, and lumen_norm="class"
 LUMEN_ATTN = "hf_attn_patch"
+# this example's attention entry (attention.py), not LumenConfig arguments
+ENTRY_ATTN = ("drop_true_masks", "aiter_backward")
 LUMEN_NORM_CLASS = "layernorm_class"
 
 # bit-identical to the same run without them
@@ -121,7 +123,7 @@ def resolve(spec: str | None) -> dict:
     "lumen": {LumenConfig argument: value}}``, in the order listed.
     """
     modes = _attn_modes()
-    lumen = lumen_fields() | {LUMEN_NORM_CLASS, *modes}
+    lumen = lumen_fields() | {LUMEN_NORM_CLASS, *modes, *ENTRY_ATTN}
     names: list[str] = []
     for token in re.split(r"[,:]", "default" if spec is None else spec):
         token = token.strip()
@@ -144,8 +146,13 @@ def resolve(spec: str | None) -> dict:
     _check_dependencies(lambda key: key in listed)
     kwargs = {}
     attn = [m for m in modes if m in listed]
-    if attn and LUMEN_ATTN not in listed:
-        raise ValueError(f"LUMEN_PATCH: {', '.join(attn)} need {LUMEN_ATTN}")
+    needs_attn = attn + [m for m in ENTRY_ATTN if m in listed]
+    if needs_attn and LUMEN_ATTN not in listed:
+        raise ValueError(f"LUMEN_PATCH: {', '.join(needs_attn)} need {LUMEN_ATTN}")
+    if "aiter_backward" in listed and "drop_true_masks" not in listed:
+        raise ValueError(
+            "LUMEN_PATCH: aiter_backward applies to the calls drop_true_masks drops; list both"
+        )
     if LUMEN_NORM_CLASS in listed and "lumen_norm" in listed:
         raise ValueError(
             f"LUMEN_PATCH: {LUMEN_NORM_CLASS} and lumen_norm are exclusive"
@@ -155,7 +162,7 @@ def resolve(spec: str | None) -> dict:
             kwargs[name] = ",".join(attn) or True
         elif name == LUMEN_NORM_CLASS:
             kwargs["lumen_norm"] = "class"
-        elif name in lumen and name not in modes:
+        elif name in lumen and name not in modes and name not in ENTRY_ATTN:
             kwargs[name] = True
     return {
         "entries": names,

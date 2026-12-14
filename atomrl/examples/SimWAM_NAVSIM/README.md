@@ -54,14 +54,14 @@ LUMEN_PATCH=none:hf_attn_patch:mask_fallback bash ...   # every patch of this di
 
 ### Lumen entries
 
-They become the arguments of one `LumenConfig(...).enable(model)` after `configure_grpo`, as in FlowGRPO; no new `LumenConfig` fields, the modes are values of `hf_attn_patch` and `lumen_norm`. Any other off-by-default `LumenConfig` switch is accepted by name; `lumen_linear` is ignored (it binds its GEMM per `nn.Linear`, bypassing the per-step GEMM split of `batched_logp`).
+They become the arguments of one `LumenConfig(...).enable(model)` after `configure_grpo`, as in FlowGRPO; no new `LumenConfig` fields: `mask_fallback` is a value of `hf_attn_patch`, `layernorm_class` is `lumen_norm="class"`, and `drop_true_masks` / `aiter_backward` are this example's own attention entry (`attention.py`). Any other off-by-default `LumenConfig` switch is accepted by name; `lumen_linear` is ignored (it binds its GEMM per `nn.Linear`, bypassing the per-step GEMM split of `batched_logp`).
 
 | Entry | `LumenConfig` | In `default` / `bitexact` | What it changes |
 |---|---|---|---|
 | `hf_attn_patch` | `hf_attn_patch=True` | yes / yes | SDPA through Lumen attention. Without it everything goes to torch SDPA, which changes the log-probs. |
 | `mask_fallback` | `hf_attn_patch="mask_fallback,..."` | yes / yes | Bool keep-masks become additive biases; masked calls that need a gradient stay on torch (Lumen's backward does not apply the bias). Without it every step logs `gnorm=inf`. |
-| `drop_true_masks` | `hf_attn_patch="...,drop_true_masks"` | yes / no | SDPA without the masks this example declares all True (checked per condition and per prefill, `hf_patch.sdpa_masks_all_true`), so torch takes its flash path in rollout and training. It is the outermost SDPA wrapper; with it, `lean_attn` installs no wrapper of its own (those calls never reach it). Not bit-identical. Cycle 810 → 748 ms on Lumen-RL. |
-| `aiter_backward` | `hf_attn_patch="...,aiter_backward"` | yes / no | Those calls, when grad-enabled: torch's flash forward, AITER's deterministic flash-attention backward; -8.5% of GPU time on Lumen-RL. Needs `drop_true_masks`. |
+| `drop_true_masks` | none: `attention.py` | yes / no | SimWAM's attention entry (`wan_video_dit.flash_attention`, also in `mot`) calls torch SDPA without the masks this example declares all True (checked per condition and per prefill, outside any CUDA graph, `attention.sdpa_masks_all_true`), so torch takes its flash path in rollout and training. SimWAM's 2-D bool masks and their checks stay as they are; only the SDPA call drops them. Those calls skip the Lumen route, so `lean_attn` installs no wrapper of its own. Not bit-identical. Cycle 810 → 748 ms on Lumen-RL. |
+| `aiter_backward` | none: `attention.py` | yes / no | Those calls, when grad-enabled: torch's flash forward, AITER's flash-attention backward in its deterministic mode; -8.5% of GPU time on Lumen-RL. Needs `drop_true_masks`. |
 | `layernorm_class` | `lumen_norm="class"` | yes / no | Affine `nn.LayerNorm` (the cross-attention input norm) on AITER's Triton `layer_norm`, patched on the class. Not bit-identical. |
 | `aiter_conv` | `aiter_conv=True` | yes / no | VAE `nn.Conv2d` / `nn.Conv3d` on AITER's Triton convolutions. Not bit-identical. |
 

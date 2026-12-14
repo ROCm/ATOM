@@ -149,10 +149,11 @@ def _new_effect(spec):
     effect = {
         "lumen_sdpa": bool(cfg.hf_attn_patch),
         "mask_fallback": "mask_fallback" in modes,
-        "drop_true_masks": "drop_true_masks" in modes,
-        "aiter_backward": "aiter_backward" in modes,
+        # this example's attention entry, not LumenConfig
+        "drop_true_masks": "drop_true_masks" in out["entries"],
+        "aiter_backward": "aiter_backward" in out["entries"],
         # the AITER backward is always deterministic now
-        "aiter_backward_deterministic": "aiter_backward" in modes,
+        "aiter_backward_deterministic": "aiter_backward" in out["entries"],
         "layernorm_class": cfg.lumen_norm == "class",
         "aiter_conv": cfg.aiter_conv,
     }
@@ -177,7 +178,7 @@ def test_presets_equal_the_old_switch_files(spec, old):
 
 def test_default_lumen_arguments():
     assert options.resolve(None)["lumen"] == {
-        "hf_attn_patch": "mask_fallback,drop_true_masks,aiter_backward",
+        "hf_attn_patch": "mask_fallback",
         "lumen_norm": "class",
         "aiter_conv": True,
     }
@@ -256,6 +257,21 @@ def test_one_lumenconfig_for_all_entries(monkeypatch):
     assert seen == [kwargs]
 
 
+def simwam_flash_attention(q, k, v, num_heads, ctx_mask=None, compatibility_mode=True):
+    """SimWAM's ``wan_video_dit.flash_attention`` (its einops rearranges as reshape / permute)."""
+    if not compatibility_mode:
+        raise NotImplementedError
+    b, s, nd = q.shape
+
+    def heads(x):
+        return x.reshape(x.shape[0], x.shape[1], num_heads, nd // num_heads).permute(
+            0, 2, 1, 3
+        )
+
+    x = F.scaled_dot_product_attention(heads(q), heads(k), heads(v), attn_mask=ctx_mask)
+    return x.permute(0, 2, 1, 3).reshape(b, s, nd)
+
+
 def _fake_simwam(monkeypatch):
     class ActionGRPOMixin(torch.nn.Module):
         def configure_grpo(self, grpo_cfg):
@@ -279,10 +295,14 @@ def _fake_simwam(monkeypatch):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     grpo = types.ModuleType("simwam.models.wan22.simwam_grpo")
     grpo.ActionGRPOMixin = ActionGRPOMixin
+    wvd = types.ModuleType("simwam.models.wan22.wan_video_dit")
+    wvd.flash_attention = simwam_flash_attention
     mot = types.ModuleType("simwam.models.wan22.mot")
     mot.MoT = MoT
-    monkeypatch.setitem(sys.modules, grpo.__name__, grpo)
-    monkeypatch.setitem(sys.modules, mot.__name__, mot)
+    # mot imports it by name
+    mot.flash_attention = simwam_flash_attention
+    for module in (grpo, wvd, mot):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
     return ActionGRPOMixin
 
 
@@ -310,9 +330,13 @@ def _configure(monkeypatch, lumen_patch):
 def test_sdpa_order_default(monkeypatch, load_hf_patch):
     load_hf_patch()
     sdpa = _configure(monkeypatch, "default:-aiter_conv:-layernorm_class")
-    # drop -> _lumen_sdpa; the lean attention adds no wrapper, its calls are dropped before it
-    assert getattr(sdpa, "_lumen_drop_masks", False)
-    assert sdpa._lumen_inner.__name__ == "_lumen_sdpa"
+    # SDPA is the Lumen route itself: the lean attention adds no wrapper, and the declared calls
+    # skip SDPA routes at SimWAM's attention entry
+    assert sdpa.__name__ == "_lumen_sdpa"
+    from simwam.models.wan22 import mot, wan_video_dit
+
+    assert wan_video_dit.flash_attention is mot.flash_attention
+    assert wan_video_dit.flash_attention._simwam_drop_masks
     assert plugin._STATS["lean_attn"] == {"lean": 0}
     assert plugin._LEAN_ATTN["flag"] is not None
 
@@ -320,9 +344,12 @@ def test_sdpa_order_default(monkeypatch, load_hf_patch):
 def test_sdpa_order_bitexact(monkeypatch, load_hf_patch):
     load_hf_patch()
     sdpa = _configure(monkeypatch, "bitexact")
-    # lean -> _lumen_sdpa, no drop wrapper
-    assert not getattr(sdpa, "_lumen_drop_masks", False)
+    # lean -> _lumen_sdpa; SimWAM's attention entry is unchanged
     assert sdpa._simwam_lean_inner.__name__ == "_lumen_sdpa"
+    from simwam.models.wan22 import mot, wan_video_dit
+
+    assert wan_video_dit.flash_attention is simwam_flash_attention
+    assert mot.flash_attention is simwam_flash_attention
 
 
 def test_train_graphs_off_installs_nothing(monkeypatch):

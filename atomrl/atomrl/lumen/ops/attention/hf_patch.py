@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import math
 import os
@@ -391,149 +390,6 @@ def install_triton_forward(min_seq: int = 1024) -> None:
     logger.info("Installed Lumen DiT SDPA route for sequence lengths >= %d", _min_seq)
 
 
-_masks_all_true = [False]
-_drop_stats = {"dropped": 0, "masked": 0, "aiter_backward": 0}
-
-
-@contextlib.contextmanager
-def sdpa_masks_all_true(flag: bool = True):
-    """Declare that every bool SDPA mask inside the block is all True.
-
-    The caller knows this (e.g. checked once per batch, outside any CUDA graph);
-    checking each call would sync the host and could not be captured.
-    """
-    previous = _masks_all_true[0]
-    _masks_all_true[0] = bool(flag)
-    try:
-        yield
-    finally:
-        _masks_all_true[0] = previous
-
-
-class FlashFwdAiterBwd(torch.autograd.Function):
-    """PyTorch's flash SDPA forward joined to AITER's flash-attention backward."""
-
-    @staticmethod
-    def forward(ctx, q, k, v, scale, deterministic):
-        r = torch.ops.aten._scaled_dot_product_flash_attention(
-            q, k, v, 0.0, False, False, scale=scale
-        )
-        out, lse = r[0], r[1]
-        ctx.save_for_backward(q, k, v, out, lse)
-        ctx.scale = scale
-        ctx.deterministic = deterministic
-        return out
-
-    @staticmethod
-    def backward(ctx, dout):
-        from aiter.ops import mha
-
-        q, k, v, out, lse = ctx.saved_tensors
-
-        def t(x):
-            # aiter takes [B, S, H, D]
-            return x.transpose(1, 2)
-
-        dq = torch.empty(t(q).shape, dtype=q.dtype, device=q.device)
-        dk = torch.empty(t(k).shape, dtype=k.dtype, device=k.device)
-        dv = torch.empty(t(v).shape, dtype=v.dtype, device=v.device)
-        mha._flash_attn_backward(
-            t(dout),
-            t(q),
-            t(k),
-            t(v),
-            t(out),
-            lse,
-            dq,
-            dk,
-            dv,
-            None,
-            0.0,
-            ctx.scale,
-            False,
-            -1,
-            -1,
-            None,
-            None,
-            ctx.deterministic,
-        )
-        return t(dq), t(dk), t(dv), None, None
-
-
-def _aiter_backward_sdpa(query, key, value, args, kwargs):
-    # SDPA's positional order after attn_mask: dropout_p, is_causal, scale
-    opts = dict(zip(("dropout_p", "is_causal", "scale"), args))
-    opts.update(kwargs)
-    if (
-        set(opts) - {"dropout_p", "is_causal", "scale"}
-        or opts.get("dropout_p")
-        or opts.get("is_causal")
-        or not torch.is_grad_enabled()
-        or not (query.requires_grad or key.requires_grad or value.requires_grad)
-    ):
-        return None
-    _drop_stats["aiter_backward"] += 1
-    scale = opts.get("scale")
-    return FlashFwdAiterBwd.apply(
-        query,
-        key,
-        value,
-        scale if scale is not None else query.shape[-1] ** (-0.5),
-        True,
-    )
-
-
-def install_drop_true_masks(aiter_backward: bool = False) -> None:
-    """Drop bool SDPA masks the caller declared all True (``sdpa_masks_all_true``).
-
-    Wraps whatever ``F.scaled_dot_product_attention`` is installed, without
-    claiming a mode, so it combines with ``patch_sdpa``. A dropped call goes to
-    PyTorch's SDPA without a mask (its flash path); with ``aiter_backward`` a
-    grad-enabled dropped call keeps the flash forward and runs AITER's
-    flash-attention backward in its deterministic mode. Everything else, and
-    every call outside a declaration, passes through unchanged.
-    """
-    prev = F.scaled_dot_product_attention
-    if getattr(prev, "_lumen_drop_masks", False):
-        return
-    torch_sdpa = torch._C._nn.scaled_dot_product_attention
-
-    def sdpa(query, key, value, attn_mask=None, *args, **kwargs):
-        if (
-            _masks_all_true[0]
-            and attn_mask is not None
-            and attn_mask.dtype == torch.bool
-        ):
-            _drop_stats["dropped"] += 1
-            if aiter_backward:
-                out = _aiter_backward_sdpa(query, key, value, args, kwargs)
-                if out is not None:
-                    return out
-            return torch_sdpa(query, key, value, None, *args, **kwargs)
-        if attn_mask is not None:
-            _drop_stats["masked"] += 1
-        return prev(query, key, value, attn_mask, *args, **kwargs)
-
-    sdpa._lumen_drop_masks = True
-    sdpa._lumen_inner = prev
-    F.scaled_dot_product_attention = sdpa
-    logger.info(
-        "Declared all-True SDPA masks are dropped (AITER backward: %s)", aiter_backward
-    )
-
-
-def uninstall_drop_true_masks() -> None:
-    """Remove the ``install_drop_true_masks`` wrapper if it is outermost."""
-    current = F.scaled_dot_product_attention
-    if getattr(current, "_lumen_drop_masks", False):
-        F.scaled_dot_product_attention = current._lumen_inner
-
-
-def drop_masks_stats() -> dict[str, int]:
-    """Return dropped, still-masked and AITER-backward call counts."""
-    return dict(_drop_stats)
-
-
 def uninstall_sdpa_patch() -> None:
     """Restore PyTorch's original SDPA function."""
     global _active_mode, _original_sdpa
@@ -555,19 +411,14 @@ def stats() -> dict[str, int]:
 
 
 __all__ = [
-    "FlashFwdAiterBwd",
     "TritonFwdEfficientBwd",
     "dit_scaled_dot_product_attention",
-    "drop_masks_stats",
-    "install_drop_true_masks",
     "install_triton_forward",
     "keep_mask_to_bias",
     "patch_hf_sdpa",
     "patch_sdpa",
     "prefer_efficient_backend",
-    "sdpa_masks_all_true",
     "stats",
-    "uninstall_drop_true_masks",
     "uninstall_sdpa_patch",
     "uninstall_triton_forward",
 ]

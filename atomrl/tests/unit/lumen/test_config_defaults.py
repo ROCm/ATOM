@@ -33,10 +33,7 @@ def test_defaults_match_main():
         (True, ()),
         (False, ()),
         ("mask_fallback", ("mask_fallback",)),
-        (
-            "aiter_backward:drop_true_masks, mask_fallback",
-            ("mask_fallback", "drop_true_masks", "aiter_backward"),
-        ),
+        ("mask_fallback, mask_fallback", ("mask_fallback",)),
     ],
 )
 def test_hf_attn_modes(value, modes):
@@ -45,15 +42,15 @@ def test_hf_attn_modes(value, modes):
 
 def test_unknown_hf_attn_mode():
     with pytest.raises(ValueError, match="unknown modes"):
-        LumenConfig(scaling="none", hf_attn_patch="mask_fallback,drop_masks").enable(
-            torch.nn.Linear(2, 2)
-        )
+        LumenConfig(
+            scaling="none", hf_attn_patch="mask_fallback,drop_true_masks"
+        ).enable(torch.nn.Linear(2, 2))
 
 
 @pytest.mark.parametrize(
     "kwargs, match",
     [
-        ({"hf_attn_patch": "aiter_backward"}, "drop_true_masks"),
+        ({"hf_attn_patch": "aiter_backward"}, "unknown modes"),
         ({"lumen_norm": "module"}, "'class'"),
     ],
 )
