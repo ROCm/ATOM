@@ -185,7 +185,11 @@ from atom.utils.tbo import (
     prefill_tbo_vote,
 )
 from atom.utils.tbo.ubatch_wrapper import UBatchWrapper
-from atom.utils.tbo.ubatching import DPSyncResult, mark_dp_sync_point
+from atom.utils.tbo.ubatching import (
+    DPSyncResult,
+    mark_dp_sync_point,
+    take_last_dp_vote,
+)
 
 logger = logging.getLogger("atom")
 
@@ -864,6 +868,25 @@ def _profile_runner_stage(method):
     return wrapped
 
 
+def _hands_back_dp_vote(method):
+    """ATOM_DP_STATE_VOTE_PIGGYBACK: the group's state vote from the step's DP
+    metadata gather rides back on the forward's output
+    (`ScheduledBatchOutput.dp_vote`), for the engine core's next round. One
+    left over from an earlier forward is dropped first, so an output never
+    carries a vote its own step did not gather."""
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        take_last_dp_vote()
+        out = method(self, *args, **kwargs)
+        vote = take_last_dp_vote()
+        if vote is not None and out is not None:
+            out.dp_vote = vote
+        return out
+
+    return wrapped
+
+
 def _forward_cpu_groups():
     """The CPU groups of the ranks that run one request's forward together:
     its TP group, then its PCP group, each when it has more than one rank."""
@@ -1537,10 +1560,11 @@ class ModelRunner:
         if self.rank == 0:
             logger.info(*args)
 
-    def dummy_execution(self):
+    def dummy_execution(self, dp_vote: tuple[int, ...] | None = None):
         """A step that keeps an idle rank in its DP group's collectives. It
         schedules nothing: `ForwardMode.decide` gives it the group's phase and
-        width, and every row it runs is padding.
+        width, and every row it runs is padding. ``dp_vote``: the engine's
+        state-vote flags for the step (ATOM_DP_STATE_VOTE_PIGGYBACK).
         """
         # The scheduler's spec width, not the drafter's. On a P/D producer the
         # real decodes are q=1, and under DP an idle rank's dummy is unified
@@ -1551,14 +1575,14 @@ class ModelRunner:
             if hasattr(self, "drafter") and not self.tokenID_processor.is_pd_producer
             else 0
         )
-        return self.forward(
-            ScheduledBatch(
-                seqs={},
-                num_scheduled_tokens=[],
-                total_tokens_num=0,
-                num_spec_step=mtp_k,
-            )
+        batch = ScheduledBatch(
+            seqs={},
+            num_scheduled_tokens=[],
+            total_tokens_num=0,
+            num_spec_step=mtp_k,
         )
+        batch.dp_vote = dp_vote
+        return self.forward(batch)
 
     def prefill_token_graphs(self) -> bool:
         """Whether a prefill step replays token graphs -- a bucket some prefill
@@ -4469,6 +4493,7 @@ class ModelRunner:
             ctx = get_forward_context().context
             ctx.target_pcp_split = bool(ctx.pcp_split) and pcp_is_enabled()
 
+    @_hands_back_dp_vote
     @_profile_runner_stage
     @torch.inference_mode()
     @with_eplb_forward_monitor
@@ -5741,6 +5766,7 @@ class RapidServeModelRunner(ModelRunner):
             return True
         return super().allocate_kv_cache(num_kvcache_blocks)
 
+    @_hands_back_dp_vote
     @_profile_runner_stage
     @torch.inference_mode()
     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:

@@ -19,9 +19,13 @@ def fresh_config(monkeypatch):
     monkeypatch.setattr(ub, "_DP_SYNC_CONFIG", None)
     monkeypatch.setenv("ATOM_DP_SYNC_BACKEND", "gloo")
     monkeypatch.setenv("ATOM_DP_SYNC_VERIFY", "0")
+    monkeypatch.setenv("ATOM_DP_STATE_VOTE_PIGGYBACK", "0")
+    monkeypatch.setattr(ub, "_DP_VOTE_ON", [None])
 
 
 def _peer(monkeypatch, votes):
+    """The peer's MAX-reduced votes; fields it leaves out (the
+    ATOM_DP_STATE_VOTE_PIGGYBACK pair, say) are 0, as a peer with it off."""
     group = SimpleNamespace(cpu_group=object(), world_size=2)
     calls = []
 
@@ -29,7 +33,8 @@ def _peer(monkeypatch, votes):
         assert local.device.type == "cpu" and local.dtype == torch.int64
         assert op == torch.distributed.ReduceOp.MAX
         calls.append(local.tolist())
-        local.copy_(torch.maximum(local, torch.tensor(votes, dtype=torch.int64)))
+        peer = list(votes) + [0] * (local.numel() - len(votes))
+        local.copy_(torch.maximum(local, torch.tensor(peer, dtype=torch.int64)))
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     return group, calls
@@ -106,6 +111,27 @@ def test_invalid_local_or_peer_value_fails_after_collective(
     assert len(calls) == 1 and ub._DP_SYNC_CONFIG is None
 
 
+def test_the_vote_piggyback_agrees_in_the_same_collective_and_freezes(monkeypatch):
+    monkeypatch.setenv("ATOM_DP_STATE_VOTE_PIGGYBACK", "1")
+    group, calls = _peer(monkeypatch, [0, 0, 0, 0, 0, 0, 1, -1])
+    assert ub.initialize_dp_metadata_sync(group) == ("gloo", 0)
+    assert len(calls) == 1 and calls[0][6:] == [1, -1]
+    monkeypatch.setenv("ATOM_DP_STATE_VOTE_PIGGYBACK", "0")
+    assert ub.dp_vote_piggyback_on() is True
+
+
+@pytest.mark.parametrize("local,peer", [("1", [0, 0]), ("0", [1, -1])])
+def test_both_ranks_reject_vote_piggyback_divergence(monkeypatch, local, peer):
+    """One rank's gather with the vote rows and one's without are different
+    widths: the first step would read a corrupt payload."""
+    monkeypatch.setenv("ATOM_DP_STATE_VOTE_PIGGYBACK", local)
+    group, calls = _peer(monkeypatch, [0, 0, 0, 0, 0, 0, *peer])
+    with pytest.raises(ValueError, match="ATOM_DP_STATE_VOTE_PIGGYBACK"):
+        ub.initialize_dp_metadata_sync(group)
+    assert len(calls) == 1 and ub._DP_SYNC_CONFIG is None
+    assert ub._DP_VOTE_ON[0] is None
+
+
 def test_single_rank_initializes_without_any_collective(monkeypatch):
     def refused(*args, **kwargs):
         raise AssertionError("a singleton needs no agreement collective")
@@ -135,12 +161,15 @@ def _agreement_worker(rank, store_uri, output):
         ("nccl" if rank == 0 else "gloo", "0", True),
         ("gloo", "invalid" if rank == 0 else "0", True),
         ("gloo", str(1 << 63) if rank == 0 else "0", True),
+        ("gloo", "0", False, "1"),
+        ("gloo", "0", True, "1" if rank == 0 else "0"),
     ]
     outcomes = []
     try:
-        for backend, verify, reject in cases:
+        for backend, verify, reject, *piggyback in cases:
             os.environ["ATOM_DP_SYNC_BACKEND"] = backend
             os.environ["ATOM_DP_SYNC_VERIFY"] = verify
+            os.environ["ATOM_DP_STATE_VOTE_PIGGYBACK"] = (piggyback or ["0"])[0]
             try:
                 ub.initialize_dp_metadata_sync(group)
             except ValueError:
@@ -165,6 +194,6 @@ def test_startup_agreement_with_two_real_cpu_gloo_ranks(tmp_path):
     mp.spawn(
         _agreement_worker, args=((tmp_path / "store").as_uri(), str(tmp_path)), nprocs=2
     )
-    expected = ["accepted", "accepted"] + ["rejected"] * 5
+    expected = ["accepted", "accepted"] + ["rejected"] * 5 + ["accepted", "rejected"]
     for rank in (0, 1):
         assert json.loads((tmp_path / f"rank{rank}.json").read_text()) == expected

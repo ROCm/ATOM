@@ -167,10 +167,15 @@ class _DPGroup:
         return torch.cat([t] * DP, dim=dim)
 
 
-def _record(mods, monkeypatch, *, head="logits", drafter="dspark", head_point=True):
+def _record(
+    mods, monkeypatch, *, head="logits", drafter="dspark", head_point=True, vote=None
+):
     """`STEPS` engine steps of one DP rank, as the code queues them:
     [("step", k), then ("op" | "coll" | "record" | "wait", stream, ...) and
-    ("host_wait", stream), in program order]."""
+    ("host_wait", stream), in program order].
+
+    ``vote``: ATOM_DP_STATE_VOTE_PIGGYBACK on, the engine's flags on every
+    step's batch; each forward's output must hand the gathered flags back."""
     rm, eh, picks, ub = mods.runner, mods.embed_head, mods.dp_head_picks, mods.ub
     rec = _Recorder()
     group = _DPGroup(rec)
@@ -217,6 +222,8 @@ def _record(mods, monkeypatch, *, head="logits", drafter="dspark", head_point=Tr
     monkeypatch.setattr(ub, "_DP_SYNC_POINT", [None])
     monkeypatch.setattr(ub, "_DEVICE_SYNC_STATE", {})
     monkeypatch.setattr(ub, "_DEVICE_SYNC_CALLS", [0])
+    monkeypatch.setattr(ub, "_DP_VOTE_ON", [vote is not None])
+    monkeypatch.setattr(ub, "_LAST_DP_VOTE", [None])
     if not head_point:  # the forward's point alone: the base, before this fix
         monkeypatch.setattr(eh, "mark_dp_sync_point", lambda: None)
 
@@ -265,6 +272,7 @@ def _record(mods, monkeypatch, *, head="logits", drafter="dspark", head_point=Tr
             is_prefill=False,
             tbo_on=False,
             running_tokens_per_dp_rank=np.zeros(DP, dtype=np.int32),
+            vote=getattr(batch, "dp_vote", None),
         )
         return None, None, None, None, True, False
 
@@ -285,7 +293,7 @@ def _record(mods, monkeypatch, *, head="logits", drafter="dspark", head_point=Tr
     def postprocess(*a, **k):
         rec.compute("sampler")
         rec.compute("drafter")
-        return "done"
+        return "done" if vote is None else types.SimpleNamespace(dp_vote=None)
 
     r = object.__new__(rm.ModelRunner)
     for name in (
@@ -317,10 +325,19 @@ def _record(mods, monkeypatch, *, head="logits", drafter="dspark", head_point=Tr
     monkeypatch.setattr(rm, "get_forward_context", lambda: ctx)
     monkeypatch.setattr(rm, "reset_forward_context", lambda: None)
     monkeypatch.setattr(rm, "get_pp_group", lambda: types.SimpleNamespace(world_size=1))
-    batch = types.SimpleNamespace(is_dummy_run=False, req_ids=[], next_token_ids=None)
+    batch = types.SimpleNamespace(
+        is_dummy_run=False, req_ids=[], next_token_ids=None, dp_vote=vote
+    )
     for step in range(STEPS):
         rec.emit("step", step)
-        assert rm.ModelRunner.forward(r, batch) == "done"
+        out = rm.ModelRunner.forward(r, batch)
+        if vote is None:
+            assert out == "done"
+        else:
+            # Every rank sent `vote` (the stand-in gather repeats this rank's
+            # row), so the group's MAX is `vote`; and it is taken.
+            assert out.dp_vote == tuple(vote)
+            assert ub.take_last_dp_vote() is None
     return rec.program
 
 
@@ -658,3 +675,56 @@ def _with_blocking_upload(program):
         out.append(action)
         i += 1
     return out
+
+
+# ---- ATOM_DP_STATE_VOTE_PIGGYBACK -------------------------------------------
+
+VOTES = [(1, 0, 0, 0, 1, 0), (0, 1, 1, 1, 0, 1)]
+
+
+@pytest.mark.parametrize("vote", VOTES)
+@pytest.mark.parametrize(
+    "head,drafter",
+    [
+        ("logits", "dspark"),
+        ("picks", "dspark"),
+        ("local", "dspark"),
+        ("local", "eagle"),
+        ("logits", "eagle"),
+    ],
+)
+def test_the_state_vote_rides_the_gather_without_changing_the_program(
+    monkeypatch, mods, head, drafter, vote
+):
+    """The vote rows widen the gather's payload and nothing else: the same
+    stream operations, collectives and host waits, in the same order, as with
+    the piggyback off, so every scenario's order holds unchanged."""
+    off = _record(mods, monkeypatch, head=head, drafter=drafter)
+    on = _record(mods, monkeypatch, head=head, drafter=drafter, vote=vote)
+    assert on == off
+    expected = _expected_order(head, drafter)
+    for name, slow, host_delay in SCENARIOS:
+        ranks, _ = _simulate(on, slow=slow, host_delay=host_delay)
+        for rank in ranks:
+            assert rank.entered == expected, (name, rank.r, rank.entered)
+
+
+def test_a_forward_hands_back_only_its_own_steps_vote(monkeypatch, mods):
+    """A vote left over from an earlier gather (a runner-internal forward,
+    say) never rides a later output: the forward drops it first, and takes
+    its own."""
+    ub, rm = mods.ub, mods.runner
+    monkeypatch.setattr(ub, "_LAST_DP_VOTE", [(9,) * 6])
+
+    def no_gather(self, batch):
+        return types.SimpleNamespace(dp_vote=None)
+
+    assert rm._hands_back_dp_vote(no_gather)(None, None).dp_vote is None
+
+    def gathers(self, batch):
+        ub._LAST_DP_VOTE[0] = (1, 0, 0, 0, 0, 0)
+        return types.SimpleNamespace(dp_vote=None)
+
+    ub._LAST_DP_VOTE[0] = (9,) * 6
+    out = rm._hands_back_dp_vote(gathers)(None, None)
+    assert out.dp_vote == (1, 0, 0, 0, 0, 0) and ub._LAST_DP_VOTE[0] is None

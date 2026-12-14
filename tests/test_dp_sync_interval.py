@@ -63,31 +63,68 @@ class _Group:
 
 
 def _loop_methods(scope):
+    body = ast.parse(SOURCE.read_text(encoding="utf-8")).body
     cls = next(
         node
-        for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
+        for node in body
         if isinstance(node, ast.ClassDef) and node.name == "DPEngineCoreProc"
     )
-    names = {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state", "hold_round"}
+    names = {
+        "busy_loop",
+        "_validate_dp_sync_interval",
+        "_sync_dp_state",
+        "hold_round",
+        # ATOM_DP_STATE_VOTE_PIGGYBACK and ATOM_DP_STATE_GLOO_TIMEOUT_S.
+        "_take_forward_vote",
+        "_piggyback_round_ok",
+        "_state_vote_gloo",
+    }
     methods = [
         node
         for node in cls.body
         if isinstance(node, ast.FunctionDef) and node.name in names
     ]
+    # The loop's own exception, as the module defines it.
+    timeout_cls = next(
+        node
+        for node in body
+        if isinstance(node, ast.ClassDef) and node.name == "DPStateVoteTimeout"
+    )
     exec(  # noqa: S102 - only the named methods from repository source.
-        compile(ast.Module(methods, []), str(SOURCE), "exec"), scope
+        compile(ast.Module([timeout_cls, *methods], []), str(SOURCE), "exec"), scope
     )
     return {name: scope[name] for name in names}
 
 
 def _run(
-    intervals, work, commands=None, shutdown_at=32, startup_error=None, same_round=True
+    intervals,
+    work,
+    commands=None,
+    shutdown_at=32,
+    startup_error=None,
+    same_round=True,
+    piggyback=False,
+    max_rounds=256,
+    gloo_timeout_s=0.0,
+    state_error=None,
+    clock=None,
+    tweak=None,
 ):
     """A command enters on its specified round and is consumed on a sync round:
-    an (attribute, value) to set, or what runs on the engine."""
+    an (attribute, value) to set, or what runs on the engine.
+
+    ``piggyback``: ATOM_DP_STATE_VOTE_PIGGYBACK, a bool or one per rank. The
+    step's exchange then carries the engine's outgoing vote as the metadata
+    gather does (has_vote MIN, flags MAX) and hands the group's back.
+    ``gloo_timeout_s``: ATOM_DP_STATE_GLOO_TIMEOUT_S's own group in place;
+    ``state_error(engine)`` returns an exception its state all_reduce raises,
+    or None; ``clock()`` is `time.monotonic`. ``tweak(engine)`` runs on each
+    engine before its loop starts."""
     group = _Group(len(intervals), same_round)
     engines, failures = [], []
     commands = commands or {}
+    if not isinstance(piggyback, (list, tuple)):
+        piggyback = [piggyback] * len(intervals)
     for rank, interval in enumerate(intervals):
         engine = SimpleNamespace(
             rank=rank,
@@ -106,9 +143,25 @@ def _run(
             _idle_sync_wait_s=0.0,
             label=f"rank-{rank}",
             dp_group=group,
-            utility_queue=None,
             cleaned=False,
+            drained=False,
+            errors=[],
+            # The piggyback's state, as `DPEngineCoreProc.__init__` leaves it.
+            _vote_piggyback=piggyback[rank],
+            _vote_pb_max_rounds=max_rounds,
+            _outgoing_dp_vote=None,
+            _last_fwd_dp_vote=None,
+            # Its own group object, on the same ranks.
+            _state_gloo_group=(
+                SimpleNamespace(exchange=group.exchange) if gloo_timeout_s > 0 else None
+            ),
+            _state_gloo_timeout_s=gloo_timeout_s,
+            _state_vote_timed_out=False,
+            dp_rank=rank,
         )
+        # A utility command waits from its round's input pull until the next
+        # `process_queue`.
+        engine.utility_queue = SimpleNamespace(empty=lambda e=engine: not e.pending)
 
         def group_max_each(values, group, e=engine):
             if startup_error is not None:
@@ -121,6 +174,11 @@ def _run(
 
         def all_reduce(tensor, *, op, group, e=engine):
             kind = "state"
+            if state_error is not None and (exc := state_error(e)) is not None:
+                e.events.append(("state failed", e.tick))
+                raise exc
+            if e._state_gloo_group is not None:
+                assert group is e._state_gloo_group  # not the DP CPU group
             tensor.values = group.exchange(e.rank, kind, e.tick, tensor.values)
             e.events.append((kind, e.tick))
 
@@ -138,9 +196,14 @@ def _run(
                     all_reduce=all_reduce, ReduceOp=SimpleNamespace(MAX=None)
                 ),
             ),
-            "time": SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None),
+            "time": SimpleNamespace(
+                monotonic=clock or (lambda: 0), sleep=lambda _: None
+            ),
             "logger": SimpleNamespace(
-                info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
+                info=lambda *a: None,
+                warning=lambda *a: None,
+                exception=lambda *a: None,
+                error=lambda *a, e=engine: e.errors.append(a),
             ),
             "tracing": SimpleNamespace(shutdown=lambda: None),
             # `EngineCore.hold_round` is a sleep: an event here.
@@ -171,7 +234,16 @@ def _run(
                 or e._weight_sync_fenced
                 or e._generation_paused
             )
-            group.exchange(e.rank, "step", e.tick, [1])
+            if not e._vote_piggyback:
+                group.exchange(e.rank, "step", e.tick, [1])
+            else:
+                # The metadata gather's vote rows (`sync_dp_metadata`).
+                vote = e._outgoing_dp_vote
+                has = 0 if vote is None else 1
+                rows = group.exchange(
+                    e.rank, "step", e.tick, [1, -has, *(vote or (0,) * 6)]
+                )
+                e._last_fwd_dp_vote = tuple(rows[2:]) if -rows[1] == 1 else None
             e.events.append(("dummy" if dummy else "forward", e.tick))
 
         def process_step(e=engine, do_step=step):
@@ -214,8 +286,10 @@ def _run(
         engine._execute_dummy_batch = lambda do_step=step: do_step(dummy=True)
         engine.has_pending_kv_work = lambda: False
         engine._advance_pool_before_idle = lambda: None
-        engine._drain_kv_work_at_exit = lambda: None
+        engine._drain_kv_work_at_exit = lambda e=engine: setattr(e, "drained", True)
         engine._report_held_kv_work = lambda: None
+        if tweak is not None:
+            tweak(engine)
         engines.append(engine)
 
     def run(engine):
