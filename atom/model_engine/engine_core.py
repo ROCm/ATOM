@@ -8,6 +8,7 @@ import queue
 import threading
 import time
 from contextlib import ExitStack
+from datetime import timedelta
 
 import torch
 import zmq
@@ -146,6 +147,11 @@ class EngineCore:
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
     # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
     step_hooks: tuple = ()
+    # ATOM_DP_STATE_VOTE_PIGGYBACK (`DPEngineCoreProc`): the state-vote flags
+    # the next forward carries to the DP metadata gather, and the group's
+    # flags the last forward brought back. None without the piggyback.
+    _outgoing_dp_vote: tuple | None = None
+    _last_fwd_dp_vote: tuple | None = None
     # Whether this engine's step runs `step_hooks`: an engine whose own step
     # loop does not (the P/D and PP cores) gets none, nor the KV progress
     # doorbell only a hook consumes.
@@ -798,9 +804,15 @@ class EngineCore:
             tracing.record_forward(scheduled_batch, seqs)
             self.scheduler.metrics.record_forward(scheduled_batch, seqs)
             fwd_start = time.monotonic()
+            # ATOM_DP_STATE_VOTE_PIGGYBACK only: untouched without it.
+            dp_vote = getattr(self, "_outgoing_dp_vote", None)
+            if dp_vote is not None:
+                scheduled_batch.dp_vote = dp_vote
             fwd_out = self.runner_mgr.call_func(
                 "forward", scheduled_batch, wait_out=True
             )
+            if dp_vote is not None:
+                self._last_fwd_dp_vote = getattr(fwd_out, "dp_vote", None)
             for hook in self.step_hooks:
                 hook.on_forward_done(time.monotonic() - fwd_start)
             if (
@@ -1266,10 +1278,27 @@ class EngineCore:
                     break
 
 
+class DPStateVoteTimeout(RuntimeError):
+    """The DP state vote waited ATOM_DP_STATE_GLOO_TIMEOUT_S for its peers:
+    the group is wedged (a peer that never joins, a gloo pair that missed a
+    wakeup: the cause is not known yet), and this engine exits rather than
+    hang."""
+
+
 class DPEngineCoreProc(EngineCore):
     # ATOM_DP_STATE_SYNC_BACKEND=rccl: the state vote's RCCL group and buffer.
     _state_group = None
     _state_buf = None
+    # ATOM_DP_STATE_GLOO_TIMEOUT_S > 0 (gloo backend): the state vote's own
+    # gloo group, whose collectives give up after that many seconds.
+    _state_gloo_group = None
+    _state_gloo_timeout_s = 0.0
+    # Set once that vote timed out, wherever it ran (a utility command's
+    # `hold_round` included): the busy loop exits on it.
+    _state_vote_timed_out = False
+    # ATOM_DP_STATE_VOTE_PIGGYBACK and its _MAX_ROUNDS, read in __init__.
+    _vote_piggyback = False
+    _vote_pb_max_rounds = 0
     # ATOM_DP_IDLE_SYNC_WAIT_S, read in __init__; 0 spins between idle syncs.
     _idle_sync_wait_s = 0.0
 
@@ -1285,6 +1314,10 @@ class DPEngineCoreProc(EngineCore):
         # RCCL group for the state vote (ATOM_DP_STATE_SYNC_BACKEND=rccl).
         if envs.ATOM_DP_STATE_SYNC_BACKEND == "rccl":
             self._init_state_rccl_group(config)
+        elif envs.ATOM_DP_STATE_GLOO_TIMEOUT_S > 0:
+            self._init_state_gloo_group(config, envs.ATOM_DP_STATE_GLOO_TIMEOUT_S)
+        self._vote_piggyback = bool(envs.ATOM_DP_STATE_VOTE_PIGGYBACK)
+        self._vote_pb_max_rounds = int(envs.ATOM_DP_STATE_VOTE_PIGGYBACK_MAX_ROUNDS)
         # `share_cache` routing reads each rank's own prefill backlog.
         self._report_backlog = config.dp_load_balance == "share_cache"
         self._idle_when_blocked = self._resolve_idle_when_blocked(config)
@@ -1388,10 +1421,45 @@ class DPEngineCoreProc(EngineCore):
             torch.cuda.memory_reserved(dev) / 2**20,
         )
 
+    def _init_state_gloo_group(self, config: Config, timeout_s: float) -> None:
+        """ATOM_DP_STATE_GLOO_TIMEOUT_S: a gloo group of the DP engine cores
+        for the state vote alone, whose collectives raise after ``timeout_s``
+        instead of the DP CPU group's (ATOM_MULTINODE_PG_TIMEOUT_S), so a wedged vote ends the
+        engine (`DPStateVoteTimeout`). Its own port: ATOM_DP_STATE_SYNC_PORT,
+        else the DP master port + 51 (+ 50 is the RCCL vote's)."""
+        pc = config.parallel_config
+        port = int(envs.ATOM_DP_STATE_SYNC_PORT) or self._dp_master_port0 + 51
+        t0 = time.monotonic()
+        self._state_gloo_group = stateless_init_torch_distributed_process_group(
+            pc.data_parallel_master_ip,
+            port,
+            self.dp_rank,
+            pc.data_parallel_size,
+            backend="gloo",
+            group_name="atom_dp_state_gloo",
+            timeout=timedelta(seconds=timeout_s),
+        )
+        self._state_gloo_timeout_s = timeout_s
+        logger.info(
+            "%s: DP state vote on its own gloo group: dp_rank=%d port=%d "
+            "timeout %.1fs, init %.2fs",
+            self.label,
+            self.dp_rank,
+            port,
+            timeout_s,
+            time.monotonic() - t0,
+        )
+
     def exit(self):
         super().exit()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
+        if gloo_group := getattr(self, "_state_gloo_group", None):
+            self._state_gloo_group = None
+            try:
+                stateless_destroy_torch_distributed_process_group(gloo_group)
+            except Exception as e:  # noqa: BLE001 - exiting anyway
+                logger.warning(f"{self.label}: gloo state group shutdown: {e}")
         if state_group := getattr(self, "_state_group", None):
             self._state_group = None
             try:
@@ -1412,17 +1480,39 @@ class DPEngineCoreProc(EngineCore):
         draining = False
         metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
         next_metrics_push = 0.0
+        # ATOM_DP_STATE_VOTE_PIGGYBACK: busy rounds in a row that took the
+        # group's state from the last forward instead of voting.
+        pb_streak = 0
         try:
             interval = self._validate_dp_sync_interval(envs.ATOM_DP_SYNC_INTERVAL)
             # Interval 1 syncs every round, as on main: no gate.
             gate = DPSyncGate(interval) if interval > 1 else None
+            # getattr: the class default, for an engine not built by __init__.
+            piggyback = getattr(self, "_vote_piggyback", False)
             while True:
-                sync_now = gate is None or gate.should_sync()
+                # ATOM_DP_STATE_VOTE_PIGGYBACK: the flags every rank sent with
+                # the last forward, reduced by its DP metadata gather, so the
+                # same on every rank. Taken, so a round with no forward (idle,
+                # held) leaves the next one none and it votes.
+                pb = self._take_forward_vote() if piggyback else None
+                use_pb = (
+                    pb is not None
+                    and self._piggyback_round_ok(pb)
+                    and (
+                        self._vote_pb_max_rounds == 0
+                        or pb_streak < self._vote_pb_max_rounds
+                    )
+                )
+                sync_now = not use_pb and (gate is None or gate.should_sync())
                 if sync_now:
                     # Utility commands can hold the engine (offload, weight
                     # sync, pause). Applying them only on rounds that sync lets
                     # every rank see a hold before its next forward.
                     self.utility_handler.process_queue(self.utility_queue, self)
+                    if getattr(self, "_state_vote_timed_out", False):
+                        # Timed out in a command's `hold_round`, which the
+                        # utility handler reported and swallowed.
+                        raise DPStateVoteTimeout("DP state vote timed out")
                 now = time.monotonic()
                 if now >= next_metrics_push:
                     next_metrics_push = now + metrics_interval
@@ -1438,8 +1528,9 @@ class DPEngineCoreProc(EngineCore):
                 )
                 idle_when_blocked = self._idle_when_blocked and not draining
                 # MAX-reduced: one held rank holds every rank of the group, so
-                # their forwards stay paired.
-                if sync_now:
+                # their forwards stay paired. With the piggyback every round
+                # votes, explicitly or with its forward.
+                if sync_now or piggyback:
                     # This rank's vote. By default any unfinished state,
                     # `deferred_free_blocks` included, so a group whose only
                     # work is waiting runs DP dummy forwards back to back. With
@@ -1464,6 +1555,8 @@ class DPEngineCoreProc(EngineCore):
                         local_hidden = (
                             not local_unfinished and not self.scheduler.is_finished()
                         )
+                if sync_now:
+                    pb_streak = 0
                     global_has_unfinished, global_shutdown, global_held = (
                         self._sync_dp_state(
                             local_unfinished, shutdown, local_held, local_hidden
@@ -1471,6 +1564,18 @@ class DPEngineCoreProc(EngineCore):
                     )
                     if gate is not None:
                         gate.synced(global_has_unfinished, global_shutdown, global_held)
+                elif use_pb:
+                    # The last forward's vote found work, and no rank shutting
+                    # down, held, or with a utility command waiting: pair the
+                    # forwards again without a state collective of its own.
+                    pb_streak += 1
+                    global_has_unfinished, global_shutdown, global_held = (
+                        True,
+                        False,
+                        False,
+                    )
+                    self._dp_group_hidden_work = pb[3] == 1
+                    self.dp_group_decoding = pb[4] == 1
                 else:
                     # The last sync found unfinished work in the group: stay
                     # paired, including a dummy on ranks with no local work.
@@ -1537,6 +1642,18 @@ class DPEngineCoreProc(EngineCore):
                     continue
 
                 self.scheduler.engine_stats.note_busy(now)
+                if piggyback:
+                    # This round's flags, for the forward of the pair below:
+                    # what the explicit vote would send, and whether a utility
+                    # command waits (it is read only on a voting round).
+                    self._outgoing_dp_vote = (
+                        int(local_unfinished),
+                        int(shutdown),
+                        int(local_held),
+                        int(local_hidden),
+                        int(self.scheduler.has_running_decode()),
+                        int(not self.utility_queue.empty()),
+                    )
                 executed = self._process_engine_step()
                 if not executed:
                     self._execute_dummy_batch()
@@ -1549,7 +1666,11 @@ class DPEngineCoreProc(EngineCore):
             try:
                 # Isolate the final publish so a publisher hiccup cannot skip
                 # shutdown_kv_events() (which closes the sender thread/socket).
-                self._drain_kv_work_at_exit()
+                # Not after a wedged vote: the group is gone, and the drain
+                # waits on peers' transfers that will not finish.
+                # (`_state_vote_timed_out`, set before `DPStateVoteTimeout`.)
+                if not getattr(self, "_state_vote_timed_out", False):
+                    self._drain_kv_work_at_exit()
                 try:
                     self.scheduler.publish_kv_events()
                 except Exception:
@@ -1558,6 +1679,25 @@ class DPEngineCoreProc(EngineCore):
                 self.scheduler.close_kv_connector()
             finally:
                 tracing.shutdown()
+
+    def _take_forward_vote(self) -> tuple | None:
+        vote, self._last_fwd_dp_vote = self._last_fwd_dp_vote, None
+        return vote
+
+    def _piggyback_round_ok(self, pb: tuple) -> bool:
+        """Whether the group's flags from the last forward (`DP_VOTE_FLAGS`)
+        let the next round skip its explicit vote: some rank has work, none
+        shuts down, is held, or has a utility command waiting (a command that
+        holds the engine is applied only on a voting round). The same answer
+        on every rank, since ``pb`` is."""
+        unfinished, shutdown, held, _hidden, _decoding, utility = pb
+        return (
+            unfinished == 1
+            and not shutdown
+            and not held
+            and not utility
+            and not self._shutting_down
+        )
 
     def _validate_dp_sync_interval(self, interval: int | None) -> int:
         """Reject different sync cadences before any rank enters the busy loop.
@@ -1569,15 +1709,26 @@ class DPEngineCoreProc(EngineCore):
         """
         # Packed capped, so any int fits the int64 payload; past the cap is invalid.
         value = 0 if interval is None else min(interval, MAX_DP_SYNC_INTERVAL + 1)
+        # ATOM_DP_STATE_VOTE_PIGGYBACK rides the same reduction: ranks that
+        # disagree would pair one's explicit vote with another's forward.
+        pb = int(getattr(self, "_vote_piggyback", False))
         try:
-            highest, neg_lowest, invalid = group_max_each(
-                (value, -value, int(interval is None or value > MAX_DP_SYNC_INTERVAL)),
+            highest, neg_lowest, invalid, pb_hi, pb_neg_lo = group_max_each(
+                (
+                    value,
+                    -value,
+                    int(interval is None or value > MAX_DP_SYNC_INTERVAL),
+                    pb,
+                    -pb,
+                ),
                 self.dp_group,
             )
         except RuntimeError as e:
             logger.warning(f"{self.label}: DP sync interval agreement failed: {e}")
             self._shutting_down = True
             return 1
+        if pb_hi != -pb_neg_lo:
+            raise ValueError("ATOM_DP_STATE_VOTE_PIGGYBACK must match on every DP rank")
         if invalid:
             raise ValueError(
                 f"ATOM_DP_SYNC_INTERVAL must be an integer up to {MAX_DP_SYNC_INTERVAL} "
@@ -1588,11 +1739,23 @@ class DPEngineCoreProc(EngineCore):
                 "ATOM_DP_SYNC_INTERVAL must match on every DP rank; "
                 f"got values from {-neg_lowest} to {highest}"
             )
+        if pb and value > 1:
+            # Both skip the explicit vote on busy rounds, by different rules.
+            raise ValueError(
+                "ATOM_DP_STATE_VOTE_PIGGYBACK=1 needs ATOM_DP_SYNC_INTERVAL=1"
+            )
         return value
 
     def _execute_dummy_batch(self):
         fwd_start = time.monotonic()
-        fwd_out = self.runner_mgr.call_func("dummy_execution", wait_out=True)
+        dp_vote = getattr(self, "_outgoing_dp_vote", None)
+        if dp_vote is None:
+            fwd_out = self.runner_mgr.call_func("dummy_execution", wait_out=True)
+        else:
+            fwd_out = self.runner_mgr.call_func(
+                "dummy_execution", dp_vote, wait_out=True
+            )
+            self._last_fwd_dp_vote = getattr(fwd_out, "dp_vote", None)
         # The dummy is paired with the peers' forwards: its wall time is the
         # group's step, which is what a step hook measures against.
         for hook in self.step_hooks:
@@ -1601,6 +1764,41 @@ class DPEngineCoreProc(EngineCore):
             # The tokens this rank's last real step sampled come back with this
             # forward (deferred output), and land like any step's.
             self._postprocess((), fwd_out, None)
+
+    def _state_vote_gloo(self, state_tensor, *flags) -> None:
+        """The state vote's MAX all_reduce on its own gloo group
+        (ATOM_DP_STATE_GLOO_TIMEOUT_S). A wait that reaches the timeout is a
+        wedged group: logged with this rank's flags, then `DPStateVoteTimeout`
+        out of the busy loop, so the engine exits instead of hanging. A faster
+        failure (a peer gone) raises as it would without the timeout."""
+        t0 = time.monotonic()
+        try:
+            torch.distributed.all_reduce(
+                state_tensor,
+                op=torch.distributed.ReduceOp.MAX,
+                group=self._state_gloo_group,
+            )
+        except RuntimeError as e:
+            waited = time.monotonic() - t0
+            if waited < 0.9 * self._state_gloo_timeout_s:
+                raise
+            logger.error(
+                "%s: DP state vote timed out after %.1fs "
+                "(ATOM_DP_STATE_GLOO_TIMEOUT_S=%.1f): dp_rank=%d "
+                "flags[unfinished,shutdown,held,hidden,decoding]=%s; "
+                "the DP group is wedged, exiting: %s",
+                self.label,
+                waited,
+                self._state_gloo_timeout_s,
+                self.dp_rank,
+                [int(f) for f in flags],
+                e,
+            )
+            self._shutting_down = True
+            self._state_vote_timed_out = True
+            raise DPStateVoteTimeout(
+                f"DP state vote timed out after {waited:.1f}s"
+            ) from e
 
     def _sync_dp_state(
         self,
@@ -1643,6 +1841,16 @@ class DPEngineCoreProc(EngineCore):
                     buf, op=torch.distributed.ReduceOp.MAX, group=self._state_group
                 )
                 state_tensor = buf
+            elif getattr(self, "_state_gloo_group", None) is not None:
+                # ATOM_DP_STATE_GLOO_TIMEOUT_S: its own group, which gives up.
+                self._state_vote_gloo(
+                    state_tensor,
+                    local_has_unfinished,
+                    local_shutdown,
+                    local_held,
+                    local_hidden,
+                    local_decoding,
+                )
             else:
                 torch.distributed.all_reduce(
                     state_tensor,
@@ -1654,6 +1862,8 @@ class DPEngineCoreProc(EngineCore):
             self._dp_group_hidden_work = hidden == 1
             self.dp_group_decoding = decoding == 1
             return unfinished == 1, shutdown == 1, held == 1
+        except DPStateVoteTimeout:
+            raise
         except RuntimeError as e:
             logger.warning(f"{self.label}: _sync_dp_state failed: {e}")
             self._shutting_down = True

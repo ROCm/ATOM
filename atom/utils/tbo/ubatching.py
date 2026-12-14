@@ -92,6 +92,10 @@ class DPSyncResult:
     max_seqlen_q_across_dp: int | None = None
     # DP-MAX of the requests whose prompt a rank's prefill finishes this step.
     max_final_requests_across_dp: int = 0
+    # ATOM_DP_STATE_VOTE_PIGGYBACK: the engines' state-vote flags
+    # (`DP_VOTE_FLAGS`), each MAX over the group, when every rank's step
+    # carried them; else None.
+    vote_across_dp: tuple[int, ...] | None = None
 
     @property
     def any_rank_has_prefill(self) -> bool:
@@ -156,6 +160,7 @@ def initialize_dp_metadata_sync(dp_group) -> tuple[str, int]:
 
     global _DP_SYNC_CONFIG
     _DP_SYNC_CONFIG = None
+    _DP_VOTE_ON[0] = None
     _DEVICE_SYNC_STATE.clear()
     _DEVICE_SYNC_CALLS[0] = 0
     backend, verify = "gloo", 0
@@ -169,11 +174,28 @@ def initialize_dp_metadata_sync(dp_group) -> tuple[str, int]:
     except ValueError:
         invalid_verify = 1
     backend_id = int(backend == "rccl")
-    bad_backend, bad_verify, hi_backend, neg_lo_backend, hi_verify, neg_lo_verify = (
-        group_max_each(
-            (invalid_backend, invalid_verify, backend_id, -backend_id, verify, -verify),
-            dp_group.cpu_group if dp_group.world_size > 1 else None,
-        )
+    vote_on = int(bool(envs.ATOM_DP_STATE_VOTE_PIGGYBACK))
+    (
+        bad_backend,
+        bad_verify,
+        hi_backend,
+        neg_lo_backend,
+        hi_verify,
+        neg_lo_verify,
+        hi_vote,
+        neg_lo_vote,
+    ) = group_max_each(
+        (
+            invalid_backend,
+            invalid_verify,
+            backend_id,
+            -backend_id,
+            verify,
+            -verify,
+            vote_on,
+            -vote_on,
+        ),
+        dp_group.cpu_group if dp_group.world_size > 1 else None,
     )
     if bad_backend or bad_verify:
         names = []
@@ -186,7 +208,12 @@ def initialize_dp_metadata_sync(dp_group) -> tuple[str, int]:
         raise ValueError(
             "ATOM_DP_SYNC_BACKEND and ATOM_DP_SYNC_VERIFY must agree across DP ranks"
         )
+    if hi_vote != -neg_lo_vote:
+        # The vote rows change the gather's width: a mismatch is a corrupt
+        # payload on the first step, so it fails here, on every rank.
+        raise ValueError("ATOM_DP_STATE_VOTE_PIGGYBACK must agree across DP ranks")
     _DP_SYNC_CONFIG = (backend, verify)
+    _DP_VOTE_ON[0] = bool(vote_on)
     _DP_SYNC_GROUP[0] = _DP_SYNC_POINT[0] = None
     # `new_group` is collective over the world: only where the DP group is the
     # world (DP attention at TP 1), so every rank creates the same group.
@@ -200,6 +227,38 @@ def initialize_dp_metadata_sync(dp_group) -> tuple[str, int]:
             ranks=list(dp_group.ranks), backend="nccl"
         )
     return _DP_SYNC_CONFIG
+
+
+# ATOM_DP_STATE_VOTE_PIGGYBACK, frozen by `initialize_dp_metadata_sync`: the
+# engine's state-vote flags ride the step's gather (`sync_dp_metadata`).
+_DP_VOTE_ON: list = [None]
+# The flags in DP_VOTE_FLAGS order, MAX over the DP group, of this process's
+# last gather that carried a vote on every rank; None after one that did not.
+# `ModelRunner.forward` hands it back with the step's output
+# (`ScheduledBatchOutput.dp_vote`), and takes it, so a stale one never rides
+# a later output.
+_LAST_DP_VOTE: list = [None]
+# The engine's state-vote flags (`DPEngineCoreProc._sync_dp_state`), in wire
+# order, plus whether a utility command is waiting on the rank.
+DP_VOTE_FLAGS = (
+    "unfinished",
+    "shutdown",
+    "held",
+    "hidden",
+    "decoding",
+    "utility_pending",
+)
+
+
+def dp_vote_piggyback_on() -> bool:
+    if _DP_VOTE_ON[0] is not None:
+        return _DP_VOTE_ON[0]
+    return bool(envs.ATOM_DP_STATE_VOTE_PIGGYBACK)
+
+
+def take_last_dp_vote() -> tuple[int, ...] | None:
+    vote, _LAST_DP_VOTE[0] = _LAST_DP_VOTE[0], None
+    return vote
 
 
 def _dp_sync_config() -> tuple[str, int]:
@@ -296,6 +355,7 @@ def sync_dp_metadata(
     local_can_split: bool = False,
     local_ub_tokens: tuple[int, int] = (0, 0),
     max_seqlen_q: int | None = None,
+    vote: tuple[int, ...] | None = None,
 ) -> DPSyncResult:
     """Single packed DP all_gather over all per-rank scalars a decode/prefill
     step needs synchronized: DP token padding, the prefill fan-out, whether the
@@ -320,6 +380,15 @@ def sync_dp_metadata(
       row 7 : ub0_tokens               -> ub_tokens_across_dp[0]  [TBO prefill only]
       row 8 : ub1_tokens               -> ub_tokens_across_dp[1]  [TBO prefill only]
       row k+0 : max_seqlen_q           -> max_seqlen_q_across_dp (MAX)  [DSpark only]
+      row v+0 : has_vote (0/1)         -> MIN: every rank's step carried a vote
+      row v+1.. : `DP_VOTE_FLAGS`      -> vote_across_dp (MAX each)  [piggyback only]
+
+    ``vote``: the engine's state-vote flags for this step
+    (ATOM_DP_STATE_VOTE_PIGGYBACK, `dp_vote_piggyback_on`). With the piggyback
+    on, every step of every rank sends the vote rows, a step with no vote of its
+    own (warmup, a runner-internal forward) as has_vote 0, so the payload is
+    the same width on every rank; the result is also left for
+    `take_last_dp_vote`.
 
     ``final_requests``: the requests whose prompt this rank's prefill
     finishes, for a model whose prefill runs some layers on those requests'
@@ -351,7 +420,9 @@ def sync_dp_metadata(
     """
     tbo_fields = 9 if tbo_on else 5
     dspark_on = max_seqlen_q is not None
-    n_fields = tbo_fields + (1 if dspark_on else 0)
+    vote_on = dp_vote_piggyback_on()
+    vote_at = tbo_fields + (1 if dspark_on else 0)
+    n_fields = vote_at + (1 + len(DP_VOTE_FLAGS) if vote_on else 0)
     local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
     local[0] = scheduled_tokens
     local[1] = scheduled_bs
@@ -365,6 +436,16 @@ def sync_dp_metadata(
         local[8] = local_ub_tokens[1]
     if dspark_on:
         local[tbo_fields + 0] = max_seqlen_q
+    if vote_on and vote is not None:
+        if len(vote) != len(DP_VOTE_FLAGS):
+            raise ValueError(
+                f"a DP vote has {len(DP_VOTE_FLAGS)} flags {DP_VOTE_FLAGS}, "
+                f"got {len(vote)}"
+            )
+        local[vote_at] = 1
+        local[vote_at + 1 : n_fields] = torch.tensor(
+            [1 if flag else 0 for flag in vote], dtype=torch.int32
+        )
 
     # A group of one is its own row, with nothing to exchange.
     gathered = [local]
@@ -415,6 +496,15 @@ def sync_dp_metadata(
     max_seqlen_q_across_dp: int | None = None
     if dspark_on:
         max_seqlen_q_across_dp = int(sync[tbo_fields + 0].max())
+    vote_across_dp: tuple[int, ...] | None = None
+    if vote_on:
+        # Every rank's or none: a step some rank sent without a vote gives the
+        # same None on every rank, so their engines fail alike.
+        if int(sync[vote_at].min()) == 1:
+            vote_across_dp = tuple(
+                int(row.max()) for row in sync[vote_at + 1 : n_fields]
+            )
+        _LAST_DP_VOTE[0] = vote_across_dp
 
     return DPSyncResult(
         scheduled_tokens_per_dp_rank=scheduled_tokens_per_dp_rank,
@@ -425,6 +515,7 @@ def sync_dp_metadata(
         ub_tokens_across_dp=ub_tokens_across_dp,
         max_seqlen_q_across_dp=max_seqlen_q_across_dp,
         max_final_requests_across_dp=int(sync[4].max()),
+        vote_across_dp=vote_across_dp,
     )
 
 

@@ -228,6 +228,9 @@ class ScheduledBatch:
     """
 
     scheduled_spec_decode_tokens: np.ndarray | None = None
+    # ATOM_DP_STATE_VOTE_PIGGYBACK: the engine core's state-vote flags for
+    # this step (`DP_VOTE_FLAGS`), sent with the step's DP metadata gather.
+    dp_vote: tuple[int, ...] | None = None
 
     def __init__(
         self,
@@ -845,6 +848,9 @@ class ScheduledBatchOutput:
         # (main-process) scheduler so the NEXT step can size each request's
         # verification to ell_r+1. None when DSpark scheduling is off.
         self.dspark_ell = dspark_ell
+        # ATOM_DP_STATE_VOTE_PIGGYBACK: the group's state vote from this
+        # step's DP metadata gather (`ModelRunner.forward` sets it).
+        self.dp_vote: tuple[int, ...] | None = None
         # O(1) lookup: req_id -> index (lazy-built on first access)
         self._req_id_to_idx: dict[int, int] | None = None
 

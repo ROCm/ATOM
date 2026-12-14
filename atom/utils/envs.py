@@ -468,6 +468,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_STATE_SYNC_BACKEND": _dp_state_sync_backend_env,
     # Rendezvous port of that RCCL group; 0 = the DP master port + 50.
     "ATOM_DP_STATE_SYNC_PORT": lambda: int(os.getenv("ATOM_DP_STATE_SYNC_PORT", "0")),
+    # 1: the state vote's flags ride the step's DP metadata gather
+    # (`sync_dp_metadata`), and a round after a forward whose gather saw the
+    # group busy (work, no hold, no shutdown, no utility command pending) takes
+    # that result instead of a vote of its own: one collective and one host
+    # wait less per decode step. Every other round (idle, held, shutting down,
+    # a command pending, or the first after a non-forward round) votes as
+    # before, on ATOM_DP_STATE_SYNC_BACKEND. Excludes ATOM_DP_SYNC_INTERVAL > 1.
+    # Set identically on every DP rank (checked at startup).
+    "ATOM_DP_STATE_VOTE_PIGGYBACK": lambda: os.getenv(
+        "ATOM_DP_STATE_VOTE_PIGGYBACK", "0"
+    )
+    == "1",
+    # With the piggyback on: at most this many busy rounds in a row take the
+    # gather's result before one votes on its own anyway (0 = no bound).
+    "ATOM_DP_STATE_VOTE_PIGGYBACK_MAX_ROUNDS": lambda: max(
+        0, int(os.getenv("ATOM_DP_STATE_VOTE_PIGGYBACK_MAX_ROUNDS", "256"))
+    ),
+    # ATOM_DP_STATE_SYNC_BACKEND=gloo only: > 0 runs the state vote on a gloo
+    # group of its own with this collective timeout (seconds), instead of the
+    # DP CPU group (whose timeout is ATOM_MULTINODE_PG_TIMEOUT_S, 2 h). A vote
+    # that times out logs the ranks' state and ends the engine loop with
+    # `DPStateVoteTimeout`, a clean exit instead of a hang. 0 = off.
+    "ATOM_DP_STATE_GLOO_TIMEOUT_S": lambda: _finite_float_env(
+        "ATOM_DP_STATE_GLOO_TIMEOUT_S", 0.0, allow_zero=True
+    ),
     # --- DP prefill cost balancing (DP attention with more than one rank) ---
     # Under DP attention every rank prefills in the same lockstep step and the
     # step lasts as long as the slowest rank. With the same token budget, a rank
