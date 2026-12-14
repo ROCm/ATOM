@@ -714,7 +714,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # session whose turn runs longer than the store's turnover loses its newest
     # anchor (Kimi-K3 PP8 1P1D c1024, 11-21: 15% of follow-up turns resumed from
     # an older anchor, 43% of the prefill's recompute). An image read a second
-    # time is shared and refreshed as before.
+    # time is shared and refreshed as before. Here and under REFRESH_FIRST_RESTORE
+    # a restore is a first one only if the reader files an anchor past the
+    # image: a turn that stays inside its previous anchor's block files none,
+    # and the image it read is still its newest. See
+    # `BlockManager._files_anchor_past`.
     "ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE", "0") == "1"
     ),

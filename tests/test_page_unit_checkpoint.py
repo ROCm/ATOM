@@ -1113,3 +1113,28 @@ def test_an_image_read_once_is_spent_first_when_demoted(monkeypatch):
     ready(store, 505)
     assert store.lookup(101) == -1
     assert store.lookup(202) >= 0 and store.lookup(404) >= 0
+
+
+@pytest.mark.parametrize("refresh, demote", [("1", "0"), ("0", "0"), ("0", "1")])
+def test_a_read_by_the_turn_the_image_is_the_anchor_of_does_not_spend_it(
+    monkeypatch, refresh, demote
+):
+    """`superseded=False`: the reader files no anchor past the image, which
+    stays its session's newest. Under every first-restore policy the read is
+    not counted, and the image moves to the warm end as one filed now would;
+    a later read that supersedes it is its first restore."""
+    monkeypatch.setenv("ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE", refresh)
+    monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE", demote)
+    _, store = make_store(num_units=9)
+    ready(store, 101)
+    ready(store, 202)
+    ready(store, 303)
+    assert store.begin_restore(101, dst_slot=4, superseded=False) is not None
+    assert len(store.take_restore_ops()) == 1
+    store.complete_inflight()
+    assert store.records[store.lookup(101)].restores == 0
+    # A fourth image spends the coldest: 202, as 101 was just re-filed.
+    ready(store, 404)
+    assert store.lookup(101) >= 0 and store.lookup(202) == -1
+    _read(store, 101)
+    assert store.records[store.lookup(101)].restores == 1
