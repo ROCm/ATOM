@@ -391,6 +391,14 @@ fn intern_tenant(tenant: &str) -> TenantId {
     Arc::from(tenant)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run by this thread's detach of a node each time it is about to lock a parent's
+    /// children, holding nothing (tests).
+    static BEFORE_A_DETACH_LOCKS_CHILDREN: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl Default for Tree {
     fn default() -> Self {
         Self::new()
@@ -777,6 +785,12 @@ impl Tree {
     /// text, so this ends.
     fn detach_emptied_from(node: &NodeRef, mut place: Option<(NodeRef, char)>) {
         while let Some((parent, first_char)) = place {
+            #[cfg(test)]
+            BEFORE_A_DETACH_LOCKS_CHILDREN.with(|hook| {
+                if let Some(hook) = hook.borrow().as_ref() {
+                    hook();
+                }
+            });
             let removed = parent.children.remove_if(&first_char, |_, child| {
                 Arc::ptr_eq(child, node) && child.is_empty()
             });
@@ -2478,6 +2492,12 @@ mod tests {
         assert_eq!(sizes.len(), 100, "Should have 100 tenants");
     }
 
+    /// Has this thread's detach of a node run `hook` each time it is about to lock a
+    /// parent's children.
+    fn on_this_threads_detach(hook: impl Fn() + 'static) {
+        BEFORE_A_DETACH_LOCKS_CHILDREN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
     /// Runs `empty`, which takes the last tenant off the only node ("hello") and so
     /// detaches it, while the test holds the root's children; says whether the node's
     /// text could be written while `empty` waited for them.
@@ -2491,31 +2511,30 @@ mod tests {
         let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
 
         let held = tree.root.children.get(&'h').unwrap();
+        let (at_children, reached) = std::sync::mpsc::channel();
         let emptier = thread::spawn({
             let tree = Arc::clone(&tree);
-            move || empty(&tree)
+            move || {
+                on_this_threads_detach(move || {
+                    let _ = at_children.send(());
+                });
+                empty(&tree)
+            }
         });
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !node.tenant_last_access_time.is_empty() {
-            assert!(Instant::now() < deadline, "the node was never emptied");
-            thread::sleep(Duration::from_millis(1));
-        }
-        // The node is empty: give `empty` time to reach the root's children.
-        thread::sleep(Duration::from_millis(200));
-
-        // A moment's read of the text is no hold: try for a second.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut writable = node.text.try_write().is_ok();
-        while !writable && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-            writable = node.text.try_write().is_ok();
-        }
+        // `empty` says when it has read where the node is and goes for the root's
+        // children, which it cannot have while the test holds them.
+        let reached = reached.recv_timeout(Duration::from_secs(30)).is_ok();
+        let writable = node.text.try_write().is_ok();
 
         drop(held);
         emptier.join().unwrap();
         assert!(
             tree.root.children.is_empty(),
             "the emptied node is still in the tree"
+        );
+        assert!(
+            reached,
+            "the node's detach never went for the root's children"
         );
         writable
     }
