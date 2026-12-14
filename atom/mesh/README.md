@@ -499,7 +499,13 @@ hash blocks of 128 tokens, and `group:0` in its keys. `lookahead_tokens`, 0 by d
 is vLLM's `num_hash_lookahead_tokens`. `readers` lists the workers that read the store,
 by URL, `*` standing for any run of characters; only prefill and regular workers of the
 model are asked for. A text prompt's keys follow from its tokens; the engines must hash
-alike, so every one sets the same `PYTHONHASHSEED` or none. The connector's own events,
+alike, so every one sets the same `PYTHONHASHSEED` or none. The rule is verified for
+vLLM `8a13616`, the DeepSeek-V4.1 image's, alone: the connector of another revision can
+key otherwise. vLLM `0b3ba88`, the default `VLLM_COMMIT` of `docker/Dockerfile`, keys a
+stored block longer than a hash block by its hash blocks' hashes concatenated and,
+without `PYTHONHASHSEED`, starts the hash chain from random bytes of each process: such
+engines' blocks are not found by this rule, and nothing reports an error. The connector's
+own events,
 of `medium` `cpu`, do not reach an engine's stream where it runs beside another
 connector, as the prefill engines of a P/D deployment have it; where they do, they stay
 dropped as `tier`.
