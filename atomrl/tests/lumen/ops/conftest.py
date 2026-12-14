@@ -8,14 +8,10 @@
 ###############################################################################
 
 import glob
-import importlib.util
 import logging
 import os
-import sys
 import time
-import types
 from dataclasses import dataclass
-from pathlib import Path
 
 import pytest
 import torch
@@ -337,36 +333,3 @@ def seed_rng():
 @pytest.fixture
 def device():
     return DEVICE
-
-
-# ---------------------------------------------------------------------------
-# hf_patch.py loaded on its own (CPU tests of the SDPA routes)
-# ---------------------------------------------------------------------------
-
-HF_PATCH = Path(__file__).parents[3] / "atomrl/lumen/ops/attention/hf_patch.py"
-
-
-@pytest.fixture
-def load_hf_patch(monkeypatch):
-    """Load ``hf_patch.py`` on its own under a stand-in ``atomrl.lumen.ops.attention`` (the real
-    package needs AITER and a GPU), with the given ``attention``; restores PyTorch's SDPA after.
-    """
-    import torch.nn.functional as F
-
-    original = F.scaled_dot_product_attention
-
-    def load(attention=lambda q, k, v, **kwargs: q):
-        pkg = types.ModuleType("atomrl.lumen.ops.attention")
-        pkg.attention = attention
-        monkeypatch.setitem(sys.modules, pkg.__name__, pkg)
-        spec = importlib.util.spec_from_file_location(
-            f"{pkg.__name__}.hf_patch", HF_PATCH
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        pkg.hf_patch = module
-        monkeypatch.setitem(sys.modules, spec.name, module)
-        return module
-
-    yield load
-    F.scaled_dot_product_attention = original
