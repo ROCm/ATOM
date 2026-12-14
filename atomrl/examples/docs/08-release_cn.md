@@ -62,9 +62,9 @@ docker run --rm --entrypoint /bin/bash rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.
 
 ### 8.1.1 版本固定
 
-release 构建从当前 checkout 复制 ATOM、AtomRL 与 Lumen。AITER 和 MORI 则使用
-`release/versions.env` 中固定的官方 ROCm 仓库 commit。因此一个结果由镜像 digest
-和当前 checkout commit 共同确定；每次运行都会打印两者。
+下表列出本章示例使用的 261125 镜像版本。新构建采用
+[`release/versions.env`](../../release/versions.env) 中固定的 261209b 底座镜像和
+AITER 提交。ATOM、AtomRL 和 Lumen 来自当前检出的代码，MORI 由底座镜像提供。
 
 | 组件 | 仓库 | 分支 | Commit |
 |---|---|---|---|
@@ -73,8 +73,7 @@ release 构建从当前 checkout 复制 ATOM、AtomRL 与 Lumen。AITER 和 MORI
 | AITER | `ROCm/aiter` | detached | `c813348adc36` |
 | MORI | `rocm/atom-dev:vllm-v0.31.0-nightly_20261119` | 已安装包 | `amd_mori_nightly 1.2.6.dev20261119` |
 
-两个外部依赖都会先按 SHA checkout，再初始化其 submodule。Docker build 参数可以显式
-覆盖仓库或 SHA；默认值不会跟随可变的 `main` 或 `HEAD`。
+两个镜像各自的测试范围和结果见[验证记录](../../release/VALIDATION.md)。
 
 ⚠️ **自行替换 ATOM 需要两项由 AtomRL 主动给出、而非从 ATOM 继承的设置**：
 
@@ -99,13 +98,12 @@ AtomRL 原先在这里强制 `sleep_keeps_memory_resident=true`，该 pin 已于
 移除——它所防的那个故障已经不再复现。释放的代价是每步多一次图重捕获，约 1 秒（2–3%），
 不影响已发布的参考值。
 
-底座镜像是已发布的 `rocm/atom-dev:vllm-v0.31.0-nightly_20261119`，其中 PyTorch 为
+261125 使用的底座镜像为 `rocm/atom-dev:vllm-v0.31.0-nightly_20261119`，其中 PyTorch 为
 `2.10.0+rocm7.2.4`，vLLM 为
 `0.31.1.dev0+gdb9527a46.d20261119.rocm724`。验证过的附加版本为
 NVIDIA megatron-core `0.18.2`、ROCm Apex `daed8525`、ROCm
 TransformerEngine `6e541a10` 和 flash-attention `2.8.3`（CK，对着镜像的 torch 编译）。261125 上 base 自带的 Apex 1.10.0 挡住了 `daed8525`，
 实际 import 的是前者（[VALIDATION](../../release/VALIDATION.md)）。
-完整清单见 [`release/versions.env`](../../release/versions.env)。
 
 容器启动时会打印这四棵源码树各自的 HEAD。验证软件栈：
 
