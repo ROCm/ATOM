@@ -2155,3 +2155,138 @@ async fn ingress_prepares_routing_only_for_http_routers() {
         assert_eq!(IngressRouting::for_app(&app).is_some(), prepares);
     }
 }
+
+/// What the mock engine of [`a_vllm_rank_goes_in_the_rank_header_and_any_other_backends_in_the_body`]
+/// was sent: the path, the rank header and the body.
+type SeenByEngine = Arc<std::sync::Mutex<Vec<(String, Option<String>, Bytes)>>>;
+
+/// Native vLLM reads a request's DP rank from the `X-data-parallel-rank` header only
+/// (`_get_data_parallel_rank` of its API server; chat and completions call nothing
+/// else) and ignores a `data_parallel_rank` in the body, placing the request by its
+/// own balancer. So a `url@rank` worker of a vLLM backend gets the rank in that header
+/// and the body as the client sent it; an ATOM or SGLang worker gets it in the body.
+#[tokio::test]
+async fn a_vllm_rank_goes_in_the_rank_header_and_any_other_backends_in_the_body() {
+    use crate::config::BackendType;
+
+    let seen = SeenByEngine::default();
+    let record = seen.clone();
+    let engine = Router::new().fallback(move |request: Request| {
+        let record = record.clone();
+        async move {
+            let path = request.uri().path().to_string();
+            let rank = request
+                .headers()
+                .get("x-data-parallel-rank")
+                .map(|rank| rank.to_str().unwrap().to_string());
+            let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            record.lock().unwrap().push((path, rank, body));
+            ([(http::header::CONTENT_TYPE, "application/json")], "{}")
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _server = tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
+
+    // A client's own rank, in the header or in the body, never reaches a worker as
+    // the rank the router chose.
+    let mut headers = json_headers();
+    headers.insert("x-data-parallel-rank", "7".parse().unwrap());
+    let bodies = [
+        (
+            "/v1/chat/completions",
+            &br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"data_parallel_rank":7}"#
+                [..],
+        ),
+        (
+            "/v1/completions",
+            &br#"{"model":"m","prompt":"hi","data_parallel_rank":7}"#[..],
+        ),
+    ];
+    for backend in [BackendType::Vllm, BackendType::Atom, BackendType::Sglang] {
+        let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+        let config = crate::config::RouterConfig {
+            policy: crate::config::PolicyConfig::RoundRobin,
+            backend,
+            disable_retries: true,
+            ..Default::default()
+        };
+        let app = Arc::new(
+            AppContext::from_config(config, 5, pool.handle())
+                .await
+                .unwrap(),
+        );
+        let router: Arc<dyn crate::routers::RouterTrait> = Arc::new(
+            crate::routers::http_router::Router::new(&app)
+                .await
+                .unwrap(),
+        );
+        for rank in 0..2 {
+            app.worker_registry.register(Arc::new(
+                crate::core::DPAwareWorkerBuilder::new(&url, rank, 2)
+                    .model_id("m")
+                    .build(),
+            ));
+        }
+        for (path, body) in bodies {
+            seen.lock().unwrap().clear();
+            // Round robin: two requests reach both ranks.
+            for _ in 0..2 {
+                let request = InferenceEnvelope::parse(
+                    path.parse().unwrap(),
+                    headers.clone(),
+                    Bytes::from_static(body),
+                    &app,
+                )
+                .await
+                .unwrap();
+                let response = router.route_inference(request, &app).await;
+                assert_eq!(
+                    response.status(),
+                    http::StatusCode::OK,
+                    "{backend:?} {path}"
+                );
+            }
+            let seen = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(seen.len(), 2, "{backend:?} {path}");
+            let mut ranks = Vec::new();
+            for (sent_to, header, sent) in seen {
+                assert_eq!(sent_to, path);
+                if backend == BackendType::Vllm {
+                    // The body is the client's, byte for byte; the rank is the header's.
+                    assert_eq!(&sent[..], body, "{path}");
+                    ranks.push(header.expect("a rank header").parse::<u64>().unwrap());
+                } else {
+                    assert_eq!(header, None, "{backend:?} {path}");
+                    ranks.push(single_rank(&sent)["data_parallel_rank"].as_u64().unwrap());
+                }
+            }
+            ranks.sort_unstable();
+            assert_eq!(ranks, [0, 1], "{backend:?} {path}");
+        }
+
+        // A worker that is no rank gets no rank from the router, and the client's
+        // header is not forwarded to it.
+        for worker in app.worker_registry.get_all() {
+            app.worker_registry.remove_by_url(worker.url());
+        }
+        app.worker_registry.register(Arc::new(
+            BasicWorkerBuilder::new(&url).model_id("m").build(),
+        ));
+        let request = InferenceEnvelope::parse(
+            "/v1/chat/completions".parse().unwrap(),
+            headers.clone(),
+            Bytes::from_static(bodies[0].1),
+            &app,
+        )
+        .await
+        .unwrap();
+        router.route_inference(request, &app).await;
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(seen.len(), 1, "{backend:?}");
+        assert_eq!(seen[0].1, None, "{backend:?}");
+        assert_eq!(&seen[0].2[..], bodies[0].1, "{backend:?}");
+    }
+}
