@@ -18,6 +18,7 @@ up what it was serving; a router may send its own list instead.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import collections
 import logging
@@ -29,12 +30,22 @@ KEY_TOKENS = 64
 
 
 class RecentPrompts:
-    """The latest prompt of the ``capacity`` most recent conversations."""
+    """The latest prompt of the ``capacity`` most recent conversations, at
+    most ``budget_tokens`` tokens in all (the oldest go first). A prompt is
+    kept as 4-byte ids, not a list of Python ints: recorded for every request
+    a server admits, long agentic prompts would otherwise hold GiBs here."""
 
-    def __init__(self, capacity: int = 512, max_tokens: int = 1 << 20):
+    def __init__(
+        self,
+        capacity: int = 512,
+        max_tokens: int = 1 << 20,
+        budget_tokens: int = 1 << 25,
+    ):
         self.capacity = capacity
         self.max_tokens = max_tokens
-        self._prompts: collections.OrderedDict[tuple, list[int]] = (
+        self.budget_tokens = budget_tokens
+        self._tokens = 0
+        self._prompts: collections.OrderedDict[tuple, array.array] = (
             collections.OrderedDict()
         )
 
@@ -42,14 +53,19 @@ class RecentPrompts:
         if len(token_ids) < KEY_TOKENS or len(token_ids) > self.max_tokens:
             return
         key = tuple(token_ids[:KEY_TOKENS])
-        self._prompts.pop(key, None)
-        self._prompts[key] = list(token_ids)
-        while len(self._prompts) > self.capacity:
-            self._prompts.popitem(last=False)
+        old = self._prompts.pop(key, None)
+        if old is not None:
+            self._tokens -= len(old)
+        self._prompts[key] = array.array("I", token_ids)
+        self._tokens += len(token_ids)
+        while self._prompts and (
+            len(self._prompts) > self.capacity or self._tokens > self.budget_tokens
+        ):
+            self._tokens -= len(self._prompts.popitem(last=False)[1])
 
     def latest(self, n: int) -> list[list[int]]:
         """The ``n`` most recent conversations' prompts, newest first."""
-        return [p for _, p in zip(range(n), reversed(self._prompts.values()))]
+        return [p.tolist() for _, p in zip(range(n), reversed(self._prompts.values()))]
 
     def __len__(self) -> int:
         return len(self._prompts)

@@ -40,3 +40,14 @@ def test_warm_up_runs_a_few_at_a_time_and_survives_failures():
     out = asyncio.run(warm_up([[i] for i in range(9)], run_one, concurrency=3))
     assert out == {"warmed": 8, "failed": 1}
     assert peak == 3 and sorted(seen) == [0, 1, 3, 4, 5, 6, 7, 8]
+
+
+def test_recent_prompts_stay_within_their_token_budget():
+    def prompt(conv):  # 100 tokens
+        return [conv] * KEY_TOKENS + list(range(100 - KEY_TOKENS))
+
+    r = RecentPrompts(capacity=10, budget_tokens=3 * 100)
+    for conv in range(5):
+        r.record(prompt(conv))
+    assert len(r) == 3 and r._tokens == 300  # the two oldest went
+    assert r.latest(5) == [prompt(4), prompt(3), prompt(2)]
