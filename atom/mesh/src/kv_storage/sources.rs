@@ -517,8 +517,9 @@ impl StorageSources {
     }
 
     /// A declared store's checks, each of its pools asked for the first blocks of the
-    /// chains its readers stored lately and given a second to answer; None of a reported
-    /// store.
+    /// chains its readers stored lately, a request for each batch of keys, each given a
+    /// second: one that fails or hangs leaves what the others answered. None of a
+    /// reported store.
     async fn rule_check(
         &self,
         source: &StorageSource,
@@ -531,26 +532,30 @@ impl StorageSources {
         let KeyRule::VllmBlock(rule) = key_rule;
         let keys = checks.settled(check::now());
         let batch = Rule::Vllm(rule.clone()).batch_keys();
-        // A pool at a time, so that one that hangs does not take the others' answers.
-        let answers = join_all(pools.iter().map(|(_, admin)| {
-            let admin = std::slice::from_ref(admin);
-            let asked = mooncake::query_pools(&self.client, admin, &keys, batch, false);
-            tokio::time::timeout(PROBE_TIMEOUT, asked)
-        }));
-        let answers: Vec<Vec<KeyState>> = match keys.is_empty() {
-            true => Vec::new(),
-            false => answers.await.into_iter().flatten().collect(),
-        };
-        let count = |is: fn(&KeyState) -> bool| {
-            let any = |key: usize| answers.iter().any(|pool| is(&pool[key]));
-            (0..keys.len()).filter(|&key| any(key)).count()
-        };
-        let asked = count(|state| *state != KeyState::Unknown);
-        let written = (asked > 0).then(|| Written {
-            asked,
-            held: count(|state| state.is_held()),
+        let batches = keys.len().div_ceil(batch);
+        let asked = pools.iter().flat_map(|(_, admin)| {
+            let batches = keys.chunks(batch);
+            batches.map(move |keys| mooncake::query(&self.client, admin, keys, Some(PROBE_TIMEOUT)))
         });
-        Some(checks.status(written))
+        let answers = join_all(asked).await;
+        let mut written = Written::default();
+        for key in 0..keys.len() {
+            // The key's state in each pool, unknown where its request had no answer.
+            let state = |pool: usize| match &answers[pool * batches + key / batch] {
+                Ok(states) => states.get(key % batch).copied(),
+                Err(_) => None,
+            };
+            let state = |pool: usize| state(pool).unwrap_or(KeyState::Unknown);
+            let states: Vec<KeyState> = (0..pools.len()).map(state).collect();
+            let unknown = |state: &&KeyState| **state == KeyState::Unknown;
+            let answered = states.len() - states.iter().filter(unknown).count();
+            let held = states.iter().any(|state| state.is_held());
+            written.asked += usize::from(answered > 0);
+            written.held += usize::from(held);
+            written.missing += usize::from(!held && answered == states.len());
+            written.unanswered += usize::from(!held && answered < states.len());
+        }
+        Some(checks.status((!keys.is_empty()).then_some(written)))
     }
 
     async fn probe(&self, master: String, admin: String) -> PoolStatus {
@@ -590,13 +595,25 @@ impl ChainWatch for StorageSources {
     /// every worker where the stores are all reported ones, is not watched.
     fn watches(&self, worker: &str) -> Option<u64> {
         let sources = self.sources.lock();
-        let read = sources.iter().filter(|source| source.readers.contains(worker));
+        let read = sources
+            .iter()
+            .filter(|source| source.readers.contains(worker));
         read.filter_map(|source| source.checks.as_ref()?.registration(worker))
             .max()
     }
 
-    fn chain_started(&self, worker: &str, registration: u64, ts: f64, blocks: &[StoredBlock]) {
-        self.chain_started_at(check::now(), (worker, registration), ts, blocks);
+    fn chain_started(
+        &self,
+        worker: &str,
+        registration: u64,
+        ts: f64,
+        blocks: &[StoredBlock],
+    ) -> bool {
+        self.chain_started_at(check::now(), (worker, registration), ts, blocks)
+    }
+
+    fn chain_continued(&self, worker: &str, registration: u64, blocks: &[StoredBlock]) -> bool {
+        self.chain_continued_at(check::now(), (worker, registration), blocks)
     }
 
     fn stream_reset(&self, worker: &str, registration: u64) {
@@ -623,18 +640,34 @@ impl StorageSources {
 
     /// The declared stores `reader`, a worker and the registration its stream was
     /// attached for, reads hold their rules to the chain its device started, which
-    /// arrives at `now` of the router's clock.
+    /// arrives at `now` of the router's clock. True when one of them wants the blocks
+    /// that continue it, for the key of the prompt's first stored block.
     pub(super) fn chain_started_at(
         &self,
         now: f64,
         reader: (&str, u64),
         ts: f64,
         blocks: &[StoredBlock],
-    ) {
+    ) -> bool {
         // Hashed out of the sources' lock, which every request takes.
-        for (id, rule, checks) in self.checked(reader.0) {
-            checks.observe(now, &id, &rule, reader, ts, blocks);
-        }
+        let stores = self.checked(reader.0).into_iter();
+        stores.fold(false, |more, (id, rule, checks)| {
+            checks.observe(now, &id, &rule, reader, ts, blocks) || more
+        })
+    }
+
+    /// `blocks` continue the chain `reader` started last, for the declared stores that
+    /// wanted them. True when one of them wants those that continue these too.
+    pub(super) fn chain_continued_at(
+        &self,
+        now: f64,
+        reader: (&str, u64),
+        blocks: &[StoredBlock],
+    ) -> bool {
+        let stores = self.checked(reader.0).into_iter();
+        stores.fold(false, |more, (_, rule, checks)| {
+            checks.continued(now, &rule, reader, blocks) || more
+        })
     }
 }
 
@@ -994,7 +1027,9 @@ mod tests {
             (checks.disagreed, checks.disagreeing_readers)
         };
         let excluded = |disagreed: u64| (disagreed, vec![p1.to_string()]);
-        let told = |registration: u64| sources.chain_started(p1, registration, 1.0, &other);
+        let told = |registration: u64| {
+            assert!(!sources.chain_started(p1, registration, 1.0, &other));
+        };
 
         sources.join(p1, "m");
         let first = sources.watches(p1).unwrap();

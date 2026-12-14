@@ -40,8 +40,19 @@ pub trait ChainWatch: Send + Sync {
 
     /// `worker`'s device stored `blocks` from a prompt's first token on, each with its
     /// tokens, in a batch its engine made at `ts`, in seconds of its clock. Called from
-    /// the rank's stream: it must not wait.
-    fn chain_started(&self, worker: &str, registration: u64, ts: f64, blocks: &[StoredBlock]);
+    /// the rank's stream: it must not wait. True when the blocks that continue the chain
+    /// are wanted too: the next store that continues it is then told `chain_continued`.
+    fn chain_started(
+        &self,
+        worker: &str,
+        registration: u64,
+        ts: f64,
+        blocks: &[StoredBlock],
+    ) -> bool;
+
+    /// `worker`'s device stored `blocks` after those of the chain told last, which wanted
+    /// them. True when the blocks that continue these are wanted too.
+    fn chain_continued(&self, worker: &str, registration: u64, blocks: &[StoredBlock]) -> bool;
 
     /// `worker`'s stream starts over at the batch being applied, after lost batches or a
     /// lost connection: its engine may be another, restarted at the same address. Called

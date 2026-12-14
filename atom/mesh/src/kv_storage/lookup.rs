@@ -800,7 +800,12 @@ mod tests {
         assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(48)]);
         // A worker that has not joined the store tells nothing of it, nor does a chain of
         // the stream b had before it was registered again.
-        sources.chain_started("http://c:8000", 1, now(), &published(&reseeded, &prompt, 16));
+        sources.chain_started(
+            "http://c:8000",
+            1,
+            now(),
+            &published(&reseeded, &prompt, 16),
+        );
         sources.chain_started(b, before, now(), &published(&reseeded, &prompt, 16));
         assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(48)]);
         let checks = sources.status().await.remove(0).rule_check.unwrap();
@@ -849,11 +854,23 @@ mod tests {
         sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(0), 16));
         sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(1000), 16));
         let [named, misnamed, down] = checks().await;
-        let written = |asked, held| Some(Written { asked, held });
-        assert_eq!((named.agreed, named.written), (3, written(2, 1)));
-        // The rule's hashes are the engine's, yet the store holds nothing under its prefix.
-        assert_eq!((misnamed.agreed, misnamed.written), (3, written(2, 0)));
-        assert_eq!((down.agreed, down.written), (3, None));
+        let written = |asked, held, missing, unanswered| {
+            Some(Written {
+                asked,
+                held,
+                missing,
+                unanswered,
+            })
+        };
+        assert_eq!((named.agreed, named.written), (3, written(2, 1, 1, 0)));
+        // The rule's hashes are the engine's, yet the store holds nothing under its prefix:
+        // its pool answered, and the blocks are missing.
+        assert_eq!(
+            (misnamed.agreed, misnamed.written),
+            (3, written(2, 0, 2, 0))
+        );
+        // A pool that does not answer says nothing of them: not known, which is not missing.
+        assert_eq!((down.agreed, down.written), (3, written(0, 0, 0, 2)));
         // A reported store carries its engine's own check, and none of these.
         let report = OffloadReport {
             backend: "mooncake_store".into(),
@@ -870,7 +887,76 @@ mod tests {
         assert_eq!(
             shown[0]["rule_check"],
             json!({"agreed": 3, "disagreed": 0, "disagreeing_readers": [],
-                   "written": {"asked": 2, "held": 1}})
+                   "written": {"asked": 2, "held": 1, "missing": 1, "unanswered": 0}})
+        );
+        // A first stored block that comes in two stores, its tokens in the second, is
+        // asked for as well: of a store declared with blocks of 32, the pool holds it.
+        let wide = VllmBlockRule {
+            block_tokens: 32,
+            ..rule.clone()
+        };
+        let both = pool(wide.block_keys(&chain(2000), 1), false).await;
+        declare(&sources, "wide", &wide, &[&both]);
+        sources.join(a, "m");
+        let a_as = (a, sources.watches(a).unwrap());
+        let blocks = published(&rule, &chain(2000), 16);
+        assert!(sources.chain_started_at(ago, a_as, ago, &blocks[..1]));
+        let asked_for = || async {
+            let shown = sources.status().await;
+            shown[4].rule_check.clone().unwrap().written
+        };
+        assert_eq!(asked_for().await, None);
+        assert!(!sources.chain_continued_at(ago, a_as, &blocks[1..]));
+        assert_eq!(asked_for().await, written(1, 1, 0, 0));
+    }
+
+    /// The keys asked of a pool go in several requests where they are long, each with a
+    /// second to answer: one that hangs leaves what the pool answered for the others.
+    #[tokio::test]
+    async fn a_request_that_hangs_does_not_undo_what_the_pool_answers_of_the_others() {
+        let a = "http://a:8000";
+        // Keys of 265 bytes: 15 a request, so the 16 chains kept take two.
+        let rule = VllmBlockRule {
+            key_prefix: format!("{}@group:0", "m".repeat(192)),
+            ..block_rule()
+        };
+        assert_eq!(Rule::Vllm(rule.clone()).batch_keys(), 15);
+        // A pool that holds every key, and never answers a request for one key alone.
+        let answer = |Query(query): Query<HashMap<String, String>>| async move {
+            let keys: Vec<&str> = query["keys"].split(',').collect();
+            if keys.len() == 1 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let held = |key: &&str| (key.to_string(), json!({"ok": true, "values": [{}]}));
+            let data: Map<String, serde_json::Value> = keys.iter().map(held).collect();
+            Json(json!({"success": true, "data": data}))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = format!("http://{}", listener.local_addr().unwrap());
+        let service = Router::new().route("/batch_query_keys", get(answer));
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
+        declare(&sources, "p-store", &rule, &[&admin]);
+        sources.join(a, "m");
+        let a_as = (a, sources.watches(a).unwrap());
+        let ago = now() - 10.0;
+        for chain in 0..16u32 {
+            let chain: Vec<u32> = (chain * 100..chain * 100 + 32).collect();
+            sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain, 16));
+        }
+        let started = Instant::now();
+        let check = sources.status().await.remove(0).rule_check.unwrap();
+        let written = Written {
+            asked: 15,
+            held: 15,
+            missing: 0,
+            unanswered: 1,
+        };
+        assert_eq!(check.written, Some(written));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
         );
     }
 
@@ -899,7 +985,14 @@ mod tests {
         sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(1000), 16));
         let started = Instant::now();
         let check = sources.status().await.remove(0).rule_check.unwrap();
-        assert_eq!(check.written, Some(Written { asked: 2, held: 1 }));
+        // The second chain's block is not known to be missing: the pool that hangs may hold it.
+        let written = Written {
+            asked: 2,
+            held: 1,
+            missing: 0,
+            unanswered: 1,
+        };
+        assert_eq!(check.written, Some(written));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{:?}",
