@@ -551,25 +551,50 @@ def test_a_refused_plan_is_not_planned_again(tmp_path, monkeypatch):
 def test_a_switch_waits_for_every_rank_and_the_same_plan(tmp_path):
     """Before the arena is touched, the owner ranks agree on the switch and
     the plan's digest through the directory: a missing rank or another
-    digest is a clean error, not a collective left hanging."""
+    digest is a clean error on every rank, not a collective left hanging."""
     import threading
 
     from atom.parallel_switch import runtime as rt
 
-    def state(r, digest):
+    def agree(states, to, timeout_s):
+        """Each state's outcome of `_agree_on_plan`, run together."""
+        out = {}
+
+        def one(st):
+            try:
+                rt._agree_on_plan(st, to, timeout_s)
+                out[st.rank] = "go"
+            except RuntimeError as e:
+                out[st.rank] = str(e)
+
+        ts = [threading.Thread(target=one, args=(st,)) for st in states]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        return out
+
+    def state(r, digest="x"):
         st = rt.SwitchState("owner", r, 2, str(tmp_path), torch.empty(0))
         st.plan_digest = digest
         return st
 
-    a, b = state(0, "x"), state(1, "x")
-    t = threading.Thread(target=rt._agree_on_plan, args=(b, "guest", 30.0))
-    t.start()
-    rt._agree_on_plan(a, "guest", 30.0)
-    t.join()
-    with pytest.raises(RuntimeError, match="not every owner rank"):
-        rt._agree_on_plan(a, "owner", 0.5)  # rank 1 never comes
-    c = state(0, "x")
-    c.switches = 5
-    rt._write(str(tmp_path), "go6_1.pt", ("guest", "y"))
-    with pytest.raises(RuntimeError, match="differ"):
-        rt._agree_on_plan(c, "guest", 5.0)
+    a, b = state(0), state(1)
+    assert agree([a, b], "guest", 10.0) == {0: "go", 1: "go"}
+    # rank 1 turns the next move down before the switch: rank 0 gives up
+    got = agree([a], "owner", 0.5)
+    assert "not every owner rank" in got[0]
+    # rank 1 then comes late to that move: it does not go alone past rank
+    # 0's (stale) files, it waits for a partner that does not come
+    got = agree([b], "owner", 0.5)
+    assert got[1] != "go"
+    # the retry: both meet at the same attempt and go together
+    assert agree([a, b], "owner", 10.0) == {0: "go", 1: "go"}
+    # rank 0 missing: rank 1 decides "abort"; rank 0 arriving after that
+    # meets nobody and goes nowhere either
+    assert agree([b], "guest", 0.5)[1] != "go"
+    assert agree([a], "guest", 0.5)[0] != "go"
+    assert agree([a, b], "guest", 10.0) == {0: "go", 1: "go"}
+    # another plan on one rank: refused on both
+    got = agree([a, state(1, "y")], "owner", 10.0)
+    assert all("differ" in v for v in got.values())

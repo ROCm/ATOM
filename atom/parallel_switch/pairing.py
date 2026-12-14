@@ -239,6 +239,7 @@ def pair(
     # a slice's part: where it starts in its T copy's concat order
     at: dict[tuple[str, int], int] = {}
     end: dict[tuple[str, bool], int] = {}
+    t_permuted: set[str] = set()
     for t in sorted((t for t in p_tensors if t.kind == "slice"), key=lambda t: t.rank):
         at[(t.name, t.rank)] = end.get((t.name, t.copy), 0)
         end[(t.name, t.copy)] = at[(t.name, t.rank)] + t.nbytes
@@ -256,7 +257,15 @@ def pair(
                 back.append(
                     Piece(n, (t.rank, base), tuple((r, o + c) for r, o in own.items()))
                 )
-            if c == 0 and t.bmap is not None and not t.bmap.identity:
+            # each owner copy permuted once: a later guest group's parts
+            # (``copy``) read the same copies, already in concat order
+            if (
+                c == 0
+                and t.bmap is not None
+                and not t.bmap.identity
+                and t.name not in t_permuted
+            ):
+                t_permuted.add(t.name)
                 for r, o in own.items():
                     permutes.append(Permute(r, o, widen(t.bmap), t_side=True))
             continue

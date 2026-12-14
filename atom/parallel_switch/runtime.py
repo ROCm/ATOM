@@ -250,7 +250,7 @@ class SwitchState:
     # later switch is refused alike, on every rank, not planned again)
     plan_refused: str | None = None
     plan_digest: str = ""
-    switches: int = 0  # switches this rank started (`_agree_on_plan`)
+    switches: int = 0  # the last switch attempt this rank joined (`_agree_on_plan`)
     # the re-shard permutations' buffer, allocated before the KV pool is sized
     tmp: torch.Tensor | None = None
     scratch: list[torch.Tensor] = field(default_factory=list)
@@ -907,27 +907,66 @@ def owner_plan(state: SwitchState) -> SwitchPlan:
     return plan
 
 
+def _verdict(d: str, attempt: int, text: str) -> str:
+    """Attempt ``attempt``'s verdict: ``text`` if this call decides it, else
+    the one already decided (created once, atomically: a hard link fails
+    when the name exists, on NFS too)."""
+    name = _path(d, f"verdict{attempt}.txt")
+    tmp = _path(d, f".verdict{attempt}.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+    try:
+        os.link(tmp, name)
+    except FileExistsError:
+        pass
+    finally:
+        os.unlink(tmp)
+    with open(name) as f:
+        return f.read()
+
+
 def _agree_on_plan(state: SwitchState, to: str, timeout_s: float = 300.0) -> None:
     """Before a switch touches the arena: every owner rank has started this
-    switch (its n-th, to ``to``) with the same plan, agreed through the
-    directory (no collective a missing rank would leave hanging). Raises,
-    the arena untouched, if a rank is missing or plans otherwise."""
-    state.switches += 1
-    name = f"go{state.switches}"
-    _write(state.directory, f"{name}_{state.rank}.pt", (to, state.plan_digest))
-    names = [f"{name}_{i}.pt" for i in range(state.world)]
-    try:
-        got = _wait(state.directory, names, timeout_s)
-    except TimeoutError as e:
-        raise RuntimeError(
-            f"parallel switch: not every owner rank started switch "
-            f"{state.switches} within {timeout_s:.0f}s ({e}); nothing moved"
-        ) from None
-    if any(g != (to, state.plan_digest) for g in got):
-        raise RuntimeError(
-            f"parallel switch: the owner ranks differ on switch {state.switches} "
-            f"(layout, plan digest per rank: {got}); nothing moved"
-        )
+    switch with the same plan, agreed through the directory (no collective a
+    missing rank would leave hanging). Raises, the arena untouched, if a rank
+    is missing or plans otherwise.
+
+    An attempt is numbered one past the last decided one (``verdict{n}``),
+    so ranks that missed or gave up an attempt meet again at the next. Each
+    rank writes ``go{n}_{rank}``; rank 0, once it has every rank's, decides
+    "go" (or "differ"), a rank that waited too long decides "abort": the
+    first decision stands (`_verdict`) and every rank follows it, so no rank
+    moves alone, not even past a stale attempt's files."""
+    d = state.directory
+    done = [
+        int(n[len("verdict") : -len(".txt")])
+        for n in os.listdir(d)
+        if n.startswith("verdict") and n.endswith(".txt")
+    ]
+    n = max(done, default=0) + 1
+    state.switches = n
+    _write(d, f"go{n}_{state.rank}.pt", (to, state.plan_digest))
+    if state.rank == 0:
+        names = [f"go{n}_{i}.pt" for i in range(state.world)]
+        try:
+            got = _wait(d, names, timeout_s)
+        except TimeoutError as e:
+            verdict = _verdict(d, n, f"abort: not every owner rank came ({e})")
+        else:
+            ok = all(g == (to, state.plan_digest) for g in got)
+            verdict = _verdict(
+                d, n, "go" if ok else f"abort: the ranks differ (layout, plan): {got}"
+            )
+    else:
+        t0 = time.monotonic()
+        while not os.path.exists(_path(d, f"verdict{n}.txt")):
+            if time.monotonic() - t0 > timeout_s + max(1.0, 0.1 * timeout_s):
+                _verdict(d, n, "abort: no decision from owner rank 0")
+                break
+            time.sleep(0.2)
+        verdict = _verdict(d, n, "abort")  # the decided one
+    if verdict != "go":
+        raise RuntimeError(f"parallel switch {n}: {verdict}; nothing moved")
 
 
 def owner_switch(state: SwitchState, to: str, tmp: torch.Tensor | None = None) -> float:

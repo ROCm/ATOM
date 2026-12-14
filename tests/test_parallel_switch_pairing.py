@@ -592,3 +592,76 @@ def test_flash_dep4_vs_pure_tp4_bytes_across_gpus(capsys):
             f"GPU: {moved / 110:.2f} s to TP4, "
             f"{(moved + non_expert_gib * 3 / 4) / 110:.2f} s to DEP4"
         )
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+def test_slices_of_a_dp_owner_for_several_tp_guest_groups(groups):
+    """A DP owner (a whole QKV a rank) and ``groups`` TP4 guests on its
+    GPUs, each rank a part that is not contiguous in the whole (its q, k and
+    v rows): the owner's copies are permuted to concat order once, not once
+    a guest group, and both directions give back every byte."""
+    import types
+
+    from atom.parallel_switch.pairing import simulate_switch
+    from atom.parallel_switch.reshard import locate
+    from atom.parallel_switch.runtime import _p_specs, _slice_maps
+
+    tp, n_owner = 4, 4 * groups
+    g = torch.Generator().manual_seed(3)
+
+    def w(*s):
+        return torch.randint(-128, 128, s, dtype=torch.int8, generator=g)
+
+    q, k, v = w(128, 64), w(64, 64), w(64, 64)
+    whole = torch.cat([q, k, v])
+
+    def b(t):
+        return t.contiguous().view(-1).view(torch.uint8)
+
+    owner = {
+        r: {"qkv": whole, "pad": torch.zeros(4096, dtype=torch.int8)}
+        for r in range(n_owner)
+    }
+    guests = {
+        grp * tp + r: {"qkv": torch.cat([x.chunk(tp)[r] for x in (q, k, v)])}
+        for grp in range(groups)
+        for r in range(tp)
+    }
+    ts = {r: {n: b(t).numel() for n, t in d.items()} for r, d in owner.items()}
+    ps = {r: {n: b(t).numel() for n, t in d.items()} for r, d in guests.items()}
+    specs, _ = _p_specs(
+        [{"sizes": ts[r]} for r in range(n_owner)],
+        [{"sizes": ps[p], "world": tp, "tp": tp} for p in range(n_owner)],
+    )
+    assert {s.kind for s in specs} == {"slice"}
+    t_pos, p_off, arena = joint_layout(specs, ts)
+    arenas = {r: torch.zeros(arena, dtype=torch.uint8) for r in owner}
+    for r, d in owner.items():
+        for n, t in d.items():
+            arenas[r][t_pos[r][n] : t_pos[r][n] + ts[r][n]] = b(t)
+    pt = [
+        PTensor(
+            sp.rank,
+            sp.name,
+            sp.nbytes,
+            sp.kind,
+            [(s, t_pos[s][sp.name], n) for s, n in sp.sources],
+            copy=sp.copy,
+            located=locate(b(owner[sp.rank][sp.name]), b(guests[sp.rank][sp.name])),
+        )
+        for sp in specs
+    ]
+    state = types.SimpleNamespace(rank=0, arena=arenas[0])
+    assert not _slice_maps(state, {"t_off": t_pos, "t_sizes": ts}, pt)
+    t_off = {r: {n: (t_pos[r][n], ts[r][n]) for n in ts[r]} for r in owner}
+    plan = pair(t_off, pt, p_off, arena, chunk_bytes=512)
+    for r in owner:
+        assert sum(p.t_side and p.rank == r for p in plan.permutes) == 1
+    simulate_switch(plan, arenas, "p")
+    for p, d in guests.items():
+        for n, t in d.items():
+            assert torch.equal(arenas[p][p_off[p][n] : p_off[p][n] + ps[p][n]], b(t))
+    simulate_switch(plan, arenas, "t")
+    for r, d in owner.items():
+        for n, t in d.items():
+            assert torch.equal(arenas[r][t_pos[r][n] : t_pos[r][n] + ts[r][n]], b(t))
