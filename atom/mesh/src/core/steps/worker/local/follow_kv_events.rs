@@ -13,7 +13,6 @@ use tracing::{info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
-    config::BackendType,
     core::{
         steps::workflow_data::{LocalWorkerWorkflowData, WorkerRemovalWorkflowData},
         worker::RuntimeType,
@@ -52,14 +51,14 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         let Some(first) = workers.first() else {
             return Ok(StepResult::Skip);
         };
-        let backend = app_context.router_config.backend;
+        let profile = app_context.backend_profile;
         // The sources declared for the worker stand for its own report: it is not asked.
-        // Its engine is the backend the router is started for, or the one its gRPC service
-        // was detected as.
-        let vllm =
-            backend == BackendType::Vllm || first.metadata().runtime_type == RuntimeType::Vllm;
+        // Its stream is read as the backend's the router is started for, or as vLLM's
+        // where the worker's gRPC service was detected as vLLM's.
+        let first_batch_holds_events = profile.first_kv_batch_holds_events
+            || first.metadata().runtime_type == RuntimeType::Vllm;
         let declared = &app_context.router_config.kv_event_sources;
-        let declared = source::declared(declared, first.base_url(), vllm);
+        let declared = source::declared(declared, first.base_url(), first_batch_holds_events);
         let sources = if !declared.is_empty() {
             if matches!(first.connection_mode(), ConnectionMode::Http) {
                 // With its report goes what only the report carries: the store an ATOM
@@ -72,7 +71,7 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             declared
         } else if matches!(first.connection_mode(), ConnectionMode::Http) {
             let api_key = first.api_key().as_deref();
-            source::fetch(&app_context.client, first.base_url(), api_key, backend)
+            source::fetch(&app_context.client, first.base_url(), api_key, profile)
                 .await
                 .map_err(|message| {
                     warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");

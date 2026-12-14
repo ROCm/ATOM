@@ -230,7 +230,7 @@ async fn get_loads(State(state): State<Arc<AppState>>, _req: Request) -> Respons
     WorkerManager::get_all_worker_loads(
         &state.context.worker_registry,
         &state.context.client,
-        state.context.router_config.backend,
+        state.context.backend_profile,
     )
     .await
     .into_response()

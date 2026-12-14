@@ -102,7 +102,7 @@ Defaults are the CLI defaults.
 | `random` | `random` | A random healthy candidate. | |
 | `round_robin` | `round_robin` | The next healthy candidate. | |
 | `power_of_two` | `single_worker` | The only healthy candidate. | |
-| | `token_load` | The lower of two random workers by the load the load monitor last sampled from each: tokens for SGLang, requests for ATOM and vLLM. | |
+| | `token_load` | The lower of two random workers by the load the load monitor last sampled from each: tokens for SGLang, requests for ATOM and vLLM. A sampled request count (ATOM, vLLM) is held to at least this router's own in-flight requests on that worker; SGLang's token count is compared as sampled. | |
 | | `request_load` | The same by active requests, when either worker has no sampled load. | |
 | `cache_aware` | `affinity` | The longest match a healthy candidate holds has a ratio above `--cache-threshold` (0.3): that candidate. | ratio |
 | | `relocate` | That ratio is at or below the threshold: the least-loaded worker, ties broken at random. Workers outside the candidates keep their matches in the tree. | ratio |

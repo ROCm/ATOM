@@ -20,10 +20,12 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::BackendType,
-    core::{ConnectionMode, Worker, WorkerRegistry, WorkerType},
+    core::{
+        backend_profile::{BackendProfile, LoadSource, VLLM_REQUEST_UNIT},
+        ConnectionMode, Worker, WorkerRegistry, WorkerType,
+    },
     observability::metrics::prometheus_text::PrometheusText,
-    policies::{PolicyRegistry, PowerOfTwoPolicy},
+    policies::{PolicyRegistry, SampledLoads},
     protocols::worker_spec::{FlushCacheResult, WorkerLoadInfo, WorkerLoadsResult},
 };
 
@@ -153,9 +155,9 @@ impl WorkerManager {
     pub async fn get_all_worker_loads(
         worker_registry: &WorkerRegistry,
         client: &reqwest::Client,
-        backend: BackendType,
+        profile: BackendProfile,
     ) -> WorkerLoadsResult {
-        let (result, bodies) = Self::read_worker_loads(worker_registry, client, backend).await;
+        let (result, bodies) = Self::read_worker_loads(worker_registry, client, profile).await;
         for (base, verdict) in bodies {
             if let Err(reason) = verdict {
                 debug!(worker = %base, error = %reason, "Cannot parse the worker's load gauges");
@@ -168,7 +170,7 @@ impl WorkerManager {
     pub(crate) async fn read_worker_loads(
         worker_registry: &WorkerRegistry,
         client: &reqwest::Client,
-        backend: BackendType,
+        profile: BackendProfile,
     ) -> (WorkerLoadsResult, Vec<BodyVerdict>) {
         let workers = worker_registry.get_all();
         let total_workers = workers.len();
@@ -194,7 +196,7 @@ impl WorkerManager {
         let group_loads = future::join_all(groups.into_iter().map(|(base, group)| {
             let client = client.clone();
             async move {
-                let fetched = fetch_base_loads(&client, &base, &group, backend).await;
+                let fetched = fetch_base_loads(&client, &base, &group, profile.load).await;
                 (base, group, fetched)
             }
         }))
@@ -297,10 +299,10 @@ async fn fetch_base_loads(
     client: &reqwest::Client,
     base: &str,
     group: &[Arc<dyn Worker>],
-    backend: BackendType,
+    source: LoadSource,
 ) -> Result<HashMap<String, isize>, String> {
     let api_key = group.first().and_then(|worker| worker.api_key().clone());
-    if backend == BackendType::Atom {
+    if source == LoadSource::AtomMetrics {
         let Some(body) = get_text(client, &format!("{base}/metrics"), api_key.as_deref()).await
         else {
             return Ok(HashMap::new());
@@ -314,7 +316,7 @@ async fn fetch_base_loads(
             })
             .collect());
     }
-    if backend == BackendType::Vllm {
+    if source == LoadSource::VllmMetrics {
         let Some(body) = get_text(client, &format!("{base}/metrics"), api_key.as_deref()).await
         else {
             return Ok(HashMap::new());
@@ -502,20 +504,6 @@ fn vllm_load(engines: &HashMap<String, [Option<f64>; 3]>, rank: Option<usize>) -
     Some(VLLM_REQUEST_UNIT * requests as isize + kv_per_mille)
 }
 
-/// What one request adds to a vLLM load: the KV usage, in thousandths, is below it.
-const VLLM_REQUEST_UNIT: isize = 1000;
-
-/// What one request adds to a load sampled from `backend`, which `power_of_two` holds
-/// to at least the router's own in-flight requests. `None` for a load that counts no
-/// requests: SGLang's is `num_tokens`.
-fn sampled_request_unit(backend: BackendType) -> Option<isize> {
-    match backend {
-        BackendType::Atom => Some(1),
-        BackendType::Vllm => Some(VLLM_REQUEST_UNIT),
-        _ => None,
-    }
-}
-
 /// Whether `now` differs from `*last`, which it then becomes. The monitor says that no
 /// worker gives a load when that starts and when it ends, not on every tick it lasts.
 fn changed(last: &mut bool, now: bool) -> bool {
@@ -532,12 +520,20 @@ pub(crate) fn cacheable_loads(loads: &[WorkerLoadInfo]) -> HashMap<String, isize
         .collect()
 }
 
+/// What the monitor keeps from one round to the next, for its log.
+#[derive(Default)]
+struct MonitorState {
+    rejected: RejectedBodies,
+    /// Whether the last fetch gave no load.
+    no_loads: bool,
+}
+
 /// Load monitoring service that periodically fetches worker loads
 pub struct LoadMonitor {
     worker_registry: Arc<WorkerRegistry>,
     policy_registry: Arc<PolicyRegistry>,
     client: reqwest::Client,
-    backend: BackendType,
+    profile: BackendProfile,
     interval: Duration,
     tx: watch::Sender<HashMap<String, isize>>,
     rx: watch::Receiver<HashMap<String, isize>>,
@@ -549,7 +545,7 @@ impl LoadMonitor {
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
         client: reqwest::Client,
-        backend: BackendType,
+        profile: impl Into<BackendProfile>,
         interval_secs: u64,
     ) -> Self {
         let (tx, rx) = watch::channel(HashMap::new());
@@ -558,7 +554,7 @@ impl LoadMonitor {
             worker_registry,
             policy_registry,
             client,
-            backend,
+            profile: profile.into(),
             interval: Duration::from_secs(interval_secs),
             tx,
             rx,
@@ -581,7 +577,7 @@ impl LoadMonitor {
         let worker_registry = Arc::clone(&self.worker_registry);
         let policy_registry = Arc::clone(&self.policy_registry);
         let client = self.client.clone();
-        let backend = self.backend;
+        let profile = self.profile;
         let interval = self.interval;
         let tx = self.tx.clone();
 
@@ -590,7 +586,7 @@ impl LoadMonitor {
                 worker_registry,
                 policy_registry,
                 client,
-                backend,
+                profile,
                 interval,
                 tx,
             )
@@ -617,60 +613,78 @@ impl LoadMonitor {
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
         client: reqwest::Client,
-        backend: BackendType,
+        profile: BackendProfile,
         interval: Duration,
         tx: watch::Sender<HashMap<String, isize>>,
     ) {
         let mut interval_timer = tokio::time::interval(interval);
-        let mut rejected = RejectedBodies::default();
-        // Whether the last fetch gave no load.
-        let mut no_loads = false;
+        let mut state = MonitorState::default();
 
         loop {
             interval_timer.tick().await;
-
-            let power_of_two_policies = policy_registry.get_all_power_of_two_policies();
-
-            if power_of_two_policies.is_empty() {
-                debug!("No PowerOfTwo policies found, skipping load fetch");
-                continue;
+            if let Some(loads) = Self::monitor_round(
+                &worker_registry,
+                &policy_registry,
+                &client,
+                profile,
+                &mut state,
+            )
+            .await
+            {
+                let _ = tx.send(loads);
             }
+        }
+    }
 
-            let (result, bodies) =
-                WorkerManager::read_worker_loads(&worker_registry, &client, backend).await;
-            rejected.log(&bodies);
-            let loads = cacheable_loads(&result.loads);
+    /// One read of every worker's load, published to the `power_of_two` policies with
+    /// the profile's request unit. `None` when no policy reads loads.
+    async fn monitor_round(
+        worker_registry: &WorkerRegistry,
+        policy_registry: &PolicyRegistry,
+        client: &reqwest::Client,
+        profile: BackendProfile,
+        state: &mut MonitorState,
+    ) -> Option<HashMap<String, isize>> {
+        let MonitorState { rejected, no_loads } = state;
+        let power_of_two_policies = policy_registry.get_all_power_of_two_policies();
 
-            // An empty map is published too: loads from an earlier tick are stale, and
-            // power_of_two falls back to its local request count without them. A fleet
-            // without a sampled load has none on any tick: gRPC workers, which are not
-            // read, or engines without the gauge.
-            let news = changed(&mut no_loads, loads.is_empty());
-            if no_loads {
-                if news {
-                    warn!(
-                        workers = result.total_workers,
-                        "No loads fetched from workers: power_of_two compares the router's own request counts. Logged once, until a worker gives a load"
-                    );
-                }
-            } else {
-                if news {
-                    info!("Loads are fetched from workers again");
-                }
-                debug!(
-                    "Fetched loads from {} workers, updating {} PowerOfTwo policies",
-                    loads.len(),
-                    power_of_two_policies.len()
+        if power_of_two_policies.is_empty() {
+            debug!("No PowerOfTwo policies found, skipping load fetch");
+            return None;
+        }
+
+        let (result, bodies) =
+            WorkerManager::read_worker_loads(worker_registry, client, profile).await;
+        rejected.log(&bodies);
+        let loads = cacheable_loads(&result.loads);
+
+        // An empty map is published too: loads from an earlier tick are stale, and
+        // power_of_two falls back to its local request count without them. A fleet
+        // without a sampled load has none on any tick: gRPC workers, which are not
+        // read, or engines without the gauge.
+        let news = changed(no_loads, loads.is_empty());
+        if *no_loads {
+            if news {
+                warn!(
+                    workers = result.total_workers,
+                    "No loads fetched from workers: power_of_two compares the router's own request counts. Logged once, until a worker gives a load"
                 );
             }
-            for policy in &power_of_two_policies {
-                if let Some(policy) = policy.as_any().downcast_ref::<PowerOfTwoPolicy>() {
-                    policy.set_request_unit(sampled_request_unit(backend));
-                }
-                policy.update_loads(&loads);
+        } else {
+            if news {
+                info!("Loads are fetched from workers again");
             }
-            let _ = tx.send(loads);
+            debug!(
+                "Fetched loads from {} workers, updating {} PowerOfTwo policies",
+                loads.len(),
+                power_of_two_policies.len()
+            );
         }
+        let sampled = SampledLoads::new(loads, profile.request_unit);
+        for policy in &power_of_two_policies {
+            policy.update_loads(&sampled);
+        }
+        Some(sampled.loads)
     }
 
     pub async fn is_running(&self) -> bool {
@@ -690,13 +704,14 @@ impl Drop for LoadMonitor {
 }
 
 #[cfg(test)]
-#[path = "../../tests/routing/vllm_load_tests.rs"]
 mod vllm_load_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{BackendType, PolicyConfig};
     use crate::core::{BasicWorkerBuilder, DPAwareWorkerBuilder};
+    use crate::policies::SelectWorkerInfo;
     use crate::protocols::worker_spec::WorkerLoadInfo;
 
     /// ATOM's `/metrics` of a DP2 engine under `--dp-load-balance round_robin`, as its
@@ -824,14 +839,115 @@ atom:scheduler_requests{dp_rank="1",engine_role="default",state="waiting_kv"} 0.
         }
     }
 
-    /// Serves `body` at `/metrics` and returns the server's base URL.
-    async fn metrics_server(body: &'static str) -> String {
+    /// Serves `body` at `/metrics` only and returns the server's base URL.
+    pub(super) async fn metrics_server(body: &'static str) -> String {
+        serve("/metrics", body).await
+    }
+
+    /// Serves `body` at `path` only and returns the server's base URL.
+    async fn serve(path: &'static str, body: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let app =
-            axum::Router::new().route("/metrics", axum::routing::get(move || async move { body }));
+        let app = axum::Router::new().route(path, axum::routing::get(move || async move { body }));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         url
+    }
+
+    /// One round of the load monitor over two workers at `urls`, for `backend`, then the
+    /// worker `power_of_two` picks of the two once `in_flight` requests of this router
+    /// are on the first, with the branch it took.
+    async fn picked_after_a_round(
+        backend: BackendType,
+        urls: [String; 2],
+        in_flight: usize,
+    ) -> (HashMap<String, isize>, usize, &'static str) {
+        let workers: Vec<Arc<dyn Worker>> = urls
+            .iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let registry = WorkerRegistry::new();
+        for worker in &workers {
+            registry.register(Arc::clone(worker));
+        }
+        let policies = PolicyRegistry::new(PolicyConfig::PowerOfTwo {
+            load_check_interval_secs: 10,
+        });
+        let loads = LoadMonitor::monitor_round(
+            &registry,
+            &policies,
+            &reqwest::Client::new(),
+            BackendProfile::of(backend),
+            &mut MonitorState::default(),
+        )
+        .await
+        .unwrap();
+        for _ in 0..in_flight {
+            workers[0].increment_load();
+        }
+        let (picked, decision) = policies
+            .get_default_policy()
+            .select_with_decision(&workers, &SelectWorkerInfo::default())
+            .await;
+        (loads, picked.unwrap(), decision.branch)
+    }
+
+    /// What a round of the monitor gives `power_of_two` is the backend's loads with the
+    /// backend's request unit: the policy holds a sample to the router's own in-flight
+    /// requests for ATOM and vLLM, in each one's unit, and not for SGLang's tokens.
+    /// Nothing but the round tells the policy the unit.
+    #[tokio::test]
+    async fn a_monitor_round_gives_the_policy_each_backends_loads_and_request_unit() {
+        // vLLM: 1 request with 25% of the KV cache in use reads 1250, 6 requests with
+        // 40% read 6400. Seven of this router's requests on the first read as 7250.
+        let light = metrics_server(
+            "# TYPE vllm:num_requests_running gauge\n\
+             vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 1.0\n\
+             # TYPE vllm:num_requests_waiting gauge\n\
+             vllm:num_requests_waiting{engine=\"0\",model_name=\"m\"} 0.0\n\
+             # TYPE vllm:kv_cache_usage_perc gauge\n\
+             vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.25\n",
+        )
+        .await;
+        let heavy = metrics_server(
+            "# TYPE vllm:num_requests_running gauge\n\
+             vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 4.0\n\
+             # TYPE vllm:num_requests_waiting gauge\n\
+             vllm:num_requests_waiting{engine=\"0\",model_name=\"m\"} 2.0\n\
+             # TYPE vllm:kv_cache_usage_perc gauge\n\
+             vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.4\n",
+        )
+        .await;
+        let urls = [light.clone(), heavy.clone()];
+        let (loads, picked, branch) =
+            picked_after_a_round(BackendType::Vllm, urls.clone(), 6).await;
+        assert_eq!((loads[&light], loads[&heavy]), (1250, 6400));
+        assert_eq!((picked, branch), (0, "token_load"));
+        let (_, picked, _) = picked_after_a_round(BackendType::Vllm, urls, 7).await;
+        assert_eq!(picked, 1);
+
+        // ATOM: 5 requests against 13, one for each request. Twelve of this router's
+        // requests on the first read as 12, fourteen as 14.
+        let urls = [
+            metrics_server(ONE_ENGINE).await,
+            metrics_server(DP2_ROUND_ROBIN).await,
+        ];
+        let (loads, picked, branch) =
+            picked_after_a_round(BackendType::Atom, urls.clone(), 12).await;
+        assert_eq!((loads[&urls[0]], loads[&urls[1]]), (5, 13));
+        assert_eq!((picked, branch), (0, "token_load"));
+        let (_, picked, _) = picked_after_a_round(BackendType::Atom, urls, 14).await;
+        assert_eq!(picked, 1);
+
+        // SGLang: 3 tokens against 5. A token count is not held to a request count:
+        // the first is picked whatever this router has in flight on it.
+        let urls = [
+            serve("/get_load", r#"[{"num_tokens": 3}]"#).await,
+            serve("/get_load", r#"[{"num_tokens": 5}]"#).await,
+        ];
+        let (loads, picked, branch) =
+            picked_after_a_round(BackendType::Sglang, urls.clone(), 9).await;
+        assert_eq!((loads[&urls[0]], loads[&urls[1]]), (3, 5));
+        assert_eq!((picked, branch), (0, "token_load"));
     }
 
     #[tokio::test]
@@ -857,7 +973,7 @@ atom:scheduler_requests{dp_rank="1",engine_role="default",state="waiting_kv"} 0.
         let result = WorkerManager::get_all_worker_loads(
             &registry,
             &reqwest::Client::new(),
-            BackendType::Atom,
+            BackendType::Atom.into(),
         )
         .await;
         let loads: HashMap<&str, isize> = result
@@ -895,9 +1011,12 @@ atom:scheduler_requests{dp_rank="1",engine_role="default",state="waiting_kv"} 0.
             registry.register(Arc::clone(worker));
         }
 
-        let (result, mut bodies) =
-            WorkerManager::read_worker_loads(&registry, &reqwest::Client::new(), BackendType::Atom)
-                .await;
+        let (result, mut bodies) = WorkerManager::read_worker_loads(
+            &registry,
+            &reqwest::Client::new(),
+            BackendType::Atom.into(),
+        )
+        .await;
         // One verdict for the rejected instance, not one for each of its ranks, and
         // none for an instance without the gauge or for one that does not answer.
         let reason = "expected number at column 76 of `atom_scheduler_requests{dp_rank=\"0\",engine_role=\"default\",state=\"running\"} many`";

@@ -31,7 +31,7 @@ use dashmap::DashMap;
 
 use super::{
     dp_sticky::{prefill_load, prompt_tokens},
-    LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
+    LoadBalancingPolicy, RouteDecision, SampledLoads, SelectWorkerInfo,
 };
 use crate::{
     core::Worker,
@@ -627,7 +627,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         self.inner.wants_tokens()
     }
 
-    fn update_loads(&self, loads: &HashMap<String, isize>) {
+    fn update_loads(&self, loads: &SampledLoads) {
         self.inner.update_loads(loads);
     }
 
@@ -711,7 +711,7 @@ mod tests {
             false
         }
 
-        fn update_loads(&self, _loads: &HashMap<String, isize>) {
+        fn update_loads(&self, _loads: &SampledLoads) {
             self.record("update_loads");
         }
 
@@ -805,7 +805,7 @@ mod tests {
         policy.needs_request_text();
         policy.needs_tokens();
         policy.wants_tokens();
-        policy.update_loads(&HashMap::new());
+        policy.update_loads(&SampledLoads::default());
         policy.reset();
 
         assert_eq!(

@@ -27,6 +27,7 @@ use crate::routers::prepare::inference::InferenceMetadata;
 use crate::{
     config::types::{AtomPdRankMappingPolicy, BackendType, RetryConfig, VllmKvConnector},
     core::{
+        backend_profile::RankCarrier,
         placement::{
             backend::{
                 atom::{
@@ -79,6 +80,8 @@ pub struct PDRouter {
     /// the D leg at the same time as the P leg and send P's KV metadata as a
     /// late line.
     atom_pd_concurrent: bool,
+    /// Where the backend takes a `url@rank` worker's rank.
+    rank_carrier: RankCarrier,
 }
 
 /// D route that accepts a two-line body: the request, then `{"kv_transfer_params": ...}`.
@@ -723,6 +726,7 @@ impl PDRouter {
             adapter,
             atom_pd_concurrent: ctx.router_config.atom_pd_concurrent_dispatch(),
             encode_timeout: ctx.router_config.mode.encode_timeout(),
+            rank_carrier: ctx.backend_profile.rank,
         })
     }
 
@@ -2784,7 +2788,14 @@ impl PDRouter {
         json_request: Value,
         headers: Option<&HeaderMap>,
     ) -> Result<(Value, HeaderMap), Response> {
-        let prepared_request = worker.prepare_request(json_request).await.map_err(|e| {
+        // A backend that takes the rank in a header gets the body as it is.
+        let dp_rank = super::ingress::dp_rank_header(self.rank_carrier, worker, route);
+        let prepared_request = if self.rank_carrier == RankCarrier::Header {
+            Ok(json_request)
+        } else {
+            worker.prepare_request(json_request).await
+        };
+        let prepared_request = prepared_request.map_err(|e| {
             error!(
                 worker_url = %worker.url(),
                 error = ?e,
@@ -2801,7 +2812,7 @@ impl PDRouter {
         })?;
 
         // Resolve credentials for each PD worker with the same rules as regular ingress.
-        let headers = header_utils::inference_request_headers(
+        let mut headers = header_utils::inference_request_headers(
             headers.unwrap_or(&HeaderMap::new()),
             route,
             worker.api_key().as_deref(),
@@ -2811,6 +2822,9 @@ impl PDRouter {
             worker.record_outcome(false);
             error.response(route)
         })?;
+        if let Some(rank) = dp_rank {
+            headers.insert(super::ingress::DP_RANK_HEADER, rank);
+        }
         Ok((prepared_request, headers))
     }
 
@@ -4322,6 +4336,7 @@ mod tests {
             adapter,
             encode_timeout: Duration::from_secs(1),
             atom_pd_concurrent: false,
+            rank_carrier: RankCarrier::Body,
         }
     }
 
@@ -4349,6 +4364,40 @@ mod tests {
         .build();
         worker.set_healthy(healthy);
         Arc::new(worker)
+    }
+
+    #[tokio::test]
+    async fn a_ranks_request_names_the_rank_where_the_backend_reads_it() {
+        let mut router = create_test_pd_router();
+        let worker = create_test_dp_worker("http://decode:8000", 3, 4, WorkerType::Decode, true);
+        let body = json!({"model": "m", "prompt": "hi"});
+        let route = "/v1/completions";
+
+        // In the body, for a backend that reads `data_parallel_rank` there.
+        let (prepared, headers) = router
+            .prepare_worker_request(worker.as_ref(), route, body.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(prepared["data_parallel_rank"], 3);
+        assert!(headers.get(super::super::ingress::DP_RANK_HEADER).is_none());
+
+        // In vLLM's rank header, with the body left as it is.
+        router.rank_carrier = RankCarrier::Header;
+        let (prepared, headers) = router
+            .prepare_worker_request(worker.as_ref(), route, body.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(prepared, body);
+        assert_eq!(headers[super::super::ingress::DP_RANK_HEADER], "3");
+
+        // A worker that is no rank is sent none.
+        let plain = create_test_worker("http://plain:8000".into(), WorkerType::Decode, true);
+        let (prepared, headers) = router
+            .prepare_worker_request(plain.as_ref(), route, body.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(prepared, body);
+        assert!(headers.get(super::super::ingress::DP_RANK_HEADER).is_none());
     }
 
     #[test]
