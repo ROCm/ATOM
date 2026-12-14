@@ -74,8 +74,7 @@ _HELD = SimpleNamespace(config=_NO_DRAFTER)
 
 def _spec(standalone=False, **more):
     """A launch's drafter as far as the cache asks: inside the model's
-    checkpoint, or a checkpoint of its own
-    (`SpeculativeConfig.standalone_checkpoint`)."""
+    checkpoint, or a checkpoint of its own."""
     return SimpleNamespace(standalone_checkpoint=lambda: standalone, **more)
 
 
@@ -1837,10 +1836,8 @@ def test_a_daemon_lays_a_load_out_from_the_config_it_started_with(
         config.speculative_config.model = "/d"
         launch.daemon._launch(held, "/b")
     same, apart = laid
-    # A drafter given no path of its own is named where the model is, as the
-    # same arguments on that checkpoint name it; one given a path keeps it.
-    # What the daemon started with is laid out on a copy, and stays for the
-    # next load.
+    # A drafter given no path of its own is named where the model is; one given
+    # a path keeps it. What the daemon started with stays, for the next load.
     assert (same.model, same.speculative_config.model) == ("/b", "/b")
     assert (apart.model, apart.speculative_config.model) == ("/b", "/d")
     assert config.model == "/a" and same is not config
@@ -3942,9 +3939,8 @@ def test_a_server_learns_what_its_daemon_holds_beside_the_weights(loop, client):
 
 # --------------------------------------------------------------------------
 # Where modules' post_load hooks run (run_post_load_hooks): in the serving
-# process after a checkpoint load or a cache hit, and after a daemon's write
-# (test_runner_weight_cache); never inside the daemon's load, whose process
-# changes are exported to every client.
+# process after a checkpoint load, a cache hit or a daemon's write, never
+# inside the daemon's load, whose process changes are exported to every client.
 # --------------------------------------------------------------------------
 
 
@@ -4717,9 +4713,8 @@ def test_a_load_is_refused_before_a_write_process_starts(monkeypatch, tmp_path):
     (why,) = daemon._load(None, str(tmp_path), server, ["g0"], [], [])
     assert "cannot be laid out for it" in why and "no config.json" in why
 
-    # Another checkpoint, by its key, for a launch whose drafter is a
-    # checkpoint of its own; the one held, asked by another path, is no other
-    # one.
+    # Another checkpoint for a launch whose drafter is a checkpoint of its own;
+    # the one held, asked by another path, is no other one.
     held = SimpleNamespace(config=SimpleNamespace(speculative_config=_spec(True)))
     keys = [{"checkpoint": "c"}]
     server._ask = lambda gpu, what: False  # nothing of it is poisoned
@@ -4889,10 +4884,8 @@ def _draft_model(value, bias=2) -> nn.Module:
 
 def _held_drafter(w, monkeypatch) -> set:
     """Give the write process's daemon rank a drafter it holds (every value
-    5), from the model's checkpoint, in storages of its own beside the
-    model's: their keys. ``w.draft``: the one built here (``model``, taking
-    ``bytes`` on the device; ``built``: the target each was built for) and
-    what its load leaves (``loads``: the checkpoint's, every value 7)."""
+    5), from the model's checkpoint, in storages of its own: their keys.
+    ``w.draft``: what is built here and what its load leaves (every value 7)."""
     plan, held = _held_plan(_draft_model(5.0))
     for meta in plan[""]["params"].values():
         w.held[100 + meta["storage"]] = held[meta["storage"]]
@@ -4968,9 +4961,8 @@ def test_a_write_process_says_what_its_drafter_took(write_process, monkeypatch, 
     w = write_process
     _held_drafter(w, monkeypatch)
     w.draft.bytes = 1 << 30
-    # The drafter's bytes are in what the process says it wrote, its peak
-    # with the drafter is the peak it says, and what it asked free counts
-    # the drafter it had built by then.
+    # What it says it wrote and its peak count the drafter, and what it asked
+    # free counts the drafter it had built by then.
     real, peaks = w.daemon.refill, iter([1 << 30, 2 << 30])
     monkeypatch.setattr(
         w.daemon,
@@ -5048,10 +5040,8 @@ def test_a_drafter_that_cannot_be_built_is_refused_before_any_server_stops(
     def refuses(config, device, target, rank):
         raise ValueError("a calibration of another checkpoint")
 
-    # What constructing it refuses (a setting bound to the checkpoint the
-    # servers started on) is said before the write process is ready: no
-    # server stops, nothing is read or written. Also for a write of some of
-    # the model's groups: another rank's drafter may differ.
+    # What constructing it refuses is said before the write process is ready:
+    # no server stops. Also for a write of some groups: another rank's may differ.
     build = w.daemon._build_draft
     monkeypatch.setattr(w.daemon, "_build_draft", refuses)
     for only in (None, {4}, set(draft)):
@@ -5121,9 +5111,8 @@ def test_a_drafter_that_a_write_could_not_follow_is_refused_before_any_server_st
     process["storages"], process["host"] = {}, {"h": None}
     ((refusal, wrote),) = w.run()
     assert "its drafter creates tensors outside" in refusal and wrote is None
-    # Too little memory for it: built by then, it loads whole beside the one
-    # held, so as much as building it took must still be free, and 2 GiB.
-    # Both figures count the built drafter, as the writer's log line does.
+    # Too little memory for it: it loads whole beside the one held, so as much
+    # as building it took must still be free, and 2 GiB.
     process["host"] = {}
     w.free, w.draft.bytes = 3 << 30, 2 << 30
     ((refusal, wrote),) = w.run()
@@ -5455,8 +5444,7 @@ def test_a_load_writes_with_the_servers_stopped_and_they_go_on_with_it(
     launch = lambda args, model: (None, [(0, key_of(model))], [key_of(model)])
     _laid_out(monkeypatch, daemon, launch)
     # A launch with a drafter inside the model's checkpoint: laid out and
-    # written as any other (its write process writes the drafter the daemon
-    # holds).
+    # written as any other.
     drafted = SimpleNamespace(config=SimpleNamespace(speculative_config=_spec()))
     d.server.load = lambda model, only=None, said=None: daemon._load(
         drafted, model, d.server, [gpu], keys, loaders, only, said

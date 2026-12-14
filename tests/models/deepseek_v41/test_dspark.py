@@ -704,10 +704,8 @@ def _draft_of_two_stages(dspark, embed):
 def test_post_load_makes_the_first_use_copies_again_where_they_are(
     cpu_draft, monkeypatch
 ):
-    """After a weight cache daemon's write (`run_post_load_hooks`): the fused
-    context KV, the stacked KV-tail norms and the noise row are the same
-    tensors, which captured graphs read, with the weights' new values. At a
-    load, before first use, the hook builds and reads nothing."""
+    """The fused context KV, the stacked KV-tail norms and the noise row stay
+    the same tensors with the new values; before first use the hook does nothing."""
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     embed = torch.nn.Embedding.from_pretrained(torch.ones(4, 8))
     lookup = Mock(wraps=embed.forward)
@@ -767,12 +765,8 @@ def test_post_load_refuses_a_copy_it_would_leave_as_it_was(cpu_draft, monkeypatc
 def test_monos_weight_update_makes_the_copies_again_through_the_draft(
     cpu_draft, monkeypatch
 ):
-    """Mono's in-place weight update (`weight_refresh.refresh_model_copies`,
-    then `refresh_pending_noise_rows` on the next step's host side) makes a
-    built draft's copies again by the draft's own rebuild: the same tensors
-    hold the new values and the report names them; the noise row waits for
-    the next step. What the rebuild would leave as it was is an error there
-    too."""
+    """Mono's in-place weight update makes a built draft's copies again through
+    the draft's own rebuild; the noise row waits for the next step."""
     refresh = cpu_draft.weight_refresh
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     embed = torch.nn.Embedding.from_pretrained(torch.ones(4, 8))
@@ -822,8 +816,7 @@ def test_post_load_reads_a_sharded_noise_row_again_the_way_it_was_bound(
     cpu_draft, monkeypatch, peer
 ):
     """Through the peer embedding where one was bound, else the masked lookup
-    summed over the TP group; never the module's forward (its custom
-    all-reduce)."""
+    summed over the TP group; never the module's forward."""
     dspark = cpu_draft.dspark
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     tp = SimpleNamespace(cpu_group=object(), device_group=object())

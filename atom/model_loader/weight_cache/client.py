@@ -111,10 +111,8 @@ def _follow_experts(sock: socket.socket, model: nn.Module, placement: dict) -> N
 
 
 def disk_drafter_refusal() -> str | None:
-    """Why this process could not go on once its daemon's weights are another
-    checkpoint's, as far as its drafter goes (None: it could): a `load`
-    writes the drafter the daemon holds, not one from the model's checkpoint
-    that this process read from disk."""
+    """Why a `load` would leave this process's drafter (None: it would not):
+    it is from the model's checkpoint and was read from disk here."""
     return _disk_drafter
 
 
@@ -468,8 +466,7 @@ def load_from_cache(config, model_class, device, *, rank: int) -> nn.Module | No
 def load_drafter_from_cache(config, device, runner, target, *, rank: int):
     """The drafter with its own weights from the daemon the model came from;
     None: load it from disk (a drafter is small, so one the cache cannot give
-    does not fail the launch; one from the model's checkpoint then takes no
-    `load`, `disk_drafter_refusal`). All ranks take the same one."""
+    does not fail the launch). All ranks take the same one."""
     global _draft, _disk_drafter
     taken, _draft = _draft, None
     if taken is None:

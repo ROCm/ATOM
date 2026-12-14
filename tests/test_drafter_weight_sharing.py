@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Where a drafter's load reads its weights, and what it shares with its
-target afterwards; context-only producers load draft weights and KV state
-without token heads."""
+"""Where a drafter's load reads its weights and what it shares with its target;
+context-only producers load draft weights and KV state without token heads."""
 
 from types import SimpleNamespace
 
@@ -56,8 +55,7 @@ def test_weight_sharing_follows_propose_but_keeps_kv_initialization(
 ):
     """PP alone must not skip sharing: Kimi-K3 can propose under PP, and a
     serial producer still uses its first draft step to write context K/V. The
-    weights come from the draft's own checkpoint or from the model's
-    (`SpeculativeConfig.standalone_checkpoint`); an Eagle3 head shares nothing."""
+    weights come from the draft's checkpoint or the model's; Eagle3 shares none."""
     drafter_module = spec_decode.drafter
     drafter = object.__new__(getattr(spec_decode, proposer))
     drafter.runner = SimpleNamespace(

@@ -800,12 +800,9 @@ def has_post_load(mod: nn.Module) -> bool:
 
 
 def post_load_refusal(model: nn.Module) -> str | None:
-    """Why ``model`` could not go on once its weights are written in place
-    (None: it could), as far as its ``post_load`` hooks go. They run again
-    then (`run_post_load_hooks`), and the graphs captured since read what a
-    hook made where it was: only a hook whose class says
-    ``post_load_in_place = True`` makes it again in that memory. Its owner
-    says so; nothing checks it."""
+    """Why a write in place would leave what ``model``'s ``post_load`` hooks
+    made (None: it would not): captured graphs read it where it was, so a
+    hook's class must say ``post_load_in_place = True``. Nothing checks that."""
     left = sorted(
         {
             type(mod).__name__
@@ -824,13 +821,11 @@ def post_load_refusal(model: nn.Module) -> str | None:
 
 def run_post_load_hooks(model: nn.Module) -> int:
     """Each module's ``post_load()``, once its weights are final, in the serving
-    process only: after a checkpoint load (``ModelRunner._build_and_load_model``)
-    and after a weight-cache hit (the client), which never re-runs
-    ``process_weights_after_loading``; and each time a weight cache daemon has
-    written other values into them (``ModelRunner.weights_changed``), which a
-    runner takes only where every hook is declared to make what it keeps
-    again in the same memory (`post_load_refusal`). Never inside the daemon's
-    load: its process changes would be exported to every client."""
+    process only: after a checkpoint load (``ModelRunner._build_and_load_model``),
+    after a weight-cache hit (the client), which never re-runs
+    ``process_weights_after_loading``, and after a daemon's write in place
+    (``ModelRunner.weights_changed``). Never inside the daemon's load: its
+    process changes would be exported to every client."""
     n = 0
     # children first: a parent's hook sees what its children's hooks decided
     for mod in reversed(list(model.modules())):

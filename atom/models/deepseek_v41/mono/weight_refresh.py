@@ -9,10 +9,9 @@ A weight update (the rollout sync, ``weight_updater``) rewrites the model's
 parameters IN PLACE, so a captured graph and a mono pointer table keep their
 addresses. (A weight-cache daemon's ``load`` stays refused under mono:
 ``ModelRunner.other_weights_refusal`` refuses it whenever ``ATOM_MONO_ENABLE``
-is set, and its ``weights_changed()`` runs the modules' ``post_load`` hooks,
-not ``after_weight_update()``: of what is below, only the DSpark draft's own
-rebuild of its copies.) A V4.1 mono launch reads each weight one of these
-ways:
+is set, and its ``weights_changed()`` runs ``post_load`` hooks, not the
+``after_weight_update()`` below.) A V4.1 mono launch reads each weight one of
+these ways:
 
 - **in place**: the pointer lies in a parameter's storage (a kernel reads the
   parameter as ATOM keeps it, a dtype converted in registers): the update is
@@ -371,9 +370,7 @@ def refresh_model_copies(model, draft) -> tuple[str, ...]:
 
 def refresh_pending_noise_rows() -> int:
     """Re-read in place the noise row of every draft an update marked
-    (``refresh_model_copies``), as DSpark binds it (the draft's
-    ``read_noise_row``: through its peer embedding where it bound one, else a
-    vocab-parallel table's masked lookup summed over the TP group); called on
+    (``refresh_model_copies``), as DSpark binds it (``read_noise_row``); called on
     a step's host side, before its draft: ``HiRound.service`` (every step of a
     hi deployment) and ``MonoDraftModel.write_context_kv`` (every step whose
     context write is not the round's). A step runs only once the engine heard

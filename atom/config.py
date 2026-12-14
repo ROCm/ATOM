@@ -1604,10 +1604,8 @@ class SpeculativeConfig:
         return bool(getattr(cfg, "dspark_with_draft", False))
 
     def standalone_checkpoint(self) -> bool:
-        """Whether the draft's weights are a checkpoint of their own (``model``:
-        an Eagle3 head, a DSpark draft given with --draft-model), not inside
-        the target's: where `Drafter.load_weights` reads them from, and what a
-        weight cache `load` of another target checkpoint does not write."""
+        """Whether the draft's weights are a checkpoint of their own (an Eagle3
+        head, a DSpark draft given with --draft-model), not inside the target's."""
         return self.method == "eagle3" or self.use_dspark_with_draft()
 
     def _resolve_synthetic_acceptance(self) -> None:

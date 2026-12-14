@@ -4066,12 +4066,8 @@ class ModelRunner:
 
     def other_weights_refusal(self) -> str | None:
         """Why this rank could not go on once the weights it maps hold other
-        values (None: it could), the same on every rank of the launch: a
-        write in place leaves the copies mono kernels keep of the weights,
-        what a post-load hook of the model or of the drafter made of them
-        unless its class says the hook makes it again in place
-        (`post_load_refusal`), and a drafter from the model's checkpoint that
-        this rank read from disk itself (the daemon writes the one it holds)."""
+        values (None: it could), the same on every rank: mono kernels' copies,
+        a post-load hook not declared in place, a drafter it read from disk."""
         if envs.ATOM_MONO_ENABLE:
             return (
                 "mono kernels may serve, and keep copies of the weights "
@@ -4084,11 +4080,8 @@ class ModelRunner:
 
     def weights_changed(self) -> None:
         """A weight cache daemon wrote other values into the weights, the
-        drafter's too, the experts where a load leaves them. EPLB, if on,
-        starts again from that placement (collective on the EP group): the
-        last write to the weights. Then the model's and the drafter's
-        post-load hooks make again what they made of them
-        (`run_post_load_hooks`)."""
+        drafter's too: EPLB, if on, starts again from a load's placement
+        (collective on the EP group, the last write), then post_load runs."""
         reset_eplb_placement()
         run_post_load_hooks(self.model)
         if hasattr(self, "drafter"):

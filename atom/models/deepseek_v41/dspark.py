@@ -429,12 +429,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
         self._embedding_bound = True
 
     def read_noise_row(self) -> torch.Tensor:
-        """The noise token's embedding row, read the way `_bind_embedding`
-        resolved: through the peer embedding where one was bound (the owner
-        rank's shard, no collective), else a sharded table's masked lookup
-        summed over the TP group, else the table's own lookup. Read again
-        once the weights were written in place (`post_load`, mono's
-        `refresh_pending_noise_rows`)."""
+        """The noise token's embedding row, read as `_bind_embedding` resolved
+        it: the peer embedding where one was bound, else a sharded table's
+        masked lookup summed over the TP group, else the table's own lookup."""
         embed = self.embed
         ids = torch.full(
             (1,),
@@ -457,8 +454,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
 
     def built_copy(self, name: str, kind):
         """The copy ``name`` first use made of the weights (a ``kind``), None
-        where it is not built. Any other value is one `rebuild_weight_copies`
-        no longer recognises and would leave as it was: an error."""
+        where it is not built; any other value would be left stale: an error."""
         copy = self.__dict__.get(name)
         if copy is None:
             return None
@@ -470,12 +466,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
         return copy
 
     def rebuild_weight_copies(self) -> list[str]:
-        """The fused context KV and the stacked KV-tail norms, where first use
-        built them, made again from the weights in the same memory (a captured
-        graph reads them there); -> those made again. Called once the weights
-        were written in place (`post_load`, mono's `refresh_model_copies`),
-        under inference mode: built inside a forward, they take in-place
-        writes only there."""
+        """Make again, in the same memory (a captured graph reads them there),
+        the fused context KV and the stacked KV-tail norms where first use built
+        them; -> those made again. Call under inference mode (inference tensors)."""
         done = []
         fused = self.built_copy("_context_kv_fused", ConcatRows)
         if fused is not None:
@@ -501,11 +494,8 @@ class DeepseekV41DSpark(DSparkDraftModel):
 
     @torch.inference_mode()
     def post_load(self) -> None:
-        """What the draft made of the weights on first use, made again in the
-        same memory each time a weight cache daemon has written other values
-        (`run_post_load_hooks`): the fused context KV and the stacked KV-tail
-        norms (`rebuild_weight_copies`), and the noise row. Nothing of it is
-        built at a load."""
+        """Make again, in the same memory, what the draft made of the weights
+        on first use, and its noise row; at a load none of it is built yet."""
         self.rebuild_weight_copies()
         if self._noise_row is not None:
             self._noise_row.copy_(self.read_noise_row())

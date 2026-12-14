@@ -98,11 +98,8 @@ _HOOK = "a load leaves it (no post_load_in_place on _Hooked)"
 def test_a_runner_takes_other_weights_unless_something_of_its_would_stay(
     module, monkeypatch, why, mono, model, draft
 ):
-    # Asked of the configuration (mono kernels may serve) and of the post-load
-    # hooks of the model and of the drafter: they run again after the write
-    # (`weights_changed`), which is right only where a hook's class says it
-    # makes what it keeps again in place. Not of the attention backend: tables
-    # it read from the checkpoint stay as read at launch (docs/weight_cache.md).
+    # Asked of mono, and of the model's and the drafter's post-load hooks; not
+    # of the attention backend, whose tables stay as read at launch.
     monkeypatch.setenv("ATOM_MONO_ENABLE", mono)
     runner = SimpleNamespace(model=_model(model))
     if draft is not None:
@@ -147,9 +144,7 @@ def test_a_checkpoints_drafter_this_rank_read_from_disk_takes_no_other_weights(
 def test_a_drafter_is_a_checkpoint_of_its_own_or_inside_the_models(
     stack, method, with_draft, standalone
 ):
-    # One rule (`SpeculativeConfig.standalone_checkpoint`) for where the
-    # drafter's load reads it and for what a daemon's `load` writes: a
-    # standalone one is not written, and its launch takes no other checkpoint.
+    # One rule for where the drafter's load reads it and for what a `load` writes.
     spec = object.__new__(stack("atom.config").SpeculativeConfig)
     spec.method = method
     spec.draft_model_hf_config = SimpleNamespace(dspark_with_draft=with_draft)

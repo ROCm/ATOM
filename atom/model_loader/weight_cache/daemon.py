@@ -606,10 +606,9 @@ class _Groups:
 
 
 def _same_state_left(what: str, unshippable, unwritten, same_globals: bool) -> None:
-    """What a write must find once ``what`` is loaded, the model and its
-    drafter alike: nothing the daemon cannot hold (``unshippable``), every
-    parameter the held load wrote written (``unwritten``: those that were
-    not), the globals that load changed. Raises what it finds otherwise."""
+    """Raise unless loading ``what`` (the model, its drafter) left the state
+    the held load did: nothing the daemon cannot hold, every parameter that
+    load wrote written, the same globals changed."""
     why = list(unshippable) + sorted(f"{n}: not written" for n in unwritten)
     if not same_globals:
         why.append("other globals")
@@ -624,9 +623,7 @@ class _HeldLoad:
     checkpoint into the storages the daemon's rank holds (``held``: their
     payload), a group of modules at a time (_Groups), once the main process
     says the servers are stopped. So the model's weights are never there
-    twice; its drafter's, which is built before the servers stop and loads
-    whole once the model is written, are until they are written
-    (`_write_draft`).
+    twice; its drafter's are, until `_write_draft` has written them.
     ``only``: write just the groups these storages lie in (the main process
     says which, once it has every rank's); ``wrote``: what was written then."""
 
@@ -637,11 +634,9 @@ class _HeldLoad:
         self.only, self.wrote = only, None
 
     def _held_draft(self, config, device):
-        """The drafter this write may have to write: the one the daemon holds
-        (its storages, how to rebuild its tensors). None: it holds none (a
-        server that read the checkpoint's from disk says so itself,
-        `client.disk_drafter_refusal`), or the drafter is a checkpoint of its
-        own, which no write writes: one that would have to is refused."""
+        """The drafter this write may have to write (its storages, how to
+        rebuild its tensors); None: the daemon holds none, or it is a
+        checkpoint of its own, which no write writes."""
         draft, spec = self.held["draft"], config.speculative_config
         theirs = set()
         if draft:
@@ -663,10 +658,9 @@ class _HeldLoad:
         return SimpleNamespace(theirs=theirs, make=make)
 
     def _built_draft(self, config, device, target):
-        """This write's drafter, built as the daemon's rank built its own (its
-        target still on meta), and the bytes that took on the device. What
-        constructing it refuses, and another structure than the held one's,
-        are said before any server stops."""
+        """This write's drafter, built as the daemon's rank built its own, and
+        the bytes that took on the device. Run before any server stops, so
+        what it refuses leaves the weights as they are."""
         held = self.held["draft"]
         before = torch.cuda.memory_allocated(device)
         try:
@@ -682,9 +676,8 @@ class _HeldLoad:
         return drafter, torch.cuda.memory_allocated(device) - before
 
     def _write_draft(self, config, drafter, make) -> int:
-        """Load ``drafter`` (built before the servers stopped) as the daemon's
-        rank loaded its own, whole and after the model, and write it where
-        that holds it. Returns the bytes written."""
+        """Load ``drafter`` whole, after the model, as the daemon's rank loaded
+        its own, and write it where that holds it. Returns the bytes written."""
         draft = self.held["draft"]
         try:
             rec = _load_draft(config, drafter)
@@ -736,10 +729,8 @@ class _HeldLoad:
         drafter, beside = None, 0
         if draft:
             drafter, beside = self._built_draft(config, device, model)
-        # A group's own memory twice, for what its processing makes of it. The
-        # drafter is in memory by now and loads whole once the groups are
-        # written: as much again for that, if it is more. Both figures count
-        # the drafter: what was free before it was built, what is asked of it.
+        # A group's own memory twice (its processing), or as much again as the
+        # built drafter, which loads whole after them; both sides count it.
         own = list(map(groups.own_bytes, groups.order()))
         asked = beside + max(own[0] + 2 * max(own), beside) + (2 << 30)
         free = beside + torch.cuda.mem_get_info(device)[0]
@@ -951,8 +942,7 @@ def _init_env(config, rank: int):
 
 
 def _build_draft(config, device, target, rank: int):
-    """The drafter of ``target``, built as ModelRunner builds it, without its
-    weights."""
+    """The drafter of ``target`` as ModelRunner builds it, without its weights."""
     # What building and attaching a drafter reads from its runner, as
     # ModelRunner sets it.
     rope = getattr(get_hf_text_config(config.hf_config), "rope_parameters", None)
