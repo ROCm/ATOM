@@ -7,8 +7,9 @@ Results behind the reference values in
 same references and tolerances) on 8× MI355X (gfx950) nodes, seed 10086, DAPO metrics read
 at step 1.
 
-Reproduce: `bash examples/run.sh suite` (one node), plus `--site <two-host site>` for the
-two-node tier.
+The catalog defaults to 261125. To reproduce that suite, run
+`bash examples/run.sh suite` on one node and add `--site <two-host site>` for
+the two-node tier.
 
 ## Current release
 
@@ -18,16 +19,26 @@ Building from a checkout installs that checkout's ATOM, AtomRL and Lumen sources
 When building from a `git archive` export, set `ATOM_COMMIT` to the exported
 revision so the image records its source.
 
-The 261209 build used `rocm/atom-dev:vllm-v0.31.0-nightly_20261208`. It reused
-the base's AITER checkout (`b50e5d39`), Triton 3.9.0, FlyDSL 0.5.5 and
-`amd_mori_nightly` 1.2.6.dev20261206. The AITER installation sets
-`AITER_USE_SYSTEM_TRITON=1` to keep that Triton build. The 261209b image
-retained this stack and updated the ATOM checkout to `05d76146e` with the
-recipe changes.
+The 261209 build log (step 5/17, image ID `620f49fcd21c`) records
+`export AITER_USE_SYSTEM_TRITON=1` before the editable install of AITER
+`b50e5d39`. The 261209b image inherits that layer and updates the ATOM
+checkout to `05d76146e` with the recipe changes. Its layer history shows
+the same export and install.
+
+The base (`rocm/atom-dev:vllm-v0.31.0-nightly_20261208`), the 261209 build
+and 261209b all have Triton `3.9.0+amd.rocm7.2.0.git24d5394c` with identical
+SHA-256 hashes of the installed Triton `RECORD` file
+(`72760d267bda4564e8f6f83c17bb900ee97395c853ea4b4e5268696bc14f8e17`).
+The release also
+retains FlyDSL 0.5.5 and `amd_mori_nightly` 1.2.6.dev20261206 from the base.
+These checks used the existing images.
 
 On 8 MI355X GPUs, the 261209b unit suite passed 1,454 tests with 11 skipped.
-The quickstart also passed. The examples catalog still selects 261125.
-The results below belong to that earlier image.
+The quickstart also passed. Both checks used the AtomRL sources from the
+261209b image. To select that image for `suite --tier t0` and
+`run quickstart-grpo-qwen3-0.6b`, pass
+`--image release=rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b`
+to `examples/run.sh`. Use `--atomrl-src` to match the source revision.
 
 ## Previous release: 261125
 
@@ -266,7 +277,7 @@ deviation of a run from that mean.
 | 7 | 0.00166 / 0.00160 / 0.00157 | 0.00161 | 3.2% | 0.68 | ±50% / ±60% |
 | 9 | 0.00158 / 0.00146 / 0.00154 | 0.00153 | 4.7% | 0.683 | ±50% / ±60% |
 
-Example 7's entropy reference is 0.68 since 2026-11-26 (Current release above).
+Example 7's entropy reference is 0.68 since 2026-11-26 (see the 261125 results above).
 
 `rollout_corr/k3_kl` is the primary criterion; `entropy` is a coarse secondary check;
 `rollout_corr/kl` must stay within a factor of 10 of its reference. A run also needs
@@ -317,7 +328,7 @@ Findings from those rounds that still apply:
   trains well. Training quality is measured by the long runs in
   [asynchronous training](../atomrl-docs/docs/source/advance/async_training.md#results) and
   [FlowGRPO](../examples/FlowGRPO/README.md).
-- The current release was run once per example; spreads come from 2026-09-21.
+- The 261125 results report one run per example. Spreads come from 2026-09-21.
 - Example 4 sat below the 0.00271–0.00499 range of its reference runs on every image built
   from the ATOM repository before 261125: 0.00253–0.00268 with AITER `ff745fb09` and
   0.00204–0.00256 over three runs with `2037a7711`; with `c813348a` it gave 0.00282 and 0.00261, inside

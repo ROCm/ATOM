@@ -68,14 +68,17 @@ part of the public reproduction path.
 
 ### 8.1.1 Pinned versions
 
-The table describes the 261125 image used by the examples in this chapter.
+With the default 261125 image, `run.sh` mounts your AtomRL checkout, including
+Lumen. ATOM comes from the image unless you pass `--atom-src`.
+
 For new builds, [`release/versions.env`](../../release/versions.env) pins the
 261209b base and AITER revision. The build takes ATOM, AtomRL and Lumen
 from the current checkout and inherits MORI from the base image.
 
-| Component | Repository | Branch | Commit |
+| Component | Repository | Source | Revision |
 |---|---|---|---|
-| ATOM + AtomRL | current repository | current branch | your checkout |
+| ATOM | `ROCm/ATOM` | baked into 261125 | `4f40b7e87` |
+| AtomRL | `atomrl/` | mounted | your checkout |
 | Lumen | `atomrl/lumen` | in-tree | current checkout |
 | AITER | `ROCm/aiter` | detached | `c813348adc36` |
 | MORI | `rocm/atom-dev:vllm-v0.31.0-nightly_20261119` | installed package | `amd_mori_nightly 1.2.6.dev20261119` |

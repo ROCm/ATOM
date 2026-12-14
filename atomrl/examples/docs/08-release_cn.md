@@ -55,20 +55,25 @@ docker run --rm --entrypoint /bin/bash rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.
 ```
 
 `ATOM_COMMIT` 是构建该镜像时本仓库的提交。ATOM、AtomRL、Lumen 在 `/opt/atomrl/ATOM` 下，aiter 在
-`/opt/atomrl/aiter`；`run.sh` 把你的 checkout 挂到 `/opt/atomrl/ATOM/atomrl`。
+`/app/aiter-test`。
+`run.sh` 将本地的 `atomrl/` 挂载到 `/opt/atomrl/ATOM/atomrl`。
 
 §8.5.1 的参考值最初是在旧版 Lumen-RL release 镜像上测得。该私有镜像仅作为历史来源记录，
 不属于公开复现流程。
 
 ### 8.1.1 版本固定
 
-下表列出本章示例使用的 261125 镜像版本。新构建采用
+默认使用 261125 镜像时，`run.sh` 挂载本地的 AtomRL 和其中的 Lumen。
+ATOM 来自镜像，可通过 `--atom-src` 指定其他检出版本。
+
+新构建采用
 [`release/versions.env`](../../release/versions.env) 中固定的 261209b 底座镜像和
 AITER 提交。ATOM、AtomRL 和 Lumen 来自当前检出的代码，MORI 由底座镜像提供。
 
-| 组件 | 仓库 | 分支 | Commit |
+| 组件 | 仓库 | 来源 | 版本 |
 |---|---|---|---|
-| ATOM + AtomRL | 当前仓库 | 当前分支 | 你的 checkout |
+| ATOM | `ROCm/ATOM` | 261125 镜像内置 | `4f40b7e87` |
+| AtomRL | `atomrl/` | 本地挂载 | 当前 checkout |
 | Lumen | `atomrl/lumen` | 内置 | 当前 checkout |
 | AITER | `ROCm/aiter` | detached | `c813348adc36` |
 | MORI | `rocm/atom-dev:vllm-v0.31.0-nightly_20261119` | 已安装包 | `amd_mori_nightly 1.2.6.dev20261119` |
