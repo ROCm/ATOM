@@ -199,7 +199,6 @@ impl DsmlParser {
         serde_json::to_string(&Value::Object(params)).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Parse a single complete invoke block into a ToolCall
     /// Take the buffer as normal text, without stray DSML end tokens.
     fn take_text_buffer(&mut self) -> String {
         let mut normal_text = std::mem::take(&mut self.buffer);
@@ -214,6 +213,7 @@ impl DsmlParser {
         normal_text
     }
 
+    /// Parse a single complete invoke block into a ToolCall
     fn parse_invoke(&self, name: &str, content: &str) -> ToolCall {
         let arguments = self.parse_parameters_from_dsml(content, false);
 
