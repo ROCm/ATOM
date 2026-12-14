@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""A streaming client that hangs up ends its engine request as the response
+ends, not when the garbage collector gets to the stream.
+
+Every streaming endpoint aborts its engine sequence in its body generator's
+``finally`` (`cleanup_stream(aborted=True)`). Starlette stops iterating the
+body on a hang-up but does not close it: where the hang-up's cancellation lands
+while the response is in ``send`` (or handing a frame through
+``BaseHTTPMiddleware``, which the API server stacks twice), the body is left
+suspended at a ``yield``, and the abort waits for a cyclic collection. On the
+12-14 DEP8 D-only runs that was 60-90 s for a third to half of the streams
+closed together: they ran to max_tokens.
+
+Driven at the ASGI level, CPU only: a client that hangs up while the response
+is sending its third frame.
+"""
+
+import asyncio
+
+import pytest
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import StreamingResponse
+from starlette.routing import Route
+
+from atom.entrypoints.openai import api_server, serving_completion
+from atom.entrypoints.openai.stream_response import ClosingStreamingResponse
+
+SCOPE = {
+    "type": "http",
+    "asgi": {"version": "3.0", "spec_version": "2.3"},  # uvicorn's
+    "http_version": "1.1",
+    "method": "GET",
+    "scheme": "http",
+    "path": "/stream",
+    "raw_path": b"/stream",
+    "root_path": "",
+    "query_string": b"",
+    "headers": [],
+    "server": ("testserver", 80),
+    "client": ("testclient", 1),
+}
+
+
+class Body:
+    """A stream body: frames until closed; records whether its ``finally``
+    ran and how (`cleanup_stream`'s ``aborted``)."""
+
+    def __init__(self):
+        self.closed = None  # None: open; else the `aborted` its finally saw
+
+    async def frames(self):
+        aborted = True
+        try:
+            while True:
+                await asyncio.sleep(0)
+                yield "data: {}\n\n"
+        finally:
+            self.closed = aborted
+
+
+async def _drive(app, hang_up_after: int = 3) -> list:
+    """Run ``app`` (an ASGI app or response) for a client that hangs up while
+    the response sends frame ``hang_up_after``: the hang-up's cancellation
+    lands in ``send``, outside the body generator."""
+    hung_up = asyncio.Event()
+    requested = [False]
+    bodies = []
+
+    async def receive():
+        if not requested[0]:
+            requested[0] = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await hung_up.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            bodies.append(message["body"])
+            if len(bodies) >= hang_up_after:
+                hung_up.set()
+                await asyncio.sleep(0.05)
+
+    await asyncio.wait_for(app(dict(SCOPE), receive, send), 10)
+    return bodies
+
+
+@pytest.mark.parametrize("closing", [False, True])
+def test_a_hang_up_in_send_closes_the_body_only_if_the_response_closes_it(closing):
+    body = Body()
+    cls = ClosingStreamingResponse if closing else StreamingResponse
+
+    async def run():
+        await _drive(cls(body.frames(), media_type="text/event-stream"))
+        return body.closed
+
+    closed = asyncio.run(run())
+    if closing:
+        assert (
+            closed is True
+        ), "the body's finally (the abort) ran as the response ended"
+    else:
+        # Starlette's own response leaves it suspended: the defect fixed here.
+        assert closed is None
+
+
+async def _passthrough(request, call_next):
+    return await call_next(request)
+
+
+def test_the_body_is_closed_through_two_http_middlewares():
+    """The API server's stack: two ``@app.middleware("http")`` around the
+    route, each a BaseHTTPMiddleware that hands the body on through a memory
+    stream."""
+    body = Body()
+
+    async def route(request):
+        return ClosingStreamingResponse(body.frames(), media_type="text/event-stream")
+
+    app = Starlette(
+        routes=[Route("/stream", route)],
+        middleware=[Middleware(BaseHTTPMiddleware, dispatch=_passthrough)] * 2,
+    )
+
+    async def run():
+        await _drive(app)
+        # BaseHTTPMiddleware ends the route's task in its own task group, just
+        # after the response it returned
+        for _ in range(100):
+            if body.closed is not None:
+                break
+            await asyncio.sleep(0.01)
+        return body.closed
+
+    assert asyncio.run(run()) is True
+
+
+def test_client_stream_closes_the_stream_it_wraps():
+    """`_client_stream` is every streaming endpoint's body; closed, it closes
+    the endpoint's generator, whose ``finally`` is the abort."""
+    body = Body()
+
+    async def run():
+        outer = api_server._client_stream(body.frames(), "req-1")
+        assert (await outer.__anext__()).startswith("data:")
+        assert body.closed is None
+        await outer.aclose()
+        return body.closed
+
+    assert asyncio.run(run()) is True
+
+
+class Collector:
+    """`StreamOutputCollector.get()`: one token a step, never finished."""
+
+    async def get(self):
+        await asyncio.sleep(0)
+        return {"text": "x", "token_ids": [7], "finished": False}
+
+
+def test_a_completion_stream_the_client_left_aborts_its_seq_as_the_response_ends():
+    """/v1/completions end to end through the response: the seq is aborted
+    (`cleanup_stream(seq_id, aborted=True)`) before the response returns."""
+    streams = []  # each `cleanup_stream` call: (seq_id, aborted)
+    cleaned = []
+
+    def cleanup_stream(seq_id, aborted=False):
+        streams.append((seq_id, aborted))
+
+    gen = serving_completion.stream_completion_response(
+        "req-1",
+        "model",
+        Collector(),
+        42,
+        3,
+        cleanup_stream,
+        cleaned.append,
+    )
+    response = ClosingStreamingResponse(
+        api_server._client_stream(gen, "req-1"), media_type="text/event-stream"
+    )
+    asyncio.run(_drive(response))
+    assert streams == [(42, True)] and cleaned == ["req-1"]
+
+
+def test_a_finished_stream_closes_as_a_no_op():
+    """A body sent to its end is already closed: closing it again runs its
+    ``finally`` no second time."""
+    finally_runs = []
+
+    async def frames():
+        try:
+            yield "data: [DONE]\n\n"
+        finally:
+            finally_runs.append(1)
+
+    async def run():
+        sent = []
+
+        async def receive():
+            await asyncio.sleep(3600)
+
+        async def send(message):
+            sent.append(message)
+
+        await ClosingStreamingResponse(frames())(dict(SCOPE), receive, send)
+        return sent
+
+    sent = asyncio.run(run())
+    assert finally_runs == [1]
+    assert sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
