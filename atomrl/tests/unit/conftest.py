@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-HF_PATCH = Path(__file__).parents[3] / "atomrl/lumen/ops/attention/hf_patch.py"
+HF_PATCH = Path(__file__).parents[2] / "atomrl/lumen/ops/attention/hf_patch.py"
 
 
 @pytest.fixture

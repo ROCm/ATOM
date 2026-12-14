@@ -5,44 +5,15 @@
 """CPU tests for how the SimWAM NAVSIM example reads its switches (options.py, LUMEN_PATCH) and
 applies its Lumen entries."""
 
-import importlib.util
 import logging
 import sys
 import types
-from pathlib import Path
 
 import pytest
 import torch
 import torch.nn.functional as F
 from atomrl.lumen.config import LumenConfig
 from examples.SimWAM_NAVSIM import options, plugin
-
-HF_PATCH = Path(__file__).parents[2] / "atomrl/lumen/ops/attention/hf_patch.py"
-
-
-@pytest.fixture
-def load_hf_patch(monkeypatch):
-    """``hf_patch.py`` loaded on its own under a stand-in ``atomrl.lumen.ops.attention`` (the real
-    package needs AITER and a GPU); restores PyTorch's SDPA after. As in tests/lumen/ops/conftest.py.
-    """
-    original = F.scaled_dot_product_attention
-
-    def load(attention=lambda q, k, v, **kwargs: q):
-        pkg = types.ModuleType("atomrl.lumen.ops.attention")
-        pkg.attention = attention
-        monkeypatch.setitem(sys.modules, pkg.__name__, pkg)
-        spec = importlib.util.spec_from_file_location(
-            f"{pkg.__name__}.hf_patch", HF_PATCH
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        pkg.hf_patch = module
-        monkeypatch.setitem(sys.modules, spec.name, module)
-        return module
-
-    yield load
-    F.scaled_dot_product_attention = original
-
 
 # The switch files this example had before LUMEN_PATCH, as they were: configs/optimizations.yaml and
 # the keys configs/optimizations_bitexact.yaml changed. The presets must mean the same runs.

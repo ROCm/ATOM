@@ -159,7 +159,7 @@ def test_bias_is_built_on_the_query_device(load_hf_patch):
     q = torch.empty(2, 2, 5, 8, device="meta")
     k = torch.empty(2, 2, 7, 8, device="meta")
     for mask in (torch.ones(5, 7, dtype=torch.bool), torch.zeros(5, 7)):
-        bias = hf_patch.keep_mask_to_bias(q, k, mask)
+        bias = hf_patch._keep_mask_to_bias(q, k, mask)
         assert bias.device == q.device and bias.shape == (2, 2, 5, 7)
 
 

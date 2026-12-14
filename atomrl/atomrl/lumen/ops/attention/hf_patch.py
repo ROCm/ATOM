@@ -59,7 +59,7 @@ def _claim_mode(mode: str) -> bool:
     return True
 
 
-def keep_mask_to_bias(
+def _keep_mask_to_bias(
     query: torch.Tensor, key: torch.Tensor, attn_mask: torch.Tensor | None
 ) -> torch.Tensor | None:
     """Turn an SDPA mask into the additive ``(B, H, Sq, Sk)`` bias Lumen takes.
@@ -147,7 +147,7 @@ def patch_sdpa() -> None:
         q = query.transpose(1, 2).contiguous()
         k = key.transpose(1, 2).contiguous()
         v = value.transpose(1, 2).contiguous()
-        bias = keep_mask_to_bias(query, key, attn_mask)
+        bias = _keep_mask_to_bias(query, key, attn_mask)
         _stats["routed"] += 1
         # The Triton forward adds the head stride to the bias pointer and
         # ignores the batch stride, so a per-batch bias is launched one batch
@@ -507,7 +507,6 @@ __all__ = [
     "dit_scaled_dot_product_attention",
     "install_aiter_backward",
     "install_triton_forward",
-    "keep_mask_to_bias",
     "patch_hf_sdpa",
     "patch_sdpa",
     "prefer_efficient_backend",
