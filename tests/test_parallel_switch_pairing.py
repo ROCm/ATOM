@@ -207,3 +207,197 @@ def test_t_only_tensor_survives_a_round_trip():
         for n in ("w", "draft"):
             o, k = t_off[r][n]
             assert torch.equal(arenas[r][o : o + k], init[r][o : o + k]), (r, n)
+
+
+# -- a DEP4 owner (DP attention, expert parallel) <-> a PP4 guest --------------
+#
+# The owner runs one engine a GPU (TP 1): every non-expert tensor is whole on
+# every rank (replicated x4) and each layer's fused [E, ...] expert tensors
+# are split by EP into contiguous expert ranges (`determine_expert_map`). The
+# guest's stage holds its layers whole. Classified by `runtime._p_specs` from
+# sizes alone, as the runtime does.
+
+DEP_E, DEP_LAYERS = 8, 8
+
+
+def _dep_model():
+    g = torch.Generator().manual_seed(7)
+
+    def w(*s):
+        return torch.randint(-128, 128, s, dtype=torch.int8, generator=g)
+
+    full = {"embed": w(64, 64)}
+    for l in range(DEP_LAYERS):
+        full[f"layers.{l}.attn"] = _proc(w(96, 64))
+        full[f"layers.{l}.norm"] = w(256)
+        full[f"layers.{l}.shared"] = _proc(w(64, 64))
+        # per expert processing (tile shuffle over each expert's 2 dims)
+        full[f"layers.{l}.w13"] = _proc(w(DEP_E, 64, 32))
+        full[f"layers.{l}.w2"] = _proc(w(DEP_E, 32, 64))
+        full[f"layers.{l}.w13_scale"] = w(DEP_E, 64, 4)
+    full["lm_head"] = w(64, 64)
+    stage = DEP_LAYERS // R
+
+    def stage_of(name):
+        if name == "embed":
+            return 0
+        if name == "lm_head":
+            return R - 1
+        return int(name.split(".")[1]) // stage
+
+    experts = ("w13", "w2", "w13_scale")
+    dep = {r: {} for r in range(R)}
+    for name, t in full.items():
+        for r in range(R):
+            if name.rsplit(".", 1)[-1] in experts:
+                dep[r][name] = t.chunk(R, 0)[r].contiguous()  # EP: experts r*E/R..
+            else:
+                dep[r][name] = t
+    for r in range(R):  # owner-only, per rank: never made into a guest tensor
+        dep[r]["expert_map"] = torch.full((DEP_E,), r, dtype=torch.int32)
+    pp = {p: {} for p in range(R)}
+    for name, t in full.items():
+        pp[stage_of(name)][name] = t
+    return dep, pp
+
+
+def _sizes(model):
+    return {r: {n: _bytes(t).numel() for n, t in ts.items()} for r, ts in model.items()}
+
+
+def test_dep4_pp4_round_trip_and_arena():
+    from atom.parallel_switch.runtime import _p_specs
+
+    dep, pp = _dep_model()
+    t_sizes, p_sizes = _sizes(dep), _sizes(pp)
+    specs, own = _p_specs(
+        [{"sizes": t_sizes[r]} for r in range(R)],
+        [{"sizes": p_sizes[p]} for p in range(R)],
+    )
+    assert own == []
+    kinds = {sp.name: sp.kind for sp in specs}
+    assert kinds["embed"] == kinds["layers.0.attn"] == "replicated"
+    assert kinds["layers.5.w13"] == kinds["layers.5.w13_scale"] == "split"
+    t_pos, p_off, arena = joint_layout(specs, t_sizes)
+    t_off = {r: {n: (t_pos[r][n], t_sizes[r][n]) for n in t_sizes[r]} for r in range(R)}
+    p_tensors = []
+    for sp in specs:
+        srcs = [(s, t_pos[s][sp.name], n) for s, n in sp.sources]
+        bmap = None
+        if sp.kind == "split":
+            shards = [_bytes(dep[s][sp.name]) for s, _ in sp.sources]
+            bmap = find_block_map(_bytes(pp[sp.rank][sp.name]), shards)
+            # contiguous expert ranges: concat order is full order
+            assert bmap is not None and bmap.identity, sp.name
+        p_tensors.append(PTensor(sp.rank, sp.name, sp.nbytes, sp.kind, srcs, bmap))
+    plan = pair(t_off, p_tensors, p_off, arena, chunk_bytes=512, **FAST)
+    assert sorted(plan.t_uncovered) == [f"r{r}:expert_map" for r in range(R)]
+    assert plan.permutes == []
+    # the arena is the owner's own weights a GPU: the guest's stage lies
+    # within them (its rank's replicated copies and expert shard in place,
+    # the other ranks' shards where the owner keeps its other experts)
+    assert arena == max(sum(_up256(n) for n in t_sizes[r].values()) for r in range(R))
+
+    arenas = {r: torch.zeros(arena, dtype=torch.uint8) for r in range(R)}
+    for r in range(R):
+        for name, t in dep[r].items():
+            off, n = t_off[r][name]
+            arenas[r][off : off + n] = _bytes(t)
+    simulate_switch(plan, arenas, "p")
+    for p in range(R):
+        for name, t in pp[p].items():
+            off = plan.p_offsets[p][name]
+            assert torch.equal(arenas[p][off : off + p_sizes[p][name]], _bytes(t))
+    simulate_switch(plan, arenas, "t")
+    for r in range(R):
+        for name, t in dep[r].items():
+            off, n = t_off[r][name]
+            assert torch.equal(arenas[r][off : off + n], _bytes(t)), (r, name)
+
+
+def _up256(n):
+    return -(-n // 256) * 256
+
+
+# -- the per-GPU arena at MiniMax-M3.1-Flash's sizes (no allocation) -----------
+
+GIB = 1 << 30
+
+
+def _flash_sizes():
+    """Per-layer tensor bytes approximating MiniMax-M3.1-Flash (Quark MXFP4
+    routed experts, 128 of them, 204.4 GiB; non-expert 16.5 GiB: attention
+    6.78, shared experts 3.10 (MXFP8), embed 2.29, lm_head 2.29, dense MLP
+    1.43, other 0.61), 60 layers, the first dense. ``{name: (bytes, kind)}``:
+    kind "expert" (EP splits it by experts), else a TP-split weight."""
+    layers, experts = 60, 128
+    moe = layers - 1
+
+    def per(total_gib, n, mult=256 * 4 * experts):
+        return max(mult, int(total_gib * GIB / n) // mult * mult)
+
+    out = {"embed": (per(2.29, 1), "w"), "lm_head": (per(2.29, 1), "w")}
+    out["layers.0.mlp"] = (per(1.43, 1), "w")
+    for l in range(layers):
+        out[f"layers.{l}.attn"] = (per(6.78, layers), "w")
+        out[f"layers.{l}.other"] = (per(0.61, layers, 1024), "w")
+        if l == 0:
+            continue
+        out[f"layers.{l}.shared"] = (per(3.10, moe), "w")
+        # MXFP4: a 1 B scale per 32 fp4 values (16 B)
+        out[f"layers.{l}.w13"] = (per(204.4 * 2 / 3 * 16 / 17, moe), "expert")
+        out[f"layers.{l}.w13_scale"] = (per(204.4 * 2 / 3 / 17, moe), "expert")
+        out[f"layers.{l}.w2"] = (per(204.4 / 3 * 16 / 17, moe), "expert")
+        out[f"layers.{l}.w2_scale"] = (per(204.4 / 3 / 17, moe), "expert")
+    return out, layers
+
+
+def _flash_arena(owner: str) -> int:
+    """The per-GPU arena ``joint_layout`` gives a ``owner`` ("dep4" / "tp4")
+    owner and a PP4 guest at Flash's sizes."""
+    sizes, layers = _flash_sizes()
+
+    def stage_of(name):
+        if name in ("embed", "lm_head"):
+            return 0 if name == "embed" else R - 1
+        return int(name.split(".")[1]) // (layers // R)
+
+    t_sizes = {r: {} for r in range(R)}
+    specs = []
+    for name, (n, kind) in sizes.items():
+        replicated = owner == "dep4" and kind != "expert"
+        shard = n if replicated else n // R
+        for r in range(R):
+            t_sizes[r][name] = shard
+        specs.append(
+            PSpec(
+                stage_of(name),
+                name,
+                n,
+                "replicated" if replicated else "split",
+                tuple((r, shard) for r in range(R)),
+            )
+        )
+    specs.sort(key=lambda sp: (sp.rank, sp.name))
+    return joint_layout(specs, t_sizes)[2]
+
+
+def test_flash_arena_per_gpu_dep4_vs_tp4(capsys):
+    """Per-GPU arena for MiniMax-M3.1-Flash, PP4 guest: a DEP4 owner's is its
+    own weights (16.5 GiB non-expert on every GPU + a quarter of the experts,
+    67.6 GiB); a TP4 owner's is the largest guest stage's."""
+    dep4, tp4 = _flash_arena("dep4"), _flash_arena("tp4")
+    with capsys.disabled():
+        print(
+            f"\nparallel switch arena a GPU (Flash, PP4 guest): DEP4 owner "
+            f"{dep4 / GIB:.2f} GiB, TP4 owner {tp4 / GIB:.2f} GiB"
+        )
+    sizes, _ = _flash_sizes()
+    non_expert = sum(n for n, k in sizes.values() if k != "expert")
+    experts = sum(n for n, k in sizes.values() if k == "expert")
+    # the owner's weights a GPU, plus what smaller copies leave of the expert
+    # holes of the one stage with a dense layer fewer (~25 MiB)
+    own = non_expert + experts // R
+    assert own <= dep4 < own + 32 * 2**20
+    assert 67.0 * GIB < dep4 < 68.0 * GIB
+    assert tp4 < dep4
