@@ -145,7 +145,14 @@ def test_forward_takes_the_modes_exchange(monkeypatch, mode, ctx, dp_meta, expec
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(eh, "sp_is_enabled", lambda: False)
     monkeypatch.setattr(eh, "sp_gather_rows", lambda x, idx: x)
-    monkeypatch.setattr(eh, "envs", types.SimpleNamespace(ATOM_DP_LM_HEAD_MODE=mode))
+    monkeypatch.setattr(
+        eh,
+        "envs",
+        # 0: no height bound on the sharded head (the default)
+        types.SimpleNamespace(
+            ATOM_DP_LM_HEAD_MODE=mode, ATOM_DP_LM_HEAD_SHARD_MAX_ROWS=0
+        ),
+    )
     monkeypatch.setattr(
         eh, "get_dp_group", lambda: types.SimpleNamespace(world_size=DP)
     )
