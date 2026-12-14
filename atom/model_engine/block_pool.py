@@ -127,6 +127,10 @@ class BlockPool(KVBlockPool):
         self._cached: OrderedDict[int, float] = OrderedDict()
         self._free: set[int] = set(self._vacant)
         self._used: set[int] = set()
+        # Blocks another server's transfers still use in a shared pool
+        # (`lock`): neither free nor held; one held when locked is parked by
+        # `free` instead of going back.
+        self._locked: set[int] = set()
         # Raw PAGE units reserved by multi-unit objects such as state checkpoints.
         self._raw_unit_owner: dict[int, tuple[Hashable, int]] = {}
         # Reusable content this pool destroyed, split by what destroyed it.
@@ -403,6 +407,9 @@ class BlockPool(KVBlockPool):
         if block.ref_count:
             return
         self._used.remove(block_id)
+        if block_id in self._locked:
+            self._unindex(block_id)
+            return
         self._free.add(block_id)
         if block.hash != -1:
             released = monotonic() if self.stamp_release else 0.0
@@ -427,6 +434,41 @@ class BlockPool(KVBlockPool):
             block_id, released = self._protected.popitem(last=False)
             self._reused.discard(block_id)
             self._cached[block_id] = released
+
+    # ------------------------------- locking ------------------------------- #
+    supports_lock = True
+
+    def lock(self, block_ids) -> int:
+        taken = 0
+        for block_id in block_ids:
+            if (
+                block_id in self._locked
+                or not self._first_block <= block_id < self.num_blocks
+            ):
+                continue
+            self._locked.add(block_id)
+            if block_id in self._free:
+                self._take_named(block_id)
+                self._unindex(block_id)
+                taken += 1
+        return taken
+
+    def unlock(self, block_ids) -> int:
+        returned = 0
+        for block_id in block_ids:
+            if block_id not in self._locked:
+                continue
+            self._locked.discard(block_id)
+            if block_id in self._used or block_id >= self.num_blocks:
+                continue
+            self._free.add(block_id)
+            heappush(self._vacant, block_id)
+            returned += 1
+        return returned
+
+    @property
+    def num_locked(self) -> int:
+        return len(self._locked)
 
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None:
         """Reserve arbitrary PAGE-sized units for raw storage."""

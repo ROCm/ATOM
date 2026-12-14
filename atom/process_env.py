@@ -153,6 +153,14 @@ def setup_api_server_metrics() -> None:
         os.environ[_METRICS_DIR_ENV] = metrics_directory()
 
 
+def setup_parallel_switch_server(retire_file: str) -> None:
+    """The API server's entrypoint, for a parallel switch server
+    (``--parallel-switch-dir``): the file whose presence retires its P/D
+    producer, read by the connector in every process the server starts (its
+    send process too), which see no Config."""
+    os.environ["ATOM_PD_RETIRE_FILE"] = retire_file
+
+
 def setup_model_runner_process(
     *,
     master_addr: str,

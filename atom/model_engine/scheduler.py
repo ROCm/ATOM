@@ -58,6 +58,7 @@ from atom.model_engine.multimodal_runtime import prefill_media_payload
 from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
+    PD_RESUME,
     Replay,
     Sequence,
     SequenceStatus,
@@ -2357,7 +2358,7 @@ class Scheduler:
         self.metrics.enqueue(seq)
         self._warn_if_unschedulable(seq)
         self._register_connector_admission(seq)
-        self.waiting.append(seq)
+        self._enqueue(seq)
         self._arrived_requests += 1
 
     def extend(self, seqs: list[Sequence]):
@@ -2368,7 +2369,7 @@ class Scheduler:
             self.metrics.enqueue(seq)
             self._warn_if_unschedulable(seq)
             self._register_connector_admission(seq)
-        self.waiting.extend(seqs)
+            self._enqueue(seq)
         self._arrived_requests += len(seqs)
 
     @staticmethod
@@ -2384,6 +2385,27 @@ class Scheduler:
             "do_remote_decode"
         ):
             seq.max_tokens = 1
+
+    @staticmethod
+    def _evacuated_handoff(seq: Sequence) -> bool:
+        params = seq.kv_transfer_params or {}
+        return bool(params.get("pd_evacuated") and params.get("do_remote_prefill"))
+
+    def _enqueue(self, seq: Sequence) -> None:
+        """A stream an evacuated decode handed over (its KV pulled from there)
+        goes ahead of every other waiting request, behind the handoffs already
+        there: it is a stream mid-way, and its source decode holds the KV (and
+        its switch) until it is pulled. Under load one waited 7 s behind the
+        new requests queued here."""
+        if not self._evacuated_handoff(seq):
+            self.waiting.append(seq)
+            return
+        at = 0
+        for waiting in self.waiting:
+            if not self._evacuated_handoff(waiting):
+                break
+            at += 1
+        self.waiting.insert(at, seq)
 
     def _register_connector_admission(self, seq: Sequence) -> None:
         # Register every logical P request, including those behind a capacity
@@ -3796,6 +3818,7 @@ class Scheduler:
             self._publish_state_loads()
             self._publish_state_stores()
             self._note_connector_scheduled_tokens(scheduled_seqs, num_scheduled_tokens)
+            self.publish_source_saves()
             connector_meta_output = self.kv_connector.build_connector_meta()
 
         self._check_draft_writes_allocated(scheduled_seqs.values())
@@ -3873,6 +3896,7 @@ class Scheduler:
             self._publish_state_loads()
             self._publish_state_stores()
             self._note_connector_scheduled_tokens(scheduled_seqs, num_scheduled_tokens)
+            self.publish_source_saves()
             connector_meta_output = self.kv_connector.build_connector_meta()
 
         # Admission already settled anchor cuts and checkpoint destinations
@@ -3971,7 +3995,7 @@ class Scheduler:
         """
         if seq.status != SequenceStatus.WAITING_FOR_REMOTE_KVS:
             return False
-        if self._connector_flag("is_offload"):
+        if self._load_resumes_prefill(seq):
             skipped_waiting_requests.append(seq)
             return None
 
@@ -3993,7 +4017,8 @@ class Scheduler:
             return False
 
         seq.status = SequenceStatus.WAITING
-        if not self._connector_flag("is_offload"):
+        resumes = self._load_resumes_prefill(seq)
+        if not resumes:
             self._uncount_inflight_load(seq)
         if seq.offload_joint.load_hash != -1 or seq.offload_joint.boundary_tokens:
             # The state or the joint KV never arrived. An unaligned joint
@@ -4033,7 +4058,7 @@ class Scheduler:
         seq.offload_loaded_tokens = seq.num_cached_tokens
         seq.offload_load_start_tokens = None
         seq.offload_load_failed = True
-        if self._connector_flag("is_offload") and not seq.block_table:
+        if resumes and not seq.block_table:
             # A failed disown dropped the whole table: no resume runs for it
             # (an offload request with blocks is counted until it does), so
             # its parked count is released here.
@@ -4128,14 +4153,25 @@ class Scheduler:
                 return True
         return False
 
-    def abort_waiting(self, reason: str) -> int:
+    def abort_waiting(self, reason: str, unreceived: str | None = None) -> int:
         """Finish every waiting request as ``reason``; how many. After
-        `preempt_running` those are every request the scheduler has."""
+        `preempt_running` those are every request the scheduler has.
+        ``unreceived``: the reason instead for one waiting to pull its prompt
+        KV from a prefill that has not asked for it yet (its source untouched
+        there, the next decode can pull it)."""
         ended = 0
         while self.waiting:
             seq = self.waiting.popleft()
+            params = seq.kv_transfer_params or {}
+            why = (
+                unreceived
+                if unreceived is not None
+                and seq.status == SequenceStatus.WAITING
+                and params.get("do_remote_prefill")
+                else reason
+            )
             seq.status = SequenceStatus.ABORTED
-            self._finish_rejected_waiting(seq, reason)
+            self._finish_rejected_waiting(seq, why)
             ended += 1
         return ended
 
@@ -4166,12 +4202,126 @@ class Scheduler:
                 req_id,
             )
             return
+        if self._load_resumes_prefill(seq):
+            # A store resume: prefill from the HBM hit, as a failed tier load.
+            logger.warning(
+                "Store resume load failed for request %s; falling back to prefill.",
+                req_id,
+            )
+            self.failed_recving_kv_req_ids.append(req_id)
+            return
+        if self._requeue_refused_receive(seq):
+            return
         logger.error("KV receive failed for request %s; aborting it", req_id)
         self.waiting.remove(seq)
         seq.status = SequenceStatus.ABORTED
         self._finish_rejected_waiting(seq)
         # This failure is the terminal report the abort waits for.
         self._finish_aborted_load_cleanup(seq.id)
+
+    def _requeue_refused_receive(self, seq: Sequence) -> bool:
+        """Re-admit as a local prefill a P/D receive P refused before writing
+        (its source retired or given up; the connector's
+        `take_refused_receive`), instead of aborting it: its blocks are freed,
+        as a preemption's, and its next admission loads P's chunks the Store
+        holds (a store resume) or recomputes. True when it was re-queued."""
+        take = getattr(self.kv_connector, "take_refused_receive", None)
+        if not callable(take) or not take(seq):
+            return False
+        logger.warning(
+            "P/D receive of request %s refused by its producer (source "
+            "retired); prefilling it here",
+            seq.id,
+        )
+        self._uncount_inflight_load(seq)
+        if self.pd_admission is not None:
+            self.pd_admission.release(seq)
+        self.waiting.remove(seq)
+        seq.status = SequenceStatus.WAITING
+        seq.dp_est_cached_tokens = 0
+        self.block_manager.deallocate(seq)
+        self.waiting.insert(self._behind_settled_resumes(), seq)
+        return True
+
+    def _unsaved_sources(self) -> tuple[list, list]:
+        """A P's finished prefills a decode may still pull, split into those
+        whose offload save finished and those whose save is in flight."""
+        conn = self.kv_connector
+        saved, unsaved = [], []
+        if conn is None or not getattr(conn, "tracks_store_saves", False):
+            return saved, unsaved
+        confirmed = getattr(conn, "store_confirmed", None)
+        for seq_id, seq in self.deferred_free_blocks.items():
+            if conn.source_claims(seq):
+                # Saved only once the Store confirmed all of it: a source with
+                # no save in flight or queued right now may still miss chunks
+                # (a window not emitted yet, or dropped), and a decode told to
+                # load it from the Store would wait, then recompute.
+                stored = not conn.offload_holds(seq)
+                if stored and callable(confirmed):
+                    stored = confirmed(seq) is not False
+                (saved if stored else unsaved).append(seq_id)
+        return saved, unsaved
+
+    def publish_source_saves(self) -> None:
+        """Tell a P/D producer beside a Store which of its sources' saves
+        finished: retiring, it gives up only those and serves the others'
+        pulls (`MooncakeConnector._serves_while_retiring`). Those a retire
+        kept for their pulls (`pd_retire_sources`) are never among them."""
+        conn = self.kv_connector
+        if conn is not None and getattr(conn, "tracks_store_saves", False):
+            kept = getattr(self, "_retire_served", ())
+            saved = [sid for sid in self._unsaved_sources()[0] if sid not in kept]
+            conn.set_store_saved(saved)
+
+    def pd_still_served(self) -> list:
+        """The sources a retiring P keeps serving: their save is in flight."""
+        return self._unsaved_sources()[1]
+
+    def pd_retire_sources(self) -> list:
+        """A retiring P's finished prefills whose Store save has not finished:
+        it keeps serving them to the decodes that pull them (over RDMA, faster
+        than the rest of the save), drops their saves not dispatched yet, so
+        their blocks wait only for those pulls (and a save window in flight),
+        and names them (`pd_retire`'s ``still_served``)."""
+        served = self.pd_still_served()
+        if served:
+            self._retire_served = set(served)
+            self.kv_connector.drop_queued_saves(
+                [self.deferred_free_blocks[sid] for sid in served]
+            )
+            self.publish_source_saves()
+        return served
+
+    def pd_evacuated_pinned(self) -> int:
+        """Evacuated requests whose KV this decode still holds for the decode
+        that carries each stream on (the connector's `evacuated_pinned`)."""
+        pinned = getattr(self.kv_connector, "evacuated_pinned", None)
+        return int(pinned()) if callable(pinned) else 0
+
+    def pd_source_retired(
+        self, host: str, handshake_port: int, still_served=()
+    ) -> dict:
+        """The P/D producer at ``host``:``handshake_port`` retired: the waiting
+        requests that would pull from it and have not sent their write request
+        prefill here instead (the connector's `source_retired`); counts of
+        those (``resumed``) and of the ones that keep pulling (``pulling``)."""
+        retire = getattr(self.kv_connector, "source_retired", None)
+        if not callable(retire):
+            return {"resumed": 0, "pulling": 0}
+        result = retire(
+            host, int(handshake_port), list(self.waiting), still_served=still_served
+        )
+        if self.pd_admission is not None and result["resumed"]:
+            # No longer a P/D load: drop a deferral the controller holds.
+            resumed = set(result["resumed"])
+            for seq in self.waiting:
+                if str(seq.id) in resumed:
+                    self.pd_admission.release(seq)
+        return {
+            "resumed": len(result["resumed"]),
+            "pulling": len(result["pulling"]),
+        }
 
     def _cleanup_aborted_load(self, seq: Sequence) -> None:
         if hasattr(seq, "_awaiting_aborted_load_cleanup"):
@@ -4246,9 +4396,28 @@ class Scheduler:
 
         This avoids a second prefix lookup and, more importantly, avoids calling
         ``BlockManager.allocate`` again for a sequence whose block table was
-        allocated before it parked for the LMCache load.
+        allocated before it parked for the LMCache load. Also a P/D consumer's
+        store resume (`_load_resumes_prefill`, spelled out: only
+        `_connector_flag` is read before it decides).
         """
-        return self._connector_flag("is_offload") and resumes_offload_prefill(seq)
+        if self._connector_flag("is_offload"):
+            return resumes_offload_prefill(seq)
+        return (
+            self._connector_flag("store_resumes")
+            and resumes_offload_prefill(seq)
+            and bool(self.kv_connector.resumes_prefill_after_load(seq))
+        )
+
+    def _load_resumes_prefill(self, seq: Sequence) -> bool:
+        """Whether `seq`'s connector load resumes a suffix prefill when it ends
+        (the offload-wake path) rather than jumping to its first decode: every
+        load of an offload tier, and a P/D consumer's store resume, decided per
+        request by the connector (`resumes_prefill_after_load`)."""
+        if self._connector_flag("is_offload"):
+            return True
+        return self._connector_flag("store_resumes") and bool(
+            self.kv_connector.resumes_prefill_after_load(seq)
+        )
 
     def _lookup_detach_enabled(self, seq: Sequence) -> bool:
         """Whether `seq`'s tier lookup is a candidate for detaching at all.
@@ -4275,12 +4444,21 @@ class Scheduler:
         load starts there (`BlockManager.lower_hit_to_chunk`). Only for a tier
         that declares it (`lowers_hbm_hit_to_chunk`), once its answer is held."""
         conn = self.kv_connector
-        if conn is None or not conn.lowers_hbm_hit_to_chunk or not conn.chunk_size:
+        if conn is None:
+            return False
+        chunk = conn.chunk_size if conn.lowers_hbm_hit_to_chunk else 0
+        # A P/D consumer's store resume moves its own chunk size, per request
+        # (`hbm_hit_chunk`): an HBM hit off that grid would recompute the
+        # whole prompt rather than load it.
+        per_request = getattr(conn, "hbm_hit_chunk", None)
+        if callable(per_request):
+            chunk = per_request(seq) or chunk
+        if not chunk:
             return False
         return self.block_manager.lower_hit_to_chunk(
             seq,
             probe,
-            int(conn.chunk_size),
+            int(chunk),
             int(conn.held_tier_hit(seq)),
         )
 
@@ -4416,10 +4594,13 @@ class Scheduler:
         self._record_cache_reuse(seq)
         seq.status = SequenceStatus.RUNNING
         seq.is_first_decode = True
-        first_token_id = (seq.kv_transfer_params or {}).get("first_token_id")
+        params = seq.kv_transfer_params or {}
+        first_token_id = params.get("first_token_id")
         if first_token_id is not None:
             seq.append_token(first_token_id)
-            seq._injected_t0 = first_token_id
+            # Pulled from a decode a parallel switch evacuated: the client
+            # has this token already (that decode streamed it).
+            seq._injected_t0 = None if params.get(PD_RESUME) else first_token_id
             if seq.required_channel is not None:
                 seq.required_channel_state = seq.required_channel.step(
                     seq.required_channel_state, first_token_id
@@ -5535,19 +5716,19 @@ class Scheduler:
 
     def _preempt_waiting_kv_owner(self, candidate: Sequence) -> bool:
         """Reclaim a settled waiter only before an equally old or older victim."""
-        offload = self._connector_flag("is_offload")
         # Completion prioritization can reorder waiting. Arrival time still
         # defines age; equal timestamps retain the waiting-tail preference.
         owners = sorted(self.waiting, key=lambda seq: seq.arrive_time)
         for seq in reversed(owners):
             if seq.arrive_time < candidate.arrive_time:
                 break
-            settled = seq.status == SequenceStatus.WAITING and (
-                offload and self._is_offload_prefill_resume(seq)
+            settled = (
+                seq.status == SequenceStatus.WAITING
+                and self._is_offload_prefill_resume(seq)
             )
             received = (
-                not offload
-                and seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                and not self._load_resumes_prefill(seq)
                 and self._has_req_id(self.finished_recving_kv_req_ids, seq.id)
             )
             if (
@@ -6463,71 +6644,7 @@ class Scheduler:
         if self._producer_watch is not None:
             self._producer_watch.observe(self._inflight_token_block)
         for seq in finished_seqs:
-            logger.debug("Freeing blocks for finished seq %s", seq.id)
-            if seq.is_partial_prefill:
-                seq.is_partial_prefill = False
-                self._partial_prefill_count -= 1
-            if self.kv_connector is not None:
-                # `request_finished` already ran once, above, while the reason
-                # was being settled -- it must not run again now that the claim
-                # it takes is a side effect.
-                if self._connector_should_defer_free(seq):
-                    protected = self._connector_protected_block_ids(seq)
-                    state_safe = (
-                        not seq.has_per_req_cache
-                        or self._connector_can_partially_deallocate_state(seq)
-                    )
-                    if protected is not None and state_safe:
-                        # Early block release: only the save's exact source
-                        # blocks stay pinned; everything else in this
-                        # finished request's block_table -- decode blocks, an
-                        # unaligned prompt tail, already-saved ranges -- frees
-                        # now instead of waiting behind `deferred_free_blocks`.
-                        before = len(seq.block_table)
-                        # `state_safe` holds on this branch; restate it so the
-                        # block manager's own fail-closed check stays armed.
-                        self.block_manager.deallocate_partial(
-                            seq, protected, per_request_state_safe=True
-                        )
-                        activate = getattr(
-                            self.kv_connector, "activate_block_leases", None
-                        )
-                        if callable(activate):
-                            activate(seq, protected)
-                        released = before - len(protected)
-                        record = getattr(
-                            self.kv_connector, "record_early_release", None
-                        )
-                        if callable(record):
-                            record(released)
-                        logger.debug(
-                            "Early-released %d/%d block(s) for seq %s; %d "
-                            "still leased to an in-flight save.",
-                            released,
-                            before,
-                            seq.id,
-                            len(protected),
-                        )
-                    else:
-                        logger.debug(
-                            "Deferring block free for seq %s until every KV "
-                            "owner releases it.",
-                            seq.id,
-                        )
-                        # Stamp when the save was deferred so the reconciler
-                        # can reclaim it if the completion report never
-                        # arrives.
-                        seq._deferred_save_at = time.monotonic()
-                        self.deferred_free_blocks[seq.id] = seq
-                else:
-                    self.block_manager.deallocate(seq)
-            else:
-                self.block_manager.deallocate(seq)
-            if self.pd_admission is not None:
-                # A request aborted after promotion but before its first batch
-                # never reaches `scheduled`, which would otherwise return this.
-                self.pd_admission.release(seq)
-            self.running.remove(seq)
+            self._free_finished(seq)
 
         self.engine_stats.update_throughput(
             num_generation_tokens=num_new_generation_tokens
@@ -6539,6 +6656,101 @@ class Scheduler:
         self.block_manager.kv.settle()
         self.block_manager.kv.flush()
         return finished_seqs
+
+    def _free_finished(self, seq: Sequence) -> None:
+        """Free (or defer, while a KV owner holds them) a finished running
+        sequence's blocks and drop it from ``running``; its connector's
+        ``request_finished`` already ran (`_mark_finished`)."""
+        logger.debug("Freeing blocks for finished seq %s", seq.id)
+        if seq.is_partial_prefill:
+            seq.is_partial_prefill = False
+            self._partial_prefill_count -= 1
+        if self.kv_connector is not None:
+            # `request_finished` already ran once, above, while the reason
+            # was being settled -- it must not run again now that the claim
+            # it takes is a side effect.
+            if self._connector_should_defer_free(seq):
+                protected = self._connector_protected_block_ids(seq)
+                state_safe = (
+                    not seq.has_per_req_cache
+                    or self._connector_can_partially_deallocate_state(seq)
+                )
+                if protected is not None and state_safe:
+                    # Early block release: only the save's exact source
+                    # blocks stay pinned; everything else in this
+                    # finished request's block_table -- decode blocks, an
+                    # unaligned prompt tail, already-saved ranges -- frees
+                    # now instead of waiting behind `deferred_free_blocks`.
+                    before = len(seq.block_table)
+                    # `state_safe` holds on this branch; restate it so the
+                    # block manager's own fail-closed check stays armed.
+                    self.block_manager.deallocate_partial(
+                        seq, protected, per_request_state_safe=True
+                    )
+                    activate = getattr(self.kv_connector, "activate_block_leases", None)
+                    if callable(activate):
+                        activate(seq, protected)
+                    released = before - len(protected)
+                    record = getattr(self.kv_connector, "record_early_release", None)
+                    if callable(record):
+                        record(released)
+                    logger.debug(
+                        "Early-released %d/%d block(s) for seq %s; %d "
+                        "still leased to an in-flight save.",
+                        released,
+                        before,
+                        seq.id,
+                        len(protected),
+                    )
+                else:
+                    logger.debug(
+                        "Deferring block free for seq %s until every KV "
+                        "owner releases it.",
+                        seq.id,
+                    )
+                    # Stamp when the save was deferred so the reconciler
+                    # can reclaim it if the completion report never
+                    # arrives.
+                    seq._deferred_save_at = time.monotonic()
+                    self.deferred_free_blocks[seq.id] = seq
+            else:
+                self.block_manager.deallocate(seq)
+        else:
+            self.block_manager.deallocate(seq)
+        if self.pd_admission is not None:
+            # A request aborted after promotion but before its first batch
+            # never reaches `scheduled`, which would otherwise return this.
+            self.pd_admission.release(seq)
+        self.running.remove(seq)
+
+    def stop_unfinished_prefills(self, reason: str) -> list[Sequence]:
+        """Finish, as ``reason``, every running request whose prompt prefill
+        has not completed: a parallel switch retires this P after its step.
+        Its connectors see it finish (an offload tier saves the chunks it
+        computed; a P/D producer advertises no handoff, `produced_no_handoff`).
+        The caller hands the returned sequences out."""
+        return self.stop_running(
+            reason, [seq for seq in self.running if not seq.prefill_completed]
+        )
+
+    def stop_running(
+        self, reason: str, stopped: list[Sequence] | None = None
+    ) -> list[Sequence]:
+        """Finish ``stopped`` (default: every running request) as ``reason``
+        between steps, as `postprocess` finishes a request; the caller hands
+        the returned sequences out. A parallel switch evacuates a decode this
+        way: each stream ends and the router carries it on elsewhere."""
+        if stopped is None:
+            stopped = list(self.running)
+        for seq in stopped:
+            self._mark_finished(
+                seq, reason, seq.num_tokens - seq.num_placeholder_tokens
+            )
+            self._free_finished(seq)
+        if stopped:
+            self.block_manager.kv.settle()
+            self.block_manager.kv.flush()
+        return stopped
 
     def _mark_finished(self, seq, reason, num_tokens):
         tracing.finish(seq, reason=reason, num_tokens=num_tokens)
@@ -6674,7 +6886,7 @@ class Scheduler:
         num_cached_blocks = seq.num_cached_tokens // bm.hash_block_size
         # PD consumer only: full prompt KV arrived via RDMA, safe to hash all.
         # Offload/LMCache path skipped — suffix KV not yet computed.
-        if prefix_caching and not self._connector_flag("is_offload"):
+        if prefix_caching and not self._load_resumes_prefill(seq):
             bm.register_received_prefix(seq)
 
         # Emit BlockStored for the delta blocks so external consumers can track
@@ -6806,7 +7018,6 @@ class Scheduler:
         # A settled early load waiting behind a head that can run stays put.
         if not recving and not head_blocked:
             return
-        resolve = self._connector_flag("is_offload")
         queue = list(self.waiting)
         ready: deque[Sequence] = deque()
         blocked: deque[Sequence] = deque()
@@ -6814,8 +7025,8 @@ class Scheduler:
             is_ready = completed(seq)
             if (
                 is_ready
-                and resolve
                 and seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                and self._load_resumes_prefill(seq)
             ):
                 self._resolve_offload_load(seq)
                 # Failed joint restores may drop the block table or repark
@@ -6845,7 +7056,7 @@ class Scheduler:
         (`_can_admit_head_prefill` reads only the first few queue entries).
         """
         pos = 0
-        if self._connector_flag("is_offload"):
+        if self._connector_flag("is_offload") or self._connector_flag("store_resumes"):
             for i, queued in enumerate(self.waiting):
                 if queued.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
                     continue  # in flight
@@ -6970,9 +7181,9 @@ class Scheduler:
 
         finished_saving = kv_connector_output.finished_saving or ()
         for req_id in kv_connector_output.finished_sending or ():
-            assert (
-                self.kv_connector.is_producer
-            ), "Only producer should free blocks after sending KV"
+            assert self.kv_connector.is_producer or getattr(
+                self.kv_connector, "serves_evacuated", False
+            ), "Only a producer (or an evacuating decode) frees blocks after sending KV"
             logger.debug("Finished sending KV transfer for request %s", req_id)
             # Before asking, not after: the release below queries the connector.
             self._connector_send_finished(req_id)

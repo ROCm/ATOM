@@ -35,6 +35,10 @@ from atom.model_engine.engine_utility import (
 )
 from atom.model_engine.prefill_backlog import prefill_backlog
 from atom.model_engine.prefix_hash import attach_shipped_chains
+from atom.model_engine.request import (
+    PARALLEL_SWITCH_EVACUATED,
+    PARALLEL_SWITCH_UNRECEIVED,
+)
 from atom.model_engine.scheduler import DecodeScheduler, PrefillScheduler, Scheduler
 from atom.model_engine.sequence import (
     Sequence,
@@ -132,6 +136,9 @@ def publish_idle_state_work(scheduler) -> None:
     """Publish the state loads and stores `scheduler` holds while no batch runs."""
     scheduler._publish_state_loads()
     scheduler._publish_state_stores()
+    publish = getattr(scheduler, "publish_source_saves", None)
+    if callable(publish):
+        publish()
 
 
 def flush_owed_output(core) -> bool:
@@ -300,6 +307,9 @@ class EngineCore:
             elif config.enforce_eager:
                 # Eager mode has no graph capture to finish startup priming.
                 self.runner_mgr.call_func("warmup_kv_cache", wait_out=True)
+            if getattr(config, "parallel_switch_dir", None):
+                # Pool and graphs in place: the other server may size its pool.
+                self.runner_mgr.call_func("parallel_switch_ready", wait_out=True)
             # Fixed once the model is loaded, so asked once.
             unavailable = (
                 ask_what_runners_cannot_take(self.runner_mgr, self.label)
@@ -574,6 +584,9 @@ class EngineCore:
     def resume_generation(self) -> None:
         self._generation_paused = False
 
+    def generation_paused(self) -> bool:
+        return self._generation_paused
+
     def hold_round(self) -> None:
         """One round of a held engine's loop, for a utility command that
         waits meanwhile for what its runners do with other engines'."""
@@ -593,8 +606,173 @@ class EngineCore:
         after any forward they were already sent.
         """
 
-    def prepare_kv_change(self, *, weights: bool, deadline: float) -> None:
+    # ------------------------------------------------------------------ #
+    # Parallel switch, shared KV pool: hand the pool over without waiting
+    # for the transfers in flight (`atom/parallel_switch/kv_handover.py`).
+    # ------------------------------------------------------------------ #
+    def kv_handover(self):
+        """This engine's `KVHandover`, or None: only a parallel switch server
+        sharing its pool, whose scheduler's block pool can lock blocks."""
+        if hasattr(self, "_kv_handover"):
+            return self._kv_handover
+        self._kv_handover = None
+        self._kv_handover_stats: dict = {}
+        self._kv_handover_lock_t0: float | None = None
+        self._kv_handover_next_publish = 0.0
+        config = getattr(self.scheduler, "config", None)
+        bm = getattr(self.scheduler, "block_manager", None)
+        role = getattr(config, "parallel_switch_role", "")
+        if (
+            config is None
+            or bm is None
+            or not getattr(config, "parallel_switch_share_kv", False)
+            or not getattr(config, "parallel_switch_dir", "")
+            or role not in ("owner", "guest")
+        ):
+            return None
+        if not getattr(bm.kv, "supports_lock", False):
+            logger.warning(
+                f"{self.label}: {type(bm.kv).__name__} cannot lock blocks: a "
+                "parallel switch clear waits for its KV transfers"
+            )
+            return None
+        from atom.parallel_switch.kv_handover import KVHandover
+
+        world = int(config.tensor_parallel_size) * int(
+            getattr(config, "pipeline_parallel_size", 1) or 1
+        )
+        self._kv_handover = KVHandover(
+            config.parallel_switch_dir,
+            role,
+            "guest" if role == "owner" else "owner",
+            world,
+        )
+        return self._kv_handover
+
+    def _kv_holders(self) -> tuple[dict, dict]:
+        """The blocks and state slots this server still holds, by holder:
+        a P/D send (``send:<transfer id>``), a Store save (``save:<req>``), a
+        finished request kept for something else (``req:<id>``), the rest
+        ``held``; slots ``state``."""
+        bm = self.scheduler.block_manager
+        blocks, slots = bm.units_in_use()
+        left = set(blocks)
+        by_holder: dict[str, list[int]] = {}
+
+        def take(tag: str, ids) -> None:
+            got = [b for b in ids if b in left]
+            if got:
+                left.difference_update(got)
+                by_holder.setdefault(tag, []).extend(got)
+
+        connector = getattr(self.scheduler, "kv_connector", None)
+        members = list(getattr(connector, "_connectors", None) or [connector])
+        for member in members:
+            for operation, block_map in dict(
+                getattr(member, "_save_operation_blocks", None) or {}
+            ).items():
+                req = getattr(operation, "req_id", operation)
+                take(f"save:{req}", block_map.values())
+        for sid, seq in dict(
+            getattr(self.scheduler, "deferred_free_blocks", None) or {}
+        ).items():
+            params = getattr(seq, "kv_transfer_params", None) or {}
+            tid = params.get("transfer_id")
+            tag = f"send:{tid}" if tid else f"req:{sid}"
+            take(tag, list(getattr(seq, "block_table", ()) or ()))
+        if left:
+            by_holder["held"] = sorted(left)
+        return by_holder, ({"state": sorted(slots)} if slots else {})
+
+    def _publish_kv_holdings(self, handover) -> int:
+        blocks, slots = self._kv_holders()
+        return handover.publish(blocks, slots)
+
+    def _lock_kv_of_other(self, handover) -> None:
+        """Lock (and unlock) this pool's blocks and slots as the other
+        server's published holdings now overlap them."""
+        bm = self.scheduler.block_manager
+        num_blocks = int(bm.kv.num_blocks)
+        want_b, want_s = handover.wanted(num_blocks, bm.num_all_state_slots)
+        had_b, had_s = handover.locked_blocks, handover.locked_slots
+        gone_b, gone_s = had_b - want_b, had_s - want_s
+        new_b, new_s = want_b - had_b, want_s - had_s
+        if gone_b or gone_s:
+            bm.unlock_shared(gone_b, gone_s)
+        if new_b or new_s:
+            bm.lock_shared(new_b, new_s)
+        handover.locked_blocks, handover.locked_slots = want_b, want_s
+        handover.num_blocks = num_blocks
+        pct = 100.0 * len(want_b) / max(1, num_blocks)
+        now = time.monotonic()
+        if new_b or new_s:
+            if self._kv_handover_lock_t0 is None or not had_b:
+                self._kv_handover_lock_t0 = now
+            logger.info(
+                f"parallel switch: {self.label} locked {len(want_b)} blocks "
+                f"({pct:.1f}% of {num_blocks}) and {len(want_s)} state slots the "
+                f"{handover.other}'s transfers still use"
+            )
+        elif gone_b or gone_s:
+            since = now - (self._kv_handover_lock_t0 or now)
+            logger.info(
+                f"parallel switch: {self.label} released {len(gone_b)} blocks, "
+                f"{len(gone_s)} slots at +{since:.3f}s; {len(want_b)} blocks "
+                f"({pct:.1f}%), {len(want_s)} slots still locked"
+            )
+        self._kv_handover_stats.update(
+            locked_blocks=len(want_b),
+            locked_pct=round(pct, 3),
+            locked_slots=len(want_s),
+        )
+
+    def poll_kv_handover(self) -> None:
+        """Each loop: give back the blocks the other server stopped using (a
+        stat per GPU file, a reread when one changed), and republish what this
+        server still holds while it held anything (at most every 50 ms)."""
+        handover = getattr(self, "_kv_handover", None)
+        if handover is None:
+            return
+        if (handover.locked_blocks or handover.locked_slots) and handover.changed():
+            self._lock_kv_of_other(handover)
+        if handover.published_bytes or handover.has_published_units:
+            now = time.monotonic()
+            # throttled while transfers run; at once when none is left, so an
+            # engine about to sleep for input leaves its file up to date
+            if now >= self._kv_handover_next_publish or not self.has_pending_kv_work():
+                self._kv_handover_next_publish = now + 0.05
+                self._kv_handover_stats["published_bytes"] = self._publish_kv_holdings(
+                    handover
+                )
+
+    def kv_handover_stats(self) -> dict:
+        return dict(getattr(self, "_kv_handover_stats", {}) or {})
+
+    def _hand_kv_over(self) -> bool:
+        """A shared pool's clear without waiting for the transfers in flight:
+        publish what this server's transfers still use, lock what the other
+        server's do. False when this engine cannot (then it waits)."""
+        handover = self.kv_handover()
+        if handover is None:
+            return False
+        scheduler = self.scheduler
+        if scheduler.running or scheduler.waiting:
+            return False  # requests to recompute: the ordinary clear
+        self._kv_handover_stats = {}
+        published = self._publish_kv_holdings(handover)
+        self._kv_handover_stats["published_bytes"] = published
+        handover.changed()
+        self._lock_kv_of_other(handover)
+        return True
+
+    def prepare_kv_change(
+        self, *, weights: bool, deadline: float, handover: bool = False
+    ) -> None:
         """Get the KV pool ready to be zeroed, freed or recomputed, or raise.
+
+        ``handover`` (a parallel switch clearing a shared pool): with nothing
+        to recompute, publish what the transfers in flight still use and lock
+        what the other server's do, instead of waiting (`_hand_kv_over`).
 
         Waits until KV transfers in flight have reported back (with
         ``ATOM_STORE_ASYNC_RENEW`` a load parked on its lease renewal counts,
@@ -613,15 +791,27 @@ class EngineCore:
         scheduler = self.scheduler
         if scheduler.can_recompute_prompts:
             flush_owed_output(self)
+        if handover and not weights and self._hand_kv_over():
+            return
         if self.has_pending_kv_work():
             logger.info(
                 f"{self.label}: waiting up to "
                 f"{max(0.0, deadline - time.monotonic()):.0f}s for KV transfers "
-                f"in flight before the KV pool changes"
+                f"in flight before the KV pool changes: {self.pending_kv_summary()}"
             )
+        logged = time.monotonic()
         while self.has_pending_kv_work():
-            if time.monotonic() >= deadline:
-                raise RuntimeError("KV transfers are still in flight")
+            now = time.monotonic()
+            if now >= deadline:
+                raise RuntimeError(
+                    f"KV transfers are still in flight: {self.pending_kv_summary()}"
+                )
+            if now - logged >= 5.0:
+                logged = now
+                logger.info(
+                    f"{self.label}: still waiting for KV transfers: "
+                    f"{self.pending_kv_summary()}"
+                )
             self._next_idle_kv_drain = 0.0
             self._advance_idle_kv_transfer(dispatch_new=False)
             time.sleep(0.01)
@@ -640,6 +830,16 @@ class EngineCore:
         # a prefill scheduler has no preempt_running.
         if scheduler.can_recompute_prompts:
             scheduler.preempt_running()
+        if handover and not weights:
+            ho = self.kv_handover()
+            if ho is not None:
+                # waited: nothing held now; still say so (a file an earlier
+                # handover left must not lock anything) and lock the other's
+                self._kv_handover_stats = {
+                    "published_bytes": self._publish_kv_holdings(ho)
+                }
+                ho.changed()
+                self._lock_kv_of_other(ho)
 
     def weights_stop_refusal(self) -> str | None:
         """Why this engine takes no stop of its weights that ends its requests
@@ -669,10 +869,75 @@ class EngineCore:
             self._ends_new = reason
         return running, ended - running
 
-    def _end_waiting(self, reason: str) -> int:
-        """End every request that waits as ``reason``; how many. Answered
-        from here: a held engine runs no step to hand them out."""
-        ended = self.scheduler.abort_waiting(reason)
+    def pd_retire(self, reason: str, deadline: float) -> dict:
+        """A parallel switch retires this P/D prefill server: after the step
+        that runs (a PP head empties its pipeline), every request whose prompt
+        prefill has not completed ends as ``reason`` -- its offload tier saves
+        the chunks it computed, and the router sends it to another P -- and so
+        does every waiting one. Scheduling goes on, which with nothing
+        admitted (the server answers 503) only lets the saves and transfers in
+        flight finish. A finished prefill no decode has asked for yet is given
+        up by the connector (``ATOM_PD_RETIRE_FILE``)."""
+        self.pause_generation(deadline)
+        try:
+            stopped = self.scheduler.stop_unfinished_prefills(reason)
+            if stopped:
+                self._release_request_resources(stopped)
+                self.output_queue.put_nowait(stopped)
+            waiting = self._end_waiting(reason)
+            # Finished prefills whose Store save is in flight: still served
+            # to the decodes that pull them, which keep pulling
+            # (`source_retired`'s ``still_served``).
+            still_served = self.scheduler.pd_retire_sources()
+        finally:
+            self.resume_generation()
+        return {
+            "stopped": len(stopped),
+            "waiting": waiting,
+            "still_served": still_served,
+        }
+
+    def pd_evacuate(self, reason: str, deadline: float) -> dict:
+        """A parallel switch takes this decode away: after the step that runs,
+        every request it has ends as ``reason`` (a stream with the tokens it
+        made so far, which the router carries on on another decode). What
+        waits for a P/D receive ends as an abort does (its pull released)."""
+        self.pause_generation(deadline)
+        try:
+            stopped = self.scheduler.stop_running(reason)
+            if stopped:
+                self._release_request_resources(stopped)
+                self.output_queue.put_nowait(stopped)
+            waiting = self._end_waiting(
+                reason,
+                reason.replace(PARALLEL_SWITCH_EVACUATED, PARALLEL_SWITCH_UNRECEIVED),
+            )
+        finally:
+            self.resume_generation()
+        # A receive already in flight ends only when its writes report back:
+        # until then its blocks are parked, and the KV clear that follows a
+        # switch refuses. Let it report (bounded by the deadline).
+        while (
+            getattr(self.scheduler, "_num_parked_remote_kv", 0)
+            and time.monotonic() < deadline
+        ):
+            self._next_idle_kv_drain = 0.0
+            self._advance_idle_kv_transfer(dispatch_new=False)
+            time.sleep(0.01)
+        return {
+            "stopped": len(stopped),
+            "waiting": waiting,
+            "parked": int(getattr(self.scheduler, "_num_parked_remote_kv", 0)),
+            # Evacuated requests whose KV waits for its pull
+            # (ATOM_PD_EVACUATE_PULL); `pd_evacuated_pinned` counts them down.
+            "pinned": self.scheduler.pd_evacuated_pinned(),
+        }
+
+    def _end_waiting(self, reason: str, unreceived: str | None = None) -> int:
+        """End every request that waits as ``reason`` (``unreceived``: one not
+        yet pulling its prompt's KV, `Scheduler.abort_waiting`); how many.
+        Answered from here: a held engine runs no step to hand them out."""
+        ended = self.scheduler.abort_waiting(reason, unreceived)
         rejected = self.scheduler.take_rejected()
         if rejected:
             self._release_request_resources(rejected)
@@ -686,6 +951,8 @@ class EngineCore:
         try:
             while True:
                 self.utility_handler.process_queue(self.utility_queue, self)
+                if getattr(self, "_kv_handover", None) is not None:
+                    self.poll_kv_handover()  # a shared pool's handover
                 now = time.monotonic()
                 if now >= next_metrics_push:
                     next_metrics_push = now + metrics_interval
@@ -929,6 +1196,52 @@ class EngineCore:
             return False
         return bool(connector.has_pending_work())
 
+    def pending_kv_summary(self) -> str:
+        """What `has_pending_kv_work` waits for, in one line: requests whose
+        blocks are held, P/D sends a decode has not pulled yet, offload saves
+        in flight or queued; bytes are this rank's KV of those blocks/tokens."""
+        scheduler = self.scheduler
+        deferred = dict(getattr(scheduler, "deferred_free_blocks", None) or {})
+        connector = getattr(scheduler, "kv_connector", None)
+        summarize = getattr(connector, "pending_work_summary", None)
+        try:
+            summary = dict(summarize()) if callable(summarize) else {}
+        except Exception as exc:  # noqa: BLE001  # a log line only
+            summary = {"error": repr(exc)}
+        config = getattr(scheduler, "config", None)
+        per_req = getattr(config, "pool_entries_per_req", None) or {}
+        block_bytes = sum(
+            int(size)
+            for name, size in (getattr(config, "pool_entry_bytes", None) or {}).items()
+            if not per_req.get(name)
+        )
+        block_size = int(getattr(config, "kv_cache_block_size", 0) or 0)
+
+        def blocks(seqs) -> int:
+            return sum(len(getattr(seq, "block_table", ()) or ()) for seq in seqs)
+
+        def mib(n_blocks: float) -> str:
+            return f"{n_blocks * block_bytes / (1 << 20):.1f}MiB"
+
+        pulls = summary.pop("pull_reqs", frozenset())
+        pulled = [seq for sid, seq in deferred.items() if str(sid) in pulls]
+        save_tokens = int(summary.pop("save_tokens", 0))
+        save_blocks = save_tokens / block_size if block_size else 0
+        held_blocks = blocks(deferred.values())
+        pulled_blocks = blocks(pulled)
+        saves = int(summary.pop("saves", 0))
+        queued = int(summary.pop("queued_saves", 0))
+        parts = [
+            f"{len(deferred)} requests hold blocks "
+            + f"({held_blocks} blocks, {mib(held_blocks)})",
+            f"{len(pulls)} pulls pending "
+            + f"({len(pulled)} held here, {pulled_blocks} blocks, {mib(pulled_blocks)})",
+            f"{saves} saves in flight ({save_tokens} tokens, {mib(save_blocks)})",
+            f"{queued} saves queued",
+        ]
+        parts += [f"{key}={value}" for key, value in sorted(summary.items())]
+        return "; ".join(parts)
+
     def _advance_idle_kv_transfer(self, dispatch_new: bool = True) -> None:
         # No forward batch will run this tick, but offload load/save work may
         # still need to be dispatched or reported back to the scheduler.
@@ -1042,7 +1355,11 @@ class EngineCore:
             return
         connector = getattr(self.scheduler, "kv_connector", None)
         if connector is None or not (
-            connector.is_offload or getattr(connector, "is_producer", False)
+            connector.is_offload
+            or getattr(connector, "is_producer", False)
+            # A retired P/D source's release (`source_retired`) or evacuated
+            # KV to serve (`pd_evacuate`) on an idle D.
+            or getattr(connector, "has_idle_work", lambda: False)()
         ):
             return
         # `dispatch_new=False` on the shutdown drain: publishing new state
@@ -1407,6 +1724,8 @@ class DPEngineCoreProc(EngineCore):
                     # sync, pause). Applying them only on rounds that sync lets
                     # every rank see a hold before its next forward.
                     self.utility_handler.process_queue(self.utility_queue, self)
+                if getattr(self, "_kv_handover", None) is not None:
+                    self.poll_kv_handover()  # a shared pool's handover
                 now = time.monotonic()
                 if now >= next_metrics_push:
                     next_metrics_push = now + metrics_interval

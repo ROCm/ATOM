@@ -89,6 +89,12 @@ class StateSlotPool:
         # `_pop_vacant` drops them when they surface.
         self._free: set[int] = set(range(num_slots))
         self._vacant: list[int] = list(range(num_slots))
+        # Slots another server's transfers still use in a shared pool
+        # (`lock`); one in use when locked is parked by `release`.
+        self._locked: set[int] = set()
+        # Of those, the ones out of the free list because of the lock alone
+        # (taken free, or released while locked): `unlock` gives these back.
+        self._lock_parked: set[int] = set()
         self._checkpointed: deque[int] = deque()
         # Slots whose checkpoint is a guess rather than this prompt's own end;
         # `mark_speculative` explains what the distinction is worth. Cleared
@@ -144,6 +150,36 @@ class StateSlotPool:
 
     def num_free(self) -> int:
         return len(self._free)
+
+    def lock(self, slots) -> int:
+        """Keep ``slots`` out of allocation until `unlock` (a parallel switch's
+        shared pool): a free one leaves the list now, its checkpoint dropped;
+        one in use when it is released. How many left the list now."""
+        taken = 0
+        for slot in slots:
+            if slot in self._locked or not 0 <= slot < self.num_slots:
+                continue
+            self._locked.add(slot)
+            if slot in self._free:
+                self.claim(slot)
+                self._speculative.discard(slot)
+                self.invalidate(slot)
+                self._lock_parked.add(slot)
+                taken += 1
+        return taken
+
+    def unlock(self, slots) -> int:
+        """Give locked ``slots`` back; how many returned to the free list."""
+        returned = 0
+        for slot in slots:
+            if slot not in self._locked:
+                continue
+            self._locked.discard(slot)
+            if slot in self._lock_parked:
+                self._lock_parked.discard(slot)
+                self.release(slot)
+                returned += 1
+        return returned
 
     def is_free(self, slot: int) -> bool:
         return slot in self._free
@@ -294,8 +330,14 @@ class StateSlotPool:
         A slot still carrying a checkpoint goes to the LRU tail, so being
         resumed from refreshes it — `claim` deliberately leaves the hash in
         place, which is what makes reuse count as use. One marked by
-        `mark_speculative` goes to the head instead.
+        `mark_speculative` goes to the head instead. A locked one (`lock`)
+        stays out, its content dropped.
         """
+        if slot in self._locked:
+            self._speculative.discard(slot)
+            self.invalidate(slot)
+            self._lock_parked.add(slot)
+            return
         self._free.add(slot)
         if self.slot_hash[slot] != -1:
             if slot in self._speculative:

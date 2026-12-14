@@ -75,6 +75,9 @@ UTILITY_MANAGED_RUNNER_METHODS = frozenset(
         "other_weights_refusal",
         "weights_changed",
         "undo_weight_changes",
+        # Re-lay a weight arena out between two servers' layouts
+        # (parallel_switch), run while both are held.
+        "parallel_switch_to",
     }
 )
 

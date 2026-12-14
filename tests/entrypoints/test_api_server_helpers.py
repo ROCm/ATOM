@@ -1162,6 +1162,7 @@ def test_engine_routes_are_the_management_endpoints():
         "/model_weight/stop",
         "/model_weight/restore",
         "/model_weight/status",
+        "/parallel_switch",
         "/start_profile",
         "/stop_profile",
         "/offload/lookups",
@@ -1701,3 +1702,90 @@ def test_the_loaded_allocator_is_read_from_the_process_maps(tmp_path):
     assert api_server._loaded_allocator(maps) == "/usr/lib/libjemalloc.so.2"
     maps.write_text(libc)
     assert api_server._loaded_allocator(maps) == "glibc malloc"
+
+
+def test_a_parallel_switch_server_not_serving_is_unhealthy(monkeypatch, tmp_path):
+    from atom.parallel_switch.runtime import serving_file, write_text
+
+    def server(role):
+        config = SimpleNamespace(
+            parallel_switch_dir=str(tmp_path), parallel_switch_role=role
+        )
+        return SimpleNamespace(
+            config=config, core_mgr=SimpleNamespace(is_healthy=lambda: True)
+        )
+
+    monkeypatch.setattr(api_server, "_frontend_hub", None)
+    for role, stopped in (("owner", False), ("guest", True)):
+        monkeypatch.setattr(api_server, "engine", server(role))
+        want = api_server.PARALLEL_SWITCH_STOPPED if stopped else None
+        assert api_server.health_problem() == want
+    # the guest after a start, the owner after a drain or stop
+    write_text(str(tmp_path), serving_file("guest"), "1")
+    assert api_server.health_problem() is None
+    write_text(str(tmp_path), serving_file("owner"), "0")
+    monkeypatch.setattr(api_server, "engine", server("owner"))
+    assert api_server.health_problem() == api_server.PARALLEL_SWITCH_STOPPED
+
+
+def test_a_parallel_switch_start_warms_up_in_the_background(monkeypatch, tmp_path):
+    # the endpoint makes the recent-prompts list; it must not outlive this test
+    monkeypatch.setattr(api_server, "_recent_prompts", None)
+    from fastapi.testclient import TestClient
+
+    from atom.parallel_switch.runtime import LAYOUT_FILE, write_text
+
+    sent, warmed = [], []
+
+    def broadcast(cmd, timeout, **kwargs):
+        sent.append((cmd, kwargs))
+        return [{"result": None}]
+
+    config = SimpleNamespace(
+        parallel_switch_dir=str(tmp_path),
+        parallel_switch_role="guest",
+        pipeline_parallel_size=4,
+    )
+    engine = SimpleNamespace(
+        config=config,
+        core_mgr=SimpleNamespace(
+            is_healthy=lambda: True, broadcast_utility_command_sync=broadcast
+        ),
+    )
+
+    async def generate(tokens, params, request_id, *a, **k):
+        warmed.append((tokens, params.max_tokens))
+        yield {}
+
+    monkeypatch.setattr(api_server, "engine", engine)
+    monkeypatch.setattr(api_server, "generate_async", generate)
+    monkeypatch.setattr(api_server, "_frontend_hub", None)
+    client = TestClient(api_server.app)
+    # the weights are in the owner's layout: the guest refuses to start
+    reply = client.post("/parallel_switch", json={"action": "start"})
+    assert reply.status_code == 409 and not sent
+    write_text(str(tmp_path), LAYOUT_FILE, "guest")
+    reply = client.post(
+        "/parallel_switch",
+        json={"action": "start", "prompts": [[1, 2, 3], [4, 5]]},
+    )
+    assert reply.status_code == 200
+    assert sent == [("resume_generation", {})]  # a PP head resumes its stages
+    assert reply.json()["results"][-1] == {"warming": 2}
+    assert sorted(warmed) == [([1, 2, 3], 1), ([4, 5], 1)]
+    assert api_server.health_problem() is None  # serving now
+
+
+def test_a_stopped_parallel_switch_server_still_describes_itself(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    config = SimpleNamespace(
+        parallel_switch_dir=str(tmp_path), parallel_switch_role="guest"
+    )
+    monkeypatch.setattr(api_server, "engine", SimpleNamespace(config=config))
+    client = TestClient(api_server.app)
+    # a router registers it by its model card; requests are refused
+    assert client.get("/v1/models").status_code != 503
+    reply = client.post("/v1/chat/completions", json={})
+    assert reply.status_code == 503
+    assert api_server.PARALLEL_SWITCH_STOPPED in reply.text

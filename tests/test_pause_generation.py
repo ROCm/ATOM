@@ -681,3 +681,20 @@ def test_async_llm_engine_pauses_and_resumes_every_engine():
 
     assert [cmd for cmd, _ in sent] == [PAUSE_GENERATION_CMD, RESUME_GENERATION_CMD]
     assert sent[0][1]["mode"] == "keep"
+
+
+def test_a_parallel_switch_moves_the_weights_only_while_stopped():
+    from atom.model_engine.engine_utility import PARALLEL_SWITCH_CMD
+
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    asked = []
+    runners = _answering_runners(asked, value=0.5)
+    reply = _run(engine, PARALLEL_SWITCH_CMD, {"to": "guest"}, runners)
+    assert "stop this server first" in reply["error"] and asked == []
+    reply = _run(engine, PARALLEL_SWITCH_CMD, {"to": "nowhere"}, runners)
+    assert "error" in reply and asked == []
+    _run(engine, WEIGHTS_STOPPED_CMD, {}, runners)
+    reply = _run(engine, PARALLEL_SWITCH_CMD, {"to": "guest"}, runners)
+    assert reply["result"] == 0.5 and asked[-1] == "parallel_switch_to"
+    assert set(asked) <= UTILITY_MANAGED_RUNNER_METHODS

@@ -195,3 +195,75 @@ def test_the_other_choices_of_a_request_the_server_ended_are_aborted(stopped):
     with pytest.raises(ServerAborted):
         asyncio.run(answers())
     assert aborted == [11, 12] and api.engine.io_processor.requests == {}
+
+
+def test_an_evacuated_chat_stream_ends_with_the_tokens_it_made():
+    from atom.entrypoints.openai.protocol import PARALLEL_SWITCH_EVACUATED
+
+    async def frames():
+        collector = StreamOutputCollector("r")
+        stream = stream_chat_response(
+            "id",
+            "m",
+            collector,
+            7,
+            3,
+            lambda seq_id, aborted=False: None,
+            lambda request_id: None,
+        )
+        collector.put_nowait({"token_ids": [11, 12], "text": "ab", "finished": False})
+        out = [await stream.__anext__(), await stream.__anext__()]
+        collector.put_nowait(
+            {
+                "token_ids": [13],
+                "text": "",
+                "finished": True,
+                "finish_reason": SERVER_ABORT_REASON + PARALLEL_SWITCH_EVACUATED,
+            }
+        )
+        return out, await _rest(stream)
+
+    first, rest = asyncio.run(frames())
+    assert (
+        json.loads(first[1][len("data: ") :])["choices"][0]["delta"]["content"] == "ab"
+    )
+    # The router carries the stream on elsewhere: no [DONE], no error.
+    (end,) = rest
+    assert STREAM_DONE_MESSAGE not in end
+    # 13 came with the abort: made, though its text never reached the client
+    # (the next decode sends it), so the router counts it.
+    assert json.loads(end[len("data: ") :]) == {
+        "atom_evacuated": {"output_token_ids": [11, 12, 13]}
+    }
+
+
+def test_an_unreceived_evacuation_asks_the_router_to_pull_from_p():
+    from atom.entrypoints.openai.protocol import PARALLEL_SWITCH_UNRECEIVED
+
+    async def frames():
+        collector = StreamOutputCollector("r")
+        stream = stream_chat_response(
+            "id",
+            "m",
+            collector,
+            7,
+            3,
+            lambda seq_id, aborted=False: None,
+            lambda request_id: None,
+        )
+        collector.put_nowait(
+            {
+                "token_ids": [],
+                "text": "",
+                "finished": True,
+                "finish_reason": SERVER_ABORT_REASON + PARALLEL_SWITCH_UNRECEIVED,
+            }
+        )
+        return await _rest(stream)
+
+    frames_out = asyncio.run(frames())
+    end = frames_out[-1]
+    assert STREAM_DONE_MESSAGE not in end
+    assert json.loads(end[len("data: ") :]) == {
+        "atom_evacuated": {"output_token_ids": [], "pull": True}
+    }

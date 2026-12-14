@@ -993,6 +993,8 @@ class ModelRunner:
     # head output; whether this step deferred the previous verify's status
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
+    # The parallel switch state (`--parallel-switch-dir`), None without one.
+    parallel_switch = None
     spec_status_deferred = False
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
@@ -1162,6 +1164,14 @@ class ModelRunner:
             # below, so the drafter's capture hook lands on the object whose
             # forward returns the final (concatenated) output. See arm_aux_capture.
 
+        # One weight arena a GPU shared with a server of another parallel
+        # layout: before anything below takes views of the weights.
+        self.parallel_switch = None
+        if getattr(config, "parallel_switch_dir", None):
+            from atom.parallel_switch.runtime import attach_runner
+
+            self.parallel_switch = attach_runner(self)
+
         torch.set_default_device(self.device)
         self.async_execute_stream = torch.cuda.Stream(self.device)
         self.allocate_forward_vars()
@@ -1330,6 +1340,104 @@ class ModelRunner:
             f"(weights loaded in {load_elapsed:.2f}s)"
         )
         return model
+
+    def clear_kv_cache(self) -> bool:
+        """Zero the paged KV pool: the ``clear_kv_cache`` utility command's
+        runner part (the engine drops its prefix index). A pool released by
+        the rollout memory manager is its backup (`MemoryManagerMixin`, whose
+        own method this one precedes in the rollout runner's MRO)."""
+        kv = getattr(self, "kv_cache", None)
+        if kv is None:
+            kv = getattr(self, "_kv_cache_backup", None)
+        if kv is not None:
+            held = self._shared_pool_held()
+            if held is None:
+                kv.zero_()
+            else:
+                # a parallel switch's shared pool: the bytes either server's
+                # transfers still use are theirs (`kv_handover`)
+                from atom.parallel_switch.kv_handover import zero_outside
+
+                zero_outside(kv.reshape(-1).view(torch.uint8), *held)
+            torch.cuda.synchronize()
+        return True
+
+    def _shared_pool_held(self):
+        """The pool bytes a parallel switch's servers published as still in
+        use on this GPU (sorted disjoint starts, ends), or None without a
+        shared pool."""
+        state = getattr(self, "parallel_switch", None)
+        if (
+            state is None
+            or not getattr(self.config, "parallel_switch_share_kv", False)
+            or getattr(self, "kv_cache", None) is None
+            or not self.kv_cache.is_contiguous()
+        ):
+            return None
+        from atom.parallel_switch.kv_handover import held_by_path, merged
+
+        parts = []
+        for role in ("owner", "guest"):
+            starts, ends = held_by_path(state.directory, role, state.rank)
+            parts += [(s, e, "") for s, e in zip(starts.tolist(), ends.tolist())]
+        return merged(parts)
+
+    def _publish_pool_regions(self, transfer_tensors) -> None:
+        """A parallel switch's shared pool: where this runner's blocks and
+        slots sit in it, for the other server to map what this one's
+        transfers hold onto its own (`kv_handover`)."""
+        state = getattr(self, "parallel_switch", None)
+        kv = getattr(self, "kv_cache", None)
+        if (
+            state is None
+            or not getattr(self.config, "parallel_switch_share_kv", False)
+            or kv is None
+        ):
+            return
+        from atom.parallel_switch.kv_handover import regions_of, write_regions
+
+        nbytes = kv.numel() * kv.element_size()
+        regions = regions_of(transfer_tensors, kv.data_ptr(), nbytes)
+        write_regions(state.directory, state.role, state.rank, regions, nbytes)
+        logger.info(
+            f"parallel switch: {state.role} rank {state.rank}: {len(regions)} pool "
+            f"regions published ({sum(r.kind == 'block' for r in regions)} block-, "
+            f"{sum(r.kind == 'slot' for r in regions)} slot-indexed)"
+        )
+
+    def kv_connect_peers(self, peers) -> int:
+        """Warm this rank's KV transfer paths to other servers in the
+        background (``kv_connect_peers``); how many peers it started."""
+        connector = get_kvconnector()
+        fn = getattr(connector, "connect_peers", None)
+        return int(fn(peers)) if callable(fn) else 0
+
+    def parallel_switch_ready(self) -> bool:
+        """This server's pool and graphs are in place (`before_kv_sizing`)."""
+        from atom.parallel_switch.runtime import owner_ready
+
+        share = getattr(self.config, "parallel_switch_share_kv", False)
+        owner_ready(self.parallel_switch, self.kv_cache if share else None)
+        return True
+
+    def parallel_switch_to(self, to: str, check: bool = False) -> dict:
+        """Re-lay the shared weight arena out to ``to`` ("guest" / "owner"),
+        on every owner rank together (the ``parallel_switch`` utility
+        command): the seconds it took, and with ``check`` how many tensors of
+        the layout switched to differ from what its server loaded (a checksum
+        a tensor, summed over the ranks; not timed)."""
+        from atom.parallel_switch.runtime import check_layout, owner_switch
+
+        if self.parallel_switch is None:
+            raise RuntimeError("this server runs without --parallel-switch-dir")
+        state = self.parallel_switch
+        reply = {"seconds": owner_switch(state, to)}
+        if check:
+            bad = check_layout(state, to)
+            n = torch.tensor([len(bad)], device=state.arena.device)
+            torch.distributed.all_reduce(n, group=state.group)
+            reply |= {"mismatched": int(n.item()), "first_here": bad[:4]}
+        return reply
 
     def _build_and_load_drafter(self) -> Drafter:
         """Construct the drafter and load its weights, sharing with the loaded
@@ -2505,6 +2613,10 @@ class ModelRunner:
     def get_num_blocks(self) -> dict[str, object]:
         torch.set_default_device(self.device)
         config = self.config
+        if self.parallel_switch is not None:
+            from atom.parallel_switch.runtime import before_kv_sizing
+
+            before_kv_sizing(self.parallel_switch)
         hf_config = config.hf_config
         if not hasattr(hf_config, "head_dim") or hf_config.head_dim is None:
             hf_config.head_dim = hf_config.hidden_size // hf_config.num_attention_heads
@@ -2570,6 +2682,22 @@ class ModelRunner:
         free, available_for_kv_budget, free_for_kv, available_for_kv = agree_kv_budget(
             free, available_for_kv_budget, connector_bytes, groups
         )
+        if self.parallel_switch is not None and getattr(
+            config, "parallel_switch_share_kv", False
+        ):
+            from atom.parallel_switch.runtime import SharedPoolMemory, shared_kv_pool
+
+            pool = shared_kv_pool(self.parallel_switch)
+            if pool is not None:
+                # a guest's pool is the owner's, mapped: its bytes are the
+                # budget, nothing of this GPU's free memory
+                if type(self._kv_pool_memory()).__name__ != "LocalPoolMemory":
+                    raise ValueError(
+                        "--parallel-switch-share-kv: the KV connector provides "
+                        "its own pool memory"
+                    )
+                self._kv_pool_memory_provider = SharedPoolMemory(pool)
+                available_for_kv = available_for_kv_budget = pool.numel()
 
         torch.set_default_device(None)
 
@@ -2948,6 +3076,7 @@ class ModelRunner:
             # counts in its own page, and the transfer protocol addresses
             # ``req.block_ids``, which are the scheduler's.
             transfer_tensors.set_block_count(num_kvcache_blocks)
+        self._publish_pool_regions(transfer_tensors)
         if (
             self._kv_pool_memory().shares_blocks
             and not self.state_builder.state_transfer().replays

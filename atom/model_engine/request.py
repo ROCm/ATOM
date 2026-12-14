@@ -7,6 +7,13 @@ from typing import Any
 # A finish reason that starts so says the server ended the request itself, and
 # why after it: the client is answered an error, not a completion cut short.
 SERVER_ABORT_REASON = "server_abort: "
+# A parallel switch evacuates a P/D decode (`EngineCore.pd_evacuate`): the
+# reason its requests end with, after SERVER_ABORT_REASON.
+PARALLEL_SWITCH_EVACUATED = "parallel switch: stopped (evacuated)"
+# One the evacuated decode had not started receiving from its prefill: the
+# prefill still holds its KV, so the next decode pulls it from there rather
+# than wait on the Store (no "(evacuated)" in it: the router resends it as is).
+PARALLEL_SWITCH_UNRECEIVED = "parallel switch: stopped (evacuated, unreceived)"
 
 
 def server_abort(finish_reason) -> str | None:

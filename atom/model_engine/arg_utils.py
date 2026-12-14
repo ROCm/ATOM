@@ -214,6 +214,9 @@ class EngineArgs:
     spec_decode_acceptance_length: float | None = None
     spec_decode_kv_cache_dtype: str | None = None
     mark_trace: bool = False
+    parallel_switch_dir: str = ""
+    parallel_switch_role: str = ""
+    parallel_switch_share_kv: bool = False
     enable_rapidserve: bool = False
     encoder_only: bool = False
     disagg_prefill_max_num_seqs: int | None = None
@@ -860,6 +863,29 @@ class EngineArgs:
             "--mark-trace",
             action="store_true",
             help="Enable graph_marker nodes for tracing/profile instrumentation.",
+        )
+        parser.add_argument(
+            "--parallel-switch-dir",
+            default="",
+            help="Share this server's GPUs and one weight arena a GPU with a "
+            "second server of another parallel layout (e.g. TP4 and PP4), one "
+            "serving at a time; the directory both meet in "
+            "(atom/parallel_switch/runtime.py).",
+        )
+        parser.add_argument(
+            "--parallel-switch-role",
+            default="",
+            choices=["", "owner", "guest"],
+            help="With --parallel-switch-dir: 'owner' allocates the arenas and "
+            "runs the switches, 'guest' maps them (start it stopped).",
+        )
+        parser.add_argument(
+            "--parallel-switch-share-kv",
+            action="store_true",
+            help="With --parallel-switch-dir, on both servers: one paged KV "
+            "pool (the owner's, mapped by the guest); a switch then clears the "
+            "KV index of each server (clear_kv_cache) and what was cached "
+            "loads back from the KV Store.",
         )
         parser.add_argument(
             "--enable-rapidserve",

@@ -17,7 +17,13 @@ from atom.model_engine.per_request_state import holds_per_request_state
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
-from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
+from atom.model_engine.sequence import (
+    PD_RESUME_OUTPUT_IDS,
+    PD_RESUME_TEXT_TOKENS,
+    Sequence,
+    leaves_media_on_prefill,
+    resume_outputs,
+)
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.registry import get_mrope_input_positions
 from atom.sampling_params import RequiredChannel, SamplingParams
@@ -1022,6 +1028,22 @@ class InputOutputProcessor:
         if seq_ids is not None and len(seq_ids) != n:
             raise ValueError(f"seq_ids length {len(seq_ids)} does not match n={n}")
 
+        # An evacuated decode leg's tokens so far (`resume_outputs`).
+        resumed_outputs = None
+        if (
+            kv_transfer_params is not None
+            and PD_RESUME_OUTPUT_IDS in kv_transfer_params
+        ):
+            kv_transfer_params = dict(kv_transfer_params)
+            resumed_outputs = list(kv_transfer_params.pop(PD_RESUME_OUTPUT_IDS) or ())
+            kv_transfer_params.pop(PD_RESUME_TEXT_TOKENS, None)
+            if kv_transfer_params.get("do_remote_prefill") and resumed_outputs:
+                # Pulled from the decode that made them: the last is the
+                # receive's first token (`first_token_id`), its KV not there.
+                resumed_outputs = resumed_outputs[:-1]
+            if n != 1:
+                raise ValueError("a resumed decode leg has one choice (n=1)")
+
         seqs: list[Sequence] = []
         for i in range(n):
             cb = (
@@ -1049,6 +1071,8 @@ class InputOutputProcessor:
                 dp_parent_session_id=dp_parent_session_id,
             )
             seq.arrive_time = time.time()
+            if resumed_outputs:
+                resume_outputs(seq, resumed_outputs)
             seqs.append(seq)
 
         for seq in seqs:

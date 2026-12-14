@@ -44,9 +44,32 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
         RECEIVE_WEIGHTS_RDMA_CMD,
     }
 )
+# Re-lay the weight arena out to the other server of a parallel switch pair
+# (atom/parallel_switch): {"to": "guest" | "owner", "check": bool}, on the
+# owner's engine,
+# while both servers are stopped (weights_stopped).
+PARALLEL_SWITCH_CMD = "parallel_switch"
+# A P/D producer retired (atom/parallel_switch): {"host": str,
+# "handshake_port": int}, P's address as its handoff names it. The waiting
+# requests that would pull from it and have not sent their write request
+# prefill here instead (Scheduler.pd_source_retired). Reply result:
+# {"resumed": n, "pulling": m}.
+PD_SOURCE_RETIRED_CMD = "pd_source_retired"
+# Where this server's KV connector is reached (`kv_endpoint`), and warming
+# the transfer paths to other servers' (D-to-D pulls).
+KV_ENDPOINT_CMD = "kv_endpoint"
+KV_CONNECT_PEERS_CMD = "kv_connect_peers"
 # As vLLM's pause_generation(mode="keep") / resume_generation.
 PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
+# A parallel switch retires a P/D prefill server after its step: {"reason"}.
+PD_RETIRE_CMD = "pd_retire"
+# A parallel switch takes a P/D decode away after its step: {"reason"}.
+PD_EVACUATE_CMD = "pd_evacuate"
+# After it, with ATOM_PD_EVACUATE_PULL: {} -> {"pinned": n}, the evacuated
+# requests whose KV this decode still holds for its pull; 0 once every one was
+# pulled, refused or given up (ATOM_PD_EVACUATED_SOURCE_S).
+PD_EVACUATED_PINNED_CMD = "pd_evacuated_pinned"
 # A weight cache daemon's `stop`, `load` and `restore`, for the engine whose
 # runners map its weights (weight_cache.session.serve_notices).
 WEIGHTS_STOPPED_CMD = "weights_stopped"
@@ -238,8 +261,15 @@ class EngineUtilityHandler:
         COLLECTIVE_RPC_CMD: "_handle_collective_rpc",
         PAUSE_GENERATION_CMD: "_handle_pause_generation",
         RESUME_GENERATION_CMD: "_handle_resume_generation",
+        PD_RETIRE_CMD: "_handle_pd_retire",
+        PD_EVACUATE_CMD: "_handle_pd_evacuate",
+        PD_EVACUATED_PINNED_CMD: "_handle_pd_evacuated_pinned",
         WEIGHTS_STOPPED_CMD: "_handle_weights_stopped",
         WEIGHTS_IN_USE_CMD: "_handle_weights_in_use",
+        PARALLEL_SWITCH_CMD: "_handle_parallel_switch",
+        PD_SOURCE_RETIRED_CMD: "_handle_pd_source_retired",
+        KV_ENDPOINT_CMD: "_handle_kv_endpoint",
+        KV_CONNECT_PEERS_CMD: "_handle_kv_connect_peers",
     }
 
     def __init__(
@@ -518,7 +548,14 @@ class EngineUtilityHandler:
             if starts_sync:
                 engine.prepare_weight_sync(deadline)
             if change is not None:
-                engine.prepare_kv_change(weights=change == "weights", deadline=deadline)
+                kw = {}
+                if cmd == "clear_kv_cache" and hasattr(engine, "kv_handover"):
+                    # a parallel switch's shared pool hands its KV over
+                    # without waiting for the transfers in flight
+                    kw["handover"] = True
+                engine.prepare_kv_change(
+                    weights=change == "weights", deadline=deadline, **kw
+                )
         except RuntimeError as exc:
             return str(exc)
         return None
@@ -1057,6 +1094,10 @@ class EngineUtilityHandler:
             "clear_kv_cache",
             timeout=_remaining_timeout(args, 300.0),
         )
+        # a shared pool's handover: bytes published, blocks locked
+        stats = getattr(self.engine, "kv_handover_stats", None)
+        if callable(stats):
+            reply |= stats()
         logger.info(f"{self.label}: KV cache cleared")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
@@ -1108,6 +1149,51 @@ class EngineUtilityHandler:
         except (ValueError, RuntimeError) as exc:
             reply = self._error_reply(PAUSE_GENERATION_CMD, exc)
             logger.error(f"{self.label}: pause_generation failed: {reply['error']}")
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_pd_retire(self, args: dict) -> dict:
+        """See ``EngineCore.pd_retire``; a later PP stage, which schedules
+        nothing, has nothing to retire."""
+        args = args if isinstance(args, dict) else {}
+        try:
+            if getattr(self.engine, "is_head", True):
+                result = self.engine.pd_retire(
+                    str(args.get("reason") or "server_abort: parallel switch: stopped"),
+                    deadline=time.monotonic()
+                    + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S),
+                )
+            else:
+                result = {"stopped": 0, "waiting": 0}
+            reply = {"cmd": PD_RETIRE_CMD, "result": result}
+            logger.info(f"{self.label}: retired: {result}")
+        except RuntimeError as exc:
+            reply = self._error_reply(PD_RETIRE_CMD, exc)
+            logger.error(f"{self.label}: pd_retire failed: {reply['error']}")
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_pd_evacuate(self, args: dict) -> dict:
+        """See ``EngineCore.pd_evacuate``."""
+        args = args if isinstance(args, dict) else {}
+        try:
+            result = self.engine.pd_evacuate(
+                str(args.get("reason") or "server_abort: parallel switch: stopped"),
+                deadline=time.monotonic()
+                + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S),
+            )
+            reply = {"cmd": PD_EVACUATE_CMD, "result": result}
+            logger.info(f"{self.label}: evacuated: {result}")
+        except RuntimeError as exc:
+            reply = self._error_reply(PD_EVACUATE_CMD, exc)
+            logger.error(f"{self.label}: pd_evacuate failed: {reply['error']}")
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_pd_evacuated_pinned(self, args: dict) -> dict:
+        """See ``PD_EVACUATED_PINNED_CMD``."""
+        pinned = 0 if self.scheduler is None else self.scheduler.pd_evacuated_pinned()
+        reply = {"cmd": PD_EVACUATED_PINNED_CMD, "result": {"pinned": pinned}}
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
@@ -1205,6 +1291,86 @@ class EngineUtilityHandler:
             )
         if "error" not in reply:
             self.engine.resume_generation()
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_parallel_switch(self, args: dict) -> dict:
+        """Move the weights in the arenas this (owner) server shares to the
+        layout of ``args["to"]``. Both servers must be stopped: nothing may
+        read the weights while they move. The reply's ``result``: seconds."""
+        to = args.get("to") if isinstance(args, dict) else None
+        if to not in ("guest", "owner"):
+            reply = {
+                "cmd": PARALLEL_SWITCH_CMD,
+                "error": 'args must be {"to": "guest" | "owner"}',
+            }
+        elif not self.engine.generation_paused():
+            reply = {
+                "cmd": PARALLEL_SWITCH_CMD,
+                "error": "stop this server first (weights_stopped)",
+            }
+        else:
+            reply = self._utility_on_every_rank(
+                PARALLEL_SWITCH_CMD,
+                "parallel_switch_to",
+                to,
+                bool(args.get("check")),
+                timeout=_remaining_timeout(args, 600.0),
+            )
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_kv_endpoint(self, args: dict) -> dict:
+        """This server's KV connector endpoint, or None without one."""
+        connector = getattr(self.scheduler, "kv_connector", None)
+        fn = getattr(connector, "kv_endpoint", None)
+        reply = {"cmd": KV_ENDPOINT_CMD, "result": fn() if callable(fn) else None}
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_kv_connect_peers(self, args: dict) -> dict:
+        """Every rank warms its transfer paths to ``args["peers"]`` (other
+        servers' `kv_endpoint`s) in the background; returns at once."""
+        peers = args.get("peers") if isinstance(args, dict) else None
+        if not isinstance(peers, list):
+            reply = {
+                "cmd": KV_CONNECT_PEERS_CMD,
+                "error": 'args must be {"peers": [endpoint, ...]}',
+            }
+        else:
+            reply = self._utility_on_every_rank(
+                KV_CONNECT_PEERS_CMD,
+                "kv_connect_peers",
+                peers,
+                timeout=_remaining_timeout(args, 60.0),
+            )
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_pd_source_retired(self, args: dict) -> dict:
+        """`PD_SOURCE_RETIRED_CMD` on this engine's scheduler, between steps."""
+        host = args.get("host") if isinstance(args, dict) else None
+        port = args.get("handshake_port") if isinstance(args, dict) else None
+        if not isinstance(host, str) or not host or isinstance(port, bool):
+            port = None
+        try:
+            port = None if port is None else int(port)
+        except (TypeError, ValueError):
+            port = None
+        if port is None or self.scheduler is None:
+            reply = {
+                "cmd": PD_SOURCE_RETIRED_CMD,
+                "error": 'args must be {"host": str, "handshake_port": int}',
+            }
+        else:
+            # Transfer ids the retiring P still serves (its `pd_retire`'s
+            # ``still_served``): those keep pulling.
+            served = args.get("still_served") or ()
+            if not isinstance(served, (list, tuple)):
+                served = ()
+            result = self.scheduler.pd_source_retired(host, port, still_served=served)
+            logger.info(f"{self.label}: P/D source {host}:{port} retired: {result}")
+            reply = {"cmd": PD_SOURCE_RETIRED_CMD, "result": result}
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 

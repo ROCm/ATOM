@@ -20,12 +20,15 @@ from .logprobs import (
 )
 from .protocol import (
     CHAT_COMPLETION_CHUNK_OBJECT,
+    PARALLEL_SWITCH_EVACUATED,
+    PARALLEL_SWITCH_UNRECEIVED,
     STREAM_DONE_MESSAGE,
     TOOL_CHOICE_VALUES,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ServerAborted,
     ended_by_stop,
+    evacuated_frame,
     openai_stop_reason_with_calls,
     server_aborted_frames,
 )
@@ -497,9 +500,27 @@ async def stream_chat_response(
     # disconnect closes the generator before then, leaving this True so the
     # finally aborts the still-running seq; normal completion flips it to False.
     pending = [] if any_logprobs else None
+    # what this stream made, for an evacuation's last frame
+    generated: list[int] = []
+    # A stream another decode began and a parallel switch evacuated
+    # (`atom_resume`): what it made counts as output and its text was sent.
+    # The parsers run over that text first, their deltas dropped, so the next
+    # ones continue where it stopped; its role chunk was sent too.
+    resumed_tokens = getattr(stream_collector, "resumed_tokens", 0)
+    if resumed_tokens:
+        num_tokens_output = resumed_tokens
+        for kind, _ in _chat_deltas(
+            reasoning_filter,
+            tool_parser,
+            getattr(stream_collector, "resumed_text", ""),
+            False,
+            None,
+        ):
+            has_tool_calls |= kind == "tool_call_args"
+    unsent = getattr(stream_collector, "resumed_unsent_text", "")
     aborted = True
     try:
-        role_sent = False
+        role_sent = bool(resumed_tokens)
         while True:
             chunk_data = await stream_collector.get()
             if any_logprobs and chunk_data.get("finish_reason") == "logprob_error":
@@ -525,9 +546,13 @@ async def stream_chat_response(
                 )
                 role_sent = True
             new_text = chunk_data["text"]
+            if unsent:
+                # The evacuated decode's text it had not sent yet.
+                new_text, unsent = unsent + new_text, ""
             if chunk_data.get("finish_reason"):
                 engine_finish_reason = chunk_data["finish_reason"]
             num_tokens_output += len(chunk_data.get("token_ids", []))
+            generated.extend(chunk_data.get("token_ids", ()))
             _ct = chunk_data.get("num_cached_tokens", 0)
             if _ct:
                 num_cached_tokens = _ct
@@ -599,7 +624,23 @@ async def stream_chat_response(
         )
     except ServerAborted as exc:
         aborted = False  # the engine ended it: nothing left to abort there
-        yield server_aborted_frames(exc)
+        if exc.why == PARALLEL_SWITCH_UNRECEIVED:
+            # Nothing made, no KV pulled yet: the next decode pulls it from P.
+            yield evacuated_frame([], None, None, pull=True)
+        elif exc.why == PARALLEL_SWITCH_EVACUATED:
+            # Which tokens' text the client has: the router hands it on.
+            detok = getattr(stream_collector, "detokenizer", None)
+            handoff = getattr(stream_collector, "final_kv_transfer_params", None)
+            # Tokens of the last step merged into the abort chunk: made, never
+            # decoded here (`text_tokens` stops before them).
+            generated.extend(getattr(stream_collector, "final_token_ids", ()))
+            yield evacuated_frame(
+                generated,
+                None if detok is None else detok.read_offset,
+                handoff if (handoff or {}).get("pd_evacuated") else None,
+            )
+        else:
+            yield server_aborted_frames(exc)
     finally:
         if any_logprobs:
             for tracker in stream_collector.trackers:
