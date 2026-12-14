@@ -394,6 +394,12 @@ def compute_rollout_correction_weights(
         rollout_is_seq_reduction,
     )
 
+    # Masking non-finite rollout log-probs can remove every response token.
+    # Neither the weight extrema nor the effective sample size is defined then.
+    mask_count = response_mask.sum().item()
+    if mask_count == 0:
+        return torch.zeros_like(is_weights), {}
+
     # Metrics
     metrics: dict[str, float] = {}
     mask_bool = response_mask.bool()
@@ -436,7 +442,6 @@ def compute_rollout_correction_weights(
         )
 
     # Std
-    mask_count = response_mask.sum()
     if mask_count > 1:
         w_clamped = is_weights.clamp(min=0.0, max=threshold_upper)
         m_c = _masked_mean(w_clamped, response_mask)

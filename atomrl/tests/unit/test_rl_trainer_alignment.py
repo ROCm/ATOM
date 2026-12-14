@@ -1170,3 +1170,47 @@ def test_native_masks_bad_rollout_before_is_and_token_count(mode, backend) -> No
             ratio, updated, "sequence" if mode == "sequence" else "token"
         )
         assert weights.tolist() == [[0, 1, 0, 1]]
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize("one_valid", [False, True])
+def test_native_rollout_is_metrics_after_masking(level, normalize, one_valid) -> None:
+    from atomrl.algorithms.rollout_correction import (
+        compute_rollout_correction_and_add_to_batch,
+    )
+    from atomrl.core.config import RolloutCorrectionConfig
+    from atomrl.core.protocol import DataProto
+
+    trainer = _force_on_policy_trainer(**{"algorithm.force_on_policy_ratio": False})
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    last = -1.0 if one_valid else float("inf")
+    tensors = trainer._rollout_batch_tensors(
+        sequences=torch.ones(2, 3, dtype=torch.long),
+        seq_mask=torch.ones(2, 3),
+        prompt_lengths=[2, 2],
+        response_mask=torch.tensor([[0, 1], [0, 1]]),
+        old_log_probs=torch.tensor([[0.0, -1.0], [0.0, -1.0]]),
+        ref_log_probs=None,
+        rewards=torch.ones(2),
+        rollout_lp=torch.tensor([[0.0, float("nan")], [0.0, last]]),
+        rollout_ragged={},
+    )
+    config = RolloutCorrectionConfig(
+        rollout_is=level, rollout_is_threshold=2.0, rollout_is_batch_normalize=normalize
+    )
+    batch, metrics = compute_rollout_correction_and_add_to_batch(
+        DataProto(tensors=tensors), config
+    )
+
+    expected = torch.tensor([[0, 0], [0, int(one_valid)]])
+    assert torch.equal(batch["response_mask"], expected)
+    assert torch.equal(batch["rollout_is_weights"], expected.float())
+    assert torch.isfinite(batch["rollout_log_probs"]).all()
+    assert all(math.isfinite(value) for value in metrics.values())
+    assert "rollout_corr/kl" in metrics
+    ess = "rollout_corr/rollout_is_eff_sample_size"
+    if one_valid:
+        assert metrics[ess] == pytest.approx(1.0)
+    else:
+        assert ess not in metrics
