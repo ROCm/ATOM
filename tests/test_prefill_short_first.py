@@ -23,7 +23,7 @@ from conftest import MockConfig
 from atom.model_engine import prefill_order
 from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.prefill_order import ARRIVAL_ORDER, ShortFirstOrder
-from atom.model_engine.scheduler import DecodeScheduler, Scheduler
+from atom.model_engine.scheduler import ChunkKind, DecodeScheduler, Scheduler
 from atom.model_engine.sequence import SequenceStatus
 from atom.utils import envs
 
@@ -83,13 +83,13 @@ def _tokens(taken):
     return [tokens for _, tokens in taken]
 
 
-def _ahead(sched, left=None):
-    """What the order counts for the requests ahead of the long prompts, with
-    `left` tokens of the step for them (the whole step by default): its walk
-    of `waiting`, then its count."""
+def _skips(sched, seq):
+    """Steps that have overtaken `seq`, the last one included: the order
+    charges a step when the next one starts."""
     order = sched.prefill_order
-    left = sched.max_num_batched_tokens if left is None else left
-    return order._ahead(sched, order._order_waiting(sched), left)
+    latest, unserved = order._last_step()
+    last = prefill_order._arrival(seq) < latest and any(seq is u for u in unserved)
+    return order._overtaken.get(seq.id, 0) + last
 
 
 def _two_long_two_short(sched, seq_factory):
@@ -135,9 +135,28 @@ def test_short_requests_go_ahead_of_long_prompts(monkeypatch, seq_factory):
     assert _step(sched) == [(b, 8)]
 
 
-def test_long_prompts_in_progress_go_before_waiting_long_ones(monkeypatch, seq_factory):
-    """What the short requests leave of a step goes to the long prompts in
-    progress first, then to a long one still waiting."""
+def test_long_prompts_alone_go_as_in_arrival_order(monkeypatch, seq_factory):
+    """With no request to go ahead of them the long prompts in progress are
+    resumed before Phase 2 admits, and nothing is held back: step for step
+    what arrival order gives."""
+    steps = []
+    for rows in (0, 4):
+        sched = _sched(monkeypatch, rows=rows, max_num_batched_tokens=24)
+        prompts = [_prompt(seq_factory, 1000 * i, 40) for i in range(1, 6)]
+        taken = []
+        for tick in range(12):
+            if tick < len(prompts):
+                sched.add(prompts[tick])
+            taken.append([(prompts.index(seq), n) for seq, n in _step(sched)])
+        steps.append(taken)
+    assert steps[0] == steps[1]
+    assert steps[1][1] == [(0, 8), (1, 8)] and steps[1][2] == [(0, 8), (1, 8), (2, 8)]
+
+
+def test_long_prompts_in_progress_take_what_admission_leaves(monkeypatch, seq_factory):
+    """With a short request waiting, Phase 2 admits inside the step less the
+    tokens held for the long prompts in progress: the short requests, then a
+    long one still waiting. The long prompts in progress take the rest."""
     sched = _sched(monkeypatch, rows=4, max_num_batched_tokens=32)
     p1 = _prompt(seq_factory, 1000, 40)
     p2 = _prompt(seq_factory, 2000, 40)
@@ -147,7 +166,9 @@ def test_long_prompts_in_progress_go_before_waiting_long_ones(monkeypatch, seq_f
     s1 = _prompt(seq_factory, 4000, 4)
     s2 = _prompt(seq_factory, 5000, 4)
     sched.extend([waiting_long, s1, s2])
-    assert _step(sched) == [(p1, 8), (p2, 8), (s1, 4), (s2, 4), (waiting_long, 8)]
+    assert _step(sched) == [(s1, 4), (s2, 4), (waiting_long, 8), (p1, 8), (p2, 8)]
+    # Nobody waits now: all three go before admission, once each.
+    assert _step(sched) == [(p1, 8), (p2, 8), (waiting_long, 8)]
 
 
 def test_long_prompt_in_progress_keeps_its_tokens_of_every_step(
@@ -163,9 +184,9 @@ def test_long_prompt_in_progress_keeps_its_tokens_of_every_step(
     for tick in range(4):
         sched.extend(_shorts(seq_factory, tick))
         taken = _step(sched)
-        assert taken[0] == (a, 8)
-        assert _tokens(taken) == [8, 4, 4]
-    assert sched.prefill_order.skips(a) == 0
+        assert taken[-1] == (a, 8)
+        assert _tokens(taken) == [4, 4, 8]
+    assert _skips(sched, a) == 0
     assert _tokens(_step(sched)) == [4, 4, 4, 4]
 
 
@@ -178,7 +199,7 @@ def test_a_queue_of_short_requests_alone_overtakes_nobody(monkeypatch, seq_facto
     sched.extend(shorts)
     for step in range(5):
         assert _step(sched) == [(seq, 4) for seq in shorts[4 * step : 4 * step + 4]]
-        assert [sched.prefill_order.skips(seq) for seq in shorts] == [0] * 20
+        assert [_skips(sched, seq) for seq in shorts] == [0] * 20
 
 
 def test_a_long_prompt_is_admitted_after_exactly_max_skips_overtakes(
@@ -192,15 +213,14 @@ def test_a_long_prompt_is_admitted_after_exactly_max_skips_overtakes(
     a = _prompt(seq_factory, 1000, 40)
     b = _prompt(seq_factory, 2000, 40)
     sched.extend([a, b])
-    order = sched.prefill_order
     for tick in range(3):
         sched.extend(_shorts(seq_factory, tick))
         assert _tokens(_step(sched)) == [4, 4, 4, 4]
-        assert (order.skips(a), order.skips(b)) == (tick + 1, tick + 1)
+        assert (_skips(sched, a), _skips(sched, b)) == (tick + 1, tick + 1)
     for tick in range(3, 8):
         sched.extend(_shorts(seq_factory, tick))
         assert _step(sched) == [(a, 8), (b, 8)]
-    assert (order.skips(a), order.skips(b)) == (3, 3)
+    assert (_skips(sched, a), _skips(sched, b)) == (3, 3)
     assert _tokens(_step(sched)) == [4, 4, 4, 4]
 
 
@@ -217,7 +237,7 @@ def test_arrival_is_the_request_clock_not_its_id(monkeypatch, seq_factory):
     sched.add(long)
     sched.extend(shorts)
     assert _step(sched) == [(seq, 4) for seq in shorts[:4]]
-    assert sched.prefill_order.skips(long) == 1
+    assert _skips(sched, long) == 1
     assert _step(sched)[0] == (long, 8)
 
 
@@ -239,11 +259,11 @@ def test_repeated_short_arrivals_do_not_starve_a_long_prompt(
     assert long.num_cached_tokens == 64
     if where == "running":
         assert all(tokens == 8 for tokens in history)
-        assert sched.prefill_order.skips(long) == 0
+        assert _skips(sched, long) == 0
     else:
         assert history[:2] == [0, 0]
         assert all(tokens == 8 for tokens in history[2:])
-        assert sched.prefill_order.skips(long) == 2
+        assert _skips(sched, long) == 2
 
 
 def test_a_long_prompt_in_progress_that_gets_nothing_ages_too(monkeypatch, seq_factory):
@@ -256,15 +276,48 @@ def test_a_long_prompt_in_progress_that_gets_nothing_ages_too(monkeypatch, seq_f
     p2 = _prompt(seq_factory, 2000, 64)
     sched.extend([p1, p2])
     assert _step(sched) == [(p1, 8), (p2, 8)]
-    order = sched.prefill_order
     for tick in range(2):
         sched.extend(_shorts(seq_factory, tick))
         taken = _step(sched)
-        assert taken[0] == (p1, 8)
+        assert taken[-1] == (p1, 8)
         assert p2 not in dict(taken)
-        assert (order.skips(p1), order.skips(p2)) == (0, tick + 1)
+        assert (_skips(sched, p1), _skips(sched, p2)) == (0, tick + 1)
     sched.extend(_shorts(seq_factory, 2))
     assert _step(sched) == [(p2, 8), (p1, 8)]
+
+
+def test_prompts_resumed_before_admission_overtake_too(monkeypatch, seq_factory):
+    """A step charges an overtake for prefill given to a later arrival, to one
+    already in progress as much as to one it admits. `late` queues last,
+    behind two long prompts that arrived before it and a short one that
+    arrived after it; the three fill the step."""
+    sched = _sched(monkeypatch, rows=8, max_num_batched_tokens=24)
+    short = _prompt(seq_factory, 1000, 12)
+    longs = [_prompt(seq_factory, 2000 + 1000 * i, 64) for i in range(2)]
+    late = _prompt(seq_factory, 9000, 64)
+    for at, seq in enumerate([*longs, late, short]):
+        seq.arrive_time = 1.0 + at
+    sched.extend([short, *longs, late])
+    assert _step(sched) == [(short, 8), (longs[0], 8), (longs[1], 8)]
+    assert _skips(sched, late) == 1
+    # All three are in progress now, the short one with 4 tokens left; nobody
+    # is admitted, and the short one overtakes `late` again.
+    assert _step(sched) == [(short, 4), (longs[0], 8), (longs[1], 8)]
+    assert _skips(sched, late) == 2
+
+
+def test_long_prompts_resumed_before_admission_overtake_too(monkeypatch, seq_factory):
+    """The same with long prompts alone, which fill the 16-token step before
+    admission: `late`, the earliest arrival, is overtaken every step."""
+    sched = _sched(monkeypatch, rows=4)
+    longs = [_prompt(seq_factory, 2000 + 1000 * i, 64) for i in range(2)]
+    late = _prompt(seq_factory, 9000, 64)
+    for at, seq in enumerate([late, *longs]):
+        seq.arrive_time = 1.0 + at
+    sched.extend([*longs, late])
+    for step in range(3):
+        assert _step(sched) == [(longs[0], 8), (longs[1], 8)]
+        assert _skips(sched, late) == step + 1
 
 
 def test_a_prompt_in_progress_with_little_left_is_a_short_request(
@@ -299,21 +352,20 @@ def test_a_prompt_held_at_a_checkpoint_is_neither_resumed_nor_overtaken(
     for tick in range(3):
         sched.extend(_shorts(seq_factory, tick, n=2))
         taken = _step(sched)
-        assert taken[0] == (other, 8)
+        assert taken[-1] == (other, 8)
         assert held not in dict(taken)
-    assert sched.prefill_order.skips(held) == 0
+    assert _skips(sched, held) == 0
     del sched._checkpoint_holds[held.id]
     sched.extend(_shorts(seq_factory, 3, n=2))
-    assert _step(sched)[0] == (held, 8)
+    assert _step(sched)[-1] == (held, 8)
 
 
 def test_long_prompt_takes_its_chunk_when_no_seat_is_free(monkeypatch, seq_factory):
     """Phase 2 admits a waiting request only into a free seat of `running`.
-    Short requests that find none are not this step's, so nothing is held for
-    them: the long prompt in progress takes its whole chunk, as in arrival
-    order, not just the tokens held for it. With one seat free, one short
-    request's tokens are left. Here a step is 24 tokens, a long prompt's chunk
-    16 and 8 are held for it."""
+    Short requests that find none take nothing of the step, and the long
+    prompt in progress takes its whole chunk, as in arrival order, not just
+    the tokens held for it. Here a step is 24 tokens, a long prompt's chunk 16
+    and 8 are held for it."""
     sched = _sched(
         monkeypatch,
         rows=4,
@@ -333,45 +385,39 @@ def test_long_prompt_takes_its_chunk_when_no_seat_is_free(monkeypatch, seq_facto
     assert _step(sched) == [(long, 16)]
     assert list(sched.waiting) == shorts
     sched.running.remove(decoding[0])  # a decode ends
-    assert _step(sched) == [(long, 16), (shorts[0], 4)]
+    assert _step(sched) == [(shorts[0], 4), (long, 16)]
     assert _step(sched) == [(long, 16)]
-    # Three more end: the three short requests get in, and the long prompt
-    # leaves them their 12 tokens.
-    for seq in decoding[1:]:
+    # Two more end: two short requests get in, and 16 tokens are left.
+    for seq in decoding[1:3]:
         sched.running.remove(seq)
-    assert _step(sched) == [(long, 12), *((seq, 4) for seq in shorts[1:])]
+    assert _step(sched) == [(shorts[1], 4), (shorts[2], 4), (long, 16)]
 
 
 def test_a_free_seat_is_the_front_tier_s_first(monkeypatch, seq_factory):
     """One seat, a short request and behind it a long prompt that has reached
-    the bound: Phase 2 admits the long prompt, so its chunk is what the long
-    prompt in progress leaves of the step, not the short request's 4 tokens."""
-    sched = _sched(
-        monkeypatch,
-        rows=4,
-        max_skips=1,
-        max_num_seqs=6,
-        max_num_batched_tokens=24,
-        long_prefill_token_threshold=16,
-    )
+    the bound: Phase 2 admits the long prompt, and the long prompt in progress
+    takes what that leaves of the step."""
+    sched = _sched(monkeypatch, rows=4, max_skips=1, max_num_seqs=6)
     in_progress = _prompt(seq_factory, 1000, 96)
     sched.add(in_progress)
-    assert _step(sched) == [(in_progress, 16)]
+    assert _step(sched) == [(in_progress, 8)]
     aged = _prompt(seq_factory, 2000, 40)
-    shorts = _shorts(seq_factory, 0, n=5)
+    shorts = _shorts(seq_factory, 0, n=3)
     sched.extend([aged, *shorts])
-    # Five seats: the short requests ask 20 of the 24 tokens, four get in.
-    assert _step(sched) == [(in_progress, 8), *((seq, 4) for seq in shorts[:4])]
-    assert list(sched.waiting) == [shorts[4], aged]
-    assert sched.prefill_order.skips(aged) == 1
-    assert _step(sched) == [(in_progress, 8), (aged, 16)]
+    # Two of the three short requests fit beside the 8 tokens held.
+    assert _step(sched) == [(shorts[0], 4), (shorts[1], 4), (in_progress, 8)]
+    assert list(sched.waiting) == [shorts[2], aged]
+    assert _skips(sched, aged) == 1
+    sched.max_num_seqs = 4  # one seat left
+    assert _step(sched) == [(aged, 8), (in_progress, 8)]
+    assert list(sched.waiting) == [shorts[2]]
 
 
 def test_long_prompt_leaves_only_what_the_kv_pool_can_take(monkeypatch, seq_factory):
     """Phase 2 allocates as it admits and stops at the first request the pool
     no longer takes. Each short request fits the one free block on its own;
-    together only the first does, so only its 4 tokens are left for it and the
-    long prompt in progress takes its whole chunk."""
+    together only the first does, and the long prompt in progress takes its
+    whole chunk of what is left."""
     sched = _sched(
         monkeypatch,
         rows=4,
@@ -384,7 +430,7 @@ def test_long_prompt_leaves_only_what_the_kv_pool_can_take(monkeypatch, seq_fact
     assert _step(sched) == [(long, 16)]
     shorts = _shorts(seq_factory, 0)
     sched.extend(shorts)
-    assert _step(sched) == [(long, 16), (shorts[0], 4)]
+    assert _step(sched) == [(shorts[0], 4), (long, 16)]
     assert list(sched.waiting) == shorts[1:]
 
 
@@ -393,8 +439,8 @@ def test_a_request_that_prefills_in_one_piece_is_left_all_or_nothing(
 ):
     """Phase 2 puts a request that cannot be chunked back, and stops
     admitting, when the step has less left than all of it. One at the front
-    that does not fit beside the tokens held for the long prompt is left
-    nothing, so the long prompt in progress takes its whole chunk, as in
+    that does not fit beside the tokens held for the long prompt takes
+    nothing, and the long prompt in progress takes its whole chunk, as in
     arrival order. Here a step is 256 tokens, a long prompt's chunk 128 and
     64 are held for it."""
     sched = _sched(
@@ -414,88 +460,80 @@ def test_a_request_that_prefills_in_one_piece_is_left_all_or_nothing(
     )
     shorts = _shorts(seq_factory, 0, n=2)
     sched.extend([whole, *shorts])
-    assert _step(sched) == [(long, 128), (shorts[0], 4), (shorts[1], 4)]
-    assert sched.prefill_order.skips(whole) == 1
+    assert _step(sched) == [(shorts[0], 4), (shorts[1], 4), (long, 128)]
+    assert _skips(sched, whole) == 1
     # In the front tier now: 200 tokens in one piece, 192 beside the held 64.
     assert _step(sched) == [(long, 128)]
     assert list(sched.waiting) == [whole]
 
 
-def test_a_request_cut_short_is_left_what_lands_on_the_chunk_grid(
-    monkeypatch, seq_factory
-):
-    """Phase 2 floors a chunk it cuts short onto the 64-token chunk grid, and
-    admits none under one grid step into a batch that has tokens already."""
-    sched = _sched(
-        monkeypatch,
-        rows=200,
-        max_num_batched_tokens=256,
-        long_prefill_token_threshold=0,
-        max_model_len=512,
-    )
-    sched.add(_prompt(seq_factory, 1000, 200))
-    assert _ahead(sched, left=200) == (200, sched._chunk_cost(0, 200))
-    assert _ahead(sched, left=150) == (128, sched._chunk_cost(0, 128))
-    assert _ahead(sched, left=40) == (0, 0.0)
-
-
-def test_a_chunk_that_would_not_pass_the_hit_is_left_nothing(monkeypatch, seq_factory):
-    """A replayed hit starts its forward below the hit. A chunk cut so short
-    that it ends at or below the hit only recomputes rows the cache holds:
-    Phase 2 puts the request back for a step with more room."""
-    sched = _sched(
-        monkeypatch,
-        rows=200,
-        max_num_batched_tokens=256,
-        long_prefill_token_threshold=0,
-        max_model_len=512,
-        enable_prefix_caching=True,
-    )
-    bm = sched.block_manager
-    prefix = list(range(100, 228))
-    first = seq_factory(prefix)
-    bm.allocate(first, 0)
-    bm.hash_blocks(first, len(prefix))
-    bm.deallocate(first)
-    hot = seq_factory(prefix + list(range(500, 572)))
-    sched.add(hot)
-    assert _ahead(sched) == (72, sched._chunk_cost(128, 72))
-    # The whole hit is replayed: 200 rows from 0, of which 100 fit; 64 on the
-    # grid, which ends below the hit at 128.
-    monkeypatch.setattr(bm, "replay_start", lambda seq, start, *, hit: 0)
-    assert _ahead(sched, left=200) == (200, sched._chunk_cost(0, 200))
-    assert _ahead(sched, left=100) == (0, 0.0)
-    assert _ahead(sched, left=192) == (192, sched._chunk_cost(0, 192))
-
-
-def test_a_request_the_coalescer_makes_wait_is_left_nothing(monkeypatch, seq_factory):
-    """Under the local coalescer Phase 2 defers a request whose prefix another
-    request is still prefilling. Nothing is held for it or for those behind
-    it, as the scheduler's own probe counts them."""
+def _one_long_and_shorts(monkeypatch, seq_factory, n, **config):
+    """A long prompt 16 tokens in and `n` short requests of 4 tokens waiting.
+    A step is 24 tokens, a long prompt's chunk 16, and 8 are held for it."""
     sched = _sched(
         monkeypatch,
         rows=4,
         max_num_batched_tokens=24,
         long_prefill_token_threshold=16,
+        **config,
     )
     long = _prompt(seq_factory, 1000, 96)
     sched.add(long)
     assert _step(sched) == [(long, 16)]
-    shorts = _shorts(seq_factory, 0)
+    shorts = _shorts(seq_factory, 0, n=n)
     sched.extend(shorts)
+    return sched, long, shorts
+
+
+def test_the_long_prompt_takes_what_a_deferred_request_leaves(monkeypatch, seq_factory):
+    """Under the local coalescer Phase 2 defers a request whose prefix another
+    request is still prefilling. Nothing is foreseen of it: the long prompt in
+    progress takes what admission left, the deferred request's tokens too."""
+    sched, long, shorts = _one_long_and_shorts(monkeypatch, seq_factory, n=3)
     monkeypatch.setattr(sched, "_local_prefill_coalescing", True)
     monkeypatch.setattr(
-        sched, "_waits_for_inflight_prefix", lambda seq, cached: seq is shorts[0]
+        sched, "_wait_for_inflight_prefix", lambda seq, cached: seq is shorts[0]
     )
-    assert _ahead(sched) == (0, 0.0)
-    monkeypatch.setattr(sched, "_waits_for_inflight_prefix", lambda seq, cached: False)
-    assert _ahead(sched) == (16, 4 * sched._chunk_cost(0, 4))
+    assert _step(sched) == [(shorts[1], 4), (shorts[2], 4), (long, 16)]
+    assert list(sched.waiting) == [shorts[0]]
+
+
+@pytest.mark.parametrize("limit", [None, 64])
+def test_the_long_prompt_takes_what_a_dynamic_chunk_leaves(
+    monkeypatch, seq_factory, limit
+):
+    """Phase 2 sizes a first chunk by its own rules, the dynamic chunk limit
+    of pipeline parallelism among them. Whatever it gives a short request, the
+    long prompt in progress takes the rest of the step. Here a step is 256
+    tokens, a chunk at most 192 and 64 are held for the long prompt."""
+    sched = _sched(
+        monkeypatch,
+        rows=200,
+        long_rows=64,
+        max_num_batched_tokens=256,
+        long_prefill_token_threshold=192,
+        max_model_len=1024,
+    )
+    long = _prompt(seq_factory, 1000, 800)
+    sched.add(long)
+    assert _step(sched) == [(long, 192)]
+    short = _prompt(seq_factory, 5000, 200)
+    sched.add(short)
+    if limit is None:
+        assert _step(sched) == [(short, 192), (long, 64)]
+        return
+    monkeypatch.setattr(
+        sched,
+        "_dynamic_chunk_limit",
+        lambda history, kind: limit if kind is ChunkKind.FIRST else None,
+    )
+    assert _step(sched) == [(short, 64), (long, 192)]
 
 
 def test_a_drain_holds_the_waiting_requests_where_they_are(monkeypatch, seq_factory):
     """`admission_closed`: Phase 2 passes over every request that has produced
-    no token until the drain ends. They are not reordered, nothing is held for
-    them and no step counts against them."""
+    no token until the drain ends. They are not reordered, the long prompt in
+    progress is resumed as in arrival order and no step counts against them."""
     sched = _sched(
         monkeypatch,
         rows=4,
@@ -506,14 +544,15 @@ def test_a_drain_holds_the_waiting_requests_where_they_are(monkeypatch, seq_fact
     sched.add(long)
     assert _step(sched) == [(long, 16)]
     waiting_long = _prompt(seq_factory, 2000, 40)
-    shorts = _shorts(seq_factory, 0)
+    shorts = _shorts(seq_factory, 0, n=2)
     sched.extend([waiting_long, *shorts])
     sched.admission_closed = True
     assert _step(sched) == [(long, 16)]
     assert list(sched.waiting) == [waiting_long, *shorts]
-    assert sched.prefill_order.skips(waiting_long) == 0
+    assert _skips(sched, waiting_long) == 0
     sched.admission_closed = False
-    assert _step(sched) == [(long, 8), *((seq, 4) for seq in shorts)]
+    assert _step(sched) == [(shorts[0], 4), (shorts[1], 4), (long, 16)]
+    assert list(sched.waiting) == [waiting_long]
 
 
 def test_a_request_keeps_its_count_wherever_it_waits(monkeypatch, seq_factory):
@@ -523,7 +562,6 @@ def test_a_request_keeps_its_count_wherever_it_waits(monkeypatch, seq_factory):
     where a step's walk does not reach: it is still ahead of the short
     requests afterwards."""
     sched = _sched(monkeypatch, rows=4, max_skips=1, max_num_seqs=512)
-    order = sched.prefill_order
     gone = [_prompt(seq_factory, 100_000 + 100 * i, 40) for i in range(398)]
     blocked = _prompt(seq_factory, 1000, 40)
     aged = _prompt(seq_factory, 2000, 40)
@@ -537,18 +575,18 @@ def test_a_request_keeps_its_count_wherever_it_waits(monkeypatch, seq_factory):
         no_room.setattr(
             bm,
             "can_allocate_memoized",
-            lambda seq, *out: -1 if seq is blocked else probe(seq, *out),
+            lambda seq: -1 if seq is blocked else probe(seq),
         )
         no_room.setattr(
             bm,
             "can_allocate",
             lambda seq, *args, **kw: -1 if seq is blocked else exact(seq, *args, **kw),
         )
-        assert [order.skips(seq) for seq in (gone[0], blocked, aged)] == [1, 1, 1]
+        assert [_skips(sched, seq) for seq in (gone[0], blocked, aged)] == [1, 1, 1]
         # The aborted requests leave: 400 counts for 6 requests, the sweep.
         sched.schedule()
         assert list(sched.waiting) == [blocked, aged]
-        assert [order.skips(seq) for seq in (gone[0], blocked, aged)] == [0, 1, 1]
+        assert [_skips(sched, seq) for seq in (gone[0], blocked, aged)] == [0, 1, 1]
     sched.extend(_shorts(seq_factory, 1))
     assert _step(sched) == [(blocked, 8), (aged, 8)]
 
@@ -586,10 +624,10 @@ def test_a_step_the_delayer_holds_overtakes_nobody(monkeypatch, seq_factory):
     sched.extend(_shorts(seq_factory, 0))
     delayer.allow = False
     sched.schedule()
-    assert sched.prefill_order.skips(long_one) == 0
+    assert _skips(sched, long_one) == 0
     delayer.allow = True
     assert _tokens(_step(sched)) == [4, 4, 4, 4]
-    assert sched.prefill_order.skips(long_one) == 1
+    assert _skips(sched, long_one) == 1
 
 
 def test_a_step_without_kv_room_overtakes_nobody(monkeypatch, seq_factory):
@@ -598,17 +636,17 @@ def test_a_step_without_kv_room_overtakes_nobody(monkeypatch, seq_factory):
     sched.add(long)
     bm = sched.block_manager
     with monkeypatch.context() as no_room:
-        no_room.setattr(bm, "can_allocate_memoized", lambda seq, *out: -1)
+        no_room.setattr(bm, "can_allocate_memoized", lambda seq: -1)
         no_room.setattr(bm, "can_allocate", lambda *args, **kwargs: -1)
         for _ in range(4):
             _batch, selected = sched.schedule()
             assert not selected
-    assert sched.prefill_order.skips(long) == 0
+    assert _skips(sched, long) == 0
     assert long in sched.waiting
     for tick in range(2):
         sched.extend(_shorts(seq_factory, tick))
         assert long not in dict(_step(sched))
-    assert sched.prefill_order.skips(long) == 2
+    assert _skips(sched, long) == 2
     assert _step(sched)[0] == (long, 8)
 
 
@@ -626,7 +664,7 @@ def test_preemption_victim_stays_ahead_of_short_requests(monkeypatch, seq_factor
     assert _step(sched) == [(victim, 8), (shorts[0], 4), (shorts[1], 4)]
     # Admitted again, it is a long prompt in progress like any other: the
     # short requests take the step but the tokens held for it.
-    assert _step(sched) == [(victim, 8), (shorts[2], 4), (shorts[3], 4)]
+    assert _step(sched) == [(shorts[2], 4), (shorts[3], 4), (victim, 8)]
 
 
 def test_request_that_cannot_be_admitted_is_not_overtaken(monkeypatch, seq_factory):
@@ -643,7 +681,7 @@ def test_request_that_cannot_be_admitted_is_not_overtaken(monkeypatch, seq_facto
     monkeypatch.setattr(
         bm,
         "can_allocate_memoized",
-        lambda seq, *out: -1 if seq is blocked else probe(seq, *out),
+        lambda seq: -1 if seq is blocked else probe(seq),
     )
     monkeypatch.setattr(
         bm,
@@ -652,7 +690,7 @@ def test_request_that_cannot_be_admitted_is_not_overtaken(monkeypatch, seq_facto
     )
     assert _step(sched) == [(s1, 4), (long_one, 8)]
     assert list(sched.waiting) == [blocked, s2]
-    assert sched.prefill_order.skips(blocked) == 0
+    assert _skips(sched, blocked) == 0
 
 
 @pytest.mark.parametrize(
@@ -669,9 +707,9 @@ def test_the_reordering_stops_at_a_request_that_is_not_admissible(
     probe = sched.block_manager.can_allocate_memoized
     seen = []
 
-    def checked(seq, *out):
+    def checked(seq):
         seen.append(seq)
-        return -1 if kind == "kv" and seq is barrier else probe(seq, *out)
+        return -1 if kind == "kv" and seq is barrier else probe(seq)
 
     monkeypatch.setattr(sched.block_manager, "can_allocate_memoized", checked)
     if kind == "aborted":
@@ -689,11 +727,9 @@ def test_the_reordering_stops_at_a_request_that_is_not_admissible(
         monkeypatch.setattr(
             sched.block_manager, "shared_prefix_pending", lambda seq: seq is barrier
         )
-    ahead = _ahead(sched)
+    assert sched.prefill_order._order_waiting(sched) is True
     assert list(sched.waiting) == [short, a, barrier, tail]
     assert tail not in seen
-    # What the request ahead of the long prompts will ask for: 4 tokens.
-    assert ahead == (4, sched._chunk_cost(0, 4))
     assert sched._partial_prefill_count == 0
 
 
@@ -713,48 +749,98 @@ def test_key_is_the_work_left_after_the_prefix_hit(monkeypatch, seq_factory):
     assert _step(sched) == [(hot, 4), (cold, 8)]
 
 
-def _over_cost_target(monkeypatch, seq_factory, rows, others):
-    """A rank of eight under DP cost balancing whose own prefill costs more
-    than the group's target: a long prompt 16 tokens in and two short requests
-    of 8 tokens waiting. 64 tokens a step, a long prompt at most 16 of them, 4
-    held for it; a chunk costs new tokens * (context + new / 2). `others`:
-    the cost each of the seven other ranks reports. Returns the scheduler and
-    what the step takes."""
+def _under_cost_target(monkeypatch, seq_factory, rows, others):
+    """A rank under DP cost balancing whose own prefill costs more than the
+    group's target: a long prompt 256 tokens in and two short requests of 64
+    tokens waiting. A step is 1024 tokens, a long prompt's chunk at most 256
+    of them, and 64 are held for it. A chunk costs new tokens * (context +
+    new / 2): a short request 2,048, the long prompt's whole chunk 98,304, and
+    the 64 held for it, sized one token up for the rounding, 18,752.5.
+    `others`: the cost each other rank reports. Returns the scheduler and the
+    tokens the step takes."""
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT", "0")
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_SLACK", "0.1")
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", "1")
     sched = _sched(
         monkeypatch,
         rows=rows,
-        long_rows=4,
-        max_num_batched_tokens=64,
-        long_prefill_token_threshold=16,
+        long_rows=64,
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=256,
+        max_model_len=2048,
         enable_dp_attention=True,
-        parallel_config=SimpleNamespace(data_parallel_size=8),
+        parallel_config=SimpleNamespace(data_parallel_size=1 + len(others)),
     )
-    delayer = _Delayer(others=[1e9] * 7)
+    delayer = _Delayer(others=[1e12] * len(others))
     sched.set_prefill_delayer(delayer)
-    long_one = _prompt(seq_factory, 1000, 64)
+    long_one = _prompt(seq_factory, 1000, 1024)
     sched.add(long_one)
-    assert _step(sched) == [(long_one, 16)]
-    sched.extend([_prompt(seq_factory, 2000, 8), _prompt(seq_factory, 3000, 8)])
-    delayer.others = [others] * 7
+    assert _step(sched) == [(long_one, 256)]
+    sched.extend([_prompt(seq_factory, 5000, 64), _prompt(seq_factory, 6000, 64)])
+    delayer.others = list(others)
     return sched, _tokens(_step(sched))
 
 
 def test_the_held_tokens_come_out_of_the_cost_target(monkeypatch, seq_factory):
-    """The target has room for the tokens held for the long prompt, not for
-    them and all the short requests ask. The long prompt takes its held
-    tokens, a short request the rest, and the step stays inside the target."""
-    sched, taken = _over_cost_target(monkeypatch, seq_factory, rows=8, others=71.0)
-    # Own cost 16 * (16 + 8) + 2 * 8 * 4 = 448 against seven ranks at 71: the
-    # target is 1.1 * 945 / 8 = 129.9. Less the 64 the short requests ask,
-    # 65.9 is 3 tokens of the long prompt; the 4 held for it are sized one
-    # token up, for the rounding, at 5 * (16 + 2.5) = 92.5. That leaves 37.4:
-    # one short request (32), not the other.
-    assert taken == [5, 8]
-    assert sched._tick_cost == pytest.approx(124.5)
-    assert sched._tick_cost_limit == pytest.approx(129.9, abs=0.05)
+    """Phase 2 runs under the group's target less the cost of the tokens held
+    for the long prompt, which takes what is left of the target after it. The
+    step stays inside the target."""
+    sched, taken = _under_cost_target(
+        monkeypatch, seq_factory, rows=64, others=[16540.0] * 7
+    )
+    # Own cost 98,304 + 2 * 2,048 = 102,400 against seven ranks at 16,540: the
+    # target is 1.1 * 218,180 / 8 = 29,999.75. Phase 2 has 11,247.25 of it and
+    # admits both short requests (4,096). The 25,903.75 left are 86 tokens of
+    # the long prompt, 64 on the chunk grid (64 * (256 + 32) = 18,432).
+    assert taken == [64, 64, 64]
+    assert sched._tick_cost == pytest.approx(22528.0)
+    assert sched._tick_cost_limit == pytest.approx(29999.75)
+
+
+def test_the_held_tokens_keep_their_cost_under_a_narrow_target(
+    monkeypatch, seq_factory
+):
+    """A target with room for little more than the tokens held for the long
+    prompt: Phase 2 has the little, the long prompt its held tokens."""
+    sched, taken = _under_cost_target(
+        monkeypatch, seq_factory, rows=64, others=[6150.0] * 7
+    )
+    # The target is 1.1 * 145,450 / 8 = 19,999.375, of which Phase 2 has
+    # 1,246.875: 49 tokens of the first short request (49 * 24.5 = 1,200.5).
+    # The 18,798.875 left are 65 tokens of the long prompt, 64 on the grid.
+    assert taken == [49, 64]
+    assert sched._tick_cost == pytest.approx(19632.5)
+
+
+@pytest.mark.parametrize("rows", [0, 64])
+def test_a_cost_target_below_the_held_tokens_is_kept(monkeypatch, seq_factory, rows):
+    """The target is less than the tokens held for the long prompt cost. Phase
+    2 admits nobody, the long prompt in progress takes what the target allows,
+    as in arrival order, and nothing rides on top of it."""
+    sched, taken = _under_cost_target(
+        monkeypatch, seq_factory, rows=rows, others=[1.0] * 7
+    )
+    # Against seven ranks at 1 the target is 1.1 * 102,407 / 8 = 14,080.96:
+    # 50 tokens of the long prompt (50 * (256 + 25) = 14,050).
+    assert taken == [50]
+    assert sched._tick_cost == pytest.approx(14050.0)
+    assert sched._tick_cost_limit == pytest.approx(14080.96, abs=0.01)
+
+
+@pytest.mark.parametrize("rows", [0, 64])
+def test_a_wide_cost_target_goes_to_short_requests_first(
+    monkeypatch, seq_factory, rows
+):
+    """A target with room for the short requests and more than the held
+    tokens: the same tokens as in arrival order, the short requests first."""
+    sched, taken = _under_cost_target(
+        monkeypatch, seq_factory, rows=rows, others=[6691.0]
+    )
+    # Against one rank at 6,691 the target is 1.1 * 109,091 / 2 = 60,000.05.
+    # The short requests take 4,096 of it; 55,904 are 165 tokens of the long
+    # prompt, 128 on the chunk grid.
+    assert taken == ([64, 64, 128] if rows else [128, 64, 64])
+    assert sched._tick_cost_limit == pytest.approx(60000.05)
 
 
 def test_the_work_left_counts_the_rows_a_replayed_hit_recomputes(
@@ -762,8 +848,7 @@ def test_the_work_left_counts_the_rows_a_replayed_hit_recomputes(
 ):
     """A hit whose state has to be rebuilt starts its forward below the hit
     (`BlockManager.replay_start`). Those rows are prefill too: the request is
-    keyed and its ask sized from where the forward starts, as Phase 2 sizes
-    it."""
+    keyed by the work from where its forward starts, as Phase 2 sizes it."""
     sched = _sched(monkeypatch, rows=4, enable_prefix_caching=True)
     bm = sched.block_manager
     prefix = list(range(100, 136))
@@ -772,59 +857,17 @@ def test_the_work_left_counts_the_rows_a_replayed_hit_recomputes(
     bm.hash_blocks(first, len(prefix))
     bm.deallocate(first)
     hot = seq_factory(prefix + [500, 501, 502, 503])
-    sched.add(hot)
-    assert _ahead(sched) == (4, sched._chunk_cost(36, 4))
+    short = _prompt(seq_factory, 2000, 4)
+    sched.extend([hot, short])
+    order = sched.prefill_order
+    order._order_waiting(sched)
+    assert list(sched.waiting) == [hot, short]
     # The hit replays its last block: 8 rows from 32, no longer a short request.
-    monkeypatch.setattr(bm, "replay_start", lambda seq, start, *, hit: start - 4 * hit)
-    assert _ahead(sched) == (0, 0.0)
-    sched.prefill_order.rows = 8
-    assert _ahead(sched) == (8, sched._chunk_cost(32, 8))
-
-
-@pytest.mark.parametrize("rows", [0, 8])
-def test_a_cost_target_below_the_held_tokens_is_kept(monkeypatch, seq_factory, rows):
-    """The target is less than the tokens held for the long prompt cost. The
-    long prompt in progress takes what the target allows, as in arrival order,
-    and nothing rides on top of it."""
-    sched, taken = _over_cost_target(monkeypatch, seq_factory, rows=rows, others=8.0)
-    # Against seven ranks at 8 the target is 1.1 * 504 / 8 = 69.3: 3 tokens of
-    # the long prompt (3 * (16 + 1.5) = 52.5), and no short request fits in
-    # the 16.8 left.
-    assert taken == [3]
-    assert sched._tick_cost == pytest.approx(52.5)
-    assert sched._tick_cost_limit == pytest.approx(69.3)
-
-
-def test_long_prompts_leave_the_cost_of_the_short_requests_ahead(
-    monkeypatch, seq_factory
-):
-    """Under the target the long prompt in progress takes what the short
-    request ahead of it does not ask for, not the whole target."""
-    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT", "0")
-    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_SLACK", "0.1")
-    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", "1")
-    sched = _sched(
-        monkeypatch,
-        rows=8,
-        long_rows=4,
-        max_num_batched_tokens=64,
-        long_prefill_token_threshold=16,
-        enable_dp_attention=True,
-        parallel_config=SimpleNamespace(data_parallel_size=2),
+    monkeypatch.setattr(
+        bm, "replay_start", lambda seq, start, *, hit: max(start - 4 * hit, 0)
     )
-    delayer = _Delayer(others=[1e9])
-    sched.set_prefill_delayer(delayer)
-    long_one = _prompt(seq_factory, 1000, 64)
-    sched.add(long_one)
-    assert _step(sched) == [(long_one, 16)]
-    short = _prompt(seq_factory, 2000, 8)
-    sched.add(short)
-    # Own cost 416 against one rank at 204: the target is 1.1 * 620 / 2 = 341.
-    # The short request asks 32 of it; 309 is 13 tokens of the long prompt
-    # (13 * (16 + 6.5) = 292.5), where the whole target would be 14.
-    delayer.others = [204.0]
-    assert _step(sched) == [(long_one, 13), (short, 8)]
-    assert sched._tick_cost_limit == pytest.approx(341.0)
+    order._order_waiting(sched)
+    assert list(sched.waiting) == [short, hot]
 
 
 @pytest.mark.parametrize("budget", [0, 4])

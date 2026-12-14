@@ -120,7 +120,8 @@ load a short request then waits a step for every long prompt ahead of it.
 
 The scheduler asks one object for that order, chosen when it is built
 (`atom/model_engine/prefill_order.py`): `ArrivalOrder`, or with
-`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`. It orders one
+`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`. It asks twice a
+step, before it admits from the waiting queue and after. The object orders one
 rank's requests inside a step the group has already agreed on; the delayer's
 decision, the cost target and the long-prefill cap are untouched. The order is:
 
@@ -128,14 +129,15 @@ decision, the cost target and the long-prefill cap are untouched. The order is:
    `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps have overtaken (the starvation
    bound, 0 = none) until its prefill is done;
 2. the requests with at most `N` new tokens left after prefix reuse;
-3. the long prompts: those in progress take what the requests above leave of
-   the step, and at least `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens of it;
-   the ones still waiting come after them. A waiting request above counts
-   only where the step can admit it: a seat free in `running`, room in the KV
-   pool for it and those ahead of it, and, for a request that prefills in one
-   piece, the whole of it left in the step. The
-   tokens held for the long prompts come out of the step's token budget and
-   cost target, never on top.
+3. the long prompts. With a request of the two groups above waiting,
+   admission runs first, inside the step less
+   `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens and their cost, and the long
+   prompts in progress then take whatever it left of the step: what admission
+   will take is not predicted. A long prompt still waiting is admitted in
+   that same pass, after the short ones. With nobody of the two groups above
+   waiting, the long prompts in progress go first, as in arrival order. The
+   held tokens come out of the step's token budget and cost target, never on
+   top.
 
 Arrival order holds inside each group and nothing overtakes a request that
 cannot be admitted now. A step overtakes a request when it gives prefill to a
@@ -527,8 +529,7 @@ def can_allocate(self, seq: Sequence, record: bool = True, *,
                  block_hashes: list[int] | None = None) -> int:
     """Return cache-hit hash blocks (>=0) if seq fits, else -1."""
 
-def can_allocate_memoized(self, seq: Sequence,
-                          probe: AdmissionProbe | None = None) -> int:
+def can_allocate_memoized(self, seq: Sequence) -> int:
     """can_allocate(seq, record=False) over a walk memoised per seq."""
 
 def record_allocation(self, seq: Sequence, num_cached_blocks: int,

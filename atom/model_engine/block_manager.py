@@ -1749,15 +1749,12 @@ class BlockManager:
             return None
         return walk
 
-    def can_allocate_memoized(
-        self, seq: Sequence, probe: AdmissionProbe | None = None
-    ) -> int:
+    def can_allocate_memoized(self, seq: Sequence) -> int:
         """`can_allocate(seq, record=False)` for the delayer and the DP chunk
         cost, with the walk memoised per seq. The same `_evaluate`, so state
         room, the gates, the replay, checkpoint demand/end, the used hit blocks
         and the fit are re-asked on every call, and the answer is the exact
-        probe's. An optional `probe` output receives the hit and the fit's
-        demand, as `can_allocate`'s does, without the chain.
+        probe's.
 
         The walk is reused while nothing it read moved: no `watched` hash was
         evicted or remapped to another block (`_note_index_change`; more than
@@ -1766,11 +1763,7 @@ class BlockManager:
         by a publish of that hash), and token count and seed are unchanged.
         """
         walk_of = self._memoised_walk if self.walk_memo else self._walk_prefix
-        if probe is None:
-            return self._evaluate(seq, walk_of, False, None)
-        probe.num_new_blocks = None
-        probe.num_cached_blocks = self._evaluate(seq, walk_of, False, None, probe)
-        return probe.num_cached_blocks
+        return self._evaluate(seq, walk_of, False, None)
 
     def _memoised_walk(self, seq: Sequence) -> _PrefixWalk:
         memo = self._cached_walks.get(seq)

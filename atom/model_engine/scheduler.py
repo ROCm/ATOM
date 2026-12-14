@@ -3094,6 +3094,9 @@ class Scheduler:
                 num_batched_tokens,
                 prefill_budget,
             )
+            # What the order keeps of the step for `after_admission`, below:
+            # Phase 2 admits within the rest. Nothing, in arrival order.
+            prefill_budget -= self.prefill_order.held
 
         # ---- Phase 2: new requests from waiting ----
         prefix_waiters: deque[Sequence] = deque()
@@ -3593,6 +3596,16 @@ class Scheduler:
             # leaves the next sizing drawing the same arm.
             self._commit_calibration_arm()
             self._inflight_prefix_wait.pop(seq.id, None)
+
+        # The prefill order's turn after admission, with the whole step.
+        num_seqs_prefill, num_batched_tokens = self.prefill_order.after_admission(
+            self,
+            scheduled_seqs,
+            num_scheduled_tokens,
+            num_seqs_prefill,
+            num_batched_tokens,
+            prefill_budget + self.prefill_order.held,
+        )
 
         # Admission is complete; decode spends the pages protected above.
         self.block_manager.reserved_decode_blocks = 0
