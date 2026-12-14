@@ -12,8 +12,8 @@ defaults:
   gpus_per_node: 4
   log_mode: stdout
   notes: >-
-    Judged by exit code and by no "[grpo]" step line with gnorm=inf or gnorm=nan
-    (a Lumen SDPA route that gets the bool masks wrong logs gnorm=inf). The step time and the
+    Judged by exit code and by no gnorm=inf or gnorm=nan in the log; the step lines read
+    ">> ep=... step=.../N ..." (a Lumen SDPA route that gets the bool masks wrong logs gnorm=inf). The step time and the
     loss, KL and grad norm per step are in the log; README.md lists the reference numbers.
   env:
     WORK: "{data_root}/simwam"

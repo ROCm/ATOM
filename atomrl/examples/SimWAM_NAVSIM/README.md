@@ -39,7 +39,7 @@ RUN_NAME=<name> NPROC=4 bash run_grpo.sh data.train.scene_filter=$WORK/navtrain_
 - The first run in a fresh container JIT-compiles AITER's `mha_fwd` (about 5 minutes).
 - `GPU_MAX_HW_QUEUES` (HIP's hardware queues per device, default 4) is not set by the scripts. HIP reads it when it initializes, so export it in the shell before `run_grpo.sh`: `GPU_MAX_HW_QUEUES=1` (or `2`) works around a stall of the first FSDP2 forward at world size 2 on a cross-queue wait between the compute and RCCL streams (seen with AtomRL's FSDP2 trainer; this example's default `manual_dp` path runs without it).
 - The run directory is `$WORK/runs/$RUN_NAME` (`RUN_NAME` defaults to the start time), as in FlowGRPO: `train.log`, SimWAM's outputs and the LoRA-merged checkpoints (`checkpoints/weights/`, about 12 GB per 1000 steps with optimizer state). `wandb.enabled=true` logs to W&B, online when `WANDB_API_KEY` is set.
-- The log has one `[grpo] ep=... step=... loss=... kl=... gnorm=...` line per step; `gnorm=inf` means the mask fallback is missing, and the `run.sh` entries fail on it.
+- The log has one `ep=... step=... loss=... kl=... gnorm=...` line per step, matched by `ep=... step=`: SimWAM's rich logging strips the `[grpo]` tag of its format string, so the line reads `>> ep=... step=.../N ...`. `gnorm=inf` means the bool masks reached attention unapplied (a Lumen SDPA route without the bool-mask handling), and the `run.sh` entries fail on `gnorm=inf` or `gnorm=nan` anywhere in the log.
 
 ## Switches: `LUMEN_PATCH`
 
