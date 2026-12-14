@@ -2851,10 +2851,16 @@ class Scheduler:
             delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0
         )
         # Short-first (ATOM_PREFILL_SHORT_FIRST_TOKENS=S > 0): with a partial to
-        # resume, Phase 2 runs first and admits only waiting prefills that finish
-        # whole within S tokens; the partials then resume on what is left, never
-        # less than `prefill_budget - S`, so a long prompt keeps advancing.
+        # resume, Phase 2 runs first and admits only fresh waiting prefills that
+        # finish whole within S tokens (an offload resume takes a chunk of what
+        # is left of S, whatever its length); the partials then resume on the
+        # rest, at least `prefill_budget - S`. A tick whose budget (less mixed
+        # mode's decode reserve) leaves them under one aligned chunk keeps the
+        # default order: `_chunked_prefill_size` would give them 0, and short
+        # arrivals would starve the long prompt.
         short_first = self.prefill_short_first_tokens if resume_partials else 0
+        if short_first and prefill_budget - short_first < self._chunk_alignment():
+            short_first = 0
         if resume_partials and not short_first:
             num_seqs_prefill, num_batched_tokens = self._resume_partial_prefills(
                 prefill_budget,
@@ -2870,9 +2876,8 @@ class Scheduler:
         # Early-loading requests held in `prefix_waiters` (they keep their place
         # but bound nothing: they are not waiting on a lookup).
         early_waiting = 0
-        admit_budget = (
-            min(prefill_budget, short_first) if short_first else prefill_budget
-        )
+        # Short-first leaves the partials at least one chunk, so S < budget.
+        admit_budget = short_first or prefill_budget
         while (
             delayer_allows
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
