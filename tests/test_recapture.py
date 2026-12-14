@@ -1649,18 +1649,27 @@ def test_dp_sync_recapture_dispatches_to_runners_despite_zero_ms_clock_skew():
 
     runners_0 = _DeadlineAwareRunners(_rank(), _rank())
     runners_1 = _DeadlineAwareRunners(_rank(), _rank())
+    eng_0 = _engine(_idle())
+    eng_0.dp_group = object()
+    eng_1 = _engine(_idle())
+    eng_1.dp_group = object()
 
-    reply_0 = _recapture(
-        _engine(_idle()), runners_0, dp_sync=True, deadline=time.time() + 10.0
-    )
-    reply_1 = _recapture(
-        _engine(_idle()), runners_1, dp_sync=True, deadline=time.time() - 0.001
-    )
+    reply_0 = _recapture(eng_0, runners_0, dp_sync=True, deadline=time.time() + 10.0)
+    reply_1 = _recapture(eng_1, runners_1, dp_sync=True, deadline=time.time() - 0.001)
 
     assert reply_0["result"]["status"] == "ok"
     assert reply_1["result"]["status"] == "ok"
     assert runners_1.timeouts["recapture_graphs"] >= 1.0
     assert runners_1.asked == ["recapture_graphs"]
+
+    # Single-engine (no dp_group, never took a DP vote) expired dp_sync=True still
+    # refuses before writing rather than clamping to 1.0 s.
+    runners_single = _DeadlineAwareRunners(_rank(), _rank())
+    refused_single = _recapture(
+        _engine(_idle()), runners_single, dp_sync=True, deadline=time.time() - 0.001
+    )
+    assert refused_single["refused_before_writing"] is True
+    assert runners_single.timeouts["recapture_graphs"] == 0.0
 
     # Non-dp_sync expired deadline still refuses before writing as before.
     runners_non_dp = _DeadlineAwareRunners(_rank(), _rank())

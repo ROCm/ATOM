@@ -5422,7 +5422,7 @@ class ModelRunner:
         except BaseException:
             try:
                 self.h2d_owner.finish()
-            except Exception:  # noqa: BLE001 - the owner is then failed, as it was
+            except BaseException:  # noqa: BLE001 - the owner is then failed, as it was
                 self.h2d_owner.fail()
             raise
         try:
