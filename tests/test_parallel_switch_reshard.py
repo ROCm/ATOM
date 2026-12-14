@@ -430,3 +430,146 @@ def test_flash_like_expert_plan_is_small(capsys):
         )
     # the old per-block maps and equal-block classes: tens of MiB here
     assert made < 256 << 10
+
+
+# -- owner planning: one plan, the same in every process ------------------------
+
+
+def _plan_dir(d):
+    """A rendezvous directory as a DEP4 owner and a pure TP4 guest leave it
+    for owner planning (``layout.pt``, ``made{i}.pt``): two Flash-like
+    layers of experts, each rank's EP part in place of its TP part."""
+    from atom.parallel_switch.pairing import PTensor
+    from atom.parallel_switch.reshard import deal_parts, locate_part, placed, tiles
+
+    dealt = {}
+    t_off = {r: {} for r in range(TP)}
+    t_sizes = {r: {} for r in range(TP)}
+    made = {r: [] for r in range(TP)}
+    at = [0] * TP
+    seen = {}
+    for layer in range(2):
+        for name, (ep, tp) in _flash_like_layer(4, 512, 1024, layer).items():
+            name = f"l{layer}.{name}"
+            whole = torch.cat(ep)
+            for r in range(TP):
+                t_off[r][name], t_sizes[r][name] = at[r], ep[r].numel()
+                at[r] += ep[r].numel()
+            located = []
+            for p, part in enumerate(tp):
+                key = (name.split(".", 1)[1], p)
+                m = seen.get(key)
+                if m is None or not placed(whole, part, m):
+                    m = seen[key] = locate_part(whole, part)
+                located.append(m)
+            if not tiles(located, whole.numel()):  # as the guest ranks do
+                located = deal_parts(whole, located, dealt.setdefault(key[0], []))
+            for p, (part, m) in enumerate(zip(tp, located)):
+                srcs = [(s, t_off[s][name], ep[s].numel()) for s in range(TP)]
+                made[p].append(
+                    PTensor(p, name, part.numel(), "reshard", srcs, located=m)
+                )
+    layout = {
+        "t_off": t_off,
+        "t_sizes": t_sizes,
+        "p_off": t_off,
+        "arena_bytes": max(at),
+        "specs": [],
+        "own": [],
+    }
+    torch.save(layout, f"{d}/layout.pt")
+    for r in range(TP):
+        torch.save(
+            {"made": made[r], "unswitchable": [], "own": [], "fp": {}},
+            f"{d}/made{r}.pt",
+        )
+
+
+_PLAN_DIGEST = """
+import sys, torch
+from atom.parallel_switch import runtime as rt
+st = rt.SwitchState("owner", 0, 4, sys.argv[1], torch.empty(0, dtype=torch.uint8))
+# planning runs where the runner set a GPU as the default device: tensors
+# made without a device must not land there (meta stands in for it)
+with torch.device("meta"):
+    got = rt._make_plan(st)
+assert not got["unswitchable"], got["unswitchable"]
+print(rt.plan_digest(got["plan"]), len(got["plan"].to_p.rounds))
+"""
+
+
+def test_owner_plan_is_the_same_in_every_process(tmp_path):
+    """The owner's plan, built in separate processes with different string
+    hash seeds and a non-CPU default device, comes out the same."""
+    import os
+    import subprocess
+    import sys
+
+    _plan_dir(tmp_path)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out = []
+    for seed in ("0", "1", "12345"):
+        env = dict(os.environ, PYTHONHASHSEED=seed)
+        env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+        res = subprocess.run(
+            [sys.executable, "-c", _PLAN_DIGEST, str(tmp_path)],
+            check=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        assert res.returncode == 0, res.stderr[-2000:]
+        out.append(res.stdout.split()[-2:])
+    assert out[0] == out[1] == out[2]
+    assert int(out[0][1]) > 0
+
+
+def test_a_refused_plan_is_not_planned_again(tmp_path, monkeypatch):
+    """Planning that failed at startup is kept: a switch raises it again on
+    every rank, rank 0 does not re-plan (the others would read the earlier
+    file and stay out of the switch)."""
+    from atom.parallel_switch import runtime as rt
+
+    calls = []
+
+    def boom(state):
+        calls.append(state.rank)
+        raise RuntimeError("cuda vs cpu")
+
+    monkeypatch.setattr(rt, "_make_plan", boom)
+    states = [
+        rt.SwitchState("owner", r, 2, str(tmp_path), torch.empty(0)) for r in (0, 1)
+    ]
+    for _ in range(2):
+        for st in states:
+            with pytest.raises(RuntimeError, match="planning failed"):
+                rt.owner_plan(st)
+    assert calls == [0]
+
+
+def test_a_switch_waits_for_every_rank_and_the_same_plan(tmp_path):
+    """Before the arena is touched, the owner ranks agree on the switch and
+    the plan's digest through the directory: a missing rank or another
+    digest is a clean error, not a collective left hanging."""
+    import threading
+
+    from atom.parallel_switch import runtime as rt
+
+    def state(r, digest):
+        st = rt.SwitchState("owner", r, 2, str(tmp_path), torch.empty(0))
+        st.plan_digest = digest
+        return st
+
+    a, b = state(0, "x"), state(1, "x")
+    t = threading.Thread(target=rt._agree_on_plan, args=(b, "guest", 30.0))
+    t.start()
+    rt._agree_on_plan(a, "guest", 30.0)
+    t.join()
+    with pytest.raises(RuntimeError, match="not every owner rank"):
+        rt._agree_on_plan(a, "owner", 0.5)  # rank 1 never comes
+    c = state(0, "x")
+    c.switches = 5
+    rt._write(str(tmp_path), "go6_1.pt", ("guest", "y"))
+    with pytest.raises(RuntimeError, match="differ"):
+        rt._agree_on_plan(c, "guest", 5.0)

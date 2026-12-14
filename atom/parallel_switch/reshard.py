@@ -304,11 +304,11 @@ def _from_runs(
     if first.numel() > 1:
         # merge runs that continue each other
         cont = first[1:] == first[:-1] + length[:-1]
-        head = torch.cat([torch.ones(1, dtype=torch.bool), ~cont])
+        head = torch.cat([torch.ones(1, dtype=torch.bool, device="cpu"), ~cont])
         gid = torch.cumsum(head.to(torch.int64), 0) - 1
-        length = torch.zeros(int(gid[-1]) + 1, dtype=torch.int64).index_add_(
-            0, gid, length
-        )
+        length = torch.zeros(
+            int(gid[-1]) + 1, dtype=torch.int64, device="cpu"
+        ).index_add_(0, gid, length)
         first = first[head]
     g = 0
     if first.numel():
@@ -319,9 +319,9 @@ def _from_runs(
     total = int(rep.sum())
     lead = torch.cumsum(rep, 0) - rep
     coarse = torch.repeat_interleave(first // g, rep) + (
-        torch.arange(total) - torch.repeat_interleave(lead, rep)
+        torch.arange(total, device="cpu") - torch.repeat_interleave(lead, rep)
     )
-    zero = torch.zeros(1, dtype=torch.int64)
+    zero = torch.zeros(1, dtype=torch.int64, device="cpu")
     return compress(BlockMap(block * g, coarse, zero, nbytes))
 
 
@@ -561,11 +561,11 @@ def reshard_moves(
     pid, at, first, _ = _part_runs(located, base)
     o = torch.argsort(first)
     pid, at, first = pid[o], at[o], first[o]
-    tb = torch.tensor([0] + nb, dtype=torch.int64).cumsum(0)
+    tb = torch.tensor([0] + nb, dtype=torch.int64, device="cpu").cumsum(0)
     # the runs cut where a T part starts: each segment one P part's, one T's
     seg = torch.unique(torch.cat([first, tb[:-1]]))
     seg = seg[seg < total]
-    seg_n = torch.diff(torch.cat([seg, torch.tensor([total])]))
+    seg_n = torch.diff(torch.cat([seg, seg.new_tensor([total])]))
     run = torch.searchsorted(first, seg, right=True) - 1
     t = torch.searchsorted(tb, seg, right=True) - 1
     p = pid[run]
@@ -573,7 +573,7 @@ def reshard_moves(
     t_at = seg - tb[t]
 
     def order(*keys):  # lexicographic, first key outermost
-        o = torch.arange(seg.numel())
+        o = torch.arange(seg.numel(), device="cpu")
         for k in reversed(keys):
             o = o[torch.argsort(k[o], stable=True)]
         return o

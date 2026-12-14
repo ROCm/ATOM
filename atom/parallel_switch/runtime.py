@@ -30,6 +30,7 @@ valid only after a switch to it (it must not run before).
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import time
@@ -245,6 +246,11 @@ class SwitchState:
     arena: torch.Tensor
     group: dist.ProcessGroup | None = None
     plan: SwitchPlan | None = None
+    # planning's outcome when it failed or was refused (planned once: every
+    # later switch is refused alike, on every rank, not planned again)
+    plan_refused: str | None = None
+    plan_digest: str = ""
+    switches: int = 0  # switches this rank started (`_agree_on_plan`)
     # the re-shard permutations' buffer, allocated before the KV pool is sized
     tmp: torch.Tensor | None = None
     scratch: list[torch.Tensor] = field(default_factory=list)
@@ -838,31 +844,90 @@ def _make_plan(state: SwitchState) -> dict:
     return {"plan": plan, "unswitchable": bad}
 
 
+def plan_digest(plan: SwitchPlan) -> str:
+    """A digest of everything a switch runs: both directions' rounds and ops,
+    and the permutes (rank, offset, map)."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for moves in (plan.to_p, plan.to_t):
+        h.update(repr((moves.scratch_slots, moves.prefetch_slots)).encode())
+        h.update(repr((moves.chunk_bytes, len(moves.rounds))).encode())
+        for ops in moves.rounds:
+            h.update(repr([dataclasses.astuple(op) for op in ops]).encode())
+    for pm in plan.permutes:
+        m = pm.bmap
+        h.update(repr((pm.rank, pm.offset, pm.t_side, m.block, m.nbytes)).encode())
+        h.update(m.inner.to("cpu", torch.int64).numpy().tobytes())
+        h.update(m.outer.to("cpu", torch.int64).numpy().tobytes())
+    return h.hexdigest()[:16]
+
+
 def owner_plan(state: SwitchState) -> SwitchPlan:
-    """Step 5 (once): both directions, from every guest rank's ``made``."""
+    """Step 5, once (`before_kv_sizing`): both directions, from every guest
+    rank's ``made``. Owner rank 0 plans and writes ``plan.pt``, once; every
+    rank takes that one file, so every rank runs the same plan. A refusal or
+    a failure is kept: a later call raises it again, it does not plan anew
+    (rank 0 re-planning while the others read the earlier file left them out
+    of the switch's collectives)."""
     if state.plan is not None:
         return state.plan
+    if state.plan_refused is not None:
+        raise RuntimeError(state.plan_refused)
     d = state.directory
-    if state.rank == 0:
+    if state.rank == 0 and not os.path.exists(_path(d, "plan.pt")):
+        t0 = time.perf_counter()
         try:
             got = _make_plan(state)
         except Exception as e:  # noqa: BLE001 - every rank fails alike
             got = {"error": f"{type(e).__name__}: {e}"}
         _write(d, "plan.pt", got)
+        logger.info(f"parallel switch: planned in {time.perf_counter() - t0:.1f}s")
     (got,) = _wait(d, ["plan.pt"])
     if "error" in got:
-        raise RuntimeError(f"parallel switch: planning failed: {got['error']}")
-    if got["unswitchable"]:
+        state.plan_refused = f"parallel switch: planning failed: {got['error']}"
+    elif got["unswitchable"]:
         state.unswitchable = got["unswitchable"]
-        raise RuntimeError(
+        state.plan_refused = (
             f"parallel switch refused: {len(state.unswitchable)} guest tensors "
             f"cannot be made by moving bytes: {state.unswitchable[:8]}"
         )
+    if state.plan_refused is not None:
+        raise RuntimeError(state.plan_refused)
     plan = got["plan"]
     for p in plan.permutes:
         p.bmap.to_host()  # int32 on the host; streamed a chunk at a time
+    state.plan_digest = plan_digest(plan)
     state.plan = plan
+    logger.info(
+        f"parallel switch: owner rank {state.rank}: plan {state.plan_digest} "
+        f"({len(plan.to_p.rounds)} rounds to guest, {len(plan.to_t.rounds)} "
+        "to owner)"
+    )
     return plan
+
+
+def _agree_on_plan(state: SwitchState, to: str, timeout_s: float = 300.0) -> None:
+    """Before a switch touches the arena: every owner rank has started this
+    switch (its n-th, to ``to``) with the same plan, agreed through the
+    directory (no collective a missing rank would leave hanging). Raises,
+    the arena untouched, if a rank is missing or plans otherwise."""
+    state.switches += 1
+    name = f"go{state.switches}"
+    _write(state.directory, f"{name}_{state.rank}.pt", (to, state.plan_digest))
+    names = [f"{name}_{i}.pt" for i in range(state.world)]
+    try:
+        got = _wait(state.directory, names, timeout_s)
+    except TimeoutError as e:
+        raise RuntimeError(
+            f"parallel switch: not every owner rank started switch "
+            f"{state.switches} within {timeout_s:.0f}s ({e}); nothing moved"
+        ) from None
+    if any(g != (to, state.plan_digest) for g in got):
+        raise RuntimeError(
+            f"parallel switch: the owner ranks differ on switch {state.switches} "
+            f"(layout, plan digest per rank: {got}); nothing moved"
+        )
 
 
 def owner_switch(state: SwitchState, to: str, tmp: torch.Tensor | None = None) -> float:
@@ -895,6 +960,7 @@ def owner_switch(state: SwitchState, to: str, tmp: torch.Tensor | None = None) -
     while len(state.scratch) < need:
         logger.warning("parallel switch: a scratch buffer past the preallocated ones")
         state.scratch.append(torch.empty_like(state.scratch[0]))
+    _agree_on_plan(state, to)
     if state.arena.is_cuda:
         torch.cuda.synchronize(state.arena.device)
     t0 = time.perf_counter()
