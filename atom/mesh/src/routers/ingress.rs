@@ -20,6 +20,7 @@ use tracing::warn;
 use crate::{
     app_context::AppContext,
     core::{
+        backend_profile::{RankCarrier, VLLM_DP_RANK_HEADER},
         placement::{
             backend::atom::EC_TRANSFER_PARAMS,
             planner::DefaultPlanner,
@@ -378,6 +379,60 @@ impl DpRankBody {
     }
 }
 
+/// How a request to `worker` on `route` names the worker's DP rank.
+#[derive(Debug, PartialEq)]
+pub(crate) enum DpRanked {
+    /// It names none: the raw body is forwarded unchanged.
+    Unranked,
+    /// The body with the worker's `data_parallel_rank`, in place of the raw one.
+    Body(Bytes),
+    /// The raw body, unchanged, under [`DP_RANK_HEADER`] with this value.
+    Header(http::HeaderValue),
+}
+
+/// The header of [`DpRanked::Header`].
+pub(crate) const DP_RANK_HEADER: http::HeaderName =
+    http::HeaderName::from_static(VLLM_DP_RANK_HEADER);
+
+/// The rank of a DP-aware `worker`, if a request on `route` names it.
+fn forwarded_dp_rank(worker: &dyn Worker, route: &str) -> Option<usize> {
+    worker.dp_rank().filter(|_| {
+        worker.is_dp_aware()
+            && EndpointSpec::find(route).is_some_and(|endpoint| endpoint.forwards_dp_rank(worker))
+    })
+}
+
+/// The rank `worker` is sent on `route` as the backend's rank header, when the
+/// backend takes it there.
+pub(crate) fn dp_rank_header(
+    carrier: RankCarrier,
+    worker: &dyn Worker,
+    route: &str,
+) -> Option<http::HeaderValue> {
+    (carrier == RankCarrier::Header)
+        .then(|| forwarded_dp_rank(worker, route))
+        .flatten()
+        .map(|rank| http::HeaderValue::from(rank as u64))
+}
+
+/// What `worker` receives for its DP rank, as its backend takes it: in the body
+/// ([`dp_ranked_body`]) or in a header beside the raw body.
+pub(crate) fn dp_ranked(
+    carrier: RankCarrier,
+    worker: &dyn Worker,
+    route: &str,
+    prepared: Option<&DpRankBody>,
+    raw: &[u8],
+) -> Result<DpRanked, IngressError> {
+    match carrier {
+        RankCarrier::Header => {
+            Ok(dp_rank_header(carrier, worker, route).map_or(DpRanked::Unranked, DpRanked::Header))
+        }
+        RankCarrier::Body => Ok(dp_ranked_body(worker, route, prepared, raw)?
+            .map_or(DpRanked::Unranked, DpRanked::Body)),
+    }
+}
+
 /// The body `worker` receives with its `data_parallel_rank`, or `None` when the
 /// raw body is forwarded unchanged.
 pub(crate) fn dp_ranked_body(
@@ -386,10 +441,7 @@ pub(crate) fn dp_ranked_body(
     prepared: Option<&DpRankBody>,
     raw: &[u8],
 ) -> Result<Option<Bytes>, IngressError> {
-    let Some(rank) = worker.dp_rank().filter(|_| {
-        worker.is_dp_aware()
-            && EndpointSpec::find(route).is_some_and(|endpoint| endpoint.forwards_dp_rank(worker))
-    }) else {
+    let Some(rank) = forwarded_dp_rank(worker, route) else {
         return Ok(None);
     };
     match prepared {
@@ -669,6 +721,8 @@ pub struct IngressRouting {
     /// ([`RoutingChat::front`]); vLLM and SGLang get only the in-place digests.
     front_media_digest: bool,
     prefill_on_decode_rank: bool,
+    /// Where the backend takes a DP rank: no ranked body is prepared for a header.
+    rank_carrier: RankCarrier,
 }
 
 impl IngressRouting {
@@ -682,6 +736,7 @@ impl IngressRouting {
             tokenize_limits: app.tokenize_limits,
             front_media_digest: app.router_config.backend == crate::config::BackendType::Atom,
             prefill_on_decode_rank: app.router_config.prefill_on_decode_rank(),
+            rank_carrier: app.backend_profile.rank,
         }
     }
 
@@ -809,7 +864,7 @@ impl IngressRouting {
         metadata: &InferenceMetadata,
         raw: &[u8],
     ) -> Option<DpRankBody> {
-        if self.pd {
+        if self.pd || self.rank_carrier != RankCarrier::Body {
             return None;
         }
         let endpoint = EndpointSpec::find(metadata.route)?;

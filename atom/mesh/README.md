@@ -60,7 +60,9 @@ equal priority are selected by backend address order.
 
 DP-aware forwarding writes the selected worker's rank to `data_parallel_rank` in
 the request body for Chat Completions, Completions and Generate, overriding any
-client value. Messages and Responses receive the rank only when the DP worker's
+client value. With `--backend vllm` the rank goes in the `X-data-parallel-rank`
+header instead, the only place native vLLM reads it, and the body is forwarded as
+the client sent it; a client's own `X-data-parallel-rank` is never forwarded. Messages and Responses receive the rank only when the DP worker's
 `mesh.apis` label explicitly lists `/v1/messages` or `/v1/responses`; without the
 label they are forwarded unchanged, so the backend chooses the rank and DP
 placement is only a load-balancing estimate. The backend must consume the field
@@ -455,7 +457,11 @@ atomesh launch --backend vllm --policy cache_aware --kv-events --worker-urls htt
 
 A server with several DP ranks (vLLM `--data-parallel-size`) needs `--dp-aware` on the
 router, which follows each rank as `url@rank` at its own source: without it the router
-warns to register the worker DP-aware and follows none of its ranks.
+warns to register the worker DP-aware and follows none of its ranks. A request for
+`url@rank` carries the rank in vLLM's `X-data-parallel-rank` header, so the engine
+runs it on the rank the router chose. The router asks a worker for its rank count
+where `--backend` says the engine serves it: vLLM's `/metrics`, ATOM's
+`/kv_transfer_info` otherwise.
 
 A worker that cannot report its sources is followed where the router is told its ranks
 publish, with `--kv-event-source`, once per DP rank. That is a worker reached over gRPC:

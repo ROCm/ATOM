@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     core::{
-        steps::workflow_data::LocalWorkerWorkflowData, worker::RuntimeType,
-        worker_manager::get_text, UNKNOWN_MODEL_ID,
+        backend_profile::DpSizeSource, steps::workflow_data::LocalWorkerWorkflowData,
+        worker::RuntimeType, worker_manager::get_text, UNKNOWN_MODEL_ID,
     },
     observability::metrics::prometheus_text::PrometheusText,
     routers::grpc::engine::atom::{server_info_within, AtomClient},
@@ -130,11 +130,14 @@ async fn get_vllm_dp_size(url: &str, api_key: Option<&str>) -> Result<usize, Str
     }
 }
 
-/// Get DP info for a worker URL; an ATOM gRPC worker's comes from GetServerInfo.
+/// Get DP info for a worker URL; an ATOM gRPC worker's comes from GetServerInfo. For
+/// an HTTP worker whose `/server_info` names no `dp_size`, `fallback` is where the
+/// backend serves it.
 pub async fn get_dp_info(
     url: &str,
     api_key: Option<&str>,
     atom_grpc_timeout_secs: Option<u64>,
+    fallback: DpSizeSource,
 ) -> Result<DpInfo, String> {
     if let Some(timeout_secs) = atom_grpc_timeout_secs {
         let info = get_atom_grpc_server_info(url, timeout_secs).await?;
@@ -149,8 +152,8 @@ pub async fn get_dp_info(
         Ok(info) => Some(info),
         Err(e) => {
             debug!(
-                "Unable to fetch /server_info for DP discovery from {}; trying ATOM /kv_transfer_info fallback: {}",
-                url, e
+                "Unable to fetch /server_info for DP discovery from {}; trying the backend's fallback ({:?}): {}",
+                url, fallback, e
             );
             None
         }
@@ -159,18 +162,24 @@ pub async fn get_dp_info(
     let dp_size = if let Some(dp_size) = info.as_ref().and_then(|info| info.dp_size) {
         dp_size
     } else {
-        match get_atom_dp_size(url, api_key).await {
-            Ok(dp_size) => {
+        match fallback {
+            DpSizeSource::AtomKvTransferInfo => {
+                let dp_size = get_atom_dp_size(url, api_key).await.map_err(|e| {
+                    format!(
+                        "No dp_size in /server_info response from {}, and ATOM /kv_transfer_info fallback failed: {}",
+                        url, e
+                    )
+                })?;
                 warn!(
                     "Using ATOM /kv_transfer_info dp_size={} for DP-aware worker discovery at {}",
                     dp_size, url
                 );
                 dp_size
             }
-            Err(atom_err) => get_vllm_dp_size(url, api_key).await.map_err(|e| {
+            DpSizeSource::VllmMetrics => get_vllm_dp_size(url, api_key).await.map_err(|e| {
                 format!(
-                    "No dp_size in /server_info response from {}, ATOM /kv_transfer_info fallback failed: {}, and vLLM /metrics fallback failed: {}",
-                    url, atom_err, e
+                    "No dp_size in /server_info response from {}, and vLLM /metrics fallback failed: {}",
+                    url, e
                 )
             })?,
         }
@@ -215,12 +224,23 @@ impl StepExecutor<LocalWorkerWorkflowData> for DiscoverDPInfoStep {
         let atom_grpc =
             determine_runtime_type(connection_mode, &context.data, config) == RuntimeType::Atom;
         let atom_grpc_timeout = atom_grpc.then_some(config.health_check_timeout_secs);
-        let dp_info = get_dp_info(&config.url, config.api_key.as_deref(), atom_grpc_timeout)
-            .await
-            .map_err(|e| WorkflowError::StepFailed {
-                step_id: StepId::new("discover_dp_info"),
-                message: format!("Failed to get DP info: {}", e),
-            })?;
+        let fallback = context
+            .data
+            .app_context
+            .as_ref()
+            .map(|ctx| ctx.backend_profile.dp_size)
+            .unwrap_or(crate::core::BackendProfile::default().dp_size);
+        let dp_info = get_dp_info(
+            &config.url,
+            config.api_key.as_deref(),
+            atom_grpc_timeout,
+            fallback,
+        )
+        .await
+        .map_err(|e| WorkflowError::StepFailed {
+            step_id: StepId::new("discover_dp_info"),
+            message: format!("Failed to get DP info: {}", e),
+        })?;
 
         debug!(
             "Discovered DP size {} for {} (model: {})",
