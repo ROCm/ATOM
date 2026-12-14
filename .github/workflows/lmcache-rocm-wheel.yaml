@@ -242,8 +242,10 @@ jobs:
 
       # ATOM allocates every offload object as one opaque EC_TD (1, nbytes) record
       # (atom/kv_transfer/offload/metadata.py), and relies on this wheel counting
-      # and freeing it as one. A second container keeps the check above free of
-      # ATOM. The test backs the pinned arena with ordinary memory: no GPU needed.
+      # and freeing it as one; its LMCache config and cache-policy tests run here
+      # too, since no other lane installs LMCache. A second container keeps the
+      # check above free of ATOM. The lifecycle test backs the pinned arena with
+      # ordinary memory: no GPU needed.
       - name: Check ATOM's LMCache record contract
         run: |
           set -euo pipefail
@@ -263,12 +265,13 @@ jobs:
               # leaves out; the ATOM modules under test import transformers (the
               # pyproject.toml pin) and xxhash.
               python -m pip install aiofile cryptography pytest "transformers==5.16.1" xxhash
-              # The test module skips without LMCache: fail here instead.
+              # The test modules skip without LMCache: fail here instead.
               python -c "import lmcache"
               cd /atom-src
-              # tests/conftest.py imports the engine, which this test does not use.
+              # tests/conftest.py imports the engine, which these tests do not use.
               python -m pytest -q -rs -p no:cacheprovider --noconftest \
-                tests/test_lmcache_raw_bytes_lifecycle.py
+                tests/test_lmcache_raw_bytes_lifecycle.py \
+                tests/test_offload_cache_policy.py
             '
 
       - name: Upload wheel as workflow artifact

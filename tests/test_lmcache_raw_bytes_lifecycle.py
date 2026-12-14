@@ -256,8 +256,15 @@ def test_production_engine_state_and_raw_kv_share_valid_lifecycle(
 
         state = torch.arange(1272, dtype=torch.int64).remainder(251).to(torch.uint8)
         target = torch.zeros_like(state)
+
+        def pack(views, obj):
+            obj.tensor.reshape(-1).copy_(views[0])
+
         staged = SimpleNamespace(
-            pack=lambda views, obj: obj.tensor.reshape(-1).copy_(views[0]),
+            pack=pack,
+            pack_units=lambda backend, unit_ids, obj: pack(
+                backend.page_unit_views(unit_ids), obj
+            ),
             unpack=lambda obj, views: views[0].copy_(obj.tensor.reshape(-1)),
         )
         codec = StateByteCodec(
