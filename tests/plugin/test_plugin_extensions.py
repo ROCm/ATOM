@@ -174,14 +174,25 @@ def test_sglang_compile_hash_patch_isolates_inductor_and_triton_caches(
     assert FakeInductorAdaptor.compute_hash is orig_compute_hash
     assert adaptor.compute_hash() == "abcdef0123"
 
-    # Extension loaded with factor "r1" -> patches compute_hash idempotently,
-    # even when TORCHINDUCTOR_CACHE_DIR already ends with the env tag.
+    # Spawned worker inheriting an already-tagged TORCHINDUCTOR_CACHE_DIR before
+    # InductorAdaptor has been patched must still patch compute_hash.
     _installed(
         monkeypatch,
         _point("a", lambda: extensions.set_compile_cache_factor("a", "r1")),
     )
     monkeypatch.setenv("ATOM_EXTENSIONS", "a")
     extensions.load_extensions()
+
+    import hashlib
+
+    ext_tag = (
+        "ext_"
+        + hashlib.md5(
+            str(("extensions", extensions.compile_cache_key())).encode(),
+            usedforsecurity=False,
+        ).hexdigest()[:10]
+    )
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / ext_tag))
 
     sgl_reg._scope_sglang_compile_cache()
     patched = FakeInductorAdaptor.compute_hash
@@ -394,6 +405,24 @@ def test_apply_v41_eager_break_preserves_independent_custom_attention(monkeypatc
     assert seen == [(torch.float8_e8m0fnu, live_step, hidden_fp8)]
     assert torch.equal(out, hidden * 3.0 + 1.0)
 
+    # Simulate a CUDA-graph replay after `cache.current_step` advances: the captured
+    # `_run_custom_forward` still receives `frozen_step`, but resolves `live_step_2`.
+    live_step_2 = object()
+    cache.current_step = live_step_2
+    Dep8Attention._atom_v41_custom_forward(
+        attn,
+        out,
+        hidden,
+        hidden_scale.view(torch.uint8),
+        cache,
+        frozen_step,
+        None,
+        None,
+        hidden_fp8,
+        hidden_scale_dtype=torch.float8_e8m0fnu,
+    )
+    assert seen[-1] == (torch.float8_e8m0fnu, live_step_2, hidden_fp8)
+
     queries = types.SimpleNamespace(rows=torch.tensor([0]))
     q_out = attn.forward(
         hidden, None, types.SimpleNamespace(), frozen_step, None, queries
@@ -485,3 +514,50 @@ def test_apply_v41_eager_break_handles_native_attention_and_subclasses(monkeypat
     assert break_calls == ["_run_custom_forward"]
     assert override_calls == [step]
     assert torch.equal(out, hidden + 5.0)
+
+    # 4. Subclass inheriting an already-patched custom forward without overriding is
+    # skipped; a subclass overriding with `@functools.wraps(Parent.forward)` must NOT
+    # be skipped even if functools.wraps copies attributes from Parent.forward.
+    import functools
+
+    class CustomSubNoOverride(SubWithOverride):
+        pass
+
+    assert (
+        overrides.apply_v41_eager_break(True, attention_cls=CustomSubNoOverride)
+        is False
+    )
+
+    wrapped_calls = []
+
+    class CustomSubWithWrapsOverride(SubWithOverride):
+        @functools.wraps(SubWithOverride.forward)
+        def forward(
+            self,
+            hidden,
+            hidden_scale,
+            cache,
+            step,
+            rope,
+            queries=None,
+            *,
+            hidden_fp8=None,
+        ):
+            wrapped_calls.append(step)
+            return hidden + 9.0
+
+    assert (
+        overrides.apply_v41_eager_break(True, attention_cls=CustomSubWithWrapsOverride)
+        is True
+    )
+    assert (
+        overrides.apply_v41_eager_break(True, attention_cls=CustomSubWithWrapsOverride)
+        is False
+    )
+    break_calls.clear()
+    out2 = CustomSubWithWrapsOverride().forward(
+        hidden, None, types.SimpleNamespace(), step, None
+    )
+    assert break_calls == ["_run_custom_forward"]
+    assert wrapped_calls == [step]
+    assert torch.equal(out2, hidden + 9.0)

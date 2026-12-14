@@ -788,7 +788,8 @@ def apply_v41_eager_break(
     if (
         _EAGER_BREAK_MARKER in attention_cls.__dict__
         or attention_cls.forward is _forward
-        or getattr(attention_cls.forward, _EAGER_BREAK_MARKER, False)
+        or attention_cls.forward
+        is getattr(attention_cls, "_atom_v41_eager_break_fn", None)
     ):
         return False
 
@@ -878,8 +879,8 @@ def apply_v41_eager_break(
             )
             return out
 
-        setattr(_custom_forward, _EAGER_BREAK_MARKER, True)
         attention_cls._atom_v41_custom_forward = wrapped
+        attention_cls._atom_v41_eager_break_fn = _custom_forward
         attention_cls.forward = _custom_forward
 
     setattr(attention_cls, _EAGER_BREAK_MARKER, True)
