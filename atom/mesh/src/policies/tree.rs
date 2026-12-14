@@ -2601,29 +2601,30 @@ mod tests {
     }
 
     #[test]
-    fn test_detaching_a_split_node_leaves_an_empty_child_of_its_old_parent() {
+    fn test_detaching_leaves_an_empty_node_that_took_the_nodes_place() {
         let tree = Tree::new();
         tree.insert("hello", "tenant1");
         let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
-        let parent = node.parent.read().unwrap().clone().unwrap();
-        // As above, but the node is looked for under 'l' of the root, its first character
-        // since the split, and the root's child there is empty too, as a node another
-        // removal has emptied and is about to take out itself: only its identity tells
-        // it from the split node.
-        tree.insert("help", "tenant2");
-        tree.insert("lamp", "tenant3");
-        let other = Arc::clone(tree.root.children.get(&'l').unwrap().value());
-        other.forget("tenant3");
+        // An eviction reads where the node is, under 'h' of the root, and another removal
+        // takes the node out first.
+        let place = Tree::place_of(&node);
         node.forget("tenant1");
+        Tree::detach_emptied(&node);
+        // The root's child under 'h' is then a new node, which is empty too, as a node a
+        // third removal has emptied and is about to take out itself: only its identity
+        // tells it from the node the eviction came for.
+        tree.insert("hxyz", "tenant2");
+        let other = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        other.forget("tenant2");
 
-        Tree::detach_emptied_from(&node, Some((parent, 'l')));
+        Tree::detach_emptied_from(&node, place);
 
         assert!(
             tree.root
                 .children
-                .get(&'l')
+                .get(&'h')
                 .is_some_and(|entry| Arc::ptr_eq(entry.value(), &other)),
-            "another child of the old parent was removed"
+            "a node that took the detached node's place was removed"
         );
     }
 
