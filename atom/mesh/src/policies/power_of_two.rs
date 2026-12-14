@@ -2,7 +2,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicIsize, Ordering},
+        Arc, RwLock,
+    },
 };
 
 use async_trait::async_trait;
@@ -23,13 +26,27 @@ use crate::core::Worker;
 pub struct PowerOfTwoPolicy {
     /// Cached load information from external monitoring
     cached_loads: RwLock<HashMap<String, isize>>,
+    /// What one request adds to a sampled load, 0 when a sample counts no requests
+    /// (SGLang's tokens) or the monitor has not said. See [`Self::set_request_unit`].
+    request_unit: AtomicIsize,
 }
 
 impl PowerOfTwoPolicy {
     pub fn new() -> Self {
         Self {
             cached_loads: RwLock::new(HashMap::new()),
+            request_unit: AtomicIsize::new(0),
         }
+    }
+
+    /// Tells the policy that its sampled loads count requests, `unit` for each. A sample
+    /// is then held to at least the router's own in-flight requests on that worker, so a
+    /// sample that is old (between two reads, or of an engine that hangs and keeps
+    /// reporting its last value) cannot read below what this router alone has
+    /// outstanding there. `None` turns that off: the samples are compared as they are.
+    pub fn set_request_unit(&self, unit: Option<isize>) {
+        self.request_unit
+            .store(unit.unwrap_or(0).max(0), Ordering::Relaxed);
     }
 }
 
@@ -81,9 +98,13 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         // we must degrade BOTH to request counts to ensure fairness.
         let (load1, load2, branch) = match (load1_sampled, load2_sampled) {
             (Some(s1), Some(s2)) => {
-                // Both have a sampled load. Compare sampled loads. The branch keeps its
-                // label, a metric label value, from when every sample was a token count.
-                (s1, s2, "token_load")
+                // Both have a sampled load. Compare sampled loads, each no lower than
+                // the requests this router has in flight on that worker when a sample
+                // counts requests. The branch keeps its label, a metric label value,
+                // from when every sample was a token count.
+                let unit = self.request_unit.load(Ordering::Relaxed);
+                let floor = |worker: &Arc<dyn Worker>| unit.saturating_mul(worker.load() as isize);
+                (s1.max(floor(worker1)), s2.max(floor(worker2)), "token_load")
             }
             _ => {
                 // If One or both are missing a sampled load.
@@ -218,6 +239,83 @@ mod tests {
 
         // Worker2 should be selected significantly more often
         assert!(w2_selected > 35); // Should win most of the time
+    }
+
+    /// Two workers whose samples count requests, `unit` for each request.
+    fn sampled_pair(unit: isize, loads: [isize; 2]) -> (PowerOfTwoPolicy, Vec<Arc<dyn Worker>>) {
+        let policy = PowerOfTwoPolicy::new();
+        policy.set_request_unit(Some(unit));
+        let urls = ["http://w1:8000", "http://w2:8000"];
+        let workers = urls
+            .iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(*url).build()) as Arc<dyn Worker>)
+            .collect();
+        policy.update_loads(&HashMap::from([
+            (urls[0].to_string(), loads[0]),
+            (urls[1].to_string(), loads[1]),
+        ]));
+        (policy, workers)
+    }
+
+    #[tokio::test]
+    async fn a_stale_low_sample_loses_once_the_routers_own_requests_exceed_it() {
+        // w1's engine hangs and keeps reporting 1 request; w2 reports 6, in vLLM's unit.
+        let (policy, workers) = sampled_pair(1000, [1000 + 250, 6000 + 400]);
+        let info = SelectWorkerInfo::default();
+        // The router's in-flight count on w1 rises, as nothing it sends there ends.
+        for in_flight in 0..=6 {
+            assert_eq!(workers[0].load(), in_flight);
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+            workers[0].increment_load();
+        }
+        // 7 in flight on w1 read as 7000, above w2's 6400: w2 is chosen from here on.
+        for _ in 0..5 {
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        }
+        // Without the unit the frozen sample wins every pair, as before.
+        policy.set_request_unit(None);
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+    }
+
+    #[tokio::test]
+    async fn between_two_samples_a_pair_of_instances_shares_the_requests() {
+        // One sample, w1 a request lighter, and 20 requests before the next one.
+        let (policy, workers) = sampled_pair(1, [2, 3]);
+        let info = SelectWorkerInfo::default();
+        let mut chosen = [0usize; 2];
+        for _ in 0..20 {
+            let idx = policy.select_worker(&workers, &info).await.unwrap();
+            workers[idx].increment_load();
+            chosen[idx] += 1;
+        }
+        // w1 takes requests until it reads as w2 does, then each takes one when the
+        // other is ahead (a tie goes to either). With the samples alone all 20 went to w1.
+        assert!(chosen[0].abs_diff(chosen[1]) <= 2, "{chosen:?}");
+    }
+
+    #[tokio::test]
+    async fn samples_above_the_routers_own_requests_decide_as_before() {
+        // The engines count other routers' requests too: w1 reads 40, w2 reads 30, and
+        // this router has 10 on w2 and 2 on w1. By in-flight alone w1 would be chosen.
+        let (policy, workers) = sampled_pair(1, [40, 30]);
+        for _ in 0..2 {
+            workers[0].increment_load();
+        }
+        for _ in 0..10 {
+            workers[1].increment_load();
+        }
+        let info = SelectWorkerInfo::default();
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+
+        // Token samples (no unit) are not held to a request count: 3 tokens against 5
+        // chooses w1 although it has 6 requests in flight.
+        let (policy, workers) = sampled_pair(1, [3, 5]);
+        for _ in 0..6 {
+            workers[0].increment_load();
+        }
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        policy.set_request_unit(None);
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
     }
 
     #[tokio::test]
