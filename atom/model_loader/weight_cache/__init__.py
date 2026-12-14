@@ -29,7 +29,11 @@ and from ``client`` (the model runner)
 ``load_from_cache`` and ``load_drafter_from_cache``: a rank's model and
 drafter with the daemon's weights (None: the runner reads the checkpoint);
 ``daemon_load_extra``: what that daemon's process holds on the GPU beside
-them.
+them; ``disk_drafter_refusal``: why a `load` would leave this rank's drafter;
+and from ``export`` ``run_post_load_hooks``: the modules' ``post_load``
+hooks, once the weights are final and each time they are written in place;
+``post_load_refusal``: why such a write would leave what a hook made (its
+class does not say ``post_load_in_place``).
 
 What it calls: a load from the daemon hands EPLB, if it runs, a move listener
 that tells the daemon where the experts go, and the placement to start from
