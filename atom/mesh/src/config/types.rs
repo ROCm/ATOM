@@ -869,7 +869,7 @@ impl RouterConfig {
     }
 
     /// What `kv_share_weight` and `kv_storage_weight` count the tiers below a worker's
-    /// device cache for, as each cache-aware policy takes them in its config.
+    /// device cache for, as the `KvTiers` of the context built from this config hold them.
     pub fn kv_tier_weights(&self) -> TierWeights {
         TierWeights {
             shared: self.kv_share_weight,
