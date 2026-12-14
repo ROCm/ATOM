@@ -541,16 +541,18 @@ mod tests {
         let cached = sources.cached_tokens(&prompt, &workers).await;
         assert_eq!(cached, [Some(48), Some(48), Some(10)]);
         assert_eq!(admin.asked.load(Ordering::Relaxed), 1);
+        // It does not answer: what a loads is unknown, and b, which it could add nothing
+        // to, still holds its 48.
         admin.fail.store(true, Ordering::Relaxed);
         let cached = sources.cached_tokens(&prompt, &workers).await;
-        assert_eq!(cached, [None, None, Some(10)]);
+        assert_eq!(cached, [None, Some(48), Some(10)]);
     }
 
     /// A worker that reads two stores, the one it reports and a declared one that names
-    /// it, is credited the most either gives it, whichever the router heard of first, and
-    /// a store that does not answer leaves the other's answer.
+    /// it, is credited what the first that adds to its device gives it, in the order the
+    /// router heard of them; one that does not answer before it leaves no answer.
     #[tokio::test]
-    async fn a_worker_that_reads_two_stores_takes_the_most_either_gives() {
+    async fn a_worker_that_reads_two_stores_loads_from_the_first_that_adds() {
         let prompt: Vec<u32> = (0..64).collect();
         let workers = [("http://a:8000", 0)];
         for declared_first in [true, false] {
@@ -592,18 +594,134 @@ mod tests {
                 sources.declare(&declared);
             }
             sources.join("http://a:8000", "m");
-            // The store it reports holds three chunks, the declared one a block: 48.
+            // The store it reports holds three chunks, the declared one a block: the
+            // first's.
             admin.held.store(3, Ordering::Relaxed);
             let cached = sources.cached_tokens(&prompt, &workers).await;
-            assert_eq!(cached, [Some(48)], "{declared_first}");
+            let first = if declared_first { 16 } else { 48 };
+            assert_eq!(cached, [Some(first)], "{declared_first}");
             // The store it reports holds none: the declared one's 16.
             admin.held.store(0, Ordering::Relaxed);
             let cached = sources.cached_tokens(&prompt, &workers).await;
             assert_eq!(cached, [Some(16)], "{declared_first}");
-            // It does not answer: the declared one's answer stays.
+            // It does not answer: behind the declared one that adds, nothing changes;
+            // before it, what the engine loads is not known.
             admin.fail.store(true, Ordering::Relaxed);
             let cached = sources.cached_tokens(&prompt, &workers).await;
-            assert_eq!(cached, [Some(16)], "{declared_first}");
+            let known = declared_first.then_some(16);
+            assert_eq!(cached, [known], "{declared_first}");
+        }
+    }
+
+    /// A store declared for every worker of `m`, of blocks of `block` tokens, whose pool
+    /// answers as `admin`.
+    async fn declared_store(id: &str, block: u32, admin: Arc<Admin>) -> StorageSourceConfig {
+        let url = source(admin).await.admins.remove(0);
+        StorageSourceConfig {
+            id: id.into(),
+            model: "m".into(),
+            backend: StorageBackend::MooncakeAdmin(vec![url]),
+            key_rule: KeyRule::VllmBlock(VllmBlockRule {
+                key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
+                hash: Default::default(),
+                seed: "0".into(),
+                hash_block_tokens: block,
+                block_tokens: block,
+                lookahead_tokens: 0,
+            }),
+            readers: vec!["http://*".into()],
+        }
+    }
+
+    fn two_stores() -> StorageSources {
+        StorageSources::new(9003, Duration::from_millis(500), reqwest::Client::new())
+    }
+
+    /// vLLM's `MultiConnector` loads from the first of its connectors with a hit, not from
+    /// the one with the longest: of two declared stores, the first declared that adds to
+    /// the worker's device is the one counted.
+    #[tokio::test]
+    async fn of_two_declared_stores_the_first_that_adds_is_counted() {
+        let prompt: Vec<u32> = (0..64).collect();
+        for (first, second, device, want) in [
+            (1, 3, 0, 16),
+            (3, 1, 0, 48),
+            (0, 3, 0, 48),
+            // The first holds no more than the device does: the second adds.
+            (1, 3, 16, 48),
+            (0, 0, 16, 16),
+        ] {
+            let sources = two_stores();
+            for (id, held) in [("s1", first), ("s2", second)] {
+                let admin = Arc::new(Admin::default());
+                admin.held.store(held, Ordering::Relaxed);
+                sources.declare(&declared_store(id, 16, admin).await);
+            }
+            sources.join("http://a:8000", "m");
+            let cached = sources
+                .cached_tokens(&prompt, &[("http://a:8000", device)])
+                .await;
+            assert_eq!(cached, [Some(want)], "{first} {second} {device}");
+        }
+    }
+
+    /// A store that does not answer leaves unknown only what it could have added to: a
+    /// reader whose device holds all the store could give it keeps its device's tokens.
+    #[tokio::test]
+    async fn a_store_that_does_not_answer_says_nothing_of_a_reader_it_cannot_add_to() {
+        let prompt: Vec<u32> = (0..64).collect();
+        let workers = [
+            ("http://a:8000", 0),
+            ("http://b:8000", 48),
+            ("http://c:8000", 50),
+        ];
+        for late in [false, true] {
+            let admin = Arc::new(Admin::default());
+            admin.held.store(4, Ordering::Relaxed);
+            admin.fail.store(!late, Ordering::Relaxed);
+            admin
+                .delay_ms
+                .store(if late { 1000 } else { 0 }, Ordering::Relaxed);
+            let sources = two_stores();
+            sources.declare(&declared_store("s1", 16, admin.clone()).await);
+            for (worker, _) in workers {
+                sources.join(worker, "m");
+            }
+            let cached = sources.cached_tokens(&prompt, &workers).await;
+            assert_eq!(cached, [None, Some(48), Some(50)], "{late}");
+            assert_eq!(admin.asked.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    /// A store whose blocks are too long to add to the prompt is not asked, and does not
+    /// answer for another the worker reads that could add and did not answer: what the
+    /// engine loads is unknown, whichever was declared first.
+    #[tokio::test]
+    async fn a_store_that_cannot_add_does_not_answer_for_one_that_did_not() {
+        let prompt: Vec<u32> = (0..64).collect();
+        let workers = [("http://a:8000", 16)];
+        for wide_first in [true, false] {
+            let (wide, narrow) = (Arc::new(Admin::default()), Arc::new(Admin::default()));
+            wide.held.store(1, Ordering::Relaxed);
+            narrow.held.store(2, Ordering::Relaxed);
+            narrow.fail.store(true, Ordering::Relaxed);
+            let sources = two_stores();
+            // Blocks of 64: the prompt's only one ends it, and is left to compute.
+            let stores = [
+                declared_store("wide", 64, wide.clone()).await,
+                declared_store("narrow", 16, narrow.clone()).await,
+            ];
+            let order = if wide_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                sources.declare(&stores[i]);
+            }
+            sources.join("http://a:8000", "m");
+            let cached = sources.cached_tokens(&prompt, &workers).await;
+            assert_eq!(cached, [None], "{wide_first}");
+            narrow.fail.store(false, Ordering::Relaxed);
+            let cached = sources.cached_tokens(&prompt, &workers).await;
+            assert_eq!(cached, [Some(32)], "{wide_first}");
+            assert_eq!(wide.asked.load(Ordering::Relaxed), 0);
         }
     }
 
@@ -657,8 +775,12 @@ mod tests {
             seed: "1".into(),
             ..rule.clone()
         };
-        sources.chain_started(a, now(), &published(&rule, &prompt, 16));
-        sources.chain_started(b, now(), &published(&reseeded, &prompt, 16));
+        let told = |worker: &str, rule: &VllmBlockRule| {
+            let registration = sources.watches(worker).unwrap();
+            sources.chain_started(worker, registration, now(), &published(rule, &prompt, 16));
+        };
+        told(a, &rule);
+        told(b, &reseeded);
         let cached = sources.cached_tokens(&prompt, &[(a, 0), (b, 16)]).await;
         assert_eq!(cached, [Some(48), Some(16)]);
         // For b alone the store is not asked at all.
@@ -666,17 +788,26 @@ mod tests {
         assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(16)]);
         assert_eq!(asked.load(Ordering::Relaxed), before);
         // b's engine hashes as the rule again.
-        sources.chain_started(b, now(), &published(&rule, &prompt, 16));
+        told(b, &rule);
         let cached = sources.cached_tokens(&prompt, &[(a, 0), (b, 16)]).await;
         assert_eq!(cached, [Some(48), Some(48)]);
         // A reader removed and registered again is held to the rule anew.
-        sources.chain_started(b, now(), &published(&reseeded, &prompt, 16));
+        told(b, &reseeded);
         assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(16)]);
+        let before = sources.watches(b).unwrap();
         sources.remove(b);
         sources.join(b, "m");
         assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(48)]);
-        // A worker that has not joined the store tells nothing of it.
-        sources.chain_started("http://c:8000", now(), &published(&reseeded, &prompt, 16));
+        // A worker that has not joined the store tells nothing of it, nor does a chain of
+        // the stream b had before it was registered again.
+        sources.chain_started(
+            "http://c:8000",
+            1,
+            now(),
+            &published(&reseeded, &prompt, 16),
+        );
+        sources.chain_started(b, before, now(), &published(&reseeded, &prompt, 16));
+        assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(48)]);
         let checks = sources.status().await.remove(0).rule_check.unwrap();
         assert_eq!((checks.agreed, checks.disagreed), (2, 2));
         assert!(checks.disagreeing_readers.is_empty());
@@ -711,7 +842,8 @@ mod tests {
         assert_eq!(checks().await, <[RuleCheck; 3]>::default());
 
         // Just stored, the blocks are not asked for yet.
-        sources.chain_started(a, now(), &published(&rule, &chain(500), 16));
+        let a_as = (a, sources.watches(a).unwrap());
+        sources.chain_started(a, a_as.1, now(), &published(&rule, &chain(500), 16));
         let fresh = RuleCheck {
             agreed: 1,
             ..Default::default()
@@ -719,14 +851,26 @@ mod tests {
         assert_eq!(checks().await, [fresh.clone(), fresh.clone(), fresh]);
         // Two chains that arrived ten seconds ago: the pool holds the first block of one.
         let ago = now() - 10.0;
-        sources.chain_started_at(ago, a, ago, &published(&rule, &chain(0), 16));
-        sources.chain_started_at(ago, a, ago, &published(&rule, &chain(1000), 16));
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(0), 16));
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(1000), 16));
         let [named, misnamed, down] = checks().await;
-        let written = |asked, held| Some(Written { asked, held });
-        assert_eq!((named.agreed, named.written), (3, written(2, 1)));
-        // The rule's hashes are the engine's, yet the store holds nothing under its prefix.
-        assert_eq!((misnamed.agreed, misnamed.written), (3, written(2, 0)));
-        assert_eq!((down.agreed, down.written), (3, None));
+        let written = |asked, held, missing, unanswered| {
+            Some(Written {
+                asked,
+                held,
+                missing,
+                unanswered,
+            })
+        };
+        assert_eq!((named.agreed, named.written), (3, written(2, 1, 1, 0)));
+        // The rule's hashes are the engine's, yet the store holds nothing under its prefix:
+        // its pool answered, and the blocks are missing.
+        assert_eq!(
+            (misnamed.agreed, misnamed.written),
+            (3, written(2, 0, 2, 0))
+        );
+        // A pool that does not answer says nothing of them: not known, which is not missing.
+        assert_eq!((down.agreed, down.written), (3, written(0, 0, 0, 2)));
         // A reported store carries its engine's own check, and none of these.
         let report = OffloadReport {
             backend: "mooncake_store".into(),
@@ -743,7 +887,76 @@ mod tests {
         assert_eq!(
             shown[0]["rule_check"],
             json!({"agreed": 3, "disagreed": 0, "disagreeing_readers": [],
-                   "written": {"asked": 2, "held": 1}})
+                   "written": {"asked": 2, "held": 1, "missing": 1, "unanswered": 0}})
+        );
+        // A first stored block that comes in two stores, its tokens in the second, is
+        // asked for as well: of a store declared with blocks of 32, the pool holds it.
+        let wide = VllmBlockRule {
+            block_tokens: 32,
+            ..rule.clone()
+        };
+        let both = pool(wide.block_keys(&chain(2000), 1), false).await;
+        declare(&sources, "wide", &wide, &[&both]);
+        sources.join(a, "m");
+        let a_as = (a, sources.watches(a).unwrap());
+        let blocks = published(&rule, &chain(2000), 16);
+        assert!(sources.chain_started_at(ago, a_as, ago, &blocks[..1]));
+        let asked_for = || async {
+            let shown = sources.status().await;
+            shown[4].rule_check.clone().unwrap().written
+        };
+        assert_eq!(asked_for().await, None);
+        assert!(!sources.chain_continued_at(ago, a_as, &blocks[1..]));
+        assert_eq!(asked_for().await, written(1, 1, 0, 0));
+    }
+
+    /// The keys asked of a pool go in several requests where they are long, each with a
+    /// second to answer: one that hangs leaves what the pool answered for the others.
+    #[tokio::test]
+    async fn a_request_that_hangs_does_not_undo_what_the_pool_answers_of_the_others() {
+        let a = "http://a:8000";
+        // Keys of 265 bytes: 15 a request, so the 16 chains kept take two.
+        let rule = VllmBlockRule {
+            key_prefix: format!("{}@group:0", "m".repeat(192)),
+            ..block_rule()
+        };
+        assert_eq!(Rule::Vllm(rule.clone()).batch_keys(), 15);
+        // A pool that holds every key, and never answers a request for one key alone.
+        let answer = |Query(query): Query<HashMap<String, String>>| async move {
+            let keys: Vec<&str> = query["keys"].split(',').collect();
+            if keys.len() == 1 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let held = |key: &&str| (key.to_string(), json!({"ok": true, "values": [{}]}));
+            let data: Map<String, serde_json::Value> = keys.iter().map(held).collect();
+            Json(json!({"success": true, "data": data}))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = format!("http://{}", listener.local_addr().unwrap());
+        let service = Router::new().route("/batch_query_keys", get(answer));
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
+        declare(&sources, "p-store", &rule, &[&admin]);
+        sources.join(a, "m");
+        let a_as = (a, sources.watches(a).unwrap());
+        let ago = now() - 10.0;
+        for chain in 0..16u32 {
+            let chain: Vec<u32> = (chain * 100..chain * 100 + 32).collect();
+            sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain, 16));
+        }
+        let started = Instant::now();
+        let check = sources.status().await.remove(0).rule_check.unwrap();
+        let written = Written {
+            asked: 15,
+            held: 15,
+            missing: 0,
+            unanswered: 1,
+        };
+        assert_eq!(check.written, Some(written));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
         );
     }
 
@@ -766,12 +979,20 @@ mod tests {
         let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
         declare(&sources, "p-store", &rule, &[&hanging, &holding]);
         sources.join(a, "m");
+        let a_as = (a, sources.watches(a).unwrap());
         let ago = now() - 10.0;
-        sources.chain_started_at(ago, a, ago, &published(&rule, &chain(0), 16));
-        sources.chain_started_at(ago, a, ago, &published(&rule, &chain(1000), 16));
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(0), 16));
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(1000), 16));
         let started = Instant::now();
         let check = sources.status().await.remove(0).rule_check.unwrap();
-        assert_eq!(check.written, Some(Written { asked: 2, held: 1 }));
+        // The second chain's block is not known to be missing: the pool that hangs may hold it.
+        let written = Written {
+            asked: 2,
+            held: 1,
+            missing: 0,
+            unanswered: 1,
+        };
+        assert_eq!(check.written, Some(written));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{:?}",

@@ -50,7 +50,7 @@ struct Opened {
 struct Group {
     idx: u32,
     /// Its event is a store of a full-attention kind, of blocks of the source's size: the
-    /// group is the one followed, unless a store before it named another.
+    /// group is the one followed, unless the store is left out or one before it named another.
     names: bool,
 }
 
@@ -63,7 +63,8 @@ impl OpenBatch {
 
     /// The events of the group `followed` follows, each judged in the order sent: a store
     /// that names the group does so for the events after it, in this batch and in those
-    /// judged later.
+    /// judged later. Only a store that is kept names it: one left out, as a malformed one,
+    /// is dropped for its own reason and leaves the group to the stores after it.
     pub fn judge(self, followed: &mut Followed) -> DecodedBatch {
         let mut batch = DecodedBatch {
             ts: self.ts,
@@ -73,7 +74,7 @@ impl OpenBatch {
         };
         for opened in self.events {
             let judged = opened.and_then(|Opened { group, event }| {
-                if group.is_some_and(|group| !followed.takes(group)) {
+                if group.is_some_and(|group| !followed.takes(group, event.is_ok())) {
                     return Err(DropReason::Group);
                 }
                 event
@@ -121,20 +122,33 @@ impl Followed {
         self.group = None;
     }
 
-    /// Whether an event of `group` is followed. The group followed is the first a store
-    /// names, group 0 until then.
-    fn takes(&mut self, group: Group) -> bool {
+    /// Whether an event of `group` is followed; `kept`: nothing but its group could leave
+    /// it out. The group followed is the first a store that is kept names, group 0 until
+    /// then. A store that would have named it but is left out names nothing, and is taken
+    /// here to be dropped for its own reason.
+    fn takes(&mut self, group: Group, kept: bool) -> bool {
         if group.names && self.group.is_none() {
+            if !kept {
+                return true;
+            }
             self.group = Some(group.idx);
         }
         group.idx == self.group.unwrap_or(0)
     }
 }
 
-/// A payload opened and judged at once, as a batch applied the moment it arrives.
-#[cfg(test)]
-pub fn decode(payload: &[u8], followed: &mut Followed) -> Result<DecodedBatch, DecodeError> {
-    Ok(open(payload, followed)?.judge(followed))
+/// Decodes one payload on its own, from a source whose blocks hold `block_size` tokens, at
+/// least 1: the device tier of the full-attention group 0, as before a hybrid model's
+/// group was followed. With no state of the stream no store names another group: of a
+/// hybrid model whose full-attention group is not group 0, every store and removal is
+/// dropped as `Group`. To follow such a stream, [`open`] its payloads and
+/// [`OpenBatch::judge`] them in order with the stream's [`Followed`].
+pub fn decode(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeError> {
+    let mut group_0 = Followed {
+        block_size,
+        group: Some(0),
+    };
+    Ok(open(payload, &group_0)?.judge(&mut group_0))
 }
 
 /// Opens a payload of the source `followed` is of, whose block size alone is read here.
@@ -247,7 +261,7 @@ fn on_device(fields: &Fields) -> Result<(), DropReason> {
 /// group 0. vLLM gives every event its group, and a store the kind of its group's specs.
 /// An event of another kind, as of a hybrid model's sliding-window groups, is dropped
 /// here. A store of a full-attention kind and of the source's block size names its group,
-/// the one followed if it is the first to ([`Followed::takes`]). An event that names no
+/// the one followed if it is the first kept to ([`Followed::takes`]). An event that names no
 /// kind, as a removal, is of the group followed when its batch is judged: group 0 until a
 /// store has named one.
 fn group(fields: &Fields, of_size: bool) -> Result<Group, DropReason> {
@@ -278,7 +292,15 @@ fn hashes(fields: &Fields) -> Result<Vec<EngineHash>, DropReason> {
 }
 
 /// ATOM's xxh64 hashes are u64; negative ones, as vLLM's can be, are bit-cast.
+/// vLLM with `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` sends a hash as its bytes, whose
+/// integer form is their last 8 bytes, big-endian.
 fn engine_hash(value: &Value) -> Option<EngineHash> {
+    if let Value::Binary(bytes) = value {
+        let low = bytes.rchunks(8).next()?;
+        return Some(EngineHash(
+            low.iter().fold(0, |n, &b| (n << 8) | u64::from(b)),
+        ));
+    }
     let Value::Integer(n) = value else {
         return None;
     };

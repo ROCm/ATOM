@@ -455,11 +455,30 @@ vllm serve <model> --enable-prefix-caching --kv-events-config \
 atomesh launch --backend vllm --policy cache_aware --kv-events --worker-urls http://<host>:8000
 ```
 
+The router reaches a source that names a wildcard host (`*`, `0.0.0.0`, `[::]`) at the
+host of the worker's URL, which is right for a rank whose engine runs on its API
+server's node. A rank on another node than its API server (vLLM
+`--data-parallel-size-local` below `--data-parallel-size` with headless engines on the
+other nodes) has to report an address of its own: give such a deployment
+`tcp://*:0` for `endpoint` and `replay_endpoint`, which each engine binds on its node's
+IP (`VLLM_HOST_IP` where vLLM cannot tell it) and reports as bound. With a fixed port
+and a wildcard host the router would look for that rank on the API server's host,
+where nothing publishes its events. The router must reach those addresses and ports.
+
+vLLM sends a block hash as an integer (`VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES`, on by
+default) or, with the variable at `0`, as the hash's bytes. The router reads both: of
+bytes it takes the last 8, big-endian, which is the integer vLLM would have sent.
+
 A server with several DP ranks (vLLM `--data-parallel-size`) needs `--dp-aware` on the
 router, which follows each rank as `url@rank` at its own source: without it the router
 warns to register the worker DP-aware and follows none of its ranks. A request for
 `url@rank` carries the rank in vLLM's `X-data-parallel-rank` header, so the engine
-runs it on the rank the router chose. The router asks a worker for its rank count
+runs it on the rank the router chose. Where each node of a vLLM deployment runs an API
+server for its own engines (`--data-parallel-size-local` with
+`--data-parallel-start-rank`), register every API server: its workers are the ranks
+its `/metrics` names, such as `url@2` and `url@3` on the second node of four ranks,
+and the header carries the rank's index among them (0 and 1), which is what that API
+server takes. The router asks a worker for its rank count
 where `--backend` says the engine serves it: vLLM's `/metrics`, ATOM's
 `/kv_transfer_info` otherwise.
 
@@ -497,7 +516,8 @@ first of either.
 Of a hybrid model, whose KV cache has several groups (DeepSeek-V4.1 on vLLM has six),
 the router follows the full-attention group: the first group a store names with a
 full-attention kind (`full_attention`, `mla_attention` or `sink_full_attention`) and
-blocks of the size the server reports, or the one declared for it. `/kv_events/sources` shows it as
+blocks of the size the server reports, or the one declared for it. A store that is left
+out, as a malformed one or one of a LoRA adapter, names none. `/kv_events/sources` shows it as
 `kv_cache_group`, and counts the other groups' events in `dropped_events` as `group`.
 Until a store has named it, `kv_cache_group` is null and group 0 is followed, as of a
 server that names no kinds. A rank that starts over, after a restart, a lost connection
@@ -528,9 +548,19 @@ hash block size: the same, unless the engine sets a `prefix_match_unit`. DeepSee
 with vLLM's defaults caches the prefix of one group, the fifth of its six: blocks and
 hash blocks of 128 tokens, and `group:0` in its keys. `lookahead_tokens`, 0 by default,
 is vLLM's `num_hash_lookahead_tokens`. `readers` lists the workers that read the store,
-by URL, `*` standing for any run of characters; only prefill and regular workers of the
-model are asked for. A text prompt's keys follow from its tokens; the engines must hash
-alike, so every one sets the same `PYTHONHASHSEED` or none. The connector's own events,
+by URL, `*` standing for any run of characters; a rank of a DP-aware worker is named by
+the worker's URL or by its own, `<url>@<rank>`; only prefill and regular workers of the
+model are asked for. An admin URL carries no user, password, query or fragment, and
+`key_prefix` no comma: the admin service is asked for `keys=k1,k2`, without
+credentials, and a source that has either is refused at startup. A text prompt's keys
+follow from its tokens; the engines must hash
+alike, so every one sets the same `PYTHONHASHSEED` or none. The rule is verified for
+vLLM `8a13616`, the DeepSeek-V4.1 image's, alone: the connector of another revision can
+key otherwise. vLLM `0b3ba88`, the default `VLLM_COMMIT` of `docker/Dockerfile`, keys a
+stored block longer than a hash block by its hash blocks' hashes concatenated and,
+without `PYTHONHASHSEED`, starts the hash chain from random bytes of each process: such
+engines' blocks are not found by this rule, and nothing reports an error. The connector's
+own events,
 of `medium` `cpu`, do not reach an engine's stream where it runs beside another
 connector, as the prefill engines of a P/D deployment have it; where they do, they stay
 dropped as `tier`.
@@ -541,35 +571,56 @@ object a block, under one prefix. An engine with a Store TP, a TP-sharded model 
 several prefix-cacheable groups loads a block only when every one of its prefixes holds
 it, and a rule names one: the router would count blocks that engine does not load.
 A request with a `cache_salt` is hashed by the engine with more than its tokens, and is
-asked by its tokens' keys, which the engine does not hold for it. A worker that reads
-several stores, the one it reports and those declared that name it, is counted the most
-any of them gives it. An engine may also let a short hit go: DeepSeek-V4.1's recomputes a
-hit, its device's and the store's together, that is no longer than the 128 tokens its
-sliding-window groups replay, and reports none of it cached, while the router counts that
-one block.
+asked by its tokens' keys, which the engine does not hold for it. A request that asks for
+prompt logprobs (`prompt_logprobs`, or `echo` with `logprobs` or `top_logprobs`) is served
+without the store, and is counted like any other. A worker that reads several stores, the
+one it reports and those declared that name it, is counted what the first of them that
+adds to its device gives it, in the order they are declared, as vLLM's `MultiConnector`
+loads from the first of its connectors with a hit: declare an engine's stores in its
+connectors' order. Where a store that could add gives no answer before one that adds,
+what the engine loads is not known and the request has no estimate. An engine may
+also let a short hit go: DeepSeek-V4.1's recomputes a hit, its device's and the store's
+together, that is no longer than the 128 tokens its sliding-window groups replay, and
+reports none of it cached, while the router counts that one block.
 
 A declared rule is held to the engines. The KV events of a prompt a reader's device
 takes in from its first token, computed or loaded from the store, carry the engine's own
-hashes of its blocks, and the router hashes the first four by the rule. A reader whose
+hashes of its blocks, and the router hashes the first four by the rule, with as many
+blocks more as hold the fourth's lookahead tokens. A reader whose
 engine hashed them otherwise, as with another `seed`, `hash`, `hash_block_tokens` or
 `lookahead_tokens`, asks the store for other keys than the rule's: the store is not asked
 for it, and it counts as reading none, until a chain of its agrees again.
 `/kv_storage/sources` shows the store's `rule_check`: the chain starts that `agreed` and
 `disagreed`, one counted each time its batch is applied, a replayed one again, and the
 `disagreeing_readers`. Until a reader has taken in such a prompt its engine has told
-nothing, and the store is asked for it.
+nothing, and the store is asked for it. A chain shorter than a hash block with its
+lookahead tokens tells nothing either.
+
+What a reader's engine told holds for one registration of the worker and one run of its
+stream. A worker removed, registered again or registered under another model starts as
+a reader that has told nothing, and the chains of the stream it had before count for
+nothing. So does a reader whose stream starts over, after lost batches, a lost
+connection or seqs that start again: its engine may be another, restarted at the same
+address, and the store is asked for it until that one starts a chain. Only the streams
+of the workers that read a declared store are read for chain starts.
 
 Hashes that agree say nothing of `key_prefix` or `block_tokens`, nor of the engines'
-writes reaching the store. So `rule_check.written` gives, as the endpoint is read, how
-many of the first blocks of the chains the rule agreed with lately the store's pools
-answered for (`asked`) and hold (`held`): 16 chains at most, each from 5 s to 10 minutes
-after it first arrived, and none from a batch that was more than 10 minutes old as it
-arrived, as a replay's. Once 16 are kept a new chain takes the oldest one's place no
-sooner than a second after the last, so that under chain starts that never pause some
-are always old enough to ask for. Each pool has a second to answer. `held` staying at 0 while `agreed` grows
+writes reaching the store. So `rule_check.written` gives, as the endpoint is read, what
+the store's pools say of the first blocks of the chains the rule agreed with lately:
+16 chains at most, each from 5 s to 10 minutes after it first arrived, and none from a
+batch that was more than 10 minutes old as it arrived, as a replay's. Once 16 are kept a
+new chain takes the oldest one's place no sooner than a second after the last, so that
+under chain starts that never pause some are always old enough to ask for. A first
+stored block that comes in several stores, as one larger than the engine's blocks, is
+kept once the stores that continue the chain hold its tokens. Each pool is asked in
+requests of as many keys as a URL takes, each with a second to answer. Of the blocks
+asked for, `held` are those a pool holds, `missing` those every pool answered for and
+none holds, and `unanswered` those no pool that answered holds while a pool did not
+answer, all of them when none did: the store is not known to lack them. `asked` are
+those a pool answered for. `missing` growing with `agreed` while `held` stays at 0
 means the store does not hold what its readers take in: they write under another prefix
-or in blocks of another size, their writes fail, or they do not write. It is `null` with
-nothing to ask for, and when no pool answered.
+or in blocks of another size, their writes fail, or they do not write. `written` is
+`null` with nothing to ask for.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
