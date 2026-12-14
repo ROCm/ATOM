@@ -36,11 +36,6 @@ def model_runner():
         yield load("atom.model_engine.model_runner")
 
 
-@pytest.fixture(scope="module")
-def graph_recapture(model_runner):
-    return sys.modules["atom.model_engine.graph_recapture"]
-
-
 def _idle():
     """A drained engine's scheduler: nothing running (what `recapture` runs on)."""
     return Scheduler(MockConfig(num_kvcache_blocks=64))
@@ -463,25 +458,25 @@ def _runner(
 ):
     """What `ModelRunner.recapture_graphs` reads, and what a capture does to it. Without
     ``world`` it is the only rank: nobody to vote with."""
-    graph_recapture = sys.modules["atom.model_engine.graph_recapture"]
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(model_runner, "reset_forward_context", lambda: None)
     group = None if world is None else world.group
     monkeypatch.setattr(
-        graph_recapture,
+        model_runner,
         "get_world_group",
         lambda: SimpleNamespace(world_size=1 if world is None else 2, cpu_group=group),
     )
     if world is not None:
-        monkeypatch.setattr(graph_recapture, "group_agree", world.group_agree)
-        monkeypatch.setattr(graph_recapture, "group_max_each", world.group_max_each)
+        monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+        monkeypatch.setattr(model_runner, "group_max_each", world.group_max_each)
     runner = SimpleNamespace(
         rank_name="r0",
         enforce_eager=enforce_eager,
         graphs_failed=None,
-        _capture_voter=graph_recapture.CaptureVoter(None),
+        _capture_voter=model_runner._CaptureVoter(None),
         _graph_pool_bytes=0,
+        sp_mega_moe=None,
         req_graph=_Buckets(1, 2),
         # what a failed capture is cleaned up with
         capture_sizes=[1],
@@ -503,7 +498,7 @@ def _runner(
     release = SimpleNamespace(release_cudagraphs=release_cudagraphs)
     monkeypatch.setitem(sys.modules, "atom.rollout.memory_manager", release)
 
-    def check(_pool_bytes):
+    def check():
         if runner.not_ready is not None:
             raise RuntimeError(runner.not_ready)
 
@@ -515,7 +510,7 @@ def _runner(
         runner.captures += 1
         runner.req_graph = _Buckets(1, 2)
 
-    monkeypatch.setattr(graph_recapture, "check_can_recapture", check)
+    runner._check_can_recapture = check
     runner.capture_cudagraph = capture
     for name in ("capture_vote", "_reset_failed_capture"):
         method = getattr(model_runner.ModelRunner, name)
@@ -659,7 +654,7 @@ def test_a_reason_the_engine_gives_refuses_the_capture_on_this_rank(
 
 
 def test_the_sleep_paths_marker_is_left_as_it_was_found(model_runner, monkeypatch):
-    for before in ("absent", False):
+    for before in ("absent", False, True):
         for fail in (None, RuntimeError("capture faulted")):
             runner = _runner(model_runner, monkeypatch, fail=fail)
             if before != "absent":
@@ -669,7 +664,8 @@ def test_the_sleep_paths_marker_is_left_as_it_was_found(model_runner, monkeypatc
 
             assert runner.released >= 1
             # Absent and False read the same to the wake (its `getattr` default).
-            assert runner._graphs_released_for_sleep is False
+            expected = False if before == "absent" else before
+            assert runner._graphs_released_for_sleep is expected
 
 
 def test_host_code_that_raises_between_two_votes_is_told_at_the_next_one(
@@ -805,15 +801,21 @@ def test_a_failed_capture_releases_the_all_reduce_buffers_again_when_it_cleans_u
     log = []
     _aiter_parallel_state(monkeypatch, log)
     runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture faulted"))
+
+    def record_release(r):
+        assert r.req_graph is not None, "req_graph stays intact until released"
+        log.append("release_cudagraphs")
+
     monkeypatch.setitem(
         sys.modules,
         "atom.rollout.memory_manager",
-        SimpleNamespace(release_cudagraphs=lambda r: log.append("release_cudagraphs")),
+        SimpleNamespace(release_cudagraphs=record_release),
     )
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "failed" and report["ca_recoverable"] is True
+    assert runner.req_graph is None
     assert log == [
         "release_cudagraphs",
         "release_graph_buffers",
@@ -836,20 +838,20 @@ def test_an_aiter_without_release_graph_buffers_keeps_what_it_always_did(
 
 
 def test_a_failure_is_told_before_it_leaves_the_block_and_only_in_a_recapture(
-    graph_recapture, monkeypatch
+    model_runner, monkeypatch
 ):
     def no_vote(*a, **k):
         raise AssertionError("the boot capture runs no collective")
 
-    monkeypatch.setattr(graph_recapture, "group_agree", no_vote)
-    boot = graph_recapture.CaptureVoter(None)
+    monkeypatch.setattr(model_runner, "group_agree", no_vote)
+    boot = model_runner._CaptureVoter(None)
     with pytest.raises(KeyError, match="x"), boot.failure_told():
         raise KeyError("x")
     assert boot.failure is None, "it propagates as it always did"
 
     world = _World()
-    monkeypatch.setattr(graph_recapture, "group_agree", world.group_agree)
-    voter = graph_recapture.CaptureVoter(world.group)
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    voter = model_runner._CaptureVoter(world.group)
     left = []
     with pytest.raises(KeyError, match="x"):
         try:
@@ -869,13 +871,12 @@ def test_a_failure_is_told_before_it_leaves_the_block_and_only_in_a_recapture(
 def _prefill_runner(model_runner, monkeypatch, *, group, fail_build=None, agree=None):
     """What `_record_prefill_req_graphs` reads: one request bucket, whose step is built
     and run by the fakes below."""
-    graph_recapture = sys.modules["atom.model_engine.graph_recapture"]
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     if agree is not None:
-        monkeypatch.setattr(graph_recapture, "group_agree", agree)
+        monkeypatch.setattr(model_runner, "group_agree", agree)
     runner = SimpleNamespace(
         rank=1,
-        _capture_voter=graph_recapture.CaptureVoter(group),
+        _capture_voter=model_runner._CaptureVoter(group),
         attn_metadata_builder=SimpleNamespace(
             prefill_req_graph_sizes=[2], build_for_req_graph_capture=object()
         ),
@@ -967,14 +968,13 @@ def test_a_recapture_votes_before_every_pass_that_runs_collectives(
 
 
 def _drafter(model_runner, drafter, monkeypatch, group):
-    graph_recapture = sys.modules["atom.model_engine.graph_recapture"]
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(drafter, "set_forward_context", lambda **kw: None)
     monkeypatch.setattr(drafter, "get_forward_context", lambda: None)
     runner = SimpleNamespace(
         rank=1,
         capture_sizes=[1],
-        _capture_voter=graph_recapture.CaptureVoter(group),
+        _capture_voter=model_runner._CaptureVoter(group),
         running_tokens_per_dp_rank=SimpleNamespace(fill=lambda n: None),
         forward_vars={"batch_info": SimpleNamespace(gpu=[0, 0, 0])},
     )
@@ -997,9 +997,7 @@ def _context(bs):
     return None, SimpleNamespace()
 
 
-def test_the_draft_warmup_votes_only_during_a_recapture(
-    model_runner, graph_recapture, monkeypatch
-):
+def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatch):
     drafter = pytest.importorskip(
         "atom.spec_decode.drafter", exc_type=ImportError, reason="needs aiter"
     )
@@ -1007,19 +1005,19 @@ def test_the_draft_warmup_votes_only_during_a_recapture(
     def no_vote(*a, **k):
         raise AssertionError("the boot capture runs no collective")
 
-    monkeypatch.setattr(graph_recapture, "group_agree", no_vote)
+    monkeypatch.setattr(model_runner, "group_agree", no_vote)
     boot, warmed = _drafter(model_runner, drafter, monkeypatch, None)
     drafter.Drafter._warmup_draft_graphs(boot, _context, None)
     assert warmed == [1]
 
     world = _World()
-    monkeypatch.setattr(graph_recapture, "group_agree", world.group_agree)
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
     recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
     drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
     assert warmed == [1] and world.agree == [True], "before the pass's collectives"
 
     world = _World(peers_ok=False)
-    monkeypatch.setattr(graph_recapture, "group_agree", world.group_agree)
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
     recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
     with pytest.raises(RuntimeError, match="a peer rank failed"):
         drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
@@ -1280,17 +1278,18 @@ def test_the_metrics_count_the_engines_that_serve_eagerly_and_not_the_wedged_one
 
 
 def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
-    graph_recapture, monkeypatch
+    model_runner, monkeypatch
 ):
     gib = 1 << 30
 
-    check = graph_recapture.check_can_recapture
+    runner = SimpleNamespace(_graph_pool_bytes=4 * gib)
+    check = model_runner.ModelRunner._check_can_recapture
     # The old pool (4) goes back first: 2 free + 4 covers the 5 a new one may take.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (2 * gib, 100 * gib))
-    check(4 * gib)
+    check(runner)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (gib // 2, 100 * gib))
     with pytest.raises(RuntimeError, match="0.50 GiB free"):
-        check(4 * gib)
+        check(runner)
 
 
 def test_a_capture_step_that_cannot_be_built_is_sealed_and_keeps_the_owner(
