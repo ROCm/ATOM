@@ -921,6 +921,8 @@ class Scheduler:
         self._balance_token_weight = envs.ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT
         self._balance_slack = envs.ATOM_DP_PREFILL_BALANCE_SLACK
         self._balance_min_tokens = envs.ATOM_DP_PREFILL_BALANCE_MIN_TOKENS
+        # 0 = off; see the short-first pass in `_schedule`.
+        self.prefill_short_first_tokens = envs.ATOM_PREFILL_SHORT_FIRST_TOKENS
         # This tick's prefill cost limit and what admission has spent of it;
         # see `_prefill_room`.
         self._tick_cost_limit = math.inf
@@ -2845,35 +2847,22 @@ class Scheduler:
         # Phase 2 in lockstep. Inside that, skip the running-queue scan entirely
         # when no seq is mid-prefill — the common steady-state decode case —
         # using the counter maintained by postprocess / preempt / finished-removal.
-        if delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0:
-            for seq in self.running:
-                if num_seqs_prefill >= self.max_num_seqs:
-                    break
-                if not seq.is_partial_prefill:
-                    continue
-                if seq.id in self._checkpoint_holds:
-                    continue
-                resume = seq.num_cached_tokens
-                start = self.block_manager.replay_start(seq, resume, hit=False)
-                chunk = self._partial_prefill_chunk(
-                    seq,
-                    start,
-                    resume,
-                    num_batched_tokens,
-                    cap_from=max(resume, seq.replay_until),
-                    budget=prefill_budget,
-                )
-                if chunk:
-                    self._resume_prefill(seq, start, hit=False)
-                    chunk = self._finalize_prefill_chunk(seq, start, chunk)
-                if chunk <= 0:
-                    break
-                self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
-                num_batched_tokens += chunk
-                num_seqs_prefill += 1
-                seq.type = SequenceType.PREFILL
-                scheduled_seqs[seq.id] = seq
-                num_scheduled_tokens.append(chunk)
+        resume_partials = (
+            delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0
+        )
+        # Short-first (ATOM_PREFILL_SHORT_FIRST_TOKENS=S > 0): with a partial to
+        # resume, Phase 2 runs first and admits only waiting prefills that finish
+        # whole within S tokens; the partials then resume on what is left, never
+        # less than `prefill_budget - S`, so a long prompt keeps advancing.
+        short_first = self.prefill_short_first_tokens if resume_partials else 0
+        if resume_partials and not short_first:
+            num_seqs_prefill, num_batched_tokens = self._resume_partial_prefills(
+                prefill_budget,
+                scheduled_seqs,
+                num_scheduled_tokens,
+                num_seqs_prefill,
+                num_batched_tokens,
+            )
 
         # ---- Phase 2: new requests from waiting ----
         prefix_waiters: deque[Sequence] = deque()
@@ -2881,12 +2870,15 @@ class Scheduler:
         # Early-loading requests held in `prefix_waiters` (they keep their place
         # but bound nothing: they are not waiting on a lookup).
         early_waiting = 0
+        admit_budget = (
+            min(prefill_budget, short_first) if short_first else prefill_budget
+        )
         while (
             delayer_allows
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
             and self.waiting
             and num_seqs_prefill < self.max_num_seqs
-            and num_batched_tokens < prefill_budget
+            and num_batched_tokens < admit_budget
             and self._tick_cost < self._tick_cost_limit
         ):
             if len(prefix_waiters) > early_waiting:
@@ -3051,7 +3043,7 @@ class Scheduler:
                 num_new_tokens = seq.num_tokens - start
                 # Within the decode-first reservation, like the admission below.
                 budget_remaining = self._prefill_room(
-                    num_batched_tokens, start, prefill_budget
+                    num_batched_tokens, start, admit_budget
                 )
                 chunk = self._prefill_chunk_for_budget(
                     num_new_tokens,
@@ -3161,8 +3153,15 @@ class Scheduler:
             # The decode reserve leaves a 1/8 prefill floor when pages fit;
             # insufficient decode page capacity instead sets the budget to zero.
             budget_remaining = self._prefill_room(
-                num_batched_tokens, start, prefill_budget
+                num_batched_tokens, start, admit_budget
             )
+            if short_first and seq.num_tokens - start > budget_remaining:
+                # Short-first pass: it cannot finish whole in what is left of
+                # S. It keeps its place and, not waiting on a lookup, bounds
+                # nothing (as an early load does).
+                prefix_waiters.append(seq)
+                early_waiting += 1
+                continue
             # `start` comes from the hit `can_allocate` offered, before
             # `allocate` may disown the boundary. The worker fits
             # `batch.num_cached_tokens`, which `_resume_prefill` sets from the
@@ -3362,6 +3361,16 @@ class Scheduler:
             # leaves the next sizing drawing the same arm.
             self._commit_calibration_arm()
             self._inflight_prefix_wait.pop(seq.id, None)
+
+        if short_first:
+            # Phase 1 behind the short admissions, on the rest of the budget.
+            num_seqs_prefill, num_batched_tokens = self._resume_partial_prefills(
+                prefill_budget,
+                scheduled_seqs,
+                num_scheduled_tokens,
+                num_seqs_prefill,
+                num_batched_tokens,
+            )
 
         # Admission is complete; decode spends the pages protected above.
         self.block_manager.reserved_decode_blocks = 0
@@ -4631,6 +4640,46 @@ class Scheduler:
         self.running.append(seq)
         scheduled_seqs[seq.id] = seq
         num_scheduled_tokens.append(chunk)
+        return num_seqs_prefill, num_batched_tokens
+
+    def _resume_partial_prefills(
+        self,
+        prefill_budget: int,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+    ) -> tuple[int, int]:
+        """`_schedule`'s Phase 1: the next chunk of each partial prefill in
+        `running`, within `prefill_budget`."""
+        for seq in self.running:
+            if num_seqs_prefill >= self.max_num_seqs:
+                break
+            if not seq.is_partial_prefill:
+                continue
+            if seq.id in self._checkpoint_holds:
+                continue
+            resume = seq.num_cached_tokens
+            start = self.block_manager.replay_start(seq, resume, hit=False)
+            chunk = self._partial_prefill_chunk(
+                seq,
+                start,
+                resume,
+                num_batched_tokens,
+                cap_from=max(resume, seq.replay_until),
+                budget=prefill_budget,
+            )
+            if chunk:
+                self._resume_prefill(seq, start, hit=False)
+                chunk = self._finalize_prefill_chunk(seq, start, chunk)
+            if chunk <= 0:
+                break
+            self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
+            num_batched_tokens += chunk
+            num_seqs_prefill += 1
+            seq.type = SequenceType.PREFILL
+            scheduled_seqs[seq.id] = seq
+            num_scheduled_tokens.append(chunk)
         return num_seqs_prefill, num_batched_tokens
 
     def _allocate_admitted_prefill(
