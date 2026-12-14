@@ -2290,3 +2290,166 @@ async fn a_vllm_rank_goes_in_the_rank_header_and_any_other_backends_in_the_body(
         assert_eq!(&seen[0].2[..], bodies[0].1, "{backend:?}");
     }
 }
+
+/// A vLLM deployment of four DP ranks over two nodes, each node with an API server for
+/// its own two engines (`--data-parallel-size 4 --data-parallel-size-local 2`, the
+/// second node with `--data-parallel-start-rank 2`). An API server labels its engines
+/// with their ranks, 0 and 1 on the first node and 2 and 3 on the second, and reports
+/// their KV event sources and loads under them, so the workers are `url@0`, `url@1` and
+/// `url@2`, `url@3`. In a request it takes an index into the engines it manages
+/// (vLLM checks `0 <= rank < data_parallel_size_local` and picks `core_engines[rank]`),
+/// so each server is sent 0 and 1.
+#[tokio::test]
+async fn vllm_api_servers_of_one_deployment_register_their_ranks_and_are_sent_local_indexes() {
+    use crate::{
+        config::BackendType,
+        core::{
+            steps::{worker::local::create_local_worker_workflow_data, WorkflowEngines},
+            JobQueue, JobQueueConfig,
+        },
+    };
+
+    /// An API server whose `/metrics` names `engines`, recording each request's rank.
+    async fn api_server(engines: [usize; 2]) -> (String, SeenByEngine) {
+        let metrics: String = engines
+            .iter()
+            .map(|engine| {
+                format!(
+                    "vllm:engine_sleep_state{{engine=\"{engine}\",model_name=\"m\",sleep_state=\"awake\"}} 1.0\n"
+                )
+            })
+            .collect();
+        let seen = SeenByEngine::default();
+        let record = seen.clone();
+        let engine = Router::new()
+            .route("/health", get(|| async { "" }))
+            .route(
+                "/v1/models",
+                get(|| async { axum::Json(json!({"data": [{"id": "m"}]})) }),
+            )
+            .route("/metrics", get(move || async move { metrics }))
+            .route(
+                "/v1/completions",
+                post(move |request: Request| {
+                    let record = record.clone();
+                    async move {
+                        let path = request.uri().path().to_string();
+                        let rank = request
+                            .headers()
+                            .get("x-data-parallel-rank")
+                            .map(|rank| rank.to_str().unwrap().to_string());
+                        let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        record.lock().unwrap().push((path, rank, body));
+                        ([(http::header::CONTENT_TYPE, "application/json")], "{}")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
+        (url, seen)
+    }
+
+    let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+    let config = crate::config::RouterConfig {
+        policy: crate::config::PolicyConfig::RoundRobin,
+        backend: BackendType::Vllm,
+        dp_aware: true,
+        disable_retries: true,
+        ..Default::default()
+    };
+    let app = Arc::new(
+        AppContext::from_config(config, 5, pool.handle())
+            .await
+            .unwrap(),
+    );
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&app));
+    app.worker_job_queue.set(queue).ok().unwrap();
+    let engines = WorkflowEngines::new(&app.router_config);
+    app.workflow_engines.set(engines).ok().unwrap();
+
+    let servers = [api_server([0, 1]).await, api_server([2, 3]).await];
+    for (url, _) in &servers {
+        // The local worker registration workflow, as an AddWorker job runs it.
+        let config = serde_json::from_value(json!({ "url": url })).unwrap();
+        let engine = &app.workflow_engines.get().unwrap().local_worker;
+        let data = create_local_worker_workflow_data(config, app.clone());
+        let id = engine
+            .start_workflow(wfaas::WorkflowId::new("local_worker_registration"), data)
+            .await
+            .unwrap();
+        engine
+            .wait_for_completion(id, url, Duration::from_secs(60))
+            .await
+            .unwrap();
+    }
+    let mut registered: Vec<(String, Option<usize>, Option<usize>)> = (app.worker_registry)
+        .get_all()
+        .iter()
+        .map(|worker| (worker.url().to_string(), worker.dp_rank(), worker.dp_size()))
+        .collect();
+    registered.sort();
+    let mut want: Vec<(String, Option<usize>, Option<usize>)> = [(0, 0), (0, 1), (1, 2), (1, 3)]
+        .map(|(server, rank)| (format!("{}@{rank}", servers[server].0), Some(rank), Some(2)))
+        .into();
+    want.sort();
+    assert_eq!(registered, want);
+
+    // An update rebuilds a worker: it keeps its rank and its index on its server.
+    let updated = format!("{}@3", servers[1].0);
+    let update = serde_json::from_value(json!({"labels": {"zone": "b"}})).unwrap();
+    let engine = &app.workflow_engines.get().unwrap().worker_update;
+    let data = crate::core::steps::worker::local::create_worker_update_workflow_data(
+        updated.clone(),
+        update,
+        app.clone(),
+    );
+    let id = engine
+        .start_workflow(wfaas::WorkflowId::new("worker_update"), data)
+        .await
+        .unwrap();
+    engine
+        .wait_for_completion(id, &updated, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let relabelled = app.worker_registry.get_by_url(&updated).unwrap();
+    assert_eq!(relabelled.metadata().labels.get("zone").unwrap(), "b");
+    for worker in app.worker_registry.get_all() {
+        assert_eq!(
+            worker.dp_local_rank(),
+            worker.dp_rank().map(|rank| rank % 2)
+        );
+    }
+
+    let router: Arc<dyn crate::routers::RouterTrait> = Arc::new(
+        crate::routers::http_router::Router::new(&app)
+            .await
+            .unwrap(),
+    );
+    let body = &br#"{"model":"m","prompt":"hi"}"#[..];
+    // Round robin: four requests reach the four ranks.
+    for _ in 0..4 {
+        let request = InferenceEnvelope::parse(
+            "/v1/completions".parse().unwrap(),
+            json_headers(),
+            Bytes::from_static(body),
+            &app,
+        )
+        .await
+        .unwrap();
+        let response = router.route_inference(request, &app).await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+    }
+    for (url, seen) in &servers {
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        let mut ranks = Vec::new();
+        for (_, header, sent) in seen {
+            assert_eq!(&sent[..], body, "{url}");
+            ranks.push(header.expect("a rank header").parse::<u64>().unwrap());
+        }
+        ranks.sort_unstable();
+        assert_eq!(ranks, [0, 1], "{url}");
+    }
+}
