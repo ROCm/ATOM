@@ -643,9 +643,12 @@ class EngineCore:
             # DP attention: one engine a GPU, its switch rank its local DP rank
             ranks = [int(pc.data_parallel_rank_local or 0)]
         else:
-            ranks = int(config.tensor_parallel_size) * int(
+            world = int(config.tensor_parallel_size) * int(
                 getattr(config, "pipeline_parallel_size", 1) or 1
             )
+            # a guest of several on the owner's GPUs: its group's ranks
+            first = int(getattr(config, "parallel_switch_group", 0) or 0) * world
+            ranks = range(first, first + world)
         self._kv_handover = KVHandover(
             config.parallel_switch_dir,
             role,

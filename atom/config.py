@@ -2620,6 +2620,9 @@ class Config:
     parallel_switch_role: str = ""
     # One paged KV pool for both servers (the owner's, mapped by the guest)
     parallel_switch_share_kv: bool = False
+    # A guest's group of the owner's GPUs: several guests share one owner (an
+    # owner of 8 GPUs, two PP4 guests); its switch ranks start at group * world
+    parallel_switch_group: int = 0
     load_dummy: str | None = None
     enable_expert_parallel: bool = False
     fake_eplb: bool = False

@@ -48,6 +48,9 @@ class PTensor:
     # kind "runs" (shards that repeat some of the tensor's bytes): byte runs
     # relative to the shards and to this tensor (``reshard.Runs``)
     runs: Runs | None = None
+    # a later guest group's copy of a tensor the first group holds: made by
+    # the switch to P like it, never read back (P -> T reads the first's)
+    copy: bool = False
 
     def __post_init__(self):
         if self.kind == "runs":
@@ -98,6 +101,7 @@ class PSpec:
     nbytes: int
     kind: str
     sources: tuple[tuple[int, int], ...]
+    copy: bool = False  # a later guest group's (``PTensor.copy``)
 
 
 def _up(x: int, align: int) -> int:
@@ -201,10 +205,13 @@ def pair(
     to report the ones no P tensor carries. ``plan_kw``: the planner's
     ``peer_chunks`` / ``stage_all`` / ``coalesce`` (``relayout``)."""
     to_p: list[Piece] = []
-    to_t: list[Piece] = []
+    to_t_all: list[Piece] = []
     permutes: list[Permute] = []
     for t in p_tensors:
         base = p_off[t.rank][t.name]
+        # a copy's T -> P pieces join the first group's (one read, both
+        # written); its P -> T ones are not made
+        to_t = [] if t.copy else to_t_all
         if t.kind == "runs":
             shard_at = {s: off for s, off, _ in t.sources}
             for s, so, fo, n in t.runs.to_full:
@@ -251,12 +258,16 @@ def pair(
                     break
             if pos < off + n:
                 t_uncovered.append(f"r{r}:{name}")
+    merged: dict[tuple, list] = {}
+    for pc in to_p:
+        merged.setdefault((pc.src, pc.nbytes), []).extend(pc.dsts)
+    to_p = [Piece(n, src, tuple(d)) for (src, n), d in merged.items()]
     kw = {"max_sends": max_sends, "max_recvs": max_recvs, **plan_kw}
     return SwitchPlan(
         arena_bytes,
         p_off,
         plan_with_least_scratch(to_p, arena_bytes, chunk_bytes, **kw),
-        plan_with_least_scratch(to_t, arena_bytes, chunk_bytes, **kw),
+        plan_with_least_scratch(to_t_all, arena_bytes, chunk_bytes, **kw),
         permutes,
         t_uncovered,
     )

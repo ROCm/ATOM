@@ -401,3 +401,119 @@ def test_flash_arena_per_gpu_dep4_vs_tp4(capsys):
     assert own <= dep4 < own + 32 * 2**20
     assert 67.0 * GIB < dep4 < 68.0 * GIB
     assert tp4 < dep4
+
+
+# -- a DEP8 owner (one node) <-> two PP4 guests, one on each half -------------
+#
+# The guests' switch ranks are group * 4 + stage (``--parallel-switch-group``):
+# the second guest's tensors are copies of the first's, made by the same moves
+# (one read, written to both) and never read back.
+
+
+def _dep8_two_guests():
+    _, pp = _dep_model()
+    g = torch.Generator().manual_seed(11)
+    full = {}
+    for p in range(R):
+        full.update(pp[p])
+    experts = ("w13", "w2", "w13_scale")
+    owner = {r: {} for r in range(2 * R)}
+    for name, t in full.items():
+        for r in range(2 * R):
+            if name.rsplit(".", 1)[-1] in experts:
+                owner[r][name] = t.chunk(2 * R, 0)[r].contiguous()  # EP8
+            else:
+                owner[r][name] = t
+    for r in range(2 * R):
+        owner[r]["expert_map"] = torch.randint(0, 9, (DEP_E,), generator=g)
+    guests = {group * R + p: dict(pp[p]) for group in range(2) for p in range(R)}
+    return owner, guests
+
+
+def test_dep8_owner_two_pp4_guests_round_trip():
+    from atom.parallel_switch.runtime import _p_specs
+
+    owner, guests = _dep8_two_guests()
+    t_sizes, p_sizes = _sizes(owner), _sizes(guests)
+    specs, own = _p_specs(
+        [{"sizes": t_sizes[r]} for r in range(2 * R)],
+        [{"sizes": p_sizes[p], "world": R} for p in range(2 * R)],
+    )
+    assert own == []
+    assert {sp.rank for sp in specs if sp.copy} == set(range(R, 2 * R))
+    assert sum(not sp.copy for sp in specs) == sum(sp.copy for sp in specs)
+    t_pos, p_off, arena = joint_layout(specs, t_sizes)
+    t_off = {r: {n: (t_pos[r][n], t_sizes[r][n]) for n in t_sizes[r]} for r in owner}
+    p_tensors = [
+        PTensor(
+            sp.rank,
+            sp.name,
+            sp.nbytes,
+            sp.kind,
+            [(s, t_pos[s][sp.name], n) for s, n in sp.sources],
+            copy=sp.copy,
+        )
+        for sp in specs
+    ]
+    plan = pair(t_off, p_tensors, p_off, arena, chunk_bytes=512, **FAST)
+    arenas = {r: torch.zeros(arena, dtype=torch.uint8) for r in owner}
+    for r, ts in owner.items():
+        for name, t in ts.items():
+            off, n = t_off[r][name]
+            arenas[r][off : off + n] = _bytes(t)
+    for _ in range(2):
+        simulate_switch(plan, arenas, "p")
+        for p, ts in guests.items():
+            for name, t in ts.items():
+                off = plan.p_offsets[p][name]
+                got = arenas[p][off : off + p_sizes[p][name]]
+                assert torch.equal(got, _bytes(t)), (p, name)
+        simulate_switch(plan, arenas, "t")
+        for r, ts in owner.items():
+            for name, t in ts.items():
+                off, n = t_off[r][name]
+                assert torch.equal(arenas[r][off : off + n], _bytes(t)), (r, name)
+
+
+def test_flash_arena_per_gpu_dep8_two_pp4_guests(capsys):
+    """MiniMax-M3.1-Flash, a DEP8 owner and two PP4 guests: each GPU's arena
+    is its guest stage (a quarter of the experts and its layers' rest, 56.89
+    GiB on the last) with the owner's other bytes (42 GiB) in its holes, but
+    for the owner's copies of the other stages' embedding and dense MLP,
+    larger than any hole (an eighth of an expert tensor): 60.61 GiB."""
+    sizes, layers = _flash_sizes()
+
+    def stage_of(name):
+        if name in ("embed", "lm_head"):
+            return 0 if name == "embed" else R - 1
+        return int(name.split(".")[1]) // (layers // R)
+
+    owner = 2 * R
+    t_sizes = {r: {} for r in range(owner)}
+    specs = []
+    for group in range(2):
+        for name, (n, kind) in sorted(sizes.items(), key=lambda x: stage_of(x[0])):
+            shard = n // owner if kind == "expert" else n
+            for r in range(owner):
+                t_sizes[r][name] = shard
+            specs.append(
+                PSpec(
+                    group * R + stage_of(name),
+                    name,
+                    n,
+                    "split" if kind == "expert" else "replicated",
+                    tuple((r, shard) for r in range(owner)),
+                    copy=group > 0,
+                )
+            )
+    specs.sort(key=lambda sp: (sp.rank, sp.name))
+    arena = joint_layout(specs, t_sizes)[2]
+    stage = max(sum(sp.nbytes for sp in specs if sp.rank == p) for p in range(owner))
+    with capsys.disabled():
+        print(
+            f"\nparallel switch arena a GPU (Flash, DEP8 owner, two PP4 guests): "
+            f"{arena / GIB:.2f} GiB (largest stage {stage / GIB:.2f} GiB)"
+        )
+    big = sizes["embed"][0] + sizes["layers.0.mlp"][0]
+    assert stage <= arena < stage + big + GIB // 4
+    assert 60 * GIB < arena < 61 * GIB

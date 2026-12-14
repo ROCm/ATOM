@@ -217,6 +217,7 @@ class EngineArgs:
     parallel_switch_dir: str = ""
     parallel_switch_role: str = ""
     parallel_switch_share_kv: bool = False
+    parallel_switch_group: int = 0
     enable_rapidserve: bool = False
     encoder_only: bool = False
     disagg_prefill_max_num_seqs: int | None = None
@@ -886,6 +887,14 @@ class EngineArgs:
             "pool (the owner's, mapped by the guest); a switch then clears the "
             "KV index of each server (clear_kv_cache) and what was cached "
             "loads back from the KV Store.",
+        )
+        parser.add_argument(
+            "--parallel-switch-group",
+            type=int,
+            default=0,
+            help="With --parallel-switch-role guest, when several guests share "
+            "one owner's GPUs (e.g. two PP4 guests of a DEP8 owner): which of "
+            "them this is, on the owner's GPUs group * its own GPU count on.",
         )
         parser.add_argument(
             "--enable-rapidserve",

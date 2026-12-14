@@ -197,6 +197,22 @@ def test_a_dp_owner_needs_one_engine_a_gpu_on_one_node():
             owner_group(bad, tp_group, dp_group)
 
 
+def test_a_second_guest_takes_the_owners_next_ranks():
+    from types import SimpleNamespace
+
+    from atom.parallel_switch.runtime import guest_rank
+
+    def config(group):
+        return SimpleNamespace(
+            pipeline_parallel_size=4,
+            tensor_parallel_size=1,
+            parallel_switch_group=group,
+        )
+
+    assert [guest_rank(config(0), p) for p in range(4)] == [0, 1, 2, 3]
+    assert [guest_rank(config(1), p) for p in range(4)] == [4, 5, 6, 7]
+
+
 def test_shards_bigger_than_the_tensor_lay_out_without_overlap():
     from atom.parallel_switch.pairing import joint_layout
     from atom.parallel_switch.runtime import _p_specs

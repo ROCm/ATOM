@@ -215,8 +215,9 @@ class _Scheduler(SimpleNamespace):
     pass
 
 
-def _engine(directory, role, bm, *, deferred=None, world=2, dp=None):
-    """``dp``: (local DP rank, DP size) of a DP attention engine (TP 1)."""
+def _engine(directory, role, bm, *, deferred=None, world=2, dp=None, group=0):
+    """``dp``: (local DP rank, DP size) of a DP attention engine (TP 1);
+    ``group``: a guest's of several on the owner's GPUs."""
     engine = EngineCore.__new__(EngineCore)
     engine.label = role
     engine.kv_transfer_enabled = True
@@ -227,6 +228,7 @@ def _engine(directory, role, bm, *, deferred=None, world=2, dp=None):
         parallel_switch_dir=str(directory),
         tensor_parallel_size=world if dp is None else 1,
         pipeline_parallel_size=1,
+        parallel_switch_group=group,
     )
     if dp is not None:
         config.parallel_config = SimpleNamespace(
@@ -407,6 +409,26 @@ def test_a_dp_owner_engine_locks_against_its_own_gpus_guest_file(tmp_path):
         assert owner._hand_kv_over()
         locked.append(owner.kv_handover_stats()["locked_blocks"])
     assert locked[0] == locked[1] == locked[2] > 0 and locked[3] == 0
+
+
+def test_two_guests_each_hand_over_their_own_half_of_a_dp8_owner(tmp_path):
+    d = str(tmp_path)
+    _write_layouts(d, world=8)
+    gbm = _bm(blocks=100, slots=0, transfer=0)
+    _held_blocks(gbm, 5)
+    second = _engine(tmp_path, "guest", gbm, world=4, group=1)
+    assert second._hand_kv_over()
+    assert second.kv_handover().ranks == [4, 5, 6, 7]
+    held = [os.path.exists(tmp_path / kh.held_name("guest", r)) for r in range(8)]
+    assert held == [False] * 4 + [True] * 4
+    locked = []
+    for r in range(8):
+        owner = _engine(
+            tmp_path, "owner", _bm(blocks=150, slots=0, transfer=0), dp=(r, 8)
+        )
+        assert owner._hand_kv_over()
+        locked.append(owner.kv_handover_stats()["locked_blocks"])
+    assert locked[:4] == [0] * 4 and min(locked[4:]) > 0
 
 
 def test_zeroing_spares_the_held_bytes():
