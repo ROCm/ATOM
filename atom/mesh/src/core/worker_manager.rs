@@ -32,26 +32,37 @@ use crate::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT: usize = 32;
 
-/// Result of a fan-out request to a single worker
+/// Result of a fan-out request to a single instance
 struct WorkerResponse {
     url: String,
     result: Result<reqwest::Response, reqwest::Error>,
 }
 
-/// Fan out requests to workers in parallel
+/// The instances behind `workers`, each once with its API key: the DP ranks of an
+/// instance (`url@rank`) are workers of one server, which is reached at its base URL.
+fn instances(workers: &[Arc<dyn Worker>]) -> Vec<(String, Option<String>)> {
+    let mut seen = HashSet::new();
+    workers
+        .iter()
+        .filter(|worker| seen.insert(worker.base_url().to_string()))
+        .map(|worker| (worker.base_url().to_string(), worker.api_key().clone()))
+        .collect()
+}
+
+/// Fan out requests to instances in parallel
 async fn fan_out(
-    workers: &[Arc<dyn Worker>],
+    instances: &[(String, Option<String>)],
     client: &reqwest::Client,
     endpoint: &str,
     method: reqwest::Method,
 ) -> Vec<WorkerResponse> {
-    let futures: Vec<_> = workers
+    let futures: Vec<_> = instances
         .iter()
-        .map(|worker| {
+        .map(|(url, api_key)| {
             let client = client.clone();
-            let url = worker.url().to_string();
+            let url = url.clone();
             let full_url = format!("{}/{}", url, endpoint);
-            let api_key = worker.api_key().clone();
+            let api_key = api_key.clone();
             let method = method.clone();
 
             async move {
@@ -112,7 +123,10 @@ impl WorkerManager {
             total_workers
         );
 
-        let responses = fan_out(&http_workers, client, "flush_cache", reqwest::Method::POST).await;
+        // One flush an instance, at its own address: `successful` and `failed` name
+        // instances.
+        let targets = instances(&http_workers);
+        let responses = fan_out(&targets, client, "flush_cache", reqwest::Method::POST).await;
 
         let mut successful = Vec::new();
         let mut failed = Vec::new();
@@ -1074,5 +1088,43 @@ atom:scheduler_requests{dp_rank="1",engine_role="default",state="waiting_kv"} 0.
         let cached = cacheable_loads(&loads);
         assert_eq!(cached.get("http://ok"), Some(&3));
         assert!(!cached.contains_key("http://down"));
+    }
+
+    /// The ranks of a DP instance are workers `url@rank` of one server: a flush goes to
+    /// the server's own address, once, and to a worker that is no rank as before.
+    #[tokio::test]
+    async fn a_cache_flush_reaches_each_instance_once_at_its_base_url() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        async fn instance() -> (String, Arc<AtomicUsize>) {
+            let flushes = Arc::new(AtomicUsize::new(0));
+            let count = flushes.clone();
+            let flush = axum::routing::post(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { "" }
+            });
+            let app = axum::Router::new().route("/flush_cache", flush);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (url, flushes)
+        }
+        let (dp, dp_flushes) = instance().await;
+        let (single, single_flushes) = instance().await;
+        let registry = WorkerRegistry::new();
+        for rank in 0..2 {
+            registry.register(Arc::new(DPAwareWorkerBuilder::new(&dp, rank, 2).build()));
+        }
+        registry.register(Arc::new(BasicWorkerBuilder::new(&single).build()));
+
+        let mut result = WorkerManager::flush_cache_all(&registry, &reqwest::Client::new()).await;
+        result.successful.sort();
+        let mut want = vec![dp, single];
+        want.sort();
+        assert_eq!(result.successful, want);
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        assert_eq!((result.total_workers, result.http_workers), (3, 3));
+        assert_eq!(dp_flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(single_flushes.load(Ordering::SeqCst), 1);
     }
 }
