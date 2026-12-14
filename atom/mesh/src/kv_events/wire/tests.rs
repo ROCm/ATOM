@@ -23,9 +23,14 @@ dp_rank_2             | rank 2: stored 2
 loaded_prefix         | rank 0: stored 32
 "#;
 
+/// A payload opened and judged at once, as a batch applied the moment it arrives.
+fn judged(payload: &[u8], followed: &mut Followed) -> Result<DecodedBatch, DecodeError> {
+    Ok(open(payload, followed)?.judge(followed))
+}
+
 /// The payload decoded as the first of a source whose blocks hold `block_size` tokens.
 fn decode_first(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeError> {
-    decode(payload, &mut Followed::new(block_size))
+    judged(payload, &mut Followed::new(block_size))
 }
 
 fn render(batch: &DecodedBatch) -> String {
@@ -164,7 +169,7 @@ fn a_captured_dsv41_stream_is_followed_whole() {
         .map(|line| serde_json::from_str::<Json>(line).unwrap())
         .map(|sample| {
             let payload = unhex(sample["payload"].as_str().unwrap());
-            let batch = decode(&payload, &mut followed).unwrap();
+            let batch = judged(&payload, &mut followed).unwrap();
             (sample["name"].as_str().unwrap().to_string(), batch)
         })
         .collect();
@@ -215,7 +220,7 @@ fn dsv41(kind: &str, followed: &mut Followed) -> Vec<String> {
         .map(|line| serde_json::from_str::<Json>(line).unwrap())
         .filter(|sample| sample["full_attention_kind"] == kind)
         .map(|sample| {
-            let batch = decode(&unhex(sample["payload"].as_str().unwrap()), followed).unwrap();
+            let batch = judged(&unhex(sample["payload"].as_str().unwrap()), followed).unwrap();
             let name = sample["name"].as_str().unwrap().replace(kind, "");
             format!("{name} | {}", render(&batch))
         })
@@ -261,7 +266,7 @@ fn the_group_followed_is_named_by_the_first_full_attention_store_of_the_sources_
     let mut followed = Followed::new(4);
     let mut step = |events: &[String]| {
         let batch = format!("[1.0, [{}], 0]", events.join(", "));
-        let batch = decode(&encode(&batch), &mut followed).unwrap();
+        let batch = judged(&encode(&batch), &mut followed).unwrap();
         (render(&batch), followed.group())
     };
     // No store has named a kind: group 0 is followed, as ATOM's.
@@ -295,6 +300,105 @@ fn the_group_followed_is_named_by_the_first_full_attention_store_of_the_sources_
         4,
     );
     assert_eq!(render(&other_size.unwrap()), "rank 0: drop blocksize");
+}
+
+/// A store that is left out names no group: the first store of a stream, of a
+/// full-attention kind and of the source's block size, is malformed, of a LoRA adapter or
+/// of a multimodal prompt, and the group followed is the one the first store kept names,
+/// in a later batch or in the same. The store left out is dropped for its own reason, as
+/// one of the group followed is.
+#[test]
+fn a_store_that_is_left_out_names_no_group() {
+    let stored = |group: u32, hash: u32, fields: &str| {
+        format!(
+            r#"{{"type": "BlockStored", "block_hashes": [{hash}], "token_ids": [1, 2, 3, 4], "block_size": 4, "group_idx": {group}, "kv_cache_spec_kind": "mla_attention"{fields}}}"#
+        )
+    };
+    let batch = |events: &[String]| encode(&format!("[1.0, [{}], 0]", events.join(", ")));
+    for (left_out, reason) in [
+        // Seven tokens are not a block of 4 and its hash.
+        (
+            r#", "token_ids": [1, 2, 3, 4, 5, 6, 7]"#.to_string(),
+            "decode",
+        ),
+        (r#", "block_hashes": ["11"]"#.into(), "decode"),
+        (r#", "parent_block_hash": "11""#.into(), "decode"),
+        (r#", "extra_keys": 1"#.into(), "decode"),
+        (r#", "lora_name": "adapter""#.into(), "namespace"),
+        (r#", "extra_keys": ["image"]"#.into(), "namespace"),
+    ] {
+        // serde_json keeps the last of a field given twice.
+        let invalid = stored(2, 21, &left_out);
+        let mut followed = Followed::new(4);
+        let first = judged(&batch(std::slice::from_ref(&invalid)), &mut followed).unwrap();
+        assert_eq!(
+            render(&first),
+            format!("rank 0: drop {reason}"),
+            "{left_out}"
+        );
+        assert_eq!(followed.group(), None, "{left_out}");
+        let second = judged(&batch(&[stored(4, 41, "")]), &mut followed).unwrap();
+        assert_eq!(render(&second), "rank 0: stored 1", "{left_out}");
+        assert_eq!(decoded_keys(&second)[0].0, [41], "{left_out}");
+        assert_eq!(followed.group(), Some(4), "{left_out}");
+        // Group 4 named, a store of group 2 is of another group, kept or not.
+        let third = judged(&batch(&[invalid.clone(), stored(2, 22, "")]), &mut followed);
+        assert_eq!(render(&third.unwrap()), "rank 0: drop group; drop group");
+
+        // The same in one batch.
+        let mut followed = Followed::new(4);
+        let both = judged(&batch(&[invalid, stored(4, 41, "")]), &mut followed).unwrap();
+        assert_eq!(
+            render(&both),
+            format!("rank 0: stored 1; drop {reason}"),
+            "{left_out}"
+        );
+        assert_eq!(followed.group(), Some(4), "{left_out}");
+    }
+}
+
+/// The one-shot decoder reads a payload on its own, with no state of its stream: group 0
+/// alone, as before a hybrid model's group was followed. A store of another group names
+/// nothing for it, in the batch or after it.
+#[test]
+fn the_one_shot_decoder_follows_group_0_alone() {
+    let stored = |group: u32| {
+        format!(
+            r#"{{"type": "BlockStored", "block_hashes": [{group}], "token_ids": [1, 2, 3, 4], "block_size": 4, "group_idx": {group}, "kv_cache_spec_kind": "mla_attention"}}"#
+        )
+    };
+    let removed = |group: u32| {
+        format!(r#"{{"type": "BlockRemoved", "block_hashes": [9], "group_idx": {group}}}"#)
+    };
+    let events = [stored(4), removed(4), stored(0), removed(0)].join(", ");
+    let payload = encode(&format!("[1.0, [{events}], 0]"));
+    let one_shot = decode(&payload, 4).unwrap();
+    assert_eq!(
+        render(&one_shot),
+        "rank 0: stored 1; removed 1; drop group; drop group"
+    );
+    assert_eq!(decoded_keys(&one_shot)[0].0, [0]);
+    // The stream's state follows the group its first store names.
+    let followed = decode_first(&payload, 4).unwrap();
+    assert_eq!(
+        render(&followed),
+        "rank 0: stored 1; removed 1; drop group; drop group"
+    );
+    assert_eq!(decoded_keys(&followed)[0].0, [4]);
+    // Every sample ATOM and a native vLLM worker publish names group 0 or none: the
+    // one-shot decoder and a stream's first batch read them alike.
+    for (samples, block_size) in [(SAMPLES, 4), (VLLM_SAMPLES, 128)] {
+        for sample in samples.lines() {
+            let sample: Json = serde_json::from_str(sample).unwrap();
+            let payload = unhex(sample["payload"].as_str().unwrap());
+            assert_eq!(
+                decode(&payload, block_size).unwrap(),
+                decode_first(&payload, block_size).unwrap(),
+                "{}",
+                sample["name"]
+            );
+        }
+    }
 }
 
 /// A batch is judged as it is applied, not as it arrives. One held behind a replay was
@@ -412,6 +516,67 @@ fn malformed_input_fails_the_batch_or_drops_the_event() {
     );
     let decode = ["drop decode"; 6].join("; ");
     assert_eq!(render(&batch.unwrap()), format!("rank -: {decode}"));
+}
+
+/// vLLM sends a block hash as an integer, `int.from_bytes(hash, "big") & (2**64 - 1)`,
+/// or with `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` as the hash's bytes. Both name one
+/// block: a store in either form, its child and its removal in the other.
+#[test]
+fn a_hash_sent_as_bytes_is_the_hash_sent_as_an_integer() {
+    use rmpv::Value;
+    // A sha256 digest, a 16-byte and an 8-byte hash, and one shorter than 8 bytes.
+    let digest: Vec<u8> = (1..=32).collect();
+    let hashes = [
+        (digest.clone(), 0x191a_1b1c_1d1e_1f20_u64),
+        (digest[..16].to_vec(), 0x090a_0b0c_0d0e_0f10),
+        (vec![0xff, 2, 3, 4, 5, 6, 7, 8], 0xff02_0304_0506_0708),
+        (vec![0xab, 0xcd], 0xabcd),
+    ];
+    let event = |kind: &str, fields: Vec<(&str, Value)>| {
+        let fields = [("type", Value::from(kind))].into_iter().chain(fields);
+        Value::Map(fields.map(|(name, value)| (name.into(), value)).collect())
+    };
+    let batch_of = |events: Vec<Value>| {
+        let mut payload = Vec::new();
+        let batch = Value::Array(vec![1.0.into(), Value::Array(events), 0.into()]);
+        rmpv::encode::write_value(&mut payload, &batch).unwrap();
+        decode(&payload, 2).unwrap()
+    };
+    for (bytes, int) in hashes {
+        let forms = [Value::Binary(bytes.clone()), Value::from(int)];
+        let batches = forms.map(|hash| {
+            batch_of(vec![
+                event(
+                    "BlockStored",
+                    vec![
+                        ("block_hashes", Value::Array(vec![hash.clone()])),
+                        ("parent_block_hash", hash.clone()),
+                        ("token_ids", Value::Array(vec![7.into(), 8.into()])),
+                        ("block_size", 2.into()),
+                    ],
+                ),
+                event(
+                    "BlockRemoved",
+                    vec![("block_hashes", Value::Array(vec![hash]))],
+                ),
+            ])
+        });
+        assert!(batches[0].dropped.is_empty(), "{bytes:?}");
+        assert_eq!(batches[0], batches[1], "{bytes:?}");
+        let KvEvent::Removed { hashes } = &batches[0].events[1] else {
+            panic!("{:?}", batches[0].events);
+        };
+        assert_eq!(hashes[..], [EngineHash(int)], "{bytes:?}");
+    }
+    // No bytes are no hash.
+    let empty = batch_of(vec![event(
+        "BlockRemoved",
+        vec![(
+            "block_hashes",
+            Value::Array(vec![Value::Binary(Vec::new())]),
+        )],
+    )]);
+    assert_eq!(render(&empty), "rank 0: drop decode");
 }
 
 /// Decoding the batches ATOM publishes: a decode step's, one block of 16 tokens an event,

@@ -455,18 +455,38 @@ vllm serve <model> --enable-prefix-caching --kv-events-config \
 atomesh launch --backend vllm --policy cache_aware --kv-events --worker-urls http://<host>:8000
 ```
 
+The router reaches a source that names a wildcard host (`*`, `0.0.0.0`, `[::]`) at the
+host of the worker's URL, which is right for a rank whose engine runs on its API
+server's node. A rank on another node than its API server (vLLM
+`--data-parallel-size-local` below `--data-parallel-size` with headless engines on the
+other nodes) has to report an address of its own: give such a deployment
+`tcp://*:0` for `endpoint` and `replay_endpoint`, which each engine binds on its node's
+IP (`VLLM_HOST_IP` where vLLM cannot tell it) and reports as bound. With a fixed port
+and a wildcard host the router would look for that rank on the API server's host,
+where nothing publishes its events. The router must reach those addresses and ports.
+
+vLLM sends a block hash as an integer (`VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES`, on by
+default) or, with the variable at `0`, as the hash's bytes. The router reads both: of
+bytes it takes the last 8, big-endian, which is the integer vLLM would have sent.
+
 A server with several DP ranks (vLLM `--data-parallel-size`) needs `--dp-aware` on the
 router, which follows each rank as `url@rank` at its own source: without it the router
 warns to register the worker DP-aware and follows none of its ranks. A request for
 `url@rank` carries the rank in vLLM's `X-data-parallel-rank` header, so the engine
-runs it on the rank the router chose. The router asks a worker for its rank count
+runs it on the rank the router chose. Where each node of a vLLM deployment runs an API
+server for its own engines (`--data-parallel-size-local` with
+`--data-parallel-start-rank`), register every API server: its workers are the ranks
+its `/metrics` names, such as `url@2` and `url@3` on the second node of four ranks,
+and the header carries the rank's index among them (0 and 1), which is what that API
+server takes. The router asks a worker for its rank count
 where `--backend` says the engine serves it: vLLM's `/metrics`, ATOM's
 `/kv_transfer_info` otherwise.
 
 Of a hybrid model, whose KV cache has several groups (DeepSeek-V4.1 on vLLM has six),
 the router follows the full-attention group: the first group a store names with a
 full-attention kind (`full_attention`, `mla_attention` or `sink_full_attention`) and
-blocks of the size the server reports. `/kv_events/sources` shows it as
+blocks of the size the server reports. A store that is left out, as a malformed one or
+one of a LoRA adapter, names none. `/kv_events/sources` shows it as
 `kv_cache_group`, and counts the other groups' events in `dropped_events` as `group`.
 Until a store has named it, `kv_cache_group` is null and group 0 is followed, as of a
 server that names no kinds. A rank that starts over, after a restart, a lost connection

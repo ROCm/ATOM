@@ -7,6 +7,31 @@
 //! with a LoRA, media, a cache salt or prompt embeddings is hashed with more than its
 //! tokens: nothing here tells such a prompt, and the keys its tokens give are not the
 //! engine's.
+//!
+//! # The vLLM revision this rule is of
+//!
+//! The rule is read from, and its test vectors are written by, vLLM commit `8a13616`, the
+//! source of the image `vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616`
+//! (`tests/fixtures/kv_storage/vllm_store_keys.jsonl` by that source's own code,
+//! `vllm_store_keys_dsv41.jsonl` by engines that ran it). No other revision is verified,
+//! and the connector does not key alike in all of them. vLLM `0b3ba88`, the default
+//! `VLLM_COMMIT` of this repository's `docker/Dockerfile`, differs by its source in two
+//! ways at least:
+//!
+//! - a stored block longer than a hash block is keyed there by all its hash blocks'
+//!   hashes, concatenated (`BlockHashListWithBlockSize`, which its
+//!   `mooncake/store/data.py` keys a chunk with), not by the last one: with
+//!   `block_tokens` above `hash_block_tokens` the keys computed here are not that
+//!   engine's;
+//! - without `PYTHONHASHSEED` its chain starts from random bytes of each process, where
+//!   `8a13616` starts from a fixed seed: no `seed` gives such an engine's keys.
+//!
+//! What else differs there was not looked for, and no vector here is of that revision.
+//! An engine at another revision is keyed by this rule only once vectors written from
+//! that revision's own code pass
+//! (`tests/fixtures/kv_storage/gen_vllm_store_keys.py`, whose reads of the source follow
+//! `8a13616`'s file layout). Keys that are not the engine's are keys no store holds, with
+//! no error: the prompts are then never found in the store.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
