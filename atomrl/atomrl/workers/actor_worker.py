@@ -382,6 +382,17 @@ class AtomActorWorker(BaseWorker):
                         if is_dataclass(meg_cfg)
                         else dict(vars(meg_cfg))
                     )
+            native = backend in ("megatron_native", "megatron-native")
+            overlap = meg_cfg.get("overlap_grad_reduce", False)
+            # Only native defers DDP synchronization until the last backward.
+            # Other loops can start reduction before all microbatches contribute.
+            if overlap and not native:
+                logger.warning(
+                    "Ignoring overlap_grad_reduce for %s: only megatron_native "
+                    "synchronizes on the last backward.",
+                    backend,
+                )
+                overlap = False
             r3_cfg = get_nested_config(self.config, "moe", "r3", default={}) or {}
             if not isinstance(r3_cfg, dict):
                 from dataclasses import asdict, is_dataclass
@@ -511,7 +522,8 @@ class AtomActorWorker(BaseWorker):
                 "use_distributed_optimizer": meg_cfg.get(
                     "use_distributed_optimizer", False
                 ),
-                "grad_reduce_in_fp32": meg_cfg.get("grad_reduce_in_fp32", False),
+                # Native has always reduced in FP32, even for a partial config.
+                "grad_reduce_in_fp32": meg_cfg.get("grad_reduce_in_fp32", native),
                 "reference_weights_on_cpu": meg_cfg.get(
                     "reference_weights_on_cpu", False
                 ),
@@ -523,7 +535,7 @@ class AtomActorWorker(BaseWorker):
                     "mask_nonfinite_rollout_logprobs", False
                 ),
                 "ddp_bucket_size": meg_cfg.get("ddp_bucket_size"),
-                "overlap_grad_reduce": meg_cfg.get("overlap_grad_reduce", False),
+                "overlap_grad_reduce": overlap,
                 "apply_rope_fusion": meg_cfg.get("apply_rope_fusion", False),
                 "bias_activation_fusion": meg_cfg.get("bias_activation_fusion", False),
                 "attention_softmax_in_fp32": meg_cfg.get(

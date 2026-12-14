@@ -653,6 +653,29 @@ def test_megatron_native_memory_and_fusion_options_reach_engine_config() -> None
     assert {k: engine_config[k] for k in options} == options
 
 
+@pytest.mark.parametrize("backend", ["megatron", "megatron_lumen_dsv4"])
+def test_actor_keeps_grad_overlap_off_without_last_backward_sync(backend) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    config = worker._build_engine_config(
+        backend, {"megatron_cfg": {"overlap_grad_reduce": True}}, {}
+    )
+    assert not config.get("overlap_grad_reduce", False)
+    assert config["grad_reduce_in_fp32"] is False
+
+
+@pytest.mark.parametrize("backend", ["megatron_native", "megatron-native"])
+def test_actor_preserves_native_fp32_reduction_unless_overridden(backend) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    default = worker._build_engine_config(backend, {}, {})
+    explicit = worker._build_engine_config(
+        backend, {"megatron_cfg": {"grad_reduce_in_fp32": False}}, {}
+    )
+    assert default["grad_reduce_in_fp32"] is True
+    assert explicit["grad_reduce_in_fp32"] is False
+
+
 def test_megatron_native_nonfinite_guards_reach_engine_config() -> None:
     worker = object.__new__(AtomActorWorker)
     worker.config = {}
