@@ -23,7 +23,7 @@ use crate::{
     config::BackendType,
     core::{ConnectionMode, Worker, WorkerRegistry, WorkerType},
     observability::metrics::prometheus_text::PrometheusText,
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, PowerOfTwoPolicy},
     protocols::worker_spec::{FlushCacheResult, WorkerLoadInfo, WorkerLoadsResult},
 };
 
@@ -499,7 +499,21 @@ fn vllm_load(engines: &HashMap<String, [Option<f64>; 3]>, rank: Option<usize>) -
         return None;
     }
     let kv_per_mille = ((1000.0 * kv / count as f64).floor() as isize).min(999);
-    Some(1000 * requests as isize + kv_per_mille)
+    Some(VLLM_REQUEST_UNIT * requests as isize + kv_per_mille)
+}
+
+/// What one request adds to a vLLM load: the KV usage, in thousandths, is below it.
+const VLLM_REQUEST_UNIT: isize = 1000;
+
+/// What one request adds to a load sampled from `backend`, which `power_of_two` holds
+/// to at least the router's own in-flight requests. `None` for a load that counts no
+/// requests: SGLang's is `num_tokens`.
+fn sampled_request_unit(backend: BackendType) -> Option<isize> {
+    match backend {
+        BackendType::Atom => Some(1),
+        BackendType::Vllm => Some(VLLM_REQUEST_UNIT),
+        _ => None,
+    }
 }
 
 /// Whether `now` differs from `*last`, which it then becomes. The monitor says that no
@@ -650,6 +664,9 @@ impl LoadMonitor {
                 );
             }
             for policy in &power_of_two_policies {
+                if let Some(policy) = policy.as_any().downcast_ref::<PowerOfTwoPolicy>() {
+                    policy.set_request_unit(sampled_request_unit(backend));
+                }
                 policy.update_loads(&loads);
             }
             let _ = tx.send(loads);
