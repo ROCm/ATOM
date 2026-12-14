@@ -419,6 +419,34 @@ def test_a_dp_engine_syncs_its_state_while_its_runners_work_with_other_engines()
     assert "error" not in reply and synced[0] == (False, False, True)
 
 
+def test_a_dp_engine_moves_the_weights_together_with_the_other_engines():
+    # DP attention: each DP engine's runner moves its GPU's part of the arena
+    # over the DP group, which a peer joins only after the state sync this
+    # engine's held rounds take part in.
+    from atom.model_engine.engine_utility import PARALLEL_SWITCH_CMD
+
+    engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)), DPEngineCoreProc)
+    engine.dp_group = object()
+    engine._generation_paused = True
+    synced, twice = [], threading.Event()
+
+    def sync(*flags, **_):
+        synced.append(flags)
+        if len(synced) == 2:
+            twice.set()
+
+    engine._sync_dp_state = sync
+
+    def utility_rpc(method, payload, timeout):
+        assert method == "parallel_switch_to" and payload.args == ("guest", True)
+        assert twice.wait(60), "the engine does not sync"
+        return [RpcResult(payload.request_id, 0, value={"seconds": 1.5})]
+
+    runners = SimpleNamespace(utility_rpc=utility_rpc)
+    reply = _run(engine, PARALLEL_SWITCH_CMD, {"to": "guest", "check": True}, runners)
+    assert reply["result"] == {"seconds": 1.5} and synced[0] == (False, False, True)
+
+
 @pytest.fixture
 def launch(monkeypatch):
     """`LLMEngine` built with its engines and its weight cache session stood

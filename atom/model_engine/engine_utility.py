@@ -1040,14 +1040,16 @@ class EngineUtilityHandler:
             }
         return {"cmd": cmd, "result": replies[0].value}
 
-    def _together_on_every_rank(self, cmd: str, method: str, timeout: float) -> dict:
+    def _together_on_every_rank(
+        self, cmd: str, method: str, timeout: float, *call_args
+    ) -> dict:
         """`_utility_on_every_rank` for what the runners of every engine the
         command went to do together. Another engine may start it a round
         later, so this one's held rounds go on until its own are done."""
         replies: list = []
         work = threading.Thread(
             target=lambda: replies.append(
-                self._utility_on_every_rank(cmd, method, timeout=timeout)
+                self._utility_on_every_rank(cmd, method, *call_args, timeout=timeout)
             ),
             daemon=True,
         )
@@ -1309,6 +1311,16 @@ class EngineUtilityHandler:
                 "cmd": PARALLEL_SWITCH_CMD,
                 "error": "stop this server first (weights_stopped)",
             }
+        elif getattr(self.engine, "dp_group", None) is not None:
+            # DP attention: every DP engine's runner moves its GPU's part
+            # together, while the others' loops still sync (`hold_round`)
+            reply = self._together_on_every_rank(
+                PARALLEL_SWITCH_CMD,
+                "parallel_switch_to",
+                _remaining_timeout(args, 600.0),
+                to,
+                bool(args.get("check")),
+            )
         else:
             reply = self._utility_on_every_rank(
                 PARALLEL_SWITCH_CMD,

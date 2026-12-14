@@ -315,17 +315,24 @@ class KVHandover:
     one publishes nothing and locks what the leaving one published.
     """
 
-    def __init__(self, directory: str, role: str, other: str, world: int):
+    def __init__(
+        self, directory: str, role: str, other: str, ranks: int | Iterable[int]
+    ):
+        """``ranks``: the switch ranks (GPUs) this server's pool is on, or
+        how many from 0; a DP engine's is its own GPU's alone."""
         self.directory = directory
-        self.role, self.other, self.world = role, other, world
+        self.role, self.other = role, other
+        self.ranks = list(range(ranks) if isinstance(ranks, int) else ranks)
+        self.world = len(self.ranks)
         self._regions: dict[int, list[PoolRegion]] = {}
         self.version = 0
         self._published: tuple | None = None
         self.published_bytes = 0  # over every GPU
         self.has_published_units = False
-        self._held = [
-            HeldFile(os.path.join(directory, held_name(other, r))) for r in range(world)
-        ]
+        self._held = {
+            r: HeldFile(os.path.join(directory, held_name(other, r)))
+            for r in self.ranks
+        }
         self.locked_blocks: set[int] = set()
         self.locked_slots: set[int] = set()
         self.locked_at: float | None = None
@@ -355,7 +362,7 @@ class KVHandover:
         self.version += 1
         total = 0
         by_holder: dict[str, int] = {}
-        for rank in range(self.world):
+        for rank in self.ranks:
             regions = self.regions(rank)
             if regions is None:
                 logger.warning(
@@ -393,7 +400,7 @@ class KVHandover:
         """Own blocks and slots overlapping the other server's held bytes."""
         blocks = np.zeros(num_blocks, dtype=bool)
         slots = np.zeros(num_slots, dtype=bool)
-        for rank, held in enumerate(self._held):
+        for rank, held in self._held.items():
             held.changed()
             if held.starts.size == 0:
                 continue
@@ -411,5 +418,5 @@ class KVHandover:
 
     def changed(self) -> bool:
         # every file re-read, not only up to the first that changed
-        changed = [h.changed() for h in self._held]
+        changed = [h.changed() for h in self._held.values()]
         return any(changed)

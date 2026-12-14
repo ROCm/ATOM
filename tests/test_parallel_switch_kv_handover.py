@@ -6,6 +6,7 @@
 blocks as pool bytes, the coming one's blocks over those bytes locked and
 given back as the file shrinks."""
 
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -214,7 +215,8 @@ class _Scheduler(SimpleNamespace):
     pass
 
 
-def _engine(directory, role, bm, *, deferred=None, world=2):
+def _engine(directory, role, bm, *, deferred=None, world=2, dp=None):
+    """``dp``: (local DP rank, DP size) of a DP attention engine (TP 1)."""
     engine = EngineCore.__new__(EngineCore)
     engine.label = role
     engine.kv_transfer_enabled = True
@@ -223,9 +225,13 @@ def _engine(directory, role, bm, *, deferred=None, world=2):
         parallel_switch_role=role,
         parallel_switch_share_kv=True,
         parallel_switch_dir=str(directory),
-        tensor_parallel_size=world,
+        tensor_parallel_size=world if dp is None else 1,
         pipeline_parallel_size=1,
     )
+    if dp is not None:
+        config.parallel_config = SimpleNamespace(
+            data_parallel_rank_local=dp[0], data_parallel_size=dp[1]
+        )
     engine.scheduler = _Scheduler(
         config=config,
         block_manager=bm,
@@ -351,6 +357,56 @@ def test_a_clear_with_requests_to_recompute_waits_as_before(tmp_path):
     guest, _owner, _ = _guest_and_owner(tmp_path)
     guest.scheduler.running = [object()]
     assert not guest._hand_kv_over()
+
+
+def _held_blocks(bm, n):
+    for _ in range(n):
+        bm.kv.allocate(bm.kv.pop())
+
+
+def test_dp_owner_engines_hand_over_their_own_gpus_and_a_pp_guest_all(tmp_path):
+    """A DP attention owner (an engine a GPU) publishes and locks its own GPU's
+    files only; the PP guest (one engine) reads every owner GPU's."""
+    d = str(tmp_path)
+    _write_layouts(d, world=4)
+    owners = []
+    for r in range(4):
+        bm = _bm(blocks=150, slots=0, transfer=0)
+        _held_blocks(bm, 3 * (r + 1))  # each GPU's engine holds others
+        owners.append(_engine(tmp_path, "owner", bm, dp=(r, 4)))
+    guest = _engine(tmp_path, "guest", _bm(blocks=100, slots=0, transfer=0), world=4)
+    for r, owner in enumerate(owners):
+        assert owner._hand_kv_over()
+        assert owner.kv_handover().ranks == [r]
+        assert [
+            os.path.exists(tmp_path / kh.held_name("owner", i)) for i in range(4)
+        ] == [i <= r for i in range(4)]
+    assert guest._hand_kv_over()
+    want = set()
+    for r in range(4):
+        iv = kh.held_intervals(_owner_tp(r), {"held": range(3 * (r + 1))})
+        assert kh.held_by_path(d, "owner", r)[0].size > 0
+        want |= _brute(_guest_pp(r), BLOCK, iv, 100)
+    assert guest.kv_handover_stats()["locked_blocks"] == len(want) > 0
+    assert guest.kv_handover().locked_blocks == want
+
+
+def test_a_dp_owner_engine_locks_against_its_own_gpus_guest_file(tmp_path):
+    d = str(tmp_path)
+    _write_layouts(d, world=4)
+    gbm = _bm(blocks=100, slots=0, transfer=0)
+    _held_blocks(gbm, 5)
+    guest = _engine(tmp_path, "guest", gbm, world=4)
+    assert guest._hand_kv_over()  # one file a GPU, all four
+    kh.write_held(d, "guest", 3, 9, [])  # GPU 3's transfers ended
+    locked = []
+    for r in range(4):
+        owner = _engine(
+            tmp_path, "owner", _bm(blocks=150, slots=0, transfer=0), dp=(r, 4)
+        )
+        assert owner._hand_kv_over()
+        locked.append(owner.kv_handover_stats()["locked_blocks"])
+    assert locked[0] == locked[1] == locked[2] > 0 and locked[3] == 0
 
 
 def test_zeroing_spares_the_held_bytes():

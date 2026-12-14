@@ -638,14 +638,19 @@ class EngineCore:
             return None
         from atom.parallel_switch.kv_handover import KVHandover
 
-        world = int(config.tensor_parallel_size) * int(
-            getattr(config, "pipeline_parallel_size", 1) or 1
-        )
+        pc = getattr(config, "parallel_config", None)
+        if getattr(pc, "data_parallel_size", 1) > 1:
+            # DP attention: one engine a GPU, its switch rank its local DP rank
+            ranks = [int(pc.data_parallel_rank_local or 0)]
+        else:
+            ranks = int(config.tensor_parallel_size) * int(
+                getattr(config, "pipeline_parallel_size", 1) or 1
+            )
         self._kv_handover = KVHandover(
             config.parallel_switch_dir,
             role,
             "guest" if role == "owner" else "owner",
-            world,
+            ranks,
         )
         return self._kv_handover
 

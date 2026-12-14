@@ -70,9 +70,9 @@ def _alloc(d, rank):
     return alloc
 
 
-def _run(role, rank, port, d, q):
+def _run(role, rank, port, d, q, dp=False):
     try:
-        _body(role, rank, port, d, q)
+        _body(role, rank, port, d, q, dp)
     except BaseException:  # surface it to the test, not a hang
         import traceback
 
@@ -80,7 +80,28 @@ def _run(role, rank, port, d, q):
         raise
 
 
-def _body(role, rank, port, d, q):
+def _owner_group(rank, dp):
+    """The owner's switch group as `attach_runner` finds it: TP ranks, or
+    (``dp``) DP attention engines, one a GPU, whose own TP group is 1 wide."""
+    from types import SimpleNamespace
+
+    from atom.parallel_switch import runtime as rt
+
+    def coordinator(r, n):
+        return lambda: SimpleNamespace(
+            rank_in_group=r, world_size=n, device_group=dist.group.WORLD
+        )
+
+    pc = SimpleNamespace(
+        data_parallel_size=R if dp else 1,
+        data_parallel_size_local=R if dp else 1,
+    )
+    config = SimpleNamespace(parallel_config=pc, tensor_parallel_size=1 if dp else R)
+    tp = coordinator(0, 1) if dp else coordinator(rank, R)
+    return rt.owner_group(config, tp, coordinator(rank, R) if dp else None)
+
+
+def _body(role, rank, port, d, q, dp):
     from atom.parallel_switch import runtime as rt
 
     model, expect = _models(role, rank)
@@ -93,15 +114,18 @@ def _body(role, rank, port, d, q):
         dist.init_process_group(
             "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=R
         )
+        g = _owner_group(rank, dp)
         st = rt.owner_after_load(
             nn.ModuleList([model]),
             torch.device("cpu"),
-            rank,
-            R,
+            g.rank_in_group,
+            g.world_size,
             d,
+            g.device_group,
             export_arena=lambda a: (os.path.join(d, f"mem{rank}"), a.numel()),
             alloc_arena=_alloc(d, rank),
         )
+        assert (st.rank, st.world) == (rank, R)
         ok0 = check()
         rt.owner_switch(st, rt.GUEST)
         assert rt.owner_switch(st, rt.GUEST) == 0.0  # a repeat moves nothing
@@ -133,7 +157,8 @@ def _body(role, rank, port, d, q):
         q.put((role, rank, ok))
 
 
-def test_owner_guest_switch(tmp_path):
+@pytest.mark.parametrize("dp", [False, True], ids=["tp_owner", "dp_owner"])
+def test_owner_guest_switch(tmp_path, dp):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -141,7 +166,7 @@ def test_owner_guest_switch(tmp_path):
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     procs = [
-        ctx.Process(target=_run, args=(role, r, port, str(tmp_path), q))
+        ctx.Process(target=_run, args=(role, r, port, str(tmp_path), q, dp))
         for role in ("owner", "guest")
         for r in range(R)
     ]
@@ -153,6 +178,23 @@ def test_owner_guest_switch(tmp_path):
     assert res == sorted(
         (role, r, True) for role in ("owner", "guest") for r in range(R)
     )
+
+
+def test_a_dp_owner_needs_one_engine_a_gpu_on_one_node():
+    from types import SimpleNamespace
+
+    from atom.parallel_switch.runtime import owner_group
+
+    def config(dp, local, tp):
+        pc = SimpleNamespace(data_parallel_size=dp, data_parallel_size_local=local)
+        return SimpleNamespace(parallel_config=pc, tensor_parallel_size=tp)
+
+    tp_group, dp_group = (lambda: "tp"), (lambda: "dp")
+    assert owner_group(config(1, 1, 4), tp_group, dp_group) == "tp"
+    assert owner_group(config(4, 4, 1), tp_group, dp_group) == "dp"
+    for bad in (config(4, 4, 2), config(8, 4, 1)):
+        with pytest.raises(ValueError, match="one engine a GPU"):
+            owner_group(bad, tp_group, dp_group)
 
 
 def test_shards_bigger_than_the_tensor_lay_out_without_overlap():

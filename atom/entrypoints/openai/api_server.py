@@ -5061,6 +5061,16 @@ async def parallel_switch(raw_request: Request):
         "seconds": time.perf_counter() - t0,
         "results": [r.get("result") for r in replies],
     }
+    if action == "move":
+        # one answer per DP engine, each its GPU's part: the slowest's time
+        answer["moved_seconds"] = max(
+            (
+                float(r.get("seconds", 0.0))
+                for r in answer["results"]
+                if isinstance(r, dict)
+            ),
+            default=0.0,
+        )
     if action == "clear":
         # a shared pool's handover (`kv_handover`): bytes this server's
         # transfers still use, blocks of it locked for the other's

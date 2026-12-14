@@ -1776,6 +1776,46 @@ def test_a_parallel_switch_start_warms_up_in_the_background(monkeypatch, tmp_pat
     assert api_server.health_problem() is None  # serving now
 
 
+def test_a_dp_owners_move_answers_for_every_engine(monkeypatch, tmp_path):
+    """A DP attention owner: one answer per DP engine, each its GPU's part;
+    the move took the slowest's time, and fails if any engine's did."""
+    monkeypatch.setattr(api_server, "_recent_prompts", None)
+    from fastapi.testclient import TestClient
+
+    from atom.parallel_switch.runtime import serving_file, write_text
+
+    failing = []
+
+    def broadcast(cmd, timeout, **kwargs):
+        assert cmd == "parallel_switch" and kwargs == {"to": "guest", "check": False}
+        if failing:  # as `broadcast_utility_command_sync`: any error raises
+            raise RuntimeError("DP rank 2: parallel switch failed")
+        return [{"result": {"seconds": s}} for s in (1.0, 2.5, 1.5, 2.0)]
+
+    config = SimpleNamespace(
+        parallel_switch_dir=str(tmp_path),
+        parallel_switch_role="owner",
+        pipeline_parallel_size=1,
+    )
+    engine = SimpleNamespace(
+        config=config,
+        core_mgr=SimpleNamespace(
+            is_healthy=lambda: True, broadcast_utility_command_sync=broadcast
+        ),
+    )
+    monkeypatch.setattr(api_server, "engine", engine)
+    monkeypatch.setattr(api_server, "_frontend_hub", None)
+    write_text(str(tmp_path), serving_file("guest"), "0")
+    client = TestClient(api_server.app)
+    reply = client.post("/parallel_switch", json={"action": "move", "to": "guest"})
+    assert reply.status_code == 200
+    assert len(reply.json()["results"]) == 4
+    assert reply.json()["moved_seconds"] == 2.5
+    failing.append(True)
+    reply = client.post("/parallel_switch", json={"action": "move", "to": "guest"})
+    assert reply.status_code == 500 and "DP rank 2" in reply.text
+
+
 def test_a_stopped_parallel_switch_server_still_describes_itself(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
 

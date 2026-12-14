@@ -677,11 +677,29 @@ def check_layout(state: SwitchState, which: str) -> list[str]:
     return [n for n, (o, k) in offs.items() if fingerprint(a[o : o + k]) != ref[n]]
 
 
+def owner_group(config, get_tp_group, get_dp_group):
+    """The group an owner's switch ranks are: its TP group, or under DP
+    attention (one engine a GPU, TP 1) its node's DP group, whose rank is the
+    local DP rank."""
+    pc = config.parallel_config
+    if pc.data_parallel_size <= 1:
+        return get_tp_group()
+    if config.tensor_parallel_size != 1 or (
+        pc.data_parallel_size_local != pc.data_parallel_size
+    ):
+        raise ValueError(
+            "a parallel switch owner under DP runs one engine a GPU (TP 1, "
+            "--enable-dp-attention) on one node"
+        )
+    return get_dp_group()
+
+
 def attach_runner(runner) -> SwitchState:
     """A ModelRunner's part, after its model (and drafter) loaded and before
-    anything takes views of the weights. The owner's ranks are its TP group;
-    a guest rank is ``pp_rank * tp_size + tp_rank`` of its own world."""
-    from aiter.dist.parallel_state import get_tp_group
+    anything takes views of the weights. The owner's ranks are its TP group
+    (its DP group under DP attention, `owner_group`); a guest rank is
+    ``pp_rank * tp_size + tp_rank`` of its own world."""
+    from aiter.dist.parallel_state import get_dp_group, get_tp_group
 
     config = runner.config
     modules = [runner.model]
@@ -694,13 +712,14 @@ def attach_runner(runner) -> SwitchState:
     if config.parallel_switch_role == OWNER:
         if config.pipeline_parallel_size > 1:
             raise ValueError("the parallel switch owner runs without PP")
+        group = owner_group(config, get_tp_group, get_dp_group)
         state = owner_after_load(
             modules,
             runner.device,
-            tp.rank_in_group,
-            tp.world_size,
+            group.rank_in_group,
+            group.world_size,
             config.parallel_switch_dir,
-            tp.device_group,
+            group.device_group,
         )
     elif config.parallel_switch_role == GUEST:
         pp_rank = config.parallel_config.pipeline_parallel_rank
