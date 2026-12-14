@@ -76,13 +76,132 @@ _INVOKE_RE = re.compile(
 # call with `{}` arguments while Qwen and GLM returned the partial value.
 _PARAM_RE = re.compile(
     r"<([\w-]+)>(.*?)"
-    r"(?:" + _NS + r"</\1>"
+    r"(?:(" + _NS + r"</\1>)"
     r"|(?=" + _NS + r"<[\w-]+>)"
     r"|(?=" + _NS + r"</invoke>)"
     r"|\Z)",
     re.DOTALL,
 )
 _FIRST_TAG_RE = re.compile(r"^" + _NS + r"<([\w-]+)>")
+
+# Nested values: the template's `to_xml` renders a dict as one element per key
+# and a list as `<item>` elements, each tag behind the ns_token. As in vLLM's
+# MiniMax-M3 parser (`rust/src/parser/src/tool/minimax_m3.rs`) and atomesh's
+# (`atom/mesh/src/tool_parser/parsers/minimax.rs`), only a namespaced `<` opens
+# a tag, so a value's own `<` is text and every byte is read once.
+_MAX_DEPTH = 128  # a deeper parameter is dropped, as vLLM drops it
+_MIXED_TEXT = "$text"  # an element's own text beside its children
+_TOO_DEEP = object()
+_OPEN, _CLOSE = MINIMAX_NS + "<", MINIMAX_NS + "</"
+
+
+def _parse_element(text: str, name: str, pos: int, *, truncated: bool):
+    """The element `name` whose content starts at `pos`, and the index past it.
+
+    A value is a string, or a list of `(name, value)` children. None, and
+    where reading stopped, when the element is malformed or unclosed -- except
+    in a `truncated` call, whose open elements close where the text ends so a
+    cut value keeps what arrived. `_TOO_DEEP` when it nests deeper than
+    `_MAX_DEPTH`. A stack, not recursion: the depth is the model's to choose.
+    """
+    stack: list = [(name, [], [])]  # (name, own text parts, children)
+    deep = False
+    while True:
+        marker = text.find(MINIMAX_NS, pos)
+        tag_at = marker + len(MINIMAX_NS)
+        tag_end = text.find(">", tag_at) if marker >= 0 else -1
+        if tag_end < 0:
+            if not truncated:
+                return None, len(text)
+            # A half-written tag is dropped; the value before it is kept.
+            stack[-1][1].append(text[pos:marker] if marker >= 0 else text[pos:])
+            tag, pos = None, len(text)
+        else:
+            stack[-1][1].append(text[pos:marker])
+            if not text.startswith("<", tag_at):
+                return None, marker
+            tag, pos = text[tag_at + 1 : tag_end], tag_end + 1
+            if not tag.startswith("/"):
+                if not tag.strip():
+                    return None, marker
+                stack.append((tag, [], []))
+                deep = deep or len(stack) > _MAX_DEPTH
+                continue
+            if tag[1:] != stack[-1][0]:
+                return None, marker
+        # Close the innermost element, or at a truncation every open one.
+        while stack:
+            el_name, parts, children = stack.pop()
+            own = "".join(parts)
+            if children and own.strip():
+                field = _MIXED_TEXT
+                while any(c == field for c, _ in children):
+                    field = "$" + field
+                children.append((field, own))
+            value = children or own
+            if not stack:
+                return (_TOO_DEEP if deep else value), pos
+            stack[-1][2].append((el_name, value))
+            if tag is not None:
+                break
+
+
+def _container(schema: Any):
+    """`("array" | "object", schema)` for the first container alternative."""
+    if not isinstance(schema, dict):
+        return None
+    t = schema.get("type")
+    for kind in ("array", "object"):
+        if t == kind or (isinstance(t, list) and kind in t):
+            return kind, schema
+    if t is None:
+        if "items" in schema:
+            return "array", schema
+        if "properties" in schema or "additionalProperties" in schema:
+            return "object", schema
+    for alt in (*schema.get("anyOf", ()), *schema.get("oneOf", ())):
+        if found := _container(alt):
+            return found
+    return None
+
+
+def _convert(value: Any, schema: Any, top_level: bool) -> Any:
+    """`value` by `schema`. A leaf without one is inferred at the top level and
+    kept as written below it, as vLLM keeps it."""
+    schema = schema if isinstance(schema, dict) else None
+    container = _container(schema)
+    if isinstance(value, str):
+        if schema is None:
+            return coerce_json_or_raw(value, None) if top_level else value
+        t = schema.get("type")
+        types = t if isinstance(t, list) else [t]
+        # `to_xml` renders an empty list or dict as an empty element.
+        if container and "string" not in types and not value.strip():
+            return [] if container[0] == "array" else {}
+        return coerce_json_or_raw(value, t if isinstance(t, str) else None)
+    if container and container[0] == "array":
+        items = container[1].get("items")
+        return [_convert(v, items, False) for _, v in value]
+    return _convert_object(value, container and container[1])
+
+
+def _convert_object(elements: list, schema: Any) -> dict:
+    """Named elements as an object; a repeated name collects into a list."""
+    schema = schema if isinstance(schema, dict) else {}
+    props = schema.get("properties") or {}
+    extra = schema.get("additionalProperties")
+    out: dict[str, Any] = {}
+    repeated: set[str] = set()
+    for k, v in elements:
+        got = _convert(v, props.get(k, extra), False)
+        if k not in out:
+            out[k] = got
+        elif k in repeated:
+            out[k].append(got)
+        else:
+            out[k] = [out[k], got]
+            repeated.add(k)
+    return out
 
 
 def _is_truncated_call(
@@ -192,11 +311,43 @@ class MiniMaxParser(ToolCallParser):
             ):
                 continue
             types = param_types.get(name, {})
+            props = (getattr(param_types, "schemas", {}).get(name) or {}).get(
+                "properties"
+            ) or {}
             args: dict[str, Any] = {}
-            for pm in _PARAM_RE.finditer(body):
+            pos = malformed_until = 0
+            while (pm := _PARAM_RE.search(body, pos)) is not None:
+                pos = pm.end()
                 k = pm.group(1).strip()
-                if k:
-                    args[k] = coerce_json_or_raw(pm.group(2), types.get(k))
+                if not k:
+                    continue
+                # A value holding a namespaced opener -- the flat read cut
+                # at it, or (a name `[\w-]+` does not match) ran past it --
+                # has child elements: read it as a tree. Anything that does
+                # not parse as one stays the flat value it was.
+                value = pm.group(2)
+                # Not again inside bytes a failed read already crossed: those
+                # fail the same way, and retrying made a run of unclosed tags
+                # quadratic (4 ms -> 770 ms on 30 KB).
+                if pm.start() >= malformed_until and (
+                    body.startswith(_OPEN, pos) and not body.startswith(_CLOSE, pos)
+                    if pm.group(3) is None
+                    else _OPEN in value
+                ):
+                    tree, end = _parse_element(
+                        body, k, pm.start(2), truncated=not closed
+                    )
+                    if tree is None:
+                        malformed_until = end
+                    else:
+                        pos = end
+                        if tree is not _TOO_DEEP:
+                            args[k] = _convert(tree, props.get(k), True)
+                        continue
+                if not value.strip():  # `[]` / `{}` for a container schema
+                    args[k] = _convert(value, props.get(k), True)
+                    continue
+                args[k] = coerce_json_or_raw(value, types.get(k))
             spans.append(
                 (cls.markup_begin(region, m.start()), cls.markup_end(region, m.end()))
             )

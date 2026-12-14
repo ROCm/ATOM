@@ -1025,6 +1025,155 @@ class TestACallStillArrivingWhenTheStreamEnds:
         ).calls, "announced a call from a prefix that has not finished arriving"
 
 
+class TestMiniMaxNestedParameters:
+    """A parameter holding child elements is a tree, not a cut-off value.
+
+    `to_xml` in M3's chat template renders a dict as one element per key and a
+    list as `<item>` elements. Reading parameters flat cut a container to ""
+    and lifted every element inside it to a top-level argument, later ones
+    overwriting earlier ones.
+    """
+
+    NS = "]<]minimax[>["
+    TOOLS: ClassVar[list] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "create_tasks",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "project": {"type": "string"},
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "priority": {"type": "integer"},
+                                    "tags": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }
+    ]
+
+    def _call(self, *tags, close=True):
+        ns = self.NS
+        body = "".join(f"{ns}{t}" for t in tags)
+        end = f"{ns}</invoke>\n{ns}</tool_call>" if close else ""
+        return f'{ns}<tool_call>\n{ns}<invoke name="create_tasks">{body}{end}'
+
+    def _args(self, text, tools=None):
+        _, calls = parse_tool_calls(text, tools, MiniMaxParser)
+        assert len(calls) == 1
+        return json.loads(calls[0].function["arguments"])
+
+    # MiniMax-M3.1-Flash, /v1/completions at temperature 0.
+    CAPTURED = (
+        "<project>atlas",
+        "</project>",
+        "<tasks>",
+        "<item>",
+        "<title>fix login",
+        "</title>",
+        "<priority>1",
+        "</priority>",
+        "<tags>",
+        "<item>auth",
+        "</item>",
+        "<item>bug",
+        "</item>",
+        "</tags>",
+        "</item>",
+        "<item>",
+        "<title>write docs",
+        "</title>",
+        "<priority>3",
+        "</priority>",
+        "<tags>",
+        "<item>docs",
+        "</item>",
+        "</tags>",
+        "</item>",
+        "</tasks>",
+    )
+    EXPECTED: ClassVar[dict] = {
+        "project": "atlas",
+        "tasks": [
+            {"title": "fix login", "priority": 1, "tags": ["auth", "bug"]},
+            {"title": "write docs", "priority": 3, "tags": ["docs"]},
+        ],
+    }
+
+    def test_a_captured_m3_call_parses_by_schema(self):
+        assert self._args(self._call(*self.CAPTURED), self.TOOLS) == self.EXPECTED
+
+    @pytest.mark.parametrize("size", [1, 7, 4096])
+    def test_streaming_gives_the_same_arguments(self, size):
+        text = self._call(*self.CAPTURED)
+        parser = ToolCallStreamParser(tools=self.TOOLS, parser_cls=MiniMaxParser)
+        events = []
+        for i in range(0, len(text), size):
+            events += parser.process(text[i : i + size])
+        events += parser.flush()
+        args = "".join(
+            d["function"]["arguments"] for k, d in events if k == "tool_call_args"
+        )
+        assert json.loads(args) == self.EXPECTED
+
+    def test_a_nested_object_without_schema_keeps_leaves_as_text(self):
+        text = self._call(
+            "<where>", "<city>Paris", "</city>", "<zip>75001", "</zip>", "</where>"
+        )
+        assert self._args(text) == {"where": {"city": "Paris", "zip": "75001"}}
+
+    def test_a_repeated_name_collects_into_a_list(self):
+        text = self._call(
+            "<filters>", "<tag>a", "</tag>", "<tag>b", "</tag>", "<tag>c", "</tag>",
+            "</filters>",
+        )  # fmt: skip
+        assert self._args(text) == {"filters": {"tag": ["a", "b", "c"]}}
+
+    def test_mixed_text_goes_under_a_reserved_field(self):
+        text = self._call("<note>hello ", "<b>world", "</b>", "</note>")
+        assert self._args(text) == {"note": {"b": "world", "$text": "hello "}}
+        text = self._call("<note>hi", "<$text>x", "</$text>", "</note>")
+        assert self._args(text) == {"note": {"$text": "x", "$$text": "hi"}}
+
+    def test_an_empty_array_element_is_an_empty_list(self):
+        text = self._call("<project>atlas", "</project>", "<tasks>", "</tasks>")
+        assert self._args(text, self.TOOLS) == {"project": "atlas", "tasks": []}
+
+    def test_a_call_cut_inside_a_nested_parameter_keeps_what_arrived(self):
+        text = self._call(*self.CAPTURED, close=False)
+        text = text[: text.index("write docs") + len("write")]
+        assert self._args(text, self.TOOLS) == {
+            "project": "atlas",
+            "tasks": [
+                {"title": "fix login", "priority": 1, "tags": ["auth", "bug"]},
+                {"title": "write"},
+            ],
+        }
+
+    def test_a_too_deep_parameter_is_dropped(self):
+        deep = ["<a>"] * 128 + ["<a>x"] + ["</a>"] * 129
+        text = self._call("<project>atlas", "</project>", *deep)
+        assert self._args(text) == {"project": "atlas"}
+
+    def test_a_flat_call_is_unchanged(self):
+        text = self._call(
+            "<project>atlas", "</project>", "<count>3", "</count>", "<q>a < b", "</q>"
+        )
+        assert self._args(text) == {"project": "atlas", "count": 3, "q": "a < b"}
+
+
 class TestTheAnswerAheadOfACallThatWasCutOff:
     """DSML anchored a truncated `<invoke>` at the region's start.
 

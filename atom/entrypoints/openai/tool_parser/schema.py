@@ -26,7 +26,12 @@ class ParamTypes(dict):
     difference between a 0.12 ms and a 1.28 ms streamed call. Carrying the
     built mapping in place of the list it came from makes the rebuild a type
     check. The subclass is the tag -- a plain dict could be a caller's tools.
+
+    ``schemas`` keeps each tool's whole ``parameters`` schema, for a format
+    whose values nest (MiniMax-M3) and so needs more than the top-level types.
     """
+
+    schemas: dict[str, dict]
 
 
 def build_param_types(tools: list | None) -> dict[str, dict[str, Any]]:
@@ -39,6 +44,7 @@ def build_param_types(tools: list | None) -> dict[str, dict[str, Any]]:
     if isinstance(tools, ParamTypes):
         return tools
     out: dict[str, dict[str, Any]] = {}
+    schemas: dict[str, dict] = {}
     for tool in tools or []:
         if not isinstance(tool, dict):
             continue
@@ -51,11 +57,15 @@ def build_param_types(tools: list | None) -> dict[str, dict[str, Any]]:
             continue
         schema = fn.get("parameters") or fn.get("input_schema") or {}
         props = schema.get("properties") if isinstance(schema, dict) else None
+        if isinstance(schema, dict):
+            schemas[name] = schema
         out[name] = {
             k: (v.get("type") if isinstance(v, dict) else None)
             for k, v in (props or {}).items()
         }
-    return ParamTypes(out)
+    built = ParamTypes(out)
+    built.schemas = schemas
+    return built
 
 
 def coerce_param_value(value: str, ptype: Any) -> Any:
