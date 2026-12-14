@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import math
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -22,9 +22,14 @@ import torch.distributed as dist
 
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
-    kl_penalty,
     policy_gradient_loss,
     reduce_reported_loss,
+    reference_kl_penalty,
+    reference_kl_tokens,
+)
+from atomrl.algorithms.rollout_correction import (
+    fill_unreported_log_probs,
+    rollout_is_weights,
 )
 from atomrl.algorithms.score_centering import NO_SCORE_CENTERING, ScoreCentering
 from atomrl.core.protocol import DataProto
@@ -111,6 +116,26 @@ def _accum_sc(acc: dict[str, float], sc_stats: dict[str, float]) -> None:
     ``stats["sc"]``, empty when score centering is off."""
     for key, val in sc_stats.items():
         acc[key] = acc.get(key, 0.0) + val
+
+
+# Sum / token-count pairs that ``_row_policy_loss`` adds: under
+# force_on_policy_ratio what the skipped old-log-prob pass would report, the
+# in-loss importance weights, and the response positions those weights found
+# unreported (their share, and the mean log-prob filled in, which is ~0 for a
+# token that really was certain); with a reference policy its KL. Returned as
+# pairs because the controller averages each key over workers, which keeps
+# sum / count exact.
+_ROW_STAT_NAMES = ("tmpe", "ent", "ris", "refkl", "unrep", "unreplp")
+_ON_POLICY_STATS = tuple(f"{n}_{p}" for n in _ROW_STAT_NAMES for p in ("sum", "tok"))
+
+
+def on_policy_metrics(sums: dict[str, float]) -> dict[str, float]:
+    out = {}
+    for name in _ROW_STAT_NAMES:
+        if sums.get(f"{name}_tok", 0.0) > 0:
+            out[f"{name}_sum"] = sums[f"{name}_sum"]
+            out[f"{name}_tok"] = sums[f"{name}_tok"]
+    return out
 
 
 def force_gloo_dp_zero_gather(optimizer) -> None:
@@ -230,6 +255,13 @@ def check_main_params_match_model(
 
 class MegatronBaseEngine(BaseEngine):
     """Shared implementation for concrete Megatron-Core engines."""
+
+    # Set by snapshot_reference_weights; overlap_param_gather by a subclass.
+    _reference_weights: dict[str, torch.Tensor] | None = None
+    _overlap_param_gather: bool = False
+
+    def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
+        return self._recorded_export_tensor_bytes(keep_fp32)
 
     def __init__(
         self, model_config, engine_config, optimizer_config, model_name: str = ""
@@ -526,6 +558,8 @@ class MegatronBaseEngine(BaseEngine):
         global_batch_size,
         head_lp=None,
         sc: ScoreCentering = NO_SCORE_CENTERING,
+        token_ent=None,
+        in_loss_is=None,
     ):
         """DAPO/PG loss + PPO-KL metrics for one sequence, given its (grad-carrying)
         per-token log-prob ``token_lp`` [1, Lm]. Returns ``(loss_tensor|None, stats|None)``.
@@ -533,9 +567,19 @@ class MegatronBaseEngine(BaseEngine):
 
         ``sc`` applies score centering to that loss (a no-op when disabled);
         ``head_lp`` [1, Lm, k] are then the trainer log-probs at the sampler's head
-        ids (the ``extra_ids`` of :meth:`_token_logprob_train`)."""
+        ids (the ``extra_ids`` of :meth:`_token_logprob_train`).
+
+        With ``force_on_policy_ratio`` the old log-probs are ``token_lp``
+        detached, so this forward also reports what the skipped old-log-prob
+        pass would have: NeMo-RL's token_mult_prob_error against the rollout and,
+        given the no-grad ``token_ent`` aligned with ``token_lp``, the entropy.
+        ``in_loss_is`` (the rollout-correction settings) then forms the
+        importance weights from them as well, as NeMo-RL does. Positions the
+        rollout never reported take the detached log-probs first, as the
+        trainer-side correction does (``fill_unreported_log_probs``)."""
         Lm = token_lp.shape[-1]
         dev = token_lp.device
+        force_on_policy = bool(cfg_fn("force_on_policy_ratio", False))
 
         def _col(name, shift):
             x = t.get(name)
@@ -545,8 +589,8 @@ class MegatronBaseEngine(BaseEngine):
             s0 = start + (1 if shift else 0)
             return x[s0:].reshape(1, -1)
 
-        old_lp = _col("old_log_probs", shift=False)
-        if old_lp is None:
+        old_lp = None if force_on_policy else _col("old_log_probs", shift=False)
+        if old_lp is None and not force_on_policy:
             return None, None
         # Trainer masks are normally width S-1 and already aligned to log-prob
         # columns. Preserve compatibility with token-indexed width-S masks.
@@ -567,8 +611,8 @@ class MegatronBaseEngine(BaseEngine):
 
         q_head0 = sc.q_head(t, r, start, dev)
 
-        cand = [token_lp, old_lp, adv]
-        for v in (resp_mask, ris, ref_lp0, rlp0):
+        cand = [token_lp, adv]
+        for v in (old_lp, resp_mask, ris, ref_lp0, rlp0):
             if v is not None:
                 cand.append(v)
         for v in (head_lp, q_head0):
@@ -576,12 +620,31 @@ class MegatronBaseEngine(BaseEngine):
                 cand.append(v[..., 0])
         Le = min(v.shape[-1] for v in cand)
         token_lp = token_lp[..., :Le]
-        old_lp = old_lp[..., :Le]
+        old_lp = token_lp.detach() if force_on_policy else old_lp[..., :Le]
         adv = adv[..., :Le]
         mask = resp_mask[..., :Le].float() if resp_mask is not None else None
         ris = ris[..., :Le] if ris is not None else None
         ref_lp = ref_lp0[..., :Le] if ref_lp0 is not None else None
         rlp = rlp0[..., :Le] if rlp0 is not None else None
+        rlp_reported = rlp
+        unreported = None
+        if force_on_policy and in_loss_is and rlp is not None and q_head0 is None:
+            rlp, unreported = fill_unreported_log_probs(
+                rlp, old_lp, mask if mask is not None else torch.ones_like(old_lp)
+            )
+        if force_on_policy and in_loss_is:
+            if rlp is None:
+                raise RuntimeError(
+                    "rollout IS in the loss needs the batch's rollout_log_probs, "
+                    "which this training batch does not carry"
+                )
+            ris, _ = rollout_is_weights(
+                old_lp - rlp,
+                mask if mask is not None else torch.ones_like(old_lp),
+                in_loss_is["rollout_is"],
+                in_loss_is["rollout_is_threshold"],
+                in_loss_is.get("rollout_is_seq_reduction", "sum"),
+            )
 
         def clip_loss():
             if algo_name == AlgorithmName.DAPO.value:
@@ -633,9 +696,19 @@ class MegatronBaseEngine(BaseEngine):
             batch_num_tokens=bnt,
             global_batch_size=global_batch_size,
         )
-        kl_c = float(cfg_fn("kl_coeff", 0.0))
-        if kl_c > 0.0 and ref_lp is not None:
-            loss = loss + kl_c * kl_penalty(token_lp, ref_lp, mask=mask)
+        ref_kl = reference_kl_penalty(
+            algo_name,
+            cfg_fn,
+            token_lp,
+            ref_lp,
+            mask=mask,
+            loss_agg_mode=loss_agg_mode,
+            dp_size=dp,
+            batch_num_tokens=bnt,
+            global_batch_size=global_batch_size,
+        )
+        if ref_kl is not None:
+            loss = loss + ref_kl.coeff * ref_kl.value
 
         stats = {
             "loss": float(loss.detach()),
@@ -644,19 +717,125 @@ class MegatronBaseEngine(BaseEngine):
             "rc_kl_sum": 0.0,
             "rc_kl_tok": 0.0,
             "sc": sc_stats,
+            **dict.fromkeys(_ON_POLICY_STATS, 0.0),
         }
         if mask is not None:
             with torch.no_grad():
                 tok = float(mask.sum())
                 stats["ppo_kl_sum"] = float(((old_lp - token_lp) * mask).sum())
                 stats["ppo_kl_tok"] = tok
+                if ref_kl is not None:
+                    kl_tok = reference_kl_tokens(
+                        token_lp.detach(), ref_lp, ref_kl.kl_type
+                    )
+                    stats["refkl_sum"] = float((kl_tok * mask).sum())
+                    stats["refkl_tok"] = tok
+                if force_on_policy and ris is not None:
+                    stats["ris_sum"] = float((ris * mask).sum())
+                    stats["ris_tok"] = tok
                 if rlp is not None:
                     stats["rc_kl_sum"] = float(((rlp - token_lp) * mask).sum())
                     stats["rc_kl_tok"] = tok
+                if force_on_policy and rlp is not None:
+                    # NeMo-RL's definition reads the rollout as reported: an
+                    # exact 0.0 the fill took for a gap may be a real mismatch.
+                    gap = (rlp_reported.float() - token_lp.float()).abs()
+                    stats["tmpe_sum"] = float(torch.exp(gap[mask > 0]).sum())
+                    stats["tmpe_tok"] = tok
+                if unreported is not None:
+                    filled = unreported.float()
+                    stats["unrep_sum"] = float(filled.sum())
+                    stats["unrep_tok"] = tok
+                    stats["unreplp_sum"] = float((old_lp.float() * filled).sum())
+                    stats["unreplp_tok"] = stats["unrep_sum"]
+                if force_on_policy and token_ent is not None:
+                    ent = token_ent[..., :Le].to(dev).float()
+                    stats["ent_sum"] = float((ent * mask).sum())
+                    stats["ent_tok"] = tok
         return loss, stats
+
+    def _row_entropy_nograd(self, logits, targets, temperature: float = 1.0):
+        """No-grad entropy [1, L] of ``softmax(logits / T)`` for one row, for the
+        metrics that the old-log-prob pass reports and ``force_on_policy_ratio``
+        skips."""
+        with torch.no_grad():
+            _, ent = self._logprob_entropy_nograd(
+                logits.detach(), targets, True, temperature
+            )
+        return ent.view(1, -1)
+
+    # ---- frozen reference policy held by the actor ----
+    def snapshot_reference_weights(self) -> None:
+        """Keep this rank's current weights, on the GPU, as the reference policy.
+
+        Taken before the first update (and before a checkpoint resume), so the
+        reference is the initial model. Refuses ``overlap_param_gather`` here,
+        at setup, rather than at the first reference forward after a rollout."""
+        self._refuse_overlap_param_gather()
+        with torch.no_grad():
+            self._reference_weights = {
+                name: t.detach().clone() for name, t in self._reference_tensors()
+            }
+
+    def _reference_tensors(self):
+        """What the reference policy keeps: every parameter, and the router's
+        expert bias, a buffer that ``moe_router_enable_expert_bias`` updates
+        every step and the top-k reads."""
+        yield from self.module.named_parameters()
+        for name, buf in self.module.named_buffers():
+            if name.endswith("mlp.router.expert_bias"):
+                yield name, buf
+
+    @contextmanager
+    def reference_weights(self):
+        """Run the enclosed forwards with the reference weights in the model.
+
+        The weights are exchanged in place, so parameter storage (and the DDP
+        buffers it is a view of) never moves, and they are exchanged back on the
+        way out, bit for bit."""
+        if self._reference_weights is None:
+            raise RuntimeError(
+                "snapshot_reference_weights() must run before a reference forward."
+            )
+        self._refuse_overlap_param_gather()
+        self._swap_reference_weights()
+        try:
+            yield
+        finally:
+            self._swap_reference_weights()
+
+    def _refuse_overlap_param_gather(self) -> None:
+        if self._overlap_param_gather:
+            raise NotImplementedError(
+                "a reference forward needs the updated weights gathered first; "
+                "overlap_param_gather defers that into the next forward"
+            )
+
+    @torch.no_grad()
+    def _swap_reference_weights(self) -> None:
+        for name, t in self._reference_tensors():
+            ref = self._reference_weights[name]
+            cur = t.data.clone()
+            t.data.copy_(ref)
+            ref.copy_(cur)
+
+    # ---- TE's cached FP8 weight copies ----
+    def _requantize_fp8_weights(self) -> None:
+        """Have every TE layer cast its FP8 weight afresh on its next forward,
+        through megatron-core's ``MegatronModule.set_is_first_microbatch`` (a
+        no-op unless the config quantizes).
+
+        Under FP8 training TE keeps each layer's FP8 weight (and its transpose)
+        across forwards and casts it again only while the layer's
+        ``is_first_microbatch`` is set. Megatron's pipeline schedules set it on
+        every call; the loops here do not, so without this every forward after
+        the first -- the reference policy's, and each update's after an
+        optimizer step -- would read the first forward's weights."""
+        self.module.set_is_first_microbatch()
 
     # ---- engine-level compute_log_probs (actor delegates here) ----
     def engine_compute_log_probs(self, batch: DataProto) -> DataProto:
+        self._requantize_fp8_weights()
         seqs = batch["input_ids"]
         B, S = seqs.shape
         am = batch.tensors.get("attention_mask")
@@ -725,6 +904,7 @@ class MegatronBaseEngine(BaseEngine):
 
     # ---- engine-level DAPO/GRPO/SFT update (actor delegates here) ----
     def engine_update_policy(self, batch: DataProto) -> dict[str, float]:
+        self._requantize_fp8_weights()
         if batch.batch_size == 0:
             return {"loss": 0.0, "lr": self._cur_lr(), "grad_norm": 0.0}
         meta = dict(batch.meta)
@@ -763,6 +943,8 @@ class MegatronBaseEngine(BaseEngine):
         n_rows = 0
         sc = ScoreCentering.from_algo_config(algo_cfg_full)
         sc_acc: dict[str, float] = {}
+        force_on_policy = bool(_cfg("force_on_policy_ratio", False))
+        on_policy_sums = dict.fromkeys(_ON_POLICY_STATS, 0.0)
 
         def _accum(stats):
             nonlocal loss_accum, ppo_kl_sum, ppo_kl_tok, rc_kl_sum, rc_kl_tok, n_rows
@@ -773,6 +955,8 @@ class MegatronBaseEngine(BaseEngine):
             rc_kl_sum += stats["rc_kl_sum"]
             rc_kl_tok += stats["rc_kl_tok"]
             _accum_sc(sc_acc, stats["sc"])
+            for key in _ON_POLICY_STATS:
+                on_policy_sums[key] += stats[key]
 
         def _row_lp(seg_logits, ids_row, r, start):
             """(token_lp [1, L-1], head_lp [1, L-1, k] | None) for one row."""
@@ -815,6 +999,11 @@ class MegatronBaseEngine(BaseEngine):
                     r, start, _L = rows[j]
                     seg = logits_packed[offsets[k] : offsets[k + 1]]  # [L,V]
                     token_lp, head_lp = _row_lp(seg[:-1], ids_list[k][1:], r, start)
+                    token_ent = (
+                        self._row_entropy_nograd(seg[:-1], ids_list[k][1:], temperature)
+                        if force_on_policy
+                        else None
+                    )
                     loss, stats = self._row_policy_loss(
                         t,
                         r,
@@ -828,6 +1017,8 @@ class MegatronBaseEngine(BaseEngine):
                         global_batch_size,
                         head_lp=head_lp,
                         sc=sc,
+                        token_ent=token_ent,
+                        in_loss_is=meta.get("in_loss_rollout_is"),
                     )
                     if loss is None:
                         continue
@@ -843,6 +1034,11 @@ class MegatronBaseEngine(BaseEngine):
                     ids, model=self._ddp, upcast=False
                 )  # [L,V] (grad)
                 token_lp, head_lp = _row_lp(logits[:-1], ids[1:], r, start)  # [1,L-1]
+                token_ent = (
+                    self._row_entropy_nograd(logits[:-1], ids[1:], temperature)
+                    if force_on_policy
+                    else None
+                )
                 loss, stats = self._row_policy_loss(
                     t,
                     r,
@@ -856,6 +1052,8 @@ class MegatronBaseEngine(BaseEngine):
                     global_batch_size,
                     head_lp=head_lp,
                     sc=sc,
+                    token_ent=token_ent,
+                    in_loss_is=meta.get("in_loss_rollout_is"),
                 )
                 if loss is None:
                     continue
@@ -879,6 +1077,7 @@ class MegatronBaseEngine(BaseEngine):
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok
         metrics.update(sc_acc)
+        metrics.update(on_policy_metrics(on_policy_sums))
         return metrics
 
     def _engine_update_sft(self, batch: DataProto) -> dict[str, float]:
