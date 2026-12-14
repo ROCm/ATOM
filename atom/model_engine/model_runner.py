@@ -5044,18 +5044,6 @@ class ModelRunner:
         """Cast this rank's recapture vote before a collective (no-op on boot)."""
         self._capture_voter.vote()
 
-    def _draft_capture_context(self, build_context):
-        """Wrap draft warmup's context builder with a vote only during recapture."""
-        if self._capture_voter.group is None:
-            return build_context
-
-        def voting_context(*args, **kwargs):
-            ctx = build_context(*args, **kwargs)
-            self.capture_vote()
-            return ctx
-
-        return voting_context
-
     def _check_can_recapture(self) -> None:
         """Preflight device responsiveness and VRAM headroom before dropping graphs."""
         free = torch.cuda.mem_get_info()[0]
@@ -5164,7 +5152,7 @@ class ModelRunner:
         """True when a decode replays the model's token graph (`TokenGraph`,
         its eager regions running between segments) rather than a manual FULL
         whole-forward graph, which the runner then does not build."""
-        if self.enforce_eager:
+        if self._enforce_eager:
             return False
         # Driven by --cudagraph-mode (default FULL -> manual capture, unchanged).
         # TR_HYBRID / FULL_AND_TR_HYBRID -> token graphs.
@@ -5591,7 +5579,7 @@ class ModelRunner:
                         self._capture_trace_tag = None
 
                     self.drafter.warmup_draft_graphs(
-                        self._draft_capture_context(
+                        (
                             partial(build_capture, max_q_len=full_q_len)
                             if supports_dynamic_q_len
                             else build_capture

@@ -1006,6 +1006,7 @@ def _proposer_with_graph_bs(
     )
     p.runner = types.SimpleNamespace(
         capture_sizes=list(_GRAPH_BS),
+        capture_vote=lambda: None,  # the boot capture: no vote
         attn_metadata_builder=types.SimpleNamespace(
             row_ids=torch.arange(p.config.max_num_seqs + 1, dtype=torch.int32)
         ),

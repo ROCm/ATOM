@@ -985,13 +985,22 @@ def test_a_recapture_votes_before_every_pass_that_runs_collectives(
     assert runner.ran == [None, "record"] * 2 and world.agree == [True] * 4
 
 
-def _drafter(model_runner, drafter, monkeypatch, group):
+def _drafter(
+    model_runner,
+    drafter,
+    monkeypatch,
+    group,
+    *,
+    capture_sizes=(1,),
+    passes=1,
+    fail_publish=None,
+):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(drafter, "set_forward_context", lambda **kw: None)
     monkeypatch.setattr(drafter, "get_forward_context", lambda: None)
     runner = SimpleNamespace(
         rank=1,
-        capture_sizes=[1],
+        capture_sizes=list(capture_sizes),
         _capture_voter=model_runner._CaptureVoter(group),
         running_tokens_per_dp_rank=SimpleNamespace(fill=lambda n: None),
         forward_vars={"batch_info": SimpleNamespace(gpu=[0, 0, 0])},
@@ -1000,13 +1009,25 @@ def _drafter(model_runner, drafter, monkeypatch, group):
         model_runner.ModelRunner.capture_vote, runner
     )
     warmed = []
-    pass_ = SimpleNamespace(warmup=warmed.append, will_capture=False, name="d._p")
+    draft_graphs = [
+        SimpleNamespace(
+            warmup=lambda bs, i=i: warmed.append((i, bs)),
+            will_capture=False,
+            name=f"d._p{i}",
+        )
+        for i in range(passes)
+    ]
+
+    def publish(*a, **k):
+        if fail_publish is not None:
+            raise fail_publish
+
     it = SimpleNamespace(
         runner=runner,
-        draft_graphs=[pass_],
+        draft_graphs=draft_graphs,
         config=None,
         draft_tokens_per_seq=1,
-        _publish_draft_shape=lambda *a, **k: None,
+        _publish_draft_shape=publish,
     )
     return it, warmed
 
@@ -1024,29 +1045,41 @@ def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatc
         raise AssertionError("the boot capture runs no collective")
 
     monkeypatch.setattr(model_runner, "group_agree", no_vote)
-    boot, warmed = _drafter(model_runner, drafter, monkeypatch, None)
-    boot_ctx = model_runner.ModelRunner._draft_capture_context(boot.runner, _context)
-    assert boot_ctx is _context, "boot passes the context builder through unwrapped"
-    drafter.Drafter._warmup_draft_graphs(boot, boot_ctx, None)
-    assert warmed == [1]
+    boot, warmed = _drafter(
+        model_runner, drafter, monkeypatch, None, capture_sizes=(2, 1), passes=2
+    )
+    drafter.Drafter._warmup_draft_graphs(boot, _context, None)
+    assert warmed == [(0, 1), (0, 2), (1, 1), (1, 2)]
 
     world = _World()
     monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
-    recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
-    recap_ctx = model_runner.ModelRunner._draft_capture_context(
-        recapture.runner, _context
+    recapture, warmed = _drafter(
+        model_runner, drafter, monkeypatch, world.group, capture_sizes=(2, 1), passes=2
     )
-    drafter.Drafter._warmup_draft_graphs(recapture, recap_ctx, None)
-    assert warmed == [1] and world.agree == [True], "before the pass's collectives"
+    drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
+    assert warmed == [(0, 1), (0, 2), (1, 1), (1, 2)]
+    assert world.agree == [True] * 4, "a vote right before every pass's collectives"
+
+    # A rank-local setup failure in `_publish_draft_shape` raises BEFORE the vote:
+    # it must never vote yes before failing (the outer `failure_told` votes no).
+    world = _World()
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    recapture, warmed = _drafter(
+        model_runner,
+        drafter,
+        monkeypatch,
+        world.group,
+        fail_publish=RuntimeError("shape publish failed"),
+    )
+    with pytest.raises(RuntimeError, match="shape publish failed"):
+        drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
+    assert warmed == [] and world.agree == [], "failed setup never votes yes"
 
     world = _World(peers_ok=False)
     monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
     recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
-    recap_ctx = model_runner.ModelRunner._draft_capture_context(
-        recapture.runner, _context
-    )
     with pytest.raises(RuntimeError, match="a peer rank failed"):
-        drafter.Drafter._warmup_draft_graphs(recapture, recap_ctx, None)
+        drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
     assert warmed == [], "a peer failed: no rank warms the pass"
 
 
