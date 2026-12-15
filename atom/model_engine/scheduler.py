@@ -868,7 +868,15 @@ class PassTimes:
     one engine-status window: in all, and in the sections that grow with the
     waiting queue or wait on the pool's server."""
 
-    __slots__ = ("admission", "copy_landing", "early_copy", "order", "passes", "total")
+    __slots__ = (
+        "admission",
+        "copy_landing",
+        "early_copy",
+        "order",
+        "passes",
+        "short_lane",
+        "total",
+    )
 
     def __init__(self):
         self.reset()
@@ -885,6 +893,9 @@ class PassTimes:
         self.copy_landing = 0.0
         # Phase 2, with the asks and the waits admission itself makes.
         self.admission = 0.0
+        # `_short_lane_reserve`: its walk of the heads of the queue. A probe
+        # of a head may ask the pool where the order's probes start copies.
+        self.short_lane = 0.0
 
 
 class Scheduler:
@@ -2132,8 +2143,9 @@ class Scheduler:
         """Beside the engine-status line: the wall time the scheduling passes
         since the last one took on this thread, by section, and what the
         pool's copy asks (`KVBlockPool.fetch_async`) cost it in that window.
-        The asks are made inside the sections (the early ones, and admission's
-        own), so their time is part of those and not beside them.
+        The asks are made inside the sections (the early ones, admission's
+        own, and any the short lane's reserve makes while it probes the heads
+        of the queue), so their time is part of those and not beside them.
 
         Only for a rank that orders its queue or whose pool copies from
         others, and not for a window with no request and no ask."""
@@ -2170,7 +2182,8 @@ class Scheduler:
                 line += (
                     f" | short lane: "
                     f"{self.short_lane_reserved_tokens - reserved} tokens kept, "
-                    f"{self.short_lane_unused_tokens - unused} unspent"
+                    f"{self.short_lane_unused_tokens - unused} unspent, "
+                    f"reserve {times.short_lane * 1e3:.1f} ms"
                 )
             logger.info(line)
         if self._short_lane > 0:
@@ -3160,7 +3173,9 @@ class Scheduler:
         short_lane_reserve = 0
         if delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0:
             if self._short_lane > 0:
+                section_started = time.perf_counter()
                 short_lane_reserve = self._short_lane_reserve(prefill_budget)
+                times.short_lane += time.perf_counter() - section_started
             num_seqs_prefill, num_batched_tokens = self._continue_partial_prefills(
                 scheduled_seqs,
                 num_scheduled_tokens,
