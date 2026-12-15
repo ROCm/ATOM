@@ -45,9 +45,11 @@ model construction in every serving mode:
     `atom/plugin/sglang/prepare.py::prepare_model`;
   - **RTP-LLM**: `atom/plugin/prepare.py::prepare_model`.
   - After weights load in vLLM and SGLang plugin mode, `apply_extension_model_installer`
-    runs any `mono_decode_installers[arch]` entry registered by an extension (no-op when
-    no extension is loaded); in vLLM, if an extension swaps DeepSeek-V4.1's `Attention`
-    class, the breakable-CUDA-graph eager break is re-applied on the swapped class.
+    runs any `mono_decode_installers[arch]` entry registered or replaced by an extension
+    (no-op when no extension is loaded, or when an architecture still points at ATOM's
+    built-in native installer); an extension that swaps DeepSeek-V4.1's `Attention`
+    class in vLLM plugin mode is responsible for wrapping its custom `forward` with
+    vLLM's breakable-CUDA-graph eager break when active.
 
 An extension is controlled from outside ATOM over HTTP, not through a route it adds to
 the server, and must be installed on every node that runs a rank.
@@ -63,9 +65,10 @@ be traced) and the *factors* they supplied via `set_compile_cache_factor`:
   wraps `VllmConfig.compute_hash` to fold `("extensions", compile_cache_key())` into its
   10-character digest (flag-off leaves `VllmConfig` untouched).
 - **SGLang plugin mode**: when at least one extension loads,
-  `atom/plugin/sglang/register.py` scopes `TORCHINDUCTOR_CACHE_DIR` with a deterministic
-  `ext_<10-hex>` subdirectory derived from `compile_cache_key()` (flag-off leaves the
-  environment untouched).
+  `atom/plugin/sglang/register.py` both scopes `TORCHINDUCTOR_CACHE_DIR` with a
+  deterministic `ext_<10-hex>` subdirectory and wraps `InductorAdaptor.compute_hash` to
+  fold `("extensions", compile_cache_key())` into SGLang's piecewise Inductor and Triton
+  cache directories (flag-off leaves both untouched).
 
 The weight cache (`ATOM_PRELOAD`) is not keyed on extensions and a weight-cache daemon
 loads none. `load()` runs before the model is built, and the daemon's structure check

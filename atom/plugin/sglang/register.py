@@ -306,7 +306,9 @@ def _scope_sglang_compile_cache() -> None:
 
 def register_plugin() -> None:
     """Install ATOM patches that must run before SGLang parses server args."""
+    from atom.plugin.prepare import _set_framework_backbone
 
+    _set_framework_backbone("sglang")
     setup_sglang_plugin_process(_aiter_gpu_archs())
     extensions.load_extensions()
     _scope_sglang_compile_cache()

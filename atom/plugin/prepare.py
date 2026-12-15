@@ -263,11 +263,14 @@ def apply_extension_model_installer(
     arches = getattr(getattr(atom_config, "hf_config", None), "architectures", None)
     if not arches:
         return model
-    from atom.models.registry import mono_decode_installers
+    from atom.models.registry import (
+        _BUILTIN_MONO_DECODE_INSTALLERS,
+        mono_decode_installers,
+    )
     from atom.utils import resolve_obj_by_qualname
 
     installer = mono_decode_installers.get(arches[0])
-    if installer is None:
+    if installer is None or installer == _BUILTIN_MONO_DECODE_INSTALLERS.get(arches[0]):
         return model
     return resolve_obj_by_qualname(installer)(
         model,

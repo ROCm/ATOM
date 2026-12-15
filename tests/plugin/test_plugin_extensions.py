@@ -290,6 +290,27 @@ def test_apply_extension_model_installer_runs_only_when_extensions_loaded(monkey
     assert called == [(model, cfg, None, builder)]
 
 
+def test_apply_extension_model_installer_skips_builtin_native_installer(monkeypatch):
+    """An unrelated extension (that did not register/replace mono_decode_installers)
+    must not trigger ATOM's built-in native mono installer in plugin mode."""
+    from atom.models import registry
+    from atom.plugin.prepare import apply_extension_model_installer
+
+    arch = "DeepseekV41ForCausalLM"
+    native_qualname = registry._BUILTIN_MONO_DECODE_INSTALLERS[arch]
+    monkeypatch.setitem(registry.mono_decode_installers, arch, native_qualname)
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("built-in native mono installer must not run")
+
+    monkeypatch.setattr("atom.utils.resolve_obj_by_qualname", lambda q: _boom)
+    extensions._loaded["unrelated_ext"] = "0.1.0"
+    model = object()
+    cfg = types.SimpleNamespace(hf_config=types.SimpleNamespace(architectures=[arch]))
+
+    assert apply_extension_model_installer(model, cfg) is model
+
+
 # -- entry-point wiring (source check) -----------------------------------------------
 
 
@@ -309,3 +330,34 @@ def test_plugin_mode_entrypoints_call_load_extensions(rel_path, func_name):
     )
     calls = [ast.unparse(n) for n in ast.walk(func) if isinstance(n, ast.Call)]
     assert "extensions.load_extensions()" in calls, (rel_path, func_name)
+
+
+def test_sglang_register_plugin_sets_framework_before_loading_extensions():
+    tree = ast.parse((ROOT / "plugin/sglang/register.py").read_text(encoding="utf-8"))
+    func = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "register_plugin"
+    )
+    calls = [ast.unparse(n) for n in ast.walk(func) if isinstance(n, ast.Call)]
+    set_idx = calls.index("_set_framework_backbone('sglang')")
+    load_idx = calls.index("extensions.load_extensions()")
+    assert set_idx < load_idx
+
+
+def test_sglang_qwen4_exp_load_weights_invokes_extension_installer():
+    tree = ast.parse(
+        (ROOT / "plugin/sglang/models/qwen4_exp.py").read_text(encoding="utf-8")
+    )
+    cls = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "Qwen4ExpForConditionalGeneration"
+    )
+    func = next(
+        n
+        for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "load_weights"
+    )
+    calls = [ast.unparse(n) for n in ast.walk(func) if isinstance(n, ast.Call)]
+    assert any(c.startswith("apply_extension_model_installer(") for c in calls)
