@@ -20,7 +20,6 @@ address on every replay.
 """
 
 import logging
-import sys
 from contextlib import contextmanager, nullcontext
 from functools import wraps
 
@@ -710,9 +709,7 @@ def _forward(
     self, hidden, hidden_scale, cache, step, rope, queries=None, *, hidden_fp8=None
 ):
     """`Attention.forward` with its attention half inside a capture break."""
-    fused = hasattr(self, "_use_fused_attention") and self._use_fused_attention(
-        hidden, cache, rope
-    )
+    fused = self._use_fused_attention(hidden, cache, rope)
     scale_view_kwargs = {}
     if fused:
         leading_shape = (
@@ -758,11 +755,8 @@ def _forward(
     )
 
 
-def apply_v41_eager_break(
-    graphs_enabled: bool, attention_cls: type | None = None
-) -> bool:
-    """Install the broken-out forward on `Attention` (or an extension-swapped
-    `attention_cls`). Idempotent.
+def apply_v41_eager_break(graphs_enabled: bool) -> bool:
+    """Install the broken-out forward on `Attention`. Idempotent.
 
     `graphs_enabled` is the deployment's effective setting, not the breakable
     flag: vLLM turns that flag on for V4.1 on ROCm by itself, so keying on it
@@ -777,117 +771,23 @@ def apply_v41_eager_break(
     except ImportError:
         return False
 
-    if attention_cls is None:
-        from atom.models.deepseek_v41.attention import Attention as _NativeAttn
+    from atom.models.deepseek_v41.attention import Attention
 
-        attention_cls = _NativeAttn
-    else:
-        _native_mod = sys.modules.get("atom.models.deepseek_v41.attention")
-        _NativeAttn = getattr(_native_mod, "Attention", None)
-
-    if (
-        _EAGER_BREAK_MARKER in attention_cls.__dict__
-        or attention_cls.forward is _forward
-        or attention_cls.forward
-        is getattr(attention_cls, "_atom_v41_eager_break_fn", None)
-    ):
+    if getattr(Attention, _EAGER_BREAK_MARKER, False):
         return False
-
-    is_native_forward = (
-        _NativeAttn is not None
-        and attention_cls is _NativeAttn
-        and attention_cls.forward.__module__ == _NativeAttn.__module__
-        and attention_cls.forward.__qualname__ == f"{_NativeAttn.__qualname__}.forward"
-    )
-    if is_native_forward:
-        wrapped = eager_break_during_capture(_attend_block)
-        if wrapped is _attend_block:
-            # The decorator reads `VLLM_USE_BREAKABLE_CUDAGRAPH` when it is
-            # applied and hands the function straight back when breaks are off.
-            # Core's own forward stays installed, which is right: with no break
-            # there is no frozen argument to work around and no buffer to fill.
-            return False
-        attention_cls._atom_v41_attend_block = wrapped
-        attention_cls.forward = _forward
-    else:
-        orig_forward = attention_cls.forward
-
-        def _run_custom_forward(
-            self,
-            out,
-            hidden,
-            hidden_scale,
-            cache,
-            _step,
-            rope,
-            queries,
-            hidden_fp8,
-            *,
-            hidden_scale_dtype=None,
-        ):
-            if hidden_scale_dtype is not None:
-                hidden_scale = hidden_scale.view(hidden_scale_dtype)
-            step = getattr(cache, "current_step", None) or _step
-            res = orig_forward(
-                self,
-                hidden,
-                hidden_scale,
-                cache,
-                step,
-                rope,
-                queries,
-                hidden_fp8=hidden_fp8,
-            )
-            out.copy_(res)
-
-        wrapped = eager_break_during_capture(_run_custom_forward)
-        if wrapped is _run_custom_forward:
-            return False
-
-        def _custom_forward(
-            self,
-            hidden,
-            hidden_scale,
-            cache,
-            step,
-            rope,
-            queries=None,
-            *,
-            hidden_fp8=None,
-        ):
-            out_shape = (
-                hidden.shape
-                if queries is None
-                else (*hidden.shape[:-2], queries.rows.numel(), hidden.shape[-1])
-            )
-            out = torch.empty(out_shape, dtype=hidden.dtype, device=hidden.device)
-            scale_view_kwargs = {}
-            if hidden_scale is not None and hidden_scale.dtype == torch.float8_e8m0fnu:
-                scale_view_kwargs["hidden_scale_dtype"] = hidden_scale.dtype
-                hidden_scale = hidden_scale.view(torch.uint8)
-            wrapped(
-                self,
-                out,
-                hidden,
-                hidden_scale,
-                cache,
-                step,
-                rope,
-                queries,
-                hidden_fp8,
-                **scale_view_kwargs,
-            )
-            return out
-
-        attention_cls._atom_v41_custom_forward = wrapped
-        attention_cls._atom_v41_eager_break_fn = _custom_forward
-        attention_cls.forward = _custom_forward
-
-    setattr(attention_cls, _EAGER_BREAK_MARKER, True)
+    wrapped = eager_break_during_capture(_attend_block)
+    if wrapped is _attend_block:
+        # The decorator reads `VLLM_USE_BREAKABLE_CUDAGRAPH` when it is
+        # applied and hands the function straight back when breaks are off.
+        # Core's own forward stays installed, which is right: with no break
+        # there is no frozen argument to work around and no buffer to fill.
+        return False
+    Attention._atom_v41_attend_block = wrapped
+    Attention.forward = _forward
+    setattr(Attention, _EAGER_BREAK_MARKER, True)
     logger.info(
-        "ATOM plugin: DeepSeek-V4.1 attention (%s) runs in an eager break, so a "
-        "capture does not freeze its per-step launch bounds.",
-        attention_cls.__qualname__,
+        "ATOM plugin: DeepSeek-V4.1 attention runs in an eager break, so a "
+        "capture does not freeze its per-step launch bounds."
     )
     return True
 
