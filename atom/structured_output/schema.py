@@ -124,12 +124,17 @@ def recursion_budget():
 
 def _pointer(ref, root):
     """What a local ``$ref`` (``#`` or ``#/a/b``) names in ``root``, or None."""
-    if ref == "#":
-        return root
-    if not isinstance(ref, str) or not ref.startswith("#/"):
+    if not isinstance(ref, str) or not ref.startswith("#"):
         return None
+    # RFC 6901 section 6: the fragment is percent-decoded before it is read
+    # as a pointer, so `#%2F$defs%2FN` is `#/$defs/N`.
+    pointer = unquote(ref[1:])
+    if not pointer:
+        return root
+    if not pointer.startswith("/"):
+        return None  # an $anchor: unresolved, so read as ending
     node = root
-    for part in unquote(ref[2:]).split("/"):
+    for part in pointer[1:].split("/"):
         part = part.replace("~1", "/").replace("~0", "~")
         if not isinstance(node, dict) or part not in node:
             return None  # into a list too: unresolved, so read as ending

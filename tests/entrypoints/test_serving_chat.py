@@ -953,8 +953,13 @@ _UNENDING = {
         {"Loop": _LOOP, "N": {"oneOf": [_ref("Loop")]}}, _ref("N")
     ),
     "escaped_definition_name": _needs(
-        {"a/b c": _obj(["n"], n={"$ref": "#/$defs/a~1b%20c"})},
-        {"$ref": "#/$defs/a~1b%20c"},
+        {"a/b c~": _obj(["n"], n={"$ref": "#/$defs/a~1b%20c~0"})},
+        {"$ref": "#/$defs/a~1b%20c~0"},
+    ),
+    # The fragment is percent-decoded first: `%2F` is the pointer's `/`.
+    "percent_encoded_pointer": _needs(
+        {"Loop": _obj(["n"], n={"$ref": "#%2F$defs%2FLoop"})},
+        {"$ref": "#%2F$defs%2FLoop"},
     ),
     "recursion_additional_properties_key_order": {
         **_needs({"Loop": _LOOP}, _ref("Loop")),
