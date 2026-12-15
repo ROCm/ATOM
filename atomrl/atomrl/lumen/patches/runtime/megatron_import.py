@@ -1724,11 +1724,11 @@ def install_all():
     Must be called **before** ``GPTModel`` / ``TransformerBlock`` is imported.
     Safe to call multiple times (each installer is idempotent).
 
-    Delegates to :func:`atomrl.lumen.patches.apply_patches` for the IMPORT phase.
+    Delegates to the runtime entry point for the IMPORT phase.
     """
-    from atomrl.lumen.patches import apply_patches
+    from atomrl.lumen.patches.runtime import apply_import_patches
 
-    apply_patches(PatchPhase.IMPORT, default_only=True)
+    apply_import_patches()
 
     # SDMA DP gradient all-reduce (replaces NCCL when --use-sdma is set)
     # Disabled: the sdma_dp_grad_reduce module was never committed on this
