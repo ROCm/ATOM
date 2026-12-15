@@ -322,6 +322,35 @@ class TestCheckpointVictim:
         assert store.contains(777)
         assert pool.pop() == block
 
+    def test_between_claims_a_later_requests_newer_image_goes_first(self, clocked):
+        clock, pool, store = clocked
+        block = cached_block(pool, 50)  # t=1, claimed by the head
+        clock[0] = 2.0
+        ready(store, 777)  # t=2, claimed by the request behind it
+        pool.set_retention({777: 1, 50: 0})
+        assert store.ensure_free_units(1)
+        assert not store.contains(777)
+        assert pool.pop() != block
+
+    @pytest.mark.parametrize(
+        "claims", [{777: 0, 50: 0}, {999: 0}], ids=["same-claim", "both-unclaimed"]
+    )
+    @pytest.mark.parametrize("image_older", [True, False])
+    def test_between_equal_claims_the_older_goes(self, clocked, claims, image_older):
+        clock, pool, store = clocked
+        if image_older:
+            ready(store, 777)  # t=1
+            clock[0] = 2.0
+            block = cached_block(pool, 50)  # t=2
+        else:
+            block = cached_block(pool, 50)  # t=1
+            clock[0] = 2.0
+            ready(store, 777)  # t=2
+        pool.set_retention(claims)  # {999: 0}: on, naming neither
+        assert store.ensure_free_units(1)
+        assert store.contains(777) != image_older
+        assert (pool.pop() == block) != image_older
+
 
 def prefix_bm(num_blocks=8):
     return BlockManager(
