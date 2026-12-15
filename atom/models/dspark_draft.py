@@ -33,7 +33,7 @@ forward, ``DSparkGQADecoderLayer``.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import torch
 from torch import nn
@@ -43,13 +43,14 @@ from atom.spec_decode.draft_kv import DraftKvPoolSpec
 from atom.utils import envs
 
 if TYPE_CHECKING:
+    from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
     from atom.quant_spec import LayerQuantConfig
 
 
 @dataclass(frozen=True)
 class DraftSampling:
-    """Everything the block sampler needs to draw -- and publish -- a real q.
+    """Everything the block sampler needs to sample -- and publish -- a real q.
 
     Built once, when the runner has allocated the target's own sampling
     inputs (`DSparkLossless.bind_target`), before any warmup or capture: the block head is cudagraph-captured
@@ -62,7 +63,7 @@ class DraftSampling:
     ``running_bs <= max_num_seqs`` and slices.
     """
 
-    #: [slots * T, K] -- q, the distribution each draft token was drawn from
+    #: [slots * T, K] -- q, the distribution each draft token was sampled from
     #: (its top K entries; see `SparseQStore`), one block of T rows per live
     #: request. Read a step later by the accept kernel, so it outlives the pass
     #: and cannot live in the graph's private pool.
@@ -72,14 +73,14 @@ class DraftSampling:
     q_row_base: torch.Tensor
     #: [1] int32, the Philox key. Must hold the same value on every TP rank.
     seed: torch.Tensor
-    #: Preallocated scores and partials for the sampled op
-    #: (`dspark_markov_sample_scratch`), so the draft step allocates nothing and
-    #: the profiling run sees it.
-    scratch: torch.Tensor
+    #: The sampled op's work buffers, allocated once for the max batch
+    #: (`dspark_markov_sample_work`), so the draft step allocates nothing and
+    #: the profiling run sees them.
+    work: "MarkovWork"
     #: The target's own per-row sampling inputs (`ModelRunner.forward_vars`),
     #: so draft and target cannot disagree on them. [max_bs] fp32 temperatures,
     #: clamped to ``SAMPLER_EPS``, where a row at ``SAMPLER_EPS`` is greedy
-    #: (`Sampler`'s predicate) and drafts its argmax.
+    #: (`sampling_params.is_greedy`) and drafts its argmax.
     temperatures: torch.Tensor
     #: [max_bs] int32, the request's top-k the draft samples within; -1 is off.
     top_k: torch.Tensor
@@ -90,25 +91,26 @@ class DraftSampling:
 
 class VocabShard(NamedTuple):
     """This TP rank's slice of a sharded LM head: the base logits a sampler
-    is handed hold vocab ids ``start`` on only, and ``group`` (the TP group)
-    holds the rest. ``use_custom`` picks its custom all-gather."""
+    is handed hold vocab ids ``vocab_start_idx`` on only, on TP rank
+    ``tp_rank`` of ``tp_size``, whose other ranks hold the rest."""
 
-    start: int
-    group: Any
-    use_custom: bool
+    vocab_start_idx: int
+    tp_rank: int
+    tp_size: int
 
 
-class ConcatRows(NamedTuple):
-    """Several linears' weights stacked along the output rows: one GEMM over
-    ``weight`` gives every linear's output, ``width`` columns each."""
+class ConcatenatedLinears(NamedTuple):
+    """Several linears' weights concatenated along the output rows: one GEMM
+    over ``weight`` gives every linear's output, ``output_size_per_linear``
+    columns each."""
 
     weight: torch.Tensor  # carries the shards' `is_shuffled` layout flag
     weight_scale: torch.Tensor
-    group_rows: int  # the native A8 weight's source block rows
-    width: int
+    native_a8_group_rows: int  # the native A8 weight's source block rows
+    output_size_per_linear: int
 
 
-def concat_row_shards(shards) -> ConcatRows | None:
+def concat_linears(shards) -> ConcatenatedLinears | None:
     """``shards`` (linears, or row views of them: `LinearBase.make_row_view`,
     `shard_view`) concatenated into one native A8 weight, or None where one
     GEMM cannot stand in for them: their layouts differ (source block rows,
@@ -126,10 +128,10 @@ def concat_row_shards(shards) -> ConcatRows | None:
         )
         for s in shards
     }
-    (group_rows, _, width, preshuffled), *others = layouts
+    (native_a8_group_rows, _, output_size, preshuffled), *others = layouts
     if (
         others
-        or group_rows is None
+        or native_a8_group_rows is None
         or any(s.runs_bf16 for s in shards)
         or any(s.bias is not None for s in shards)
     ):
@@ -138,8 +140,11 @@ def concat_row_shards(shards) -> ConcatRows | None:
     # the concatenation is a new tensor in the shards' layout: it carries their
     # layout flag, as every loaded weight does
     weight.is_shuffled = preshuffled
-    return ConcatRows(
-        weight, torch.cat([s.weight_scale for s in shards]), group_rows, width
+    return ConcatenatedLinears(
+        weight,
+        torch.cat([s.weight_scale for s in shards]),
+        native_a8_group_rows,
+        output_size,
     )
 
 
@@ -309,7 +314,7 @@ class DSparkMarkovHead(nn.Module):
 
             logits_k <- U_k + B(x_{k-1}, .)
             x_k      <- argmax(logits_k)                      (``sampling`` None)
-            x_k      <- drawn from the top of softmax(logits_k / T),
+            x_k      <- sampled from the top of softmax(logits_k / T),
                         that q stored at q_store[base + k]     (lossless)
 
         Kimi-K3's loop: one for greedy and lossless, so the column convention
@@ -324,23 +329,22 @@ class DSparkMarkovHead(nn.Module):
 
         ``shard``: ``base_logits`` is this rank's ``[B, T, V / tp]`` slice of a
         sharded LM head, which the sampled op keeps sharded
-        (`dspark_markov_sample_tp`); it draws and stores what it would from
+        (`dspark_markov_sample_tp`); it samples and stores what it would from
         the whole vocab. Lossless only: a greedy flavor that shards its head
         runs its own loop.
         """
         bs, num_draft, vocab = base_logits.shape
         if shard is not None:
             assert sampling is not None, "only the sampled block keeps a shard"
-            vocab *= shard.group.world_size
+            vocab *= shard.tp_size
         if sampling is not None:
             # Imported here for the reason `sample_next` gives.
-            from atom.model_ops.spec_sampling.dspark_markov_sample import (
-                dspark_markov_sample,
-                dspark_markov_sample_tp,
+            from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
+                sample_position,
             )
 
             # The noise counter stride is the buffer's max batch, not this
-            # step's, so the uniform a (position, row, id) draws does not move
+            # step's, so the uniform a (position, row, id) samples does not move
             # with the batch, and no two positions of one block share one.
             position_stride = sampling.q_row_base.shape[0] * vocab
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
@@ -352,26 +356,17 @@ class DSparkMarkovHead(nn.Module):
                 # written twice.
                 self.sample_next(out_ids[:, k], base_logits[:, k], out_ids[:, k + 1])
                 continue
-            args = (
+            sample_position(
                 base_logits[:, k],
                 out_ids[:, k],
                 self.markov_w1.weight,
                 self.markov_w2.weight,
                 out_ids[:, k + 1],
-                *sampling.q_store,
-                sampling.q_row_base[:bs],
+                sampling,
                 k,
-                sampling.temperatures[:bs],
-                sampling.top_k[:bs],
-                sampling.top_p[:bs],
-                sampling.seed,
                 k * position_stride,
-                sampling.scratch,
+                shard,
             )
-            if shard is None:
-                dspark_markov_sample(*args)
-            else:
-                dspark_markov_sample_tp(*args, *shard)
         return out_ids[:, 1:]
 
 
@@ -604,7 +599,7 @@ class DSparkDraftModel(nn.Module):
     kv_pool_spec: ClassVar[DraftKvPoolSpec | None] = None
 
     #: Does this flavor's block sampler hand ``draft_sampling`` to
-    #: ``DSparkMarkovHead.sample_block``, so it draws from, and publishes, a
+    #: ``DSparkMarkovHead.sample_block``, so it samples from, and publishes, a
     #: real q? A class flag, not a probe: every flavor's head has the method.
     #: ``DSparkProposer`` binds sampling buffers only where it is set.
     supports_lossless_draft = False
@@ -615,7 +610,7 @@ class DSparkDraftModel(nn.Module):
     #: flag beside ``supports_lossless_draft``, set where it has been run.
     lossless_block_verify: ClassVar[bool] = False
 
-    #: The buffers the block sampler draws into, set once lossless speculative
+    #: The buffers the block sampler samples into, set once lossless speculative
     #: sampling arms (`DSparkLossless.bind_target`), before any warmup or
     #: capture; None keeps the greedy block sampler, as does
     #: ``head_and_sample(..., greedy=True)`` whatever is set. The branch is
@@ -903,7 +898,7 @@ class DSparkDraftModel(nn.Module):
 
             logits_k <- U_k + B(x_{k-1}, .)
             x_k      <- argmax(logits_k)       (``greedy``, or ``draft_sampling`` None)
-            x_k      <- drawn from the top of softmax(logits_k / T), its q
+            x_k      <- sampled from the top of softmax(logits_k / T), its q
                         published for the accept rule   (lossless)
 
         Only this loop is sequential, and it is T tiny rank-256 matmuls rather

@@ -1,354 +1,853 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The sampled DSpark Markov op (`dspark_markov_sample`): each row stores the
-top of ``softmax((base + bias) / T)`` -- ids, renormalized probabilities, and
-the slot of the id it drew -- at its own row block, nowhere else, and draws
-``x`` from exactly that q; and its input contract.
+"""The sampled DSpark Markov op (`dspark_markov_sample`): each token stores the
+top of ``softmax((base + bias) / T)`` -- its n largest keys within reach, cut
+by top-k and top-p, at their exact weights -- with the slot of the id it
+sampled, at its own store row block, nowhere else, and samples ``x`` from
+exactly that q; a deterministic token drafts its lowest-id max and stores the
+delta on it; and its input contract.
 
-Statistical checks use fixed seeds and tolerances several standard errors
-wide, so they are deterministic on a given platform and fail only on a real
-bias. The properties that hold for every coin are asserted exactly.
+The set, the weights and the sample are checked against the E1 oracle
+(`markov_q_reference`) over the logits the op's own planes hold, so the
+selection, the top-p cut and the sample are compared exactly, the GEMV to its
+rounding (`markov_logits_reference`). Statistical checks use fixed seeds and
+tolerances several standard errors wide, so they are deterministic on a
+given platform and fail only on a real bias.
 """
 
 import pytest
 import torch
-import triton
 from spec_lossless_reference import (
     DEV,
     assert_store_row_is_q,
     draft_args,
-    dspark_markov_sample_reference,
     empty_store,
     filters,
     greedy_at_eps,
+    markov_logits_reference,
+    markov_q_reference_rows,
+    poisoned_work,
+    raw_argmax,
     sample,
     stored,
     tables,
 )
 
 from atom.model_ops.dspark_markov_argmax import dspark_markov_argmax
-from atom.model_ops.sampler import SAMPLER_EPS
-from atom.model_ops.spec_sampling.dspark_markov_sample import (
-    dspark_markov_sample,
-    dspark_markov_sample_scratch,
+from atom.model_ops.spec_sampling.draft import (
+    dspark_markov_sample as sample_module,
 )
-from atom.model_ops.spec_sampling.softmax_tiles import softmax_combine_kernel
+from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
+    MarkovWork,
+    dspark_markov_sample,
+)
+from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
+    GROUP_TOKENS,
+    MASKED_KEY,
+    TABLE_OFFSET_BYTES,
+    plane_ids,
+)
+from atom.model_ops.spec_sampling.draft.top_k_radix_select import MAX_UNITS, THREADS
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+from atom.sampling_params import SAMPLER_EPS
 from gpu.test_dspark_markov_argmax import _ids, _tables
+from tests.test_markov_cut_rule import (
+    FAR_FLOOR_TOP_P,
+    REACH_DIGIT_TOP_K,
+    far_floor_rows,
+    reach_digit_rows,
+)
+
+#: The Markov rank most tests run, and the real vocab size.
+MARKOV_RANK = 128
+VOCAB_SIZE = 129280
+#: Markov ranks past `MARKOV_RANK` (the op runs any): a rank short of a
+#: 32-column K step, the deployments' 256 and 512, past
+#: `markov_logits_and_tile_stats.RESIDENT_MARKOV_RANK` streamed, and odd ones
+#: (rows off the word, streamed: in one go, and pass by pass).
+OTHER_MARKOV_RANKS = (64, 77, 96, 200, 256, 512, 768, 1023, 1024)
+#: The Markov ranks the deployments run, every store width each.
+DEPLOYED_MARKOV_RANKS = (MARKOV_RANK, 256, 512)
+
+
+def _split_at(monkeypatch, shard_bits):
+    """Every unsharded sample over 2**``shard_bits`` shards a token: the
+    launch's own choice (`shard_bits`) set, its forms unchanged."""
+    monkeypatch.setattr(sample_module, "shard_bits", lambda *_: shard_bits)
+
+
+def _assert_tokens(
+    store,
+    q_row_base,
+    position,
+    out,
+    logits,
+    temperatures,
+    token_filters,
+    num_q_candidates,
+    seed,
+):
+    """Every token with a store row holds its `markov_q_reference` and drafts
+    its sample; every token without one drafts its lowest-id max.
+    ``temperatures`` clamped, ``token_filters`` the (top-k, top-p) columns,
+    ``seed`` the call's key tensor, at noise offset 0."""
+    top_k, top_p = token_filters
+    key = int(seed.item())
+    refs = markov_q_reference_rows(
+        logits, temperatures, top_k, top_p, num_q_candidates, key, 0
+    )
+    argmax = raw_argmax(logits)
+    for token_idx, store_row_base in enumerate(q_row_base.tolist()):
+        if store_row_base >= 0:
+            assert_store_row_is_q(
+                store,
+                store_row_base + position,
+                refs[token_idx],
+                out[token_idx].item(),
+                num_q_candidates,
+            )
+        else:
+            assert out[token_idx].item() == argmax[token_idx].item(), token_idx
 
 
 def test_the_sampled_op_checks_its_tables_as_the_greedy_one_does():
     """Both ops index W2 by the logits' column: a table of another vocab must
     raise in the sampled op too, not read the wrong rows."""
-    rows, vocab = 5, 64
-    base, prev, w1, w2 = _tables(rows, vocab, 16, "cpu")
-    store = SparseQStore.allocate(rows, 8, "cpu")
-    scratch = dspark_markov_sample_scratch(rows, vocab, "cpu")
+    num_tokens, vocab_size = 5, 64
+    base, prev_ids, w1, w2 = _tables(num_tokens, vocab_size, 16, "cpu")
+    store = SparseQStore.allocate(num_tokens, 8, "cpu")
+    # the tables' check comes first: no buffer of the work is read
+    work = MarkovWork(*(torch.zeros(1) for _ in MarkovWork._fields))
     i32 = {"dtype": torch.int32}
     rest = (
         *store,
-        torch.zeros(rows, **i32),
+        torch.zeros(num_tokens, **i32),
         0,
-        torch.ones(rows),
-        torch.zeros(rows, **i32),
-        torch.ones(rows),
+        torch.ones(num_tokens),
+        torch.zeros(num_tokens, **i32),
+        torch.ones(num_tokens),
         torch.zeros(1, **i32),
         0,
-        scratch,
+        *work,
     )
     with pytest.raises(ValueError, match="markov_w2"):
-        dspark_markov_sample(base, prev, w1, w2[:-1], _ids(rows, "cpu"), *rest)
+        dspark_markov_sample(
+            base, prev_ids, w1, w2[:-1], _ids(num_tokens, "cpu"), *rest
+        )
     with pytest.raises(ValueError, match="markov_w1"):
-        dspark_markov_sample(base, prev, w1[:-1], w2, _ids(rows, "cpu"), *rest)
+        dspark_markov_sample(
+            base, prev_ids, w1[:-1], w2, _ids(num_tokens, "cpu"), *rest
+        )
 
 
-def test_each_row_writes_its_q_at_its_own_block_and_nowhere_else():
-    rows, vocab, rank, t, width = 6, 3000, 64, 4, 64
-    base, prev, w1, w2 = tables(rows, vocab, rank)
-    store = empty_store(10 * t, width)
-    # Two rows without a destination, the others scattered and out of order.
-    row_base = torch.tensor([8, -1, 0, 4, -1, 6], dtype=torch.int32, device=DEV) * t
-    row_base = torch.where(row_base < 0, -1, row_base).to(torch.int32)
+#: (base logits, Markov tables) formats the op reads (`LOGIT_DTYPES`,
+#: `TABLE_DTYPES`).
+FORMATS = {
+    "bf16": (torch.bfloat16, torch.bfloat16),
+    "f16": (torch.float16, torch.float16),
+    "f32_bf16": (torch.float32, torch.bfloat16),
+    "f32_f16": (torch.float32, torch.float16),
+}
+
+
+@pytest.mark.parametrize(
+    "markov_rank, format_name",
+    [(MARKOV_RANK, format_name) for format_name in FORMATS]
+    + [(markov_rank, "bf16") for markov_rank in OTHER_MARKOV_RANKS]
+    + [(1023, "f16"), (1023, "f32_f16")],
+)
+@pytest.mark.parametrize(
+    "vocab_size", [VOCAB_SIZE, VOCAB_SIZE - 37], ids=["real", "partial"]
+)
+def test_the_planes_hold_the_markov_logits(vocab_size, format_name, markov_rank):
+    """The logits every decision reads are ``base + W1[prev] @ W2^T`` to the
+    rounding of the GEMV's K order, in every format and at any rank (a
+    streamed one in fp16 too); the ids past the vocab in the last tile hold
+    the dead key, never in reach."""
+    num_tokens = 37
+    logits, weights = FORMATS[format_name]
+    base, prev_ids, w1, w2 = tables(
+        num_tokens, vocab_size, markov_rank, 3, logits, weights
+    )
+    temperatures, greedy, seed = draft_args(num_tokens)
+    store = empty_store(num_tokens, 1024)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    work = poisoned_work(num_tokens, vocab_size)
+    _, logits = sample(
+        base,
+        prev_ids,
+        w1,
+        w2,
+        store,
+        q_row_base,
+        0,
+        temperatures,
+        greedy,
+        seed,
+        work=work,
+    )
+    ref = markov_logits_reference(base, prev_ids, w1, w2)
+    torch.testing.assert_close(logits, ref, rtol=1e-6, atol=1e-5)
+    pad = work.planes[0, :num_tokens, vocab_size:].to(torch.int32) & 0xFFFF
+    assert pad.numel() == num_tokens * (plane_ids(vocab_size) - vocab_size)
+    assert bool((pad == MASKED_KEY).all())
+
+
+def _strided(table, pad):
+    """``table``'s values in a view whose rows are ``pad`` NaN columns apart
+    (``table`` itself at 0): nothing past a row's rank may reach a logit."""
+    if pad == 0:
+        return table
+    wide = torch.full(
+        (table.shape[0], table.shape[1] + pad), float("nan"), dtype=table.dtype
+    )
+    wide = wide.to(DEV)
+    wide[:, : table.shape[1]] = table
+    return wide[:, : table.shape[1]]
+
+
+@pytest.mark.parametrize(
+    "markov_rank, w1_pad, w2_pad",
+    [
+        (256, 64, 64),  # even strides, resident
+        (256, 1, 3),  # odd strides, streamed
+        (256, 0, 1),  # one table contiguous, the other odd
+        (1024, 2, 0),  # even, streamed past the resident rank
+        (77, 1, 1),  # an odd rank at even strides: resident, the tail masked
+        (200, 0, 7),
+    ],
+)
+def test_strided_tables_store_and_draft_the_contiguous_bits(
+    markov_rank, w1_pad, w2_pad
+):
+    """Markov tables whose rows sit at any stride (a slice of wider rows,
+    NaN past each row's rank) store and draft the bits their contiguous
+    copies do, the planes included."""
+    num_tokens = 37
+    base, prev_ids, w1, w2 = tables(num_tokens, VOCAB_SIZE, markov_rank, seed=41)
+    temperatures, greedy, seed = draft_args(num_tokens, temperature=0.9, step=13)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    results = []
+    for markov_w1, markov_w2 in (
+        (w1, w2),
+        (_strided(w1, w1_pad), _strided(w2, w2_pad)),
+    ):
+        store = empty_store(num_tokens, 1024)
+        out, logits = sample(
+            base,
+            prev_ids,
+            markov_w1,
+            markov_w2,
+            store,
+            q_row_base,
+            0,
+            temperatures,
+            greedy,
+            seed,
+        )
+        results.append((out, logits, *store))
+    for contiguous, strided in zip(*results):
+        assert torch.equal(contiguous, strided)
+
+
+def test_each_token_writes_its_q_at_its_own_block_and_nowhere_else():
+    num_tokens, vocab_size, block_size, num_q_candidates = 6, 3000, 4, 64
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, MARKOV_RANK)
+    store = empty_store(10 * block_size, num_q_candidates)
+    # Two tokens without a destination, the others scattered and out of order.
+    q_row_base = (
+        torch.tensor([8, -1, 0, 4, -1, 6], dtype=torch.int32, device=DEV) * block_size
+    )
+    q_row_base = torch.where(q_row_base < 0, -1, q_row_base).to(torch.int32)
     position = 2
-    temps, greedy, seed = draft_args(rows, temperature=0.8)
-    out, s = sample(base, prev, w1, w2, store, row_base, position, temps, greedy, seed)
-    written = set()
-    for r, b in enumerate(row_base.tolist()):
-        if b >= 0:
-            assert_store_row_is_q(store, b + position, s[r], out[r].item(), width)
-            written.add(b + position)
+    temperatures, greedy, seed = draft_args(num_tokens, temperature=0.8)
+    out, logits = sample(
+        base, prev_ids, w1, w2, store, q_row_base, position, temperatures, greedy, seed
+    )
+    token_filters = filters(num_tokens)
+    _assert_tokens(
+        store,
+        q_row_base,
+        position,
+        out,
+        logits,
+        temperatures,
+        token_filters,
+        num_q_candidates,
+        seed,
+    )
+    written = {
+        store_row_base + position
+        for store_row_base in q_row_base.tolist()
+        if store_row_base >= 0
+    }
     untouched = [i for i in range(store.ids.shape[0]) if i not in written]
-    assert all((t[untouched] == -7).all() for t in store), "written outside a block"
-    assert ((out >= 0) & (out < vocab)).all()
+    assert all(
+        (tensor[untouched] == -7).all() for tensor in store
+    ), "written outside a block"
 
 
-@pytest.mark.parametrize("rows", [1, 32])
-def test_at_temperature_zero_it_drafts_what_the_argmax_kernel_drafts(rows):
-    """The flag-on draft at T=0 is the flag-off draft, chained position by
-    position, and the q it publishes is the delta on that id."""
-    vocab, rank, steps = 2048, 128, 4
-    base, prev, w1, w2 = tables(rows, vocab, rank)
-    temps, greedy, seed = draft_args(rows, temperature=SAMPLER_EPS, greedy=True)
-    store = empty_store(rows * steps, 16)
-    row_base = torch.arange(rows, dtype=torch.int32, device=DEV) * steps
-    drawn, ref = prev, prev
+@pytest.mark.parametrize("num_tokens", [1, 32])
+def test_at_temperature_zero_it_drafts_the_planes_lowest_id_max(num_tokens):
+    """The flag-on draft at T=0, chained position by position, is the lowest
+    id at the max of the logits it computed, and the q it publishes is the
+    delta on that id; where that max clears the runner-up past the two GEMVs'
+    rounding, it is also what the argmax kernel drafts."""
+    vocab_size, steps = 2048, 4
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, MARKOV_RANK)
+    temperatures, greedy, seed = draft_args(
+        num_tokens, temperature=SAMPLER_EPS, greedy=True
+    )
+    store = empty_store(num_tokens * steps, 16)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV) * steps
+    sampled_ids = prev_ids
     for k in range(steps):
-        ref_ids = torch.empty(rows, dtype=torch.int64, device=DEV)
-        dspark_markov_argmax(base, ref, w1, w2, ref_ids)
-        ids, _ = sample(base, drawn, w1, w2, store, row_base, k, temps, greedy, seed)
-        assert torch.equal(ids, ref_ids), k
-        rows_k = row_base.long() + k
-        assert store.meta[rows_k].tolist() == [[1, 0]] * rows
-        assert torch.equal(store.ids[rows_k, 0].long(), ids)
-        assert (store.probs[rows_k, 0] == 1.0).all()
-        drawn, ref = ids, ref_ids
+        ids, logits = sample(
+            base, sampled_ids, w1, w2, store, q_row_base, k, temperatures, greedy, seed
+        )
+        assert torch.equal(ids, raw_argmax(logits)), k
+        ref_ids = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
+        dspark_markov_argmax(base, sampled_ids, w1, w2, ref_ids)
+        top2 = logits.topk(2, dim=-1).values
+        clear = top2[:, 0] - top2[:, 1] > 1e-4
+        assert torch.equal(ids[clear], ref_ids[clear]), k
+        written_rows = q_row_base.long() + k
+        assert store.meta[written_rows].tolist() == [[1, 0]] * num_tokens
+        assert torch.equal(store.ids[written_rows, 0].long(), ids)
+        assert (store.probs[written_rows, 0] == 1.0).all()
+        sampled_ids = ids
 
 
-def test_a_greedy_row_on_a_tie_publishes_the_delta_its_id_came_from():
+def test_a_greedy_token_on_a_tie_publishes_the_delta_its_id_came_from():
     """softmax(s / EPS) on an exact tie is 1/2 per tied id, but the id is the
-    lowest of them, not a draw; the accept rule must see the delta."""
-    rows, vocab, rank, low, high = 2, 3000, 32, 40, 2900
-    base = torch.randn(rows, vocab, device=DEV).to(torch.bfloat16)
+    lowest of them, not a sample; the accept rule must see the delta."""
+    num_tokens, vocab_size, low, high = 2, 3000, 40, 2900
+    base = torch.randn(num_tokens, vocab_size, device=DEV).to(torch.bfloat16)
     base[:, low] = 20.0
     base[:, high] = 20.0
-    prev = torch.zeros(rows, dtype=torch.int64, device=DEV)
-    w = torch.zeros(vocab, rank, dtype=torch.bfloat16, device=DEV)
-    temps, greedy, seed = draft_args(rows, temperature=SAMPLER_EPS, greedy=True)
-    store = empty_store(rows, 8)
-    row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
-    out, _ = sample(base, prev, w, w, store, row_base, 0, temps, greedy, seed)
+    prev_ids = torch.zeros(num_tokens, dtype=torch.int64, device=DEV)
+    zero_table = torch.zeros(vocab_size, MARKOV_RANK, dtype=torch.bfloat16, device=DEV)
+    temperatures, greedy, seed = draft_args(
+        num_tokens, temperature=SAMPLER_EPS, greedy=True
+    )
+    store = empty_store(num_tokens, 8)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    out, _ = sample(
+        base,
+        prev_ids,
+        zero_table,
+        zero_table,
+        store,
+        q_row_base,
+        0,
+        temperatures,
+        greedy,
+        seed,
+    )
     assert out.tolist() == [low, low]
-    for r in range(rows):
-        ids, probs, xslot = stored(store, r)
+    for token_idx in range(num_tokens):
+        ids, probs, xslot = stored(store, token_idx)
         assert ids.tolist() == [low] and probs.tolist() == [1.0] and xslot == 0
 
 
 @pytest.mark.parametrize("temperature", [SAMPLER_EPS, 1.0], ids=["greedy", "sampled"])
-def test_a_row_without_a_destination_drafts_the_argmax_and_writes_nothing(
+def test_a_token_without_a_destination_drafts_the_argmax_and_writes_nothing(
     temperature,
 ):
-    """Greedy requests claim no q slot, and pad, dummy and align-only rows
-    write no q; all draft the argmax rather than id 0, so a misclassified step
-    would still propose sensibly."""
-    rows, vocab, rank = 16, 2048, 64
-    base, prev, w1, w2 = tables(rows, vocab, rank)
-    temps, greedy, seed = draft_args(
-        rows, temperature=temperature, greedy=temperature == SAMPLER_EPS, step=3
+    """Greedy requests claim no q slot, and pad, dummy and align-only tokens
+    write no q; all draft the lowest-id max rather than id 0, so a
+    misclassified step would still propose sensibly."""
+    num_tokens, vocab_size = 16, 2048
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, MARKOV_RANK)
+    temperatures, greedy, seed = draft_args(
+        num_tokens, temperature=temperature, greedy=temperature == SAMPLER_EPS, step=3
     )
     store = empty_store(4, 32)
-    row_base = torch.full((rows,), -1, dtype=torch.int32, device=DEV)
-    ref = torch.empty(rows, dtype=torch.int64, device=DEV)
-    dspark_markov_argmax(base, prev, w1, w2, ref)
-    out, _ = sample(base, prev, w1, w2, store, row_base, 0, temps, greedy, seed)
-    assert torch.equal(out, ref)
-    assert all((t == -7).all() for t in store)
+    q_row_base = torch.full((num_tokens,), -1, dtype=torch.int32, device=DEV)
+    out, logits = sample(
+        base, prev_ids, w1, w2, store, q_row_base, 0, temperatures, greedy, seed
+    )
+    assert torch.equal(out, raw_argmax(logits))
+    assert all((tensor == -7).all() for tensor in store)
 
 
-def test_an_oversized_scratch_drafts_exactly_what_an_exact_one_does():
-    rows, vocab, rank, width = 24, 3000, 64, 100
-    base, prev, w1, w2 = tables(rows, vocab, rank)
-    temps, greedy, seed = draft_args(rows, temperature=0.9, step=5)
+def test_oversized_work_buffers_draft_exactly_what_exact_ones_do():
+    num_tokens, vocab_size, num_q_candidates = 24, 3000, 100
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, MARKOV_RANK)
+    temperatures, greedy, seed = draft_args(num_tokens, temperature=0.9, step=5)
     greedy[::3] = 1
-    scratch = dspark_markov_sample_scratch(64, vocab, DEV)  # sized above rows
+    work = poisoned_work(64, vocab_size)  # sized above num_tokens
     results = []
-    for buffers in (None, scratch):
-        store = empty_store(rows, width)
-        row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
+    for buffers in (None, work):
+        store = empty_store(num_tokens, num_q_candidates)
+        q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
         out, _ = sample(
-            base, prev, w1, w2, store, row_base, 0, temps, greedy, seed, scratch=buffers
+            base,
+            prev_ids,
+            w1,
+            w2,
+            store,
+            q_row_base,
+            0,
+            temperatures,
+            greedy,
+            seed,
+            work=buffers,
         )
         results.append((out, *store))
-    for a, b in zip(*results):
-        assert torch.equal(a, b)
+    for exact, oversized in zip(*results):
+        assert torch.equal(exact, oversized)
 
 
-def test_the_drafts_combine_without_1_over_z_keeps_the_max_and_argmax():
-    """The sampled draft reads only the row max and the raw argmax (its q is
-    normalized over the stored entries), so it combines without the sum: the
-    two it reads must be bit for bit what the full combine gives, on finite,
-    partly -inf and all -inf rows, and the sum buffers are never touched."""
-    torch.manual_seed(181)
-    tiles, rows = 37, 5
-    part_max = torch.randn(tiles, rows, device=DEV) * 4
-    part_max[::3, 1] = float("-inf")
-    part_max[:, 2] = float("-inf")
-    part_sum = torch.rand(tiles, rows, device=DEV)
-    part_val = torch.randn(tiles, rows, device=DEV).round()
-    part_val[:, 2] = float("-inf")
-    part_idx = torch.randint(0, 1 << 20, (tiles, rows), device=DEV).to(torch.int32)
-    outs = []
-    for with_inv_z in (True, False):
-        row_max = torch.full((rows,), -7.0, device=DEV)
-        row_argmax = torch.full((rows,), -7, dtype=torch.int32, device=DEV)
-        row_inv_z = torch.full((rows,), -7.0, device=DEV)
-        softmax_combine_kernel[(rows,)](
-            part_max,
-            part_sum if with_inv_z else None,
-            row_max,
-            row_inv_z if with_inv_z else None,
-            part_val,
-            part_idx,
-            row_argmax,
-            rows,
-            tiles,
-            BLOCK_TILE=triton.next_power_of_2(tiles),
-            WITH_ARGMAX=True,
-            WITH_INV_Z=with_inv_z,
-            num_warps=4,
-        )
-        outs.append((row_max, row_argmax))
-    (full_max, full_argmax), (max_only, argmax_only) = outs
-    assert torch.equal(full_max.view(torch.int32), max_only.view(torch.int32))
-    assert torch.equal(full_argmax, argmax_only)
-
-
-@pytest.mark.parametrize("width", [1, 7, 1024, 4096, 163840])
-def test_the_store_holds_exactly_the_top_of_q_at_any_width(width):
-    """At the real vocab, K from one entry to all of V, with and without the
-    request's filters: every invariant of the store contract, and the set the
-    (level, id) oracle picks."""
-    rows, vocab, rank = 6, 163840, 64
-    base, prev, w1, w2 = tables(rows, vocab, rank, seed=7)
-    # Wide rows (a flat T) and peaked ones, so the cut lands at every depth.
-    temps = torch.tensor([1.0, 0.3, 0.7, 2.0, 1.0, 0.7], device=DEV)
-    _, greedy, seed = draft_args(rows, step=9)
+@pytest.mark.parametrize(
+    "num_q_candidates, markov_rank",
+    [
+        (num_q_candidates, markov_rank)
+        for num_q_candidates in (1, 7, 1024)
+        for markov_rank in DEPLOYED_MARKOV_RANKS
+    ]
+    + [
+        (1024, markov_rank)
+        for markov_rank in OTHER_MARKOV_RANKS
+        if markov_rank not in DEPLOYED_MARKOV_RANKS
+    ],
+)
+def test_the_store_holds_exactly_the_oracles_q_at_any_num_q_candidates(
+    num_q_candidates, markov_rank
+):
+    """At the real vocab, K from one entry to the widest store, with and
+    without the request's filters, at the deployed ranks and at any other:
+    every invariant of the store contract, and the oracle's set, weights and
+    sample."""
+    num_tokens = 6
+    base, prev_ids, w1, w2 = tables(num_tokens, VOCAB_SIZE, markov_rank, seed=7)
+    # Wide tokens (a flat T) and peaked ones, so the cut lands at every depth.
+    temperatures = torch.tensor([1.0, 0.3, 0.7, 2.0, 1.0, 0.7], device=DEV)
+    _, greedy, seed = draft_args(num_tokens, step=9)
     top_k = torch.tensor([0, 0, 50, 0, 3000, 0], dtype=torch.int32, device=DEV)
     top_p = torch.tensor([1.0, 1.0, 1.0, 0.9, 0.5, 0.95], device=DEV)
-    store = empty_store(rows, width)
-    row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
-    out, s = sample(
-        base, prev, w1, w2, store, row_base, 0, temps, greedy, seed, top_k, top_p
+    store = empty_store(num_tokens, num_q_candidates)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    out, logits = sample(
+        base,
+        prev_ids,
+        w1,
+        w2,
+        store,
+        q_row_base,
+        0,
+        temperatures,
+        greedy,
+        seed,
+        top_k,
+        top_p,
     )
-    for r in range(rows):
-        assert_store_row_is_q(
-            store, r, s[r], out[r].item(), width, top_k[r : r + 1], top_p[r : r + 1]
-        )
-        if top_p[r] == 1.0:
-            # n is the whole budget, wherever it binds.
-            reach = int(((s[r].max() - s[r]) <= 19.0).sum())
-            limit = width if top_k[r] == 0 else min(width, int(top_k[r]))
-            assert store.meta[r, 0].item() == min(limit, reach)
+    token_filters = (top_k, top_p)
+    _assert_tokens(
+        store,
+        q_row_base,
+        0,
+        out,
+        logits,
+        temperatures,
+        token_filters,
+        num_q_candidates,
+        seed,
+    )
 
 
-@pytest.mark.parametrize("width", [7, 1024, 20000])
-def test_every_stored_row_is_strictly_ascending(width):
+@pytest.mark.parametrize("num_q_candidates", [7, 1024])
+def test_every_stored_row_is_strictly_ascending(num_q_candidates):
     """The `SparseQStore` contract the residual race's binary search relies
-    on, over every row the writer touches: tied levels, a cut inside a level,
-    and filters, at widths below, at and past the reach."""
-    rows, vocab, rank = 32, 20000, 32
+    on, over every row the writer touches: tied keys, a cut inside a key
+    group, and filters, at widths below and past the reach."""
+    num_tokens, vocab_size = 32, 20000
     torch.manual_seed(5)
-    base = torch.randint(0, 9, (rows, vocab), device=DEV).float().to(torch.bfloat16)
-    base[::2] = torch.randn(rows // 2, vocab, device=DEV).to(torch.bfloat16)
-    prev = torch.zeros(rows, dtype=torch.int64, device=DEV)
-    w = torch.zeros(vocab, rank, dtype=torch.bfloat16, device=DEV)
-    temps, greedy, seed = draft_args(rows, temperature=0.8, step=4)
-    top_k = torch.tensor([0, 5, 300, 0] * (rows // 4), dtype=torch.int32, device=DEV)
-    top_p = torch.tensor([1.0, 1.0, 0.9, 0.6] * (rows // 4), device=DEV)
-    store = empty_store(rows, width)
-    row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
-    sample(base, prev, w, w, store, row_base, 0, temps, greedy, seed, top_k, top_p)
-    for r in range(rows):
-        ids, _, _ = stored(store, r)
-        assert ids.numel() >= 1, r
-        assert (ids[1:] > ids[:-1]).all(), f"row {r} is not strictly ascending"
+    base = (
+        torch.randint(0, 9, (num_tokens, vocab_size), device=DEV)
+        .float()
+        .to(torch.bfloat16)
+    )
+    base[::2] = torch.randn(num_tokens // 2, vocab_size, device=DEV).to(torch.bfloat16)
+    prev_ids = torch.zeros(num_tokens, dtype=torch.int64, device=DEV)
+    zero_table = torch.zeros(vocab_size, MARKOV_RANK, dtype=torch.bfloat16, device=DEV)
+    temperatures, greedy, seed = draft_args(num_tokens, temperature=0.8, step=4)
+    top_k = torch.tensor(
+        [0, 5, 300, 0] * (num_tokens // 4), dtype=torch.int32, device=DEV
+    )
+    top_p = torch.tensor([1.0, 1.0, 0.9, 0.6] * (num_tokens // 4), device=DEV)
+    store = empty_store(num_tokens, num_q_candidates)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    out, logits = sample(
+        base,
+        prev_ids,
+        zero_table,
+        zero_table,
+        store,
+        q_row_base,
+        0,
+        temperatures,
+        greedy,
+        seed,
+        top_k,
+        top_p,
+    )
+    token_filters = (top_k, top_p)
+    _assert_tokens(
+        store,
+        q_row_base,
+        0,
+        out,
+        logits,
+        temperatures,
+        token_filters,
+        num_q_candidates,
+        seed,
+    )
 
 
 def test_a_draft_top_k_of_one_stores_and_drafts_the_lowest_id_max():
-    rows, vocab, rank = 4, 3000, 32
-    base = torch.randn(rows, vocab, device=DEV).to(torch.bfloat16)
+    num_tokens, vocab_size = 4, 3000
+    base = torch.randn(num_tokens, vocab_size, device=DEV).to(torch.bfloat16)
     base[:, 77] = 9.0
     base[:, 2500] = 9.0
-    prev = torch.zeros(rows, dtype=torch.int64, device=DEV)
-    w = torch.zeros(vocab, rank, dtype=torch.bfloat16, device=DEV)
-    temps, greedy, seed = draft_args(rows, step=2)
-    top_k, top_p = filters(rows, top_k=1)
-    store = empty_store(rows, 64)
-    row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
+    prev_ids = torch.zeros(num_tokens, dtype=torch.int64, device=DEV)
+    zero_table = torch.zeros(vocab_size, MARKOV_RANK, dtype=torch.bfloat16, device=DEV)
+    temperatures, greedy, seed = draft_args(num_tokens, step=2)
+    top_k, top_p = filters(num_tokens, top_k=1)
+    store = empty_store(num_tokens, 64)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
     out, _ = sample(
-        base, prev, w, w, store, row_base, 0, temps, greedy, seed, top_k, top_p
+        base,
+        prev_ids,
+        zero_table,
+        zero_table,
+        store,
+        q_row_base,
+        0,
+        temperatures,
+        greedy,
+        seed,
+        top_k,
+        top_p,
     )
-    assert out.tolist() == [77] * rows
-    assert store.meta.tolist() == [[1, 0]] * rows
-    assert store.ids[:, 0].tolist() == [77] * rows
-    assert store.probs[:, 0].tolist() == [1.0] * rows
+    assert out.tolist() == [77] * num_tokens
+    assert store.meta.tolist() == [[1, 0]] * num_tokens
+    assert store.ids[:, 0].tolist() == [77] * num_tokens
+    assert store.probs[:, 0].tolist() == [1.0] * num_tokens
 
 
-def test_heavy_ties_and_non_finite_rows_store_what_was_counted():
-    """At K >= V the store is every id within reach, however many tie on a
-    level or at a tile's edge; a row with no finite max stores the delta on
-    its raw argmax rather than anything the levels would make of NaN or inf."""
-    vocab, rank = 20000, 32
+def test_heavy_ties_and_non_finite_tokens_store_what_was_counted():
+    """Whole key groups tie, across tiles, at the max and at the store's
+    edge: the widest store takes the lowest ids of the edge group. A token
+    with no finite max stores the delta on its lowest-id max (0 for an
+    all-NaN or all -inf token); NaN is never stored."""
+    num_tokens, vocab_size, num_q_candidates = 6, 20000, 1024
     torch.manual_seed(11)
-    rows = 6
-    # Few distinct values, so whole levels (and the max) tie across tiles.
-    base = torch.randint(0, 6, (rows, vocab), device=DEV).float().to(torch.bfloat16)
+    # Few distinct values, so whole key groups (and the max) tie across tiles.
+    base = (
+        torch.randint(0, 6, (num_tokens, vocab_size), device=DEV)
+        .float()
+        .to(torch.bfloat16)
+    )
     base[2] = float("nan")
     base[3] = float("-inf")
     base[4, 123] = float("inf")
     base[4, 9000] = float("inf")
     base[5, ::7] = float("nan")
-    prev = torch.zeros(rows, dtype=torch.int64, device=DEV)
-    w = torch.zeros(vocab, rank, dtype=torch.bfloat16, device=DEV)
-    temps, greedy, seed = draft_args(rows, temperature=0.4, step=6)
-    store = empty_store(rows, vocab)
-    row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
-    out, s = sample(base, prev, w, w, store, row_base, 0, temps, greedy, seed)
-    for r in (0, 1):
-        assert_store_row_is_q(store, r, s[r], out[r].item(), vocab)
-        assert store.meta[r, 0].item() == vocab  # 5 / 0.4 nats: all in reach
-    # Rows whose max is not finite: the delta on the raw argmax.
-    for r, expected in ((2, 0), (3, 0), (4, 123)):
-        assert out[r].item() == expected, r
-        assert store.meta[r].tolist() == [1, 0], r
-        assert store.ids[r, 0].item() == expected and store.probs[r, 0] == 1.0
-    # NaN entries are never stored; the finite rest is.
+    prev_ids = torch.zeros(num_tokens, dtype=torch.int64, device=DEV)
+    zero_table = torch.zeros(vocab_size, MARKOV_RANK, dtype=torch.bfloat16, device=DEV)
+    temperatures, greedy, seed = draft_args(num_tokens, temperature=0.4, step=6)
+    store = empty_store(num_tokens, num_q_candidates)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    out, logits = sample(
+        base,
+        prev_ids,
+        zero_table,
+        zero_table,
+        store,
+        q_row_base,
+        0,
+        temperatures,
+        greedy,
+        seed,
+    )
+    _assert_tokens(
+        store,
+        q_row_base,
+        0,
+        out,
+        logits,
+        temperatures,
+        filters(num_tokens),
+        num_q_candidates,
+        seed,
+    )
+    # 5 / 0.4 nats: every finite id is in reach, so the store is full.
+    for token_idx in (0, 1, 5):
+        assert store.meta[token_idx, 0].item() == num_q_candidates, token_idx
+    for token_idx, expected in ((2, 0), (3, 0), (4, 123)):
+        assert out[token_idx].item() == expected, token_idx
+        assert store.meta[token_idx].tolist() == [1, 0], token_idx
+        assert (
+            store.ids[token_idx, 0].item() == expected
+            and store.probs[token_idx, 0] == 1.0
+        )
     ids, _, _ = stored(store, 5)
-    assert torch.isfinite(s[5, ids.long()]).all()
-    finite = torch.isfinite(s[5])
-    assert ids.numel() == int(((s[5][finite].max() - s[5][finite]) <= 19).sum())
+    assert not torch.isnan(base[5, ids.long()].float()).any()
+
+
+@pytest.mark.parametrize("top_k", [1, 7, 300, 0])
+def test_a_token_of_one_cta_selects_its_runs_as_the_whole_plane_does(
+    monkeypatch, top_k
+):
+    """A CTA a token (`_split_args` refused) picks its candidate runs by
+    their largest keys, then its keys from those runs: with whole key groups
+    tied across runs and tiles, at the max and at the cut, the cap's edge
+    group keeps its lowest ids, the oracle's q and sample, and the split
+    launch's bits."""
+    num_tokens, vocab_size, num_q_candidates = 6, VOCAB_SIZE, 1024
+    torch.manual_seed(23)
+    base = (
+        torch.randint(0, 4, (num_tokens, vocab_size), device=DEV)
+        .float()
+        .to(torch.bfloat16)
+    )
+    # one run of a token holds the max alone; another's max sits at its end
+    base[1, 8 * 1000 + 3] = 9.0
+    base[2, 8 * 2000 + 7] = 9.0
+    base[2, 8 * 2001] = 9.0
+    prev_ids = torch.zeros(num_tokens, dtype=torch.int64, device=DEV)
+    zero_table = torch.zeros(vocab_size, MARKOV_RANK, dtype=torch.bfloat16, device=DEV)
+    temperatures, greedy, seed = draft_args(num_tokens, temperature=0.4, step=6)
+    top_k_column = torch.full((num_tokens,), top_k, dtype=torch.int32, device=DEV)
+    top_p = torch.ones(num_tokens, device=DEV)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    one_launch = sample_module._split_args
+    results = []
+    for split_refused in (False, True):
+        monkeypatch.setattr(
+            sample_module,
+            "_split_args",
+            (lambda *_: None) if split_refused else one_launch,
+        )
+        store = empty_store(num_tokens, num_q_candidates)
+        out, logits = sample(
+            base,
+            prev_ids,
+            zero_table,
+            zero_table,
+            store,
+            q_row_base,
+            0,
+            temperatures,
+            greedy,
+            seed,
+            top_k_column,
+            top_p,
+        )
+        _assert_tokens(
+            store,
+            q_row_base,
+            0,
+            out,
+            logits,
+            temperatures,
+            (top_k_column, top_p),
+            num_q_candidates,
+            seed,
+        )
+        results.append((out, *store))
+    for split, fused in zip(*results):
+        assert torch.equal(split, fused)
+
+
+def test_a_cut_in_the_reach_digit_stores_the_oracles_q_at_every_split(monkeypatch):
+    """Tokens whose cut lies in the token's reach digit, whose first-pass bin
+    holds keys out of reach (`test_markov_cut_rule` checks each token reaches
+    its branch): the oracle's q and sample, the same bits at every split."""
+    base = reach_digit_rows(VOCAB_SIZE).to(DEV).contiguous()
+    num_tokens, num_q_candidates = base.shape[0], 1024
+    prev_ids = torch.zeros(num_tokens, dtype=torch.int64, device=DEV)
+    zero_table = torch.zeros(VOCAB_SIZE, MARKOV_RANK, dtype=torch.bfloat16, device=DEV)
+    temperatures, greedy, seed = draft_args(num_tokens, step=13)
+    top_k = torch.tensor(REACH_DIGIT_TOP_K, dtype=torch.int32, device=DEV)
+    top_p = torch.ones(num_tokens, device=DEV)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    results = []
+    for shard_bits in range(MAX_UNITS.bit_length()):
+        _split_at(monkeypatch, shard_bits)
+        store = empty_store(num_tokens, num_q_candidates)
+        out, logits = sample(
+            base,
+            prev_ids,
+            zero_table,
+            zero_table,
+            store,
+            q_row_base,
+            0,
+            temperatures,
+            greedy,
+            seed,
+            top_k,
+            top_p,
+        )
+        token_filters = (top_k, top_p)
+        _assert_tokens(
+            store,
+            q_row_base,
+            0,
+            out,
+            logits,
+            temperatures,
+            token_filters,
+            num_q_candidates,
+            seed,
+        )
+        results.append((out, *store))
+    for got in results[1:]:
+        for unsplit, split in zip(results[0], got):
+            assert torch.equal(unsplit, split)
+
+
+def test_a_top_p_floor_past_the_offset_bins_stores_the_oracles_q_at_every_split(
+    monkeypatch,
+):
+    """Tokens whose top-p floor lies in the offset pass and past its last bin
+    (`test_markov_cut_rule` checks each token reaches its branch): the
+    oracle's q and sample, the same bits at every split."""
+    base = far_floor_rows(VOCAB_SIZE).to(DEV).contiguous()
+    num_tokens, num_q_candidates = base.shape[0], 1024
+    prev_ids = torch.zeros(num_tokens, dtype=torch.int64, device=DEV)
+    zero_table = torch.zeros(VOCAB_SIZE, MARKOV_RANK, dtype=torch.bfloat16, device=DEV)
+    temperatures, greedy, seed = draft_args(num_tokens, step=19)
+    top_k = torch.zeros(num_tokens, dtype=torch.int32, device=DEV)
+    top_p = torch.tensor(FAR_FLOOR_TOP_P, device=DEV)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    results = []
+    for shard_bits in range(MAX_UNITS.bit_length()):
+        _split_at(monkeypatch, shard_bits)
+        store = empty_store(num_tokens, num_q_candidates)
+        out, logits = sample(
+            base,
+            prev_ids,
+            zero_table,
+            zero_table,
+            store,
+            q_row_base,
+            0,
+            temperatures,
+            greedy,
+            seed,
+            top_k,
+            top_p,
+        )
+        token_filters = (top_k, top_p)
+        _assert_tokens(
+            store,
+            q_row_base,
+            0,
+            out,
+            logits,
+            temperatures,
+            token_filters,
+            num_q_candidates,
+            seed,
+        )
+        results.append((out, *store))
+    for got in results[1:]:
+        for unsplit, split in zip(results[0], got):
+            assert torch.equal(unsplit, split)
+
+
+def test_ids_sampled_from_a_cut_in_the_reach_digit_follow_their_q():
+    """Chi-square of the drafted ids against the stored q of the reach
+    digit token whose cut splits rd (`REACH_DIGIT_TOP_K[0]`)."""
+    num_tokens, num_q_candidates = 16384, 48
+    base = reach_digit_rows(VOCAB_SIZE)[:1].to(DEV).expand(num_tokens, -1).contiguous()
+    prev_ids = torch.zeros(num_tokens, dtype=torch.int64, device=DEV)
+    zero_table = torch.zeros(VOCAB_SIZE, MARKOV_RANK, dtype=torch.bfloat16, device=DEV)
+    temperatures, greedy, seed = draft_args(num_tokens, step=17)
+    top_k, top_p = filters(num_tokens, top_k=REACH_DIGIT_TOP_K[0])
+    store = empty_store(num_tokens, num_q_candidates)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    out, _ = sample(
+        base,
+        prev_ids,
+        zero_table,
+        zero_table,
+        store,
+        q_row_base,
+        0,
+        temperatures,
+        greedy,
+        seed,
+        top_k,
+        top_p,
+    )
+    ids, probs, _ = stored(store, 0)
+    assert ids.numel() == REACH_DIGIT_TOP_K[0]
+    assert torch.equal(store.ids, store.ids[:1].expand_as(store.ids))
+    counts = torch.bincount(out, minlength=VOCAB_SIZE).double()
+    assert counts.sum() == counts[ids.long()].sum(), "a sample left the stored set"
+    expected = probs.double() * num_tokens
+    chi2 = ((counts[ids.long()] - expected) ** 2 / expected).sum().item()
+    dof = ids.numel() - 1
+    # ~6 standard deviations of the statistic above its mean.
+    assert chi2 < dof + 6 * (2 * dof) ** 0.5, (chi2, dof)
+
+
+def _flagged_batch(num_tokens, vocab_size, seed_value, markov_rank=MARKOV_RANK):
+    """A batch with greedy tokens, top-k and top-p tokens and tokens without
+    a store row, the clamped temperatures and the filters."""
+    base, prev_ids, w1, w2 = tables(
+        num_tokens, vocab_size, markov_rank, seed=seed_value
+    )
+    temperatures, greedy, seed = draft_args(num_tokens, temperature=0.8, step=21)
+    greedy[::5] = 1
+    top_k, top_p = filters(num_tokens)
+    top_k[1::4] = 40
+    top_p[2::4] = 0.8
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    q_row_base[3::7] = -1
+    token_filters = (greedy_at_eps(temperatures, greedy), top_k, top_p)
+    return (base, prev_ids, w1, w2), token_filters, q_row_base, seed
 
 
 def test_two_runs_and_a_graph_replay_store_and_draft_bit_for_bit_alike():
-    """What keeps TP ranks in agreement: no atomics anywhere, so the same key
-    stores and drafts the same bits, eager or replayed."""
-    rows, vocab, rank, width = 64, 163840, 64, 1024
-    base, prev, w1, w2 = tables(rows, vocab, rank, seed=13)
-    temps, greedy, seed = draft_args(rows, temperature=0.8, step=21)
-    greedy[::5] = 1
-    top_k, top_p = filters(rows)
-    top_k[1::4] = 40
-    top_p[2::4] = 0.8
-    row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
-    row_base[3::7] = -1
-    scratch = dspark_markov_sample_scratch(rows, vocab, DEV)
-    out = torch.empty(rows, dtype=torch.int64, device=DEV)
-    store = empty_store(rows + 1, width)  # position 1
+    """What keeps TP ranks in agreement: integer counts and fixed-order sums,
+    no float atomics, so the same key stores and drafts the same bits, eager
+    or replayed."""
+    num_tokens, num_q_candidates = 64, 1024
+    markov_inputs, (temperatures, top_k, top_p), q_row_base, seed = _flagged_batch(
+        num_tokens, VOCAB_SIZE, 13
+    )
+    work = poisoned_work(num_tokens, VOCAB_SIZE)
+    out = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
+    store = empty_store(num_tokens + 1, num_q_candidates)  # position 1
 
     def call():
         dspark_markov_sample(
-            base,
-            prev,
-            w1,
-            w2,
+            *markov_inputs,
             out,
             *store,
-            row_base,
+            q_row_base,
             1,
-            greedy_at_eps(temps, greedy),
+            temperatures,
             top_k,
             top_p,
             seed,
-            rows * vocab,
-            scratch,
+            num_tokens * VOCAB_SIZE,
+            *work,
         )
 
     snapshots = []
     for _ in range(2):
-        for t in store:
-            t.fill_(-7)
+        for tensor in store:
+            tensor.fill_(-7)
         call()
-        snapshots.append([t.clone() for t in (out, *store)])
+        snapshots.append([tensor.clone() for tensor in (out, *store)])
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -357,159 +856,313 @@ def test_two_runs_and_a_graph_replay_store_and_draft_bit_for_bit_alike():
         with torch.cuda.graph(graph, stream=stream):
             call()
     torch.cuda.current_stream().wait_stream(stream)
-    for t in (out, *store):
-        t.fill_(-7)
+    for tensor in (out, *store):
+        tensor.fill_(-7)
     graph.replay()
     torch.cuda.synchronize()
-    snapshots.append([t.clone() for t in (out, *store)])
-    for a, b, c in zip(*snapshots):
-        assert torch.equal(a, b) and torch.equal(a, c)
+    snapshots.append([tensor.clone() for tensor in (out, *store)])
+    for first_run, second_run, replayed in zip(*snapshots):
+        assert torch.equal(first_run, second_run) and torch.equal(first_run, replayed)
 
 
-@pytest.mark.parametrize("rows", [65, 200])
-def test_rows_first_stage1_stores_and_drafts_the_v_tiles_first_bits(monkeypatch, rows):
-    """Past one row tile, stage 1 launches ``(row tiles, V tiles)`` (its
-    ``ROWS_FIRST``). Every program computes what it does under the
-    ``(V tiles, row tiles)`` grid, so the drafts, the scores and the store
-    are bit for bit those of that launch, a partial last row tile included."""
-    from atom.model_ops.dspark_markov_stage1 import markov_launch_geometry
-    from atom.model_ops.spec_sampling import dspark_markov_sample as op
-
-    vocab, rank, width = 163840, 64, 1024
-    geometry = markov_launch_geometry(rows, vocab)
-    assert geometry.row_tiles > 1
-    base, prev, w1, w2 = tables(rows, vocab, rank, seed=17)
-    temps, greedy, seed = draft_args(rows, temperature=0.8, step=9)
-    greedy[::5] = 1
-    top_k, top_p = filters(rows)
-    top_k[1::4] = 40
-    top_p[2::4] = 0.8
-    row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
-    row_base[3::7] = -1
-    kernel = op._markov_sample_stage1
-    launches = []
-
-    class Stage1:
-        """The stage-1 kernel as launched, or (``v_tiles_first``) relaunched
-        on the transposed grid without ``ROWS_FIRST``."""
-
-        def __init__(self, v_tiles_first):
-            self.v_tiles_first = v_tiles_first
-
-        def __getitem__(self, grid):
-            def launch(*args, ROWS_FIRST, **kwargs):
-                launches.append((tuple(grid), ROWS_FIRST))
-                if self.v_tiles_first and ROWS_FIRST:
-                    return kernel[(grid[1], grid[0])](*args, ROWS_FIRST=False, **kwargs)
-                return kernel[grid](*args, ROWS_FIRST=ROWS_FIRST, **kwargs)
-
-            return launch
-
+@pytest.mark.parametrize(
+    "num_tokens, markov_rank",
+    [(5, MARKOV_RANK), (17, MARKOV_RANK)]
+    + [(17, markov_rank) for markov_rank in OTHER_MARKOV_RANKS],
+)
+def test_a_token_stores_and_drafts_alike_in_any_batch(num_tokens, markov_rank):
+    """A token's planes, statistics, cut and sample are its own: the leading
+    tokens of a 64-token batch store and draft the bits they do alone, across
+    the GEMV's token groups, at any rank."""
+    num_q_candidates = 1024
+    (base, prev_ids, w1, w2), token_filters, q_row_base, seed = _flagged_batch(
+        64, VOCAB_SIZE, 29, markov_rank
+    )
+    temperatures, top_k, top_p = token_filters
     results = []
-    for v_tiles_first in (False, True):
-        monkeypatch.setattr(op, "_markov_sample_stage1", Stage1(v_tiles_first))
-        store = empty_store(rows, width)
-        out, s = sample(
-            base, prev, w1, w2, store, row_base, 0, temps, greedy, seed, top_k, top_p
+    for batch_num_tokens in (64, num_tokens):
+        store = empty_store(64, num_q_candidates)
+        out = torch.empty(batch_num_tokens, dtype=torch.int64, device=DEV)
+        dspark_markov_sample(
+            base[:batch_num_tokens],
+            prev_ids[:batch_num_tokens],
+            w1,
+            w2,
+            out,
+            *store,
+            q_row_base[:batch_num_tokens],
+            0,
+            temperatures[:batch_num_tokens],
+            top_k[:batch_num_tokens],
+            top_p[:batch_num_tokens],
+            seed,
+            0,
+            *poisoned_work(batch_num_tokens, VOCAB_SIZE),
         )
-        torch.cuda.synchronize()
-        results.append((out, s, *store))
-    rows_first = ((geometry.row_tiles, geometry.v_tiles), True)
-    assert launches == [rows_first, rows_first]
-    for a, b in zip(*results):
-        # bitwise, so the NaN scores of rows the call did not write compare too
-        assert torch.equal(
-            a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
-        )
+        # the store rows the leading tokens own: the full batch writes the rest
+        results.append((out[:num_tokens], *(tensor[:num_tokens] for tensor in store)))
+    for in_full_batch, alone in zip(*results):
+        assert torch.equal(in_full_batch, alone)
 
 
-@pytest.mark.parametrize("width", [7, 48])
-def test_sampled_ids_follow_the_q_they_publish(width):
+def test_tokens_past_one_ctas_keys_and_one_launch_store_the_oracles_q():
+    """163840 ids past 512 tokens on one GPU: a token's keys past what one
+    CTA holds (two shards at least, `least_shard_bits`), its units past those
+    resident at once and its tokens past a split launch's arrival counts (a
+    CTA a token, selecting from its run maxima): every stored token the
+    oracle's q, every token its sample."""
+    num_tokens, vocab_size = 520, 163840
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, MARKOV_RANK, seed=17)
+    temperatures, greedy, seed = draft_args(num_tokens)
+    store = empty_store(num_tokens, 1024)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    token_filters = filters(num_tokens)
+    out, logits = sample(
+        base,
+        prev_ids,
+        w1,
+        w2,
+        store,
+        q_row_base,
+        0,
+        temperatures,
+        greedy,
+        seed,
+        *token_filters,
+    )
+    _assert_tokens(
+        store, q_row_base, 0, out, logits, temperatures, token_filters, 1024, seed
+    )
+
+
+@pytest.mark.parametrize(
+    "vocab_size", [VOCAB_SIZE, 3 * 8 * THREADS - 5], ids=["real", "3blk"]
+)
+def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_size):
+    """A token's cut, q and sample do not depend on how many CTAs share it
+    (`dspark_markov_sample.shard_bits`, one fused launch to
+    the most units a token has) nor on whether a split token's units meet in
+    the split launch or the token falls to a CTA of its own, selecting from
+    its run maxima (`_split_args` None): integer counts and sums and
+    per-unit bases, the same bits at every split. At three head blocks a
+    fused token's blocks are not a power of two."""
+    num_tokens, num_q_candidates = 3, 1024
+    markov_inputs, (temperatures, top_k, top_p), q_row_base, seed = _flagged_batch(
+        num_tokens, vocab_size, 41
+    )
+    num_head_blocks = -(-vocab_size // (8 * THREADS))
+    one_launch = sample_module._split_args
+    results = []
+    for shard_bits in range(MAX_UNITS.bit_length()):
+        if 1 << shard_bits > num_head_blocks:
+            break
+        _split_at(monkeypatch, shard_bits)
+        for split_refused in (False, True) if shard_bits else (False,):
+            monkeypatch.setattr(
+                sample_module,
+                "_split_args",
+                (lambda *_: None) if split_refused else one_launch,
+            )
+            store = empty_store(num_tokens, num_q_candidates)
+            out = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
+            dspark_markov_sample(
+                *markov_inputs,
+                out,
+                *store,
+                q_row_base,
+                0,
+                temperatures,
+                top_k,
+                top_p,
+                seed,
+                0,
+                *poisoned_work(num_tokens, vocab_size),
+            )
+            results.append(((shard_bits, split_refused), (out, *store)))
+    assert len(results) == 2 * min(num_head_blocks, MAX_UNITS).bit_length() - 1
+    (_, first), *rest = results
+    for case, got in rest:
+        for unsplit, split in zip(first, got):
+            assert torch.equal(unsplit, split), case
+
+
+@pytest.mark.parametrize(
+    "num_q_candidates, markov_rank",
+    [(7, MARKOV_RANK), (48, MARKOV_RANK), (48, 77), (48, 200), (48, 1024)],
+)
+def test_sampled_ids_follow_the_q_they_publish(num_q_candidates, markov_rank):
     """Chi-square of the drafted ids against the stored probabilities, which
-    at width 7 are a truncation of the softmax: the draw must follow what was
-    stored, not the softmax it was cut from, and never leave the stored set."""
-    rows, vocab, rank = 16384, 48, 16
-    base, prev, w1, w2 = tables(1, vocab, rank, seed=5)
-    base, prev = base.expand(rows, -1).contiguous(), prev.expand(rows).contiguous()
-    temps, greedy, seed = draft_args(rows, temperature=1.3, step=11)
-    store = empty_store(rows, width)
-    row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
-    out, _ = sample(base, prev, w1, w2, store, row_base, 0, temps, greedy, seed)
+    at 7 q candidates are a truncation of the softmax: each sample must
+    follow what was stored, not the softmax it was cut from, and never leave
+    the stored set."""
+    num_tokens, vocab_size = 16384, 48
+    base, prev_ids, w1, w2 = tables(1, vocab_size, markov_rank, seed=5)
+    base = base.expand(num_tokens, -1).contiguous()
+    prev_ids = prev_ids.expand(num_tokens).contiguous()
+    temperatures, greedy, seed = draft_args(num_tokens, temperature=1.3, step=11)
+    store = empty_store(num_tokens, num_q_candidates)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    out, _ = sample(
+        base, prev_ids, w1, w2, store, q_row_base, 0, temperatures, greedy, seed
+    )
     ids, probs, _ = stored(store, 0)
-    assert torch.equal(store.meta[:, 0], store.meta[:1, 0].expand(rows))
+    assert torch.equal(store.meta[:, 0], store.meta[:1, 0].expand(num_tokens))
     assert torch.equal(store.ids, store.ids[:1].expand_as(store.ids))
     assert torch.equal(store.probs, store.probs[:1].expand_as(store.probs))
-    counts = torch.bincount(out, minlength=vocab).double()
-    assert counts.sum() == counts[ids.long()].sum(), "a draw left the stored set"
-    expected = probs.double() * rows
+    counts = torch.bincount(out, minlength=vocab_size).double()
+    assert counts.sum() == counts[ids.long()].sum(), "a sample left the stored set"
+    expected = probs.double() * num_tokens
     chi2 = ((counts[ids.long()] - expected) ** 2 / expected).sum().item()
     dof = ids.numel() - 1
     # ~6 standard deviations of the statistic above its mean.
     assert chi2 < dof + 6 * (2 * dof) ** 0.5, (chi2, dof)
 
 
-def test_the_draws_depend_on_the_key_alone():
+def test_the_samples_depend_on_the_key_alone():
     """TP ranks run this independently and must draft the same ids."""
-    rows, vocab, rank = 64, 1000, 32
-    base, prev, w1, w2 = tables(rows, vocab, rank)
-    row_base = torch.arange(rows, dtype=torch.int32, device=DEV)
+    num_tokens, vocab_size = 64, 1000
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, MARKOV_RANK)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
     results = []
     for step in (3, 3, 4):
-        temps, greedy, seed = draft_args(rows, step=step)
-        store = empty_store(rows, 256)
-        out, _ = sample(base, prev, w1, w2, store, row_base, 0, temps, greedy, seed)
+        temperatures, greedy, seed = draft_args(num_tokens, step=step)
+        store = empty_store(num_tokens, 256)
+        out, _ = sample(
+            base, prev_ids, w1, w2, store, q_row_base, 0, temperatures, greedy, seed
+        )
         results.append(out)
     assert torch.equal(results[0], results[1])
     assert not torch.equal(results[0], results[2])
 
 
-def test_rows_past_two_gib_of_elements_are_addressed_correctly():
-    """A `[2 * 512 * 16, V]` store at K = V passes 2**31 elements; so does the
-    base logits' row stride at large batch. Both must be int64 in the kernel."""
-    vocab, rank = 163840, 64
-    big = 2**31 // vocab + 4  # first row past 2**31 elements, plus margin
-    store = empty_store(big + 1, vocab)
+@pytest.mark.parametrize(
+    "stride, vocab_size",
+    [(2**26 + 64, VOCAB_SIZE), (2**26 + 65, VOCAB_SIZE - 37)],
+    ids=["even", "odd"],
+)
+def test_base_rows_at_any_stride_past_two_gib_of_elements_store_the_contiguous_bits(
+    stride, vocab_size
+):
+    """The base logits' rows at a stride whose token groups pass 2**31
+    elements, even or odd (a row then starts off a word), over a vocab that
+    ends inside a word: the same stores and drafts, bit for bit, as the
+    contiguous rows, and the oracle's q."""
     torch.manual_seed(3)
-    stride = 2**31 + 64
-    flat = torch.randn(stride + vocab, dtype=torch.bfloat16, device=DEV)
-    base = flat.as_strided((2, vocab), (stride, 1))
-    prev = torch.tensor([1, 2], dtype=torch.int64, device=DEV)
-    w1 = torch.randn(vocab, rank, dtype=torch.bfloat16, device=DEV) * 0.1
-    w2 = torch.randn(vocab, rank, dtype=torch.bfloat16, device=DEV) * 0.1
-    temps, greedy, seed = draft_args(2)
-    row_base = torch.tensor([big, 0], dtype=torch.int32, device=DEV)
-    out, s = sample(base, prev, w1, w2, store, row_base, 0, temps, greedy, seed)
-    assert_store_row_is_q(store, big, s[0], out[0].item(), vocab)
-    assert_store_row_is_q(store, 0, s[1], out[1].item(), vocab)
-    # And the scores themselves are the reference's, read at the far stride.
-    _, ref_q = dspark_markov_sample_reference(
-        base.contiguous(),
-        prev,
+    num_tokens = 2 * GROUP_TOKENS + 1
+    flat = torch.randn(
+        (num_tokens - 1) * stride + vocab_size, dtype=torch.bfloat16, device=DEV
+    )
+    base = flat.as_strided((num_tokens, vocab_size), (stride, 1))
+    _, prev_ids, w1, w2 = tables(num_tokens, vocab_size, MARKOV_RANK, seed=31)
+    temperatures, greedy, seed = draft_args(num_tokens)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    runs = []
+    for base_logits in (base, base.contiguous()):
+        store = empty_store(num_tokens, 1024)
+        out, logits = sample(
+            base_logits,
+            prev_ids,
+            w1,
+            w2,
+            store,
+            q_row_base,
+            0,
+            temperatures,
+            greedy,
+            seed,
+        )
+        runs.append((store, out, logits))
+    (store, out, logits), (contiguous, *contiguous_results) = runs
+    for strided_result, contiguous_result in zip(
+        (*store, out, logits), (*contiguous, *contiguous_results)
+    ):
+        assert torch.equal(strided_result, contiguous_result)
+    ref = markov_logits_reference(base.contiguous(), prev_ids, w1, w2)
+    torch.testing.assert_close(logits, ref, rtol=1e-6, atol=1e-5)
+    _assert_tokens(
+        store,
+        q_row_base,
+        0,
+        out,
+        logits,
+        temperatures,
+        filters(num_tokens),
+        1024,
+        seed,
+    )
+
+
+@pytest.mark.parametrize(
+    "vocab_size, markov_rank",
+    [
+        (3 * 2**19, MARKOV_RANK),
+        (2**21 + 37, 512),
+        (9 * 2**19, MARKOV_RANK),
+        (2**20 + 37, 1031),
+    ],
+    ids=["1.5M", "2M_odd", "4.5M", "1M_streamed"],
+)
+def test_vocabs_past_one_launch_store_the_oracles_q(vocab_size, markov_rank):
+    """Vocabularies whose tokens split past one launch's units and head blocks
+    (token limits taken in passes, `markov_sample_across_ranks`; 32 and 64
+    units a token at 2M and 4.5M ids), and tables past 2 GiB read from 64-bit
+    bases (`TABLE_OFFSET_BYTES`): at 2M ids and rank 512 resident, at 1M ids
+    and the odd rank 1031 streamed (each lane's ``W1[prev]`` loads its own).
+    The planes hold the Markov logits and every stored token is the oracle's
+    q; a greedy token and a token without a store row draft the token's
+    lowest-id max, merged over every head block."""
+    num_tokens = GROUP_TOKENS + 1
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, markov_rank, seed=13)
+    tables_int64_base = w2.numel() * w2.element_size() >= TABLE_OFFSET_BYTES
+    assert tables_int64_base == (markov_rank in (512, 1031))
+    temperatures, greedy, seed = draft_args(num_tokens)
+    greedy[::5] = 1
+    store = empty_store(num_tokens, 1024)
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    q_row_base[3::7] = -1
+    token_filters = filters(num_tokens)
+    out, logits = sample(
+        base,
+        prev_ids,
         w1,
         w2,
-        temps,
+        store,
+        q_row_base,
+        0,
+        temperatures,
         greedy,
-        torch.ones(2, vocab, device=DEV),
-        vocab,
+        seed,
+        *token_filters,
     )
-    ids, probs, _ = stored(store, big)
-    torch.testing.assert_close(probs, ref_q[0, ids.long()], rtol=1e-3, atol=1e-7)
+    ref = markov_logits_reference(base, prev_ids, w1, w2)
+    torch.testing.assert_close(logits, ref, rtol=1e-6, atol=1e-5)
+    _assert_tokens(
+        store,
+        q_row_base,
+        0,
+        out,
+        logits,
+        greedy_at_eps(temperatures, greedy),
+        token_filters,
+        1024,
+        seed,
+    )
 
 
 def test_unsupported_weights_raise_rather_than_drafting_off_the_global_rng():
-    rows, vocab, rank = 4, 64, 16
-    base, prev, w1, w2 = tables(rows, vocab, rank)
-    temps, greedy, seed = draft_args(rows)
+    num_tokens, vocab_size, dtype = 4, 64, torch.float32
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, MARKOV_RANK)
+    temperatures, greedy, seed = draft_args(num_tokens)
     with pytest.raises(ValueError, match="cannot run"):
         sample(
             base,
-            prev,
-            w1.float(),
-            w2.float(),
-            empty_store(rows, 8),
-            torch.arange(rows, dtype=torch.int32, device=DEV),
+            prev_ids,
+            w1.to(dtype),
+            w2.to(dtype),
+            empty_store(num_tokens, 8),
+            torch.arange(num_tokens, dtype=torch.int32, device=DEV),
             0,
-            temps,
+            temperatures,
             greedy,
             seed,
         )
@@ -517,7 +1170,7 @@ def test_unsupported_weights_raise_rather_than_drafting_off_the_global_rng():
 
 def test_the_block_sampler_chains_the_op_through_its_bound_buffers():
     """K3's sampled block, Kimi-K3's `sample_block`: position k
-    drafts from x_{k-1} into row base + k, with the per-row inputs sliced to
+    drafts from x_{k-1} into row base + k, with the per-token inputs sliced to
     the running batch and the noise counter strided by the buffers' max batch,
     exactly as calling the op directly."""
     from types import SimpleNamespace
@@ -525,49 +1178,49 @@ def test_the_block_sampler_chains_the_op_through_its_bound_buffers():
     from atom.models.dspark_draft import DraftSampling, DSparkMarkovHead
     from atom.models.kimi_k3_dspark import KimiK3DSpark
 
-    max_bs, bs, steps, vocab, rank, width = 4, 3, 3, 3000, 32, 64
-    head = DSparkMarkovHead(vocab, rank).to(DEV, torch.bfloat16)
+    max_num_tokens, num_tokens, steps, vocab_size, num_q_candidates = 4, 3, 3, 3000, 64
+    head = DSparkMarkovHead(vocab_size, MARKOV_RANK).to(DEV, torch.bfloat16)
     torch.manual_seed(19)
-    base = torch.randn(bs, steps, vocab, device=DEV).to(torch.bfloat16)
-    anchors = torch.randint(0, vocab, (bs,), dtype=torch.int32, device=DEV)
-    temps, greedy, seed = draft_args(max_bs, temperature=0.9, step=4)
-    top_k, top_p = filters(max_bs)
+    base = torch.randn(num_tokens, steps, vocab_size, device=DEV).to(torch.bfloat16)
+    anchors = torch.randint(0, vocab_size, (num_tokens,), dtype=torch.int32, device=DEV)
+    temperatures, greedy, seed = draft_args(max_num_tokens, temperature=0.9, step=4)
+    top_k, top_p = filters(max_num_tokens)
     top_k[1] = 20
-    row_base = torch.tensor([6, -1, 0, -1], dtype=torch.int32, device=DEV)
+    q_row_base = torch.tensor([6, -1, 0, -1], dtype=torch.int32, device=DEV)
     sampling = DraftSampling(
-        q_store=empty_store(3 * steps, width),
-        q_row_base=row_base,
+        q_store=empty_store(3 * steps, num_q_candidates),
+        q_row_base=q_row_base,
         seed=seed,
-        scratch=dspark_markov_sample_scratch(max_bs, vocab, DEV),
-        temperatures=greedy_at_eps(temps, greedy),
+        work=poisoned_work(max_num_tokens, vocab_size),
+        temperatures=greedy_at_eps(temperatures, greedy),
         top_k=top_k,
         top_p=top_p,
     )
     model = SimpleNamespace(markov_head=head, draft_sampling=sampling)
     drafts = KimiK3DSpark._sample_block(model, base, anchors, False)
 
-    store = empty_store(3 * steps, width)
-    prev = anchors
+    store = empty_store(3 * steps, num_q_candidates)
+    prev_ids = anchors
     for k in range(steps):
         out, _ = sample(
             base[:, k],
-            prev,
+            prev_ids,
             head.markov_w1.weight,
             head.markov_w2.weight,
             store,
-            row_base[:bs],
+            q_row_base[:num_tokens],
             k,
-            temps[:bs],
-            greedy[:bs],
+            temperatures[:num_tokens],
+            greedy[:num_tokens],
             seed,
-            top_k[:bs],
-            top_p[:bs],
-            noise_offset=k * max_bs * vocab,
+            top_k[:num_tokens],
+            top_p[:num_tokens],
+            noise_offset=k * max_num_tokens * vocab_size,
         )
         assert torch.equal(drafts[:, k].long(), out), k
-        prev = out
-    for a, b in zip(sampling.q_store, store):
-        assert torch.equal(a, b)
+        prev_ids = out
+    for bound, direct in zip(sampling.q_store, store):
+        assert torch.equal(bound, direct)
 
 
 def test_the_greedy_block_ignores_the_bound_sampling():
@@ -578,26 +1231,26 @@ def test_the_greedy_block_ignores_the_bound_sampling():
     from atom.models.dspark_draft import DraftSampling, DSparkMarkovHead
     from atom.models.kimi_k3_dspark import KimiK3DSpark
 
-    max_bs, bs, steps, vocab, rank, width = 4, 3, 3, 3000, 32, 64
-    head = DSparkMarkovHead(vocab, rank).to(DEV, torch.bfloat16)
+    max_num_tokens, num_tokens, steps, vocab_size, num_q_candidates = 4, 3, 3, 3000, 64
+    head = DSparkMarkovHead(vocab_size, MARKOV_RANK).to(DEV, torch.bfloat16)
     torch.manual_seed(23)
-    base = torch.randn(bs, steps, vocab, device=DEV).to(torch.bfloat16)
-    anchors = torch.randint(0, vocab, (bs,), dtype=torch.int32, device=DEV)
-    temps, _, seed = draft_args(max_bs, temperature=0.9, step=4)
-    top_k, top_p = filters(max_bs)
+    base = torch.randn(num_tokens, steps, vocab_size, device=DEV).to(torch.bfloat16)
+    anchors = torch.randint(0, vocab_size, (num_tokens,), dtype=torch.int32, device=DEV)
+    temperatures, _, seed = draft_args(max_num_tokens, temperature=0.9, step=4)
+    top_k, top_p = filters(max_num_tokens)
     sampling = DraftSampling(
-        q_store=empty_store(3 * steps, width),
+        q_store=empty_store(3 * steps, num_q_candidates),
         q_row_base=torch.tensor([6, 3, 0, -1], dtype=torch.int32, device=DEV),
         seed=seed,
-        scratch=dspark_markov_sample_scratch(max_bs, vocab, DEV),
-        temperatures=temps,
+        work=poisoned_work(max_num_tokens, vocab_size),
+        temperatures=temperatures,
         top_k=top_k,
         top_p=top_p,
     )
-    before = [t.clone() for t in sampling.q_store]
+    before = [tensor.clone() for tensor in sampling.q_store]
     model = SimpleNamespace(markov_head=head, draft_sampling=sampling)
     drafts = KimiK3DSpark._sample_block(model, base, anchors, True)
 
     assert torch.equal(drafts, head.sample_block(base, anchors, None))
-    for a, b in zip(sampling.q_store, before):
-        assert torch.equal(a, b)
+    for after_tensor, before_tensor in zip(sampling.q_store, before):
+        assert torch.equal(after_tensor, before_tensor)

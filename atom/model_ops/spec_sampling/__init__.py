@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2025-2026 ATOM Project Contributors
 
 """Lossless speculative sampling: the sampled DSpark draft and the
 probability-ratio verify (`ATOM_SPEC_LOSSLESS_SAMPLING`).
 
-The modules here share private kernels, constants and layout rules (the
+- `draft`: the sampled draft, its token sampled from its Markov logits and
+  the q it was sampled from stored.
+- `verify`: the probability-ratio verify of the stored q against the
+  target's logits.
+- What both read, here: the stored q (`sparse_q_store`), a request's top-k
+  / top-p rules (`sampling_filter`) and their reading in a kernel
+  (`sampling_request`).
+
+The modules share private kernels, constants and layout rules (the
 `SCRATCH_ALIGN` boundary, the Philox key words, the -1 row-base sentinel);
 callers import what they use from the modules themselves. It depends on
 the default path, not the reverse: the helpers it shares with the exact-match

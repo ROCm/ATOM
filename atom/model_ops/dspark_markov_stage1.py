@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2025-2026 ATOM Project Contributors
 
 """Stage 1 of both DSpark Markov ops: the bias GEMV over one (V tile, row
 tile), the tile's (max, lowest id), and the launch geometry.
 
 The greedy op (`dspark_markov_argmax`) and the sampled one
-(`spec_sampling.dspark_markov_sample`) run the same GEMV on the same tiles and
+(`spec_sampling.draft.dspark_markov_sample`) run the same GEMV on the same tiles and
 differ only in what they keep of it, so the tile, its constants and its
 launch live here, once: retuning the GEMV retunes both.
 """

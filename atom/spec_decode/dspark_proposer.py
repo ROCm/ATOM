@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import logging
 from functools import partial
 
@@ -179,7 +182,7 @@ class DSparkProposer(Drafter):
 
         Lossless armed, ``block`` records the sampled head, and
         ``block_greedy`` is the same pass with the greedy head, which a step
-        no row of which draws a q replays instead (`_block_pass`). A second
+        no row of which samples a q replays instead (`_block_pass`). A second
         pass rather than a term in the graph key: replay is decided by
         `DraftGraph.is_captured` on the DP-agreed batch alone, while which
         head a step needs is a per-rank fact. So ``block_greedy`` is declared
@@ -210,8 +213,8 @@ class DSparkProposer(Drafter):
 
     def _block_pass(self) -> DraftGraph:
         """The pass this step replays: ``block_greedy`` when it is declared
-        and no row of the staged step draws a q, else ``block``."""
-        if self.block_greedy is not None and not self.lossless.staging.draws_q:
+        and no row of the staged step samples a q, else ``block``."""
+        if self.block_greedy is not None and not self.lossless.staging.samples_q:
             return self.block_greedy
         return self.block
 

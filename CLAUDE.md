@@ -70,7 +70,9 @@ Key entry points:
   runs after it, eagerly, on the forward's stream (`ModelRunner.run_lm_head` ->
   `LmHeadOutput`, handed to `postprocess`): a verify head's token ids where they
   stand for the step, else `ModelRunner.compute_logits` (a lossless drafter's
-  sampled step and a masked rollout vocabulary take the logits). The verify head
+  sampled step, `RejectionSampler.verifies_by_ratio`, the one answer
+  `RejectionSampler.verify` dispatches on, and a masked rollout vocabulary
+  take the logits). The verify head
   (`atom/model_ops/verify_head.py` `VerifyHead`, bound by
   `ModelRunner._bind_verify_head`: the model's own `verify_head`, else for a
   drafted model whose `ParallelLMHead.logits_are_head` the shared mono LM head
@@ -78,11 +80,11 @@ Key entry points:
   `sample_token_ids(hidden)` a verify's output ids and
   spec status (`verify_ids.VerifyOutput`), `samples_step(batch, spec, rows)`
   whether they stand for the step of `rows` forward rows (`samples`,
-  `draws_top_p(rows)`: the rows it draws), `ids_agree` whether every TP rank's
+  `samples_top_p(rows)`: the rows it samples), `ids_agree` whether every TP rank's
   are alike. The verify from a head's ids, exact match
   or forced acceptance: `atom/model_ops/verify_ids.py` (`IdVerifiers`); a
   vocab-sharded head's picks (`ShardedPicks`, ATOM's and the V4.1 mono LM
-  head's): a temperature row's id a Gumbel-max draw (`verify_ids.HeadDraw`; the
+  head's): a temperature row's id a Gumbel-max sample (`verify_ids.HeadTemperatureSampling`; the
   mono head's by `atom/mono/device/race.py`), within its top-p in the mono head
   (`atom/mono/lm_head/top_p.py`: the set within each rank's K largest,
   `top_p_candidates`, sorted by the wave bitonic networks of
@@ -146,9 +148,16 @@ Key entry points:
   FlyDSL: the ELF objects of a launcher's last compile, read for their
   metadata -- names, resources, scratch -- and the gate's verdict on them;
   `COMPILED_CODE`, the `CompiledCode` every runner hands its `StepKernels`;
+  a launch's residency, `compute_units` / `launcher_ctas_per_cu` (HIP's
+  occupancy of the compiled launch, `compiled_ctas_per_cu`: the device's own
+  allocation rules, no model of them; needs the GPU);
   `compile` and `build_gate` read ELF bytes alone and import without FlyDSL;
   no disassembly in `atom/mono/`, the hi programs keep their own,
-  `deepseek_v41/mono/hi/runtime/kernel.py`), and the mono build gate every
+  `deepseek_v41/mono/hi/runtime/kernel.py`), a sequence of FlyDSL launches
+  recorded once and fired with a later step's arguments, each declared a
+  `StepArg` where it is passed (`launch_replay`; the lossless sampling
+  kernels' launches -- `atom/model_ops` reads `atom/mono/{device,plan,runtime}`
+  as any FlyDSL kernel does), and the mono build gate every
   step's build passes before it runs (`build_gate.elf_refusal`, on the
   metadata of that one compile's code objects: no scratch, a private segment
   counting only with VGPRs spilled, `compile.scratch_bytes`; the fixed
@@ -174,6 +183,8 @@ Key entry points:
   steps in flight, a row's MFMAs one burst, the scorer's rows / key format /
   page table / combine / logit sink its `WalkModel` (`key_walk`; V4.1's FP4
   scorer), the lane / wave max reductions every model shares (`lane_max`),
+  packed 16-bit pair arithmetic on an i32 word, `v_pk_*` (`halves`; the ratio
+  verify's scan),
   a kernel's code read into L2 at entry (`code_warm`), raw LDS / global
   pointer loads and stores beside `ops`' buffer loads (`pointers`), a stage's
   kernel arguments read at its start off the kernarg segment, by the stage's own
@@ -221,8 +232,8 @@ Key entry points:
   shared mono LM head over V4.1's norm and head). The shared mono LM head
   (`atom/mono/lm_head/`): a vocab-parallel bf16 head's picks in one launch
   (`kernel`: an optional final RMSNorm, the shard's dot (`dot`), each row's
-  greedy id or temperature draw over every TP rank (`argmax`), a top-p row's
-  draw within its top-p (`top_p`: `top_p_candidates`, else `top_p_scan`)), its hand-offs
+  greedy id or temperature sample over every TP rank (`argmax`), a top-p row's
+  sample within its top-p (`top_p`: `top_p_candidates`, else `top_p_scan`)), its hand-offs
   tagged with the verify launch count so nothing zeroes its own peer buffer
   between launches; `head` binds it as V4.1's head and, for any drafted model
   whose head is a `ParallelLMHead` (`ModelRunner._bind_verify_head`,
@@ -279,7 +290,7 @@ Key entry points:
   atom.models.<model>.mono.contract`; GLM-5.2's `contract.py` is the
   per-step input check only, and Kimi-K3 ships neither it nor a `check.py`
   yet). DeepSeek-V4.1 also has the high-interactivity monokernels
-  (`ATOM_DSV41_MONO_HI`, on by default where `deepseek_v41/mono/hi_gate.py`
+  (on only with `ATOM_DSV41_MONO_HI=1`, where `deepseek_v41/mono/hi_gate.py`
   says they serve: MI355X, TP2, TP4 or TP8, DSpark; at TP8 the shared expert's K
   is padded in place, 288 -> 320, until ROCm/aiter#7967): one persistent FlyDSL launch a layer
   (the runtime in `deepseek_v41/mono/hi/`), the host hook in `hi_runner.py` /
@@ -307,6 +318,7 @@ Key entry points:
 - **On any server/GPU error, run `/debug-guide` first** — do not blindly retry
 - **Fix-then-sweep**: after fixing a bug, immediately grep for the same pattern across the codebase and fix all occurrences in one pass
 - **Name-matches-function**: variable, function, and file names must accurately describe what they do. When behavior changes, rename immediately — stale names mislead future readers
+- **Names follow the repo's vocabulary**: dimensions, parameters, attributes, constants and kernel symbol / build-key fields use the full nouns the repo already uses — `num_tokens`, `vocab_size`, `head_dim`, `batch_size`, `hidden_size`, `tp_size` / `tp_rank`, `shard_size`, `num_embeddings_per_partition`, `num_tokens_per_req`, `wave_size`; a count is `num_<things>`, a per-unit count `<things>_per_<unit>`, a bool `has_<thing>` / `is_<state>`. No single-letter or coined names for anything passed between functions or stored (`rows` / `S` / `W` / `B`, `shard_width`, `k_rows`, `cus`, `g1`, `mb`); shape comments read `(num_tokens, vocab_size)`, not `[rows, S, W]`. A new name needs a precedent in the repo (`grep` it); one with none is the maintainers' call. Short names are fine only for loop indices and register-level hardware terms inside a kernel (`lane`, `wave`, `tile`). Renaming a kernel symbol field must leave the ISA unchanged (compare the `.text` hashes)
 
 ## Key Development Patterns
 

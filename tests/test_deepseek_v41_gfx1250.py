@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 from aiter_stub import importable
@@ -25,7 +26,7 @@ from deepseek_v41_gfx1250_deployment import atom_config, stand_down_device_gate
 from torch import nn
 
 from atom.models.deepseek_v41.mono import gfx1250
-from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch
+from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch, inputs
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as gate_query
 from atom.models.deepseek_v41.mono.gfx1250.poll_watch import (
     OutputGuard,
@@ -33,6 +34,7 @@ from atom.models.deepseek_v41.mono.gfx1250.poll_watch import (
     StepTimeout,
 )
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
+from atom.sampling_params import SAMPLER_EPS, is_greedy
 
 # the device gate, before the fixture `cpu` stands it down for the deployment tests (they must not depend on the GPU they run on)
 real_device_refusal = config.device_refusal
@@ -97,7 +99,10 @@ def gate_props(cus=256, arch="gfx1250:sramecc+:xnack-", warp=32):
     )
 
 
-def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel"):
+SCRATCH_KEYS = b".private_segment_fixed_size\x00.vgpr_spill_count\x00"  # no scratch, no VGPR spilled
+
+
+def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel", scratch=0, vgpr_spill=0):
     """The metadata bytes a code object carries that the gate reads (msgpack str / fixint values after their keys)."""
     target = f"amdgcn-amd-amdhsa--{isa}:sramecc+:xnack-".encode()
     sym = f"{symbol}.kd".encode()
@@ -108,6 +113,10 @@ def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel"):
         + target
         + b".wavefront_size"
         + bytes([wave])
+        + b".private_segment_fixed_size"
+        + bytes([scratch])
+        + b".vgpr_spill_count"
+        + bytes([vgpr_spill])
         + b".symbol"
         + bytes([0xD9, len(sym)])
         + sym
@@ -132,7 +141,8 @@ def test_a_code_object_names_its_isa_and_wave():
     assert gate_query.entry_symbol(fake_elf(symbol="k")) == "k"
 
 
-UNSAID = b"\x7fELF.symbol\xa1k"  # a code object whose metadata names no ISA / wave: judged by occupancy alone
+# a code object whose metadata names no ISA / wave: judged by its scratch and occupancy alone
+UNSAID = b"\x7fELF" + SCRATCH_KEYS + b".symbol\xa1k"
 
 
 @pytest.mark.parametrize(
@@ -172,6 +182,21 @@ UNSAID = b"\x7fELF.symbol\xa1k"  # a code object whose metadata names no ISA / w
         (gate_props(), fake_elf(wave=64), 1, ()),
         (gate_props(), UNSAID, 1, None),
         (gate_props(cus=192), UNSAID, 1, ()),
+        # the mono build gate: spilled VGPRs addressing scratch refuse the build, before the device is asked
+        (
+            gate_props(),
+            fake_elf(scratch=92, vgpr_spill=37),
+            1,
+            ("mono build gate", "step_kernel needs 92 B of scratch"),
+        ),
+        (
+            gate_props(cus=192),
+            fake_elf(scratch=8, vgpr_spill=1),
+            1,
+            ("mono build gate",),
+        ),
+        # a private segment no instruction addresses (no VGPR spilled) is not scratch
+        (gate_props(), fake_elf(scratch=8), 1, None),
     ],
 )
 def test_admission(props, elf, per_cu, why):
@@ -294,6 +319,31 @@ def test_lossless_sampling_keeps_the_model(monkeypatch):
     inner = nn.Linear(1, 1)
     drafter = NS(lossless=object())
     assert dispatch.install_single_step(inner, atom_config(), drafter) is inner
+
+
+def test_sampling_columns_take_the_runners_greedy_test_and_clamp():
+    """A request's greedy flag is `is_greedy`, and a sampled one's inverse
+    temperature is the fp32 reciprocal of ModelRunner's clamp, on both sides
+    of `SAMPLER_EPS`; greedy requests and rows past the batch read 1."""
+    eps = np.float32(SAMPLER_EPS)
+    temps = np.array(
+        [0.0, 1e-12, eps, np.nextafter(eps, np.float32(1)), 1e-7, 0.7], np.float32
+    )
+    top_ps = np.full(len(temps), 0.9, np.float32)
+    sp = inputs.static_sampling_columns(temps, top_ps)
+    rows = len(temps) * config.ROWS_PER_REQ
+    clamped = np.maximum(temps, eps).astype(np.float32)
+    greedy = is_greedy(temps)
+    assert greedy.tolist() == [True, True, True, False, False, False]
+    inv_t = np.where(greedy, np.float32(1), np.float32(1) / clamped)
+    per_row = np.repeat(np.arange(len(temps)), config.ROWS_PER_REQ)
+    assert np.array_equal(sp[:rows, 0], inv_t[per_row])
+    assert np.array_equal(sp[:rows, 4], inv_t[per_row])
+    assert np.array_equal(sp[:rows, 1], np.where(greedy, 1.0, top_ps)[per_row])
+    assert np.array_equal(sp.view(np.int32)[:rows, 3], greedy[per_row])
+    assert (sp[rows:, [0, 1, 4]] == 1).all() and (
+        sp.view(np.int32)[rows:, 3] == 1
+    ).all()
 
 
 class _Runner:
@@ -546,8 +596,11 @@ IP, MP, LY = load("index_plan"), load("moe_plan"), load("layout")
 
 # --- index_plan ---------------------------------------------------------------------------------------------------
 KINDS = {"sel": (IP.KSEL, IP.SEG // IP.KSEL), "blk": (IP.KBLK, IP.SEG // IP.KBLK)}
-EDGES = [0, 1, 7, 8, 9, IP.TOPK - 1, IP.TOPK, IP.TOPK + 1, IP.SEG - 1, IP.SEG, IP.SEG + 1, 2 * IP.SEG,
-         16384, 16385, 26624, 65535, 65536, 131072, 1 << 20]  # fmt: skip
+SMALL_EDGES = [0, 1, 7, 8, 9]
+TOPK_EDGES = [IP.TOPK - 1, IP.TOPK, IP.TOPK + 1]
+SEG_EDGES = [IP.SEG - 1, IP.SEG, IP.SEG + 1, 2 * IP.SEG]
+WIDE_EDGES = [16384, 16385, 26624, 65535, 65536, 131072, 1 << 20]
+EDGES = SMALL_EDGES + TOPK_EDGES + SEG_EDGES + WIDE_EDGES
 
 
 def bounds():

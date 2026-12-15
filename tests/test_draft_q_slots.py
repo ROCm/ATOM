@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""`DraftQSlots`: which persistent q rows a request's drafts were drawn into.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""`DraftQSlots`: which persistent q rows a request's drafts were sampled into.
 
 The safety property is that a verify never reads another request's q: a request
 either finds the rows its own last propose wrote, or the -1 sentinel, which the
-accept kernel answers by rejecting and drawing from the target alone. Pure
+accept kernel answers by rejecting and sampling from the target alone. Pure
 python, so this runs wherever the unit suite does.
 """
 

@@ -20,7 +20,7 @@ def _draft_token(input_ids_ptr, target_logits_indices_ptr, r):
 @triton.jit
 def _finish_request(
     output_token_ids_ptr,
-    verdict_ptr,
+    verify_outcome_ptr,
     bonus_token_ids_ptr,
     bonus_logits_indices_ptr,
     req_idx,
@@ -50,14 +50,14 @@ def _finish_request(
         tl.store(row + pos, INVALID_TOKEN)
     batch_size = tl.num_programs(0)
     anchor = tl.load(bonus_logits_indices_ptr + req_idx) - num_draft_tokens
-    tl.store(verdict_ptr + req_idx, num_accepted)
-    tl.store(verdict_ptr + batch_size + req_idx, num_spec_steps - num_accepted)
-    tl.store(verdict_ptr + 2 * batch_size + req_idx, anchor + num_accepted)
+    tl.store(verify_outcome_ptr + req_idx, num_accepted)
+    tl.store(verify_outcome_ptr + batch_size + req_idx, num_spec_steps - num_accepted)
+    tl.store(verify_outcome_ptr + 2 * batch_size + req_idx, anchor + num_accepted)
 
 
 @triton.jit
 def _verify_by_ids(
-    out_ptr, verdict_ptr, cu_ptr, input_ids_ptr, target_idx_ptr, bonus_idx_ptr,
+    out_ptr, verify_outcome_ptr, cu_ptr, input_ids_ptr, target_idx_ptr, bonus_idx_ptr,
     head_ids_ptr, cond_rates_ptr, seed, b, num_spec_steps,
     SP: tl.constexpr, SYNTHETIC: tl.constexpr,
 ):  # fmt: skip
@@ -95,7 +95,7 @@ def _verify_by_ids(
     # the head's id at the request's bonus row
     last_checked = tl.where(rejected, first_rejected, n - 1)
     _finish_request(
-        out_ptr, verdict_ptr, head_ids_ptr + brow - b, bonus_idx_ptr, b, n,
+        out_ptr, verify_outcome_ptr, head_ids_ptr + brow - b, bonus_idx_ptr, b, n,
         last_checked, rejected, num_spec_steps,
     )  # fmt: skip
     return brow - n + tl.where(rejected, first_rejected, n)

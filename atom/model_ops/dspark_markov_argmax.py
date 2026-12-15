@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2025-2026 ATOM Project Contributors
 
 """Fused DSpark Markov block-sampling step: low-rank bias GEMV + argmax.
 
@@ -291,8 +292,9 @@ def _torch_dspark_markov_argmax(
 def markov_weights_unsupported(
     markov_w1: torch.Tensor, markov_w2: torch.Tensor
 ) -> str | None:
-    """Why the fused Markov kernels cannot run these weights, or None. The one
-    check both ops, and lossless sampling's arming, ask."""
+    """Why the fused Markov kernels cannot run these weights, or None. The
+    check both ops ask; the sampled op and lossless sampling's arming ask it
+    through `dspark_markov_sample.sampled_weights_unsupported`."""
     if not markov_w1.is_cuda:
         return "the markov head is not on a GPU"
     # tl.dot wants one dtype for both operands, and bf16/fp16 are the only ones

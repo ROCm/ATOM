@@ -2505,7 +2505,7 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
         def supported(w1, w2):
             asked.extend([w1, w2])
 
-        monkeypatch.setattr(lossless, "markov_weights_unsupported", supported)
+        monkeypatch.setattr(lossless, "sampled_weights_unsupported", supported)
         monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
         monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: 1)
         meta = [

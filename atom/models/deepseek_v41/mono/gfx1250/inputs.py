@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A served step's inputs: the host checks (``precheck``), the step tables' host-to-device refills and the device
 preparation the launch's graph captures (``_host_inputs`` / ``_device_inputs``), and each target row's sampling
 parameters (``_sampling``). ``SingleStepRunner`` inherits them."""
@@ -10,14 +11,32 @@ import time
 import numpy as np
 import torch
 
-from atom.models.deepseek_v41.mono.gfx1250 import buffers
+from atom.models.deepseek_v41.mono.gfx1250.buffers import BCOLS, ILW, T_MAX
 from atom.models.deepseek_v41.mono.gfx1250.config import ROWS_PER_REQ
-from atom.models.deepseek_v41.mono.gfx1250.tables import BCOLS, ILW
-from atom.models.deepseek_v41.mono.gfx1250.tables import T as T_MAX
 from atom.models.deepseek_v41.mono.step_meta import write_step_meta
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.sampling_params import SAMPLER_EPS, is_greedy
 
 logger = logging.getLogger("atom")
+
+
+def static_sampling_columns(temps: np.ndarray, top_ps: np.ndarray) -> np.ndarray:
+    """The sampling columns that hold while a step's request set and their parameters do (``StepInputs._sampling``),
+    each request's over its ``ROWS_PER_REQ`` verify tokens: the inverse temperature (column 0, and 4 for the
+    drafts), the top-p (1) and the greedy flag (3); tokens past the batch greedy. Greedy is ``is_greedy``; a sampled
+    token's inverse temperature is ``1 / max(T, SAMPLER_EPS)`` in fp32, on the clamp ``ModelRunner`` makes.
+    """
+    greedy = is_greedy(temps)
+    sp = np.zeros((T_MAX, 8), dtype=np.float32)
+    sp[:, 0], sp[:, 1], sp[:, 4] = 1.0, 1.0, 1.0
+    sp.view(np.int32)[:, 3] = 1
+    clamped = np.maximum(temps, np.float32(SAMPLER_EPS), dtype=np.float32)
+    inv_t = np.where(greedy, np.float32(1), np.float32(1) / clamped)
+    n = len(temps) * ROWS_PER_REQ
+    for c, v in ((0, inv_t), (1, np.where(greedy, np.float32(1), top_ps)), (4, inv_t)):
+        sp[:n, c] = np.repeat(v, ROWS_PER_REQ)
+    sp.view(np.int32)[:n, 3] = np.repeat(greedy.astype(np.int32), ROWS_PER_REQ)
+    return sp
 
 
 class StepInputs:
@@ -249,7 +268,7 @@ class StepInputs:
     def _sampling(self, batch, req) -> None:
         """Each target row's sampling from its request (``ScheduledBatch`` temperatures / top_ps / top_ks), as the
         recipe's prob drafting + block verification (``dspark_prob_sample``, PROB_DRAFT / BLOCK_VERIFY): greedy
-        (temperature 0) -> argmax drafts and the argmax match; else the drafts are sampled from q (logits / temperature) and verified against p (the top-p set of logits / temperature) by the
+        (``is_greedy``) -> argmax drafts and the argmax match; else the drafts are sampled from q (logits / temperature) and verified against p (the top-p set of logits / temperature) by the
         probability ratio. q is the kernel's own (``qlog``) when the request's drafts came from the last kernel launch
         (``hasq``, its row there ``qsrc``), else the one-hot rule. Noise seeds mix a step counter and the batch row.
         Top-k is not in the kernel: refused."""
@@ -271,26 +290,10 @@ class StepInputs:
         skey = (req, tuple(rids), temps.tobytes(), top_ps.tobytes())
         sc = getattr(self, "_sp_static", None)
         if sc is None or sc[0] != skey:
-            greedy = temps == 0
-            sp = np.zeros((buffers.T_MAX, 8), dtype=np.float32)
-            sp[:, 0], sp[:, 1], sp[:, 4] = 1.0, 1.0, 1.0
-            sp.view(np.int32)[:, 3] = 1  # rows past the batch: greedy
-            inv_t = np.where(greedy, 1.0, 1.0 / np.maximum(temps, 1e-6)).astype(
-                np.float32
-            )
-            for c, v in (
-                (0, inv_t),
-                (1, np.where(greedy, 1.0, top_ps)),
-                (4, inv_t),  # the drafts' inverse temperature: the request's
-            ):
-                sp[:n, c] = np.repeat(
-                    v, ROWS_PER_REQ
-                )  # a request's 6 verify rows share its sampling
-            sp.view(np.int32)[:n, 3] = np.repeat(greedy.astype(np.int32), ROWS_PER_REQ)
             rr = np.repeat(np.arange(req, dtype=np.int64), ROWS_PER_REQ)
             sc = self._sp_static = (
                 skey,
-                sp,
+                static_sampling_columns(temps, top_ps),
                 rr * 0x85EBCA77,
                 rr * 0x27D4EB2F + 0x165667B1,
             )
@@ -319,7 +322,7 @@ class StepInputs:
         self._qrow_next = {r: i for i, r in enumerate(rids)}
 
     def forget_drafts(self, req_ids) -> None:
-        """The production drafter drew these requests' next drafts: their verification has no kernel q."""
+        """The production drafter sampled these requests' next drafts: their verification has no kernel q."""
         kept = getattr(self, "_qrow", {})
         for r in req_ids:
             kept.pop(r, None)

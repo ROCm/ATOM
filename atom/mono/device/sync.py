@@ -19,6 +19,7 @@ from atom.mono.device.ops import (
     CM_DEV,
     CM_SYS,
     LaneAddr,
+    ballot,
     bf16_pair,
     memrealtime,
     rsrc,
@@ -504,6 +505,28 @@ class Mailbox:
 
         v = self.spin(specs[0][0], specs[0][1], load_all, pending)
         return [(v[2 * k], v[2 * k + 1]) for k in range(len(specs))]
+
+    def poll_each_lane(self, a, index, live):
+        """Up to a wave's lanes' worth of mailboxes in one wait: each lane's pair
+        ``index`` (traced, the lane's own) of region ``a``, one load a lane,
+        re-loaded until every lane where ``live`` holds carries this launch's
+        tag (a ballot, so the wait is the wave's whatever the count); a lane
+        not ``live`` loads its pair, never waited on. Nothing a mailbox stays
+        in scalar registers, as ``poll``'s specs do. -> the lane's word."""
+        base = self._noted(a, "poll")
+        at, cm, tag = _pair_word(a, index), a.cache_modifier, self.tag
+
+        def load_all():
+            return fx.Vector(
+                bo.buffer_load(
+                    rsrc(base), at, vec_width=2, dtype=T.i32, cache_modifier=cm
+                )
+            )
+
+        def pending(v):
+            return ballot((v[1] != tag) & live) != 0
+
+        return self.spin(a, index, load_all, pending)[0]
 
 
 @traced

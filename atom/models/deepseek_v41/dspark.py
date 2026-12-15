@@ -55,10 +55,10 @@ from atom.models.deepseek_v4_dspark import (
     _DSparkInner,
 )
 from atom.models.dspark_draft import (
-    ConcatRows,
+    ConcatenatedLinears,
     DSparkDraftModel,
     VocabShard,
-    concat_row_shards,
+    concat_linears,
 )
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import AuxCaptureSpec
@@ -470,13 +470,13 @@ class DeepseekV41DSpark(DSparkDraftModel):
         the fused context KV and the stacked KV-tail norms where first use built
         them; -> those made again. Call under inference mode (inference tensors)."""
         done = []
-        fused = self.built_copy("_context_kv_fused", ConcatRows)
+        fused = self.built_copy("_context_kv_fused", ConcatenatedLinears)
         if fused is not None:
-            fresh = concat_row_shards([a.wkv_shard for a in self.context_layers])
+            fresh = concat_linears([a.wkv_shard for a in self.context_layers])
             if fresh is None:
                 raise RuntimeError(
                     "draft._context_kv_fused: fused on first use, but "
-                    "concat_row_shards fuses nothing now"
+                    "concat_linears fuses nothing now"
                 )
             fused.weight.copy_(fresh.weight)
             fused.weight_scale.copy_(fresh.weight_scale)
@@ -584,16 +584,16 @@ class DeepseekV41DSpark(DSparkDraftModel):
                 )
                 cache.write_window(attention.spec.layer_id, keys, step)
             return
-        weight, weight_scale, group_rows, width = fused
+        weight, weight_scale, native_a8_group_rows, output_size_per_linear = fused
         # main_norm lands in bf16 and the GEMM quantizes that, as the original
         # model rounds.
         kv = native_quant_linear(
             self.project_context(taps),
             weight,
             weight_scale,
-            weight_group_rows=group_rows,
+            weight_group_rows=native_a8_group_rows,
             weight_preshuffled=weight.is_shuffled,
-        ).unflatten(-1, (len(layers), width))
+        ).unflatten(-1, (len(layers), output_size_per_linear))
         tail = self._draft_kv_tail_fusion()
         if tail is None:
             # Concatenating the per-stage norms puts the stage axis in front,
@@ -605,7 +605,10 @@ class DeepseekV41DSpark(DSparkDraftModel):
             kv = torch.cat(
                 [
                     rmsnorm2d_fwd_(
-                        kv[..., i, :], a.kv_norm.weight, a.kv_norm.eps, width
+                        kv[..., i, :],
+                        a.kv_norm.weight,
+                        a.kv_norm.eps,
+                        output_size_per_linear,
                     )
                     for i, a in enumerate(layers)
                 ]
@@ -681,9 +684,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
         if any(getattr(a, "wkv_shard", None) is None for a in layers):
             self._context_kv_fused = None
             return None
-        # One GEMM needs one layout (`concat_row_shards`); BF16 shards have no
+        # One GEMM needs one layout (`concat_linears`); BF16 shards have no
         # FP8 weights to fuse: per-stage path.
-        fused = concat_row_shards([a.wkv_shard for a in layers])
+        fused = concat_linears([a.wkv_shard for a in layers])
         self._context_kv_fused = fused
         return fused
 
@@ -909,7 +912,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
     _head_and_sample = _DSparkInner.head_and_sample
     forward_head = _DSparkInner.forward_head
 
-    # `head_and_sample` draws the block through the bound `draft_sampling`, so
+    # `head_and_sample` samples the block through the bound `draft_sampling`, so
     # `DSparkProposer` may arm lossless sampling here; its drafts are verified
     # as one block.
     supports_lossless_draft = True
@@ -972,20 +975,20 @@ class DeepseekV41DSpark(DSparkDraftModel):
         return out_ids, confidence
 
     def _head_and_sample_q(self, normed, hc_hidden, anchor_ids):
-        """The lossless block: each x_k drawn from, and its q published to,
+        """The lossless block: each x_k sampled from, and its q published to,
         the bound `draft_sampling` (`DSparkMarkovHead.sample_block`). Where the
         greedy block keeps the LM head sharded (`_sharded_markov_sample`), so
-        does this one: the ranks exchange tile partials, histograms and their
-        share of the stored entries rather than the logits, and store and
-        draw what the whole vocab would (`dspark_markov_sample_tp`)."""
+        does this one: the ranks exchange their blocks' heads, histograms and
+        their share of the stored entries inside the sampling's launch rather
+        than the logits, and store and sample what the whole vocab would
+        (`dspark_markov_sample_tp`)."""
         B, T, _ = hc_hidden.shape
         head, markov = self.head, self.mtp[-1].markov_head
         shard = None
         if self._sharded_markov_sample():
             base_logits = tgemm.mm(normed, head.weight).view(B, T, -1)  # [B,T,V/tp]
-            shard = VocabShard(
-                head.vocab_start_idx, get_tp_group(), envs.ATOM_USE_CUSTOM_ALL_GATHER
-            )
+            tp = get_tp_group()
+            shard = VocabShard(head.vocab_start_idx, tp.rank_in_group, tp.world_size)
         else:
             base_logits = head.get_logits(normed).view(B, T, -1)  # [B, T, V]
         out_ids = markov.sample_block(
@@ -1069,16 +1072,16 @@ class DeepseekV41DSpark(DSparkDraftModel):
         head, last = self.head, self.mtp[-1]
         dp = get_dp_group()
         world, rank = dp.world_size, dp.rank_in_group
-        vshard = head.num_embeddings // world
+        vocab_shard_size = head.num_embeddings // world
         base_logits, anchors = head._dp_gathered_shard_logits(
             normed, dp, pad=pad, payload=anchor_ids
         )
         keep = self.reads_confidence
         out_ids, markov_embeds = _markov_pick_block(
             last.markov_head,
-            base_logits.view(world * B, T, vshard),
+            base_logits.view(world * B, T, vocab_shard_size),
             anchors.reshape(world * B),
-            rank * vshard,
+            rank * vocab_shard_size,
             dp,
             keep_embeds=keep,
         )

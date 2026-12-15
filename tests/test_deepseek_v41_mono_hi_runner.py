@@ -507,7 +507,7 @@ class _Stage(nn.Module):
         self.w = nn.Parameter(torch.full((4, 8), float(s)), False)
         self.ws = nn.Parameter(torch.full((1, 8), float(s)), False)
         self.kv_norm = nn.LayerNorm(8)
-        # a native A8 linear's shard as ``concat_row_shards`` fuses it
+        # a native A8 linear's shard as ``concat_linears`` fuses it
         shard = SimpleNamespace(weight=self.w, weight_scale=self.ws, native_a8_group_rows=32, input_size=8,
                                 output_size=4, runs_bf16=False, bias=None)  # fmt: skip
         object.__setattr__(self, "wkv_shard", shard)
@@ -526,9 +526,9 @@ class _DSpark(nn.Module):
         real = load("atom.models.deepseek_v41.dspark").DeepseekV41DSpark
         for name in ("built_copy", "rebuild_weight_copies", "read_noise_row"):
             object.__setattr__(self, name, types.MethodType(getattr(real, name), self))
-        from atom.models.dspark_draft import concat_row_shards
+        from atom.models.dspark_draft import concat_linears
 
-        self._context_kv_fused = concat_row_shards(
+        self._context_kv_fused = concat_linears(
             [a.wkv_shard for a in self.context_layers]
         )
         self._draft_kv_tail = (

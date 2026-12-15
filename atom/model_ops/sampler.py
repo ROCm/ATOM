@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import warnings
 
@@ -9,6 +10,8 @@ from aiter.ops.triton.fusions.fused_mixed_sample import fused_mixed_sample
 from aiter.ops.triton.softmax import softmax
 from aiter.ops.triton.topk import topk
 from torch import nn
+
+from atom.sampling_params import SAMPLER_EPS, is_greedy
 
 # Try to import aiter top-k/top-p sampling ops
 try:
@@ -28,9 +31,6 @@ except ImportError:
 # Track whether we've already warned about native sampling being used
 _NATIVE_SAMPLING_WARNING_ISSUED = False
 
-# Epsilon value for numerical stability and to prevent division by 0
-SAMPLER_EPS = 1e-10
-
 
 def _apply_greedy_tokens(
     probs: torch.Tensor,
@@ -38,37 +38,37 @@ def _apply_greedy_tokens(
     next_tokens: torch.Tensor,
     any_greedy: bool = True,
 ) -> torch.Tensor:
-    """Keep row selection on the device, with a fixed-size int32 result.
+    """Keep token selection on the device, with a fixed-size int32 result.
 
     A Python test of ``greedy_mask.any()`` waits for the GPU. Boolean indexing
-    also needs a data-dependent output size. Reduce all rows and select with
+    also needs a data-dependent output size. Reduce all tokens and select with
     ``where`` so neither operation needs to read the mask back on the CPU.
     ``tie="low"`` preserves argmax's lowest-token-ID tie breaking.
 
-    A greedy row is one at or below ``SAMPLER_EPS``: the runner clamps every
+    A greedy token is one at or below ``SAMPLER_EPS``: the runner clamps every
     temperature to it before the sampler sees them (``prepare_sample``), so a
     requested 0 never arrives as 0.
 
-    ``any_greedy`` is the caller's host-side answer to "does any row ask for
+    ``any_greedy`` is the caller's host-side answer to "does any token ask for
     greedy?" (the runner reads it off the scheduled batch's temperatures, which
-    are already on the CPU). When no row does, the argmax over the whole
+    are already on the CPU). When no token does, the argmax over the whole
     vocabulary and the select are skipped and the sampled tokens are returned
-    as they are; every row would have kept its sampled token anyway.
+    as they are; every token would have kept its sampled id anyway.
     """
     if not any_greedy:
         return next_tokens.view(-1).to(torch.int)
     greedy_tokens = topk_select(probs, 1, tie="low")[1].view(-1)
     return torch.where(
-        temperatures <= SAMPLER_EPS, greedy_tokens, next_tokens.view(-1).to(torch.int)
+        is_greedy(temperatures), greedy_tokens, next_tokens.view(-1).to(torch.int)
     )
 
 
 def get_per_token_exponential(vocab_size: int, device) -> torch.Tensor:
     """Returns a tensor of shape (1, vocab_size) filled with exponential random values.
 
-    A fresh row is drawn on every call.  The shared-noise temperature path
-    broadcasts it with stride 0, so every row sampled in that call uses the
-    same values.
+    A fresh noise row is sampled on every call.  The shared-noise temperature
+    path broadcasts it with stride 0, so every token sampled in that call uses
+    the same values.
     """
     return torch.empty((1, vocab_size), dtype=torch.float, device=device).exponential_(
         1
@@ -80,14 +80,15 @@ class Sampler(nn.Module):
     def __init__(self, *, always_independent_noise: bool = False):
         """
         Args:
-            always_independent_noise: Use per-row exponential noise for
+            always_independent_noise: Use per-token exponential noise for
                 unfiltered stochastic sampling even when the caller does not
                 request it (``--sampler-independent-noise``). ``forward`` ORs
                 it into the per-call request once, so every consumer reads one
-                effective value. False preserves the shared-row policy. The
-                top-k/top-p path already draws per-row noise, so the option is
+                effective value. False preserves the shared-noise-row policy.
+                The top-k/top-p path already samples per-token noise, so the
+                option is
                 inert there by design (not a gap to close), and all-greedy
-                batches never draw noise.
+                batches never sample noise.
         """
         super().__init__()
         self.eps = SAMPLER_EPS
@@ -97,18 +98,18 @@ class Sampler(nn.Module):
         self.keep_top_k_ties = False
         self._tie_k = None
 
-    def keep_ties(self, per_row_k: torch.Tensor) -> None:
+    def keep_ties(self, per_token_k: torch.Tensor) -> None:
         """Keep a tie group at the top-k cut whole, as every aiter path but
         one does: for a scalar top-k (small k, large vocab) with a top-p,
         aiter's joint op selects exactly k ids first, splitting such a group,
         while the ratio verify's p_f keeps it whole. Called once lossless
         sampling arms (aiter's ops only: it does not arm on the native
-        fallback, which keeps exactly k). ``per_row_k`` is the runner's
-        published per-row top-k (`ModelRunner.prepare_sample` writes every
-        row of it while armed): a uniform k's scalar is read from it, so no
-        draw allocates."""
+        fallback, which keeps exactly k). ``per_token_k`` is the runner's
+        published per-token top-k (`ModelRunner.prepare_sample` writes every
+        token of it while armed): a uniform k's scalar is read from it, so no
+        sampling allocates."""
         self.keep_top_k_ties = True
-        self._tie_k = per_row_k
+        self._tie_k = per_token_k
 
     def sample_verification_tokens(
         self,
@@ -119,18 +120,20 @@ class Sampler(nn.Module):
         top_ps: float | torch.Tensor | None,
         any_greedy: bool = True,
     ) -> torch.Tensor:
-        """Sample each draft-conditioned target row with independent noise.
+        """Sample each draft-conditioned target token with independent noise.
 
-        Accepting a draft when it matches this draw and stopping at the first
-        mismatch preserves the target distribution. Sharing noise across rows
-        would condition later draws on earlier acceptance decisions.
+        Accepting a draft when it matches this sample and stopping at the first
+        mismatch preserves the target distribution. Sharing noise across tokens
+        would condition later samples on earlier acceptance decisions.
         """
-        rows = logits.shape[0]
-        if rows == 0:
+        num_tokens = logits.shape[0]
+        if num_tokens == 0:
             return torch.empty(0, device=logits.device, dtype=torch.int32)
         request_indices = torch.searchsorted(
             cu_num_draft_tokens,
-            torch.arange(rows, device=logits.device, dtype=cu_num_draft_tokens.dtype),
+            torch.arange(
+                num_tokens, device=logits.device, dtype=cu_num_draft_tokens.dtype
+            ),
             right=True,
         )
 
@@ -157,7 +160,9 @@ class Sampler(nn.Module):
         """Whether ``verify_picks`` makes a sampled verify step's picks: the
         unfiltered temperature path, which is the only one it implements.
         The caller adds what the sampler cannot see (an all-greedy batch, a
-        lossless ratio verify, grammar constraints, no verification rows)."""
+        lossless ratio verify, no verification tokens). A constrained step's
+        logits are masked in place before it, its picks read them as any
+        other step's."""
         return not self._needs_filtering(top_ks, top_ps)
 
     def verify_picks(
@@ -173,28 +178,30 @@ class Sampler(nn.Module):
         and the bonus ``forward`` call return on an unfiltered batch that is not
         all greedy.
 
-        The noise is the two calls' own draws, in their order: one
-        ``[verification rows, vocab]`` ``exponential_(1)``, then one
-        ``[requests, vocab]``. ``aiter.spec_verify_pick`` reads each row where
-        it lies in ``logits`` (no ``index_select``), gives a verification row
-        its request's temperature, and picks the lowest-id argmax on rows at or
+        The noise is the two calls' own samples, in their order: one
+        ``(num_tokens, vocab_size)`` ``exponential_(1)`` over the verification
+        tokens, then one ``(batch_size, vocab_size)``.
+        ``aiter.spec_verify_pick`` reads each token's logits where they lie in
+        ``logits`` (no ``index_select``), gives a verification token its
+        request's temperature, and picks the lowest-id argmax on tokens at or
         below ``SAMPLER_EPS`` and the race of ``mixed_sample_outer_exponential``
-        on the others. That race scales by ``1/T`` before subtracting the row
-        max, where ``fused_mixed_sample`` subtracts first, so on the same noise
+        on the others. That race scales by ``1/T`` before subtracting the
+        token's max, where ``fused_mixed_sample`` subtracts first, so on the same noise
         the two can pick different tokens on a near tie at small ``T``: the
         law sampled is the same, the tokens are not bit for bit those of the
         two-call path.
         """
-        rows, requests = target_logits_indices.numel(), bonus_logits_indices.numel()
+        num_tokens = target_logits_indices.numel()
+        batch_size = bonus_logits_indices.numel()
         vocab_size, device = logits.shape[1], logits.device
         noise_target = torch.empty(
-            (rows, vocab_size), dtype=torch.float, device=device
+            (num_tokens, vocab_size), dtype=torch.float, device=device
         ).exponential_(1)
         noise_bonus = torch.empty(
-            (requests, vocab_size), dtype=torch.float, device=device
+            (batch_size, vocab_size), dtype=torch.float, device=device
         ).exponential_(1)
-        target_token_ids = torch.empty(rows, dtype=torch.int32, device=device)
-        bonus_token_ids = torch.empty(requests, dtype=torch.int32, device=device)
+        target_token_ids = torch.empty(num_tokens, dtype=torch.int32, device=device)
+        bonus_token_ids = torch.empty(batch_size, dtype=torch.int32, device=device)
         spec_verify_pick(
             target_token_ids,
             bonus_token_ids,
@@ -212,7 +219,7 @@ class Sampler(nn.Module):
 
     def forward(
         self,
-        logits: torch.Tensor,  # (num_tokens, vocab_size)
+        logits: torch.Tensor,  # (num_tokens, num_vocab_shards, vocab_shard_size)
         temperatures: torch.Tensor,  # (num_tokens,)
         top_ks: (
             int | torch.Tensor | None
@@ -228,13 +235,17 @@ class Sampler(nn.Module):
         Sample tokens from logits using temperature or top-k top-p filtering.
 
         Args:
-            logits: Raw logits from model (num_tokens, vocab_size)
+            logits: Raw logits from model (num_tokens, num_vocab_shards,
+                vocab_shard_size), as the LM head lays them
+                (`ParallelLMHead.forward`); sampled as (num_tokens,
+                vocab_size), a copy where a token's logits are more than one
+                vocab shard
             temperatures: Temperature for each token (num_tokens,), pre-clamped to eps
             top_ks: Uniform CPU scalar or per-token tensor; -1 means disabled
             top_ps: Uniform CPU scalar or per-token tensor; 1.0 means disabled
             all_greedy: True if all requests use greedy sampling (checked on CPU)
             any_greedy: False if no request uses greedy sampling (checked on
-                CPU); the greedy-row correction is then skipped. True (the
+                CPU); the greedy-token correction is then skipped. True (the
                 default) always applies it, which is correct for any batch.
             needs_independent_noise: True when the batch contains fan-out
                 siblings (SamplingParams.n>1). ORed here, once, with the
@@ -247,12 +258,14 @@ class Sampler(nn.Module):
         Returns:
             Sampled token IDs (num_tokens,)
         """
-        # A step with no request has no row to sample.
+        # A step with no request has no token to sample.
         if logits.shape[0] == 0:
             return torch.empty(0, device=logits.device, dtype=torch.int32)
+        logits = logits.reshape(logits.shape[0], -1)
 
         # Resolve the engine-wide opt-in once: every consumer below (the
-        # shared-row and per-row temperature paths, and the filtered path)
+        # shared-noise and per-token-noise temperature paths, and the filtered
+        # path)
         # reads this value instead of each ORing the policy for itself.
         needs_independent_noise = (
             needs_independent_noise or self.always_independent_noise
@@ -302,8 +315,8 @@ class Sampler(nn.Module):
     ) -> torch.Tensor:
         """Temperature-based Gumbel-max sampling on one shared noise row.
 
-        One fresh ``(1, vocab_size)`` row is drawn and broadcast with stride
-        0, so every row of the call uses the same noise. Batches that need
+        One fresh ``(1, vocab_size)`` row is sampled and broadcast with stride
+        0, so every token of the call uses the same noise. Batches that need
         independent noise take ``_independent_noise_sample`` instead.
 
         The noise is materialized in torch and scored with AITER's
@@ -326,19 +339,19 @@ class Sampler(nn.Module):
         temperatures: torch.Tensor,
     ) -> torch.Tensor:
         """Temperature-based Gumbel-max sampling on a fresh noise row per token,
-        greedy rows included.
+        greedy tokens included.
 
         ``forward`` takes this path for an unfiltered batch whose resolved
         ``needs_independent_noise`` is set: fan-out siblings
         (``SamplingParams.n > 1``), which would otherwise collapse onto one
         token when they share logits, the speculative bonus token and
-        verification rows of a non-greedy batch, and every batch under
+        verification tokens of a non-greedy batch, and every batch under
         ``always_independent_noise`` that is not all greedy.
 
-        The noise is one ``(num_tokens, vocab_size)`` ``exponential_`` draw.
+        The noise is one ``(num_tokens, vocab_size)`` ``exponential_`` sample.
         AITER's ``fused_mixed_sample`` runs the race of
         ``mixed_sample_outer_exponential`` on it and the greedy override of
-        ``_apply_greedy_tokens`` (rows at or below ``SAMPLER_EPS`` take the
+        ``_apply_greedy_tokens`` (tokens at or below ``SAMPLER_EPS`` take the
         lowest-id argmax) in one aiter call.
         """
         num_tokens, vocab_size = logits.shape
@@ -360,8 +373,8 @@ class Sampler(nn.Module):
     ) -> torch.Tensor:
         """Top-K/Top-P sampling with temperature scaling.
 
-        This path already draws per-row noise: ``torch.multinomial`` over
-        ``[n, V]`` probs (the native fallback and the top-k-only branch),
+        This path already samples per-token noise: ``torch.multinomial`` over
+        ``(num_tokens, vocab_size)`` probs (the native fallback and the top-k-only branch),
         aiter's ``top_k_top_p_sampling_from_probs`` /
         ``top_p_sampling_from_probs``, or ``random_sample``'s
         ``torch.empty_like(probs).exponential_(1)``. Fan-out siblings
@@ -370,7 +383,7 @@ class Sampler(nn.Module):
         resolved flag arrives only because ``forward`` hands one value to
         every consumer; it is inert here by design, not a gap to close later.
         """
-        # Per-row by construction; the resolved flag is not needed here.
+        # Per-token by construction; the resolved flag is not needed here.
         del needs_independent_noise
         # Apply temperature scaling
         # Temperatures are pre-clamped to eps in model_runner.prepare_sample()
@@ -402,19 +415,20 @@ class Sampler(nn.Module):
             return (None, x.item())
         return (x, 0)
 
-    def _per_row_k(
-        self, top_ks: int | torch.Tensor, rows: int, device: torch.device
+    def _per_token_k(
+        self, top_ks: int | torch.Tensor, num_tokens: int, device: torch.device
     ) -> torch.Tensor:
-        """``top_ks`` as one int32 k per row, without a readback: a per-row k
-        as is; a uniform one (a scalar, or one value) from the runner's
-        published rows (`keep_ties`), which hold that same k."""
+        """``top_ks`` as one int32 k per token, without a readback: a
+        per-token k as is; a uniform one (a scalar, or one value) from the
+        runner's published per-token k (`keep_ties`), which holds that same
+        k."""
         if (
             isinstance(top_ks, torch.Tensor)
-            and top_ks.shape == (rows,)
+            and top_ks.shape == (num_tokens,)
             and top_ks.dtype == torch.int32
         ):
             return top_ks
-        return self._tie_k[:rows]
+        return self._tie_k[:num_tokens]
 
     def _aiter_sample(
         self,
@@ -430,10 +444,10 @@ class Sampler(nn.Module):
         # Convert to tensor/scalar format for aiter
         keep_ties = self.keep_top_k_ties and has_topk and has_topp
         if keep_ties:
-            # A per-row k never takes the joint op's top-k-first path, which
+            # A per-token k never takes the joint op's top-k-first path, which
             # keeps exactly k ids; the fused kernel keeps whole tie groups
             # (see `__init__`).
-            k_tensor = self._per_row_k(top_ks, probs.shape[0], probs.device)
+            k_tensor = self._per_token_k(top_ks, probs.shape[0], probs.device)
             k_scalar = 0
         else:
             k_tensor, k_scalar = self._to_tensor_scalar(top_ks)

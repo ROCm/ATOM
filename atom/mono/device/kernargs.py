@@ -21,7 +21,9 @@ kernel whose arguments stay its parameters) keeps its arguments as they are.
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.expr.typing import T
+from flydsl.expr.typing import Float32, T
+
+from atom.mono.device.pointers import scalar_load
 
 
 def kernarg_segment():
@@ -35,16 +37,18 @@ def kernarg_segment():
 
 def kernarg_load(segment, offset: int, wide: bool):
     """The kernel argument at byte ``offset`` of the kernarg segment
-    (``segment``: ``kernarg_segment``'s), an Int64 if ``wide`` else an Int32,
-    loaded where it is traced: volatile, so LLVM neither sinks it to the
-    value's first use (its latency then on that use) nor hoists it to the
-    kernel's entry (held from there)."""
-    addr = llvm.inttoptr(
-        ir.Type.parse("!llvm.ptr<4>"), (segment + fx.Int64(offset)).ir_value()
-    )
-    if wide:
-        return fx.Int64(llvm.load(T.i64, addr, alignment=8, volatile_=True))
-    return fx.Int32(llvm.load(T.i32, addr, alignment=4, volatile_=True))
+    (``segment``: ``kernarg_segment``'s, or the address of a pointer table the
+    host fills before the launch, read the same way), an Int64 if ``wide``
+    else an Int32, loaded where it is traced (`pointers.scalar_load`): LLVM
+    neither sinks it to the value's first use (its latency then on that use)
+    nor hoists it to the kernel's entry (held from there)."""
+    return scalar_load(segment + fx.Int64(offset), fx.Int64 if wide else fx.Int32)
+
+
+def _typed(word, param):
+    """A 4-byte argument's word as its parameter's type: a ``Float32``'s
+    bits as one, an ``Int32`` as it is."""
+    return word.bitcast(Float32) if isinstance(param, Float32) else word
 
 
 def arg_fields(fields, params, args) -> dict:
@@ -69,7 +73,7 @@ def stage_args(c, table) -> None:
         return
     segment = kernarg_segment()
     loaded = {
-        n: kernarg_load(segment, *fields[n])
+        n: _typed(kernarg_load(segment, *fields[n]), c["args"][n])
         for n in table
         if not isinstance(c["args"][n], int) and n in fields
     }

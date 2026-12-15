@@ -2,18 +2,18 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The ratio verify's startup warmup covers every filter variant a caller can
-hand over: `warmup_forms` against `row_filters` on the host, no GPU."""
+hand over: `warmup_forms` against `request_filters` on the host, no GPU."""
 
 import itertools
 
 import pytest
 import torch
 
-from atom.model_ops.spec_sampling.ratio_verify import (
+from atom.model_ops.spec_sampling.sampling_filter import request_filters
+from atom.model_ops.spec_sampling.verify.ratio_verify import (
     filter_variant,
     warmup_forms,
 )
-from atom.model_ops.spec_sampling.sampling_filter import row_filters
 
 
 def caller_top_ks(bs):
@@ -32,23 +32,11 @@ def caller_top_ps(bs):
     yield torch.tensor([0.9, 1.0, 0.5][:bs])
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("bs", [1, 3])
-def test_every_filter_form_a_caller_hands_over_is_warmed(dtype, bs):
+def test_every_filter_form_a_caller_hands_over_is_warmed(bs):
     warmed = {
-        filter_variant(row_filters(k, p, 1, dtype))
-        for k, p in warmup_forms(dtype, "cpu")
+        filter_variant(request_filters(k, p, 1)) for k, p in warmup_forms(1, "cpu")
     }
     for k, p in itertools.product(caller_top_ks(bs), caller_top_ps(bs)):
-        variant = filter_variant(row_filters(k, p, bs, dtype))
+        variant = filter_variant(request_filters(k, p, bs))
         assert variant in warmed, (k, p)
-
-
-def test_a_scalar_k_beside_a_per_request_p_is_warmed():
-    """The form a uniform top-k with per-request top-p takes: counted, k one
-    value, p per row."""
-    forms = warmup_forms(torch.bfloat16, "cpu")
-    assert any(
-        isinstance(k, int) and k <= 256 and isinstance(p, torch.Tensor)
-        for k, p in forms
-    )

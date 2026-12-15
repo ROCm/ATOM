@@ -5,7 +5,7 @@
 
 What staging owes the kernels: every row the captured block head runs names a
 destination (a slot its own request owns, or -1), every verifying request names
-the rows its drafts were drawn into (or -1), and the draft's temperature and
+the rows its drafts were sampled into (or -1), and the draft's temperature and
 greedy mask and filters follow the target's. Numpy only, so this runs in the
 CPU unit suite; `tests/gpu/test_spec_lossless_staging.py` covers the proposer wiring
 around it.
@@ -17,12 +17,12 @@ from unittest import mock
 import numpy as np
 import pytest
 
+from atom.sampling_params import SAMPLER_EPS as EPS
 from atom.spec_decode.draft_q_slots import DraftQSlots
 from atom.spec_decode.draft_q_staging import DraftQStaging
 
 MAX_BS = 4
 T = 3
-EPS = 1e-10  # SAMPLER_EPS
 
 
 def staging(slots=2 * MAX_BS):
@@ -32,7 +32,7 @@ def staging(slots=2 * MAX_BS):
         "verify_q_row_base": np.full(MAX_BS, -1, np.int32),
     }
     return (
-        DraftQStaging(DraftQSlots(slots, T), greedy_threshold=EPS, **arrays),
+        DraftQStaging(DraftQSlots(slots, T), **arrays),
         SimpleNamespace(**arrays),
     )
 
@@ -186,7 +186,7 @@ def test_a_request_still_mid_prompt_claims_no_slot():
 
 
 @pytest.mark.parametrize(
-    "b, verifiable, draws_q",
+    "b, verifiable, samples_q",
     [
         (batch(["s", "g"], [1.0, 0.0]), True, True),
         (batch(["g", "h"], [0.0, 0.0]), True, False),
@@ -206,21 +206,23 @@ def test_a_request_still_mid_prompt_claims_no_slot():
         "empty",
     ],
 )
-def test_a_step_draws_q_only_where_some_row_names_a_destination(b, verifiable, draws_q):
-    """`draws_q` is what picks the greedy block: False exactly when no row of
+def test_a_step_samples_q_only_where_some_row_names_a_destination(
+    b, verifiable, samples_q
+):
+    """`samples_q` is what picks the greedy block: False exactly when no row of
     the step was handed a q destination."""
     st, a = staging()
     stage(st, b, verifiable=verifiable, verifies=False)
-    assert st.draws_q is draws_q
-    assert draws_q is bool((a.q_row_base >= 0).any())
+    assert st.samples_q is samples_q
+    assert samples_q is bool((a.q_row_base >= 0).any())
 
 
-def test_clearing_the_destinations_draws_no_q():
+def test_clearing_the_destinations_samples_no_q():
     st, _ = staging()
     stage(st, batch(["a"]))
-    assert st.draws_q
+    assert st.samples_q
     st.clear_destinations()
-    assert not st.draws_q
+    assert not st.samples_q
 
 
 def test_a_smaller_batch_clears_the_larger_ones_pad_rows():

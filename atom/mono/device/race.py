@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A row's temperature draw over the vocab as an exponential race (Gumbel-max):
-id v's score b_v log2(e) / T - log2(E_v), b_v its bf16 logit and E_v an
-exponential variable from the id's Philox word; the row's argmax score is one
-draw of softmax(b / T).
+"""A token's temperature sampling over the vocab as an exponential race
+(Gumbel-max): id v's score b_v log2(e) / T - log2(E_v), b_v its bf16 logit and
+E_v an exponential variable from the id's Philox word; the token's argmax
+score is one sample of softmax(b / T).
 
-The words: Philox2x32-10 under key ``seed0`` at counter (id / 2 | row <<
-``counter_shift``, tag ^ ``seed1``), one word an id (the even id the first).
-The tag is new every step and the same on every TP rank, so every rank draws
+The words: Philox2x32-10 under key ``seed0`` at counter (id / 2 | token_idx
+<< ``counter_shift``, tag ^ ``seed1``), one word an id (the even id the
+first).
+The tag is new every step and the same on every TP rank, so every rank samples
 the same words and picks the same id (the hi head's counter, ``hi/blocks``).
 """
 
@@ -19,14 +20,17 @@ from flydsl.expr import range_constexpr
 from atom.mono.device.ops import LOG2E, bf16_round, hw_log2
 
 PHILOX_M, PHILOX_W = 0xD256D193, 0x9E3779B9 - 2**32
-# the widest vocab the counter's first word holds beside the row
+# the widest vocab the counter's first word holds beside the token index
 MAX_VOCAB = 2**18
 
 
-def counter_shift(vocab: int) -> int:
-    """The row's shift in the counter's first word: ids / 2 below it."""
-    assert vocab <= MAX_VOCAB, f"race: a vocab of {vocab} ids past {MAX_VOCAB}"
-    return max(16, (vocab - 1).bit_length() - 1)
+def counter_shift(vocab_size: int) -> int:
+    """The token index's shift in the counter's first word: ids / 2 below
+    it."""
+    assert (
+        vocab_size <= MAX_VOCAB
+    ), f"race: a vocab of {vocab_size} ids past {MAX_VOCAB}"
+    return max(16, (vocab_size - 1).bit_length() - 1)
 
 
 def seed_words(seed: int):
@@ -66,12 +70,14 @@ def exp_var(word):
     return (up & (x < fx.Float32(2.0**-5))).select(x * ser * fx.Float32(LOG2E), lg)
 
 
-def race_scores(vals, gid, row, c, tag, seed0, seed1, shift: int):
-    """The race scores of a row's 4 consecutive ids ``gid`` .. + 3 (``gid``
-    even) of fp32 logits ``vals``, ``c`` = log2(e) / T."""
+def race_scores(vals, gid, token_idx, c, tag, seed0, seed1, shift: int):
+    """The race scores of token ``token_idx``'s 4 consecutive ids ``gid`` ..
+    + 3 (``gid`` even) of fp32 logits ``vals``, ``c`` = log2(e) / T."""
     words = []
     for h in range_constexpr(2):
-        words += list(philox(((gid >> 1) + h) | (row << shift), tag ^ seed1, seed0))
+        words += list(
+            philox(((gid >> 1) + h) | (token_idx << shift), tag ^ seed1, seed0)
+        )
     return [
         _fma(bf16_round(vals[e]), c, -hw_log2(exp_var(words[e])))
         for e in range_constexpr(4)

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The host half of a lossless draft step.
 
 `DSparkLossless` owns a `DraftQStaging`, which owns the `DraftQSlots` and
@@ -10,6 +12,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from atom.sampling_params import is_greedy
 from atom.spec_decode.draft_q_slots import DraftQSlots
 
 
@@ -41,21 +44,18 @@ class DraftQStaging:
         seed,
         q_row_base,
         verify_q_row_base,
-        greedy_threshold: float,
     ):
         self.slots = slots
         self._seed = seed
         self._dest = q_row_base
         self._verify = verify_q_row_base
-        # `SAMPLER_EPS`: a row at or below it is greedy, as `Sampler` decides.
-        self._eps = greedy_threshold
         self._step = 0
         # Leading destination rows that may still name a slot.
         self._dest_hi = 0
         # Staged since the last propose consumed a staging.
         self._fresh = False
         # Some row of the staged step names a q destination.
-        self._draws_q = False
+        self._samples_q = False
 
     def stage(self, batch, bs: int, *, drafts_verifiable: bool, verifies: bool):
         """Stage one step and return the rows to publish (`StagedRows`).
@@ -96,26 +96,26 @@ class DraftQStaging:
             #   argmax;
             # * a request still mid-prompt in a mixed prefill batch: its drafts
             #   are dropped, like a whole align-only batch's.
-            skip = batch.temperatures[:bs] <= self._eps
+            skip = is_greedy(batch.temperatures[:bs])
             if batch.is_final_chunk is not None:
                 skip |= ~np.asarray(batch.is_final_chunk[:bs], dtype=bool)
             self.slots.claim_bases(req_ids, self._dest, skip if skip.any() else None)
             self._dest[bs:hi] = -1
             self._dest_hi = bs
-            self._draws_q = not skip.all()
+            self._samples_q = not skip.all()
         else:
             self._dest[:hi] = -1
             self._dest_hi = 0
-            self._draws_q = False
+            self._samples_q = False
         return StagedRows(seed=1, q_row_base=hi or None, verify_q_row_base=verify_rows)
 
     @property
-    def draws_q(self) -> bool:
+    def samples_q(self) -> bool:
         """Whether some row of the staged step names a q destination. False
         for an all-greedy, dummy or align-only step, or one whose every row is
         mid-prompt: its draft writes no q, so the greedy block drafts the same
         ids."""
-        return self._draws_q
+        return self._samples_q
 
     def consume(self) -> None:
         """Claim the staging for the propose about to run, or refuse one that
@@ -134,4 +134,4 @@ class DraftQStaging:
         """Point every host-side destination row at no q row."""
         self._dest[:] = -1
         self._dest_hi = 0
-        self._draws_q = False
+        self._samples_q = False
