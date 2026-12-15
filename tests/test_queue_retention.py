@@ -417,6 +417,19 @@ class TestBlockManager:
         ret.clear()
         assert bm.kv.retention == {}
 
+    def test_clear_resets_the_window(self, seq_factory):
+        """After the queue empties, a request that comes back (a preempted
+        one) is claimed afresh: clearing only the pool would leave it counted
+        as kept, with no claim in the pool."""
+        bm = prefix_bm()
+        a = seq_factory([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        b = seq_factory([21, 22, 23, 24, 25, 26, 27, 28, 29])
+        ret = WaitingRetention(bm)
+        ret.set_heads([a, b])
+        ret.clear()
+        ret.set_heads([a])
+        assert set(bm.full_prompt_chain(a)) <= set(bm.kv.retention)
+
     def test_fit_does_not_change(self, seq_factory):
         bm = prefix_bm()
         a = seq_factory([1, 2, 3, 4, 5, 6, 7, 8, 9])
