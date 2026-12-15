@@ -936,6 +936,10 @@ class AtomActorWorker(BaseWorker):
         after = float(torch.cuda.memory_reserved())
         if drain and getattr(self, "_vram_count_offset", None) is not None:
             wait_s, timed_out = self._wait_until_cleared(free_before, before - after)
+        elif after >= before and not drain:
+            # There are no newly released segments to wait for. A KV wake
+            # still drains earlier releases, even if this call freed nothing.
+            wait_s, timed_out = 0.0, False
         else:
             wait_s, timed_out = self._wait_until_free(
                 used_before, free_before, before - after, need_free_bytes
@@ -948,12 +952,18 @@ class AtomActorWorker(BaseWorker):
         }
 
     @staticmethod
+    @functools.lru_cache(maxsize=16)
+    def _vram_counter_path(device: int) -> str:
+        p = torch.cuda.get_device_properties(device)
+        bdf = f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
+        return f"/sys/bus/pci/devices/{bdf}/mem_info_vram_used"
+
+    @staticmethod
     def _device_vram_used() -> float | None:
-        """The driver's used-VRAM count of this process's device, from sysfs."""
+        """Read the current count each time. Only the PCI path is stable."""
         try:
-            p = torch.cuda.get_device_properties(torch.cuda.current_device())
-            bdf = f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
-            with open(f"/sys/bus/pci/devices/{bdf}/mem_info_vram_used") as f:
+            path = AtomActorWorker._vram_counter_path(torch.cuda.current_device())
+            with open(path) as f:
                 return float(f.read())
         except (AttributeError, OSError, RuntimeError, ValueError):
             return None

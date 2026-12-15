@@ -1755,18 +1755,15 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     flat = torch.empty(
                         group[-1][1] + group[-1][2], dtype=torch.uint8, device="cuda"
                     )
-                    local = deque()
                     for i, off, n in group:
                         tensor = own_next(*metas[i])
                         flat[off : off + n].copy_(tensor.reshape(-1).view(torch.uint8))
-                        local.append((metas[i][0], tensor))
-                    del tensor
+                        # Non-sinks drain the stream. Yield each source now so
+                        # the gather queue does not retain another full chunk.
+                        yield metas[i][0], tensor
+                        del tensor
                     dist.send(flat, dst=sink, group=pp_group)
                     del flat
-                    # Keep the lazy consumer from holding an entire packed
-                    # buffer while the sender starts assembling its next one.
-                    while local:
-                        yield local.popleft()
             elif is_sink:
                 src_global = members[src]
                 for group in _pp_chunk_plan(metas, chunk_bytes):

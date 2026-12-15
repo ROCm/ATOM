@@ -268,6 +268,49 @@ def test_moe_export_forwards_target_and_preserves_router_bias(
     assert names == (["expert", "router_bias"] if family == "DSV3" else ["expert"])
 
 
+def test_pp_packed_sender_releases_materialized_gathers(monkeypatch):
+    import weakref
+
+    # Simulate a remote TP stage. The consumer drops each local result.
+    metas = [(f"p{i}", (4,), torch.float32) for i in range(4)]
+    monkeypatch.setattr(eng.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(eng.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(eng.dist, "get_global_rank", lambda group, rank: rank)
+    allocate = torch.empty
+    monkeypatch.setattr(
+        torch, "empty", lambda shape, dtype, device: allocate(shape, dtype=dtype)
+    )
+    sources = []
+    sent = []
+
+    def gather(k, shape, dtype):
+        # An iterator can still hold its previous yield, but not the whole group.
+        assert all(ref() is None for ref in sources[:-1])
+        tensor = torch.full(shape, float(len(sources)), dtype=dtype)
+        sources.append(weakref.ref(tensor))
+        return tensor
+
+    def send(tensor, dst, group):
+        assert dst == 0
+        sent.append(tensor.clone())
+
+    monkeypatch.setattr(eng.dist, "send", send)
+    pairs = eng.MegatronNativeEngine._stream_to_sink(
+        0, object(), 1, [[], metas], 1024, gather, lambda: None
+    )
+    for i, (k, t) in enumerate(pairs):
+        assert k == f"p{i}" and t.tolist() == [float(i)] * 4
+        del t
+    assert len(sources) == 4 and len(sent) == 1
+    assert all(ref() is None for ref in sources)
+    group = next(iter(eng._pp_chunk_plan(metas, 1024)))
+    for i, offset, nbytes in group:
+        assert (
+            sent[0][offset : offset + nbytes].view(torch.float32).tolist()
+            == [float(i)] * 4
+        )
+
+
 def test_pp_broadcast_releases_previous_buffer_before_next_allocation(monkeypatch):
     import weakref
 

@@ -5487,7 +5487,7 @@ class RLTrainer:
 
         mask = response_mask.bool()
         # Loss masking can leave holes. Count positions on the original
-        # generated response and compare only tokens retained by the loss.
+        # response. Compare the finite-filtered mask before rejection sampling.
         if generation_mask is None:
             generation_mask = response_mask
         positions = generation_mask[..., :width].long().cumsum(dim=-1) - 1

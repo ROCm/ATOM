@@ -72,6 +72,27 @@ def test_atom_unknown_export_size_waits_for_full_release(tmp_path):
     assert RLTrainer._atom_weight_wake_bytes(stub) is None
 
 
+@pytest.mark.parametrize("keep_fp32", [False, True])
+def test_atom_export_size_uses_worker_wire_precision(tmp_path, monkeypatch, keep_fp32):
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    monkeypatch.setenv("ATOMRL_SYNC_FP32", "1" if keep_fp32 else "0")
+    worker = object.__new__(AtomActorWorker)
+    worker._engine = object.__new__(MegatronBaseEngine)
+    stub, _ = _stub(_checkpoint(tmp_path, 64 * GiB), bucket_mb=1)
+
+    def invoke(method):
+        return [getattr(worker, method)()]
+
+    stub._actor_wg.execute_all_sync = invoke
+    assert RLTrainer._atom_weight_wake_bytes(stub) is None
+    del stub._atom_wake_bytes
+    worker._engine._export_sizes = (1 << 20, 512)
+    capacity = (4 if keep_fp32 else 2) << 20
+    assert RLTrainer._atom_weight_wake_bytes(stub) == 48 * GiB + 4 * capacity
+
+
 def test_vllm_waits_for_the_whole_release(tmp_path):
     # vLLM on ROCm keeps its weights resident and wakes its KV cache instead,
     # which needs everything the actors released.

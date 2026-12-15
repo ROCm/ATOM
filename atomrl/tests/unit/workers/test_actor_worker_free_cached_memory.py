@@ -138,6 +138,54 @@ def test_drain_waits_until_the_driver_has_cleared_the_earlier_release(monkeypatc
     assert len(sleeps) == 2
 
 
+def test_release_reads_the_selected_device_and_skips_redundant_poll(monkeypatch):
+    from io import StringIO
+
+    AtomActorWorker._vram_counter_path.cache_clear()
+    worker = object.__new__(AtomActorWorker)
+    props = SimpleNamespace(pci_domain_id=0x10, pci_bus_id=0xAB, pci_device_id=0x1B)
+    calls = []
+    paths = []
+
+    def properties(device):
+        calls.append(device)
+        return props
+
+    def read_counter(path):
+        paths.append(path)
+        return StringIO("107374182400\n")
+
+    _fake_cuda(monkeypatch, [200 * GB], [100 * GB] * 4)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 27)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    monkeypatch.setattr(actor_worker, "open", read_counter, raising=False)
+    for _ in range(2):
+        worker.free_cached_memory()
+        assert worker._vram_count_offset == 0
+    assert paths == ["/sys/bus/pci/devices/0010:ab:1b.0/mem_info_vram_used"] * 2
+    assert calls == [27]
+
+
+def test_release_falls_back_when_device_counter_is_missing(monkeypatch):
+    worker = object.__new__(AtomActorWorker)
+    props = SimpleNamespace(pci_domain_id=0, pci_bus_id=0, pci_device_id=1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 28)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    paths = []
+
+    def missing(path):
+        paths.append(path)
+        raise FileNotFoundError(path)
+
+    _fake_cuda(monkeypatch, [20 * GB, 60 * GB, 190 * GB], [270 * GB, 100 * GB])
+    sleeps = []
+    _fake_clock(monkeypatch, sleeps.append)
+    monkeypatch.setattr(actor_worker, "open", missing, raising=False)
+    stats = worker.free_cached_memory()
+    assert paths and paths[0] == "/sys/bus/pci/devices/0000:00:01.0/mem_info_vram_used"
+    assert len(sleeps) == 1 and not stats["free_wait_timed_out"]
+
+
 def test_release_drops_the_cached_rope_tables_first(monkeypatch):
     """Each cached RoPE table pins a whole freed segment; they go before the release."""
     import sys
@@ -155,22 +203,28 @@ def test_release_drops_the_cached_rope_tables_first(monkeypatch):
     RotaryEmbedding.forward.cache_clear = lambda: order.append("rope")
     mod.RotaryEmbedding = RotaryEmbedding
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
-    _fake_cuda(monkeypatch, [200 * GB], [100 * GB] * 4)
+    _fake_cuda(monkeypatch, [200 * GB], [100 * GB] * 8)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: order.append("empty"))
     _no_sysfs(monkeypatch)
     _fake_clock(monkeypatch, lambda s: None)
 
     from atomrl.engine.training.fsdp_engine import FSDP2Engine
     from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+    from atomrl.engine.training.megatron_engine import MegatronEngine
+    from atomrl.engine.training.megatron_lumen_dsv4_engine import (
+        MegatronLumenDSV4Engine,
+    )
 
     worker = object.__new__(AtomActorWorker)
     worker._engine = object.__new__(FSDP2Engine)
     worker.free_cached_memory()
     assert order == ["empty"]
-    order.clear()
-    worker._engine = object.__new__(MegatronBaseEngine)
-    worker.free_cached_memory()
-    assert order == ["rope", "empty"]
+
+    for cls in (MegatronBaseEngine, MegatronEngine, MegatronLumenDSV4Engine):
+        order.clear()
+        worker._engine = object.__new__(cls)
+        worker.free_cached_memory()
+        assert order == ["rope", "empty"]
 
 
 def test_drain_falls_back_to_runtime_when_sysfs_disappears(monkeypatch) -> None:

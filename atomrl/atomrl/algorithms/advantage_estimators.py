@@ -641,19 +641,28 @@ def compute_remax_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto
     """ReMax with reward baseline subtraction.
     (verl/trainer/ppo/core_algos.py L732-765, arxiv 2310.10505)
     """
-    rewards = _get_token_level_rewards(batch)
+    rewards = batch.tensors["rewards"]
     mask = _response_mask_from_batch(batch)
-    mask_f = mask.float() if mask is not None else torch.ones_like(rewards)
-
-    baselines = batch.tensors.get("reward_baselines")
-    if baselines is None:
-        baselines = torch.zeros(rewards.shape[0], device=rewards.device)
-    if baselines.dim() > 1:
-        baselines = baselines.squeeze(-1)
+    if rewards.dim() == 1:
+        rewards = rewards.unsqueeze(-1)
+    if mask is None:
+        mask = torch.ones_like(rewards, dtype=torch.bool)
+    else:
+        # Preserve the promotion from multiplying by the float response mask.
+        rewards = rewards.to(torch.promote_types(rewards.dtype, torch.float32))
 
     with torch.no_grad():
-        returns = (rewards * mask_f).flip(dims=[-1]).cumsum(dim=-1).flip(dims=[-1])
-        advantages = returns - baselines.unsqueeze(-1) * mask_f
+        # A scalar terminal reward contributes to every valid token, even
+        # when the rollout guard removed tokens inside the response.
+        if rewards.size(-1) == 1:
+            returns = rewards.expand_as(mask)
+        else:
+            valid_rewards = rewards.masked_fill(~mask, 0)
+            returns = valid_rewards.flip(-1).cumsum(-1).flip(-1)
+        returns = returns.masked_fill(~mask, 0)
+        baselines = batch.tensors.get("reward_baselines")
+        adjusted = returns if baselines is None else returns - baselines.reshape(-1, 1)
+        advantages = adjusted.masked_fill(~mask, 0)
 
     batch.tensors["advantages"] = advantages
     batch.tensors["returns"] = returns

@@ -1188,6 +1188,46 @@ def test_atom_sync_refuses_trainer_fp8_at_setup(path, legacy):
     check_setup(cfg, trainer._trainer_path)
 
 
+@pytest.mark.parametrize("kind", ["scalar", "column", "token"])
+def test_native_remax_places_terminal_rewards_on_valid_tokens(kind):
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.core.protocol import DataProto
+
+    trainer = _force_on_policy_trainer(**{"algorithm.force_on_policy_ratio": False})
+    cfg = trainer.config
+    cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    cfg.algorithm.adv_estimator = "remax"
+    bad = float("nan")
+    tensors = trainer._rollout_batch_tensors(
+        sequences=torch.ones(4, 4, dtype=torch.long),
+        seq_mask=torch.ones(4, 4),
+        prompt_lengths=[1] * 4,
+        response_mask=torch.ones(4, 3, dtype=torch.long),
+        old_log_probs=torch.full((4, 3), -1.0),
+        ref_log_probs=None,
+        rewards=torch.tensor([1.0, 2.0, 9.0, 4.0]),
+        rollout_lp=torch.tensor(
+            [[bad, -1.0, bad], [-1.0, bad, -1.0], [bad] * 3, [-1.0] * 3]
+        ),
+        rollout_ragged={},
+    )
+    expected = torch.tensor([[0, 1, 0], [2, 0, 2], [0, 0, 0], [4, 4, 4]]).float()
+    if kind == "column":
+        tensors["rewards"] = tensors["rewards"][:, None]
+    elif kind == "token":
+        tensors["rewards"] = torch.tensor(
+            [[0, 1, 0], [1, 0, 2], [0, 0, 0], [0, 0, 4]]
+        ).float()
+        expected[1, 0] = 3.0
+    baseline = torch.tensor([0.25, 1.0, 8.0, 0.0])[:, None]
+    tensors["reward_baselines"] = baseline
+    mask = tensors["response_mask"].clone()
+    result = GRPOAlgorithm(cfg).compute_advantages(DataProto(tensors=tensors))
+    torch.testing.assert_close(result["returns"], expected)
+    torch.testing.assert_close(result["advantages"], expected - baseline * mask)
+    assert torch.equal(result["response_mask"], mask)
+
+
 @pytest.mark.parametrize("discount", [1.0, 0.5])
 def test_native_reinforce_rewards_skip_holes_and_empty_rows(discount):
     from atomrl.algorithms.grpo import GRPOAlgorithm
@@ -1252,6 +1292,58 @@ def test_explicit_rdma_launch_overrides_inherited_network(role):
         "NCCL_NET_GDR_LEVEL": "PHB",
         "KEEP": "ok",
     }
+
+
+@pytest.mark.parametrize("role", ["actor", "actor+ref", "atom"])
+def test_explicit_rdma_reaches_worker_launch(monkeypatch, role):
+    from atomrl.engine.inference import atom_ray_server
+    from atomrl.insight.api.launch import WorkerSpec, apply_patch
+
+    trainer = _force_on_policy_trainer()
+    trainer._use_atom = True
+    cfg = trainer.config
+    cfg.policy.generation_backend = "atom"
+    cfg.algorithm.name = "grpo"
+    cfg.algorithm.grpo.kl_coeff = 0.1
+    cfg.controller.ray.fuse_actor_ref = role == "actor+ref"
+    cfg.controller.ray.ref_in_actor = False
+    cfg.weight_sync.backend = "rdma"
+    cfg.weight_sync.rdma.hca = "=ionic_1:1"
+    cfg.weight_sync.rdma.interface = "ens3"
+    cfg.weight_sync.rdma.gid_index = 4
+    cfg.weight_sync.rdma.gdr_mode = "required"
+    inherited = {"NCCL_IB_HCA": "mlx5_0", "NCCL_IB_DISABLE": "1"}
+    for key, value in trainer._rdma_env().items():
+        monkeypatch.setenv(key, inherited.get(key, value))
+
+    class ReachedWorker(Exception):
+        pass
+
+    def launch(*args, **kwargs):
+        assert kwargs.get("role", "atom") == role
+        patch = kwargs["launch_hook"].prepare_worker(
+            WorkerSpec(role=role, rank=0, env=inherited)
+        )
+        actual = apply_patch({"env_vars": inherited}, patch)["env_vars"]
+        assert actual["NCCL_IB_HCA"] == "=ionic_1:1"
+        assert actual["NCCL_IB_DISABLE"] == "0"
+        assert actual["NCCL_IB_GID_INDEX"] == "4"
+        assert actual["NCCL_SOCKET_IFNAME"] == "ens3"
+        assert actual["NCCL_NET_GDR_LEVEL"] == "PHB"
+        raise ReachedWorker
+
+    cluster = SimpleNamespace(init=lambda: None, create_pool=lambda *a, **kw: object())
+    monkeypatch.setattr(rl_trainer, "RayCluster", lambda _: cluster)
+    monkeypatch.setattr(rl_trainer, "RayWorkerGroup", launch)
+    monkeypatch.setattr(rl_trainer, "create_fused_worker_cls", lambda *a, **kw: object)
+    monkeypatch.setattr(atom_ray_server, "ATOMReplicaManager", launch)
+    with pytest.raises(ReachedWorker):
+        if role == "atom":
+            trainer._actor_wg = object()
+            gen = cfg.policy.generation
+            trainer._setup_ray_atom_rollout("model", gen.vllm_cfg, gen.atom_cfg)
+        else:
+            trainer._setup_ray_controller()
 
 
 def test_atom_wake_budget_respects_the_engine_tp_override(tmp_path) -> None:
