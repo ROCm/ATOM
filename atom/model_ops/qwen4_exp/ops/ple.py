@@ -15,17 +15,20 @@ def _advance_ngram_state_kernel(
     Ids,
     Starts,
     State,
+    StateOut,
     In,
     Out,
     Has,
     Context,
     Accepted,
-    stride_ids,
-    stride_starts,
-    stride_state_slot,
-    stride_state_col,
-    stride_in,
-    stride_out,
+    stride_ids: tl.int64,
+    stride_starts: tl.int64,
+    stride_state_slot: tl.int64,
+    stride_state_col: tl.int64,
+    stride_out_slot: tl.int64,
+    stride_out_col: tl.int64,
+    stride_in: tl.int64,
+    stride_out: tl.int64,
     WIDTH: tl.constexpr,
     CAPACITY: tl.constexpr,
     SPEC: tl.constexpr,
@@ -64,7 +67,7 @@ def _advance_ngram_state_kernel(
         past, tl.minimum(tl.maximum(WIDTH + position - start, 0), WIDTH - 1), axis=0
     )
     tl.store(
-        State + dst * stride_state_slot + j * stride_state_col,
+        StateOut + dst.to(tl.int64) * stride_out_slot + j.to(tl.int64) * stride_out_col,
         tl.where(position >= start, token, carried),
         valid & (j < CAPACITY),
     )
@@ -80,6 +83,7 @@ def advance_ngram_state(
     eos_token_id: int,
     history_width: int | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
+    state_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Read each request's context and commit its actual input tokens on GPU.
 
@@ -87,16 +91,21 @@ def advance_ngram_state(
     destinations are unique, and a shared fork source is read-only. Cold or
     padded requests read EOS; empty/padded requests never write state. Even a
     one-token chunk writes a complete destination window.
+
+    When ``state_out`` is given, the updated (or speculative) window is written
+    into ``state_out`` while reading history from ``state``.
     """
     requests = state_indices_out.numel()
+    out_state = state if state_out is None else state_out
     width = state.shape[1] if history_width is None else history_width
-    capacity = state.shape[1] if num_accepted_tokens is not None else width
+    capacity = out_state.shape[1] if num_accepted_tokens is not None else width
     context = state.new_empty((requests, width))
     if requests and width:
         _advance_ngram_state_kernel[(requests,)](
             input_ids,
             query_start_loc,
             state,
+            out_state,
             state_indices_in,
             state_indices_out,
             has_initial_state,
@@ -106,6 +115,8 @@ def advance_ngram_state(
             query_start_loc.stride(0),
             state.stride(0),
             state.stride(1),
+            out_state.stride(0),
+            out_state.stride(1),
             state_indices_in.stride(0),
             state_indices_out.stride(0),
             width,
@@ -535,6 +546,7 @@ def _conv(
 def _update(
     X,
     S,
+    SOut,
     Starts,
     In,
     Out,
@@ -545,6 +557,8 @@ def _update(
     CAPACITY: tl.constexpr,
     SS0: tl.constexpr,
     SS1: tl.constexpr,
+    OS0: tl.constexpr,
+    OS1: tl.constexpr,
     IS: tl.constexpr,
     OS: tl.constexpr,
     SPEC: tl.constexpr,
@@ -572,7 +586,14 @@ def _update(
     # Each program owns whole histories for its channels: all old entries
     # are loaded before stores, including when src == dst.
     value = tl.where(pos >= start, x, old)
-    tl.store(S + dst * SS0 + c[:, None] * SS1 + j[None, :], value, valid)
+    tl.store(
+        SOut
+        + dst.to(tl.int64) * OS0
+        + c[:, None].to(tl.int64) * OS1
+        + j[None, :].to(tl.int64),
+        value,
+        valid,
+    )
 
 
 def dilated_causal_conv1d(
@@ -585,6 +606,7 @@ def dilated_causal_conv1d(
     has_initial_state: torch.Tensor,
     dilation: int,
     num_accepted_tokens: torch.Tensor | None = None,
+    state_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """SiLU(conv(inputs)), updating only valid, nonempty destination slots.
 
@@ -597,12 +619,19 @@ def dilated_causal_conv1d(
     """
     channels, kernel = weight.shape
     history = (kernel - 1) * dilation
-    capacity = state.shape[2] if num_accepted_tokens is not None else history
+    out_state = state if state_out is None else state_out
+    capacity = out_state.shape[2] if num_accepted_tokens is not None else history
     requests = state_indices_out.numel()
     if inputs.ndim != 2 or inputs.shape[1] != channels or dilation < 1:
         raise ValueError("invalid dilated convolution input geometry")
     if state.shape[1] != channels or state.shape[2] < history or state.stride(2) != 1:
         raise ValueError("state must contain a contiguous history per channel")
+    if (
+        out_state.shape[1] != channels
+        or out_state.shape[2] < capacity
+        or out_state.stride(2) != 1
+    ):
+        raise ValueError("state_out must contain a contiguous window per channel")
     if query_start_loc.numel() != requests + 1:
         raise ValueError("query_start_loc must have requests + 1 entries")
     inputs, weight = inputs.contiguous(), weight.contiguous()
@@ -635,6 +664,7 @@ def dilated_causal_conv1d(
         _update[(requests, triton.cdiv(channels, 32))](
             inputs,
             state,
+            out_state,
             query_start_loc,
             state_indices_in,
             state_indices_out,
@@ -645,6 +675,8 @@ def dilated_causal_conv1d(
             capacity,
             state.stride(0),
             state.stride(1),
+            out_state.stride(0),
+            out_state.stride(1),
             state_indices_in.stride(0),
             state_indices_out.stride(0),
             num_accepted_tokens is not None,
@@ -778,26 +810,35 @@ def write_ple_checkpoint_windows(
 
 @triton.jit
 def _commit_ple_spec_state_kernel(
-    ngram,
-    conv,
+    src_ngram,
+    src_conv,
+    dst_ngram,
+    dst_conv,
     src_slots,
     dst_slots,
     steps,
-    num_slots,
-    src_stride,
-    dst_stride,
-    step_stride,
-    ngram_stride_slot,
-    ngram_stride_col,
-    conv_stride_slot,
-    conv_stride_channel,
-    conv_stride_pos,
+    src_num_slots: tl.int64,
+    dst_num_slots: tl.int64,
+    src_stride: tl.int64,
+    dst_stride: tl.int64,
+    step_stride: tl.int64,
+    src_ngram_stride_slot: tl.int64,
+    src_ngram_stride_col: tl.int64,
+    dst_ngram_stride_slot: tl.int64,
+    dst_ngram_stride_col: tl.int64,
+    src_conv_stride_slot: tl.int64,
+    src_conv_stride_channel: tl.int64,
+    src_conv_stride_pos: tl.int64,
+    dst_conv_stride_slot: tl.int64,
+    dst_conv_stride_channel: tl.int64,
+    dst_conv_stride_pos: tl.int64,
     CHANNELS: tl.constexpr,
     WIDTH: tl.constexpr,
     NGRAM_CAP: tl.constexpr,
     HISTORY: tl.constexpr,
     CONV_CAP: tl.constexpr,
     ALLOW_FULL_REJECT: tl.constexpr,
+    INPLACE: tl.constexpr,
     BLOCK_C: tl.constexpr,
     BLOCK_NGRAM: tl.constexpr,
     BLOCK_CONV: tl.constexpr,
@@ -807,7 +848,7 @@ def _commit_ple_spec_state_kernel(
     src = tl.load(src_slots + req * src_stride).to(tl.int64)
     dst = tl.load(dst_slots + req * dst_stride).to(tl.int64)
     step = tl.load(steps + req * step_stride).to(tl.int64)
-    if src < 0 or dst < 0 or src >= num_slots or dst >= num_slots:
+    if src < 0 or dst < 0 or src >= src_num_slots or dst >= dst_num_slots:
         return
     if ALLOW_FULL_REJECT:
         if step < -1:
@@ -816,18 +857,20 @@ def _commit_ple_spec_state_kernel(
         if step < 0:
             return
     shift = step + 1
-    if src == dst and shift == 0:
+    if INPLACE and src == dst and shift == 0:
         return
     if channel_block == 0 and WIDTH > 0 and shift + WIDTH <= NGRAM_CAP:
         j = tl.arange(0, BLOCK_NGRAM).to(tl.int64)
         mask = j < WIDTH
         vals = tl.load(
-            ngram + src * ngram_stride_slot + (shift + j) * ngram_stride_col,
+            src_ngram
+            + src * src_ngram_stride_slot
+            + (shift + j) * src_ngram_stride_col,
             mask=mask,
             other=0,
         )
         tl.store(
-            ngram + dst * ngram_stride_slot + j * ngram_stride_col,
+            dst_ngram + dst * dst_ngram_stride_slot + j * dst_ngram_stride_col,
             vals,
             mask=mask,
         )
@@ -836,18 +879,18 @@ def _commit_ple_spec_state_kernel(
         h = tl.arange(0, BLOCK_CONV).to(tl.int64)
         mask = (c[:, None] < CHANNELS) & (h[None, :] < HISTORY)
         vals = tl.load(
-            conv
-            + src * conv_stride_slot
-            + c[:, None] * conv_stride_channel
-            + (shift + h[None, :]) * conv_stride_pos,
+            src_conv
+            + src * src_conv_stride_slot
+            + c[:, None] * src_conv_stride_channel
+            + (shift + h[None, :]) * src_conv_stride_pos,
             mask=mask,
             other=0,
         )
         tl.store(
-            conv
-            + dst * conv_stride_slot
-            + c[:, None] * conv_stride_channel
-            + h[None, :] * conv_stride_pos,
+            dst_conv
+            + dst * dst_conv_stride_slot
+            + c[:, None] * dst_conv_stride_channel
+            + h[None, :] * dst_conv_stride_pos,
             vals,
             mask=mask,
         )
@@ -863,61 +906,211 @@ def commit_ple_spec_state(
     history_width: int,
     conv_state_len: int,
     allow_full_reject: bool = True,
+    dst_ngram_state: torch.Tensor | None = None,
+    dst_conv_state: torch.Tensor | None = None,
 ) -> None:
     """Shift or snapshot accepted speculative PLE windows into `[0, width)`.
 
     During deferred-commit TARGET_VERIFY (`num_accepted_tokens=zeros`),
     `advance_ngram_state` and `dilated_causal_conv1d` read the committed window
-    from `[0, width)` and write `width + draft_token_num` columns: the
-    pre-verify window at `[0, width)` followed by every candidate token at
-    `[width, width + draft_token_num)`.
+    from `[0, width)` and write `width + draft_token_num` columns into the
+    speculative buffer: the pre-verify window at `[0, width)` followed by every
+    candidate token at `[width, width + draft_token_num)`.
 
     After verify resolves `step_indices` (`-1` for 0 accepted / full reject,
     `0 .. draft_token_num - 1` for `1 .. draft_token_num` accepted), columns
     `[step + 1, step + 1 + width)` hold the exact history after `step + 1`
-    accepted tokens. When `allow_full_reject=True` (live commit), `step == -1`
-    maps to shift 0 so the pre-verify window is preserved (or copied when
-    `dst_slots != src_slots`). When `allow_full_reject=False` (radix track
-    snapshot), `step < 0` skips the row so untracked slots are untouched.
+    accepted tokens and are written to `[0, width)` of `dst_ngram_state` /
+    `dst_conv_state` (defaulting to in-place `ngram_state` / `conv_state`).
     """
     n = int(src_slots.numel())
     if n == 0:
         return
-    if ngram_state.ndim != 2 or conv_state.ndim != 3:
+    dst_ngram = ngram_state if dst_ngram_state is None else dst_ngram_state
+    dst_conv = conv_state if dst_conv_state is None else dst_conv_state
+    if (
+        ngram_state.ndim != 2
+        or conv_state.ndim != 3
+        or dst_ngram.ndim != 2
+        or dst_conv.ndim != 3
+    ):
         raise ValueError("PLE state tensors must be 2D ngram and 3D conv")
     if ngram_state.shape[0] != conv_state.shape[0]:
         raise ValueError("PLE ngram and conv pools must have matching slot counts")
+    if dst_ngram.shape[0] != dst_conv.shape[0]:
+        raise ValueError("PLE destination pools must have matching slot counts")
+    if conv_state.shape[1] != dst_conv.shape[1]:
+        raise ValueError("PLE source and destination conv channels must match")
     width = int(history_width)
     history = int(conv_state_len)
     ngram_cap = int(ngram_state.shape[1])
     conv_cap = int(conv_state.shape[2])
     if ngram_cap < width or conv_cap < history:
         raise ValueError("PLE state pool is narrower than model history")
+    if dst_ngram.shape[1] < width or dst_conv.shape[2] < history:
+        raise ValueError("PLE destination pool is narrower than model history")
     if width <= 0 and history <= 0:
         return
     channels = int(conv_state.shape[1])
+    inplace = (
+        dst_ngram.data_ptr() == ngram_state.data_ptr()
+        and dst_conv.data_ptr() == conv_state.data_ptr()
+    )
     grid = (n, max(triton.cdiv(channels, 32), 1))
     _commit_ple_spec_state_kernel[grid](
         ngram_state,
         conv_state,
+        dst_ngram,
+        dst_conv,
         src_slots,
         dst_slots,
         step_indices,
         int(ngram_state.shape[0]),
+        int(dst_ngram.shape[0]),
         src_slots.stride(0),
         dst_slots.stride(0),
         step_indices.stride(0),
         ngram_state.stride(0),
         ngram_state.stride(1),
+        dst_ngram.stride(0),
+        dst_ngram.stride(1),
         conv_state.stride(0),
         conv_state.stride(1),
         conv_state.stride(2),
+        dst_conv.stride(0),
+        dst_conv.stride(1),
+        dst_conv.stride(2),
         CHANNELS=channels,
         WIDTH=width,
         NGRAM_CAP=ngram_cap,
         HISTORY=history,
         CONV_CAP=conv_cap,
         ALLOW_FULL_REJECT=allow_full_reject,
+        INPLACE=inplace,
+        BLOCK_C=32,
+        BLOCK_NGRAM=triton.next_power_of_2(max(width, 1)),
+        BLOCK_CONV=triton.next_power_of_2(max(history, 1)),
+    )
+
+
+@triton.jit
+def _copy_ple_state_slots_kernel(
+    ngram,
+    conv,
+    src_slots,
+    dst_slots,
+    track_mask,
+    num_slots: tl.int64,
+    src_stride: tl.int64,
+    dst_stride: tl.int64,
+    mask_stride: tl.int64,
+    ngram_stride_slot: tl.int64,
+    ngram_stride_col: tl.int64,
+    conv_stride_slot: tl.int64,
+    conv_stride_channel: tl.int64,
+    conv_stride_pos: tl.int64,
+    HAS_MASK: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    HISTORY: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    BLOCK_NGRAM: tl.constexpr,
+    BLOCK_CONV: tl.constexpr,
+):
+    req = tl.program_id(0).to(tl.int64)
+    channel_block = tl.program_id(1)
+    if HAS_MASK:
+        keep = tl.load(track_mask + req * mask_stride)
+        if keep == 0:
+            return
+    src = tl.load(src_slots + req * src_stride).to(tl.int64)
+    dst = tl.load(dst_slots + req * dst_stride).to(tl.int64)
+    if src < 0 or dst < 0 or src >= num_slots or dst >= num_slots or src == dst:
+        return
+    if channel_block == 0 and WIDTH > 0:
+        j = tl.arange(0, BLOCK_NGRAM).to(tl.int64)
+        m = j < WIDTH
+        vals = tl.load(
+            ngram + src * ngram_stride_slot + j * ngram_stride_col,
+            mask=m,
+            other=0,
+        )
+        tl.store(
+            ngram + dst * ngram_stride_slot + j * ngram_stride_col,
+            vals,
+            mask=m,
+        )
+    if HISTORY > 0:
+        c = (channel_block * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
+        h = tl.arange(0, BLOCK_CONV).to(tl.int64)
+        m = (c[:, None] < CHANNELS) & (h[None, :] < HISTORY)
+        vals = tl.load(
+            conv
+            + src * conv_stride_slot
+            + c[:, None] * conv_stride_channel
+            + h[None, :] * conv_stride_pos,
+            mask=m,
+            other=0,
+        )
+        tl.store(
+            conv
+            + dst * conv_stride_slot
+            + c[:, None] * conv_stride_channel
+            + h[None, :] * conv_stride_pos,
+            vals,
+            mask=m,
+        )
+
+
+def copy_ple_state_slots(
+    ngram_state: torch.Tensor,
+    conv_state: torch.Tensor,
+    src_slots: torch.Tensor,
+    dst_slots: torch.Tensor,
+    track_mask: torch.Tensor | None = None,
+    num_reqs: int | None = None,
+) -> None:
+    """Copy committed PLE windows for masked rows without host sync.
+
+    Used at decode radix-tracking boundaries (eager decode and post-replay
+    decode CUDA-graph epilogue) so tracked slots hold the exact PLE windows
+    beside GDN's conv/SSM snapshot. Negative / out-of-range slots (CUDA-graph
+    padding sentinels) are skipped safely on device.
+    """
+    n = int(src_slots.shape[0]) if num_reqs is None else int(num_reqs)
+    if n <= 0:
+        return
+    if ngram_state.ndim != 2 or conv_state.ndim != 3:
+        raise ValueError("PLE state tensors must be 2D ngram and 3D conv")
+    if ngram_state.shape[0] != conv_state.shape[0]:
+        raise ValueError("PLE ngram and conv pools must have matching slot counts")
+    channels = int(conv_state.shape[1])
+    width = int(ngram_state.shape[1])
+    history = int(conv_state.shape[2])
+    if width <= 0 and history <= 0:
+        return
+    has_mask = track_mask is not None
+    mask_tensor = track_mask if has_mask else src_slots
+    grid = (n, max(triton.cdiv(channels, 32), 1))
+    _copy_ple_state_slots_kernel[grid](
+        ngram_state,
+        conv_state,
+        src_slots,
+        dst_slots,
+        mask_tensor,
+        int(ngram_state.shape[0]),
+        src_slots.stride(0),
+        dst_slots.stride(0),
+        mask_tensor.stride(0),
+        ngram_state.stride(0),
+        ngram_state.stride(1),
+        conv_state.stride(0),
+        conv_state.stride(1),
+        conv_state.stride(2),
+        HAS_MASK=has_mask,
+        CHANNELS=channels,
+        WIDTH=width,
+        HISTORY=history,
         BLOCK_C=32,
         BLOCK_NGRAM=triton.next_power_of_2(max(width, 1)),
         BLOCK_CONV=triton.next_power_of_2(max(history, 1)),

@@ -3,151 +3,256 @@
 """CPU regression tests for SGLang Qwen4Exp PLE speculative state lifecycle.
 
 Collected by `.github/scripts/run_unit_tests.sh` (plain CPU runner, no GPU,
-no aiter, no SGLang). Every dependency stub is test-scoped via `monkeypatch`.
+no aiter, no SGLang). Stubbed imports live inside a yielding fixture that
+restores `sys.modules` and every pre-existing parent package namespace on
+teardown (matching `tests/aiter_stub.py`), so no production module is ever
+left cached against test stand-ins.
 """
 
 from __future__ import annotations
 
+import importlib
 import sys
+from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 
+import pytest
 import torch
 
-from atom.plugin.sglang.qwen4_exp_pd import NativePLESlotState, register_ple_slot_state
+
+@dataclass
+class _StubPLEMetadata:
+    query_start_loc: torch.Tensor
+    ngram_state: torch.Tensor
+    state_indices_in: torch.Tensor
+    state_indices_out: torch.Tensor
+    has_initial_state: torch.Tensor
+    conv_state: torch.Tensor
+    num_accepted_tokens: torch.Tensor | None = None
+    checkpoint_targets: dict | None = None
+    conv_state_out: torch.Tensor | None = None
+    ngram_state_out: torch.Tensor | None = None
 
 
-def _import_bridge_with_stubs(monkeypatch):
-    """Import `qwen4_exp_bridge` without aiter/triton native libs on CPU runners."""
-    if "atom.plugin.sglang.qwen4_exp_bridge" not in sys.modules:
-        fake_qwen4_attn = ModuleType("atom.model_ops.attentions.qwen4_exp_attn")
+@pytest.fixture
+def ple_plugin_modules():
+    """Import SGLang PLE bridge/PD/ReplaySSM modules under scoped stubs.
 
-        class _PLEMetadata:
-            def __init__(self, **kwargs):
-                for k, v in kwargs.items():
-                    setattr(self, k, v)
+    Snapshots `sys.modules` and pre-existing `atom.*` / `sglang.*` package
+    namespaces before installing stand-ins, and restores everything on
+    teardown so later tests never see stub-bound production modules.
+    """
+    saved_modules = dict(sys.modules)
+    tracked_prefixes = ("atom", "sglang", "aiter", "triton")
+    saved_namespaces = {
+        name: dict(vars(mod))
+        for name, mod in saved_modules.items()
+        if mod is not None
+        and any(name == p or name.startswith(p + ".") for p in tracked_prefixes)
+    }
 
-        class _QSAMetadata:
-            def __init__(self, **kwargs):
-                for k, v in kwargs.items():
-                    setattr(self, k, v)
+    target_mods = (
+        "atom.plugin.sglang.qwen4_exp_bridge",
+        "atom.plugin.sglang.qwen4_exp_pd",
+        "atom.plugin.sglang.attention_backend.gdn_replayssm",
+        "atom.plugin.sglang.attention_backend.attention_gdn",
+    )
+    for mod_name in target_mods:
+        sys.modules.pop(mod_name, None)
 
-        fake_qwen4_attn.Qwen4ExpPLEMetadata = _PLEMetadata
-        fake_qwen4_attn.Qwen4ExpQSAMetadata = _QSAMetadata
-        monkeypatch.setitem(
-            sys.modules, "atom.model_ops.attentions.qwen4_exp_attn", fake_qwen4_attn
+    stub_attn = ModuleType("atom.model_ops.attentions.qwen4_exp_attn")
+    stub_attn.Qwen4ExpPLEMetadata = _StubPLEMetadata
+    stub_attn.Qwen4ExpQSAMetadata = SimpleNamespace
+    sys.modules["atom.model_ops.attentions.qwen4_exp_attn"] = stub_attn
+
+    stub_qsa = ModuleType("atom.model_ops.qwen4_exp.ops.qsa")
+    stub_qsa.QSA_COMPRESS_RATIO = 4
+    stub_qsa.QSA_PAGE_SIZE = 16
+    stub_qsa.QSA_TOPK_BLOCKS = 32
+    stub_qsa.QSA_WINDOW_BLOCKS = 8
+    stub_qsa.flydsl_qsa_prefill_geometry = lambda *a, **kw: None
+    sys.modules["atom.model_ops.qwen4_exp.ops.qsa"] = stub_qsa
+
+    stub_replay = ModuleType("atom.model_ops.fla_ops.replayssm")
+    stub_replay.flush_threshold_ok = lambda *a, **kw: True
+    stub_replay.replayssm_flush_wait = lambda *a, **kw: None
+    stub_replay.replayssm_commit = lambda *a, **kw: None
+    stub_replay.replayssm_materialize = lambda *a, **kw: None
+    stub_replay.replayssm_prefill = lambda *a, **kw: None
+    stub_replay.replayssm_ring_slot_bytes = lambda *a, **kw: 0
+    stub_replay.replayssm_verify = lambda *a, **kw: None
+    sys.modules["atom.model_ops.fla_ops.replayssm"] = stub_replay
+
+    try:
+        bridge = importlib.import_module("atom.plugin.sglang.qwen4_exp_bridge")
+        pd_mod = importlib.import_module("atom.plugin.sglang.qwen4_exp_pd")
+        gdn_replayssm = importlib.import_module(
+            "atom.plugin.sglang.attention_backend.gdn_replayssm"
         )
-
-    from atom.plugin.sglang import qwen4_exp_bridge as bridge
-
-    return bridge
-
-
-def _import_gdn_replayssm_with_stubs(monkeypatch):
-    """Import `gdn_replayssm` without triton/aiter on plain CPU runners."""
-    if "atom.plugin.sglang.attention_backend.gdn_replayssm" not in sys.modules:
-        fake_replayssm = ModuleType("atom.model_ops.fla_ops.replayssm")
-        fake_replayssm.flush_threshold_ok = lambda cap, qlen: cap >= 2 * qlen
-        fake_replayssm.replayssm_commit = lambda *a, **kw: None
-        fake_replayssm.replayssm_flush_wait = lambda: "s_waitcnt vmcnt(0)"
-        fake_replayssm.replayssm_materialize = lambda *a, **kw: None
-        monkeypatch.setitem(
-            sys.modules, "atom.model_ops.fla_ops.replayssm", fake_replayssm
+        yield SimpleNamespace(
+            bridge=bridge,
+            pd=pd_mod,
+            gdn_replayssm=gdn_replayssm,
         )
+    finally:
+        for name in list(sys.modules):
+            if name not in saved_modules:
+                sys.modules.pop(name, None)
+        for name, mod in saved_modules.items():
+            sys.modules[name] = mod
+        for name, namespace in saved_namespaces.items():
+            mod = saved_modules[name]
+            vars(mod).clear()
+            vars(mod).update(namespace)
 
-    from atom.plugin.sglang.attention_backend import gdn_replayssm
 
-    return gdn_replayssm
+def _dummy_model():
+    m = SimpleNamespace(parameters=lambda: iter([torch.zeros(1)]))
+    return m
 
 
-def test_ensure_ple_states_includes_deferred_spec_width(monkeypatch):
-    bridge = _import_bridge_with_stubs(monkeypatch)
-
-    class _DummyModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.p = torch.nn.Parameter(torch.zeros(1))
-
-    cfg = SimpleNamespace(
+def _dummy_atom_config(hidden_size: int = 8, hc_count: int = 2, eos: int = 99):
+    return SimpleNamespace(
         hf_config=SimpleNamespace(
-            hidden_size=8,
-            hc_count=4,
+            hidden_size=hidden_size,
+            hc_count=hc_count,
             ngram_size=3,
             ple_conv_kernel_size=4,
-            eos_token_id=248044,
+            ple_layer_ids=[2],
+            eos_token_id=eos,
         ),
         torch_dtype=torch.bfloat16,
     )
 
-    # EAGLE steps=2 -> draft_token_num=3 -> allocate width + 3 so pre-verify
-    # window plus all 3 candidate tokens fit (preserving full-reject rollback).
-    monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 3)
-    spec_model = _DummyModel()
-    conv_spec, ngram_spec = bridge._ensure_ple_states(spec_model, cfg, num_slots=5)
-    assert tuple(conv_spec.shape) == (5, 32, 9 + 3)
-    assert tuple(ngram_spec.shape) == (5, 2 + 3)
-    assert spec_model._atom_ple_conv_history == 9
-    assert spec_model._atom_ple_ngram_width == 2
 
-    # Non-spec serving allocates only the base history widths.
+def test_ensure_ple_states_keeps_committed_pool_fixed_and_allocates_separate_scratch(
+    ple_plugin_modules, monkeypatch
+):
+    bridge = ple_plugin_modules.bridge
+    cfg = _dummy_atom_config()
+
     monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 1)
-    plain_model = _DummyModel()
-    conv_plain, ngram_plain = bridge._ensure_ple_states(plain_model, cfg, num_slots=5)
-    assert tuple(conv_plain.shape) == (5, 32, 9)
-    assert tuple(ngram_plain.shape) == (5, 2)
+    m_plain = _dummy_model()
+    conv1, ngram1 = bridge._ensure_ple_states(m_plain, cfg, num_slots=6)
+    assert conv1.shape == (6, 16, 9)
+    assert ngram1.shape == (6, 2)
+    assert getattr(m_plain, "_atom_ple_conv_spec_state", None) is None
+    assert getattr(m_plain, "_atom_ple_ngram_spec_state", None) is None
+
+    monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 3)
+    m_mtp = _dummy_model()
+    conv3, ngram3 = bridge._ensure_ple_states(m_mtp, cfg, num_slots=6)
+    # Committed pools keep exact fixed committed widths (PD-compatible!).
+    assert conv3.shape == (6, 16, 9)
+    assert ngram3.shape == (6, 2)
+    assert conv3.is_contiguous() and ngram3.is_contiguous()
+    # Speculative verify scratch holds width + draft_token_num columns.
+    assert m_mtp._atom_ple_conv_spec_state.shape == (6, 16, 12)
+    assert m_mtp._atom_ple_ngram_spec_state.shape == (6, 5)
+    assert m_mtp._atom_ple_conv_history == 9
+    assert m_mtp._atom_ple_ngram_width == 2
 
 
-def test_register_ple_slot_state_for_non_pd_serving_is_idempotent_and_copies_slots():
-    siblings = []
+def test_pd_ple_transfer_layout_matches_across_spec_widths_1_and_3(
+    ple_plugin_modules, monkeypatch
+):
+    """Prefill (width 1) and Decode (width 3) peers must advertise identical
+    contiguous PLE slot sizes to Mooncake and round-trip CPU slots cleanly."""
+    bridge = ple_plugin_modules.bridge
+    pd_mod = ple_plugin_modules.pd
+    cfg = _dummy_atom_config()
+
+    class _Pool:
+        def __init__(self):
+            self.siblings = []
+            self.mamba_pool = SimpleNamespace(
+                register_slot_state=lambda s: self.siblings.append(s)
+            )
+
+    monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 1)
+    p_conv, p_ngram = bridge._ensure_ple_states(_dummy_model(), cfg, num_slots=8)
+    p_pool = _Pool()
+    p_sib = pd_mod.register_ple_slot_state(p_pool, p_conv, p_ngram, 99)
+
+    monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 3)
+    d_conv, d_ngram = bridge._ensure_ple_states(_dummy_model(), cfg, num_slots=8)
+    d_pool = _Pool()
+    d_sib = pd_mod.register_ple_slot_state(d_pool, d_conv, d_ngram, 99)
+
+    p_entries = list(p_sib.iter_transfer_state_entries())
+    d_entries = list(d_sib.iter_transfer_state_entries())
+    assert [e[0] for e in p_entries] == [e[0] for e in d_entries]
+    assert [e[3] for e in p_entries] == [e[3] for e in d_entries]
+    for (_, p_t, _, _), (_, d_t, _, _) in zip(p_entries, d_entries):
+        assert p_t.is_contiguous() and d_t.is_contiguous()
+        assert p_t.shape == d_t.shape
+        assert p_t[0].nbytes == d_t[0].nbytes
+        assert p_t.nbytes == d_t.nbytes
+
+    # Cross-peer CPU slot round-trip between width-1 and width-3 peers.
+    p_conv[3].fill_(7.0)
+    p_ngram[3] = torch.tensor([11, 22], dtype=torch.int64)
+    saved = p_sib.get_cpu_slots(torch.tensor([3]))
+    d_sib.load_cpu_slots(saved, torch.tensor([5]))
+    assert torch.equal(d_conv[5], p_conv[3])
+    assert torch.equal(d_ngram[5], p_ngram[3])
+
+
+def test_register_ple_slot_state_for_non_pd_serving_is_idempotent_and_copies_slots(
+    ple_plugin_modules,
+):
+    pd_mod = ple_plugin_modules.pd
 
     class _FakeMambaPool:
+        def __init__(self):
+            self._slot_siblings = []
+
         def register_slot_state(self, state):
-            siblings.append(state)
+            self._slot_siblings.append(state)
 
-        def copy_from(self, src, dst):
-            for s in siblings:
-                s.copy_slots(src, dst)
+        def copy_from(self, src_index, dst_index):
+            for sib in self._slot_siblings:
+                sib.copy_slots(src_index, dst_index)
 
-        def clear_slots(self, idx):
-            for s in siblings:
-                s.reset_slots(idx)
+        def clear_slots(self, indices):
+            for sib in self._slot_siblings:
+                sib.reset_slots(indices)
 
     req_pool = SimpleNamespace(mamba_pool=_FakeMambaPool())
-    conv = torch.arange(4 * 8 * 12, dtype=torch.bfloat16).reshape(4, 8, 12)
-    ngram = torch.arange(4 * 5, dtype=torch.int64).reshape(4, 5)
+    conv = torch.zeros((6, 4, 9), dtype=torch.bfloat16)
+    ngram = torch.full((6, 2), 99, dtype=torch.int64)
+    conv[2].fill_(3.5)
+    ngram[2] = torch.tensor([11, 22], dtype=torch.int64)
 
-    first = register_ple_slot_state(req_pool, conv, ngram, eos=99)
-    assert isinstance(first, NativePLESlotState)
-    assert siblings == [first]
+    sib1 = pd_mod.register_ple_slot_state(req_pool, conv, ngram, 99)
+    sib2 = pd_mod.register_ple_slot_state(req_pool, conv, ngram, 99)
+    assert sib1 is sib2
+    assert len(req_pool.mamba_pool._slot_siblings) == 1
 
-    # Re-registering (e.g. next forward or PD init) refreshes refs without
-    # adding a second sibling to MambaPool.
-    conv2 = conv.clone()
-    ngram2 = ngram.clone()
-    second = register_ple_slot_state(req_pool, conv2, ngram2, eos=77)
-    assert second is first
-    assert len(siblings) == 1
-    assert first.conv is conv2 and first.ngram is ngram2 and first.eos == 77
+    req_pool.mamba_pool.copy_from(
+        torch.tensor([2], dtype=torch.int64), torch.tensor([4], dtype=torch.int64)
+    )
+    assert torch.equal(conv[4], conv[2])
+    assert torch.equal(ngram[4], ngram[2])
 
-    # Non-PD radix restore (`copy_from`) and slot clear propagate to PLE pools.
-    req_pool.mamba_pool.copy_from(torch.tensor([1]), torch.tensor([3]))
-    torch.testing.assert_close(conv2[3], conv2[1])
-    assert torch.equal(ngram2[3], ngram2[1])
-
-    req_pool.mamba_pool.clear_slots(torch.tensor([1]))
-    assert conv2[1].count_nonzero() == 0
-    assert ngram2[1].tolist() == [77] * 5
+    req_pool.mamba_pool.clear_slots(torch.tensor([4], dtype=torch.int64))
+    assert torch.all(conv[4] == 0)
+    assert torch.all(ngram[4] == 99)
 
 
-def test_build_ple_metadata_registers_slot_state_in_non_pd_serving(monkeypatch):
-    bridge = _import_bridge_with_stubs(monkeypatch)
+def test_build_ple_metadata_registers_slot_state_and_wires_prefill_checkpoints(
+    ple_plugin_modules, monkeypatch
+):
+    bridge = ple_plugin_modules.bridge
+    cfg = _dummy_atom_config()
     registered = []
+    req_pool = SimpleNamespace(
+        mamba_pool=SimpleNamespace(register_slot_state=lambda s: registered.append(s)),
+        translate_mamba_indices=lambda x: x + 1,
+    )
+    model = _dummy_model()
 
-    class _DummyModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.p = torch.nn.Parameter(torch.zeros(1))
-
-    class _VerifyMode:
+    class _PrefillMode:
         @staticmethod
         def is_decode_or_idle():
             return False
@@ -158,97 +263,119 @@ def test_build_ple_metadata_registers_slot_state_in_non_pd_serving(monkeypatch):
 
         @staticmethod
         def is_target_verify():
-            return True
+            return False
 
-    mamba_pool = SimpleNamespace(
-        register_slot_state=lambda s: registered.append(s),
-        mamba_cache=SimpleNamespace(temporal=torch.zeros(1, 6, 2, 4, 4)),
-    )
-    req_pool = SimpleNamespace(
-        mamba_pool=mamba_pool,
-        get_mamba_indices=lambda x: x,
-    )
-    idx = torch.tensor([2, 4], dtype=torch.int32)
-    qsl = torch.tensor([0, 3, 6], dtype=torch.int32)
-    linear = SimpleNamespace(
-        forward_metadata=SimpleNamespace(mamba_cache_indices=idx, query_start_loc=qsl),
-        req_to_token_pool=req_pool,
-    )
+        @staticmethod
+        def is_draft_extend_v2():
+            return False
+
     fb = SimpleNamespace(
-        forward_mode=_VerifyMode(),
-        batch_size=2,
-        num_padding=0,
-        spec_info=SimpleNamespace(draft_token_num=3),
-        attn_backend=SimpleNamespace(linear_attn_backend=linear),
+        forward_mode=_PrefillMode(),
+        batch_size=3,
+        num_padding=1,  # only rows 0, 1 are live; row 2 is graph padding
         req_to_token_pool=req_pool,
+        extend_prefix_lens=torch.tensor([0, 0, 0], dtype=torch.int32),
+        extend_seq_lens=torch.tensor([64, 64, 1], dtype=torch.int32),
+        mamba_track_mask=torch.tensor([True, False, True], dtype=torch.bool),
+        mamba_track_indices=torch.tensor([4, 5, 6], dtype=torch.int64),
+        mamba_track_aligned_lens=lambda: torch.tensor([64, 64, 64], dtype=torch.int64),
     )
-    cfg = SimpleNamespace(
-        hf_config=SimpleNamespace(
-            ple_layer_ids=[2],
-            hidden_size=4,
-            hc_count=2,
-            ngram_size=3,
-            ple_conv_kernel_size=4,
-            eos_token_id=248044,
-        ),
-        torch_dtype=torch.bfloat16,
+    gdn_md = SimpleNamespace(
+        non_spec_state_indices_tensor=torch.tensor([1, 2, -1], dtype=torch.int32),
+        non_spec_state_indices_in_tensor=torch.tensor([1, 2, -1], dtype=torch.int32),
+        num_accepted_tokens=None,
     )
     monkeypatch.setattr(bridge, "_use_decode_graph_buffers", lambda _fb: False)
+    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda _fb, _idx: 10)
     monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 3)
+    monkeypatch.setattr(bridge, "_resolve_ple_req_pool", lambda _fb: req_pool)
 
-    model = _DummyModel()
     md = bridge.build_ple_metadata(
-        cfg, fb, torch.arange(6), model=model, gdn_metadata=None
+        cfg, fb, torch.arange(129, dtype=torch.int64), model=model, gdn_metadata=gdn_md
     )
     assert md is not None
-    assert md.num_accepted_tokens.tolist() == [0, 0]
     assert len(registered) == 1
-    assert registered[0].conv is model._atom_ple_conv_state
-    assert registered[0].ngram is model._atom_ple_ngram_state
+    assert registered[0].conv is md.conv_state
+    assert registered[0].ngram is md.ngram_state
+    assert md.conv_state_out is None and md.ngram_state_out is None
+    # Only live, masked row 0 produces a checkpoint target; slot 4 translates -> 5.
+    assert md.checkpoint_targets is not None
+    assert md.checkpoint_targets["rows"].tolist() == [0]
+    assert md.checkpoint_targets["slots"].tolist() == [5]
+    assert md.checkpoint_targets["offs"].tolist() == [64]
 
 
-def test_commit_ple_state_after_mtp_verify_orders_track_before_live_shift(monkeypatch):
-    bridge = _import_bridge_with_stubs(monkeypatch)
+def test_commit_ple_state_after_mtp_verify_writes_scratch_into_committed_pool(
+    ple_plugin_modules, monkeypatch
+):
+    bridge = ple_plugin_modules.bridge
     calls = []
+    fake_ops = ModuleType("atom.model_ops.qwen4_exp.ops.ple")
 
-    fake_ple_ops = ModuleType("atom.model_ops.qwen4_exp.ops.ple")
-    fake_ple_ops.commit_ple_spec_state = lambda ngram, conv, src, dst, steps, *, history_width, conv_state_len, allow_full_reject=True: calls.append(
-        (
-            src.tolist(),
-            dst.tolist(),
-            steps.tolist(),
-            history_width,
-            conv_state_len,
-            allow_full_reject,
+    def _record(
+        ngram,
+        conv,
+        src,
+        dst,
+        steps,
+        *,
+        history_width,
+        conv_state_len,
+        allow_full_reject=True,
+        dst_ngram_state=None,
+        dst_conv_state=None,
+    ):
+        calls.append(
+            (
+                ngram is spec_ngram,
+                conv is spec_conv,
+                dst_ngram_state is committed_ngram,
+                dst_conv_state is committed_conv,
+                src.tolist(),
+                dst.tolist(),
+                steps.tolist(),
+                history_width,
+                conv_state_len,
+                allow_full_reject,
+            )
         )
-    )
-    monkeypatch.setitem(sys.modules, "atom.model_ops.qwen4_exp.ops.ple", fake_ple_ops)
 
-    native = SimpleNamespace(
-        _atom_ple_conv_state=torch.zeros(8, 32, 12, dtype=torch.bfloat16),
-        _atom_ple_ngram_state=torch.zeros(8, 5, dtype=torch.int64),
+    fake_ops.commit_ple_spec_state = _record
+    monkeypatch.setitem(sys.modules, "atom.model_ops.qwen4_exp.ops.ple", fake_ops)
+
+    committed_conv = torch.zeros((8, 16, 9), dtype=torch.bfloat16)
+    committed_ngram = torch.zeros((8, 2), dtype=torch.int64)
+    spec_conv = torch.zeros((8, 16, 12), dtype=torch.bfloat16)
+    spec_ngram = torch.zeros((8, 5), dtype=torch.int64)
+    lm = SimpleNamespace(
+        _atom_ple_conv_state=committed_conv,
+        _atom_ple_ngram_state=committed_ngram,
+        _atom_ple_conv_spec_state=spec_conv,
+        _atom_ple_ngram_spec_state=spec_ngram,
         _atom_ple_conv_history=9,
         _atom_ple_ngram_width=2,
     )
-    wrapper = SimpleNamespace(_atom_lm=native)
+    wrapper = SimpleNamespace(_atom_lm=lm)
+
     bridge.commit_ple_state_after_mtp_verify(
         wrapper,
-        torch.tensor([3, 5, -1], dtype=torch.int32),
+        torch.tensor([3, 1, -1], dtype=torch.int32),
         torch.tensor([2, -1], dtype=torch.int64),
-        track_idx=torch.tensor([6, 7], dtype=torch.int32),
+        track_idx=torch.tensor([6, 7], dtype=torch.int64),
         steps_to_track=torch.tensor([1, -1], dtype=torch.int64),
     )
-    # Track snapshot (allow_full_reject=False) must precede live shift
-    # (allow_full_reject=True, so step=-1 restores/keeps pre-verify window).
+
     assert calls == [
-        ([3, 5], [6, 7], [1, -1], 2, 9, False),
-        ([3, 5], [3, 5], [2, -1], 2, 9, True),
+        (True, True, True, True, [3, 1], [6, 7], [1, -1], 2, 9, False),
+        (True, True, True, True, [3, 1], [3, 1], [2, -1], 2, 9, True),
     ]
 
 
-def test_replayssm_fallback_and_engaged_paths_commit_ple(monkeypatch):
-    bridge = _import_bridge_with_stubs(monkeypatch)
-    gdn_replayssm = _import_gdn_replayssm_with_stubs(monkeypatch)
+def test_replayssm_fallback_and_engaged_paths_commit_ple(
+    ple_plugin_modules, monkeypatch
+):
+    bridge = ple_plugin_modules.bridge
+    gdn_replayssm = ple_plugin_modules.gdn_replayssm
 
     seen = []
     orig_called = []

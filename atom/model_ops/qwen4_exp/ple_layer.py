@@ -621,6 +621,7 @@ class Qwen4ExpPLELayer(nn.Module):
         state_indices_out: torch.Tensor,
         has_initial_state: torch.Tensor,
         num_accepted_tokens: torch.Tensor | None = None,
+        state_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """One flat varlen path for prefill, decode and graph padding."""
         return dilated_causal_conv1d(
@@ -633,6 +634,7 @@ class Qwen4ExpPLELayer(nn.Module):
             has_initial_state,
             self.short_conv_dilation,
             num_accepted_tokens,
+            state_out=state_out,
         )
 
     def gated_memory(
@@ -708,6 +710,7 @@ class Qwen4ExpPLELayer(nn.Module):
             self.ple_embedding.eos_token_id,
             history_width=self.ple_embedding.ngram_size - 1,
             num_accepted_tokens=metadata.num_accepted_tokens,
+            state_out=metadata.ngram_state_out,
         )
         gated_value = self.gated_memory(
             hidden_states, input_ids, metadata.query_start_loc, ngram_context
@@ -721,6 +724,7 @@ class Qwen4ExpPLELayer(nn.Module):
             metadata.state_indices_out,
             metadata.has_initial_state,
             metadata.num_accepted_tokens,
+            state_out=metadata.conv_state_out,
         )
         # The step's state checkpoints, the targets its GDN layers write
         # conv and SSM state for. A checkpoint inside the forward keeps the
