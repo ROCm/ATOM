@@ -10,6 +10,7 @@ from functools import partial
 from typing import Any
 
 from atom.structured_output.validation import raise_for_structured_error
+from atom.utils import envs
 
 from .logprobs import (
     LogprobCollector,
@@ -215,12 +216,34 @@ def validate_stream_options(stream: bool | None, stream_options: Any) -> None:
         raise ValueError("stream_options.include_usage must be a boolean")
 
 
+# The sampling a deployment with ATOM_FIXED_SAMPLING_PARAMS serves, as
+# (lowest, highest) per field a client sets: the Kimi API's contract.
+FIXED_SAMPLING = {
+    "temperature": (0.0, 1.0),
+    "top_p": (0.95, 0.95),
+    "presence_penalty": (0.0, 0.0),
+    "frequency_penalty": (0.0, 0.0),
+    "n": (1, 1),
+}
+
+
+def validate_fixed_sampling(request: ChatCompletionRequest) -> None:
+    for name, (low, high) in FIXED_SAMPLING.items():
+        value = getattr(request, name)
+        if name in request.model_fields_set and value is not None:
+            if not low <= value <= high:
+                allowed = low if low == high else f"in [{low}, {high}]"
+                raise ValueError(f"{name} must be {allowed} here, got {value}")
+
+
 def validate_chat_request(request: ChatCompletionRequest) -> None:
     """Validate tool / tool_choice / response_format shape before dispatch.
 
     Raises ``ValueError`` (surfaced as HTTP 400) on malformed input so the
     engine is never handed a request the chat template cannot render.
     """
+    if envs.ATOM_FIXED_SAMPLING_PARAMS:
+        validate_fixed_sampling(request)
     if request.top_logprobs is not None and not request.logprobs:
         raise ValueError("top_logprobs requires logprobs=true")
     validate_stream_options(request.stream, request.stream_options)
