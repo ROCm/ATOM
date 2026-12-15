@@ -1412,10 +1412,12 @@ def test_a_decoding_requests_save_waits_until_it_finishes(monkeypatch, switch):
         return
     assert scheduler.build_connector_meta().requests == []
     assert scheduler._perf_counters["save_deferred_steps"] == 2
-    assert scheduler.should_defer_free(decoding) is True  # its save is owed
+    assert scheduler.should_defer_free(decoding) is False  # preemptable
 
-    decoding.status = SequenceStatus.FINISHED
+    decoding.leave_reason = "stop"  # as `Scheduler._mark_finished`
+    assert scheduler.should_defer_free(decoding) is True  # the late save is owed
     scheduler.request_finished(decoding)
+    decoding.status = SequenceStatus.FINISHED
     [request] = scheduler.build_connector_meta().requests
     assert request.req_id == 2
     assert request.native_state.prefix_hash == h
@@ -1424,9 +1426,10 @@ def test_a_decoding_requests_save_waits_until_it_finishes(monkeypatch, switch):
     assert scheduler.should_defer_free(decoding) is False
 
 
-def test_one_decoding_request_holds_its_save_at_a_time(monkeypatch):
-    """A held save makes its request unpreemptable, so only one request holds
-    one: every other decoding request saves at once and stays preemptable."""
+def test_held_decode_saves_never_pin_their_requests(monkeypatch):
+    """Every decoding request may hold its save, and none is pinned by it:
+    preempting one drops its held save; one with a save in flight, or one
+    finishing, stays pinned."""
     monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", "1")
     scheduler, checkpoints, _ = make_scheduler(monkeypatch)
     first = sequence(request_id=1, count=16, computed=16)
@@ -1437,36 +1440,31 @@ def test_one_decoding_request_holds_its_save_at_a_time(monkeypatch):
         scheduler.update_state_after_alloc(seq)
         seq.status = SequenceStatus.RUNNING
 
-    [request] = scheduler.build_connector_meta().requests
-    assert request.req_id == 2  # the first one holds
-    terminal(scheduler, request.save_operation)
-    assert scheduler.should_defer_free(first) is True
-    assert scheduler.should_defer_free(second) is False  # preemptable
+    prefilling = sequence(request_id=3, count=24, computed=16, token_offset=200)
+    checkpoint(scheduler, checkpoints, prefilling, 16)
+    scheduler.update_state_after_alloc(prefilling)
+    prefilling.status = SequenceStatus.RUNNING
 
-    third = sequence(request_id=3, count=16, computed=16, token_offset=300)
-    checkpoint(scheduler, checkpoints, third, 16)
-    scheduler.update_state_after_alloc(third)
-    third.status = SequenceStatus.RUNNING
-    first.status = SequenceStatus.FINISHED
-    scheduler.request_finished(first)
+    [request] = scheduler.build_connector_meta().requests  # the other two hold
+    assert request.req_id == 3
+    assert scheduler._perf_counters["save_deferred_steps"] == 2
+    assert scheduler.should_defer_free(first) is False
+    assert scheduler.should_defer_free(second) is False
+    prefilling.num_cached_tokens = 24  # decoding now, its prefill save in flight
+    assert scheduler.should_defer_free(prefilling) is True
+
+    first.status = SequenceStatus.WAITING  # as `Scheduler.preempt`, before the free
+    scheduler.release_stalled_save(first)
+    assert "1" not in scheduler._save_tracker
+    first.num_cached_tokens = 0
+    assert scheduler.build_connector_meta().requests == []  # nothing reads its blocks
+
+    second.leave_reason = "stop"
+    assert scheduler.should_defer_free(second) is True
+    scheduler.request_finished(second)
+    second.status = SequenceStatus.FINISHED
     [late] = scheduler.build_connector_meta().requests
-    assert late.req_id == 1  # and the third one holds now
-    assert scheduler.build_connector_meta().requests == []
-    assert scheduler.should_defer_free(third) is True
-
-    def decoding(request_id):
-        seq = sequence(request_id, count=16, computed=16, token_offset=request_id * 100)
-        checkpoint(scheduler, checkpoints, seq, 16)
-        scheduler.update_state_after_alloc(seq)
-        seq.status = SequenceStatus.RUNNING
-        return seq
-
-    decoding(4)
-    [request] = scheduler.build_connector_meta().requests  # the third still holds
-    assert request.req_id == 4
-    terminal(scheduler, request.save_operation)
-    third.status = SequenceStatus.WAITING  # left RUNNING: the slot is free
-    third.num_cached_tokens = 0  # its KV is gone, nothing to save
-    fifth = decoding(5)
-    assert 5 not in {r.req_id for r in scheduler.build_connector_meta().requests}
-    assert scheduler.should_defer_free(fifth) is True
+    assert late.req_id == 2
+    assert scheduler.should_defer_free(second) is True  # in flight
+    scheduler.release_stalled_save(second)
+    assert "2" in scheduler._save_tracker
