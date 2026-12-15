@@ -305,15 +305,14 @@ def situ_and_mul_maybe_quant(
 
 @functools.cache
 def _onorm_gluon_module():
-    """The gfx1250 Gluon o_norm + E8M0 quant kernel module, or None elsewhere."""
-    try:
-        from aiter.ops.triton.utils._triton.arch_info import get_arch
+    """The gfx1250 Gluon o_norm + E8M0 quant kernel module, or None on another
+    live GPU."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        if get_arch() != "gfx1250":
-            return None
-        from atom.model_ops.kimi_k3 import rmsnorm_gated_gluon
-    except ImportError:
+    if get_gfx_runtime() != "gfx1250":
         return None
+    from atom.model_ops.kimi_k3 import rmsnorm_gated_gluon
+
     return rmsnorm_gated_gluon
 
 
@@ -346,7 +345,7 @@ def rmsnorm_gated(
     """
     if quant_type == QuantType.per_Token and quant_dtype == dtypes.fp8:
         return _rmsnorm_gated_per_token_quant(x, weight, gate, eps, quant_dtype)
-    if quant_type == QuantType.per_1x128 and quant_dtype == dtypes.fp8 and e8m0_scale:
+    if e8m0_scale and quant_type == QuantType.per_1x128 and quant_dtype == dtypes.fp8:
         assert x.ndim == 3 and gate.ndim == 3 and x.shape[-1] == 128, (
             x.shape,
             gate.shape,
@@ -368,8 +367,9 @@ def rmsnorm_gated(
     # unsupported here -- fail loud rather than silently feed bf16 activations to
     # a GEMM that expects quantized input.
     assert quant_type in (None, QuantType.No), (
-        "rmsnorm_gated only fuses per-token FP8 quant; got "
-        f"quant_type={quant_type}, quant_dtype={quant_dtype}"
+        "rmsnorm_gated fuses per-token FP8, or per-1x128 FP8 with e8m0_scale; "
+        f"got quant_type={quant_type}, quant_dtype={quant_dtype}, "
+        f"e8m0_scale={e8m0_scale}"
     )
     h = x.shape[-1]
     x2 = x.reshape(-1, h)

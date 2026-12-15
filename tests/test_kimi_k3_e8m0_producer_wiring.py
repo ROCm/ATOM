@@ -210,3 +210,53 @@ def test_kda_o_norm_gets_the_o_proj_e8m0_switch():
     assert sets["e8m0_scale"].id == "e8m0_scale"
     (call,) = _calls(_method("KimiRMSNormGated", "forward"), "rmsnorm_gated")
     assert _is_self_attr(_keyword(call, "e8m0_scale"), "e8m0_scale")
+
+
+@pytest.mark.parametrize("live, takes_gluon", [("gfx950", False), ("gfx1250", True)])
+def test_kda_o_norm_gluon_follows_the_live_gpu(monkeypatch, live, takes_gluon):
+    chip_info = types.ModuleType("aiter.jit.utils.chip_info")
+    chip_info.get_gfx_runtime = lambda: live
+    monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip_info)
+    package = types.ModuleType("atom.model_ops.kimi_k3")
+    package.rmsnorm_gated_gluon = gluon = object()
+    monkeypatch.setitem(sys.modules, "atom.model_ops.kimi_k3", package)
+    activations._onorm_gluon_module.cache_clear()
+    try:
+        assert activations._onorm_gluon_module() is (gluon if takes_gluon else None)
+    finally:
+        activations._onorm_gluon_module.cache_clear()
+
+
+def test_kda_o_norm_fuses_for_an_e8m0_o_proj_with_128_wide_heads():
+    init = _method("KimiKDAAttention", "__init__")
+    assigned = {
+        t.id: n.value
+        for n in ast.walk(init)
+        if isinstance(n, ast.Assign)
+        for t in n.targets
+        if isinstance(t, ast.Name)
+    }
+    # o_e8m0: an E8M0 o_proj, and a head is one 128-wide quant group
+    o_e8m0 = assigned["o_e8m0"]
+    assert _calls(o_e8m0, "_is_e8m0_blockscale")
+    assert any(
+        isinstance(n, ast.Compare)
+        and _is_self_attr(n.left, "head_dim")
+        and isinstance(n.ops[0], ast.Eq)
+        and getattr(n.comparators[0], "value", None) == 128
+        for n in ast.walk(o_e8m0)
+    )
+    # the norm fuses for it, beside per-token FP8
+    fuses = assigned["o_norm_fuses_quant"]
+    assert any(
+        isinstance(n, ast.BoolOp)
+        and isinstance(n.op, ast.Or)
+        and any(isinstance(v, ast.Name) and v.id == "o_e8m0" for v in n.values)
+        for n in ast.walk(fuses)
+    )
+    (norm,) = _calls(init, "KimiRMSNormGated")
+    for kw in ("quant_type", "quant_dtype"):
+        test = _keyword(norm, kw)
+        assert isinstance(test, ast.IfExp)
+        assert isinstance(test.test, ast.Name)
+        assert test.test.id == "o_norm_fuses_quant"

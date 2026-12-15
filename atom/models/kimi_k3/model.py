@@ -272,9 +272,10 @@ class KimiRMSNormGated(nn.Module):
         self.weight = atom_parameter(torch.ones(hidden_size, dtype=weight_dtype))
         self.variance_epsilon = eps
         self.e8m0_scale = e8m0_scale
-        # When ``quant_type`` names a fusable per-token scheme, the per-head
-        # sigmoid-gated norm also emits (quantized, scale) so the consuming
-        # o_proj skips its standalone quant; otherwise it returns a bf16 tensor.
+        # When ``quant_type`` names a fusable scheme (per-token FP8, or per-1x128
+        # FP8 with ``e8m0_scale``), the per-head sigmoid-gated norm also emits
+        # (quantized, scale) so the consuming o_proj skips its standalone quant;
+        # otherwise it returns a bf16 tensor.
         self.quant_type = quant_type
         self.quant_dtype = quant_dtype
 
@@ -2157,7 +2158,7 @@ class KimiKDAAttention(nn.Module):
             rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
             is_prefill=kda_metadata.num_prefills > 0,
         )
-        # A fused per-token quant makes o_norm return (quantized, scale); feed it
+        # A fused quant makes o_norm return (quantized, scale); feed it
         # straight to o_proj's x_scale path. Otherwise it is a bf16 tensor.
         if isinstance(normed, tuple):
             o_fp8, o_scale = normed
@@ -2305,7 +2306,7 @@ class KimiKDAAttention(nn.Module):
             rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
             is_prefill=True,
         )
-        # A fused per-token quant makes o_norm return (quantized, scale); feed it
+        # A fused quant makes o_norm return (quantized, scale); feed it
         # straight to o_proj's x_scale path. Otherwise it is a bf16 tensor.
         if isinstance(normed, tuple):
             o_fp8, o_scale = normed
