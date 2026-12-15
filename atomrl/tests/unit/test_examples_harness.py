@@ -358,9 +358,12 @@ def test_missing_release_markdown_keeps_recovery_commands(tmp_path: Path) -> Non
     assert "--image release=atomrl:release" in summary
 
 
-def test_multiline_skip_keeps_site_commands_verbatim(tmp_path: Path) -> None:
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["lf", "cr", "crlf"])
+def test_multiline_skip_keeps_site_commands_verbatim(
+    tmp_path: Path, newline: str
+) -> None:
     site = _site()
-    build = "docker build -t team:stage .\ndocker tag team:stage team:local"
+    build = f"docker build -t team:stage .{newline}docker tag team:stage team:local"
     site.images = {
         "release": {"ref": "team:remote", "build_ref": "team:local", "build": build}
     }
@@ -379,13 +382,33 @@ def test_multiline_skip_keeps_site_commands_verbatim(tmp_path: Path) -> None:
             Outcome(example=CATALOG.get("2"), status="SKIP", reason=other),
         ],
     )
-    summary = (tmp_path / "summary.md").read_text()
+    # Reading in text mode would hide CR and CRLF conversion.
+    summary = (tmp_path / "summary.md").read_bytes().decode()
     assert build in summary and "--image release=team:local" in summary
     assert "#skip-details-1" in summary and "#skip-details-2" in summary
     assert f"\n~~~\n{reason}\n~~~\n" in summary
     assert f"\n~~~~\n{other}\n~~~~\n" in summary
     skips = ET.parse(tmp_path / "junit.xml").findall("testcase/skipped")
     assert [item.get("message") for item in skips] == [reason, other]
+
+
+def test_markdown_truncates_error_but_preserves_skip(tmp_path: Path) -> None:
+    reason = "a" * 299 + "bc" + "d" * 200
+    report.write(
+        tmp_path,
+        {},
+        [
+            Outcome(example=CATALOG.get("1"), status="ERROR", reason=reason),
+            Outcome(example=CATALOG.get("2"), status="SKIP", reason=reason),
+        ],
+    )
+    rows = (tmp_path / "summary.md").read_text().splitlines()
+    error, skip = [row for row in rows if row.startswith("| `")]
+    assert error.endswith(f"| {reason[:300]} |")
+    assert skip.endswith(f"| {reason} |")
+    error_node = ET.parse(tmp_path / "junit.xml").find("testcase/error")
+    assert error_node.get("message") == reason[:500]
+    assert error_node.text == reason
 
 
 def test_missing_local_release_offers_its_own_build() -> None:
