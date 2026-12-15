@@ -767,3 +767,136 @@ def write_ple_checkpoint_windows(
         32,
         triton.next_power_of_2(max(width, history)),
     )
+
+
+@triton.jit
+def _commit_ple_spec_state_kernel(
+    ngram,
+    conv,
+    src_slots,
+    dst_slots,
+    steps,
+    num_slots,
+    src_stride,
+    dst_stride,
+    step_stride,
+    ngram_stride_slot,
+    ngram_stride_col,
+    conv_stride_slot,
+    conv_stride_channel,
+    conv_stride_pos,
+    CHANNELS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    NGRAM_CAP: tl.constexpr,
+    HISTORY: tl.constexpr,
+    CONV_CAP: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    BLOCK_NGRAM: tl.constexpr,
+    BLOCK_CONV: tl.constexpr,
+):
+    req = tl.program_id(0).to(tl.int64)
+    channel_block = tl.program_id(1)
+    src = tl.load(src_slots + req * src_stride).to(tl.int64)
+    dst = tl.load(dst_slots + req * dst_stride).to(tl.int64)
+    step = tl.load(steps + req * step_stride).to(tl.int64)
+    if src < 0 or dst < 0 or src >= num_slots or dst >= num_slots or step < 0:
+        return
+    if src == dst and step == 0:
+        return
+    if channel_block == 0 and WIDTH > 0 and step + WIDTH <= NGRAM_CAP:
+        j = tl.arange(0, BLOCK_NGRAM).to(tl.int64)
+        mask = j < WIDTH
+        vals = tl.load(
+            ngram + src * ngram_stride_slot + (step + j) * ngram_stride_col,
+            mask=mask,
+            other=0,
+        )
+        tl.store(
+            ngram + dst * ngram_stride_slot + j * ngram_stride_col,
+            vals,
+            mask=mask,
+        )
+    if HISTORY > 0 and step + HISTORY <= CONV_CAP:
+        c = (channel_block * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
+        h = tl.arange(0, BLOCK_CONV).to(tl.int64)
+        mask = (c[:, None] < CHANNELS) & (h[None, :] < HISTORY)
+        vals = tl.load(
+            conv
+            + src * conv_stride_slot
+            + c[:, None] * conv_stride_channel
+            + (step + h[None, :]) * conv_stride_pos,
+            mask=mask,
+            other=0,
+        )
+        tl.store(
+            conv
+            + dst * conv_stride_slot
+            + c[:, None] * conv_stride_channel
+            + h[None, :] * conv_stride_pos,
+            vals,
+            mask=mask,
+        )
+
+
+def commit_ple_spec_state(
+    ngram_state: torch.Tensor,
+    conv_state: torch.Tensor,
+    src_slots: torch.Tensor,
+    dst_slots: torch.Tensor,
+    step_indices: torch.Tensor,
+    *,
+    history_width: int,
+    conv_state_len: int,
+) -> None:
+    """Shift or snapshot accepted speculative PLE windows into `[0, width)`.
+
+    During TARGET_VERIFY (`num_accepted_tokens=ones`), `advance_ngram_state` and
+    `dilated_causal_conv1d` read the committed window from column 0 and write
+    `width + num_spec` columns covering every candidate token. After verify
+    resolves accepted step index `s` (`0 <= s <= num_spec`), columns
+    `[s, s + width)` hold the exact history after token `s`. Safe both for
+    in-place commit (`dst_slots is src_slots`, since every program loads all
+    `width`/`history` elements into registers before storing) and for radix
+    track snapshots (`dst_slots != src_slots`).
+    """
+    n = int(src_slots.numel())
+    if n == 0:
+        return
+    if ngram_state.ndim != 2 or conv_state.ndim != 3:
+        raise ValueError("PLE state tensors must be 2D ngram and 3D conv")
+    if ngram_state.shape[0] != conv_state.shape[0]:
+        raise ValueError("PLE ngram and conv pools must have matching slot counts")
+    width = int(history_width)
+    history = int(conv_state_len)
+    ngram_cap = int(ngram_state.shape[1])
+    conv_cap = int(conv_state.shape[2])
+    if ngram_cap < width or conv_cap < history:
+        raise ValueError("PLE state pool is narrower than model history")
+    if width <= 0 and history <= 0:
+        return
+    channels = int(conv_state.shape[1])
+    grid = (n, max(triton.cdiv(channels, 32), 1))
+    _commit_ple_spec_state_kernel[grid](
+        ngram_state,
+        conv_state,
+        src_slots,
+        dst_slots,
+        step_indices,
+        int(ngram_state.shape[0]),
+        src_slots.stride(0),
+        dst_slots.stride(0),
+        step_indices.stride(0),
+        ngram_state.stride(0),
+        ngram_state.stride(1),
+        conv_state.stride(0),
+        conv_state.stride(1),
+        conv_state.stride(2),
+        CHANNELS=channels,
+        WIDTH=width,
+        NGRAM_CAP=ngram_cap,
+        HISTORY=history,
+        CONV_CAP=conv_cap,
+        BLOCK_C=32,
+        BLOCK_NGRAM=triton.next_power_of_2(max(width, 1)),
+        BLOCK_CONV=triton.next_power_of_2(max(history, 1)),
+    )

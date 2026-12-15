@@ -1473,6 +1473,9 @@ def _ensure_ple_states(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     hf = _hf_text_config(atom_config)
     ngram = max(int(getattr(hf, "ngram_size", 3)), 1)
+    state_len = (int(getattr(hf, "ple_conv_kernel_size", 4)) - 1) * ngram
+    ngram_width = max(ngram - 1, 1)
+    num_spec = max(_get_qsa_graph_max_tokens_per_req() - 1, 0)
     rows = max(num_slots, 1)
     existing = getattr(model, "_atom_ple_conv_state", None)
     conv_state = _grow_once_tensor(
@@ -1481,7 +1484,7 @@ def _ensure_ple_states(
         shape=(
             rows,
             int(hf.hidden_size) * int(getattr(hf, "hc_count", 4)),
-            (int(getattr(hf, "ple_conv_kernel_size", 4)) - 1) * ngram,
+            state_len + num_spec,
         ),
         dtype=getattr(atom_config, "torch_dtype", None) or torch.bfloat16,
     )
@@ -1489,22 +1492,86 @@ def _ensure_ple_states(
     ngram_state = _grow_once_tensor(
         model,
         "_atom_ple_ngram_state",
-        shape=(rows, max(ngram - 1, 1)),
+        shape=(rows, ngram_width + num_spec),
         dtype=torch.int64,
         fill=int(eos[0] if isinstance(eos, (list, tuple)) else eos),
     )
+    model._atom_ple_conv_history = state_len
+    model._atom_ple_ngram_width = ngram_width
     if not getattr(_ensure_ple_states, "_logged", False) or (
         existing is not None and int(existing.shape[0]) < int(conv_state.shape[0])
     ):
         logger.info(
-            "Flash PLE state pool rows=%s (requested=%s active=%s capturing=%s)",
+            "Flash PLE state pool rows=%s conv_cap=%s(%s+%s) ngram_cap=%s(%s+%s) "
+            "(requested=%s active=%s capturing=%s)",
             int(conv_state.shape[0]),
+            int(conv_state.shape[2]),
+            state_len,
+            num_spec,
+            int(ngram_state.shape[1]),
+            ngram_width,
+            num_spec,
             rows,
             bool(_DECODE_GRAPH.active),
             bool(_is_capturing()),
         )
         _ensure_ple_states._logged = True  # type: ignore[attr-defined]
     return conv_state, ngram_state
+
+
+def commit_ple_state_after_mtp_verify(
+    model: Any,
+    slot_idx: torch.Tensor,
+    last_correct_step_indices: torch.Tensor,
+    track_idx: torch.Tensor | None = None,
+    steps_to_track: torch.Tensor | None = None,
+) -> None:
+    """Commit accepted speculative PLE windows (and radix track snapshots).
+
+    During TARGET_VERIFY, PLE reads the committed window from column 0 and
+    writes `width + num_spec` columns covering every candidate token. After
+    verify determines `last_correct_step_indices`, shift `[step : step + width)`
+    down to `[0 : width)` so the next verify/decode step sees the exact history
+    of all accepted tokens rather than only token 0.
+    """
+    if model is None or slot_idx.numel() == 0:
+        return
+    target = getattr(model, "_atom_lm", model)
+    conv_state = getattr(target, "_atom_ple_conv_state", None)
+    ngram_state = getattr(target, "_atom_ple_ngram_state", None)
+    if conv_state is None or ngram_state is None:
+        return
+    conv_hist = int(getattr(target, "_atom_ple_conv_history", conv_state.shape[2]))
+    ngram_width = int(getattr(target, "_atom_ple_ngram_width", ngram_state.shape[1]))
+    if conv_state.shape[2] <= conv_hist and ngram_state.shape[1] <= ngram_width:
+        return
+    from atom.model_ops.qwen4_exp.ops.ple import commit_ple_spec_state
+
+    n = int(last_correct_step_indices.shape[0])
+    if n == 0:
+        return
+    live = slot_idx[:n]
+    steps = last_correct_step_indices[:n]
+    if track_idx is not None and steps_to_track is not None:
+        # Snapshot tracked prefix step before shifting the live slot in place.
+        commit_ple_spec_state(
+            ngram_state,
+            conv_state,
+            live,
+            track_idx[:n],
+            steps_to_track[:n],
+            history_width=ngram_width,
+            conv_state_len=conv_hist,
+        )
+    commit_ple_spec_state(
+        ngram_state,
+        conv_state,
+        live,
+        live,
+        steps,
+        history_width=ngram_width,
+        conv_state_len=conv_hist,
+    )
 
 
 def _build_decode_graph_ple_metadata(
