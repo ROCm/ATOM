@@ -152,24 +152,48 @@ class StoreLayouts:
         )
 
 
-def check_store_engine(
-    config: Any, chunk_tokens: int, *, offload: str, chunk_setting: str
-) -> None:
-    """Refuse DCP and a chunk that is not a whole number of KV blocks.
+# The layouts a store moves under DCP. Under DCP one scheduler block is a
+# virtual block of `kv_cache_block_size x dcp` tokens; each DCP rank holds its
+# interleaved share of it in its own physical block of the same ID. The dense
+# codec packs whole blocks by ID, so a rank's object for a chunk is its share of
+# the chunk's virtual blocks: the key names the rank (`w{rank}of{world}`), the
+# namespace the DCP size and interleave (`keys.store_namespace`). LMCache's
+# dense path moves DCP shares the same way. The PAGE-region codecs (M3, V4.1)
+# have never run under DCP.
+DCP_LAYOUTS = ("dense", "kimi_k3")
 
-    A DCP rank's pages cover a virtual block that the chunk keys do not name.
+
+def check_store_engine(
+    config: Any,
+    chunk_tokens: int,
+    *,
+    offload: str,
+    chunk_setting: str,
+    dcp_layouts: Iterable[str] = (),
+) -> None:
+    """Refuse DCP outside ``dcp_layouts``, and a chunk that is not a whole
+    number of the scheduler's KV blocks.
+
+    Under DCP a scheduler block is a virtual block of ``block_size x dcp``
+    tokens (`DCP_LAYOUTS`), so the chunk has to be a whole number of those.
     ``offload`` names the backend in the errors ("the Mooncake Store
-    offload"), ``chunk_setting`` its chunk setting.
+    offload"), ``chunk_setting`` its chunk setting, ``dcp_layouts`` the
+    layouts it moves under DCP (none: DCP is refused).
 
     Raises:
-        ValueError: DCP > 1, or the chunk is not a whole number of KV blocks.
+        ValueError: DCP > 1 for a layout outside ``dcp_layouts``, or the chunk
+            is not a whole number of (virtual) KV blocks.
     """
     dcp = int(config.decode_context_parallel_size or 1)
     if dcp > 1:
-        raise ValueError(
-            f"{offload} does not support decode context parallelism "
-            f"(decode_context_parallel_size={dcp})"
-        )
+        dcp_layouts = tuple(dcp_layouts)
+        layout = offcfg.select_offload_layout(config)
+        if layout not in dcp_layouts:
+            where = f" for the {layout!r} layout" if dcp_layouts else ""
+            raise ValueError(
+                f"{offload} does not support decode context parallelism "
+                f"(decode_context_parallel_size={dcp}){where}"
+            )
     block_size = offcfg._strict_integer(
         "KV cache block size", config.kv_cache_block_size, minimum=1
     )
@@ -178,9 +202,16 @@ def check_store_engine(
             f"{chunk_setting}={chunk_tokens} must be a multiple "
             f"of the KV cache block size {block_size}"
         )
+    if chunk_tokens % (block_size * dcp):
+        raise ValueError(
+            f"{chunk_setting}={chunk_tokens} must be a multiple of the DCP "
+            f"virtual block size {block_size * dcp} (KV cache block size "
+            f"{block_size} x decode_context_parallel_size {dcp})"
+        )
 
 
 __all__ = [
+    "DCP_LAYOUTS",
     "DENSE_CODEC_ID",
     "KIMI_K3_CODEC_ID",
     "REPLAY_PAGE_CODEC_ID",

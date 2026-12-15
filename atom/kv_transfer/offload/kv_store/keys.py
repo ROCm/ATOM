@@ -154,6 +154,13 @@ def store_namespace(
         "revision": str(getattr(hf, "_commit_hash", None)),
         "codec": codec_id,
     }
+    dcp = int(getattr(config, "decode_context_parallel_size", 1) or 1)
+    if dcp > 1:
+        # Which tokens of a virtual block each DCP rank holds; the page
+        # namespace names the DCP size. Without DCP the document is unchanged,
+        # so are its namespaces.
+        dcp_config = getattr(config, "dcp_config", None)
+        document["dcp_interleave"] = int(getattr(dcp_config, "interleave_size", 1))
     canonical = json.dumps(
         document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")

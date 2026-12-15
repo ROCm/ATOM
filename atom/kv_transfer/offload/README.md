@@ -132,7 +132,7 @@ Four rules carry the module:
 | `kv_store/pool.py` | `TransferSlotPool`: the registered save/load slots in HBM, with quarantine. |
 | `kv_store/save_pipeline.py` | Opt-in save pipeline (`ATOM_STORE_SAVE_BATCH_CHUNKS`, default 0): one sender thread per worker makes a save's lookups and puts, so the save thread packs the next batch while the previous one is put. |
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
-| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
+| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1 for M3 and V4.1, chunks that are not whole (virtual) KV blocks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
 | `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
 | `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
 | `mooncake_store/keys.py` | The `atomkv1-` namespace prefix, Mooncake groups, and the taint marker key. |
@@ -454,8 +454,18 @@ dense KV objects and from V4.1's `v41-replay-page-v1` objects. V4.1 stores PAGE
 regions only; its request state is rebuilt by replay. Kimi-K3 moves its dense
 KV with `DenseKVByteCodec` and its KDA state as checkpoint images through
 `StoreStateCodec` (`mooncake_store/state_tier.py`), one object per (PP stage,
-TP rank) and prefix hash. Other stateful layouts and DCP greater than 1 remain
-unsupported.
+TP rank) and prefix hash. Other stateful layouts remain unsupported.
+
+Under DCP the dense and Kimi-K3 layouts are stored the way LMCache's dense path
+moves them (`kv_store.layouts.DCP_LAYOUTS`). One scheduler block is a virtual
+block of `kv_cache_block_size × dcp` tokens, and each DCP rank holds its
+interleaved share of it in its own physical block of the same ID. A rank's
+object for a chunk is its share of the chunk's virtual blocks, under its own
+`w{rank}of{world}` key; the namespace names the DCP size and interleave. So
+`mooncake_store.chunk_tokens` has to be a multiple of the virtual block, and a
+lookup finds a chunk only when every rank holds its share. Kimi-K3's KDA images
+are per TP rank with or without DCP. M3 and V4.1 refuse DCP > 1: their PAGE
+region codecs have never run under it.
 
 ### Data path
 
@@ -825,8 +835,8 @@ this worker config.
 ### Not supported in phase 1
 
 - Layouts other than dense, MiniMax-M3/M3.1 PAGE, V4.1's replay PAGEs and
-  Kimi-K3 (DSV4 PAGE+SLOT, Qwen's state tier) and DCP > 1 on the offload side:
-  refused at startup.
+  Kimi-K3 (DSV4 PAGE+SLOT, Qwen's state tier), and DCP > 1 for M3 and V4.1 on
+  the offload side: refused at startup.
 - Decode-side offload, and reading the Store from decode workers: decode DRAM
   joins as Store owners only.
 - A second offload connector beside it in one `multi`.

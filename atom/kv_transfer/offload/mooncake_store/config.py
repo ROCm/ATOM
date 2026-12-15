@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields
 from typing import Any, NamedTuple
 
 from atom.kv_transfer.offload import config as offcfg
-from atom.kv_transfer.offload.kv_store.layouts import check_store_engine
+from atom.kv_transfer.offload.kv_store.layouts import DCP_LAYOUTS, check_store_engine
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
 
@@ -226,19 +226,22 @@ def store_scheduler_class(config: Any) -> type:
 
 def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> None:
     """Accept dense, M3 PAGE, V4.1 replay PAGEs and Kimi-K3; refuse other
-    layouts and DCP.
+    layouts, and DCP for M3 and V4.1.
 
     M3 uses complete PAGE regions, including its NSA index cache. V4.1's PAGE
     regions are stored the same way and its request state is rebuilt by replay.
     That V4.1 on the Store needs bounded replay is the model's own runtime gate
     (`deepseek_v41.config.validate_runtime_config`). Kimi-K3 stores its KDA
     state images beside its dense KV (`mooncake_store.state_tier`). Other hybrid
-    layouts need a state tier this connector does not carry. A DCP rank's pages
-    cover a virtual block that the chunk keys do not name.
+    layouts need a state tier this connector does not carry. Under DCP the
+    dense and Kimi-K3 layouts store each rank's share of a chunk's virtual
+    blocks (`kv_store.layouts.DCP_LAYOUTS`), so the chunk has to be a whole
+    number of virtual blocks.
 
     Raises:
-        ValueError: The model is not dense, M3, V4.1 or Kimi-K3, DCP > 1, or
-            the chunk is not a whole number of KV blocks.
+        ValueError: The model is not dense, M3, V4.1 or Kimi-K3, DCP > 1 for
+            M3 or V4.1, or the chunk is not a whole number of (virtual) KV
+            blocks.
     """
     require_mooncake_layout(offcfg.select_offload_layout(config))
     check_store_engine(
@@ -246,6 +249,7 @@ def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> 
         cfg.chunk_tokens,
         offload="the Mooncake Store offload",
         chunk_setting="mooncake_store.chunk_tokens",
+        dcp_layouts=DCP_LAYOUTS,
     )
 
 

@@ -167,6 +167,15 @@ def test_kimi_k3_is_a_store_layout_with_its_own_namespace():
     assert mooncake_codec_id(_k3_config()) == KIMI_K3_CODEC_ID
 
 
+def test_kimi_k3_takes_dcp_in_whole_virtual_blocks():
+    # TP8 + DCP8 for K3's MLA KV: each rank stores its share of a chunk's
+    # virtual blocks, and its KDA images as without DCP.
+    cfg = parse_mooncake_store_config(_extra())
+    check_engine_compatibility(cfg, _k3_config(decode_context_parallel_size=2))
+    with pytest.raises(ValueError, match="DCP virtual block size 16"):
+        check_engine_compatibility(cfg, _k3_config(decode_context_parallel_size=4))
+
+
 @pytest.mark.parametrize("role", ["worker", "scheduler"])
 def test_the_store_classes_resolve_to_k3_for_a_k3_model(cluster, role):
     from atom.kv_transfer.offload.mooncake_store.state_tier import (

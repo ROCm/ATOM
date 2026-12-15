@@ -599,8 +599,6 @@ def test_engine_compatibility_refuses_what_phase_one_does_not_move():
     state_owning.hf_config.model_type = "qwen3_next"
     with pytest.raises(ValueError, match="this model resolves to 'qwen'"):
         check_engine_compatibility(cfg, state_owning)
-    with pytest.raises(ValueError, match="decode context parallelism"):
-        check_engine_compatibility(cfg, _config(decode_context_parallel_size=4))
     odd = parse_mooncake_store_config(_extra(chunk_tokens=6))
     with pytest.raises(ValueError, match="multiple of the KV cache block size 4"):
         check_engine_compatibility(odd, _config())
@@ -613,14 +611,41 @@ def test_engine_compatibility_accepts_v41_page_replay():
     cfg = parse_mooncake_store_config(_extra())
     check_engine_compatibility(cfg, config)
     config.decode_context_parallel_size = 2
-    with pytest.raises(ValueError, match="decode context parallelism"):
+    # Its PAGE regions have never run under DCP.
+    with pytest.raises(
+        ValueError, match="decode context parallelism .* for the 'dsv41' layout"
+    ):
         check_engine_compatibility(cfg, config)
 
 
+def test_engine_compatibility_takes_dcp_in_whole_virtual_blocks():
+    cfg = parse_mooncake_store_config(_extra())
+    # BLOCK 4 x DCP 2 is one CHUNK: each rank stores its share of the chunk's
+    # one virtual block.
+    check_engine_compatibility(cfg, _config(decode_context_parallel_size=2))
+    # BLOCK 4 x DCP 4 is 16 tokens, which a CHUNK of 8 would cut.
+    with pytest.raises(ValueError, match="DCP virtual block size 16"):
+        check_engine_compatibility(cfg, _config(decode_context_parallel_size=4))
+    wide = parse_mooncake_store_config(_extra(chunk_tokens=2 * CHUNK))
+    check_engine_compatibility(wide, _config(decode_context_parallel_size=4))
+
+
 @pytest.mark.parametrize("role_side", ["scheduler", "worker"])
-def test_both_sides_refuse_dcp(cluster, role_side):
-    config = _config(decode_context_parallel_size=2)
-    with pytest.raises(ValueError, match="decode context parallelism"):
+def test_both_sides_map_chunks_onto_dcp_virtual_blocks(cluster, role_side):
+    connector = KVConnectorFactory.create_connector(
+        _config(decode_context_parallel_size=2), role=role_side
+    )
+    try:
+        assert connector.block_size == BLOCK
+        assert connector.virtual_block_size == 2 * BLOCK
+    finally:
+        getattr(connector, "close", lambda: None)()
+
+
+@pytest.mark.parametrize("role_side", ["scheduler", "worker"])
+def test_both_sides_refuse_a_chunk_that_cuts_a_dcp_virtual_block(cluster, role_side):
+    config = _config(decode_context_parallel_size=4)
+    with pytest.raises(ValueError, match="DCP virtual block size 16"):
         KVConnectorFactory.create_connector(config, role=role_side)
 
 
@@ -693,6 +718,23 @@ def test_namespace_fingerprints_the_layout(monkeypatch):
         (5, 7),
         (7, 8),
     ]
+
+
+def test_namespace_fingerprints_dcp_size_and_interleave():
+    base = keys.store_namespace(_config(), CHUNK)
+    dcp2 = _config(decode_context_parallel_size=2)
+    interleave1 = keys.store_namespace(dcp2, CHUNK)
+    assert interleave1 != base
+    # Interleave 1 is the default a config without `dcp_config` reads.
+    dcp2.dcp_config = SimpleNamespace(interleave_size=1)
+    assert keys.store_namespace(dcp2, CHUNK) == interleave1
+    # Another interleave puts other tokens on each rank.
+    dcp2.dcp_config = SimpleNamespace(interleave_size=2)
+    assert keys.store_namespace(dcp2, CHUNK) != interleave1
+    # Without DCP the interleave is not part of the namespace.
+    plain = _config()
+    plain.dcp_config = SimpleNamespace(interleave_size=2)
+    assert keys.store_namespace(plain, CHUNK) == base
 
 
 def test_namespace_fingerprints_the_formats_the_gpu_stores(aiter_arch):
