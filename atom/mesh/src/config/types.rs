@@ -599,6 +599,39 @@ pub enum PolicyConfig {
         #[serde(default)]
         backlog: ShareCacheBacklog,
     },
+
+    /// Prefill requests wait in one queue in the router, and each goes to a rank when
+    /// that rank has room for it: an ATOM rank says how much prefill it can take
+    /// (`ATOM_PREFILL_PULL`, over `--atom-grpc-session`), and the queue's head goes to
+    /// the rank with the most room. It balances what the ranks compute; cache hits
+    /// play no part. PD prefill only.
+    #[serde(rename = "pull")]
+    Pull {
+        /// Requests that may wait; one more is refused (default: 4096)
+        #[serde(default = "default_pull_queue_size")]
+        queue_size: usize,
+        /// How long a request may wait, in milliseconds (default: 30000)
+        #[serde(default = "default_pull_queue_timeout_ms")]
+        queue_timeout_ms: u64,
+        /// Prefill tokens in flight on a worker whose instance does not say what its
+        /// ranks can take (default: 32768)
+        #[serde(default = "default_pull_fallback_window_tokens")]
+        fallback_window_tokens: u64,
+    },
+}
+
+fn default_pull_queue_size() -> usize {
+    crate::policies::PullConfig::default().queue_size
+}
+
+fn default_pull_queue_timeout_ms() -> u64 {
+    crate::policies::PullConfig::default()
+        .queue_timeout
+        .as_millis() as u64
+}
+
+fn default_pull_fallback_window_tokens() -> u64 {
+    crate::policies::PullConfig::default().fallback_window_tokens
 }
 
 fn default_share_cache_store_chunk_tokens() -> usize {
@@ -656,6 +689,7 @@ impl PolicyConfig {
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
             PolicyConfig::Agentic { .. } => "agentic",
             PolicyConfig::ShareCache { .. } => "share_cache",
+            PolicyConfig::Pull { .. } => "pull",
         }
     }
 }

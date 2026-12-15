@@ -30,6 +30,9 @@ use crate::routers::token_handle::engine_error::EngineError;
 /// The Session call metadata of a client that reads engine_v1's `Value.int_list_value`.
 pub(crate) const PACKED_INTS_METADATA: &str = "atom-packed-int-lists";
 
+/// The Session call metadata of a client that reads engine_v1's `PrefillPull`.
+pub(crate) const PREFILL_PULL_METADATA: &str = "atom-prefill-pull";
+
 /// A request's messages from ATOM, as its Generate call sends them.
 pub(crate) type Responses = Pin<Box<dyn Stream<Item = Result<GenerateResponse, Status>> + Send>>;
 
@@ -257,16 +260,20 @@ impl AtomClient {
 
     /// The Session call: ATOM reads `frames` as they come and answers on the
     /// returned stream. The call says it reads packed int lists, which an ATOM that
-    /// sends them then sends it.
+    /// sends them then sends it; with `pulls`, that it reads `PrefillPull` too, which
+    /// an ATOM whose ranks report what they can take then sends it.
     pub async fn session(
         &self,
         frames: impl Stream<Item = Frames> + Send + 'static,
+        pulls: bool,
     ) -> Result<Streaming<Frames>, Status> {
         let mut client = self.client.clone();
         let mut request = Request::new(frames);
-        request
-            .metadata_mut()
-            .insert(PACKED_INTS_METADATA, MetadataValue::from_static("1"));
+        let metadata = request.metadata_mut();
+        metadata.insert(PACKED_INTS_METADATA, MetadataValue::from_static("1"));
+        if pulls {
+            metadata.insert(PREFILL_PULL_METADATA, MetadataValue::from_static("1"));
+        }
         Ok(client.session(request).await?.into_inner())
     }
 

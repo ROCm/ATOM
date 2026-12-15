@@ -290,6 +290,9 @@ pub mod names {
     pub const SHARE_CACHE_RANK_BACKLOG_TOKENS: &str = "mesh_share_cache_rank_backlog_tokens";
     pub const SHARE_CACHE_REUSE_REPORTS_TOTAL: &str = "mesh_share_cache_reuse_reports_total";
     pub const SHARE_CACHE_RAISED_TOKENS_TOTAL: &str = "mesh_share_cache_raised_tokens_total";
+    pub const PULL_QUEUE_REQUESTS: &str = "mesh_pull_queue_requests";
+    pub const PULL_QUEUE_WAIT_DURATION_SECONDS: &str = "mesh_pull_queue_wait_duration_seconds";
+    pub const PULL_RANK_TOKENS: &str = "mesh_pull_rank_tokens";
 
     pub const WORKER_CB_STATE: &str = "mesh_worker_cb_state";
     pub const WORKER_CB_TRANSITIONS_TOTAL: &str = "mesh_worker_cb_transitions_total";
@@ -567,6 +570,24 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::SHARE_CACHE_RAISED_TOKENS_TOTAL,
         kind: MetricKind::Counter,
         help: "Prefill tokens share_cache charged a worker after a placement, by cause (inherited: the request waited for a prefix whose producer left before prefilling it; reuse: the rank reported less reuse than the placement counted on)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::PULL_QUEUE_REQUESTS,
+        kind: MetricKind::Gauge,
+        help: "Requests waiting in the pull policy's queue for a prefill rank with room, by model",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::PULL_QUEUE_WAIT_DURATION_SECONDS,
+        kind: MetricKind::Histogram,
+        help: "Time a request waited in the pull policy's queue before a worker took it, by branch (pulled: a rank that says what it can take; window: a worker bounded by the fallback window)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::PULL_RANK_TOKENS,
+        kind: MetricKind::Gauge,
+        help: "Prefill tokens of a rank as the pull policy last read them on its instance's Session, by worker (base URL), dp_rank, part (want: what the rank said it can take; granted: granted to it since, which its figures do not count yet; backlog: what it said it has not computed)",
         status: MetricStatus::Active,
     },
     MetricSpec {

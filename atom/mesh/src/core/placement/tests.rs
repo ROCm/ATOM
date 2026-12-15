@@ -3211,7 +3211,7 @@ mod i_route_metrics {
     use crate::core::Worker;
     use crate::policies::PolicyFactory;
 
-    const POLICIES: [&str; 8] = [
+    const POLICIES: [&str; 9] = [
         "random",
         "round_robin",
         "dp_sticky",
@@ -3220,6 +3220,7 @@ mod i_route_metrics {
         "prefix_hash",
         "agentic",
         "share_cache",
+        "pull",
     ];
 
     fn unhealthy(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {

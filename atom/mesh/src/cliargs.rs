@@ -230,7 +230,7 @@ pub struct CliArgs {
     #[arg(
         long,
         default_value = "cache_aware",
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "share_cache"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "share_cache", "pull"],
         help_heading = "Routing Policy"
     )]
     pub policy: String,
@@ -302,6 +302,19 @@ pub struct CliArgs {
     #[arg(long, default_value_t = ShareCacheBacklog::Router, help_heading = "Routing Policy")]
     pub share_cache_backlog: ShareCacheBacklog,
 
+    /// Requests the pull policy lets wait for a prefill rank; one more is refused (429)
+    #[arg(long, default_value_t = 4096, help_heading = "Routing Policy")]
+    pub pull_queue_size: usize,
+
+    /// How long a request may wait there before it is refused (503), in milliseconds
+    #[arg(long, default_value_t = 30_000, help_heading = "Routing Policy")]
+    pub pull_queue_timeout_ms: u64,
+
+    /// Prefill tokens the pull policy keeps in flight on a worker whose instance does
+    /// not say what its ranks can take (no ATOM_PREFILL_PULL, or no --atom-grpc-session)
+    #[arg(long, default_value_t = 32_768, help_heading = "Routing Policy")]
+    pub pull_fallback_window_tokens: u64,
+
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
@@ -356,7 +369,7 @@ pub struct CliArgs {
     /// Specific policy for prefill nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "share_cache"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "share_cache", "pull"],
         help_heading = "PD Disaggregation"
     )]
     pub prefill_policy: Option<String>,
@@ -364,7 +377,7 @@ pub struct CliArgs {
     /// Specific policy for decode nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "share_cache"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "share_cache", "pull"],
         help_heading = "PD Disaggregation"
     )]
     pub decode_policy: Option<String>,
@@ -683,6 +696,11 @@ impl CliArgs {
                 store_chunk_tokens: self.share_cache_store_chunk_tokens,
                 store_min_load_tokens: self.share_cache_store_min_load_tokens,
                 backlog: self.share_cache_backlog,
+            },
+            "pull" => PolicyConfig::Pull {
+                queue_size: self.pull_queue_size,
+                queue_timeout_ms: self.pull_queue_timeout_ms,
+                fallback_window_tokens: self.pull_fallback_window_tokens,
             },
             _ => PolicyConfig::RoundRobin,
         }
@@ -1321,6 +1339,35 @@ mod tests {
         let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
         assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
     }
+
+    #[test]
+    fn cli_accepts_pull_with_its_queue() {
+        let flags = "atomesh --pd-disaggregation --prefill-policy pull \
+                     --pull-queue-size 64 --pull-queue-timeout-ms 500 \
+                     --pull-fallback-window-tokens 8192";
+        let cli = Cli::try_parse_from(flags.split_whitespace());
+        let args = cli.expect("pull is a prefill policy").router_args;
+        let expected = PolicyConfig::Pull {
+            queue_size: 64,
+            queue_timeout_ms: 500,
+            fallback_window_tokens: 8192,
+        };
+        let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
+        assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
+        let defaults = Cli::try_parse_from(["atomesh", "--prefill-policy", "pull"])
+            .unwrap()
+            .router_args;
+        let default_config = crate::policies::PullConfig::default();
+        assert_eq!(defaults.pull_queue_size, default_config.queue_size);
+        assert_eq!(
+            u128::from(defaults.pull_queue_timeout_ms),
+            default_config.queue_timeout.as_millis()
+        );
+        assert_eq!(
+            defaults.pull_fallback_window_tokens,
+            default_config.fallback_window_tokens
+        );
+    }
 }
 
 impl Default for CliArgs {
@@ -1348,6 +1395,9 @@ impl Default for CliArgs {
             share_cache_store_chunk_tokens: 256,
             share_cache_store_min_load_tokens: 512,
             share_cache_backlog: ShareCacheBacklog::Router,
+            pull_queue_size: 4096,
+            pull_queue_timeout_ms: 30_000,
+            pull_fallback_window_tokens: 32_768,
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,

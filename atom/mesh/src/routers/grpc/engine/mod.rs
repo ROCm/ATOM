@@ -253,15 +253,17 @@ impl GrpcEngine {
 
     /// With `workers`, an ATOM request goes over its instance's Session rather than a
     /// Generate call of its own, but one sampling `n` above 1; a Session is released once
-    /// none of its instance's workers is in `workers`.
+    /// none of its instance's workers is in `workers`. With `pull`, each Session asks
+    /// its instance what its ranks can take, and puts the figures there.
     pub(crate) fn with_atom_session(
         self,
         workers: Option<Arc<crate::core::WorkerRegistry>>,
+        pull: Option<Arc<crate::policies::PullBoard>>,
     ) -> Self {
         let atom_calls = match workers {
             Some(workers) => {
                 let sessions = atom::session::AtomSessions::releasing_removed(workers);
-                atom::AtomCalls::Session(Arc::new(sessions))
+                atom::AtomCalls::Session(Arc::new(sessions.pulling(pull)))
             }
             None => atom::AtomCalls::Generate,
         };

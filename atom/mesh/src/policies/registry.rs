@@ -10,7 +10,8 @@ use tracing::{debug, info, warn};
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
-    AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PolicyFactory, ShareCachePolicy,
+    AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PolicyFactory, PullBoard, PullPolicy,
+    ShareCachePolicy,
 };
 use crate::{
     config::types::PolicyConfig,
@@ -244,6 +245,14 @@ impl PolicyRegistry {
     pub fn clear(&self) {
         self.model_policies.clear();
         self.model_worker_counts.clear();
+    }
+
+    /// Where the prefill policy reads what the ranks can take, when it is `pull`: the
+    /// Sessions of the instances it places on put their figures there.
+    pub(crate) fn pull_board(&self) -> Option<Arc<PullBoard>> {
+        let policy = self.prefill_policy.get()?;
+        let pull = policy.as_any().downcast_ref::<PullPolicy>()?;
+        Some(pull.board())
     }
 
     /// Set the prefill policy for PD mode (lock-free, set once at startup)

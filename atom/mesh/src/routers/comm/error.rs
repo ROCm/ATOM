@@ -1,4 +1,5 @@
 use crate::core::{placement::types::PlacementError, UNKNOWN_MODEL_ID};
+use crate::policies::{QUEUE_FULL, QUEUE_TIMEOUT};
 use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -169,6 +170,14 @@ pub fn extract_error_code_from_response<B>(response: &Response<B>) -> &str {
         .unwrap_or_default()
 }
 
+/// Whether `response` is a policy's queue letting a request go (`queue_full`,
+/// `queue_timeout`). The request waited there as long as it may: a retry would only
+/// queue it again, behind the requests that came since.
+pub fn queue_refused<B>(response: &Response<B>) -> bool {
+    let code = extract_error_code_from_response(response);
+    code == QUEUE_FULL || code == QUEUE_TIMEOUT
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct IngressError {
@@ -245,11 +254,26 @@ impl IngressError {
                     model
                 ),
             ),
+            PlacementError::QueueFull => (
+                QUEUE_FULL,
+                format!(
+                    "Too many requests are waiting for a worker of model: {}",
+                    model
+                ),
+            ),
+            PlacementError::QueueTimeout => (
+                QUEUE_TIMEOUT,
+                format!("No worker had room in time for model: {}", model),
+            ),
             PlacementError::ModelNotFound { model_id } => {
                 ("model_not_found", format!("Model not found: {}", model_id))
             }
         };
-        Self::new(StatusCode::SERVICE_UNAVAILABLE, code, message)
+        let status = match err {
+            PlacementError::QueueFull => StatusCode::TOO_MANY_REQUESTS,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        Self::new(status, code, message)
     }
 }
 

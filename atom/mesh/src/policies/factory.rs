@@ -1,11 +1,12 @@
 //! Factory for creating load balancing policies
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use super::{
     AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy, DpStickyConfig,
-    LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy,
-    RoundRobinPolicy, SessionAffinityPolicy, ShareCacheConfig, ShareCachePolicy, TierProfile,
+    LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, PullConfig,
+    PullPolicy, RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy, ShareCacheConfig,
+    ShareCachePolicy, TierProfile,
 };
 use crate::config::PolicyConfig;
 
@@ -86,6 +87,15 @@ impl PolicyFactory {
                 backlog: *backlog,
                 ..ShareCacheConfig::default()
             })),
+            PolicyConfig::Pull {
+                queue_size,
+                queue_timeout_ms,
+                fallback_window_tokens,
+            } => Arc::new(PullPolicy::new(PullConfig {
+                queue_size: *queue_size,
+                queue_timeout: Duration::from_millis(*queue_timeout_ms),
+                fallback_window_tokens: *fallback_window_tokens,
+            })),
         }
     }
 
@@ -100,6 +110,7 @@ impl PolicyFactory {
             "prefix_hash" | "prefixhash" => Some(Arc::new(PrefixHashPolicy::with_defaults())),
             "agentic" => Some(Arc::new(AgenticPolicy::default())),
             "share_cache" | "sharecache" => Some(Arc::new(ShareCachePolicy::default())),
+            "pull" => Some(Arc::new(PullPolicy::default())),
             _ => None,
         }
     }
@@ -257,6 +268,7 @@ mod tests {
             ("Agentic", "agentic"),
             ("share_cache", "share_cache"),
             ("ShareCache", "share_cache"),
+            ("pull", "pull"),
         ];
 
         for (input, expected_name) in cases {

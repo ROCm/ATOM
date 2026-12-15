@@ -727,6 +727,22 @@ mod f_shared_placement_response {
     }
 
     #[test]
+    fn a_queue_that_lets_a_request_go_says_which_way_and_is_not_asked_again() {
+        use crate::routers::comm::error::{extract_error_code_from_response, queue_refused};
+        for (error, status, code) in [
+            (PlacementError::QueueFull, 429, "queue_full"),
+            (PlacementError::QueueTimeout, 503, "queue_timeout"),
+        ] {
+            let r = placement_err_to_response(error, Some("m"));
+            assert_eq!(r.status().as_u16(), status);
+            assert_eq!(extract_error_code_from_response(&r), code);
+            assert!(queue_refused(&r));
+        }
+        let r = placement_err_to_response(PlacementError::NoPrefillWorkers, Some("m"));
+        assert!(!queue_refused(&r));
+    }
+
+    #[test]
     fn test_no_prefill_workers_returns_503() {
         let r = placement_err_to_response(PlacementError::NoPrefillWorkers, Some("m"));
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
