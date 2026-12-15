@@ -73,11 +73,18 @@ class TestPoolOrder:
         pool.set_retention({11: 0, 12: 0, 21: 2, 22: 2, 31: 1, 32: 1})
         assert drain(pool) == [21, 22, 31, 32, 11, 12]
 
-    def test_a_block_freed_under_a_named_hash_is_set_aside_at_once(self):
+    @pytest.mark.parametrize("many", [False, True])
+    def test_a_block_freed_under_a_named_hash_is_set_aside_at_once(self, many):
         pool = BlockPool(num_blocks=3)
         cached_block(pool, 50)
         pool.set_retention({7: 0})
-        cached_block(pool, 7)  # takes a vacant block, freed into the bucket
+        block_id = pool.pop()  # a vacant block
+        pool.allocate(block_id)
+        pool.publish(block_id, 7, toks(7))
+        # `free_many` is the block manager's path; it must not link it.
+        pool.free_many([block_id]) if many else pool.free(block_id)
+        assert block_id in pool._retained_rank_of
+        assert block_id not in pool._cached
         cached_block(pool, 51)
         assert pool.num_free == 3
         assert pool.num_reusable_free == 3
@@ -97,7 +104,8 @@ class TestPoolOrder:
         pool.set_retention({12: 0})
         assert drain(pool) == [11, 14, 12]
 
-    def test_claim_takes_a_set_aside_block_off_the_free_list(self):
+    @pytest.mark.parametrize("many", [False, True])
+    def test_claim_takes_a_set_aside_block_off_the_free_list(self, many):
         pool = BlockPool(num_blocks=3)
         ids = {h: cached_block(pool, h) for h in (11, 12, 13)}
         pool.set_retention({11: 0, 12: 0})
@@ -105,8 +113,10 @@ class TestPoolOrder:
         spent = pool.pop()
         assert spent == ids[13]
         pool.allocate(spent)
-        pool.claim(ids[11])
+        # `claim_many` is the block manager's path.
+        pool.claim_many([ids[11]]) if many else pool.claim(ids[11])
         assert pool.num_free == 1
+        assert pool.num_reusable_free == 1
         last = pool.pop()
         assert last == ids[12]
         pool.allocate(last)
