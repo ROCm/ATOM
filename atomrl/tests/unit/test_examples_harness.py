@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -428,15 +429,42 @@ def test_site_build_with_cli_ref(build_ref, cli_ref) -> None:
         assert build not in message
 
 
-def test_missing_image_preserves_cli_alias() -> None:
-    opts = Options(images={"dsv4-trainer": "@release"})
-    runner = Runner(CATALOG, _site(), opts, None)
-    image = runner.image("dsv4-trainer")
+@pytest.mark.parametrize("source", ["cli", "site"])
+@pytest.mark.parametrize(
+    "key, alias",
+    [
+        ("dsv4-trainer", "release"),
+        ("release", "dsv4-trainer"),
+        ("release", "verl-plugin"),
+    ],
+)
+def test_missing_image_preserves_alias(source, key, alias) -> None:
+    site, opts = _site(), Options()
+    if source == "cli":
+        opts.images[key] = f"@{alias}"
+    else:
+        site.images = {key: f"@{alias}"}
+    runner = Runner(CATALOG, site, opts, None)
+    expected = CATALOG.images[alias]
+    image = runner.image(key)
+    assert image == replace(expected, key=key)
     host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
     with pytest.raises(Skip) as exc:
         runner.prepare_host(host, image, CATALOG.get("1"))
-    assert f"docker pull {image.ref}" in str(exc.value)
-    assert "--image dsv4-trainer=atomrl:release" not in str(exc.value)
+    message = str(exc.value)
+    assert f"docker pull {expected.ref}" in message
+    if alias == "release" and source == "cli":
+        # A plain ref on the CLI would lose the alias's mounts and environment.
+        assert "--image" not in message and expected.build not in message
+        return
+    assert expected.build in message
+    assert "ATOM repository root on the GPU host" in message
+    if alias == "release":
+        assert f"--image {key}=atomrl:release" in message
+        opts.images[key] = "atomrl:release"
+        assert runner.image(key) == replace(image, ref="atomrl:release")
+    else:
+        assert "--image" not in message
 
 
 def test_only_a_running_container_of_the_image_blocks_a_run() -> None:

@@ -2,14 +2,15 @@
 
 Results behind the reference values in
 [`examples/docs/08-release.md`](../examples/docs/08-release.md) §8.5 and the catalog in
-[`examples/README.md`](../examples/README.md). Every result below was judged by
-`examples/run.sh` (before 2026-11-17 by its predecessor `release/run_example.sh`, with the
-same references and tolerances) on 8× MI355X (gfx950) nodes, seed 10086, DAPO metrics read
-at step 1.
+[`examples/README.md`](../examples/README.md). The historical example runs used
+eight MI355X GPUs (gfx950) per node and seed 10086. The launcher
+`examples/run.sh` judged the examples and read DAPO metrics at step 1.
+Before 2026-11-17, `release/run_example.sh` used the same references and
+tolerances. The image inspections and CPU install checks below are separate.
 
-The catalog defaults to 261125. To reproduce that suite, run
-`bash examples/run.sh suite` on one node and add `--site <two-host site>` for
-the two-node tier.
+The catalog defaults to 261125. Run `bash examples/run.sh suite` from
+`atomrl/` for today's suite. Add `--site <two-host site>` for the two-node
+tier. The current suite also includes cases added after the 261125 results.
 
 ## Current release
 
