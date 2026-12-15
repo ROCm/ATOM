@@ -33,6 +33,7 @@ is built where the runner is created, as without it.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import logging
 import os
 import pickle
@@ -78,6 +79,20 @@ class AotKernels:
     gate: Callable = elf_refusal
 
 
+def _aot_module(name: str):
+    """aiter's FlyDSL AOT runtime module ``name`` (``aot_cache`` or
+    ``aot_launch``): ``aiter.aot.flydsl`` since aiter moved it there (ROCm/aiter
+    #9671), ``aiter.ops.flydsl`` on an aiter from before the move."""
+    try:
+        return importlib.import_module(f"aiter.aot.flydsl.{name}")
+    except ModuleNotFoundError as e:
+        # only the new package missing falls back; an import error inside
+        # the module itself is raised as is
+        if e.name not in ("aiter.aot", "aiter.aot.flydsl", f"aiter.aot.flydsl.{name}"):
+            raise
+        return importlib.import_module(f"aiter.ops.flydsl.{name}")
+
+
 _CACHES = {}
 _CACHES_LOCK = threading.Lock()
 
@@ -86,9 +101,7 @@ def aot_cache(spec: AotKernels):
     """``spec``'s ``FlyDSLAotCache``, one a process."""
     with _CACHES_LOCK:
         if spec.name not in _CACHES:
-            from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
-
-            _CACHES[spec.name] = FlyDSLAotCache(
+            _CACHES[spec.name] = _aot_module("aot_cache").FlyDSLAotCache(
                 spec.name, sources=list(spec.sources), env=list(spec.env)
             )
         return _CACHES[spec.name]
@@ -105,9 +118,7 @@ def launcher_for(spec: AotKernels, key, device: int):
     """``key``'s launcher through the AOT cache (``_run_compiled``): a handle
     that builds the FlyDSL launcher only to build the entry or to fall back
     to the JIT."""
-    from aiter.ops.flydsl.aot_launch import lazy_launcher
-
-    return lazy_launcher(
+    return _aot_module("aot_launch").lazy_launcher(
         aot_cache(spec), spec.entry_key(key), lambda: spec.build(key), device=device
     )
 
@@ -121,7 +132,8 @@ def _spawn_build(spec: AotKernels, keys, device: int):
     import tempfile
 
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx
-    from aiter.ops.flydsl.aot_cache import fingerprint
+
+    fingerprint = _aot_module("aot_cache").fingerprint
 
     # the target named, not queried: the child needs no GPU (aiter's AOT
     # replay switch takes its FP8 dtype from GPU_ARCHS)
@@ -210,7 +222,8 @@ def _build_one(spec: AotKernels, key, device, stream) -> None:
 def _build_main(path: str) -> int:
     """The child of ``_spawn_build``."""
     import flydsl.expr as fx
-    from aiter.ops.flydsl.aot_cache import fingerprint
+
+    fingerprint = _aot_module("aot_cache").fingerprint
 
     with open(path, "rb") as f:
         job = pickle.load(f)
@@ -241,9 +254,7 @@ def _builders() -> int:
 def _load(handle, args) -> bool:
     """``handle``'s entry loaded into this process without a launch; False
     where there is none to load (the key is left to ``StepKernels``)."""
-    from aiter.ops.flydsl.aot_launch import preload_bound
-
-    return preload_bound(handle, args) is not None
+    return _aot_module("aot_launch").preload_bound(handle, args) is not None
 
 
 class AotPreloader:
