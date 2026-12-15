@@ -46,6 +46,27 @@ from atomrl.lumen.modules.attention_megatron import (
 )
 from atomrl.lumen.modules.attention_mla import LumenDotProductAttentionMLA
 
+try:
+    from megatron.training.utils import get_batch_on_this_cp_rank
+except ImportError:
+    # Newer Megatron moved batch partitioning to core and requires the CP group.
+    import logging
+
+    logging.getLogger(__name__).debug(
+        "Batch partitioning unavailable in megatron.training.utils, using megatron.core.utils"
+    )
+
+    from megatron.core import parallel_state
+    from megatron.core.utils import get_batch_on_this_cp_rank as _partition_batch
+
+    def get_batch_on_this_cp_rank(batch):
+        return _partition_batch(
+            batch,
+            is_hybrid_cp=False,
+            cp_group=parallel_state.get_context_parallel_group(),
+        )
+
+
 stimer = StragglerDetector()
 
 

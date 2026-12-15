@@ -1337,6 +1337,32 @@ class TestEnableFP8ForParallelLinear:
 # ===================================================================
 
 
+@pytest.mark.parametrize("entry", ["sft", "qwen"])
+def test_sft_and_qwen_moe_entries(entry, monkeypatch):
+    from megatron.core import parallel_state
+    from megatron.training import utils
+
+    if entry == "sft":
+        from atomrl.lumen.models.llama2.megatron import sft as task
+    else:
+        from atomrl.lumen.models.llama31.megatron import pretrain as task
+
+    if hasattr(utils, "get_batch_on_this_cp_rank"):
+        assert task.get_batch_on_this_cp_rank is utils.get_batch_on_this_cp_rank
+        return
+
+    group = object()
+    monkeypatch.setattr(parallel_state, "get_context_parallel_group", lambda: group)
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda g: 2 if g is group else 1
+    )
+    # The two ranks take mirrored chunks from opposite ends of the sequence.
+    for rank, expected in enumerate(([0, 1, 6, 7], [2, 3, 4, 5])):
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda g, r=rank: r)
+        batch = task.get_batch_on_this_cp_rank({"tokens": torch.arange(8).view(1, 8)})
+        assert batch["tokens"].tolist() == [expected]
+
+
 class TestModelProviderParallelLinearRecipe:
     """The native parallel linears must be configured from the resolved recipe.
 
