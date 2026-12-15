@@ -3693,6 +3693,115 @@ mod tests {
         }
     }
 
+    /// vLLM Mooncake D mock: notes when D's request came (`head_at`).
+    async fn vllm_decode_mock(state: Shared) -> String {
+        serve(axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let state = state.clone();
+                async move {
+                    let mut st = state.lock().unwrap();
+                    st.head_at = Some(Instant::now());
+                    st.plain_hits += 1;
+                    st.plain_bodies.push(body);
+                    axum::Json(json!({"ok": true}))
+                }
+            }),
+        ))
+        .await
+    }
+
+    async fn run_vllm_mooncake(prefill_url: &str, decode_url: &str, pull: bool) -> StatusCode {
+        let mut router = create_test_pd_router();
+        let mut info = VllmPrefillInfo::default();
+        info.bootstrap_addrs
+            .insert(prefill_url.to_string(), "http://p:8998".to_string());
+        info.engine_ids.insert(
+            prefill_url.to_string(),
+            HashMap::from([(0, "engine-p".to_string())]),
+        );
+        router.backend = BackendType::Vllm;
+        router.adapter = Arc::new(VllmAdapter {
+            prefill_info: Arc::new(info),
+            pull_after_prefill: pull,
+        });
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(prefill_url)
+                .worker_type(WorkerType::Prefill {
+                    bootstrap_port: None,
+                })
+                .build(),
+        );
+        let decode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(decode_url)
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        let placement = router
+            .reserve_pair(
+                PlacementPlan::Pair {
+                    prefill,
+                    decode,
+                    prefill_policy: "round_robin",
+                    decode_policy: "round_robin",
+                    prefill_tokens: 0,
+                },
+                None,
+            )
+            .unwrap();
+        let context = PDRequestContext {
+            route: "/v1/chat/completions",
+            batch_size: None,
+            is_stream: false,
+            return_logprob: false,
+            request_text: None,
+            tokens: None,
+            media_count: 0,
+            model_id: None,
+            headers: None,
+        };
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        router
+            .execute_reserved(None, body, context, placement)
+            .await
+            .status()
+    }
+
+    /// `pull_after_prefill` sends D only after P answered, with the pair's own
+    /// Mooncake params; without it D is sent beside P, as before.
+    #[tokio::test]
+    async fn vllm_mooncake_pull_after_prefill_sends_decode_after_prefill_answered() {
+        for pull in [false, true] {
+            let state: Shared = Default::default();
+            let p = prefill_mock(state.clone(), 100, StatusCode::OK).await;
+            let d = vllm_decode_mock(state.clone()).await;
+            assert_eq!(run_vllm_mooncake(&p, &d, pull).await, StatusCode::OK);
+            let st = state.lock().unwrap();
+            assert_eq!(st.plain_hits, 1);
+            let after_prefill = st
+                .prefill_replied
+                .is_some_and(|replied| replied <= st.head_at.unwrap());
+            assert_eq!(after_prefill, pull, "pull={pull}");
+            let kv = &st.plain_bodies[0]["kv_transfer_params"];
+            assert_eq!(kv["do_remote_prefill"], true);
+            assert_eq!(kv["remote_engine_id"], "engine-p");
+            assert_eq!(kv["remote_bootstrap_addr"], "http://p:8998");
+            assert_eq!(
+                kv["transfer_id"],
+                st.prefill_bodies[0]["kv_transfer_params"]["transfer_id"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_mooncake_pull_after_prefill_never_sends_decode_after_prefill_failed() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 10, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let d = vllm_decode_mock(state.clone()).await;
+        assert!(!run_vllm_mooncake(&p, &d, true).await.is_success());
+        assert_eq!(state.lock().unwrap().plain_hits, 0);
+    }
+
     #[tokio::test]
     async fn late_kv_dispatches_decode_before_prefill_answers() {
         let state: Shared = Default::default();

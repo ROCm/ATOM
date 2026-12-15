@@ -33,6 +33,9 @@
 //! - `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default): a decode that has
 //!   not answered that long after its prefill finished is aborted and the
 //!   request fails, rather than waiting for KV indefinitely.
+//! - `ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1` (off by default): decode is sent
+//!   only once prefill finished, so it reserves no KV for a prompt still
+//!   queued or prefilling; a prefill that fails never sends decode.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -382,11 +385,27 @@ pub(crate) async fn dispatch_vllm_mooncake(
         prefill_load,
         payload.request_id.clone(),
     );
+    if adapter.pull_after_prefill {
+        // Decode reserves KV for the whole prompt once it has the request.
+        if let Err(error) = std::future::poll_fn(|cx| prefill_task.poll_outcome(cx)).await {
+            warn!(
+                request_id = %payload.request_id, prefill = %prefill.url(), %error,
+                "vLLM prefill failed; decode not sent"
+            );
+            return Err(error);
+        }
+    }
     let mut decode_call = VllmCall::new(decode_client, decode_req);
     // Armed once prefill finished, when a KV wait timeout is set.
     let kv_wait = tokio::time::sleep(Duration::MAX);
     tokio::pin!(kv_wait);
     let mut kv_wait_armed = false;
+    if let (true, Some(timeout)) = (prefill_task.finished, kv_wait_timeout()) {
+        kv_wait
+            .as_mut()
+            .reset(tokio::time::Instant::now() + timeout);
+        kv_wait_armed = true;
+    }
     let decode_stream = loop {
         tokio::select! {
             // A decode that answered wins over a prefill failure seen in the
