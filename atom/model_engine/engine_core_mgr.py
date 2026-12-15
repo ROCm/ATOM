@@ -335,6 +335,8 @@ class CoreManager:
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
+    # The offload tier a moved session loads its history from, if one does.
+    _session_move_tier = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -480,6 +482,10 @@ class CoreManager:
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
         )
+        if self._session_migrate_margin is not None:
+            tier = KVConnectorFactory.offload_tier(config)
+            # A pool copied between ranks (no offload tier) moves all of it.
+            self._session_move_tier = tier if tier.loads else None
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
         self._backlog = (
@@ -1827,6 +1833,7 @@ class CoreManager:
                 # along: the ranks share their pools, and a margin was set.
                 margin = self._session_migrate_margin
                 migrate = margin is not None
+                tier = self._session_move_tier
                 policy = SessionPolicy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
@@ -1836,6 +1843,16 @@ class CoreManager:
                     self._record_ignored_parent,
                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
                     margin=margin if migrate else 0.1,
+                    moved_credit=(
+                        (
+                            # A compacted history can outrun the new prompt.
+                            lambda history, prompt: tier.loadable_tokens(
+                                0, min(history, prompt), prompt
+                            )
+                        )
+                        if migrate and tier is not None
+                        else None
+                    ),
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)

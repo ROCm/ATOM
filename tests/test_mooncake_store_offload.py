@@ -484,6 +484,8 @@ def test_a_session_migrate_margin_is_what_routing_may_move_sessions_on():
 
     assert parse_mooncake_store_config(_extra()).session_migrate_margin is None
     assert pool_sharing(_extra()) is None
+    # Zero is a margin: a session moves once its rank is one request over.
+    assert pool_sharing(_extra(session_migrate_margin=0))["session_migrate_margin"] == 0
     assert pool_sharing(_extra(session_migrate_margin=0.2)) == {
         "loads": True,
         "session_migrate_margin": 0.2,
@@ -496,6 +498,83 @@ def test_a_session_migrate_margin_is_what_routing_may_move_sessions_on():
         kv_transfer_config={**store, **_extra(session_migrate_margin=0.2)}
     )
     assert KVConnectorFactory.pool_sharing(config)["session_migrate_margin"] == 0.2
+
+
+@pytest.mark.parametrize("margin", [None, 0.2])
+def test_a_moved_session_is_credited_through_the_store_tier(margin):
+    """The manager credits a moved session what the Store would load: its
+    load floor and chunk, from the same profile shared-prefix routing reads."""
+    from atom.config import KVEventsConfig
+    from atom.model_engine.engine_core_mgr import CoreManager
+
+    kvc = {"kv_connector": "mooncake_store", "kv_role": "kv_both", **_extra()}
+    if margin is not None:
+        kvc["mooncake_store.session_migrate_margin"] = margin
+    mgr = CoreManager.__new__(CoreManager)
+    mgr._init_shared_state(
+        SimpleNamespace(
+            dp_load_balance="round_robin",
+            keep_finished_outputs=False,
+            asyncio_mode=False,
+            kv_events_config=KVEventsConfig(),
+            kv_transfer_config=kvc,
+            offload_min_load_tokens=512,
+            parallel_config=SimpleNamespace(is_multinode_dp=False),
+        ),
+        label="test",
+        local_engine_count=0,
+    )
+    try:
+        tier = mgr._session_move_tier
+        if margin is None:
+            assert tier is None
+        else:
+            from atom.kv_transfer.offload.mooncake_store.config import (
+                store_chunk_tokens,
+            )
+
+            chunk = store_chunk_tokens(kvc)
+            assert (tier.min_load_tokens, tier.load_chunk_tokens) == (512, chunk)
+            # Under the floor: nothing loads, the new rank prefills it all.
+            assert tier.loadable_tokens(0, 256, 300) == 0
+            assert tier.loadable_tokens(0, 1000, 1100) == 1000 // chunk * chunk
+    finally:
+        mgr.close()
+        mgr.ctx.term()
+
+
+def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit():
+    """umbp_pool sets a margin but is no offload tier: a moved session's
+    history is copied whole, so no load floor or chunk bounds its credit."""
+    from atom.config import KVEventsConfig
+    from atom.model_engine.engine_core_mgr import CoreManager
+
+    kvc = {
+        "kv_connector": "umbp_pool",
+        "address": "unix:///tmp/umbp-test.sock",
+        "share_ratio": 0.5,
+        "session_migrate_margin": 0.2,
+    }
+    mgr = CoreManager.__new__(CoreManager)
+    mgr._init_shared_state(
+        SimpleNamespace(
+            dp_load_balance="round_robin",
+            keep_finished_outputs=False,
+            asyncio_mode=False,
+            kv_events_config=KVEventsConfig(),
+            kv_transfer_config=kvc,
+            offload_min_load_tokens=512,
+            parallel_config=SimpleNamespace(is_multinode_dp=False),
+        ),
+        label="test",
+        local_engine_count=0,
+    )
+    try:
+        assert mgr._session_migrate_margin == 0.2
+        assert mgr._session_move_tier is None
+    finally:
+        mgr.close()
+        mgr.ctx.term()
 
 
 def test_a_session_migrate_margin_needs_one_shared_pool():
@@ -627,7 +706,10 @@ def test_config_takes_the_launcher_worker_config(launcher_json):
         ({"save_abandon_timeout_s": "300"}, "number of seconds"),
         ({"rdma_devices": ["rdma0"]}, "comma-separated string"),
         ({"session_migrate_margin": -0.1}, "finite and >= 0"),
+        ({"session_migrate_margin": float("inf")}, "finite and >= 0"),
+        ({"session_migrate_margin": float("nan")}, "finite and >= 0"),
         ({"session_migrate_margin": "0.2"}, "must be a number"),
+        ({"session_migrate_margin": True}, "must be a number"),
     ],
 )
 def test_config_refuses_bad_settings(overrides, match):

@@ -48,6 +48,10 @@ class SessionPolicy(LoadPolicy):
     more requests than the mean while that one runs at least as many fewer.
     Under DP-attention every rank waits for the busiest one's step, and the
     move costs only the copy of its history from the old rank's pool.
+
+    `moved_credit(history, prompt)`: the tokens of a moved session's history
+    the new rank loads (a tier's load floor and chunk); None credits it all.
+    A lower bound: the new rank's own cached prefix is not counted.
     """
 
     stateful = True
@@ -62,6 +66,7 @@ class SessionPolicy(LoadPolicy):
         parent_ignored: Callable[[], None],
         rank_reqs: Callable[[], list[int]] | None = None,
         margin: float = 0.1,
+        moved_credit: Callable[[int, int], int] | None = None,
     ) -> None:
         super().__init__(lightest)
         self.select_session = select_session
@@ -71,6 +76,7 @@ class SessionPolicy(LoadPolicy):
         self.parent_ignored = parent_ignored
         self.rank_reqs = rank_reqs
         self.margin = margin
+        self.moved_credit = moved_credit
 
     def _relieve(self, owner: int) -> int | None:
         """The rank a session on crowded `owner` moves to, or None."""
@@ -89,6 +95,7 @@ class SessionPolicy(LoadPolicy):
         if not session:
             return super().select(seq, explicit_rank)
         owner = self.owners.get(session)
+        credit = None
         if explicit_rank is not None:
             if owner is not None and owner != explicit_rank:
                 self.prompts.pop(session, None)
@@ -105,8 +112,13 @@ class SessionPolicy(LoadPolicy):
             if target is not None:
                 owner = target
                 decision = "affinity_spill_total"
+                if self.moved_credit is not None:
+                    prompt = int(getattr(seq, "num_prompt_tokens", 0) or 0)
+                    credit = self.moved_credit(self.prompts.get(session, 0), prompt)
         self.owners[session] = owner
-        return Route(owner, decision, self.prompts.get(session, 0))
+        if credit is None:
+            credit = self.prompts.get(session, 0)
+        return Route(owner, decision, credit)
 
     def charge(self, seq: Any, credit: int) -> int:
         session = getattr(seq, "dp_session_id", None)

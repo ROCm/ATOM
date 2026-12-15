@@ -2619,6 +2619,43 @@ def test_a_crowded_rank_moves_its_session_to_the_emptiest_over_a_shared_pool():
     assert _route(mgr, [_FakeSeq("s-2", dp_session_id="s")]) == [emptiest]
 
 
+@pytest.mark.parametrize(
+    "tier, history, prompt, charged",
+    [
+        # A pool copied between ranks: the whole history moves.
+        (None, 256, 300, 44),
+        # An offload tier loads only past its floor (512) in whole chunks (256).
+        ("store", 256, 300, 300),
+        ("store", 1000, 1100, 1100 - 768),
+        # A compacted context: the history is longer than the new prompt.
+        ("store", 2000, 1000, 1000 - 768),
+        ("store", 300, 300, 300),
+    ],
+)
+def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
+    tier, history, prompt, charged
+):
+    from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._session_migrate_margin = 0.25
+    if tier:
+        mgr._session_move_tier = OffloadTierProfile(
+            loads=True,
+            min_load_tokens=512,
+            load_chunk_tokens=256,
+            lowers_hbm_hit_to_chunk=True,
+        )
+    (owner,) = _route(mgr, [_FakeSeq("s-0", history, dp_session_id="s")])
+    emptiest = (owner + 1) % 4
+    mgr._rank_reqs = [
+        12 if r == owner else (0 if r == emptiest else 4) for r in range(4)
+    ]
+    queued = mgr._rank_tokens[emptiest]
+    assert _route(mgr, [_FakeSeq("s-1", prompt, dp_session_id="s")]) == [emptiest]
+    assert mgr._rank_tokens[emptiest] - queued == charged
+
+
 def test_a_session_stays_while_its_rank_is_within_the_margin():
     mgr = _make_mgr(4, session_affinity=True)
     mgr._session_migrate_margin = 0.25
