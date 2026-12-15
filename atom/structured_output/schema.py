@@ -104,8 +104,14 @@ def check_schema_safety(schema):
     visit(schema, resolver)
 
 
-# Schema visits the recursion check may make, over all of its rounds.
+# Schema visits the recursion check may make for one request, over all of its
+# tools and rounds.
 _RECURSION_BUDGET = 1 << 14
+
+
+def recursion_budget():
+    """A fresh budget for ``check_schema_terminates``, one per request."""
+    return [_RECURSION_BUDGET]
 
 
 def _pointer(ref, root):
@@ -123,7 +129,7 @@ def _pointer(ref, root):
     return node
 
 
-def check_schema_terminates(schema):
+def check_schema_terminates(schema, budget=None):
     """Refuse a schema that recursion leaves without a finite instance.
 
     walle, the tool-schema validator the Kimi Vendor Verifier holds servers
@@ -134,9 +140,13 @@ def check_schema_terminates(schema):
     cycle can fail this: an object needs its required, declared properties,
     an array its first ``minItems`` items; any other value is finite. Other
     contradictions (``minLength`` above ``maxLength``) are not refused.
+    ``budget`` (`recursion_budget`) is shared by the request's schemas.
     """
+    budget = recursion_budget() if budget is None else budget
     try:
-        where = _unending_recursion(schema) if isinstance(schema, dict) else None
+        where = (
+            _unending_recursion(schema, budget) if isinstance(schema, dict) else None
+        )
     except RecursionError:
         where = None  # shortcut: nested too deep to decide; accepted, as before
     if where is not None:
@@ -155,9 +165,11 @@ def _dict(node, key):
     return value if isinstance(value, dict) else {}
 
 
-def _unending_recursion(schema):
+def _unending_recursion(schema, budget):
     """Where ``check_schema_terminates`` refuses ``schema``, or None."""
-    targets, pending, budget, seen = {}, [schema], [_RECURSION_BUDGET], set()
+    if budget[0] < 0:
+        return None  # shortcut: the request's budget is spent; admitted, as before
+    targets, pending, seen = {}, [schema], set()
     while pending:  # every local $ref at a schema position, and its target
         node = pending.pop()
         if not isinstance(node, dict) or id(node) in seen:

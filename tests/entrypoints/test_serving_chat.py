@@ -1035,7 +1035,7 @@ _ENDING = {
 }
 
 
-class TestToolParametersNoCallCanSatisfy:
+class TestToolParametersWithUnendingRecursion:
     """The parameters walle refuses are a 400 at admission; the recursive ones
     it accepts are admitted."""
 
@@ -1046,7 +1046,7 @@ class TestToolParametersNoCallCanSatisfy:
         ]
 
     @pytest.mark.parametrize("name", _UNENDING)
-    def test_parameters_no_finite_call_satisfies_are_refused(self, name):
+    def test_unending_recursion_is_refused(self, name):
         with pytest.raises(ValueError, match=r"^tools\[0\]\.function\.parameters: "):
             validate_tool_list(self._tools(_UNENDING[name]))
 
@@ -1069,13 +1069,29 @@ class TestToolParametersNoCallCanSatisfy:
                 None, [self._tools(parameters)], None, None
             )
 
-    def test_too_large_to_decide_is_admitted_at_a_bounded_cost(self):
-        # The chain ends, one link a round; the loop beside it does not, but
-        # deciding so would take past the visit budget: admitted, as before.
+    @staticmethod
+    def _past_the_budget():
+        """The chain ends, one link a round; the loop beside it does not, but
+        deciding so takes past the visit budget."""
         defs = {f"D{i}": _obj(["n"], n=_ref(f"D{i + 1}")) for i in range(400)}
         parameters = _obj(["n", "loop"], n=_ref("D0"), loop=_ref("Loop"))
         parameters["$defs"] = {**defs, "D400": _STR, "Loop": _LOOP}
-        validate_tool_list(self._tools(parameters))
+        return parameters
+
+    def test_too_large_to_decide_is_admitted_at_a_bounded_cost(self):
+        validate_tool_list(self._tools(self._past_the_budget()))
+
+    def test_a_request_s_tools_share_one_budget(self):
+        tools = self._tools(self._past_the_budget())
+        tools += [
+            {"type": "function", "function": {"name": "u", "parameters": params}}
+            for params in [_UNENDING["recursion_hidden_branch"]]
+        ]
+        validate_tool_list(tools)  # the first spent it: the second is admitted
+        with pytest.raises(ValueError):  # alone, it is refused
+            validate_tool_list(tools[1:])
+        message_tools = [tools[:1], tools[1:]]
+        serving_chat.validate_chat_tools(None, message_tools, None, None)
 
     def test_each_schema_is_walked_once_however_its_refs_are_spelled(self):
         # 4,000 spellings of one ref took 20 s when each re-walked its target.

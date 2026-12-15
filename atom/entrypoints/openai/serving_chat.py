@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator
 from functools import partial
 from typing import Any
 
-from atom.structured_output.schema import check_schema_terminates
+from atom.structured_output.schema import check_schema_terminates, recursion_budget
 from atom.structured_output.validation import raise_for_structured_error
 
 from .logprobs import (
@@ -112,7 +112,7 @@ def resolve_thinking(
     )
 
 
-def _validate_one_tool(tool: Any, index: int) -> str:
+def _validate_one_tool(tool: Any, index: int, budget: list) -> str:
     if not isinstance(tool, dict):
         # ValueError (not TypeError) so the handler maps it to HTTP 400.
         raise ValueError(f"tools[{index}] must be an object")  # noqa: TRY004
@@ -126,21 +126,24 @@ def _validate_one_tool(tool: Any, index: int) -> str:
     except ValueError as exc:
         raise ValueError(f"tools[{index}].{exc}") from exc
     try:
-        # No call can satisfy these; walle refuses them too (Kimi Vendor Verifier).
-        check_schema_terminates(fn.get("parameters"))
+        # A reachable subschema without a finite value: walle (Kimi Vendor
+        # Verifier) refuses it, even behind an optional property.
+        check_schema_terminates(fn.get("parameters"), budget)
     except ValueError as exc:
         raise ValueError(f"tools[{index}].function.parameters: {exc}") from exc
     return name
 
 
-def validate_tool_list(tools: Any) -> None:
+def validate_tool_list(tools: Any, budget: list | None = None) -> None:
+    """``budget``: the request's recursion-check budget, shared by its tool lists."""
+    budget = recursion_budget() if budget is None else budget
     if tools is None:
         return
     if not isinstance(tools, list):
         raise ValueError("tools must be an array")  # noqa: TRY004
     seen: set[str] = set()
     for i, tool in enumerate(tools):
-        name = _validate_one_tool(tool, i)
+        name = _validate_one_tool(tool, i, budget)
         if name in seen:
             raise ValueError(f"duplicate tool name: {name}")
         seen.add(name)
@@ -170,14 +173,14 @@ def request_tools(request: ChatCompletionRequest) -> list:
     return declared_tools(request.tools, _message_tools(messages))
 
 
-def _validate_message_tools(message_tools: list) -> None:
+def _validate_message_tools(message_tools: list, budget: list) -> None:
     """Each message's dynamic tools pass the same shape check as top-level
     tools. Names are checked for duplicates within one declaration only."""
     for i, tools in enumerate(message_tools):
         if tools is None:
             continue
         try:
-            validate_tool_list(tools)
+            validate_tool_list(tools, budget)
         except ValueError as exc:
             sep = "." if str(exc).startswith("tools") else ".tools: "
             raise ValueError(f"messages[{i}]{sep}{exc}") from exc
@@ -251,8 +254,9 @@ def validate_chat_tools(
     """A chat's tools, the tools each of its messages declares (`message_tools`),
     its tool_choice and response_format; `history`, its messages, for their tool
     calls. Raises ``ValueError`` on the first that is malformed."""
-    validate_tool_list(tools)
-    _validate_message_tools(message_tools)
+    budget = recursion_budget()  # one for the whole request
+    validate_tool_list(tools, budget)
+    _validate_message_tools(message_tools, budget)
     validate_history_tool_calls(history)
 
     if tool_choice is not None:
