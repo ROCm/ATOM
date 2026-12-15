@@ -789,3 +789,54 @@ class TestNonReasoningOutputIsNotWithheld:
             out.extend(f.process(c))
         assert ("reasoning_content", "reasoning here") in out
         assert ("content", "final") in out
+
+
+class TestStopStringsEndTheAnswerNotTheReasoning:
+    """A client stop string in the reasoning is the model's own thinking; the
+    first one in the answer ends it, cut off with everything after it."""
+
+    K3 = (
+        "Reply <block>no</block>, so</block> it is.<|close|>think<|sep|>"
+        "<|open|>response<|sep|><block>no</block> trailing"
+    )
+    THINK = "Reply <block>no</block>, so it is.</think><block>no</block> trailing"
+
+    @pytest.mark.parametrize(
+        "source, text",
+        [("<|open|>think<|sep|>", K3), ("<think></think>", THINK)],
+        ids=["channel", "think"],
+    )
+    @pytest.mark.parametrize("chunk", [1, 3, 999])
+    def test_cut_in_the_answer_only(self, source, text, chunk):
+        dialect, _ = resolve_dialect(source)
+        channel = ReasoningChannel(
+            dialect=dialect, starts_open=True, stops=("</block>",)
+        )
+        filt = channel.stream()
+        segments = []
+        for i in range(0, len(text), chunk):
+            segments += filt.process(text[i : i + chunk])
+        segments += filt.flush(stopped=True)
+        reasoning = "".join(x for k, x in segments if k == "reasoning_content")
+        content = "".join(x for k, x in segments if k == "content")
+        assert "</block>" in reasoning and content == "<block>no"
+        assert filt.hit_stop
+        assert channel.split(text, stopped=True) == (reasoning, content)
+
+    def test_an_answer_with_no_reasoning_is_cut_too(self):
+        channel = ReasoningChannel(stops=("STOP", "END"))
+        filt = channel.stream()
+        assert filt.process("one ST") == [("content", "one ")]
+        assert filt.process("OP two END") == []
+        assert filt.hit_stop and filt.flush(stopped=True) == []
+        assert filt.process("more") == []
+
+    def test_no_stop_in_the_answer_changes_nothing(self):
+        dialect, _ = resolve_dialect("<think></think>")
+        plain = ReasoningChannel(dialect=dialect, starts_open=True)
+        stopped = ReasoningChannel(dialect=dialect, starts_open=True, stops=("X",))
+        text = "think X</think>answer"
+        assert stopped.split(text, stopped=True) == plain.split(text, stopped=True)
+        filt = stopped.stream()
+        filt.read_whole_events(text, stopped=True)
+        assert not filt.hit_stop

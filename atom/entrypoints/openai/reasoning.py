@@ -157,6 +157,10 @@ class ReasoningFilter:
     ``dialect`` is the one this model speaks. Go through
     :class:`ReasoningChannel` rather than passing it by hand.
 
+    ``stops`` are the client's stop strings. They end the answer, never the
+    reasoning: the first one in the answer's text is cut off with everything
+    after it, and ``hit_stop`` says so.
+
     Every marker question goes to :class:`MarkerScanner`, the same reader the
     tool-call side uses. It used to have its own: an `_earliest_marker` whose
     tie-break was the opposite of the scanner's (first-declared rather than
@@ -174,8 +178,11 @@ class ReasoningFilter:
         dialect: ReasoningDialect | None = None,
         literal_answer: bool = False,
         answer_started: bool = False,
+        stops: tuple[str, ...] = (),
     ) -> None:
         self.starts_thinking = starts_thinking
+        self._stops = frozenset(s for s in stops if s)
+        self.hit_stop = False
         self.dialect = dialect
         speaking = dialect or FALLBACK_DIALECT
         self._think_end = speaking.think_end_marker
@@ -230,8 +237,10 @@ class ReasoningFilter:
             # is the model's own words; another one (K3's tools opener) means
             # the answer's channels have begun, wherever it falls.
             watched |= self._open_markers | self._end_markers
-        elif state == 1:
+        if state == 1:
             watched |= self._end_markers | self._answer_end_markers
+        else:
+            watched |= self._stops
         return MarkerScanner(tuple(sorted(watched))) if watched else None
 
     @property
@@ -241,7 +250,7 @@ class ReasoningFilter:
     def process(self, text: str) -> list:
         """Consume one chunk; return what it completed."""
         out: list = []
-        while True:
+        while not self.hit_stop:
             if self._scanner is None:
                 if text:
                     out.append((self._field, text))
@@ -257,6 +266,9 @@ class ReasoningFilter:
                 elif self.state == 1:
                     self._keep(scan.released)
             if scan.hit is None:
+                return out
+            if self.state != 1 and scan.hit in self._stops:
+                self.hit_stop, self._scanner = True, None
                 return out
             if self.state == 1 and scan.hit in self._answer_end_markers:
                 # Decided by what follows: see `_close_channel`.
@@ -291,6 +303,7 @@ class ReasoningFilter:
             if self.state == 1:
                 out.extend(self._close_channel(scan.hit, stopped=True))
             text = self._enter(1 if self.state == 0 else 2)
+        return out
 
     def _enter(self, state: int) -> str:
         """Move to `state`, whose markers differ; return the text the old
@@ -335,6 +348,9 @@ class ReasoningFilter:
         if not self._answer_closed or at in self._exits_to_answer or not stopped:
             return []
         reply = join_text(parts) if parts is not None else kept.getvalue()
+        cuts = [i for i in map(reply.find, self._stops) if i >= 0]
+        if cuts:
+            reply, self.hit_stop = reply[: min(cuts)], True
         return [
             ("content", reply[i : i + _REPLAY_PIECE])
             for i in range(0, len(reply), _REPLAY_PIECE)
@@ -379,12 +395,16 @@ class ReasoningChannel:
     ``answer_started``: the prompt has begun the answer itself -- an
     assistant prefix's content (``prefix_completion``) -- so the output reads
     as it would after the model's own end marker.
+
+    ``stops``: the client's stop strings, matched on the answer only (see
+    :class:`ReasoningFilter`).
     """
 
     dialect: ReasoningDialect | None = None
     starts_open: bool = False
     literal_answer: bool = False
     answer_started: bool = False
+    stops: tuple[str, ...] = ()
 
     def split(self, text: str, *, stopped: bool) -> tuple[str | None, str]:
         """A complete output as ``(reasoning, content)``: the stream's own
@@ -406,6 +426,7 @@ class ReasoningChannel:
             dialect=self.dialect,
             literal_answer=self.literal_answer,
             answer_started=self.answer_started,
+            stops=self.stops,
         )
 
 

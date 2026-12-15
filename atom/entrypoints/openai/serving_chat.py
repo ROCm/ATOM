@@ -215,12 +215,21 @@ def validate_stream_options(stream: bool | None, stream_options: Any) -> None:
         raise ValueError("stream_options.include_usage must be a boolean")
 
 
+# The reasoning reader watches stop strings by their prefixes, whose total
+# length grows with the square of a stop string's.
+MAX_STOP_CHARS = 1024
+
+
 def validate_chat_request(request: ChatCompletionRequest) -> None:
     """Validate tool / tool_choice / response_format shape before dispatch.
 
     Raises ``ValueError`` (surfaced as HTTP 400) on malformed input so the
     engine is never handed a request the chat template cannot render.
     """
+    if sum(map(len, request.stop or ())) > MAX_STOP_CHARS:
+        raise ValueError(
+            f"stop strings are at most {MAX_STOP_CHARS} characters together"
+        )
     if request.top_logprobs is not None and not request.logprobs:
         raise ValueError("top_logprobs requires logprobs=true")
     validate_stream_options(request.stream, request.stream_options)
@@ -348,6 +357,7 @@ def create_chat_chunk(
 
 def _chat_deltas(reader, parser, text, finished, finish_reason):
     segments = reader.process(text)
+    finished = finished or reader.hit_stop  # nothing after a stop string is read
     if finished:
         segments.extend(reader.flush(stopped=ended_by_stop(finish_reason)))
     for field, value in segments:
@@ -498,6 +508,7 @@ async def stream_chat_response(
     # finally aborts the still-running seq; normal completion flips it to False.
     pending = [] if any_logprobs else None
     aborted = True
+    cut = False
     try:
         role_sent = False
         while True:
@@ -545,6 +556,10 @@ async def stream_chat_response(
                         yield make_chunk(request_id, model, delta=delta)
                     else:
                         pending.append(delta)
+                if reasoning_filter.hit_stop:
+                    # The answer reached a client stop string: the seq is
+                    # aborted in `finally` unless the engine had ended it.
+                    engine_finish_reason, cut, done = "stop_sequence", not done, True
                 if pending is not None:
                     for frame in _logprob_frames(
                         pending,
@@ -575,7 +590,7 @@ async def stream_chat_response(
                 yield STREAM_DONE_MESSAGE
                 return
 
-        aborted = False
+        aborted = cut
 
         # Final chunks
         finish_reason = openai_stop_reason_with_calls(
@@ -923,6 +938,10 @@ async def stream_chat_response_fanout(
                         yield make_chunk(request_id, model, delta=delta, index=idx)
                     else:
                         pending[idx].append(delta)
+                if reasoning_filters[idx].hit_stop:
+                    if not done:  # reached a client stop string: end this sibling
+                        cleanup_stream(seq_ids[idx], aborted=True)
+                    engine_finish_reasons[idx], done = "stop_sequence", True
                 if pending is not None:
                     for frame in _logprob_frames(
                         pending[idx],

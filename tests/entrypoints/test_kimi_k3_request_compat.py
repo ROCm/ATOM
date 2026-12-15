@@ -377,8 +377,9 @@ def server(monkeypatch):
         calls.template_kwargs.append(kwargs)
         return "<rendered prompt>"
 
-    async def fake_generate_async(_prompt, sampling, _request_id, **_kwargs):
+    async def fake_generate_async(_prompt, sampling, _request_id, **kwargs):
         calls.sampling.append(sampling)
+        calls.answer_stops = kwargs.get("answer_stops")
         yield {
             "text": "hello",
             "finish_reason": "eos",
@@ -424,6 +425,12 @@ def test_chat_arms_required_channel_for_message_declared_tools(server):
     system = {"role": "system", "content": "", "tools": [TOOL]}
     _chat(messages=[system, USER], tool_choice="required")
     assert server.sampling[-1].required_channel is CHANNEL
+
+
+def test_chat_stop_strings_go_to_the_answer_reader_not_the_engine(server):
+    _chat(messages=[USER], stop=["</block>"])
+    assert server.sampling[-1].stop_strings is None
+    assert server.answer_stops.stops == ("</block>",)
 
 
 def test_chat_render_receives_preserve_flag(server):

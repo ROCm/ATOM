@@ -943,3 +943,140 @@ class TestFanoutSeedsImplicitReasoning:
             assert (
                 "reasoning" in inspect.signature(fn).parameters
             ), f"{fn.__name__} cannot be told the prompt opened reasoning"
+
+
+class TestStopStringsEndTheAnswer:
+    """Chat `stop` is matched on the answer after the reasoning reader, on
+    every delivery path: the reasoning keeps its stop strings, the answer is
+    cut before the first one and the request ends there with `stop`."""
+
+    CHUNKS = ("say <block>no</bl", "ock></think><block>no</bl", "ock> and more")
+
+    @staticmethod
+    def _deltas(frames):
+        payloads = [
+            json.loads(f[6:])
+            for frame in frames
+            for f in frame.split("\n\n")
+            if f.startswith("data: {")
+        ]
+        text = {"reasoning_content": "", "content": ""}
+        reasons = []
+        for p in payloads:
+            for choice in p["choices"]:
+                for field in text:
+                    text[field] += choice["delta"].get(field) or ""
+                reasons.append(choice["finish_reason"])
+        return text, [r for r in reasons if r]
+
+    @pytest.mark.parametrize("fanout", [False, True])
+    def test_stream(self, fanout):
+        cleaned = []
+
+        async def run():
+            collector = StreamOutputCollector("req-stop")
+            for text in self.CHUNKS:
+                chunk = {"text": text, "token_ids": [1], "finished": False}
+                collector.put_nowait((0, chunk) if fanout else chunk)
+            common = {
+                "request_id": "req-stop",
+                "model": "model",
+                "num_prompt_tokens": 1,
+                "cleanup_stream": lambda seq_id, aborted=False: cleaned.append(
+                    (seq_id, aborted)
+                ),
+                "cleanup_request": lambda *a: None,
+                "reasoning": ReasoningChannel(starts_open=True, stops=("</block>",)),
+            }
+            if fanout:
+                gen = stream_chat_response_fanout(
+                    shared_collector=collector, seq_ids=[7], **common
+                )
+            else:
+                gen = stream_chat_response(
+                    stream_collector=collector, seq_id=7, **common
+                )
+            return [frame async for frame in gen]
+
+        text, reasons = self._deltas(asyncio.run(run()))
+        assert text == {
+            "reasoning_content": "say <block>no</block>",
+            "content": "<block>no",
+        }
+        assert reasons == ["stop"]
+        assert (7, True) in cleaned  # the engine seq is aborted at the stop
+
+    def test_stop_strings_are_bounded(self):
+        from atom.entrypoints.openai.protocol import ChatCompletionRequest
+        from atom.entrypoints.openai.serving_chat import (
+            MAX_STOP_CHARS,
+            validate_chat_request,
+        )
+
+        user = [{"role": "user", "content": "hi"}]
+        validate_chat_request(
+            ChatCompletionRequest(messages=user, stop=["a" * MAX_STOP_CHARS])
+        )
+        with pytest.raises(ValueError, match="stop strings are at most"):
+            validate_chat_request(
+                ChatCompletionRequest(messages=user, stop=["a" * 1000, "b" * 25])
+            )
+
+    def test_non_stream(self):
+        channel = ReasoningChannel(starts_open=True, stops=("</block>",))
+        choice = _build_chat_choice(
+            "".join(self.CHUNKS), "stop_sequence", reasoning=channel
+        )
+        assert choice["message"]["reasoning_content"] == "say <block>no</block>"
+        assert choice["message"]["content"] == "<block>no"
+        assert choice["finish_reason"] == "stop"
+
+    def test_non_stream_generation_ends_at_the_stop(self, monkeypatch):
+        vocab = {i: c for i, c in enumerate("".join(self.CHUNKS))}
+        tokenizer = type(
+            "Tok",
+            (),
+            {"decode": lambda self, ids, **kw: "".join(vocab[i] for i in ids)},
+        )()
+        callbacks, aborted = [], []
+        seq = type("Seq", (), {"id": 5, "num_prompt_tokens": 1, "max_tokens": 99})()
+
+        def preprocess(_prompt, _sampling, stream_callback=None, **kw):
+            callbacks.append(stream_callback)
+            return seq
+
+        def add_request(_seqs):  # one token per step, never finishes by itself
+            from atom.model_engine.request import RequestOutput
+
+            for i in vocab:
+                callbacks[0](RequestOutput(seq.id, [i], False, None))
+
+        from types import SimpleNamespace
+
+        engine = SimpleNamespace(
+            io_processor=SimpleNamespace(preprocess=preprocess, requests={5: seq}),
+            core_mgr=SimpleNamespace(
+                add_request=add_request, abort_request=aborted.append
+            ),
+        )
+        monkeypatch.setattr(api_server, "engine", engine)
+        monkeypatch.setattr(api_server, "tokenizer", tokenizer)
+        monkeypatch.setattr(
+            api_server, "_validate_sequence_context_length", lambda *a: None
+        )
+        from atom.sampling_params import SamplingParams
+
+        async def run():
+            gen = api_server.generate_async(
+                [1],
+                SamplingParams(max_tokens=99),
+                "r",
+                answer_stops=ReasoningChannel(starts_open=True, stops=("</block>",)),
+            )
+            return [out async for out in gen]
+
+        (out,) = asyncio.run(run())
+        assert out["finish_reason"] == "stop_sequence" and aborted == [5]
+        # The seq ended at the answer's stop string, not the reasoning's.
+        assert out["text"].endswith("<block>no</block>")
+        assert out["text"].count("</block>") == 2

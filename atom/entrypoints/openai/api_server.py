@@ -202,6 +202,7 @@ from .sse import event_frame, iter_sse_data
 from .streaming_dispatch import (
     SYNTHETIC_TOKEN_TEXT,
     FrameWait,
+    IncrementalStreamDetokenizer,
     StreamBatchDispatcher,
     StreamOutputCollector,
     call_soon_unless_closed,
@@ -307,6 +308,22 @@ def delivered_text(token_ids) -> str:
     if synthetic_token_text is None:
         return decoded
     return synthetic_token_text * len(token_ids)
+
+
+def answer_stop_check(channel: ReasoningChannel | None):
+    """None, or a check fed one sequence's new tokens as they arrive: has its
+    answer reached one of the client's stop strings (`channel.stops`)? The
+    reader its response is built with, so the seq ends where the text is cut."""
+    if channel is None or not channel.stops:
+        return None
+    detokenizer = IncrementalStreamDetokenizer(tokenizer)
+    reader = channel.stream()
+
+    def reached(token_ids) -> bool:
+        reader.process(detokenizer.update(token_ids, False))
+        return reader.hit_stop
+
+    return reached
 
 
 def reasoning_channel(
@@ -1318,9 +1335,12 @@ async def generate_async(
     return_token_ids: bool = False,
     stop_token_sequences: list[list[int]] | None = None,
     decode: bool = True,
+    answer_stops: ReasoningChannel | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Generate non-streaming output, optionally echoing local prompt token IDs.
-    `decode=False` leaves its text empty: a caller answering token ids."""
+    `decode=False` leaves its text empty: a caller answering token ids.
+    `answer_stops`: end the seq once its answer reaches a client stop string
+    (`answer_stop_check`)."""
     token_queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
@@ -1438,6 +1458,7 @@ async def generate_async(
         return
 
     _finished_ok = False
+    reached_stop = answer_stop_check(answer_stops)
     try:
         while True:
             item = await token_queue.get()
@@ -1448,6 +1469,10 @@ async def generate_async(
                 all_token_ids.extend(token_ids)
                 if all_logprobs is not None:
                     all_logprobs.extend(item.get("logprobs") or [])
+            if reached_stop is not None and reached_stop(token_ids):
+                finish_reason = "stop_sequence"
+                _finished_ok = item.get("finished", False)  # else aborted below
+                break
             if item.get("finished", False):
                 finish_reason = item.get("finish_reason")
                 _finished_ok = True
@@ -1508,8 +1533,10 @@ async def generate_async_multimodal(
     dp_session_id: str | None = None,
     dp_parent_session_id: str | None = None,
     return_token_ids: bool = False,
+    answer_stops: ReasoningChannel | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
-    """Generate text asynchronously for one multimodal request."""
+    """Generate text asynchronously for one multimodal request.
+    `answer_stops`: as for `generate_async`."""
     token_queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
@@ -1555,6 +1582,7 @@ async def generate_async_multimodal(
     await _submit_engine_requests([seq])
 
     _finished_ok = False
+    reached_stop = answer_stop_check(answer_stops)
     try:
         while True:
             item = await token_queue.get()
@@ -1562,6 +1590,10 @@ async def generate_async_multimodal(
             if timing.add(len(token_ids_out), item["ts"]):
                 record_nonstream_first_token()
             all_token_ids.extend(token_ids_out)
+            if reached_stop is not None and reached_stop(token_ids_out):
+                finish_reason = "stop_sequence"
+                _finished_ok = item.get("finished", False)  # else aborted below
+                break
             if item.get("finished", False):
                 finish_reason = item.get("finish_reason")
                 _finished_ok = True
@@ -1609,8 +1641,10 @@ async def generate_async_fanout(
     return_token_ids: bool = False,
     stop_token_sequences: list[list[int]] | None = None,
     decode: bool = True,
+    answer_stops: ReasoningChannel | None = None,
 ) -> list[dict[str, Any]]:
     """Non-streaming n>1 path: fan out N siblings and await all of them.
+    `answer_stops`: as for `generate_async`, per sibling.
 
     Returns a list of per-sibling output dicts in the same shape as
     :func:`generate_async` yields for n==1, so response builders can treat
@@ -1680,6 +1714,7 @@ async def generate_async_fanout(
     num_tokens_input = seqs[0].num_prompt_tokens
 
     _all_finished = False
+    reached_stop = [answer_stop_check(answer_stops) for _ in range(n)]
     try:
         while not all(finished):
             idx, item = await shared_queue.get()
@@ -1692,6 +1727,12 @@ async def generate_async_fanout(
                 per_tokens[idx].extend(tokens)
                 if per_logprobs is not None:
                     per_logprobs[idx].extend(item.get("logprobs") or [])
+            if reached_stop[idx] is not None and reached_stop[idx](tokens):
+                if not item.get("finished", False):
+                    with contextlib.suppress(Exception):
+                        engine.core_mgr.abort_request(seqs[idx].id)
+                per_finish_reason[idx], finished[idx] = "stop_sequence", True
+                continue
             if item.get("finished", False):
                 # One the server ended: the others are not waited for (one
                 # the engine had not taken in yet goes on), but aborted below.
@@ -2947,6 +2988,11 @@ async def _chat_completions(
         _reasoning = structured_response_channel(
             _reasoning, schema, bool(strict_schemas)
         )
+        # Stop strings end the answer, not the reasoning: the reader matches
+        # them on the answer's text, so the engine is not given them.
+        if sampling_params.stop_strings:
+            _reasoning = replace(_reasoning, stops=tuple(sampling_params.stop_strings))
+            sampling_params.stop_strings = None
 
         # Streaming
         if request.stream:
@@ -3010,6 +3056,7 @@ async def _chat_completions(
                     multimodal_data=multimodal_data,
                     kv_transfer_params=kv_transfer_params,
                     return_token_ids=echo_ids,
+                    answer_stops=_reasoning,
                     **dp_routing,
                 ),
                 raw_request,
@@ -3037,6 +3084,7 @@ async def _chat_completions(
                     request_id,
                     kv_transfer_params=kv_transfer_params,
                     return_token_ids=echo_ids,
+                    answer_stops=_reasoning,
                     **dp_routing,
                 ),
                 raw_request,
@@ -3064,6 +3112,7 @@ async def _chat_completions(
                     request_id,
                     kv_transfer_params=kv_transfer_params,
                     return_token_ids=echo_ids,
+                    answer_stops=_reasoning,
                     **dp_routing,
                 ),
                 raw_request,
@@ -3090,6 +3139,7 @@ async def _chat_completions(
                     request_id,
                     kv_transfer_params=kv_transfer_params,
                     return_token_ids=echo_ids,
+                    answer_stops=_reasoning,
                     **dp_routing,
                 ),
                 raw_request,
