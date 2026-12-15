@@ -1270,21 +1270,10 @@ class Scheduler:
             and self.block_manager is not None
             and self._connector_flag("is_offload")
         ):
-            # The offload shells (`LMCacheMPConnectorScheduler`,
-            # `LMCacheOffloadConnectorScheduler`) inherit `chunk_size = 0` from
-            # the base; the tier's chunk lives on the implementation behind
-            # `_impl`, bound just above.
-            tier_chunk = int(
-                getattr(self.kv_connector, "chunk_size", 0)
-                or getattr(getattr(self.kv_connector, "_impl", None), "chunk_size", 0)
-                or 0
-            )
-            if not tier_chunk:
-                # Behind a MultiConnector neither carries it: the tier's chunk
-                # from config, as the joint load reads it.
-                from atom.model_engine.state_offload import state_tier_chunk_tokens
+            # The tier's chunk from config, as the joint load reads it.
+            from atom.model_engine.state_offload import state_tier_chunk_tokens
 
-                tier_chunk = state_tier_chunk_tokens(self.config)
+            tier_chunk = state_tier_chunk_tokens(self.config)
             if self.block_manager.align_anchor_to_tier_chunk(tier_chunk):
                 logger.info(
                     "prompt-end checkpoints floored to the CPU tier's %d-token "
@@ -1293,9 +1282,9 @@ class Scheduler:
                 )
             else:
                 logger.warning(
-                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the connector reports no tier "
-                    "chunk coarser than the hash block (%d tokens); anchors stay "
-                    "where they are",
+                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk (%d "
+                    "tokens) is not a coarser multiple of the hash block; "
+                    "anchors stay where they are",
                     tier_chunk,
                 )
 
