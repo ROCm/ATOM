@@ -14,6 +14,9 @@ the split it was handed. Each row is still scored on its own against the whole
 replicated index cache, so that layout is the whole of what the split changes.
 The gate is pinned too: only an FP4, non-pooled, DCP-1 indexer under plain TP
 splits (no DP attention, TBO, PCP, P/D decode instance or simulated TP).
+So is the wiring: `__init__` sizes the split and warms its all-gather, the FP4
+prefill takes the split for its rows, and the top-k buffer holds the gathered
+rows.
 
 `_prefill_fp4_row_split` runs unbound on a stub, with the TP rank it reads
 supplied per call. `aiter_mla` is loaded against AITER's stand-ins on a host
@@ -22,10 +25,15 @@ without a GPU (the CPU job), and with the real AITER on a GPU host.
 
 from __future__ import annotations
 
+import ast
+import inspect
 import sys
+import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 from aiter_stub import atom_without_aiter
 
 with atom_without_aiter() as load:
@@ -129,3 +137,81 @@ def test_fp4_plain_tp_splits_over_the_tp_group(monkeypatch, tp):
 )
 def test_no_split_outside_fp4_plain_tp(monkeypatch, kwargs):
     assert _gate(monkeypatch, **kwargs) == 1
+
+
+def _calls(func):
+    """Names `func`'s source calls, as plain names or attributes."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+    return [
+        node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, (ast.Attribute, ast.Name))
+    ]
+
+
+def test_the_builder_sizes_and_warms_the_split():
+    """`__init__` computes the split width and, when it splits, warms the TP
+    all-gather before the memory profile: the builder is too heavy to construct
+    here, so its source is read. Without these the split is off, or RCCL's first
+    all-gather allocation lands outside the KV budget."""
+    calls = _calls(aiter_mla.AiterMLAMetadataBuilder.__init__)
+    assert calls.count("_prefill_indexer_tp_world") == 1
+    assert calls.count("warm_qsplit_gather") == 1
+
+
+def test_fp4_prefill_rows_take_the_tp_split(monkeypatch):
+    """`_finish_prefill_index_rows` hands the FP4 prefill the split
+    `_prefill_fp4_row_split` returns for the step's rows."""
+    rows, seen = 37, {}
+
+    def row_split(n, dcp_split):
+        seen["row_split"] = (n, dcp_split)
+        return "tp split"
+
+    def fp4_rows(ends, width, metadata, cu_seqlens_q, max_seqlen_q, split):
+        seen["split"] = split
+        return "index rows"
+
+    builder = SimpleNamespace(
+        index_kpool=1,
+        _indexer_fp4=True,
+        dcp_rank=0,
+        dcp_world_size=1,
+        model_runner=SimpleNamespace(
+            forward_vars={"index_row_ends": SimpleNamespace(gpu=torch.arange(rows))}
+        ),
+        _prefill_fp4_row_split=row_split,
+        _prefill_fp4_rows=fp4_rows,
+    )
+    metadata = SimpleNamespace(cu_seqlens_q=torch.arange(4), max_seqlen_q=rows)
+    staged = SimpleNamespace(query_starts=None, rows=rows, width=128)
+    aiter_mla.AiterMLAMetadataBuilder._finish_prefill_index_rows(
+        builder, metadata, 3, staged, total_kv=0, prefix=""
+    )
+    assert seen["row_split"] == (rows, aiter_mla.RowSplit.of(rows, 0, 1))
+    assert seen["split"] == "tp split"
+    assert metadata.index_rows == "index rows"
+
+
+def test_topk_buffer_holds_the_gathered_rows():
+    """`sparse_attn_indexer` sizes its top-k buffer to at least the rows the
+    split's all-gather writes (`IndexRows.out_rows`, up to TP - 1 past the
+    step's rows); a buffer of the step's rows alone would hand the gather a
+    short slice whenever the rows do not divide by TP."""
+    path = Path(aiter_mla.__file__).parents[1] / "indexer" / "indexer_forward.py"
+    tree = ast.parse(path.read_text())
+    [func] = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "sparse_attn_indexer"
+    ]
+    [alloc] = [
+        n.value
+        for n in ast.walk(func)
+        if isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "topk_indices" for t in n.targets)
+        and isinstance(n.value, ast.Call)
+        and ast.unparse(n.value.func) == "torch.empty"
+    ]
+    assert "out_rows" in ast.dump(alloc.args[0])
