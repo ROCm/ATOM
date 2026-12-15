@@ -395,6 +395,23 @@ def _get_qsa_graph_max_tokens_per_req() -> int:
     return 1
 
 
+def _is_speculative_decoding_enabled() -> bool:
+    """True when SGLang was launched with speculative decoding (including width 1)."""
+    try:
+        from sglang.srt.runtime_context import get_spec
+
+        if getattr(get_spec(), "speculative_algorithm", None):
+            return True
+    except Exception:  # noqa: BLE001, S110 - runtime context optional in unit tests
+        pass
+    args = _server_args()
+    return (
+        bool(getattr(args, "speculative_algorithm", None))
+        if args is not None
+        else False
+    )
+
+
 def bind_qsa_replay_batch(forward_batch: Any, backend: Any) -> Any:
     """Attach pool pointers that SGLang's CUDA-graph replay view drops.
 
@@ -1499,24 +1516,33 @@ def _grow_once_tensor(
 
 
 def _ensure_ple_states(
-    model: Any, atom_config: Any, num_slots: int
+    model: Any,
+    atom_config: Any,
+    num_slots: int,
+    *,
+    for_verify: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate fixed-width committed PLE pools (plus separate MTP scratch).
 
     The persistent ``_atom_ple_conv_state`` / ``_atom_ple_ngram_state`` pools
     always use exact committed history widths (`conv_history`, `ngram_width`)
     so ``NativePLESlotState`` exports contiguous, identical slot sizes across
-    heterogeneous PD peers regardless of local speculative width. When MTP is
-    active (`max_tokens_per_req > 1`), deferred-commit verify writes its
-    expanded `[0, width + draft_token_num)` windows into dedicated scratch
-    buffers (`_atom_ple_conv_spec_state`, `_atom_ple_ngram_spec_state`).
+    heterogeneous PD peers regardless of local speculative width. When MTP /
+    speculative verify is active (including width-1 zero-step EAGLE verify),
+    deferred-commit verify writes its expanded `[0, width + draft_token_num)`
+    windows into dedicated scratch buffers (`_atom_ple_conv_spec_state`,
+    `_atom_ple_ngram_spec_state`), while ordinary non-speculative decode
+    allocates no scratch.
     """
     hf = _hf_text_config(atom_config)
     ngram = max(int(getattr(hf, "ngram_size", 3)), 1)
     state_len = (int(getattr(hf, "ple_conv_kernel_size", 4)) - 1) * ngram
     ngram_width = max(ngram - 1, 1)
     max_tokens_per_req = _get_qsa_graph_max_tokens_per_req()
-    extra_cols = max_tokens_per_req if max_tokens_per_req > 1 else 0
+    needs_spec_scratch = (
+        max_tokens_per_req > 1 or for_verify or _is_speculative_decoding_enabled()
+    )
+    extra_cols = max(max_tokens_per_req, 1) if needs_spec_scratch else 0
     rows = max(num_slots, 1)
     channels = int(hf.hidden_size) * int(getattr(hf, "hc_count", 4))
     conv_dtype = getattr(atom_config, "torch_dtype", None) or torch.bfloat16
@@ -1659,13 +1685,17 @@ def _build_decode_graph_ple_metadata(
         return None
     query_start_loc, idx = slots
     bs = int(forward_batch.batch_size)
-    num_slots = _ple_state_pool_slots(forward_batch, idx)
-    conv_state, ngram_state = _ensure_ple_states(model, atom_config, num_slots)
-    _register_ple_slot_state(forward_batch, atom_config, conv_state, ngram_state)
-    accepted = getattr(gdn_metadata, "num_accepted_tokens", None)
     is_verify = _is_target_verify(forward_batch)
+    accepted = getattr(gdn_metadata, "num_accepted_tokens", None)
+    num_slots = _ple_state_pool_slots(forward_batch, idx)
+    conv_state, ngram_state = _ensure_ple_states(
+        model,
+        atom_config,
+        num_slots,
+        for_verify=is_verify or accepted is not None,
+    )
+    _register_ple_slot_state(forward_batch, atom_config, conv_state, ngram_state)
     if accepted is None and is_verify:
-        # Reuse the persistent zeros-buffer (deferred post-verify commit) so
         # capture does not allocate a fresh tensor whose address dies on replay.
         if _DECODE_GRAPH.num_accepted_tokens is None:
             raise RuntimeError(
@@ -1791,7 +1821,12 @@ def build_ple_metadata(
             idx_in[live_bs:] = -1
 
     num_slots = _ple_state_pool_slots(forward_batch, idx)
-    conv_state, ngram_state = _ensure_ple_states(model, atom_config, num_slots)
+    conv_state, ngram_state = _ensure_ple_states(
+        model,
+        atom_config,
+        num_slots,
+        for_verify=_is_target_verify(forward_batch) or accepted is not None,
+    )
     _register_ple_slot_state(forward_batch, atom_config, conv_state, ngram_state)
     last_slot = max(int(conv_state.shape[0]) - 1, 0)
     if last_slot >= 0:
