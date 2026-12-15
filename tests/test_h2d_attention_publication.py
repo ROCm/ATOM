@@ -55,6 +55,8 @@ def make_runner(
         if hasattr(module, "get_dcp_rank"):
             monkeypatch.setattr(module, "get_dcp_rank", lambda: dcp - 1)
     runner = ModelRunner.__new__(ModelRunner)
+    # No MLA layer: a cached sparse prefill keeps the dense prefix metadata.
+    runner.model = torch.nn.Module()
     runner.device = torch.device("cuda", 0)
     runner.max_bs = 4
     runner.max_num_batched_tokens = 64
