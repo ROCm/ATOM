@@ -29,10 +29,11 @@ rules is HTTP 400 before generation.
   of GiB.
 - **`detail`.** `low` downscales the image to fit 512x512; `high`, `original`
   and `auto` keep it as it is.
-- **Roles.** Images belong to `user` messages and `tool` results (a tool may
-  return a screenshot or a figure, as on Responses and Messages); in any other
-  message they are refused. The chat template places a tool result's images:
-  one that renders tool content as plain text has no slot for them.
+- **Roles.** Images belong to `user` messages and, beyond DeepSeek's
+  contract, to `tool` results (a tool may return a screenshot or a figure, as
+  on Responses and Messages); in any other message they are refused. The chat
+  template places a tool result's images: one with no slot for them answers
+  400, its image count not matching its placeholders.
 
 Whether a deployment serves images at all is the model's to say:
 DeepSeek-V4.1 refuses them under DSpark and DP attention.
