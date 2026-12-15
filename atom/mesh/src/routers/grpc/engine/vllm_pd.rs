@@ -31,8 +31,9 @@
 //!     `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL` when the router is built, and
 //!     followed by the HTTP P/D router too; `vllm::MOONCAKE_PAIR_POLICY` says
 //!     why release is the default);
-//!   - a decode the router could not connect to never got the request, so
-//!     nothing will pull P's KV: prefill is aborted whatever the policy. A
+//!   - a decode the router could not connect to, or that refused the
+//!     request (`InvalidArgument`) before admitting it, never got the request,
+//!     so nothing will pull P's KV: prefill is aborted whatever the policy. A
 //!     decode client that cannot be had at all fails the pair before
 //!     prefill is sent.
 //! - The policy's KV wait limit (`ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS`, off
@@ -332,6 +333,18 @@ fn transport_note(status: &tonic::Status) -> &'static str {
     }
 }
 
+/// Whether a decode call that failed with `status` never had its request
+/// admitted by the engine, so nothing will pull its prefill's KV: the router
+/// could not connect to the worker ([`never_reached_worker`]), or the worker
+/// refused the request (`InvalidArgument`, its answer, as when vLLM's
+/// `SamplingParams` reject it). A vLLM gRPC servicer that refuses a Mooncake
+/// decode sends prefill no rejection notice, so a released prefill's blocks
+/// would wait for `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`.
+fn decode_never_admitted(status: &tonic::Status) -> bool {
+    never_reached_worker(status)
+        || (status.code() == tonic::Code::InvalidArgument && !is_transport_failure(status))
+}
+
 /// Refuses, as the client's error (400), a request for several completions
 /// (`n` > 1): a pair's decode output is read as one choice, so the others
 /// would be mixed into it or lost. (`best_of` > 1 is refused before, on the
@@ -405,17 +418,18 @@ pub(crate) async fn dispatch_vllm_mooncake(
             answer = &mut decode_call => match answer {
                 Ok(stream) => break stream,
                 Err(status) => {
-                    // A decode that never got the request will never pull P's
-                    // KV: releasing P would only hold its blocks until vLLM's
-                    // abort timeout. P is aborted then, whatever the policy.
-                    let unsent = never_reached_worker(&status);
+                    // A decode that never admitted the request will never pull
+                    // P's KV: releasing P would only hold its blocks until
+                    // vLLM's abort timeout. P is aborted then, whatever the
+                    // policy.
+                    let unadmitted = decode_never_admitted(&status);
                     warn!(
                         request_id = %payload.request_id, decode = %decode.url(), %status,
-                        transport = is_transport_failure(&status), unsent,
+                        transport = is_transport_failure(&status), unadmitted,
                         "vLLM decode failed; {} prefill",
-                        if unsent { "aborting" } else { "releasing" }
+                        if unadmitted { "aborting" } else { "releasing" }
                     );
-                    if unsent {
+                    if unadmitted {
                         prefill_task.abort();
                     } else {
                         drop(prefill_task);

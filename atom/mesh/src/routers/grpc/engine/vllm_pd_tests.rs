@@ -70,6 +70,9 @@ enum Behavior {
     },
     /// Decode: an error status after `delay_ms`.
     DecodeStatus { delay_ms: u64 },
+    /// Decode: refuses the request (`InvalidArgument`, as vLLM's
+    /// `SamplingParams` checks do) after `delay_ms`.
+    DecodeRefused { delay_ms: u64 },
     /// Decode: `count` one-token chunks, each sent on its own (one small DATA
     /// frame each), then a `Complete`.
     SmallChunks { count: u32 },
@@ -183,6 +186,12 @@ impl VllmEngine for MockVllm {
             Behavior::DecodeStatus { delay_ms } => {
                 sleep(delay_ms).await;
                 return Err(Status::unavailable("decode engine failed"));
+            }
+            Behavior::DecodeRefused { delay_ms } => {
+                sleep(delay_ms).await;
+                return Err(Status::invalid_argument(
+                    "max_tokens must be at least 1, got 0.",
+                ));
             }
             Behavior::SmallChunks { count } => {
                 tokio::spawn(async move {
@@ -1033,6 +1042,38 @@ async fn decode_that_refuses_the_connection_aborts_the_running_prefill_under_any
     if p.request_count() == 1 {
         assert!(p.aborted("req-1").await, "the prefill must be aborted");
     }
+}
+
+/// A decode that refuses the request (`InvalidArgument`, as for sampling
+/// parameters vLLM rejects) never admitted it, and a vLLM gRPC servicer
+/// sends prefill no rejection notice: nothing will pull P's KV, so P is
+/// aborted under the default policy too, which releases a P whose decode
+/// may have the request.
+#[tokio::test]
+async fn decode_refusing_the_request_aborts_the_running_prefill_under_any_policy() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 5000,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::DecodeRefused { delay_ms: 50 }).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    let engine = engine_for(std::slice::from_ref(&pw)).await;
+
+    match dispatch(&engine, &pair(&pw, &dw), &mut payload(false)).await {
+        Err(EngineError::RequestBuildFailed(m)) => assert!(m.contains("refused"), "{m}"),
+        Err(other) => panic!("expected RequestBuildFailed, got {other:?}"),
+        Ok(_) => panic!("a refused decode must fail the dispatch"),
+    }
+    assert!(p.aborted("req-1").await, "the prefill must be aborted");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while pw.load() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the prefill still holds its load");
 }
 
 /// A decode whose client cannot be had (nothing listens there) fails the

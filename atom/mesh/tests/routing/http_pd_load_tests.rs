@@ -2660,6 +2660,41 @@ async fn moriio_write_dispatches_decode_before_prefill_returns_without_read_meta
     }
 }
 
+/// MoRI-IO WRITE pairs follow [`PushPairPolicy::ABORT`]: a streamed reply
+/// owns its prefill, so the client leaving after decode's headers aborts a P
+/// still running, as D's stream is dropped at the same point.
+#[tokio::test]
+async fn moriio_write_streamed_reply_dropped_after_decode_answered_aborts_prefill() {
+    let mut p = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let mut d = IngressBackend::start(WorkerType::Decode).await;
+    let task = dispatch_moriio_mode(
+        &p,
+        &d,
+        json!({"stream": true}),
+        "/v1/chat/completions",
+        true,
+    );
+    let (_, mut p_reply) = p.next_request().await;
+    let (_, d_reply) = d.next_request().await;
+    let (response, tx) = stream_response(StatusCode::OK);
+    d_reply.send(response).unwrap();
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // The client goes away after D's headers, P still running.
+    drop(response);
+    timeout(Duration::from_secs(5), tx.closed())
+        .await
+        .expect("the decode stream was not dropped");
+    timeout(Duration::from_secs(5), p_reply.closed())
+        .await
+        .expect("the prefill request was not aborted");
+    wait_load(&p.worker, 0).await;
+    wait_load(&d.worker, 0).await;
+}
+
 #[tokio::test]
 async fn moriio_write_prefill_failure_cancels_pending_decode_and_releases_load() {
     let mut p = IngressBackend::start(WorkerType::Prefill {

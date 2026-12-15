@@ -312,10 +312,13 @@ starts, over either transport:
   tasks until `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`, and a burst of such aborts
   stalls every later pull from that prefill.
   `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL=1` aborts it instead.
-- A decode the router could not connect to never got the request, so nothing
-  will pull its prefill's KV: that prefill is aborted at once, whatever the
-  policy. A prefill whose decode request could not be built, or whose decode
-  gRPC client could not be had, is not sent.
+- A decode the router could not connect to never got the request, and over
+  gRPC neither did one that refused it (`InvalidArgument`, e.g. sampling
+  parameters vLLM rejects): nothing will pull its prefill's KV, so that
+  prefill is aborted at once, whatever the policy. (A vLLM HTTP server that
+  refuses a decode tells the prefill itself.) A prefill whose decode request
+  could not be built, or whose decode gRPC client could not be had, is not
+  sent.
 - `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default) fails a streamed
   request whose decode has sent nothing that long after its prefill finished,
   and aborts decode; a non-streamed decode answers only with its whole reply,
