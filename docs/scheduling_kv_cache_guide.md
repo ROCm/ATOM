@@ -123,9 +123,12 @@ The scheduler asks one object for that order, chosen when it is built
 `ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`, described here;
 or, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or `ATOM_SCHED_PARTIAL_RESERVE_TOKENS`,
 `ShortestFirstAdmission` (see their rows in `environment_variables.md`). It asks each
-step, before it admits from the waiting queue and after. The object orders one
+step, before it admits from the waiting queue and after. `ShortFirstOrder` orders one
 rank's requests inside a step the group has already agreed on; the delayer's
-decision, the cost target and the long-prefill cap are untouched. The order is:
+decision, the cost target and the long-prefill cap are untouched.
+(`ShortestFirstAdmission` sorts `waiting` earlier, before the delayer reads the
+queue, so under DP attention the sorted head can change what a rank reports to
+it; it has been measured only at DP=1.) `ShortFirstOrder`'s order is:
 
 1. a preemption victim until it is admitted again, and a request that
    `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps have overtaken (the starvation

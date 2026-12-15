@@ -511,6 +511,8 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             return ARRIVAL_ORDER
         # A KV connector is no refusal: the sort and the reserve handle its
         # tier resumes, parked remote-KV requests and P/D admission gate.
+        # Measured only with DP=1 and an LMCache offload connector; P/D, DP
+        # attention and mixed prefill-decode run untested.
         if config.enable_rapidserve:
             # Neither of the schedulers its engines run asks an order.
             refusal = "--enable-rapidserve"
