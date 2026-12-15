@@ -211,8 +211,8 @@ class FabricPoolMemoryTest(unittest.TestCase):
 
 
 class PageBatchTest(unittest.TestCase):
-    """`_page_batch` computes each PAGE region's offsets with one NumPy
-    expression; the batch must be exactly the per-(region, block) one."""
+    """`_page_batch` computes each run of same-kind regions' offsets with one
+    NumPy expression; the batch must be exactly the per-(region, block) one."""
 
     @classmethod
     def setUpClass(cls):
@@ -233,13 +233,17 @@ class PageBatchTest(unittest.TestCase):
         unit_offsets = connector_symbol(
             "_unit_offsets", {**base, "_Region": cls.Region}
         )
+        helpers = {"_Region": cls.Region, "_unit_offsets": unit_offsets}
+        kind_runs = connector_symbol("_kind_runs", {**base, **helpers})
+        run_offsets = connector_symbol("_run_offsets", {**base, **helpers})
         cls.page_batch = staticmethod(
             connector_method(
                 "_page_batch",
                 {
                     **base,
-                    "_Region": cls.Region,
-                    "_unit_offsets": unit_offsets,
+                    **helpers,
+                    "_kind_runs": kind_runs,
+                    "_run_offsets": run_offsets,
                     "repeated_blocks": fabric.repeated_blocks,
                     "coalesce_contiguous": sharded.coalesce_contiguous,
                 },
@@ -326,6 +330,62 @@ class PageBatchTest(unittest.TestCase):
                                 (1, 3),
                             )
                             self.assertEqual(got, want)
+
+    def test_random_layouts_match_the_per_block_batch(self):
+        """Runs of PAGE and SLOT regions in any order and length, reverse-indexed
+        or not, regions of different sizes, scattered or contiguous blocks; an
+        index out of any region's range (a block, or a slot of -1) is refused
+        as the per-block batch refuses it."""
+        R = self.Region
+        rng = np.random.default_rng(4434)
+        refused = 0
+        for case in range(300):
+            regions, offsets, base = [], [], 0
+            for i in range(int(rng.integers(1, 12))):
+                kind = "slot" if rng.random() < 0.4 else "page"
+                unit = int(rng.choice([4, 8, 16, 24]))
+                total = unit * int(
+                    rng.integers(4, 9) if kind == "slot" else rng.integers(8, 65)
+                )
+                reverse = bool(rng.random() < 0.3)
+                regions.append(R(f"{kind}.{i}", kind, 0, total, unit, reverse, total))
+                offsets.append(base)
+                base += total
+            # Blocks below every PAGE region's count, and a slot below every SLOT's.
+            blocks = min(
+                [r.total // r.unit for r in regions if r.kind == "page"] or [8]
+            )
+            slots = min([r.total // r.unit for r in regions if r.kind == "slot"] or [4])
+            n = int(rng.integers(0, blocks + 1))
+            if rng.random() < 0.5:
+                local_ids = rng.permutation(blocks)[:n].tolist()
+                remote_ids = rng.permutation(blocks)[:n].tolist()
+            else:
+                start = int(rng.integers(0, blocks - n + 1))
+                local_ids = list(range(start, start + n))
+                remote_ids = local_ids[::-1] if rng.random() < 0.3 else local_ids
+            local_slot, remote_slot = (int(s) for s in rng.integers(0, slots, 2))
+            bad = rng.random()
+            if bad < 0.1 and n:
+                local_ids[int(rng.integers(0, n))] = blocks + int(rng.integers(0, 64))
+            elif bad < 0.2 and n:
+                remote_ids[int(rng.integers(0, n))] = -1
+            elif bad < 0.3:
+                local_slot = -1
+            conn = SimpleNamespace(_page_regions=regions, _page_offsets=offsets)
+            peer_offsets = [3 * o + 64 for o in offsets]
+            args = (conn, local_ids, remote_ids, regions, peer_offsets)
+            with self.subTest(case=case):
+                try:
+                    want = self.per_block(*args, (local_slot, remote_slot))
+                except ValueError:
+                    refused += 1
+                    with self.assertRaisesRegex(ValueError, "out of range"):
+                        self.page_batch(*args, False, local_slot, remote_slot)
+                    continue
+                got = self.page_batch(*args, False, local_slot, remote_slot)
+                self.assertEqual(got, want)
+        self.assertGreater(refused, 0)
 
     def test_a_block_out_of_range_is_refused(self):
         regions, offsets = self.layout(True)

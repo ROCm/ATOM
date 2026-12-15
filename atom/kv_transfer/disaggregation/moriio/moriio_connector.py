@@ -1450,32 +1450,39 @@ class MoRIIOConnector(KVConnectorBase):
                 f"appear more than once among the {len(written)} a fabric batch "
                 "writes; its copies run concurrently, so they must not overlap"
             )
-        # One numpy expression per PAGE region rather than a Python iteration
+        # One NumPy expression per run of same-kind regions (DeepSeek-V4.1: 16
+        # PAGE regions, then 88 SLOT regions) rather than a Python iteration
         # per (region, block): this runs on the worker thread between two
         # forwards, once per pushed request, and the per-block loop cost ~4.6us
-        # a block (16 PAGE regions), i.e. milliseconds for a long prompt. Same
-        # order and values as the per-block loop, so the batch is identical.
+        # a block, i.e. milliseconds for a long prompt. Per run rather than per
+        # region, so a short push costs a few NumPy calls, not a few per region.
+        # Same order and values as the per-block loop, so the batch is identical.
         n = min(len(local_block_ids), len(remote_block_ids))
         local_blocks = np.asarray(local_block_ids[:n], dtype=np.int64)
         remote_blocks = np.asarray(remote_block_ids[:n], dtype=np.int64)
+        local_slots = np.asarray([local_slot], dtype=np.int64)
+        remote_slots = np.asarray([remote_slot], dtype=np.int64)
         local_parts: list[np.ndarray] = []
         remote_parts: list[np.ndarray] = []
         size_parts: list[np.ndarray] = []
-        for local, peer, l_base, r_base in zip(
-            self._page_regions, remote_regions, self._page_offsets, remote_offsets
-        ):
-            if local.kind == "slot":
-                local_parts.append(
-                    np.array([l_base + local.offset(local_slot)], dtype=np.int64)
+        for kind, run in _kind_runs(self._page_regions):
+            local_index, remote_index = (
+                (local_slots, remote_slots)
+                if kind == "slot"
+                else (local_blocks, remote_blocks)
+            )
+            local_parts.append(
+                _run_offsets(
+                    self._page_regions[run], self._page_offsets[run], local_index
                 )
-                remote_parts.append(
-                    np.array([r_base + peer.offset(remote_slot)], dtype=np.int64)
-                )
-                size_parts.append(np.array([local.unit], dtype=np.int64))
-                continue
-            local_parts.append(l_base + _unit_offsets(local, local_blocks))
-            remote_parts.append(r_base + _unit_offsets(peer, remote_blocks))
-            size_parts.append(np.full(n, local.unit, dtype=np.int64))
+            )
+            remote_parts.append(
+                _run_offsets(remote_regions[run], remote_offsets[run], remote_index)
+            )
+            units = [r.unit for r in self._page_regions[run]]
+            size_parts.append(
+                np.repeat(np.asarray(units, dtype=np.int64), local_index.size)
+            )
         if not size_parts:
             return [], [], []
         merged = coalesce_contiguous(
@@ -2986,6 +2993,37 @@ def _unit_offsets(region: _Region, index: np.ndarray) -> np.ndarray:
     if region.reverse:
         return region.total - (index + 1) * region.unit
     return index * region.unit
+
+
+def _kind_runs(regions: list[_Region]) -> list[tuple[str, slice]]:
+    """``(kind, slice)`` of each run of consecutive regions of one kind."""
+    runs, start = [], 0
+    for i in range(1, len(regions) + 1):
+        if i == len(regions) or regions[i].kind != regions[start].kind:
+            runs.append((regions[start].kind, slice(start, i)))
+            start = i
+    return runs
+
+
+def _run_offsets(
+    regions: list[_Region], bases: list[int], index: np.ndarray
+) -> np.ndarray:
+    """Pool offsets of every unit in ``index`` in each of ``regions`` (each at
+    its pool offset in ``bases``), region after region: `_unit_offsets` of a
+    whole run in one expression, with the same range check."""
+    unit = np.asarray([r.unit for r in regions], dtype=np.int64)[:, None]
+    if index.size and (
+        int(index.min()) < 0
+        or int(index.max()) >= min(r.total // r.unit for r in regions)
+    ):
+        for region in regions:
+            _unit_offsets(region, index)  # raises, naming the region and unit
+    offsets = index[None, :] * unit
+    if any(r.reverse for r in regions):
+        total = np.asarray([r.total for r in regions], dtype=np.int64)[:, None]
+        reverse = np.asarray([r.reverse for r in regions])[:, None]
+        offsets = np.where(reverse, total - offsets - unit, offsets)
+    return (np.asarray(bases, dtype=np.int64)[:, None] + offsets).ravel()
 
 
 class _PostFailed:
