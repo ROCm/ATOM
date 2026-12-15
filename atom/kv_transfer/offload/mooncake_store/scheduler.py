@@ -27,6 +27,7 @@ from atom.kv_transfer.offload.kv_store.scheduler import (  # noqa: F401  # re-ex
     _LOOKUP_STATS_INTERVAL_S,
     LOOKUP_BACKOFF_S,
     LOOKUP_RECONNECT_INTERVAL_S,
+    LOOKUP_WARNING_INTERVAL_S,
     KVStoreOffloadScheduler,
     LookupWarnings,
     StoreLookupBase,
@@ -455,7 +456,7 @@ class _StoreLookup(StoreLookupBase):
             now = time.monotonic()
             warn = failed and now >= self._next_coevict_warning_at
             if warn:
-                self._next_coevict_warning_at = now + _LOOKUP_WARNING_INTERVAL_S
+                self._next_coevict_warning_at = now + LOOKUP_WARNING_INTERVAL_S
         if not failed:
             return
         if codes is None:

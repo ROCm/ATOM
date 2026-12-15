@@ -273,7 +273,7 @@ class MooncakeStoreClient:
         for start in range(0, len(keys), _LOOKUP_BATCH_KEYS):
             batch = keys[start : start + _LOOKUP_BATCH_KEYS]
             codes = list(self._store.batch_probe_key(batch, "none", 1))
-            self._check_length("batch_probe_key", codes, batch)
+            require_answer_per_key("Mooncake Store", "batch_probe_key", codes, batch)
             results.extend(int(code) for code in codes)
             self._count("probe", batch, None, codes, failed=lambda code: code < 0)
         return results
@@ -369,7 +369,7 @@ class MooncakeStoreClient:
         batch_remove = getattr(self._store, "batch_remove", None)
         if batch_remove is not None:
             codes = [int(code) for code in batch_remove(list(keys), force)]
-            self._check_length("batch_remove", codes, keys)
+            require_answer_per_key("Mooncake Store", "batch_remove", codes, keys)
         else:
             codes = [int(self._store.remove(key, force)) for key in keys]
         self._count("remove", keys, None, codes, failed=lambda code: code != 0)

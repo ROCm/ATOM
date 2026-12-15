@@ -14,14 +14,13 @@ from __future__ import annotations
 
 import array
 import logging
-import threading
-from collections import Counter
 from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
 
 from atom.kv_transfer.offload.kv_store import scheduler as store_scheduler_mod
+from atom.kv_transfer.offload.kv_store.client import CallStats
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store import keys
 from atom.kv_transfer.offload.mooncake_store import scheduler as scheduler_mod
@@ -397,9 +396,7 @@ class _Native:
 def _client(native):
     client = object.__new__(store_client.MooncakeStoreClient)
     client._store = native
-    client._stats_lock = threading.Lock()
-    client._counts = Counter()
-    client._failures = Counter()
+    client._calls = CallStats()
     return client
 
 
