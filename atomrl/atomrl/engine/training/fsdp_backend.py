@@ -14,6 +14,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from atomrl.lumen.sdpa_switches import rl_sdpa_route
 from atomrl.moe.router_precision import enable_fp32_moe_router
 
 logger = logging.getLogger(__name__)
@@ -244,8 +245,9 @@ def _load_hf_model(
     # flash-attn kernel. It targets packed (varlen) inputs; on plain padded
     # batches (e.g. the Ray controller path, which does not pack) its backward
     # can fault on ROCm. Allow opting out to fall back to pure torch SDPA,
-    # matching the vanilla verl BF16 baseline.
-    if os.environ.get("LUMEN_DISABLE_HF_ATTN_PATCH", "0") == "1":
+    # matching the vanilla verl BF16 baseline. The same route decides
+    # LumenConfig's sdpa_route in _apply_lumen_fp8.
+    if rl_sdpa_route() != "lumen":
         logger.info(
             "[rank %d] HF attention patch disabled; using pure torch SDPA.", rank
         )
@@ -352,27 +354,29 @@ def _apply_lumen_fp8(model: nn.Module, quant_config: dict[str, Any]) -> nn.Modul
     try:
         from atomrl.lumen.config import LumenConfig
 
-        # Respect LUMEN_DISABLE_HF_ATTN_PATCH: the native Ray path runs a validated
+        # Respect the RL SDPA route (LUMEN_SDPA_ROUTE, or the former
+        # LUMEN_DISABLE_HF_ATTN_PATCH): the native Ray path runs a validated
         # packed single-sequence pure-SDPA forward and installs its own packing
         # attention wrapper. Letting Lumen re-patch SDPA on top corrupts the
         # padded/packed attention layout (garbage logits -> exploding grad_norm /
         # rollout_corr/kl). Keep FP8 *linear* + norm while leaving attention to
         # the native forward unless the user explicitly opts into Lumen attention.
-        hf_attn_patch = os.environ.get("LUMEN_DISABLE_HF_ATTN_PATCH", "0") != "1"
+        sdpa_route = rl_sdpa_route()
         kwargs = {
             "fp8_param_manager": bool(fp8_pm),
             "lumen_norm": bool(lumen_norm),
             "fused_mlp": bool(fused_mlp),
             "fused_rope": bool(fused_rope),
-            "hf_attn_patch": hf_attn_patch,
+            "sdpa_route": sdpa_route,
             "fp8_weight_cache": quant_config.get("fp8_weight_cache", False),
         }
         if lumen_rollout:
             kwargs["rollout"] = lumen_rollout
         if fp8_enabled:
             # FP8 mode: enable quantized linear and related features. Attention
-            # FP8 knobs (fp8_attn/attn_quant_type/attn_backend) are forwarded so
-            # that ``LUMEN_FP8_ATTN=mha`` etc. take effect — matching verl's
+            # FP8 knobs (fp8_attn/attn_quant_type) are forwarded so that
+            # ``LUMEN_FP8_ATTN=mha`` etc. take effect (LumenConfig reads
+            # LUMEN_ATTN_BACKEND itself) — matching verl's
             # ``_maybe_apply_lumen`` (per_block_fp8 recipe uses mha/blockwise).
             kwargs.update(
                 scaling=os.environ.get("LUMEN_FP8_SCALING", "delayed"),
@@ -383,7 +387,6 @@ def _apply_lumen_fp8(model: nn.Module, quant_config: dict[str, Any]) -> nn.Modul
                 fp8_param_gather=os.environ.get("LUMEN_FP8_PARAM_GATHER", "0") == "1",
                 fp8_attn=os.environ.get("LUMEN_FP8_ATTN", "none"),
                 attn_quant_type=os.environ.get("LUMEN_FP8_QUANT_TYPE", "blockwise"),
-                attn_backend=os.environ.get("LUMEN_ATTN_BACKEND", "auto"),
                 fp8_wgrad=os.environ.get(
                     "LUMEN_FP8_WGRAD",
                     os.environ.get("FP8_WGRAD", "1"),

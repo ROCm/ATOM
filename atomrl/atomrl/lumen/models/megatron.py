@@ -110,6 +110,7 @@ from atomrl.lumen.patches.builders.megatron_args import (
     TE_FORCE_OVERRIDES as _TE_FORCE_OVERRIDES,
 )
 from atomrl.lumen.quantize.config import MXFP4_BLOCK_SIZE
+from atomrl.lumen.sdpa_switches import ATTN_BACKEND_KERNELS
 
 _FP8_FORMAT_MAP = {"e4m3": "fp8_e4m3", "hybrid": "hybrid"}
 
@@ -117,13 +118,7 @@ _FP8_FORMAT_MAP = {"e4m3": "fp8_e4m3", "hybrid": "hybrid"}
 # and quantization kernels all assume that block length.
 _MXFP4_BLOCK_SIZE = MXFP4_BLOCK_SIZE
 
-_BACKEND_MAP = {
-    "auto": ("aiter_csrc", "aiter_triton_fp8"),
-    "triton": ("aiter_triton", "aiter_triton_fp8"),
-    "csrc": ("aiter_csrc", "aiter_csrc_fp8"),
-    "asm": ("aiter_csrc", "aiter_asm_fp8"),
-    "opus": ("aiter_opus", "aiter_triton_fp8"),
-}
+_BACKEND_MAP = ATTN_BACKEND_KERNELS
 
 
 def resolve_attn_backend(backend: str, fp8_attn: str) -> str:

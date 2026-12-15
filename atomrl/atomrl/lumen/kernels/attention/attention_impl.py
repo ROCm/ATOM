@@ -38,7 +38,6 @@ three steps:
 
 import logging
 import math
-import os
 
 import torch
 import torch.distributed as dist
@@ -74,6 +73,7 @@ from atomrl.lumen.core.float8 import float8_e4m3, float8_e5m2
 #   - ScalingManager.quantize_block_mxfp8
 #   - ScalingManager.compute_p_scale_mxfp8
 from atomrl.lumen.quantize.scaling_manager import ScalingManager
+from atomrl.lumen.sdpa_switches import attn_kernel_backend
 
 logger = logging.getLogger(__name__)
 _torch_custom_op_wrapper = torch.library.custom_op
@@ -83,7 +83,7 @@ _torch_custom_op_wrapper = torch.library.custom_op
 # 1. Configuration
 ###########################################################################
 
-_BACKEND_PREF = os.environ.get("LUMEN_ATTN_KERNEL_BACKEND", "auto")
+_BACKEND_PREF = attn_kernel_backend()
 
 
 ###########################################################################
