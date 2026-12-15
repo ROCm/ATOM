@@ -298,17 +298,18 @@ class Runner:
         r = self.docker(host, ["image", "inspect", "--format", "{{.Id}}", image.ref])
         if not r.ok:
             hint = ""
-            # A CLI alias selects mounts and environment as well as the tag.
-            # Replacing it with a plain ref would drop those settings.
-            cli_ref = self.opts.images.get(image.key, "")
-            if image.build and not cli_ref.startswith("@"):
+            # A plain CLI ref would replace a CLI alias and lose its mounts
+            # and environment. Building the exact tag needs no override.
+            cli_alias = self.opts.images.get(image.key, "").startswith("@")
+            needs_override = image.build_ref and image.build_ref != image.ref
+            if image.build and not (cli_alias and needs_override):
                 where = ""
-                if (
-                    image.key == "release"
-                    and image.build == self.catalog.images[image.key].build
+                # An alias keeps the destination key, so match the command.
+                if any(
+                    img.build == image.build for img in self.catalog.images.values()
                 ):
                     where = " from the ATOM repository root on the GPU host"
-                if image.build_ref and image.build_ref != image.ref:
+                if needs_override:
                     hint = (
                         f". For a local alternative, run `{image.build}`{where} and retry "
                         f"with `--image {image.key}={image.build_ref}`"
