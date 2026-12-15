@@ -1406,18 +1406,12 @@ examples/GRPO/configs/grpo_qwen3_30b_a3b_vllm_ep8_longrun.yaml
 
 ### A.1 支持范围和限制
 
-ATOM 与当前 RDMA backend 不能直接组合：
+`policy.generation_backend: atom` 使用 `ATOMReplicaManager`。
 
-- `policy.generation_backend: atom` 会创建 `ATOMReplicaManager`。
-- 当前 ATOM manager 没有初始化 9-rank RCCL weight group，也没有 RDMA receiver。
-- 因此 ATOM 配置不能设置 `weight_sync.backend: rdma`。
-- 两节点 ATOM 必须使用 `shared_folder`；同节点可使用 `auto`。
-
-`weight_sync.backend: auto` 的实际选择规则：
-
-- 同机部署且副本数乘以 TP 等于 actor 数时，使用 ZMQ CUDA-IPC。8 个 actor 可以对应 8 个 TP=1 副本或 4 个 TP=2 副本。
+- 同机部署且副本数乘以 TP 等于 actor 数时，`weight_sync.backend: auto` 使用 ZMQ CUDA-IPC。8 个 actor 可以对应 8 个 TP=1 副本或 4 个 TP=2 副本。布局不匹配时，同机部署回退到本地 safetensors。
 - 每个 ATOM 副本只有一个接收端。副本首卡上的 actor 负责发送，其他 actor 仍参与权重收集。副本将每个桶分发到本组的 GPU。
-- 分离部署或映射不匹配时，`auto` 回退到 safetensors。跨节点请显式选择 `shared_folder`，并挂载双方可见的目录。
+- 训练和生成分开部署时，显式选择 `shared_folder` 并挂载双方可见的目录，或在支持 RDMA 权重接收的引擎上显式选择 `rdma`。跨节点的 `auto` 回退路径需要 HTTP 重载接口，ATOM 管理器没有该接口。
+- ATOM 接收未经训练端 FP8 量化的权重。如需在线量化，请在生成端配置。
 
 ### A.2 部署形态
 
@@ -1480,7 +1474,10 @@ PY
 
 期望 `atom.__file__` 位于 `/workspace/ATOM/atom/`，而不是意外导入其他 site-packages 版本。
 
-ATOM TP>1 时保留以下环境：
+当前 Ray 启动器在 ATOM TP>1 时默认禁用自定义 all-reduce。禁用时，若未显式指定
+`ATOM_USE_CUSTOM_ALL_GATHER`，启动器也会为 all-gather 选择 RCCL。
+引擎选项 `disable_custom_all_reduce` 优先于 `ATOMRL_DISABLE_CUSTOM_AR`。
+以下示例显式指定通信选项，便于与较早的启动器共用脚本。
 
 ```bash
 export ATOMRL_DISABLE_CUSTOM_AR=1

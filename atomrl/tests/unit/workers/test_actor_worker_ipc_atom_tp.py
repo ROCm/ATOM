@@ -102,12 +102,12 @@ def test_the_export_is_read_by_the_replicas_first_ranks_only(worker, rank) -> No
     """The PP export may skip groups without a sender, and only during the sync."""
     seen = []
     engine = SimpleNamespace(
-        export_consumer_ranks=None,
+        export_consumer_ranks="preserve",
         largest_export_tensor_bytes=lambda keep_fp32=False: 8,
     )
 
     def get_per_tensor_param(*_a, **_kw):
-        seen.append(engine.export_consumer_ranks)
+        seen.append(_kw.get("consumer_ranks"))
         return [("model.norm.weight", torch.zeros(4, dtype=torch.bfloat16))], None
 
     engine.get_per_tensor_param = get_per_tensor_param
@@ -118,7 +118,7 @@ def test_the_export_is_read_by_the_replicas_first_ranks_only(worker, rank) -> No
 
     # TP2 replicas over 4 actors: ranks 0 and 2 send.
     assert seen == [frozenset({0, 2})]
-    assert engine.export_consumer_ranks is None
+    assert engine.export_consumer_ranks == "preserve"
 
 
 @pytest.mark.parametrize("backend", ["atom", "ATOM"])
@@ -174,7 +174,8 @@ def test_non_sender_stages_offloaded_shards_before_gather(worker, monkeypatch):
             assert self.device.type == self.device_mesh.device_type
             events.append(("gather", self.name))
 
-    def export(*, stack_experts, stage_on_gpu):
+    def export(*, stack_experts, stage_on_gpu, consumer_ranks):
+        assert consumer_ranks == {0, 2}
         assert not stack_experts and not stage_on_gpu
         return [("a", Shard("a", "cpu")), ("b", Shard("b", "cuda"))], None
 

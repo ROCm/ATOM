@@ -689,6 +689,42 @@ def test_a_nonfinite_gradient_skips_the_update_and_holds_the_schedule() -> None:
     assert engine._nonfinite_updates_skipped == 2
 
 
+def _distributed_gradient_guard(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        grad = torch.tensor([float("nan") if rank else 0.5])
+        engine, steps, sched = _stepping_engine(True, grad)
+        assert engine._step_optimizer()[0] is False
+        engine._sched_step()
+        assert (steps, sched) == ([], [])
+        grad.fill_(0.5)
+        assert engine._step_optimizer()[0] is True
+        engine._sched_step()
+        assert (steps, sched) == ([1], [1])
+        assert engine._nonfinite_updates_skipped == 1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_nonfinite_gradient_holds_all_ranks_and_resumes(tmp_path):
+    torch.multiprocessing.spawn(
+        _distributed_gradient_guard,
+        args=((tmp_path / "grad-sync").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
 def test_without_the_option_a_nonfinite_gradient_is_applied() -> None:
     engine, steps, sched = _stepping_engine(False, torch.tensor([float("nan")]))
     assert engine._step_optimizer() == (True, 0.5, 0)
@@ -1070,7 +1106,8 @@ def test_rdma_weight_sync_releases_cuda_cache_before_gather(monkeypatch) -> None
 
     class FakeEngine:
         @staticmethod
-        def get_per_tensor_param():
+        def get_per_tensor_param(*, sink_rank):
+            assert sink_rank == 0
             assert events == ["synchronize", "empty_cache"]
             return iter(()), None
 

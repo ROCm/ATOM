@@ -104,6 +104,28 @@ def test_the_last_backward_runs_even_without_a_loss(monkeypatch):
     assert eng.backwards == [True, False]
 
 
+@pytest.mark.parametrize("no_loss", [False, True])
+def test_per_sequence_overlap_issues_only_last_reduction(monkeypatch, no_loss):
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": {"overlap_grad_reduce": True}}, {}
+    )
+    eng = _engine(
+        monkeypatch,
+        config["overlap_grad_reduce"],
+        [],
+        lossless_rows={2} if no_loss else (),
+    )
+    eng.engine_config = config
+    eng._dynamic_batch = False
+    eng._forward_logits = lambda ids, **kw: eng._forward_logits_packed([ids], **kw)[0]
+    eng.engine_update_policy(_batch(rows=3))
+    assert eng.backwards == [True, True, False]
+
+
 def test_without_overlap_nothing_is_held(monkeypatch):
     eng = _engine(
         monkeypatch, overlap=False, bins=[[0], [1], [2, 3]], lossless_rows={2, 3}

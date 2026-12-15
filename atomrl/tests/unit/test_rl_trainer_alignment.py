@@ -1278,6 +1278,44 @@ def test_nonfinite_loss_mask_preserves_generation_metrics() -> None:
     assert metrics["perf/total_num_tokens"] == 8
 
 
+@pytest.mark.parametrize("backend", ["megatron_native", "fsdp2"])
+@pytest.mark.parametrize("guard", [True, False])
+def test_generation_metrics_survive_finite_rejection(backend, guard):
+    from atomrl.algorithms.rollout_correction import (
+        RolloutCorrectionConfig,
+        compute_rollout_correction_and_add_to_batch,
+    )
+    from atomrl.core.protocol import DataProto
+
+    trainer = _force_on_policy_trainer()
+    trainer.config.algorithm.force_on_policy_ratio = False
+    trainer.config.policy.training_backend = backend
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = guard
+    trainer._critic_worker = None
+    trainer._actor_dp_size = 1
+    batch = DataProto(
+        tensors={
+            "attention_mask": torch.ones(1, 3),
+            "response_mask": torch.ones(1, 2),
+            "old_log_probs": torch.tensor([[-1.0, -1.0]]),
+            "rollout_log_probs": torch.tensor([[-3.0, -3.0]]),
+            "rewards": torch.ones(1),
+        },
+        meta={"response_lengths": [2]},
+    )
+    batch, _ = compute_rollout_correction_and_add_to_batch(
+        batch, RolloutCorrectionConfig(rollout_rs="token_k1", rollout_rs_threshold="2")
+    )
+    assert not batch["response_mask"].any()
+    metrics = {}
+    trainer._add_verl_metrics(metrics, batch, {"gen": 1.0}, [1], [2])
+    assert metrics["response_length/mean"] == 2
+    assert metrics["prompt_length/mean"] == 1
+    assert metrics["response/aborted_ratio"] == 0
+    assert metrics["timing_per_token_ms/gen"] == 500
+    assert not batch["response_mask"].any()
+
+
 def test_generation_metrics_follow_balanced_rows() -> None:
     from atomrl.core.protocol import DataProto
 
@@ -1316,7 +1354,12 @@ def _distributed_rollout_metrics_worker(rank, init_method):
     from datetime import timedelta
 
     import torch.distributed as dist
-    from atomrl.algorithms.rollout_correction import compute_rollout_correction_weights
+    from atomrl.algorithms.rollout_correction import (
+        RolloutCorrectionConfig,
+        compute_rollout_correction_and_add_to_batch,
+        compute_rollout_correction_weights,
+    )
+    from atomrl.core.protocol import DataProto
 
     dist.init_process_group(
         "gloo",
@@ -1331,8 +1374,18 @@ def _distributed_rollout_metrics_worker(rank, init_method):
             if empty and rank == 0:
                 mask.zero_()
             ratio = torch.full_like(mask, 2.0 if rank == 0 or reject_all else 0.0)
-            _, stats = compute_rollout_correction_weights(
-                ratio, mask, rollout_is_threshold="0.5_2.0"
+            _, stats = compute_rollout_correction_and_add_to_batch(
+                DataProto(
+                    tensors={
+                        "old_log_probs": ratio - 3,
+                        "rollout_log_probs": torch.full_like(ratio, -3),
+                        "response_mask": mask,
+                    }
+                ),
+                RolloutCorrectionConfig(
+                    rollout_is="token", rollout_is_threshold="0.5_2.0"
+                ),
+                collect_ess_moments=True,
             )
             metrics = {
                 "loss": float(rank),
@@ -1353,12 +1406,23 @@ def _distributed_rollout_metrics_worker(rank, init_method):
             assert metrics["len/min"] == 2.0
             assert metrics["only/min"] == 7.0
             assert metrics["only/max"] == -7.0
-            ess = "rollout_is_eff_sample_size"
+            assert not any("/_ess_" in key for key in metrics)
+            ess = "rollout_corr/rollout_is_eff_sample_size"
             if reject_all:
                 assert ess not in metrics
             else:
-                assert metrics[ess] == pytest.approx(1.0)
-            assert metrics["rollout_is_mean"] == (
+                all_masks = torch.ones(2, 2)
+                if empty:
+                    all_masks[0].zero_()
+                _, reference = compute_rollout_correction_weights(
+                    torch.tensor([[2.0, 2.0], [0.0, 0.0]]),
+                    all_masks,
+                    rollout_is_threshold="0.5_2.0",
+                )
+                assert metrics[ess] == pytest.approx(
+                    reference["rollout_is_eff_sample_size"]
+                )
+            assert metrics["rollout_corr/rollout_is_mean"] == (
                 0.0 if reject_all else 1.0 if empty else 0.5
             )
     finally:

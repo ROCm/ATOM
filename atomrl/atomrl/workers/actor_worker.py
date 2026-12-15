@@ -127,13 +127,9 @@ def _warn_vram_fallback() -> None:
 def _drop_rope_tables() -> None:
     """Empty Megatron's per-length RoPE table cache before giving memory back.
 
-    ``RotaryEmbedding.forward`` is an ``lru_cache(maxsize=32)`` keyed by sequence
-    length, and dynamic micro batches refill it inside every step. Each 1-2 MiB
-    table is carved out of whatever cached block is free, often a freed activation
-    segment, and keeps that whole segment from going back to the driver: 29-48 GiB
-    a GPU on Qwen3-8B on-policy, the difference that made a colocated ATOM's KV
-    wake fail on one GPU and not the next. The next forward recomputes the same
-    tables.
+    Dynamic microbatches populate Megatron's per-length LRU cache. A small
+    live table can pin an entire allocator segment after training. Clearing
+    the cache releases it and the next forward recomputes the same table.
     """
     try:
         from megatron.core.models.common.embeddings.rotary_pos_embedding import (
@@ -397,6 +393,8 @@ class AtomActorWorker(BaseWorker):
                     name
                     for name in (
                         "release_grads_between_updates",
+                        "skip_nonfinite_grad",
+                        "mask_nonfinite_rollout_logprobs",
                         "ddp_bucket_size",
                         "apply_rope_fusion",
                         "bias_activation_fusion",
@@ -978,12 +976,9 @@ class AtomActorWorker(BaseWorker):
         """Wait until the driver counts the ``released`` bytes as free again,
         or, given ``need_free_bytes``, until the device has that much free.
 
-        The driver clears freed VRAM before it is free again, which takes seconds
-        for the ~170 GB a Qwen3-32B actor gives back. A colocated rollout that
-        allocates in that window (ATOM waking its weights) overcommits the device,
-        KFD evicts this process's memory -- RCCL's peer-mapped buffers among it --
-        and a later collective deadlocks. ``mem_get_info`` reports the memory
-        free at once; the device's used count in sysfs is the one that lags.
+        The runtime can report free memory before the driver finishes
+        clearing it. Allocating rollout weights too early can evict peer-mapped
+        RCCL buffers and stall subsequent collectives.
         """
 
         def freed() -> bool:
@@ -1016,7 +1011,7 @@ class AtomActorWorker(BaseWorker):
         """Wait until the driver has cleared everything this device released.
 
         The runtime counts released memory free at once and the driver's used
-        count drops only as it clears it (about 33 GiB/s on MI355X), so the gap
+        count drops only as it clears it. The gap
         between the two, beyond the one measured before the last release, is
         what is still being cleared.
         """
@@ -1406,21 +1401,16 @@ class AtomActorWorker(BaseWorker):
         # Only rank zero sends, so only it needs the whole model: an engine that
         # streams it across PP stages (megatron_native) sends the stages there
         # alone instead of to every rank.
-        self._engine.export_sink_rank = 0
-        try:
-            params, _ = self._engine.get_per_tensor_param()
-            params = _whole_tensors(params)
-            if self.rank != 0:
-                # Consume the conversion iterator on every rank: Megatron's TP/EP
-                # collectives and FSDP2's all-gathers run as it advances.
-                for _ in params:
-                    pass
-                return {"writer": False}
-            return self._broadcast_weights_rdma(
-                params, version, bucket_size_mb, fp8_quantize, integrity_check
-            )
-        finally:
-            self._engine.export_sink_rank = None
+        params, _ = self._engine.get_per_tensor_param(sink_rank=0)
+        params = _whole_tensors(params)
+        if self.rank != 0:
+            # All ranks must participate in TP/EP gathers and FSDP2 all-gathers.
+            for _ in params:
+                pass
+            return {"writer": False}
+        return self._broadcast_weights_rdma(
+            params, version, bucket_size_mb, fp8_quantize, integrity_check
+        )
 
     def _broadcast_weights_rdma(
         self, params, version, bucket_size_mb, fp8_quantize, integrity_check
@@ -1810,15 +1800,7 @@ class AtomActorWorker(BaseWorker):
         return global_step
 
     @stage_marker(STAGE_UPDATE_WEIGHTS)
-    def update_weights_ipc_send(self, **kwargs) -> dict[str, float]:
-        """``_update_weights_ipc_send``, leaving the engine's export as it was."""
-        try:
-            return self._update_weights_ipc_send(**kwargs)
-        finally:
-            if self._engine is not None:
-                self._engine.export_consumer_ranks = None
-
-    def _update_weights_ipc_send(
+    def update_weights_ipc_send(
         self,
         bucket_size_mb: int = 512,
         use_shm: bool = False,
@@ -1914,15 +1896,12 @@ class AtomActorWorker(BaseWorker):
             not is_atom
             and os.environ.get("ATOMRL_WEIGHT_SYNC_STACK_EXPERTS", "1") != "0"
         )
-        if is_atom:
-            # Only each replica's first rank sends (below), so a pipeline-parallel
-            # export need not copy every stage to the other ranks: 437.9 GiB to
-            # each of 32 ranks for Qwen3-235B at PP4 with ATOM TP8 x 4.
-            self._engine.export_consumer_ranks = frozenset(
-                range(0, self.world_size, rollout_tp)
-            )
+        # An ATOM replica only reads the export on its first rank.
+        consumers = (
+            frozenset(range(0, self.world_size, rollout_tp)) if is_atom else None
+        )
         params, _ = self._engine.get_per_tensor_param(
-            stack_experts=stack_experts, stage_on_gpu=False
+            stack_experts=stack_experts, stage_on_gpu=False, consumer_ranks=consumers
         )
         gather_s = 0.0
 

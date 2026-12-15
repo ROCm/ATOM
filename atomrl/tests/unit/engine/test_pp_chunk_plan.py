@@ -98,8 +98,6 @@ def test_pp_export_routing(monkeypatch, sink, consumers, sends, broadcasts):
         sys.modules, "megatron.core", SimpleNamespace(parallel_state=mpu)
     )
     engine = object.__new__(eng.MegatronNativeEngine)
-    engine.export_sink_rank = sink
-    engine.export_consumer_ranks = consumers
     engine._agreed_export_limits_mb = lambda: (0, 0)
     data = torch.tensor([2.0])
     engine._stage_plan = lambda stack: ["local"]
@@ -127,8 +125,107 @@ def test_pp_export_routing(monkeypatch, sink, consumers, sends, broadcasts):
     monkeypatch.setattr(
         torch, "empty", lambda shape, dtype, device=None: real_empty(shape, dtype=dtype)
     )
-    result = [(k, t.item()) for k, t in engine._full_named_params()]
+    pairs = engine._full_named_params(sink_rank=sink, consumer_ranks=consumers)
+    result = [(k, t.item()) for k, t in pairs]
     assert result == ([("remote", 1.0)] if broadcasts else []) + [("local", 2.0)]
     assert transfers == [("send", 0)] * sends + [
         ("broadcast", i * 2) for i in range(broadcasts)
     ]
+
+
+def test_sink_local_stage_is_drained_one_tensor_at_a_time(monkeypatch):
+    monkeypatch.setattr(eng.dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(eng.dist, "get_global_rank", lambda group, i: i)
+    monkeypatch.setattr(eng.dist, "get_rank", lambda: 0)
+    seen = []
+
+    def take(name, shape, dtype):
+        seen.append(name)
+        return torch.zeros(shape, dtype=dtype)
+
+    items = eng.MegatronNativeEngine._stream_to_sink(
+        0, object(), 0, [METAS[:3]], 1024, take, lambda: None
+    )
+    assert next(items)[0] == "a"
+    assert seen == ["a"]
+    assert [name for name, _ in items] == ["b", "c"]
+
+
+def test_packed_export_delivery(monkeypatch):
+    from atomrl.engine.training import model_specs
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    # Feed rank 1's real packed payload into rank 0's receive path.
+    stage = [
+        [(f"{r}.a", torch.tensor([r + 1.0])), (f"{r}.b", torch.tensor([3 + r, 5 + r]))]
+        for r in range(2)
+    ]
+    meta = [[(k, t.shape, t.dtype) for k, t in row] for row in stage]
+    rank = 1
+    mpu = SimpleNamespace(
+        get_pipeline_model_parallel_world_size=lambda: 2,
+        get_pipeline_model_parallel_group=lambda: object(),
+        get_pipeline_model_parallel_rank=lambda: rank,
+    )
+    monkeypatch.setitem(
+        sys.modules, "megatron.core", SimpleNamespace(parallel_state=mpu)
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    real_empty = torch.empty
+    monkeypatch.setattr(
+        torch, "empty", lambda shape, dtype, device=None: real_empty(shape, dtype=dtype)
+    )
+    monkeypatch.setattr(eng.dist, "get_rank", lambda: rank)
+    monkeypatch.setattr(eng.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(eng.dist, "get_global_rank", lambda group, i: i)
+
+    def gather(output, local, group):
+        output[:] = meta
+
+    monkeypatch.setattr(eng.dist, "all_gather_object", gather)
+    wire = []
+
+    def send(t, dst, group):
+        assert dst == 0 and t.dtype == torch.uint8
+        wire.append(t.clone())
+
+    def receive(t, src, group):
+        assert src == 1
+        t.copy_(wire[0])
+
+    monkeypatch.setattr(eng.dist, "send", send)
+    monkeypatch.setattr(eng.dist, "recv", receive)
+    monkeypatch.setattr(model_specs.gpt, "megatron_to_hf", lambda pairs, dims: pairs)
+    engine = object.__new__(eng.MegatronNativeEngine)
+    engine.module = object()
+    engine._dims = None
+    engine._spec = model_specs.QWEN3_DENSE
+    engine._agreed_export_limits_mb = lambda: (0, 1)
+    engine._stage_plan = lambda stack: stage[rank]
+    engine._stage_metadata = lambda recipes: meta[rank]
+    engine._stage_named_params = iter
+    worker = object.__new__(AtomActorWorker)
+    worker._engine = engine
+    worker._broadcast_weights_rdma = lambda params, *args: list(params)
+    worker.rank = rank
+    assert worker.send_weights_rdma(version=1, bucket_size_mb=1) == {"writer": False}
+    assert len(wire) == 1
+    worker.rank = rank = 0
+    received = worker.send_weights_rdma(version=1, bucket_size_mb=1)
+    assert not hasattr(engine, "export_sink_rank")
+    broadcasts = []
+
+    def broadcast(t, src, group):
+        broadcasts.append(src)
+        if src == 1:
+            receive(t, src, group)
+
+    monkeypatch.setattr(eng.dist, "broadcast", broadcast)
+    stream, _ = engine.get_per_tensor_param(consumer_ranks={0})
+    delivered = list(stream)
+    assert broadcasts == [0, 1]
+    for actual in (received, delivered):
+        for (k, t), (name, expected) in zip(actual, stage[0] + stage[1], strict=True):
+            assert k == name and t.dtype == expected.dtype
+            assert torch.equal(t, expected)

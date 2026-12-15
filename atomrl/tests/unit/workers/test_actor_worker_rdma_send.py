@@ -30,7 +30,9 @@ def _sent_dtypes(monkeypatch) -> dict[str, torch.dtype]:
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     worker = SimpleNamespace(
-        _engine=SimpleNamespace(get_per_tensor_param=lambda: (iter(_PARAMS), None)),
+        _engine=SimpleNamespace(
+            get_per_tensor_param=lambda **kw: (iter(_PARAMS), None)
+        ),
         rank=0,
         _rdma_weight_group=object(),
     )

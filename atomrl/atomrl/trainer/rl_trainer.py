@@ -110,8 +110,8 @@ _INSIGHT_LENGTH_EDGES = (
 def _reduce_step_metrics(metrics: dict[str, float], device: torch.device) -> None:
     """Reduce the same keys on all ranks, averaging only reporting ranks.
 
-    Empty shards and fully rejected IcePop weights can omit diagnostics such
-    as ESS. Entropy already has a separate token-weighted reduction.
+    Compute ESS from the global weight moments. Entropy already has a
+    separate token-weighted reduction.
     """
     dist = torch.distributed
     local = tuple(key for key in metrics if key != "entropy")
@@ -121,6 +121,11 @@ def _reduce_step_metrics(metrics: dict[str, float], device: torch.device) -> Non
 
     # Pack by operation to avoid per-key collectives and device readbacks.
     groups: dict[str, list[str]] = {"max": [], "min": [], "mean": []}
+    ess_keys = (
+        "rollout_corr/_ess_count",
+        "rollout_corr/_ess_sum",
+        "rollout_corr/_ess_sum_sq",
+    )
     for key in sorted(counts):
         suffix = key.rsplit("/", 1)[-1] if "/" in key else ""
         groups[suffix if suffix in ("min", "max") else "mean"].append(key)
@@ -140,7 +145,18 @@ def _reduce_step_metrics(metrics: dict[str, float], device: torch.device) -> Non
         )
         dist.all_reduce(values, op=op)
         for key, value in zip(keys, values.tolist()):
-            metrics[key] = value / counts[key] if reduction == "mean" else value
+            if reduction == "mean" and key not in ess_keys:
+                value /= counts[key]
+            metrics[key] = value
+
+    # Pack these sums with the scalar means. Empty shards contribute zero.
+    # Keep the local ESS normalization epsilon and omit undefined ratios.
+    if ess_keys[0] in metrics:
+        count, total, squares = (metrics.pop(k) for k in ess_keys)
+        if count > 0 and squares > 0:
+            metrics["rollout_corr/rollout_is_eff_sample_size"] = (
+                total / count + 1e-8
+            ) ** 2 / (squares / count)
 
 
 def _insight_ids(first_group: int, rows: int, per_group: int) -> dict[str, list[int]]:
@@ -913,19 +929,10 @@ class RLTrainer:
         """Drop the actors' cached-but-unused device memory before a colocated
         rollout engine wakes.
 
-        Both engines wake into what the driver reports free. ATOM subtracts
-        everything occupied on the device (``non_torch``) from
-        ``gpu_memory_utilization x total`` when it sizes its KV cache, so the
-        post-shard allocator cache of a colocated FSDP2 actor -- 113.6 GiB for
-        Qwen3-30B-A3B -- would drive that budget negative; vLLM on ROCm wakes its
-        KV cache into the same free memory, which a Megatron actor's training
-        peak in the cache (198 GiB reserved, 53 GiB live for Qwen3-30B-A3B at
-        EP=8) leaves too small.
-
-        The driver clears released memory before it is free (5.1 s for the
-        ~164 GiB a Qwen3-32B actor gives back). ``before="weights"`` waits only
-        until ATOM's weights fit, so their sync overlaps the clearing;
-        ``before="kv_cache"`` then waits until it has finished.
+        Both engines size their allocations from driver-visible free memory.
+        The driver can take time to clear a large release. For ATOM, an early
+        weight wake can overlap that work with synchronization. Wait for the
+        release before waking the KV cache.
         """
         if self._actor_wg is None:
             return
@@ -1481,10 +1488,6 @@ class RLTrainer:
           (``actor_worker.update_weights_ipc_send``), and the same
           ``replicas * TP == actors`` layout pairs up.
 
-        Treating ATOM as TP=1-only used to send a colocated Qwen3-32B with ATOM
-        TP2 down the safetensors path; the single-backend limitation before
-        that did the same to every TP>1 vLLM run -- 54.8 GB through /dev/shm
-        per step on the 4-layer DSv4 slice.
         """
         workers = int(self._actor_wg.num_workers)
         replicas = int(getattr(mgr, "num_replicas", 0) or 0)
@@ -1499,8 +1502,10 @@ class RLTrainer:
         Auto uses IPC for colocated layouts that match the actors. vLLM
         exposes one endpoint per TP worker. ATOM uses one per replica, with
         its first actor sending and the other actors joining the gathers.
-        Auto falls back to safetensors for separate or mismatched layouts.
-        Explicit shared_folder and rdma select their transports directly.
+        A colocated layout mismatch falls back to local safetensors.
+        Separate ATOM workers need explicit shared_folder or supported RDMA.
+        The cross-node auto fallback requires an HTTP reload method that
+        only the vLLM manager provides.
         """
         import ray
 
@@ -1564,7 +1569,7 @@ class RLTrainer:
 
         # 0) return the actors' training-peak allocator cache first: the receivers
         # allocate their reload buffers as soon as they start, in their own
-        # processes, and cannot reclaim it (204 of 206 GB on MI300X otherwise).
+        # processes and cannot reclaim the actors' allocator caches.
         self._release_actor_cached_memory(before="weights" if sleeping else None)
         # 1) wake weight memory before loading (only when sleep is in use).
         if sleeping:
@@ -4807,7 +4812,7 @@ class RLTrainer:
                 )
 
                 batch, _rc_metrics = compute_rollout_correction_and_add_to_batch(
-                    batch, _rc_cfg
+                    batch, _rc_cfg, collect_ess_moments=self._is_distributed
                 )
 
             # --- Seqlen balanced partitioning ---
@@ -5551,11 +5556,7 @@ class RLTrainer:
             compute_timing_metrics,
         )
 
-        if (
-            response_lengths
-            and self._megatron_native
-            and self.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs
-        ):
+        if response_lengths:
             # Generation lengths precede loss masking. Give the dashboard its
             # own view without adding columns to the actor's training batch.
             # Ray balances the tensor rows and the per-row metadata together.

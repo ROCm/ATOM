@@ -376,10 +376,13 @@ def compute_rollout_correction_weights(
     rollout_is_threshold: str | float = 2.0,
     rollout_is_batch_normalize: bool = False,
     rollout_is_seq_reduction: str = "sum",
+    *,
+    collect_ess_moments: bool = False,
 ) -> tuple[Tensor, dict[str, float]]:
     """Compute truncated importance sampling weights.
 
-    Returns (is_weights [B, T], metrics).
+    Returns (is_weights [B, T], metrics). Distributed callers can request
+    additive ESS moments before local normalization instead of a local ratio.
     """
     threshold_upper, threshold_lower = _parse_rollout_is_threshold(rollout_is_threshold)
     is_weights, raw_weights = rollout_is_weights(
@@ -443,23 +446,26 @@ def compute_rollout_correction_weights(
             (lr_sum_raw < log_th_lower).float().mean().item()
         )
 
-    # Std
+    # Rejected tokens still count towards the population. They contribute
+    # zero weight, unlike padding which contributes neither weight nor count.
+    weights = is_weights.clamp(min=0.0, max=threshold_upper)
+    mean = _masked_mean(weights, response_mask)
+    second = _masked_mean(weights.square(), response_mask)
     if mask_count > 1:
-        w_clamped = is_weights.clamp(min=0.0, max=threshold_upper)
-        m_c = _masked_mean(w_clamped, response_mask)
-        var = _masked_mean(w_clamped.square(), response_mask) - m_c.square()
+        var = second - mean.square()
         metrics["rollout_is_std"] = torch.sqrt(torch.clamp(var, min=0.0)).item()
     else:
         metrics["rollout_is_std"] = 0.0
 
-    # ESS
-    w_ess = is_weights.clamp(min=0.0, max=threshold_upper)
-    m_ess = _masked_mean(w_ess, response_mask)
-    w_norm = w_ess / (m_ess + 1e-8)
-    # IcePop can reject every weight even when the response mask is nonempty.
-    mean_square = _masked_mean(w_norm.square(), response_mask).item()
-    if mean_square != 0.0:
-        metrics["rollout_is_eff_sample_size"] = 1.0 / mean_square
+    if collect_ess_moments:
+        metrics["_ess_count"] = mask_count
+        metrics["_ess_sum"] = metrics["rollout_is_mean"] * mask_count
+        metrics["_ess_sum_sq"] = second.item() * mask_count
+    else:
+        w_norm = weights / (mean + 1e-8)
+        mean_square = _masked_mean(w_norm.square(), response_mask).item()
+        if mean_square != 0.0:
+            metrics["rollout_is_eff_sample_size"] = 1.0 / mean_square
 
     # Sequence-level metrics
     if is_weights.dim() > 1:
@@ -591,6 +597,8 @@ def compute_rollout_correction_and_rejection_mask(
     rollout_rs: str | None = None,
     rollout_rs_threshold: str | float | None = None,
     rollout_is_seq_reduction: str = "sum",
+    *,
+    collect_ess_moments: bool = False,
 ) -> tuple[Tensor | None, Tensor, dict[str, float]]:
     """Unified interface: IS weights + rejection mask + off-policy metrics.
 
@@ -608,6 +616,7 @@ def compute_rollout_correction_and_rejection_mask(
             rollout_is_threshold=rollout_is_threshold,
             rollout_is_batch_normalize=rollout_is_batch_normalize,
             rollout_is_seq_reduction=rollout_is_seq_reduction,
+            collect_ess_moments=collect_ess_moments,
         )
         metrics.update(is_m)
 
@@ -742,6 +751,8 @@ def _clean_batch_logprobs(
 def compute_rollout_correction_and_add_to_batch(
     batch: DataProto,
     config: Any,
+    *,
+    collect_ess_moments: bool = False,
 ) -> tuple[DataProto, dict[str, float]]:
     """Compute IS weights + rejection and update batch in-place.
 
@@ -766,6 +777,7 @@ def compute_rollout_correction_and_add_to_batch(
         rollout_rs=r_rs,
         rollout_rs_threshold=r_rs_th,
         rollout_is_seq_reduction=getattr(rcfg, "rollout_is_seq_reduction", "sum"),
+        collect_ess_moments=collect_ess_moments,
     )
 
     # The width alignment above may have narrowed the mask; splice the result

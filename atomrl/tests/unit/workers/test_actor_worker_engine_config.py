@@ -700,6 +700,8 @@ def test_non_native_reports_unsupported_options(backend, caplog):
         "apply_rope_fusion": True,
         "bias_activation_fusion": True,
         "ddp_bucket_size": 8192,
+        "skip_nonfinite_grad": True,
+        "mask_nonfinite_rollout_logprobs": True,
     }
     worker._build_engine_config(backend, {"megatron_cfg": options}, {})
     assert backend in caplog.text

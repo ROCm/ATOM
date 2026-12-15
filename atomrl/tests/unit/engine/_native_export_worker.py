@@ -396,16 +396,13 @@ def main() -> None:
     torch.cuda.reset_peak_memory_stats()
     # NATIVE_SINK=1: an export only rank 0 consumes (the RDMA sender's).
     sink = os.environ.get("NATIVE_SINK") == "1"
-    engine.export_sink_rank = 0 if sink else None
     raw = os.environ.get("NATIVE_CONSUMERS", "")
     consumers = frozenset(int(r) for r in raw.split(",")) if raw else None
-    engine.export_consumer_ranks = consumers
+    targets = {"sink_rank": 0 if sink else None, "consumer_ranks": consumers}
     if MOE:
-        new = _to_cpu(engine._full_megatron_named_params_moe())
+        new = _to_cpu(engine._full_megatron_named_params_moe(**targets))
     else:
-        new = _to_cpu(engine._full_megatron_named_params())
-    engine.export_sink_rank = None
-    engine.export_consumer_ranks = None
+        new = _to_cpu(engine._full_megatron_named_params(**targets))
     peak = torch.cuda.max_memory_allocated()
     dist.barrier()
 

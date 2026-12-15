@@ -1430,18 +1430,12 @@ deployment above uses vLLM + RCCL/RoCE RDMA.
 
 ### A.1 Scope and limitations
 
-ATOM and the current RDMA backend cannot be directly combined:
+`policy.generation_backend: atom` uses `ATOMReplicaManager`.
 
-- `policy.generation_backend: atom` creates `ATOMReplicaManager`.
-- The current ATOM manager does not initialize the 9-rank RCCL weight group or RDMA receiver.
-- ATOM configs cannot set `weight_sync.backend: rdma`.
-- Two-node ATOM must use `shared_folder`; same-node can use `auto`.
-
-`weight_sync.backend: auto` selection rules:
-
-- Colocated replicas use ZMQ CUDA-IPC when the replica count times TP equals the actor count. Eight actors can serve eight TP=1 replicas or four TP=2 replicas.
+- For colocated replicas, `weight_sync.backend: auto` uses ZMQ CUDA-IPC when the replica count times TP equals the actor count. Eight actors can serve eight TP=1 replicas or four TP=2 replicas. A mismatched colocated layout falls back to local safetensors.
 - Each ATOM replica exposes one receiver. The actor on its first GPU sends buckets while the other actors still participate in weight gathering. The replica distributes each bucket across its GPUs.
-- Separate placement or a mismatched layout falls back to safetensors. Across nodes, explicitly select `shared_folder` and mount the directory on both hosts.
+- For separate training and rollout workers, explicitly select `shared_folder` with a directory accessible to both groups, or select `rdma` with an engine that supports the RDMA weight receiver. The cross-node `auto` fallback needs HTTP reload, which the ATOM manager does not implement.
+- Send weights to ATOM without trainer-side FP8 quantization. Configure online quantization on the rollout side if needed.
 
 ### A.2 Deployment topology
 
@@ -1506,7 +1500,11 @@ PY
 Expected: `atom.__file__` under `/workspace/ATOM/atom/`, not an unexpected site-packages
 version.
 
-ATOM TP>1 requires these environment variables:
+For ATOM TP>1 the Ray launcher defaults to disabling custom all-reduce.
+When disabled, it also selects RCCL for all-gather unless the driver sets
+`ATOM_USE_CUSTOM_ALL_GATHER`. The engine option `disable_custom_all_reduce`
+takes precedence over `ATOMRL_DISABLE_CUSTOM_AR`. This example sets both
+communication options explicitly for compatibility with older launchers.
 
 ```bash
 export ATOMRL_DISABLE_CUSTOM_AR=1

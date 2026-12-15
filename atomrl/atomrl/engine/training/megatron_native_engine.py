@@ -354,7 +354,7 @@ def _pp_chunk_plan(metas, chunk_bytes: int) -> list[list[tuple[int, int, int]]]:
     cur: list[tuple[int, int, int]] = []
     size = 0
     for i, (_, shape, dtype) in enumerate(metas):
-        nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+        nbytes = math.prod(shape) * dtype.itemsize
         padded = -(-nbytes // _PP_CHUNK_ALIGN) * _PP_CHUNK_ALIGN
         if cur and size + padded > chunk_bytes:
             groups.append(cur)
@@ -1605,6 +1605,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
     def _full_named_params(
         self,
         stack_experts: bool = False,
+        *,
+        sink_rank: int | None = None,
+        consumer_ranks: frozenset[int] | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Stream weights in stage order. All ranks must drain the stream.
 
@@ -1667,10 +1670,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         # Group small expert tensors to amortize broadcast latency.
         chunk_bytes = chunk_mb << 20
-        sink = getattr(self, "export_sink_rank", None)
-        if sink is not None:
+        if sink_rank is not None:
             yield from self._stream_to_sink(
-                sink,
+                sink_rank,
                 pp_group,
                 pp_rank,
                 gathered_meta,
@@ -1679,9 +1681,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 _prefetch,
             )
             return
-        consumers = getattr(self, "export_consumer_ranks", None)
-        if consumers is not None and not any(
-            dist.get_global_rank(pp_group, i) in consumers for i in range(pp)
+        if consumer_ranks is not None and not any(
+            dist.get_global_rank(pp_group, i) in consumer_ranks for i in range(pp)
         ):
             # Nobody in this PP group reads the export, so each stage stays
             # where it is. Its gathers still run: they are TP / EP collectives
@@ -1734,25 +1735,33 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 prefetch()
             metas = gathered_meta[src]
             if src == pp_rank:
-                send = carry and src != sink_stage
+                if not carry or src == sink_stage:
+                    for key, shape, dtype in metas:
+                        yield key, own_next(key, shape, dtype)
+                    continue
                 for group in _pp_chunk_plan(metas, chunk_bytes):
-                    tensors = [own_next(*metas[i]) for i, _, _ in group]
-                    if send:
-                        if len(group) == 1:
-                            dist.send(tensors[0], dst=sink, group=pp_group)
-                        else:
-                            flat = torch.empty(
-                                group[-1][1] + group[-1][2],
-                                dtype=torch.uint8,
-                                device="cuda",
-                            )
-                            for (_, off, n), t in zip(group, tensors):
-                                flat[off : off + n].copy_(
-                                    t.reshape(-1).view(torch.uint8)
-                                )
-                            dist.send(flat, dst=sink, group=pp_group)
-                    for (i, _, _), t in zip(group, tensors):
-                        yield metas[i][0], t
+                    if len(group) == 1:
+                        key, shape, dtype = metas[group[0][0]]
+                        tensor = own_next(key, shape, dtype)
+                        dist.send(tensor, dst=sink, group=pp_group)
+                        yield key, tensor
+                        del tensor
+                        continue
+                    flat = torch.empty(
+                        group[-1][1] + group[-1][2], dtype=torch.uint8, device="cuda"
+                    )
+                    local = deque()
+                    for i, off, n in group:
+                        tensor = own_next(*metas[i])
+                        flat[off : off + n].copy_(tensor.reshape(-1).view(torch.uint8))
+                        local.append((metas[i][0], tensor))
+                    del tensor
+                    dist.send(flat, dst=sink, group=pp_group)
+                    del flat
+                    # Keep the lazy consumer from holding an entire packed
+                    # buffer while the sender starts assembling its next one.
+                    while local:
+                        yield local.popleft()
             elif is_sink:
                 src_global = members[src]
                 for group in _pp_chunk_plan(metas, chunk_bytes):
@@ -1767,6 +1776,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     )
                     dist.recv(flat, src=src_global, group=pp_group)
                     yield from _pp_chunk_views(flat, metas, group)
+                    del flat
 
     @staticmethod
     def _agreed_export_limits_mb() -> tuple[int, int]:
@@ -1797,13 +1807,13 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     )
         return -neg_prefetch, -neg_chunk
 
-    def _full_megatron_named_params(self):
+    def _full_megatron_named_params(self, **targets):
         """Drain the dense export with the consumer rules of _full_named_params."""
-        yield from self._full_named_params()
+        yield from self._full_named_params(**targets)
 
-    def _full_megatron_named_params_moe(self, stack_experts: bool = False):
+    def _full_megatron_named_params_moe(self, stack_experts: bool = False, **targets):
         """Drain the MoE export with the consumer rules of _full_named_params."""
-        yield from self._full_named_params(stack_experts)
+        yield from self._full_named_params(stack_experts, **targets)
 
     def _router_bias_buffers(self):
         """The aux-loss-free load-balancing bias, which is a buffer, not a param.
@@ -1867,9 +1877,13 @@ class MegatronNativeEngine(MegatronBaseEngine):
         _mem_diag_note("weight_sync gather begin")
         # Which gather to use and how to rename on the way out are one decision,
         # owned by the family. See ``model_specs`` for the three implementations.
+        targets = {
+            key: kwargs[key]
+            for key in ("sink_rank", "consumer_ranks")
+            if kwargs.get(key) is not None
+        }
         gen = self._spec.export_weights(
-            self,
-            stack_experts=bool(kwargs.get("stack_experts", False)),
+            self, stack_experts=bool(kwargs.get("stack_experts", False)), **targets
         )
         return _mem_diag_stream("weight_sync gather", gen), None
 
