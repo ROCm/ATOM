@@ -102,6 +102,19 @@ def _tool_parser_for_request(parser_cls, tools):
     return parser_cls if consumes_channel_framing else None
 
 
+def tool_call_openers(parser_cls, tools) -> tuple[str, ...]:
+    """The markers that hand this request's stream to its tool parser."""
+    parser = _tool_parser_for_request(parser_cls, tools)
+    if parser is None:
+        return ()
+    return tuple(m for m in parser.START_MARKERS if parser.opens_region(m))
+
+
+# The answer's last characters are held for as long as a stop could be, and
+# every token is searched for each: both grow with the stops' length.
+MAX_STOP_CHARS = 1024
+
+
 def resolve_thinking(
     request: ChatCompletionRequest, *, rules: ReasoningRules = CHAT_REASONING_RULES
 ) -> tuple[bool | None, str | int | None]:
@@ -221,6 +234,10 @@ def validate_chat_request(request: ChatCompletionRequest) -> None:
     Raises ``ValueError`` (surfaced as HTTP 400) on malformed input so the
     engine is never handed a request the chat template cannot render.
     """
+    if sum(map(len, request.stop or ())) > MAX_STOP_CHARS:
+        raise ValueError(
+            f"stop strings are at most {MAX_STOP_CHARS} characters together"
+        )
     if request.top_logprobs is not None and not request.logprobs:
         raise ValueError("top_logprobs requires logprobs=true")
     validate_stream_options(request.stream, request.stream_options)

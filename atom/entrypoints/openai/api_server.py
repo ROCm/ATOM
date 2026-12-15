@@ -176,6 +176,7 @@ from .serving_chat import (
     resolve_thinking,
     stream_chat_response,
     stream_chat_response_fanout,
+    tool_call_openers,
     validate_chat_request,
     validate_history_tool_calls,
     validate_stream_options,
@@ -310,20 +311,23 @@ def delivered_text(token_ids) -> str:
     return synthetic_token_text * len(token_ids)
 
 
-def answer_stop_check(channel: ReasoningChannel | None):
-    """None, or a check fed one sequence's new tokens as they arrive: has its
-    answer reached one of the client's stop strings (`channel.stops`)? The
-    reader its response is built with, so the seq ends where the text is cut."""
+def answer_stop_check(channel: ReasoningChannel | None, logprobs=False):
+    """None, or a check fed one sequence's new tokens as they arrive, and its
+    finish reason with its last: has its answer reached one of the client's
+    stop strings (`channel.stops`)? The reader its response is built with,
+    so the seq ends where the text is cut."""
     if channel is None or not channel.stops:
         return None
-    # The text the response is built from, synthetic text included.
-    detokenizer = IncrementalStreamDetokenizer(
-        tokenizer, synthetic_text=synthetic_token_text
-    )
+    # The text the response is built from: synthetic, unless logprobs read
+    # the tokens' own bytes.
+    synthetic = None if logprobs else synthetic_token_text
+    detokenizer = IncrementalStreamDetokenizer(tokenizer, synthetic_text=synthetic)
     reader = channel.stream()
 
-    def reached(token_ids) -> bool:
-        reader.process(detokenizer.update(token_ids, False))
+    def reached(token_ids, finished=False, reason=None) -> bool:
+        reader.process(detokenizer.update(token_ids, finished))
+        if finished:  # what the reader still held may complete a stop
+            reader.flush(stopped=ended_by_stop(reason))
         return reader.hit_stop
 
     return reached
@@ -1461,7 +1465,7 @@ async def generate_async(
         return
 
     _finished_ok = False
-    reached_stop = answer_stop_check(answer_stops)
+    reached_stop = answer_stop_check(answer_stops, sampling_params.logprobs)
     try:
         while True:
             item = await token_queue.get()
@@ -1472,9 +1476,11 @@ async def generate_async(
                 all_token_ids.extend(token_ids)
                 if all_logprobs is not None:
                     all_logprobs.extend(item.get("logprobs") or [])
-            if reached_stop is not None and reached_stop(token_ids):
+            finished = item.get("finished", False)
+            reason = item.get("finish_reason")
+            if reached_stop is not None and reached_stop(token_ids, finished, reason):
                 finish_reason = "stop_sequence"
-                _finished_ok = item.get("finished", False)  # else aborted below
+                _finished_ok = finished  # else aborted below
                 break
             if item.get("finished", False):
                 finish_reason = item.get("finish_reason")
@@ -1593,9 +1599,13 @@ async def generate_async_multimodal(
             if timing.add(len(token_ids_out), item["ts"]):
                 record_nonstream_first_token()
             all_token_ids.extend(token_ids_out)
-            if reached_stop is not None and reached_stop(token_ids_out):
+            finished = item.get("finished", False)
+            reason = item.get("finish_reason")
+            if reached_stop is not None and reached_stop(
+                token_ids_out, finished, reason
+            ):
                 finish_reason = "stop_sequence"
-                _finished_ok = item.get("finished", False)  # else aborted below
+                _finished_ok = finished  # else aborted below
                 break
             if item.get("finished", False):
                 finish_reason = item.get("finish_reason")
@@ -1717,7 +1727,9 @@ async def generate_async_fanout(
     num_tokens_input = seqs[0].num_prompt_tokens
 
     _all_finished = False
-    reached_stop = [answer_stop_check(answer_stops) for _ in range(n)]
+    reached_stop = [
+        answer_stop_check(answer_stops, sampling_params.logprobs) for _ in range(n)
+    ]
     try:
         while not all(finished):
             idx, item = await shared_queue.get()
@@ -1730,8 +1742,12 @@ async def generate_async_fanout(
                 per_tokens[idx].extend(tokens)
                 if per_logprobs is not None:
                     per_logprobs[idx].extend(item.get("logprobs") or [])
-            if reached_stop[idx] is not None and reached_stop[idx](tokens):
-                if not item.get("finished", False):
+            finished_now = item.get("finished", False)
+            reason = item.get("finish_reason")
+            if reached_stop[idx] is not None and reached_stop[idx](
+                tokens, finished_now, reason
+            ):
+                if not finished_now:
                     with contextlib.suppress(Exception):
                         engine.core_mgr.abort_request(seqs[idx].id)
                 per_finish_reason[idx], finished[idx] = "stop_sequence", True
@@ -3002,7 +3018,11 @@ async def _chat_completions(
                 if skipped.intersection(tokenizer.encode(s, add_special_tokens=False))
             ]
             shown = [s for s in sampling_params.stop_strings if s not in hidden]
-            _reasoning = replace(_reasoning, stops=tuple(shown))
+            _reasoning = replace(
+                _reasoning,
+                stops=tuple(shown),
+                tool_openers=tool_call_openers(tool_call_parser_cls, request.tools),
+            )
             sampling_params.stop_strings = hidden or None
 
         # Streaming

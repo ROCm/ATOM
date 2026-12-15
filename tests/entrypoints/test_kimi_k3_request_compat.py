@@ -439,6 +439,13 @@ def test_chat_stop_strings_go_to_the_answer_reader_not_the_engine(server, monkey
     _chat(messages=[USER], stop=["</block>", "<|im_end|>"])
     assert server.sampling[-1].stop_strings == ["<|im_end|>"]
     assert server.answer_stops.stops == ("</block>",)
+    assert server.answer_stops.tool_openers == ()  # no tool parser here
+
+    from atom.entrypoints.openai.tool_parser.kimi_k3_tool_parser import KimiK3Parser
+
+    monkeypatch.setattr(api_server, "tool_call_parser_cls", KimiK3Parser)
+    _chat(messages=[USER], stop=["</block>"], tools=[TOOL])
+    assert "<|open|>tools<|sep|>" in server.answer_stops.tool_openers
 
     async def fake_fanout(_prompt, sampling, _request_id, **kwargs):
         server.sampling.append(sampling)

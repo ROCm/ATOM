@@ -297,3 +297,48 @@ def test_service_codec_is_lazy_reused_and_replaced_with_tokenizer(server, monkey
     assert post("/v1/chat/completions", request).status_code == 200
     assert len(created) == 2
     assert api_server.app.state.logprob_codec is created[1]
+
+
+@pytest.mark.parametrize(
+    "tokens, stop, answer, kept",
+    [
+        ([0, 1, 5, 0, 1, 6], "o w", "hell", [b"hello"]),
+        ([0, 1, 5, 6, 6, 0], "xyzab", "4040hello", [b"40", b"40", b"hello"]),
+    ],
+    ids=["cut", "held-token"],
+)
+def test_a_stop_cut_keeps_the_answers_logprobs(tokens, stop, answer, kept):
+    """The answer text held for a stop keeps its token records until it is
+    sent or cut: the content's rows are those of the text the client gets."""
+    from atom.entrypoints.openai.reasoning import ReasoningChannel
+    from atom.entrypoints.openai.serving_chat import stream_chat_response
+
+    chunks = iter(
+        {"token_ids": [token], "logprobs": [rec()], "finished": i == len(tokens) - 1}
+        for i, token in enumerate(tokens)
+    )
+    source = SimpleNamespace(get=lambda: asyncio.sleep(0, next(chunks)))  # one a step
+
+    async def run():
+        gen = stream_chat_response(
+            "req",
+            "model",
+            LogprobCollector(source, codec(), 0),
+            0,
+            1,
+            lambda *a, **k: None,
+            lambda *a: None,
+            reasoning=ReasoningChannel(starts_open=True, stops=(stop,)),
+        )
+        return [frame async for frame in gen]
+
+    content, rows, reasons = "", [], []
+    for frame in asyncio.run(run()):
+        for data in iter_sse_data(frame):
+            if data.startswith("{"):
+                for choice in json.loads(data)["choices"]:
+                    content += choice["delta"].get("content") or ""
+                    rows += ((choice.get("logprobs") or {}).get("content")) or []
+                    reasons.append(choice["finish_reason"])
+    assert content == answer and reasons[-1] == "stop"
+    assert [bytes(row["bytes"]) for row in rows] == kept

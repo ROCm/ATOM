@@ -1006,6 +1006,42 @@ class TestStopStringsEndTheAnswer:
         assert reasons == ["stop"]
         assert (7, True) in cleaned  # the engine seq is aborted at the stop
 
+    def test_stop_strings_are_bounded(self):
+        from atom.entrypoints.openai.protocol import ChatCompletionRequest
+        from atom.entrypoints.openai.serving_chat import (
+            MAX_STOP_CHARS,
+            validate_chat_request,
+        )
+
+        user = [{"role": "user", "content": "hi"}]
+        stop = ["a" * MAX_STOP_CHARS]
+        validate_chat_request(ChatCompletionRequest(messages=user, stop=stop))
+        with pytest.raises(ValueError, match="stop strings are at most"):
+            validate_chat_request(
+                ChatCompletionRequest(messages=user, stop=[*stop, "b"])
+            )
+
+    def test_a_stop_completed_by_the_last_flush_ends_with_stop(self, monkeypatch):
+        """The reader holds a marker's first bytes until the output ends; a
+        stop they complete is found when the engine's last output arrives."""
+        from types import SimpleNamespace
+
+        from atom.entrypoints.openai.reasoning_dialects import resolve_dialect
+
+        text = "hmm<|close|>think<|sep|><|open|>response<|sep|>Hi <|"
+        vocab = dict(enumerate(text))
+        monkeypatch.setattr(
+            api_server,
+            "tokenizer",
+            SimpleNamespace(decode=lambda ids, **kw: "".join(vocab[i] for i in ids)),
+        )
+        dialect, _ = resolve_dialect("<|open|>think<|sep|>")
+        channel = ReasoningChannel(dialect=dialect, starts_open=True, stops=("i <",))
+        reached = api_server.answer_stop_check(channel)
+        assert not reached(list(vocab))
+        assert reached([], True, "max_tokens")
+        assert channel.split(text, stopped=False)[1] == "H"
+
     def test_non_stream(self):
         channel = ReasoningChannel(starts_open=True, stops=("</block>",))
         choice = _build_chat_choice(

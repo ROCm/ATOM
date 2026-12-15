@@ -21,7 +21,7 @@ from typing import Any
 # marker" in more than one place is how the answers drift apart, and it used
 # to answer it itself, twice, with a different tie-break.
 from .logprobs import LogprobText, join_text
-from .marker_scanner import MarkerScanner
+from .marker_scanner import MarkerScanner, held_suffix_len
 from .reasoning_dialects import DIALECTS, FALLBACK_DIALECT, ReasoningDialect
 
 # Markers a rendered prompt ends with when the template already opened reasoning
@@ -161,7 +161,9 @@ class ReasoningFilter:
     reasoning: read on the answer's text once its markers are gone, the one
     that ends first cuts it there, with everything after, and sets
     ``hit_stop``. A generation would have stopped at that one whatever the
-    chunking, so the stream and the whole output cut alike.
+    chunking, so the stream and the whole output cut alike. They are not read
+    past ``tool_openers``, where a tool call begins: its markup and arguments
+    are not the answer's text.
 
     Every marker question goes to :class:`MarkerScanner`, the same reader the
     tool-call side uses. It used to have its own: an `_earliest_marker` whose
@@ -181,9 +183,11 @@ class ReasoningFilter:
         literal_answer: bool = False,
         answer_started: bool = False,
         stops: tuple[str, ...] = (),
+        tool_openers: tuple[str, ...] = (),
     ) -> None:
         self.starts_thinking = starts_thinking
         self._stops = tuple(s for s in stops if s)
+        self._openers = tool_openers
         self.hit_stop = False
         # Answer text that may be the start of a stop: as much as one could be.
         self._stop_held = ""
@@ -256,32 +260,48 @@ class ReasoningFilter:
 
     def _cut(self, events: list, *, final: bool = False) -> list:
         """``events`` with the answer cut at the first stop to end."""
-        if self.hit_stop:
-            return []
         out: list = []
         for field, text in events:
-            if field != "content":
-                if self._stop_held:  # a stop does not span the reasoning
-                    out.append(("content", self._stop_held))
-                    self._stop_held = ""
-                out.append((field, text))
-                continue
-            text = self._stop_held + text
-            ends = [(i + len(s), i) for s in self._stops if (i := text.find(s)) >= 0]
-            if ends:
-                cut = min(ends)[1]
-                if cut:
-                    out.append(("content", text[:cut]))
-                self.hit_stop, self._scanner, self._stop_held = True, None, ""
+            if self.hit_stop:
                 return out
-            keep = 0 if final else min(len(text), max(map(len, self._stops)) - 1)
-            if len(text) > keep:
-                out.append(("content", text[: len(text) - keep]))
-            self._stop_held = text[len(text) - keep :]
-        if final and self._stop_held:
-            out.append(("content", self._stop_held))
-            self._stop_held = ""
+            if field == "content" and self._stops:
+                self._stop_held += text
+                out += self._decide(final=False)
+                continue
+            if self._stop_held:  # a stop does not span the reasoning
+                out += self._decide(final=True)
+            if not self.hit_stop:
+                out.append((field, text))
+        if final and self._stop_held and not self.hit_stop:
+            out += self._decide(final=True)
         return out
+
+    def _decide(self, *, final: bool) -> list:
+        """Cut the held answer text at a stop, or release what cannot start
+        one. A stop counts only if it ends before any tool call does begin,
+        or may: a held prefix of an opener waits for the rest."""
+        text = self._stop_held
+        call = min((i for i in map(text.find, self._openers) if i >= 0), default=-1)
+        lim = call if call >= 0 else len(text)
+        if call < 0 and not final:
+            lim -= held_suffix_len(text, self._openers)
+        ends = [
+            (i + len(s), i)
+            for s in self._stops
+            if (i := text.find(s)) >= 0 and i + len(s) <= lim
+        ]
+        if ends:
+            cut = min(ends)[1]
+            self.hit_stop, self._scanner, self._stop_held = True, None, ""
+            return [("content", text[:cut])] if cut else []
+        if call >= 0 or final:
+            if call >= 0:  # the client's stops end where a tool call begins
+                self._stops = ()
+            self._stop_held = ""
+            return [("content", text)] if text else []
+        keep = max(0, lim - (max(map(len, self._stops)) - 1))
+        self._stop_held = text[keep:]
+        return [("content", text[:keep])] if keep else []
 
     def _read(self, text: str) -> list:
         out: list = []
@@ -424,8 +444,8 @@ class ReasoningChannel:
     assistant prefix's content (``prefix_completion``) -- so the output reads
     as it would after the model's own end marker.
 
-    ``stops``: the client's stop strings, matched on the answer only (see
-    :class:`ReasoningFilter`).
+    ``stops``: the client's stop strings, matched on the answer only, up to
+    any of ``tool_openers`` (see :class:`ReasoningFilter`).
     """
 
     dialect: ReasoningDialect | None = None
@@ -433,6 +453,7 @@ class ReasoningChannel:
     literal_answer: bool = False
     answer_started: bool = False
     stops: tuple[str, ...] = ()
+    tool_openers: tuple[str, ...] = ()
 
     def split(self, text: str, *, stopped: bool) -> tuple[str | None, str]:
         """A complete output as ``(reasoning, content)``: the stream's own
@@ -455,6 +476,7 @@ class ReasoningChannel:
             literal_answer=self.literal_answer,
             answer_started=self.answer_started,
             stops=self.stops,
+            tool_openers=self.tool_openers,
         )
 
 

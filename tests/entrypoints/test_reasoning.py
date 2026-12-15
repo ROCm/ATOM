@@ -865,6 +865,42 @@ class TestStopStringsEndTheAnswerNotTheReasoning:
         assert filt.hit_stop
         assert channel.split(text, stopped=True) == ("Answer X more", "Answer ")
 
+    @pytest.mark.parametrize(
+        "source, openers, text",
+        [
+            (
+                "<|open|>think<|sep|>",
+                ("<|open|>tools<|sep|>", '<|open|>call tool="'),
+                (
+                    "x<|close|>think<|sep|><|open|>response<|sep|>Sure.<|close|>"
+                    'response<|sep|><|open|>tools<|sep|><|open|>call tool="f">'
+                ),
+            ),
+            ("<think></think>", ("<tool_call>",), "x</think>Sure.<tool_call>{}"),
+        ],
+        ids=["k3", "qwen"],
+    )
+    @pytest.mark.parametrize("chunk", [1, 999])
+    def test_stops_are_not_read_in_a_tool_call(self, source, openers, text, chunk):
+        """Main matched stops as token ids, which a marker token never equals;
+        the answer's text ends where a tool call begins."""
+        dialect, _ = resolve_dialect(source)
+        for stops, content in ((("<",), "Sure."), (("re.",), "Su")):
+            channel = ReasoningChannel(
+                dialect=dialect, starts_open=True, stops=stops, tool_openers=openers
+            )
+            filt = channel.stream()
+            out = [
+                e
+                for i in range(0, len(text), chunk)
+                for e in filt.process(text[i : i + chunk])
+            ]
+            out += filt.flush(stopped=True)
+            streamed = "".join(x for k, x in out if k == "content")
+            assert streamed == channel.split(text, stopped=True)[1]
+            assert streamed.startswith(content)
+            assert filt.hit_stop == (stops == ("re.",))
+
     def test_the_stop_that_ends_first_cuts_whatever_the_chunking(self):
         channel = ReasoningChannel(stops=("abcdef", "cd"))
         for chunks in (["x abcdef"], ["x abcd", "ef"], list("x abcdef")):
