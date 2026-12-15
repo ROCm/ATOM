@@ -76,7 +76,7 @@ skipped after a failed prefill adds none.
 | `mesh_share_cache_rank_backlog_tokens` | Gauge, tokens | `worker`, `part` | With `--share-cache-backlog rank`: the prefill tokens a worker has left as its last selection counted them, `reported` by its rank and `unseen` (charged by the router to requests the rank's report does not count yet). Compare with `mesh_worker_prefill_tokens`, the router's own record. |
 | `mesh_share_cache_reuse_reports_total` | Counter, reports | `result` | Prefix reuse reports of the ranks (`ATOM_KV_EVENTS_REUSE=1`) by result: `stale` (less reuse than the placement counted on; the prefix record was corrected), `short` (less, nothing to correct), `met`, `unknown` (no request in flight by that id). |
 | `mesh_share_cache_raised_tokens_total` | Counter, tokens | `cause` | Prefill tokens charged to a worker after a placement: `inherited` (the request waited for a prefix whose producer left before prefilling it) or `reuse` (the rank reported less reuse than the placement counted on). |
-| `mesh_pull_queue_requests` | Gauge, requests | `model` | `pull`: the requests waiting in the router for a prefill worker with room. |
+| `mesh_pull_queue_requests` | Gauge, requests | `model`, `lane` | `pull`: the requests waiting in the router for a prefill worker with room. `lane` is the longest prompt the [lane](pull.md#lanes) holds, in tokens, and `inf` for the last one, the only one without `--pull-lanes`. |
 | `mesh_pull_queue_wait_duration_seconds` | Histogram, seconds | `branch`: `pulled`, `window` | `pull`: how long a request waited in the queue before a worker took it. A request that left the queue without a worker records none. |
 | `mesh_pull_rank_tokens` | Gauge, tokens | `worker` (base URL), `dp_rank`, `part` | `pull`: a prefill rank's figures as last read on its instance's Session: `want` (what it said it can take), `granted` (granted to it since, which those figures do not count yet), `backlog` (what it said it has not computed). `want` minus `granted` is its [room](pull.md). |
 | `mesh_kv_storage_lookups_total` | Counter, lookups | `source` (a store of `/kv_storage/sources`), `result`: `hit`, `miss`, `skipped`, `timeout`, `error`, `breaker_open`, `overloaded`, `unreadable` | `--kv-storage-weight` above 0: a request asks a store its candidate workers read what it holds of the prompt (see [below](#store-lookups)). |
@@ -131,7 +131,7 @@ Defaults are the CLI defaults.
 | | `hit` | The lowest cost, on a prefix the worker holds or loads from the store the workers share. | ratio, estimate |
 | | `cold` | The lowest cost; the worker reuses nothing of the prompt. | ratio, estimate |
 | | `unmatched` | No tokens, or media: the lowest cost by load. | |
-| `pull` | `pulled` | The request waited in the [queue](pull.md) until it was the head and a rank had room: the rank with the most room, by what it said it can take. | |
+| `pull` | `pulled` | The request waited in the [queue](pull.md) until it was its turn (the head of the queue; with `--pull-lanes`, of the lane granted the fewest tokens) and a rank had room: the rank with the most room, by what it said it can take. | |
 | | `window` | The same, on a worker whose instance does not pull: the one furthest under `--pull-fallback-window-tokens` (32768) in prefill tokens in flight. | |
 | | `queue_full` | `--pull-queue-size` (4096) requests already wait: no worker, `429 queue_full`. | |
 | | `queue_timeout` | No worker had room within `--pull-queue-timeout-ms` (30000): no worker, `503 queue_timeout`. | |

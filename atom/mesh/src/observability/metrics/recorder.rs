@@ -583,9 +583,14 @@ impl MeshMetrics {
         counter!(names::SHARE_CACHE_RAISED_TOKENS_TOTAL, "cause" => cause).increment(tokens as u64);
     }
 
-    /// Set the requests waiting in the pull policy's queue of a model.
-    pub fn set_pull_queue(model: &str, waiting: usize) {
-        gauge!(names::PULL_QUEUE_REQUESTS, "model" => intern_string(model)).set(waiting as f64);
+    /// Set the requests waiting in a lane of the pull policy's queue of a model.
+    pub fn set_pull_queue(model: &str, lane: &str, waiting: usize) {
+        gauge!(
+            names::PULL_QUEUE_REQUESTS,
+            "model" => intern_string(model),
+            "lane" => intern_string(lane)
+        )
+        .set(waiting as f64);
     }
 
     /// Record how long a request waited in the pull policy's queue before its grant.

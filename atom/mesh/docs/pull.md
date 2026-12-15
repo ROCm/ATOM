@@ -1,7 +1,7 @@
 # pull routing
 
 `pull` (`--prefill-policy pull`, PD prefill only) binds a request to a prefill
-worker late. The prefill requests of a model wait in one queue in the router,
+worker late. The prefill requests of a model wait in a queue in the router,
 and the queue's head goes to a worker when that worker has room for it. Every
 other policy places a request the moment it arrives, on what the router knows
 of the workers then; a request placed on a rank that turns out slow waits there
@@ -11,7 +11,7 @@ Cache hits play no part in the choice: `pull` balances what the prefill ranks
 compute.
 
 ```text
-request -> queue (per model, first in first out)
+request -> queue (per model, first in first out; one lane per prompt length with --pull-lanes)
                |  head goes to the worker with the most room, if any has room
                v
            url@rank   <- "I can take N more prefill tokens" (PrefillPull, on the Session)
@@ -50,6 +50,21 @@ The head goes to the worker with the most room; equal ones take turns. It
 waits while no worker of its own candidates has room, and the requests behind
 it wait for it.
 
+## Lanes
+
+In one queue, a long prompt at the head holds up every request behind it until
+a rank has room. `--pull-lanes 16384,65536,262144` splits the queue by prompt
+length into four lanes: up to 16384 tokens, up to 65536, up to 262144, and
+longer. Within a lane the requests go first come first served; between lanes,
+the next request is the head of the lane that was granted the fewest tokens
+(of equal ones, the lane of the shorter prompts). The lanes that have requests
+waiting thus share the tokens granted equally, whatever the prompt lengths: one
+300k prompt for about every thirty 10k ones.
+
+A lane with no request waiting is owed nothing for that time: it starts again
+from where the lane last granted stood. A lane whose head no worker can take
+passes its turn.
+
 ## A worker that does not pull
 
 A worker whose instance has no Session that pulls is bounded by a window
@@ -66,6 +81,7 @@ Session opens with it.
 | `--pull-queue-size` | 4096 | Requests that may wait, per model. One more is answered `429 queue_full`. |
 | `--pull-queue-timeout-ms` | 30000 | How long a request may wait. Past it, `503 queue_timeout`. |
 | `--pull-fallback-window-tokens` | 32768 | Prefill tokens in flight on a worker that does not pull. |
+| `--pull-lanes` | none (one lane) | Prompt lengths in tokens, increasing, that split the queue into [lanes](#lanes). `--pull-queue-size` bounds the lanes together. |
 
 The router does not retry either answer: the request would queue again behind
 those that came since. A client that goes away while its request waits frees

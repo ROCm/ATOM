@@ -20,6 +20,11 @@
 //! A request waits `queue_timeout` at most, and the queue holds `queue_size` requests;
 //! past either the selection fails ([`QUEUE_TIMEOUT`], [`QUEUE_FULL`]).
 //!
+//! With `lanes`, the requests wait in one lane per prompt length, first come first
+//! served within a lane, and the lanes share the tokens granted equally: the next
+//! request is the head of the lane that was granted the fewest tokens. A long prompt
+//! then holds up the other long ones, not the short ones behind it.
+//!
 //! Register the workers DP-aware (`--dp-aware`), so that each rank is a worker and the
 //! engine takes the rank the router selected.
 
@@ -59,7 +64,7 @@ const WINDOW: &str = "window";
 const TICK: Duration = Duration::from_millis(250);
 
 /// Configuration for the `pull` policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullConfig {
     /// Requests that may wait; one more is refused. Default: 4096.
     pub queue_size: usize,
@@ -67,6 +72,10 @@ pub struct PullConfig {
     pub queue_timeout: Duration,
     /// Prefill tokens in flight on a worker whose instance does not pull. Default: 32768.
     pub fallback_window_tokens: u64,
+    /// Prompt lengths in tokens, increasing, that split the queue into lanes: a prompt
+    /// waits in the first lane whose length it does not exceed, the longest ones in a
+    /// lane of their own. Default: none, one lane.
+    pub lanes: Vec<u64>,
 }
 
 impl Default for PullConfig {
@@ -75,6 +84,7 @@ impl Default for PullConfig {
             queue_size: 4096,
             queue_timeout: Duration::from_secs(30),
             fallback_window_tokens: 32768,
+            lanes: Vec::new(),
         }
     }
 }
@@ -106,9 +116,23 @@ struct Load {
     prefilling: bool,
 }
 
-struct ModelState {
-    /// The waiting requests by ticket: the order they came in.
+/// The waiting requests of one range of prompt lengths.
+#[derive(Default)]
+struct Lane {
+    /// By ticket: the order they came in.
     queue: BTreeMap<u64, Waiting>,
+    /// Where the lane stands in tokens granted. The lane that stands lowest goes
+    /// next, and a grant moves its lane up by the request's tokens.
+    served: u64,
+}
+
+struct ModelState {
+    lanes: Vec<Lane>,
+    /// Where the lane last granted stood before its grant. A lane that was empty
+    /// starts from here: it is owed nothing for the time it had no request.
+    clock: u64,
+    /// Requests waiting, in every lane.
+    waiting: usize,
     next_ticket: u64,
     loads: HashMap<u64, Load>,
     next_request: u64,
@@ -118,6 +142,25 @@ struct ModelState {
 }
 
 impl ModelState {
+    /// The lanes that have a request waiting, the one to go next first: the fewest
+    /// tokens granted, then the shorter prompts.
+    fn turns(&self) -> Vec<usize> {
+        let mut lanes: Vec<usize> = (0..self.lanes.len())
+            .filter(|&lane| !self.lanes[lane].queue.is_empty())
+            .collect();
+        lanes.sort_by_key(|&lane| (self.lanes[lane].served, lane));
+        lanes
+    }
+
+    /// The oldest waiting request's ticket.
+    fn oldest(&self) -> Option<u64> {
+        let heads = self
+            .lanes
+            .iter()
+            .filter_map(|lane| lane.queue.keys().next());
+        heads.min().copied()
+    }
+
     /// The request's prefill ended, or the request left before: its tokens are released.
     fn prefill_ended(&mut self, request: u64) {
         let Some(load) = self.loads.get_mut(&request) else {
@@ -139,6 +182,8 @@ impl ModelState {
 /// The queue of one model and the requests granted from it.
 struct Model {
     name: String,
+    /// Each lane's name in metrics: the longest prompt it holds, `inf` for the last.
+    lanes: Vec<String>,
     config: PullConfig,
     board: Arc<PullBoard>,
     state: Mutex<ModelState>,
@@ -204,8 +249,15 @@ impl Model {
         Some((position, branch))
     }
 
-    /// Grants the queue's head while a rank has room for it. The head waits for a rank
-    /// of its own candidates; the requests behind it wait for the head.
+    /// The lane a prompt of `tokens` waits in.
+    fn lane(&self, tokens: usize) -> usize {
+        let bounds = &self.config.lanes;
+        bounds.partition_point(|&bound| bound < tokens as u64)
+    }
+
+    /// Grants the head of the lane whose turn it is while a rank has room for it. A
+    /// head waits for a rank of its own candidates; the requests behind it in its lane
+    /// wait for it, and a lane whose head no rank can take passes its turn.
     fn pump(&self) {
         let Some(me) = self.me.upgrade() else {
             return;
@@ -217,16 +269,23 @@ impl Model {
         {
             let mut state = self.state.lock();
             loop {
-                let ModelState { queue, cursor, .. } = &mut *state;
-                let Some((&ticket, head)) = queue.first_key_value() else {
+                let turns = state.turns();
+                let ModelState { lanes, cursor, .. } = &mut *state;
+                let chosen = turns.into_iter().find_map(|lane| {
+                    let (&ticket, head) = lanes[lane].queue.first_key_value()?;
+                    let (position, branch) = self.choose(head, cursor, now)?;
+                    Some((lane, ticket, position, branch))
+                });
+                let Some((lane, ticket, position, branch)) = chosen else {
                     break;
                 };
-                let Some((position, branch)) = self.choose(head, cursor, now) else {
+                let Some(waiting) = lanes[lane].queue.remove(&ticket) else {
                     break;
                 };
-                let Some(waiting) = state.queue.remove(&ticket) else {
-                    break;
-                };
+                // A request without tokens still takes a turn.
+                state.clock = state.lanes[lane].served;
+                state.lanes[lane].served += waiting.tokens.max(1) as u64;
+                state.waiting -= 1;
                 let worker = &waiting.candidates[position];
                 let request = state.next_request;
                 state.next_request += 1;
@@ -259,48 +318,68 @@ impl Model {
                     left.push(granted);
                 }
             }
-            MeshMetrics::set_pull_queue(&self.name, state.queue.len());
+            self.count(&state);
         }
         drop(left);
     }
 
-    /// Puts a request in the queue; None when the queue is full.
+    /// The lanes' lengths, for metrics.
+    fn count(&self, state: &ModelState) {
+        for (lane, name) in state.lanes.iter().zip(&self.lanes) {
+            MeshMetrics::set_pull_queue(&self.name, name, lane.queue.len());
+        }
+    }
+
+    /// Puts a request in the queue: its lane and ticket. None when the queue is full.
     fn enqueue(
         &self,
         tokens: usize,
         candidates: Vec<Arc<dyn Worker>>,
-    ) -> Option<(u64, oneshot::Receiver<Granted>)> {
+    ) -> Option<(usize, u64, oneshot::Receiver<Granted>)> {
         let (grant, granted) = oneshot::channel();
+        let lane = self.lane(tokens);
         let mut state = self.state.lock();
-        if state.queue.len() >= self.config.queue_size {
+        if state.waiting >= self.config.queue_size {
             return None;
         }
         let ticket = state.next_ticket;
         state.next_ticket += 1;
+        state.waiting += 1;
+        let clock = state.clock;
+        let into = &mut state.lanes[lane];
+        if into.queue.is_empty() {
+            into.served = into.served.max(clock);
+        }
         let waiting = Waiting {
             tokens,
             since: Instant::now(),
             candidates,
             grant,
         };
-        state.queue.insert(ticket, waiting);
-        Some((ticket, granted))
+        into.queue.insert(ticket, waiting);
+        Some((lane, ticket, granted))
     }
 
     /// Looks again on behalf of the request `ticket`, if it is the oldest waiting.
     fn tick(&self, ticket: u64) {
-        let oldest = self.state.lock().queue.first_key_value().map(|(t, _)| *t);
+        let oldest = self.state.lock().oldest();
         if oldest == Some(ticket) {
             self.pump();
         }
     }
 
-    /// The request `ticket` waits no longer.
-    fn withdraw(&self, ticket: u64) {
+    /// The request `ticket` of `lane` waits no longer.
+    fn withdraw(&self, lane: usize, ticket: u64) {
         let was_first = {
             let mut state = self.state.lock();
-            let first = state.queue.first_key_value().map(|(t, _)| *t);
-            state.queue.remove(&ticket).is_some() && first == Some(ticket)
+            let queue = &mut state.lanes[lane].queue;
+            let first = queue.keys().next().copied();
+            if queue.remove(&ticket).is_none() {
+                return;
+            }
+            state.waiting -= 1;
+            self.count(&state);
+            first == Some(ticket)
         };
         // The request behind it may have a rank the head did not.
         if was_first {
@@ -312,12 +391,13 @@ impl Model {
 /// Takes a request out of the queue when its selection ends, however it ends.
 struct Withdraw<'a> {
     model: &'a Model,
+    lane: usize,
     ticket: u64,
 }
 
 impl Drop for Withdraw<'_> {
     fn drop(&mut self) {
-        self.model.withdraw(self.ticket);
+        self.model.withdraw(self.lane, self.ticket);
     }
 }
 
@@ -388,17 +468,22 @@ impl PullPolicy {
         self.models
             .entry(key.to_string())
             .or_insert_with(|| {
+                let bounds = self.config.lanes.iter().map(u64::to_string);
+                let lanes: Vec<String> = bounds.chain(["inf".to_string()]).collect();
                 Arc::new_cyclic(|me| Model {
                     name: key.to_string(),
-                    config: self.config,
+                    config: self.config.clone(),
                     board: self.board.clone(),
                     state: Mutex::new(ModelState {
-                        queue: BTreeMap::new(),
+                        lanes: lanes.iter().map(|_| Lane::default()).collect(),
+                        clock: 0,
+                        waiting: 0,
                         next_ticket: 0,
                         loads: HashMap::new(),
                         next_request: 0,
                         cursor: 0,
                     }),
+                    lanes,
                     me: me.clone(),
                 })
             })
@@ -441,11 +526,12 @@ impl LoadBalancingPolicy for PullPolicy {
             (None, None) => 0,
         };
         let model = self.model(workers[healthy[0]].as_ref());
-        let Some((ticket, mut granted)) = model.enqueue(tokens, workers.to_vec()) else {
+        let Some((lane, ticket, mut granted)) = model.enqueue(tokens, workers.to_vec()) else {
             return (None, RouteDecision::branch(QUEUE_FULL), None);
         };
         let _withdraw = Withdraw {
             model: &model,
+            lane,
             ticket,
         };
         model.pump();

@@ -617,6 +617,10 @@ pub enum PolicyConfig {
         /// ranks can take (default: 32768)
         #[serde(default = "default_pull_fallback_window_tokens")]
         fallback_window_tokens: u64,
+        /// Prompt lengths in tokens, increasing, that split the queue into lanes
+        /// which share the tokens granted equally (default: none, one lane)
+        #[serde(default)]
+        lanes: Vec<u64>,
     },
 }
 

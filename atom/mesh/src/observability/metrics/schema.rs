@@ -575,7 +575,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::PULL_QUEUE_REQUESTS,
         kind: MetricKind::Gauge,
-        help: "Requests waiting in the pull policy's queue for a prefill rank with room, by model",
+        help: "Requests waiting in the pull policy's queue for a prefill rank with room, by model and lane (the longest prompt the lane holds, in tokens; inf for the last, the only one without --pull-lanes)",
         status: MetricStatus::Active,
     },
     MetricSpec {

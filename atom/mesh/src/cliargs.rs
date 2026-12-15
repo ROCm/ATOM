@@ -315,6 +315,12 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 32_768, help_heading = "Routing Policy")]
     pub pull_fallback_window_tokens: u64,
 
+    /// Prompt lengths in tokens, increasing, that split the pull policy's queue into
+    /// lanes (e.g. 16384,65536,262144: four lanes). The lanes share the tokens granted
+    /// equally, so a long prompt does not hold up the short ones behind it
+    #[arg(long, value_delimiter = ',', help_heading = "Routing Policy")]
+    pub pull_lanes: Vec<u64>,
+
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
@@ -701,6 +707,7 @@ impl CliArgs {
                 queue_size: self.pull_queue_size,
                 queue_timeout_ms: self.pull_queue_timeout_ms,
                 fallback_window_tokens: self.pull_fallback_window_tokens,
+                lanes: self.pull_lanes.clone(),
             },
             _ => PolicyConfig::RoundRobin,
         }
@@ -1344,13 +1351,14 @@ mod tests {
     fn cli_accepts_pull_with_its_queue() {
         let flags = "atomesh --pd-disaggregation --prefill-policy pull \
                      --pull-queue-size 64 --pull-queue-timeout-ms 500 \
-                     --pull-fallback-window-tokens 8192";
+                     --pull-fallback-window-tokens 8192 --pull-lanes 16384,65536";
         let cli = Cli::try_parse_from(flags.split_whitespace());
         let args = cli.expect("pull is a prefill policy").router_args;
         let expected = PolicyConfig::Pull {
             queue_size: 64,
             queue_timeout_ms: 500,
             fallback_window_tokens: 8192,
+            lanes: vec![16384, 65536],
         };
         let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
         assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
@@ -1367,6 +1375,7 @@ mod tests {
             defaults.pull_fallback_window_tokens,
             default_config.fallback_window_tokens
         );
+        assert_eq!(defaults.pull_lanes, default_config.lanes);
     }
 }
 
@@ -1398,6 +1407,7 @@ impl Default for CliArgs {
             pull_queue_size: 4096,
             pull_queue_timeout_ms: 30_000,
             pull_fallback_window_tokens: 32_768,
+            pull_lanes: Vec::new(),
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,

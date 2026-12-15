@@ -91,10 +91,12 @@ impl PolicyFactory {
                 queue_size,
                 queue_timeout_ms,
                 fallback_window_tokens,
+                lanes,
             } => Arc::new(PullPolicy::new(PullConfig {
                 queue_size: *queue_size,
                 queue_timeout: Duration::from_millis(*queue_timeout_ms),
                 fallback_window_tokens: *fallback_window_tokens,
+                lanes: lanes.clone(),
             })),
         }
     }

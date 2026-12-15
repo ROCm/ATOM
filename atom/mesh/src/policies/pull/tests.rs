@@ -335,6 +335,104 @@ async fn requests_leave_the_queue_in_the_order_they_came() {
     }
 }
 
+/// Requests of these prompt lengths, queued in this order.
+async fn queue(
+    policy: &Arc<PullPolicy>,
+    workers: &[Arc<dyn Worker>],
+    queued: &[usize],
+) -> Vec<JoinHandle<Selected>> {
+    let mut waiting = Vec::new();
+    for &tokens in queued {
+        waiting.push(selecting(policy, workers, tokens));
+        settle().await;
+    }
+    assert!(waiting.iter().all(|selection| !selection.is_finished()));
+    waiting
+}
+
+/// The prompt lengths of `waiting` in the order they are granted, each request
+/// leaving before the next is.
+async fn order(mut waiting: Vec<JoinHandle<Selected>>) -> Vec<usize> {
+    let mut granted = Vec::new();
+    while !waiting.is_empty() {
+        let next = futures::future::select_all(&mut waiting);
+        let (selected, at, _) = timeout(HANG, next).await.expect("no grant");
+        drop(waiting.remove(at));
+        let (_, _, tokens, lease) = selected.unwrap();
+        granted.push(tokens.unwrap());
+        drop(lease);
+    }
+    granted
+}
+
+#[tokio::test]
+async fn lanes_share_the_tokens_granted_and_a_long_prompt_holds_up_no_short_one() {
+    let lanes = PullConfig {
+        lanes: vec![100],
+        ..window(1)
+    };
+    // Long prompts came first, then short ones.
+    let queued = [200, 201, 50, 51, 52, 53, 54, 55, 56, 57];
+    for (config, expected) in [
+        // One queue: in the order they came.
+        (window(1), queued.to_vec()),
+        // Two lanes, the long one 150 tokens ahead by the prompt under way: the short
+        // lane goes until it has passed it, and then the two take turns by tokens, a
+        // long prompt for every four short ones.
+        (lanes, vec![50, 51, 52, 200, 53, 54, 55, 56, 201, 57]),
+    ] {
+        // One worker that prefills one request at a time.
+        let policy = policy(config);
+        let workers = plain(&[P]);
+        let (_, _, _, under_way) = select(&policy, &workers, 150).await;
+        let waiting = queue(&policy, &workers, &queued).await;
+        drop(under_way);
+        assert_eq!(order(waiting).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_lane_is_owed_nothing_for_the_time_it_had_no_request() {
+    let config = PullConfig {
+        lanes: vec![100],
+        ..window(1)
+    };
+    let policy = policy(config);
+    let workers = plain(&[P]);
+    // Five long prompts, one after the other, while no short one waits.
+    for _ in 0..5 {
+        let (_, _, _, lease) = select(&policy, &workers, 200).await;
+        drop(lease);
+    }
+    // The short lane starts where the long lane's last grant started (800 tokens),
+    // not at 0: the long prompt (at 1000) goes once the short lane has passed it,
+    // after four short prompts, and not after all of them.
+    let (_, _, _, under_way) = select(&policy, &workers, 50).await;
+    let waiting = queue(&policy, &workers, &[200, 51, 52, 53, 54, 55, 56]).await;
+    drop(under_way);
+    assert_eq!(order(waiting).await, [51, 52, 53, 200, 54, 55, 56]);
+}
+
+#[tokio::test]
+async fn the_queue_s_size_bounds_its_lanes_together() {
+    let config = PullConfig {
+        queue_size: 2,
+        lanes: vec![100],
+        ..window(1)
+    };
+    let policy = policy(config);
+    let workers = plain(&[P]);
+    let (_, _, _, under_way) = select(&policy, &workers, 50).await;
+    let waiting = queue(&policy, &workers, &[50, 200]).await;
+    for tokens in [50, 200] {
+        let (selected, branch, ..) = select(&policy, &workers, tokens).await;
+        assert_eq!((selected, branch), (None, QUEUE_FULL));
+    }
+    drop(under_way);
+    // The short lane was granted the prompt under way: the long one goes first.
+    assert_eq!(order(waiting).await, [200, 50]);
+}
+
 #[tokio::test]
 async fn a_worker_whose_instance_does_not_pull_is_bounded_by_the_window() {
     let policy = policy(window(100));
