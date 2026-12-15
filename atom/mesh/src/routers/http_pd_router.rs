@@ -825,11 +825,14 @@ impl PDRouter {
 
         for worker in &prefill_workers {
             let worker_url = worker.url().to_string();
-            let parsed = url::Url::parse(&worker_url)
-                .map_err(|e| format!("Invalid prefill URL {}: {}", worker_url, e))?;
+            // The bootstrap server is the API server's, at the instance's host: the URL of a
+            // DP-aware worker (`base@rank`) parses to the rank as its host.
+            let base_url = worker.base_url();
+            let parsed = url::Url::parse(base_url)
+                .map_err(|e| format!("Invalid prefill URL {}: {}", base_url, e))?;
             let host = parsed
                 .host_str()
-                .ok_or_else(|| format!("No host in prefill URL {}", worker_url))?
+                .ok_or_else(|| format!("No host in prefill URL {}", base_url))?
                 .to_string();
             let port = worker.bootstrap_port().unwrap_or(8998);
             let bootstrap_addr = format!("http://{}:{}", host, port);

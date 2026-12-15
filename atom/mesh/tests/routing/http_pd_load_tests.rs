@@ -2566,3 +2566,103 @@ async fn a_vllm_pd_router_names_a_ranks_local_index_in_the_rank_header() {
         );
     }
 }
+
+/// A vLLM Mooncake P/D router with a DP-aware prefill pool. The two prefill workers are the
+/// engines of one API server, ranks 2 and 3 of the deployment. The router asks the bootstrap
+/// server at that instance's host (a DP-aware worker's own URL, `base@rank`, parses to the
+/// rank as its host), and names each worker's engine by the index the bootstrap server lists
+/// it under, which is its index within the API server.
+#[tokio::test]
+async fn a_vllm_mooncake_pd_router_reads_the_bootstrap_server_of_a_dp_aware_prefill() {
+    use crate::{
+        app_context::AppContext,
+        config::{BackendType, PolicyConfig, RouterConfig, RoutingMode, VllmKvConnector},
+        core::prepare_pool::PreparePoolRuntime,
+    };
+
+    let bootstrap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bootstrap_port = bootstrap.local_addr().unwrap().port();
+    let bootstrap_app = Router::new().route(
+        "/query",
+        axum::routing::get(|| async {
+            axum::Json(json!({
+                "0": {"engine_id": "engine-of-rank-2"},
+                "1": {"engine_id": "engine-of-rank-3"},
+            }))
+        }),
+    );
+    let bootstrap_task =
+        tokio::spawn(async move { axum::serve(bootstrap, bootstrap_app).await.unwrap() });
+
+    let prefill_base = "http://127.0.0.1:8000";
+    let prefills: Vec<Arc<dyn Worker>> = [2, 3]
+        .into_iter()
+        .map(|rank| {
+            let role = WorkerType::Prefill {
+                bootstrap_port: Some(bootstrap_port),
+            };
+            Arc::new(
+                DPAwareWorkerBuilder::new_with_type(prefill_base, rank, 2, role)
+                    .first_rank(2)
+                    .model_id("pd-ingress-test")
+                    .build(),
+            ) as Arc<dyn Worker>
+        })
+        .collect();
+    let decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:8001")
+            .worker_type(WorkerType::Decode)
+            .model_id("pd-ingress-test")
+            .build(),
+    );
+    let config = RouterConfig {
+        mode: RoutingMode::PrefillDecode {
+            prefill_urls: vec![(prefill_base.to_string(), Some(bootstrap_port))],
+            decode_urls: vec![decode.url().to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        },
+        policy: PolicyConfig::RoundRobin,
+        backend: BackendType::Vllm,
+        vllm_kv_connector: VllmKvConnector::Mooncake,
+        ..Default::default()
+    };
+    let pool = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+    let app = Arc::new(
+        AppContext::from_config(config, 5, pool.handle())
+            .await
+            .unwrap(),
+    );
+    for prefill in &prefills {
+        app.worker_registry.register(prefill.clone());
+    }
+    app.worker_registry.register(decode.clone());
+    // A query sent to a host read from `base@rank` would not come back.
+    let router = timeout(Duration::from_secs(10), PDRouter::new(&app))
+        .await
+        .expect("the bootstrap query is answered")
+        .unwrap();
+
+    let engines = ["engine-of-rank-2", "engine-of-rank-3"];
+    for (prefill, engine) in prefills.iter().zip(engines) {
+        let pair = router
+            .adapter
+            .prepare_pair(prefill.as_ref(), decode.as_ref())
+            .unwrap();
+        let mut decode_body = json!({"prompt": "hi"});
+        router
+            .adapter
+            .inject_decode_fields(&mut decode_body, &pair)
+            .unwrap();
+        let kv = &decode_body["kv_transfer_params"];
+        assert_eq!(
+            kv["remote_bootstrap_addr"],
+            format!("http://127.0.0.1:{bootstrap_port}"),
+            "{}",
+            prefill.url()
+        );
+        assert_eq!(kv["remote_engine_id"], engine, "{}", prefill.url());
+    }
+    bootstrap_task.abort();
+}
