@@ -124,8 +124,8 @@ def test_behind_a_multi_connector_the_chunk_comes_from_config(monkeypatch):
     chunk is read from config, as the joint load reads it."""
     import types
 
-    from atom.model_engine import state_offload
     import atom.utils.forward_context as fc
+    from atom.model_engine import state_offload
 
     multi = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: multi)
