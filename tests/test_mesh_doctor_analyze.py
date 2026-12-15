@@ -292,8 +292,9 @@ class AnalyzeTest(unittest.TestCase):
     def analyzed(self, run: Path) -> tuple:
         """(exit status, what the command wrote to stderr, its output directory)."""
         out, errors = run.parent / f"{run.name}.cards", io.StringIO()
-        with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(
-            io.StringIO()
+        with (
+            contextlib.redirect_stderr(errors),
+            contextlib.redirect_stdout(io.StringIO()),
         ):
             code = cli.main(["analyze", str(run), "--output", str(out)])
         return code, errors.getvalue(), out
@@ -369,8 +370,9 @@ class AnalyzeTest(unittest.TestCase):
         self.assertEqual((code, errors), (2, f"doctor analyze: {said}\n"))
         self.assertFalse(out.exists())
         for given in ("0", "-4", "nan", "inf"):
-            with self.subTest(given), self.assertRaisesRegex(
-                rundir.RunError, f"max_num_seqs is '{given}'"
+            with (
+                self.subTest(given),
+                self.assertRaisesRegex(rundir.RunError, f"max_num_seqs is '{given}'"),
             ):
                 scorecard.analyze(make_run(self.root / given, max_num_seqs=given))
         # Sessions that are no number of sessions are named, and the card is written.
