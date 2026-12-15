@@ -135,9 +135,10 @@ may not spell it out as text; a marker that is text is recognized across
 alternative tokenizations. Otherwise JSON is constrained immediately. On a
 framed reasoning dialect (Kimi-K3) the request's grammar is the tool parser's
 grammar of the whole message: reasoning stays free and the JSON must fill the
-response channel. A framed dialect whose parser declares no such grammar, and
-`/v1/responses` (whose `text.format` does not reach the prompt), are rejected
-before worker admission. Target logits are masked before sampling. For speculative
+response channel. A framed dialect whose parser declares no such grammar,
+`/v1/responses` (whose `text.format` does not reach the prompt) and the gRPC
+route behind the Rust frontend (which renders the reply with its frames) are
+rejected before worker admission. Target logits are masked before sampling. For speculative
 decoding each verification row uses the grammar state after its proposed draft
 prefix; rejected drafts never advance the committed state. The implementation
 bridges deferred output delivery with persistent request state and incremental

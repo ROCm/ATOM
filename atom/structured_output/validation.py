@@ -740,6 +740,14 @@ def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):
     from .dsml_grammar import json_lexeme
     from .schema import normalize_schema
 
+    if any(
+        isinstance(tool, dict) and (tool.get("function") or {}).get("strict") is True
+        for tool in tools or ()
+    ):
+        # Wherever it is declared: the K3 grammar does not hold a strict schema.
+        raise ValueError(
+            "Strict function tools are not supported on framed reasoning channels"
+        )
     # Normalized as `compile_json_schema` normalizes an answer of its own.
     answer = json_lexeme(normalize_schema(json.loads(schema)))
     fmt = tool_call_grammar_format(

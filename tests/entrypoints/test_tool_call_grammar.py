@@ -781,3 +781,15 @@ def test_a_route_can_refuse_a_k3_response_format(monkeypatch):
                 framed_refusal="on a route",
             )
         )
+
+
+def test_a_strict_tool_its_messages_declare_is_refused_on_k3():
+    strict = {**WRITE, "function": {**WRITE["function"], "strict": True}}
+    with pytest.raises(ValueError, match="Strict function tools"):
+        validation.framed_answer_format(
+            KimiK3Parser,
+            '{"type":"object"}',
+            [strict],
+            "auto",
+            ReasoningChannel(K3_DIALECT, True),
+        )
