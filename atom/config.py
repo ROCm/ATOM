@@ -1603,6 +1603,23 @@ class SpeculativeConfig:
         cfg = self.draft_model_hf_config
         return bool(getattr(cfg, "dspark_with_draft", False))
 
+    def synthetic_forces_greedy(self) -> bool:
+        """Whether forced acceptance admits every request greedy (`LLMEngine`).
+
+        It does wherever the draft is greedy: the forced verify then emits the
+        target argmax at a rejection, whatever the request's sampling. A DSpark
+        draft that samples (``ATOM_SPEC_LOSSLESS_SAMPLING``) keeps each
+        request's sampling instead, as vLLM's and SGLang's forced acceptance
+        do: the draft samples from it and the probability-ratio verify runs in
+        full, only its accept decision following the configured rates
+        (`ratio_verify._ratio_accept_kernel`'s ``SYNTHETIC``). A flavor that
+        cannot arm the sampled draft (`DSparkLossless.arm`) then verifies
+        sampled requests by the exact-match forced kernel.
+        """
+        if self.synthetic_acceptance_rates is None:
+            return False
+        return not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and self.use_dspark())
+
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
 

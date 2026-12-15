@@ -16,6 +16,10 @@ block instead (Sun et al. 2024): the first ``tau`` drafts are kept by the
 block rule, and position ``tau`` is resampled from ``relu(w_tau p - q)``. The
 next row's residual mass each step needs reads p only at that row's stored
 ids, since q is 0 off them.
+Under forced acceptance (``synthetic_rates``) the same verify runs and only its
+decision changes: a draft is kept while the row's accept coin falls below its
+position's conditional rate, and the first one it rejects is resampled (or
+corrected) as above.
 """
 
 from typing import NamedTuple
@@ -287,6 +291,7 @@ def _ratio_accept_kernel(
     q_row_base_ptr,  # [batch_size] int32, this request's first q row, or < 0
     bonus_token_ids_ptr,  # [batch_size]
     bonus_logits_indices_ptr,  # [batch_size]
+    synthetic_rates_ptr,  # [num_spec_steps] fp32, conditional (SYNTHETIC)
     num_spec_steps,
     q_width,
     logits_row_stride,
@@ -296,6 +301,7 @@ def _ratio_accept_kernel(
     BLOCK_Q: tl.constexpr,
     FILTER: tl.constexpr,
     BLOCK_VERIFY: tl.constexpr,
+    SYNTHETIC: tl.constexpr,
 ):
     """One request: walk its drafts until the first rejection.
 
@@ -304,6 +310,9 @@ def _ratio_accept_kernel(
     ``BLOCK_VERIFY`` verifies a sampled request with q as one block instead
     (Sun et al. 2024): the same output law, never fewer accepted drafts in
     expectation; greedy rows and rows without q keep the token rule.
+    ``SYNTHETIC`` (forced acceptance) walks the same way but keeps a draft
+    while the row's accept coin is below its position's conditional rate
+    (``synthetic_rates``), whatever p and q say, on every kind of row.
     """
     req_idx = tl.program_id(0)
     if req_idx == 0:
@@ -358,6 +367,8 @@ def _ratio_accept_kernel(
             # position tau from relu(w_tau p - q).
             weight = 1.0
             tau = 0
+            # SYNTHETIC: whether every draft so far was kept.
+            kept = True
             for pos in range(num_draft_tokens):
                 row = start_idx + pos
                 x = _draft_token(input_ids_ptr, target_logits_indices_ptr, row)
@@ -414,7 +425,12 @@ def _ratio_accept_kernel(
                     h = tl.where(
                         denom > 0.0, mass / tl.where(denom > 0.0, denom, 1.0), 1.0
                     )
-                keep = tl.rand(accept_seed, row) <= h
+                u = tl.rand(accept_seed, row)
+                keep = u <= h
+                if SYNTHETIC:
+                    # tau: the drafts before the first forced rejection.
+                    kept = kept & (u < tl.load(synthetic_rates_ptr + pos))
+                    keep = kept
                 tau = tl.where(keep, pos + 1, tau)
                 weight_at_tau = tl.where(keep, weight, weight_at_tau)
             for pos in range(num_draft_tokens):
@@ -471,6 +487,8 @@ def _ratio_accept_kernel(
                 # p` rather than `u < p / q`: no division, so a denormal q
                 # cannot become an infinite ratio.
                 accept = (q > 0.0) & (u * q < p)
+            if SYNTHETIC:
+                accept = tl.rand(accept_seed, row) < tl.load(synthetic_rates_ptr + pos)
             if accept:
                 tl.store(out_row + pos, tl.cast(x, tl.int32))
             else:
@@ -740,10 +758,15 @@ def _ratio_sample(
     bonus_token_ids: torch.Tensor,
     bonus_logits_indices: torch.Tensor,
     num_spec_steps: int,
+    # [num_spec_steps] fp32 conditional rates of forced acceptance
+    # (`rejection_sampler._get_synthetic_cond_rates`), or None.
+    synthetic_rates: torch.Tensor | None = None,
 ) -> None:
     """Launch the probability-ratio verify: stats, combine, the filter where
     the batch has one, accept, residual, carving its partials out of
-    ``ratio.scratch`` (`ratio_verify_scratch`)."""
+    ``ratio.scratch`` (`ratio_verify_scratch`). With ``synthetic_rates`` the
+    accept kernel keeps drafts by them instead (``SYNTHETIC``); every launch
+    is the same."""
     num_tokens, vocab_size = target_logits.shape
     batch_size = cu_num_draft_tokens.shape[0]
     store = ratio.q
@@ -757,6 +780,10 @@ def _ratio_sample(
     temperatures = ratio.temperatures.to(torch.float32).contiguous()
     q_row_base = ratio.q_row_base.contiguous()
     q_width = store.ids.shape[1]
+    assert synthetic_rates is None or (
+        synthetic_rates.dtype == torch.float32
+        and synthetic_rates.numel() >= num_spec_steps
+    )
 
     work = carve(ratio.scratch, _verify_scratch(num_tokens, batch_size, vocab_size))
     target = work.target
@@ -790,6 +817,8 @@ def _ratio_sample(
         q_row_base,
         bonus_token_ids,
         bonus_logits_indices,
+        # Never read without SYNTHETIC: any fp32 buffer of the launch.
+        temperatures if synthetic_rates is None else synthetic_rates,
         num_spec_steps,
         q_width,
         stride,
@@ -799,6 +828,7 @@ def _ratio_sample(
         BLOCK_Q=min(triton.next_power_of_2(q_width), _RATIO_ACCEPT_BLOCK_Q),
         FILTER=filtered,
         BLOCK_VERIFY=ratio.block,
+        SYNTHETIC=synthetic_rates is not None,
         num_warps=1,
     )
     _ratio_residual_race_kernel[(batch_size, n_tiles)](
@@ -890,6 +920,7 @@ def warmup_ratio_verify(
     logits_dtype: torch.dtype,
     scratch: torch.Tensor,
     block: bool = False,
+    synthetic_rates: torch.Tensor | None = None,
 ) -> None:
     """Compile every ratio verify variant serving can launch, before it does.
 
@@ -900,9 +931,9 @@ def warmup_ratio_verify(
     collective. So this verifies a one-request dummy batch once per filter
     variant (`warmup_forms`). It matches a serving batch in everything Triton specializes on: the
     logits' dtype and width, the index dtypes, ``num_spec_steps``, the store's
-    width and ``scratch``'s alignment, and ``block``, the rule the
-    drafter's verifies take (batch counts are not specialized on,
-    `_BATCH_COUNTS`).
+    width and ``scratch``'s alignment, ``block``, the rule the
+    drafter's verifies take, and ``synthetic_rates``, the forced acceptance
+    they take if any (batch counts are not specialized on, `_BATCH_COUNTS`).
 
     It touches no state: the coins use step 0 of the keys rather than a
     staged step, the store is its own and
@@ -943,4 +974,5 @@ def warmup_ratio_verify(
             ints([0]),
             ints([num_tokens], torch.int64),
             num_spec_steps,
+            synthetic_rates,
         )

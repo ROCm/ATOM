@@ -64,8 +64,9 @@ class VerifyHead:
         logits: a verify that reads nothing of them but each row's pick (no
         logprobs, structured output or required channel; exact or forced
         acceptance; no prefill context parallelism), every request verifying
-        the full draft span, its rows all greedy (forced acceptance's always:
-        the engine admits its requests greedy) or all sampled the ways it
+        the full draft span, its rows all greedy (forced acceptance's always
+        with a greedy draft: the engine admits its requests greedy,
+        `SpeculativeConfig.synthetic_forces_greedy`) or all sampled the ways it
         draws. ATOM's verify of a sampled step is sample-and-match: a draw a
         row stands for it."""
         if (

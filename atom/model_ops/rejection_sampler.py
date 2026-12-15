@@ -31,7 +31,9 @@ else:
 # acceptance length converges to the configured value. Purely a benchmarking /
 # bring-up knob (e.g. while an MTP/EAGLE head is still training, or to replay a
 # published acceptance-length curve). Mirrors vLLM's "synthetic"
-# rejection_sample_method. See ROCm/ATOM#555.
+# rejection_sample_method. See ROCm/ATOM#555. A lossless (sampled) draft's
+# verify keeps running in full, and only its accept decision follows the rates
+# (`ratio_verify._ratio_accept_kernel`'s SYNTHETIC).
 #
 # Cache {(rates, device): conditional-rate tensor} — the kernel walks positions
 # sequentially, so it needs P(accept i | accepted through i-1) rather than the
@@ -138,13 +140,19 @@ class RejectionSampler(nn.Module):
         before the KV cache is sized, so the budget and the profiling run see
         it and no verify allocates, and compile every variant for
         ``logits_dtype`` at the store's width (`warmup_ratio_verify`). ``block``:
-        the verifies will take the block rule (`RatioVerifyInputs.block`). No
+        the verifies will take the block rule (`RatioVerifyInputs.block`); and
+        this sampler's forced acceptance, if any. No
         warmup or capture forward verifies, so without this the first sampled
         verify would compile; one on logits of another dtype is refused
         (`forward`)."""
         self._ratio_scratch = ratio_verify_scratch(
             max_bs, num_spec_steps, vocab_size, device
         )
+        synthetic_rates = None
+        if self.synthetic_acceptance_rates is not None:
+            synthetic_rates = _get_synthetic_cond_rates(
+                self.synthetic_acceptance_rates, self._ratio_scratch.device
+            )
         warmup_ratio_verify(
             num_spec_steps,
             vocab_size,
@@ -152,6 +160,7 @@ class RejectionSampler(nn.Module):
             logits_dtype,
             self._ratio_scratch,
             block,
+            synthetic_rates,
         )
         self._ratio_logits_dtype = logits_dtype
 
@@ -269,7 +278,35 @@ def rejection_sample(
     # that must align them across ranks broadcasts once.
     verdict = torch.empty((3, batch_size), dtype=torch.int32, device=device)
 
-    if synthetic_acceptance_rates is not None:
+    if ratio is not None:
+        # Probability-ratio path: accept with `u * q < p` against the q the
+        # draft actually drew from, instead of requiring equality with the
+        # target's own draw. Same output distribution, higher acceptance.
+        # Under forced acceptance the same verify runs, at the same cost, and
+        # only its accept decision follows the configured rates: a sampled
+        # draft's rejection is still resampled from the residual.
+        # Its kernels read these through raw pointers at unit stride too: a
+        # strided view would verify, and emit, other rows' tokens.
+        assert cu_num_draft_tokens.is_contiguous()
+        assert bonus_logits_indices.is_contiguous()
+        _ratio_sample(
+            output_token_ids,
+            verdict,
+            cu_num_draft_tokens,
+            input_ids,
+            target_logits_indices,
+            target_logits,
+            ratio,
+            bonus_token_ids,
+            bonus_logits_indices,
+            num_spec_steps,
+            (
+                None
+                if synthetic_acceptance_rates is None
+                else _get_synthetic_cond_rates(synthetic_acceptance_rates, device)
+            ),
+        )
+    elif synthetic_acceptance_rates is not None:
         # Synthetic path: force a target acceptance length independent of the
         # real draft/target agreement. Draft tokens are accepted with the
         # configured per-position probability; on the first rejection we emit the
@@ -308,26 +345,6 @@ def rejection_sample(
             cond_rates,
             num_spec_steps,
             num_warps=1,
-        )
-    elif ratio is not None:
-        # Probability-ratio path: accept with `u * q < p` against the q the
-        # draft actually drew from, instead of requiring equality with the
-        # target's own draw. Same output distribution, higher acceptance.
-        # Its kernels read these through raw pointers at unit stride too: a
-        # strided view would verify, and emit, other rows' tokens.
-        assert cu_num_draft_tokens.is_contiguous()
-        assert bonus_logits_indices.is_contiguous()
-        _ratio_sample(
-            output_token_ids,
-            verdict,
-            cu_num_draft_tokens,
-            input_ids,
-            target_logits_indices,
-            target_logits,
-            ratio,
-            bonus_token_ids,
-            bonus_logits_indices,
-            num_spec_steps,
         )
     elif target_token_ids is not None or RELAXED_TOP_N <= 1:
         # Match the actual target draw for stochastic requests; greedy requests
