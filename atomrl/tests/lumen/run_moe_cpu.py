@@ -28,6 +28,7 @@ def _stub(name, **attrs):
 
 def main():
     from atomrl.lumen.models import megatron_patches
+    from megatron.core import utils as core_utils
 
     megatron_patches.install_all = lambda: None
     utils = _stub(
@@ -37,12 +38,13 @@ def main():
     )
     legacy_cp = sys.argv[1:] == ["--legacy-cp"]
     if legacy_cp:
-        from megatron.core import utils as core_utils
-
-        # Older releases expose only the training helper. The two imports
-        # must not depend on the presence of the newer Core symbol.
-        utils.get_batch_on_this_cp_rank = _unused
+        # Exercise the training-only layout even on the current CI wheel.
         vars(core_utils).pop("get_batch_on_this_cp_rank", None)
+    has_core_cp = hasattr(core_utils, "get_batch_on_this_cp_rank")
+    if not has_core_cp:
+        # On older releases the training stub must also expose this symbol
+        # when collecting model tests outside the dedicated legacy case.
+        utils.get_batch_on_this_cp_rank = _unused
     _stub(
         "megatron.training",
         get_args=_unused,
@@ -74,10 +76,11 @@ def main():
         "models/test_megatron.py::TestPatchCrossEntropy::test_patches_idempotently",
         "models/test_megatron.py::test_dsv4_moe_patch_runs_after_model_construction",
         "models/test_megatron.py::test_provider_applies_moe_options_to_final_experts",
-        entries,
     ]
     if legacy_cp:
         cases = [entries]
+    elif has_core_cp:
+        cases.append(entries)
     return pytest.main(
         ["-q", "-p", "no:cacheprovider", *(str(root / case) for case in cases)]
     )
