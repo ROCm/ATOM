@@ -108,26 +108,6 @@ class KVBlockPool(ABC):
         blocks, as before."""
         return None
 
-    @property
-    def retention(self) -> dict[int, float]:
-        """Content hash -> claim key of the waiting request that claims it,
-        smaller for one served sooner (`set_retention`); empty for a pool
-        that orders no claims."""
-        return {}
-
-    def next_reusable_rank(self) -> float | None:
-        """Claim key of the block `next_reusable_release` describes, None
-        when it is unclaimed."""
-        return None
-
-    def set_retention(self, rank_of_hash: dict[int, float] | None) -> None:
-        """Spend the content the waiting queue claims last
-        (`ATOM_SCHED_RETAIN_WAITING_PREFIX`). A pool that orders no claims
-        ignores them."""
-
-    def update_retention(self, changed: dict[int, float | None]) -> None:
-        """Change some claims `set_retention` made (None: unclaimed now)."""
-
     # ------------------------------- index --------------------------------- #
     @abstractmethod
     def lookup(self, h: int) -> int:
@@ -326,8 +306,8 @@ def make_block_pool(
     """The scheduler-side pool: the connector's if it provides one, else ATOM's.
 
     `retain_waiting_prefix` builds ATOM's as a `RetainingBlockPool`
-    (`ATOM_SCHED_RETAIN_WAITING_PREFIX`); a connector's pool keeps the no-op
-    retention above."""
+    (`ATOM_SCHED_RETAIN_WAITING_PREFIX`); a connector's pool orders no claims,
+    and the scheduler then runs no retention."""
     if kv_connector is not None:
         pool = kv_connector.make_block_pool(
             config,

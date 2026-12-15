@@ -321,8 +321,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
         os.getenv("ATOM_PREFIX_CACHE_PROTECTED_RATIO", "0.5")
     ),
-    # Queue-aware eviction (off by default): a free cached KV block or a state
-    # checkpoint whose hash is in a waiting request's prompt chain is spent only
+    # Queue-aware eviction (off by default): a free cached KV block or a PAGE
+    # state checkpoint whose hash is in a waiting request's prompt chain is spent only
     # after every other evictable one, and then from the request furthest back
     # in the queue first. Under FIFO admission plain LRU evicts the queue head's
     # prefix first -- it was released longest ago -- which is exactly the one

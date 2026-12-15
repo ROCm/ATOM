@@ -44,6 +44,7 @@ from atom.model_engine.block_manager import (
     BlockManager,
     draft_kv_lookahead,
 )
+from atom.model_engine.block_pool import RetainingBlockPool
 from atom.model_engine.dynamic_chunking import (
     CALIBRATION_SWEEP_RATIO,
     USEFUL_SHRINK_REFERENCE_CHUNKS,
@@ -1361,13 +1362,21 @@ class Scheduler:
         # seq id -> when `has_forward_work` first saw it blocked on a tier lookup
         # (ATOM_DP_IDLE_WHEN_BLOCKED). Bounded by the waiting queue.
         self._forward_blocked_since: dict[int, float] = {}
-        # Queue-aware eviction (`queue_retention.py`); None with it off.
-        self.waiting_retention = (
-            WaitingRetention(self.block_manager)
-            if envs.ATOM_SCHED_RETAIN_WAITING_PREFIX
+        # Queue-aware eviction (`queue_retention.py`); None with it off, and
+        # with a pool that orders no claims (one a connector provides).
+        self.waiting_retention = None
+        if (
+            envs.ATOM_SCHED_RETAIN_WAITING_PREFIX
             and self.block_manager.enable_prefix_caching
-            else None
-        )
+        ):
+            if isinstance(self.block_manager.kv, RetainingBlockPool):
+                self.waiting_retention = WaitingRetention(self.block_manager)
+            else:
+                logger.warning(
+                    "ATOM_SCHED_RETAIN_WAITING_PREFIX: the connector's block pool "
+                    "(%s) orders no claims; queue-aware eviction is off",
+                    type(self.block_manager.kv).__name__,
+                )
         # (seq id, prompt tokens reused) of requests `share_cache` routing placed
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []

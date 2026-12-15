@@ -488,12 +488,25 @@ class TestScheduler:
         named = set(sched.block_manager.kv.retention)
         assert named == set(sched.block_manager.full_prompt_chain(first))
 
+    def test_an_emptied_queue_resets_the_window(self, monkeypatch, seq_factory):
+        """The scheduler's only path to `clear`: once the queue empties, a
+        request that comes back is claimed afresh, its whole chain."""
+        sched = self._sched(monkeypatch, on=True)
+        ret = sched.waiting_retention
+        a = seq_factory(list(range(1, 10)))
+        b = seq_factory(list(range(30, 39)))
+        ret.refresh([a, b])
+        ret.refresh([])
+        ret.refresh([a])
+        bm = sched.block_manager
+        assert set(bm.full_prompt_chain(a)) <= set(bm.kv.retention)
+
     def test_off_names_nothing(self, monkeypatch, seq_factory):
         sched = self._sched(monkeypatch, on=False)
         sched.add(seq_factory(list(range(1, 10))))
         sched.add(seq_factory(list(range(30, 39))))
         sched.schedule()
-        assert sched.block_manager.kv.retention == {}
+        assert not isinstance(sched.block_manager.kv, RetainingBlockPool)
         assert sched.waiting_retention is None
 
 
@@ -782,26 +795,23 @@ class TestIncrementalRetention:
         assert all(seen[path] for path in paths), dict(seen)
 
 
-def test_a_pool_that_orders_no_claims_keeps_the_window_consistent(seq_factory):
-    """A pool with `KVBlockPool`'s no-op retention (UMBP): the window keeps its
-    own claims, so requests sharing a prefix can enter and leave the window."""
-    from atom.model_engine.kv_block_pool import KVBlockPool
+def test_a_connectors_pool_runs_no_retention(monkeypatch, caplog):
+    """A connector that supplies its own pool (UMBP) gets no retention: the
+    pool orders no claims, so the scheduler builds no window and says so."""
+    import types
 
-    class NoClaims(BlockPool):
-        retention = KVBlockPool.retention
-        set_retention = KVBlockPool.set_retention
-        update_retention = KVBlockPool.update_retention
+    import atom.utils.forward_context as fc
 
-    bm = BlockManager(
-        MockConfig(
-            enable_prefix_caching=True, kv_cache_block_size=4, num_kvcache_blocks=16
-        )
-    )
-    bm.kv.__class__ = NoClaims
-    ret = WaitingRetention(bm)
-    shared = [1, 2, 3, 4]
-    a, b, c = (seq_factory(shared + [t]) for t in (5, 6, 7))
-    assert ret.set_heads([a, b]) == 1
-    assert ret.set_heads([a, b, c]) == 1
-    assert ret.set_heads([a, b]) == 1  # raised IndexError before
-    assert bm.kv.retention == {}
+    pools = []
+
+    def make_block_pool(config, num_blocks, **kw):
+        pools.append(BlockPool(num_blocks, **kw))
+        return pools[-1]
+
+    stub = types.SimpleNamespace(is_offload=False, make_block_pool=make_block_pool)
+    monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
+    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
+    sched = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
+    assert sched.block_manager.kv is pools[0]
+    assert sched.waiting_retention is None
+    assert "orders no claims" in caplog.text
