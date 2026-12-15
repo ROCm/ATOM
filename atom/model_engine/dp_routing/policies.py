@@ -61,8 +61,7 @@ def session_move_credit(
     source = KVConnectorFactory.pool_sharing_source(config)
     if not KVConnectorFactory.is_offload_backend(source):
         return None
-    tier = KVConnectorFactory.offload_tier(config)
-    return None if tier is None else tier_move_credit(tier)
+    return tier_move_credit(KVConnectorFactory.offload_tier(config))
 
 
 class SessionPolicy(LoadPolicy):
