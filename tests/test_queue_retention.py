@@ -145,6 +145,27 @@ class TestPoolOrder:
         assert drain(pool) == [12, 11]
         assert pool.next_reusable_release() is None
 
+    def test_set_aside_and_handed_back_blocks_keep_their_release_time(
+        self, monkeypatch
+    ):
+        from atom.model_engine import block_pool
+
+        clock = iter(range(1, 100))
+        monkeypatch.setattr(block_pool, "monotonic", lambda: float(next(clock)))
+        pool = BlockPool(num_blocks=3)
+        pool.stamp_release = True
+        cached_block(pool, 11)  # released at 1 into the cached half
+        pool.set_retention({11: 0, 12: 0})
+        cached_block(pool, 12)  # released at 2 straight into the bucket
+        cached_block(pool, 13)  # released at 3, behind 11
+        pool.allocate(pool.pop())  # sets 11's block aside, spends 13's
+        pool.set_retention(None)  # both back to the front of the cached half
+        times = []
+        while pool.num_free:
+            times.append(pool.next_reusable_release())
+            pool.allocate(pool.pop())
+        assert sorted(times) == [1.0, 2.0]
+
     def test_clear_index_empties_the_buckets(self):
         pool = BlockPool(num_blocks=2)
         cached_block(pool, 11)
