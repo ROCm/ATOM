@@ -8,7 +8,6 @@ import itertools
 from dataclasses import dataclass
 from enum import Enum
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels.dims import (
     HC,
     HIDDEN,
@@ -19,6 +18,7 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     Dims,
 )
 from atom.mono.device.ops import ld_i32, uniform
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import STATIC_TAG_BITS, PeerLayout
 from atom.mono.runtime.step_begin import ZERO_ALIGN
