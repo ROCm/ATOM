@@ -685,3 +685,44 @@ def test_configure_request_holds_the_k3_answer():
     assert params.json_schema == '{"type":"object"}'
     assert params.structured_reasoning_end == "" and params.required_channel is None
     assert len(calls) == 1
+
+
+def test_a_required_call_may_name_a_tool_its_messages_declare(monkeypatch):
+    # A chat's message-declared (dynamic) tools reach the framed grammar.
+    from atom.entrypoints.openai import api_server
+
+    seen = {}
+
+    async def configure(*args, **kwargs):
+        seen.update(kwargs)
+        await validation.configure_request(_recorder([]), *args[1:], **kwargs)
+
+    monkeypatch.setattr(api_server, "configure_request", configure)
+    monkeypatch.setattr(api_server, "_get_engine_config", lambda: OFFLOAD)
+    monkeypatch.setattr(api_server, "tool_call_parser_cls", KimiK3Parser)
+    params = _params()
+    asyncio.run(
+        api_server.configure_chat_structured_output(
+            params,
+            '{"type":"object"}',
+            ReasoningChannel(K3_DIALECT, True),
+            tools=None,
+            all_tools=[WRITE],
+            tool_choice="required",
+        )
+    )
+    assert seen["all_tools"] == [WRITE]
+    grammar = json.loads(params.structured_tool_format)["grammar"]
+    assert "start: reasoning? response? tools end?" in grammar
+
+
+@pytest.mark.parametrize("parameters", [True, {"type": "object", "properties": []}])
+def test_tool_parameters_the_grammar_cannot_read_are_a_400(parameters):
+    with pytest.raises(ValueError, match="Unsupported tool parameters"):
+        validation.framed_answer_format(
+            KimiK3Parser,
+            '{"type":"object"}',
+            [tool(parameters)],
+            "auto",
+            ReasoningChannel(K3_DIALECT, True),
+        )

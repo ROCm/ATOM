@@ -737,9 +737,14 @@ def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):
 
     # Normalized as `compile_json_schema` normalizes an answer of its own.
     answer = json_lexeme(normalize_schema(json.loads(schema)))
-    fmt = tool_call_grammar_format(
-        parser_cls, tools, tool_choice, channel.starts_open, answer
-    )
+    try:
+        fmt = tool_call_grammar_format(
+            parser_cls, tools, tool_choice, channel.starts_open, answer
+        )
+    except (AttributeError, TypeError) as exc:
+        # Client tool parameters the K3 grammar cannot read, such as
+        # `"properties": []`: a 400, not a 500.
+        raise ValueError(f"Unsupported tool parameters schema: {exc}") from exc
     if fmt is None:
         raise ValueError(
             "Structured output on framed reasoning channels needs a tool-call "
@@ -844,7 +849,10 @@ async def configure_request(
     synthetic=False,
     strict_schemas=None,
     custom_stops=False,
+    all_tools=None,
 ):
+    """``all_tools``: every tool the request declares, its messages' too (a
+    chat's `request_tools`); a framed reply's grammar holds calls to them."""
     if schema is None and not strict_schemas:
         return
     validate_execution_options(
@@ -859,7 +867,11 @@ async def configure_request(
     if schema is not None and not strict_schemas and framed_reasoning(channel):
         # The grammar spells the reasoning and response frames out itself.
         tool_format = framed_answer_format(
-            parser_cls, schema, tools, tool_choice, channel
+            parser_cls,
+            schema,
+            tools if all_tools is None else all_tools,
+            tool_choice,
+            channel,
         )
         reasoning_end = ""
     else:

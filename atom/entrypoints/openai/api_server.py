@@ -2553,6 +2553,7 @@ async def _configure_structured_output(
     kv_transfer=None,
     multimodal=False,
     custom_stops=False,
+    all_tools=None,
 ):
     if schema is None and not strict_schemas:
         return
@@ -2573,6 +2574,7 @@ async def _configure_structured_output(
             synthetic=synthetic_token_text is not None,
             strict_schemas=strict_schemas,
             custom_stops=custom_stops,
+            all_tools=all_tools,
         )
     except ValueError as exc:
         if schema is not None:
@@ -2608,6 +2610,7 @@ async def configure_chat_structured_output(
         kv_transfer=kv_transfer,
         multimodal=multimodal,
         custom_stops=custom_stops,
+        all_tools=all_tools,
     )
     if schema is None and not strict_schemas and tool_call_parser_cls is not None:
         await configure_tool_call_grammar(
