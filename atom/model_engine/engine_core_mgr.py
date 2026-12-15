@@ -45,6 +45,7 @@ from atom.model_engine.dp_routing.policies import (
     SessionPolicy,
     ShareCachePolicy,
 )
+from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 from atom.model_engine.dp_routing.route import (
     PREFIX_LABELS,
@@ -333,6 +334,9 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
+    # What `_get_dp_policy` builds its session policy with; chosen at startup
+    # (`dp_routing/prefix_owner.py`).
+    _session_policy = SessionPolicy
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
@@ -480,6 +484,13 @@ class CoreManager:
         # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
+        self._session_policy = session_policy(
+            config,
+            session_affinity=self._dp_session_affinity_enabled,
+            routable_engines=self._routable_engine_count,
+            load_reqs=lambda: self._rank_reqs,
+            label=label,
+        )
         sharing = KVConnectorFactory.pool_sharing(config)
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
@@ -1831,7 +1842,7 @@ class CoreManager:
                 # along: the ranks share their pools, and a margin was set.
                 margin = self._session_migrate_margin
                 migrate = margin is not None
-                policy = SessionPolicy(
+                policy = self._session_policy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
                     self._dp_session_owners,
