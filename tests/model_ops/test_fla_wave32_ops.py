@@ -106,7 +106,7 @@ def test_chunk_delta_h_vk_and_wy_fast_numerical_parity():
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("mode", ["varlen_b1", "batched_t1", "batched_multi_t"])
 def test_fused_sigmoid_gating_zero_copy_strided_qkv_matches_contiguous(
-    state_dtype, mode
+    monkeypatch, state_dtype, mode
 ):
     from atom.model_ops.fla_ops.fused_sigmoid_gating import (
         fused_sigmoid_gating_delta_rule_update,
@@ -155,6 +155,9 @@ def test_fused_sigmoid_gating_zero_copy_strided_qkv_matches_contiguous(
     st1 = torch.randn((n_states, HV, K, V), device="cuda", dtype=state_dtype) * 0.1
     st2 = st1.clone()
 
+    # Force Wave32 path ON so IS_STRIDED_QKV=True executes even on CDNA CI,
+    # and compare against upstream non-Wave32 contiguous path (IS_STRIDED_QKV=False).
+    monkeypatch.setattr(fla_utils, "_IS_VALIDATED_AMD_WAVE32", True)
     o_s, _ = fused_sigmoid_gating_delta_rule_update(
         A_log=A_log,
         a=a,
@@ -168,6 +171,7 @@ def test_fused_sigmoid_gating_zero_copy_strided_qkv_matches_contiguous(
         cu_seqlens=cu,
         use_qk_l2norm_in_kernel=True,
     )
+    monkeypatch.setattr(fla_utils, "_IS_VALIDATED_AMD_WAVE32", False)
     o_c, _ = fused_sigmoid_gating_delta_rule_update(
         A_log=A_log,
         a=a,
@@ -181,13 +185,16 @@ def test_fused_sigmoid_gating_zero_copy_strided_qkv_matches_contiguous(
         cu_seqlens=cu,
         use_qk_l2norm_in_kernel=True,
     )
-    torch.testing.assert_close(o_s, o_c, atol=0.0, rtol=0.0)
-    torch.testing.assert_close(st1, st2, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(o_s, o_c, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(st1, st2, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize("dim", [2048, 4096, 8192])
-def test_causal_conv1d_update_wave32_matches_pytorch_ref(dim):
+def test_causal_conv1d_update_wave32_matches_pytorch_ref(monkeypatch, dim):
     from atom.model_ops.mamba_ops.causal_conv1d import causal_conv1d_update
+
+    # Force Wave32 path ON so BLOCK_N=1024/512 executes even on CDNA CI
+    monkeypatch.setattr(fla_utils, "_IS_VALIDATED_AMD_WAVE32", True)
 
     torch.manual_seed(5)
     B, width = 8, 4

@@ -366,38 +366,104 @@ def test_rdna4_fused_norm_arch_whitelist_excludes_cdna_and_rdna3(
     assert ln._is_rdna4_fused_norm_arch() is expected
 
 
-def test_gemma_rmsnorm_respects_fused_per_token_env_flag(monkeypatch):
-    """GemmaRMSNorm must not flip return arity when ATOM_FUSED_NORM_PER_TOKEN_QUANT=0."""
+def test_rdna4_probe_is_primed_in_both_constructors(monkeypatch):
+    """Both RMSNormGated (BF16) and GemmaRMSNorm (PT-FP8) prime the probe in __init__ for torch.compile."""
+    import aiter
+    from aiter import QuantType
+    from aiter.jit.utils import chip_info
+
+    from atom.quant_spec import LayerQuantConfig
+
+    # 1) RMSNormGated BF16 (quant_config=None) under torch.compile(fullgraph=True)
+    rg_calls = []
+
+    def _probe_rg():
+        rg_calls.append("gfx1201")
+        return "gfx1201"
+
+    monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", None)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", _probe_rg)
+    rg = ln.RMSNormGated(128, eps=1e-6, group_size=None, norm_before_gate=True).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    assert ln._IS_RDNA4_FUSED_NORM_ARCH is True
+    assert rg_calls == ["gfx1201"]
+    x_rg = torch.randn((4, 8, 128), device="cuda", dtype=torch.bfloat16)
+    z_rg = torch.randn((4, 8, 128), device="cuda", dtype=torch.bfloat16)
+    compiled_rg = torch.compile(rg, fullgraph=True)
+    out_rg, s_rg = compiled_rg(x_rg, z_rg)
+    assert s_rg is None and out_rg.shape == (4, 1024)
+    assert rg_calls == ["gfx1201"]  # never re-probed inside Dynamo frame
+
+    # 2) GemmaRMSNorm PT-FP8 under torch.compile(fullgraph=True)
+    gn_calls = []
+
+    def _probe_gn():
+        gn_calls.append("gfx1201")
+        return "gfx1201"
+
+    monkeypatch.setattr(ln, "_GEMMA_RMSNORM_HIP_SUPPORTED", None)
+    monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", None)
+    monkeypatch.delenv("ATOM_FUSED_NORM_PER_TOKEN_QUANT", raising=False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", _probe_gn)
+    qcfg = LayerQuantConfig(
+        quant_type=QuantType.per_Token, quant_dtype=aiter.dtypes.fp8
+    )
+    norm_g = ln.GemmaRMSNorm(128, eps=1e-6, quant_config=qcfg).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    assert ln._IS_RDNA4_FUSED_NORM_ARCH is True
+    assert norm_g.use_fused_quant is True and norm_g.per_token_quant is True
+    assert gn_calls == ["gfx1201"]
+    x_gn = torch.randn((4, 128), device="cuda", dtype=torch.bfloat16)
+    compiled_gn = torch.compile(norm_g, fullgraph=True)
+    out_fp8, out_scale, _ = compiled_gn(x_gn)
+    assert out_fp8.dtype == aiter.dtypes.fp8 and out_scale.shape == (4, 1)
+    assert gn_calls == ["gfx1201"]  # never re-probed inside Dynamo frame
+
+
+def test_gemma_rmsnorm_pt_fp8_default_on_gfx1201_and_env_override(monkeypatch):
+    """Auto-enables on gfx1201 when unset, respects =0 override, stays off on CDNA."""
     import aiter
     from aiter import QuantType
 
     from atom.quant_spec import LayerQuantConfig
 
-    monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", True)
     qcfg = LayerQuantConfig(
         quant_type=QuantType.per_Token, quant_dtype=aiter.dtypes.fp8
     )
 
+    # gfx1201 unset -> auto True
+    monkeypatch.delenv("ATOM_FUSED_NORM_PER_TOKEN_QUANT", raising=False)
+    monkeypatch.setattr(ln.envs, "ATOM_FUSED_NORM_PER_TOKEN_QUANT", False)
+    monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", True)
+    norm_auto = ln.GemmaRMSNorm(4096, eps=1e-6, quant_config=qcfg)
+    assert norm_auto.use_fused_quant is True and norm_auto.per_token_quant is True
+
+    # gfx1201 explicit =0 -> False (preserves BF16 return arity)
+    monkeypatch.setenv("ATOM_FUSED_NORM_PER_TOKEN_QUANT", "0")
     monkeypatch.setattr(ln.envs, "ATOM_FUSED_NORM_PER_TOKEN_QUANT", False)
     norm_off = ln.GemmaRMSNorm(4096, eps=1e-6, quant_config=qcfg)
     assert norm_off.use_fused_quant is False and norm_off.per_token_quant is False
 
-    monkeypatch.setattr(ln.envs, "ATOM_FUSED_NORM_PER_TOKEN_QUANT", True)
-    norm_on = ln.GemmaRMSNorm(4096, eps=1e-6, quant_config=qcfg)
-    assert norm_on.use_fused_quant is True and norm_on.per_token_quant is True
+    # CDNA unset -> False
+    monkeypatch.delenv("ATOM_FUSED_NORM_PER_TOKEN_QUANT", raising=False)
+    monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", False)
+    norm_cdna = ln.GemmaRMSNorm(4096, eps=1e-6, quant_config=qcfg)
+    assert norm_cdna.use_fused_quant is False and norm_cdna.per_token_quant is False
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("hidden_size", [8, 128])
 def test_gemma_rmsnorm_pt_fp8_strided_small_n_and_fp16(monkeypatch, dtype, hidden_size):
-    """Covers non-unit inner stride, N < 16 (BLOCK_N>=16), and FP16 residual parity."""
+    """Compare strided/small-N/FP16 fused output against independent forward_static + FP32 ref."""
     import aiter
     from aiter import QuantType
 
     from atom.quant_spec import LayerQuantConfig
 
+    monkeypatch.delenv("ATOM_FUSED_NORM_PER_TOKEN_QUANT", raising=False)
     monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", True)
-    monkeypatch.setattr(ln.envs, "ATOM_FUSED_NORM_PER_TOKEN_QUANT", True)
     qcfg = LayerQuantConfig(
         quant_type=QuantType.per_Token, quant_dtype=aiter.dtypes.fp8
     )
@@ -410,10 +476,21 @@ def test_gemma_rmsnorm_pt_fp8_strided_small_n_and_fp16(monkeypatch, dtype, hidde
     assert x_t.stride(-1) != 1 and r_t.stride(-1) != 1
 
     out_fp8, out_scale, _, res_out = norm(x_t, r_t)
-    ref_fp8, ref_scale, _, ref_res = norm(x_t.contiguous(), r_t.contiguous())
-    torch.testing.assert_close(res_out, ref_res, atol=0.0, rtol=0.0)
-    torch.testing.assert_close(out_scale, ref_scale, atol=0.0, rtol=0.0)
-    torch.testing.assert_close(out_fp8.float(), ref_fp8.float(), atol=0.0, rtol=0.0)
+    # Independent PyTorch reference via GemmaRMSNorm.forward_static
+    ref_y, ref_res = ln.GemmaRMSNorm.forward_static(
+        norm.weight, norm.variance_epsilon, x_t, r_t
+    )
+    torch.testing.assert_close(res_out, ref_res.to(dtype), atol=1e-3, rtol=1e-3)
+    fp8_max = float(torch.finfo(aiter.dtypes.fp8).max)
+    ref_scale = (
+        ref_y.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-10) / fp8_max
+    )
+    torch.testing.assert_close(out_scale.float(), ref_scale, atol=2e-3, rtol=2e-2)
+    dq = out_fp8.float() * out_scale.float()
+    cos = torch.nn.functional.cosine_similarity(
+        dq.flatten(), ref_y.float().flatten(), dim=0
+    )
+    assert cos.item() > 0.998, f"cos_sim too low: {cos.item()}"
 
 
 @pytest.mark.parametrize("use_fp8", [False, True])

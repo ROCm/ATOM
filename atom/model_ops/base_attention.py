@@ -223,19 +223,25 @@ def triton_shuffle_pa_supports_decode(
         and alibi_slopes is None
     ):
         return False
-    block_size = k_cache.shape[3]
-    head_dim = v_cache.shape[3]
-    x_size = k_cache.shape[4]
-    return (
-        x_size > 0
-        and block_size > 0
-        and (block_size & (block_size - 1)) == 0
-        and head_dim > 0
-        and (head_dim & (head_dim - 1)) == 0
-        and v_cache.shape[4] == x_size
-        and k_cache.shape[2] * x_size == head_dim
-        and v_cache.shape[2] * x_size == block_size
+    num_blocks, num_kv_heads, k_d_groups, block_size, x_size = k_cache.shape
+    head_dim = k_d_groups * x_size
+    if (
+        x_size <= 0
+        or head_dim <= 0
+        or (head_dim & (head_dim - 1)) != 0
+        or block_size < 16
+        or (block_size & (block_size - 1)) != 0
+        or block_size % x_size != 0
+    ):
+        return False
+    expected_v_shape = (
+        num_blocks,
+        num_kv_heads,
+        block_size // x_size,
+        head_dim,
+        x_size,
     )
+    return tuple(v_cache.shape) == expected_v_shape
 
 
 def _non_gluon_pa_decode_log_target(

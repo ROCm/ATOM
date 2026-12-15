@@ -650,6 +650,10 @@ class RMSNormGated(nn.Module):
 
                 self.gated_rmsnorm_fp8_group_quant = gated_rmsnorm_fp8_group_quant
 
+        # Prime cached GPU arch probe outside forward() so the first
+        # torch.compile trace never invokes get_gfx_runtime() inside Dynamo.
+        _is_rdna4_fused_norm_arch()
+
     def reset_parameters(self):
         torch.nn.init.ones_(self.weight)
 
@@ -867,7 +871,7 @@ def _gemma_rmsnorm_hip_supported() -> bool:
     Defaults to ``False`` (safe Triton fallback, with a one-time warning) when
     the GPU arch cannot be determined, matching ``_runs_on_gfx950``.
     """
-    global _GEMMA_RMSNORM_HIP_SUPPORTED
+    global _GEMMA_RMSNORM_HIP_SUPPORTED, _IS_RDNA4_FUSED_NORM_ARCH
     if _GEMMA_RMSNORM_HIP_SUPPORTED is not None:
         return _GEMMA_RMSNORM_HIP_SUPPORTED
     try:
@@ -882,8 +886,10 @@ def _gemma_rmsnorm_hip_supported() -> bool:
                 arch,
             )
             _GEMMA_RMSNORM_HIP_SUPPORTED = False
+            _IS_RDNA4_FUSED_NORM_ARCH = False
         else:
             _GEMMA_RMSNORM_HIP_SUPPORTED = not arch.startswith(("gfx11", "gfx120"))
+            _IS_RDNA4_FUSED_NORM_ARCH = arch in _RDNA4_FUSED_NORM_ARCHS
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "GemmaRMSNorm: get_gfx_runtime() failed (%s); falling back to "
@@ -892,6 +898,7 @@ def _gemma_rmsnorm_hip_supported() -> bool:
             exc,
         )
         _GEMMA_RMSNORM_HIP_SUPPORTED = False
+        _IS_RDNA4_FUSED_NORM_ARCH = False
     return _GEMMA_RMSNORM_HIP_SUPPORTED
 
 
@@ -1049,12 +1056,15 @@ def _is_rdna4_fused_norm_arch() -> bool:
     """Return True iff the live GPU is a validated RDNA4 arch (gfx1201)."""
     global _IS_RDNA4_FUSED_NORM_ARCH
     if _IS_RDNA4_FUSED_NORM_ARCH is None:
-        try:
-            from aiter.jit.utils.chip_info import get_gfx_runtime
+        if _GEMMA_RMSNORM_HIP_SUPPORTED is None:
+            _gemma_rmsnorm_hip_supported()
+        if _IS_RDNA4_FUSED_NORM_ARCH is None:
+            try:
+                from aiter.jit.utils.chip_info import get_gfx_runtime
 
-            _IS_RDNA4_FUSED_NORM_ARCH = get_gfx_runtime() in _RDNA4_FUSED_NORM_ARCHS
-        except Exception:  # noqa: BLE001
-            _IS_RDNA4_FUSED_NORM_ARCH = False
+                _IS_RDNA4_FUSED_NORM_ARCH = get_gfx_runtime() in _RDNA4_FUSED_NORM_ARCHS
+            except Exception:  # noqa: BLE001
+                _IS_RDNA4_FUSED_NORM_ARCH = False
     return _IS_RDNA4_FUSED_NORM_ARCH
 
 
@@ -1511,9 +1521,13 @@ class GemmaRMSNorm(nn.Module):
             ):
                 self.use_fused_quant = True
                 self.mxfp8_quant = True
-            elif (
-                quant_config.quant_type == QuantType.per_Token
-                and envs.ATOM_FUSED_NORM_PER_TOKEN_QUANT
+            elif quant_config.quant_type == QuantType.per_Token and (
+                envs.ATOM_FUSED_NORM_PER_TOKEN_QUANT
+                or (
+                    not envs.is_set("ATOM_FUSED_NORM_PER_TOKEN_QUANT")
+                    and quant_config.quant_dtype == aiter.dtypes.fp8
+                    and _is_rdna4_fused_norm_arch()
+                )
             ):
                 self.use_fused_quant = True
                 self.per_token_quant = True
@@ -1554,6 +1568,7 @@ class GemmaRMSNorm(nn.Module):
         # torch.compile trace never invokes get_gfx_runtime() (which can shell
         # out) inside a Dynamo frame.
         _gemma_rmsnorm_hip_supported()
+        _is_rdna4_fused_norm_arch()
 
     @staticmethod
     def forward_static(
