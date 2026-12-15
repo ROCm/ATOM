@@ -445,7 +445,10 @@ class PageUnitCheckpointStore:
         `BlockPool._take_free`'s order, and a checkpoint last used before the
         next such block was released is evicted instead
         (`_colder_victim`): both kinds of reusable content compete in one
-        LRU. Each eviction returns a whole image's units, so the loop
+        LRU. With queue-aware retention on (`BlockPool.retention`) claims come
+        first -- unclaimed content of either kind, then a later request's
+        before an earlier one's -- and time decides only between equal claims.
+        Each eviction returns a whole image's units, so the loop
         overshoots by at most one checkpoint.
 
         Unreachable counts are refused before anything is spent. The loop
@@ -475,6 +478,8 @@ class PageUnitCheckpointStore:
     def _colder_victim(self) -> int:
         """The checkpoint last used before the next cached block was released,
         or -1. That block is what a take spends once the vacant ones are gone.
+        With queue-aware retention on, the claims decide first and time only
+        between equal claims (below).
 
         `_lru` is ordered by time, demoted images first at -inf, so a front
         entry no colder than the block settles it without a walk.
