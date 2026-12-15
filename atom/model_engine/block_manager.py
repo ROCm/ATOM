@@ -49,6 +49,7 @@ from atom.model_engine.state_runtime import (
     snap_midstep_position,
     snapped_checkpoint_interval,
 )
+from atom.model_engine.supersede import SupersedePolicy
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -442,8 +443,10 @@ class BlockManager:
                 decode_keep=state_runtime.transfer.decode_keep,
             )
             if envs.ATOM_SCHED_DROP_SUPERSEDED_CKPT:
-                self.paged_state_checkpoints.chain_of = self.full_prompt_chain
-                self.paged_state_checkpoints.anchor_of = self.prompt_anchor_hash
+                store = self.paged_state_checkpoints.store
+                store.policy = SupersedePolicy(
+                    store, self.full_prompt_chain, self.prompt_anchor_hash
+                )
         # The rolling state class: per-request slots plus a content index over
         # the free ones. A checkpoint IS a free slot whose content is still
         # valid, so it holds no capacity of its own and never blocks admission.

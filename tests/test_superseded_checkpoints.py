@@ -16,6 +16,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
     PagedStateCheckpointSpec,
 )
+from atom.model_engine.supersede import SupersedePolicy
 
 
 def coordinator(units=40):
@@ -24,8 +25,14 @@ def coordinator(units=40):
         PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25),
         enabled=True,
     )
-    c.anchor_of = lambda s: getattr(s, "anchor_hash", -1)
     return c
+
+
+def drop_superseded(c, chain_of):
+    """Switch `ATOM_SCHED_DROP_SUPERSEDED_CKPT` on, as `BlockManager` does."""
+    c.store.policy = SupersedePolicy(
+        c.store, chain_of, lambda s: getattr(s, "anchor_hash", -1)
+    )
 
 
 def seq(slot=5):
@@ -54,13 +61,13 @@ def test_off_keeps_every_image():
     land(c, seq(), 11)
     land(c, seq(), 13)
     assert c.store.contains(11) and c.store.contains(13)
-    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
+    assert c.checkpoint_fates().get("checkpoints_superseded", 0) == 0
 
 
 def test_a_deeper_image_on_the_same_chain_releases_the_interior_one():
     c = coordinator()
     chain = [10, 11, 12, 13, 14]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     free0 = c.store.pool.num_free
     land(c, seq(), 11)  # turn 1's anchor at block 2
     land(c, seq(), 13)  # turn 2's anchor at block 4: 11 is interior
@@ -74,7 +81,7 @@ def test_another_branch_keeps_its_image():
     c = coordinator()
     chains = {"a": [10, 11, 12, 13], "b": [10, 21, 22, 23]}
     sa, sb = seq(5), seq(6)
-    c.chain_of = lambda s: chains["a" if s is sa else "b"]
+    drop_superseded(c, lambda s: chains["a" if s is sa else "b"])
     land(c, sa, 11)
     land(c, sb, 23)  # b's chain does not contain 11
     assert c.store.contains(11) and c.store.contains(23)
@@ -86,7 +93,7 @@ def test_rungs_and_decode_images_release_no_anchor_and_rungs_stay():
     prompt supersedes nothing (the next turn may fall back to the anchor)."""
     c = coordinator()
     chain = [10, 11, 12, 13]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     rung = seq()
     rung.anchor_hash = 13  # this request's anchor is elsewhere
     land(c, rung, 11)
@@ -105,7 +112,7 @@ def test_a_rung_past_its_own_anchor_keeps_that_anchor():
     request's own anchor: the anchor is what that next turn resumes from."""
     c = coordinator()
     chain = [10, 11, 12, 13]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     s = seq()
     land(c, s, 11)  # its prompt-end anchor
     land(c, s, 13)  # a rung of the same request past it
@@ -119,7 +126,7 @@ def test_a_rung_past_a_snapped_midstep_anchor_keeps_that_anchor():
     that was actually stored."""
     c = coordinator()
     chain = [10, 11, 12, 13]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
     s = seq()
     s.anchor_hash = 12  # the unsnapped anchor's block
@@ -138,7 +145,7 @@ def test_stores_begun_after_the_free_keep_the_anchor():
     `checkpoint_end_pos`: the rung still keeps the anchor it filed."""
     c = coordinator()
     chain = [10, 11, 12, 13]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
     s = seq()
     s.midstep_anchor_pos = 8
@@ -167,7 +174,7 @@ def test_the_filed_anchor_hash_outlives_the_free(monkeypatch, seq_factory):
 def test_a_scratch_published_anchor_is_released_too():
     c = coordinator()
     chain = [10, 11, 12, 13]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
     first = seq()
     first.midstep_anchor_pos = 8  # this forward's anchor position
@@ -185,7 +192,7 @@ def test_a_pinned_image_is_unindexed_and_released_when_the_pin_drops():
     offload store) when the next one lands: it must still go, just later."""
     c = coordinator()
     chain = [10, 11, 12, 13]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     land(c, seq(), 11)
     free_one = c.store.pool.num_free
     assert c.begin_restore(11, seq(7))  # pins it
@@ -205,7 +212,7 @@ def test_a_pinned_image_is_unindexed_and_released_when_the_pin_drops():
 def test_the_midstep_scratch_path_supersedes_too():
     c = coordinator()
     chain = [10, 11, 12, 13]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     land(c, seq(), 11)
     c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
     c.publish_midstep([(3, 52, 13)], seq())
@@ -217,14 +224,14 @@ def test_the_midstep_scratch_path_supersedes_too():
 def test_an_image_released_before_it_lands_supersedes_nothing():
     c = coordinator()
     chain = [10, 11, 12, 13]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     land(c, seq(), 11)
     c.checkpoint(seq(), 0, 13)
     c.take_checkpoint_ops()
     c.store.unindex(13)  # its boundary evicted while still COPYING
     c.complete_previous_batch()
     assert c.store.contains(11)
-    assert c.store._supersedes == {}
+    assert c.store.policy._supersedes == {}
 
 
 def test_the_block_manager_wires_the_full_chain(monkeypatch, seq_factory):
@@ -234,14 +241,25 @@ def test_the_block_manager_wires_the_full_chain(monkeypatch, seq_factory):
     bm = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
     assert bm.paged_state_checkpoints is not None
     s = seq_factory(list(range(1, 22)))  # 5 full blocks of 4
-    assert bm.paged_state_checkpoints.chain_of(s) == bm.full_prompt_chain(s)
+    policy = bm.paged_state_checkpoints.store.policy
+    assert policy.chain_of(s) == bm.full_prompt_chain(s)
     assert len(bm.full_prompt_chain(s)) == 5
-    assert bm.paged_state_checkpoints.anchor_of(s) == -1  # no anchor placed
+    assert policy.anchor_of(s) == -1  # no anchor placed
     s.checkpoint_end_pos = 12
     assert bm.prompt_anchor_hash(s) == bm.full_prompt_chain(s)[2]
+
+
+def test_off_the_store_carries_no_policy(monkeypatch):
+    """Off, the store and coordinator run main's path: no policy object, and
+    no supersede counters in the fates."""
+    from test_state_checkpoint import PAGED_COPY_RUNTIME, ckpt_config
+
     monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0")
     off = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
-    assert off.paged_state_checkpoints.chain_of is None
+    assert off.paged_state_checkpoints.store.policy is None
+    assert (
+        "checkpoints_superseded" not in off.paged_state_checkpoints.checkpoint_fates()
+    )
 
 
 def test_an_image_with_an_offload_store_in_flight_is_left_alone_until_it_settles():
@@ -250,7 +268,7 @@ def test_an_image_with_an_offload_store_in_flight_is_left_alone_until_it_settles
     store's report; only then is it superseded."""
     c = coordinator()
     chain = [10, 11, 12, 13]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     land(c, seq(), 11)
     op, units = c.store.acquire_checkpoint_source(11)  # a native save leases it
     land(c, seq(), 13)
@@ -270,7 +288,7 @@ def test_an_image_with_an_offload_store_in_flight_is_left_alone_until_it_settles
 def test_a_reclaimed_offload_pin_drops_the_pending_supersede():
     c = coordinator()
     chain = [10, 11, 12, 13]
-    c.chain_of = lambda s: chain
+    drop_superseded(c, lambda s: chain)
     land(c, seq(), 11)
     c.store._offload_sink = True
     c.store._offload_ready.clear()
@@ -281,7 +299,7 @@ def test_a_reclaimed_offload_pin_drops_the_pending_supersede():
     assert c.store.contains(11)
     c.store._offload_pins[op].pinned_at -= 10_000
     c.store.reclaim_stale_offload_pins(1.0)
-    assert cid not in c.store._supersede_after_offload
+    assert cid not in c.store.policy._supersede_after_offload
     # the next landing on the chain supersedes it normally
     c.checkpoint(seq(), 0, 12)
     c.take_checkpoint_ops()
