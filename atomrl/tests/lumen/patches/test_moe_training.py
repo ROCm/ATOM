@@ -4,6 +4,7 @@
 
 """MoE model-build options shared by the Megatron provider and native engine."""
 
+import sys
 from argparse import ArgumentParser, Namespace
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -206,3 +207,69 @@ def test_frozen_router_keeps_bf16_input_gemm_in_either_order(
     _, dw, db, _ = cls.backward(ctx, torch.ones(2, 4))
     assert calls == [("NN", torch.bfloat16)]
     assert dw is None and torch.equal(db, torch.full((4,), 2.0))
+
+
+def test_trainable_router_bf16_backward(routing, monkeypatch):
+    from atomrl.lumen.patches.runtime.megatron_import import install_router_bwd_bf16
+    from megatron.core.transformer.moe import moe_utils
+
+    calls = []
+
+    def gemm(a, b, dtype, *, layout, grad=False, bias=None):
+        assert dtype == torch.float32 and bias is None
+        if not grad:
+            assert layout == "TN"
+            return (b.float() @ a.float().T,)
+        assert a.dtype == b.dtype == torch.bfloat16
+        calls.append(layout)
+        if layout == "NN":
+            return (b.float() @ a.float(),)
+        assert layout == "NT"
+        return (b.float().T @ a.float(),)
+
+    monkeypatch.setattr(moe_utils, "te_general_gemm", gemm)
+    install_router_bwd_bf16()
+    x = torch.arange(12, dtype=torch.bfloat16).view(2, 2, 3).requires_grad_()
+    weight = torch.arange(15, dtype=torch.float32).view(5, 3).requires_grad_()
+    out = moe_utils.router_gating_linear(x, weight, None, torch.float32)
+    dy = torch.linspace(-1, 1, out.numel()).view_as(out)
+    out.backward(dy)
+    assert calls == ["NN", "NT"]
+    rounded = dy.bfloat16().float()
+    expected = rounded.flatten(0, 1).T @ x.detach().float().flatten(0, 1)
+    torch.testing.assert_close(weight.grad, expected)
+    torch.testing.assert_close(x.grad, (rounded @ weight.detach()).bfloat16())
+
+
+def test_remap_counts_all_token_axes_before_placement(routing, monkeypatch):
+    from atomrl.lumen.models import expert_remap
+    from megatron.core.transformer.moe.router import TopKRouter
+
+    routes = torch.tensor(
+        [[[1, 0, 1], [0, 1, 1]], [[1, 0, 1], [1, 1, 0]]], dtype=torch.bool
+    )
+    probs = routes.float() / 2
+    counts = []
+    monkeypatch.setattr(
+        TopKRouter, "routing", lambda self, logits, mask: (probs, routes)
+    )
+    training = SimpleNamespace(train=lambda: None)
+    monkeypatch.setitem(
+        sys.modules, "megatron.training", SimpleNamespace(training=training)
+    )
+    # Inspect the incoming dtype before the accumulator normalizes it.
+    # Importing the full Qwen3 package also initializes GPU kernels.
+    monkeypatch.setitem(
+        sys.modules,
+        "atomrl.lumen.models.qwen3_30b_a3b.fsdp.expert_balance",
+        SimpleNamespace(accumulate_layer_counts=lambda i, c: counts.append((i, c))),
+    )
+    monkeypatch.setenv("LUMEN_EXPERT_REMAP", "1")
+    monkeypatch.setattr(expert_remap, "_INSTALLED", False)
+    monkeypatch.setattr(expert_remap, "_PLACED", False)
+    expert_remap.install_megatron_expert_remap()
+    result, active = TopKRouter.routing(SimpleNamespace(layer_number=3), probs)
+    assert result is probs and active is routes
+    ((layer, actual),) = counts
+    assert layer == 2
+    torch.testing.assert_close(actual, torch.tensor([3, 2, 3], dtype=torch.float64))

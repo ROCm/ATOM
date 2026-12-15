@@ -116,7 +116,7 @@ lumen/patches/source/dsv4.py           # DSV4 Megatron on-disk patches
 lumen/patches/source/rocm.py           # ROCm platform on-disk patches
 lumen/patches/source/llama.py          # LLaMA/GPT on-disk patches
 lumen/patches/builders/dsv4.py         # CONFIG_BUILD / ARGS / MODEL_BUILD
-lumen/patches/runtime/megatron_import.py  # IMPORT monkey-patches (14)
+lumen/patches/runtime/megatron_import.py  # IMPORT patches except the fused router
 lumen/patches/runtime/moe_fused_router.py   # MoE fused router IMPORT
 lumen/models/megatron_patches.py       # Backward-compatible re-export shim
 examples/dsv4/patch_megatron_source.py   # Thin wrapper (torch-less host entry)

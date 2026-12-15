@@ -309,7 +309,7 @@ PYTHONPATH=/workspace/ATOM/atomrl python3 examples/dsv4/patch_megatron_source.py
 
 ## IMPORT patches (Megatron runtime monkey-patches)
 
-Module: `lumen/patches/runtime/megatron_import.py`
+Modules: `lumen/patches/runtime/megatron_import.py` and `lumen/patches/runtime/moe_fused_router.py`
 Re-export: `lumen/models/megatron_patches.py`
 Applied by: `install_all()` on `import atomrl.lumen.models.megatron`
 
@@ -349,6 +349,8 @@ checkpoint quant, embedding/output dequant hooks).
 | Name | Tags | Default | Depends on | Description |
 |------|------|---------|------------|-------------|
 | `fp8_param_gather_hook` | fp8, training, megatron | no | — | Optimizer post-step hook for FP8 param gather / weight quant once |
+| `mxfp4_weight_cache_hook` | mxfp4, training, megatron | no | — | Invalidate cached MXFP4 weights after each optimizer step |
+| `gc_freeze_hook` | training, megatron | no | — | Freeze long-lived Python objects after warmup to reduce garbage collection pauses |
 | `fp8_param_storage_hook` | fp8, training, megatron | no | `fp8_param_gather_hook` | Meta init + FP8 placeholders for frozen weights (`--fp8-param-storage`) |
 | `hip_graphs_hook` | training, megatron | no | `fp8_param_gather_hook`, `fp8_param_storage_hook` | Lazy HIP graph capture on transformer layers (`--lumen-hip-graphs`) |
 | `val_loss_early_stop_hook` | training, megatron, eval | no | — | Collective early stop when reduced validation loss hits `--val-loss-target` |
@@ -395,6 +397,7 @@ apply_training_patches(
 
 | Name | Phase | Tags | Trigger | Description |
 |------|-------|------|---------|-------------|
+| `moe_training` | MODEL_BUILD | megatron, lumen, builder, model, moe | Shared provider, DSV4 builder and native AtomRL engine, by name | Apply the opt-in routing options after constructing the model |
 | `core_attention_spec` | MODEL_BUILD | megatron, lumen, builder, spec | `lumen_gpt_builder` (local spec) | Inject `LumenDotProductAttention` into layer spec |
 | `norms_in_spec` | MODEL_BUILD | megatron, lumen, builder, spec | `lumen_gpt_builder` (local spec) | Inject Lumen norm factories into layer spec; the Q/K norms are left to `qk_rmsnorm` when `LUMEN_QK_RMSNORM=1` |
 | `mla_attention_spec` | MODEL_BUILD | megatron, lumen, builder, spec, mla | `lumen_gpt_builder_with_spec` | Inject `LumenDotProductAttentionMLA` when `--multi-latent-attention` |

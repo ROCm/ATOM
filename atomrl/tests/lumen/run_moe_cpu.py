@@ -35,6 +35,14 @@ def main():
         get_ltor_masks_and_position_ids=_unused,
         is_first_or_last_pipeline_stage=_unused,
     )
+    legacy_cp = sys.argv[1:] == ["--legacy-cp"]
+    if legacy_cp:
+        from megatron.core import utils as core_utils
+
+        # Older releases expose only the training helper. The two imports
+        # must not depend on the presence of the newer Core symbol.
+        utils.get_batch_on_this_cp_rank = _unused
+        vars(core_utils).pop("get_batch_on_this_cp_rank", None)
     _stub(
         "megatron.training",
         get_args=_unused,
@@ -58,6 +66,7 @@ def main():
     _stub("atomrl.lumen.models.dsv4.megatron.spec", get_dsv4_spec=_unused)
     _stub("atomrl.lumen.modules.cross_entropy", lumen_parallel_cross_entropy=_unused)
     root = Path(__file__).parent
+    entries = "models/test_megatron.py::test_sft_and_qwen_moe_entries"
     cases = [
         "patches/test_moe_training.py",
         "patches/test_megatron_import_patches.py",
@@ -65,8 +74,10 @@ def main():
         "models/test_megatron.py::TestPatchCrossEntropy::test_patches_idempotently",
         "models/test_megatron.py::test_dsv4_moe_patch_runs_after_model_construction",
         "models/test_megatron.py::test_provider_applies_moe_options_to_final_experts",
-        "models/test_megatron.py::test_sft_and_qwen_moe_entries",
+        entries,
     ]
+    if legacy_cp:
+        cases = [entries]
     return pytest.main(
         ["-q", "-p", "no:cacheprovider", *(str(root / case) for case in cases)]
     )
