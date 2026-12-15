@@ -1379,3 +1379,49 @@ def test_position_buckets_keep_original_token_indices_after_filtering() -> None:
     assert got["rollout_corr/pos_0_127/abs_diff"] == 0.0
     assert got["rollout_corr/pos_128_511/tokens"] == 1
     assert got["rollout_corr/pos_128_511/abs_diff"] == 0.5
+
+
+def _fsdp_mismatch(mask, log_ratios):
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    worker = object.__new__(AtomActorWorker)
+    worker._pol_meta = {"batch_num_tokens": max(1, int(mask.sum()))}
+    log_probs = torch.full_like(mask, -2.0)
+    _, metrics = worker._policy_loss_fn(
+        {"log_probs": log_probs},
+        {
+            "old_log_probs": log_probs,
+            "rollout_log_probs": log_probs + log_ratios,
+            "advantages": torch.ones(mask.shape[0]),
+            "response_mask": mask,
+        },
+    )
+    return {k: v for k, v in metrics.items() if k.startswith("mismatch_")}
+
+
+def test_fsdp_mismatch_excludes_empty_rows_but_counts_unit_ratios() -> None:
+    # One empty row and two valid ratios (2 and 1) give (1 + 0) / 2.
+    mask = torch.tensor([[0.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+    log_ratios = torch.tensor([[1.0, 1.0], [1.0, math.log(2)], [0.0, 0.0]])
+    metrics = _fsdp_mismatch(mask, log_ratios)
+    RLTrainer._finalize_mismatch_metrics(metrics)
+    assert metrics["mismatch/chi2_seq"] == pytest.approx(0.5)
+    assert metrics["mismatch/chi2_token"] == pytest.approx(1 / 3)
+
+
+def test_fsdp_mismatch_ignores_a_padding_microbatch() -> None:
+    real = _fsdp_mismatch(torch.ones(1, 1), math.log(2))
+    pad = _fsdp_mismatch(torch.zeros(1, 1), math.log(2))
+    # The worker averages each metric across micros before finalization.
+    metrics = {k: (real[k] + pad[k]) / 2 for k in real}
+    RLTrainer._finalize_mismatch_metrics(metrics)
+    assert metrics["mismatch/chi2_seq"] == pytest.approx(1.0)
+    assert metrics["mismatch/chi2_token"] == pytest.approx(1.0)
+
+
+def test_fsdp_mismatch_omits_empty_batch() -> None:
+    metrics = _fsdp_mismatch(torch.zeros(2, 3), math.log(2))
+    assert metrics["mismatch_chi2_seq_sum"] == 0
+    assert metrics["mismatch_seq_n"] == 0
+    RLTrainer._finalize_mismatch_metrics(metrics)
+    assert metrics == {}
