@@ -104,9 +104,15 @@ def check_schema_safety(schema):
     visit(schema, resolver)
 
 
-# Schema visits the recursion check may make for one request, over all of its
-# tools and rounds.
+# What the recursion check may do for one request, over all of its tools and
+# rounds: a unit for each schema it reads and for each list entry it reads there.
 _RECURSION_BUDGET = 1 << 14
+# The lists the check reads entry by entry.
+_READ_LISTS = ("type", "required", "allOf", "anyOf", "oneOf", "prefixItems")
+
+
+class _BudgetSpent(Exception):
+    pass
 
 
 def recursion_budget():
@@ -139,7 +145,8 @@ def check_schema_terminates(schema, budget=None):
     ``oneOf`` branches one must (only those are followed). Only a ``$ref``
     cycle can fail this: an object needs its required, declared properties,
     an array its first ``minItems`` items; any other value is finite. Other
-    contradictions (``minLength`` above ``maxLength``) are not refused.
+    contradictions (``minLength`` above ``maxLength``) are not refused, and a
+    ``$ref`` to an ``$anchor`` or through an array index reads as ending.
     ``budget`` (`recursion_budget`) is shared by the request's schemas.
     """
     budget = recursion_budget() if budget is None else budget
@@ -147,8 +154,8 @@ def check_schema_terminates(schema, budget=None):
         where = (
             _unending_recursion(schema, budget) if isinstance(schema, dict) else None
         )
-    except RecursionError:
-        where = None  # shortcut: nested too deep to decide; accepted, as before
+    except (RecursionError, _BudgetSpent):
+        where = None  # shortcut: too deep or large to decide; accepted, as before
     if where is not None:
         raise ValueError(
             f"JSON Schema at {where!r} has no finite value: its recursion never ends"
@@ -193,7 +200,9 @@ def _unending_recursion(schema, budget):
         if not isinstance(node, dict):
             return True
         if id(node) not in memo:
-            budget[0] -= 1
+            budget[0] -= 1 + sum(len(_list(node, key)) for key in _READ_LISTS)
+            if budget[0] < 0:
+                raise _BudgetSpent
             memo[id(node)] = _finite_instance(node, done, memo, targets, finite)
         return memo[id(node)]
 
@@ -202,8 +211,6 @@ def _unending_recursion(schema, budget):
     while True:  # least fixpoint: a $ref ends once its target is shown to
         memo = {}
         new = {k for k, t in nodes.items() if k not in done and finite(t, done, memo)}
-        if budget[0] < 0:
-            return None  # shortcut: too large to decide; accepted, as before
         if not new:
             break
         done |= new
@@ -257,7 +264,7 @@ def _finite_instance(node, done, memo, targets, finite):
     properties, prefix = _dict(node, "properties"), _list(node, "prefixItems")
     least = node.get("minItems")
     least = least if isinstance(least, (int, float)) and least > 0 else 0
-    for kind in kinds or ["any"]:
+    for kind in dict.fromkeys(k for k in kinds if isinstance(k, str)) or ["any"]:
         if kind == "object":
             if all(
                 finite(properties[n], done, memo)

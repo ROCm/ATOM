@@ -1106,6 +1106,23 @@ class TestToolParametersWithUnendingRecursion:
             validate_tool_list(self._tools(_needs({name: loop}, _ref(name))))
         assert time.perf_counter() - start < 2
 
+    @pytest.mark.parametrize("n, refused", [(4000, True), (20000, False)])
+    def test_the_budget_counts_the_list_entries_read(self, n, refused):
+        # Charged per schema, n x n type/required pairs took seconds (12 s at 20,000).
+        parameters = {
+            "type": ["object"] * n,
+            "required": ["z"] * n + ["n"],
+            "properties": {"n": {"$ref": "#"}},
+        }
+        start = time.perf_counter()
+        try:
+            validate_tool_list(self._tools(parameters))
+        except ValueError:
+            assert refused  # within the budget, the loop is refused
+        else:
+            assert not refused  # past it, admitted
+        assert time.perf_counter() - start < 2
+
     def test_too_deep_to_decide_is_admitted_not_a_server_error(self):
         value = _ref("A")
         for _ in range(5000):
