@@ -744,13 +744,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS": lambda: int(
         os.getenv("ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS", str(1 << 26))
     ),
-    # MLA-builder DSA prefill indexer (GLM-5.x) under plain TP, FP4 index cache
-    # with no index pool and no DCP: each TP rank scores and top-ks a
-    # contiguous 1/TP share of the step's query rows against the full key set,
-    # and the [rows, topk] selections are all-gathered back in row order over
-    # TP. The indexer is replicated across TP, so without this every rank
-    # repeats the same scoring. Must be the same on every rank.
-    "ATOM_DSA_INDEXER_QSPLIT": lambda: _flag_env("ATOM_DSA_INDEXER_QSPLIT", "0"),
     # gfx1250 FP4 indexer: fold the per-layer weights_proj GEMM into the query
     # RoPE/MXFP4-quant launch for a step of at most _MAX_FUSED_PROJECT_ROWS (128)
     # rows -- decode and short-prefill chunks alike. The kernel emits the head

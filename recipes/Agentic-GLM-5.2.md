@@ -450,6 +450,10 @@ decoding stays on: `C16`-`C40` use four draft tokens and `C48` uses three.
 > only in that commit) it cut per-request latency by a paired median of 4.15%
 > at C32 and 5.53% at C48, raised p90 ITL interactivity by 8.3% and 8.9%, and
 > raised throughput per GPU by 3.5% and 5.1%.
+> Without DCP, an FP4 index cache's sparse-prefill indexer splits its query
+> rows across the TP group the same way, also with no switch: every TP rank
+> holds the whole index cache, so each scores a contiguous 1/TP of the rows and
+> the selections are all-gathered back in place.
 
 ```bash
 export MODEL_PATH=${MODEL_PATH:-amd/GLM-5.2-MXFP4}

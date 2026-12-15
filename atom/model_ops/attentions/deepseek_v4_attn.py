@@ -137,7 +137,11 @@ from atom.model_ops.indexer import (
     fp4_rows,
     fp8_rows,
 )
-from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace, indexer_qsplit_world
+from atom.model_ops.sparse_indexer_chunk import (
+    LogitsWorkspace,
+    indexer_qsplit_world,
+    warm_qsplit_gather,
+)
 from atom.model_ops.v4_kernels import (
     build_v4_paged_decode_indptr,
     fp4_indexer_enabled,
@@ -168,16 +172,6 @@ def _uses_pd_staging(kv_transfer_config: dict | None) -> bool:
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
     return KVConnectorFactory.topology_uses_pd_staging(kv_transfer_config)
-
-
-def _is_pd_consumer(kv_transfer_config: dict | None) -> bool:
-    """A P/D decode instance: its P/D connector, `multi`'s sub-connector
-    included, is a `kv_consumer`. A load-only offload node, also
-    `kv_consumer`, has no P/D connector and is not one."""
-    from atom.kv_transfer.disaggregation.factory import pd_transfer_config
-
-    pd = pd_transfer_config(kv_transfer_config)
-    return pd is not None and pd.get("kv_role") == "kv_consumer"
 
 
 def _validate_fp4_indexer_transfer(kv_transfer_config: dict) -> None:
@@ -2447,6 +2441,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
 
     def _indexer_qsplit_world_size(self, config) -> int:
         """See `indexer_qsplit_world`; read once, its inputs are fixed per run."""
+        from atom.kv_transfer.disaggregation.factory import is_pd_consumer
+
         tp = get_tensor_model_parallel_world_size()
         if tp <= 1:
             return 1
@@ -2461,22 +2457,12 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             tbo=bool(config.enable_tbo),
             pcp=get_pcp_world_size(),
             dcp=int(config.decode_context_parallel_size),
-            kv_consumer=_is_pd_consumer(config.kv_transfer_config),
+            kv_consumer=is_pd_consumer(config.kv_transfer_config),
         )
 
     def _warm_split_gather(self, world: int) -> None:
-        """Gather once on the TP group's ProcessGroup before the memory
-        profile. Warmup's sampled-id broadcast would build its communicator
-        anyway, but RCCL also allocates on its first all-gather (hundreds of
-        MiB a GPU at TP 8): taken here it is counted, not left to the first
-        split prefill, past the KV budget."""
-        group = get_tp_group()
-        probe = torch.zeros(world, dtype=torch.int32, device=self.device)
-        torch.distributed.all_gather_into_tensor(
-            probe,
-            probe[group.rank_in_group : group.rank_in_group + 1],
-            group=group.device_group,
-        )
+        """The split's startup gather on the TP group (`warm_qsplit_gather`)."""
+        warm_qsplit_gather(get_tp_group(), world, self.device)
 
     def _index_rows(
         self,

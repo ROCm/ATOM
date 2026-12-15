@@ -103,6 +103,7 @@ from atom.model_ops.sparse_indexer_chunk import (
     LogitsWorkspace,
     indexer_qsplit_world,
     plane_capacity,
+    warm_qsplit_gather,
 )
 from atom.model_ops.sparse_indexer_fp4 import (
     fp4_index_scale_rows,
@@ -631,7 +632,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # builds this builder.
         self._index_prefill_tp_world = self._prefill_indexer_tp_world(config)
         if self._index_prefill_tp_world > 1:
-            self._warm_prefill_indexer_tp_gather()
+            warm_qsplit_gather(
+                get_tp_group(), self._index_prefill_tp_world, self.device
+            )
         # dcp=1 rule: whole BF16 rows, else ordinary split granularity.
         self._sparse_prefill_local_kv_granularity = sparse_prefill_kv_granularity(
             self.dtype_q, self.dtype_kv, self.index_topk_out, self.block_size
@@ -3520,17 +3523,17 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
     def _prefill_indexer_tp_world(self, config) -> int:
         """TP width the FP4 prefill indexer splits its rows over, 1 for none
-        (`indexer_qsplit_world`, ``ATOM_DSA_INDEXER_QSPLIT``). Only rows
-        scored off the step's own block tables take it -- FP4, no index pool,
-        no DCP (which splits its rows over DCP instead) -- since every TP rank
-        then holds the same rows and the whole replicated index cache. A P/D
-        decode instance is not told apart: the split is exact there too, it
-        only pays the startup gather for rare recompute prefills."""
+        (`indexer_qsplit_world`). Only rows scored off the step's own block
+        tables take it -- FP4, no index pool, no DCP (which splits its rows
+        over DCP instead) -- since every TP rank then holds the same rows and
+        the whole replicated index cache. Each row is scored and selected on
+        its own, as unsplit, so the split has no switch. A P/D decode instance
+        keeps its rare recompute prefills whole and skips the startup
+        gather."""
+        from atom.kv_transfer.disaggregation.factory import is_pd_consumer
+
         if not (
-            envs.ATOM_DSA_INDEXER_QSPLIT
-            and self._indexer_fp4
-            and self.index_kpool == 1
-            and self.dcp_world_size == 1
+            self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
         ):
             return 1
         tp = get_tensor_model_parallel_world_size()
@@ -3547,22 +3550,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             tbo=bool(config.enable_tbo),
             pcp=get_pcp_world_size(),
             dcp=self.dcp_world_size,
-            kv_consumer=False,
-        )
-
-    def _warm_prefill_indexer_tp_gather(self) -> None:
-        """Gather once on the TP group, from this rank's own slot as the split
-        does (`score._gather_split`), before the memory profile: RCCL
-        allocates on a group's first all-gather (hundreds of MiB a GPU at
-        TP 8), counted here rather than taken past the KV budget by the first
-        long prefill. V4's builder warms its split the same way."""
-        world = self._index_prefill_tp_world
-        group = get_tp_group()
-        probe = torch.zeros(world, dtype=torch.int32, device=self.device)
-        torch.distributed.all_gather_into_tensor(
-            probe,
-            probe[group.rank_in_group : group.rank_in_group + 1],
-            group=group.device_group,
+            kv_consumer=is_pd_consumer(config.kv_transfer_config),
         )
 
     def _prefill_fp4_row_split(self, rows: int, dcp_split: RowSplit) -> RowSplit:
@@ -3571,7 +3559,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         under DCP, all without). Contiguous shares gather back in place, row i
         at row i (`score._gather_split`), so the selection keeps the unsplit
         layout the slot conversion reads. Every TP rank stages the same
-        scheduled batch, so all agree on `rows` and on whether to split."""
+        scheduled batch, so all agree on `rows` and on whether to split.
+
+        Contiguous, not striped as V4's (`RowSplit.striped`): a row's cost is
+        the keys it sees, its request's cached context plus its position, so
+        the last rank's share costs the most. With a cached context the gap is
+        small (a 16K chunk on 105K cached keys: the last rank's rows see ~120K
+        keys, the mean ~113K); only a prompt's first chunk, the cheapest to
+        score, leaves the last rank about twice the mean. A striped split
+        gathers rank-major and would need its own slot conversion."""
         if self._index_prefill_tp_world <= 1:
             return dcp_split
         return RowSplit.of(

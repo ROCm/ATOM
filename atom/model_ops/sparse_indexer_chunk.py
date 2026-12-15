@@ -174,18 +174,21 @@ def indexer_qsplit_world(
     dcp: int,
     kv_consumer: bool,
 ) -> int:
-    """TP width the DeepSeek-V4 prefill indexer splits its query rows over
-    (`RowSplit` with `group="tp"`); 1 means no split.
+    """TP width a TP-replicated prefill indexer splits its query rows over
+    (`RowSplit` with `group="tp"`); 1 means no split. Read by DeepSeek-V4's
+    builder and by the MLA builder's FP4 prefill indexer (GLM-5.x).
 
-    The V4 indexer is replicated across TP, so every rank would score the
+    The indexer is replicated across TP, so every rank would score the
     same rows. The split needs every TP rank to hold the same rows, which DP
     attention, PCP and DCP each break; a prefill TBO's ubatch rows do not
     take it yet. Simulated TP (`--fake-eplb` on fewer devices) reports a
     width the device group does not have. gfx1250 OPUS scores through its own
     plans. A P/D decode instance (`kv_consumer`) prefills only to recompute,
-    too rarely to pay for the split's startup gather. Within this width a
-    prefill step still splits only from `ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS`
-    index logits (the V4 builder's `_prefill_row_split`).
+    too rarely to pay for the split's startup gather (`warm_qsplit_gather`).
+    Within this width a V4 prefill step still splits only from
+    `ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS` index logits (the V4 builder's
+    `_prefill_row_split`); the MLA builder splits every FP4 prefill step
+    (`_prefill_fp4_row_split`).
     """
     if (
         not enabled
@@ -200,6 +203,21 @@ def indexer_qsplit_world(
     ):
         return 1
     return tp
+
+
+def warm_qsplit_gather(group, world: int, device) -> None:
+    """Gather once on `group` (a `GroupCoordinator`, the TP group), from this
+    rank's own slot as the split does, before the memory profile. Warmup's
+    sampled-id broadcast would build the communicator anyway, but RCCL also
+    allocates on a group's first all-gather (hundreds of MiB a GPU at TP 8):
+    taken here it is counted, not left to the first split prefill, past the
+    KV budget. Every rank of `group` must call it: it is a collective."""
+    probe = torch.zeros(world, dtype=torch.int32, device=device)
+    torch.distributed.all_gather_into_tensor(
+        probe,
+        probe[group.rank_in_group : group.rank_in_group + 1],
+        group=group.device_group,
+    )
 
 
 class LogitsWorkspace:
