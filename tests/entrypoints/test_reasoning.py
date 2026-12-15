@@ -874,9 +874,14 @@ class TestStopStringsEndTheAnswerNotTheReasoning:
                 (
                     "x<|close|>think<|sep|><|open|>response<|sep|>Sure.<|close|>"
                     'response<|sep|><|open|>tools<|sep|><|open|>call tool="f">'
+                    "<|sep|>{}<|close|>call<|sep|>"
                 ),
             ),
-            ("<think></think>", ("<tool_call>",), "x</think>Sure.<tool_call>{}"),
+            (
+                "<think></think>",
+                ("<tool_call>",),
+                "x</think>Sure.<tool_call>{}</tool_call> re.",
+            ),
         ],
         ids=["k3", "qwen"],
     )

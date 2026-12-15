@@ -311,17 +311,17 @@ def delivered_text(token_ids) -> str:
     return synthetic_token_text * len(token_ids)
 
 
-def answer_stop_check(channel: ReasoningChannel | None, logprobs=False):
+def answer_stop_check(channel: ReasoningChannel | None):
     """None, or a check fed one sequence's new tokens as they arrive, and its
     finish reason with its last: has its answer reached one of the client's
     stop strings (`channel.stops`)? The reader its response is built with,
     so the seq ends where the text is cut."""
     if channel is None or not channel.stops:
         return None
-    # The text the response is built from: synthetic, unless logprobs read
-    # the tokens' own bytes.
-    synthetic = None if logprobs else synthetic_token_text
-    detokenizer = IncrementalStreamDetokenizer(tokenizer, synthetic_text=synthetic)
+    # The text the response is built from (logprobs refuse synthetic text).
+    detokenizer = IncrementalStreamDetokenizer(
+        tokenizer, synthetic_text=synthetic_token_text
+    )
     reader = channel.stream()
 
     def reached(token_ids, finished=False, reason=None) -> bool:
@@ -1467,7 +1467,7 @@ async def generate_async(
         return
 
     _finished_ok = False
-    reached_stop = answer_stop_check(answer_stops, sampling_params.logprobs)
+    reached_stop = answer_stop_check(answer_stops)
     try:
         while True:
             item = await token_queue.get()
@@ -1729,9 +1729,7 @@ async def generate_async_fanout(
     num_tokens_input = seqs[0].num_prompt_tokens
 
     _all_finished = False
-    reached_stop = [
-        answer_stop_check(answer_stops, sampling_params.logprobs) for _ in range(n)
-    ]
+    reached_stop = [answer_stop_check(answer_stops) for _ in range(n)]
     try:
         while not all(finished):
             idx, item = await shared_queue.get()

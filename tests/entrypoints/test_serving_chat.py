@@ -1055,14 +1055,24 @@ class TestStopStringsEndTheAnswer:
         assert choice["message"]["content"] == "<block>no"
         assert choice["finish_reason"] == "stop"
 
+    @pytest.mark.parametrize("held", [False, True], ids=["mid", "at-end"])
     @pytest.mark.parametrize("path", ["text", "image", "n>1"])
-    def test_non_stream_generation_ends_at_the_stop(self, monkeypatch, path):
+    def test_non_stream_generation_ends_at_the_stop(self, monkeypatch, path, held):
+        """The stop ends the seq where it appears, or with the engine's last
+        output when only the reader's held marker bytes complete it."""
         from types import SimpleNamespace
 
+        from atom.entrypoints.openai.reasoning_dialects import resolve_dialect
         from atom.model_engine.request import RequestOutput
         from atom.sampling_params import SamplingParams
 
-        vocab = dict(enumerate("".join(self.CHUNKS)))
+        text = "".join(self.CHUNKS)
+        stops = ReasoningChannel(starts_open=True, stops=("</block>",))
+        if held:
+            text = "hmm<|close|>think<|sep|><|open|>response<|sep|>Hi <|"
+            dialect, _ = resolve_dialect("<|open|>think<|sep|>")
+            stops = ReasoningChannel(dialect=dialect, starts_open=True, stops=("i <",))
+        vocab = dict(enumerate(text))
         tokenizer = SimpleNamespace(
             decode=lambda ids, **kw: "".join(vocab[i] for i in ids)
         )
@@ -1101,7 +1111,6 @@ class TestStopStringsEndTheAnswer:
         monkeypatch.setattr(
             api_server, "_validate_sequence_context_length", lambda *a: None
         )
-        stops = ReasoningChannel(starts_open=True, stops=("</block>",))
 
         async def run():
             if path == "n>1":
@@ -1119,9 +1128,13 @@ class TestStopStringsEndTheAnswer:
             return [out async for out in gen]
 
         outs = asyncio.run(run())
-        assert aborted == [seq.id for seq in seqs[: len(outs)]]
+        # A seq the engine had ended is not aborted.
+        assert aborted == ([] if held else [seq.id for seq in seqs[: len(outs)]])
         for out in outs:
             assert out["finish_reason"] == "stop_sequence"
+            if held:
+                assert out["text"] == text
+                continue
             # The seq ended at the answer's stop string, not the reasoning's.
             assert out["text"].endswith("<block>no</block>")
             assert out["text"].count("</block>") == 2
