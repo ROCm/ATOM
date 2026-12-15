@@ -563,6 +563,7 @@ def _select_logical(
         num_fused_shared_experts=num_fused_shared_experts,
         fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
         routed_scaling_factor=layer.routed_scaling_factor,
+        fold_routed_scale=layer._shared_in_expert is not None,
     )
 
 
@@ -3876,8 +3877,13 @@ class FusedMoE(torch.nn.Module):
     ) = None
     # A shared expert the routed call also computes, its output then routed +
     # shared (MegaMoE's shared_in, `attach_mega_shared_expert`); the model's
-    # forward then neither runs it nor adds a shared output.
+    # forward then neither runs it nor adds a shared output, nor scales the
+    # routed one: the routed scale goes into the top-k weights
+    # (`select_experts`' ``fold_routed_scale``).
     _shared_in_expert: torch.nn.Module | None = None
+    # A 1x32-scaled one's gate_up / down weight scales in AITER's block-major
+    # order (`prepare_mega_shared_scales`, once its weights are final).
+    _shared_in_scales_1x32: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def __init__(
         self,
@@ -5977,7 +5983,11 @@ class FusedMoE(torch.nn.Module):
         num_fused_shared_experts: int = 0,
         fused_shared_experts_scoring_func: str | None = None,
         routed_scaling_factor: float = 1.0,
+        fold_routed_scale: bool = False,
     ):
+        """``fold_routed_scale``: a sigmoid router writes ``routed_scaling_factor``
+        into the top-k weights, as it does with a fused shared expert (a layer
+        whose routed call adds its shared expert, ``_shared_in_expert``)."""
 
         # custom_routing_function takes precedence (e.g. DeepSeek-V4 hash routing
         # in the first 3 layers, where topk_ids are looked up from a per-token
@@ -6046,10 +6056,13 @@ class FusedMoE(torch.nn.Module):
                     )
 
                 # MiniMax-M3 applies the routed scale outside MoE when shared
-                # experts are not fused; DeepSeek-V4 folds it into routing.
+                # experts are not fused or added by the routed call;
+                # DeepSeek-V4 folds it into routing.
                 route_scale = (
                     routed_scaling_factor
-                    if fuse_shared or scoring_func == "sqrtsoftplus"
+                    if fuse_shared
+                    or fold_routed_scale
+                    or scoring_func == "sqrtsoftplus"
                     else 1.0
                 )
                 topk_gating(

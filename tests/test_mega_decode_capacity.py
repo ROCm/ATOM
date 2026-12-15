@@ -55,6 +55,7 @@ def _layer(
         prefix=f"model.layers.{layer_id}.ffn.experts",
         moe_parallel_config=SimpleNamespace(pcp_merge=pcp_merge),
         _shared_in_expert=None,
+        _shared_in_scales_1x32=None,
         num_redundant_experts=num_redundant_experts,
         global_num_experts=global_num_experts,
         local_num_experts=48,

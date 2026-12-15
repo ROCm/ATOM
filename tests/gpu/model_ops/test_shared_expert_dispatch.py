@@ -23,6 +23,7 @@ from atom.quant_spec import LayerQuantConfig, fuses_ptpc_shared_into_online_ptpc
 class _FakeMoELayer(SimpleNamespace):
     shared_dispatch_base = FusedMoE.shared_dispatch_base
     shared_expert_weight = FusedMoE.shared_expert_weight
+    _shared_in_expert = FusedMoE._shared_in_expert
 
 
 def _dispatch_layer(*, ep_rank: int = 1) -> _FakeMoELayer:
