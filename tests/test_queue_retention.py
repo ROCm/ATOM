@@ -18,7 +18,7 @@ import pytest
 from conftest import MockConfig
 
 from atom.model_engine.block_manager import BlockManager
-from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     PageUnitCheckpointStore,
@@ -26,6 +26,12 @@ from atom.model_engine.page_unit_checkpoint import (
 from atom.model_engine.queue_retention import WaitingRetention
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus
+
+
+@pytest.fixture(autouse=True)
+def switch_on(monkeypatch):
+    """A `BlockManager` builds the retaining pool only with the switch on."""
+    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
 
 
 def toks(*ids: int) -> array.array:
@@ -53,14 +59,14 @@ def drain(pool: BlockPool) -> list[int]:
 
 class TestPoolOrder:
     def test_off_is_plain_lru(self):
-        pool = BlockPool(num_blocks=4)
+        pool = RetainingBlockPool(num_blocks=4)
         for h in (11, 12, 13, 14):
             cached_block(pool, h)
         pool.set_retention({})
         assert drain(pool) == [11, 12, 13, 14]
 
     def test_unnamed_content_goes_before_named(self):
-        pool = BlockPool(num_blocks=4)
+        pool = RetainingBlockPool(num_blocks=4)
         for h in (11, 12, 13, 14):
             cached_block(pool, h)
         # 11 and 12 are the oldest, and the queue head needs them.
@@ -68,7 +74,7 @@ class TestPoolOrder:
         assert drain(pool) == [13, 14, 11, 12]
 
     def test_back_of_the_queue_loses_first_lru_within_a_rank(self):
-        pool = BlockPool(num_blocks=6)
+        pool = RetainingBlockPool(num_blocks=6)
         for h in (11, 12, 21, 22, 31, 32):
             cached_block(pool, h)
         pool.set_retention({11: 0, 12: 0, 21: 2, 22: 2, 31: 1, 32: 1})
@@ -76,7 +82,7 @@ class TestPoolOrder:
 
     @pytest.mark.parametrize("many", [False, True])
     def test_a_block_freed_under_a_named_hash_is_set_aside_at_once(self, many):
-        pool = BlockPool(num_blocks=3)
+        pool = RetainingBlockPool(num_blocks=3)
         cached_block(pool, 50)
         pool.set_retention({7: 0})
         block_id = pool.pop()  # a vacant block
@@ -92,7 +98,7 @@ class TestPoolOrder:
         assert drain(pool) == [50, 51, 7]
 
     def test_rerank_and_release(self):
-        pool = BlockPool(num_blocks=4)
+        pool = RetainingBlockPool(num_blocks=4)
         for h in (11, 12, 13, 14):
             cached_block(pool, h)
         pool.set_retention({11: 0, 12: 1})
@@ -106,7 +112,7 @@ class TestPoolOrder:
         assert drain(pool) == [11, 14, 12]
 
     def test_a_claimed_block_leaves_its_bucket(self):
-        pool = BlockPool(num_blocks=2)
+        pool = RetainingBlockPool(num_blocks=2)
         pool.set_retention({7: 0})
         block_id = cached_block(pool, 7)  # freed straight into the bucket
         pool.claim(block_id)  # the queue head is admitted and hits it
@@ -115,7 +121,7 @@ class TestPoolOrder:
 
     @pytest.mark.parametrize("many", [False, True])
     def test_claim_takes_a_set_aside_block_off_the_free_list(self, many):
-        pool = BlockPool(num_blocks=3)
+        pool = RetainingBlockPool(num_blocks=3)
         ids = {h: cached_block(pool, h) for h in (11, 12, 13)}
         pool.set_retention({11: 0, 12: 0})
         # Force 11 and 12 into the bucket: spend 13, the only unnamed one.
@@ -140,7 +146,7 @@ class TestPoolOrder:
 
         clock = iter(range(1, 100))
         monkeypatch.setattr(block_pool, "monotonic", lambda: float(next(clock)))
-        pool = BlockPool(num_blocks=3)
+        pool = RetainingBlockPool(num_blocks=3)
         pool.stamp_release = True
         for h in (11, 12, 13):
             cached_block(pool, h)  # released at 1, 2, 3
@@ -161,7 +167,7 @@ class TestPoolOrder:
 
         clock = iter(range(1, 100))
         monkeypatch.setattr(block_pool, "monotonic", lambda: float(next(clock)))
-        pool = BlockPool(num_blocks=3)
+        pool = RetainingBlockPool(num_blocks=3)
         pool.stamp_release = True
         cached_block(pool, 11)  # released at 1 into the cached half
         pool.set_retention({11: 0, 12: 0})
@@ -176,7 +182,7 @@ class TestPoolOrder:
         assert times == [2.0, 1.0]  # set aside first (12's), in front
 
     def test_clear_index_empties_the_buckets(self):
-        pool = BlockPool(num_blocks=2)
+        pool = RetainingBlockPool(num_blocks=2)
         cached_block(pool, 11)
         pool.set_retention({11: 0})
         cached_block(pool, 12)
@@ -190,7 +196,7 @@ class TestPoolOrder:
     def test_random_churn_keeps_the_free_list_exact(self, policy):
         """Every free block is handed out exactly once, whatever the churn."""
         rng = random.Random(7)
-        pool = BlockPool(num_blocks=40, cache_policy=policy)
+        pool = RetainingBlockPool(num_blocks=40, cache_policy=policy)
         live: list[int] = []
         next_hash = 1000
         for step in range(3000):
@@ -236,8 +242,8 @@ class TestPoolOrder:
         assert pool._take_free() == -1
 
 
-def make_store(num_units=12, unit_bytes=10, slot_bytes=25):
-    pool = BlockPool(num_units)
+def make_store(num_units=12, unit_bytes=10, slot_bytes=25, pool_cls=RetainingBlockPool):
+    pool = pool_cls(num_units)
     return pool, PageUnitCheckpointStore(
         pool,
         PagedStateCheckpointSpec(
@@ -476,6 +482,18 @@ class TestScheduler:
         sched.schedule()
         assert sched.block_manager.kv.retention == {}
         assert sched.waiting_retention is None
+
+
+def test_off_runs_the_plain_pool_and_store(monkeypatch):
+    """#4372 K6: with the switch off the pool is `BlockPool` itself and the
+    checkpoint store never reads claims, so neither pays for retention."""
+    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "0")
+    assert type(prefix_bm().kv) is BlockPool
+    _, store = make_store(pool_cls=BlockPool)
+    assert store.retaining is False
+    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
+    assert type(prefix_bm().kv) is RetainingBlockPool
+    assert make_store()[1].retaining is True
 
 
 def claimants(ret) -> dict[float, int]:

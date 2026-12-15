@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from time import monotonic
 
 from atom.kv_transfer.disaggregation.types import StateStoreOperationId
-from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.state_cache import KEEP_SETTLED, KEEP_SNAPSHOT
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_entry_bytes
@@ -281,6 +281,13 @@ class PageUnitCheckpointStore:
     ):
         self.pool = pool
         pool.stamp_release = True
+        # Queue-aware retention orders the victims only over a pool built
+        # with it (`RetainingBlockPool`). Chosen here, so a store over a plain
+        # pool runs the plain victim order at its own cost.
+        self.retaining = isinstance(pool, RetainingBlockPool)
+        if self.retaining:
+            self._next_victim = self._next_victim_by_claim
+            self._colder_victim = self._colder_victim_by_claim
         self.spec = spec
         # Whether anything downstream can carry a store. False leaves the
         # offload queue permanently empty and takes no pins, which is what a
@@ -391,8 +398,11 @@ class PageUnitCheckpointStore:
         before a cached prefix block is `_colder_victim`'s call. A
         different policy must not touch `_is_evictable`, which is the
         eligibility rule three callers share.
+        """
+        return next(self._evictable(protected), -1)
 
-        With the pool's queue-aware retention on (`BlockPool.retention`), a
+    def _next_victim_by_claim(self, protected: int = -1) -> int:
+        """`_next_victim` with queue-aware retention on (`retaining`): a
         checkpoint whose boundary hash a waiting request will resume from is
         passed over while an unclaimed one is eligible, and among claimed ones
         the request served last loses first. Never passes over every eligible
@@ -445,7 +455,7 @@ class PageUnitCheckpointStore:
         `BlockPool._take_free`'s order, and a checkpoint last used before the
         next such block was released is evicted instead
         (`_colder_victim`): both kinds of reusable content compete in one
-        LRU. With queue-aware retention on (`BlockPool.retention`) claims come
+        LRU. With queue-aware retention on (`retaining`) claims come
         first -- unclaimed content of either kind, then a later request's
         before an earlier one's -- and time decides only between equal claims.
         Each eviction returns a whole image's units, so the loop
@@ -478,8 +488,6 @@ class PageUnitCheckpointStore:
     def _colder_victim(self) -> int:
         """The checkpoint last used before the next cached block was released,
         or -1. That block is what a take spends once the vacant ones are gone.
-        With queue-aware retention on, the claims decide first and time only
-        between equal claims (below).
 
         `_lru` is ordered by time, demoted images first at -inf, so a front
         entry no colder than the block settles it without a walk.
@@ -487,26 +495,33 @@ class PageUnitCheckpointStore:
         released = self.pool.next_reusable_release()
         if released is None or not self._lru:
             return -1
-        rank_of = self.pool.retention
-        if rank_of:
-            # Queue-aware retention: unclaimed content goes before claimed
-            # content of either kind, a later claim before an earlier one,
-            # and only equal claims are weighed by time.
-            block = self.pool.next_reusable_rank()
-            if block is None and next(iter(self._lru.values())) >= released:
-                return -1  # no image is older than an unclaimed block
-            block = -1 if block is None else block
-            victim = self._next_victim()
-            if victim < 0:
-                return -1
-            image = rank_of.get(self.records[victim].prefix_hash, -1)
-            if image != block:
-                return victim if (image < 0 or image > block >= 0) else -1
-            return victim if self._lru[victim] < released else -1
         if next(iter(self._lru.values())) >= released:
             return -1
         victim = self._next_victim()
         return victim if victim >= 0 and self._lru[victim] < released else -1
+
+    def _colder_victim_by_claim(self) -> int:
+        """`_colder_victim` with queue-aware retention on (`retaining`):
+        unclaimed content goes before claimed content of either kind, a later
+        claim before an earlier one, and only equal claims are weighed by
+        time."""
+        rank_of = self.pool.retention
+        if not rank_of:
+            return PageUnitCheckpointStore._colder_victim(self)
+        released = self.pool.next_reusable_release()
+        if released is None or not self._lru:
+            return -1
+        block = self.pool.next_reusable_rank()
+        if block is None and next(iter(self._lru.values())) >= released:
+            return -1  # no image is older than an unclaimed block
+        block = -1 if block is None else block
+        victim = self._next_victim()
+        if victim < 0:
+            return -1
+        image = rank_of.get(self.records[victim].prefix_hash, -1)
+        if image != block:
+            return victim if (image < 0 or image > block >= 0) else -1
+        return victim if self._lru[victim] < released else -1
 
     def touch(self, prefix_hash: int) -> None:
         """Mark `prefix_hash`'s READY image as used now."""

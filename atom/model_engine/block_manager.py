@@ -314,6 +314,9 @@ class BlockManager:
             on_remap=self._note_index_change,
             reserve_null_block=state_runtime.checkpoint_spec is not None,
             kv_connector=kv_connector,
+            # Same condition as the scheduler's `waiting_retention`.
+            retain_waiting_prefix=envs.ATOM_SCHED_RETAIN_WAITING_PREFIX
+            and self.enable_prefix_caching,
         )
         # Sequences whose prompt chain a content-sharing pool was already asked
         # for (`_fetch_shared_prefix`), by the seed it was asked under.

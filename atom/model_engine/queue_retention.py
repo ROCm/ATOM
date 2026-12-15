@@ -7,7 +7,7 @@ Under FIFO admission plain LRU spends the queue head's prefix first: it was
 released longest ago, and it is the one needed next. A `Scheduler` with the
 switch on builds one `WaitingRetention` and hands it `waiting` once a tick
 (`refresh`); it names, to the block manager's pool, the cached content the head
-of the queue will claim (`BlockPool.set_retention`, `update_retention`), so
+of the queue will claim (`RetainingBlockPool.set_retention`, `update_retention`), so
 content no waiting request names goes first and the named content goes from
 the back of the queue forward. Order only: no block is pinned, so no fit check
 changes. With the switch off the scheduler builds none.
@@ -97,7 +97,7 @@ class WaitingRetention:
 
     def set_heads(self, waiting: Iterable[Sequence]) -> int:
         """Name the cached content the waiting queue will claim, in queue order
-        (`BlockPool.set_retention`).
+        (`RetainingBlockPool.set_retention`).
 
         Each request's full prompt-block chain is claimed under its key, a
         positive float growing along `waiting`; a hash two requests share
@@ -107,7 +107,7 @@ class WaitingRetention:
 
         Keys are stable, so a call costs the requests that entered, left or
         moved, and the pool moves only the blocks under the claims that
-        changed (`BlockPool.update_retention`): a longest run of the previous
+        changed (`RetainingBlockPool.update_retention`): a longest run of the previous
         requests still in order keeps its keys, and every other request gets
         one between its kept neighbours. With none kept, or a gap a float
         cannot split, every key is drawn afresh (`_rebuild`); the pool
