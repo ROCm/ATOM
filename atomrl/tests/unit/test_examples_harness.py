@@ -358,6 +358,36 @@ def test_missing_release_markdown_keeps_recovery_commands(tmp_path: Path) -> Non
     assert "--image release=atomrl:release" in summary
 
 
+def test_multiline_skip_keeps_site_commands_verbatim(tmp_path: Path) -> None:
+    site = _site()
+    build = "docker build -t team:stage .\ndocker tag team:stage team:local"
+    site.images = {
+        "release": {"ref": "team:remote", "build_ref": "team:local", "build": build}
+    }
+    runner = Runner(CATALOG, site, Options(), None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    ex = CATALOG.get("1")
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, runner.image("release"), ex)
+    reason = str(exc.value)
+    other = "command | with pipes\n~~~\n```\n<literal> & text"
+    report.write(
+        tmp_path,
+        {},
+        [
+            Outcome(example=ex, status="SKIP", reason=reason),
+            Outcome(example=CATALOG.get("2"), status="SKIP", reason=other),
+        ],
+    )
+    summary = (tmp_path / "summary.md").read_text()
+    assert build in summary and "--image release=team:local" in summary
+    assert "#skip-details-1" in summary and "#skip-details-2" in summary
+    assert f"\n~~~\n{reason}\n~~~\n" in summary
+    assert f"\n~~~~\n{other}\n~~~~\n" in summary
+    skips = ET.parse(tmp_path / "junit.xml").findall("testcase/skipped")
+    assert [item.get("message") for item in skips] == [reason, other]
+
+
 def test_missing_local_release_offers_its_own_build() -> None:
     opts = Options(images={"release": "atomrl:release"})
     runner = Runner(CATALOG, _site(), opts, None)
