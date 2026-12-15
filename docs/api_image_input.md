@@ -30,7 +30,7 @@ rules is HTTP 400 before generation.
   that compress well would otherwise fit the byte limits and decode to tens
   of GiB.
 - **`detail`.** `low` downscales the image to fit 512x512; `high`, `original`
-  and `auto` keep it as it is.
+  and `auto` keep it as it is, within the side limit above.
 - **Roles.** Images belong to `user` messages; in any other message they are
   refused.
 
