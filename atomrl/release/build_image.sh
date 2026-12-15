@@ -27,7 +27,7 @@ echo "    arch        $ARCH"
 echo "    aiter       $AITER_SHA (official ROCm)"
 echo "    mori        $MORI_PACKAGE_VERSION (official ROCm package)"
 echo "    ATOM/AtomRL current checkout"
-echo "    Lumen       in-tree atomrl/lumen"
+echo "    Lumen       in-tree atomrl/atomrl/lumen"
 echo "    megatron    $MEGATRON_CORE_VERSION (WITH_MEGATRON=$WITH_MEGATRON)"
 echo "    flash_attn  $FLASH_ATTN_REF (source build)"
 

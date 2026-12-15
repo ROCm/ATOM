@@ -114,7 +114,7 @@ def junit(summary: dict) -> str:
         body = {
             "FAIL": f'<failure message={quoteattr(r["reason"][:500])}>{reason}</failure>',
             "ERROR": f'<error message={quoteattr(r["reason"][:500])}>{reason}</error>',
-            "SKIP": f'<skipped message={quoteattr(r["reason"][:500])}/>',
+            "SKIP": f'<skipped message={quoteattr(r["reason"])}/>',
             "XFAIL": f'<skipped message={quoteattr(r["reason"][:500])}/>',
         }.get(r["status"], "")
         out.append(f"  <testcase {attrs}>{body}</testcase>")

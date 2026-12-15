@@ -27,10 +27,18 @@ the same export and install.
 
 The base (`rocm/atom-dev:vllm-v0.31.0-nightly_20261208`), the 261209 build
 and 261209b all have Triton `3.9.0+amd.rocm7.2.0.git24d5394c` with identical
-SHA-256 hashes of the installed Triton `RECORD` file
+SHA-256 hashes of the installed Triton `RECORD` text after CRLF to LF conversion
 (`72760d267bda4564e8f6f83c17bb900ee97395c853ea4b4e5268696bc14f8e17`).
-The release also
-retains FlyDSL 0.5.5 and `amd_mori_nightly` 1.2.6.dev20261206 from the base.
+On 2026-12-15, a CPU-only container started from 261209b ran the two
+AITER pip commands from the release Dockerfile at `a8fe06213f`, with
+`AITER_USE_SYSTEM_TRITON=1` and the pinned checkout already present.
+The installer reported that it kept the system Triton. Before and after the
+editable install, the version and normalized hash matched the base above.
+The raw `RECORD` SHA-256 was unchanged as well
+(`ac4a03a23484beb544e2374cb0274dbd45b7481e03c4e48c98148fb8da439182`).
+This checks the install on the existing release without rebuilding the image.
+
+The release also retains FlyDSL 0.5.5 and `amd_mori_nightly` 1.2.6.dev20261206 from the base.
 These checks used the existing images.
 
 On 8 MI355X GPUs, the 261209b unit suite passed 1,454 tests with 11 skipped.

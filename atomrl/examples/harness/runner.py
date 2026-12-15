@@ -302,13 +302,19 @@ class Runner:
             # Replacing it with a plain ref would drop those settings.
             cli_ref = self.opts.images.get(image.key, "")
             if image.build and not cli_ref.startswith("@"):
+                where = ""
+                if (
+                    image.key == "release"
+                    and image.build == self.catalog.images[image.key].build
+                ):
+                    where = " from the ATOM repository root on the GPU host"
                 if image.build_ref and image.build_ref != image.ref:
                     hint = (
-                        f". For a local alternative, run `{image.build}` and retry "
+                        f". For a local alternative, run `{image.build}`{where} and retry "
                         f"with `--image {image.key}={image.build_ref}`"
                     )
                 else:
-                    hint = f" or build it: {image.build}"
+                    hint = f" or build it{where}: {image.build}"
             raise Skip(
                 f"image {image.ref} is not on {host.name}: `docker pull {image.ref}`{hint}"
             )

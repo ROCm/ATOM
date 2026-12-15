@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -351,6 +352,7 @@ def test_missing_release_markdown_keeps_recovery_commands(tmp_path: Path) -> Non
     report.write(tmp_path, {}, [outcome])
     summary = (tmp_path / "summary.md").read_text()
     assert f"docker pull {image.ref}" in summary
+    assert "ATOM repository root on the GPU host" in summary
     assert image.build in summary
     assert "--image release=atomrl:release" in summary
 
@@ -362,6 +364,7 @@ def test_missing_local_release_offers_its_own_build() -> None:
     with pytest.raises(Skip) as exc:
         runner.prepare_host(host, runner.image("release"), CATALOG.get("1"))
     assert "build_image.sh" in str(exc.value)
+    assert "ATOM repository root on the GPU host" in str(exc.value)
     assert "--image" not in str(exc.value)
 
 
@@ -376,21 +379,49 @@ def test_custom_release_build_does_not_inherit_catalog_tag() -> None:
     assert "atomrl:release" not in str(exc.value)
 
 
-@pytest.mark.parametrize("build_ref", [None, "team:local"])
-def test_site_build_with_cli_ref(build_ref) -> None:
+def test_missing_site_image_keeps_full_junit_hint(tmp_path: Path) -> None:
+    site = _site()
+    build = "docker build -t team:local --label note='" + "a&b<>" * 110 + "' ."
+    site.images = {
+        "release": {"ref": "team:remote", "build_ref": "team:local", "build": build}
+    }
+    runner = Runner(CATALOG, site, Options(), None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    ex = CATALOG.get("1")
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, runner.image("release"), ex)
+    report.write(
+        tmp_path, {}, [Outcome(example=ex, status="SKIP", reason=str(exc.value))]
+    )
+    message = ET.parse(tmp_path / "junit.xml").find("testcase/skipped").get("message")
+    assert message == str(exc.value)
+    assert build in message
+    assert "--image release=team:local" in message
+    assert "ATOM repository root" not in message
+
+
+@pytest.mark.parametrize(
+    "build_ref, cli_ref",
+    [(None, "team:other"), ("team:local", "team:other"), (None, "team:rl")],
+)
+def test_site_build_with_cli_ref(build_ref, cli_ref) -> None:
     site = _site()
     build = f"docker build -t {build_ref or 'team:rl'} ."
     site.images = {"release": {"ref": "team:rl", "build": build}}
     if build_ref:
         site.images["release"]["build_ref"] = build_ref
-    opts = Options(images={"release": "team:other"})
+    opts = Options(images={"release": cli_ref})
     runner = Runner(CATALOG, site, opts, None)
     host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
     with pytest.raises(Skip) as exc:
         runner.prepare_host(host, runner.image("release"), CATALOG.get("1"))
     message = str(exc.value)
-    assert "docker pull team:other" in message
-    if build_ref:
+    assert f"docker pull {cli_ref}" in message
+    assert "ATOM repository root" not in message
+    if cli_ref == "team:rl":
+        assert build in message
+        assert "--image" not in message
+    elif build_ref:
         assert build in message
         assert "--image release=team:local" in message
     else:

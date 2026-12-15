@@ -74,7 +74,7 @@ AITER 提交。ATOM、AtomRL 和 Lumen 来自当前检出的代码，MORI 由底
 |---|---|---|---|
 | ATOM | `ROCm/ATOM` | 261125 镜像内置 | `4f40b7e87` |
 | AtomRL | `atomrl/` | 本地挂载 | 当前 checkout |
-| Lumen | `atomrl/lumen` | 内置 | 当前 checkout |
+| Lumen | `atomrl/atomrl/lumen` | 随 AtomRL 挂载 | 当前 checkout |
 | AITER | `ROCm/aiter` | detached | `c813348adc36` |
 | MORI | `rocm/atom-dev:vllm-v0.31.0-nightly_20261119` | 已安装包 | `amd_mori_nightly 1.2.6.dev20261119` |
 
@@ -397,9 +397,8 @@ atomrl/output/regression/<时间戳>-<id>/             # summary.json、summary.
 
 站点文件没有设置 `data_root` 时，取环境变量 `DATA_ROOT`。
 
-镜像里的其他源码树也是 editable 安装。`--atom-src` 会把一份 ATOM 挂到镜像里那份之上；
-但与 AtomRL 不同，ATOM、Lumen、aiter 正是参考值所固定的东西，换了之后的结果就不能再与
-§8.5.1 比较。
+启动器一起挂载 AtomRL 和其中的 Lumen，`--atomrl-src` 同时指定两者的源码。
+默认使用镜像中的 ATOM，传入 `--atom-src` 可以替换它。与 §8.5.1 对比时请记录各自的源码版本。
 
 ### 8.4.5 不用启动器的手工命令
 
