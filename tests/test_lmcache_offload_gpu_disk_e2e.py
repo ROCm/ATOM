@@ -25,7 +25,10 @@ from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     decode_checkpoint,
     encode_checkpoint,
 )
-from atom.kv_transfer.offload.metadata import ATOMRawBytesLMCacheMetadata
+from atom.kv_transfer.offload.metadata import (
+    ATOMRawBytesLMCacheMetadata,
+    opaque_record_format,
+)
 
 torch = pytest.importorskip(
     "torch",
@@ -45,7 +48,6 @@ _TRITON_AVAILABLE = importable("triton")
 if _LMCACHE_AVAILABLE:
     from lmcache.v1.cache_engine import LMCacheEngineBuilder
     from lmcache.v1.config import LMCacheEngineConfig
-    from lmcache.v1.memory_management import MemoryFormat
     from lmcache.v1.metadata import LMCacheMetadata
 if _TRITON_AVAILABLE:
     from atom.kv_transfer.offload.dense import triton_kv_staging
@@ -236,7 +238,7 @@ def test_gpu_kv_round_trip_through_local_disk_backend(tmp_path: Path):
         lambda obj, source: obj,
     )
     try:
-        engine.fmt = MemoryFormat.KV_2LTD
+        engine.fmt = opaque_record_format()
         engine.post_init()
         assert engine.storage_manager is not None
         assert "LocalDiskBackend" in engine.storage_manager.list_backends()
@@ -379,7 +381,7 @@ def test_page_major_page_and_full_slot_round_trip_through_local_disk_backend(
     )
 
     try:
-        engine.fmt = MemoryFormat.KV_2LTD
+        engine.fmt = opaque_record_format()
         engine.post_init()
         assert engine.storage_manager is not None
         assert "LocalDiskBackend" in engine.storage_manager.list_backends()
