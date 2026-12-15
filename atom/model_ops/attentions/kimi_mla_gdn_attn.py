@@ -923,34 +923,46 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         return built
 
     @property
+    def prefill_token_graph_sizes(self) -> tuple[int, ...] | None:
+        """A sparse model's (Kimi-K3.1): every 256 rows from 1024 to 3072, the
+        default ladder's top, where padding to the default's next bucket
+        wasted up to 1023 rows. None for a dense one: the default."""
+        return (256, 512, *range(1024, 3073, 256)) if self.is_sparse else None
+
+    @property
     def supports_token_graph(self) -> bool:
-        """Every launch outside the model's eager regions -- the KDA recurrence
-        and the MLA prefill core -- is sized by the token count alone, so a
-        prefill may pad to a recorded token-graph bucket. The regions
-        (`_kda_recurrence`, `attention_mla._mla_prefill_core`) run the whole
-        bucket too. A pad row belongs to no request: its batch id and KV slot
-        are -1, it lies past every request's `cu_seqlens` (a padding request
-        there is zero long), and the KDA metadata names the requests' rows and
-        state slots alone. Their kernels skip it.
+        """Every launch outside the model's eager regions -- the KDA recurrence,
+        the MLA prefill core, a sparse layer's DSA indexer and attention -- is
+        sized by the token count alone, so a prefill may pad to a recorded
+        token-graph bucket. The dense regions (`_kda_recurrence`,
+        `attention_mla._mla_prefill_core`) run the whole bucket. A pad row
+        belongs to no request: its batch id and KV slot are -1, it lies past
+        every request's `cu_seqlens` (a padding request there is zero long),
+        and the KDA metadata names the requests' rows and state slots alone.
+        Their kernels skip it. The sparse regions (`sparse_attn_indexer`,
+        `base_attention._attention_region`) run the scheduled rows alone,
+        which is all a sparse step's metadata covers.
 
         Not under DP: a decoding or idle rank would replay the prefill
         recording (`ForwardMode._pad_to_token_graph`), whose regions serve a
-        prefill alone. Only while the model opted every MLA layer of its own
-        into the prefill split (`MLAAttention.split_prefill_recording`, which
-        Kimi-K3 sets) and each can take it
-        (`MLAAttention.prefill_split_supported`: no sparse layer, PCP or
-        ``ATOM_USE_TRITON_GEMM``). Any other layer would run as one region,
-        which cannot serve a padded bucket: `forward_impl` takes no live row
-        count, so its FP8 prefill attention would quantize the bucket's pad
-        rows with the step's. A sparse layer's DSA indexer is besides no
-        eager region and returns on the recording's dummy step, so a replay
-        would attend with a stale top-k. So no model on this builder with a
-        sparse MLA layer records: Kimi-K3.1, whose layers opt in but all carry
-        a DSA indexer, and GLM-5.3-Flash, whose layers are all sparse and opt
-        nothing in. A drafter's layers, numbered past the target's
-        (`layer_offset`), do not count: the recording runs the target alone."""
+        prefill alone. Nor under PCP, whose dummy recording leaves out the
+        live step's query split and merge. Only while the model opted every MLA layer of its own
+        in (`MLAAttention.split_prefill_recording`) and each dense one can take
+        the prefill split (`MLAAttention.prefill_split_supported`: no
+        ``ATOM_USE_TRITON_GEMM``). Any other dense layer would run as one
+        region, which cannot serve a padded bucket: `forward_impl` takes no
+        live row count, so its FP8 prefill attention would quantize the
+        bucket's pad rows with the step's. Kimi-K3 opts every layer in;
+        Kimi-K3.1, whose layers all carry a DSA indexer, every layer whose
+        query is unscaled, the rows its attention cuts; GLM-5.3-Flash, whose
+        layers are all sparse, none. A drafter's layers, numbered past the
+        target's (`layer_offset`), do not count: the recording runs the target
+        alone."""
         config = self.model_runner.config
-        if config.parallel_config.data_parallel_size != 1:
+        if (
+            config.parallel_config.data_parallel_size != 1
+            or config.prefill_context_parallel_size > 1
+        ):
             return False
         target_layers = config.hf_config.num_hidden_layers
         sfc = config.compilation_config.static_forward_context
@@ -961,7 +973,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             and impl.layer_num < target_layers
         ]
         return bool(target_mla) and all(
-            impl.split_prefill_recording and impl.prefill_split_supported()
+            impl.split_prefill_recording
+            and (impl.is_sparse_mla or impl.prefill_split_supported())
             for impl in target_mla
         )
 

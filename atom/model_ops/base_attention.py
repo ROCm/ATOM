@@ -1218,8 +1218,56 @@ def _attention(
         )
 
 
+def _attention_live_rows(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    positions: torch.Tensor,
+    layer_name: str,
+    use_mla: bool,
+    qkv: torch.Tensor,
+) -> torch.Tensor:
+    """`_attention`, as one break in a recorded forward. On a padded prefill
+    replay an MLA layer here, one that takes no split (a sparse one,
+    `MLAAttention.records_prefill_split`), attends the scheduled rows alone,
+    which is all its step's sparse metadata covers; the pad rows come back
+    zero."""
+    fwd_ctx = get_forward_context()
+    context = fwd_ctx.context
+    if not (
+        use_mla
+        and context.is_prefill
+        and (mode := context.forward_mode) is not None
+        and mode.prefill_token_graph
+        and (rows := context.scheduled_tokens) < q.shape[0]
+    ):
+        return _attention(q, q_scale, k, v, positions, layer_name, use_mla, qkv)
+    # The model opts only a layer with an unscaled query in
+    # (`MLAAttention.split_prefill_recording`): a scale's layout may not cut.
+    assert q_scale is None, f"{layer_name}: a padded MLA query must be unscaled"
+    metadata = fwd_ctx.attn_metadata
+    slots = metadata.slot_mapping
+    # The KV write takes the live slots; later readers (the drafter) the bucket's.
+    metadata.slot_mapping = slots[:rows]
+    try:
+        out = _attention(
+            q[:rows],
+            None,
+            k[:rows],
+            v[:rows],
+            None if positions is None else positions[:rows],
+            layer_name,
+            use_mla,
+            qkv,
+        )
+    finally:
+        metadata.slot_mapping = slots
+    return nn.functional.pad(out, (0, 0) * (out.dim() - 1) + (0, q.shape[0] - rows))
+
+
 # The attention as one break in a recorded forward.
-_attention_region = eager_region()(_attention)
+_attention_region = eager_region()(_attention_live_rows)
 
 
 @mark_spliting_op(is_custom=True, gen_fake=attention_fp8_fake, mutates_args=["scale"])

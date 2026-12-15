@@ -31,6 +31,7 @@ from atom.model_ops.dcp_ops import (
 from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import get_forward_context
+from atom.utils.region_graph import eager_region
 from atom.utils.tbo.ubatching import tbo_active
 
 from .layout import MFMA, PRESHUFFLE
@@ -102,6 +103,10 @@ def _dcp_stage_indexer_fp4_prefill(
     return staged, staged_scale
 
 
+# A prefill token graph's break, which a replay runs on the live step: its
+# selection follows the step's requests. A decode recording (TR_HYBRID, one
+# request bucket per token bucket) keeps the call inline.
+@eager_region(prefill_only=True)
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
     k_cache_prefix: str,
@@ -130,6 +135,23 @@ def sparse_attn_indexer(
     stable_topk: bool,
     kv_cache_scale: torch.Tensor | None = None,
 ) -> None:
+    # A padded prefill replay hands the bucket's rows; the step's metadata
+    # covers its scheduled rows alone. Later readers keep the bucket's slots.
+    context = get_forward_context().context
+    mode = context.forward_mode
+    live = None
+    if (
+        context.is_prefill
+        and not context.is_dummy_run
+        and mode is not None
+        and mode.prefill_token_graph
+        and hidden_states.shape[0] == context.running_tokens
+    ):
+        live = context.scheduled_tokens
+        hidden_states, q_input, k, weights = (
+            t[:live] for t in (hidden_states, q_input, k, weights)
+        )
+        positions = None if positions is None else positions[:live]
     # Room for the DCP prefill all-gather to land in place. It produces
     # `world_size * ceil(N_q / world_size)` rows, up to `world_size - 1` more
     # than there are prefill rows; giving the allocation that slack is what
@@ -153,6 +175,8 @@ def sparse_attn_indexer(
     if forward_context.context.is_dummy_run:
         # dummy runner
         return
+    if live is not None:
+        slot_mapping = slot_mapping[:live]
     runner_block_size = get_current_atom_config().kv_cache_block_size
     cp_kv_cache_interleave_size = get_current_atom_config().dcp_config.interleave_size
     # Which width this indexer's cache is in -- the one thing the arguments

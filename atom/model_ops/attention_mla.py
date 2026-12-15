@@ -847,7 +847,9 @@ class MLAAttention(nn.Module):
         # main's expression (`torch.cat`, or two copies at the vLLM plugin sites).
         self._prefill_k_cat_arch = kernel_arch()
         # Set by a model whose prefill token graph records up to the attention
-        # core (`records_prefill_split`).
+        # core (`records_prefill_split`), or, on a sparse layer, runs the
+        # attention on a padded bucket's live rows (`base_attention.
+        # _attention_live_rows`).
         self.split_prefill_recording = False
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -3636,8 +3638,8 @@ class MLAAttention(nn.Module):
         group of one shards nothing), and the plain ``kv_b_proj`` the eager
         prefill uses: under ``ATOM_USE_TRITON_GEMM`` a prefill without a cached
         prefix takes the fused GEMM + split + cat instead, which the recorded
-        head would not. Kimi records no token graphs unless every MLA layer of
-        its own passes (`supports_token_graph`)."""
+        head would not. Kimi records no token graphs unless every dense MLA
+        layer of its own passes (`supports_token_graph`)."""
         return (
             not self.is_sparse_mla
             and isinstance(self.o_proj, nn.Identity)
