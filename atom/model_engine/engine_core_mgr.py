@@ -43,7 +43,7 @@ from atom.model_engine.dp_routing.policies import (
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
-    session_move_credit,
+    with_move_credit,
 )
 from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
@@ -340,8 +340,6 @@ class CoreManager:
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
-    # What a moved session is charged (`session_move_credit`); None: all of it.
-    _session_moved_credit = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -487,19 +485,20 @@ class CoreManager:
         # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
-        self._session_policy = session_policy(
-            config,
-            session_affinity=self._dp_session_affinity_enabled,
-            routable_engines=self._routable_engine_count,
-            load_reqs=lambda: self._rank_reqs,
-            label=label,
-        )
         sharing = KVConnectorFactory.pool_sharing(config)
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
         )
-        self._session_moved_credit = session_move_credit(
-            config, self._session_migrate_margin
+        self._session_policy = with_move_credit(
+            session_policy(
+                config,
+                session_affinity=self._dp_session_affinity_enabled,
+                routable_engines=self._routable_engine_count,
+                load_reqs=lambda: self._rank_reqs,
+                label=label,
+            ),
+            config,
+            self._session_migrate_margin,
         )
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
@@ -1857,7 +1856,6 @@ class CoreManager:
                     self._record_ignored_parent,
                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
                     margin=margin if migrate else 0.1,
-                    moved_credit=self._session_moved_credit if migrate else None,
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)

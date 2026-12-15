@@ -525,7 +525,8 @@ def test_a_moved_session_is_credited_through_the_store_tier(margin):
         local_engine_count=0,
     )
     try:
-        credit = mgr._session_moved_credit
+        # What the manager builds its session policy with carries the credit.
+        credit = getattr(mgr._session_policy, "keywords", {}).get("moved_credit")
         if margin is None:
             assert credit is None
         else:
@@ -577,7 +578,7 @@ def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(beside_a_sto
     )
     try:
         assert mgr._session_migrate_margin == 0.2
-        assert mgr._session_moved_credit is None
+        assert "moved_credit" not in getattr(mgr._session_policy, "keywords", {})
     finally:
         mgr.close()
         mgr.ctx.term()

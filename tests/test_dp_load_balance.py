@@ -9,6 +9,7 @@
 # here works on the CPU-only / mocked CI runner without any sys.modules stub;
 # conftest.py supplies the atom.* / zmq stubs the import chain needs.
 
+import functools
 import pickle
 from threading import Event, Lock, Thread
 
@@ -2641,13 +2642,17 @@ def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
     mgr = _make_mgr(4, session_affinity=True)
     mgr._session_migrate_margin = 0.25
     if tier:
-        mgr._session_moved_credit = tier_move_credit(
-            OffloadTierProfile(
-                loads=True,
-                min_load_tokens=512,
-                load_chunk_tokens=256,
-                lowers_hbm_hit_to_chunk=True,
-            )
+        # As `with_move_credit` binds it for a Store that set the margin.
+        mgr._session_policy = functools.partial(
+            mgr._session_policy,
+            moved_credit=tier_move_credit(
+                OffloadTierProfile(
+                    loads=True,
+                    min_load_tokens=512,
+                    load_chunk_tokens=256,
+                    lowers_hbm_hit_to_chunk=True,
+                )
+            ),
         )
     (owner,) = _route(mgr, [_FakeSeq("s-0", history, dp_session_id="s")])
     emptiest = (owner + 1) % 4

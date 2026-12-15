@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from typing import Any
 
@@ -62,6 +63,18 @@ def session_move_credit(
     if not KVConnectorFactory.is_offload_backend(source):
         return None
     return tier_move_credit(KVConnectorFactory.offload_tier(config))
+
+
+def with_move_credit(
+    factory: Callable[..., Any], config: Any, margin: float | None
+) -> Callable[..., Any]:
+    """`factory` (what a manager builds its session policy with) with
+    `moved_credit` bound from `session_move_credit`, or `factory` itself when a
+    moved session is credited its whole history."""
+    credit = session_move_credit(config, margin)
+    if credit is None:
+        return factory
+    return functools.partial(factory, moved_credit=credit)
 
 
 class SessionPolicy(LoadPolicy):
