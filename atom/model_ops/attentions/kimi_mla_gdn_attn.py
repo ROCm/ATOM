@@ -948,7 +948,10 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         Not under DP: a decoding or idle rank would replay the prefill
         recording (`ForwardMode._pad_to_token_graph`), whose regions serve a
         prefill alone. Nor under PCP, whose dummy recording leaves out the live
-        step's query split and merge. Only while the model opted every MLA
+        step's query split and merge. Nor on a P/D decode instance
+        (`kv_consumer`), which prefills only a preempted request again: its
+        buckets would take KV (`_prefill_token_graph_overhead`) for next to no
+        replays. Only while the model opted every MLA
         layer of its own in (`MLAAttention.split_prefill_recording`) and each
         dense one can take the prefill split
         (`MLAAttention.prefill_split_supported`: no ``ATOM_USE_TRITON_GEMM``).
@@ -960,10 +963,15 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         cuts; GLM-5.3-Flash, whose layers are all sparse, none. A drafter's
         layers, numbered past the target's (`layer_offset`), do not count: the
         recording runs the target alone."""
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            disaggregated_kv_role,
+        )
+
         config = self.model_runner.config
         if (
             config.parallel_config.data_parallel_size != 1
             or config.prefill_context_parallel_size > 1
+            or disaggregated_kv_role(config) == "kv_consumer"
         ):
             return False
         target_layers = config.hf_config.num_hidden_layers

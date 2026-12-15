@@ -89,8 +89,13 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     monkeypatch.setattr(attn, "pcp_is_enabled", lambda: False)
     target_layers = 4
 
-    def supports(dp, *layers, pcp=1, dcp=1, kv="fp8", index="fp4"):
+    def supports(dp, *layers, pcp=1, dcp=1, kv="fp8", index="fp4", pd_role=None):
         config = SimpleNamespace(
+            kv_transfer_config=(
+                None
+                if pd_role is None
+                else {"kv_connector": "mooncake", "kv_role": pd_role}
+            ),
             parallel_config=SimpleNamespace(data_parallel_size=dp),
             prefill_context_parallel_size=pcp,
             decode_context_parallel_size=dcp,
@@ -119,6 +124,10 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     assert supports(1, mla_layer(), sparse)
     # Under DCP with any cache dtypes: the recipe's BF16 KV + FP8 index cache too.
     assert supports(1, sparse, kda_layer, dcp=8, kv="bf16", index="fp8")
+    # A P/D prefill instance records; a decode one, which prefills only a
+    # preempted request again, does not.
+    assert supports(1, sparse, kda_layer, pd_role="kv_producer")
+    assert not supports(1, sparse, kda_layer, pd_role="kv_consumer")
     assert not supports(1, sparse, mla_layer(split_prefill_recording=False))
     # GLM-5.3-Flash shares this builder and opts no layer in: its MLA layers
     # are all sparse and never set `split_prefill_recording`; its linear
