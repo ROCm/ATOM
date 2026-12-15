@@ -235,7 +235,7 @@ impl ConfigValidator {
 
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin => {}
+            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::LeastLoad { .. } => {}
             PolicyConfig::DpSticky {
                 rebalance_factor: Some(factor),
                 ..
@@ -605,13 +605,32 @@ impl ConfigValidator {
                     }
                 }
 
-                // Decode has no prefill charge, so agentic would pin long sessions to it.
-                if let PolicyConfig::Agentic { .. } = config.mode.get_decode_policy(&config.policy)
-                {
+                // Encode is checked only when configured, so `--policy least_load
+                // --prefill-policy <other>` still runs without encode workers.
+                let encode_in_use = !encode.urls.is_empty() || encode.policy.is_some();
+                for (pool, policy) in [
+                    ("prefill", config.mode.get_prefill_policy(&config.policy)),
+                    ("decode", config.mode.get_decode_policy(&config.policy)),
+                    ("encode", config.mode.get_encode_policy(&config.policy)),
+                ] {
+                    let (pools, why) = policy.pools();
+                    if (pool != "encode" || encode_in_use) && !pools.contains(&pool) {
+                        return Err(ConfigError::IncompatibleConfig {
+                            reason: format!(
+                                "{} {why}; set --{pool}-policy to another policy",
+                                policy.name()
+                            ),
+                        });
+                    }
+                }
+            } else {
+                let (pools, why) = config.policy.pools();
+                if !pools.contains(&"regular") {
                     return Err(ConfigError::IncompatibleConfig {
-                        reason:
-                            "agentic places prefill only; set --decode-policy to another policy"
-                                .to_string(),
+                        reason: format!(
+                            "{} {why}; a regular router cannot use it",
+                            config.policy.name()
+                        ),
                     });
                 }
             }
@@ -1136,6 +1155,83 @@ mod tests {
                 "{bad}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_least_load_places_pd_decode_only() {
+        let least_load = PolicyConfig::LeastLoad {
+            request_token_equivalent: 512,
+        };
+        let regular = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            least_load.clone(),
+        );
+        let error = ConfigValidator::validate(&regular).unwrap_err().to_string();
+        assert!(
+            error.contains("least_load places PD decode only"),
+            "{error}"
+        );
+
+        let pd = |main: PolicyConfig, prefill, decode| {
+            ConfigValidator::validate(&RouterConfig::new(
+                RoutingMode::PrefillDecode {
+                    prefill_urls: vec![("http://prefill1:8000".to_string(), None)],
+                    decode_urls: vec!["http://decode1:8000".to_string()],
+                    prefill_policy: prefill,
+                    decode_policy: decode,
+                    encode: Default::default(),
+                },
+                main,
+            ))
+        };
+        assert!(pd(
+            PolicyConfig::Random,
+            Some(PolicyConfig::dp_sticky()),
+            Some(least_load.clone())
+        )
+        .is_ok());
+        let prefill_error = pd(PolicyConfig::Random, Some(least_load.clone()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            prefill_error.contains("set --prefill-policy"),
+            "{prefill_error}"
+        );
+        // No encode configured: least_load as the main policy also falls back to decode.
+        assert!(pd(least_load.clone(), Some(PolicyConfig::Random), None).is_ok());
+        let fallback_error = pd(least_load.clone(), None, None).unwrap_err().to_string();
+        assert!(
+            fallback_error.contains("set --prefill-policy"),
+            "{fallback_error}"
+        );
+
+        let with_encode = |encode_policy| {
+            let mut config = RouterConfig::new(
+                RoutingMode::PrefillDecode {
+                    prefill_urls: vec![("http://prefill1:8000".to_string(), None)],
+                    decode_urls: vec!["http://decode1:8000".to_string()],
+                    prefill_policy: Some(PolicyConfig::Random),
+                    decode_policy: None,
+                    encode: EncodeConfig {
+                        urls: vec!["http://encode1:8000".to_string()],
+                        policy: encode_policy,
+                        ..Default::default()
+                    },
+                },
+                least_load.clone(),
+            );
+            // Only the atom backend's HTTP PD router sends to encode workers.
+            config.backend = BackendType::Atom;
+            ConfigValidator::validate(&config)
+        };
+        let encode_error = with_encode(None).unwrap_err().to_string();
+        assert!(
+            encode_error.contains("set --encode-policy"),
+            "{encode_error}"
+        );
+        assert!(with_encode(Some(PolicyConfig::Random)).is_ok());
     }
 
     #[test]
