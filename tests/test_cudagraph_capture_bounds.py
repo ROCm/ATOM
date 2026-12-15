@@ -278,12 +278,19 @@ def test_the_kv_budget_reserves_the_prefill_token_graphs(
     runner.attn_metadata_builder.supports_token_graph = supports
     runner.config = SimpleNamespace(disagg_is_decode=decode_only)
     runner.warmup_max_tokens = lambda: 16384
+    runner.warmup_tokens = 12000  # the rows the warmup ran, under the budget
     gib = 1 << 30
     reserve = model_runner.ModelRunner._prefill_token_graph_overhead(runner, 8 * gib)
-    assert reserve == int(2 * 8 * gib * largest / 16384)
+    # The pool (twice the activations, scaled to the largest bucket) and 0.2 GiB
+    # a recorded bucket.
+    buckets = {3072: 3, 512: 2, 0: 0}[largest]
+    assert reserve == int(3 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
 
 
-def test_the_graph_estimate_adds_the_prefill_token_graphs(monkeypatch, model_runner):
+@pytest.mark.parametrize("tr_hybrid", [False, True])
+def test_the_graph_estimate_adds_the_prefill_token_graphs(
+    monkeypatch, model_runner, tr_hybrid
+):
     gib = 1 << 30
     stats = {
         "allocated_bytes.all.peak": 15 * gib,
@@ -291,10 +298,19 @@ def test_the_graph_estimate_adds_the_prefill_token_graphs(monkeypatch, model_run
     }
     monkeypatch.setattr(torch.cuda, "memory_stats", lambda: stats)
     runner = SimpleNamespace(
-        config=SimpleNamespace(enforce_eager=False),
-        _tr_hybrid_active=lambda: False,
+        config=SimpleNamespace(
+            enforce_eager=False,
+            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1]),
+            gpu_memory_utilization=0.9,
+            max_num_batched_tokens=16,
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+        ),
+        _tr_hybrid_active=lambda: tr_hybrid,
+        _token_graph_bytes_per_token=lambda: 0,
         _prefill_token_graph_overhead=lambda act: act // 5,
     )
-    # FULL decode graphs: 0.2 of the warmup's activations; the prefill buckets on top.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 80 * gib))
+    # The decode graphs' estimate (FULL: 0.2 of the warmup's activations; here
+    # TR_HYBRID's is 0), the prefill buckets on top.
     estimate = model_runner.ModelRunner._estimate_cudagraph_overhead(runner)
-    assert estimate == int(5 * gib * 0.2) + gib
+    assert estimate == (0 if tr_hybrid else int(5 * gib * 0.2)) + gib

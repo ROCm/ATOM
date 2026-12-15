@@ -945,19 +945,19 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
 
         Not under DP: a decoding or idle rank would replay the prefill
         recording (`ForwardMode._pad_to_token_graph`), whose regions serve a
-        prefill alone. Nor under PCP, whose dummy recording leaves out the
-        live step's query split and merge. Only while the model opted every MLA layer of its own
-        in (`MLAAttention.split_prefill_recording`) and each dense one can take
-        the prefill split (`MLAAttention.prefill_split_supported`: no
-        ``ATOM_USE_TRITON_GEMM``). Any other dense layer would run as one
-        region, which cannot serve a padded bucket: `forward_impl` takes no
-        live row count, so its FP8 prefill attention would quantize the
-        bucket's pad rows with the step's. Kimi-K3 opts every layer in;
-        Kimi-K3.1, whose layers all carry a DSA indexer, every layer whose
-        query is unscaled, the rows its attention cuts; GLM-5.3-Flash, whose
-        layers are all sparse, none. A drafter's layers, numbered past the
-        target's (`layer_offset`), do not count: the recording runs the target
-        alone."""
+        prefill alone. Nor under PCP, whose dummy recording leaves out the live
+        step's query split and merge. Only while the model opted every MLA
+        layer of its own in (`MLAAttention.split_prefill_recording`) and each
+        dense one can take the prefill split
+        (`MLAAttention.prefill_split_supported`: no ``ATOM_USE_TRITON_GEMM``).
+        Any other dense layer would run as one region, which cannot serve a
+        padded bucket: `forward_impl` takes no live row count, so its FP8
+        prefill attention would quantize the bucket's pad rows with the step's.
+        Kimi-K3 opts every layer in; Kimi-K3.1, whose layers all carry a DSA
+        indexer, every layer whose query is unscaled, the rows its attention
+        cuts; GLM-5.3-Flash, whose layers are all sparse, none. A drafter's
+        layers, numbered past the target's (`layer_offset`), do not count: the
+        recording runs the target alone."""
         config = self.model_runner.config
         if (
             config.parallel_config.data_parallel_size != 1

@@ -1768,6 +1768,8 @@ class ModelRunner:
         # Split the token budget across the seqs so >1 sequences never exceed it
         # (peak memory unchanged); a lone seq keeps up to max_model_len.
         seq_len = max(1, min(max_model_len, warmup_max_tokens // num_seqs))
+        # The rows the activation peak is measured at (`_prefill_token_graph_overhead`).
+        self.warmup_tokens = num_seqs * seq_len
 
         if warmup_max_tokens < max_model_len:
             logger.warning(
@@ -2344,12 +2346,15 @@ class ModelRunner:
 
     def _prefill_token_graph_overhead(self, activation_bytes: int) -> int:
         """What the prefill token graphs (`_record_tr_graphs`) hold once
-        recorded, after the KV cache is sized: their pool and graphs. Without
-        it they come out of the headroom a step's eager peak needs.
+        recorded, after the KV cache is sized: their pool and their graphs.
+        Left out of the budget, they come out of the headroom a step's eager
+        peak needs.
 
-        Twice one warmup forward's activations, scaled to the largest bucket:
-        Kimi-K3.1 TP8 + DCP8 measured 1.8 GiB per GPU for buckets up to 3072
-        rows, against 0.95 GiB scaled."""
+        The pool: three times one warmup forward's activations, scaled to the
+        largest bucket. The graphs: about 0.2 GiB a bucket outside torch's
+        allocator. Kimi-K3.1 TP8 + DCP8, 11 buckets up to 3072 rows, per GPU:
+        BF16 KV took 4.6 GiB (pool 2.45, 2.6 times the scaled activations;
+        graphs 2.1) against 5.0 reserved, FP8 KV 3.7."""
         if (
             self.config.disagg_is_decode
             or not self.attn_metadata_builder.supports_token_graph
@@ -2358,9 +2363,12 @@ class ModelRunner:
         sizes = self.prefill_token_buckets()
         if not sizes:
             return 0
-        # shortcut: a factor from one model's measurement; size it from the
+        # shortcut: both factors from one model's measurement; size it from the
         # recording itself once that can run before the KV cache is sized.
-        return int(2 * activation_bytes * sizes[0] / self.warmup_max_tokens())
+        # A runner that skips warmup (`_maybe_warmup`) measured no activations.
+        warmup = getattr(self, "warmup_tokens", None) or self.warmup_max_tokens()
+        pool = 3 * activation_bytes * sizes[0] / warmup
+        return int(pool + len(sizes) * 0.2 * (1 << 30))
 
     def freeze_gc_heap(self) -> int:
         """RPC target: freeze this worker's startup heap. Pauses here reached
