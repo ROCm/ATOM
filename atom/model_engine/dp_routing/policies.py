@@ -53,7 +53,9 @@ class SessionPolicy(LoadPolicy):
 
     `moved_credit(history, prompt)`: the tokens of a moved session's history
     the new rank loads (a tier's load floor and chunk); None credits it all.
-    A lower bound: the new rank's own cached prefix is not counted.
+    It assumes a cold new rank: the rank's own cached prefix is not counted,
+    and the floor is taken on the whole history, not on what lies past that
+    prefix. On a partly warm rank it can be off by less than the floor.
     """
 
     stateful = True

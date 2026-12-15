@@ -487,9 +487,12 @@ class CoreManager:
             sharing.get("session_migrate_margin") if sharing else None
         )
         if self._session_migrate_margin is not None:
-            tier = KVConnectorFactory.offload_tier(config)
-            # A pool copied between ranks (no offload tier) moves all of it.
-            self._session_move_tier = tier if tier.loads else None
+            # A pool copied between ranks (no offload tier) moves all of it; an
+            # offload Store that set the margin loads what its tier serves.
+            source = KVConnectorFactory.pool_sharing_source(config)
+            if KVConnectorFactory.is_offload_backend(source or ""):
+                tier = KVConnectorFactory.offload_tier(config)
+                self._session_move_tier = tier if tier.loads else None
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
         self._backlog = (

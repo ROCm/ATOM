@@ -98,6 +98,34 @@ class TestRegistry:
         }
         assert KVConnectorFactory.pool_sharing(config_with(cfg))["loads"]
 
+    def test_a_store_without_a_margin_leaves_routing_to_the_pool(self):
+        """A Store's hook answers None with no margin; the pool beside it in
+        a multi still sets the margin, and routing knows it came from the pool
+        (whose moves copy the whole history, not a Store load)."""
+        store = {
+            "kv_connector": "mooncake_store",
+            "kv_role": "offload",
+            "mooncake_store.master": "10.0.0.1:50051",
+            "mooncake_store.metadata": "http://10.0.0.1:8080/metadata",
+            "mooncake_store.local_hostname": "10.0.0.2",
+        }
+        pool = transfer(session_migrate_margin=0.1)
+        config = config_with({"kv_connector": "multi", "connectors": [store, pool]})
+        assert KVConnectorFactory.pool_sharing(config) == {
+            "loads": True,
+            "session_migrate_margin": 0.1,
+        }
+        assert KVConnectorFactory.pool_sharing_source(config) == "umbp_pool"
+        both = {
+            "kv_connector": "multi",
+            "connectors": [
+                {**store, "mooncake_store.session_migrate_margin": 0.2},
+                pool,
+            ],
+        }
+        with pytest.raises(ValueError, match="both offer DP routing"):
+            KVConnectorFactory.pool_sharing(config_with(both))
+
     def test_no_share_provides_and_shares_no_pool(self):
         config = config_with(transfer(share_ratio=0))
         assert KVConnectorFactory.pool_sharing(config) is None

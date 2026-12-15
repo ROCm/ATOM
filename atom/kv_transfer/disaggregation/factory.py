@@ -151,9 +151,10 @@ class KVConnectorFactory:
     # "module:function" taking the leaf's `kv_transfer_config`. Absent means 1.
     _chunk_tokens: ClassVar[dict[str, str]] = {}
     _lowers_hbm_hit_to_chunk: ClassVar[dict[str, bool]] = {}
-    # A backend that provides the paged pool and shares it across DP ranks:
-    # "module:function" taking the leaf's `kv_transfer_config`, returning what
-    # routing may count on (`pool_sharing`).
+    # A backend whose KV every DP rank can reach (a paged pool shared across
+    # ranks, or an offload Store they all load from): "module:function" taking
+    # the leaf's `kv_transfer_config`, returning what routing may count on
+    # (`pool_sharing`), or None when it offers nothing for that config.
     _shares_pool: ClassVar[dict[str, str]] = {}
     _classes_for: ClassVar[dict[str, tuple[str, str]]] = {}
     # A backend that stands in for another registered backend under some
@@ -232,10 +233,11 @@ class KVConnectorFactory:
             keeps_draft_window_state: The offload tier stores, or the P/D
                 transport moves, a draft window held as per-request state
                 (`topology_keeps_draft_window_state`).
-            shares_pool: ``"module:function"`` for a backend that provides the
-                paged pool and shares it across DP ranks, returning from the
-                leaf's ``kv_transfer_config`` what routing may count on
-                (`pool_sharing`).
+            shares_pool: ``"module:function"`` for a backend whose KV every DP
+                rank can reach (a paged pool shared across ranks, or an offload
+                Store they all load from), returning from the leaf's
+                ``kv_transfer_config`` what routing may count on
+                (`pool_sharing`), or None when it offers nothing.
             worker_class_for, scheduler_class_for: ``"module:function"``
                 returning the class to build for the engine config, for a
                 backend whose classes depend on the model; both or neither.
@@ -371,15 +373,42 @@ class KVConnectorFactory:
         rank may get before a session moves off it. From the registry and
         ``config`` alone; nothing is built.
         """
+        found = cls._pool_sharing_leaf(config)
+        return None if found is None else found[1]
+
+    @classmethod
+    def pool_sharing_source(cls, config: Any) -> str | None:
+        """The backend whose `pool_sharing` answer routing takes, or None."""
+        found = cls._pool_sharing_leaf(config)
+        return None if found is None else found[0]
+
+    @classmethod
+    def _pool_sharing_leaf(cls, config: Any) -> tuple[str, dict[str, Any]] | None:
+        """The one leaf whose `shares_pool` hook offers routing something. A
+        hook may answer None (a Store with no margin set), which leaves the
+        other leaves to answer.
+
+        Raises:
+            ValueError: Two leaves both offer routing a shared pool.
+        """
+        found = None
         for name, sub in cls.leaf_connectors(config) or ():
             target = cls._shares_pool.get(name)
             if target is None:
                 continue
             module, attr = target.split(":", 1)
-            return getattr(importlib.import_module(module), attr)(
+            sharing = getattr(importlib.import_module(module), attr)(
                 sub.kv_transfer_config
             )
-        return None
+            if sharing is None:
+                continue
+            if found is not None:
+                raise ValueError(
+                    f"KV connectors {found[0]} and {name} both offer DP routing "
+                    "a shared pool; configure session migration on one"
+                )
+            found = (name, sharing)
+        return found
 
     @classmethod
     def is_offload_backend(cls, name: str) -> bool:

@@ -543,9 +543,11 @@ def test_a_moved_session_is_credited_through_the_store_tier(margin):
         mgr.ctx.term()
 
 
-def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit():
+@pytest.mark.parametrize("beside_a_store", [False, True])
+def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(beside_a_store):
     """umbp_pool sets a margin but is no offload tier: a moved session's
-    history is copied whole, so no load floor or chunk bounds its credit."""
+    history is copied whole, so no load floor or chunk bounds its credit, even
+    beside a Store (no margin of its own) whose tier routing could find."""
     from atom.config import KVEventsConfig
     from atom.model_engine.engine_core_mgr import CoreManager
 
@@ -555,6 +557,9 @@ def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit():
         "share_ratio": 0.5,
         "session_migrate_margin": 0.2,
     }
+    if beside_a_store:
+        store = {"kv_connector": "mooncake_store", "kv_role": "offload", **_extra()}
+        kvc = {"kv_connector": "multi", "connectors": [store, kvc]}
     mgr = CoreManager.__new__(CoreManager)
     mgr._init_shared_state(
         SimpleNamespace(
