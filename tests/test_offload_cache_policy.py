@@ -79,6 +79,8 @@ def test_offload_configuration_keeps_lookup_scope_explicit(monkeypatch, rank_zer
             max_local_cpu_size=256,
             local_disk=None,
             max_local_disk_size=0,
+            enable_p2p=False,
+            enable_pd=False,
         ),
     )
     extra = {"lmcache.cache_policy": "ATOM_SLRU"}
