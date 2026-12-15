@@ -145,6 +145,11 @@ def test_tool_results_with_images_follow_their_calls():
         images.check_chat_images(
             [turn, result("b", _image(PNG)), result("a", _image(PNG))]
         )
+    # Ids are the client's JSON: one that is not a string is not an error here.
+    odd = [{**calls[0], "id": ["a"]}]
+    images.check_chat_images(
+        [ChatMessage(role="assistant", content="", tool_calls=odd), result(["a"])]
+    )
 
 
 def test_a_request_carries_at_most_600_images():

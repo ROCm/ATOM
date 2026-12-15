@@ -70,7 +70,7 @@ def check_chat_images(messages: Sequence[Any]) -> list[Any]:
                     for c in extra.get("tool_calls") or ()
                     if isinstance(c, Mapping)
                 )
-                calls = {i: at for at, i in enumerate(ids)}
+                calls = {i: at for at, i in enumerate(ids) if isinstance(i, str)}
         if isinstance(content, list) and any(map(_is_image, content)):
             if message.role not in ("user", "tool"):
                 raise ValueError(
@@ -78,7 +78,8 @@ def check_chat_images(messages: Sequence[Any]) -> list[Any]:
                     f"not in {message.role} messages"
                 )
             if message.role == "tool":
-                at = calls.get(extra.get("tool_call_id"), shown)
+                call = extra.get("tool_call_id")
+                at = calls.get(call, shown) if isinstance(call, str) else shown
                 if at < shown:
                     raise ValueError(
                         "tool results with images must follow the order of "
