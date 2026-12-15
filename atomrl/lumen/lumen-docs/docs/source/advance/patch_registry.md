@@ -364,12 +364,13 @@ checkpoint quant, embedding/output dequant hooks).
 from atomrl.lumen.patches import apply_training_patches
 
 # LLaMA 3.1 pretrain
-apply_training_patches(names={"fp8_param_gather_hook"})
+apply_training_patches(names={"fp8_param_gather_hook", "mxfp4_weight_cache_hook"})
 
-# LLaMA 2 LoRA finetune (all hooks; dependency order is automatic)
+# LLaMA 2 LoRA fine-tuning
 apply_training_patches(
     names={
         "fp8_param_gather_hook",
+        "mxfp4_weight_cache_hook",
         "fp8_param_storage_hook",
         "hip_graphs_hook",
         "val_loss_early_stop_hook",

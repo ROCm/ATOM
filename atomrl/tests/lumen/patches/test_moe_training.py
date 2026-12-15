@@ -16,6 +16,7 @@ from atomrl.lumen.patches import (
     PatchPhase,
     PatchRegistry,
     apply_args_patches,
+    apply_config_build,
     apply_model_build,
 )
 from torch import nn
@@ -104,8 +105,25 @@ def test_reapply_after_registry_reset_with_other_phases_loaded(monkeypatch):
         register_patch("unrelated", PatchPhase.IMPORT)(lambda: None)
         for _ in range(2):
             parser = ArgumentParser()
-            apply_args_patches(parser, names={"common_megatron_args"})
-            assert parser.parse_args([]).freeze_moe_router is False
+            apply_args_patches(
+                parser, names={"common_megatron_args", "llama_pretrain_args"}
+            )
+            args = parser.parse_args(
+                ["--size", "8b", "--nodes", "2", "--gpus-per-node", "8"]
+            )
+            assert (args.size, args.nodes, args.gpus_per_node) == ("8b", 2, 8)
+            assert args.freeze_moe_router is False
+            args.apply_rope_fusion = True
+            config = SimpleNamespace(
+                apply_rope_fusion=False,
+                persist_layer_norm=True,
+                bias_swiglu_fusion=True,
+            )
+            result = apply_config_build(config, args, tags={"lumen", "builder"})
+            assert result["lumen_gpt_config"].applied
+            assert config.apply_rope_fusion is True
+            assert config.persist_layer_norm is False
+            assert config.bias_swiglu_fusion is False
             assert _apply(model, Namespace())["moe_training"].applied
         assert PatchRegistry.get("unrelated").phase is PatchPhase.IMPORT
 
