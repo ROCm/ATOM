@@ -40,16 +40,19 @@ def _advance_ngram_state_kernel(
     dst = tl.load(Out + req * stride_out)
     valid = (dst >= 0) & (end > start)
     has = tl.load(Has + req) & (src >= 0)
-    offset = tl.load(Accepted + req) - 1 if SPEC else 0
+    acc = tl.load(Accepted + req) if SPEC else 1
+    offset = tl.maximum(acc - 1, 0) if SPEC else 0
     past = tl.load(
         State + src * stride_state_slot + (offset + j) * stride_state_col,
         valid & has & (j < WIDTH),
         EOS,
     )
     tl.store(Context + req * WIDTH + j, past, j < WIDTH)
-    # After verification, retain the history after the anchor plus every
-    # candidate. The next call selects the accepted prefix's window in-place.
-    position = (start + 1 if SPEC else end) - WIDTH + j
+    # Native ATOM (acc >= 1) commits token 0 immediately (start + 1); SGLang
+    # deferred commit (acc == 0) retains the pre-verify window from
+    # `start - WIDTH` so a full reject (step == -1) loses no history.
+    anchor = tl.where(acc == 0, start, start + 1) if SPEC else end
+    position = anchor - WIDTH + j
     token = tl.load(
         Ids + position * stride_ids,
         valid & (j < CAPACITY) & (position >= start) & (position < end),
@@ -57,7 +60,9 @@ def _advance_ngram_state_kernel(
     )
     # Snapshot the whole old window before updating an in-place slot. A short
     # chunk carries its oldest surviving tokens; a long one replaces it all.
-    carried = tl.gather(past, tl.minimum(WIDTH + position - start, WIDTH - 1), axis=0)
+    carried = tl.gather(
+        past, tl.minimum(tl.maximum(WIDTH + position - start, 0), WIDTH - 1), axis=0
+    )
     tl.store(
         State + dst * stride_state_slot + j * stride_state_col,
         tl.where(position >= start, token, carried),
@@ -505,7 +510,7 @@ def _conv(
     start = tl.load(Starts + req, valid_req, 0)
     src = tl.load(In + req * IS, valid_req, -1)
     dst = tl.load(Out + req * OS, valid_req, -1)
-    offset = tl.load(Accepted + req, valid_req, 1) - 1 if SPEC else 0
+    offset = tl.maximum(tl.load(Accepted + req, valid_req, 1) - 1, 0) if SPEC else 0
     has = tl.load(Has + req, valid_req, False) & (src >= 0)
     valid = valid_req & (dst >= 0) & (c < C)
     value = tl.full((B,), 0, tl.float32)
@@ -551,10 +556,12 @@ def _update(
     j = tl.arange(0, BL)
     start, end = tl.load(Starts + req), tl.load(Starts + req + 1)
     src, dst = tl.load(In + req * IS), tl.load(Out + req * OS)
-    offset = tl.load(Accepted + req) - 1 if SPEC else 0
+    acc = tl.load(Accepted + req) if SPEC else 1
+    offset = tl.maximum(acc - 1, 0) if SPEC else 0
     has = tl.load(Has + req) & (src >= 0)
     valid = (dst >= 0) & (end > start) & (c[:, None] < C) & (j[None, :] < CAPACITY)
-    pos = (start + 1 if SPEC else end) - L + j[None, :]
+    anchor = tl.where(acc == 0, start, start + 1) if SPEC else end
+    pos = anchor - L + j[None, :]
     x = tl.load(X + pos * C + c[:, None], valid & (pos >= start) & (pos < end), 0)
     old_pos = L + pos - start
     old = tl.load(
@@ -790,6 +797,7 @@ def _commit_ple_spec_state_kernel(
     NGRAM_CAP: tl.constexpr,
     HISTORY: tl.constexpr,
     CONV_CAP: tl.constexpr,
+    ALLOW_FULL_REJECT: tl.constexpr,
     BLOCK_C: tl.constexpr,
     BLOCK_NGRAM: tl.constexpr,
     BLOCK_CONV: tl.constexpr,
@@ -799,15 +807,22 @@ def _commit_ple_spec_state_kernel(
     src = tl.load(src_slots + req * src_stride).to(tl.int64)
     dst = tl.load(dst_slots + req * dst_stride).to(tl.int64)
     step = tl.load(steps + req * step_stride).to(tl.int64)
-    if src < 0 or dst < 0 or src >= num_slots or dst >= num_slots or step < 0:
+    if src < 0 or dst < 0 or src >= num_slots or dst >= num_slots:
         return
-    if src == dst and step == 0:
+    if ALLOW_FULL_REJECT:
+        if step < -1:
+            return
+    else:
+        if step < 0:
+            return
+    shift = step + 1
+    if src == dst and shift == 0:
         return
-    if channel_block == 0 and WIDTH > 0 and step + WIDTH <= NGRAM_CAP:
+    if channel_block == 0 and WIDTH > 0 and shift + WIDTH <= NGRAM_CAP:
         j = tl.arange(0, BLOCK_NGRAM).to(tl.int64)
         mask = j < WIDTH
         vals = tl.load(
-            ngram + src * ngram_stride_slot + (step + j) * ngram_stride_col,
+            ngram + src * ngram_stride_slot + (shift + j) * ngram_stride_col,
             mask=mask,
             other=0,
         )
@@ -816,7 +831,7 @@ def _commit_ple_spec_state_kernel(
             vals,
             mask=mask,
         )
-    if HISTORY > 0 and step + HISTORY <= CONV_CAP:
+    if HISTORY > 0 and shift + HISTORY <= CONV_CAP:
         c = (channel_block * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
         h = tl.arange(0, BLOCK_CONV).to(tl.int64)
         mask = (c[:, None] < CHANNELS) & (h[None, :] < HISTORY)
@@ -824,7 +839,7 @@ def _commit_ple_spec_state_kernel(
             conv
             + src * conv_stride_slot
             + c[:, None] * conv_stride_channel
-            + (step + h[None, :]) * conv_stride_pos,
+            + (shift + h[None, :]) * conv_stride_pos,
             mask=mask,
             other=0,
         )
@@ -847,17 +862,23 @@ def commit_ple_spec_state(
     *,
     history_width: int,
     conv_state_len: int,
+    allow_full_reject: bool = True,
 ) -> None:
     """Shift or snapshot accepted speculative PLE windows into `[0, width)`.
 
-    During TARGET_VERIFY (`num_accepted_tokens=ones`), `advance_ngram_state` and
-    `dilated_causal_conv1d` read the committed window from column 0 and write
-    `width + num_spec` columns covering every candidate token. After verify
-    resolves accepted step index `s` (`0 <= s <= num_spec`), columns
-    `[s, s + width)` hold the exact history after token `s`. Safe both for
-    in-place commit (`dst_slots is src_slots`, since every program loads all
-    `width`/`history` elements into registers before storing) and for radix
-    track snapshots (`dst_slots != src_slots`).
+    During deferred-commit TARGET_VERIFY (`num_accepted_tokens=zeros`),
+    `advance_ngram_state` and `dilated_causal_conv1d` read the committed window
+    from `[0, width)` and write `width + draft_token_num` columns: the
+    pre-verify window at `[0, width)` followed by every candidate token at
+    `[width, width + draft_token_num)`.
+
+    After verify resolves `step_indices` (`-1` for 0 accepted / full reject,
+    `0 .. draft_token_num - 1` for `1 .. draft_token_num` accepted), columns
+    `[step + 1, step + 1 + width)` hold the exact history after `step + 1`
+    accepted tokens. When `allow_full_reject=True` (live commit), `step == -1`
+    maps to shift 0 so the pre-verify window is preserved (or copied when
+    `dst_slots != src_slots`). When `allow_full_reject=False` (radix track
+    snapshot), `step < 0` skips the row so untracked slots are untouched.
     """
     n = int(src_slots.numel())
     if n == 0:
@@ -896,6 +917,7 @@ def commit_ple_spec_state(
         NGRAM_CAP=ngram_cap,
         HISTORY=history,
         CONV_CAP=conv_cap,
+        ALLOW_FULL_REJECT=allow_full_reject,
         BLOCK_C=32,
         BLOCK_NGRAM=triton.next_power_of_2(max(width, 1)),
         BLOCK_CONV=triton.next_power_of_2(max(history, 1)),

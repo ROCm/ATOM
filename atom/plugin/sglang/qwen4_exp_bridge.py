@@ -173,7 +173,9 @@ class _Qwen4ExpDecodeGraphBuffers:
         self.has_initial_state = torch.ones(
             (self.max_bs,), dtype=torch.bool, device=device
         )
-        self.num_accepted_tokens = torch.ones(
+        # 0 = deferred post-verify commit: keep pre-verify window in [0, width)
+        # so full reject (step == -1) preserves history without losing column 0.
+        self.num_accepted_tokens = torch.zeros(
             (self.max_bs,), dtype=torch.int32, device=device
         )
         self.active = True
@@ -1352,6 +1354,34 @@ def _mamba_physical_slots(pool: Any) -> int:
     return slots
 
 
+def _resolve_ple_req_pool(forward_batch: Any) -> Any:
+    backend = resolve_attn_backend(forward_batch)
+    linear = getattr(backend, "linear_attn_backend", None) or backend
+    pool = resolve_mamba_req_pool(forward_batch, linear)
+    if pool is None:
+        pool = getattr(linear, "req_to_token_pool", None)
+    if pool is None:
+        pool = getattr(forward_batch, "req_to_token_pool", None)
+    return pool
+
+
+def _register_ple_slot_state(
+    forward_batch: Any,
+    atom_config: Any,
+    conv_state: torch.Tensor,
+    ngram_state: torch.Tensor,
+) -> None:
+    pool = _resolve_ple_req_pool(forward_batch)
+    if pool is None:
+        return
+    from atom.plugin.sglang.qwen4_exp_pd import register_ple_slot_state
+
+    hf = _hf_text_config(atom_config)
+    eos = getattr(hf, "eos_token_id", 0)
+    eos = eos[0] if isinstance(eos, (list, tuple)) else eos
+    register_ple_slot_state(pool, conv_state, ngram_state, int(eos))
+
+
 def _ple_state_pool_slots(forward_batch: Any, idx: torch.Tensor | None) -> int:
     """PLE state rows: one per physical mamba slot, like Native's whole-pool state.
 
@@ -1365,11 +1395,7 @@ def _ple_state_pool_slots(forward_batch: Any, idx: torch.Tensor | None) -> int:
     does a conservative estimate apply, which may overallocate but never
     undersizes a configured pool.
     """
-    backend = resolve_attn_backend(forward_batch)
-    linear = getattr(backend, "linear_attn_backend", None) or backend
-    pool = resolve_mamba_req_pool(forward_batch, linear)
-    if pool is None:
-        pool = getattr(linear, "req_to_token_pool", None)
+    pool = _resolve_ple_req_pool(forward_batch)
     slots = _mamba_physical_slots(pool)
     if not slots:
         try:
@@ -1475,7 +1501,11 @@ def _ensure_ple_states(
     ngram = max(int(getattr(hf, "ngram_size", 3)), 1)
     state_len = (int(getattr(hf, "ple_conv_kernel_size", 4)) - 1) * ngram
     ngram_width = max(ngram - 1, 1)
-    num_spec = max(_get_qsa_graph_max_tokens_per_req() - 1, 0)
+    max_tokens_per_req = _get_qsa_graph_max_tokens_per_req()
+    # Deferred post-verify commit retains the full pre-verify window plus all
+    # `draft_token_num` candidate tokens so even a full reject (step == -1)
+    # preserves history.
+    extra_cols = max_tokens_per_req if max_tokens_per_req > 1 else 0
     rows = max(num_slots, 1)
     existing = getattr(model, "_atom_ple_conv_state", None)
     conv_state = _grow_once_tensor(
@@ -1484,7 +1514,7 @@ def _ensure_ple_states(
         shape=(
             rows,
             int(hf.hidden_size) * int(getattr(hf, "hc_count", 4)),
-            state_len + num_spec,
+            state_len + extra_cols,
         ),
         dtype=getattr(atom_config, "torch_dtype", None) or torch.bfloat16,
     )
@@ -1492,7 +1522,7 @@ def _ensure_ple_states(
     ngram_state = _grow_once_tensor(
         model,
         "_atom_ple_ngram_state",
-        shape=(rows, ngram_width + num_spec),
+        shape=(rows, ngram_width + extra_cols),
         dtype=torch.int64,
         fill=int(eos[0] if isinstance(eos, (list, tuple)) else eos),
     )
@@ -1507,10 +1537,10 @@ def _ensure_ple_states(
             int(conv_state.shape[0]),
             int(conv_state.shape[2]),
             state_len,
-            num_spec,
+            extra_cols,
             int(ngram_state.shape[1]),
             ngram_width,
-            num_spec,
+            extra_cols,
             rows,
             bool(_DECODE_GRAPH.active),
             bool(_is_capturing()),
@@ -1528,11 +1558,14 @@ def commit_ple_state_after_mtp_verify(
 ) -> None:
     """Commit accepted speculative PLE windows (and radix track snapshots).
 
-    During TARGET_VERIFY, PLE reads the committed window from column 0 and
-    writes `width + num_spec` columns covering every candidate token. After
-    verify determines `last_correct_step_indices`, shift `[step : step + width)`
-    down to `[0 : width)` so the next verify/decode step sees the exact history
-    of all accepted tokens rather than only token 0.
+    During deferred-commit TARGET_VERIFY (`num_accepted_tokens=zeros`), PLE
+    reads the committed window from `[0, width)` and writes
+    `width + draft_token_num` columns: the pre-verify window at `[0, width)`
+    followed by every candidate token. After verify resolves
+    `last_correct_step_indices` (`-1` for full reject, `0..T-1` for accepts),
+    shift `[step + 1 : step + 1 + width)` down to `[0 : width)` so the next
+    verify/decode step sees the exact accepted history (including preserving
+    the pre-verify window on full reject).
     """
     if model is None or slot_idx.numel() == 0:
         return
@@ -1562,6 +1595,7 @@ def commit_ple_state_after_mtp_verify(
             steps_to_track[:n],
             history_width=ngram_width,
             conv_state_len=conv_hist,
+            allow_full_reject=False,
         )
     commit_ple_spec_state(
         ngram_state,
@@ -1571,6 +1605,7 @@ def commit_ple_state_after_mtp_verify(
         steps,
         history_width=ngram_width,
         conv_state_len=conv_hist,
+        allow_full_reject=True,
     )
 
 
@@ -1589,10 +1624,11 @@ def _build_decode_graph_ple_metadata(
     bs = int(forward_batch.batch_size)
     num_slots = _ple_state_pool_slots(forward_batch, idx)
     conv_state, ngram_state = _ensure_ple_states(model, atom_config, num_slots)
+    _register_ple_slot_state(forward_batch, atom_config, conv_state, ngram_state)
     accepted = getattr(gdn_metadata, "num_accepted_tokens", None)
     if accepted is None and _is_target_verify(forward_batch):
-        # Eager verify used ones; reuse the persistent ones-buffer so capture
-        # does not allocate a fresh tensor whose address dies on replay.
+        # Reuse the persistent zeros-buffer (deferred post-verify commit) so
+        # capture does not allocate a fresh tensor whose address dies on replay.
         if _DECODE_GRAPH.num_accepted_tokens is None:
             raise RuntimeError(
                 "Flash PLE graph buffers must be allocated before TARGET_VERIFY"
@@ -1644,7 +1680,7 @@ def build_ple_metadata(
             return None
         _, idx = slots
         idx_in = idx
-        accepted = torch.ones(
+        accepted = torch.zeros(
             (int(forward_batch.batch_size),), dtype=torch.int32, device=idx.device
         )
     if idx is None:
@@ -1675,6 +1711,7 @@ def build_ple_metadata(
 
     num_slots = _ple_state_pool_slots(forward_batch, idx)
     conv_state, ngram_state = _ensure_ple_states(model, atom_config, num_slots)
+    _register_ple_slot_state(forward_batch, atom_config, conv_state, ngram_state)
     last_slot = max(int(conv_state.shape[0]) - 1, 0)
     if last_slot >= 0:
         idx = torch.where(idx < 0, idx, idx.clamp(max=last_slot))
