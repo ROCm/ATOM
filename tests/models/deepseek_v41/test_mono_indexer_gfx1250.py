@@ -18,14 +18,30 @@ pytestmark = pytest.mark.skipif(
 NATURAL = "natural"
 
 
-def make_case(rows, context, ratio, *, candidate=False, reindex=False, qlen=1, pad=True, max_len=None):
+def make_case(
+    rows,
+    context,
+    ratio,
+    *,
+    candidate=False,
+    reindex=False,
+    qlen=1,
+    pad=True,
+    max_len=None,
+):
     from aiter.tuned_gemm import tgemm
 
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
-    from atom.model_ops.blockscale import native_quant_linear, quantize_fp4, quantize_fp8
+    from atom.model_ops.blockscale import (
+        quantize_fp4,
+        quantize_fp8,
+    )
     from atom.model_ops.deepseek_v41.candidate_table import bind_candidates
     from atom.model_ops.deepseek_v41.index_plane import IndexUnits
-    from atom.model_ops.deepseek_v41.paged_scoring import quantize_query_fp4, score_topk_quantized
+    from atom.model_ops.deepseek_v41.paged_scoring import (
+        quantize_query_fp4,
+        score_topk_quantized,
+    )
     from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
     from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
     from atom.models.deepseek_v41.config import AttentionMode, LayerAttentionSpec
@@ -45,7 +61,12 @@ def make_case(rows, context, ratio, *, candidate=False, reindex=False, qlen=1, p
     raw = torch.randn(128, 32, 40, 32, device=dev).bfloat16() * 0.03
     amax = raw.float().abs().amax((1, 3))
     ws = (2 ** torch.ceil(torch.log2(amax / 448))).to(torch.float8_e8m0fnu)
-    w = (raw.float() / ws.float()[:, None, :, None]).to(torch.float8_e4m3fn).reshape(4096, 1280).contiguous()
+    w = (
+        (raw.float() / ws.float()[:, None, :, None])
+        .to(torch.float8_e4m3fn)
+        .reshape(4096, 1280)
+        .contiguous()
+    )
     iw = torch.randn(32, 5120, device=dev).bfloat16() * 0.03
     indexer = SimpleNamespace(
         spec=spec, heads=32, head_dim=128, topk=512, block_size=8, topk_blocks=2048, weights_scale=1 / 64,
@@ -60,7 +81,13 @@ def make_case(rows, context, ratio, *, candidate=False, reindex=False, qlen=1, p
 
     indexer._publish = publish
     rope = RotaryEmbedding(
-        64, context + 128, base=160000.0, original_length=65536, factor=16.0, beta_fast=32, beta_slow=1
+        64,
+        context + 128,
+        base=160000.0,
+        original_length=65536,
+        factor=16.0,
+        beta_fast=32,
+        beta_slow=1,
     ).cuda()
     model = SimpleNamespace(
         layers=[SimpleNamespace(attn=SimpleNamespace(indexer=indexer, spec=spec))],
@@ -90,9 +117,14 @@ def make_case(rows, context, ratio, *, candidate=False, reindex=False, qlen=1, p
         running_tokens=rows, requests=(1,),
     )  # fmt: skip
     values, scales = quantize_fp4(
-        torch.randn(width, 128, device=dev).bfloat16(), group_size=32, scale_dtype=torch.float8_e8m0fnu
+        torch.randn(width, 128, device=dev).bfloat16(),
+        group_size=32,
+        scale_dtype=torch.float8_e8m0fnu,
     )
-    values, scales = values.view(torch.uint8).contiguous(), scales.view(torch.uint8).contiguous()
+    values, scales = (
+        values.view(torch.uint8).contiguous(),
+        scales.view(torch.uint8).contiguous(),
+    )
     units = IndexUnits(values.view(-1, 8, 64), scales.view(-1, 8, 4), NATURAL)
     cache = SimpleNamespace(
         geometry=geo, num_pages=pages, kv_fp8=False, packed=False, index_units={spec.kv_owner: units},
@@ -102,14 +134,21 @@ def make_case(rows, context, ratio, *, candidate=False, reindex=False, qlen=1, p
     def candidates(step, source, ratio):
         if source not in step.candidate_blocks:
             step.candidate_blocks[source] = bind_candidates(
-                step.candidates[source], table, batch, geo.index_blocks_per_page(ratio), visible, rows_per_block=8
+                step.candidates[source],
+                table,
+                batch,
+                geo.index_blocks_per_page(ratio),
+                visible,
+                rows_per_block=8,
             )
         return step.candidate_blocks[source]
 
     cache.candidate_blocks = candidates
     if reindex:
         count = min(2048, (int(visible.max()) + 7) // 8)
-        ids = torch.linspace(0, max((int(visible.max()) - 1) // 8, 0), count, device=dev).int()
+        ids = torch.linspace(
+            0, max((int(visible.max()) - 1) // 8, 0), count, device=dev
+        ).int()
         chosen = torch.full((rows, 2048), -1, device=dev, dtype=torch.int32)
         chosen[:, :count] = ids
         if pad and rows > 1:
@@ -122,9 +161,19 @@ def make_case(rows, context, ratio, *, candidate=False, reindex=False, qlen=1, p
         # (aiter's group32 FP8 GEMM is gfx950-only: the MXFP8 product in FP32 here)
         xq = qr[0].float().view(rows, 40, 32) * qrs[0].float().view(rows, 40, 1)
         wq = w.float().view(128, 32, 40, 32) * ws.float().view(128, 1, 40, 1)
-        query = (xq.view(rows, 1280) @ wq.view(4096, 1280).T).bfloat16().view(rows, 32, 128)
-        weights = tgemm.mm(hidden, iw, None, otype=torch.bfloat16)[0] if weights_override is None else weights_override
-        q = quantize_query_fp4(query, rope, positions, layout=NATURAL) if query_override is None else query_override
+        query = (
+            (xq.view(rows, 1280) @ wq.view(4096, 1280).T).bfloat16().view(rows, 32, 128)
+        )
+        weights = (
+            tgemm.mm(hidden, iw, None, otype=torch.bfloat16)[0]
+            if weights_override is None
+            else weights_override
+        )
+        q = (
+            quantize_query_fp4(query, rope, positions, layout=NATURAL)
+            if query_override is None
+            else query_override
+        )
         sq = qlen if rows % qlen == 0 and not pad else 1
         st = table if sq == qlen else table[batch.clamp_min(0).long()]
         ragged = (
@@ -166,8 +215,12 @@ CASES = [
 
 
 @pytest.mark.parametrize("rows,context,ratio,candidate,reindex,qlen", CASES)
-def test_gfx1250_indexer_matches_native_and_graph(rows, context, ratio, candidate, reindex, qlen, mixed=False):
-    case = make_case(rows, context, ratio, candidate=candidate, reindex=reindex, qlen=qlen)
+def test_gfx1250_indexer_matches_native_and_graph(
+    rows, context, ratio, candidate, reindex, qlen, mixed=False
+):
+    case = make_case(
+        rows, context, ratio, candidate=candidate, reindex=reindex, qlen=qlen
+    )
     if mixed:
         lengths = torch.tensor(
             [1, 511, 512, 513, 8191, 8192, 8193, 16383, 16384, 16385, 32767, 65536, 81920, 4096, 32768, 1024, 0],
@@ -180,7 +233,15 @@ def test_gfx1250_indexer_matches_native_and_graph(rows, context, ratio, candidat
 
     def run():
         r.begin_step(rows, case.cache, case.step)
-        assert r.run(case.indexer, case.hidden, case.qr, case.qrs, case.cache, case.step, case.rope)
+        assert r.run(
+            case.indexer,
+            case.hidden,
+            case.qr,
+            case.qrs,
+            case.cache,
+            case.step,
+            case.rope,
+        )
 
     def check():
         q, _w, _query, _sel = case.native()
@@ -190,7 +251,11 @@ def test_gfx1250_indexer_matches_native_and_graph(rows, context, ratio, candidat
         assert smis <= max(1, q[1].numel() // 2000), smis
         vmis = (mq[0] != q[0].view(torch.uint8)).sum().item()
         assert vmis <= max(0.002 * q[0].numel(), 16), vmis
-        ref_iw = (case.hidden[0].float() @ case.indexer.weights_proj.weight.float().T).bfloat16().float()
+        ref_iw = (
+            (case.hidden[0].float() @ case.indexer.weights_proj.weight.float().T)
+            .bfloat16()
+            .float()
+        )
         torch.testing.assert_close(r.iwo[:rows].float(), ref_iw, rtol=0.008, atol=1e-6)
         # the scorer and selection on the same query and head weights: exact
         _, _, _, (same, chosen) = case.native(mq, r.iwo[:rows])
@@ -202,9 +267,25 @@ def test_gfx1250_indexer_matches_native_and_graph(rows, context, ratio, candidat
             if bad and os.environ.get("IXDBG"):
                 b0 = bad[0]
                 d = (mine[b0] != chosen[b0]).nonzero().flatten()
-                print("bad rows", bad, "row", b0, "vis", case.step.visible[ratio][b0].item(), "first diff", d[:8].tolist())
-                print("mine", mine[b0, d[:8]].tolist(), "ref", chosen[b0, d[:8]].tolist())
-                print("counts mine", (mine[b0] >= 0).sum().item(), "ref", (chosen[b0] >= 0).sum().item())
+                print(
+                    "bad rows",
+                    bad,
+                    "row",
+                    b0,
+                    "vis",
+                    case.step.visible[ratio][b0].item(),
+                    "first diff",
+                    d[:8].tolist(),
+                )
+                print(
+                    "mine", mine[b0, d[:8]].tolist(), "ref", chosen[b0, d[:8]].tolist()
+                )
+                print(
+                    "counts mine",
+                    (mine[b0] >= 0).sum().item(),
+                    "ref",
+                    (chosen[b0] >= 0).sum().item(),
+                )
             assert not bad, bad
 
     run()
@@ -226,7 +307,9 @@ def test_gfx1250_indexer_matches_native_and_graph(rows, context, ratio, candidat
 
 @pytest.mark.parametrize("ratio,candidate", [(2, False), (1, True)])
 def test_gfx1250_indexer_mixed_selection_depths(ratio, candidate):
-    test_gfx1250_indexer_matches_native_and_graph(17, 163840, ratio, candidate, False, 1, mixed=True)
+    test_gfx1250_indexer_matches_native_and_graph(
+        17, 163840, ratio, candidate, False, 1, mixed=True
+    )
 
 
 @pytest.mark.parametrize("rows,context,ratio", [(1, 1024, 1), (8, 2048, 2)])

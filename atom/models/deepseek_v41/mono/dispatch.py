@@ -381,7 +381,6 @@ def install_mono_decode(
     (``_standalone_indexer``), it wraps the result for the steps the mono
     layers do not take."""
     from atom.models.deepseek_v41.mono import gfx1250
-
     from atom.models.deepseek_v41.mono.gfx1250 import index_dispatch
 
     if gfx1250.enabled() or index_dispatch.enabled():

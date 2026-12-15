@@ -37,7 +37,9 @@ def refusal(atom_config) -> str | None:
     from atom.model_ops.indexer.layout import NATURAL
 
     if getattr(atom_config, "index_cache_dtype", None) != "fp4":
-        return f"index cache {getattr(atom_config, 'index_cache_dtype', None)} (FP4 only)"
+        return (
+            f"index cache {getattr(atom_config, 'index_cache_dtype', None)} (FP4 only)"
+        )
     if getattr(atom_config, "index_cache_layout", None) != NATURAL:
         return f"index layout {getattr(atom_config, 'index_cache_layout', None)} (OPUS natural only)"
     if getattr(atom_config, "pipeline_parallel_size", 1) > 1:
@@ -73,11 +75,16 @@ class Gfx1250IndexerModel(nn.Module):
         from atom.models.deepseek_v41.mono.decode_step import step_supported
 
         rows = input_ids.numel()
-        if not (step_supported(rows, MAX_ROWS, embeds=inputs_embeds is not None) and self._ix.ready(rows)):
+        if not (
+            step_supported(rows, MAX_ROWS, embeds=inputs_embeds is not None)
+            and self._ix.ready(rows)
+        ):
             return self._native(input_ids, positions, inputs_embeds)
         md = get_forward_context().attn_metadata
         indexer = self._ix.runner
-        indexer.begin_step(rows, md.cache, md.step, getattr(md, "engram_embeddings", None))
+        indexer.begin_step(
+            rows, md.cache, md.step, getattr(md, "engram_embeddings", None)
+        )
         md.step.indexer = indexer
         try:
             return self._native(input_ids, positions, inputs_embeds)
