@@ -210,6 +210,23 @@ pub fn is_transport_failure(status: &tonic::Status) -> bool {
     std::error::Error::source(status).is_some()
 }
 
+/// Whether the call behind `status` never reached the worker: the channel
+/// could not open a connection to it (refused, unreachable, or past the
+/// connect timeout), so no request went out. tonic's connector reports every
+/// such failure as a [`tonic::ConnectError`], which stays in the status's
+/// source chain. A call that failed on an open connection may have reached
+/// the worker, and is not one.
+pub fn never_reached_worker(status: &tonic::Status) -> bool {
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error.is::<tonic::ConnectError>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// gRPC client of one vLLM engine server, over
 /// [`connections_per_worker`] connections.
 #[derive(Clone)]

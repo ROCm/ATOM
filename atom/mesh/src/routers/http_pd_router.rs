@@ -572,17 +572,38 @@ impl PrefillTask {
         }
     }
 
-    /// Lets P finish on its own (an HTTP prefill may still be draining),
-    /// within [`RELEASED_PREFILL_DEADLINE`], and returns its failure, which
-    /// never resolves if P succeeds.
-    fn detach(mut self) -> impl std::future::Future<Output = PrefillError> + Send + 'static {
-        self.handle.take();
+    /// Hands P to a streamed reply once D answered: P's failure, which never
+    /// resolves if P succeeds, and the task itself when the pair's policy
+    /// aborts. The reply's body then owns P, so the client leaving or D's
+    /// stream failing after D's headers drops the task and aborts a P still
+    /// running, as over gRPC. Under a policy that releases, P is released
+    /// now: it finishes on its own (an HTTP prefill may still be draining),
+    /// within [`RELEASED_PREFILL_DEADLINE`].
+    fn into_stream_parts(
+        mut self,
+    ) -> (
+        impl std::future::Future<Output = PrefillError> + Send + 'static,
+        Option<Self>,
+    ) {
         let failed = std::mem::replace(&mut self.failed, futures_util::future::Fuse::terminated());
-        async move {
+        let failure = async move {
             match failed.await {
                 Ok(error) => error,
                 Err(_) => std::future::pending().await,
             }
+        };
+        if self.abort_on_release {
+            return (failure, Some(self));
+        }
+        self.handle.take();
+        (failure, None)
+    }
+
+    /// Aborts P whatever the pair's policy: D never got the request, so
+    /// nothing will pull P's KV.
+    fn abort(mut self) {
+        if let Some(task) = self.handle.take() {
+            task.abort();
         }
     }
 
@@ -658,23 +679,29 @@ fn limit_kv_wait<E: Send + 'static>(
     })
 }
 
-/// `stream`, ended with P's error frame as soon as `failure` resolves; D's
-/// stream is dropped then, including while it is waiting for KV.
+/// `stream`, ended with P's error frame as soon as P fails; D's stream is
+/// dropped then, including while it is waiting for KV. Under a pair policy
+/// that aborts, the returned stream owns P's task, so dropping it (the client
+/// left, or D's stream ended) aborts a P still running
+/// ([`PrefillTask::into_stream_parts`]).
 fn abort_stream_on<E: Send + 'static>(
     stream: impl futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
-    failure: impl std::future::Future<Output = PrefillError> + Send + 'static,
+    prefill: PrefillTask,
 ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send {
+    let (failure, owned) = prefill.into_stream_parts();
     futures_util::stream::unfold(
-        (Some(stream.boxed()), Box::pin(failure)),
-        |(stream, mut failure)| async move {
+        (Some(stream.boxed()), Box::pin(failure), owned),
+        |(stream, mut failure, owned)| async move {
             let mut stream = stream?;
             tokio::select! {
                 biased;
                 error = &mut failure => {
                     drop(stream);
-                    Some((Ok(error.sse_event()), (None, failure)))
+                    Some((Ok(error.sse_event()), (None, failure, owned)))
                 }
-                chunk = stream.next() => chunk.map(|chunk| (chunk, (Some(stream), failure))),
+                chunk = stream.next() => {
+                    chunk.map(|chunk| (chunk, (Some(stream), failure, owned)))
+                }
             }
         },
     )
@@ -1475,12 +1502,21 @@ impl PDRouter {
         let res = match decode_result {
             Ok(r) => r,
             Err(e) => {
+                // A D the router could not connect to never got the request,
+                // so nothing will pull P's KV: releasing P would only hold its
+                // blocks until vLLM's abort timeout. P is aborted then,
+                // whatever the policy; otherwise D may have the request.
+                let unsent = e.is_connect();
                 error!(
                     decode_url = %decode.url(),
                     error = %e,
                     error_debug = ?e,
+                    unsent,
                     "vLLM decode request failed"
                 );
+                if unsent {
+                    prefill_task.abort();
+                }
 
                 return error::bad_gateway(
                     "decode_server_error",
@@ -1514,7 +1550,7 @@ impl PDRouter {
                 }
                 None => stream.right_stream(),
             };
-            let stream = abort_stream_on(stream, prefill_task.detach());
+            let stream = abort_stream_on(stream, prefill_task);
             self.create_streaming_response(
                 stream,
                 status,

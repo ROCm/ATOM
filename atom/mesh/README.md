@@ -306,13 +306,16 @@ prefill and decode at once, and follows one pair policy, read when the router
 starts, over either transport:
 
 - Once the pair no longer needs a prefill that still runs (decode failed, or
-  the client went away), the router releases it by default: it finishes its
-  one token, within 30 minutes. Aborting a prefill whose KV decode may be
-  pulling holds one of vLLM's Mooncake sender tasks until
-  `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`, and a burst of such aborts stalls every
-  later pull from that prefill. `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL=1`
-  aborts it instead. A prefill whose decode request could not be built is not
-  sent.
+  the client went away, before or after decode answered), the router releases
+  it by default: it finishes its one token, within 30 minutes. Aborting a
+  prefill whose KV decode may be pulling holds one of vLLM's Mooncake sender
+  tasks until `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`, and a burst of such aborts
+  stalls every later pull from that prefill.
+  `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL=1` aborts it instead.
+- A decode the router could not connect to never got the request, so nothing
+  will pull its prefill's KV: that prefill is aborted at once, whatever the
+  policy. A prefill whose decode request could not be built, or whose decode
+  gRPC client could not be had, is not sent.
 - `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default) fails a streamed
   request whose decode has sent nothing that long after its prefill finished,
   and aborts decode; a non-streamed decode answers only with its whole reply,

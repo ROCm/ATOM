@@ -458,6 +458,7 @@ struct Proxy {
     url: String,
     conns: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
     accepted: Arc<std::sync::atomic::AtomicUsize>,
+    listener: tokio::task::AbortHandle,
 }
 
 impl Proxy {
@@ -468,7 +469,7 @@ impl Proxy {
         let conns: Arc<Mutex<Vec<tokio::task::AbortHandle>>> = Arc::default();
         let accepted: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
         let (c, a) = (conns.clone(), accepted.clone());
-        tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             loop {
                 let Ok((mut inbound, _)) = listener.accept().await else {
                     return;
@@ -486,7 +487,15 @@ impl Proxy {
             url: format!("grpc://{addr}"),
             conns,
             accepted,
+            listener: listener.abort_handle(),
         }
+    }
+
+    /// Stop listening and close every connection: the worker is gone, and
+    /// a new connection to it is refused.
+    fn close(&self) {
+        self.listener.abort();
+        self.cut();
     }
 
     /// Close every connection through the proxy.
@@ -984,6 +993,125 @@ async fn decode_failure_aborts_the_running_prefill_when_the_policy_says_so() {
     }
     assert!(p.aborted("req-1").await, "the prefill must be aborted");
     wait_until(|| pw.load() == 0).await;
+}
+
+/// A decode the router cannot connect to (its connection went away and it no
+/// longer accepts one) never got the request, so nothing will pull P's KV:
+/// P is aborted at once, under the default policy too, which releases a P
+/// whose decode may have the request.
+#[tokio::test]
+async fn decode_that_refuses_the_connection_aborts_the_running_prefill_under_any_policy() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 5000,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Hang).await;
+    let proxy = Proxy::spawn(&d.url).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let pw = prefill_worker(&p, bport);
+    let dw = grpc_worker(&proxy.url, WorkerType::Decode);
+    let engine = engine_for(std::slice::from_ref(&pw)).await;
+    // The worker's decode client is had (connected), then decode goes away.
+    super::vllm_client(&dw, "decode").await.unwrap();
+    proxy.close();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    match dispatch(&engine, &pair(&pw, &dw), &mut payload(true)).await {
+        Err(EngineError::DecodeError(m)) => assert!(m.contains("connection"), "{m}"),
+        Err(other) => panic!("expected DecodeError, got {other:?}"),
+        Ok(_) => panic!("a decode that cannot be reached must fail the dispatch"),
+    }
+    // Released, P would hold its load for its whole 5 s.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while pw.load() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the prefill was not aborted");
+    if p.request_count() == 1 {
+        assert!(p.aborted("req-1").await, "the prefill must be aborted");
+    }
+}
+
+/// A decode whose client cannot be had (nothing listens there) fails the
+/// pair before prefill is sent.
+#[tokio::test]
+async fn decode_without_a_client_fails_the_pair_before_prefill_is_sent() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let pw = prefill_worker(&p, bport);
+    let dw = grpc_worker(&format!("grpc://{closed}"), WorkerType::Decode);
+    let engine = engine_for(std::slice::from_ref(&pw)).await;
+
+    match dispatch(&engine, &pair(&pw, &dw), &mut payload(true)).await {
+        Err(EngineError::ConnectionAcquireFailed(url)) => {
+            assert!(url.contains(&closed.to_string()))
+        }
+        Err(other) => panic!("expected ConnectionAcquireFailed, got {other:?}"),
+        Ok(_) => panic!("a decode without a client must fail the dispatch"),
+    }
+    assert_eq!(p.request_count(), 0, "prefill must not be sent");
+    assert_eq!((pw.load(), dw.load()), (0, 0));
+}
+
+/// A vLLM pair's decode carries the plan's prompt tokens (the decode charge
+/// every P/D pair takes) until its reply ends; P's load ends with P.
+#[tokio::test]
+async fn vllm_pair_charges_decode_the_prompt_until_its_reply_ends() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Decode {
+        tokens: vec![1, 2],
+        delay_ms: 0,
+        then_hang: true,
+    })
+    .await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    let engine = engine_for(std::slice::from_ref(&pw)).await;
+    let plan = match pair(&pw, &dw) {
+        PlacementPlan::Pair {
+            prefill,
+            decode,
+            prefill_policy,
+            decode_policy,
+            ..
+        } => PlacementPlan::Pair {
+            prefill,
+            decode,
+            prefill_policy,
+            decode_policy,
+            prefill_tokens: 3,
+            decode_tokens: Some(3),
+        },
+        single => single,
+    };
+
+    let mut handle = dispatch(&engine, &plan, &mut payload(true)).await.unwrap();
+    assert!(matches!(
+        handle.next().await,
+        Some(Ok(TokenChunk::Partial { .. }))
+    ));
+    wait_until(|| pw.load() == 0).await;
+    assert_eq!(pw.prefill_tokens(), 0);
+    assert_eq!((dw.load(), dw.decode_kv_tokens()), (1, 3));
+    drop(handle);
+    wait_until(|| dw.load() == 0).await;
+    assert_eq!(dw.decode_kv_tokens(), 0);
 }
 
 /// The client going away mid-reply aborts decode and releases prefill.

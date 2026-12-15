@@ -30,7 +30,11 @@
 //!     policy says (`VllmAdapter`'s `PushPairPolicy`, read from
 //!     `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL` when the router is built, and
 //!     followed by the HTTP P/D router too; `vllm::MOONCAKE_PAIR_POLICY` says
-//!     why release is the default).
+//!     why release is the default);
+//!   - a decode the router could not connect to never got the request, so
+//!     nothing will pull P's KV: prefill is aborted whatever the policy. A
+//!     decode client that cannot be had at all fails the pair before
+//!     prefill is sent.
 //! - The policy's KV wait limit (`ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS`, off
 //!   by default): a streamed decode that has not answered that long after its
 //!   prefill finished is aborted and the request fails, rather than waiting
@@ -50,7 +54,9 @@ use tracing::{debug, warn};
 
 use super::payload_to_proto::{to_vllm_decode_leg, to_vllm_prefill_leg};
 use super::proto_stream_wrapper::ProtoStream;
-use super::vllm_engine::{is_transport_failure, AbortOnDropStream, VllmEngineClient};
+use super::vllm_engine::{
+    is_transport_failure, never_reached_worker, AbortOnDropStream, VllmEngineClient,
+};
 use super::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
 use super::{ProtoErrorRole, ProtoStreamSource};
 use crate::core::placement::backend::vllm::{
@@ -215,6 +221,15 @@ impl PrefillTask {
             stop: Some(stop),
             finished: false,
             abort_on_release,
+        }
+    }
+
+    /// Aborts the leg whatever the pair policy, unless it already finished.
+    fn abort(mut self) {
+        if let Some(stop) = self.stop.take() {
+            if !self.finished {
+                let _ = stop.send(());
+            }
         }
     }
 
@@ -390,12 +405,21 @@ pub(crate) async fn dispatch_vllm_mooncake(
             answer = &mut decode_call => match answer {
                 Ok(stream) => break stream,
                 Err(status) => {
+                    // A decode that never got the request will never pull P's
+                    // KV: releasing P would only hold its blocks until vLLM's
+                    // abort timeout. P is aborted then, whatever the policy.
+                    let unsent = never_reached_worker(&status);
                     warn!(
                         request_id = %payload.request_id, decode = %decode.url(), %status,
-                        transport = is_transport_failure(&status),
-                        "vLLM decode failed; releasing prefill"
+                        transport = is_transport_failure(&status), unsent,
+                        "vLLM decode failed; {} prefill",
+                        if unsent { "aborting" } else { "releasing" }
                     );
-                    drop(prefill_task);
+                    if unsent {
+                        prefill_task.abort();
+                    } else {
+                        drop(prefill_task);
+                    }
                     return Err(leg_error(ProtoErrorRole::Decode, decode.url(), status));
                 }
             },

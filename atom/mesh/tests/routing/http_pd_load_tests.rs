@@ -1680,6 +1680,67 @@ async fn vllm_decode_failure_releases_the_running_prefill_unless_the_policy_abor
     }
 }
 
+/// A streamed pair's reply owns its prefill under a pair policy that aborts:
+/// the client leaving after D's headers, D's stream still open, aborts the P
+/// still running, as over gRPC. Under the default policy that P is released
+/// and runs on.
+#[tokio::test]
+async fn vllm_streamed_reply_dropped_after_decode_answered_aborts_prefill_only_under_an_aborting_policy(
+) {
+    let aborting = PushPairPolicy {
+        abort_released_prefill: true,
+        ..MOONCAKE_PAIR_POLICY
+    };
+    for (kind, aborted) in [
+        (DispatchKind::Vllm, false),
+        (DispatchKind::VllmWith(aborting), true),
+    ] {
+        let (mut p, mut d) = servers().await;
+        let task = dispatch(kind, &p, &d, true);
+        p.wait_entered().await;
+        d.wait_entered().await;
+        let (response, tx) = stream_response(StatusCode::OK);
+        d.respond(response);
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // The client goes away after D's headers.
+        drop(response);
+        timeout(Duration::from_secs(5), tx.closed())
+            .await
+            .expect("the decode stream was not dropped");
+        wait_load(&d.worker, 0).await;
+        if aborted {
+            p.wait_handler_dropped().await;
+            wait_load(&p.worker, 0).await;
+            continue;
+        }
+        let dropped = timeout(Duration::from_millis(300), p.handler_dropped.notified());
+        assert!(dropped.await.is_err(), "the released P was aborted");
+        assert_eq!(p.worker.load(), 1, "the released P still runs");
+        p.respond(prefill_response());
+        wait_load(&p.worker, 0).await;
+    }
+}
+
+/// A decode the router could not connect to never got the request, so
+/// nothing will pull P's KV: P is aborted at once, under the default policy
+/// too, which releases a P whose decode may have the request.
+#[tokio::test]
+async fn vllm_decode_refusing_the_connection_aborts_the_prefill_under_any_policy() {
+    for streaming in [false, true] {
+        let (p, mut d) = servers().await;
+        // D no longer listens: connecting to it is refused.
+        d.task.abort();
+        let _ = (&mut d.task).await;
+        let task = dispatch(DispatchKind::Vllm, &p, &d, streaming);
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        // Released, P would hold its load until it answers, which it never does.
+        wait_load(&p.worker, 0).await;
+        assert_eq!(d.worker.load(), 0);
+    }
+}
+
 /// A streamed decode that has not sent its first bytes within the policy's KV
 /// wait limit after P finished ends with a 504 error frame, and D is dropped.
 /// Once D answered, its later bytes are not limited.
