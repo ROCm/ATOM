@@ -111,7 +111,7 @@ pub trait Worker: Send + Sync + fmt::Debug {
     fn url(&self) -> &str;
     /// Get the worker's API key
     fn api_key(&self) -> &Option<String>;
-    /// Get the worker's type (Regular, Prefill, or Decode)
+    /// Get the worker's type (Regular, Prefill, Decode or Encode)
     /// Returns a reference to avoid cloning on every access
     fn worker_type(&self) -> &WorkerType;
 
@@ -176,6 +176,29 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Reset the load counter to 0 (for sync/recovery)
     fn reset_load(&self) {}
 
+    /// Prompt tokens placed on this worker whose prefill has not finished.
+    fn prefill_tokens(&self) -> usize;
+
+    /// Charge prefill tokens; pair with `release_prefill_tokens` through a
+    /// [`WorkerLoadGuard`] so every charge is released once.
+    fn charge_prefill_tokens(&self, tokens: usize);
+
+    /// Release tokens taken by `charge_prefill_tokens`.
+    fn release_prefill_tokens(&self, tokens: usize);
+
+    /// KV tokens reserved on this worker for requests whose decode has not finished.
+    fn decode_kv_tokens(&self) -> usize;
+
+    /// In-flight requests reserved here without a prompt length.
+    fn decode_untokenized(&self) -> usize;
+
+    /// Charge a decode request's prompt tokens; `None` counts it as untokenized.
+    /// Pair with [`Self::release_decode_tokens`] through a [`WorkerLoadGuard`].
+    fn charge_decode_tokens(&self, tokens: Option<usize>);
+
+    /// Release a charge taken by [`Self::charge_decode_tokens`].
+    fn release_decode_tokens(&self, tokens: Option<usize>);
+
     /// Get the worker routing key load tracker
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad;
 
@@ -187,6 +210,11 @@ pub trait Worker: Send + Sync + fmt::Debug {
 
     /// Get worker-specific metadata
     fn metadata(&self) -> &WorkerMetadata;
+
+    /// Whether this is an ATOM worker.
+    fn is_atom(&self) -> bool {
+        self.metadata().runtime_type == RuntimeType::Atom
+    }
 
     /// Get the circuit breaker for this worker
     fn circuit_breaker(&self) -> &CircuitBreaker;
@@ -355,6 +383,8 @@ pub enum RuntimeType {
     Sglang,
     /// vLLM runtime
     Vllm,
+    /// ATOM's own gRPC service, `atom.grpc.v1.AtomEngine`
+    Atom,
 }
 
 impl fmt::Display for RuntimeType {
@@ -362,6 +392,7 @@ impl fmt::Display for RuntimeType {
         match self {
             RuntimeType::Sglang => write!(f, "sglang"),
             RuntimeType::Vllm => write!(f, "vllm"),
+            RuntimeType::Atom => write!(f, "atom"),
         }
     }
 }
@@ -375,6 +406,8 @@ impl std::str::FromStr for RuntimeType {
             Ok(RuntimeType::Sglang)
         } else if s.eq_ignore_ascii_case("vllm") {
             Ok(RuntimeType::Vllm)
+        } else if s.eq_ignore_ascii_case("atom") {
+            Ok(RuntimeType::Atom)
         } else {
             Err(format!("Unknown runtime type: {}", s))
         }
@@ -393,6 +426,9 @@ pub enum WorkerType {
     },
     /// Decode worker for PD disaggregated mode
     Decode,
+    /// Encode worker for PD disaggregated mode: runs a request's vision
+    /// encoder ahead of prefill
+    Encode,
 }
 
 impl fmt::Display for WorkerType {
@@ -404,18 +440,40 @@ impl fmt::Display for WorkerType {
                 None => write!(f, "Prefill"),
             },
             WorkerType::Decode => write!(f, "Decode"),
+            WorkerType::Encode => write!(f, "Encode"),
         }
     }
 }
 
 impl WorkerType {
-    /// Get the metric label for this worker type
-    pub fn as_metric_label(&self) -> &'static str {
+    /// The worker's pool by name: its `worker_type` in configs and the worker API,
+    /// its metric label and its cache-aware tree
+    pub fn as_str(&self) -> &'static str {
         match self {
             WorkerType::Regular => metrics_labels::WORKER_REGULAR,
             WorkerType::Prefill { .. } => metrics_labels::WORKER_PREFILL,
             WorkerType::Decode => metrics_labels::WORKER_DECODE,
+            WorkerType::Encode => metrics_labels::WORKER_ENCODE,
         }
+    }
+}
+
+/// Parses a name `as_str` gives; a prefill worker comes without a bootstrap port.
+impl std::str::FromStr for WorkerType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        [
+            WorkerType::Regular,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            WorkerType::Decode,
+            WorkerType::Encode,
+        ]
+        .into_iter()
+        .find(|worker_type| worker_type.as_str() == s)
+        .ok_or_else(|| format!("unknown worker type '{s}'"))
     }
 }
 
@@ -487,6 +545,9 @@ pub struct WorkerMetadata {
 pub struct BasicWorker {
     pub metadata: WorkerMetadata,
     pub load_counter: Arc<AtomicUsize>,
+    pub prefill_token_counter: Arc<AtomicUsize>,
+    pub decode_kv_counter: Arc<AtomicUsize>,
+    pub decode_untokenized_counter: Arc<AtomicUsize>,
     pub worker_routing_key_load: Arc<WorkerRoutingKeyLoad>,
     pub processed_counter: Arc<AtomicUsize>,
     pub healthy: Arc<AtomicBool>,
@@ -577,7 +638,7 @@ impl Worker for BasicWorker {
         };
 
         // Get worker type label for metrics
-        let worker_type_str = self.metadata.worker_type.as_metric_label();
+        let worker_type_str = self.metadata.worker_type.as_str();
 
         if health_result {
             self.consecutive_failures.store(0, Ordering::Release);
@@ -639,6 +700,95 @@ impl Worker for BasicWorker {
         self.update_running_requests_metrics();
     }
 
+    fn prefill_tokens(&self) -> usize {
+        self.prefill_token_counter.load(Ordering::Relaxed)
+    }
+
+    fn charge_prefill_tokens(&self, tokens: usize) {
+        let previous = self
+            .prefill_token_counter
+            .fetch_add(tokens, Ordering::Relaxed);
+        MeshMetrics::set_worker_prefill_tokens(self.url(), previous + tokens);
+    }
+
+    fn release_prefill_tokens(&self, tokens: usize) {
+        let previous = self
+            .prefill_token_counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(tokens))
+            })
+            .unwrap_or_else(|current| current);
+        if previous < tokens {
+            tracing::warn!(
+                worker_url = %self.metadata.url,
+                tokens,
+                previous,
+                "Released more prefill tokens than were charged"
+            );
+        }
+        MeshMetrics::set_worker_prefill_tokens(self.url(), previous.saturating_sub(tokens));
+    }
+
+    fn decode_kv_tokens(&self) -> usize {
+        self.decode_kv_counter.load(Ordering::Relaxed)
+    }
+
+    fn decode_untokenized(&self) -> usize {
+        self.decode_untokenized_counter.load(Ordering::Relaxed)
+    }
+
+    fn charge_decode_tokens(&self, tokens: Option<usize>) {
+        match tokens {
+            Some(tokens) => {
+                let previous = self.decode_kv_counter.fetch_add(tokens, Ordering::Relaxed);
+                MeshMetrics::set_worker_decode_kv_tokens(self.url(), previous + tokens);
+            }
+            None => {
+                self.decode_untokenized_counter
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn release_decode_tokens(&self, tokens: Option<usize>) {
+        match tokens {
+            Some(tokens) => {
+                let previous = self
+                    .decode_kv_counter
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                        Some(current.saturating_sub(tokens))
+                    })
+                    .unwrap_or_else(|current| current);
+                if previous < tokens {
+                    tracing::warn!(
+                        worker_url = %self.metadata.url,
+                        tokens,
+                        previous,
+                        "Released more decode KV tokens than were charged"
+                    );
+                }
+                MeshMetrics::set_worker_decode_kv_tokens(
+                    self.url(),
+                    previous.saturating_sub(tokens),
+                );
+            }
+            None => {
+                let previous = self
+                    .decode_untokenized_counter
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                        Some(current.saturating_sub(1))
+                    })
+                    .unwrap_or_else(|current| current);
+                if previous == 0 {
+                    tracing::warn!(
+                        worker_url = %self.metadata.url,
+                        "Released an untokenized decode reservation that was not charged"
+                    );
+                }
+            }
+        }
+    }
+
     fn reset_load(&self) {
         self.load_counter.store(0, Ordering::Relaxed);
         self.update_running_requests_metrics();
@@ -679,7 +829,9 @@ impl Worker for BasicWorker {
                             runtime_str,
                             self.metadata.url
                         );
-                        match GrpcClient::connect(&self.metadata.url, &runtime_str).await {
+                        // A url@rank worker connects to its instance, without the rank.
+                        let url = self.normalised_url()?;
+                        match GrpcClient::connect(url, &runtime_str).await {
                             Ok(client) => {
                                 tracing::info!(
                                     "Successfully connected gRPC client ({}) for worker: {}",
@@ -858,6 +1010,34 @@ impl Worker for DPAwareWorker {
         self.base_worker.reset_load();
     }
 
+    fn prefill_tokens(&self) -> usize {
+        self.base_worker.prefill_tokens()
+    }
+
+    fn charge_prefill_tokens(&self, tokens: usize) {
+        self.base_worker.charge_prefill_tokens(tokens);
+    }
+
+    fn release_prefill_tokens(&self, tokens: usize) {
+        self.base_worker.release_prefill_tokens(tokens);
+    }
+
+    fn decode_kv_tokens(&self) -> usize {
+        self.base_worker.decode_kv_tokens()
+    }
+
+    fn decode_untokenized(&self) -> usize {
+        self.base_worker.decode_untokenized()
+    }
+
+    fn charge_decode_tokens(&self, tokens: Option<usize>) {
+        self.base_worker.charge_decode_tokens(tokens);
+    }
+
+    fn release_decode_tokens(&self, tokens: Option<usize>) {
+        self.base_worker.release_decode_tokens(tokens);
+    }
+
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad {
         self.base_worker.worker_routing_key_load()
     }
@@ -929,6 +1109,13 @@ impl Worker for DPAwareWorker {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DecodeCharge {
+    None,
+    Tokens(usize),
+    Untokenized,
+}
+
 /// RAII guard for worker load management
 ///
 /// Automatically decrements worker load when dropped. Can be attached to
@@ -937,17 +1124,75 @@ impl Worker for DPAwareWorker {
 /// immediately but the stream continues in the background.
 pub struct WorkerLoadGuard {
     worker: Arc<dyn Worker>,
+    prefill_tokens: usize,
+    decode_charge: DecodeCharge,
 }
 
 impl WorkerLoadGuard {
     pub fn new(worker: Arc<dyn Worker>, _headers: Option<&http::HeaderMap>) -> Self {
         worker.increment_load();
-        Self { worker }
+        Self {
+            worker,
+            prefill_tokens: 0,
+            decode_charge: DecodeCharge::None,
+        }
+    }
+
+    /// Also charge `tokens` of prefill to the worker until the guard drops or
+    /// [`Self::release_prefill`] runs. Call once, on a new guard.
+    pub fn with_prefill_tokens(mut self, tokens: usize) -> Self {
+        debug_assert_eq!(self.prefill_tokens, 0, "prefill already charged");
+        if tokens > 0 {
+            self.worker.charge_prefill_tokens(tokens);
+            self.prefill_tokens = tokens;
+        }
+        self
+    }
+
+    /// Also charge a decode request's prompt tokens to the worker until the guard
+    /// drops; `None` counts it as untokenized. Call once, on a new guard.
+    pub fn with_decode_tokens(mut self, tokens: Option<usize>) -> Self {
+        debug_assert!(
+            matches!(self.decode_charge, DecodeCharge::None),
+            "decode already charged"
+        );
+        self.worker.charge_decode_tokens(tokens);
+        self.decode_charge = match tokens {
+            Some(tokens) => DecodeCharge::Tokens(tokens),
+            None => DecodeCharge::Untokenized,
+        };
+        self
+    }
+
+    /// The same load, prefill and decode charge on `worker` instead.
+    pub fn moved_to(self, worker: Arc<dyn Worker>) -> Self {
+        let (prefill, decode) = (self.prefill_tokens, self.decode_charge);
+        drop(self);
+        let guard = Self::new(worker, None).with_prefill_tokens(prefill);
+        match decode {
+            DecodeCharge::None => guard,
+            DecodeCharge::Tokens(tokens) => guard.with_decode_tokens(Some(tokens)),
+            DecodeCharge::Untokenized => guard.with_decode_tokens(None),
+        }
+    }
+
+    /// Release the prefill charge while the request keeps counting as load.
+    pub fn release_prefill(&mut self) {
+        if self.prefill_tokens > 0 {
+            self.worker.release_prefill_tokens(self.prefill_tokens);
+            self.prefill_tokens = 0;
+        }
     }
 }
 
 impl Drop for WorkerLoadGuard {
     fn drop(&mut self) {
+        self.release_prefill();
+        match self.decode_charge {
+            DecodeCharge::None => {}
+            DecodeCharge::Tokens(tokens) => self.worker.release_decode_tokens(Some(tokens)),
+            DecodeCharge::Untokenized => self.worker.release_decode_tokens(None),
+        }
         self.worker.decrement_load();
     }
 }
@@ -1039,11 +1284,7 @@ pub fn worker_to_info(worker: &Arc<dyn Worker>) -> WorkerInfo {
     let url = worker.url();
     let model_id = worker.model_id();
 
-    let worker_type_str = match worker_type {
-        WorkerType::Regular => "regular",
-        WorkerType::Prefill { .. } => "prefill",
-        WorkerType::Decode => "decode",
-    };
+    let worker_type_str = worker_type.as_str();
 
     let bootstrap_port = match worker_type {
         WorkerType::Prefill { bootstrap_port } => *bootstrap_port,
@@ -1860,5 +2101,29 @@ mod tests {
         }
 
         assert_eq!(worker.load(), 0);
+    }
+
+    fn decode_worker() -> Arc<dyn Worker> {
+        use crate::core::BasicWorkerBuilder;
+        Arc::new(
+            BasicWorkerBuilder::new("http://decode:8000")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn decode_tokens_follow_the_guard() {
+        let worker = decode_worker();
+        let other = decode_worker();
+        let charged =
+            |w: &Arc<dyn Worker>| (w.load(), w.decode_kv_tokens(), w.decode_untokenized());
+        let guard = WorkerLoadGuard::new(worker.clone(), None).with_decode_tokens(Some(8));
+        let untokenized = WorkerLoadGuard::new(worker.clone(), None).with_decode_tokens(None);
+        assert_eq!(charged(&worker), (2, 8, 1));
+        let guard = guard.moved_to(other.clone());
+        assert_eq!((charged(&worker), charged(&other)), ((1, 0, 1), (1, 8, 0)));
+        drop((guard, untokenized));
+        assert_eq!((charged(&worker), charged(&other)), ((0, 0, 0), (0, 0, 0)));
     }
 }

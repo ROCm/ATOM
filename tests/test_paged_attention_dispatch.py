@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Envelopes of the two paged decode kernels.
 
 Launch policy only -- `gluon_decode_over_limit` is integer arithmetic and needs
-no device. It still needs triton and aiter to be importable, because it lives
+no device. It still needs the triton/aiter stack to run here, because it lives
 beside the kernel wrappers it describes and `atom.model_ops.base_attention`
-pulls both at import. The CPU CI runner installs neither (`pre-checks.yaml`
-installs cpu torch and pytest), so this file self-skips there, the same way
-every other attention test in this directory does. Its coverage comes from a
-GPU environment.
+pulls both at import, which probes a GPU's arch. The CPU CI runner installs
+neither (`pre-checks.yaml` installs cpu torch and pytest) and a compile-only
+host has no GPU, so this file self-skips there, the same way every other
+attention test in this directory does. Its coverage comes from a GPU
+environment.
 
 What is worth asserting here is the coupling to aiter, since nothing else
 watches it: the gluon kernel picks its register layout from a table keyed on
@@ -24,9 +27,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton", reason="base_attention defines @triton.jit kernels")
-pytest.importorskip("aiter", reason="base_attention imports the AITER runtime")
+require_gpu_stack("triton", reason="base_attention defines @triton.jit kernels")
+require_gpu_stack("aiter", reason="base_attention imports the AITER runtime")
 # The wiring tests monkeypatch "aiter.ops.flydsl.pa_decode.plan_pa_decode" by
 # string, which pytest resolves by importing the module -- raising=False covers
 # a missing attribute, not a missing module. Without #4332 those tests ERROR
@@ -1126,6 +1130,7 @@ class TestExplicitPlan:
         cap=8,
         head_dim=128,
         segment=0,
+        budget=None,
     ):
         import torch
 
@@ -1142,6 +1147,7 @@ class TestExplicitPlan:
             plan_step_owner=owner,
             plan_cache_owner=cache_owner,
             plan_segment=segment,
+            plan_workgroup_budget=budget,
         )
 
     def test_segments_of_one_call_keep_their_own_plans(self, monkeypatch):
@@ -1253,18 +1259,34 @@ class TestExplicitPlan:
         assert capped is not uncapped
         assert [kw.get("workgroup_budget") for kw in built] == [256, None], built
 
+    def test_a_caller_budget_is_the_plans(self, monkeypatch):
+        """A caller's budget replaces aiter's (the sparse PA writing FP8 passes one)."""
+        ba, built = self._setup(monkeypatch)
+        self._call(ba, cap=8, budget=128, head_dim=256)
+        assert built[-1] == {
+            "max_partitions": 8,
+            "query_length": 1,
+            "workgroup_budget": 128,
+        }, built[-1]
+
     @staticmethod
-    def _call_kwargs(relpath, func):
-        """Keyword arguments of every call to ``func`` in an atom source file."""
+    def _call_kwargs(relpath, func, within=None):
+        """Keyword arguments of every call to ``func`` in an atom source file,
+        or only in its functions named ``within``."""
         import ast
         import pathlib
 
         import atom
 
-        src = (pathlib.Path(atom.__file__).parent / relpath).read_text()
+        tree = ast.parse((pathlib.Path(atom.__file__).parent / relpath).read_text())
+        roots = [tree] if within is None else [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name == within
+        ]  # fmt: skip
         calls = [
             {k.arg: k.value for k in node.keywords}
-            for node in ast.walk(ast.parse(src))
+            for root in roots
+            for node in ast.walk(root)
             if isinstance(node, ast.Call)
             and (getattr(node.func, "id", None) or getattr(node.func, "attr", None))
             == func
@@ -1312,11 +1334,14 @@ class TestExplicitPlan:
         """
         import ast
 
-        for relpath in (
-            "model_ops/attention_mha.py",
-            "plugin/vllm/attention/minimax_m3_attnetion.py",
+        decode = "minimax_m3_sparse_attn_decode_asm"
+        for relpath, func, within in (
+            ("model_ops/attention_mha.py", decode, None),
+            ("plugin/vllm/attention/minimax_m3_attnetion.py", decode, None),
+            # the FP8 output's PA, in the same scope
+            ("model_ops/attention_mha.py", "sparse_pa_fp8_per_row", "_sparse_decode"),
         ):
-            for kw in self._call_kwargs(relpath, "minimax_m3_sparse_attn_decode_asm"):
+            for kw in self._call_kwargs(relpath, func, within):
                 owner = kw.get("plan_step_owner")
                 # `decode_md if self.local_blocks >= 1 else None`: once per
                 # step only while the tail block is forced.
@@ -1330,11 +1355,14 @@ class TestExplicitPlan:
         """Variable prefill rows must not enter the process-wide plan cache."""
         import ast
 
-        for relpath in (
-            "model_ops/attention_mha.py",
-            "plugin/vllm/attention/minimax_m3_attnetion.py",
+        prefill = "minimax_m3_sparse_attn_prefill_asm"
+        for relpath, func, within in (
+            ("model_ops/attention_mha.py", prefill, None),
+            ("plugin/vllm/attention/minimax_m3_attnetion.py", prefill, None),
+            # the FP8 output's PA, in the same scope
+            ("model_ops/attention_mha.py", "sparse_pa_fp8_per_row", "_sparse_prefill"),
         ):
-            calls = self._call_kwargs(relpath, "minimax_m3_sparse_attn_prefill_asm")
+            calls = self._call_kwargs(relpath, func, within)
             assert len(calls) == 1
             owner = calls[0].get("plan_step_owner")
             assert isinstance(owner, ast.IfExp), f"{relpath}: {owner}"
@@ -2046,6 +2074,76 @@ class TestNoGluonFlyDSLRouting:
         out = layer._shuffle_v_for_flydsl(v, self._meta(8, 1, 8, 128, 16))
         assert out.shape == ((8, 1, 128, 128) if gluon else (8, 1, 8, 128, 16))
 
+    def test_sparse_rows_run_on_asm_in_launches_of_at_most_65536(self, monkeypatch):
+        """gqa16 rows go to the heuristic's own kernel on gfx950, sliced at the
+        grid-y cap."""
+        import torch
+
+        from atom.model_ops import base_attention
+        from atom.model_ops.minimax_m3 import sparse_attn
+
+        monkeypatch.setattr(sparse_attn, "pa_fwd_asm_supports_arch", lambda: True)
+        monkeypatch.setattr(sparse_attn, "get_gfx_runtime", lambda: "gfx950")
+        monkeypatch.setattr(sparse_attn, "_gluon_one_pass_max_rows", lambda _: 64)
+        calls = []
+        monkeypatch.setattr(
+            base_attention, "run_pa_fwd_asm", lambda **kw: calls.append(kw)
+        )
+        rows = (1 << 16) + 3
+        fp8 = torch.float8_e4m3fn
+        m = self._meta
+        q = m(rows, 16, 128)
+        assert sparse_attn._sparse_pa_ran_on_asm(
+            q,
+            torch.empty(8, 1, 8, 16, 16, device="meta", dtype=fp8),
+            torch.empty(8, 1, 1, 128, 16, device="meta", dtype=fp8),
+            m(rows, 128),
+            m(rows),
+            m(8, 1, 16),
+            m(8, 1, 16),
+            m(rows, 16, 128),
+        )
+        assert [c["q"].shape[0] for c in calls] == [1 << 16, 3]
+        assert [c["block_tables"].shape[0] for c in calls] == [1 << 16, 3]
+        assert all("kernel_name" not in c and "qo_indptr" not in c for c in calls)
+
+    @pytest.mark.parametrize("arch", ["gfx942", "gfx90a"])
+    def test_sparse_gqa16_rows_keep_the_gqa8_split_off_gfx950(self, monkeypatch, arch):
+        """GQA-16 and its 65536-row cap were measured on gfx950 only; elsewhere each
+        request stays two 8-head queries on the named gqa8 kernel, in one launch."""
+        import torch
+
+        from atom.model_ops import base_attention
+        from atom.model_ops.minimax_m3 import sparse_attn
+
+        monkeypatch.setattr(sparse_attn, "pa_fwd_asm_supports_arch", lambda: True)
+        monkeypatch.setattr(sparse_attn, "get_gfx_runtime", lambda: arch)
+        monkeypatch.setattr(sparse_attn, "_gluon_one_pass_max_rows", lambda _: 64)
+        calls = []
+        monkeypatch.setattr(
+            base_attention, "run_pa_fwd_asm", lambda **kw: calls.append(kw)
+        )
+        rows = (1 << 16) + 3
+        fp8 = torch.float8_e4m3fn
+        m = self._meta
+        assert sparse_attn._sparse_pa_ran_on_asm(
+            torch.empty(rows, 16, 128, device="meta", dtype=torch.bfloat16),
+            torch.empty(8, 1, 8, 16, 16, device="meta", dtype=fp8),
+            torch.empty(8, 1, 1, 128, 16, device="meta", dtype=fp8),
+            m(rows, 128),
+            m(rows),
+            m(8, 1, 16),
+            m(8, 1, 16),
+            torch.empty(rows, 16, 128, device="meta", dtype=torch.bfloat16),
+        )
+        (call,) = calls
+        assert call["q"].shape == (rows * 2, 8, 128)
+        assert call["out"].shape == (rows * 2, 8, 128)
+        assert call["block_tables"].shape[0] == rows
+        assert call["qo_indptr"].shape[0] == rows + 1
+        assert call["max_qlen"] == 2
+        assert call["kernel_name"] == sparse_attn._ASM_SPLIT_KERNELS[torch.bfloat16]
+
     def test_sparse_rows_skip_asm_without_its_kernels(self, monkeypatch):
         from atom.model_ops.minimax_m3 import sparse_attn
 
@@ -2061,6 +2159,44 @@ class TestNoGluonFlyDSLRouting:
             m(8, 1, 16),
             m(4096, 16, 128),
         )
+
+
+@pytest.mark.skipif(not _HAS_CUDA, reason="runs aiter's paged-attention ASM kernel")
+def test_gqa16_sparse_rows_with_a_partial_16th_page_are_finite_and_near_fp32():
+    """Contexts of 241-255 tokens (a partial 16th page) once gave NaN on aiter's GQA-16
+    kernel, which sparse prefill split into two GQA-8 queries to avoid. On gfx950 this
+    runs the GQA-16 kernel; elsewhere the split it still takes."""
+    import torch
+
+    from atom.model_ops.minimax_m3 import sparse_attn
+
+    if not sparse_attn.pa_fwd_asm_supports_arch():
+        pytest.skip("no paged-attention ASM kernel on this GPU")
+    torch.manual_seed(0)
+    dev, rows, pages, npg = "cuda", 1024, 2048, 19  # npg: pages of 300 tokens
+    lens = torch.arange(rows, dtype=torch.int32, device=dev) % 300 + 1
+    lens[: rows // 2] = lens[: rows // 2] % 15 + 241  # half the rows at 241-255
+    q = torch.randn(rows, 16, 128, device=dev, dtype=torch.bfloat16)
+    k = (torch.randn(pages, 1, 8, 16, 16, device=dev) / 4).to(_FP8)
+    v = (torch.randn(pages, 1, 1, 128, 16, device=dev) / 4).to(_FP8)
+    k_scale = torch.rand(pages, 1, 16, device=dev) + 0.5
+    v_scale = torch.rand(pages, 1, 16, device=dev) + 0.5
+    bt = torch.randint(0, pages, (rows, 128), dtype=torch.int32, device=dev)
+    out = torch.empty_like(q)
+    assert sparse_attn._sparse_pa_ran_on_asm(q, k, v, bt, lens, k_scale, v_scale, out)
+
+    # fp32 reference over each row's first lens[r] keys: page p, slot t
+    kd = k.float().permute(0, 1, 3, 2, 4).reshape(pages, 16, 128)
+    vd = v.float().permute(0, 1, 2, 4, 3).reshape(pages, 16, 128)
+    pick = bt[:, :npg].long()
+    keys = (kd * k_scale.view(pages, 16, 1))[pick].reshape(rows, npg * 16, 128)
+    vals = (vd * v_scale.view(pages, 16, 1))[pick].reshape(rows, npg * 16, 128)
+    s = torch.einsum("rhd,rkd->rhk", q.float(), keys) * 128**-0.5
+    s = s.masked_fill(torch.arange(npg * 16, device=dev) >= lens[:, None, None], -1e30)
+    ref = torch.einsum("rhk,rkd->rhd", s.softmax(-1), vals)
+    assert not out.isnan().any()
+    err = (out.float() - ref).flatten(1).norm(dim=1) / ref.flatten(1).norm(dim=1)
+    assert float(err.max()) < 0.1
 
 
 @pytest.mark.parametrize("num_seqs", [4096, 4097])

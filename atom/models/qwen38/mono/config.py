@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The one Qwen3.8-Flash-Next deployment Mono serves, and why any other is refused.
 
 Mono serves the full 48-layer Quark MXFP4 checkpoint at TP1 with MTP3 verify on MI355X: the target's 36 GDN and 12
@@ -16,6 +17,7 @@ caches.
 
 import torch
 
+from atom.model_ops.qwen4_exp.qsa_cache_rules import normalize_qsa_cache_formats
 from atom.models.qwen38.mono.kernels.geometry import REPLAY_MAX
 from atom.mono.plan.shard import Shard
 from atom.mono.runtime.deployment import (
@@ -38,6 +40,7 @@ OFFLOAD_CONNECTORS = ("lmcache_offload",)
 
 LAYERS = 48
 HIDDEN = 2560
+VOCAB = 248320
 HC = 4
 HC_RANK = 320
 EXPERTS = 512
@@ -87,6 +90,8 @@ def _shape_checks(hf) -> list[tuple[bool, str]]:
     return [
         (getattr(hf, "num_hidden_layers", None) == LAYERS, "not 48 layers"),
         (getattr(hf, "hidden_size", None) == HIDDEN, "hidden size"),
+        # the draft heads' shape (``heads.prepare``)
+        (getattr(hf, "vocab_size", None) == VOCAB, "vocabulary"),
         (getattr(hf, "hc_count", None) == HC, "HC count"),
         (getattr(hf, "hc_lowrank", None) == HC_RANK, "HC rank"),
         (getattr(hf, "num_experts", None) == EXPERTS, "expert count"),
@@ -134,17 +139,10 @@ def _quark_mxfp4(atom_config) -> bool:
     return {"*linear_attn.*", "*self_attn.*"} <= fp8 or (not fp8 and acts == "fp4")
 
 
-def _cache_formats(atom_config) -> tuple[str, str]:
-    """(K / V, index) cache formats as ATOM's QSA resolves them (``qwen4_exp.ops.qsa.qsa_cache_formats``)."""
-    kv = getattr(atom_config, "kv_cache_dtype", "bf16") or "bf16"
-    kv = "bf16" if kv in ("auto", "bfloat16") else kv
-    index = getattr(atom_config, "index_cache_dtype", None) or kv
-    return kv, "bf16" if index in ("auto", "bfloat16") else index
-
-
 def _deployment_checks(atom_config) -> list[tuple[bool, str]]:
     """The checkpoint, parallelism, speculative decode and cache format Mono serves."""
     spec = getattr(atom_config, "speculative_config", None)
+    formats = normalize_qsa_cache_formats(atom_config)
     checks = common_refusals(atom_config, Shard, SUPPORTED_TP)
     # every program's CTAs are resident, one a CU, and spin on each other
     checks += resident_grid_refusals(atom_config, connectors=OFFLOAD_CONNECTORS)
@@ -155,8 +153,8 @@ def _deployment_checks(atom_config) -> list[tuple[bool, str]]:
             "not MTP3 speculative decode",
         ),
         (
-            _cache_formats(atom_config) == ("fp8", "bf16"),
-            f"KV / index caches {_cache_formats(atom_config)}",
+            formats == ("fp8", "bf16"),
+            f"KV / index caches {formats}",
         ),
         (
             atom_config.kv_cache_block_size == KV_BLOCK,

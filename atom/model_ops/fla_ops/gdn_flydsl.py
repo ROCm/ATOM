@@ -1,7 +1,14 @@
-"""Optional AITER FlyDSL GDN for the standalone Qwen4Exp backend.
+"""AITER FlyDSL GDN kernels and the policy that picks them.
 
-ATOM exposes logical KV state views backed by VK storage. No per-token state
-packing, pool-wide transpose, or device-to-host synchronization is required.
+Native ATOM and the SGLang/RTP-LLM plugins use these kernels for
+Qwen3.8-Flash-Next. Decode updates the pool in place through a logical KV view of
+VK storage; prefill gathers its initial states into FP32 VK in one launch. No
+per-token state packing, pool-wide transpose, or device-to-host synchronization
+is required.
+
+For Qwen3-Next/Qwen3.5, vLLM binds only `flydsl_gdr_decode` through
+`select_vllm_decode` on its native VK state (`need_shuffle_state=False`); it
+does not use the native KV view or FlyDSL prefill.
 """
 
 import functools
@@ -21,43 +28,54 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class GDNFlyDSLPolicy:
-    """Resolved at cache binding; decode and physical VK layout are inseparable."""
+    """Which GDN stages run FlyDSL for a layer; `decode` needs VK state storage.
+
+    Native ATOM and the SGLang plugin reuse a fixed policy for the bound state;
+    the RTP-LLM plugin resolves it on every forward.
+    """
 
     prefill: bool = False
     decode: bool = False
 
 
 @functools.cache
+def _gpu_arch():
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
+
+
+@functools.cache
 def _validated_on_gfx942():
     # Measurement scope, not a kernel limit: aiter's FlyDSL GDN decode and
     # prefill (`gdn_prepare_flydsl_supported`) also run on gfx950.
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    return get_gfx_runtime() == "gfx942"
+    return _gpu_arch() == "gfx942"
 
 
 def select_policy(*, allowed, replayssm, lossy_decode, state, activation_dtype):
     if not allowed:
         return GDNFlyDSLPolicy()
-    # The ReplaySSM pool does not rule prefill out (prefill reads and writes the
-    # state as logical KV), but under ReplaySSM it runs only on gfx942.
-    prefill_enabled = backend("prefill") != "triton" and (
-        not replayssm or _validated_on_gfx942()
-    )
+    # Read both switches before any gate, so an invalid value always raises.
+    prefill_backend, decode_backend = backend("prefill"), backend("decode")
+    prefill_wanted = prefill_backend != "triton"
     # ReplaySSM kernels address a contiguous KV pool. Do not reinterpret it as
     # VK even when K == V makes the shape identical; keep decode original.
-    decode_enabled = (
+    decode_wanted = (
         not replayssm
-        and backend("decode") != "triton"
+        and decode_backend != "triton"
         and not lossy_decode
         and state.ndim == 4
         and state.shape[-2:] == (128, 128)
         and state.dtype in (torch.bfloat16, torch.float32)
         and activation_dtype == torch.bfloat16
-        and _validated_on_gfx942()
     )
-    if not (prefill_enabled or decode_enabled) or ops() is None:
+    # `_validated_on_gfx942` imports AITER, which needs HIP.
+    if not (prefill_wanted or decode_wanted) or ops() is None:
         return GDNFlyDSLPolicy()
+    # The ReplaySSM pool does not rule prefill out (prefill reads and writes the
+    # state as logical KV), but under ReplaySSM it runs only on gfx942.
+    prefill_enabled = prefill_wanted and (not replayssm or _validated_on_gfx942())
+    decode_enabled = decode_wanted and _validated_on_gfx942()
     return GDNFlyDSLPolicy(prefill_enabled, decode_enabled)
 
 
@@ -67,38 +85,79 @@ def _log_dispatch(stage):
 
 
 @functools.cache
-def backend(stage):
-    value = os.getenv(f"ATOM_GDN_{stage.upper()}_BACKEND", "auto")
+def backend(stage, *, vllm=False):
+    value = os.getenv(f"ATOM_GDN_{stage.upper()}_BACKEND")
+    if value is None:
+        # vLLM keeps its opt-in default. The old name is a vLLM-only alias;
+        # an explicit common setting always takes precedence over it.
+        if vllm:
+            from atom.utils import envs
+
+            value = "flydsl" if envs.ATOM_USE_FLYDSL_GDR else "triton"
+        else:
+            value = "auto"
     if value not in ("auto", "triton", "flydsl"):
         raise ValueError(f"Invalid ATOM GDN {stage} backend: {value}")
     return value
 
 
 @functools.cache
-def ops():
+def decode_op():
     if torch.version.hip is None:
         return None
-    try:
-        from aiter.ops.flydsl.linear_attention_kernels import flydsl_gdr_decode
-        from aiter.ops.flydsl.linear_attention_prefill_kernels import (
-            chunk_gated_delta_rule_fwd_h_flydsl_opt,
-            gdn_prepare_flydsl_supported,
-            gdn_prepare_fwd_flydsl,
-        )
-        from aiter.ops.prefill_batch_metadata import (
-            build_gated_delta_rule_prefill_metadata,
-        )
+    from aiter.ops.flydsl.linear_attention_kernels import flydsl_gdr_decode
 
-        return (
-            flydsl_gdr_decode,
-            gdn_prepare_fwd_flydsl,
-            chunk_gated_delta_rule_fwd_h_flydsl_opt,
-            build_gated_delta_rule_prefill_metadata,
-            gdn_prepare_flydsl_supported,
-        )
-    except (ImportError, AttributeError, RuntimeError, OSError) as error:
-        logger.warning("AITER FlyDSL GDN unavailable; keeping Triton: %s", error)
+    return flydsl_gdr_decode
+
+
+def select_vllm_decode(
+    *, head_k_dim, head_v_dim, activation_dtype, state_dtype, dt_bias_dtype, a_log_dtype
+):
+    """Bind the non-speculative vLLM decoder, whose allocator stores VK already.
+
+    The model and Mamba cache config fix these dimensions and dtypes before the
+    cache is allocated. vLLM's prefill and speculative paths stay on Triton.
+    Unlike native's KV-view path, the existing vLLM route also serves gfx950.
+    """
+    if backend("decode", vllm=True) == "triton" or torch.version.hip is None:
         return None
+    if (
+        head_k_dim != 128
+        or head_v_dim != 128
+        or activation_dtype != torch.bfloat16
+        or state_dtype not in (torch.bfloat16, torch.float32)
+        or dt_bias_dtype != activation_dtype
+        or a_log_dtype not in (torch.bfloat16, torch.float32)
+    ):
+        return None
+    if _gpu_arch() not in ("gfx942", "gfx950"):
+        return None
+    # An eligible opt-in must resolve the dependency without hiding failure.
+    # A decode-only consumer does not require the prefill kernels in ops().
+    return decode_op()
+
+
+@functools.cache
+def ops():
+    kernel = decode_op()
+    if kernel is None:
+        return None
+    from aiter.ops.flydsl.linear_attention_prefill_kernels import (
+        chunk_gated_delta_rule_fwd_h_flydsl_opt,
+        gdn_prepare_flydsl_supported,
+        gdn_prepare_fwd_flydsl,
+    )
+    from aiter.ops.prefill_batch_metadata import (
+        build_gated_delta_rule_prefill_metadata,
+    )
+
+    return (
+        kernel,
+        gdn_prepare_fwd_flydsl,
+        chunk_gated_delta_rule_fwd_h_flydsl_opt,
+        build_gated_delta_rule_prefill_metadata,
+        gdn_prepare_flydsl_supported,
+    )
 
 
 def build_prefill_metadata(lengths, cu_seqlens):
@@ -224,8 +283,11 @@ def prefill(
 ):
     """Return token-major output, FP32 final KV state and optional BF16 h.
 
-    The default KV snapshot preserves the existing public contract. A caller
-    that writes native FlyDSL checkpoints may request its VK layout instead.
+    The default KV snapshot keeps the public contract -- ``[B, NT, H, K, V]``,
+    one row per chunk boundary -- as a view over the kernel's VK storage, like
+    the final state; consumers address it by its strides. RTP's own checkpoint
+    writer (``install_rtp_native_prefill_snapshot``) requests the VK tensor
+    itself; the shared ``write_state_checkpoints`` must get the default KV view.
     """
     if snapshot_layout not in ("kv", "vk"):
         raise ValueError(f"Unsupported GDN snapshot layout: {snapshot_layout}")
@@ -267,7 +329,7 @@ def prefill(
     )
     snapshots = None
     if keep_intermediate_states:
-        snapshots = h if snapshot_layout == "vk" else h.transpose(-1, -2).contiguous()
+        snapshots = h if snapshot_layout == "vk" else h.transpose(-1, -2)
     return output, ht.transpose(-1, -2), snapshots
 
 
@@ -312,27 +374,25 @@ def decode_supported(q, k, v, a, b, state, A_log, dt_bias, reads, writes):
 def decode(q, k, v, a, b, state, A_log, dt_bias, reads, writes, out=None):
     """Fused gating/normalization/recurrence, zero-copy logical KV state view.
 
-    `out`, a contiguous `[batch, hv, 128]` buffer, receives the result
-    directly when the kernel writes every row itself.
+    `out` receives the result directly when it is contiguous, has shape
+    `[batch, hv, 128]`, and has the same dtype as `q`. Otherwise the result
+    is returned in a newly allocated buffer.
     """
     if not decode_supported(q, k, v, a, b, state, A_log, dt_bias, reads, writes):
         raise ValueError("Unsupported AITER FlyDSL decode inputs")
     _log_dispatch("decode (zero-copy VK state)")
     batch, hv = v.shape[1:3]
-    fn = ops()[0]
-    writes_all_rows = getattr(fn, "zeroes_invalid_output", False)
+    # The kernel writes every row, zeroing the negative-index padding rows.
     if (
         out is not None
-        and writes_all_rows
         and out.is_contiguous()
         and out.shape == (batch, hv, 128)
         and out.dtype == q.dtype
     ):
         output = out.view(batch, 1, hv, 128)
     else:
-        allocate = torch.empty if writes_all_rows else torch.zeros
-        output = allocate((batch, 1, hv, 128), device=q.device, dtype=q.dtype)
-    fn(
+        output = torch.empty((batch, 1, hv, 128), device=q.device, dtype=q.dtype)
+    ops()[0](
         query=q.transpose(0, 1),
         key=k.transpose(0, 1),
         value=v.transpose(0, 1),

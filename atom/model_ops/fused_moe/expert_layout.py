@@ -202,6 +202,40 @@ def physical_expert_id(
     return expert_id
 
 
+def shares_square_scale_block(logical_size: int, block_n: int, block_k: int) -> bool:
+    """Whether equal TP shards share one square weight block's scale."""
+    return (
+        block_n == block_k
+        and 0 < logical_size < block_n
+        and block_n % logical_size == 0
+    )
+
+
+def block_quantized_intermediate_size(
+    logical_size: int, block_n: int, block_k: int, tp_size: int
+) -> int:
+    """Physical width for a TP shard with intact or replicated scale blocks.
+
+    Equal sub-block shards may share a square weight block's scale. Group32
+    weights have (N, K) blocks of (1, 32); their multi-rank TP shards still require
+    K alignment. Padding the target kernel layout does not relax that contract.
+    """
+    if shares_square_scale_block(logical_size, block_n, block_k):
+        return block_n
+    if logical_size % block_n != 0:
+        raise ValueError(
+            f"The output_size of gate's and up's weight = {logical_size} "
+            f"must be a multiple of weight quantization block_n = {block_n}, "
+            "or an exact divisor of a square weight quantization block."
+        )
+    if tp_size > 1 and logical_size % block_k != 0:
+        raise ValueError(
+            f"The input_size of down's weight = {logical_size} "
+            f"is not divisible by weight quantization block_k = {block_k}."
+        )
+    return logical_size
+
+
 def expert_shard_dim(shard_id: str, is_transposed: bool = False) -> int:
     """Dimension of a single expert slot that `shard_id` is sharded along."""
     dim = _SHARD_ID_TO_SHARDED_DIM[shard_id]
@@ -221,6 +255,40 @@ def expert_shard_view(
     assert shard_id in ("w1", "w3"), f"unexpected shard_id {shard_id!r}"
     half = slot.shape[shard_dim] // 2
     return slot.narrow(shard_dim, 0 if shard_id == "w1" else half, half)
+
+
+def zero_pad_tail(tensor: torch.Tensor, dim: int, logical_size: int) -> None:
+    """Clear an unwritten tail without touching the logical data or reallocating."""
+    padding = tensor.shape[dim] - logical_size
+    if padding > 0:
+        tail = tensor.narrow(dim, logical_size, padding)
+        # Single-byte FP8/packed storage need not have a typed fill kernel.
+        # Keep ordinary float views typed: their last stride need not be one.
+        if tail.element_size() == 1:
+            tail = tail.view(torch.uint8)
+        tail.zero_()
+
+
+def zero_unpacked_expert_padding(
+    w13: torch.Tensor | None,
+    w2: torch.Tensor | None,
+    logical_intermediate: int,
+    w13_channel_scale: torch.Tensor | None = None,
+) -> None:
+    """Restore padding before packing row-major BF16 or per-channel FP8 experts.
+
+    Dummy initialization writes whole tensors rather than going through the
+    checkpoint loaders. This is not valid on already shuffled/bit-packed weights.
+    Pass None for a buffer a sync did not rewrite: it may still be shuffled.
+    W2's per-channel scale is on H, so it has no intermediate tail to clear.
+    """
+    for tensor in (w13, w13_channel_scale):
+        if tensor is None:
+            continue
+        for shard in ("w1", "w3"):
+            zero_pad_tail(expert_shard_view(tensor, shard, 1), 1, logical_intermediate)
+    if w2 is not None:
+        zero_pad_tail(w2, 2, logical_intermediate)
 
 
 def expert_region(

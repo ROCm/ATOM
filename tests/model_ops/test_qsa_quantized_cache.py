@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """QSA FP8 K/V and FP8 / MXFP4 compressed index-key caches."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton")
-pytest.importorskip("aiter")
+require_gpu_stack("triton", "aiter")
 
 from atom.model_ops.qwen4_exp.ops import qsa
 
@@ -16,31 +18,6 @@ gpu = pytest.mark.skipif(
 )
 
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-
-
-def _config(kv, index=None):
-    return SimpleNamespace(kv_cache_dtype=kv, index_cache_dtype=index)
-
-
-@pytest.mark.parametrize(
-    ("kv", "index", "expected"),
-    [
-        ("bf16", None, ("bf16", "bf16")),
-        ("auto", None, ("bf16", "bf16")),
-        ("fp8", None, ("fp8", "fp8")),
-        ("fp8", "bf16", ("fp8", "bf16")),
-        ("fp8", "fp4", ("fp8", "fp4")),
-        ("bf16", "fp8", ("bf16", "fp8")),
-    ],
-)
-def test_cache_formats_follow_the_kv_dtype(kv, index, expected):
-    assert qsa.qsa_cache_formats(_config(kv, index)) == expected
-
-
-@pytest.mark.parametrize(("kv", "index"), [("int8", None), ("fp4", None)])
-def test_cache_formats_reject_unserved(kv, index):
-    with pytest.raises(ValueError, match="Qwen QSA serves"):
-        qsa.qsa_cache_formats(_config(kv, index))
 
 
 def _builder(kv, index, draft_rows, block=16, rope=False):

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The chunked-prefill K workspace must be as wide as the MLA kernels expect.
 
@@ -10,11 +11,12 @@ Anything sized from the raw config is then too narrow by exactly that pad.
 
 from types import SimpleNamespace
 
-import pytest
+from conftest import require_gpu_stack
 
 # `aiter_mla` imports AITER at module scope, so this module cannot even be
-# collected on the CPU-only Pre Checkin runner without the guard.
-pytest.importorskip("aiter")
+# collected on the CPU-only Pre Checkin runner, nor on a host without a GPU,
+# without the guard.
+require_gpu_stack()
 
 from atom.model_ops.attentions.aiter_mla import mla_kv_entry_dim, mla_qk_head_dim
 

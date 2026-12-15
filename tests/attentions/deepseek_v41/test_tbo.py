@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Prefill microbatches preserve histories, cache plans and cross-layer state."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter")
 
 from atom.model_ops.attentions.deepseek_v41.backend import DeepseekV41MetadataBuilder
 from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
@@ -881,11 +884,13 @@ def test_dp_moe_original_schedule_preserves_outputs(
     layer = SimpleNamespace(
         dp_size=2,
         moe_parallel_config=SimpleNamespace(
-            use_all2all_kernels=False, dp_logical_ratio=1
+            use_all2all_kernels=False, dp_logical_ratio=1, pcp_merge=False
         ),
         quant_method=SimpleNamespace(
             select_experts=select_experts, routed_rows_wire=None
         ),
+        # The real routing, before the gather: `select_experts` above.
+        _route=lambda *args: moe.FusedMoE._route(layer, *args),
         _run_experts=lambda hidden, weights, ids, x_scale, gathered, **kw: (
             experts(x=hidden, topk_weights=weights, topk_ids=ids)
         ),

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The V4.1 mono hi runtime (``atom/models/deepseek_v41/mono/hi``): of ATOM it imports only the shared mono pieces
 (``atom.mono``), the hook and its entry modules import, and no file of the tree carries the name of the project the runtime grew out of.
 """
@@ -10,6 +11,7 @@ import re
 from pathlib import Path
 
 import pytest
+from conftest import require_gpu_stack
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "atom" / "models" / "deepseek_v41" / "mono" / "hi"
@@ -71,8 +73,9 @@ def _imports(path: Path):
                 yield n.lineno, f"{n.module}.{a.name}" if a else n.module, n.level
 
 
-# what the package may import of ATOM (the rest of its imports are relative or third-party: torch, flydsl, ...)
-ATOM_IMPORTS = ("atom.mono",)
+# what the package may import of ATOM (the rest of its imports are relative or third-party: torch, flydsl, ...):
+# the mono framework, and the one module that writes the process environment (a build's scoped FlyDSL settings)
+ATOM_IMPORTS = ("atom.mono", "atom.process_env")
 
 
 def test_the_package_is_self_contained():
@@ -108,8 +111,9 @@ ENTRIES = (
 
 
 def test_the_hook_and_its_entry_modules_import():
-    """The hook's modules and every package module it imports (FlyDSL needed: the blocks are FlyDSL code)."""
-    pytest.importorskip("flydsl")
+    """The hook's modules and every package module it imports (FlyDSL needed: the blocks are FlyDSL code; and the GPU
+    stack: their imports take aiter's FP8 dtype, which probes a GPU's arch)."""
+    require_gpu_stack("flydsl")
     pytest.importorskip(
         "aiter"
     )  # (the hi device code re-exports atom.mono.device's primitives)

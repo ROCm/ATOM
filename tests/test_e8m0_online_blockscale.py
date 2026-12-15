@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Online per_1x128 FP8 with E8M0 block scales (QuantizationConfig.blockscale_e8m0_scale)."""
 
 import importlib
@@ -6,9 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
-aiter = pytest.importorskip("aiter")
+aiter = require_gpu_stack("aiter")
 QuantType, dtypes = aiter.QuantType, aiter.dtypes
 
 linear_mod = importlib.import_module("atom.model_ops.linear")
@@ -189,7 +192,7 @@ def test_fp32_blockscale_weight_is_not_padded():
         (QuantType.per_Token, True, False),
     ],
 )
-def test_k3_fused_producers_stand_down_for_an_e8m0_consumer(
+def test_k3_fused_producers_emit_e8m0_for_an_e8m0_consumer(
     quant_type, switch, expected
 ):
     cfg = SimpleNamespace(blockscale_e8m0_scale=switch)

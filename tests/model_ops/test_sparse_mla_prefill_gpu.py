@@ -13,8 +13,49 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _forward_work_plan(meta, heads, dtype, topk_out):
+    """Plan `meta`'s DCP sparse prefill as the metadata builder does once a
+    forward, into its `sparse_prefill_*` buffers; each layer then patches it."""
+    from types import SimpleNamespace
+
+    from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
+    from atom.model_ops.attentions.sparse_mla_head_groups import (
+        PERSISTENT_WORK_BUFFERS,
+    )
+
+    forward_vars = {
+        name: value
+        for name, value in vars(meta).items()
+        if name.startswith("sparse_prefill_")
+    }
+    builder = SimpleNamespace(
+        dcp_sparse_prefill_nonps=False,
+        dcp_world_size=8,
+        block_size=1,
+        dtype_q=dtype,
+        dtype_kv=dtype,
+        index_topk_out=topk_out,
+        _sparse_prefill_kv_granularity=1 << (topk_out - 1).bit_length(),
+        model_runner=SimpleNamespace(forward_vars=forward_vars),
+        _sparse_prefill_work_views=lambda prefix, heads: {
+            name: forward_vars[f"{prefix}sparse_prefill_{name}"]
+            for name in PERSISTENT_WORK_BUFFERS
+        },
+    )
+    AiterMLAMetadataBuilder._sparse_prefill_work_plan(
+        builder, meta, "", heads, meta.sparse_kv_last_page_lens
+    )
+
+
+@pytest.mark.parametrize(
+    "mla_heads,mla_dtype", [(16, "bf16"), (96, "bf16"), (96, "fp8")]
+)
 @pytest.mark.parametrize("length", [1024, 2048, 4096, 32768, 131072])
-def test_indexer_to_sparse_mla_matches_attention_reference(length):
+def test_indexer_to_sparse_mla_matches_attention_reference(
+    monkeypatch, length, mla_heads, mla_dtype
+):
+    from types import SimpleNamespace
+
     from aiter import (
         QuantType,
         dtypes,
@@ -25,15 +66,20 @@ def test_indexer_to_sparse_mla_matches_attention_reference(length):
     )
     from aiter.mla import mla_decode_fwd, mla_prefill_fwd
 
+    from atom.model_ops import attention_mla
     from atom.model_ops.attention_mla import (
+        MLAAttention,
         triton_convert_req_index_to_global_index,
         triton_convert_req_index_to_global_index_dsa_prefill,
+    )
+    from atom.model_ops.attentions.sparse_mla_head_groups import (
+        PERSISTENT_WORK_BUFFERS,
     )
     from atom.model_ops.indexer import IndexCache, fp8_rows, score_topk
 
     gen = torch.Generator(device="cuda").manual_seed(731)
     block, topk, rows = 128, 2048, 2
-    heads, index_dim, mla_heads, mla_dim, value_dim = 32, 128, 16, 576, 512
+    heads, index_dim, mla_dim, value_dim = 32, 128, 576, 512
     pages = (length + block - 1) // block
 
     def normal(*shape):
@@ -110,6 +156,12 @@ def test_indexer_to_sparse_mla_matches_attention_reference(length):
 
     # Separate logical K/V from the shuffled physical cache used by the kernel.
     logical_kv = normal(length, mla_dim)
+    mla_q = normal(rows, mla_heads, mla_dim)
+    fp8 = mla_dtype == "fp8"
+    if fp8:
+        # The FP32 reference reads the FP8 values the kernel reads.
+        logical_kv = logical_kv.to(dtypes.fp8).bfloat16()
+        mla_q = mla_q.to(dtypes.fp8).bfloat16()
     kv = torch.full(
         (pages * block, 1, 1, mla_dim),
         float("nan"),
@@ -117,10 +169,10 @@ def test_indexer_to_sparse_mla_matches_attention_reference(length):
         device="cuda",
     )
     kv[slots, 0, 0] = logical_kv
-    mla_q = normal(rows, mla_heads, mla_dim)
-    # 12 real heads per rank, padded to the assembly kernel's width of 16.
-    # The padded head outputs are discarded.
-    mla_q[:, 12:] = 0
+    if mla_heads == 16:
+        # 12 real heads per rank, padded to the assembly kernel's width of 16.
+        # The padded head outputs are discarded.
+        mla_q[:, 12:] = 0
     scale = 192**-0.5  # An unabsorbed qk dimension of 128 + 64.
     expected_out = []
     for row, end in enumerate(ends.tolist()):
@@ -137,7 +189,83 @@ def test_indexer_to_sparse_mla_matches_attention_reference(length):
     last = torch.ones(rows, dtype=torch.int32, device="cuda")
     dense_ptr = torch.arange(rows + 1, dtype=torch.int32, device="cuda") * length
     dense_indices = slots.int().repeat(rows)
-    for mode in ("prefill", "decode", "decode_persistent"):
+
+    def dcp_sparse_prefill(kv_indices, width=mla_heads):
+        """MLAAttention's DCP sparse prefill of 12 heads x DCP8, its gathered
+        `mla_heads` zero-padded to `width`, on the persistent kernel."""
+        monkeypatch.setenv("ATOM_MLA_PAGE_SIZE", "1")
+        monkeypatch.setattr(
+            attention_mla,
+            "get_forward_context",
+            lambda: SimpleNamespace(context=SimpleNamespace(scheduled_bs=rows)),
+        )
+        q = mla_q.to(dtypes.fp8) if fp8 else mla_q
+        cache = kv.to(dtypes.fp8) if fp8 else kv
+        support = attention_mla.get_mla_decode_shape_support(
+            width,
+            1,
+            q.dtype,
+            cache.dtype,
+            persistent=True,
+            return_lse=True,
+            page_size=1,
+        )
+        unit = torch.ones(1, dtype=torch.float32, device="cuda")
+        attn = MLAAttention.__new__(MLAAttention)
+        torch.nn.Module.__init__(attn)
+        for name, value in {
+            "is_sparse_mla": True,
+            "dcp_world_size": 8,
+            "num_heads": 12,
+            "use_seg_mla": False,
+            "kv_lora_rank": value_dim,
+            "dtype": torch.bfloat16,
+            "kv_cache_dtype": "fp8" if fp8 else "auto",
+            "_q_scale": unit,
+            "_k_scale": unit,
+            "scale": scale,
+            "dcp_sparse_prefill_num_heads": width,
+            "dcp_sparse_prefill_persistent": True,
+            "dcp_sparse_prefill_plan_native": support.supported is True
+            and support.native,
+            "sparse_dcp_metadata_rebuild": True,
+            "dcp_persistent_supported": True,
+            "dcp_sparse_prefill_nonps": False,
+            "owns_sparse_indexer": True,
+            "sparse_prefill_head_groups": None,
+            "_sparse_prefill_kv_granularity": topk,
+        }.items():
+            setattr(attn, name, value)
+        sizes = get_mla_metadata_info_v1(
+            rows, 1, width, q.dtype, cache.dtype, is_sparse=True, fast_mode=True
+        )
+        meta = SimpleNamespace(
+            cu_seqlens_q=qptr,
+            max_seqlen_q=1,
+            kv_indptr=None,
+            kv_indices=None,
+            kv_last_page_lens=None,
+            sparse_cu_seqlens_q=qptr,
+            sparse_kv_indptr=ptr,
+            sparse_kv_indices=kv_indices,
+            dcp_sparse_kv_indptr=ptr,
+            sparse_kv_last_page_lens=last,
+            **{
+                f"sparse_prefill_{name}": torch.empty(shape, dtype=dtype, device="cuda")
+                for name, (shape, dtype) in zip(PERSISTENT_WORK_BUFFERS, sizes)
+            },
+        )
+        _forward_work_plan(meta, width, q.dtype, topk)
+        if attn.dcp_sparse_prefill_plan_native:
+            # The native plan keeps rows whole for FP8 too: it runs without
+            # split buffers, so a split row would write out of bounds.
+            assert int(meta.sparse_prefill_reduce_indptr[-1]) == 0
+        return attn._forward_prefill_mla(q, cache, meta, return_lse=True)[0]
+
+    modes = ("prefill", "decode", "decode_persistent")
+    if mla_heads != 16:
+        modes = ("dcp_sparse_prefill",)
+    for mode in modes:
         if mode == "prefill":
             indices = triton_convert_req_index_to_global_index_dsa_prefill(
                 qptr,
@@ -159,6 +287,9 @@ def test_indexer_to_sparse_mla_matches_attention_reference(length):
         )
         if mode == "prefill":
             mla_prefill_fwd(mla_q, kv, output, qptr, ptr, indices, last, 1, scale)
+        elif mode == "dcp_sparse_prefill":
+            output = dcp_sparse_prefill(indices)
+            assert torch.equal(output, dcp_sparse_prefill(indices, width=128))
         else:
             metadata = {}
             if mode == "decode_persistent":
@@ -219,11 +350,14 @@ def test_indexer_to_sparse_mla_matches_attention_reference(length):
                 num_kv_splits=16,
                 **metadata,
             )
-        # Includes BF16 output rounding and the assembly softmax/matmul error.
+        # Includes BF16 output rounding and the assembly softmax/matmul error,
+        # which the FP8 kernel's rounding widens.
         torch.testing.assert_close(
-            output.cpu().float(), expected_out, rtol=0.02, atol=0.002
+            output.cpu().float(), expected_out, rtol=0.02, atol=0.02 if fp8 else 0.002
         )
-        assert (output.cpu().float() - expected_out).norm() / expected_out.norm() < 0.01
+        # FP8 reduces each row in one work item, as it does in any large batch.
+        rel_error = (output.cpu().float() - expected_out).norm() / expected_out.norm()
+        assert rel_error < (0.02 if fp8 else 0.01)
 
         if length <= topk:
             # Independent dense attention over all causally visible keys.
@@ -251,6 +385,8 @@ def test_indexer_to_sparse_mla_matches_attention_reference(length):
                     1,
                     scale,
                 )
+            elif mode == "dcp_sparse_prefill":
+                dense_output = dcp_sparse_prefill(dense_kernel_indices)
             else:
                 mla_decode_fwd(
                     mla_q,
@@ -268,13 +404,26 @@ def test_indexer_to_sparse_mla_matches_attention_reference(length):
             torch.testing.assert_close(output, dense_output, rtol=0.02, atol=0.002)
 
 
+@pytest.mark.parametrize(
+    "plan,heads",
+    [
+        ("dcp_native", 96),
+        ("dcp_rebuild", 96),
+        *(("builder", heads) for heads in (16, 32, 48, 64, 96, 128)),
+    ],
+)
 @pytest.mark.parametrize("candidate_width", [2048, 2176])
-def test_bf16_sparse_prefill_is_independent_of_batch_composition(candidate_width):
+def test_bf16_sparse_prefill_is_independent_of_batch_composition(
+    candidate_width, plan, heads
+):
     """The same ordered candidate row must not acquire batch-dependent splits.
 
     Include the former 384+10 tail and candidates concentrated on one rank.
     The second width also covers a pooled indexer's padded output capacity.
     This exercises production metadata and native MLA, with a CPU FP32 oracle.
+    ``plan``: the DCP forward plan patched per layer, the DCP forward-time
+    rebuild of a folded plan, or the builder's dcp=1 per-step plan that the
+    non-DCP and PCP prefills read.
     """
     from itertools import accumulate
     from types import SimpleNamespace
@@ -282,13 +431,20 @@ def test_bf16_sparse_prefill_is_independent_of_batch_composition(candidate_width
     import triton
     from aiter import get_mla_metadata_info_v1
     from aiter.mla import mla_decode_fwd
+    from aiter.ops.attention import get_mla_decode_shape_support
 
+    from atom.distributed.dcp_utils import mla_dcp_sparse_prefill_kv_splits
     from atom.model_ops.attention_mla import MLAAttention
+    from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
+    from atom.model_ops.attentions.sparse_mla_head_groups import (
+        sparse_prefill_kv_granularity,
+    )
+    from atom.model_ops.sparse_mla_work_plan import patch_work_kv_ranges
 
     lengths = [1, 63, 64, 127, 128, 255, 256, 394, 479, 511, 512, 1025, candidate_width]
     gen = torch.Generator(device="cuda").manual_seed(3165 + candidate_width)
     fixed = (
-        torch.randn(len(lengths), 96, 576, generator=gen, device="cuda") * 0.125
+        torch.randn(len(lengths), heads, 576, generator=gen, device="cuda") * 0.125
     ).bfloat16()
     kv = (
         torch.randn(candidate_width, 1, 1, 576, generator=gen, device="cuda") * 0.125
@@ -301,10 +457,17 @@ def test_bf16_sparse_prefill_is_independent_of_batch_composition(candidate_width
         "reduce_final_map",
         "reduce_partial_map",
     )
-    first = None
+    # aiter folds the heads into 16-head groups where it lacks a wider kernel
+    # (gfx942 bf16 has only qh16): one work item per row and group.
+    fold = get_mla_decode_shape_support(
+        heads, 1, torch.bfloat16, torch.bfloat16, persistent=True, page_size=1
+    ).fold_factor
+    if plan == "dcp_native" and fold > 1:
+        pytest.skip("folded plans are rebuilt, not patched")
     impl = SimpleNamespace(
         _sparse_prefill_kv_granularity=triton.next_power_of_2(candidate_width)
     )
+    first = None
     for rows in (65, 97, 162, 481):
         repeats = (rows + len(lengths) - 1) // len(lengths)
         q = fixed.repeat(repeats, 1, 1)[:rows].contiguous()
@@ -320,7 +483,7 @@ def test_bf16_sparse_prefill_is_independent_of_batch_composition(candidate_width
         sizes = get_mla_metadata_info_v1(
             rows,
             1,
-            96,
+            heads,
             q.dtype,
             kv.dtype,
             is_sparse=True,
@@ -332,20 +495,51 @@ def test_bf16_sparse_prefill_is_independent_of_batch_composition(candidate_width
             for name, (shape, dtype) in zip(names, sizes)
         }
         meta = SimpleNamespace(
-            **{"sparse_prefill_" + name: value for name, value in work.items()}
+            sparse_cu_seqlens_q=qptr,
+            sparse_kv_indptr=kvptr,
+            sparse_kv_last_page_lens=last,
+            **{"sparse_prefill_" + name: value for name, value in work.items()},
         )
-        MLAAttention._rebuild_sparse_dcp_persistent_metadata(
-            impl, meta, q, kv, qptr, kvptr, last, 96, work_prefix="sparse_prefill_"
-        )
-        # Each live row has one whole interval, even at the smallest batch.
+        if plan == "dcp_native":
+            _forward_work_plan(meta, heads, q.dtype, candidate_width)
+            patch_work_kv_ranges(
+                work["work_info_set"], work["work_indptr"], kvptr, rows
+            )
+        elif plan == "dcp_rebuild":
+            MLAAttention._rebuild_sparse_dcp_persistent_metadata(
+                impl,
+                meta,
+                q,
+                kv,
+                qptr,
+                kvptr,
+                last,
+                heads,
+                work_prefix="sparse_prefill_",
+            )
+        else:
+            builder = SimpleNamespace(
+                dcp_sparse_prefill_nonps=False,
+                block_size=1,
+                dtype_q=q.dtype,
+                dtype_kv=kv.dtype,
+                _sparse_prefill_kv_granularity=sparse_prefill_kv_granularity(
+                    q.dtype, kv.dtype, candidate_width
+                ),
+                _sparse_prefill_work_views=lambda prefix, n, work=work: work,
+            )
+            AiterMLAMetadataBuilder._sparse_prefill_work_plan(
+                builder, meta, "", heads, last
+            )
+        # Each live row is planned whole, even at the smallest batch.
         info = work["work_info_set"][: int(work["work_indptr"][-1])].cpu()
         starts = kvptr.cpu().tolist()
-        assert len(info) == rows
+        assert len(info) == rows * fold
+        intervals = [tuple(iv) for iv in info[:, 4:6].tolist()]
         for row, count in enumerate(counts):
-            row_work = info[info[:, 0] == row]
-            assert len(row_work) == 1
-            assert row_work[0, 4:6].tolist() == [starts[row], starts[row] + count]
-        output = torch.empty(rows, 96, 512, dtype=torch.bfloat16, device="cuda")
+            assert intervals.count((starts[row], starts[row] + count)) == fold
+        assert int(work["reduce_indptr"][-1]) == 0
+        output = torch.empty(rows, heads, 512, dtype=torch.bfloat16, device="cuda")
         mla_decode_fwd(
             q,
             kv,
@@ -356,7 +550,10 @@ def test_bf16_sparse_prefill_is_independent_of_batch_composition(candidate_width
             last,
             1,
             page_size=1,
+            # ATOM's form; without it aiter drops 16 heads to the split-KV kernel
+            num_kv_splits=mla_dcp_sparse_prefill_kv_splits(False, 1),
             sm_scale=576**-0.5,
+            has_partials=False,
             **work,
         )
         actual = output[: len(lengths)].cpu()
@@ -372,7 +569,7 @@ def test_bf16_sparse_prefill_is_independent_of_batch_composition(candidate_width
                     actual[row].float(), reference, rtol=0.02, atol=0.003
                 )
         else:
-            assert torch.equal(actual, first), (candidate_width, rows)
+            assert torch.equal(actual, first), (candidate_width, plan, heads, rows)
 
 
 @pytest.mark.parametrize(
@@ -414,6 +611,9 @@ def test_small_prefill_head_groups_refresh_graph_metadata(
     indices = torch.empty(rows * 2048, dtype=torch.int32, device="cuda")
 
     def make_attn(allow_groups):
+        support = attention_mla.get_mla_decode_shape_support(
+            128, 1, q.dtype, kv.dtype, persistent=True, return_lse=True, page_size=1
+        )
         attn = MLAAttention.__new__(MLAAttention)
         torch.nn.Module.__init__(attn)
         for name, value in {
@@ -427,6 +627,8 @@ def test_small_prefill_head_groups_refresh_graph_metadata(
             "scale": 576**-0.5,
             "dcp_sparse_prefill_num_heads": 128,
             "dcp_sparse_prefill_persistent": True,
+            "dcp_sparse_prefill_plan_native": support.supported is True
+            and support.native,
             "sparse_dcp_metadata_rebuild": True,
             "dcp_persistent_supported": True,
             "dcp_sparse_prefill_nonps": False,
@@ -486,6 +688,9 @@ def test_small_prefill_head_groups_refresh_graph_metadata(
         return lengths, packed
 
     update(0)
+    # One plan serves every state: no row outgrows its whole-row work item.
+    _forward_work_plan(meta, 128, q.dtype, 2048)
+    _forward_work_plan(base_meta, 128, q.dtype, 2048)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):

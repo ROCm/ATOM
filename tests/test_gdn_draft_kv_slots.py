@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Where an MTP draft mid-step writes its KV on a GDN hybrid (Qwen3.5 / Next).
 
 `EagleProposer._propose` takes the draft's write slots from what
@@ -13,10 +15,10 @@ that way restores as garbage, and the resumed request answers in one token
 
 from types import SimpleNamespace
 
-import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+require_gpu_stack(reason="needs the AITER GPU kernel library")
 
 from atom.model_ops.attentions import gdn_attn
 from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadataBuilder
@@ -125,7 +127,6 @@ def test_pad_rows_write_nowhere():
     assert out.tolist() == expected()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernel path needs a GPU")
 def test_the_kernel_matches_the_reference():
     tables = torch.tensor(TABLES, dtype=torch.int32)
     ctx = torch.tensor(CTX, dtype=torch.int32)

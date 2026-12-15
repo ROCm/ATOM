@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """The runner: owns the per-(layer, width) GLM-5.2 mono kernel builds and runs
 the forward pass over the layers mono owns.
@@ -18,6 +19,7 @@ from __future__ import annotations
 import logging
 
 import torch
+from aiter import dtypes
 from aiter.dist.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -29,6 +31,7 @@ from atom.model_ops.attention_mla import (
     triton_convert_req_index_to_global_index,
     triton_gather_kv_indices_sparse,
 )
+from atom.model_ops.linear import use_triton_gemm
 from atom.models.glm52.mono.config import (
     FUSED_INDEXER_TP,
     fused_index_capacity,
@@ -51,7 +54,8 @@ from atom.models.glm52.mono.weights import (
     bf16_vector,
     layer_weights,
 )
-from atom.mono.runtime.compile import kernel_names
+from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.code_objects import compile_gated, kernel_names
 from atom.mono.runtime.consensus import MonoUnsupported, tp_uniform_local_validation
 from atom.mono.weights.layer import LayerWeights
 from atom.utils import envs
@@ -68,6 +72,83 @@ def _is_full_indexer_layer(layer) -> bool:
 
     attn = layer.self_attn
     return attn.indexer is not None and not attn.skip_topk
+
+
+def _refresh_quantizes_q(layer) -> bool:
+    """Whether ``_refresh_indexer`` hands the layer's indexer the FP8 q latent
+    (``_refresh_q_fp8``): True only where the input norm emits 128-group FP8,
+    that is on block-FP8 (128x128) attention, where the refresh reproduces the
+    layer's own forward. Everywhere else the refresh hands the indexer BF16 q
+    with no scale. On FP8 PTPC attention that differs from the forward, which
+    hands the indexer per-token FP8 q and its scale; the BF16 refresh did the
+    same before this change, and an attention-owned helper the refresh and
+    the forward share is left to a follow-up. Read once, when the layer's
+    ``_GlmLayerOp`` is built, from the decisions the model made at init rather
+    than derived again:
+
+    - ``Indexer.quantized_q``: the attention's fused q_a norm quantizes q for
+      wq_b (``DeepseekV2MLAAttention.__init__``), here in FP8;
+    - the input norm's fused quant (``RMSNorm._aiter_transpose_scale``): the
+      input norm hands fused_qkv_a_proj 128-group FP8 with a column-major fp32
+      scale (not E8M0), which ``_refresh_q_fp8`` reproduces;
+    - not the Triton branch of the attention forward (``use_triton_gemm()``,
+      the same call that forward branches on), which fuses the qkv_a GEMM,
+      its reduce and the q_a norm into another kernel.
+    """
+    if not _is_full_indexer_layer(layer):
+        return False
+    attn = layer.self_attn
+    norm = layer.input_layernorm
+    return (
+        attn.indexer.quantized_q
+        and attn.quant_dtype == dtypes.fp8
+        and norm._aiter_transpose_scale
+        and not norm._aiter_e8m0_scale
+        and not use_triton_gemm()
+    )
+
+
+def _refresh_q_fp8(layer, state: torch.Tensor):
+    """The indexer's inputs, quantized as the attention's own forward
+    quantizes them: ``(normalized, qr, qr_scale, projected_k_weights)``,
+    ``normalized`` the bf16 input norm (wk / weights_proj run in BF16),
+    ``(qr, qr_scale)`` the q_a norm in 128-group FP8, which wq_b consumes
+    without quantizing again, and ``projected_k_weights`` the indexer's k and
+    head weights where fused_qkv_a_proj folds them in, else None.
+
+    The input RMSNorm and its FP8 quant are one launch; the qkv_a GEMM takes
+    the FP8 input as is, and one launch normalizes and quantizes q_a
+    (``_fuse_rmsnorm_quant``), as the attention forward's CK branch does.
+    """
+    from atom.model_ops.layernorm import rms_norm_per_group_fp8_quant
+    from atom.models.deepseek_v2 import _fuse_rmsnorm_quant
+
+    attn = layer.self_attn
+    qkv_a = attn.fused_qkv_a_proj
+    x, x_scale, normalized = rms_norm_per_group_fp8_quant(
+        state,
+        None,
+        layer.input_layernorm.weight,
+        layer.input_layernorm.eps,
+        group_size=128,
+        transpose_scale=True,
+        emit_bf16=True,
+        gemma_norm=False,
+    )
+    q_c, _, _, *index_kw = torch.split(qkv_a(x, x_scale), attn.qkv_a_split, dim=-1)
+    (qr, qr_scale), _, _, _ = _fuse_rmsnorm_quant(
+        q_c,
+        attn.q_a_layernorm.weight,
+        attn.q_a_layernorm.eps,
+        dtype_quant=attn.quant_dtype,
+        shuffle=False,
+        scale_shuffle_padding=False,
+        group_size=128,
+        quant_type=attn.qknorm_quant_type,
+        output_unquantized_inp1=False,
+        transpose_scale=True,
+    )
+    return normalized, qr, qr_scale, tuple(index_kw) or None
 
 
 class _GlmLayerOp:
@@ -98,9 +179,12 @@ class _GlmLayerOp:
         runtime,
         launches_per_step: int,
         attention_weight: AttentionWeight,
+        refresh_quantizes_q: bool,
     ) -> None:
         from atom.models.glm52.mono.kernels.op import Glm5MonoKernel
 
+        # ``_refresh_quantizes_q`` of this layer, decided once here.
+        self.refresh_quantizes_q = refresh_quantizes_q
         rank = get_tensor_model_parallel_rank()
         npes = get_tensor_model_parallel_world_size()
         self.op = Glm5MonoKernel(
@@ -125,6 +209,7 @@ class _GlmLayerOp:
             # no ``rope_dtype`` argument, so only this site sets it.
             rope_dtype="bf16",
         )
+        _gate(self.op)
 
     def close(self) -> None:
         self.op.close()
@@ -228,9 +313,23 @@ class _GlmFusedLayerOp:
             native_fp4_mfma=True,
             indexer_cp=indexer_cp,
         )
+        _gate(self.op)
 
     def close(self) -> None:
         self.op.close()
+
+
+def _gate(op) -> None:
+    """``op``'s launcher compiled without a launch and held to the mono build
+    gate (``code_objects.compile_gated``: no scratch) before its first use; a
+    failure closes ``op`` and
+    raises: the width's build failing, refused TP-uniformly by
+    ``Glm52MonoRunner._build``."""
+    try:
+        compile_gated(op.launch, KernelAbi.of_launcher(op.launch))
+    except Exception:
+        op.close()
+        raise
 
 
 def _publish_selected_indices(
@@ -730,6 +829,7 @@ class Glm52MonoRunner:
                         runtime,
                         launches_per_step=base_launches,
                         attention_weight=self._attention,
+                        refresh_quantizes_q=_refresh_quantizes_q(layer),
                     )
                     if runtime is None:
                         runtime = owned.op
@@ -799,36 +899,46 @@ class Glm52MonoRunner:
     # must run BEFORE the launch that consumes its indices -- so the duplicate
     # is load-bearing, not an oversight. Removing it leaves the kernel selecting
     # over a stale index buffer, which is a different computation, not a faster
-    # one.
+    # one. Where the layer's own forward hands its indexer the FP8 q latent
+    # (``quantize_q``: ``_refresh_quantizes_q``, read when the layer's
+    # ``_GlmLayerOp`` was built), the duplicate runs those same fused launches
+    # and hands wq_b its quantized input.
     @staticmethod
-    def _refresh_indexer(layer, state: torch.Tensor, positions: torch.Tensor) -> None:
-        from atom.model_ops.layernorm import rmsnorm2d_fwd_
-
+    def _refresh_indexer(
+        layer, state: torch.Tensor, positions: torch.Tensor, quantize_q: bool
+    ) -> None:
         attn = layer.self_attn
         indexer = attn.indexer
         if indexer is None or attn.skip_topk:
             return
-        normalized = rmsnorm2d_fwd_(
-            state,
-            layer.input_layernorm.weight,
-            layer.input_layernorm.eps,
-            GLM5_CONFIG.hidden,
-        )
-        qkv = attn.fused_qkv_a_proj(normalized)
-        q_c, _, _, *index_kw = torch.split(qkv, attn.qkv_a_split, dim=-1)
-        qr = rmsnorm2d_fwd_(
-            q_c,
-            attn.q_a_layernorm.weight,
-            attn.q_a_layernorm.eps,
-            GLM5_CONFIG.q_lora,
-        )
+        if quantize_q:
+            normalized, qr, qr_scale, projected_k_weights = _refresh_q_fp8(layer, state)
+        else:
+            from atom.model_ops.layernorm import rmsnorm2d_fwd_
+
+            normalized = rmsnorm2d_fwd_(
+                state,
+                layer.input_layernorm.weight,
+                layer.input_layernorm.eps,
+                GLM5_CONFIG.hidden,
+            )
+            qkv = attn.fused_qkv_a_proj(normalized)
+            q_c, _, _, *index_kw = torch.split(qkv, attn.qkv_a_split, dim=-1)
+            qr = rmsnorm2d_fwd_(
+                q_c,
+                attn.q_a_layernorm.weight,
+                attn.q_a_layernorm.eps,
+                GLM5_CONFIG.q_lora,
+            )
+            qr_scale = None
+            projected_k_weights = tuple(index_kw) or None
         indexer(
             normalized,
             qr,
-            None,
+            qr_scale,
             positions,
             attn.indexer_rope_emb,
-            projected_k_weights=tuple(index_kw) or None,
+            projected_k_weights=projected_k_weights,
         )
 
     def forward(
@@ -924,7 +1034,9 @@ class Glm52MonoRunner:
                     metadata.batch_id_per_q_token,
                 )
             else:
-                self._refresh_indexer(layer, state, positions)
+                self._refresh_indexer(
+                    layer, state, positions, owned.refresh_quantizes_q
+                )
                 hidden = owned.op.forward(
                     state,
                     cur_pos,

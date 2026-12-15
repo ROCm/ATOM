@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Mono K4's MoE (a4w4 routed experts, the unfused MXFP8 shared expert) against a torch oracle (gfx950; single-rank layer
 kernel, 1 card). Zero attention; the routing computed in torch from the router's inputs (``torch_routing``), the
 kernel's picks (the ``sel`` record it leaves in scratch) held to it as sets per token, either expert of a tie at the
@@ -16,9 +17,9 @@ import argparse
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-aiter = pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
+aiter = require_gpu_stack("flydsl", "aiter")
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName,
@@ -40,9 +41,15 @@ from atom.models.minimax_m3.mono.config import (
 )
 from atom.models.minimax_m3.mono.kernels.post_attn import (
     K4_ABI,
+    K4Build,
     build_post_attn_kernel,
 )
-from atom.models.minimax_m3.mono.layout import SCRATCH, sym_layout
+from atom.models.minimax_m3.mono.layout import (
+    SCRATCH,
+    SCRATCH_BYTES,
+    SYM_ALIGN,
+    sym_layout,
+)
 from atom.mono.runtime.uncached import uncached_bytes
 
 DEV = "cuda"
@@ -299,15 +306,19 @@ def run_case(S, seed=0, fused=False):
     c = K4T._case(S, real=real)
     z = lambda *shape, dt=torch.uint8: torch.zeros(*shape, dtype=dt, device=DEV)
     h_mid, ar_out = z(S, HIDDEN, dt=BF), z(S, HIDDEN, dt=BF)
-    scratch = uncached_bytes(SCRATCH["_bytes"], torch.device(DEV))
-    sym = uncached_bytes(sym_layout(1)["_bytes"], torch.device(DEV))
+    scratch = uncached_bytes(SCRATCH_BYTES, torch.device(DEV))
+    sym_regions = sym_layout(1)
+    sym = uncached_bytes(sym_regions.extent(sym_regions, SYM_ALIGN), torch.device(DEV))
     peers = torch.tensor([sym.data_ptr()], dtype=torch.int64, device=DEV)
     k1 = torch.zeros(12, dtype=torch.int64, device=DEV)
     ids_t = torch.arange(S, dtype=torch.int32, device=DEV)
-    launch = build_post_attn_kernel(
-        1, 0.088, 1e-6, ROUTE_SCALE, SHARED_WEIGHT, SWIGLU_LIMIT, 1, 1, S,
+    launch = build_post_attn_kernel(K4Build(
+        npes=1, tokens=S, init_blocks=1, local_blocks=1, index_heads=1,
+        index_own=0, timeline=False, index_topk=True, fuse_k1=False,
+        sm_scale=0.088, eps=1e-6, route_scale=ROUTE_SCALE,
+        shared_weight=SHARED_WEIGHT, swiglu_limit=SWIGLU_LIMIT, debug=False,
         attn_mxfp8=True, fused_shared=fused,
-    )  # fmt: skip
+    ))  # fmt: skip
     p = lambda t: t.data_ptr()
     ps = lambda t: 0 if fused else t.data_ptr()  # the MXFP8 shared expert's
     args = K4_ABI.pack(

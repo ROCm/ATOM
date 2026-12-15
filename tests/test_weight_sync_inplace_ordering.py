@@ -197,6 +197,13 @@ def _moe_model(dtype=torch.bfloat16, fused_leaves=False):
         requires_grad=False,
     )
     experts.weight_loader = weight_loader
+
+    def relayout(param_name, expert_ids):
+        from atom.model_ops import utils
+
+        utils.shuffle_expert_slices(getattr(experts, param_name), expert_ids)
+
+    experts.relayout_synced_experts = relayout
     experts.expert_map = None
     experts.num_redundant_experts = 0
     mlp = nn.Module()

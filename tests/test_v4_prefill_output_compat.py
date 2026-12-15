@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Sparse prefill writes directly to caller-owned token-row slices."""
 
 import importlib
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("triton")
+require_gpu_stack("aiter", "triton")
 
 from atom.model_ops.v4_kernels import paged_2src
 

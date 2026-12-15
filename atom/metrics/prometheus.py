@@ -1,17 +1,19 @@
-"""Node-local Prometheus storage, initialized before importing its client."""
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Node-local Prometheus storage (``atom.process_env.setup_api_server_metrics``
+points prometheus_client at it before it is imported) and its export."""
 
 import atexit
-import os
 import tempfile
 
 
-def initialize_metrics():
-    # Spawned children inherit the directory; only its creator removes it.
-    # An explicitly supplied directory is owned and cleaned by the launcher.
-    if "PROMETHEUS_MULTIPROC_DIR" not in os.environ:
-        directory = tempfile.TemporaryDirectory(prefix="atom-metrics-")
-        os.environ["PROMETHEUS_MULTIPROC_DIR"] = directory.name
-        atexit.register(directory.cleanup)
+def metrics_directory() -> str:
+    """A new directory for prometheus_client's multiprocess storage. Spawned
+    children inherit it; only this process, its creator, removes it, at exit."""
+    directory = tempfile.TemporaryDirectory(prefix="atom-metrics-")
+    atexit.register(directory.cleanup)
+    return directory.name
 
 
 def start_metrics_server(host, port):
