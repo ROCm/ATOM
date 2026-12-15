@@ -402,14 +402,14 @@ def test_refuses_a_server_the_order_is_not_for(age_s, reserve, config, what):
     assert _sched(4096, **config).prefill_order is ARRIVAL_ORDER
 
 
-def _choose(age_s, reserve, cost_balance=False, **config):
+def _choose(age_s, reserve, **config):
     with mock.patch.multiple(
         "atom.model_engine.prefill_order.envs",
         ATOM_SCHED_SHORTEST_FIRST_AGE_S=age_s,
         ATOM_SCHED_PARTIAL_RESERVE_TOKENS=reserve,
     ):
         return choose_prefill_order(
-            types.SimpleNamespace(kv_connector=object(), cost_balance=cost_balance),
+            types.SimpleNamespace(kv_connector=object()),
             MockConfig(enable_rapidserve=False, **config),
         )
 
@@ -417,7 +417,11 @@ def _choose(age_s, reserve, cost_balance=False, **config):
 @SWITCHES
 def test_runs_with_an_offload_connector(age_s, reserve):
     """The order is for servers with a KV offload tier, where it was measured."""
-    for kv in ({}, {"kv_connector": "lmcache_mp", "kv_role": "offload"}):
+    for kv in (
+        {},
+        {"kv_connector": "lmcache_mp", "kv_role": "offload"},
+        {"kv_connector": "lmcache_mp", "kv_role": "kv_consumer"},  # load-only tier
+    ):
         order = _choose(age_s, reserve, kv_transfer_config=kv)
         assert isinstance(order, ShortestFirstAdmission)
         assert (order.age_s, order.reserve_tokens) == (age_s, reserve)
@@ -427,16 +431,42 @@ def test_runs_with_an_offload_connector(age_s, reserve):
 @pytest.mark.parametrize(
     ("setting", "what"),
     [
-        ({"cost_balance": True}, "DP attention"),
+        (
+            {"parallel_config": types.SimpleNamespace(data_parallel_size=2)},
+            "DP > 1",
+        ),
         ({"enable_mixed_prefill_decode": True}, "--enable-mixed-prefill-decode"),
-        ({"kv_transfer_config": {"kv_role": "kv_producer"}}, "kv_producer"),
-        ({"kv_transfer_config": {"kv_role": "kv_consumer"}}, "kv_consumer"),
-        ({"kv_transfer_config": {"kv_connector": "multi"}}, "multi"),
+        (
+            {"kv_transfer_config": {"kv_connector": "mooncake"}},
+            "prefill/decode disaggregation",
+        ),
+        (
+            {
+                "kv_transfer_config": {
+                    "kv_connector": "moriio",
+                    "kv_role": "kv_consumer",
+                }
+            },
+            "prefill/decode disaggregation",
+        ),
+        (
+            {
+                "kv_transfer_config": {
+                    "kv_connector": "multi",
+                    "connectors": [
+                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                        {"kv_connector": "lmcache_offload", "kv_role": "offload"},
+                    ],
+                }
+            },
+            "prefill/decode disaggregation",
+        ),
     ],
 )
 def test_refuses_what_was_not_measured(age_s, reserve, setting, what):
-    """DP attention (the sort runs before the delayer reads the queue), mixed
-    prefill-decode and P/D disaggregation were never run with the order."""
+    """DP (the sort runs before the delayer reads the queue), mixed
+    prefill-decode and P/D disaggregation (classified by connector name) were
+    never run with the order."""
     with pytest.raises(ValueError, match=what):
         _choose(age_s, reserve, **setting)
 

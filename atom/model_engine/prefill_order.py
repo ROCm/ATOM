@@ -512,22 +512,28 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         # Refused where it has not been run: it was measured only with DP=1
         # and an offload connector (whose tier resumes and parked remote-KV
         # requests the sort and the reserve handle).
-        kv = getattr(config, "kv_transfer_config", None) or {}
-        kv_role = "multi" if kv.get("kv_connector") == "multi" else kv.get("kv_role")
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            disaggregated_kv_role,
+        )
+
+        pd_role = disaggregated_kv_role(config)
+        dp_size = getattr(
+            getattr(config, "parallel_config", None), "data_parallel_size", 1
+        )
         if config.enable_rapidserve:
             # Neither of the schedulers its engines run asks an order.
             refusal = "--enable-rapidserve"
         elif config.scheduler_delay_factor > 0:
             # `resume` would reserve for a Phase 2 the delay may hold.
             refusal = "--scheduler-delay-factor"
-        elif sched.cost_balance:
+        elif dp_size > 1:
             # The sort runs before the delayer reads the queue, so it would
             # change what a rank reports to the group.
-            refusal = "DP attention over more than one rank"
+            refusal = "data parallelism (DP > 1)"
         elif config.enable_mixed_prefill_decode:
             refusal = "--enable-mixed-prefill-decode"
-        elif kv_role not in (None, "offload"):
-            refusal = f"a {kv_role} KV connector (prefill/decode disaggregation)"
+        elif pd_role is not None:
+            refusal = f"prefill/decode disaggregation ({pd_role})"
         else:
             return ShortestFirstAdmission(age_s, reserve_tokens)
         raise ValueError(

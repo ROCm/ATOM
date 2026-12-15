@@ -40,7 +40,11 @@ if ATOM_ROOT not in sys.path:
 os.environ.pop("ATOM_DP_LM_HEAD_MODE", None)
 # A prefill order's switch exported in the shell would change (or, beside
 # another order's, refuse) every Scheduler a test builds; a test of one sets it.
-for _name in ("ATOM_SCHED_SHORTEST_FIRST_AGE_S", "ATOM_SCHED_PARTIAL_RESERVE_TOKENS"):
+for _name in (
+    "ATOM_PREFILL_SHORT_FIRST_ROWS",
+    "ATOM_SCHED_SHORTEST_FIRST_AGE_S",
+    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS",
+):
     os.environ.pop(_name, None)
 
 # ── 2. Import atom submodules ──────────────────────────────────────────────
