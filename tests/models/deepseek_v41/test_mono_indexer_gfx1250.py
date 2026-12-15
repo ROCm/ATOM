@@ -143,7 +143,8 @@ def make_case(rows, context, ratio, *, candidate=False, reindex=False, qlen=1, p
 
     return SimpleNamespace(
         runner=runner, indexer=indexer, hidden=hidden, qr=qr, qrs=qrs, cache=cache, step=step, rope=rope,
-        native=native, positions=positions,
+        native=native, positions=positions, units=units, geo=geo, table=table, batch=batch, visible=visible,
+        w=w, ws=ws, iw=iw, candidates=candidates, ratio=ratio, qlen=qlen, pad=pad,
     )  # fmt: skip
 
 

@@ -127,7 +127,7 @@ class Gfx1250MonoIndexer:
         self.qs4 = torch.empty(T, HEADS, 4, device=dev, dtype=torch.uint8)
         self.iwo = torch.empty(T, HEADS, device=dev, dtype=torch.bfloat16)
         self.ilog = torch.empty(T + 1, self.ilw, device=dev, dtype=torch.float32)
-        self.ibmax = torch.empty(T + 1, self.ilw // 8, device=dev, dtype=torch.float32)
+        self.ibmax = torch.empty(T + 1, 2 * (self.ilw // 8), device=dev, dtype=torch.float32)  # [block maxima | floor groups]
         self.lvl = torch.empty(K.lvl_bytes(T, self.ilw, self.levels), device=dev, dtype=torch.uint8)
         self.selected = {
             lid: torch.full((T + 1, TOPK), -1, device=dev, dtype=torch.int32) for lid in self.weights
@@ -135,7 +135,8 @@ class Gfx1250MonoIndexer:
         self.cand = {lid: torch.full((T + 1, NCAND), -1, device=dev, dtype=torch.int32) for lid in producers}
         self.cand_dummy = torch.full((T + 1, NCAND), -1, device=dev, dtype=torch.int32)
         self.layer_order = {lid: i for i, lid in enumerate(sorted(self.weights))}
-        self.cnt = torch.zeros(len(self.weights), K.HANDOFFS, device=dev, dtype=torch.int32)
+        # a launch's handoff counters (zeroed each step), then its profiling stamps (ATOM_GFX1250_IX_PROF)
+        self.cnt = torch.zeros(len(self.weights), K.PROF_BYTES // 4, device=dev, dtype=torch.int32)
         self.pad_ratios = sorted({b.attn.indexer.spec.ratio for b in self.model.layers if b.attn.indexer is not None})
         self.pbatch = torch.full((T,), -1, device=dev, dtype=torch.int32)
         self.ppos = torch.zeros(T, device=dev, dtype=torch.int64)
@@ -149,7 +150,16 @@ class Gfx1250MonoIndexer:
         key = (TR, kind)
         b = self._builds.get(key)
         if b is None:
-            b = self._builds[key] = self.K.build(TR, kind, self.levels, sources=self._sources)
+            import os
+
+            stop = int(os.environ.get("ATOM_GFX1250_IX_STOP", "0"))  # profiling: a truncated launch
+            prof = os.environ.get("ATOM_GFX1250_IX_PROF", "0") == "1"
+            kshare = os.environ.get("ATOM_GFX1250_IX_KSHARE", "1") == "1"  # experiments
+            sub = int(os.environ.get("ATOM_GFX1250_IX_SUB", "0"))
+            b = self._builds[key] = self.K.build(
+                TR, kind, self.levels, sources=self._sources, stop=stop, prof=prof,
+                kshare=kshare, sub=sub, score=int(os.environ.get("ATOM_GFX1250_IX_SCORE", "4")),
+            )
         return b
 
     def _precompile(self, widths):
@@ -189,7 +199,7 @@ class Gfx1250MonoIndexer:
         self.rows = live = rows
         self.span = rows = self.width(live)
         self.padded = rows > live
-        self.cnt.zero_()
+        self.cnt[:, : self.K.HANDOFFS].zero_()
         if self.padded:
             vis = [step.visible[r] for r in self.pad_ratios]
             vis += [self.pvis] * (3 - len(vis))
@@ -290,6 +300,10 @@ class Gfx1250MonoIndexer:
         self._launch(rows, kind, args)
         indexer._publish(selected[:live], self.cand[lid][:live] if kind == "prod" else None, step)
         return True
+
+    def timeouts(self) -> int:
+        """Handoff polls that gave up since creation, over every layer (a sync: tests and benchmarks)."""
+        return int(self.cnt[:, self.K.TIMEOUT_OFF // 4].sum().item())
 
     def _launch(self, rows, kind, args):
         import flydsl.compiler as flyc
