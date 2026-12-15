@@ -62,7 +62,7 @@ BUILDS = {
          "numa": NUMA % "as", "shard": True, "attn_sel": False,
          "block_rows": 5,
          "experts_mega": True, "attn_mla_rowgroup": True, "collapse_out": True,
-         "ring_slots": 133},
+         "ring_slots": 133, "layout_index_bound": 1048576},
     ),
     "cg": (
         cg.build_col_gather, cg.ABI, cg.ColGatherBuild(rows=6),
