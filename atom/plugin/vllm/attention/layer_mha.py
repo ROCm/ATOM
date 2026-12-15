@@ -22,6 +22,7 @@ from atom.model_ops.base_attention import (
     reject_per_token_scales_on_unified,
     run_pa_decode,
     run_pa_fwd_asm,
+    triton_shuffle_pa_supports_decode,
     window_left,
 )
 from atom.plugin.vllm.attention.backend import (
@@ -848,10 +849,11 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
         attn_metadata: "AiterMhaMetadataForVllm",
         ps: bool = True,
     ):
-        """Decode through AITER Triton unified_attention on the 5D SHUFFLE KV cache.
+        """Decode non-gluon / overflow calls via FlyDSL, RDNA4 Triton PA, or unified_attention.
 
-        Handles architectures without gluon PA decode (e.g. RDNA4 / gfx1201, and
-        gfx1250 calls declined by FlyDSL) and queries past gluon's MTP group limit.
+        Delegates FlyDSL-eligible calls (gfx1250) and validated RDNA4 (gfx1201)
+        power-of-two 5D-SHUFFLE CUDA caches (supporting per-token FP8 KV scales)
+        to paged_attention_triton; all other calls fall back to unified_attention.
         """
         if self._flydsl_takes_decode(
             q=q,
@@ -861,6 +863,11 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
             out=out,
             attn_metadata=attn_metadata,
             ps=ps,
+        ) or triton_shuffle_pa_supports_decode(
+            k_cache=k_cache,
+            v_cache=v_cache,
+            q_scale=None,
+            alibi_slopes=self.alibi_slopes,
         ):
             return self.paged_attention_triton(
                 q=q,

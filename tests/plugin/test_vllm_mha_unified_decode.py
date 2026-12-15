@@ -392,3 +392,97 @@ def test_gfx1250_flydsl_path_runs_through_real_flydsl_decode_seqs(
     else:
         assert pa_calls[0]["k_scale"] is None
         assert pa_calls[0]["v_scale"] is None
+
+
+def test_triton_shuffle_pa_supports_decode_four_arch_and_guards(monkeypatch):
+    k_cpu = torch.empty((2, 4, 32, 16, 8), dtype=torch.bfloat16)
+    v_cpu = torch.empty((2, 4, 2, 256, 8), dtype=torch.bfloat16)
+    monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda: False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1201")
+    assert ba.triton_shuffle_pa_supports_decode(k_cpu, v_cpu) is False
+
+    class _FakeCuda5D:
+        is_cuda = True
+
+        def __init__(self, shape, dtype=torch.bfloat16):
+            self.shape = shape
+            self.dtype = dtype
+
+        def dim(self):
+            return len(self.shape)
+
+    k_gpu = _FakeCuda5D((2, 4, 32, 16, 8))
+    v_gpu = _FakeCuda5D((2, 4, 2, 256, 8))
+    for arch, gluon, expect in [
+        ("gfx942", True, False),
+        ("gfx950", True, False),
+        ("gfx1250", False, False),
+        ("gfx1201", False, True),
+        ("gfx1100", False, False),
+    ]:
+        monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda g=gluon: g)
+        monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda a=arch: a)
+        assert ba.triton_shuffle_pa_supports_decode(k_gpu, v_gpu) is expect
+
+    monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda: False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1201")
+    k_d192 = _FakeCuda5D((2, 4, 24, 16, 8))
+    v_d192 = _FakeCuda5D((2, 4, 2, 192, 8))
+    assert ba.triton_shuffle_pa_supports_decode(k_d192, v_d192) is False
+    v_fp16 = _FakeCuda5D((2, 4, 2, 256, 8), dtype=torch.float16)
+    assert ba.triton_shuffle_pa_supports_decode(k_gpu, v_fp16) is False
+    assert (
+        ba.triton_shuffle_pa_supports_decode(k_gpu, v_gpu, q_scale=torch.ones(1))
+        is False
+    )
+    assert (
+        ba.triton_shuffle_pa_supports_decode(k_gpu, v_gpu, alibi_slopes=torch.ones(4))
+        is False
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
+def test_vllm_plugin_gfx1201_fp8_per_token_kv_routes_to_triton_pa(monkeypatch):
+    monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda: False)
+    monkeypatch.setattr(layer_mha, "pa_decode_gluon_supports_arch", lambda: False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1201")
+
+    inst = object.__new__(layer_mha.AttentionForVllmMHA)
+    inst.layer_num = 0
+    inst.sliding_window = -1
+    inst.kv_cache_dtype = "fp8"
+    inst.alibi_slopes = None
+    inst.sinks = None
+    inst.scale = 256**-0.5
+    inst.kv_scale = torch.tensor(1.0, device="cuda", dtype=torch.float32)
+
+    B, H, Hkv, D, BS, NB = 2, 16, 4, 256, 16, 8
+    q = torch.randn((B, H, D), device="cuda", dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    kc = torch.randn(
+        (NB, Hkv, D // 16, BS, 16), device="cuda", dtype=torch.bfloat16
+    ).to(aiter.dtypes.fp8)
+    vc = torch.randn(
+        (NB, Hkv, BS // 16, D, 16), device="cuda", dtype=torch.bfloat16
+    ).to(aiter.dtypes.fp8)
+    ks = torch.full((NB, Hkv, BS), 0.1, device="cuda", dtype=torch.float32)
+    vs = torch.full((NB, Hkv, BS), 0.1, device="cuda", dtype=torch.float32)
+    seq_lens = torch.full((B,), 32, device="cuda", dtype=torch.int32)
+    bt = torch.arange(B * 2, device="cuda", dtype=torch.int32).view(B, 2)
+    qsl = torch.arange(B + 1, device="cuda", dtype=torch.int32)
+    dmeta = SimpleNamespace(max_query_len=1, max_seq_len=32, query_start_loc=qsl)
+    ameta = SimpleNamespace(seq_lens=seq_lens, block_table=bt, decode_metadata=dmeta)
+
+    called = []
+    orig_triton = layer_mha.AttentionForVllmMHA.paged_attention_triton
+
+    def _spy(self, *args, **kwargs):
+        called.append(True)
+        return orig_triton(self, *args, **kwargs)
+
+    monkeypatch.setattr(layer_mha.AttentionForVllmMHA, "paged_attention_triton", _spy)
+    res = layer_mha.AttentionForVllmMHA.paged_attention_unified(
+        inst, q, kc, vc, ks, vs, B, out, ameta, ps=True
+    )
+    assert called == [True]
+    assert torch.isfinite(res).all()
