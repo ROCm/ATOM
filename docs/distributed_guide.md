@@ -359,7 +359,7 @@ owner, load accounting charges only positive prompt-length growth rather than
 repeatedly charging the complete cached conversation. A moved session is charged
 on its new rank: with `umbp_pool` the history is copied whole, so again only the
 growth; with `mooncake_store` the prompt minus the history the Store tier loads
-(whole chunks above `OFFLOAD_MIN_LOAD_TOKENS`).
+(whole chunks, at least `OFFLOAD_MIN_LOAD_TOKENS`).
 
 The OpenAI server reads the session ID from `X-Dynamo-Session-ID`, falling back
 to `X-Correlation-ID`; `X-Dynamo-Parent-Session-ID` is retained for routing
