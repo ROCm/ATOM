@@ -2,8 +2,8 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 //! vLLM Mooncake P/D over gRPC against in-process mock vLLM workers: a tonic
-//! server implementing `VllmEngine` (shaped as smg-grpc-servicer 0.5.5
-//! answers) and a mock Mooncake bootstrap `/query` per prefill.
+//! server implementing `VllmEngine` (shaped as smg-grpc-servicer answers)
+//! and a mock Mooncake bootstrap `/query` per prefill.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -836,8 +836,9 @@ async fn kv_wait_limit_does_not_cut_a_long_non_streamed_decode() {
     assert_eq!(d.abort_count(), 0);
 }
 
-/// Ranks 0..3 behind one gRPC endpoint cannot be pinned (servicer 0.5.5
-/// ignores data_parallel_rank): refused at startup. HTTP pins them.
+/// Ranks 0..3 behind one gRPC endpoint are not pinned (addressing a rank
+/// through data_parallel_rank is not yet validated over gRPC): refused at
+/// startup. HTTP pins them.
 #[tokio::test]
 async fn multi_rank_prefill_behind_one_grpc_endpoint_is_refused() {
     let p = spawn_mock(Behavior::Hang).await;
@@ -1114,6 +1115,27 @@ async fn decode_unavailable_before_admission_aborts_the_running_prefill_under_an
     })
     .await
     .expect("the prefill still holds its load");
+}
+
+/// Only a status the worker sent counts as a refusal before admission: the
+/// same `Unavailable` or `InvalidArgument` carrying a transport error as its
+/// source came from the connection (a keep-alive timeout, a reset), after
+/// which decode may have the request, so its prefill follows the policy.
+#[test]
+fn only_the_workers_own_refusal_counts_as_never_admitted() {
+    for code in [tonic::Code::Unavailable, tonic::Code::InvalidArgument] {
+        let answered = Status::new(code, "refused");
+        assert!(super::decode_never_admitted(&answered), "{code:?}");
+        let mut lost = Status::new(code, "connection lost");
+        lost.set_source(Arc::new(std::io::Error::other("keep-alive timed out")));
+        assert!(
+            !super::decode_never_admitted(&lost),
+            "{code:?} from the connection"
+        );
+    }
+    assert!(!super::decode_never_admitted(&Status::internal(
+        "failed after admission"
+    )));
 }
 
 /// A decode whose client cannot be had (nothing listens there) fails the

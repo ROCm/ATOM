@@ -121,7 +121,9 @@ impl GrpcPDRouter {
             admit_pd_worker(vllm_mooncake, worker.as_ref())?;
         }
         let pairs = if vllm_mooncake {
-            // smg-grpc-servicer 0.5.5 ignores `GenerateRequest.data_parallel_rank`.
+            // Addressing a DP rank through `GenerateRequest.data_parallel_rank`
+            // is not yet validated with smg-grpc-servicer (0.5.5 ignored the
+            // field; 0.15.0 reads it): a follow-up lifts this.
             let can_address_dp_rank = false;
             let prefills = registry.get_prefill_workers();
             match VllmPdAdapter::build(config, &prefills, &ctx.client, can_address_dp_rank).await? {

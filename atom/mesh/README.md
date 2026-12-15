@@ -462,8 +462,9 @@ decode engine fails on a request it never admitted.
 - The policy's KV wait limit counts until decode answers (a vLLM servicer
   sends its response headers with its first message).
 - The environment variables are in `docs/environment_variables.md`.
-- Each prefill DP rank must be its own server (external load balancing): a
-  servicer 0.5.5 ignores `data_parallel_rank`, so a prefill whose `/query`
+- Each prefill DP rank must be its own server (external load balancing):
+  addressing a rank through `data_parallel_rank` is not yet validated with
+  smg-grpc-servicer (a follow-up lifts this), so a prefill whose `/query`
   lists several ranks fails startup, and `--dp-aware` is refused. Decode is either
   one server (vLLM's internal DP load balancer) or one server per decode DP rank
   (`--data-parallel-external-lb`), each a `--decode` worker. `vllm serve --grpc`

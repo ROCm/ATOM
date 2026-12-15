@@ -227,7 +227,7 @@ pub async fn fetch_vllm_prefill_info(
 
         if !can_address_dp_rank && (worker.is_dp_aware() || rank_map.len() > 1) {
             return Err(format!(
-                "vLLM prefill {} serves DP ranks {:?} behind one endpoint (bootstrap {}/query), but the router cannot tell it which rank runs a request (over gRPC, smg-grpc-servicer 0.5.5 ignores data_parallel_rank), so decode could pull KV from the wrong engine; run one vLLM server per prefill DP rank (external load balancing) or use http:// worker URLs",
+                "vLLM prefill {} serves DP ranks {:?} behind one endpoint (bootstrap {}/query), but the router cannot tell it which rank runs a request (over gRPC, addressing a rank through data_parallel_rank is not yet validated with smg-grpc-servicer; a follow-up lifts this), so decode could pull KV from the wrong engine; run one vLLM server per prefill DP rank (external load balancing) or use http:// worker URLs",
                 worker_url,
                 rank_map.keys().collect::<std::collections::BTreeSet<_>>(),
                 bootstrap_addr

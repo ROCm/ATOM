@@ -526,9 +526,10 @@ impl ConfigValidator {
             && config.mode.is_pd_mode();
         if grpc_pd && config.backend == BackendType::Vllm && config.dp_aware {
             return Err(ConfigError::IncompatibleConfig {
-                reason: "--dp-aware with --backend vllm P/D over gRPC is not supported: \
-                         smg-grpc-servicer 0.5.5 ignores GenerateRequest.data_parallel_rank, \
-                         so a prefill cannot be placed on a DP rank; run one vLLM server per \
+                reason: "--dp-aware with --backend vllm P/D over gRPC is not supported yet: \
+                         placing a prefill on a DP rank relies on the servicer honouring \
+                         GenerateRequest.data_parallel_rank, which is not yet validated with \
+                         smg-grpc-servicer (a follow-up lifts this); run one vLLM server per \
                          prefill DP rank (external load balancing) and leave decode DP to \
                          vLLM's internal load balancer"
                     .to_string(),
