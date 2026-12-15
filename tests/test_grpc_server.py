@@ -34,6 +34,7 @@ from atom.entrypoints.openai.streaming_dispatch import StreamBatchDispatcher
 from atom.entrypoints.openai.tool_parser.registry import PARSERS_BY_NAME
 from atom.model_engine import prefix_hash
 from atom.model_engine.engine_core_mgr import CoreManager
+from atom.model_engine.prefill_pull import RankPull
 from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
@@ -743,6 +744,7 @@ def test_server_info_offers_the_hash_block_size_a_router_hashes_by(
         "prefix_hash_block_size": offered,
         "packed_int_lists": True,
         "session_counts": dict.fromkeys(grpc_session.COUNTS, 0),
+        "prefill_pull": False,
     }
 
 
@@ -758,6 +760,7 @@ def test_server_info_offers_no_hash_block_size_without_a_prefix_cache(
         "prefix_hash_block_size": 0,
         "packed_int_lists": True,
         "session_counts": dict.fromkeys(grpc_session.COUNTS, 0),
+        "prefill_pull": False,
     }
 
 
@@ -2958,3 +2961,198 @@ def test_prepare_refuses_what_the_chat_route_refuses_with_a_400(chat, fields, me
     error = _prepare(chat(engine), structured, **fields).error
     assert error.http_status == 400 and message in error.message
     assert engine.grammars == []
+
+
+# ------------------------------------------------------------ prefill pull --
+
+PULL = [(frames.PREFILL_PULL_METADATA, "1")]
+
+
+@pytest.fixture
+def pulling(serve, monkeypatch):
+    """A servicer whose ranks report what they can take (ATOM_PREFILL_PULL), and the
+    list a test sets those figures in, as CoreManager.prefill_pull returns them."""
+    monkeypatch.setenv("ATOM_PREFILL_PULL", "1")
+    engine, ranks = FakeEngine(), [RankPull(0, 1000, 4, 50), RankPull(1, 300, 2, 700)]
+    engine.core_mgr.prefill_pull = lambda: list(ranks)
+    return serve(engine), ranks
+
+
+def _pulls(session) -> list:
+    """The PrefillPull messages waiting in `session`'s outbox, taken from it: each
+    as (read_count, [(rank, want_tokens, want_requests, backlog_tokens), ...])."""
+    pulls = []
+    while not session.outbox.empty():
+        pull = _envelope(session.outbox.get_nowait()).prefill_pull
+        ranks = [
+            (r.data_parallel_rank, r.want_tokens, r.want_requests, r.backlog_tokens)
+            for r in pull.ranks
+        ]
+        pulls.append((pull.read_count, ranks))
+    return pulls
+
+
+def _ranked(rank, prompt=(1, 2, 3, 4, 5), seq_id=1, **kv):
+    """A SubmitRequest its router sends to `rank`, with `kv` as kv_transfer_params."""
+    return replace(
+        _submit(prompt),
+        seq_id=seq_id,
+        data_parallel_rank=rank,
+        kv_transfer_params=kv or None,
+    )
+
+
+def test_a_pulling_session_is_sent_the_ranks_figures_when_they_change(pulling):
+    servicer, ranks = pulling
+
+    async def run():
+        sessions, session = servicer.sessions, servicer.sessions.open()
+        sessions.join(session)
+        first = _pulls(session)  # behind its Ready, which the call yields first
+        sessions.pull()  # nothing changed: nothing is sent
+        unchanged = _pulls(session)
+        ranks[1] = RankPull(1, 0, 2, 9000)
+        sessions.pull()
+        changed = _pulls(session)
+        sessions.pull(beat=True)  # the beat repeats what it holds
+        beat = _pulls(session)
+        session.close()
+        ranks[0] = RankPull(0, 1, 1, 1)
+        sessions.pull()  # a closed Session is sent nothing
+        return first, unchanged, changed, beat, _pulls(session), sessions.pulling
+
+    first, unchanged, changed, beat, closed, left = asyncio.run(run())
+    assert first == [(0, [(0, 1000, 4, 50), (1, 300, 2, 700)])]
+    assert unchanged == []
+    assert changed == beat == [(0, [(0, 1000, 4, 50), (1, 0, 2, 9000)])]
+    assert closed == [] and left == []
+
+
+def test_a_request_read_for_a_rank_comes_off_its_room_until_the_engine_has_it(
+    pulling,
+):
+    servicer, _ = pulling
+    sessions, session = servicer.sessions, servicer.sessions.open()
+    sent = session.enter(_ranked(1), 0.0)
+    assert sessions.figures() == [(0, 1000, 4, 50), (1, 295, 1, 705)]
+    # One whose router expects 3 of its 5 tokens reused charges the other 2.
+    reusing = session.enter(_ranked(1, seq_id=2, est_cached_tokens=3), 0.0)
+    assert sessions.figures() == [(0, 1000, 4, 50), (1, 293, 0, 707)]
+    # More than the rank asked for: no room is left, and none is owed.
+    over = session.enter(_ranked(1, [7] * 400, seq_id=3), 0.0)
+    assert sessions.figures() == [(0, 1000, 4, 50), (1, 0, 0, 1107)]
+    # CoreManager counts a request from its send: the Session stops counting it
+    # once the engine has it, or once it ended without reaching it.
+    for submission in (sent, reusing):
+        submission.state = grpc_session.State.PREPARING
+        session.started(submission)
+    refusal = frames.Rejection(3, "refused", frames.INVALID)
+    session.refuse(over, refusal)
+    assert sessions.figures() == [(0, 1000, 4, 50), (1, 300, 2, 700)]
+    assert sessions.transit == {1: [0, 0]}
+    # A request its router chose no rank for is in no rank's way yet.
+    session.enter(_ranked(None, seq_id=4), 0.0)
+    assert sessions.transit == {1: [0, 0]}
+
+
+def test_pulling_sessions_share_each_ranks_room(pulling):
+    servicer, ranks = pulling
+    ranks[:] = [RankPull(0, 1001, 3, 50)]
+
+    async def run():
+        sessions = servicer.sessions
+        one, two = sessions.open(), sessions.open()
+        other = sessions.open()  # one whose client does not pull takes no share
+        sessions.join(one)
+        _pulls(one)
+        sessions.join(two)
+        shared = _pulls(one), _pulls(two)
+        ranks[0] = RankPull(0, 1001, 3, 60)
+        sessions.pull()
+        again = _pulls(one), _pulls(two)
+        # What one Session holds in transit comes off the room both share.
+        one.enter(_ranked(0, [7] * 201), 0.0)
+        sessions.pull()
+        return shared, again, (_pulls(one), _pulls(two)), _pulls(other)
+
+    shared, again, transit, other = asyncio.run(run())
+    for (a,), (b,) in (shared, again):
+        (_, [first]), (_, [second]) = a, b
+        assert first[1] + second[1] == 1001 and abs(first[1] - second[1]) == 1
+        assert first[2] + second[2] == 3 and abs(first[2] - second[2]) == 1
+    # The remainder of an uneven split goes to each Session in turn.
+    assert shared[0][0][1][0][1] != again[0][0][1][0][1]
+    (one,), (two,) = transit
+    assert [(t, q, b) for _, [(_, t, q, b)] in (one, two)] == [(400, 1, 261)] * 2
+    assert other == []
+
+
+def test_a_session_without_pull_keeps_no_transit(serve):
+    servicer = serve(FakeEngine())  # ATOM_PREFILL_PULL unset
+    sessions, session = servicer.sessions, servicer.sessions.open()
+    assert session.enter(_ranked(1), 0.0).transit is None
+    assert sessions.transit == {} and sessions.figures() == []
+
+
+@pytest.mark.parametrize(
+    "enabled, metadata, pulls",
+    [
+        ("1", PULL, True),
+        ("1", [], False),  # a client that has not said it reads PrefillPull
+        ("0", PULL, False),  # ranks that report nothing
+    ],
+)
+def test_prefill_pull_goes_only_to_a_client_that_reads_it(
+    serve, monkeypatch, enabled, metadata, pulls
+):
+    monkeypatch.setenv("ATOM_PREFILL_PULL", enabled)
+    engine = FakeEngine()
+
+    def add_request(seqs):  # the rank reports once it has the request, then runs it
+        notify = getattr(engine.core_mgr, "_pull_notify_fn", None)
+        if notify is not None:
+            notify()
+        (seq,) = seqs
+        seq.callback(RequestOutput(seq.id, [5], True, "eos"))
+        engine.flush()
+
+    engine.core_mgr.add_request = add_request
+    engine.core_mgr.prefill_pull = lambda: [RankPull(0, 1000, 4, 50)]
+    batch = _submit_batch((3, "a", [1, 2]))
+    messages = _over_the_wire(serve, monkeypatch, engine, batch, metadata)
+    bodies = [_envelope(message) for message in messages]
+    assert bodies[0].WhichOneof("body") == "ready"
+    sent = [body.prefill_pull for body in bodies if body.HasField("prefill_pull")]
+    if not pulls:
+        assert sent == []
+        return
+    # The figures behind its Ready, then again once the rank reported: by then the
+    # Session has read the request.
+    assert [pull.read_count for pull in sent] == [0, 1]
+    (rank,) = sent[0].ranks
+    assert (rank.data_parallel_rank, rank.want_tokens) == (0, 1000)
+    assert (rank.want_requests, rank.backlog_tokens) == (4, 50)
+
+
+@pytest.mark.parametrize("enabled", ["1", "0"])
+def test_server_info_says_whether_its_sessions_send_prefill_pull(
+    serve, monkeypatch, enabled
+):
+    monkeypatch.setenv("ATOM_PREFILL_PULL", enabled)
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", dict)
+    engine = FakeEngine()
+    engine.core_mgr.kv_event_sources = {}
+    engine.core_mgr.prefill_pull = lambda: [RankPull(1, 300, 2, 700)]
+    servicer = serve(engine)
+    servicer.sessions.open().enter(_ranked(1), 0.0)
+    answer = asyncio.run(servicer.GetServerInfo(pb.GetServerInfoRequest(), None))
+    info = json.loads(answer.server_info_json)
+    assert info["prefill_pull"] is (enabled == "1")
+    if enabled == "0":
+        assert "prefill_pull_ranks" not in info
+        return
+    assert info["prefill_pull_sessions"] == 0
+    assert info["prefill_pull_ranks"] == [
+        {"rank": 1, "want_tokens": 295, "want_requests": 1, "backlog_tokens": 705}
+    ]

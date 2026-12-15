@@ -446,3 +446,19 @@ def test_ready_and_rejected_carry_their_fields():
     ]
     items = envelope(frames.encode_rejected(refused)).rejected.items
     assert [frames.Rejection(r.seq_id, r.reason, r.code) for r in items] == refused
+
+
+def test_a_prefill_pull_carries_each_ranks_figures_and_the_read_count():
+    ranks = [(0, 4096, 3, 0), (5, 0, 0, 1 << 40)]
+    message = frames.encode_pull(ranks, read_count=1 << 33)
+    assert len(message) == 1  # no data frame
+    pull = envelope(message).prefill_pull
+    assert pull.read_count == 1 << 33
+    assert [
+        (r.data_parallel_rank, r.want_tokens, r.want_requests, r.backlog_tokens)
+        for r in pull.ranks
+    ] == ranks
+    # A client reads no Session message but those it knows, so it is sent only
+    # to one that asked (`PREFILL_PULL_METADATA`); a rank with nothing to take
+    # is still listed, which is how a client tells it from one that never reported.
+    assert frames.PREFILL_PULL_METADATA == "atom-prefill-pull"

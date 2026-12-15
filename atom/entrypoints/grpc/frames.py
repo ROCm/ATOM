@@ -32,6 +32,8 @@ STRUCTURED_FIELDS = (
 _ROUTING = ("data_parallel_rank", "dp_session_id", "dp_parent_session_id")
 # The Session call metadata of a client that reads Value.int_list_value.
 PACKED_INTS_METADATA = "atom-packed-int-lists"
+# The Session call metadata of a client that reads PrefillPull.
+PREFILL_PULL_METADATA = "atom-prefill-pull"
 # The kv_transfer_params lists that go packed to such a client: the KV connectors'
 # block ids, list[int] by their contract, one per KV block of the prompt.
 _PACKED_KEYS = frozenset(("remote_block_ids", "remote_swa_block_ids"))
@@ -180,6 +182,20 @@ def encode_completions(items: list[Completion], packed: bool = False) -> list[by
                 data if packed else None,
             )
     return _finish(envelope, data)
+
+
+def encode_pull(ranks, read_count: int) -> list[bytes]:
+    """One PrefillPull: per rank (rank, want_tokens, want_requests, backlog_tokens),
+    taken when its Session had read `read_count` RequestSpecs."""
+    msg = pb.PrefillPull(read_count=read_count)
+    for rank, want_tokens, want_requests, backlog_tokens in ranks:
+        msg.ranks.add(
+            data_parallel_rank=rank,
+            want_tokens=want_tokens,
+            want_requests=want_requests,
+            backlog_tokens=backlog_tokens,
+        )
+    return _finish(pb.Envelope(prefill_pull=msg), [])
 
 
 def encode_rejected(items: list[Rejection]) -> list[bytes]:
