@@ -1948,6 +1948,12 @@ def is_set(name: str) -> bool:
     return val is not None and val != ""
 
 
+def is_present(name: str) -> bool:
+    """Whether *name* is in the environment at all; an empty value counts,
+    which `is_set` does not."""
+    return name in os.environ
+
+
 def __getattr__(name: str):
     # lazy evaluation of environment variables
     if name in environment_variables:

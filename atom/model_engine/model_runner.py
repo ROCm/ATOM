@@ -1728,7 +1728,7 @@ class ModelRunner:
         builder's own (`prefill_token_graph_sizes`), else that variable's
         default; none past what one warmup forward carries."""
         sizes = self.attn_metadata_builder.prefill_token_graph_sizes
-        if sizes is None or "ATOM_TOKEN_GRAPH_SIZES" in os.environ:
+        if sizes is None or envs.is_present("ATOM_TOKEN_GRAPH_SIZES"):
             sizes = envs.ATOM_TOKEN_GRAPH_SIZES
         limit = self.warmup_max_tokens()
         return sorted({n for n in sizes if 0 < n <= limit}, reverse=True)
