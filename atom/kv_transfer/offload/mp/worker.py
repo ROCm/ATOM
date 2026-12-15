@@ -57,7 +57,7 @@ from atom.kv_transfer.offload.mp.native_state_layout import (
     stores_state_images,
 )
 from atom.kv_transfer.offload.mp.page_views import _build_cache_views
-from atom.kv_transfer.offload.mp.token_shipping import WorkerTokens, token_list
+from atom.kv_transfer.offload.mp.token_shipping import WorkerTokens, key_tokens
 from atom.kv_transfer.offload.mp.transfer import (
     _chunk_ranges,
     _enforce_transfer_deadline,
@@ -652,7 +652,7 @@ class LMCacheMPConnector(KVConnectorBase):
                     f"({self.chunk_size})"
                 )
             op = transfer_spec(
-                token_ids=token_list(req.token_ids),
+                token_ids=key_tokens(req.token_ids),
                 block_ids=self._transfer_block_ids(req, start, end, loading=True),
                 start=start,
                 end=end,
@@ -738,7 +738,7 @@ class LMCacheMPConnector(KVConnectorBase):
             return
         try:
             op = transfer_spec(
-                token_ids=token_list(req.token_ids),
+                token_ids=key_tokens(req.token_ids),
                 block_ids=self._transfer_block_ids(req, start, end, loading=False),
                 start=start,
                 end=end,
