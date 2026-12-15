@@ -327,13 +327,153 @@ def test_gemma_rmsnorm_per_token_fp8_on_gpu(monkeypatch, write_bf16, with_residu
     )
     assert out_fp8.dtype == aiter_fp8
     assert out_scale.shape == (16, 1)
+    # Single-kernel Triton fuses FP32 norm -> FP8 directly (avoiding BF16
+    # double-rounding), so ~1% of boundary elements may differ by 1 FP8 E4M3
+    # ULP (12.5%) vs the 2-kernel BF16->FP8 ref while matching/beating its MAE.
     torch.testing.assert_close(
-        out_fp8.float() * out_scale.float(),
-        ref_fp8.float() * ref_scale.float(),
-        atol=5e-2,
-        rtol=2e-2,
+        out_scale.float(), ref_scale.float(), atol=1e-3, rtol=1e-2
     )
+    dq_fused = out_fp8.float() * out_scale.float()
+    dq_ref = ref_fp8.float() * ref_scale.float()
+    cos = torch.nn.functional.cosine_similarity(
+        dq_fused.flatten(), dq_ref.flatten(), dim=0
+    )
+    assert cos.item() > 0.9995, f"cos_sim too low: {cos.item()}"
+    assert (dq_fused - ref_y.float()).abs().mean().item() <= (
+        dq_ref - ref_y.float()
+    ).abs().mean().item() + 1e-3
     if write_bf16:
         torch.testing.assert_close(out_bf16, ref_y, atol=2e-2, rtol=1e-2)
     else:
         assert out_bf16 is None
+
+
+@pytest.mark.parametrize(
+    ("arch", "expected"),
+    [
+        ("gfx942", False),
+        ("gfx950", False),
+        ("gfx1250", False),
+        ("gfx1100", False),
+        ("gfx1201", True),
+    ],
+)
+def test_rdna4_fused_norm_arch_whitelist_excludes_cdna_and_rdna3(
+    monkeypatch, arch, expected
+):
+    monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", None)
+    monkeypatch.setattr("aiter.jit.utils.chip_info.get_gfx_runtime", lambda: arch)
+    assert ln._is_rdna4_fused_norm_arch() is expected
+
+
+def test_gemma_rmsnorm_respects_fused_per_token_env_flag(monkeypatch):
+    """GemmaRMSNorm must not flip return arity when ATOM_FUSED_NORM_PER_TOKEN_QUANT=0."""
+    import aiter
+    from aiter import QuantType
+
+    from atom.quant_spec import LayerQuantConfig
+
+    monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", True)
+    qcfg = LayerQuantConfig(
+        quant_type=QuantType.per_Token, quant_dtype=aiter.dtypes.fp8
+    )
+
+    monkeypatch.setattr(ln.envs, "ATOM_FUSED_NORM_PER_TOKEN_QUANT", False)
+    norm_off = ln.GemmaRMSNorm(4096, eps=1e-6, quant_config=qcfg)
+    assert norm_off.use_fused_quant is False and norm_off.per_token_quant is False
+
+    monkeypatch.setattr(ln.envs, "ATOM_FUSED_NORM_PER_TOKEN_QUANT", True)
+    norm_on = ln.GemmaRMSNorm(4096, eps=1e-6, quant_config=qcfg)
+    assert norm_on.use_fused_quant is True and norm_on.per_token_quant is True
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("hidden_size", [8, 128])
+def test_gemma_rmsnorm_pt_fp8_strided_small_n_and_fp16(monkeypatch, dtype, hidden_size):
+    """Covers non-unit inner stride, N < 16 (BLOCK_N>=16), and FP16 residual parity."""
+    import aiter
+    from aiter import QuantType
+
+    from atom.quant_spec import LayerQuantConfig
+
+    monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", True)
+    monkeypatch.setattr(ln.envs, "ATOM_FUSED_NORM_PER_TOKEN_QUANT", True)
+    qcfg = LayerQuantConfig(
+        quant_type=QuantType.per_Token, quant_dtype=aiter.dtypes.fp8
+    )
+    norm = ln.GemmaRMSNorm(hidden_size, eps=1e-6, quant_config=qcfg).to(
+        device="cuda", dtype=dtype
+    )
+    torch.manual_seed(17)
+    x_t = torch.randn((hidden_size, 12), device="cuda", dtype=dtype).transpose(0, 1)
+    r_t = torch.randn((hidden_size, 12), device="cuda", dtype=dtype).transpose(0, 1)
+    assert x_t.stride(-1) != 1 and r_t.stride(-1) != 1
+
+    out_fp8, out_scale, _, res_out = norm(x_t, r_t)
+    ref_fp8, ref_scale, _, ref_res = norm(x_t.contiguous(), r_t.contiguous())
+    torch.testing.assert_close(res_out, ref_res, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(out_scale, ref_scale, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(out_fp8.float(), ref_fp8.float(), atol=0.0, rtol=0.0)
+
+
+@pytest.mark.parametrize("use_fp8", [False, True])
+def test_rmsnorm_gated_zero_copy_strided_gpu(monkeypatch, use_fp8):
+    import aiter
+    from aiter import QuantType, get_hip_quant
+
+    from atom.quant_spec import LayerQuantConfig
+
+    monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", True)
+    qcfg = (
+        LayerQuantConfig(quant_type=QuantType.per_Token, quant_dtype=aiter.dtypes.fp8)
+        if use_fp8
+        else None
+    )
+    norm = ln.RMSNormGated(
+        128, eps=1e-6, group_size=None, norm_before_gate=True, quant_config=qcfg
+    ).to(device="cuda", dtype=torch.bfloat16)
+    torch.manual_seed(11)
+    x = torch.randn((16, 32, 128), device="cuda", dtype=torch.bfloat16)
+    big_z = torch.randn((16, 12288), device="cuda", dtype=torch.bfloat16)
+    z_strided = big_z[:, :4096].view(16, 32, 128)
+    assert not z_strided.is_contiguous()
+
+    ref_bf16, _ = norm.forward_native(x, z_strided)
+    out, scale = norm(x, z_strided)
+    if use_fp8:
+        ref_fp8, ref_s = get_hip_quant(QuantType.per_Token)(
+            ref_bf16, quant_dtype=aiter.dtypes.fp8
+        )
+        assert out.dtype == aiter.dtypes.fp8 and scale.shape == (16, 1)
+        cos = torch.nn.functional.cosine_similarity(
+            (out.float() * scale.float()).flatten(),
+            (ref_fp8.float() * ref_s.float()).flatten(),
+            dim=0,
+        )
+        assert cos.item() > 0.9995
+    else:
+        assert scale is None
+        torch.testing.assert_close(out, ref_bf16, atol=2e-2, rtol=1e-2)
+
+
+def test_rmsnorm_gated_guards_weight_numel_and_non_pow2_fallback(monkeypatch):
+    """Mismatched weight size must raise (not silently truncate); non-pow2 H falls back."""
+    monkeypatch.setattr(ln, "_IS_RDNA4_FUSED_NORM_ARCH", True)
+    H, D = 4, 32
+    norm_bad = ln.RMSNormGated(
+        H * D, eps=1e-6, group_size=None, norm_before_gate=True
+    ).to(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((8, H, D), device="cuda", dtype=torch.bfloat16)
+    z = torch.randn((8, H, D), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        norm_bad(x, z)
+
+    norm_np2 = ln.RMSNormGated(D, eps=1e-6, group_size=None, norm_before_gate=True).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    x3 = torch.randn((8, 3, D), device="cuda", dtype=torch.bfloat16)
+    z3 = torch.randn((8, 3, D), device="cuda", dtype=torch.bfloat16)
+    ref_out, _ = norm_np2.forward_native(x3, z3)
+    out, scale = norm_np2(x3, z3)
+    assert scale is None
+    torch.testing.assert_close(out, ref_out, atol=0.0, rtol=0.0)
