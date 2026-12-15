@@ -120,7 +120,7 @@ load a short request then waits a step for every long prompt ahead of it.
 
 The scheduler asks one object for that order, chosen when it is built
 (`atom/model_engine/prefill_order.py`): `ArrivalOrder`, or with
-`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`. It asks twice a
+`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`. It asks each
 step, before it admits from the waiting queue and after. The object orders one
 rank's requests inside a step the group has already agreed on; the delayer's
 decision, the cost target and the long-prefill cap are untouched. The order is:
@@ -566,8 +566,10 @@ already in use, and the fit. `allocate` claims the block ids the seq's last
 walk found, unless the index changed under them.
 
 The probes that run every tick (the delayer's head check and probe, the DP
-chunk-cost estimate, and with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
-order's walk of the waiting queue) call `can_allocate_memoized`. It reuses a seq's walk until
+chunk-cost estimate, with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
+order's walk of the waiting queue, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` the
+shortest-first sort, and with `ATOM_SCHED_PARTIAL_RESERVE_TOKENS` the
+partial-reserve count) call `can_allocate_memoized`. It reuses a seq's walk until
 a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.
