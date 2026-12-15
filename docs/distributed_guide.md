@@ -343,7 +343,11 @@ When `ATOM_DP_SESSION_AFFINITY=1`, session routing adds a cache-locality layer
 above the configured fallback strategy. A new correlation/session ID is placed
 on the rank minimizing
 `estimated_uncached_prefill_tokens + ATOM_DP_LB_REQ_EQUIV * in_flight_requests`;
-rendezvous hashing only breaks exact ties. That owner is then kept for the life
+rendezvous hashing only breaks exact ties. With
+`ATOM_DP_SESSION_PREFIX_OWNER_TOKENS` set (off by default) a new session goes
+instead to the rank whose completed prefills cover the longest prefix of its
+prompt, where that rank holds enough more of it and is not too loaded
+(`docs/environment_variables.md`). That owner is then kept for the life
 of the process, so a busy owner never causes a later turn to lose its
 prefix-cache locality. The exception is a KV connector whose ranks share a pool
 and that sets `session_migrate_margin` (`umbp_pool`, or `mooncake_store` as

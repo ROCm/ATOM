@@ -2567,9 +2567,12 @@ class ModelRunner:
             if torch.distributed.is_initialized()
             else ()
         )
-        free, available_for_kv_budget, free_for_kv, available_for_kv = agree_kv_budget(
-            free, available_for_kv_budget, connector_bytes, groups
+        free, available_for_kv_budget = agree_kv_budget(
+            free, available_for_kv_budget, groups
         )
+        # `free` is agreed above, so every rank raises here or none does.
+        free_for_kv = KVConnectorFactory.connector_headroom(free, connector_bytes)
+        available_for_kv = min(available_for_kv_budget, free_for_kv)
 
         torch.set_default_device(None)
 
