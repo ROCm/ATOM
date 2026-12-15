@@ -255,50 +255,18 @@ def test_forward_only_engine_still_casts_and_sorts(routing, monkeypatch):
     assert result.dtype == torch.float32 and torch.equal(result, ref.float())
 
 
-@pytest.mark.parametrize("freeze_first", [False, True])
-def test_frozen_router_keeps_bf16_input_gemm_in_either_order(
-    routing, monkeypatch, freeze_first
-):
-    from atomrl.lumen.patches.runtime.megatron_import import install_router_bwd_bf16
-    from megatron.core.transformer.moe import moe_utils
-
-    cls, _ = routing
-    calls = []
-
-    def gemm(weight, dy, dtype, *, layout, grad):
-        calls.append((layout, weight.dtype))
-        return (torch.zeros(2, 3),)
-
-    monkeypatch.setattr(moe_utils, "te_general_gemm", gemm)
-    model = _model()
-    if not freeze_first:
-        install_router_bwd_bf16()
-    _apply(model, Namespace(freeze_moe_router=True))
-    if freeze_first:
-        install_router_bwd_bf16()
-    ctx = SimpleNamespace(
-        needs_input_grad=(True, False, True, False),
-        saved_tensors=(torch.ones(2, 3), torch.ones(4, 3), torch.ones(4)),
-        input_dtype=torch.float32,
-        weight_dtype=torch.float32,
-        router_dtype=torch.float32,
-    )
-    _, dw, db, _ = cls.backward(ctx, torch.ones(2, 4))
-    assert calls == [("NN", torch.bfloat16)]
-    assert dw is None and torch.equal(db, torch.full((4,), 2.0))
-
-
-def test_trainable_router_bf16_backward(routing, monkeypatch):
-    from atomrl.lumen.patches.runtime.megatron_import import install_router_bwd_bf16
+@pytest.fixture
+def router_gemms(routing, monkeypatch):
     from megatron.core.transformer.moe import moe_utils
 
     calls = []
 
     def gemm(a, b, dtype, *, layout, grad=False, bias=None):
-        assert dtype == torch.float32 and bias is None
+        assert dtype == torch.float32
         if not grad:
             assert layout == "TN"
-            return (b.float() @ a.float().T,)
+            out = b.float() @ a.float().T
+            return (out if bias is None else out + bias,)
         assert a.dtype == b.dtype == torch.bfloat16
         calls.append(layout)
         if layout == "NN":
@@ -307,13 +275,52 @@ def test_trainable_router_bf16_backward(routing, monkeypatch):
         return (b.float().T @ a.float(),)
 
     monkeypatch.setattr(moe_utils, "te_general_gemm", gemm)
+    return calls
+
+
+@pytest.mark.parametrize("freeze_first", [False, True])
+def test_frozen_router_keeps_bf16_input_gemm_in_either_order(
+    router_gemms, freeze_first
+):
+    from atomrl.lumen.patches.runtime.megatron_import import install_router_bwd_bf16
+    from megatron.core.transformer.moe import moe_utils
+
+    model = _model()
+    router = model.layer.mlp.router
+    with torch.no_grad():
+        router.weight.copy_(torch.linspace(-1, 1, 12).view(4, 3))
+    if not freeze_first:
+        install_router_bwd_bf16()
+    _apply(model, Namespace(freeze_moe_router=True))
+    if freeze_first:
+        install_router_bwd_bf16()
+
+    assert not router.weight.requires_grad
+    x = torch.arange(12, dtype=torch.float32).view(2, 2, 3).requires_grad_()
+    # A separate trainable bias also exercises the bias gradient path.
+    bias = torch.zeros(4, requires_grad=True)
+    out = moe_utils.router_gating_linear(x, router.weight, bias, torch.float32)
+    dy = torch.linspace(-1, 1, out.numel()).view_as(out)
+    out.backward(dy)
+
+    assert router_gemms == ["NN"]
+    assert router.weight.grad is None
+    expected = dy.bfloat16().float() @ router.weight.bfloat16().float()
+    torch.testing.assert_close(x.grad, expected)
+    torch.testing.assert_close(bias.grad, dy.sum(dim=(0, 1)))
+
+
+def test_trainable_router_bf16_backward(router_gemms):
+    from atomrl.lumen.patches.runtime.megatron_import import install_router_bwd_bf16
+    from megatron.core.transformer.moe import moe_utils
+
     install_router_bwd_bf16()
     x = torch.arange(12, dtype=torch.bfloat16).view(2, 2, 3).requires_grad_()
     weight = torch.arange(15, dtype=torch.float32).view(5, 3).requires_grad_()
     out = moe_utils.router_gating_linear(x, weight, None, torch.float32)
     dy = torch.linspace(-1, 1, out.numel()).view_as(out)
     out.backward(dy)
-    assert calls == ["NN", "NT"]
+    assert router_gemms == ["NN", "NT"]
     rounded = dy.bfloat16().float()
     expected = rounded.flatten(0, 1).T @ x.detach().float().flatten(0, 1)
     torch.testing.assert_close(weight.grad, expected)
