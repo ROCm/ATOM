@@ -102,6 +102,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
 )
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.code_warm import warm_code
+from atom.mono.device.kernargs import arg_fields, stage_args
 from atom.mono.device.ops import (
     CM_DEV,
     kernel_symbol,
@@ -113,10 +114,10 @@ from atom.mono.device.ops import (
     uniform,
 )
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout
-from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.abi import KernelAbi, kernarg_fields, python_signature
 from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
@@ -151,16 +152,27 @@ class LayerBuild:
     pre: k1.AttnPreBuild
     post: LayerPostBuild
     # a compressing layer's compressor (``kernels.compress``) in the launch,
-    # its ratio (0: none) and norms' eps -- scalars, for the JIT key; its new
-    # main pool rows and index keys handed to K2a by CRDY
+    # its ratio (0: none), norms' eps, the rows a PAGE holds at its ratio and
+    # its ring slots (``CompressBuild.page_rows`` / ``ring``) -- scalars, for
+    # the JIT key; its new main pool rows and index keys handed to K2a by CRDY
     compress_ratio: int = 0
     compress_eps: float = 0.0
     compress_k_eps: float = 0.0
+    compress_page_rows: int = 0
+    compress_ring: int = 0
     # an Engram projection's host (``engram_host_build``): the projection's
     # weight, scales, embedding rows and partials in the compressor's ``c_w``
     # / ``c_wk`` / ``c_ape`` / ``c_parts`` (a layer that compresses nothing),
     # 0 in ``c_w`` where a step hosts none
     engram_host: bool = False
+    # a selecting layer's indexer (``INDEX_KINDS``; "" without one), the rows
+    # a PAGE holds at the layer's ratio and a step's PAGE tables' columns
+    # (``build_plan.table_columns``): the indexer's arguments a K2 launch takes
+    # (``LAYER_FIXED``, ``index_constants``) and its compressor's table stride
+    # are this build's constants
+    index_kind: str = ""
+    index_page_rows: int = 0
+    table_cols: int = 0
 
     @property
     def q_apart(self) -> bool:
@@ -177,6 +189,8 @@ class LayerBuild:
         comp = cp.CompressBuild(
             rows=pre.tokens, ratio=self.compress_ratio, eps=self.compress_eps,
             k_eps=self.compress_k_eps, kv_fp8=pre.kv_fp8, timeline=pre.timeline,
+            page_rows=self.compress_page_rows, ring=self.compress_ring,
+            table_cols=self.table_cols,
         )  # fmt: skip
         if not self.q_apart:
             return comp
@@ -189,6 +203,10 @@ class LayerBuild:
         if self.compress_ratio:
             assert pre.feeds_index, "a compressing layer feeds its indexer"
             assert not pre.tok_par, "the compressor reads every row's normed"
+        if self.index_kind not in ("", INDEX_REINDEX) and post.index_fp4:
+            assert (
+                self.table_cols > 0
+            ), "a FULL FP4 layer walks PAGE tables of table_cols"
         assert pre.tokens == post.tokens and pre.tp == post.tp
         assert pre.timeline == post.timeline and pre.diag_off == post.diag_off
         assert pre.feeds_index == (
@@ -199,15 +217,72 @@ class LayerBuild:
         assert pre.shard == post.shard, "both seams sharded or neither"
         if self.engram_host:
             assert not self.compress_ratio, "the projection takes the compressor's"
+        assert (self.index_kind in INDEX_KINDS) == pre.feeds_index, self.index_kind
+        assert not self.index_kind or self.index_page_rows > 0
+
+
+# a selecting layer's indexer (``LayerBuild.index_kind``): a FULL layer's over
+# its visible columns, the candidate producer's (a FULL layer that also writes
+# its rows' candidate blocks), a REINDEX layer's within its candidates
+INDEX_FULL, INDEX_PRODUCER, INDEX_REINDEX = "full", "prod", "re"
+INDEX_KINDS = (INDEX_FULL, INDEX_PRODUCER, INDEX_REINDEX)
+# K2's indexer arguments a layer kernel build fixes (``index_constants``) and
+# takes none of: a K2 launch of its own runs every selecting layer of its step
+LAYER_FIXED = ("iact", "ilift", "iprod", "ishift", "rows_per_page")
+
+
+def index_constants(key: LayerBuild) -> dict:
+    """The indexer's arguments build ``key`` fixes (none read without an
+    indexer): ``LAYER_FIXED``'s -- its kind's (the runner's
+    ``_selection_args``), the PAGE's rows at the layer's ratio, a FULL
+    layer's FP4 table entry naming 2 ** ``ishift`` pages (a request's PAGE
+    table: its index blocks a PAGE) -- and on the FP4 plane its table's row
+    stride and length (``itab_stride`` / ``itab_len``: a REINDEX layer's
+    candidate table, ``TOPK_BLOCKS`` a row; a FULL layer's PAGE table, the
+    build's ``table_cols``), its FP8 plane's tile table the launch's; a
+    REINDEX layer's unread walk plan, piece rows and block maxima a 0."""
+    kind = key.index_kind
+    out = {
+        "iact": int(bool(kind)),
+        "ilift": int(kind == INDEX_REINDEX),
+        "iprod": int(kind == INDEX_PRODUCER),
+        "ishift": 0,
+        "rows_per_page": key.index_page_rows,
+    }
+    if not (kind and key.post.index_fp4):
+        return out
+    if kind == INDEX_REINDEX:
+        out["itab_stride"] = out["itab_len"] = ip.TOPK_BLOCKS
+        return out | unread_index_args(key)
+    per_page = key.index_page_rows // ip.BLOCK_ROWS
+    assert per_page >= 1 and per_page & (per_page - 1) == 0, per_page
+    out["ishift"] = per_page.bit_length() - 1
+    out["itab_stride"] = out["itab_len"] = key.table_cols
+    return out
+
+
+def unread_index_args(key: LayerBuild) -> dict:
+    """The indexer's arguments build ``key`` never reads, a 0 (its stages'
+    read tables skip it; ``index_constants``'): what a launch passes for them
+    (the runner's ``_layer_args``). A REINDEX layer on the FP4 plane: the
+    step's walk plan (``iplan``: a FULL layer's pieces and shares), a piece's
+    table rows (``ibatch``: pieces of one row alone), the block maxima
+    (``ibmax``: a candidate producer's)."""
+    if key.index_kind == INDEX_REINDEX and key.post.index_fp4:
+        return {"iplan": 0, "ibatch": 0, "ibmax": 0}
+    return {}
 
 
 # K1's arguments (prefixed: K2 has its own residual, gates, tables) less its
-# ``ibound`` (the layer's selection bounds: K2a's), K2's, the step rows'
-# window rows, the shared tail with a tag a part
+# ``ibound`` (the layer's selection bounds: K2a's), K2's less what the build
+# fixes (``LAYER_FIXED``), the step rows' window rows, the shared tail with a
+# tag a part
 _K1 = tuple(
     f"k1_{n}" for n in k1.ABI.names[: k1.ABI.names.index("scratch")] if n != "ibound"
 )
-_K2 = k2.ABI.names[: k2.ABI.names.index("scratch")]
+_K2 = tuple(
+    n for n in k2.ABI.names[: k2.ABI.names.index("scratch")] if n not in LAYER_FIXED
+)
 # the compressor's (prefixed; its input is K1's ``normed``, its scratch, tag
 # and timeline the launch's): 0 where a build has none
 COMPRESS_ARGS = tuple(
@@ -425,7 +500,9 @@ def lds_members(key: LayerBuild) -> dict:
     return members
 
 
-def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
+def layer_body(
+    key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None, fields=None
+):
     """The layer kernel's body (``build_layer``), also each iteration of the run
     kernel (``layer_run``): ``v`` every ``ABI`` argument up to ``scratch`` (and
     ``layer``, ``tl``) by name, ``tail`` (scratch, numa_word, sym, peers,
@@ -434,7 +511,10 @@ def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
     reread at device scope (``hand_cm``), seam A's pend from the previous
     iteration's reduce (``run.pend``), each reduce's columns put to PND
     (``run.pnd``) and the reduce CTAs' idle-wave prefetch
-    (``run.reduce_side``). Trace time only: a build traces one or the other."""
+    (``run.reduce_side``). Trace time only: a build traces one or the other.
+    ``fields`` (``abi.kernarg_fields`` of the kernel): each stage reads its
+    arguments at its start (``kernargs.stage_args``), none held from the
+    kernel's entry for it; None keeps the arguments the parameters."""
     pre, post = key.pre, key.post
     s, timeline = pre.tokens, pre.timeline
     key_a, key_b = post.halves()
@@ -449,7 +529,7 @@ def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
     normed_a = attention_normed(post, rank, v["normed"])
     upto = lambda abi: abi.names[: abi.names.index("scratch")]
     args_1 = attn_pre_args(
-        *(v[n] if n == "ibound" else v[f"k1_{n}"] for n in upto(k1.ABI))
+        pre, *(v[n] if n == "ibound" else v[f"k1_{n}"] for n in upto(k1.ABI))
     )
     args_1["kvrow"] = v["kvrow"]
     if const_expr(run is not None):
@@ -458,8 +538,13 @@ def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
         # resident line of an earlier iteration is never returned (the
         # default policy can return it stale)
         args_1["hand_cm"] = CM_DEV
+    fixed = index_constants(key)
     args_a = attn_post_args(
-        *(normed_a if n == "normed" else v[n] for n in upto(k2a.ABI))
+        key_a,
+        *(
+            fixed[n] if n in fixed else normed_a if n == "normed" else v[n]
+            for n in upto(k2a.ABI)
+        ),
     )
     args_a["kvrow"] = v["kvrow"]
     if const_expr(run is not None):
@@ -533,6 +618,7 @@ def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
     proj_split = split_projection(key)
     if const_expr(comp is not None):
         cargs = {n[2:]: v[n] for n in ABI.names if n.startswith("c_")}
+        cargs.update(cp.build_constants(comp))
         cc = compress_context(
             comp, c1, cargs, lds["cp"].cpw.ptr, mb_1, v["k1_normed"], v["kvrow"],
             tid, bid, s, k1.APART_PROJ0 if key.q_apart else 0,
@@ -541,6 +627,15 @@ def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
             if proj_split
             else None,
         )  # fmt: skip
+    if const_expr(fields is not None):
+        # every stage reads its arguments at its start (``stage_args``); a
+        # token-parallel K1's own-rows view (``co1``) moves what it reads as
+        # its own
+        c1["arg_fields"] = co1["arg_fields"] = arg_fields(fields, v, args_1)
+        ca["arg_fields"] = arg_fields(fields, v, args_a)
+        cb["arg_fields"] = arg_fields(fields, v, args_b)
+        if const_expr(comp is not None):
+            cc["arg_fields"] = arg_fields(fields, v, cargs)
     # the compressor: its projection right after K1's norm (its rows the
     # earliest, the pool's partials with them), its pool / key / ring
     # tasks after K1's stages; its LDS between barriers
@@ -554,6 +649,7 @@ def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
         q_apart=key.q_apart, wqb0=wqb0, proj_split=proj_split,
     )  # fmt: skip
     if const_expr(comp is not None):
+        stage_args(cc, cp.PLAN_ROWS_ARGS)
         compress_stage(cp.plan_rows, cc)
     # the LDS union is handed over by K2a's first barrier (``run_attn_post``)
     tl1 = len(k1.TL_STAGES)
@@ -577,6 +673,7 @@ def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
     gates0 = (rs.route0 + s + rot) % BLOCKS
     if const_expr(post.experts_mega):
         # the MoE the original path's, after this launch (``layer_post``'s)
+        stage_args(ca, k1.GATE_ARGS)
         run_gates(ca, key_a, bid, gates0)
         stamp(timeline, tls, tid, tl1 + len(k2a.TL_STAGES) - 1 + 5)
     else:
@@ -590,9 +687,12 @@ def layer_body(key: LayerBuild, v, tail, lds, tls, tid, bid, layouts, run=None):
                 )  # fmt: skip
             run_gates(ca, key_a, bid, gates0)
 
+        # the gates' arguments read with the tail's, at the shared stage's
+        # start (``run_moe``'s ``before_ug_args``)
         run_moe(
             cb, key_b, mbid, tls, tl1 + len(k2a.TL_STAGES) - 1,
             before_ug=before_ug,
+            before_ug_args=lambda: stage_args(ca, k1.GATE_ARGS),
         )  # fmt: skip
     # (a run's iteration has no ``tl``: no timeline build is runnable)
     stamp_flush(timeline, tls, v.get("tl"), tid, bid, TL_POINTS)
@@ -618,10 +718,6 @@ def build_layer(key: LayerBuild):
     marks = {}
     if post.attn_mla_rowgroup:
         marks["mr"] = 1
-    if post.ep > 1:
-        marks["ep"] = post.ep
-    if post.moe_tp > 1:
-        marks["mtp"] = post.moe_tp
     if post.experts_mega:
         marks["mg"] = 1
     if not pre.fold:
@@ -632,11 +728,15 @@ def build_layer(key: LayerBuild):
     if pre.tap_plane >= 0:
         # a tap layer's TAPG plane is code (``AttnPreBuild.tap_plane``)
         marks["tg"] = pre.tap_plane
+    if key.index_kind:
+        # its indexer's kind is code (``index_constants``)
+        marks["ik"] = key.index_kind
     name = kernel_symbol(
         "v41_layer", s=s, a=int(pre.aux), tl=int(timeline),
         ix=int(post.index_bound_max > 0), i4=int(post.index_fp4),
         im=int(post.index_mfma), kv8=int(post.kv_fp8), tpar=int(pre.tok_par),
         sh=int(pre.shard), e=int(pre.embed_in), c=key.compress_ratio, **marks,
+        **parallel_tag(pre.tp, post.ep, post.moe_tp),
     )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -651,18 +751,16 @@ def build_layer(key: LayerBuild):
         k1_q_out: Int64, k1_normed: Int64, k1_qr_out: Int64, k1_qrs_out: Int64,
         k1_aux: Int64, k1_iq_w: Int64, k1_iq_ws: Int64, k1_iw_w: Int64,
         k1_iq_out: Int64, k1_iqs_out: Int64, k1_iw_out: Int64,
-        iact: Int32, iq: Int64, iw: Int64, plane: Int64, iqs: Int64,
+        iq: Int64, iw: Int64, plane: Int64, iqs: Int64,
         pscale: Int64, iplan: Int64, itab: Int64,
-        itab_stride: Int32, itab_len: Int32, ibatch: Int64, ishift: Int32,
-        ibound: Int64, ilog: Int64,
-        lstride: Int32, isel: Int64, icand: Int64, ilift: Int32, iprod: Int32,
-        ibmax: Int64, bstride: Int32, icout: Int64, irow: Int64, ixsel: Int64,
+        itab_stride: Int32, itab_len: Int32, ibatch: Int64,
+        ibound: Int64, ilog: Int64, isel: Int64, icand: Int64,
+        ibmax: Int64, irow: Int64, ixsel: Int64,
         sbound: Int64,
         q: Int64, pool: Int64, pool_scale: Int64, window: Int64, window_scale: Int64,
-        sel: Int64, topk: Int32, kmeta: Int64, table: Int64,
-        rows_per_page: Int32, page_rows: Int32, main_off: Int32, ring_off: Int32,
-        ring_slots: Int32, sink: Int64,
-        qk_scale: Int32, pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
+        sel: Int64, kmeta: Int64, table: Int64,
+        page_rows: Int32, main_off: Int32, ring_off: Int32, sink: Int64,
+        pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
         wob: Int64, wob_s: Int64, res_in: Int64, post_in: Int64, comb_in: Int64,
         pre_in: Int64, hc_fn: Int64, hc_scale: Int64, hc_base: Int64, ffn_w: Int64,
         res_out: Int64, post_out: Int64, comb_out: Int64, pre_out: Int64,
@@ -672,10 +770,10 @@ def build_layer(key: LayerBuild):
         queue_words: Int64, kvrow: Int64,
         c_w: Int64, c_parts: Int64, c_cplan: Int64, c_ncap: Int32, c_wplan: Int64,
         c_nwcap: Int32, c_slots: Int64, c_kv_state: Int64, c_score_state: Int64,
-        c_state_stride: Int64, c_ring: Int32, c_ape: Int64, c_norm_w: Int64,
+        c_state_stride: Int64, c_ape: Int64, c_norm_w: Int64,
         c_cos: Int64, c_sin: Int64, c_pages: Int64, c_page_stride: Int64,
         c_page_scale: Int64, c_scale_stride: Int64, c_tables: Int64,
-        c_table_stride: Int32, c_per_page: Int32, c_wk: Int64, c_k_norm_w: Int64,
+        c_wk: Int64, c_k_norm_w: Int64,
         c_ivals: Int64, c_iscales: Int64, c_latent: Int64, c_keys: Int64,
         scratch: Int64, numa_word: Int64, sym: Int64, peers: Int64, rank: Int32,
         layer: Int32, tl: Int64,
@@ -701,7 +799,7 @@ def build_layer(key: LayerBuild):
         rank, v["layer"] = own_kernarg_s32(rank), own_kernarg_s32(layer)
         layer_body(
             key, v, (scratch, numa_word, sym, peers, rank), lds, tls, tid, bid,
-            layouts,
+            layouts, fields=kernarg_fields(python_signature(layer_kernel)),
         )  # fmt: skip
         _ = keyed
 
@@ -717,18 +815,16 @@ def build_layer(key: LayerBuild):
         k1_q_out: Int64, k1_normed: Int64, k1_qr_out: Int64, k1_qrs_out: Int64,
         k1_aux: Int64, k1_iq_w: Int64, k1_iq_ws: Int64, k1_iw_w: Int64,
         k1_iq_out: Int64, k1_iqs_out: Int64, k1_iw_out: Int64,
-        iact: Int32, iq: Int64, iw: Int64, plane: Int64, iqs: Int64,
+        iq: Int64, iw: Int64, plane: Int64, iqs: Int64,
         pscale: Int64, iplan: Int64, itab: Int64,
-        itab_stride: Int32, itab_len: Int32, ibatch: Int64, ishift: Int32,
-        ibound: Int64, ilog: Int64,
-        lstride: Int32, isel: Int64, icand: Int64, ilift: Int32, iprod: Int32,
-        ibmax: Int64, bstride: Int32, icout: Int64, irow: Int64, ixsel: Int64,
+        itab_stride: Int32, itab_len: Int32, ibatch: Int64,
+        ibound: Int64, ilog: Int64, isel: Int64, icand: Int64,
+        ibmax: Int64, irow: Int64, ixsel: Int64,
         sbound: Int64,
         q: Int64, pool: Int64, pool_scale: Int64, window: Int64, window_scale: Int64,
-        sel: Int64, topk: Int32, kmeta: Int64, table: Int64,
-        rows_per_page: Int32, page_rows: Int32, main_off: Int32, ring_off: Int32,
-        ring_slots: Int32, sink: Int64,
-        qk_scale: Int32, pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
+        sel: Int64, kmeta: Int64, table: Int64,
+        page_rows: Int32, main_off: Int32, ring_off: Int32, sink: Int64,
+        pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
         wob: Int64, wob_s: Int64, res_in: Int64, post_in: Int64, comb_in: Int64,
         pre_in: Int64, hc_fn: Int64, hc_scale: Int64, hc_base: Int64, ffn_w: Int64,
         res_out: Int64, post_out: Int64, comb_out: Int64, pre_out: Int64,
@@ -738,10 +834,10 @@ def build_layer(key: LayerBuild):
         queue_words: Int64, kvrow: Int64,
         c_w: Int64, c_parts: Int64, c_cplan: Int64, c_ncap: Int32, c_wplan: Int64,
         c_nwcap: Int32, c_slots: Int64, c_kv_state: Int64, c_score_state: Int64,
-        c_state_stride: Int64, c_ring: Int32, c_ape: Int64, c_norm_w: Int64,
+        c_state_stride: Int64, c_ape: Int64, c_norm_w: Int64,
         c_cos: Int64, c_sin: Int64, c_pages: Int64, c_page_stride: Int64,
         c_page_scale: Int64, c_scale_stride: Int64, c_tables: Int64,
-        c_table_stride: Int32, c_per_page: Int32, c_wk: Int64, c_k_norm_w: Int64,
+        c_wk: Int64, c_k_norm_w: Int64,
         c_ivals: Int64, c_iscales: Int64, c_latent: Int64, c_keys: Int64,
         scratch: Int64, numa_word: Int64, sym: Int64, peers: Int64, rank: Int32,
         layer: Int32, tl: Int64,
@@ -755,19 +851,18 @@ def build_layer(key: LayerBuild):
             k1_ring_rows, k1_ring_off, k1_res_out, k1_post_out, k1_comb_out, k1_pre_out, k1_q_out,
             k1_normed, k1_qr_out, k1_qrs_out, k1_aux, k1_iq_w, k1_iq_ws, k1_iw_w,
             k1_iq_out, k1_iqs_out, k1_iw_out,
-            iact, iq, iw, plane, iqs, pscale, iplan, itab, itab_stride, itab_len,
-            ibatch, ishift, ibound, ilog, lstride,
-            isel, icand, ilift, iprod, ibmax, bstride, icout, irow, ixsel, sbound,
-            q, pool, pool_scale, window, window_scale, sel, topk, kmeta, table,
-            rows_per_page, page_rows, main_off, ring_off, ring_slots, sink, qk_scale,
+            iq, iw, plane, iqs, pscale, iplan, itab, itab_stride, itab_len,
+            ibatch, ibound, ilog, isel, icand, ibmax, irow, ixsel, sbound,
+            q, pool, pool_scale, window, window_scale, sel, kmeta, table,
+            page_rows, main_off, ring_off, sink,
             pos, cos, sin, woa, woa_s, wob, wob_s, res_in, post_in, comb_in, pre_in,
             hc_fn, hc_scale, hc_base, ffn_w, res_out, post_out, comb_out, pre_out,
             normed, gate_w, bias, w13, w13_s, w2, w2_s, sgu, sgu_s, sw2,
             sw2_s, out, queue_words, kvrow,
             c_w, c_parts, c_cplan, c_ncap, c_wplan, c_nwcap, c_slots, c_kv_state,
-            c_score_state, c_state_stride, c_ring, c_ape, c_norm_w, c_cos, c_sin,
+            c_score_state, c_state_stride, c_ape, c_norm_w, c_cos, c_sin,
             c_pages, c_page_stride, c_page_scale, c_scale_stride, c_tables,
-            c_table_stride, c_per_page, c_wk, c_k_norm_w, c_ivals, c_iscales,
+            c_wk, c_k_norm_w, c_ivals, c_iscales,
             c_latent, c_keys,
             scratch, numa_word, sym, peers, rank, layer, tl,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip

@@ -48,8 +48,8 @@ aiter's TP MegaMoE in a host-network container.
 - **On by default, no flag**: the pull all-reduce + residual add + Gemma
   RMSNorm (ATOM sets `AITER_FLY_AR_PULL=1` at TP4 on gfx950), the split4
   indexer scorer, the attention's MXFP8 o_proj input (used with NVFP4
-  KV at TP4 on gfx950 and without indexer CP), and mono decode
-  (`ATOM_MONO_ENABLE=1`). Indexer-only context parallelism
+  KV at TP4 on gfx950 and without indexer CP), and mono decode for decode
+  steps of up to 12 rows (`ATOM_MONO_ENABLE=1`). Indexer-only context parallelism
   (`ATOM_M3_INDEXER_CP`) is off by default; leave it off, the o_proj hand-off
   is not taken with it.
 - **`ATOM_M3_SP_PREFILL=1`** (off by default) runs sequence-parallel prefill:

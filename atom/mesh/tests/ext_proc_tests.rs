@@ -713,7 +713,7 @@ impl Stream {
 async fn a_worker_server_error_releases_the_session_binding_and_a_client_error_does_not() {
     for (status, kept) in [("400", true), ("503", false)] {
         let fixture = Fixture::new(RouterConfig {
-            policy: mesh::config::PolicyConfig::DpSticky,
+            policy: mesh::config::PolicyConfig::dp_sticky(),
             ..Default::default()
         })
         .await;

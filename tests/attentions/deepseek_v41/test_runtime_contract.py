@@ -134,6 +134,34 @@ def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
     assert config_refusal(config) is None
 
 
+def test_mono_refuses_megamoe_only_under_weight_updates(monkeypatch):
+    """MegaMoE's routed experts are its own copies, which a rollout sync does
+    not rewrite: the layer-kernel path refuses them under a runner that takes
+    weight updates, by name, and serves them under any other."""
+    import atom.models.deepseek_v41.mono.config as mono_config
+
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
+    monkeypatch.setattr(deployment, "is_vllm", lambda: False)
+    monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
+    monkeypatch.setenv("ATOM_DSV41_SIDE_STREAMS", "0")
+    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
+    config = runtime_config(
+        hf_config=normalize_hf_config(json.loads(fixture.read_text())),
+        enable_expert_parallel=False,
+        is_multinode_tp=False,
+        moe_backend="mega",
+    )
+    monkeypatch.setattr(mono_config, "_takes_weight_updates", lambda c: False)
+    assert atom_refusal(config) is None
+    monkeypatch.setattr(mono_config, "_takes_weight_updates", lambda c: True)
+    assert atom_refusal(config) == (
+        "MegaMoE's routed expert copies under rollout weight updates"
+    )
+    config.moe_backend = "standard"
+    assert atom_refusal(config) is None
+
+
 def test_production_geometry_has_only_four_global_owners():
     fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
     config = normalize_hf_config(json.loads(fixture.read_text()))
@@ -187,6 +215,7 @@ def runtime_config(**overrides):
         "plugin_config": None,
         "online_quant_config": None,
         "eplb_enable": False,
+        "moe_backend": "standard",
         "kv_cache_dtype": "bf16",
         "index_cache_dtype": "fp8",
         "kv_cache_block_size": 16,
@@ -268,10 +297,52 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
     )
     with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
         validate_runtime_config(runtime_config(kv_transfer_config=umbp_pool))
+    # The UMBP offload tier stores PAGEs like the Store: `umbp_pool` with
+    # share_ratio=0, which the factory resolves to it.
+    umbp_offload = {
+        "kv_connector": "umbp_pool",
+        "kv_role": "offload",
+        "kv_connector_extra_config": {
+            "address": "unix:///unused",
+            "share_ratio": 0,
+        },
+    }
+    validate_runtime_config(
+        runtime_config(
+            kv_transfer_config=umbp_offload,
+            enable_encoder_swa_bounded_replay=True,
+            kv_cache_block_size=256,
+        )
+    )
+    with pytest.raises(ValueError, match="UMBP offload .*bounded replay"):
+        validate_runtime_config(runtime_config(kv_transfer_config=umbp_offload))
+    # The resolved backend decides: the same pool config with a share is the
+    # pool, so its refusal is the pool's and the offload's is not raised.
+    shared = {
+        "kv_connector": "umbp_pool",
+        "kv_connector_extra_config": {"address": "unix:///unused", "share_ratio": 0.5},
+    }
+    with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
+        validate_runtime_config(runtime_config(kv_transfer_config=shared))
+    # An offload tier beside Mooncake P/D is not admitted for V4.1.
+    with pytest.raises(ValueError, match="KV transfer other than"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={
+                    "kv_connector": "multi",
+                    "connectors": [
+                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                        {**umbp_offload},
+                    ],
+                },
+                enable_encoder_swa_bounded_replay=True,
+                kv_cache_block_size=256,
+            )
+        )
     for connector in ("lmcache_offload", "moriio"):
         with pytest.raises(
             ValueError,
-            match="KV transfer other than lmcache_mp, mooncake_store, mooncake or "
+            match="KV transfer other than lmcache_mp, mooncake_store, mooncake, "
             "umbp_pool",
         ):
             validate_runtime_config(
@@ -712,6 +783,57 @@ def test_real_config_accepts_tbo_before_dpa_rank_expansion(
     assert cfg.tensor_parallel_size == tp
     assert cfg.parallel_config.data_parallel_size == dp
     assert len(iter_dp_rank_assignments(cfg)) == tp * dp
+
+
+@pytest.mark.parametrize(
+    ("kv_transfer_config", "match"),
+    [
+        # share_ratio=0 is the host-memory offload: the pool's settings are refused.
+        (
+            {
+                "kv_connector": "umbp_pool",
+                "kv_role": "offload",
+                "kv_connector_extra_config": {
+                    "address": "unix:///unused",
+                    "share_ratio": 0,
+                    "placement": "shared",
+                },
+            },
+            "belong to the shared pool",
+        ),
+        # ... and a share beside the offload's settings is refused too.
+        (
+            {
+                "kv_connector": "umbp_pool",
+                "kv_connector_extra_config": {
+                    "address": "unix:///unused",
+                    "chunk_tokens": 256,
+                },
+            },
+            "belong to the host-memory offload",
+        ),
+    ],
+)
+def test_real_config_refuses_umbp_settings_of_the_other_mode(
+    monkeypatch, kv_transfer_config, match
+):
+    from atom import config as config_module
+    from atom.config import CompilationConfig, Config
+
+    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures"
+    monkeypatch.setattr(
+        config_module, "QuantizationConfig", lambda *args, **kwargs: None
+    )
+    with pytest.raises(ValueError, match=match):
+        Config(
+            model=str(fixture),
+            enable_dp_attention=True,
+            compilation_config=CompilationConfig(level=0),
+            enforce_eager=True,
+            kv_cache_dtype="bf16",
+            index_cache_dtype="fp8",
+            kv_transfer_config=kv_transfer_config,
+        )
 
 
 @pytest.mark.parametrize("tp,dp", [(1, 1), (4, 1), (2, 4)])

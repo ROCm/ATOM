@@ -126,7 +126,7 @@ def test_a_failing_bind_moe_on_a_full_attention_layer_falls_back_alone(
 
     def flaky(layer, lid, dims, rank):
         if lid == 3:
-            raise MonoUnsupported("o_proj is quantized")
+            raise MonoUnsupported("o_proj must use per-token FP8")
         return real(layer, lid, dims, rank)
 
     monkeypatch.setattr(stub_binds, "bind_moe", flaky)
@@ -179,7 +179,8 @@ def _ffn_only_runner(runner_module, calls, core):
     runner.inner = SimpleNamespace(layers={3: _k2_layer(calls, core)})
     runner._k1 = runner._fallback = lambda *a, **k: pytest.fail("not this layer's path")
 
-    def k2(launchers, step, plan, core_in, prefix, blocks):
+    def k2(launchers, step, plan, core_in, prefix, blocks, post=None):
+        assert post is None, "no MLA post fold on this layer"
         calls["k2"] = (launchers, plan, core_in, prefix, blocks)
         return "k2 out"
 
@@ -253,7 +254,9 @@ def _plan(layer_id, *, kda, moe):
 
 def _stub_moe(blocks=1):
     seam = SimpleNamespace(eps=1e-6, out_eps=1e-6)
-    return SimpleNamespace(blocks=blocks, write_idx=-1, seam=seam, ln_eps=1e-6)
+    return SimpleNamespace(
+        blocks=blocks, write_idx=-1, seam=seam, ln_eps=1e-6, w_o_s=None
+    )
 
 
 def _stub_kda(blocks=1):
@@ -264,6 +267,7 @@ def _stub_kda(blocks=1):
         seam=seam,
         onorm_eps=1e-6,
         lower_bound=-5.0,
+        w_in_s=None,
     )
 
 
@@ -302,9 +306,13 @@ def test_forward_pre_o_is_forward_without_o_proj():
     KimiFullAttention = model.KimiFullAttention
 
     core = torch.ones(2, 4)
-    fake = SimpleNamespace(_gated_core=lambda positions, hidden: (core, None))
-    assert KimiFullAttention.forward_pre_o(fake, None, None) is core
+    fused = []
 
-    quantized = SimpleNamespace(_gated_core=lambda positions, hidden: (core, core))
-    with pytest.raises(AssertionError, match="quantized"):
-        KimiFullAttention.forward_pre_o(quantized, None, None)
+    def gated_core(positions, hidden, fuse_o_quant=True):
+        fused.append(fuse_o_quant)
+        return core, None
+
+    fake = SimpleNamespace(_gated_core=gated_core)
+    assert KimiFullAttention.forward_pre_o(fake, None, None) is core
+    # K2 takes the bf16 core, FP8 o_proj or not: never the gate's fused o_proj quant
+    assert fused == [False]

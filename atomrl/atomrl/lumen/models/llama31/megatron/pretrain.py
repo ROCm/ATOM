@@ -35,6 +35,8 @@ Example::
     )
 """
 
+import os
+
 import torch
 from megatron.core import tensor_parallel
 from megatron.training import get_args, get_tokenizer, print_rank_0
@@ -60,6 +62,12 @@ from atomrl.lumen.models.megatron import (  # noqa: F401  # Compatibility re-exp
 from atomrl.lumen.models.megatron import lumen_gpt_builder as _lumen_gpt_builder_generic
 from atomrl.lumen.models.utils import safe_add_argument
 from atomrl.lumen.patches.builders import apply_args_patches
+
+# Parity debugging, read once at import. QWEN_PARITY_DUMP_DIR dumps each rank's first
+# QWEN_PARITY_DUMP_MAX batches (default 64) and stops there, so a long run cannot fill the disk.
+_PARITY_DUMP_DIR = os.environ.get("QWEN_PARITY_DUMP_DIR")
+_PARITY_DUMP_MAX = int(os.environ.get("QWEN_PARITY_DUMP_MAX", "64"))
+_PARITY_BATCH_INDEX = 0
 
 __all__ = [
     "PretrainTextDataset",
@@ -177,6 +185,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples):
 
 def get_batch(data_iterator, vp_stage=None):
     """Generate a batch for pretraining (standard LM, all tokens contribute)."""
+    global _PARITY_BATCH_INDEX
     if not is_first_or_last_pipeline_stage(vp_stage):
         return None, None, None, None, None
 
@@ -191,6 +200,21 @@ def get_batch(data_iterator, vp_stage=None):
 
     tokens = data_b["input_ids"].contiguous()
     labels = data_b["labels"].contiguous()
+    if _PARITY_DUMP_DIR and _PARITY_BATCH_INDEX < _PARITY_DUMP_MAX:
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        dump_path = os.path.join(
+            _PARITY_DUMP_DIR, f"megatron-batch{_PARITY_BATCH_INDEX}-rank{rank}.pt"
+        )
+        if not os.path.exists(dump_path):
+            os.makedirs(_PARITY_DUMP_DIR, exist_ok=True)
+            torch.save(
+                {
+                    "input_ids": tokens.detach().cpu(),
+                    "labels": labels.detach().cpu(),
+                },
+                dump_path,
+            )
+        _PARITY_BATCH_INDEX += 1
 
     tokenizer = get_tokenizer()
     if hasattr(tokenizer, "_tokenizer") and hasattr(

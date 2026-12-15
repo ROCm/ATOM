@@ -685,6 +685,18 @@ def test_a_spilled_kernel_refuses_its_step_without_a_rebuild(
     assert "kernels built" not in caplog.text
 
 
+def test_a_key_type_may_name_each_keys_abi():
+    @dataclass(frozen=True)
+    class Wide:
+        wide: bool
+
+    narrow_abi, wide_abi = KernelAbi(("x",)), KernelAbi(("x", "y"))
+    of_key = kernels.AbiOfKey(lambda key: wide_abi if key.wide else narrow_abi)
+    kernels.builds(Wide, of_key)(lambda key: None)
+    assert kernels.abi(Wide(True)) is wide_abi
+    assert kernels.abi(Wide(False)) is narrow_abi
+
+
 def test_a_refused_launch_beside_the_layers_refuses_its_step(
     caplog, compiled_launcher, no_scratch
 ):
