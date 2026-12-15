@@ -59,14 +59,21 @@ def _setup(interval=8, window=4, *, dp_is_migration_group=True):
     )
     manager.live_metadata = SimpleNamespace(ep_size=2)
     manager._dp_is_migration_group = dp_is_migration_group
+    manager._ep_group = object()
     fired = []
 
-    def _rebalance():
-        fired.append(manager.monitor.dump_global_physical_load().clone())
+    # The gate and the counting are the manager's; the policy's plan and the
+    # migration are faked.
+    def _plan(monitor, ctx):
+        fired.append(monitor.dump_global_physical_load().clone())
+        return SimpleNamespace(layer_ids=[0])
+
+    def _migrate(plan):
         return
         yield  # pragma: no cover - makes this a generator
 
-    manager._execute_runtime_rebalance = _rebalance
+    manager.policy.plan = _plan
+    manager._execute_runtime_rebalance = _migrate
     return monitor, manager, fired
 
 
@@ -331,7 +338,9 @@ def _bind(monkeypatch, layer):
     _, manager, _ = _setup()
     manager.live_metadata = None
     monkeypatch.setattr(
-        eplb, "collect_ep_moe_layers", lambda model: {i: layer for i in (3, 4, 5)}
+        eplb,
+        "collect_ep_moe_layers",
+        lambda model, all_layers=False: {i: layer for i in (3, 4, 5)},
     )
     manager.bind_runtime_owner(SimpleNamespace(model=nn.Module()))
 

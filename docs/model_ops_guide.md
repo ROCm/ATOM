@@ -293,7 +293,9 @@ The ASM MoE path (`asm_moe` from `aiter.fused_moe_bf16_asm`) is used by FP8 meth
 | `rocm_aiter_grouped_topk` | `aiter.grouped_topk` | Grouped top-k (DeepSeek) |
 | `rocm_aiter_biased_grouped_topk` | `aiter.biased_grouped_topk` | Biased grouped top-k (DeepSeek V3) |
 
-`rocm_aiter_topk_softmax` runs `triton_topk_softmax` instead (bit-identical) in launches of up to `triton_topk_softmax_rows` rows: 20 per CU on gfx950, for the shapes it takes. Under an `HSA_CU_MASK` set outside ATOM, export `CU_NUM` (the CUs it leaves) at process start: the cutoff counts AITER's cached `get_cu_num()`, which ignores the mask.
+`rocm_aiter_topk_softmax` selects `triton_topk_softmax` for power-of-two routed expert counts from 32 to 512, top-k from 4 to 32, and either no scored shared experts or 1, 2, 4, or 8 sigmoid-scored shared experts. gfx950 keeps its cutoff of 20 rows per effective CU. On gfx942, renormalized routing uses an absolute cutoff of 64 rows at 80 effective CUs; other CU counts keep AITER. This common cutoff covers the measured geometries without extrapolating their different crossovers into a per-CU rule.
+
+The renormalized Triton path matches AITER's output bits for finite logits, including flushing FP32 subnormal routed weights and shared scores to positive zero on every architecture. NaN logits retain the documented kernel differences. Under an `HSA_CU_MASK` set outside ATOM, export `CU_NUM` (the CUs it leaves) at process start: the cutoff counts AITER's cached `get_cu_num()`, which ignores the mask. RapidServe uses its smallest stream's effective CU count.
 
 **Shared expert fusion:** When `is_rocm_aiter_fusion_shared_expert_enabled()` returns `True`, the top-k buffers are extended with shared expert IDs appended after routed expert IDs. This allows shared expert computation to be fused into the same MoE kernel call. The metadata is initialized via `init_aiter_topK_meta_data()`. On a layer EPLB places, the shared expert is fused as a routed expert. Without EPLB, DP + EP on MegaMoE's MoRI dispatch (MoRI v2 with stage 1 not fused, see `ATOM_MEGA_STAGE1_FUSED`) keeps the shared expert separate whatever `ATOM_FUSE_SHARED_EXPERT` says: that dispatch gives wrong output for `LOCAL_REPLICA` shared-expert rows ([ROCm/aiter#8734](https://github.com/ROCm/aiter/issues/8734)); with EPLB on, `FusedMoE` refuses a layer EPLB does not place there, since it would get such rows: use the compact dispatch or run without EPLB. The compact dispatch follows the switch. Under MoRI v1, fusion is wired up only for MXFP4 / NVFP4 routed experts; FP8 MoE models such as DeepSeek-V3 must run with `ATOM_FUSE_SHARED_EXPERT=0`, or `FusedMoE` raises `NotImplementedError`.
 
@@ -631,7 +633,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | `embed_head.py` | `VocabParallelEmbedding`, `ParallelLMHead` |
 | `rotary_embedding.py` | `RotaryEmbedding`, `get_rope` |
 | `topK.py` | `rocm_aiter_topk_softmax`, `rocm_aiter_grouped_topk`, `init_aiter_topK_meta_data` |
-| `triton_topk_softmax.py` | `triton_topk_softmax` -- renormalized softmax top-k, bit-identical to AITER's `topk_softmax` |
+| `triton_topk_softmax.py` | `triton_topk_softmax` -- softmax top-k; renormalized finite-logit outputs match AITER, with subnormal output weights flushed on all architectures |
 | `sampler.py` | `Sampler` — unified greedy/random sampling |
 | `rejection_sampler.py` | `RejectionSampler` — speculative decoding rejection sampling; dispatches between the accept rules |
 | `verify_kernels.py` | `_draft_token`, `_finish_request` — the Triton helpers every verify kernel shares |

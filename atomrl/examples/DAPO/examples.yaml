@@ -139,7 +139,9 @@ examples:
       checks:
         metrics:
           - {name: rollout_corr/k3_kl, ref: 0.000954, rtol: 0.50}
-          - {name: entropy, ref: 0.667, rtol: 0.60}
+          # Step-1 entropy is noisy on this small smoke batch: measured 0.667,
+          # 0.67, 0.78 and 1.27 across runs of the same code.
+          - {name: entropy, ref: 0.85, rtol: 0.55}
           - {name: rollout_corr/kl, ref: 0.000899, band: 10}
           - {name: rollout_corr/ppl_ratio, info: true}
     full: {config: configs/dapo_qwen3_8b_ray_atom_bf16_longrun.yaml}
@@ -188,8 +190,10 @@ examples:
       checks:
         metrics:
           - {name: rollout_corr/k3_kl, ref: 0.00161, rtol: 0.50}
-          # Pinned-model runs measured 0.686, 0.986 and 1.243 at step 1.
-          - {name: entropy, ref: 0.986, rtol: 0.32}
+          # Step-1 entropy moves with sampling: 0.629, 0.686, 0.986 and 1.243 on
+          # the pinned model, 0.597, 0.626 and 0.818 on the 261125 stack, so the
+          # band spans 0.59-1.25.
+          - {name: entropy, ref: 0.92, rtol: 0.36}
           - {name: rollout_corr/kl, ref: 0.00161, band: 10}
           - {name: rollout_corr/ppl_ratio, info: true}
     full: {config: configs/dapo_qwen3moe_a3b_ray_megatron_verlref_4k_longrun.yaml}

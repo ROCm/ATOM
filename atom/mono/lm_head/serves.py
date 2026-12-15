@@ -17,6 +17,21 @@ from atom.utils import envs
 ARCH = "gfx950"
 SERVED_TPS = (2, 4, 8)
 
+# The widest verify step (rows) the launch is measured to beat ATOM's picks on,
+# by (TP, vocab shard rows, hidden, rows a request) on ARCH; any other shape is
+# not capped. TP4 [50016, 6144], 8 rows a request (MiniMax-M3.1, DSpark k=7,
+# ctx 240K; LM head per greedy step, launch vs ATOM's picks): 16 rows 108 vs
+# ~138 us, 32 rows 118 vs ~147 us, 64 rows 136 vs ~117 us; 40-56 rows not
+# measured.
+MEASURED_MAX_ROWS = {(4, 50016, 6144, 8): 32}
+
+
+def measured_max_rows(tp: int, vocab: int, hidden: int, rq: int) -> int | None:
+    """The widest verify step the launch takes on a TP-``tp`` shard of
+    [``vocab``, ``hidden``] with ``rq`` rows a request, None (no cap) where
+    no crossover was measured."""
+    return MEASURED_MAX_ROWS.get((tp, vocab, hidden, rq))
+
 
 def deployment_refusal(tp: int) -> str | None:
     """Why this deployment's TP group of ``tp`` does not take the launch,
