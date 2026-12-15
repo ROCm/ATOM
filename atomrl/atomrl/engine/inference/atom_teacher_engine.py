@@ -158,6 +158,12 @@ for sf in st_files:
     if all(w is not None for w in [lm_head_weight, embed_weight, norm_weight]):
         break
 
+# Tied checkpoints may omit lm_head (Qwen3-4B does); untied ones must carry it.
+tied = bool(getattr(hf_text, "tie_word_embeddings", False)
+            or getattr(hf_config, "tie_word_embeddings", False))
+if lm_head_weight is None and tied:
+    lm_head_weight = embed_weight
+
 if lm_head_weight is None or embed_weight is None:
     raise RuntimeError(
         f"Could not find lm_head/embed_tokens weights in {model_path}. "

@@ -75,6 +75,7 @@ def _dense_dims(hf: Mapping[str, Any]) -> gpt.GPTDims:
         head_dim=resolve_head_dim(hf),
         ffn=hf["intermediate_size"],
         vocab=hf["vocab_size"],
+        tie_word_embeddings=bool(hf.get("tie_word_embeddings", False)),
     )
 
 

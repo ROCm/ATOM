@@ -10,12 +10,14 @@ bit-identical. That pins the QKV interleave, the gate/up splits and all three
 routed-expert layouts at once.
 """
 
+import dataclasses
 import logging
 
 import pytest
 import torch
 from atomrl.engine.training.bridges import dsv3, gpt
 from atomrl.engine.training.bridges.core import pp_layer_range, stacked_expert_index
+from atomrl.engine.training.model_specs import _dense_dims
 
 H, NH, KV, HD, FFN, V, E, MF, SF = 8, 4, 2, 2, 6, 10, 4, 3, 5
 
@@ -312,19 +314,59 @@ def _tied(hf: dict) -> dict:
     return hf
 
 
+TIED_DENSE = dataclasses.replace(DENSE, tie_word_embeddings=True)
+TIED_MOE = dataclasses.replace(MOE, tie_word_embeddings=True)
+
+
 @pytest.mark.parametrize("te", [True, False])
 @pytest.mark.parametrize("pp_rank", [0, 1])
 def test_gpt_load_ties_the_output_layer_when_lm_head_is_absent(te, pp_rank):
     hf = _tied(_hf(4, moe=False))
-    meg = gpt.hf_to_megatron(hf, DENSE, te=te, pp_rank=pp_rank, pp_size=2)
+    meg = gpt.hf_to_megatron(hf, TIED_DENSE, te=te, pp_rank=pp_rank, pp_size=2)
     if pp_rank == 1:  # the last stage holds the output layer
         assert torch.equal(meg["output_layer.weight"], hf["model.embed_tokens.weight"])
+    else:
+        assert "output_layer.weight" not in meg
 
 
 def test_gpt_moe_load_ties_the_output_layer_when_lm_head_is_absent():
     hf = _tied(_hf(2, moe=True))
-    meg = gpt.non_expert_hf_to_megatron(hf, MOE)
+    meg = gpt.non_expert_hf_to_megatron(hf, TIED_MOE)
     assert torch.equal(meg["output_layer.weight"], hf["model.embed_tokens.weight"])
+
+
+def test_gpt_load_rejects_an_untied_checkpoint_without_lm_head():
+    """An untied checkpoint missing its head is truncated: never fall back to the
+    embedding, which would train on the wrong output projection."""
+    with pytest.raises(KeyError, match="tie_word_embeddings is false"):
+        gpt.hf_to_megatron(_tied(_hf(4, moe=False)), DENSE)
+    with pytest.raises(KeyError, match="tie_word_embeddings is false"):
+        gpt.non_expert_hf_to_megatron(_tied(_hf(2, moe=True)), MOE)
+
+
+def test_gpt_tied_load_names_both_keys_when_both_are_absent():
+    hf = _tied(_hf(4, moe=False))
+    del hf["model.embed_tokens.weight"]
+    with pytest.raises(KeyError, match="neither lm_head.weight nor"):
+        gpt.hf_to_megatron(hf, TIED_DENSE, pp_rank=1, pp_size=2)
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_dims_carry_tie_word_embeddings_from_the_hf_config(tied):
+    cfg = {
+        "num_hidden_layers": 2,
+        "hidden_size": H,
+        "num_attention_heads": NH,
+        "num_key_value_heads": KV,
+        "head_dim": HD,
+        "intermediate_size": FFN,
+        "vocab_size": V,
+        "num_experts": E,
+        "moe_intermediate_size": MF,
+        "tie_word_embeddings": tied,
+    }
+    assert _dense_dims(cfg).tie_word_embeddings is tied
+    assert gpt.build_moe_dims(cfg).tie_word_embeddings is tied
 
 
 def test_gpt_tied_export_without_an_output_layer_omits_lm_head():
