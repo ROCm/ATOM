@@ -185,9 +185,10 @@ whichever knob was set, converts a rate into a length, and calls
 the per-position unconditional rates. Everything downstream reads only the
 resolved `synthetic_acceptance_rates`, so neither spelling survives past config.
 
-A request's sampling parameters do not apply under it: `LLMEngine` admits every
-request with temperature 0, top-k off and top-p 1. The drafts are accepted by
-the configured rates whatever the target would have drawn, so a sampled request
+With a greedy draft a request's sampling parameters do not apply under it:
+`LLMEngine` admits every request with temperature 0, top-k off and top-p 1
+(`SpeculativeConfig.synthetic_forces_greedy`). The drafts are accepted by the
+configured rates whatever the target would have drawn, so a sampled request
 would only change which correction token is emitted, and it would keep the step
 off a model's verify head (`VerifyHead.samples_step`).
 
@@ -198,6 +199,25 @@ unconditional rates the config carries; the conversion happens once and is
 cached per device. On rejection it emits the target's argmax as the correction
 token, keeping the output layout and `num_bonus_tokens` semantics identical to
 the real path.
+
+**With lossless sampling** (`ATOM_SPEC_LOSSLESS_SAMPLING=1` and a DSpark draft)
+requests keep their own sampling, as under vLLM's and SGLang's forced
+acceptance: the draft samples from them and a step with a sampled row runs the
+whole probability-ratio verify (`ratio_verify.py`), its target statistics, the
+`p(x)` / `q(x)` walk and the residual race, so the run costs what serving does.
+Only the accept decision changes: `_ratio_accept_kernel`'s `SYNTHETIC` keeps a
+draft while the row's accept coin (`tl.rand` on the verify's step key, alike on
+every TP rank) is below its position's conditional rate, for greedy rows,
+sampled rows, rows without `q` and block-verified requests alike. At the first
+draft it does not keep, a greedy row emits the target argmax and a sampled row
+the residual draw (`relu(w p - q)`) serving would emit. `warmup_ratio_verify`
+compiles that variant at startup, and an all-greedy step still takes
+`rejection_synthetic_sample_kernel`. This is how InferenceX runs a K3.1 DSpark
+throughput point: its connector treats an ATOM DSpark run as a probabilistic
+draft only with the flag, and injects the golden AL through
+`--spec-decode-acceptance-length`. Where the flag is set but the flavor does not
+arm the sampled draft (`DSparkLossless.arm` warns why), requests keep their
+sampling and are verified by the exact-match forced kernel.
 
 The accept/reject draw has to be bit-identical on every TP rank. `sampled_tokens`
 is broadcast from rank 0 while `num_bonus_tokens` stays local, so a per-rank

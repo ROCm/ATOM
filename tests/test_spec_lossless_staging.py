@@ -359,10 +359,12 @@ def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(monkeypatch, b
     monkeypatch.setattr(rs_mod, "warmup_ratio_verify", lambda *a: calls.append(a))
     sampler.arm_ratio(MAX_BS, T, VOCAB, torch.bfloat16, "cpu", block=block)
     assert sampler._ratio_scratch.nbytes
-    ((steps, vocab, width, dtype, scratch, rule),) = calls
+    ((steps, vocab, width, dtype, scratch, rule, synthetic),) = calls
     # The store's width, as the drafter sizes it (`store_width`).
     assert (steps, vocab, width, dtype, rule) == (T, VOCAB, 8, torch.bfloat16, block)
     assert scratch is sampler._ratio_scratch
+    # No forced acceptance: the real accept decision's variant.
+    assert synthetic is None
 
 
 def test_the_verify_refuses_logits_it_was_not_warmed_for(monkeypatch):
@@ -521,16 +523,14 @@ def test_dspark_refuses_relaxed_mtp_where_lossless_sampling_arms(
 
 
 @pytest.mark.parametrize("lossless", [True, False])
-def test_dspark_refuses_synthetic_acceptance_where_lossless_sampling_arms(
+def test_dspark_arms_lossless_sampling_under_synthetic_acceptance(
     monkeypatch, lossless
 ):
-    """Synthetic acceptance replaces the verify, so the sampled draft's q
-    would be stored and never read."""
-    if lossless:
-        with pytest.raises(ValueError, match="synthetic_acceptance_rates"):
-            proposer(monkeypatch, synthetic=[0.5])
-    else:
-        assert proposer(monkeypatch, lossless=False, synthetic=[0.5]).lossless is None
+    """Forced acceptance keeps the sampled draft and the ratio verify, only
+    the accept decision following its rates (InferenceX's K3.1 throughput
+    runs set both), so it arms exactly where the flag says."""
+    prop = proposer(monkeypatch, lossless=lossless, synthetic=[0.5])
+    assert (prop.lossless is not None) is lossless
 
 
 def test_a_plain_drafter_starts_with_both_flags_set(monkeypatch):

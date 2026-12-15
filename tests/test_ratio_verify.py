@@ -10,6 +10,8 @@ wide, so they are deterministic on a given platform and fail only on a real
 bias. The properties that hold for every coin are asserted exactly.
 """
 
+import itertools
+
 import pytest
 import torch
 
@@ -45,6 +47,11 @@ from spec_lossless_reference import (
     verify_batch,
 )
 
+from atom.model_ops import rejection_sampler
+from atom.model_ops.rejection_sampler import (
+    _get_synthetic_cond_rates,
+    acceptance_length_to_rates,
+)
 from atom.model_ops.sampler import SAMPLER_EPS
 from atom.model_ops.spec_sampling import ratio_target_p
 from atom.model_ops.spec_sampling.ratio_target_p import (
@@ -273,15 +280,17 @@ def test_a_reused_scratch_verifies_exactly_what_a_fresh_one_does(dtype, filters)
         assert torch.equal(plain[0], reused[0]) and torch.equal(plain[1], reused[1])
 
 
+@pytest.mark.parametrize("forced", [False, True], ids=["real-AL", "forced-AL"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("block", [False, True], ids=["token", "block"])
 def test_the_startup_warmup_compiles_every_variant_a_serving_verify_launches(
-    dtype, block
+    dtype, block, forced
 ):
     """No warmup or capture forward verifies, so `warmup_ratio_verify` is what
     keeps the first sampled steps from compiling mid-serve: after it, a
     serving-shaped verify in each filter form `prepare_sample` hands over, at
-    another batch, store contents and row bases, compiles nothing."""
+    another batch, store contents and row bases, compiles nothing. Under
+    forced acceptance too, whose accept kernel is a variant of its own."""
     kernels = (
         _ratio_stats_kernel,
         softmax_combine_kernel,
@@ -297,12 +306,21 @@ def test_the_startup_warmup_compiles_every_variant_a_serving_verify_launches(
     )
     max_bs, batch_n, width, q_width, vocab = 16, 5, 4, 8, 3000
     scratch = ratio_verify_scratch(max_bs, width, vocab, DEV)
+    rates = acceptance_length_to_rates(2.5, width) if forced else None
     caches = [k.device_caches[torch.cuda.current_device()][0] for k in kernels]
     saved = [dict(cache) for cache in caches]
     for cache in caches:
         cache.clear()
     try:
-        warmup_ratio_verify(width, vocab, q_width, dtype, scratch, block)
+        warmup_ratio_verify(
+            width,
+            vocab,
+            q_width,
+            dtype,
+            scratch,
+            block,
+            None if rates is None else _get_synthetic_cond_rates(tuple(rates), DEV),
+        )
         torch.cuda.synchronize()
         warmed = [len(cache) for cache in caches]
         assert all(warmed), [k.fn.__name__ for k, n in zip(kernels, warmed) if not n]
@@ -341,6 +359,7 @@ def test_the_startup_warmup_compiles_every_variant_a_serving_verify_launches(
                 top_ks=top_ks_form,
                 top_ps=top_ps_form,
                 block=block,
+                synthetic=rates,
             )
         torch.cuda.synchronize()
         grew = [
@@ -1120,3 +1139,199 @@ def test_a_strided_flat_input_is_refused(name):
     args[name] = strided
     with pytest.raises(AssertionError):
         verify(**args, q=draft_q(q_rows, drafts), step=1)
+
+
+# ---- forced acceptance (--spec-decode-acceptance-length) ----------------------
+#
+# The verify runs whole and only its accept decision follows the configured
+# rates: `_ratio_accept_kernel`'s SYNTHETIC, which InferenceX's throughput
+# runs reach with ATOM_SPEC_LOSSLESS_SAMPLING and an injected AL.
+
+# The Kimi-K3.1-Pro DSpark golden acceptance lengths by draft length.
+GOLDEN_AL = {1: 1.852, 2: 2.522, 3: 3.006, 4: 3.363, 5: 3.671, 6: 3.831, 7: 3.957}
+
+
+def _schedule(name, k):
+    """Per-position unconditional rates: the golden AL's minimum-variance
+    schedule (forced at all positions but one), or a geometric one whose
+    every position is a coin."""
+    if name == "golden":
+        return acceptance_length_to_rates(GOLDEN_AL[k], k)
+    return [0.8 ** (i + 1) for i in range(k)]
+
+
+def _forced_counts(args, step, rates):
+    """Each request's accepted drafts under forced acceptance, from the
+    accept coins alone: its leading drafts whose coin (`triton_rand`, the
+    verify's) lies below the position's conditional rate, compared in fp32."""
+    cond = _get_synthetic_cond_rates(tuple(rates), DEV)
+    cu = [0] + args["cu_num_draft_tokens"].tolist()
+    counts = []
+    for start, end in itertools.pairwise(cu):
+        coins = triton_rand(
+            _RATIO_ACCEPT_KEY | step, torch.arange(start, end, device=DEV)
+        )
+        kept = (coins < cond[: end - start]).int()
+        counts.append(int(kept.cumprod(0).sum()))
+    return torch.tensor(counts, dtype=torch.int32, device=DEV)
+
+
+@pytest.fixture
+def ratio_launches(monkeypatch):
+    """The ``synthetic_rates`` each probability-ratio verify was launched
+    with: which verify ran, and how."""
+    launched = []
+    real = rejection_sampler._ratio_sample
+
+    def spy(*args):
+        launched.append(args[10] if len(args) > 10 else None)
+        return real(*args)
+
+    monkeypatch.setattr(rejection_sampler, "_ratio_sample", spy)
+    return launched
+
+
+@pytest.mark.parametrize("schedule", ["golden", "geometric"])
+@pytest.mark.parametrize("block", [False, True], ids=["token", "block"])
+@pytest.mark.parametrize("k", sorted(GOLDEN_AL))
+def test_forced_acceptance_keeps_the_verify_and_decides_by_the_rates(
+    k, block, schedule, ratio_launches
+):
+    """Against `ratio_verify_reference` on the same coins: every request keeps
+    exactly the drafts the rates keep on its accept coins -- sampled, greedy,
+    without q, ragged, filtered or not, by the token or the block rule -- and
+    emits the reference's tokens: the drafts, then a greedy row's argmax or a
+    sampled row's residual draw (the block rule's ``relu(w_tau p - q)``), or
+    the bonus. Every step ran the probability-ratio verify with the
+    conditional rates."""
+    torch.manual_seed(70 + k)
+    batch_n, vocab = 24, 2 * _RATIO_BLOCK_V + 500
+    # Ragged: every fourth request verifies fewer drafts than the step's k.
+    widths = [k if b % 4 else max(1, k - 1 - b % 3) for b in range(batch_n)]
+    rows = sum(widths)
+    q_logits = torch.randn(rows, vocab, device=DEV) * 2
+    q_rows = top_of(q_logits, 40)
+    drafts = torch.multinomial(q_rows, 1).view(-1).to(torch.int32)
+    drafts[5::23] = vocab - 1  # not stored: q(x) = 0 whatever xslot says
+    logits = (q_logits + torch.randn(rows, vocab, device=DEV)).to(torch.bfloat16)
+    temps = torch.tensor([1.0, 0.6, SAMPLER_EPS, 1.3], device=DEV).repeat(batch_n // 4)
+    args = verify_batch(drafts, k, logits, temps, widths=widths)
+    args["q_row_base"][7::11] = -1
+    q = draft_q(q_rows, drafts)
+    n, xslot = q.meta.unbind(1)
+    xslot[1::9] = (xslot[1::9] + 1) % n[1::9]
+    top_ks = torch.tensor([-1, 30, 300, 5, -1], dtype=torch.int32, device=DEV)
+    top_ps = torch.tensor([1.0, 0.9, 1.0, 0.6, 0.95, 0.8, 1.0], device=DEV)
+    top_ks = top_ks.repeat(batch_n)[:batch_n]
+    top_ps = top_ps.repeat(batch_n)[:batch_n]
+    rates = _schedule(schedule, k)
+    cond = _get_synthetic_cond_rates(tuple(rates), DEV)
+    for step in (0, 1, 2):
+        filters = (top_ks, top_ps) if step == 1 else (None, None)
+        out, verdict = verify(
+            **args, q=q, step=step, top_ks=filters[0], top_ps=filters[1],
+            block=block, synthetic=rates,
+        )  # fmt: skip
+        ref_out, ref_verdict, undecided = ratio_verify_reference(
+            args, q, step, *filters, block=block, synthetic=cond
+        )
+        # The count is the rates' on every request, whatever p and q say.
+        forced = _forced_counts(args, step, rates)
+        assert torch.equal(verdict[0], forced), step
+        assert torch.equal(ref_verdict[0], forced), step
+        assert torch.equal(verdict[1], k - forced), step
+        assert undecided.sum() <= 1, step
+        decided = ~undecided
+        assert torch.equal(out[decided], ref_out[decided]), step
+        assert torch.equal(verdict[:, decided], ref_verdict[:, decided]), step
+    assert len(ratio_launches) == 3
+    assert all(torch.equal(r, cond) for r in ratio_launches)
+
+
+@pytest.mark.parametrize("block", [False, True], ids=["token", "block"])
+def test_forced_rejection_resamples_and_forced_acceptance_keeps_any_draft(block):
+    """The two ends of the rates. All 0 (AL 1): every request rejects its
+    first draft, a greedy row emitting its argmax and a sampled row a residual
+    draw -- an id with p > q, and the very token the real verify emits on the
+    same coins wherever it rejected there too. All 1 (AL k + 1): every draft
+    is kept, ones the real rule always rejects (not in q, filtered out)
+    included, then the bonus."""
+    torch.manual_seed(97)
+    batch_n, width, vocab = 64, 3, 2 * _RATIO_BLOCK_V + 500
+    rows = batch_n * width
+    q_logits = torch.randn(rows, vocab, device=DEV) * 2
+    q_rows = top_of(q_logits, 40)
+    drafts = torch.multinomial(q_rows, 1).view(-1).to(torch.int32)
+    drafts[2::7] = vocab - 1  # not in q
+    logits = (q_logits + torch.randn(rows, vocab, device=DEV)).to(torch.bfloat16)
+    temps = torch.tensor([1.0, SAMPLER_EPS, 0.7, 1.0], device=DEV).repeat(batch_n // 4)
+    args = verify_batch(drafts, width, logits, temps)
+    q = draft_q(q_rows, drafts)
+    top_ks = torch.full((batch_n,), 20, dtype=torch.int32, device=DEV)
+    greedy = temps <= SAMPLER_EPS
+    sampled = ~greedy
+
+    out, verdict = verify(**args, q=q, step=9, block=block, synthetic=[0.0] * width)
+    real_out, real_verdict = verify(**args, q=q, step=9, block=block)
+    assert (verdict[0] == 0).all() and (out[:, 1:] == -1).all()
+    argmax = logits.float().argmax(-1).view(batch_n, width)[:, 0].to(torch.int32)
+    assert torch.equal(out[greedy, 0], argmax[greedy])
+    first = out[sampled, 0].long()
+    p_first = torch.softmax(
+        logits.view(batch_n, width, vocab)[sampled, 0].float() / temps[sampled, None],
+        -1,
+    ).gather(1, first[:, None])
+    q_first = q_rows.view(batch_n, width, vocab)[sampled, 0].gather(1, first[:, None])
+    assert (p_first > q_first).all()
+    both = sampled & (real_verdict[0] == 0)
+    assert both.any()
+    assert torch.equal(out[both, 0], real_out[both, 0])
+
+    for filters in ((None, None), (top_ks, None)):
+        out, verdict = verify(
+            **args, q=q, step=9, top_ks=filters[0], block=block,
+            synthetic=[1.0] * width,
+        )  # fmt: skip
+        assert (verdict[0] == width).all()
+        assert torch.equal(out[:, :width], drafts.view(batch_n, width))
+        assert (out[:, width] == 0).all()  # the bonus
+
+
+@pytest.mark.parametrize("k", sorted(GOLDEN_AL))
+def test_the_accepted_length_follows_the_injected_rates(k):
+    """What InferenceX reads back (1 + accepted drafts per step, the verdict
+    `engine_stats.update_spec` counts): over many requests and steps the
+    accepted-count distribution is the rates' -- for the golden AL, ``m`` or
+    ``m + 1`` drafts at the leftover fraction, for a geometric schedule
+    ``r_c - r_(c+1)`` -- and the mean AL the injected one, for sampled and
+    greedy requests alike."""
+    torch.manual_seed(80 + k)
+    batch_n, vocab, steps = 256, 1000, 8
+    rows = batch_n * k
+    q_logits = torch.randn(rows, vocab, device=DEV) * 2
+    q_rows = top_of(q_logits, 40)
+    drafts = torch.multinomial(q_rows, 1).view(-1).to(torch.int32)
+    logits = (q_logits + torch.randn(rows, vocab, device=DEV)).to(torch.bfloat16)
+    temps = torch.tensor([1.0, SAMPLER_EPS, 0.6, 1.3], device=DEV).repeat(batch_n // 4)
+    args = verify_batch(drafts, k, logits, temps)
+    q = draft_q(q_rows, drafts)
+    sampled = (temps > SAMPLER_EPS).repeat(steps)
+    for schedule in ("golden", "geometric"):
+        rates = _schedule(schedule, k)
+        counts = torch.cat(
+            [verify(**args, q=q, step=s, synthetic=rates)[1][0] for s in range(steps)]
+        ).long()
+        law = torch.tensor([1.0, *rates, 0.0], dtype=torch.float64, device=DEV)
+        law = law[:-1] - law[1:]  # P(count = c), c = 0..k
+        for subset in (sampled, ~sampled):
+            n = int(subset.sum())
+            freq = torch.bincount(counts[subset], minlength=k + 1).double() / n
+            # 4 standard errors, and exact where the law is 0 or 1.
+            bound = 4 * (law * (1 - law) / n).sqrt()
+            assert (freq - law).abs().le(bound).all(), (schedule, freq, law)
+            mean = law @ torch.arange(k + 1, dtype=torch.float64, device=DEV)
+            var = law @ (torch.arange(k + 1, device=DEV) - mean).double() ** 2
+            al = 1 + counts[subset].double().mean()
+            assert abs(al - (1 + mean)) <= 4 * (var / n).sqrt() + 1e-12, schedule
+        if schedule == "golden":
+            assert abs(1 + mean.item() - GOLDEN_AL[k]) < 1e-6

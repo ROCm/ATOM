@@ -249,34 +249,42 @@ def assert_store_row_is_q(store, row, s_row, out_id, width, top_k=None, top_p=No
     torch.testing.assert_close(probs, ref[ids.long()], rtol=1e-5, atol=1e-7)
 
 
-def verify_batch(drafts, width, logits, temperatures, row_base=None, scratch=None):
-    """`verify` arguments for equal-width requests whose row r
-    scores ``logits[r]`` and drafts ``drafts[r]``, with a ratio scratch sized
-    to the batch unless one is given."""
+def verify_batch(
+    drafts, width, logits, temperatures, row_base=None, scratch=None, widths=None
+):
+    """`verify` arguments for requests whose row r scores ``logits[r]`` and
+    drafts ``drafts[r]``, ``width`` drafts each (the step's
+    ``num_spec_steps``) or, ragged, ``widths[b]`` <= ``width`` for request b,
+    with a ratio scratch sized to the batch unless one is given."""
     rows = drafts.numel()
-    batch = rows // width
-    ids, logit_rows = [], []
-    for b in range(batch):
+    if widths is None:
+        widths = [width] * (rows // width)
+    assert sum(widths) == rows and all(0 < w <= width for w in widths)
+    batch = len(widths)
+    ids, logit_rows, bonus_rows, firsts = [], [], [], []
+    for w in widths:
         start = len(ids)
+        first = len(logit_rows)
         ids.append(ANCHOR)
-        ids.extend(drafts[b * width : (b + 1) * width].tolist())
-        logit_rows.extend(range(start, start + width))
+        ids.extend(drafts[first : first + w].tolist())
+        logit_rows.extend(range(start, start + w))
+        bonus_rows.append(start + w)
+        firsts.append(first)
     return {
         "input_ids": torch.tensor(ids, device=DEV, dtype=torch.int32),
         "target_logits_indices": torch.tensor(logit_rows, device=DEV),
         "num_spec_steps": width,
-        "cu_num_draft_tokens": torch.arange(
-            width, rows + 1, width, device=DEV, dtype=torch.int32
-        ),
+        "cu_num_draft_tokens": torch.tensor(
+            widths, device=DEV, dtype=torch.int32
+        ).cumsum(0, dtype=torch.int32),
         "target_logits": logits.contiguous(),
         "bonus_token_ids": torch.zeros(batch, device=DEV, dtype=torch.int32),
-        "bonus_logits_indices": torch.arange(
-            width, (width + 1) * batch, width + 1, device=DEV
-        ),
+        "bonus_logits_indices": torch.tensor(bonus_rows, device=DEV),
         "temperatures": temperatures,
-        # Flat ragged q unless told otherwise: request b's rows start at b * width.
+        # Flat ragged q unless told otherwise: request b's rows start at its
+        # first draft row.
         "q_row_base": (
-            torch.arange(batch, device=DEV, dtype=torch.int32) * width
+            torch.tensor(firsts, device=DEV, dtype=torch.int32)
             if row_base is None
             else row_base
         ),
@@ -298,11 +306,13 @@ def verify(
     top_ks=None,
     top_ps=None,
     block=False,
+    synthetic=None,
     **args,
 ):
     """`rejection_sample` on `verify_batch` arguments: the ratio verify of
     ``q`` at Philox ``step`` under these filters, by the block rule where
-    ``block``, or exact match where ``q`` is None."""
+    ``block``, or exact match where ``q`` is None; under forced acceptance
+    where ``synthetic`` (per-position unconditional rates) is given."""
     ratio = None
     if q is not None:
         ratio = RatioVerifyInputs(
@@ -315,7 +325,11 @@ def verify(
             ratio_scratch,
             block,
         )
-    return rejection_sample(**args, ratio=ratio)
+    return rejection_sample(
+        **args,
+        ratio=ratio,
+        synthetic_acceptance_rates=None if synthetic is None else tuple(synthetic),
+    )
 
 
 def sparse(vocab, support):
@@ -480,17 +494,19 @@ def _race_reference(mass, bound, e):
     return winner, bool(key[winner] > 0), near
 
 
-def _residual_reference(p_row, q_row, raw_argmax, e):
+def _residual_reference(p_row, q_row, raw_argmax, e, p_f_row=None):
     """``(token, near)`` the residual draws at a rejecting row: the race of
-    relu(p_f - q), else of p_f where the residual has no mass, else the raw
-    argmax where p_f has none either."""
+    relu(p_row - q) (``p_row`` = w p_f, w the block rule's weight, 1 for the
+    token rule), else of p_f (``p_f_row``, default ``p_row``) where the
+    residual has no mass, else the raw argmax where p_f has none either."""
     bound = _P_RTOL * p_row
     token, has_mass, near = _race_reference((p_row - q_row).clamp(min=0), bound, e)
     if has_mass:
         return token, near
     # The verify's fp32 p may still leave mass where p_f is within rounding of q.
     near = bool(((p_row > 0) & (q_row - p_row <= bound)).any())
-    token, has_mass, near_p = _race_reference(p_row, bound, e)
+    p_f_row = p_row if p_f_row is None else p_f_row
+    token, has_mass, near_p = _race_reference(p_f_row, _P_RTOL * p_f_row, e)
     if has_mass:
         return token, near or near_p
     return raw_argmax, near
@@ -501,10 +517,23 @@ def _residual_reference(p_row, q_row, raw_argmax, e):
 _H_RTOL = 1e-4
 
 
-def _block_reference(start, end, q_x, p_x, p_f, q_dense, q_row, coins, cut_near):
+def _block_reference(
+    start, end, q_x, p_x, p_f, q_dense, q_row, coins, cut_near, forced=None
+):
     """``(tau, w_tau, near)`` of one request under the block rule (see
-    `ratio_verify_reference`), its draft rows ``start .. end``."""
+    `ratio_verify_reference`), its draft rows ``start .. end``; ``tau`` the
+    drafts before the first False of ``forced`` (each row's forced accept)
+    where given."""
     weight, tau, weight_at_tau, near = 1.0, 0, 1.0, False
+    if forced is not None:
+        for row in range(start, end):
+            q, p = float(q_x[row]), float(p_x[row])
+            weight = min(weight * p / q, 1.0) if q > 0 else 0.0
+            near = near or cut_near[row]
+            if not forced[row]:
+                break
+            tau, weight_at_tau = row + 1 - start, weight
+        return tau, weight_at_tau, near
     for row in range(start, end):
         q, p = float(q_x[row]), float(p_x[row])
         weight = min(weight * p / q, 1.0) if q > 0 else 0.0
@@ -522,7 +551,9 @@ def _block_reference(start, end, q_x, p_x, p_f, q_dense, q_row, coins, cut_near)
     return tau, weight_at_tau, near
 
 
-def ratio_verify_reference(args, q, step, top_ks=None, top_ps=None, block=False):
+def ratio_verify_reference(
+    args, q, step, top_ks=None, top_ps=None, block=False, synthetic=None
+):
     """The ratio verify of `verify_batch` ``args`` over the store ``q`` at
     Philox ``step``, under per-request filters (or None), in fp64 torch with
     none of the verify's code: ``(out, verdict, undecided)``, ``undecided``
@@ -545,7 +576,13 @@ def ratio_verify_reference(args, q, step, top_ks=None, top_ps=None, block=False)
     ``R_i`` the dense ``sum relu(w_i p_f - q)`` of the next row (1 where that
     is 0 / 0), ``h = w`` at the last draft; it keeps the first ``tau = max{i :
     u_i <= h_i}`` drafts on the accept coins and races ``relu(w_tau p_f - q)``
-    at row ``tau``. A coin within `_H_RTOL` of its ``h`` is undecided."""
+    at row ``tau``. A coin within `_H_RTOL` of its ``h`` is undecided.
+
+    With ``synthetic`` (forced acceptance: the conditional rate of each draft
+    position), every request -- greedy, sampled, without q, block -- keeps its
+    drafts while the accept coin, in fp32, is below its position's rate, and
+    the first it does not keep is corrected or resampled as above (the block
+    rule's at that ``tau``, with its ``w_tau``)."""
     logits = args["target_logits"]
     rows, vocab = logits.shape
     steps = args["num_spec_steps"]
@@ -588,6 +625,13 @@ def ratio_verify_reference(args, q, step, top_ks=None, top_ps=None, block=False)
     sampled_accept = ((q_x > 0) & (u_q < p_x)).tolist()
     accept_near = ((q_x > 0) & ((u_q - p_x).abs() <= _P_RTOL * p_x)).tolist()
     greedy_accept = (drafts == raw_argmax).tolist()
+    forced = None
+    if synthetic is not None:
+        # Each row's draft position, and the kernel's fp32 comparison.
+        starts = per_row(torch.tensor([0] + cu[:-1], device=DEV))
+        position = torch.arange(rows, device=DEV) - starts
+        rates = torch.as_tensor(synthetic, dtype=torch.float32, device=DEV)
+        forced = (coins < rates[position]).tolist()
     cut_near = cut_near.tolist()
     draft_ids, argmax_ids = drafts.tolist(), raw_argmax.tolist()
 
@@ -603,12 +647,15 @@ def ratio_verify_reference(args, q, step, top_ks=None, top_ps=None, block=False)
         weight = 1.0
         if block and has_q[start] and not greedy[b]:
             accepted, weight, near = _block_reference(
-                start, end, q_x, p_x, p_f, q_dense, q_row, coins, cut_near
+                start, end, q_x, p_x, p_f, q_dense, q_row, coins, cut_near, forced
             )
             out[b, :accepted] = torch.tensor(draft_ids[start : start + accepted])
         else:
             for row in range(start, end):
-                if greedy[b]:
+                if forced is not None:
+                    ok = forced[row]
+                    near = near or (not greedy[b] and cut_near[row])
+                elif greedy[b]:
                     ok = greedy_accept[row]
                 else:
                     ok = sampled_accept[row]
@@ -627,7 +674,7 @@ def ratio_verify_reference(args, q, step, top_ks=None, top_ps=None, block=False)
             e = -triton_rand(_RATIO_RESIDUAL_KEY | step, offsets).double().log()
             q_race = q_dense[q_row[race]] if has_q[race] else torch.zeros_like(e)
             token, race_near = _residual_reference(
-                weight * p_f[race], q_race, argmax_ids[race], e
+                weight * p_f[race], q_race, argmax_ids[race], e, p_f[race]
             )
             out[b, accepted] = token
             near = near or race_near
