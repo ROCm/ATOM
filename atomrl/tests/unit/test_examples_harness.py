@@ -340,6 +340,21 @@ def test_missing_release_distinguishes_local_build() -> None:
     assert "or build it" not in message
 
 
+def test_missing_release_markdown_keeps_recovery_commands(tmp_path: Path) -> None:
+    runner = Runner(CATALOG, _site(), Options(), None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    ex = CATALOG.get("1")
+    image = runner.image("release")
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, image, ex)
+    outcome = Outcome(example=ex, status="SKIP", reason=str(exc.value))
+    report.write(tmp_path, {}, [outcome])
+    summary = (tmp_path / "summary.md").read_text()
+    assert f"docker pull {image.ref}" in summary
+    assert image.build in summary
+    assert "--image release=atomrl:release" in summary
+
+
 def test_missing_local_release_offers_its_own_build() -> None:
     opts = Options(images={"release": "atomrl:release"})
     runner = Runner(CATALOG, _site(), opts, None)
