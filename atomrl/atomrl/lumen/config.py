@@ -91,6 +91,7 @@ _ARG_MAP: dict[str, tuple[str, ...]] = {
     "lumen_norm": ("lumen_norm",),
     "sdpa_route": ("lumen_sdpa_route",),
     "sdpa_backward": ("lumen_sdpa_backward",),
+    "sdpa_triton_forward_min_seq": ("lumen_sdpa_triton_forward_min_seq",),
     "hf_attn_patch": ("hf_attn_patch",),
     "lumen_linear": ("lumen_linear",),
     "aiter_conv": ("lumen_aiter_conv", "aiter_conv"),
@@ -195,13 +196,16 @@ class LumenConfig:
     # -- Tier 2: Norm replacement --
     lumen_norm: bool = False
 
-    # -- Tier 2: SDPA routes (sdpa_switches) --
-    # none | lumen | dit; None: LUMEN_SDPA_ROUTE, else "none".
+    # -- Tier 2: SDPA kernel dispatch (sdpa_switches) --
+    # none | lumen; None: LUMEN_SDPA_ROUTE, else "none".
     sdpa_route: str | None = None
+    # Qualifying calls of at least this many tokens run AITER's Triton forward;
+    # 0 is off. None: LUMEN_SDPA_TRITON_FORWARD_MIN_SEQ, else 0.
+    sdpa_triton_forward_min_seq: int | None = None
     # default | efficient; None: LUMEN_SDPA_BACKWARD, else "default".
     sdpa_backward: str | None = None
-    # Deprecated spellings of the two above; after __post_init__ they read as the
-    # equivalent booleans. hf_attn_patch=True is sdpa_route="lumen".
+    # Deprecated: hf_attn_patch=True is sdpa_route="lumen". After __post_init__ the
+    # deprecated fields read as the equivalent booleans.
     hf_attn_patch: bool | None = None
 
     # -- Tier 2: Linear GEMM patching (BF16) --
@@ -212,7 +216,7 @@ class LumenConfig:
 
     # -- Tier 2: Diffusion-model attention and norm routing --
     # Deprecated: dit_sdpa_efficient=True is sdpa_backward="efficient",
-    # dit_sdpa_triton_forward=True is sdpa_route="dit".
+    # dit_sdpa_triton_forward=True is sdpa_triton_forward_min_seq=1024.
     dit_sdpa_efficient: bool | None = None
     dit_sdpa_triton_forward: bool | None = None
     diffusers_rmsnorm_fuse: bool = False
@@ -266,33 +270,37 @@ class LumenConfig:
 
     def __post_init__(self):
         sw = sdpa_switches
-        explicit_route = self.sdpa_route
-        if explicit_route is not None:
-            sw.check_legacy_route(
-                explicit_route, self.hf_attn_patch, self.dit_sdpa_triton_forward
+        if self.sdpa_route is not None:
+            sw.check_legacy(
+                "hf_attn_patch",
+                self.hf_attn_patch,
+                self.sdpa_route == "lumen",
+                f"sdpa_route={self.sdpa_route!r}",
             )
         route = sw.resolve(
             "sdpa_route",
-            explicit_route,
-            sw.legacy_route(self.hf_attn_patch, self.dit_sdpa_triton_forward),
-            "hf_attn_patch / dit_sdpa_triton_forward",
+            self.sdpa_route,
+            sw.legacy_route(self.hf_attn_patch),
+            "hf_attn_patch",
             sw.ENV_SDPA_ROUTE,
             sw.SDPA_ROUTES,
             "none",
         )
+        triton_min_seq = sw.resolve_triton_forward_min_seq(
+            self.sdpa_triton_forward_min_seq, self.dit_sdpa_triton_forward
+        )
+        if self.sdpa_backward is not None:
+            sw.check_legacy(
+                "dit_sdpa_efficient",
+                self.dit_sdpa_efficient,
+                self.sdpa_backward == "efficient",
+                f"sdpa_backward={self.sdpa_backward!r}",
+            )
         legacy_backward = (
             None
             if self.dit_sdpa_efficient is None
             else ("efficient" if self.dit_sdpa_efficient else "default")
         )
-        if self.sdpa_backward is not None and legacy_backward not in (
-            None,
-            self.sdpa_backward,
-        ):
-            raise ValueError(
-                f"sdpa_backward={self.sdpa_backward!r} conflicts with "
-                f"dit_sdpa_efficient={self.dit_sdpa_efficient!r}"
-            )
         backward = sw.resolve(
             "sdpa_backward",
             self.sdpa_backward,
@@ -303,15 +311,14 @@ class LumenConfig:
             "default",
         )
         backend = sw.resolve_attn_backend_name(self.attn_backend)
-        self.sdpa_route, self.sdpa_backward, self.attn_backend = (
-            route[0],
-            backward[0],
-            backend[0],
-        )
+        self.sdpa_route = route[0]
+        self.sdpa_triton_forward_min_seq = triton_min_seq[0]
+        self.sdpa_backward = backward[0]
+        self.attn_backend = backend[0]
         self.hf_attn_patch = self.sdpa_route == "lumen"
-        self.dit_sdpa_triton_forward = self.sdpa_route == "dit"
+        self.dit_sdpa_triton_forward = self.sdpa_triton_forward_min_seq > 0
         self.dit_sdpa_efficient = self.sdpa_backward == "efficient"
-        self._sdpa_sources = (route, backward, backend)
+        self._sdpa_sources = (route, backward, triton_min_seq, backend)
 
     # -----------------------------------------------------------------------
     # Derived properties
@@ -367,6 +374,7 @@ class LumenConfig:
             or self.lumen_linear
             or self.aiter_conv
             or self.sdpa_backward != "default"
+            or self.sdpa_triton_forward_min_seq > 0
             or self.diffusers_rmsnorm_fuse
             or self.local_shard_adamw
             or self.sonic_moe
@@ -415,9 +423,9 @@ class LumenConfig:
                 "which requires BF16/FP32 masters. Disable fp8_param_manager; "
                 "MXFP4 already caches packed FP4 weights per master-weight version."
             )
-        if self.sdpa_route == "dit" and self.sdpa_backward != "efficient":
+        if self.sdpa_triton_forward_min_seq > 0 and self.sdpa_backward != "efficient":
             raise ValueError(
-                "sdpa_route='dit' (dit_sdpa_triton_forward) requires "
+                "sdpa_triton_forward_min_seq (dit_sdpa_triton_forward) requires "
                 "sdpa_backward='efficient' (dit_sdpa_efficient) so its forward uses "
                 "the matching efficient backward"
             )
@@ -470,10 +478,10 @@ class LumenConfig:
             from atomrl.lumen.ops.attention.hf_patch import prefer_efficient_backend
 
             prefer_efficient_backend()
-        if self.sdpa_route == "dit":
+        if self.sdpa_triton_forward_min_seq > 0:
             from atomrl.lumen.ops.attention.hf_patch import install_triton_forward
 
-            install_triton_forward()
+            install_triton_forward(self.sdpa_triton_forward_min_seq)
         if self.diffusers_rmsnorm_fuse:
             from atomrl.lumen.ops.normalization.rmsnorm import patch_diffusers_rmsnorm
 

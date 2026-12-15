@@ -4,13 +4,16 @@
 
 """Names, values and precedence of Lumen's SDPA backend switches.
 
-Three switches decide where an attention call runs:
+Four switches decide where an attention call runs. ``hf_patch`` installs one
+``F.scaled_dot_product_attention`` replacement and picks the kernel per call:
 
-* ``sdpa_route``: which process-wide route replaces ``F.scaled_dot_product_attention``:
-  ``none``, ``lumen`` (``hf_patch.patch_sdpa``, Lumen attention) or ``dit``
-  (``hf_patch.install_triton_forward``, AITER Triton forward for long unmasked calls).
-* ``sdpa_backward``: PyTorch's SDPA backward, ``default`` or ``efficient`` (flash off,
-  so the mem-efficient backward runs).
+* ``sdpa_triton_forward_min_seq``: when above 0, qualifying calls (unmasked, BF16, head
+  dim 128, at least this many tokens, ...) run AITER's Triton forward with PyTorch's
+  efficient backward (``hf_patch.install_triton_forward``). 0 is off.
+* ``sdpa_route``: ``lumen`` sends the other calls to Lumen attention
+  (``hf_patch.patch_sdpa``); ``none`` leaves them on PyTorch.
+* ``sdpa_backward``: PyTorch's SDPA backward, ``default`` or ``efficient`` (flash off
+  for the whole process, so the mem-efficient backward runs).
 * ``attn_backend``: the AITER attention kernel family (``--lumen-attn-backend`` /
   ``LUMEN_ATTN_BACKEND``). ``LUMEN_ATTN_KERNEL_BACKEND`` only sets the kernel probe
   order inside ``attention_impl`` and is read here too, unchanged.
@@ -30,11 +33,14 @@ import os
 import warnings
 from collections.abc import Mapping
 
-SDPA_ROUTES = ("none", "lumen", "dit")
+SDPA_ROUTES = ("none", "lumen")
 SDPA_BACKWARDS = ("default", "efficient")
 
 ENV_SDPA_ROUTE = "LUMEN_SDPA_ROUTE"
 ENV_SDPA_BACKWARD = "LUMEN_SDPA_BACKWARD"
+ENV_SDPA_TRITON_FORWARD_MIN_SEQ = "LUMEN_SDPA_TRITON_FORWARD_MIN_SEQ"
+# What the former dit_sdpa_triton_forward=True meant.
+LEGACY_TRITON_FORWARD_MIN_SEQ = 1024
 ENV_ATTN_BACKEND = "LUMEN_ATTN_BACKEND"
 ENV_ATTN_KERNEL_BACKEND = "LUMEN_ATTN_KERNEL_BACKEND"
 # Read by AtomRL's FSDP engine only, where the Lumen route is on by default.
@@ -94,30 +100,17 @@ def _deprecated(old: str, new: str, stacklevel: int) -> None:
     )
 
 
-def legacy_route(hf_attn_patch, dit_sdpa_triton_forward) -> str | None:
-    """``sdpa_route`` from the former booleans, or None if neither was given."""
-    if hf_attn_patch and dit_sdpa_triton_forward:
-        raise ValueError(
-            "hf_attn_patch and dit_sdpa_triton_forward each claim the process-wide "
-            "SDPA route; pick one (sdpa_route='lumen' or sdpa_route='dit')"
-        )
-    if dit_sdpa_triton_forward:
-        return "dit"
-    if hf_attn_patch:
-        return "lumen"
-    if hf_attn_patch is None and dit_sdpa_triton_forward is None:
+def legacy_route(hf_attn_patch) -> str | None:
+    """``sdpa_route`` from the former ``hf_attn_patch``, or None if it was not given."""
+    if hf_attn_patch is None:
         return None
-    return "none"
+    return "lumen" if hf_attn_patch else "none"
 
 
-def check_legacy_route(route: str, hf_attn_patch, dit_sdpa_triton_forward) -> None:
-    """Refuse former booleans that disagree with an explicit ``sdpa_route``."""
-    for name, value, implied in (
-        ("hf_attn_patch", hf_attn_patch, route == "lumen"),
-        ("dit_sdpa_triton_forward", dit_sdpa_triton_forward, route == "dit"),
-    ):
-        if value is not None and bool(value) != implied:
-            raise ValueError(f"sdpa_route={route!r} conflicts with {name}={value!r}")
+def check_legacy(name: str, value, implied: bool, new: str) -> None:
+    """Refuse a former boolean that disagrees with the value of its replacement."""
+    if value is not None and bool(value) != implied:
+        raise ValueError(f"{new} conflicts with {name}={value!r}")
 
 
 def resolve(
@@ -148,6 +141,52 @@ def resolve(
     if value is not None:
         return value, f"env {env_name}"
     return default, "default"
+
+
+def resolve_triton_forward_min_seq(
+    explicit: int | None,
+    dit_sdpa_triton_forward,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[int, str]:
+    """``(min_seq, source)`` of the Triton forward; 0 is off.
+
+    Explicit, then the former ``dit_sdpa_triton_forward`` (``True`` is
+    :data:`LEGACY_TRITON_FORWARD_MIN_SEQ`), then
+    ``LUMEN_SDPA_TRITON_FORWARD_MIN_SEQ``, then 0.
+    """
+    if explicit is not None:
+        explicit = int(explicit)
+        if explicit < 0:
+            raise ValueError(
+                f"sdpa_triton_forward_min_seq must be >= 0, not {explicit}"
+            )
+        check_legacy(
+            "dit_sdpa_triton_forward",
+            dit_sdpa_triton_forward,
+            explicit > 0,
+            f"sdpa_triton_forward_min_seq={explicit}",
+        )
+        return explicit, "explicit"
+    if dit_sdpa_triton_forward is not None:
+        value = LEGACY_TRITON_FORWARD_MIN_SEQ if dit_sdpa_triton_forward else 0
+        _deprecated(
+            f"dit_sdpa_triton_forward={dit_sdpa_triton_forward!r}",
+            f"sdpa_triton_forward_min_seq={value}",
+            stacklevel=5,
+        )
+        return value, "dit_sdpa_triton_forward"
+    raw = _environ(environ).get(ENV_SDPA_TRITON_FORWARD_MIN_SEQ)
+    if raw is not None and raw.strip():
+        try:
+            value = int(raw)
+        except ValueError:
+            value = -1
+        if value < 0:
+            raise ValueError(
+                f"{ENV_SDPA_TRITON_FORWARD_MIN_SEQ}={raw!r} is not an integer >= 0"
+            )
+        return value, f"env {ENV_SDPA_TRITON_FORWARD_MIN_SEQ}"
+    return 0, "default"
 
 
 def resolve_attn_backend_name(
@@ -199,11 +238,15 @@ def rl_sdpa_route(environ: Mapping[str, str] | None = None) -> str:
 
 
 def describe(
-    route: tuple[str, str], backward: tuple[str, str], backend: tuple[str, str]
+    route: tuple[str, str],
+    backward: tuple[str, str],
+    triton_min_seq: tuple[int, str],
+    backend: tuple[str, str],
 ) -> str:
     """One line with the SDPA switches in effect and where each came from."""
     return (
         f"Lumen SDPA: sdpa_route={route[0]} ({route[1]}), "
+        f"sdpa_triton_forward_min_seq={triton_min_seq[0]} ({triton_min_seq[1]}), "
         f"sdpa_backward={backward[0]} ({backward[1]}), "
         f"attn_backend={backend[0]} ({backend[1]}), "
         f"{ENV_ATTN_KERNEL_BACKEND}={attn_kernel_backend()}"
