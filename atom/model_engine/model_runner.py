@@ -2261,6 +2261,7 @@ class ModelRunner:
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         activation_bytes = max(peak - current, 0)
+        prefill_graphs = self._prefill_token_graph_overhead(activation_bytes)
 
         # TR_HYBRID pool ~ per_token * Σ(captured running_tokens). per_token from model
         # geometry (hidden*dtype*layers*k), not a magic constant. Under-reserve is
@@ -2319,7 +2320,7 @@ class ModelRunner:
                 per_token_bytes / (1 << 20),
                 overhead / (1 << 30),
             )
-            return overhead
+            return overhead + prefill_graphs
         overhead = activation_bytes * 0.2
         # DSpark RAGGED captures one graph set PER q-bucket, so scale by the
         # number of captured buckets (the pool grows ~linearly with bucket
@@ -2339,7 +2340,27 @@ class ModelRunner:
                 activation_bytes / (1 << 30),
                 overhead / (1 << 30),
             )
-        return int(overhead)
+        return int(overhead) + prefill_graphs
+
+    def _prefill_token_graph_overhead(self, activation_bytes: int) -> int:
+        """What the prefill token graphs (`_record_tr_graphs`) hold once
+        recorded, after the KV cache is sized: their pool and graphs. Without
+        it they come out of the headroom a step's eager peak needs.
+
+        Twice one warmup forward's activations, scaled to the largest bucket:
+        Kimi-K3.1 TP8 + DCP8 measured 1.8 GiB per GPU for buckets up to 3072
+        rows, against 0.95 GiB scaled."""
+        if (
+            self.config.disagg_is_decode
+            or not self.attn_metadata_builder.supports_token_graph
+        ):
+            return 0
+        sizes = self.prefill_token_buckets()
+        if not sizes:
+            return 0
+        # shortcut: a factor from one model's measurement; size it from the
+        # recording itself once that can run before the KV cache is sized.
+        return int(2 * activation_bytes * sizes[0] / self.warmup_max_tokens())
 
     def freeze_gc_heap(self) -> int:
         """RPC target: freeze this worker's startup heap. Pauses here reached

@@ -255,3 +255,46 @@ def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
     passes.clear()
     model_runner.ModelRunner._record_tr_graphs(runner)
     assert passes == [] and len(logged) == 1
+
+
+@pytest.mark.parametrize(
+    "supports, decode_only, env, largest",
+    [
+        (True, False, None, 3072),  # twice the activations, scaled to 3072 rows
+        (True, False, "512,256", 512),  # the variable's largest bucket
+        (True, False, "", 0),  # no bucket recorded
+        (False, False, None, 0),  # a backend that records none
+        (True, True, None, 0),  # a disaggregated decode instance prefills nothing
+    ],
+)
+def test_the_kv_budget_reserves_the_prefill_token_graphs(
+    monkeypatch, model_runner, supports, decode_only, env, largest
+):
+    if env is None:
+        monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", env)
+    runner = _bucket_runner(model_runner, (256, 1024, 3072))
+    runner.attn_metadata_builder.supports_token_graph = supports
+    runner.config = SimpleNamespace(disagg_is_decode=decode_only)
+    runner.warmup_max_tokens = lambda: 16384
+    gib = 1 << 30
+    reserve = model_runner.ModelRunner._prefill_token_graph_overhead(runner, 8 * gib)
+    assert reserve == int(2 * 8 * gib * largest / 16384)
+
+
+def test_the_graph_estimate_adds_the_prefill_token_graphs(monkeypatch, model_runner):
+    gib = 1 << 30
+    stats = {
+        "allocated_bytes.all.peak": 15 * gib,
+        "allocated_bytes.all.current": 10 * gib,
+    }
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: stats)
+    runner = SimpleNamespace(
+        config=SimpleNamespace(enforce_eager=False),
+        _tr_hybrid_active=lambda: False,
+        _prefill_token_graph_overhead=lambda act: act // 5,
+    )
+    # FULL decode graphs: 0.2 of the warmup's activations; the prefill buckets on top.
+    estimate = model_runner.ModelRunner._estimate_cudagraph_overhead(runner)
+    assert estimate == int(5 * gib * 0.2) + gib
