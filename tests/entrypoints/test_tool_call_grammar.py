@@ -687,7 +687,10 @@ def test_configure_request_holds_the_k3_answer():
     assert len(calls) == 1
 
 
-def test_a_required_call_may_name_a_tool_its_messages_declare(monkeypatch):
+@pytest.mark.parametrize(
+    "choice", ["required", {"type": "function", "function": {"name": "write"}}]
+)
+def test_a_required_call_may_name_a_tool_its_messages_declare(choice, monkeypatch):
     # A chat's message-declared (dynamic) tools reach the framed grammar.
     from atom.entrypoints.openai import api_server
 
@@ -708,12 +711,33 @@ def test_a_required_call_may_name_a_tool_its_messages_declare(monkeypatch):
             ReasoningChannel(K3_DIALECT, True),
             tools=None,
             all_tools=[WRITE],
-            tool_choice="required",
+            tool_choice=choice,
         )
     )
     assert seen["all_tools"] == [WRITE]
     grammar = json.loads(params.structured_tool_format)["grammar"]
     assert "start: reasoning? response? tools end?" in grammar
+    assert 'call tool=\\"write\\"' in grammar
+
+
+def test_strict_tools_on_k3_are_still_refused():
+    params = _params()
+    with pytest.raises(ValueError, match="DSML"):
+        asyncio.run(
+            validation.configure_request(
+                _recorder([]),
+                None,
+                OFFLOAD,
+                params,
+                '{"type":"object"}',
+                ReasoningChannel(K3_DIALECT, True),
+                parser_cls=KimiK3Parser,
+                tools=[WRITE],
+                tool_choice="auto",
+                strict_schemas={"write": WRITE["function"]["parameters"]},
+            )
+        )
+    assert params.json_schema is None
 
 
 @pytest.mark.parametrize("parameters", [True, {"type": "object", "properties": []}])
