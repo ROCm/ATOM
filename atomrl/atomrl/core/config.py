@@ -31,7 +31,6 @@ class FSDPEngineConfig:
     strategy: str = "fsdp2"
     fsdp_size: int = -1
     param_offload: bool = False
-    dcp_path: str | None = None
     optimizer_offload: bool = False
     grad_offload: bool = False
     reshard_after_forward: bool = True
@@ -47,6 +46,7 @@ class FSDPEngineConfig:
     # Opt-in stub body for tests and offline development: when set, the engine
     # builds _TinyLM with this arch instead of loading ``local_path``.
     tiny_lm: dict | None = None
+    dcp_path: str | None = None
 
 
 @dataclass

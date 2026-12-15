@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
 """Convert local Hugging Face safetensors and initialize sharded FSDP2 weights."""
 
 import argparse
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
 
@@ -87,23 +90,40 @@ def convert(source: Path, output: Path, *, chunk_bytes: int = 16 << 20) -> None:
     )
 
 
-@torch.no_grad()
-def load_weights(model, path, device, *, cpu_offload=False):
-    """Load directly into local shards. Preserve config-derived buffers such as RoPE."""
-    reader = dcp.FileSystemReader(path)
+@contextmanager
+def _collect_errors():
+    """Finish local work on all ranks before entering the next collective."""
+    if not dist.is_initialized():
+        yield
+        return
+    error = None
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - propagate every local failure to peers
+        error = f"rank {dist.get_rank()}: {type(exc).__name__}: {exc}"
+    errors = [None] * dist.get_world_size()
+    dist.all_gather_object(errors, error)
+    if any(errors):
+        raise RuntimeError(
+            "DCP initialization failed: " + "; ".join(filter(None, errors))
+        )
+
+
+def _prepare_load(model, reader, device, cpu_offload):
     metadata = reader.read_metadata().state_dict_metadata
     expected = model.state_dict()
     missing = expected.keys() - metadata.keys()
     extra = metadata.keys() - expected.keys()
-    # HF safe serialization omits one key for tied embeddings.
-    aliases = {}
-    for name, param in model.named_parameters(remove_duplicate=False):
+    # HF may serialize one or several names of a shared parameter.
+    sources = {}
+    params = dict(model.named_parameters(remove_duplicate=False))
+    for name, param in params.items():
         if name in metadata:
-            aliases[id(param)] = name
+            sources.setdefault(id(param), name)
     tied = {
-        name: aliases[id(param)]
-        for name, param in model.named_parameters(remove_duplicate=False)
-        if name in missing and id(param) in aliases
+        name: sources[id(param)]
+        for name, param in params.items()
+        if id(param) in sources and name != sources[id(param)]
     }
     missing -= tied.keys()
     if missing or extra:
@@ -111,7 +131,8 @@ def load_weights(model, path, device, *, cpu_offload=False):
             f"DCP key mismatch: missing={sorted(missing)}, unexpected={sorted(extra)}"
         )
     for key, value in expected.items():
-        if metadata[tied.get(key, key)].size != value.shape:
+        source = key if key in metadata else tied[key]
+        if metadata[source].size != value.shape:
             raise ValueError(f"DCP shape mismatch for {key}")
 
     buffers = dict(model.named_buffers(remove_duplicate=False))
@@ -126,9 +147,43 @@ def load_weights(model, path, device, *, cpu_offload=False):
             parent, _, attr = key.rpartition(".")
             setattr(model.get_submodule(parent), attr, model.get_parameter(original))
     state = model.state_dict()
-    for key in tied:
-        del state[key]
+    duplicates = {}
+    for key, original in tied.items():
+        if key not in metadata:
+            del state[key]
+            continue
+        # Compare local shards at checkpoint precision before any model cast.
+        dtype = metadata[original].properties.dtype
+        if metadata[key].properties.dtype != dtype:
+            raise ValueError(f"Conflicting tied weight dtypes: {key} and {original}")
+        state[key] = torch.empty_like(state[key], dtype=dtype)
+        if state[original].dtype != dtype:
+            state[original] = torch.empty_like(state[original], dtype=dtype)
+        duplicates[key] = original
+    return state, duplicates
+
+
+@torch.no_grad()
+def load_weights(model, path, device, *, cpu_offload=False):
+    """Load into local shards and synchronize buffers absent from the checkpoint."""
+    from torch.distributed.tensor import DTensor
+
+    def local(value):
+        return value.to_local() if isinstance(value, DTensor) else value
+
+    with _collect_errors():
+        reader = dcp.FileSystemReader(path)
+        state, duplicates = _prepare_load(model, reader, device, cpu_offload)
     dcp.load(state, storage_reader=reader)
+    with _collect_errors():
+        for key, original in duplicates.items():
+            if not torch.equal(local(state[key]), local(state[original])):
+                raise ValueError(f"Conflicting tied weights: {key} and {original}")
+            model.get_parameter(original).copy_(state[original])
+    if dist.is_initialized():
+        for name, buffer in sorted(model.named_buffers()):
+            if name not in state:
+                dist.broadcast(buffer, src=0)
     if any(p.is_meta for p in model.parameters()):
         raise RuntimeError("DCP left parameters on meta")
 

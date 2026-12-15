@@ -635,7 +635,12 @@ class FSDP2Backend:
     """Build a model and optionally wrap it with PyTorch FSDP2."""
 
     @staticmethod
-    def build_model(model_name: str, config: dict[str, Any] | None = None) -> nn.Module:
+    def build_model(
+        model_name: str,
+        config: dict[str, Any] | None = None,
+        *,
+        config_only: bool = False,
+    ) -> nn.Module:
         """Construct the trainable policy network.
 
         If ``model_name`` points to a real HF model (local path or hub ID),
@@ -666,6 +671,8 @@ class FSDP2Backend:
             return _TinyLM(vocab_size=vocab, dim=dim, n_layers=n_layers)
 
         model_dtype = _resolve_dtype(cfg.get("model_dtype"), torch.bfloat16)
+        if config_only:
+            return _load_hf_model(model_name, torch_dtype=model_dtype, config_only=True)
         return _load_hf_model(model_name, torch_dtype=model_dtype)
 
     @staticmethod
@@ -702,9 +709,7 @@ class FSDP2Backend:
                     "DCP requires distributed full_shard and a base HF model without adapters"
                 )
             with init_empty_weights(include_buffers=False):
-                model = _load_hf_model(
-                    model_name, _resolve_dtype(cfg.get("model_dtype")), config_only=True
-                )
+                model = FSDP2Backend.build_model(model_name, cfg, config_only=True)
                 model = FSDP2Backend.apply_lumen_optimizations(model, quant_config)
             # Accelerate's registration hook may break shared parameter identity.
             model.tie_weights()

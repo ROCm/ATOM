@@ -508,6 +508,7 @@ class RLTrainer:
         compute_dtype_str = optimizer_dtype_str
         master_dtype_str = "fp32"
         engine_config = {
+            "dcp_path": fsdp_cfg_dict.get("dcp_path"),
             "param_offload": fsdp_cfg_dict.get("param_offload", False),
             "optimizer_offload": fsdp_cfg_dict.get("optimizer_offload", False),
             "grad_offload": fsdp_cfg_dict.get("grad_offload", False),
