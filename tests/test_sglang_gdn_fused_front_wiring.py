@@ -4,12 +4,15 @@
 """The fused GDN verify front's host wiring, on CPU.
 
 Which conv kernel causal_conv1d_update launches with and without `gating`, and with
-what; which launches the SGLang plugin's verify front asks for; and where a layer's
-choice comes from. The kernels themselves run in the GPU tests
+what; that the gating kernel takes and passes on every argument of the conv kernel;
+which launches the SGLang plugin's verify front asks for; and where a layer's choice
+comes from. The kernels themselves run in the GPU tests
 (tests/plugin/test_sglang_gdn_replayssm_fused_front.py and
 tests/model_ops/test_causal_conv1d_gating_gpu.py).
 """
 
+import ast
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -131,6 +134,44 @@ def test_conv_with_gating_launches_the_gating_kernel(mods, launches):
     assert g.shape == beta.shape == (1, TOKENS, HEADS)
     assert (g.dtype, beta.dtype) == (torch.float32, torch.bfloat16)
     assert q.shape == k.shape == (TOKENS, K_DIM) and v.shape == (TOKENS, V_DIM)
+
+
+CONV_SOURCE = (
+    Path(__file__).resolve().parents[1] / "atom/model_ops/mamba_ops/causal_conv1d.py"
+)
+
+
+def _parameters(kernel):
+    """(name, annotation) of each of a kernel's parameters, in order."""
+    args = kernel.args
+    return [
+        (a.arg, a.annotation and ast.unparse(a.annotation))
+        for a in args.posonlyargs + args.args + args.kwonlyargs
+    ]
+
+
+def test_gating_kernel_takes_and_passes_on_every_conv_argument():
+    # CI never compiles the gating kernel (the flag is off by default and its GPU
+    # tests skip here), so this is what catches a change to the conv kernel's
+    # parameters that the gating kernel does not follow.
+    kernels = {
+        node.name: node
+        for node in ast.parse(CONV_SOURCE.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef)
+    }
+    conv = _parameters(kernels["_causal_conv1d_update_kernel"])
+    gating = kernels["_causal_conv1d_update_gating_kernel"]
+    # causal_conv1d_update launches both kernels with the same leading arguments.
+    assert _parameters(gating)[: len(conv)] == conv
+    (call,) = [
+        node
+        for node in ast.walk(gating)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", None) == "_causal_conv1d_update_kernel"
+    ]
+    assert not call.args
+    passed = {kw.arg: getattr(kw.value, "id", None) for kw in call.keywords}
+    assert passed == {name: name for name, _ in conv}
 
 
 def _layer(plugin, monkeypatch, flag):
