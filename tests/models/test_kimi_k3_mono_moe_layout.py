@@ -222,3 +222,21 @@ def test_an_unrolled_fused_moe_zeroes_padding_on_six_waves():
     name = build_moe(40, rolled=False, wide=True, zero_pad=True).name
     assert "_w" not in name
     assert name.endswith("_z")
+
+
+def test_a_staged_fused_moe_can_store_a_single_m_tile_down_straight_out():
+    pytest.importorskip("aiter", reason="the kernel under test needs aiter")
+    pytest.importorskip("flydsl", reason="builds a FlyDSL kernel")
+    from atom.models.kimi_k3.mono.kernels.stages.moe_tdm_gfx1250 import build_moe
+
+    group = {"group": (0, ml.EXPERTS // 2), "max_pick_tiles": 3}
+    staged = build_moe(112, **group).name
+    assert "_sa" in staged and "_dd" not in staged
+    assert build_moe(112, down_direct=16, **group).name == staged + "_dd16"
+    assert build_moe(112, down_direct=4, **group).name == staged + "_dd4"
+    # an unstaged down stores its pieces straight out already
+    unstaged = build_moe(40).name
+    assert "_sa" not in unstaged
+    assert build_moe(40, down_direct=16).name == unstaged
+    with pytest.raises(ValueError, match="at most 16 picks"):
+        build_moe(112, down_direct=17, **group)

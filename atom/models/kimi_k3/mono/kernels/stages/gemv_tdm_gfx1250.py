@@ -222,7 +222,8 @@ def load_rows(
 ):
     """Issue this wave's TDM copy of ``rows_per_wave`` of a [rows, width] BF16
     tile starting at ``address`` into ``lds``; rows past ``rows`` are skipped.
-    ``mask`` is the cluster multicast mask of identical loads to merge.
+    ``mask`` is the cluster multicast mask of identical loads to merge (an
+    int, or a runtime Int32).
     ``padded``: LDS rows ``slab + LDS_PAD`` apart, ``width`` being ``slab``,
     else packed ``width`` apart.
     ``pad_every``: with ``padded`` off, one pad dword after every ``pad_every``
@@ -262,17 +263,22 @@ def load_rows(
     )
     pad_interval = int(math.log2(slab * 2 // 4)) - 1
     pad_amount = LDS_PAD * 2 // 4 - 1
-    config = (1 << 16) | mask
+    static_mask = mask if isinstance(mask, int) else 0
+    config = (1 << 16) | static_mask
     if padded:
         config |= (1 << 20) | (pad_interval << 22) | (pad_amount << 25)
     elif pad_every:
         config |= (1 << 20) | ((int(math.log2(pad_every)) - 1) << 22)
+    config_word = _i32(config)
+    if not isinstance(mask, int):
+        # a runtime multicast mask: its bits past the config's static ones
+        config_word = config_word | fx.Int32(mask)
     group1 = vector.from_elements(
         T.vec(8, T.i32),
         [
             as_ir_value(value)
             for value in (
-                _i32(config),
+                config_word,
                 _i32(width << 16),
                 (live & 0xFFFF) << 16,
                 (live >> 16) | _i32(width << 16),
@@ -290,6 +296,89 @@ def load_rows(
         group1,
         zero4,
         zero4,
+        zero8,
+        cache_policy=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), cache_policy),
+    )
+
+
+def gather_rows(
+    address,
+    row_stride: int,
+    lds,
+    tokens,
+    live,
+    width: int,
+    tensor_rows: int,
+    pad_every: int = 0,
+    pad_dwords: int = 0,
+    cache_policy: int = 0,
+):
+    """Issue this wave's TDM gather (gfx1250 gather mode, 16-bit row indices):
+    rows ``tokens[i]`` (i < ``live``; at most 16, none below 1) of a tensor of
+    ``tensor_rows`` rows ``row_stride`` dwords apart from ``address``, ``width``
+    dwords each, into ``lds`` back to back -- or with ``pad_dwords`` skipped
+    after every ``pad_every`` dwords written (a power of two up to 256).
+    ``tokens``: 16 wave-uniform Int32 row indices, those past ``live`` unread.
+    Counted on the wave's tensor counter like ``load_rows``, issued or not."""
+    if pad_every and (pad_every & (pad_every - 1) or not 2 <= pad_every <= 256):
+        raise ValueError(f"pad_every {pad_every}: a power of two in [2, 256]")
+    if pad_every and not 1 <= pad_dwords <= 8:
+        raise ValueError(f"pad_dwords {pad_dwords}: 1..8")
+    if len(tokens) != 16:
+        raise ValueError("a 16-bit index gather takes 16 row indices")
+    live = fx.max(fx.min(fx.Int32(live), 16), 0)
+    group0 = vector.from_elements(
+        T.vec(4, T.i32),
+        [
+            as_ir_value(value)
+            for value in (
+                (live > 0).select(fx.Int32(1), fx.Int32(0)) | _i32(1 << 31),
+                fx.Int32(fx.ptrtoint(lds)),
+                fx.Int32(address & fx.Int64(0xFFFFFFFF)),
+                fx.Int32(address >> fx.Int64(32)) | _i32(_DESCRIPTOR_TYPE),
+            )
+        ],
+    )
+    # 4-byte elements; tensor dims (width, tensor_rows), tile (width, live)
+    config = 2 << 16
+    if pad_every:
+        config |= (
+            (1 << 20)
+            | ((int(math.log2(pad_every)) - 1) << 22)
+            | ((pad_dwords - 1) << 25)
+        )
+    group1 = vector.from_elements(
+        T.vec(8, T.i32),
+        [
+            as_ir_value(value)
+            for value in (
+                _i32(config),
+                _i32((width & 0xFFFF) << 16),
+                _i32(((width >> 16) & 0xFFFF) | ((tensor_rows & 0xFFFF) << 16)),
+                _i32(((tensor_rows >> 16) & 0xFFFF) | (width << 16)),
+                live,
+                _i32(row_stride),
+                _i32(0),
+                _i32(0),
+            )
+        ],
+    )
+    packed = [
+        (fx.Int32(tokens[2 * w]) & 0xFFFF) | (fx.Int32(tokens[2 * w + 1]) << 16)
+        for w in range(8)
+    ]
+    group2 = vector.from_elements(
+        T.vec(4, T.i32), [as_ir_value(value) for value in packed[:4]]
+    )
+    group3 = vector.from_elements(
+        T.vec(4, T.i32), [as_ir_value(value) for value in packed[4:]]
+    )
+    zero8 = vector.from_elements(T.vec(8, T.i32), [as_ir_value(_i32(0))] * 8)
+    rocdl_dialect.tensor_load_to_lds(
+        group0,
+        group1,
+        group2,
+        group3,
         zero8,
         cache_policy=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), cache_policy),
     )
@@ -381,6 +470,9 @@ def project(
     valid=None,
     weight_cache_policy: int = _WEIGHT_CACHE_POLICY,
     slab_cols: int = SLAB,
+    copy_tasks: int = 1,
+    w_stride: int | None = None,
+    token_mask=None,
 ):
     """``x[rows, k] @ w[task_rows[i]:+16, k]^T`` for each task, as v8 f32 WMMA
     accumulators ``[task][16-token tile]``. ``w`` has ``w_rows`` rows of ``k``
@@ -436,7 +528,16 @@ def project(
     ``slab_cols`` (rolled BF16, one slab a step): K columns a slab, SLAB or
     half of it. A half slab halves every slab's LDS, tokens and weights alike, so a
     many-row GEMV keeps twice the weight slabs in flight in the same LDS (each
-    wave's share of a slab is then one WMMA K step)."""
+    wave's share of a slab is then one WMMA K step).
+
+    ``copy_tasks`` (rolled BF16): tasks a weight copy moves, their rows
+    consecutive (``task_rows[c * copy_tasks + i] = task_rows[c * copy_tasks] +
+    16 i``), so a CTA holds up to ``3 * copy_tasks`` tasks with two copy waves
+    a unit. ``w_stride``: ``w``'s row pitch in elements when it is not ``k``
+    (a CTA's share of K, ``w`` then pointing at its first column).
+    ``token_mask``: the token copies' cluster multicast mask in place of the
+    whole cluster's (an int or a runtime Int32): the CTAs whose token slabs
+    are the same."""
 
     if slab_cols not in (SLAB, SLAB // 2):
         raise ValueError(
@@ -449,7 +550,16 @@ def project(
     if fp8 and slabs > GFX1250.wave_size:
         raise ValueError(f"FP8 TDM GEMV holds one slab's scales a lane, K={k}")
     tasks = len(task_rows)
-    rolled = _ROLLED_UNROLL and wide and token_buffers == 2 and 1 + 2 * tasks <= WAVES
+    if copy_tasks < 1 or tasks % copy_tasks:
+        raise ValueError(f"TDM GEMV: {tasks} tasks in copies of {copy_tasks}")
+    units = tasks // copy_tasks
+    rolled = _ROLLED_UNROLL and wide and token_buffers == 2 and 1 + 2 * units <= WAVES
+    if (copy_tasks != 1 or w_stride is not None or token_mask is not None) and (
+        not rolled or late or fp8 or paired
+    ):
+        raise ValueError(
+            "copy_tasks / w_stride / token_mask take the rolled BF16 loop, one slab a step"
+        )
     if (not rolled or late) and (
         valid is not None or weight_cache_policy != _WEIGHT_CACHE_POLICY
     ):
@@ -528,6 +638,9 @@ def project(
             valid,
             weight_cache_policy,
             slab_cols,
+            copy_tasks,
+            k if w_stride is None else w_stride,
+            _CLUSTER_MASK if token_mask is None else token_mask,
         )
     tiles = (rows + ROWS - 1) // ROWS
     token_words = rows * ROW_STRIDE // 2
@@ -831,6 +944,9 @@ def _project_rolled(
     valid=None,
     weight_cache_policy: int = _WEIGHT_CACHE_POLICY,
     slab_cols: int = SLAB,
+    copy_tasks: int = 1,
+    w_stride: int | None = None,
+    token_mask=_CLUSTER_MASK,
 ):
     """``project`` (wide) with its slab loop a runtime loop, ``group`` slabs
     a step, ``slab_cols`` K columns a slab. Wave 0 copies
@@ -872,11 +988,14 @@ def _project_rolled(
     if const_expr(fp8 and not early):
         stage_scales()
 
+    w_stride = k if w_stride is None else w_stride
+    units = tasks // copy_tasks
     role = _uniform(wave)
-    task = fx.min(fx.max(role - 1, 0) // 2, tasks - 1)
+    # a copy unit: ``copy_tasks`` consecutive tasks, moved by one copy
+    task = fx.min(fx.max(role - 1, 0) // 2, units - 1)
     task_row = task_rows[0]
-    for t in range_constexpr(1, tasks):
-        task_row = (task == t).select(task_rows[t], task_row)
+    for t in range_constexpr(1, units):
+        task_row = (task == t).select(task_rows[t * copy_tasks], task_row)
     task_row = _uniform(task_row)
 
     def issue_tokens(slab):
@@ -886,7 +1005,7 @@ def _project_rolled(
             lds + (slab % (2 * group)) * token_words,
             rows if valid is None else valid,
             rows,
-            _CLUSTER_MASK,
+            token_mask,
             cache_policy=x_cache_policy,
             whole=True,
             width=slab_cols,
@@ -894,7 +1013,9 @@ def _project_rolled(
         )
 
     def issue_weight(slab):
-        destination = lds + x_words + ((slab % stages) * tasks + task) * task_words
+        destination = (
+            lds + x_words + ((slab % stages) * tasks + task * copy_tasks) * task_words
+        )
         if const_expr(fp8):
             # The task's slab is one contiguous 16 x 512 B block: copied as
             # WAVES packed 512-element rows.
@@ -914,12 +1035,12 @@ def _project_rolled(
         else:
             load_rows(
                 w
-                + fx.Int64(task_row) * fx.Int64(k * 2)
+                + fx.Int64(task_row) * fx.Int64(w_stride * 2)
                 + fx.Int64(slab) * fx.Int64(slab_cols * 2),
-                k,
+                w_stride,
                 destination,
                 fx.Int32(w_rows) - task_row,
-                ROWS,
+                ROWS * copy_tasks,
                 cache_policy=weight_cache_policy,
                 whole=True,
                 uniform=True,
@@ -1012,7 +1133,7 @@ def _project_rolled(
             else:
                 gpu.barrier()
         tdm_timeline.slab(s, tdm_timeline.A)
-        _rolled_roles(role, s, slabs, tasks, depth, issue_tokens, issue_weight, group)
+        _rolled_roles(role, s, slabs, units, depth, issue_tokens, issue_weight, group)
         tdm_timeline.slab(s, tdm_timeline.TOKEN)
         tdm_timeline.slab(s, tdm_timeline.WEIGHT, 1 + (s & 1))
         gpu.barrier()

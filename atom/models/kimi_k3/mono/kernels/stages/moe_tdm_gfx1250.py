@@ -54,7 +54,10 @@ from atom.models.kimi_k3.mono.sources import SOURCES
 from atom.mono.device import queue as task_queue
 from atom.mono.device.ops import (
     CM_DEV,
+    ballot,
+    lanes_below,
     ld_dev,
+    popcount,
     readlane,
     rsrc,
     st_dev,
@@ -93,6 +96,20 @@ assert LATENT_WORDS % LATENT_PAD_EVERY == 0 and LATENT_TDM_WORDS % 2 == 1
 assert STEPS * 16 == LATENT_PAD_EVERY
 INTER_GROUPS = 12  # MXFP4 blocks of an expert's 384 intermediates
 INTER_WORDS = 48
+# The 16-byte pieces of a pick's row the down reads: its FP4 words, then the
+# piece holding its E8M0 codes.
+INTER_PIECES = INTER_WORDS // 4 + 1
+# A staged K tile (``build_moe``'s ``staged_acts``), gathered by the TDM with
+# its ring item: a pick's row of the tile's 64 latent words and 4 pad words --
+# 4 past a multiple of the 64 banks, so a WMMA operand's 16 rows land on
+# distinct banks -- then, apart, the picks' 4 E8M0 words each.
+STAGED_ROW_WORDS = K_TILE // 8 + 4
+STAGED_SCALE_WORDS = K_TILE // 128
+# A staged build's down tile output in LDS: a pick's 256 BF16 columns a row,
+# 4 words past a multiple of the banks (a WMMA's 16 picks on distinct banks),
+# written out a row a wave store -- whole cache lines, not a 32-byte piece of
+# 16 picks' rows a store.
+OUT_ROW_WORDS = 256 // 2 + 4
 
 
 @dataclass(frozen=True)
@@ -108,10 +125,27 @@ def _out_cm(fused):
 
 
 @traced
-def _union(ids, rows, tid, lane, wave, lds, threads=THREADS, cache_modifier=0):
+def _union(
+    ids,
+    rows,
+    tid,
+    lane,
+    wave,
+    lds,
+    threads=THREADS,
+    cache_modifier=0,
+    group=None,
+    split=None,
+):
     """The step's ascending expert union and its picks, in LDS: ``slot[e]``
     an expert's union index, ``expert[u]``, ``start[u]``/``count[u]`` its run
-    in ``picks`` (token * TOPK + k). Returns the union size."""
+    in ``picks`` (token * TOPK + k). Returns the union size. ``group``: (first
+    expert, count) -- routes to any other expert are not this launch's (an
+    expert-parallel group of a TP-sliced MoE): they join no union and no
+    pick. ``split``: an expert with more picks than that takes several union
+    entries of at most ``split`` picks each, consecutive in ``picks`` (each a
+    task of its own, its weights streamed again), so no entry needs more M
+    tiles than ``split`` picks; ``slot[e]`` is its first entry."""
     routes = rows * TOPK
     count, slot, start = lds["count"], lds["slot"], lds["start"]
     # The routes' loads go out first, their latency under the zeroing.
@@ -131,16 +165,22 @@ def _union(ids, rows, tid, lane, wave, lds, threads=THREADS, cache_modifier=0):
         expert = tid + index * threads
         if expert < EXPERTS:
             fx.ptr_store(fx.Int32(0), count + expert)
+    if const_expr(split is not None):  # noqa: SIM102
+        if tid == 0:
+            fx.ptr_store(fx.Int32(0), lds["hot"])
     gpu.barrier()
     rank = []
     for index in range_constexpr((routes + threads - 1) // threads):
         expert = loaded[index]
+        live = tid + index * threads < routes
+        if const_expr(group is not None):
+            live = live & (expert >= group[0]) & (expert < group[0] + group[1])
         taken = fx.atomic_add(
             count + expert,
-            (tid + index * threads < routes).select(fx.Int32(1), fx.Int32(0)),
+            live.select(fx.Int32(1), fx.Int32(0)),
             syncscope="workgroup",
         )
-        rank.append((expert, taken))
+        rank.append((expert, taken, live))
     gpu.barrier()
     per = (EXPERTS + threads - 1) // threads
     first = tid * per
@@ -152,7 +192,10 @@ def _union(ids, rows, tid, lane, wave, lds, threads=THREADS, cache_modifier=0):
             fx.ptr_load(count + fx.min(expert, EXPERTS - 1)), fx.Int32(0)
         )
         counted.append(n)
-        present = present + (n > 0).select(fx.Int32(1), fx.Int32(0))
+        if const_expr(split is None):
+            present = present + (n > 0).select(fx.Int32(1), fx.Int32(0))
+        else:
+            present = present + (n + (split - 1)) // split
         picks = picks + n
     union_base, union = _block_exclusive_scan32(
         present, lane, wave, lds["scan"], threads // GFX1250.wave_size
@@ -163,20 +206,346 @@ def _union(ids, rows, tid, lane, wave, lds, threads=THREADS, cache_modifier=0):
     )
     for index in range_constexpr(per):
         expert = first + index
-        if (expert < EXPERTS) & (counted[index] > 0):
-            fx.ptr_store(union_base, slot + expert)
-            fx.ptr_store(expert, lds["expert"] + union_base)
-            fx.ptr_store(pick_base, start + union_base)
-            fx.ptr_store(counted[index], lds["picks_n"] + union_base)
-        union_base = union_base + (counted[index] > 0).select(fx.Int32(1), fx.Int32(0))
-        pick_base = pick_base + counted[index]
+        n = counted[index]
+        if const_expr(split is None):
+            if (expert < EXPERTS) & (n > 0):
+                fx.ptr_store(union_base, slot + expert)
+                fx.ptr_store(expert, lds["expert"] + union_base)
+                fx.ptr_store(pick_base, start + union_base)
+                fx.ptr_store(n, lds["picks_n"] + union_base)
+            union_base = union_base + (n > 0).select(fx.Int32(1), fx.Int32(0))
+        else:
+            entries = (n + (split - 1)) // split
+            if (expert < EXPERTS) & (n > 0):
+                fx.ptr_store(union_base, slot + expert)
+                fx.ptr_store(expert, lds["expert"] + union_base)
+                fx.ptr_store(pick_base, start + union_base)
+                fx.ptr_store(fx.min(n, fx.Int32(split)), lds["picks_n"] + union_base)
+            if (expert < EXPERTS) & (n > split):
+                # a hot expert: its further entries, and a place on the list
+                # of experts whose picks _route_order puts in route order
+                for entry in range(fx.Int32(1), entries, unroll=1):
+                    fx.ptr_store(expert, lds["expert"] + union_base + entry)
+                    fx.ptr_store(pick_base + entry * split, start + union_base + entry)
+                    fx.ptr_store(
+                        fx.min(n - entry * split, fx.Int32(split)),
+                        lds["picks_n"] + union_base + entry,
+                    )
+                listed = fx.atomic_add(lds["hot"], fx.Int32(1), syncscope="workgroup")
+                fx.ptr_store(expert, lds["hot"] + 1 + listed)
+            union_base = union_base + entries
+        pick_base = pick_base + n
     gpu.barrier()
     for index in range_constexpr(len(rank)):
         at = tid + index * threads
-        if at < routes:
-            expert, taken = rank[index]
+        expert, taken, live = rank[index]
+        if live:
             where = fx.ptr_load(start + fx.ptr_load(slot + expert)) + taken
             fx.ptr_store(fx.Int32(at), lds["picks"] + where)
+    gpu.barrier()
+    if const_expr(split is not None):
+        _route_order(ids, routes, slot, start, lds["picks"], lds["hot"], lane, wave,
+                     threads, cache_modifier)  # fmt: skip
+        gpu.barrier()
+    return union
+
+
+@traced
+def _route_order(ids, routes, slot, start, picks, hot, lane, wave, threads,
+                 cache_modifier):  # fmt: skip
+    """The listed hot experts (``hot[0]`` of them at ``hot[1 ..]``: split over
+    several union entries) take their picks in route order: the atomic
+    placement orders an expert's picks differently on every CTA, which a
+    whole-expert run may ignore but a split may not -- each CTA must cut the
+    same picks into the same entries. A wave an expert, a ballot a 32 routes,
+    their slots by the lanes below; with no hot expert, one LDS read."""
+    waves = threads // GFX1250.wave_size
+    listed = uniform(fx.ptr_load(hot))
+    for turn in range(wave, listed, waves):
+        expert = uniform(fx.ptr_load(hot + 1 + turn))
+        base = fx.ptr_load(start + fx.ptr_load(slot + expert))
+        placed = fx.Int32(0)
+        for chunk in range(
+            fx.Int32(0),
+            fx.Int32((routes + GFX1250.wave_size - 1) // GFX1250.wave_size),
+            unroll=1,
+        ):
+            route = chunk * GFX1250.wave_size + lane
+            picked = fx.Int32(
+                bo.buffer_load(
+                    rsrc(ids),
+                    fx.min(route, routes - 1),
+                    vec_width=1,
+                    dtype=T.i32,
+                    cache_modifier=cache_modifier,
+                )
+            )
+            mine = (route < routes) & (picked == expert)
+            bal = ballot(mine)
+            if mine:
+                fx.ptr_store(route, picks + base + placed + lanes_below(bal, lane))
+            placed = placed + popcount(bal)
+
+
+def stable_union_words(threads=THREADS):
+    """``_union_stable``'s scratch: a wave's count of every expert."""
+    return threads // GFX1250.wave_size * EXPERTS
+
+
+# The M-tile classes ``_union_stable``'s ``lpt`` packs into one scan word.
+LPT_CLASS_BITS = 10
+
+
+@traced
+def _place_entries_lpt(counted, first, picks, lane, wave, lds, threads, split):
+    """``_union_stable``'s entries with ``lpt``: an expert of ``n`` picks has
+    ``ceil(n / split) - 1`` full entries (``split // 16`` M tiles) and a last
+    one of the rest; entry indices run class by class, the most M tiles
+    first, each class in expert order (one scan of the threads' per-class
+    counts, packed ``LPT_CLASS_BITS`` a class). ``slot[e]`` is the entry with
+    an expert's first picks, as without ``lpt``."""
+    classes = split // 16
+    if classes * 16 != split or not 1 <= classes <= 3:
+        raise ValueError(f"lpt entries need a split of 16, 32 or 48 picks, got {split}")
+    mask = (1 << LPT_CLASS_BITS) - 1
+
+    def field(c):
+        # class c (M tiles 1..classes): the heaviest in the lowest bits
+        return (classes - c) * LPT_CLASS_BITS
+
+    def last_tiles(n, entries):
+        rest = n - fx.max(entries - 1, 0) * split
+        return fx.max(fx.min((rest + 15) // 16, classes), 1)
+
+    packed = fx.Int32(0)
+    for index in range_constexpr(len(counted)):
+        n = counted[index]
+        entries = (n + (split - 1)) // split
+        tail = last_tiles(n, entries)
+        live = n > 0
+        packed = packed + live.select(fx.max(entries - 1, 0), fx.Int32(0)) * (
+            1 << field(classes)
+        )
+        for c in range_constexpr(1, classes + 1):
+            packed = packed + (live & (tail == c)).select(
+                fx.Int32(1 << field(c)), fx.Int32(0)
+            )
+    base, total = _block_exclusive_scan32(
+        packed, lane, wave, lds["scan"], threads // GFX1250.wave_size
+    )
+    gpu.barrier()
+    pick_base, _ = _block_exclusive_scan32(
+        picks, lane, wave, lds["scan"], threads // GFX1250.wave_size
+    )
+    # class c's entries start past every heavier class's
+    offset, union = {}, fx.Int32(0)
+    for c in range_constexpr(classes, 0, -1):
+        offset[c] = union
+        union = union + ((total >> field(c)) & mask)
+    if wave == 0:  # noqa: SIM102
+        if lane < classes:
+            # lds["classes"][c - 1]: class c's entries
+            fx.ptr_store(
+                (total >> ((classes - 1 - lane) * LPT_CLASS_BITS)) & mask,
+                lds["classes"] + lane,
+            )
+    nxt = {c: offset[c] + ((base >> field(c)) & mask) for c in range(1, classes + 1)}
+    for index in range_constexpr(len(counted)):
+        expert = first + index
+        n = counted[index]
+        entries = (n + (split - 1)) // split
+        full = fx.max(entries - 1, 0)
+        tail = last_tiles(n, entries)
+        live = (expert < EXPERTS) & (n > 0)
+        heavy = nxt[classes]
+        # the last entry: past the full ones when it is of their class
+        last = nxt[1] if classes > 1 else heavy + full
+        for c in range_constexpr(2, classes + 1):
+            last = (tail == c).select(nxt[c] + (full if c == classes else 0), last)
+        if live:
+            fx.ptr_store((full > 0).select(heavy, last), lds["slot"] + expert)
+            for entry in range(fx.Int32(0), full, unroll=1):
+                fx.ptr_store(expert, lds["expert"] + heavy + entry)
+                fx.ptr_store(pick_base + entry * split, lds["start"] + heavy + entry)
+                fx.ptr_store(fx.Int32(split), lds["picks_n"] + heavy + entry)
+            fx.ptr_store(expert, lds["expert"] + last)
+            fx.ptr_store(pick_base + full * split, lds["start"] + last)
+            fx.ptr_store(n - full * split, lds["picks_n"] + last)
+        nxt[classes] = nxt[classes] + live.select(full, fx.Int32(0))
+        for c in range_constexpr(1, classes + 1):
+            nxt[c] = nxt[c] + (live & (tail == c)).select(fx.Int32(1), fx.Int32(0))
+        pick_base = pick_base + n
+    return union
+
+
+@traced
+def _union_stable(
+    ids,
+    rows,
+    tid,
+    lane,
+    wave,
+    lds,
+    scratch,
+    threads=THREADS,
+    cache_modifier=0,
+    group=None,
+    split=None,
+    lpt=False,
+    mark=None,
+):
+    """``_union``'s arrays, with the picks placed the same way on every CTA,
+    so a split expert's entries hold the same picks everywhere without
+    ``_route_order``'s scan of every route a hot expert (one global load a 32
+    routes, a wave an expert: ~50 us at 448 tokens of real, skewed routing).
+
+    Wave ``w`` takes the routes ``w * span ..`` in order, 32 a step, and counts
+    them on its own row of ``scratch`` (``stable_union_words`` i32: the ring's
+    stages, unused before the first weights are issued), so no two waves race
+    on a counter; then an expert's count is its waves' sum and a pick's place
+    its wave's prefix plus its own count there. A pad route (``-1``) and,
+    with ``group``, a route to another group's expert join nothing.
+
+    ``lpt`` (with ``split``, at most 3 M tiles an entry): the entries numbered
+    by their M tiles, the heaviest first (each class in expert order), so the
+    gate/up tasks dealt round-robin go out longest first; ``lds["classes"]``
+    gets each class's entry count (index M tiles - 1). Returns the union size
+    either way."""
+    routes = rows * TOPK
+    waves = threads // GFX1250.wave_size
+    span = -(-routes // waves)
+    chunks = -(-span // GFX1250.wave_size)
+    slot, start = lds["slot"], lds["start"]
+    first_route = wave * span
+    loaded = [
+        fx.Int32(
+            bo.buffer_load(
+                rsrc(ids),
+                fx.min(first_route + c * GFX1250.wave_size + lane, routes - 1),
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=cache_modifier,
+            )
+        )
+        for c in range(chunks)
+    ]
+    for index in range_constexpr(-(-(waves * EXPERTS) // threads)):
+        word = tid + index * threads
+        if word < waves * EXPERTS:
+            fx.ptr_store(fx.Int32(0), scratch + word)
+    gpu.barrier()
+    if mark is not None:
+        mark(0)
+    rank = []
+    for c in range_constexpr(chunks):
+        offset = c * GFX1250.wave_size + lane
+        route = first_route + offset
+        expert = loaded[c]
+        live = (offset < span) & (route < routes) & (expert >= 0)
+        if const_expr(group is not None):
+            live = live & (expert >= group[0]) & (expert < group[0] + group[1])
+        column = fx.max(fx.min(expert, EXPERTS - 1), 0)
+        taken = fx.atomic_add(
+            scratch + wave * EXPERTS + column,
+            live.select(fx.Int32(1), fx.Int32(0)),
+            syncscope="workgroup",
+        )
+        rank.append((column, taken, live, route))
+    gpu.barrier()
+    if mark is not None:
+        mark(1)
+    # an expert's count, and each wave's count replaced by its exclusive prefix
+    per = (EXPERTS + threads - 1) // threads
+    first = tid * per
+    present, picks = fx.Int32(0), fx.Int32(0)
+    counted = []
+    # every wave's counts read before the first prefix stored: one LDS round
+    # trip, not one a (wave, expert) behind each store's branch
+    counts = [
+        [
+            fx.ptr_load(scratch + w * EXPERTS + fx.min(first + index, EXPERTS - 1))
+            for w in range(waves)
+        ]
+        for index in range(per)
+    ]
+    for index in range_constexpr(per):
+        expert = first + index
+        column = fx.min(expert, EXPERTS - 1)
+        run = fx.Int32(0)
+        prefixes = []
+        for w in range_constexpr(waves):
+            prefixes.append(run)
+            run = run + counts[index][w]
+        if expert < EXPERTS:
+            for w in range_constexpr(waves):
+                fx.ptr_store(prefixes[w], scratch + w * EXPERTS + column)
+        n = (expert < EXPERTS).select(run, fx.Int32(0))
+        counted.append(n)
+        if const_expr(split is None):
+            present = present + (n > 0).select(fx.Int32(1), fx.Int32(0))
+        else:
+            present = present + (n + (split - 1)) // split
+        picks = picks + n
+    if const_expr(lpt):
+        union = _place_entries_lpt(
+            counted, first, picks, lane, wave, lds, threads, split
+        )
+    else:
+        union_base, union = _block_exclusive_scan32(
+            present, lane, wave, lds["scan"], threads // GFX1250.wave_size
+        )
+        gpu.barrier()
+        pick_base, _ = _block_exclusive_scan32(
+            picks, lane, wave, lds["scan"], threads // GFX1250.wave_size
+        )
+        for index in range_constexpr(per):
+            expert = first + index
+            n = counted[index]
+            entries = 1 if split is None else (n + (split - 1)) // split
+            if (expert < EXPERTS) & (n > 0):
+                fx.ptr_store(union_base, slot + expert)
+                fx.ptr_store(expert, lds["expert"] + union_base)
+                fx.ptr_store(pick_base, start + union_base)
+                fx.ptr_store(
+                    n if split is None else fx.min(n, fx.Int32(split)),
+                    lds["picks_n"] + union_base,
+                )
+            if const_expr(split is not None):  # noqa: SIM102
+                if (expert < EXPERTS) & (n > split):
+                    # a hot expert's further entries: its picks in order, cut alike
+                    for entry in range(fx.Int32(1), entries, unroll=1):
+                        fx.ptr_store(expert, lds["expert"] + union_base + entry)
+                        fx.ptr_store(
+                            pick_base + entry * split, start + union_base + entry
+                        )
+                        fx.ptr_store(
+                            fx.min(n - entry * split, fx.Int32(split)),
+                            lds["picks_n"] + union_base + entry,
+                        )
+            if const_expr(split is None):
+                union_base = union_base + (n > 0).select(fx.Int32(1), fx.Int32(0))
+            else:
+                union_base = union_base + entries
+            pick_base = pick_base + n
+    gpu.barrier()
+    if mark is not None:
+        mark(2)
+    # every pick's place read before the first store (a dead route's from
+    # a clamped entry, unused): three LDS round trips, not three a route
+    entry_of = [fx.ptr_load(slot + column) for column, _, _, _ in rank]
+    first_pick = [
+        fx.ptr_load(start + fx.max(fx.min(entry, routes - 1), 0)) for entry in entry_of
+    ]
+    wave_prefix = [
+        fx.ptr_load(scratch + wave * EXPERTS + column) for column, _, _, _ in rank
+    ]
+    for index in range_constexpr(len(rank)):
+        _, taken, live, route = rank[index]
+        if live:
+            fx.ptr_store(
+                route,
+                lds["picks"] + first_pick[index] + wave_prefix[index] + taken,
+            )
     gpu.barrier()
     return union
 
@@ -762,6 +1131,18 @@ UP_GROUPS = 12
 UP_ROWS = UP_GROUPS * 16
 UP_BLOCKS = 2 * 384 // UP_ROWS
 UP_WAVES = UP_ROWS // 32
+# A wide gate/up's WMMAs are waves 0..2's (a 64-row MXFP4 block each): 3..5
+# stage the next K tile's activations (``build_moe``'s ``staged_acts``).
+STAGE_WAVE0 = UP_ROWS // 64
+STAGE_WAVES = UP_WAVES - STAGE_WAVE0
+# A dynamic build's claimer: lane 0 of the scale issuer, its waves' least busy
+CLAIMER_TID = (WAVES - 1) * 32
+# A dynamic CTA's task count before its last claim has come back empty
+TASKS_OPEN = 1 << 20
+# A dynamic build's claims in LDS: the task << CLAIM_SHIFT | its expert, so an
+# item's issue reads one word for both
+CLAIM_SHIFT = 10
+assert EXPERTS <= 1 << CLAIM_SHIFT
 SLOT_BYTES = UP_GROUPS * GROUP_TILE_BYTES
 RING = 4
 assert GROUPS * GROUP_DOWN_BYTES == SLOT_BYTES
@@ -908,31 +1289,192 @@ def _down_share(union, bid, ups, up_units=UP_UNITS):
     return first, last - first, late_first, late_last - late_first
 
 
-def moe_lds_bytes(rows: int, ring: int = RING, resident: int = LATENT // K_TILE) -> int:
+# A balanced build's cost model (``build_moe``'s ``balanced``), fitted on
+# per-CTA phase times of recorded K3 routes at 448 tokens: a gate/up task
+# 6.3 us and 1.2 more an M tile past its first, a down tile 0.87 and 0.17.
+UP_TASK_COST = 63
+UP_TILE_COST = 12
+DOWN_TILE_COST = 9
+DOWN_EXTRA_COST = 2
+
+
+def _cta_task(bid, n, ups, balanced):
+    """CTA ``bid``'s ``n``-th gate/up task. Balanced: rounds below ``ups`` go
+    out in CTA order, the last, partial round in reverse, so its tasks fall
+    on the CTAs past the heavy first round's (the union's heaviest entries
+    lead, ``_union_stable``'s ``lpt``)."""
+    if not balanced:
+        return bid + n * 256
+    return (n < ups).select(bid + n * 256, ups * 256 + 255 - bid)
+
+
+def _cta_tasks(bid, tasks, balanced):
+    """CTA ``bid``'s gate/up task count (``_cta_task``'s)."""
+    if not balanced:
+        return (tasks - bid + 255) // 256
+    return tasks // 256 + (bid >= 256 - tasks % 256).select(fx.Int32(1), fx.Int32(0))
+
+
+@traced
+def _down_share_balanced(
+    union, bid, tid, lane, wave, lds, scratch, classes, even=False
+):
+    """``_down_share`` by cost, for ``lpt`` entries (class ``classes`` first):
+    the late tiles spread as before; the early tiles cut into runs whose
+    costs (``DOWN_TILE_COST`` + ``DOWN_EXTRA_COST`` an M tile past the first)
+    fill each CTA up to the mean of gate/up (``UP_TASK_COST`` +
+    ``UP_TILE_COST``) and early down cost, in CTA order: one scan of the
+    CTAs' shortfalls. Every thread computes CTA ``tid``'s gate/up cost; the
+    two words of CTA ``bid``'s run go through ``scratch``. ``even``: the
+    gate/up tasks are claimed (``build_moe``'s ``dynamic``), so every CTA's
+    early down cost is the same share."""
+    count = {c: fx.ptr_load(lds["classes"] + (c - 1)) for c in range(1, classes + 1)}
+    # class c's entries: positions [begin[c], end[c])
+    begin, end, at = {}, {}, fx.Int32(0)
+    for c in range_constexpr(classes, 0, -1):
+        begin[c] = at
+        at = at + count[c]
+        end[c] = at
+
+    def up_cost(entry):
+        cost = fx.Int32(UP_TASK_COST)
+        for c in range_constexpr(2, classes + 1):
+            cost = (entry < end[c]).select(
+                fx.Int32(UP_TASK_COST + UP_TILE_COST * (c - 1)), cost
+            )
+        return cost
+
+    tasks = union * UP_BLOCKS
+    ups = tasks // 256
+    rest = tasks % 256
+    mine = fx.Int32(0)
+    if const_expr(not even):
+        for r in range(fx.Int32(0), ups, unroll=1):
+            mine = mine + up_cost((r * 256 + tid) // UP_BLOCKS)
+        mine = mine + (tid >= 256 - rest).select(
+            up_cost((ups * 256 + 255 - tid) // UP_BLOCKS), fx.Int32(0)
+        )
+    late_round = (rest > 0).select(ups, fx.max(ups - 1, 0))
+    early_entries = fx.min(late_round * (256 // UP_BLOCKS), union)
+    early_tiles = early_entries * DOWN_TILES
+    # the early tiles' cost, class by class (a class's tiles adjacent)
+    up_total = fx.Int32(0)
+    down_total = fx.Int32(0)
+    first_tile, tile_cost, first_cost, tile_end = {}, {}, {}, {}
+    for c in range_constexpr(classes, 0, -1):
+        up_total = up_total + count[c] * UP_BLOCKS * (
+            UP_TASK_COST + UP_TILE_COST * (c - 1)
+        )
+        first_tile[c] = fx.min(begin[c], early_entries) * DOWN_TILES
+        tile_end[c] = fx.min(end[c], early_entries) * DOWN_TILES
+        tile_cost[c] = DOWN_TILE_COST + DOWN_EXTRA_COST * (c - 1)
+        first_cost[c] = down_total
+        down_total = down_total + (tile_end[c] - first_tile[c]) * tile_cost[c]
+    target = (up_total + down_total) // 256
+    # a unit more each: never every CTA's share zero
+    short = fx.max(target - mine, 0) + 1
+    before, whole = _block_exclusive_scan32(
+        short, lane, wave, lds["scan"], 256 // GFX1250.wave_size
+    )
+    if tid == bid:
+        fx.ptr_store(before, scratch)
+        fx.ptr_store(before + short, scratch + 1)
+    gpu.barrier()
+    whole = fx.max(whole, 1)
+
+    def tiles_below(share):
+        """The early tiles whose cost starts below ``share`` of the whole."""
+        cost = fx.Int32(fx.Int64(share) * fx.Int64(down_total) // fx.Int64(whole))
+        below = fx.Int32(0)
+        for c in range_constexpr(classes, 0, -1):
+            span = tile_end[c] - first_tile[c]
+            ahead = (cost - first_cost[c] + (tile_cost[c] - 1)) // tile_cost[c]
+            below = below + fx.max(fx.min(ahead, span), 0)
+        return below
+
+    first = tiles_below(fx.ptr_load(scratch))
+    last = tiles_below(fx.ptr_load(scratch + 1))
+    gpu.barrier()
+    late_tiles = union * DOWN_TILES - early_tiles
+    late_first = early_tiles + bid * late_tiles // 256
+    late_last = early_tiles + (bid + 1) * late_tiles // 256
+    return first, last - first, late_first, late_last - late_first
+
+
+def moe_lds_bytes(
+    rows: int,
+    ring: int = RING,
+    resident: int = LATENT // K_TILE,
+    slots: int | None = None,
+    extra_words: int = 0,
+    stage_words: int = 0,
+    staged_words: int = 0,
+) -> int:
     """The fused MoE's LDS at ``rows`` with a ``ring``-item weight ring and
-    each token's first ``resident`` latent K tiles."""
+    each token's first ``resident`` latent K tiles; ``slots``: its union
+    entries at most (default one an expert); ``extra_words``: more words
+    (the hot experts' list); ``stage_words``: the least the latent region
+    holds (the down stages an entry's intermediate rows there);
+    ``staged_words``: staged activations' buffers (with the down's rows and
+    output tile in them), in place of every token's latent E8M0 bytes and the
+    latent region."""
+    if slots is None:
+        slots = min(rows * TOPK, EXPERTS)
     return 4 * (
         ring * (SLOT_BYTES // 4 + SCALE_WORDS)
-        + rows * (resident * (STEPS * 16 + 1) + LATENT_SCALES // 4)
+        + max(rows * resident * (STEPS * 16 + 1), stage_words)
+        + (staged_words + 8 if staged_words else rows * (LATENT_SCALES // 4))
         + UP_WAVES * GFX1250.wave_size * 8
         + 2 * EXPERTS
-        + 3 * min(rows * TOPK, EXPERTS)
+        + 3 * slots
         + rows * TOPK
         + WAVES
+        + 8
+        + extra_words
     )
 
 
-def _moe_fit(rows: int, ring: int | None, resident: int | None) -> tuple[int, int]:
+def _moe_fit(
+    rows: int,
+    ring: int | None,
+    resident: int | None,
+    slots: int | None = None,
+    extra_words: int = 0,
+    stage_words: int = 0,
+    staged_slot_words: int = 0,
+    staged_down_words: int = 0,
+) -> tuple[int, int]:
     """The ring and resident latent K tiles a ``rows`` fused MoE runs: four
     items, as many of every token's latent K tiles as then fit (all seven to
     48 rows, five at 56..64), the rest read from global memory; a ring of
-    three -- 7% slower at 48 rows -- only when asked."""
+    three -- 7% slower at 48 rows -- only when asked. Past 64 rows (a DP
+    step's tokens gathered from every rank) the ring of four keeps down to
+    one resident tile, then a ring of three is tried. Staged activations
+    (``staged_slot_words`` a ring item, ``staged_down_words`` the down's): no
+    tile resident, the ring of four if it fits."""
     k_tiles = LATENT // K_TILE
     if rows < 1:
         raise ValueError(f"the fused MoE serves 1.. rows, got {rows}")
+    if staged_slot_words:
+        for r in (ring,) if ring else (RING, 3):
+            staged = max(r * staged_slot_words, staged_down_words)
+            fits = moe_lds_bytes(rows, r, 0, slots, extra_words, 0, staged)
+            if fits <= GFX1250.max_workgroup_lds_bytes:
+                return r, 0
+        raise ValueError(f"the fused MoE's {rows}-row staged LDS does not fit")
     for r in (ring,) if ring else (RING,):
         for k in (resident,) if resident else range(k_tiles, 3, -1):
-            if moe_lds_bytes(rows, r, k) <= GFX1250.max_workgroup_lds_bytes:
+            fits = moe_lds_bytes(rows, r, k, slots, extra_words, stage_words)
+            if fits <= GFX1250.max_workgroup_lds_bytes:
+                return r, k
+    if ring is None and resident is None:
+        wider = [(RING, k) for k in (3, 2, 1)]
+        wider += [(3, k) for k in range(k_tiles, 0, -1)]
+        # no latent K tile resident: every one read from global memory (L2)
+        wider += [(RING, 0), (3, 0)]
+        for r, k in wider:
+            fits = moe_lds_bytes(rows, r, k, slots, extra_words, stage_words)
+            if fits <= GFX1250.max_workgroup_lds_bytes:
                 return r, k
     raise ValueError(f"the fused MoE's {rows}-row LDS does not fit")
 
@@ -947,6 +1489,13 @@ def build_moe(
     resident: int | None = None,
     wide: bool | None = None,
     zero_pad: bool | None = None,
+    group: tuple[int, int] | None = None,
+    max_pick_tiles: int | None = None,
+    stable_union: bool | None = None,
+    staged_acts: bool | None = None,
+    balanced: bool | None = None,
+    dynamic: bool | None = None,
+    down_direct: int = 0,
 ) -> MoeKernel:
     """The routed experts of ``rows`` tokens in one resident 256-CTA launch,
     with no grid barrier and no queue: every CTA works out the same static,
@@ -983,7 +1532,64 @@ def build_moe(
     of every activation operand is padding; the stored outputs are the same.
 
     Served power-capped, the two together are 3% faster at 40 rows and 64:
-    the same work at less switching runs at a higher clock."""
+    the same work at less switching runs at a higher clock.
+
+    ``group`` (first expert, count): only routes to those experts -- one group of
+    an expert-parallel split of a TP-sliced MoE; the weights' planes then hold
+    that group alone, the caller passing each plane's base ``first`` experts
+    back so global ids address them. Their ``grouped`` rows are this launch's;
+    the other routes' rows are left as they were.
+
+    ``max_pick_tiles``: the M tiles (16 picks each) a task's accumulators hold
+    at most, whatever ``rows``. Without it they are sized for every token
+    (``ceil(rows / 16)`` tiles, a register file's worth past 128 rows); with
+    it, past ``16 * max_pick_tiles`` rows an expert with more picks than that
+    takes several union entries (``_union``'s ``split``). For a DP step's
+    gathered tokens, most of them pad rows or other ranks' few routes an
+    expert.
+
+    ``staged_acts`` (wide; default for a group's split launch, the DP
+    section's): with each gate/up ring item the waves idle in the wide gate/up
+    (3..5, an M tile each) issue TDM gathers of its picks' latent K tile and
+    E8M0 bytes into that item's LDS slot, so they land with its weights, and
+    the WMMAs read them there: an M tile's activations cost LDS reads, not a
+    global round trip an M tile an item. No latent K tile is resident and no
+    token's scales are held; the down's pick rows and its output tile (a pick
+    row a wave store) reuse the slots.
+
+    ``balanced`` (stable union with a split of at most 3 M tiles; off by
+    default): the union's entries numbered heaviest first (``_union_stable``'s
+    ``lpt``), the gate/up tasks' last round dealt in reverse (``_cta_task``)
+    and the early down tiles cut by cost (``_down_share_balanced``), so a hot
+    expert's 3-M-tile entries do not pile their tasks and tiles on a few CTAs.
+    One GPU alone it is 1-4 us a layer faster; on the D server it is not: the
+    down phase waits on flags of other CTAs' tasks, which presumes every CTA
+    resident, and with the last round on the high (last-dispatched) CTAs a
+    side stream's kernels holding CUs at the launch leave resident CTAs
+    polling until ``POLL_LIMIT`` (DP16 c64 steps 17.9 -> 40-50 ms).
+
+    ``dynamic`` (stable union with a split of at most 3 M tiles; default for
+    a group's split launch, the DP section's): the gate/up
+    tasks are claimed, not dealt -- a CTA takes the next one from ``state[0]``
+    as it starts a task (the claim's round trip under three items; the first
+    under the plan; a CTA's claims and its count of them are in registers,
+    read from LDS once a task), the union's
+    entries numbered heaviest first -- and the down tiles keep static runs of
+    equal cost. A CTA in its down phase found the claims exhausted, so every
+    gate/up task it waits on is a running CTA's: no wait depends on a CTA
+    that is not resident yet (another stream's kernels holding CUs), which
+    the dealt tasks' waits did.
+
+    ``down_direct`` (a staged build's; 0 = off): a down tile whose entry has at
+    most this many picks (16 at most: one M tile) stores its picks' pieces
+    straight to ``grouped``, as an unstaged build does, and skips that tile's
+    output barrier and LDS row round trip; larger entries keep the staged
+    output. The same values go to the same addresses. One GPU, one group,
+    uniform routes, us a layer at 16 against 0: 112 / 224 / 336 gathered
+    tokens (an expert has 2-6 picks) 61.8 -> 60.1 / 69.3 -> 66.8 / 71.6 ->
+    70.8; 448 / 560 (8-10 picks: more 16 B pieces than whole rows) 73.2 ->
+    74.4 / 74.6 -> 78.0. A threshold below 16 mixes the two store paths in a
+    CTA and gains nothing (2 / 4 / 6 at 112 tokens: 61.4 / 60.9 / 60.3)."""
     if rolled is None:
         rolled = envs.ATOM_KIMI_MONO_ROLLED_MOE
     if wide is None:
@@ -994,25 +1600,104 @@ def build_moe(
     zero_pad = bool(zero_pad)
     halves = 2 if wide else 1
     routes = rows * TOPK
+    tiles = (rows + 15) // 16
+    split = None
+    if max_pick_tiles is not None and tiles > max_pick_tiles:
+        tiles = max_pick_tiles
+        split = 16 * max_pick_tiles
+    # union entries at most: one an expert it serves (a group's experts under
+    # a group mask), and an extra one a split's worth of picks past the first
+    served = EXPERTS if group is None else group[1]
+    slots = min(routes, served + (0 if split is None else routes // split))
+    # the hot experts' list (a count, then the experts past the split size)
+    hot_words = 1 if split is None else 2 + routes // split
+    # _union_stable (default for a group's split launch, the DP section's):
+    # every CTA places the picks alike, so no hot expert's route-order scan
+    if stable_union is None:
+        stable_union = group is not None and split is not None
+    stable_union = bool(stable_union)
+    if balanced is None:
+        # off: its static shares tie the down phase to the last-dispatched
+        # CTAs' tasks (see the docstring); wanted again with dynamic claiming
+        balanced = False
+    if dynamic is None:
+        # a group's split launch (the DP section's), staged as it is
+        dynamic = (
+            bool(wide)
+            and bool(rolled)
+            and stable_union
+            and group is not None
+            and split is not None
+            and split <= 48
+            and staged_acts is not False
+        )
+    dynamic = bool(dynamic)
+    if dynamic and not (stable_union and split is not None and split <= 48):
+        raise ValueError("a dynamic build needs the stable union and a split")
+    if dynamic and balanced:
+        raise ValueError("dynamic claims the tasks balanced deals")
+    if dynamic and not rolled:
+        raise ValueError("a dynamic build is a rolled one")
+    balanced = bool(balanced)
+    if balanced and not (stable_union and split is not None and split <= 48):
+        raise ValueError("a balanced build needs the stable union and a split")
+    if staged_acts is None:
+        staged_acts = wide and group is not None and split is not None
+    staged_acts = bool(staged_acts)
+    if dynamic and not staged_acts:
+        raise ValueError("a dynamic build stages its activations")
+    if staged_acts and not wide:
+        raise ValueError("staged activations need the wide gate/up's idle waves")
+    if staged_acts and resident:
+        raise ValueError("staged activations hold no latent K tile resident")
+    if not 0 <= down_direct <= 16:
+        raise ValueError("down_direct: an entry of at most 16 picks (one M tile)")
+    # an unstaged down stores its pieces straight out already
+    down_direct = down_direct if staged_acts else 0
+    # a ring item's staged rows; the down's (after every gate/up item): its
+    # picks' rows, then its output tile
+    staged_slot_words = (STAGED_ROW_WORDS + STAGED_SCALE_WORDS) * tiles * 16
+    staged_slot_words = staged_slot_words if staged_acts else 0
+    # a staged build's down tile: its picks' rows a wave at a time
+    out_rounds = -(-tiles * 16 // WAVES)
+    # a down switch's 16-byte loads a thread: an entry's picks at most
+    inter_rounds = -(-(rows if split is None else split) * INTER_PIECES // THREADS)
     # Past 48 rows every token's latent and a ring of four do not fit: a
     # token's last K tiles are read from global memory (L2), the ring kept.
-    ring, resident = _moe_fit(rows, ring, resident)
+    # the down stages an entry's intermediate rows where the latent lies:
+    # an entry's picks at most (every token without a split)
+    stage_words = (rows if split is None else split) * INTER_LDS_WORDS
+    staged_down_words = stage_words + OUT_ROW_WORDS * tiles * 16
+    if staged_acts:
+        ring, resident = _moe_fit(
+            rows, ring, resident, slots, hot_words, 0, staged_slot_words,
+            staged_down_words,
+        )  # fmt: skip
+        staged_words = max(ring * staged_slot_words, staged_down_words)
+    else:
+        ring, resident = _moe_fit(rows, ring, resident, slots, hot_words, stage_words)
+        staged_words = 0
     latq_words = resident * (STEPS * 16 + 1)
-    slots = min(routes, EXPERTS)
-    tiles = (rows + 15) // 16
+    # a staged build's down rows lie in its staged slots
+    latq_size = 4 if staged_acts else max(rows * latq_words, stage_words)
     blocks = UP_BLOCKS
     k_tiles = LATENT // K_TILE
     # A CTA's gate/up tasks at most: 8 to 32 rows (a 512-expert union), 14 at
     # the whole 896.
-    task_lanes = (min(routes, EXPERTS) * blocks + 255) // 256
+    task_lanes = (slots * blocks + 255) // 256
+    if task_lanes > 16:
+        raise ValueError(f"{slots} union entries: more than 16 tasks a CTA")
     ring_words = ring * SLOT_BYTES // 4
+    if stable_union and ring_words < stable_union_words():
+        raise ValueError(f"a {ring}-item ring cannot hold the stable union's counts")
 
     @fx.struct
     class Lds:
         stages: fx.Array[fx.Int32, ring_words, 16]
         item_scales: fx.Array[fx.Int32, ring * SCALE_WORDS, 16]
-        latq: fx.Array[fx.Int32, rows * latq_words, 16]
-        latsc: fx.Array[fx.Int32, rows * LATENT_SCALES // 4, 16]
+        latq: fx.Array[fx.Int32, latq_size, 16]
+        latsc: fx.Array[fx.Int32, 4 if staged_acts else rows * LATENT_SCALES // 4, 16]
+        acts: fx.Array[fx.Int32, max(staged_words, 4), 16]
         red: fx.Array[fx.Float32, UP_WAVES * GFX1250.wave_size * 8, 16]
         count: fx.Array[fx.Int32, EXPERTS, 16]
         slot: fx.Array[fx.Int32, EXPERTS, 16]
@@ -1021,6 +1706,9 @@ def build_moe(
         picks_n: fx.Array[fx.Int32, slots, 16]
         picks: fx.Array[fx.Int32, routes, 16]
         scan: fx.Array[fx.Int32, WAVES, 16]
+        hot: fx.Array[fx.Int32, hot_words, 16]
+        classes: fx.Array[fx.Int32, 4, 16]
+        claims: fx.Array[fx.Int32, 4, 16]
 
     name = (
         f"k3_gfx1250_moe_s{rows}_p{publish_at}_u{up_units}"
@@ -1030,6 +1718,13 @@ def build_moe(
         + ("_z" if zero_pad else "")
         + ("_rl" if rolled else "")
         + ("_profile" if profile else "")
+        + ("" if group is None else f"_e{group[0]}x{group[1]}")
+        + ("" if split is None else f"_t{max_pick_tiles}")
+        + ("_su" if stable_union else "")
+        + ("_sa" if staged_acts else "")
+        + ("_lb" if balanced else "")
+        + ("_dy" if dynamic else "")
+        + (f"_dd{down_direct}" if down_direct else "")
     )
     sources = SOURCES
 
@@ -1070,6 +1765,8 @@ def build_moe(
                 "picks_n",
                 "picks",
                 "scan",
+                "hot",
+                "classes",
             )
         }
 
@@ -1080,49 +1777,139 @@ def build_moe(
                     st_dev(v, state, MOE_STATE_WORDS + bid * 5 + i)
 
         stamp(0)
+        claims = smem.claims.ptr
+        # dynamic: the first claim out before the plan, its round trip under it
+        first_claim = fx.Int32(0)
+        if const_expr(dynamic):  # noqa: SIM102
+            if tid == CLAIMER_TID:
+                first_claim = fx.Int32(task_queue.take(task_queue.word(state)))
+
+        def plan_mark(i):
+            # a profile build's plan sub-stamps, past the per-item trace words
+            if tid == 0:
+                st_dev(
+                    fx.Int32(_realtime()),
+                    state,
+                    MOE_STATE_WORDS + 256 * 12 + 256 * 64 * 3 + bid * 4 + i,
+                )
 
         def publish(word):
             st_dev(tag, flags, word)
 
         def issue_latent():
-            if wave == WEIGHT_ISSUER:
-                gemv_tdm.load_rows(
-                    latent,
-                    LATENT // 4,
-                    lds["latq"],
-                    rows,
-                    rows,
-                    padded=False,
-                    whole=True,
-                    width=resident * K_TILE // 4,
-                    pad_every=LATENT_PAD_EVERY,
-                )
-            if wave == SCALE_ISSUER:
-                gemv_tdm.load_rows(
-                    scales,
-                    LATENT_SCALES // 2,
-                    lds["latsc"],
-                    rows,
-                    rows,
-                    padded=False,
-                    whole=True,
-                    width=LATENT_SCALES // 2,
-                )
+            if const_expr(resident > 0):  # noqa: SIM102
+                if wave == WEIGHT_ISSUER:
+                    gemv_tdm.load_rows(
+                        latent,
+                        LATENT // 4,
+                        lds["latq"],
+                        rows,
+                        rows,
+                        padded=False,
+                        whole=True,
+                        width=resident * K_TILE // 4,
+                        pad_every=LATENT_PAD_EVERY,
+                    )
+            if const_expr(not staged_acts):  # noqa: SIM102
+                if wave == SCALE_ISSUER:
+                    gemv_tdm.load_rows(
+                        scales,
+                        LATENT_SCALES // 2,
+                        lds["latsc"],
+                        rows,
+                        rows,
+                        padded=False,
+                        whole=True,
+                        width=LATENT_SCALES // 2,
+                    )
 
         if const_expr(fused is not None):
             # The latent is the front's: in flight while the routes come in.
             issue_latent()
             fused["wait_routes"]()
-        union = uniform(
-            _union(ids, rows, tid, lane, wave, lds, cache_modifier=_out_cm(fused))
-        )
+        if const_expr(stable_union):
+            union = uniform(
+                _union_stable(
+                    ids,
+                    rows,
+                    tid,
+                    lane,
+                    wave,
+                    lds,
+                    smem.stages.ptr,
+                    cache_modifier=_out_cm(fused),
+                    group=group,
+                    split=split,
+                    lpt=balanced or dynamic,
+                    mark=plan_mark if profile else None,
+                )
+            )
+        else:
+            union = uniform(
+                _union(
+                    ids,
+                    rows,
+                    tid,
+                    lane,
+                    wave,
+                    lds,
+                    cache_modifier=_out_cm(fused),
+                    group=group,
+                    split=split,
+                )
+            )
         tasks = union * blocks
         ups = tasks // 256
-        mine = (tasks - bid + 255) // 256
-        first_down, early, first_late, late = _down_share(union, bid, ups, up_units)
+        mine = _cta_tasks(bid, tasks, balanced)
+        if const_expr(balanced or dynamic):
+            first_down, early, first_late, late = _down_share_balanced(
+                union, bid, tid, lane, wave, lds, smem.stages.ptr, split // 16,
+                even=dynamic,
+            )  # fmt: skip
+        else:
+            first_down, early, first_late, late = _down_share(union, bid, ups, up_units)
         downs = early + late
         up_items = mine * k_tiles
         flat = up_items + downs
+        if const_expr(dynamic):
+            # the first claim in LDS: the prologue issues its items
+            if tid == CLAIMER_TID:
+                first_expert = fx.ptr_load(
+                    lds["expert"] + fx.min(first_claim // blocks, union - 1)
+                )
+                fx.ptr_store((first_claim << CLAIM_SHIFT) | first_expert, claims)
+                fx.ptr_store(
+                    (first_claim < tasks).select(fx.Int32(TASKS_OPEN), fx.Int32(0)),
+                    claims + 3,
+                )
+            _lds_barrier()
+
+        # The CTA's gate/up tasks (``have``): dealt, or (dynamic) claimed so
+        # far -- ``TASKS_OPEN`` until a claim has come back empty -- and
+        # (dynamic) the claims of the task it is at and of the next (``claim``,
+        # ``claim_next``). Held in registers and read from LDS once a task,
+        # past the claimer's store: read at every use (several an item, every
+        # wave) they cost 2-3 us a layer (one GPU, one group, uniform routes,
+        # 112 / 224 / 336 / 448 gathered tokens: 61.6 -> 59.9 / 69.2 -> 66.3 /
+        # 71.4 -> 68.7 / 73.0 -> 70.2 us; the same bytes out).
+        have = mine
+        claim = fx.Int32(0)
+        if const_expr(dynamic):
+            have = uniform(fx.ptr_load(claims + 3))
+            claim = uniform(fx.ptr_load(claims))
+        claim_next = claim
+
+        def flat_of(have):
+            return have * k_tiles + downs
+
+        def task_and_expert(n, at, claim, claim_next):
+            """The CTA's ``n``-th gate/up task and its expert (dynamic: from
+            the claim of the task it is at, ``at``, or of the next)."""
+            if const_expr(dynamic):
+                word = (n == at).select(claim, claim_next)
+                return word >> CLAIM_SHIFT, word & ((1 << CLAIM_SHIFT) - 1)
+            return _cta_task(bid, n, ups, balanced), task_expert(n)
+
         stamp(1)
 
         def down_tile(i):
@@ -1138,7 +1925,7 @@ def build_moe(
             lds["expert"]
             + fx.min(
                 (lane < 8).select(
-                    (bid + lane * 256) // blocks,
+                    _cta_task(bid, lane, ups, balanced) // blocks,
                     (lane < 24).select(first_slot + lane - 8, late_slot + lane - 24),
                 ),
                 union - 1,
@@ -1147,7 +1934,8 @@ def build_moe(
         if const_expr(task_lanes > 8):
             # lane n < task_lanes - 8: its (8 + n)-th gate/up task's
             more_experts = fx.ptr_load(
-                lds["expert"] + fx.min((bid + (lane + 8) * 256) // blocks, union - 1)
+                lds["expert"]
+                + fx.min(_cta_task(bid, lane + 8, ups, balanced) // blocks, union - 1)
             )
 
         def task_expert(n):
@@ -1160,13 +1948,12 @@ def build_moe(
         def expert_lane(i, slot):
             return (i < early).select(8 + slot - first_slot, 24 + slot - late_slot)
 
-        def issue(item, stage):
+        def issue(item, stage, have, at, claim, claim_next):
             buffer = smem.stages.ptr + stage * (SLOT_BYTES // 4)
             scale_buffer = smem.item_scales.ptr + stage * SCALE_WORDS
-            if item < up_items:
+            if item < have * k_tiles:
                 n = item // k_tiles
-                task = bid + n * 256
-                expert = task_expert(n)
+                task, expert = task_and_expert(n, at, claim, claim_next)
                 group0 = expert * (2 * 384 // 16) + task % blocks * UP_GROUPS
                 if wave == WEIGHT_ISSUER:
                     gemv_tdm.load_rows(
@@ -1201,9 +1988,12 @@ def build_moe(
                         whole=True,
                         width=STEPS * 64,
                     )
+                if const_expr(staged_acts):  # noqa: SIM102
+                    if gathers_acts():
+                        gather_acts(item, task, stage)
             else:
-                slot, tile = down_tile(item - up_items)
-                expert = readlane(experts, expert_lane(item - up_items, slot))
+                slot, tile = down_tile(item - have * k_tiles)
+                expert = readlane(experts, expert_lane(item - have * k_tiles, slot))
                 if wave == WEIGHT_ISSUER:
                     gemv_tdm.load_rows(
                         w2
@@ -1233,31 +2023,100 @@ def build_moe(
                         width=DOWN_STEPS * 64,
                     )
 
-        def wait_for(item):
-            if item + ring - 2 < flat:
+        def ring_wait(item, have):
+            if item + ring - 2 < flat_of(have):
                 rocdl.s_wait_tensorcnt(ring - 2)
             else:
                 rocdl.s_wait_tensorcnt(0)
+
+        def wait_for(item, have):
+            if const_expr(staged_acts):
+                if gathers_acts():
+                    # two gathers a gate/up item issued past this one, none a
+                    # down item's
+                    ahead = fx.min(have * k_tiles - 1 - item, ring - 2)
+                    if ahead <= 0:
+                        rocdl.s_wait_tensorcnt(0)
+                    for k in range_constexpr(1, ring - 1):
+                        if ahead == k:
+                            rocdl.s_wait_tensorcnt(2 * k)
+                else:
+                    ring_wait(item, have)
+            else:
+                ring_wait(item, have)
+
+        def acts_slot(stage):
+            """Ring slot ``stage``'s staged rows: its picks' latent K tile rows
+            (``STAGED_ROW_WORDS`` apart), then their E8M0 words."""
+            return smem.acts.ptr + stage * staged_slot_words
+
+        def gathers_acts():
+            return (wave >= STAGE_WAVE0) & (wave < STAGE_WAVE0 + STAGE_WAVES)
+
+        def gather_acts(item, task, stage):
+            """Waves 3..5, M tile ``wave - 3`` each: the TDM gathers of gate/up
+            ``item``'s picks' latent K tile and E8M0 bytes into ring slot
+            ``stage``, issued with its weights. A tile past the picks issues
+            them predicated off: every gate/up item two on each of these waves
+            (a down item none)."""
+            m = wave - STAGE_WAVE0
+            slot_item = task // blocks
+            start_item = fx.ptr_load(lds["start"] + slot_item)
+            count_item = fx.ptr_load(lds["picks_n"] + slot_item)
+            live = count_item - m * 16
+            token = (
+                fx.ptr_load(
+                    lds["picks"]
+                    + start_item
+                    + fx.max(fx.min(m * 16 + lane % 16, count_item - 1), 0)
+                )
+                // TOPK
+            )
+            tokens_at = [readlane(token, i) for i in range(16)]
+            k_tile = item % k_tiles
+            rows_at = acts_slot(stage) + m * 16 * STAGED_ROW_WORDS
+            gemv_tdm.gather_rows(
+                latent + fx.Int64(k_tile * (K_TILE // 2)),
+                LATENT_WORDS,
+                rows_at,
+                tokens_at,
+                live,
+                K_TILE // 8,
+                rows,
+                pad_every=K_TILE // 8,
+                pad_dwords=STAGED_ROW_WORDS - K_TILE // 8,
+            )
+            gemv_tdm.gather_rows(
+                scales + fx.Int64(k_tile * (K_TILE // 32)),
+                LATENT_SCALES // 4,
+                acts_slot(stage)
+                + tiles * 16 * STAGED_ROW_WORDS
+                + m * 16 * STAGED_SCALE_WORDS,
+                tokens_at,
+                live,
+                STAGED_SCALE_WORDS,
+                rows,
+            )
 
         # Every token's latent and its E8M0 bytes, ahead of the issuers' first
         # weights: a TDM counter drains in order, so the first item's wait
         # covers them. A CTA with no gate/up task (whose down tiles reuse
         # this LDS) loads none.
         if const_expr(fused is None):  # noqa: SIM102
-            if mine > 0:
+            if have > 0:
                 issue_latent()
         if const_expr(fused is not None):  # noqa: SIM102
-            if mine == 0:
+            if have == 0:
                 # Its down rows land where the latent does.
                 rocdl.s_wait_tensorcnt(0)
         if const_expr(rolled):
             for first_item in range(fx.Int32(0), fx.Int32(ring - 1), unroll=1):
-                if first_item < flat:
-                    issue(first_item, first_item)
+                if first_item < flat_of(have):
+                    issue(first_item, first_item, have, 0, claim, claim_next)
         else:
             for ahead in range_constexpr(ring - 1):
-                if ahead < flat:
-                    issue(fx.Int32(ahead), ahead)
+                if ahead < flat_of(have):
+                    issue(fx.Int32(ahead), ahead, have, 0, claim, claim_next)
         if const_expr(profile):  # noqa: SIM102
             if tid == 0:
                 st_dev(fx.Int32(_realtime()), state, MOE_STATE_WORDS + 256 * 11 + bid)
@@ -1281,8 +2140,15 @@ def build_moe(
 
         up_start = clock()
         n = fx.Int32(0)
-        while n < mine:
-            task = bid + n * 256
+        while n < have:
+            task = _cta_task(bid, n, ups, balanced)
+            if const_expr(dynamic):
+                task = claim >> CLAIM_SHIFT
+            # dynamic: the next task's claim out now, stored three items on
+            next_claim = fx.Int32(0)
+            if const_expr(dynamic):  # noqa: SIM102
+                if tid == CLAIMER_TID:
+                    next_claim = fx.Int32(task_queue.take(task_queue.word(state)))
             slot = task // blocks
             block = task % blocks
             start = fx.ptr_load(lds["start"] + slot)
@@ -1300,15 +2166,22 @@ def build_moe(
                 for k_tile in range(fx.Int32(0), fx.Int32(resident), unroll=1):
                     k_item = n * k_tiles + k_tile
                     k_before = clock()
-                    wait_for(k_item)
+                    wait_for(k_item, have)
                     if k_tile == publish_at:
                         rocdl.s_wait_storecnt(0)
                     _lds_barrier()
                     up_wait = up_wait + since(k_before)
                     if (k_tile == publish_at) & (tid == 0) & (pending >= 0):
                         publish(pending)
-                    if k_item + ring - 1 < flat:
-                        issue(k_item + ring - 1, (k_item + ring - 1) % ring)
+                    if k_item + ring - 1 < flat_of(have):
+                        issue(
+                            k_item + ring - 1,
+                            (k_item + ring - 1) % ring,
+                            have,
+                            n,
+                            claim,
+                            claim_next,
+                        )
                     k_stage = smem.stages.ptr + (k_item % ring) * (SLOT_BYTES // 4)
                     if const_expr(wide):  # noqa: SIM102
                         if wave < UP_ROWS // 64:
@@ -1406,17 +2279,43 @@ def build_moe(
                 for g_tile in range(fx.Int32(resident), fx.Int32(k_tiles), unroll=1):
                     g_item = n * k_tiles + g_tile
                     g_before = clock()
-                    wait_for(g_item)
+                    wait_for(g_item, have)
                     if const_expr(publish_at >= resident):  # noqa: SIM102
                         if g_tile == publish_at:
                             rocdl.s_wait_storecnt(0)
                     _lds_barrier()
                     up_wait = up_wait + since(g_before)
+                    if const_expr(dynamic):  # noqa: SIM102
+                        # the claimer's stores of K tile 3, a barrier on: the
+                        # next task's claim, or that there is none
+                        if g_tile == 4:
+                            have = uniform(fx.ptr_load(claims + 3))
+                            claim_next = uniform(fx.ptr_load(claims + (n + 1) % 2))
                     if const_expr(publish_at >= resident):  # noqa: SIM102
                         if (g_tile == publish_at) & (tid == 0) & (pending >= 0):
                             publish(pending)
-                    if g_item + ring - 1 < flat:
-                        issue(g_item + ring - 1, (g_item + ring - 1) % ring)
+                    if g_item + ring - 1 < flat_of(have):
+                        issue(
+                            g_item + ring - 1,
+                            (g_item + ring - 1) % ring,
+                            have,
+                            n,
+                            claim,
+                            claim_next,
+                        )
+                    if const_expr(dynamic):  # noqa: SIM102
+                        # the next task's claim in LDS a barrier before its first
+                        # item issues (ring - 1 items ahead, from K tile 4 on)
+                        if (g_tile == 3) & (tid == CLAIMER_TID):
+                            next_expert = fx.ptr_load(
+                                lds["expert"] + fx.min(next_claim // blocks, union - 1)
+                            )
+                            fx.ptr_store(
+                                (next_claim << CLAIM_SHIFT) | next_expert,
+                                claims + (n + 1) % 2,
+                            )
+                            if next_claim >= tasks:
+                                fx.ptr_store(n + 1, claims + 3)
                     g_stage = smem.stages.ptr + (g_item % ring) * (SLOT_BYTES // 4)
                     if const_expr(wide):  # noqa: SIM102
                         if wave < UP_ROWS // 64:
@@ -1436,26 +2335,53 @@ def build_moe(
                                 for h in range(2)
                                 for step in range(STEPS)
                             ]
+                            g_acts = acts_slot(g_item % ring)
                             for m in range_constexpr(tiles):
                                 if m == 0 or m * 16 < count:
+                                    g_row = m * 16 + lane % 16
                                     for step in range_constexpr(STEPS):
-                                        g_fragment = _past_picks(
-                                            _latent_fragment(
-                                                latent,
-                                                tokens[m],
-                                                g_tile * STEPS + step,
-                                                lane,
-                                            ),
-                                            m * 16 + lane % 16,
-                                            count,
-                                            zero_pad,
-                                        )
-                                        g_fragment_scale = fx.ptr_load(
-                                            lds["latsc"]
-                                            + tokens[m] * (LATENT_SCALES // 4)
-                                            + g_tile * STEPS
-                                            + step
-                                        )
+                                        if const_expr(staged_acts):
+                                            g_fragment = _past_picks(
+                                                _activation_fragment(
+                                                    g_acts,
+                                                    STAGED_ROW_WORDS,
+                                                    g_row,
+                                                    step,
+                                                    lane,
+                                                ),
+                                                g_row,
+                                                count,
+                                                zero_pad,
+                                            )
+                                            # a pad column's scale 1.0, not
+                                            # an earlier item's bytes
+                                            g_fragment_scale = (g_row < count).select(
+                                                fx.ptr_load(
+                                                    g_acts
+                                                    + tiles * 16 * STAGED_ROW_WORDS
+                                                    + g_row * STAGED_SCALE_WORDS
+                                                    + step
+                                                ),
+                                                fx.Int32(0x7F7F7F7F),
+                                            )
+                                        else:
+                                            g_fragment = _past_picks(
+                                                _latent_fragment(
+                                                    latent,
+                                                    tokens[m],
+                                                    g_tile * STEPS + step,
+                                                    lane,
+                                                ),
+                                                g_row,
+                                                count,
+                                                zero_pad,
+                                            )
+                                            g_fragment_scale = fx.ptr_load(
+                                                lds["latsc"]
+                                                + tokens[m] * (LATENT_SCALES // 4)
+                                                + g_tile * STEPS
+                                                + step
+                                            )
                                         for h in range_constexpr(2):
                                             accumulators[h * tiles + m] = _wmma(
                                                 v_weights[h * STEPS + step],
@@ -1508,7 +2434,7 @@ def build_moe(
             for tile_k in range_constexpr(0 if rolled else k_tiles):
                 item = n * k_tiles + tile_k
                 before = clock()
-                wait_for(item)
+                wait_for(item, have)
                 if const_expr(tile_k == publish_at):
                     rocdl.s_wait_storecnt(0)
                 _lds_barrier()
@@ -1516,8 +2442,15 @@ def build_moe(
                 if const_expr(tile_k == publish_at):  # noqa: SIM102
                     if (tid == 0) & (pending >= 0):
                         publish(pending)
-                if item + ring - 1 < flat:
-                    issue(item + ring - 1, (item + ring - 1) % ring)
+                if item + ring - 1 < flat_of(have):
+                    issue(
+                        item + ring - 1,
+                        (item + ring - 1) % ring,
+                        have,
+                        n,
+                        claim,
+                        claim_next,
+                    )
                 stage = smem.stages.ptr + (item % ring) * (SLOT_BYTES // 4)
                 # One branch a wave (6 and 7 hold no rows), then every K step's
                 # weights and scales loaded ahead of the first tile's WMMA chain:
@@ -1662,6 +2595,7 @@ def build_moe(
                     _lds_barrier()
             up_epilogue = up_epilogue + since(before)
             pending = slot * FLAG_WORDS + block
+            claim = claim_next
             n = n + 1
         rocdl.s_wait_storecnt(0)
         _lds_barrier()
@@ -1670,7 +2604,9 @@ def build_moe(
         up_cycles = since(up_start)
         stamp(2)
 
-        rows_lds = lds["latq"]
+        rows_lds = smem.acts.ptr if staged_acts else lds["latq"]
+        # a staged build's down output tile, past its picks' rows
+        out_lds = smem.acts.ptr + stage_words
         current = fx.Int32(-1)
         start = fx.Int32(0)
         count = fx.Int32(0)
@@ -1697,26 +2633,33 @@ def build_moe(
                     waited = waited + (fx.Int32(_realtime()) - before)
                     switches = switches + 1
                 if const_expr(rolled):
-                    for staged in range(
-                        fx.Int32(0),
-                        (count * INTER_ROW_WORDS + THREADS - 1) // THREADS,
-                        unroll=1,
-                    ):
-                        staged_at = tid + staged * THREADS
-                        if staged_at < count * INTER_ROW_WORDS:
-                            staged_pick = fx.ptr_load(
-                                lds["picks"] + start + staged_at // INTER_ROW_WORDS
-                            )
-                            staged_value = ld_dev(
-                                inter,
-                                staged_pick * INTER_ROW_WORDS
-                                + staged_at % INTER_ROW_WORDS,
-                            )
+                    # The picks' rows as 16-byte pieces, every load out before
+                    # the first store: one device-scope round trip a switch, not
+                    # one a 4-byte word a thread (a 48-pick entry's took 12).
+                    last_piece = count * INTER_PIECES - 1
+                    piece_at = [
+                        fx.min(tid + r * THREADS, last_piece)
+                        for r in range_constexpr(inter_rounds)
+                    ]
+                    piece_row = [at // INTER_PIECES for at in piece_at]
+                    piece_word = [
+                        (at - row * INTER_PIECES) * 4
+                        for at, row in zip(piece_at, piece_row)
+                    ]
+                    piece_pick = [
+                        fx.ptr_load(lds["picks"] + start + row) for row in piece_row
+                    ]
+                    piece_value = [
+                        ld_dev(inter, pick * INTER_ROW_WORDS + word, 4)
+                        for pick, word in zip(piece_pick, piece_word)
+                    ]
+                    for r in range_constexpr(inter_rounds):
+                        if tid + r * THREADS <= last_piece:
                             fx.ptr_store(
-                                fx.Int32(staged_value),
+                                fx.Vector(piece_value[r]),
                                 rows_lds
-                                + staged_at // INTER_ROW_WORDS * INTER_LDS_WORDS
-                                + staged_at % INTER_ROW_WORDS,
+                                + piece_row[r] * INTER_LDS_WORDS
+                                + piece_word[r],
                             )
                 for index in range_constexpr(
                     0 if rolled else (rows * INTER_ROW_WORDS + THREADS - 1) // THREADS
@@ -1734,13 +2677,20 @@ def build_moe(
                             + at % INTER_ROW_WORDS,
                         )
             current = slot
-            item = up_items + i
+            item = have * k_tiles + i
             before = clock()
-            wait_for(item)
+            wait_for(item, have)
             _lds_barrier()
             down_wait = down_wait + since(before)
-            if item + ring - 1 < flat:
-                issue(item + ring - 1, (item + ring - 1) % ring)
+            if item + ring - 1 < flat_of(have):
+                issue(
+                    item + ring - 1,
+                    (item + ring - 1) % ring,
+                    have,
+                    n,
+                    claim,
+                    claim_next,
+                )
             stage = smem.stages.ptr + (item % ring) * (SLOT_BYTES // 4)
             item_scale = (
                 smem.item_scales.ptr
@@ -1782,23 +2732,116 @@ def build_moe(
                                 + step
                             ),
                         )
-                    if down_index < count:
-                        down_pick = fx.ptr_load(lds["picks"] + start + down_index)
+                    if const_expr(staged_acts and down_direct > 0):  # noqa: SIM102
+                        # an entry of few picks (one M tile): its pieces straight
+                        # out, as an unstaged build's; no output barrier this tile
+                        if (count <= down_direct) & (down_index < count):
+                            direct_pick = fx.ptr_load(lds["picks"] + start + down_index)
+                            for half in range_constexpr(2):
+                                direct_packed = (
+                                    fx.Vector.from_elements(
+                                        [down_acc[half * 8 + e] for e in range(8)],
+                                        fx.Float32,
+                                    )
+                                    .to(fx.BFloat16)
+                                    .bitcast(fx.Int32)
+                                )
+                                bo.buffer_store(
+                                    direct_packed,
+                                    rsrc(grouped),
+                                    (direct_pick * LATENT + out + half * 16) // 2,
+                                    cache_modifier=_out_cm(fused),
+                                )
+                    if const_expr(staged_acts):
+                        # the tile's output, a pick's row, in LDS
                         for half in range_constexpr(2):
-                            down_packed = (
+                            fx.ptr_store(
                                 fx.Vector.from_elements(
                                     [down_acc[half * 8 + e] for e in range(8)],
                                     fx.Float32,
                                 )
                                 .to(fx.BFloat16)
-                                .bitcast(fx.Int32)
+                                .bitcast(fx.Int32),
+                                out_lds
+                                + down_index * OUT_ROW_WORDS
+                                + (out - tile * TASK_ROWS + half * 16) // 2,
                             )
+                    else:
+                        if down_index < count:
+                            down_pick = fx.ptr_load(lds["picks"] + start + down_index)
+                            for half in range_constexpr(2):
+                                down_packed = (
+                                    fx.Vector.from_elements(
+                                        [down_acc[half * 8 + e] for e in range(8)],
+                                        fx.Float32,
+                                    )
+                                    .to(fx.BFloat16)
+                                    .bitcast(fx.Int32)
+                                )
+                                bo.buffer_store(
+                                    down_packed,
+                                    rsrc(grouped),
+                                    (down_pick * LATENT + out + half * 16) // 2,
+                                    cache_modifier=_out_cm(fused),
+                                )
+                if const_expr(staged_acts and down_direct == 0):
+                    # Every wave's columns in: a pick's 512 bytes a wave store.
+                    _lds_barrier()
+                    row_at = [
+                        tid // 32 + r * (THREADS // 32)
+                        for r in range_constexpr(out_rounds)
+                    ]
+                    row_values = [
+                        fx.ptr_load(
+                            out_lds + fx.min(row, count - 1) * OUT_ROW_WORDS + lane * 4,
+                            result_type=fx.Vector.make_type(4, fx.Int32),
+                        )
+                        for row in row_at
+                    ]
+                    row_picks = [
+                        fx.ptr_load(lds["picks"] + start + fx.min(row, count - 1))
+                        for row in row_at
+                    ]
+                    for r in range_constexpr(out_rounds):
+                        if row_at[r] < count:
                             bo.buffer_store(
-                                down_packed,
+                                fx.Vector(row_values[r]),
                                 rsrc(grouped),
-                                (down_pick * LATENT + out + half * 16) // 2,
+                                (row_picks[r] * LATENT + tile * TASK_ROWS) // 2
+                                + lane * 4,
                                 cache_modifier=_out_cm(fused),
                             )
+                if const_expr(staged_acts and down_direct > 0):  # noqa: SIM102
+                    # only the entries past ``down_direct`` picks staged their tile
+                    if count > down_direct:
+                        # Every wave's columns in: a pick's 512 bytes a wave store.
+                        _lds_barrier()
+                        late_row_at = [
+                            tid // 32 + r * (THREADS // 32)
+                            for r in range_constexpr(out_rounds)
+                        ]
+                        late_row_values = [
+                            fx.ptr_load(
+                                out_lds
+                                + fx.min(row, count - 1) * OUT_ROW_WORDS
+                                + lane * 4,
+                                result_type=fx.Vector.make_type(4, fx.Int32),
+                            )
+                            for row in late_row_at
+                        ]
+                        late_row_picks = [
+                            fx.ptr_load(lds["picks"] + start + fx.min(row, count - 1))
+                            for row in late_row_at
+                        ]
+                        for r in range_constexpr(out_rounds):
+                            if late_row_at[r] < count:
+                                bo.buffer_store(
+                                    fx.Vector(late_row_values[r]),
+                                    rsrc(grouped),
+                                    (late_row_picks[r] * LATENT + tile * TASK_ROWS) // 2
+                                    + lane * 4,
+                                    cache_modifier=_out_cm(fused),
+                                )
             for m in range_constexpr(0 if rolled else tiles):
                 if m == 0 or m * 16 < count:
                     index = m * 16 + lane % 16
@@ -1860,6 +2903,8 @@ def build_moe(
         if tid == 0:  # noqa: SIM102
             if task_queue.take(task_queue.word(state + 4)) == 255:
                 st_dev(fx.Int32(0), state, 1)
+                if const_expr(dynamic):
+                    st_dev(fx.Int32(0), state, 0)
                 st_dev(epoch + 1, state, 2)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])

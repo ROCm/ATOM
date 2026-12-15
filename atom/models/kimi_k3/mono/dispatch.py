@@ -135,9 +135,13 @@ def install_mono_decode(
     switch (``k2_dp.install_k2_dp``): the TP8 mono below refuses those
     deployments anyway."""
     if envs.ATOM_KIMI_MONO_DP:
+        from atom.models.kimi_k3.mono.dp_tpmoe import install_dp_tpmoe
         from atom.models.kimi_k3.mono.k2_dp import install_k2_dp
 
         install_k2_dp(model, atom_config)
+        # The DP TP-sliced MoE: the blocks whose slice planes were cut at load
+        # (part "tpmoe" of ATOM_KIMI_MONO_DP_PARTS).
+        install_dp_tpmoe(model, atom_config)
     why = config_refusal(atom_config)
     if why is not None:
         logger.info("Kimi-K3 mono decode off: %s", why)

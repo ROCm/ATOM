@@ -917,6 +917,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Which ATOM_KIMI_MONO_DP parts bind (comma list): "k2" the MoE layers'
     # router + latent projections, "gate" the KDA verify's f_b_proj inside the
     # fused conv + ReplaySSM kernel. Both by default; for per-part A/Bs.
+    # "tpmoe" / "tpmoe:N": the DP TP-sliced MoE section (mono/dp_tpmoe.py);
+    # with it, opt-in: "rgather" routes inside the section's gather (D's top-k,
+    # pack and all-gather in one launch) and "tail" folds the routed norm and
+    # the latent up-projection into the section's last launch.
     # K2-DP's token rows a TDM pipeline: 0 (default) picks the build per step
     # width (k2_dp.WIDTH_POLICY: 64- or 80-row groups where they beat the
     # production GEMMs, production elsewhere); 64 or 80 forces that build at
@@ -1153,6 +1157,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # outputs, less switching under the power cap); 0 feeds the copies.
     "ATOM_KIMI_MONO_FUSED_MOE_ZERO_PAD": lambda: int(
         os.getenv("ATOM_KIMI_MONO_FUSED_MOE_ZERO_PAD", "1")
+    ),
+    # Kimi-K3 D's TP-sliced MoE section (ATOM_KIMI_MONO_DP_PARTS tpmoe): a step of
+    # up to this many gathered tokens (DP ranks x rows a rank) builds its fused
+    # MoE with build_moe's down_direct (a down tile of at most 16 picks stores
+    # straight out: bit-identical, -2.8% / -3.6% / -1.1% of the launch at 112 /
+    # 224 / 336 tokens, slower from 448). 0, the default, never does; 336
+    # covers DP16 at up to three 7-row requests a rank.
+    "ATOM_KIMI_MONO_DP_MOE_DIRECT_TOKENS": lambda: int(
+        os.getenv("ATOM_KIMI_MONO_DP_MOE_DIRECT_TOKENS", "0")
     ),
     # 1, the default: Kimi-K3 gfx1250 mono runs K2's gathering all-reduce,
     # routed RMSNorm and replicated finalize as one resident launch
@@ -1590,9 +1603,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STEP_TIMING_EVERY": lambda: int(os.getenv("ATOM_STEP_TIMING_EVERY", "1")),
     # Tokens of context a paged DSpark draft block attends: the newest W
     # (including the block's own rows), 0 (default) = the whole context.
-    "ATOM_DSPARK_DRAFT_WINDOW": lambda: int(
-        os.getenv("ATOM_DSPARK_DRAFT_WINDOW", "0")
-    ),
+    "ATOM_DSPARK_DRAFT_WINDOW": lambda: int(os.getenv("ATOM_DSPARK_DRAFT_WINDOW", "0")),
     # Kimi-K3 DSpark GQA draft (RadixArk): the order of its own KV pool. SHUFFLE
     # is written by `reshape_and_cache(asm_layout=True)` and read with
     # `shuffled_kv_cache`, the layout gfx1250's 3D Gluon `unified_attention`
@@ -1652,7 +1663,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 1 (default): on gfx1250, run the KDA speculative verify (short conv + ReplaySSM step) as one aiter Gluon
     # kernel (aiter.ops.triton.attention.kda_replayssm_conv) whenever it covers the call, ahead of the HIP kernel
     # of ATOM_REPLAYSSM_KDA_HIP. 0: off.
-    "ATOM_REPLAYSSM_KDA_GLUONCONV": lambda: os.getenv("ATOM_REPLAYSSM_KDA_GLUONCONV", "1") == "1",
+    "ATOM_REPLAYSSM_KDA_GLUONCONV": lambda: os.getenv(
+        "ATOM_REPLAYSSM_KDA_GLUONCONV", "1"
+    )
+    == "1",
     # "fp32" | "fp16" | "bf16".  Storage dtype of the KDA temporal state pool,
     # whose per-token traffic dominates KDA decode; the recurrence itself
     # always accumulates in fp32.  fp16 over bf16 when narrowing: the state is
