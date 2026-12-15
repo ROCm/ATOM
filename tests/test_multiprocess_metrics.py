@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Native metrics across spawned workers and independently scraped nodes."""
 
 import json
@@ -19,13 +22,15 @@ def _observe(rank):
     from atom.metrics.gpu import GPUForwardMetrics
     from atom.metrics.scheduler import SchedulerMetrics
 
-    scheduler = SchedulerMetrics(rank, "prefill")
+    scheduler = SchedulerMetrics(rank, "prefill", request_context_enabled=True)
     for _ in range(5):
         scheduler.queue_time.observe(0.05 * (rank + 1))
     with patch("atom.metrics.scheduler.time.perf_counter", return_value=0.0):
         for phase in ("prefill", "decode"):
             context_metrics = (
-                scheduler if phase == "prefill" else SchedulerMetrics(rank, phase)
+                scheduler
+                if phase == "prefill"
+                else SchedulerMetrics(rank, phase, request_context_enabled=True)
             )
             seq = SimpleNamespace(
                 external_request_id=f"request-{rank}", num_prompt_tokens=1000 + rank
@@ -55,9 +60,10 @@ def _observe(rank):
 
 def _run_node():
     # This runs in a fresh interpreter, as a server launch does.
-    from atom.metrics.prometheus import initialize_metrics, start_metrics_server
+    from atom.metrics.prometheus import start_metrics_server
+    from atom.process_env import setup_api_server_metrics
 
-    initialize_metrics()
+    setup_api_server_metrics()
     from prometheus_client import values
     from prometheus_client.parser import text_string_to_metric_families
 
@@ -167,7 +173,11 @@ def test_spawned_metrics_are_exported_without_snapshots_and_restart_cleanly():
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ)
     env.pop("PROMETHEUS_MULTIPROC_DIR", None)
-    env["PYTHONPATH"] = os.pathsep.join([str(root), env.get("PYTHONPATH", "")])
+    # The tests directory too: the workers import `test_gpu_metrics`, and the
+    # script's own directory is not on the path under PYTHONSAFEPATH.
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(root), str(root / "tests"), env.get("PYTHONPATH", "")]
+    )
     results = []
     for _ in range(2):
         result = subprocess.run(

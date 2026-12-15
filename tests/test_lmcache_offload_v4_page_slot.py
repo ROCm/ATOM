@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -610,6 +611,27 @@ def test_page_verdict_succeeds_for_a_page_only_save():
     connector._do_save_req(request, None, None)
 
     assert _page_verdict(connector) == {request.req_id: True}
+
+
+@pytest.mark.parametrize(
+    "cache_salt, configs", [("", None), ("11", {"lmcache.tag.cache_salt": "11"})]
+)
+def test_a_save_stores_and_probes_under_the_prompts_salt(cache_salt, configs):
+    order: list[str] = []
+    connector = _worker(order)
+    connector._engine.lookup_hit = 8
+    request = _save_request()
+    request.cache_salt = cache_salt
+
+    connector._do_save_req(request, None, None)
+
+    engine = connector._engine
+    assert [kwargs.get("request_configs") for *_, kwargs in engine.store_calls] == [
+        configs
+    ]
+    assert [kwargs.get("request_configs") for _, kwargs in engine.lookup_calls] == [
+        configs
+    ]
 
 
 def test_page_verdict_reported_when_executor_submission_is_rejected():
@@ -1721,7 +1743,9 @@ def test_slot_load_executor_stays_serial_regardless_of_env(monkeypatch, caplog):
     loudly, since a silently-ignored tuning knob reads as "measured, no effect".
     """
 
-    config = SimpleNamespace(kv_transfer_config={}, kv_cache_block_size=64)
+    config = SimpleNamespace(
+        kv_transfer_config={}, kv_cache_block_size=64, kv_progress_doorbell_addr=None
+    )
 
     connector = LMCacheOffloadConnector(config)
     try:

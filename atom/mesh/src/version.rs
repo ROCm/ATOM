@@ -19,8 +19,18 @@ pub const CARGO_VERSION: &str = build_env!(CARGO_VERSION);
 pub const TARGET_TRIPLE: &str = build_env!(TARGET_TRIPLE);
 pub const BUILD_MODE: &str = build_env!(BUILD_MODE);
 
-/// Get simple version string (default for --version)
+/// Get simple version string (default for --version): the version and, where
+/// the build read one, the commit it was built from, `atomesh 0.2.0 (fce1aa5)`.
+/// A build of a tree with local changes says so.
 pub fn get_version_string() -> String {
+    match (GIT_COMMIT, GIT_STATUS) {
+        ("unknown", _) => name_and_version(),
+        (commit, "dirty") => format!("{} ({}, dirty)", name_and_version(), commit),
+        (commit, _) => format!("{} ({})", name_and_version(), commit),
+    }
+}
+
+fn name_and_version() -> String {
     format!("{} {}", PROJECT_NAME, VERSION)
 }
 
@@ -39,7 +49,7 @@ Version Control:\n\
 Compiler:\n\
   {}\n\
   {}",
-        get_version_string(),
+        name_and_version(),
         BUILD_TIME,
         BUILD_MODE,
         TARGET_TRIPLE,

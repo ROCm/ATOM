@@ -80,13 +80,41 @@ arrangement and workload.
 
 The index plane is `index_cache_dtype="fp8"` (default) or `"fp4"`, and the
 runtime refuses any other before loading weights. FP4 is the official
-arithmetic (E2M1, one E8M0 per 32 dims) in the row-group scorer's page-8
-layout, values and scales in two planes (`index_plane.py`); one aiter kernel
-norms, rotates, quantizes and stores a key, bit for bit the FP8 path's key
-chain before its quantization. The main pool is independent of it and takes
-`kv_cache_dtype="bf16"` or `"fp4"`; under FP4, main rows use their own format
-and SWA uses FP8. Both use the original V4 BF16 attention kernels and inverse
-RoPE; no V4 file is modified to serve V4.1.
+arithmetic (E2M1, one E8M0 per 32 dims), values and scales in two planes
+(`index_plane.py`). On gfx950, `ATOM_V4_UNIFIED_MQA=opus` selects AITER's
+unified OPUS scorer and 64-row physical cache groups; logical pages and
+candidate blocks remain 8 rows. `flydsl` selects the original page-8 layout.
+OPUS requires complete 64-row groups within each PAGE (block size a multiple
+of 128 with ratio-2 owners), index dimension 128, and at most 4 GiB per owner's
+values plane. Lower `gpu_memory_utilization` if the cache would exceed that
+bound. gfx1250 continues to use OPUS's natural layout. Select the backend
+before allocating caches or capturing graphs; existing cache bytes cannot be
+reinterpreted in another layout.
+
+The fused writer norms, rotates, quantizes and stores each key directly in the
+selected layout. V4.1 Mono reads either gfx950 cache layout with its own
+16x16x128 scorer; the OPUS backend does not replace Mono's scoring arithmetic.
+
+The main pool is independent of it and takes
+`kv_cache_dtype="fp8"` (the deployed configuration), `"bf16"` or `"fp4"`.
+Under FP8, main and SWA rows are MXFP8 (E4M3, one E8M0 per 32 dims).
+Eligible native and vLLM plugin layers use
+AITER's `fused_norm_rope_attn_rope_cast` by default: Q RoPE/quantization and
+the inverse-RoPE/output quantization are part of attention. ATOM requires
+MXFP8 Q latents, eight-head output groups and a quantized `wo_a`; AITER's
+public `is_fused_norm_rope_attn_rope_cast_supported` query owns kernel
+eligibility. Its result is cached per layer for the device and RoPE metadata,
+while cache layout is checked each forward. Other FP8 layers use
+`mla_sparse_prefill_v41` with separate preparation and output quantization,
+or, where AITER's MXFP8 sparse attention does not serve the device (gfx942
+today), a BF16 query over the MXFP8 planes
+(`sparse_attn_v41_paged_2src_bf16`). The SGLang bridge still refuses FP8 KV
+there.
+Under FP4, main rows use their own format and SWA uses FP8; supported
+configurations use A8W4 as described in the
+[performance guide](deepseek_v41_performance.md#cache-format-and-attention-boundary).
+The BF16 pool and FP4 adapter retain V4's BF16 attention and inverse RoPE;
+no V4 file is modified to serve V4.1.
 
 Each plane format has one scorer, for every shape. It reads the plane in place and
 gives each query row its own bound and its own tile list, so a prefill token, a
@@ -113,8 +141,8 @@ with `enforce_eager=False` and `CompilationConfig(level=0, ...)`:
   it. The scorer reads its bounds off the device, so there is nothing here for
   a capture to freeze. Prefill stays eager -- the runner only ever captures
   decode shapes.
-- `cudagraph_mode=CUDAGraphMode.PIECEWISE` records the compiled dense pieces
-  and leaves attention eager between them.
+- `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token
+  graphs, attention running eagerly between their segments.
 
 Under either mode a decode forward runs the width the step declares --
 `running_bs` requests and `running_tokens` rows -- rather than the scheduled
@@ -129,16 +157,45 @@ backend to select and no capture exclusion.
 
 See [cache format and graph execution](deepseek_v41_performance.md) for cache
 formats, graph ownership and memory limits. Native five-token DSpark admits
-TP sizes that satisfy model dimension divisibility, with BF16 caches and
-optional target graphs; its draft
+TP sizes that satisfy model dimension divisibility, with FP8 or BF16 caches
+and optional target graphs; its draft
 windows, accepted-prefix state, calibration profile, supported scope and **quality
 limitations** are in [the DSpark guide](deepseek_v41_dspark.md). Packed
 speculative caches and multimodal speculation are rejected, as are
-PP/CP, DP without DP attention, decode TBO, KV transfer other than `lmcache_mp`, RapidServe, plugin
-execution and EPLB — all before loading. `lmcache_mp` offloads PAGE units and
+PP/CP, DP without DP attention, decode TBO, KV transfer other than `lmcache_mp`,
+and RapidServe — all before loading. EPLB is supported with expert parallelism:
+under decoder bounded replay it places only layers before `decoder_start`
+(0..19 on V4.1-Flash), whose prefills run every row. Later layers keep the
+ordinary EP expert layout, without redundant slots, remapping, load recording
+or migration. Without decoder bounded replay, EPLB places all target MoE
+layers. With `ATOM_EPLB_DECODE_STATS=1` (EPLB on decode load) and
+`ATOM_EPLB_DECODER_LAYERS=1` it places every target MoE layer under decoder
+bounded replay too: on decode load every row runs every layer.
+V4.1 mono decode serves EPLB without redundant experts: the placement
+is then a permutation of the experts over the ranks' slots, which the mono
+router takes on as its gate rows in slot order (`mono/eplb_gate.py`, reordered
+on each layer's commit). With redundant experts it refuses EPLB. With
+`ATOM_EPLB_DECODE_STATS=1` it refuses EPLB at any number of redundant experts,
+since the mono MoE routes in its kernel and records no expert load: mono
+decode is off, and with `ATOM_DSV41_MONO_HI=1` the server fails to start. Plugin
+execution is no longer among them: V4.1
+runs on the vLLM plugin backend, described in
+[the plugin backend guide](vllm_plugin_backend_guide.md). `lmcache_mp` offloads PAGE units. With
+encoder SWA bounded replay (the default) it moves PAGE alone, and a tier load
+resumes like an HBM hit: the forward replays the hash block below it
+(`BlockManager.tier_resume_replays`). With `--no-encoder-swa-bounded-replay` it
 restores STATE through the same PAGE-backed checkpoint images the local prefix
 cache uses (`get_kv_transfer_tensors` publishes each plane of a unit, in
 `StateCopies` order).
+
+That admission is native-only. On the plugin backend `lmcache_mp` is refused:
+vLLM resolves the connector through its own registry, so what runs there is
+vLLM's `LMCacheMPConnector` rather than the ATOM transport that publishes those
+checkpoint images, and a hit would restore PAGEs whose STATE nobody wrote. The
+plugin's one connector is `AtomLMCacheOffloadConnector`, which needs V4.1's
+state checkpoints on and stores each boundary's checkpoint in the same object
+as the PAGE KV ending there; see
+[the LMCache recipe](../recipes/atom_vllm/DeepSeek-V4.1-Flash-LMCache-Byte-Offload.md).
 DP attention supports text requests and prefill TBO.
 Compilation level 3 is admitted with FULL graphs or eager execution; the
 [AgentX recipe](../recipes/DeepSeek-V4.1-Flash-Agentic.md) records TP2/TP4
@@ -154,25 +211,25 @@ the CPU; moving the lookup to HBM and fusing it further is future work.
 `--tensor-parallel-size 4 --enable-dp-attention` starts four attention ranks,
 each with TP1 attention, embeddings and output head. Tensor-sharded routed
 experts exchange activations through the existing DP gather/scatter transport.
-For five-token DSpark, keep BF16 KV and the FP8 index plane:
+For five-token DSpark, use the FP8 KV cache (BF16 also works) and the FP4 or
+FP8 index plane:
 
 ```bash
 HIP_VISIBLE_DEVICES=0,1,2,3 python -m atom.entrypoints.openai_server \
   --model /mnt/DeepSeek-V4.1-Flash \
   --tensor-parallel-size 4 --enable-dp-attention \
-  --kv-cache-dtype bf16 --index-cache-dtype fp8 \
+  --kv-cache-dtype fp8 --index-cache-dtype fp4 \
   --method dspark --num-speculative-tokens 5 \
   --level 3 --cudagraph-mode FULL \
   --max-num-seqs 64 --max-num-batched-tokens 16384 \
   --attn-prefill-chunk-size 16384
 ```
 
-Idle ranks participate in collectives using empty cache-request metadata in the
-same pool buffers that graph capture used. Padding rows carry batch ID -1 and
-sentinel write plans, so captured attention kernels neither read nor write state.
-The runner's dummy query segment remains nonempty for sampling and DSpark to
-select a valid anchor row. Startup warmup,
-before pool allocation, continues to use its private scratch cache.
+Idle ranks schedule no request: every row they run is padding, in the same pool
+buffers that graph capture used. Padding rows carry batch ID -1 and sentinel
+write plans, so captured attention kernels neither read nor write state.
+Startup warmup, before pool allocation, continues to use its private scratch
+cache.
 
 Engram follows the attention TP group: under DPA each rank reads all hash
 heads for its own requests. Each Flash rank registers about 183 GiB of mapped
@@ -192,8 +249,7 @@ TP4 with the default DP size of 1 launches four DP-attention ranks and is accept
 Plain TP and effective single-rank DPA are rejected. Microbatches use
 the configured compilation level; decode keeps its CUDA Graph path.
 The existing `ATOM_TBO_PREFILL_MIN_TOKENS` threshold applies.
-`ATOM_TBO_PREFILL_TOKEN_SPLIT=1` is the default and can split within a request;
-set it to `0` to split only at request boundaries. Eligibility
+A prefill splits at its token midpoint, within a request if one straddles it. Eligibility
 is agreed across DP ranks; an idle or incompatible peer selects ordinary execution.
 
 Parent preparation and TBO children both preserve the explicit prefill phase.
@@ -292,7 +348,9 @@ Every decoder layer's window starts at the tail (`swa_replay_start`): a tail
 row at position `i` reads `[max(s, i - W + 1), i]`, `s` the tail's first
 position. A forward that does not finish its prompt
 (`ScheduledBatch.is_final_chunk`) runs nothing past the encoder but layer 20's
-compression: no kernel of the decoder's attention or FFN. Layer 39's queries
+compression: no kernel of the decoder's attention or FFN -- except under DP
+attention, where, while another rank runs the decoder, it runs the decoder on
+its tail of padding so every MoE collective has all ranks (see below). Layer 39's queries
 are fewer than its KV rows (`QueryRows`): the rows are gathered in one launch
 (`token_layout.gather_rows`), the index lists built over all KV rows with every
 other row's batch id -1, so the queries' lists come out adjacent, and attention
@@ -320,9 +378,34 @@ With `--no-decoder-swa-bounded-replay` the runtime model compiles its forward
 as one graph (`runtime._Backbone`), as before. Otherwise layers 0..19 and
 21..38 are two graphs (`_EarlyLayers`, `_LateLayers`, each with its own
 compile-cache key) and layers 20 and 39 run between and after them, where a
-replay cuts their rows. Decode, warmup, draft, TBO, DP attention and padded steps run every
-layer on every row. After a replay only each finishing request's last row of
-the model output is defined; the LM head reads only those.
+replay cuts their rows. Decode, warmup, draft and TBO-split steps run every
+layer on every row.
+
+The tail is a request bucket. The backend lays it out for the step's
+`running_bs` requests, `W` rows each (`bounded_replay.tail_width`, within the
+token buffer): the finishing requests' rows first, then zero-length padding
+requests and rows no request owns, which repeat a real row
+(`lay_out_tail`, `DeepseekV41MetadataBuilder._publish_decoder`). Every step of
+a `running_bs` publishes at the same addresses, so the decoder -- layer 20's
+attention and FFN through layer 39 -- records once per bucket as a `ReqGraph`
+(`decoder_graph.DecoderGraph`, at `ATOM_DECODER_GRAPH_SIZES`) and replays
+with no Python; any other `running_bs`, a step with image rows, an FP8 index
+plane, or a decoder reading a selection carried off the encoder runs the same
+layout eagerly. The runner records the buckets after the token graphs
+(`ModelRunner._record_prefill_req_graphs`).
+
+Under DP attention a prefill replays too. The decoder's MoE collectives are
+sized by every rank's rows, which a tail changes. `running_bs` is the group's,
+so every prefilling rank runs the same tail width and request count, and a rank
+still decoding runs its own rows: each derives that table from the step's one
+packed DP sync, which carries every rank's prefill flag and the requests whose
+prompt it finishes (`sync_dp_metadata`), and runs each stage under it
+(`bounded_replay.decoder_stages`, `run_decoder_stages`,
+`ForwardContext.use_dp_stage`). While any rank runs the decoder -- one finishing
+a prompt, or one still decoding -- a rank finishing none runs it on its tail of
+padding (a recording of its own under DP); when none does, every rank skips
+it. After a replay only each finishing request's last row of the model output
+is defined; the LM head reads only those.
 
 Accuracy: this is not a full prefill. In every decoder layer the tail's rows
 see a window truncated at the tail start, so from layer 21 on even the last

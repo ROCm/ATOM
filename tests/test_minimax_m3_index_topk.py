@@ -8,8 +8,10 @@ against another kernel -- a comparison can only catch a defect the two
 implementations do not share, and the second implementation was removed once
 it lost.
 
-One test breaks that rule on purpose:
-`test_the_two_selectors_agree_where_the_dispatch_switches`. Two selectors are
+Two tests break that rule on purpose:
+`test_the_two_selectors_agree_where_the_dispatch_switches` and its prefill
+counterpart `test_the_prefill_selectors_agree_where_the_dispatch_switches`.
+Two selectors are
 live again, chosen by row width, and the dispatch's whole claim is that the
 cheaper one computes the same answer -- so agreement between them is the
 property, not a stand-in for one.
@@ -279,14 +281,26 @@ def test_emitted_order_is_full_blocks_by_score_then_the_partial_tail():
     kw = _inputs(qlens, prefixes, heads, "cuda")
     total_q, max_block = sum(qlens), triton.cdiv(kw["max_seq_len"], SPARSE_BLOCK_SIZE)
     score = torch.empty((heads, total_q, max_block), dtype=torch.float32, device="cuda")
-    q_tiles = triton.cdiv(kw["max_query_len"], m.SCORE_BLOCK_SIZE_Q)
-    cb = m._score_chunk_blocks(max_block, q_tiles, len(qlens), heads, torch.device("cuda"))  # fmt: skip
+    config = m._prefill_score_config(
+        m.get_gfx_runtime(),
+        kw["index_kv_cache"].dtype in m._FP8_DTYPES,
+        kw["max_query_len"],
+        max_block,
+        len(qlens),
+        heads,
+        m._compute_units(kw["idx_q"].device.index),
+    )
+    q_tiles = triton.cdiv(kw["max_query_len"], config.block_size_q)
+    cb = config.chunk_blocks
     m._index_block_score_kernel[(q_tiles, len(qlens) * heads, triton.cdiv(max_block, cb))](
         kw["idx_q"], kw["index_kv_cache"], score, kw["block_table"], kw["cu_seqlens_q"],
         kw["seq_lens"], kw["prefix_lens"], heads, HEAD_DIM, kw["sm_scale"], cb,
         *kw["idx_q"].stride(), *kw["index_kv_cache"].stride(), *score.stride(),
-        kw["block_table"].stride(0), BLOCK_SIZE_Q=m.SCORE_BLOCK_SIZE_Q,
-        BLOCK_SIZE_K=SPARSE_BLOCK_SIZE, num_stages=m.SCORE_NUM_STAGES,
+        kw["block_table"].stride(0), BLOCK_SIZE_Q=config.block_size_q,
+        BLOCK_SIZE_K=SPARSE_BLOCK_SIZE, STORE_GROUP=config.store_group,
+        PREFETCH_PAGES=config.prefetch_pages,
+        POST_REDUCE_SCALE=config.post_reduce_scale,
+        num_warps=config.num_warps, num_stages=config.num_stages,
     )  # fmt: skip
     idx, sbt, _ = m.minimax_m3_index_topk(**kw, emit_sparse_block_table=True)
 
@@ -496,44 +510,51 @@ class TestPerForwardHoist:
         assert self._call(owner, "decode", 4, 4, 2, 1) is not got
 
 
-class TestSelectorDispatch:
-    """`_aiter_selector_wins`: which selector a row width is cheaper on.
+def test_aiter_support_is_asked_once_per_width_k_and_device(monkeypatch):
+    """Steps of any length share one cached answer per (width, k, device); bounds
+    shorter than the rows decline before the cache."""
+    asked, ran = [], []
 
-    The thresholds are a fit to measured device time (the table beside them);
-    what is asserted is only that it is applied as stated -- monotone in width,
-    stricter when the call also emits.
-    """
+    def supported(score, bounds, idx, k):
+        asked.append(score.shape[1])
+        return score.shape[1] <= 512
 
-    def test_narrow_rows_stay_on_triton(self):
-        for width in (1, 64, 512, m._AITER_MIN_WIDTH - 1):
-            assert not m._aiter_selector_wins(width, emit=False)
-            assert not m._aiter_selector_wins(width, emit=True)
+    monkeypatch.setattr(m, "_AITER_SERVES", {})
+    monkeypatch.setattr(
+        m, "_small_k_selector", lambda: (lambda *a: ran.append(a[0].shape), supported)
+    )
 
-    def test_emission_raises_the_bar(self):
-        between = m._AITER_MIN_WIDTH
-        assert between < m._AITER_MIN_WIDTH_WITH_EMIT
-        assert m._aiter_selector_wins(between, emit=False)
-        assert not m._aiter_selector_wins(between, emit=True)
+    def select(heads, total_q, width, bounds=None):
+        meta = {"device": "meta"}
+        return m._select_with_aiter(
+            torch.empty(heads, total_q, width, **meta),
+            torch.empty(heads, total_q, TOPK, dtype=torch.int32, **meta),
+            torch.empty(bounds or heads * total_q, dtype=torch.int32, **meta),
+            TOPK,
+            0,
+            1,
+        )
 
-    def test_wide_rows_take_aiter(self):
-        for width in (m._AITER_MIN_WIDTH_WITH_EMIT, 8192):
-            assert m._aiter_selector_wins(width, emit=False)
-            assert m._aiter_selector_wins(width, emit=True)
+    assert [select(4, t, 300) for t in (1024, 2048, 3001)] == [True] * 3
+    assert [select(4, t, 600) for t in (1024, 2048)] == [False] * 2
+    assert asked == [300, 600] and len(m._AITER_SERVES) == 2
+    assert not select(1, 8, 300, bounds=4)  # decode bounds shorter than the rows
+    assert asked == [300, 600] and len(ran) == 3
 
 
 @gpu
-def test_the_two_selectors_agree_where_the_dispatch_switches():
+def test_the_two_selectors_agree_where_the_dispatch_switches(monkeypatch):
     """Above the width threshold both paths must return the same selection.
 
     The dispatch claims only that aiter computes the same answer more cheaply,
     so agreement is the property. 262144 tokens is 2048 columns, the first
-    width `_aiter_selector_wins` takes with emission on.
+    width `_aiter_selector_wins` takes with emission on
+    (`_AITER_MIN_WIDTH_WITH_EMIT`, in decode and prefill alike; prefill without
+    emission switches at `_AITER_MIN_PREFILL_WIDTH`, exercised below).
     """
     from atom.model_ops.minimax_m3 import index_topk as m2
     from atom.model_ops.minimax_m3.sparse_attn import make_sparse_decode_metadata
 
-    if m2.topk_per_row_small_k is None:
-        pytest.skip("aiter's small-k selector is not installed")
     batch, heads, ctx = 2, 1, m2._AITER_MIN_WIDTH_WITH_EMIT * SPARSE_BLOCK_SIZE
     kw = _inputs([1] * batch, [ctx - 1] * batch, heads, "cuda")
     md = make_sparse_decode_metadata(
@@ -553,8 +574,24 @@ def test_the_two_selectors_agree_where_the_dispatch_switches():
             n_valid_column_per_row=bounds,
         )  # fmt: skip
 
+    # Spied so a declined aiter call (False -> Triton fallback) cannot make the
+    # comparison pass with Triton on both sides.
+    served = []
+    original_select = m2._select_with_aiter
+
+    def tracked_select(*a, **k):
+        ok = original_select(*a, **k)
+        served.append(ok)
+        return ok
+
+    monkeypatch.setattr(m2, "_select_with_aiter", tracked_select)
+
     ait_idx, ait_bt, ait_ctx = run(md.n_valid_column_per_row)
+    aiter_served = bool(served) and all(served)
+    assert aiter_served, "the bounds-enabled decode call was not served by aiter"
+    served.clear()
     tri_idx, tri_bt, tri_ctx = run(None)
+    assert not served, "the reference run must stay on Triton"
     rows = heads * batch
     assert torch.equal(
         torch.sort(ait_idx.reshape(rows, TOPK), dim=1).values,
@@ -562,3 +599,489 @@ def test_the_two_selectors_agree_where_the_dispatch_switches():
     )
     assert torch.equal(ait_ctx, tri_ctx)
     assert torch.equal(ait_bt, tri_bt)
+
+
+@gpu
+@pytest.mark.parametrize(
+    "width,emit,past_work_gate",
+    [
+        (m._AITER_MIN_PREFILL_WIDTH, False, False),
+        (m._AITER_MIN_PREFILL_WIDTH + 252, False, False),
+        (640, True, True),
+        (m._AITER_MIN_WIDTH_WITH_EMIT, True, True),
+    ],
+)
+def test_the_prefill_selectors_agree_where_the_dispatch_switches(
+    monkeypatch, width, emit, past_work_gate
+):
+    """Prefill counterpart of the decode agreement test (valarLip review, #3788).
+
+    At each prefill gate, the aiter selector must return the same selection as
+    the Triton fallback -- the dispatch's only claim is that the cheaper one
+    computes the same answer. Each gate is tested with the emission it governs:
+    ``_AITER_MIN_PREFILL_WIDTH`` (512, and a ragged width past it) without
+    emission, and with emission W640 and W2048 on a chunk whose rows * width
+    just passes ``_AITER_MIN_CELLS_PER_CU`` per CU (~6.6K / ~2K rows on 256
+    CUs) -- up to W2048 an emitting prefill at or below that work stays on
+    Triton, so comparing it there would be vacuous. (Past W2048 an emitting
+    prefill takes aiter at any row count; that route's agreement is covered
+    by the wide-W bench in the PR, not here.)
+    Ragged prefixes, and the page-16 SHUFFLE emitted table
+    (``pages_per_block=8``, ``block_page_stride=8`` -- the
+    ``minimax_m3_index_topk`` defaults).
+
+    Restricted to gfx950, where the prefill gate lives (on gfx942/gfx1250 these
+    shapes stay on Triton, so the comparison would be vacuous). The bounds-enabled
+    run is spied to assert aiter actually served it, so a silent fall back to
+    Triton cannot make the test pass for free. Scores can tie at a block boundary,
+    so the primary assertion is the selected block-id SET per row (sorted), which
+    a tie-break cannot change; the emitted table and sparse context match exactly.
+    """
+    if m.get_gfx_runtime() != "gfx950":
+        pytest.skip("the prefill aiter crossover is gfx950-only")
+
+    from atom.model_ops.minimax_m3.index_topk import minimax_m3_index_topk
+    from atom.model_ops.minimax_m3.sparse_attn import make_sparse_prefill_metadata
+
+    bs = SPARSE_BLOCK_SIZE
+    # Ragged q-lens and prefixes, every row exactly `width` valid blocks so the
+    # prefill dispatch routes to aiter at this width.
+    qlens = [8, 5, 11, 3]
+    if past_work_gate:
+        # Four ragged requests whose selector rows just pass the work gate.
+        need = m._compute_units(0) * m._AITER_MIN_CELLS_PER_CU // width + 64
+        qlens = [need // 4 + d for d in (40, -24, 8, -24)]
+    prefixes = [width * bs - q for q in qlens]
+    kw = _inputs(qlens, prefixes, 1, "cuda")
+    md = make_sparse_prefill_metadata(
+        cu_seqlens_q=kw["cu_seqlens_q"],
+        seq_lens=kw["seq_lens"],
+        block_table=kw["block_table"],
+        slot_mapping=torch.zeros(sum(qlens), dtype=torch.int64, device="cuda"),
+        max_query_len=kw["max_query_len"],
+        max_seq_len=kw["max_seq_len"],
+        num_prefills=len(qlens),
+        num_prefill_tokens=sum(qlens),
+        num_idx_heads=1,
+    )
+
+    served = []
+    original_select = m._select_with_aiter
+
+    def tracked_select(*a, **k):
+        # Record whether aiter actually served the call: `_select_with_aiter`
+        # returns False when aiter declines, and `_launch_select` then falls back
+        # to Triton, so an attempted call alone is not service.
+        ok = original_select(*a, **k)
+        served.append(ok)
+        return ok
+
+    monkeypatch.setattr(m, "_select_with_aiter", tracked_select)
+
+    ait = minimax_m3_index_topk(
+        **kw,
+        emit_sparse_block_table=emit,
+        n_valid_column_per_row=md.n_valid_column_per_row,
+    )
+    aiter_served = bool(served) and all(served)
+    assert aiter_served, "the bounds-enabled prefill call was not served by aiter"
+    served.clear()
+    tri = minimax_m3_index_topk(
+        **kw, emit_sparse_block_table=emit, n_valid_column_per_row=None
+    )
+    assert not served, "the reference run must stay on Triton"
+
+    ait_idx, tri_idx = (ait[0], tri[0]) if emit else (ait, tri)
+    rows = ait_idx.reshape(-1, TOPK).shape[0]
+    assert torch.equal(
+        torch.sort(ait_idx.reshape(rows, TOPK), dim=1).values,
+        torch.sort(tri_idx.reshape(rows, TOPK), dim=1).values,
+    )
+    if emit:
+        assert torch.equal(ait[2], tri[2])  # sparse ctx
+        assert torch.equal(ait[1], tri[1])  # emitted block table
+
+
+@gpu
+@pytest.mark.parametrize(
+    "S,heads,width",
+    [
+        (8, 2, 70),
+        (1, 2, m._AITER_MIN_WIDTH_WITH_EMIT + 252),
+        (8, 1, m._AITER_MIN_WIDTH_WITH_EMIT + 252),
+    ],
+)
+def test_pad_rows_of_a_padded_step_emit_nothing_and_live_rows_are_unchanged(
+    monkeypatch, S, heads, width
+):
+    """A decode step padded from 3 to 6 requests (pad rows length 0, a poisoned block
+    table), on both selectors: a pad row emits context 0 and page 0 and never reads
+    its table; a live row's context is the closed form of its selection. The wide
+    case must actually be served by aiter's selector, and agree with Triton."""
+    live_lens = [width * SPARSE_BLOCK_SIZE - 5, 300 + S, 9 * SPARSE_BLOCK_SIZE + S]
+    batch, live = 6, len(live_lens)
+    dev = "cuda"
+    seq = torch.zeros(batch, dtype=torch.int32, device=dev)
+    seq[:live] = torch.tensor(live_lens, dtype=torch.int32)
+    table = torch.full((batch, width), 0x7FFFFFFF, dtype=torch.int32, device=dev)
+    table[:live] = torch.randperm(10_000, device=dev)[: live * width].reshape(live, -1).int()  # fmt: skip
+    total_q = batch * S
+    score = torch.randn(heads, total_q, width, device=dev)
+    nvalid = m.build_n_valid_column_per_row(
+        seq, seq, batch=batch, total_q=total_q, num_idx_heads=heads, decode_max_q=S
+    )
+
+    served = []
+    real, supported = m._small_k_selector()
+
+    def served_by(*a):
+        served.append(1)
+        return real(*a)
+
+    monkeypatch.setattr(m, "_small_k_selector", lambda: (served_by, supported))
+    monkeypatch.setattr(m, "_AITER_SERVES", {})
+
+    def run(bounds):
+        topk_idx = torch.empty((heads, total_q, TOPK), dtype=torch.int32, device=dev)
+        (sbt, sctx), args = m._alloc_emit(total_q, heads, TOPK, table, True, dev, 1)
+        m._launch_select(
+            score, topk_idx, seq, seq, batch, TOPK, 0, 1, table, (sbt, sctx, *args[2:]),
+            heads, rows_per_req=S, decode_max_q=S,
+            block_size_k=m.DECODE_TOPK_BLOCK_SIZE_K, num_warps=m.DECODE_TOPK_NUM_WARPS,
+            emit=True, block_page_stride=1, n_valid_column_per_row=bounds,
+            pages_per_block=1,
+        )  # fmt: skip
+        return topk_idx, sbt, sctx
+
+    tri_idx, tri_bt, tri_ctx = run(None)
+    assert not served
+    ait_idx, ait_bt, ait_ctx = run(nvalid)
+    assert bool(served) == (width >= m._AITER_MIN_WIDTH_WITH_EMIT)
+    rows = heads * total_q
+    assert torch.equal(
+        torch.sort(ait_idx.reshape(rows, TOPK), dim=1).values,
+        torch.sort(tri_idx.reshape(rows, TOPK), dim=1).values,
+    )
+    for bt, ctx in ((tri_bt, tri_ctx), (ait_bt, ait_ctx)):
+        n = live * S * heads
+        # live rows (token-major, head-minor): the closed form of the context
+        for r in range(live * S):
+            b, t = divmod(r, S)
+            causal = live_lens[b] - S + t + 1
+            last = (causal - 1) // SPARSE_BLOCK_SIZE
+            want = (min(TOPK, last + 1) - 1) * SPARSE_BLOCK_SIZE + causal - last * SPARSE_BLOCK_SIZE  # fmt: skip
+            assert ctx[r * heads : (r + 1) * heads].tolist() == [want] * heads
+        # pad rows: nothing, and no poisoned page id got out
+        assert int(ctx[n:].abs().max()) == 0 and int(bt[n:].abs().max()) == 0
+        assert int(bt[:n].max()) < 10_000 * 8 * heads
+    assert torch.equal(ait_ctx, tri_ctx) and torch.equal(ait_bt, tri_bt)
+
+
+@gpu
+@pytest.mark.parametrize(
+    "q_len,prefix_len,heads",
+    [
+        (4104, 238336, 1),
+        (16384, 65536, 4),
+        (32768, 49152, 4),
+    ],
+)
+def test_gfx1250_wave32_selector_matches_prefill_fallback(
+    monkeypatch, q_len, prefix_len, heads
+):
+    if m.get_gfx_runtime() != "gfx1250":
+        pytest.skip("gfx1250 wave32 selector regression")
+    m._small_k_selector()
+
+    kw = _inputs([q_len], [prefix_len], heads, "cuda")
+    bounds = m.build_n_valid_column_per_row(
+        kw["cu_seqlens_q"],
+        kw["prefix_lens"],
+        batch=1,
+        total_q=q_len,
+        num_idx_heads=heads,
+        decode_max_q=0,
+    )
+    used_aiter = False
+    original_select = m._select_with_aiter
+
+    def tracked_select(*args, **kwargs):
+        # Served, not merely attempted: a declined call returns False and falls
+        # back to Triton.
+        nonlocal used_aiter
+        used_aiter = original_select(*args, **kwargs)
+        return used_aiter
+
+    monkeypatch.setattr(m, "_select_with_aiter", tracked_select)
+    candidate = m.minimax_m3_index_topk(
+        **kw,
+        emit_sparse_block_table=True,
+        n_valid_column_per_row=bounds,
+    )
+    assert used_aiter
+
+    fallback = m.minimax_m3_index_topk(
+        **kw,
+        emit_sparse_block_table=True,
+        n_valid_column_per_row=None,
+    )
+    assert all(torch.equal(a, b) for a, b in zip(candidate, fallback))
+
+
+@gpu
+def test_page128_prefill_emit_uses_aiter_or_fallback_without_parallel_workspace(
+    monkeypatch,
+):
+    """MXFP4's one-page output is too small to alias as parallel-topk workspace."""
+    if m.get_gfx_runtime() != "gfx1250":
+        pytest.skip("gfx1250 page-128 selector regression")
+
+    rows, width = 4096, 1280
+    dev = "cuda"
+    score = torch.randn((1, rows, width), device=dev)
+    row_starts = torch.tensor([0, rows], dtype=torch.int32, device=dev)
+    prefix = width * SPARSE_BLOCK_SIZE - rows
+    row_prefix = torch.tensor([prefix], dtype=torch.int32, device=dev)
+    block_table = torch.arange(width, dtype=torch.int32, device=dev)[None, :]
+    bounds = m.build_n_valid_column_per_row(
+        row_starts,
+        row_prefix,
+        batch=1,
+        total_q=rows,
+        num_idx_heads=1,
+        decode_max_q=0,
+    )
+
+    def run(n_valid):
+        topk_idx = torch.empty((1, rows, TOPK), dtype=torch.int32, device=dev)
+        (sparse_bt, sparse_ctx), emit_args = m._alloc_emit(
+            rows, 1, TOPK, block_table, True, dev, pages_per_block=1
+        )
+        m._launch_select(
+            score,
+            topk_idx,
+            row_starts,
+            row_prefix,
+            1,
+            TOPK,
+            INIT,
+            LOCAL,
+            block_table,
+            emit_args,
+            1,
+            rows_per_req=rows,
+            decode_max_q=0,
+            block_size_k=m._prefill_topk_block_size_k(width),
+            num_warps=m.PREFILL_TOPK_NUM_WARPS,
+            emit=True,
+            block_page_stride=1,
+            n_valid_column_per_row=n_valid,
+            pages_per_block=1,
+        )
+        return topk_idx, sparse_bt, sparse_ctx
+
+    aiter_out = run(bounds)
+    monkeypatch.setattr(
+        m,
+        "_launch_parallel_prefill_selector",
+        lambda *args, **kwargs: pytest.fail(
+            "page-128 output cannot provide parallel-selector workspace"
+        ),
+    )
+    fallback_out = run(None)
+    assert all(torch.equal(a, b) for a, b in zip(aiter_out, fallback_out))
+
+
+@gpu
+@pytest.mark.parametrize("heads", [1, 4])
+@pytest.mark.parametrize("strided_q", [False, True])
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "qlens,prefixes,q_zero",
+    [
+        ([1], [128], False),
+        ([129, 17, 0], [127, 4096, 0], False),
+        ([257], [4096], True),
+        ([1703, 717], [120832, 114432], False),
+        ([640] * 4, [32256] * 4, False),
+        ([2517], [102784], False),
+        ([2858], [501632], False),
+        ([4104], [238336], False),
+        ([2331], [343936], True),
+        ([2858, 2331], [501632, 343936], False),
+    ],
+)
+def test_prefill_launch_policy_preserves_scores_and_selection(
+    monkeypatch, heads, strided_q, cache_dtype, qlens, prefixes, q_zero
+):
+    """Compare the tuned launch with `_default_prefill_score_config`'s launch."""
+    import triton
+
+    if m.get_gfx_runtime() != "gfx1250":
+        pytest.skip("gfx1250 launch-policy regression")
+    kw = _inputs(qlens, prefixes, heads, "cuda")
+    q = kw["idx_q"]
+    if strided_q:
+        storage = torch.empty(
+            (q.shape[0], heads * 2, HEAD_DIM), dtype=q.dtype, device=q.device
+        )
+        storage[:, 1 : heads + 1].copy_(q)
+        q = storage[:, 1 : heads + 1]
+        kw["idx_q"] = q
+    if q_zero:
+        q.zero_()
+    cache = kw["index_kv_cache"].to(cache_dtype)
+    kw["index_kv_cache"] = cache
+    # Check that logical and physical page ids are not accidentally conflated.
+    kw["block_table"] = torch.randperm(
+        cache.shape[0], dtype=torch.int32, device=q.device
+    ).reshape(kw["block_table"].shape)
+    total_q = sum(qlens)
+    max_block = triton.cdiv(kw["max_seq_len"], SPARSE_BLOCK_SIZE)
+    valid_counts = torch.cat(
+        [
+            (torch.arange(length, device=q.device) + prefix + SPARSE_BLOCK_SIZE)
+            // SPARSE_BLOCK_SIZE
+            for length, prefix in zip(qlens, prefixes)
+        ]
+    )
+    valid = (
+        torch.arange(max_block, device=q.device)[None, None, :]
+        < valid_counts[None, :, None]
+    ).expand(heads, -1, -1)
+
+    def score(block_q, chunk, warps, stages, kernel_config):
+        q_tiles = triton.cdiv(kw["max_query_len"], block_q)
+        store_group, prefetch_pages, post_reduce_scale = kernel_config
+        result = torch.full((heads, total_q, max_block), float("nan"), device=q.device)
+        m._index_block_score_kernel[
+            (q_tiles, len(qlens) * heads, triton.cdiv(max_block, chunk))
+        ](
+            q,
+            cache,
+            result,
+            kw["block_table"],
+            kw["cu_seqlens_q"],
+            kw["seq_lens"],
+            kw["prefix_lens"],
+            heads,
+            HEAD_DIM,
+            kw["sm_scale"],
+            chunk,
+            *q.stride(),
+            *cache.stride(),
+            *result.stride(),
+            kw["block_table"].stride(0),
+            BLOCK_SIZE_Q=block_q,
+            BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
+            STORE_GROUP=store_group,
+            PREFETCH_PAGES=prefetch_pages,
+            POST_REDUCE_SCALE=post_reduce_scale,
+            num_warps=warps,
+            num_stages=stages,
+        )
+        return result
+
+    arch, is_fp8 = m.get_gfx_runtime(), cache_dtype in m._FP8_DTYPES
+    policy_args = (
+        arch,
+        is_fp8,
+        kw["max_query_len"],
+        max_block,
+        len(qlens),
+        heads,
+        m._compute_units(q.device.index),
+    )
+    old_config = m._prefill_policy._default_prefill_score_config(*policy_args)
+    score_config = m._prefill_score_config(*policy_args)
+    kernel_config = (
+        score_config.store_group,
+        score_config.prefetch_pages,
+        score_config.post_reduce_scale,
+    )
+    old_score = score(
+        old_config.block_size_q,
+        old_config.chunk_blocks,
+        old_config.num_warps,
+        old_config.num_stages,
+        (
+            old_config.store_group,
+            old_config.prefetch_pages,
+            old_config.post_reduce_scale,
+        ),
+    )
+    new_score = score(
+        score_config.block_size_q,
+        score_config.chunk_blocks,
+        score_config.num_warps,
+        score_config.num_stages,
+        kernel_config,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(old_score[valid]).all()
+    assert torch.equal(old_score[valid], new_score[valid])
+
+    # Exercise the production wrapper too; do not validate only a raw launch.
+    parallel_launches = []
+    real_parallel_launch = m._launch_parallel_prefill_selector
+
+    def tracked_parallel_launch(*args, **kwargs):
+        parallel_launches.append(1)
+        return real_parallel_launch(*args, **kwargs)
+
+    monkeypatch.setattr(m, "_launch_parallel_prefill_selector", tracked_parallel_launch)
+    new_outputs = m.minimax_m3_index_topk(**kw, emit_sparse_block_table=True)
+    if qlens == [2858, 2331] and heads == 1:
+        assert parallel_launches
+    expect_parallel = m._parallel_prefill_selector_wins(
+        arch=arch,
+        width=max_block,
+        query_rows=total_q,
+        compute_units=m._compute_units(q.device.index),
+        emit=True,
+        topk=TOPK,
+        num_idx_heads=heads,
+        decode_max_q=0,
+        pages_per_block=m.PAGES_PER_SPARSE_BLOCK,
+    )
+    assert bool(parallel_launches) is expect_parallel
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            m,
+            "_prefill_score_config",
+            m._prefill_policy._default_prefill_score_config,
+        )
+        patch.setattr(m, "_parallel_prefill_selector_wins", lambda **kwargs: False)
+        old_outputs = m.minimax_m3_index_topk(**kw, emit_sparse_block_table=True)
+    torch.cuda.synchronize()
+    for old_output, new_output in zip(old_outputs, new_outputs):
+        assert torch.equal(old_output, new_output)
+
+
+@gpu
+@pytest.mark.parametrize("q_zero", [False, True])
+@pytest.mark.parametrize(
+    "q_len,prefix_len",
+    [(2369, 95_935), (2517, 102_784), (2688, 128_384)],
+)
+def test_gfx1250_issue_341_tp4_launch_is_bit_exact(
+    monkeypatch, q_zero, q_len, prefix_len
+):
+    """The measured #341 launch changes only geometry, including tie-heavy rows."""
+    if m.get_gfx_runtime() != "gfx1250":
+        pytest.skip("gfx1250 #341 launch regression")
+    kw = _inputs([q_len], [prefix_len], 1, "cuda")
+    kw["index_kv_cache"] = kw["index_kv_cache"].to(torch.float8_e4m3fn)
+    if q_zero:
+        kw["idx_q"].zero_()
+
+    tuned = m.minimax_m3_index_topk(**kw, emit_sparse_block_table=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            m,
+            "_prefill_score_config",
+            m._prefill_policy._default_prefill_score_config,
+        )
+        previous = m.minimax_m3_index_topk(**kw, emit_sparse_block_table=True)
+    torch.cuda.synchronize()
+    assert all(torch.equal(a, b) for a, b in zip(tuned, previous))

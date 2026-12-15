@@ -21,6 +21,7 @@ from atom.kv_transfer.disaggregation.types import (
     LoadOperationId,
     ReqId,
     SaveOperationId,
+    StateTouchId,
 )
 
 
@@ -135,6 +136,11 @@ class NativeStateTransfer:
     boundary_tokens: int
     prefix_hash: int
     destination_slot: int | None = None
+    # PAGE only, no image: a load whose window state is rebuilt by a bounded
+    # replay (`Sequence.replay_kv_load`), or a save beside that replay, which
+    # stores no image (`stores_state_images`). `unit_ids` is empty and nothing
+    # is restored; a load's retrieve runs under the request's KV-only lookup.
+    kv_only: bool = False
 
 
 @dataclass
@@ -144,7 +150,8 @@ class LMCacheReqMeta:
     req_id: ReqId
     # Token ids covering the prefix being moved (used to derive chunk-256 keys via
     # LMCache's ChunkedTokenDatabase). For load: prompt[:lmcache_cached_tokens];
-    # for save: computed token ids.
+    # for save: computed token ids. Transports with a different wire representation
+    # define their request metadata separately.
     token_ids: list[int]
     # The sequence's GPU block table (logical block ids). A chunk spanning token
     # range [start, end) maps to blocks block_ids[start // bs : ceil(end / bs)].
@@ -171,6 +178,11 @@ class LMCacheReqMeta:
     # reclaim it.
     dispatched_at: float | None = None
     dispatch_clock: str | None = None
+    # A save covering KV this step's forward computes: the worker submits it
+    # behind that forward (`after_forward`) instead of before it.
+    after_forward: bool = False
+    # The prompt's media identity (`tier_cache_salt`), part of every key.
+    cache_salt: str = ""
 
 
 class LMCacheOffloadMetadata(ConnectorMetadata):
@@ -192,6 +204,7 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         "lookup_requests_in_step",
         "state_loads",
         "state_stores",
+        "state_touches",
     )
 
     def __init__(self) -> None:
@@ -210,6 +223,13 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         # generation) is what the source-release and index reports carry back to
         # settle the pin and index the hash.
         self.state_stores: list[tuple] = []
+        # When and on which clock the scheduler took this step's state stores
+        # and loads, as a KV save's `dispatched_at`: their deadline counts from it.
+        self.state_dispatched_at: float | None = None
+        self.state_dispatch_clock: str | None = None
+        # StateTouchId per voted state image, refreshed and reported by each
+        # worker.
+        self.state_touches: list[StateTouchId] = []
 
     def add_request(self, meta: LMCacheReqMeta) -> None:
         self.requests.append(meta)

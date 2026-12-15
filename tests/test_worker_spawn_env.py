@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The GPU environment a worker starts with (``atom.process_env.gpu_worker_env``)
+and the three places that spawn GPU workers, each driven with a fake process
+that records the environment at ``start()`` instead of spawning one."""
+
+import os
+import pickle
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch.distributed as dist
+
+from atom.diffusion.config import DiffusionConfig
+from atom.diffusion.engine import core_manager
+from atom.model_engine import tp_multinode
+from atom.model_engine.arg_utils import EngineArgs
+from atom.process_env import gpu_worker_env, scoped_env
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from aiter_stub import stubbed_aiter
+
+with stubbed_aiter():
+    import atom.model_engine.async_proc as async_proc_module
+
+VAR = "HSA_USERPTR_FOR_PAGED_MEM"
+
+
+@pytest.fixture(autouse=True)
+def _launcher_env(monkeypatch):
+    monkeypatch.delenv(VAR, raising=False)
+
+
+class _Recorder:
+    """A multiprocessing context whose processes only note the value of the
+    variable as ``start()`` is called."""
+
+    def __init__(self):
+        self.at_start = []
+        self.log_level_at_start = []
+
+    def Process(self, *args, **kwargs):
+        recorder = self
+
+        class _Process:
+            name = kwargs.get("name")
+            exitcode = None
+
+            def start(self):
+                recorder.at_start.append(os.environ.get(VAR))
+                recorder.log_level_at_start.append(os.environ.get("ATOM_LOG_LEVEL"))
+
+            def is_alive(self):
+                return True
+
+        return _Process()
+
+    def Barrier(self, parties):
+        return None
+
+
+# -- gpu_worker_env -----------------------------------------------------
+
+
+def test_gpu_worker_env_defaults_to_gtt_backed_host_memory():
+    assert gpu_worker_env() == {VAR: "0"}
+
+
+def test_gpu_worker_env_keeps_the_launchers_value(monkeypatch):
+    monkeypatch.setenv(VAR, "1")
+    assert gpu_worker_env() == {VAR: "1"}
+
+
+def test_gpu_worker_env_scoped_around_a_spawn(monkeypatch):
+    with scoped_env(**gpu_worker_env()):
+        assert os.environ[VAR] == "0"
+    assert VAR not in os.environ
+    monkeypatch.setenv(VAR, "1")
+    with scoped_env(**gpu_worker_env()):
+        assert os.environ[VAR] == "1"
+    assert os.environ[VAR] == "1"
+
+
+# -- AsyncIOProcManager --------------------------------------------------
+
+
+def test_model_runner_workers_start_with_gtt_backed_host_memory(monkeypatch):
+    recorder = _Recorder()
+    manager_cls = async_proc_module.AsyncIOProcManager
+    monkeypatch.setattr(async_proc_module, "get_mp_context", lambda: recorder)
+    monkeypatch.setattr(
+        async_proc_module,
+        "MessageQueue",
+        lambda *a, **k: SimpleNamespace(export_handle=lambda: None),
+    )
+    monkeypatch.setattr(async_proc_module, "init_exit_handler", lambda mgr: None)
+    monkeypatch.setattr(async_proc_module, "BlockTableDeltaEncoder", lambda: None)
+    monkeypatch.setattr("atexit.register", lambda *a, **k: None)
+    for name in (
+        "process_output_sockets",
+        "process_kv_output_sockets",
+        "process_rpc_output_sockets",
+        "monitor_procs",
+    ):
+        monkeypatch.setattr(manager_cls, name, lambda *a, **k: None)
+    monkeypatch.setattr(manager_cls, "_reply_addr", lambda self, i, host: f"ipc://{i}")
+    manager = manager_cls(None, 2, "pkg.ModelRunner", SimpleNamespace())
+    try:
+        assert recorder.at_start == ["0", "0"]
+        assert VAR not in os.environ
+    finally:
+        for sock in manager.side_kv_sockets:
+            sock.close(linger=0)
+
+
+# -- tp_multinode, a worker node's TP ranks -------------------------------
+
+
+def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
+    import atom.config
+
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True)
+    port = store.port
+    info = {
+        "proc_num": 8,
+        "local_proc_num": 4,
+        "engine_id": "e",
+        "env": {},
+        "args": (SimpleNamespace(parallel_config=SimpleNamespace()),),
+        "handle": None,
+        "runner": "pkg.ModelRunner",
+        "kv_output_addrs": [None] * 8,
+        "rpc_output_addrs": [None] * 8,
+    }
+    store.set(tp_multinode.BOOTSTRAP_KEY, pickle.dumps(info))
+    recorder = _Recorder()
+    monkeypatch.setattr(tp_multinode, "get_mp_context", lambda: recorder)
+    monkeypatch.setattr(tp_multinode, "_supervise", lambda *a: 0)
+    monkeypatch.setattr(tp_multinode, "_store", lambda ip, p, t: store)
+    monkeypatch.setattr(atom.config, "get_hf_config", lambda *a, **k: None)
+    args = EngineArgs(
+        tensor_parallel_size=8,
+        tensor_parallel_size_local=4,
+        tensor_parallel_rank=4,
+        data_parallel_master_ip="10.0.0.1",
+        data_parallel_base_port=port,
+    )
+    with stubbed_aiter():
+        assert tp_multinode.serve_remote_tp_ranks(args) == 0
+    assert recorder.at_start == ["0"] * 4
+    assert VAR not in os.environ
+
+
+# -- the diffusion workers -------------------------------------------------
+
+
+def test_diffusion_workers_start_with_gtt_backed_host_memory(monkeypatch):
+    recorder = _Recorder()
+    monkeypatch.setattr(core_manager.mp, "get_context", lambda method: recorder)
+    config = DiffusionConfig(
+        model_path="<test>",
+        pipeline_class="tests.diffusion.test_framework._Pipeline",
+        num_gpus=2,
+        ulysses_degree=2,
+        num_inference_steps=3,
+        log_level="DEBUG",
+    )
+    manager = core_manager.DiffusionCoreManager(config)
+    monkeypatch.setattr(manager, "_await_ready", lambda: None)
+    monkeypatch.setattr(manager._output_thread, "start", lambda: None)
+    try:
+        manager.start()
+    finally:
+        for socket in [*manager._input_sockets, manager._output_socket]:
+            socket.close(linger=0)
+        manager.ctx.term()
+    assert recorder.at_start == ["0", "0"]
+    # the worker's log level still reaches it beside the GPU environment
+    assert recorder.log_level_at_start == ["DEBUG", "DEBUG"]
+    assert VAR not in os.environ

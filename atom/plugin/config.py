@@ -248,6 +248,26 @@ def _normalize_sglang_parallel_config(
     return tp_size, 1, 1, 0, tp_rank
 
 
+def _build_sglang_parallel_config(dp_size: int, dp_rank: int):
+    """Build the ATOM ParallelConfig for one SGLang scheduler process.
+
+    SGLang runs on a single node and starts one process per DP rank, so every
+    rank is local. At construction ParallelConfig reads data_parallel_rank as
+    the first global rank of this node's slice, so build it for the slice
+    starting at 0 and then assign this process's rank, as EngineCoreManager
+    does for native ATOM.
+    """
+    from atom.config import ParallelConfig
+
+    parallel_config = ParallelConfig(
+        data_parallel_size=dp_size,
+        data_parallel_size_local=dp_size,
+    )
+    parallel_config.data_parallel_rank = dp_rank
+    parallel_config.data_parallel_rank_local = dp_rank
+    return parallel_config
+
+
 def _build_atom_speculative_config_from_vllm(vllm_spec_config: Any):
     """Translate vLLM's SpeculativeConfig into ATOM's SpeculativeConfig.
 
@@ -288,17 +308,31 @@ def _build_atom_speculative_config_from_vllm(vllm_spec_config: Any):
 
 
 def _build_atom_speculative_config_from_sglang(server_args: Any, hf_config: Any):
-    """SGLang EAGLE/NEXTN → ATOM ``SpeculativeConfig``.
+    """SGLang speculative decoding → ATOM ``SpeculativeConfig``.
 
-    Native Qwen4Exp returns the unmixed HC bundle only when
-    ``atom_config.speculative_config is not None``. SGLang owns scheduling;
-    this object is that ABI flag plus the Native draft-token horizon
-    (``speculative_num_steps``, not SGLang's ``steps+1`` draft-token count).
+    DeepSeek-V4.1 (DSPARK only): native DSpark's config (method ``dspark``,
+    five drafts, the target checkpoint; `build_v41_dspark_speculative_config`),
+    which sizes the V4.1 pool for the drafts and builds the draft.
+
+    Qwen4Exp (EAGLE/NEXTN): native Qwen4Exp returns the unmixed HC bundle
+    only when ``atom_config.speculative_config is not None``. SGLang owns
+    scheduling; this object is that ABI flag plus the Native draft-token
+    horizon (``speculative_num_steps``, not SGLang's ``steps+1`` draft-token
+    count). Every other model: None.
     """
     algo = getattr(server_args, "speculative_algorithm", None)
     name = str(getattr(algo, "name", algo)).strip().upper()
     if name in {"", "NONE", "NULL", "FALSE"}:
         return None
+
+    from atom.plugin.sglang.deepseek_v41_bridge import (
+        build_v41_dspark_speculative_config,
+        is_deepseek_v41_config,
+    )
+
+    if is_deepseek_v41_config(hf_config):
+        # Native DSpark (`dspark`, five drafts, the target checkpoint).
+        return build_v41_dspark_speculative_config(server_args, hf_config)
 
     text = getattr(hf_config, "text_config", None) or hf_config
     if getattr(text, "model_type", None) not in {"qwen4_exp", "qwen4_exp_text"}:
@@ -327,6 +361,167 @@ def _build_atom_speculative_config_from_sglang(server_args: Any, hf_config: Any)
         model=server_args.model_path,
         num_speculative_tokens=num_spec,
     )
+
+
+def _vllm_kv_transfer_config(config: Any) -> dict:
+    """vLLM's ``KVTransferConfig`` as the plain dict ATOM's Config holds.
+
+    ATOM spells this field as a dict (``atom.config.Config.kv_transfer_config``)
+    and vLLM spells it as a pydantic model, so the two only meet here. Returns
+    an empty dict when vLLM configured no transport, which is what every reader
+    already treats as "off".
+    """
+    kv_transfer_config = getattr(config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return {}
+    if isinstance(kv_transfer_config, dict):
+        translated = dict(kv_transfer_config)
+    else:
+        model_dump = getattr(kv_transfer_config, "model_dump", None)
+        if callable(model_dump):
+            translated = model_dump()
+        else:
+            # The pinned vLLM's `KVTransferConfig` is a pydantic *dataclass*
+            # and has no `model_dump`, so this is the branch that runs. Name
+            # the fields ATOM's gates read rather than reflecting over
+            # everything, so an unexpected shape is an empty dict here instead
+            # of a surprise key downstream.
+            translated = {
+                field: getattr(kv_transfer_config, field)
+                for field in (
+                    "kv_connector",
+                    "kv_role",
+                    "kv_connector_module_path",
+                    "kv_load_failure_policy",
+                    "kv_connector_extra_config",
+                )
+                if getattr(kv_transfer_config, field, None) is not None
+            }
+    # No connector is no transport, whatever else the object carries. vLLM
+    # builds a `KVTransferConfig` before deciding what goes in it, and its
+    # defaults alone (`kv_load_failure_policy`, an empty extra-config) made
+    # this return a truthy dict -- which every reader takes as "a transport is
+    # configured". That is what this docstring has always promised not to do,
+    # and the readers are not all V4.1's: `qwen4_exp_attn` checks a truthy value
+    # against its offload rules (and refuses it under RapidServe), and
+    # `EngineCore` sets `kv_transfer_enabled` from one.
+    if not translated.get("kv_connector"):
+        return {}
+    return translated
+
+
+# vLLM online FP8 flags -> ATOM QuarkOnlineParser format strings
+# (`atom/quant_spec.py`). ATOM's online quantizer does not expose a per-tensor
+# FP8 target; per-token activation / per-channel weight (`ptpc_fp8`) is finer-
+# grained and runs through AITER's PTPC FP8 GEMM on every supported arch.
+# `fp8_per_block` is intentionally left unbridged until verified end-to-end on
+# CDNA (use `--additional-config '{"online_quant_config": {"global_quant_config":
+# "per_block_fp8", ...}}'` when block-scale online quantization is desired).
+_VLLM_ONLINE_FP8_FORMAT_MAP: dict[str, str] = {
+    "fp8": "ptpc_fp8",
+    "fp8_per_channel": "ptpc_fp8",
+    "fp8_per_tensor": "ptpc_fp8",
+}
+
+# Modules kept in checkpoint precision when bridging vLLM online FP8 flags:
+# embeddings/LM/vision towers, `mtp.*`-prefixed draft modules (e.g. Qwen3-Next,
+# Qwen3.5, DeepSeek-V4) plus `*.eh_proj` (DeepSeek/MiMo MTP embedding-hidden
+# projection; DeepSeek/GLM4 MTP draft transformer layers live under
+# `model.layers.<N>` and follow the main model unless excluded via
+# `additional_config["online_quant_config"]`), 3D depthwise conv1d and separate
+# GDN a/b/ba projections, and MoE router gates (`*.mlp.gate` /
+# `*.block_sparse_moe.gate`, scoped with a leading dot so MLP `gate_proj` and
+# `gate_up_proj` still quantize).
+_VLLM_ONLINE_FP8_DEFAULT_EXCLUDES: tuple[str, ...] = (
+    "lm_head",
+    "*embed_tokens*",
+    "*conv1d*",
+    "*in_proj_a*",
+    "*in_proj_b*",
+    "*in_proj_ba*",
+    "*.mlp.gate",
+    "*.mlp.shared_expert_gate",
+    "*.block_sparse_moe.gate",
+    "*.eh_proj",
+    "*mtp*",
+    "*visual*",
+    "*vision_tower*",
+    "*mm_projector*",
+    "*multi_modal_projector*",
+)
+
+
+def _has_checkpoint_quant_config(
+    vllm_model_config: Any, vllm_quant_config: Any
+) -> bool:
+    """True when the checkpoint itself is already quantized on disk."""
+    if getattr(vllm_quant_config, "is_checkpoint_fp8_serialized", False):
+        return True
+    hf_config = getattr(vllm_model_config, "hf_config", None)
+    for cfg in (
+        hf_config,
+        getattr(vllm_model_config, "hf_text_config", None),
+        getattr(hf_config, "text_config", None),
+    ):
+        if cfg is None:
+            continue
+        qcfg = (
+            cfg.get("quantization_config")
+            if isinstance(cfg, dict)
+            else getattr(cfg, "quantization_config", None)
+        )
+        if qcfg:
+            return True
+    return False
+
+
+def _vllm_online_quant_config(config: Any) -> dict[str, Any] | None:
+    """Translate vLLM's online FP8 settings into ATOM's ``online_quant_config``.
+
+    An explicit ``additional_config["online_quant_config"]`` always takes
+    precedence (including an explicit ``None`` to opt out). Pre-quantized
+    checkpoints are left alone so ATOM parses the checkpoint's own quantization
+    config. Otherwise, an unquantized float checkpoint launched with vLLM's
+    online FP8 flags (``--quantization fp8`` / ``fp8_per_channel`` /
+    ``fp8_per_tensor``) is bridged to ATOM's ``ptpc_fp8`` online quantizer
+    rather than silently staying in BF16.
+    """
+    additional_config = getattr(config, "additional_config", None) or {}
+    if "online_quant_config" in additional_config:
+        return additional_config["online_quant_config"]
+
+    vllm_model_config = getattr(config, "model_config", None)
+    quant_name = getattr(vllm_model_config, "quantization", None)
+    if not isinstance(quant_name, str):
+        return None
+    target_format = _VLLM_ONLINE_FP8_FORMAT_MAP.get(quant_name.strip().lower())
+    if target_format is None:
+        return None
+
+    vllm_quant_config = getattr(config, "quant_config", None)
+    if _has_checkpoint_quant_config(vllm_model_config, vllm_quant_config):
+        return None
+
+    excludes: list[str] = list(_VLLM_ONLINE_FP8_DEFAULT_EXCLUDES)
+    for attr_source in (
+        getattr(vllm_quant_config, "ignored_layers", None),
+        getattr(getattr(vllm_quant_config, "args", None), "ignore", None),
+    ):
+        if attr_source:
+            for layer in attr_source:
+                if layer not in excludes:
+                    excludes.append(layer)
+
+    logger.info(
+        "ATOM plugin: bridging vLLM --quantization %s on unquantized "
+        "checkpoint to ATOM online_quant_config (%s).",
+        quant_name,
+        target_format,
+    )
+    return {
+        "global_quant_config": target_format,
+        "exclude_layer": excludes,
+    }
 
 
 def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
@@ -395,6 +590,26 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
 
     vllm_enable_dbo = getattr(vllm_parallel_config, "enable_dbo", False)
 
+    # Normalize V4.1's BF16/FP8/FP4 pool dtype before Config admission.
+    # Proxy sizing and KV transport use the same spelling normalization;
+    # explicit FP4 remains FP4 on all supported head counts.
+    kv_cache_dtype = vllm_cache_config.cache_dtype
+    kv_transfer_config = _vllm_kv_transfer_config(config)
+    from atom.plugin.vllm.deepseek_v41_bridge import (
+        is_deepseek_v41_vllm_config,
+        v41_kv_cache_dtype,
+    )
+
+    if is_deepseek_v41_vllm_config(config):
+        kv_cache_dtype = v41_kv_cache_dtype(config)
+        # A naming boundary, not a workaround. V4.1's transport is a vLLM
+        # connector, gated by vLLM name in `enforce_deepseek_v41_constraints`
+        # and handed its own view of the config by vLLM. The model's validator
+        # resolves names through ATOM's connector registry, where every vLLM
+        # name is unknown, and `atom/models` carries no vLLM knowledge, so it
+        # is not given one.
+        kv_transfer_config = {}
+
     return Config(
         model=vllm_model_config.model,
         trust_remote_code=getattr(vllm_model_config, "trust_remote_code", False),
@@ -407,8 +622,14 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         parallel_config=vllm_parallel_config,
         kv_cache_block_size=vllm_cache_config.block_size,
         num_kvcache_blocks=vllm_cache_config.num_gpu_blocks,
-        kv_cache_dtype=vllm_cache_config.cache_dtype,
+        kv_cache_dtype=kv_cache_dtype,
         enable_prefix_caching=vllm_cache_config.enable_prefix_caching,
+        # vLLM's KV transport, carried across so a model's own
+        # `validate_runtime_config` can gate on it. Without this the gate reads
+        # an empty dict in plugin mode and admits every connector silently --
+        # the check passes because it was never asked the question. V4.1 is
+        # the exception above: its gate is the platform's.
+        kv_transfer_config=kv_transfer_config,
         port=None,
         torch_profiler_dir=None,
         compilation_config=vllm_compilation_config,
@@ -424,9 +645,7 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         enable_tbo_decode=vllm_enable_dbo,
         plugin_config=plugin_config,
         speculative_config=atom_speculative_config,
-        online_quant_config=(getattr(config, "additional_config", None) or {}).get(
-            "online_quant_config"
-        ),
+        online_quant_config=_vllm_online_quant_config(config),
     )
 
 
@@ -434,7 +653,6 @@ def _generate_atom_config_from_sglang_config(config: Any):
     from sglang.srt.configs.load_config import LoadConfig
     from sglang.srt.configs.model_config import ModelConfig as SglangModelConfig
     from sglang.srt.configs.modelopt_config import ModelOptConfig
-    from sglang.srt.distributed import get_tensor_model_parallel_rank
     from sglang.srt.distributed.parallel_state import (
         get_attn_context_model_parallel_rank as get_attention_cp_rank,
     )
@@ -447,12 +665,13 @@ def _generate_atom_config_from_sglang_config(config: Any):
     from sglang.srt.distributed.parallel_state import (
         get_attn_tensor_model_parallel_world_size as get_attention_tp_size,
     )
+    from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
     from sglang.srt.server_args import (
         ZMQ_TCP_PORT_DELTA,
         PortArgs,
     )
 
-    from atom.config import CompilationConfig, Config, ParallelConfig
+    from atom.config import CompilationConfig, Config
 
     # sglang's ModelRunner already parsed and stored ServerArgs globally
     # before OOT model loading, so we can retrieve it directly.
@@ -549,11 +768,8 @@ def _generate_atom_config_from_sglang_config(config: Any):
     )
 
     # sglang uses the atom parallel config
-    sgl_parallel_config = ParallelConfig(
-        data_parallel_size=atom_data_parallel_size,
-        data_parallel_size_local=atom_data_parallel_size,
-        data_parallel_rank=atom_data_parallel_rank,
-        data_parallel_rank_local=atom_data_parallel_rank,
+    sgl_parallel_config = _build_sglang_parallel_config(
+        atom_data_parallel_size, atom_data_parallel_rank
     )
 
     # use sglang torch compile policy and cuda graph policy
@@ -645,6 +861,19 @@ def _generate_atom_config_from_sglang_config(config: Any):
     atom_kv_cache_dtype = server_args.kv_cache_dtype
     if str(atom_kv_cache_dtype).startswith("fp8"):
         atom_kv_cache_dtype = "fp8"
+    atom_index_cache_dtype = atom_kv_cache_dtype
+
+    from atom.plugin.sglang.deepseek_v41_bridge import (
+        is_deepseek_v41_config,
+        sglang_v41_kv_cache_dtype,
+    )
+
+    if is_deepseek_v41_config(sgl_model_config.hf_config):
+        # ATOM owns the pool, in the format the operator named (the raw
+        # value: SGLang resolves "auto" in its own bags); the index plane is
+        # not the main pool's format (None: Config's FP8 default).
+        atom_kv_cache_dtype = sglang_v41_kv_cache_dtype(server_args.kv_cache_dtype)
+        atom_index_cache_dtype = None
 
     atom_speculative_config = _build_atom_speculative_config_from_sglang(
         server_args, sgl_model_config.hf_config
@@ -668,7 +897,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
         enforce_eager=True,
         parallel_config=sgl_parallel_config,
         kv_cache_dtype=atom_kv_cache_dtype,
-        index_cache_dtype=atom_kv_cache_dtype,
+        index_cache_dtype=atom_index_cache_dtype,
         enable_prefix_caching=False,
         port=None,
         torch_profiler_dir=None,

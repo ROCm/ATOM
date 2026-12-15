@@ -498,7 +498,7 @@ class TestDecodeLockstep:
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
         fn = ast.parse(
-            inspect.getsource(ec.DecodeEngineCore._process_engine_step).lstrip()
+            inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner).lstrip()
         ).body[0]
         gate = min(
             n.lineno
@@ -536,7 +536,7 @@ class TestDecodeLockstep:
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
         fn = ast.parse(
-            inspect.getsource(ec.DecodeEngineCore._process_engine_step).lstrip()
+            inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner).lstrip()
         ).body[0]
         guards = [
             n
@@ -568,7 +568,7 @@ class TestDecodeLockstep:
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
         fn = ast.parse(
-            inspect.getsource(ec.DecodeEngineCore._process_engine_step).lstrip()
+            inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner).lstrip()
         ).body[0]
         sched = min(
             n.lineno
@@ -689,7 +689,7 @@ class TestDecodeLockstep:
         ec = pytest.importorskip("atom.model_engine.engine_core")
         sched_mod = pytest.importorskip("atom.model_engine.scheduler")
 
-        step = inspect.getsource(ec.DecodeEngineCore._process_engine_step)
+        step = inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner)
         assert "skip_delayer=group_busy" in step, (
             "the skip must come from the reduction, not from the scheduler's "
             "own in-flight flag"
@@ -1685,7 +1685,7 @@ class TestCuFractionTravelsInTheBatch:
 
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
-        step = inspect.getsource(ec.DecodeEngineCore._process_engine_step)
+        step = inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner)
         assert "if self.scheduler.cu_masking" in step, (
             "emitting a fraction with no masked streams built is a KeyError on "
             "the first forward"
@@ -1719,6 +1719,15 @@ class TestPrefillDelayerObservability:
         assert names, "no _stat_* counters found on PrefillDelayer.__init__"
         for name in names:
             setattr(obj, name, 0)
+        # Same anti-rot rule for the non-counter state `_maybe_log` reads:
+        # main added `admit_policy` and every test through this helper died on
+        # an AttributeError again. None keeps the adaptive branch (the only
+        # reader of the rest) shut, which is not what these tests are about.
+        for name in set(
+            re.findall(r"self\.(\w+)", inspect.getsource(pd.PrefillDelayer._maybe_log))
+        ):
+            if not name.startswith("_stat_"):
+                setattr(obj, name, None)
         obj._stat_log_every = 1000
         return obj, pd
 
@@ -2049,7 +2058,7 @@ class TestOneGroupWideCuSplit:
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
         fn = ast.parse(
-            inspect.getsource(ec.DecodeEngineCore._process_engine_step).lstrip()
+            inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner).lstrip()
         ).body[0]
         call = next(
             n
@@ -2075,7 +2084,7 @@ class TestOneGroupWideCuSplit:
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
         fn = ast.parse(
-            inspect.getsource(ec.DecodeEngineCore._process_engine_step).lstrip()
+            inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner).lstrip()
         ).body[0]
         guards = [
             n
@@ -2114,7 +2123,7 @@ class TestOneGroupWideCuSplit:
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
         fn = ast.parse(
-            inspect.getsource(ec.DecodeEngineCore._process_engine_step).lstrip()
+            inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner).lstrip()
         ).body[0]
         call = next(
             n
@@ -2186,7 +2195,7 @@ class TestOneGroupWideCuSplit:
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
         fn = ast.parse(
-            inspect.getsource(ec.DecodeEngineCore._process_engine_step).lstrip()
+            inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner).lstrip()
         ).body[0]
         call = next(
             n
@@ -2245,7 +2254,7 @@ class TestEveryPrefillRankMeetsOnTheSameStream:
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
         fn = ast.parse(
-            inspect.getsource(ec.PrefillEngineCore._process_engine_step).lstrip()
+            inspect.getsource(ec.PrefillEngineCore._process_engine_step_inner).lstrip()
         ).body[0]
         sync = min(
             n.lineno
@@ -2381,7 +2390,7 @@ class TestEveryPrefillRankMeetsOnTheSameStream:
 
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
-        src = inspect.getsource(ec.PrefillEngineCore._process_engine_step)
+        src = inspect.getsource(ec.PrefillEngineCore._process_engine_step_inner)
         assert "scheduled_batch.cu_stream_fraction = self._group_cu_fraction" in src
 
 
@@ -2458,7 +2467,7 @@ class TestMaskingNeedsBothSides:
 
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
-        src = inspect.getsource(ec.DecodeEngineCore._process_engine_step)
+        src = inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner)
         assert "[cu-split]" in src
         assert "max_decode_tokens" in src, (
             "the line must carry the operands, or it says what changed "
@@ -2666,7 +2675,7 @@ class TestDelayerDoesNotSpinWhenIdle:
 
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
-        src = inspect.getsource(ec.DecodeEngineCore._process_engine_step)
+        src = inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner)
         assert "build_prefill_batch" in src
 
     def test_admission_precedes_every_early_return(self):
@@ -2682,7 +2691,7 @@ class TestDelayerDoesNotSpinWhenIdle:
         ec = pytest.importorskip("atom.model_engine.engine_core")
 
         fn = ast.parse(
-            inspect.getsource(ec.DecodeEngineCore._process_engine_step).lstrip()
+            inspect.getsource(ec.DecodeEngineCore._process_engine_step_inner).lstrip()
         ).body[0]
         build = min(
             n.lineno

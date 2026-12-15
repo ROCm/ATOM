@@ -11,24 +11,57 @@ macro_rules! set_env {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // This crate's .protos are compiled by protox, but the smg-grpc-client
+    // dependency's build script still runs protoc, so builds need it.
+    {
+        // ATOM's protos at their repository paths, by which atom_grpc.proto imports
+        // engine_v1.proto; its engine_v1 fields take atom_engine::wire::pb's types.
+        const REPO_ROOT: &str = "../..";
+        const ENGINE_PROTO: &str = "atom/model_engine/zmq_protocol/engine_v1.proto";
+        const GRPC_PROTO: &str = "atom/entrypoints/grpc/atom_grpc.proto";
+        let engine_proto = protox::compile([ENGINE_PROTO], [REPO_ROOT])?;
+        tonic_prost_build::configure()
+            .build_client(false)
+            .build_server(false)
+            .compile_fds(engine_proto)?;
+        let grpc_proto = protox::compile([GRPC_PROTO], [REPO_ROOT])?;
+        tonic_prost_build::configure()
+            .extern_path(".atom.engine.v1", "crate::atom_engine::wire::pb")
+            .type_attribute(
+                ".atom.grpc.v1.GetModelInfoResponse",
+                "#[derive(serde::Serialize)]",
+            )
+            .compile_fds(grpc_proto)?;
+        for proto in [ENGINE_PROTO, GRPC_PROTO] {
+            println!("cargo:rerun-if-changed={REPO_ROOT}/{proto}");
+        }
+    }
     #[cfg(feature = "ext-proc")]
     {
+        let ext_proc_protos = protox::compile(
+            [
+                "envoy/service/ext_proc/v3/external_processor.proto",
+                "grpc/health/v1/health.proto",
+            ],
+            ["proto"],
+        )?;
         tonic_prost_build::configure()
             .include_file("ext_proc.rs")
-            .compile_protos(
-                &[
-                    "proto/envoy/service/ext_proc/v3/external_processor.proto",
-                    "proto/grpc/health/v1/health.proto",
-                ],
-                &["proto"],
-            )?;
+            .compile_fds(ext_proc_protos)?;
         println!("cargo:rerun-if-changed=proto");
     }
     // Rebuild triggers
     println!("cargo:rerun-if-changed=Cargo.toml");
 
     // Set version info environment variables
-    let version = read_cargo_version().unwrap_or_else(|_| DEFAULT_VERSION.to_string());
+    // A wheel build names the version it is published as, which for a build
+    // between releases is not Cargo.toml's (`0.2.0.dev202612070701`).
+    println!("cargo:rerun-if-env-changed=ATOMESH_RELEASE_VERSION");
+    let version = std::env::var("ATOMESH_RELEASE_VERSION")
+        .ok()
+        .filter(|version| !version.is_empty())
+        .or_else(|| read_cargo_version().ok())
+        .unwrap_or_else(|| DEFAULT_VERSION.to_string());
     let target = std::env::var("TARGET").unwrap_or_else(|_| get_rustc_host().unwrap_or_default());
     let profile = std::env::var("PROFILE").unwrap_or_default();
 

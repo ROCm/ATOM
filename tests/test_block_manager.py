@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Tests for atom/model_engine/block_manager.py — public API only
 
+import array
 import logging
+import sys
+from types import SimpleNamespace
 
 import pytest
-from conftest import MockConfig
+from conftest import MockConfig, _MockHFConfig
 
+from atom.model_engine import block_manager as bm_module
+from atom.model_engine import state_offload as so
 from atom.model_engine.block_manager import BlockManager
 
 # ── compute_hash ───────────────────────────────────────────────────────────
@@ -343,6 +348,42 @@ class TestPrefixCaching:
         block_manager_prefix.allocate(s2, n)
         assert s2.num_cached_tokens == 4
 
+    def test_admission_hashes_each_prompt_block_once(
+        self, block_manager_prefix, seq_factory, monkeypatch
+    ):
+        bm = block_manager_prefix
+        s1 = seq_factory(list(range(1, 17)))
+        bm.allocate(s1)
+        bm.hash_blocks(s1, s1.num_tokens - s1.num_cached_tokens)
+        bm.deallocate(s1)
+
+        # Blocks hashed, by the per-block hasher or the fast walk's bulk one.
+        calls = []
+        real = BlockManager.compute_hash
+        monkeypatch.setattr(
+            BlockManager,
+            "compute_hash",
+            classmethod(lambda cls, t, p=-1: calls.append(1) or real(t, p)),
+        )
+        bulk = bm_module.chained_block_hashes
+
+        def bulk_spy(tokens, hbs, start, end, prev):
+            calls.extend([1] * (end - start))
+            return bulk(tokens, hbs, start, end, prev)
+
+        monkeypatch.setattr(bm_module, "chained_block_hashes", bulk_spy)
+        s2 = seq_factory(list(range(1, 17)) + [90, 91, 92, 93])
+        # The delayer's probe, the lookup-detach probe, its re-probe after the
+        # tier answer, and admission's probe, then the claim.
+        for _ in range(3):
+            bm.can_allocate(s2, record=False)
+        n = bm.can_allocate(s2, record=False)
+        bm.allocate(s2, n)
+        # Four probes and a claim over a 5-block prompt: the hit walk reaches
+        # block 4 (the last is never matched), each block hashed once.
+        assert n == 4
+        assert len(calls) == 4
+
     def test_prefix_cache_miss_different_tokens(
         self, block_manager_prefix, seq_factory
     ):
@@ -440,29 +481,29 @@ class TestHashChainGapSkip:
         bm.hash_blocks(seq, 16)  # must not IndexError
 
 
-# ── can_append / may_append ────────────────────────────────────────────────
+# ── append room / may_append ────────────────────────────────────────────────
 
 
-class TestCanAppend:
-    def test_can_append_within_block(self, block_manager, seq_factory):
+class TestAppendRoom:
+    def test_append_room_within_block(self, block_manager, seq_factory):
         seq = seq_factory([1, 2, 3])
         block_manager.allocate(seq)
         seq.append_token(4)
-        assert block_manager.can_append(seq)
+        assert block_manager._has_page_units(block_manager.append_blocks_needed(seq))
 
-    def test_can_append_needs_new_block(self, block_manager, seq_factory):
+    def test_append_room_needs_new_block(self, block_manager, seq_factory):
         seq = seq_factory([1, 2, 3, 4])
         block_manager.allocate(seq)
         seq.append_token(5)
-        assert block_manager.can_append(seq)
+        assert block_manager._has_page_units(block_manager.append_blocks_needed(seq))
 
-    def test_cannot_append_no_free(self, seq_factory):
+    def test_append_room_refuses_no_free(self, seq_factory):
         cfg = MockConfig(num_kvcache_blocks=1, kv_cache_block_size=4)
         bm = BlockManager(cfg)
         seq = seq_factory([1, 2, 3, 4])
         bm.allocate(seq)
         seq.append_token(5)
-        assert not bm.can_append(seq)
+        assert not bm._has_page_units(bm.append_blocks_needed(seq))
 
 
 class TestMayAppend:
@@ -571,19 +612,21 @@ class TestHashTableCleanup:
         assert bm.kv.num_indexed <= cfg.num_kvcache_blocks
 
 
-# ── can_append with multi-token decode (speculative decoding) ────────────
+# ── append room with multi-token decode (speculative decoding) ────────────
 
 
-class TestCanAppendMultiToken:
-    def test_can_append_multi_token_within_block(self, block_manager, seq_factory):
+class TestAppendRoomMultiToken:
+    def test_append_room_multi_token_within_block(self, block_manager, seq_factory):
         """Appending 3 tokens that stay within the current block."""
         seq = seq_factory([1])
         block_manager.allocate(seq)
         seq.append_token(2)
         seq.append_token(3)
-        assert block_manager.can_append(seq, num_new_tokens=3)
+        assert block_manager._has_page_units(
+            block_manager.append_blocks_needed(seq, num_new_tokens=3)
+        )
 
-    def test_can_append_multi_token_crossing_boundary(self, seq_factory):
+    def test_append_room_multi_token_crossing_boundary(self, seq_factory):
         """block_size=4, seq_len=14 (3.5 blocks=4 blocks allocated),
         appending 5 tokens crosses into block 5 — needs 1 new block."""
         cfg = MockConfig(num_kvcache_blocks=6, kv_cache_block_size=4)
@@ -593,9 +636,9 @@ class TestCanAppendMultiToken:
         # seq_len=14, 4 blocks. Appending 5 tokens: positions 14..18 → need block 5
         for t in range(14, 19):
             seq.append_token(t)
-        assert bm.can_append(seq, num_new_tokens=5)
+        assert bm._has_page_units(bm.append_blocks_needed(seq, num_new_tokens=5))
 
-    def test_cannot_append_multi_token_no_free(self, seq_factory):
+    def test_append_room_refuses_multi_token_no_free(self, seq_factory):
         """block_size=4, 4 blocks total, seq fills 4 blocks (16 tokens),
         appending 5 tokens needs 2 new blocks but only 0 free."""
         cfg = MockConfig(num_kvcache_blocks=4, kv_cache_block_size=4)
@@ -604,7 +647,7 @@ class TestCanAppendMultiToken:
         bm.allocate(seq)
         for t in range(14, 19):
             seq.append_token(t)
-        assert not bm.can_append(seq, num_new_tokens=5)
+        assert not bm._has_page_units(bm.append_blocks_needed(seq, num_new_tokens=5))
 
 
 # ── Prefix caching + preemption ──────────────────────────────────────────
@@ -704,7 +747,7 @@ class TestDecodeBlockHashing:
         for token in generated:
             seq.append_token(token)
             bm.may_append(seq)
-        bm.hash_decode_blocks(seq, seq.num_tokens)
+        bm.hash_decode_blocks(seq, seq.num_tokens, snapshot_step=0)
 
     def test_followup_turn_reuses_the_generated_blocks(self, seq_factory):
         bm = self._bm()
@@ -748,7 +791,7 @@ class TestDecodeBlockHashing:
             seq.append_token(token)
             bm.may_append(seq)
         # Commit only the first generated block; the rest is still in flight.
-        bm.hash_decode_blocks(seq, 12)
+        bm.hash_decode_blocks(seq, 12, snapshot_step=0)
         assert seq.num_hashed_tokens == 12
 
         followup = seq_factory(prompt + list(range(100, 112)))
@@ -766,7 +809,7 @@ class TestDecodeBlockHashing:
         for token in range(100, 106):
             seq.append_token(token)
             bm.may_append(seq)
-        bm.hash_decode_blocks(seq, seq.num_tokens)
+        bm.hash_decode_blocks(seq, seq.num_tokens, snapshot_step=0)
         assert seq.num_hashed_tokens == 16
 
     def test_deallocate_clears_the_watermark(self, seq_factory):
@@ -788,7 +831,7 @@ class TestDecodeBlockHashing:
         for token in range(100, 108):
             seq.append_token(token)
             bm.may_append(seq)
-        bm.hash_decode_blocks(seq, seq.num_tokens)
+        bm.hash_decode_blocks(seq, seq.num_tokens, snapshot_step=0)
         assert seq.num_hashed_tokens == 0
         assert not bm.kv.num_indexed
 
@@ -881,6 +924,16 @@ class TestRegisterReceivedPrefix:
             return compute_hash(token_ids, prefix)
 
         monkeypatch.setattr(bm, "compute_hash", tracked_compute_hash)
+        # A run of blocks is hashed in bulk: record its blocks' tokens.
+        bulk = bm_module.chained_block_hashes
+
+        def bulk_spy(tokens, hbs, start, end, prev):
+            computed_token_groups.extend(
+                list(tokens[i * hbs : (i + 1) * hbs]) for i in range(start, end)
+            )
+            return bulk(tokens, hbs, start, end, prev)
+
+        monkeypatch.setattr(bm_module, "chained_block_hashes", bulk_spy)
 
         assert bm.register_received_prefix(received) == 2
         assert received.num_cached_tokens == 16
@@ -892,6 +945,110 @@ class TestRegisterReceivedPrefix:
         assert all(
             bm.kv.block(block_id).hash != -1 for block_id in received.block_table[2:]
         )
+
+    @staticmethod
+    def _indexed_prefix(bm, seq_factory, tokens):
+        """`tokens` hashed into the index by a finished request, then released:
+        its blocks stay indexed, holding their tokens. Returns their hashes."""
+        first = seq_factory(tokens)
+        bm.allocate(first)
+        bm.hash_blocks(first, first.num_prompt_tokens)
+        hashes = [bm.kv.block(block_id).hash for block_id in first.block_table]
+        bm.deallocate(first)
+        assert -1 not in hashes
+        return hashes
+
+    def test_already_indexed_equal_bytes_annotates_the_received_block(
+        self, block_manager_prefix, seq_factory
+    ):
+        """A received block whose hash is already indexed with the same tokens
+        is a second copy, not a collision: no raise, the index keeps its
+        canonical block, and the received block carries the hash."""
+        bm = block_manager_prefix
+        tokens = list(range(1, 9))
+        hashes = self._indexed_prefix(bm, seq_factory, tokens)
+        indexed = [bm.kv.lookup(h) for h in hashes]
+        received = seq_factory(tokens)
+        bm.allocate(received)
+        assert not set(received.block_table) & set(indexed)
+
+        assert bm.register_received_prefix(received) == 2
+        assert [bm.kv.block(b).hash for b in received.block_table] == hashes
+        assert [bm.kv.lookup(h) for h in hashes] == indexed
+
+    def test_already_indexed_differing_bytes_raises(
+        self, block_manager_prefix, seq_factory
+    ):
+        """The same hash indexed over other tokens is a collision: refused."""
+        bm = block_manager_prefix
+        tokens = list(range(1, 9))
+        hashes = self._indexed_prefix(bm, seq_factory, tokens)
+        _corrupt_indexed_block(bm, hashes[0])
+        received = seq_factory(tokens)
+        bm.allocate(received)
+
+        with pytest.raises(RuntimeError, match="Hash collision"):
+            bm.register_received_prefix(received)
+
+
+def _corrupt_indexed_block(bm, block_hash):
+    """Leave `block_hash` indexed over other tokens, as a 64-bit hash collision
+    would: the hit paths must compare the block's bytes, not trust the hash."""
+    block = bm.kv.block(bm.kv.lookup(block_hash))
+    block.update(block_hash, array.array("i", [7] * len(block.token_ids)))
+    assert bm.kv.lookup(block_hash) == block.block_id
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "register_received_prefix",
+        "acquire_offload_prefix",
+        "publish_loaded_prefix",
+        "retreat_joint_to_hbm",
+    ],
+)
+@pytest.mark.parametrize("corrupt", [False, True], ids=["intact", "corrupted"])
+def test_hash_hit_paths_compare_the_indexed_bytes(path, corrupt, seq_factory):
+    """Each path that resolves a block through the hash index checks the block's
+    int32 bytes against the request's tokens: an intact hit is taken, a hit
+    whose bytes differ is refused."""
+    bm = BlockManager(
+        MockConfig(
+            num_kvcache_blocks=16, kv_cache_block_size=4, enable_prefix_caching=True
+        )
+    )
+    tokens = list(range(1, 9))
+    hashes = TestRegisterReceivedPrefix._indexed_prefix(bm, seq_factory, tokens)
+    if corrupt:
+        _corrupt_indexed_block(bm, hashes[0])
+
+    if path == "register_received_prefix":
+        seq = seq_factory(tokens)
+        bm.allocate(seq)
+        if corrupt:
+            with pytest.raises(RuntimeError, match="Hash collision"):
+                bm.register_received_prefix(seq)
+        else:
+            assert bm.register_received_prefix(seq) == 2
+    elif path == "acquire_offload_prefix":
+        seq = seq_factory(tokens)
+        _, available, claimed = bm.acquire_offload_prefix(seq, 0, 8)
+        assert available == (0 if corrupt else 8)
+        assert len(claimed) == (0 if corrupt else 2)
+    elif path == "publish_loaded_prefix":
+        seq = seq_factory(tokens)
+        bm.allocate(seq)
+        assert bm.publish_loaded_prefix(seq, start_token=0, end_token=8) == (
+            0 if corrupt else 8
+        )
+    else:
+        seq = seq_factory(tokens + [100, 101, 102, 103])
+        bm.allocate(seq)
+        seq.offload_joint.hbm_hit_tokens = 4
+        assert bm.retreat_joint_to_hbm(seq) is (not corrupt)
+        if not corrupt:
+            assert seq.block_table[0] == bm.kv.lookup(hashes[0])
 
 
 # ── state_offload disabled by default ─────────────────────────────────────
@@ -918,6 +1075,7 @@ _OFFLOAD_KVC = {
 def _bm_with_state_tier(monkeypatch, kv_transfer_config):
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=kv_transfer_config,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -970,12 +1128,33 @@ def test_a_dense_layout_hosts_no_state_tier_however_it_is_configured(monkeypatch
         assert layout in bm.state_tier_capability.reason
 
 
-def test_pipeline_parallelism_hosts_no_state_tier(monkeypatch):
-    """The worker refuses PP outright -- `CacheEngineKey` has no PP component,
-    so two stages at one TP rank would overwrite each other. The engine used to
-    build an index anyway and emit stores with nowhere to go."""
+def test_pipeline_parallelism_hosts_the_state_tier(monkeypatch):
+    """Every PP stage builds its own tier, keyed by its PP-aware worker id, and
+    `PPKVAggregator` takes each operation's verdict across the stages. Refusing
+    PP here left K3 under PP with no CPU state and so no joint LMCache hit."""
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
+        kv_transfer_config=_OFFLOAD_KVC,
+        pool_entries={"state": 4},
+        pool_entries_per_req={"state": 1},
+    )
+    cfg.pipeline_parallel_size = 2
+    bm = BlockManager(cfg)
+    assert bm.state_offload is not None
+    assert bm.state_offload.can_store and bm.state_offload.can_load
+    assert bm.state_tier_capability.reason == ""
+
+
+def test_qwen_keeps_no_state_tier_under_pipeline_parallelism(monkeypatch):
+    """Qwen keeps fork checkpoints under PP, which do not span the stages, so
+    its worker turns the tier off and no index may offer loads against it."""
+    from atom.kv_transfer.offload import config as offcfg
+
+    monkeypatch.setattr(offcfg, "select_offload_layout", lambda _config: "qwen")
+    cfg = MockConfig(
+        enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=_OFFLOAD_KVC,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -999,6 +1178,62 @@ def test_a_consumer_role_votes_but_never_hands_over_a_store(monkeypatch):
     assert bm.state_offload is not None
     assert bm.state_offload.can_load and not bm.state_offload.can_store
     assert bm.take_state_stores(4) == []
+
+
+def test_the_index_cap_counts_images_not_slots(monkeypatch):
+    """The codec keeps OFFLOAD_STATE_CPU_SIZE / image_bytes entries. Under MTP
+    a slot is larger than an image, and dividing by the slot would cap the
+    index a third below the codec (2,243 vs 3,330 at Kimi-K3 DSpark3)."""
+    from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
+    from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+
+    monkeypatch.setenv("OFFLOAD_STATE_CPU_SIZE", "1")
+    spec = PagedStateCheckpointSpec(1 << 19, 3 << 19, "cap-test", image_bytes=1 << 20)
+    cfg = MockConfig(
+        enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
+        kv_transfer_config=_OFFLOAD_KVC,
+        pool_entries={"state": 4},
+        pool_entries_per_req={"state": 1},
+    )
+    bm = BlockManager(
+        cfg,
+        state_runtime=StateRuntime(
+            transfer=StateTransfer.copy(spec.layout_id), checkpoint_spec=spec
+        ),
+    )
+    # 1 GiB / 1 MiB = 1024 codec entries, minus the 1024 // 32 margin.
+    assert bm.state_offload._hash_cap == 1024 - 32
+
+
+def test_pp_stages_split_the_state_budget_by_image(monkeypatch):
+    """Two stages pool 2 GiB over a 3 MiB joint image, so each keeps 682. An
+    even split kept 512 on the 2 MiB stage and 1024 on the 1 MiB one, half of
+    them images the other stage had already evicted."""
+    from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
+    from atom.model_engine.state_offload import state_tier_cpu_entries
+    from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+
+    monkeypatch.setenv("OFFLOAD_STATE_CPU_SIZE", "1")
+    spec = PagedStateCheckpointSpec(
+        1 << 19, 3 << 19, "cap-test", image_bytes=1 << 20
+    ).for_pipeline("pp2-joint:cap-test", 4, 3 << 20)
+    cfg = MockConfig(
+        enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
+        kv_transfer_config=_OFFLOAD_KVC,
+        pool_entries={"state": 4},
+        pool_entries_per_req={"state": 1},
+    )
+    cfg.pipeline_parallel_size = 2
+    assert state_tier_cpu_entries(spec, cfg) == 682
+    bm = BlockManager(
+        cfg,
+        state_runtime=StateRuntime(
+            transfer=StateTransfer.copy(spec.layout_id), checkpoint_spec=spec
+        ),
+    )
+    assert bm.state_offload._hash_cap == 682 - 682 // 32
 
 
 def test_a_multi_listing_two_offload_connectors_is_refused(monkeypatch):
@@ -1260,6 +1495,7 @@ class TestJointChunkProbeIsGated:
     def _bm(self, kv_transfer_config):
         cfg = MockConfig(
             enable_prefix_caching=True,
+            hf_config=_MockHFConfig(model_type="kimi_linear"),
             kv_transfer_config=kv_transfer_config,
             pool_entries={"state": 4},
             pool_entries_per_req={"state": 1},
@@ -1306,3 +1542,27 @@ class TestJointChunkProbeIsGated:
         # Exercise the missing dependency even in images with LMCache installed.
         assert bm._joint_chunk_tokens == 0
         assert "LMCache chunk size" in caplog.text
+
+
+class TestStateTierVerifyWindow:
+    """The state tier's confirmation window comes from the LMCache pool,
+    read in `state_offload`, not here."""
+
+    def test_the_block_manager_sizes_the_window_from_the_lmcache_pool(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "atom.kv_transfer.offload.config.build_lmcache_config",
+            lambda kvcfg: SimpleNamespace(chunk_size=256, max_local_cpu_size=100),
+        )
+        bm = _bm_with_state_tier(monkeypatch, _OFFLOAD_KVC)
+        assert bm._joint_chunk_tokens == 256
+        assert bm.state_offload.verified_for_s == pytest.approx(25.0)
+
+    def test_an_unreadable_lmcache_config_gets_the_floor(self, monkeypatch, caplog):
+        monkeypatch.setitem(sys.modules, "lmcache.v1.config", None)
+        with caplog.at_level(logging.WARNING, logger="atom"):
+            bm = _bm_with_state_tier(monkeypatch, _OFFLOAD_KVC)
+        assert bm._joint_chunk_tokens == 0
+        assert bm.state_offload.verified_for_s == so.tier_verified_for_s(0)
+        assert sum(r.exc_info is not None for r in caplog.records) == 1

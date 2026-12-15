@@ -1,7 +1,11 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
-use super::ConfigResult;
-use crate::core::ConnectionMode;
+use super::{ConfigError, ConfigResult};
+use crate::core::{
+    prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode, WorkerType,
+};
 
 /// Backend runtime type for inference workers.
 /// Determines PD-disaggregation protocol (SGLang dual-dispatch+bootstrap vs vLLM Mooncake kv_transfer_params).
@@ -16,15 +20,57 @@ pub enum BackendType {
     Atom,
 }
 
-/// Strategy used by the ATOM PD router to map a selected prefill DP rank to
-/// the selected decode DP rank.
+/// Native vLLM HTTP P/D wire protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VllmKvConnector {
+    #[default]
+    Mooncake,
+    MoriioRead,
+    MoriioWrite,
+}
+
+impl VllmKvConnector {
+    pub fn is_moriio(self) -> bool {
+        matches!(self, Self::MoriioRead | Self::MoriioWrite)
+    }
+}
+
+/// Exact native MoRI endpoints for one HTTP worker with a node-local DP pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VllmMoriioPeer {
+    pub url: String,
+    pub host: String,
+    pub handshake_port: u16,
+    pub notify_port: u16,
+    pub tp_size: usize,
+    pub dp_size: usize,
+}
+
+impl std::str::FromStr for VllmKvConnector {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "mooncake" => Ok(Self::Mooncake),
+            "moriio-read" => Ok(Self::MoriioRead),
+            "moriio-write" => Ok(Self::MoriioWrite),
+            other => Err(format!("unsupported vLLM KV connector: {other}")),
+        }
+    }
+}
+
+/// How the ATOM PD router pairs prefill and decode DP ranks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AtomPdRankMappingPolicy {
     /// Do not rewrite the planner-selected prefill/decode DP ranks.
     #[default]
     #[serde(rename = "none")]
     None,
-    /// Map prefill rank N to decode rank N when both sides expose DP workers.
+    /// Run prefill on the decode's DP rank N when both sides expose DP workers: the
+    /// planner selects decode first and prefill among the workers on rank N, and the
+    /// router moves a prefill selected elsewhere to rank N.
     #[serde(rename = "idx2idx")]
     Idx2Idx,
 }
@@ -56,15 +102,31 @@ pub struct RouterConfig {
     #[cfg(feature = "ext-proc")]
     #[serde(default)]
     pub ext_proc: crate::ext_proc::ExtProcConfig,
+    #[serde(default)]
+    pub prepare_pool: PreparePoolConfig,
+    #[serde(default)]
+    pub fastokens: FastokensConfig,
     pub mode: RoutingMode,
     #[serde(default)]
     pub backend: BackendType,
+    #[serde(default)]
+    pub vllm_kv_connector: VllmKvConnector,
+    #[serde(default)]
+    pub vllm_moriio_peers: Vec<VllmMoriioPeer>,
     #[serde(default)]
     pub connection_mode: ConnectionMode,
     #[serde(default)]
     pub atom_standalone: bool,
     #[serde(default)]
     pub atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy,
+    /// Send each request to an ATOM gRPC worker over its instance's Session, but one
+    /// sampling `n` above 1, which keeps its Generate call.
+    #[serde(default)]
+    pub atom_grpc_session: bool,
+    /// ATOM PD relay: open D's leg together with P's and send P's KV metadata
+    /// late (`--atom-pd-concurrent`; D needs `ATOM_PD_LATE_KV=1`).
+    #[serde(default)]
+    pub atom_pd_concurrent: bool,
 
     pub policy: PolicyConfig,
     pub host: String,
@@ -74,6 +136,24 @@ pub struct RouterConfig {
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
+    /// With `dp_aware`, the pools (`WorkerType::as_str`) whose workers are registered
+    /// as their DP ranks; empty: every pool. A worker of a pool left out stays one
+    /// worker, and its engine places each request on a rank.
+    #[serde(default)]
+    pub dp_aware_pools: Vec<String>,
+    /// Follow the KV cache events each worker reports at `/kv_event_sources`.
+    #[serde(default)]
+    pub kv_events: bool,
+    /// The admin port of each master of the Mooncake Store a worker offloads to.
+    #[serde(default = "default_mooncake_admin_port")]
+    pub mooncake_admin_port: u16,
+    /// How long a request waits for the stores its workers load from to answer.
+    #[serde(default = "default_kv_storage_deadline_ms")]
+    pub kv_storage_deadline_ms: u64,
+    /// What a token a worker loads from a store counts for in routing, against one on its
+    /// device; 0 asks no store.
+    #[serde(default)]
+    pub kv_storage_weight: f64,
     pub api_key: Option<String>,
     pub metrics: Option<MetricsConfig>,
     pub log_dir: Option<String>,
@@ -105,6 +185,117 @@ pub struct RouterConfig {
     pub tool_call_parser: Option<String>,
     #[serde(default)]
     pub tokenizer_cache: TokenizerCacheConfig,
+}
+
+/// Default `--prepare-queue-timeout-ms`.
+pub const DEFAULT_PREPARE_QUEUE_TIMEOUT_MS: u64 = 250;
+/// Default `--prepare-timeout-ms`.
+pub const DEFAULT_PREPARE_TIMEOUT_MS: u64 = 5000;
+/// Default `--prepare-max-tokenize-bytes`.
+pub const DEFAULT_MAX_TOKENIZE_BYTES: usize = 1024 * 1024;
+/// Waiting jobs per preparation thread when `--prepare-queue-capacity` is unset.
+pub const PREPARE_QUEUE_SLOTS_PER_WORKER: usize = 10;
+
+/// Shared CPU preparation limits for HTTP, PD and external processing.
+#[derive(Debug, Clone, clap::Args, Serialize, Deserialize, PartialEq, Eq)]
+#[command(next_help_heading = "Request Preparation")]
+#[serde(default)]
+pub struct PreparePoolConfig {
+    /// Preparation threads (default: half the available CPUs, at least 1).
+    /// Overrides --ext-proc-parser-concurrency.
+    #[arg(id = "prepare_workers", long = "prepare-workers")]
+    pub workers: Option<usize>,
+    /// Jobs waiting for a preparation thread (default: 10 per thread).
+    #[arg(id = "prepare_queue_capacity", long = "prepare-queue-capacity")]
+    pub queue_capacity: Option<usize>,
+    /// Queue wait limit.
+    #[arg(
+        id = "prepare_queue_timeout_ms",
+        long = "prepare-queue-timeout-ms",
+        default_value_t = DEFAULT_PREPARE_QUEUE_TIMEOUT_MS
+    )]
+    pub queue_timeout_ms: u64,
+    /// Deadline shared by parsing and tokenization.
+    #[arg(
+        id = "prepare_timeout_ms",
+        long = "prepare-timeout-ms",
+        default_value_t = DEFAULT_PREPARE_TIMEOUT_MS
+    )]
+    pub prepare_timeout_ms: u64,
+    /// Tokenization byte limit (default: 1 MiB); overrides --ext-proc-max-tokenize-bytes.
+    /// The models fastokens encodes have the larger of this limit and 64 MiB,
+    /// unless --fastokens-max-tokenize-bytes sets theirs.
+    #[arg(id = "prepare_max_tokenize_bytes", long = "prepare-max-tokenize-bytes")]
+    pub max_tokenize_bytes: Option<usize>,
+}
+
+impl Default for PreparePoolConfig {
+    fn default() -> Self {
+        Self {
+            workers: None,
+            queue_capacity: None,
+            queue_timeout_ms: DEFAULT_PREPARE_QUEUE_TIMEOUT_MS,
+            prepare_timeout_ms: DEFAULT_PREPARE_TIMEOUT_MS,
+            max_tokenize_bytes: None,
+        }
+    }
+}
+
+/// Default `--fastokens-max-tokenize-bytes`, unless the other models' limit is
+/// larger.
+pub const DEFAULT_FASTOKENS_MAX_TOKENIZE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default `--fastokens-segment-cache-mb`. A segment costing more than 1/64 of
+/// the budget is never cached, so this one caches tool outputs of up to about
+/// 8 MB of text.
+pub const DEFAULT_FASTOKENS_SEGMENT_CACHE_MB: usize = 1024;
+
+/// Encoding prompts with fastokens rather than HuggingFace `tokenizers`.
+#[derive(Debug, Clone, Default, clap::Args, Serialize, Deserialize, PartialEq, Eq)]
+#[command(next_help_heading = "Tokenizer")]
+#[serde(default)]
+pub struct FastokensConfig {
+    /// Models whose prompts encode with fastokens, by the name or source their
+    /// tokenizer registers under, or `*` for every model. Decoding and chat
+    /// templates stay with HuggingFace. A model whose prompts fastokens does
+    /// not encode as HuggingFace does stays with HuggingFace.
+    #[arg(
+        id = "fastokens_models",
+        long = "fastokens-models",
+        num_args = 1..,
+        value_delimiter = ','
+    )]
+    pub models: Vec<String>,
+    /// Fail to register such a model's tokenizer instead of keeping HuggingFace.
+    #[arg(id = "fastokens_strict", long = "fastokens-strict")]
+    pub strict: bool,
+    /// Tokenization byte limit for those models (default: the larger of 64 MiB
+    /// and the other models' limit).
+    #[arg(
+        id = "fastokens_max_tokenize_bytes",
+        long = "fastokens-max-tokenize-bytes"
+    )]
+    pub max_tokenize_bytes: Option<usize>,
+    /// fastokens' segment cache per tokenizer, in MiB; 0 turns it off
+    /// (default: 1024). It holds the ids of the text between special tokens,
+    /// which an agent's requests re-send with its history.
+    #[arg(id = "fastokens_segment_cache_mb", long = "fastokens-segment-cache-mb")]
+    pub segment_cache_mb: Option<usize>,
+}
+
+impl FastokensConfig {
+    /// Whether the tokenizer registered as `name` from `source` encodes with fastokens.
+    pub fn covers(&self, name: &str, source: &str) -> bool {
+        self.models
+            .iter()
+            .any(|model| model == "*" || model == name || model == source)
+    }
+
+    pub fn segment_cache_bytes(&self) -> usize {
+        self.segment_cache_mb
+            .unwrap_or(DEFAULT_FASTOKENS_SEGMENT_CACHE_MB)
+            .saturating_mul(1024 * 1024)
+    }
 }
 
 /// Tokenizer cache configuration
@@ -176,7 +367,39 @@ pub enum RoutingMode {
         prefill_policy: Option<PolicyConfig>,
         #[serde(skip_serializing_if = "Option::is_none")]
         decode_policy: Option<PolicyConfig>,
+        #[serde(default, skip_serializing_if = "EncodeConfig::is_empty")]
+        encode: EncodeConfig,
     },
+}
+
+/// Encode workers of PD mode: each runs a request's vision encoder ahead of prefill
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncodeConfig {
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Falls back to the main policy when unset
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyConfig>,
+    /// How long P waits for E before encoding the media itself
+    #[serde(default = "default_encode_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for EncodeConfig {
+    fn default() -> Self {
+        Self {
+            urls: Vec::new(),
+            policy: None,
+            timeout_secs: default_encode_timeout_secs(),
+        }
+    }
+}
+
+impl EncodeConfig {
+    /// Neither an encode worker nor an encode policy is set
+    pub fn is_empty(&self) -> bool {
+        self.urls.is_empty() && self.policy.is_none()
+    }
 }
 
 impl RoutingMode {
@@ -190,8 +413,9 @@ impl RoutingMode {
             RoutingMode::PrefillDecode {
                 prefill_urls,
                 decode_urls,
+                encode,
                 ..
-            } => prefill_urls.len() + decode_urls.len(),
+            } => prefill_urls.len() + decode_urls.len() + encode.urls.len(),
         }
     }
 
@@ -216,6 +440,26 @@ impl RoutingMode {
             _ => main_policy,
         }
     }
+
+    /// Get the effective encode policy for PD mode
+    /// Falls back to the main policy if no specific encode policy is set
+    pub fn get_encode_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {
+        match self {
+            RoutingMode::PrefillDecode { encode, .. } => {
+                encode.policy.as_ref().unwrap_or(main_policy)
+            }
+            _ => main_policy,
+        }
+    }
+
+    /// How long P waits for E in PD mode before encoding the media itself
+    pub fn encode_timeout(&self) -> Duration {
+        let secs = match self {
+            RoutingMode::PrefillDecode { encode, .. } => encode.timeout_secs,
+            _ => default_encode_timeout_secs(),
+        };
+        Duration::from_secs(secs)
+    }
 }
 
 /// Policy configuration for routing
@@ -229,9 +473,23 @@ pub enum PolicyConfig {
     RoundRobin,
 
     /// Session-affinity policy for data-parallel workers.
-    /// Requests with the same `X-Session-ID` are routed to the same healthy worker.
+    /// Requests with the same `X-Session-ID` are routed to the same healthy worker;
+    /// a new prefill session goes to the worker with the least prefill load.
     #[serde(rename = "dp_sticky")]
-    DpSticky,
+    DpSticky {
+        /// Prefill load of one in-flight request, in tokens (default: 512)
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// Move an established, not inherited prefill session at its next request
+        /// when its worker's prefill load exceeds `least load * factor + slack`
+        /// (default: unset, never)
+        #[serde(default)]
+        rebalance_factor: Option<f64>,
+        /// Prefill tokens a session's worker may carry above `least load * factor`
+        /// before the session moves (default: 0)
+        #[serde(default)]
+        rebalance_slack: u64,
+    },
 
     #[serde(rename = "cache_aware")]
     CacheAware {
@@ -260,6 +518,38 @@ pub enum PolicyConfig {
         #[serde(default = "default_load_factor")]
         load_factor: f64,
     },
+
+    /// Lowest prefill cost: in-flight prefill tokens, plus the prompt tokens the
+    /// worker's GPU cache does not hold, plus a token charge per in-flight request.
+    /// Cache hits come from the KV event index (`--kv-events`), or from a text tree
+    /// for requests the index cannot match. Prefill and regular pools only.
+    #[serde(rename = "agentic")]
+    Agentic {
+        /// Tokens charged per in-flight request; keep it equal to the engine's
+        /// `ATOM_DP_LB_REQ_EQUIV` (default: 512)
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// Seconds between text tree evictions (default: 120)
+        #[serde(default = "default_agentic_eviction_interval_secs")]
+        eviction_interval_secs: u64,
+        /// Size the text tree is evicted down to (default: 67108864)
+        #[serde(default = "default_agentic_max_tree_size")]
+        max_tree_size: usize,
+    },
+}
+
+fn default_request_token_equivalent() -> u64 {
+    crate::policies::AgenticConfig::default()
+        .cost
+        .request_token_equivalent
+}
+
+fn default_agentic_eviction_interval_secs() -> u64 {
+    crate::policies::AgenticConfig::default().eviction_interval_secs
+}
+
+fn default_agentic_max_tree_size() -> usize {
+    crate::policies::AgenticConfig::default().max_tree_size
 }
 
 fn default_prefix_token_count() -> usize {
@@ -271,14 +561,25 @@ fn default_load_factor() -> f64 {
 }
 
 impl PolicyConfig {
+    /// `dp_sticky` with its defaults: load-aware prefill placement, no rebalancing.
+    pub fn dp_sticky() -> Self {
+        let defaults = crate::policies::DpStickyConfig::default();
+        PolicyConfig::DpSticky {
+            request_token_equivalent: defaults.request_token_equivalent,
+            rebalance_factor: defaults.rebalance_factor,
+            rebalance_slack: defaults.rebalance_slack,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             PolicyConfig::Random => "random",
             PolicyConfig::RoundRobin => "round_robin",
-            PolicyConfig::DpSticky => "dp_sticky",
+            PolicyConfig::DpSticky { .. } => "dp_sticky",
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
+            PolicyConfig::Agentic { .. } => "agentic",
         }
     }
 }
@@ -371,15 +672,32 @@ impl Default for MetricsConfig {
     }
 }
 
+/// Mooncake's `--metrics_port`.
+fn default_mooncake_admin_port() -> u16 {
+    9003
+}
+
+fn default_encode_timeout_secs() -> u64 {
+    30
+}
+
+fn default_kv_storage_deadline_ms() -> u64 {
+    3
+}
+
 impl Default for RouterConfig {
     fn default() -> Self {
         Self {
             #[cfg(feature = "ext-proc")]
             ext_proc: Default::default(),
+            prepare_pool: PreparePoolConfig::default(),
+            fastokens: FastokensConfig::default(),
             mode: RoutingMode::Regular {
                 worker_urls: vec![],
             },
             backend: BackendType::Sglang,
+            vllm_kv_connector: VllmKvConnector::Mooncake,
+            vllm_moriio_peers: Vec::new(),
             policy: PolicyConfig::Random,
             host: "0.0.0.0".to_string(),
             port: 3001,
@@ -388,6 +706,11 @@ impl Default for RouterConfig {
             worker_startup_timeout_secs: 1800, // 30 minutes for large model loading
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
+            dp_aware_pools: Vec::new(),
+            kv_events: false,
+            mooncake_admin_port: default_mooncake_admin_port(),
+            kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
+            kv_storage_weight: 0.0,
             api_key: None,
             metrics: None,
             log_dir: None,
@@ -405,6 +728,8 @@ impl Default for RouterConfig {
             connection_mode: ConnectionMode::Http,
             atom_standalone: false,
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
+            atom_grpc_session: false,
+            atom_pd_concurrent: false,
             model_path: None,
             tokenizer_path: None,
             chat_template: None,
@@ -416,6 +741,125 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
+    /// Whether a worker of `worker_type` is registered as its DP ranks
+    /// (`url@rank`): under `dp_aware`, the workers of every pool, or of the
+    /// pools `dp_aware_pools` names.
+    pub fn addresses_dp_ranks(&self, worker_type: &WorkerType) -> bool {
+        self.dp_aware
+            && (self.dp_aware_pools.is_empty()
+                || (self.dp_aware_pools.iter()).any(|pool| pool == worker_type.as_str()))
+    }
+
+    /// What to tell the operator when `dp_aware_pools` names no pool this routing
+    /// mode starts workers in: no worker it starts with is addressed by DP rank,
+    /// as if `dp_aware` were off. Not an error, because workers of any pool can
+    /// be added through the worker API later. The server logs it at start-up,
+    /// once logging is up (validation runs before that).
+    pub fn dp_aware_pools_warning(&self) -> Option<String> {
+        if !self.dp_aware || self.dp_aware_pools.is_empty() {
+            return None;
+        }
+        // The pools the mode starts workers in: encode only with encode workers.
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let pools: &[WorkerType] = match &self.mode {
+            RoutingMode::Regular { .. } => &[WorkerType::Regular],
+            RoutingMode::PrefillDecode { encode, .. } if encode.urls.is_empty() => {
+                &[prefill, WorkerType::Decode]
+            }
+            RoutingMode::PrefillDecode { .. } => &[prefill, WorkerType::Decode, WorkerType::Encode],
+        };
+        (!pools.iter().any(|pool| self.addresses_dp_ranks(pool))).then(|| {
+            format!(
+                "--dp-aware-pools {} names no pool of this routing mode: no worker the \
+                 router starts with is addressed by DP rank",
+                self.dp_aware_pools.join(",")
+            )
+        })
+    }
+
+    /// Preparation settings, with the legacy ext-proc options filling unset
+    /// values when the external-processing transport is enabled.
+    fn effective_prepare_pool(&self) -> PreparePoolConfig {
+        let config = self.prepare_pool.clone();
+        #[cfg(feature = "ext-proc")]
+        if self.ext_proc.enabled {
+            return PreparePoolConfig {
+                workers: config.workers.or(self.ext_proc.parser_concurrency),
+                max_tokenize_bytes: config
+                    .max_tokenize_bytes
+                    .or(self.ext_proc.max_tokenize_bytes),
+                ..config
+            };
+        }
+        config
+    }
+
+    pub fn resolved_prepare_pool(&self) -> ConfigResult<PoolConfig> {
+        let config = self.effective_prepare_pool();
+        let workers = config.workers.unwrap_or_else(default_prepare_workers);
+        let queue_capacity = match config.queue_capacity {
+            Some(capacity) => capacity,
+            None => workers
+                .checked_mul(PREPARE_QUEUE_SLOTS_PER_WORKER)
+                .ok_or_else(|| ConfigError::InvalidValue {
+                    field: "prepare_pool.queue_capacity".to_string(),
+                    value: format!("{PREPARE_QUEUE_SLOTS_PER_WORKER} * {workers}"),
+                    reason: "Automatic queue capacity exceeds the platform limit".to_string(),
+                })?,
+        };
+        let pool = PoolConfig {
+            workers,
+            queue_capacity,
+            queue_timeout: Duration::from_millis(config.queue_timeout_ms),
+            prepare_timeout: Duration::from_millis(config.prepare_timeout_ms),
+        };
+        pool.validate()?;
+        Ok(pool)
+    }
+
+    pub fn resolved_prepare_workers(&self) -> usize {
+        self.effective_prepare_pool()
+            .workers
+            .unwrap_or_else(default_prepare_workers)
+    }
+
+    pub fn resolved_max_tokenize_bytes(&self) -> usize {
+        self.effective_prepare_pool()
+            .max_tokenize_bytes
+            .unwrap_or(DEFAULT_MAX_TOKENIZE_BYTES)
+    }
+
+    /// The tokenization byte limit for the models fastokens encodes.
+    pub fn resolved_fastokens_max_tokenize_bytes(&self) -> usize {
+        self.fastokens.max_tokenize_bytes.unwrap_or_else(|| {
+            DEFAULT_FASTOKENS_MAX_TOKENIZE_BYTES.max(self.resolved_max_tokenize_bytes())
+        })
+    }
+
+    /// Whether the planner of the router that runs selects decode first and prefill on
+    /// the decode's DP rank. Over HTTP (the PD router and ext-proc): the ATOM backend with
+    /// idx2idx rank mapping. Over gRPC: idx2idx rank mapping alone, as the gRPC PD router
+    /// detects each worker's runtime instead of reading `--backend`; `AtomPairs` then
+    /// moves an ATOM pair's prefill to that rank.
+    pub fn prefill_on_decode_rank(&self) -> bool {
+        let idx2idx = matches!(
+            self.atom_pd_rank_mapping_policy,
+            AtomPdRankMappingPolicy::Idx2Idx
+        );
+        match self.connection_mode {
+            ConnectionMode::Grpc { .. } => idx2idx,
+            ConnectionMode::Http => idx2idx && matches!(self.backend, BackendType::Atom),
+        }
+    }
+
+    /// Whether the HTTP PD router dispatches an ATOM relay's decode leg
+    /// concurrently with prefill: `--atom-pd-concurrent` on the ATOM backend.
+    pub fn atom_pd_concurrent_dispatch(&self) -> bool {
+        matches!(self.backend, BackendType::Atom) && self.atom_pd_concurrent
+    }
+
     /// Create a new configuration with mode and policy
     pub fn new(mode: RoutingMode, policy: PolicyConfig) -> Self {
         Self {
@@ -465,6 +909,206 @@ impl RouterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `prefill_on_decode_rank` under `connection_mode`, for every backend and rank mapping.
+    fn plans_prefill_on_the_decode_rank(
+        connection_mode: ConnectionMode,
+    ) -> Vec<(BackendType, AtomPdRankMappingPolicy, bool)> {
+        let mut plans = Vec::new();
+        for backend in [BackendType::Sglang, BackendType::Vllm, BackendType::Atom] {
+            for mapping in [
+                AtomPdRankMappingPolicy::None,
+                AtomPdRankMappingPolicy::Idx2Idx,
+            ] {
+                let config = RouterConfig {
+                    backend,
+                    atom_pd_rank_mapping_policy: mapping,
+                    connection_mode: connection_mode.clone(),
+                    ..Default::default()
+                };
+                plans.push((backend, mapping, config.prefill_on_decode_rank()));
+            }
+        }
+        plans
+    }
+
+    #[test]
+    fn over_http_only_atom_with_idx2idx_plans_prefill_on_the_decode_rank() {
+        for (backend, mapping, plans) in plans_prefill_on_the_decode_rank(ConnectionMode::Http) {
+            let atom_idx2idx = matches!(
+                (backend, mapping),
+                (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
+            );
+            assert_eq!(plans, atom_idx2idx, "{backend:?} {mapping}");
+        }
+    }
+
+    #[test]
+    fn over_grpc_idx2idx_plans_prefill_on_the_decode_rank_for_every_backend() {
+        let grpc = ConnectionMode::Grpc { port: None };
+        for (backend, mapping, plans) in plans_prefill_on_the_decode_rank(grpc) {
+            let idx2idx = mapping == AtomPdRankMappingPolicy::Idx2Idx;
+            assert_eq!(plans, idx2idx, "{backend:?} {mapping}");
+        }
+    }
+
+    #[test]
+    fn dp_ranks_are_addressed_on_the_named_pools() {
+        let config = |dp_aware, pools: &[&str]| RouterConfig {
+            dp_aware,
+            dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+            ..Default::default()
+        };
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let types = [
+            WorkerType::Regular,
+            prefill,
+            WorkerType::Decode,
+            WorkerType::Encode,
+        ];
+        for worker_type in &types {
+            assert!(config(true, &[]).addresses_dp_ranks(worker_type));
+            assert!(!config(false, &[]).addresses_dp_ranks(worker_type));
+            assert!(!config(false, &["prefill"]).addresses_dp_ranks(worker_type));
+            assert_eq!(
+                config(true, &["prefill", "encode"]).addresses_dp_ranks(worker_type),
+                matches!(worker_type, WorkerType::Prefill { .. } | WorkerType::Encode),
+                "{worker_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pool_list_that_names_no_pool_of_the_mode_is_a_warning() {
+        let pd = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://p:8000".to_string(), None)],
+            decode_urls: vec!["http://d:8000".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        };
+        let regular = RoutingMode::Regular {
+            worker_urls: vec!["http://w:8000".to_string()],
+        };
+        let warning = |mode: &RoutingMode, dp_aware, pools: &[&str]| {
+            let config = RouterConfig {
+                mode: mode.clone(),
+                // Encode workers need the ATOM backend.
+                backend: BackendType::Atom,
+                dp_aware,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                ..Default::default()
+            };
+            // Never an error: workers of any pool can be added later.
+            assert_eq!(
+                config.validate().map_err(|e| e.to_string()),
+                Ok(()),
+                "{pools:?}"
+            );
+            config.dp_aware_pools_warning()
+        };
+        let message = warning(&regular, true, &["prefill", "decode"]).unwrap();
+        assert!(
+            message.contains("--dp-aware-pools prefill,decode names no pool"),
+            "{message}"
+        );
+        assert!(warning(&pd, true, &["regular"]).is_some());
+        assert_eq!(warning(&regular, true, &["regular", "prefill"]), None);
+        // Encode is a pool of the mode only where it starts encode workers.
+        assert!(warning(&pd, true, &["encode"]).is_some());
+        let mut pd_encode = pd.clone();
+        if let RoutingMode::PrefillDecode { encode, .. } = &mut pd_encode {
+            encode.urls = vec!["http://e:8000".to_string()];
+        }
+        assert_eq!(warning(&pd_encode, true, &["encode"]), None);
+        assert_eq!(warning(&pd, true, &["decode", "encode"]), None);
+        assert_eq!(warning(&regular, true, &[]), None);
+        assert_eq!(warning(&regular, false, &[]), None);
+    }
+
+    #[test]
+    fn prepare_pool_defaults_overrides_and_legacy_config_deserialization() {
+        let config = RouterConfig::default();
+        let workers = default_prepare_workers();
+        assert_eq!(config.resolved_prepare_workers(), workers);
+        let pool = config.resolved_prepare_pool().unwrap();
+        assert_eq!(pool.queue_capacity, workers * 10);
+        assert_eq!(pool.queue_timeout, Duration::from_millis(250));
+        assert_eq!(pool.prepare_timeout, Duration::from_secs(5));
+        assert_eq!(config.prepare_pool.queue_capacity, None);
+        assert_eq!(config.resolved_max_tokenize_bytes(), 1024 * 1024);
+        let mut legacy = serde_json::to_value(&config).unwrap();
+        legacy.as_object_mut().unwrap().remove("prepare_pool");
+        let restored: RouterConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.prepare_pool, PreparePoolConfig::default());
+
+        // Removed options in saved configs are ignored.
+        let partial: PreparePoolConfig = serde_json::from_str(
+            r#"{"workers":2,"shutdown_grace_ms":3000,"parse_inline_max_bytes":1024,
+                "max_retained_input_bytes":1024}"#,
+        )
+        .unwrap();
+        assert_eq!(partial.workers, Some(2));
+        assert_eq!(partial.queue_capacity, None);
+        let config = RouterConfig {
+            prepare_pool: partial,
+            ..Default::default()
+        };
+        assert_eq!(config.resolved_prepare_pool().unwrap().queue_capacity, 20);
+
+        // An explicit queue capacity overrides the per-worker multiplier.
+        let prepare_pool = serde_json::from_str(r#"{"workers":2,"queue_capacity":6}"#).unwrap();
+        let config = RouterConfig {
+            prepare_pool,
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        assert_eq!(config.resolved_prepare_pool().unwrap().queue_capacity, 6);
+    }
+
+    #[cfg(feature = "ext-proc")]
+    #[test]
+    fn prepare_pool_resolves_enabled_legacy_options_and_common_overrides() {
+        let mut config = RouterConfig::default();
+        config.ext_proc.enabled = true;
+        let workers = default_prepare_workers();
+        assert_eq!(config.resolved_prepare_workers(), workers);
+        config.ext_proc.enabled = false;
+        config.ext_proc.parser_concurrency = Some(3);
+        config.ext_proc.max_tokenize_bytes = Some(4096);
+        // Merely compiling ext-proc must not change the ordinary HTTP limits.
+        assert_eq!(config.resolved_prepare_workers(), workers);
+        assert_eq!(config.resolved_max_tokenize_bytes(), 1024 * 1024);
+        config.ext_proc.enabled = true;
+        assert_eq!(config.resolved_prepare_workers(), 3);
+        assert_eq!(config.resolved_prepare_pool().unwrap().queue_capacity, 30);
+        assert_eq!(config.resolved_max_tokenize_bytes(), 4096);
+        config.prepare_pool.workers = Some(1);
+        config.prepare_pool.max_tokenize_bytes = Some(8192);
+        assert_eq!(config.resolved_prepare_workers(), 1);
+        assert_eq!(config.resolved_prepare_pool().unwrap().queue_capacity, 10);
+        assert_eq!(config.resolved_max_tokenize_bytes(), 8192);
+    }
+
+    #[cfg(feature = "ext-proc")]
+    #[test]
+    fn legacy_ext_proc_config_file_still_sets_preparation_limits() {
+        let mut legacy = serde_json::to_value(RouterConfig::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("prepare_pool");
+        legacy["ext_proc"] = serde_json::json!({
+            "enabled": true,
+            "parser_concurrency": 3,
+            "max_tokenize_bytes": 4096,
+        });
+        let config: RouterConfig = serde_json::from_value(legacy).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.ext_proc.parser_concurrency, Some(3));
+        assert_eq!(config.resolved_prepare_workers(), 3);
+        assert_eq!(config.resolved_prepare_pool().unwrap().queue_capacity, 30);
+        assert_eq!(config.resolved_max_tokenize_bytes(), 4096);
+    }
 
     #[test]
     fn test_router_config_default() {
@@ -542,6 +1186,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         assert!(pd.is_pd_mode());
     }
@@ -569,6 +1214,7 @@ mod tests {
             ],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         assert_eq!(pd.worker_count(), 5);
 
@@ -592,6 +1238,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         let json = serde_json::to_string(&pd).unwrap();
         assert!(json.contains("\"type\":\"prefill_decode\""));
@@ -603,7 +1250,7 @@ mod tests {
     fn test_policy_config_name() {
         assert_eq!(PolicyConfig::Random.name(), "random");
         assert_eq!(PolicyConfig::RoundRobin.name(), "round_robin");
-        assert_eq!(PolicyConfig::DpSticky.name(), "dp_sticky");
+        assert_eq!(PolicyConfig::dp_sticky().name(), "dp_sticky");
 
         let cache_aware = PolicyConfig::CacheAware {
             cache_threshold: 0.8,
@@ -618,6 +1265,17 @@ mod tests {
             load_check_interval_secs: 60,
         };
         assert_eq!(power_of_two.name(), "power_of_two");
+
+        let agentic: PolicyConfig = serde_json::from_str(r#"{"type":"agentic"}"#).unwrap();
+        assert_eq!(agentic.name(), "agentic");
+        assert!(matches!(
+            agentic,
+            PolicyConfig::Agentic {
+                request_token_equivalent: 512,
+                eviction_interval_secs: 120,
+                max_tree_size: 67108864,
+            }
+        ));
     }
 
     #[test]
@@ -626,9 +1284,15 @@ mod tests {
         let json = serde_json::to_string(&random).unwrap();
         assert_eq!(json, r#"{"type":"random"}"#);
 
-        let dp_sticky = PolicyConfig::DpSticky;
+        let dp_sticky = PolicyConfig::dp_sticky();
         let json = serde_json::to_string(&dp_sticky).unwrap();
-        assert_eq!(json, r#"{"type":"dp_sticky"}"#);
+        assert_eq!(
+            json,
+            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0}"#
+        );
+        // A config written before dp_sticky had settings takes their defaults.
+        let parsed: PolicyConfig = serde_json::from_str(r#"{"type":"dp_sticky"}"#).unwrap();
+        assert_eq!(format!("{parsed:?}"), format!("{dp_sticky:?}"));
 
         let cache_aware = PolicyConfig::CacheAware {
             cache_threshold: 0.8,
@@ -895,6 +1559,7 @@ mod tests {
             decode_policy: Some(PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 60,
             }),
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::Random;
@@ -923,6 +1588,7 @@ mod tests {
                 max_tree_size: 1000,
             }),
             decode_policy: None,
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::RoundRobin;
@@ -947,6 +1613,7 @@ mod tests {
             decode_policy: Some(PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 60,
             }),
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::Random;
@@ -969,6 +1636,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::CacheAware {

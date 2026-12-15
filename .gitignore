@@ -65,3 +65,7 @@ online_quant_info_*.json
 unit-report.xml
 
 profiler_traces/
+
+# Example tokenizers are downloaded on demand by ensure_tokenizer.sh. In
+# particular, the gated Llama tokenizers must not be redistributed here.
+atomrl/lumen/examples/*/tokenizer/

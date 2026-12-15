@@ -19,6 +19,9 @@ checkpoint's `block_inject_weight` for that module is skipped at load.
 Parameters are replicated, not TP-sharded: ~13 MB per module.
 """
 
+import functools
+import logging
+
 import torch
 from aiter.tuned_gemm import tgemm
 from torch import nn
@@ -32,6 +35,8 @@ from atom.model_ops.qwen4_exp.ops.gated import (
 from atom.model_ops.qwen4_exp.ops.hc_fused import (
     hc_combine_norm,
     hc_gated_mean,
+    hc_gated_mean_quant,
+    hc_row_chunks,
     hc_rows,
 )
 
@@ -42,8 +47,24 @@ from atom.model_ops.qwen4_exp.ops.hc_fused import (
 # Up to this many tokens the two fused kernels beat norm + GEMMs; each row
 # re-reads the (cache resident) weights, so the cost grows with the batch.
 HC_ROWS_MAX = 2
+# Up to this many tokens `mix_fused_quant` emits the FP8 activation from the
+# gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
+# GEMM quantizes the BF16 output on its own.
+HC_QUANT_ROWS_MAX = 1024
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
+
+logger = logging.getLogger("atom")
+
+
+@functools.cache
+def _log_no_row_kernel(hidden_size: int, hc_count: int) -> None:
+    logger.info(
+        "Hyper-connection of %d x %d has no fused row kernel: "
+        "small batches take norm + GEMMs",
+        hc_count,
+        hidden_size,
+    )
 
 
 class Qwen4ExpGroupedRMSNorm(nn.Module):
@@ -77,6 +98,12 @@ class Qwen4ExpHyperConnection(nn.Module):
         self.hidden_size = hidden_size
         self.hc_count = hc_count
         self.hc_dim = hc_count * hidden_size
+        # 0 where the fused row kernels do not cover this geometry: one- and
+        # two-token batches then take norm + GEMMs like the larger ones
+        self.row_chunks = hc_row_chunks(hidden_size, hc_count)
+        self.rows_max = HC_ROWS_MAX if self.row_chunks else 0
+        if not self.row_chunks:
+            _log_no_row_kernel(hidden_size, hc_count)
         self.hc_norm = Qwen4ExpGroupedRMSNorm(
             self.hc_dim, group_size=hidden_size, eps=eps
         )
@@ -159,11 +186,63 @@ class Qwen4ExpHyperConnection(nn.Module):
         hyper-connection. Returns the mixed activation and `(streams,
         inject_logits)`; the logits are None when there is no block injection.
         """
+        mixed, _, residuals = self._mix_fused(hyper_input, pending, None)
+        return mixed, residuals
+
+    def mix_fused_quant(
+        self,
+        hyper_input: torch.Tensor,
+        pending: tuple[torch.Tensor, torch.Tensor] | None,
+        quant_dtype: torch.dtype,
+    ) -> tuple[
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor] | None,
+        tuple[torch.Tensor, torch.Tensor | None],
+    ]:
+        """`mix_fused` that also returns `(fp8, scale)`, the per-token quant of
+        the mixed activation, for a per_Token FP8 consumer. None outside
+        (`rows_max`, HC_QUANT_ROWS_MAX], where that consumer quantizes for
+        itself."""
+        if hyper_input.shape[0] > HC_QUANT_ROWS_MAX:
+            quant_dtype = None
+        return self._mix_fused(hyper_input, pending, quant_dtype)
+
+    def mix_fused_rows(
+        self,
+        hyper_input: torch.Tensor,
+        pending: tuple[torch.Tensor, torch.Tensor] | None,
+        rows: slice,
+        *,
+        mixed_out: torch.Tensor,
+        h_out: torch.Tensor,
+        raw_out: torch.Tensor | None,
+    ) -> None:
+        """`mix_fused` of `hyper_input[rows]` only (every op is per row), with
+        `pending = (block_output[rows], inject_logits)`. Writes the mixed rows to
+        `mixed_out` and that range of the streams and of the logits to `h_out`
+        and `raw_out` (full-size); without `pending` the streams are
+        `hyper_input` and `h_out` is not written."""
+        if pending is not None:
+            pending = (pending[0], pending[1][rows])
+            h_out = h_out[rows]
+        else:
+            h_out = None
+        mixed, _, (h, raw) = self._mix_fused(
+            hyper_input[rows], pending, None, h_out=h_out, mixed_out=mixed_out
+        )
+        if mixed.data_ptr() != mixed_out.data_ptr():
+            mixed_out.copy_(mixed)
+        if h_out is not None and h.data_ptr() != h_out.data_ptr():
+            h_out.copy_(h)
+        if raw_out is not None:
+            raw_out[rows].copy_(raw)
+
+    def _mix_fused(self, hyper_input, pending, quant_dtype, h_out=None, mixed_out=None):
         block_out, raw_prev = pending if pending is not None else (None, None)
         has_inject = self.block_inject_weight is not None
         w_up = self.input_mix_weight_up.weight
         eps = self.hc_norm.variance_epsilon
-        if hyper_input.shape[0] <= HC_ROWS_MAX:
+        if hyper_input.shape[0] <= self.rows_max:
             h, mixed, raw = hc_rows(
                 hyper_input,
                 self.hc_norm.weight,
@@ -172,20 +251,34 @@ class Qwen4ExpHyperConnection(nn.Module):
                 eps,
                 self.hc_count,
                 has_inject,
+                self.row_chunks,
                 block_out,
                 raw_prev,
             )
-            return mixed, (h, raw)
+            return mixed, None, (h, raw)
         h, normed = hc_combine_norm(
-            hyper_input, self.hc_norm.weight, eps, self.hc_count, block_out, raw_prev
+            hyper_input,
+            self.hc_norm.weight,
+            eps,
+            self.hc_count,
+            block_out,
+            raw_prev,
+            h_out=h_out,
         )
         rank = self.fused_rank
         d = tgemm.mm(normed, self.fused_w_cat, otype=normed.dtype)
         gate = scaled_silu(d[:, :rank], self.hc_count)
         up = tgemm.mm(gate, w_up, otype=gate.dtype)
-        mixed = hc_gated_mean(normed, up, self.hc_count)
+        quantized = None
+        if quant_dtype is None:
+            mixed = hc_gated_mean(normed, up, self.hc_count, out=mixed_out)
+        else:
+            mixed, mixed_q, mixed_scale = hc_gated_mean_quant(
+                normed, up, self.hc_count, quant_dtype
+            )
+            quantized = (mixed_q, mixed_scale)
         raw = d[:, rank : rank + self.hc_count] if has_inject else None
-        return mixed, (h, raw)
+        return mixed, quantized, (h, raw)
 
     def apply_pending(
         self, hyper_input: torch.Tensor, pending: tuple[torch.Tensor, torch.Tensor]

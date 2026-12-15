@@ -5,18 +5,58 @@ Model math does not open checkpoints. This module accounts for every published
 tensor, including explicit draft/vision exclusions and host-owned Engram tables.
 """
 
-import json
-import struct
+import warnings
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
 from safetensors import safe_open
 
+from atom.model_loader.weight_utils import SafetensorsShards, safetensors_header
 from atom.model_ops.engram.tables import HostEmbeddingTable
 
 from .config import AttentionMode, build_attention_topology
+
+# safetensors dtype names a shared read-only tensor can have (`shared_tensor`).
+_SAFETENSORS_DTYPES = {
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E8M0": torch.float8_e8m0fnu,
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+}
+
+
+def shared_tensor(path, name: str) -> torch.Tensor:
+    """Tensor `name` of safetensors file `path`, as a read-only view of a
+    shared mapping of the file (`MAP_SHARED`, `PROT_READ`).
+
+    For the Engram tables, copied from it into page-locked memory
+    (`engram.host_memory.pin_rows`). A shared read-only mapping is the page
+    cache itself, the same pages for every process, and the pages a copy
+    has read are clean file pages it can drop from the process as it goes
+    (`host_memory._source_dropper`). Writing through the view faults;
+    nothing writes a table. The mapping lives as long as a tensor over it.
+    """
+    header_size, header = safetensors_header(path)
+    info = header[name]
+    start, end = info["data_offsets"]
+    raw = np.memmap(
+        path,
+        dtype=np.uint8,
+        mode="r",
+        offset=8 + header_size + start,
+        shape=(end - start,),
+    )
+    with warnings.catch_warnings():
+        # torch warns the buffer is not writable: that is the point.
+        warnings.simplefilter("ignore", UserWarning)
+        flat = torch.frombuffer(raw, dtype=torch.uint8)
+    return flat.view(_SAFETENSORS_DTYPES[info["dtype"]]).view(info["shape"])
 
 
 @dataclass(frozen=True)
@@ -59,6 +99,15 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
             raise ValueError(f"Duplicate checkpoint parameter {name}")
         specs[name] = WeightSpec(name, tuple(shape), dtype, **kwargs)
 
+    def per_channel_linear(name, n, k, **kwargs):
+        """An FP4PTPC-converted linear: FP8 with one F32 scale an output row.
+        The scale follows the rows, so it shards with a column-parallel weight
+        only."""
+        add(name + ".weight", (n, k), "F8_E4M3", **kwargs)
+        if kwargs.get("tp_axis") == 1:
+            kwargs = {**kwargs, "tp_axis": None}
+        add(name + ".weight_scale", (n, 1), "F32", **kwargs)
+
     def linear(name, n, k, *, quantized=True, fp4=False, **kwargs):
         block = (1, 32) if fp4 else (32, 32)
         add(
@@ -77,6 +126,9 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
                 **kwargs,
             )
 
+    # The format of a backbone linear the FP4PTPC conversion covers
+    # (`layers.converted_linear_spec`).
+    backbone_linear = per_channel_linear if config.fp4ptpc else linear
     d, h, hd = config.hidden_size, config.num_attention_heads, config.head_dim
     hc, mid = config.hc_mult, config.moe_intermediate_size
     for name in ("embed", "head"):
@@ -89,6 +141,8 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
             layer.layer_id - config.num_hidden_layers if draft else layer.layer_id
         )
         prefix = f"{'mtp' if draft else 'layers'}.{layer_id}"
+        # The draft's linears stay native in an FP4PTPC checkpoint.
+        converted = linear if draft else backbone_linear
         for sublayer in ("attn", "ffn"):
             add(f"{prefix}.{sublayer}_norm.weight", (d,), scope=scope)
             mixes = hc * (hc + 2)
@@ -102,9 +156,9 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
         add(attn + ".attn_sink", (h,), "F32", scope=scope, tp_axis=0)
         add(attn + ".q_norm.weight", (config.q_lora_rank,), scope=scope)
         add(attn + ".kv_norm.weight", (hd,), scope=scope)
-        linear(attn + ".wq_a", config.q_lora_rank, d, scope=scope)
-        linear(attn + ".wq_b", h * hd, config.q_lora_rank, scope=scope, tp_axis=0)
-        linear(attn + ".wkv", hd, d, scope=scope)
+        converted(attn + ".wq_a", config.q_lora_rank, d, scope=scope)
+        converted(attn + ".wq_b", h * hd, config.q_lora_rank, scope=scope, tp_axis=0)
+        converted(attn + ".wkv", hd, d, scope=scope)
         linear(
             attn + ".wo_a",
             config.o_groups * config.o_lora_rank,
@@ -113,7 +167,7 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
             tp_axis=0,
             dequantize=True,
         )
-        linear(
+        converted(
             attn + ".wo_b",
             d,
             config.o_groups * config.o_lora_rank,
@@ -136,7 +190,7 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
         if layer.mode in (AttentionMode.FULL, AttentionMode.REINDEX):
             # Replicate the small indexer: scores must reduce all its heads
             # before top-k, without a context-sized all-reduce on every layer.
-            linear(
+            converted(
                 attn + ".indexer.wq_b",
                 config.index_n_heads * config.index_head_dim,
                 config.q_lora_rank,
@@ -175,7 +229,7 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
             ("w3", mid, d, 0),
             ("w2", d, mid, 1),
         ):
-            linear(f"{ffn}.shared_experts.{proj}", n, k, scope=scope, tp_axis=axis)
+            converted(f"{ffn}.shared_experts.{proj}", n, k, scope=scope, tp_axis=axis)
         if draft:
             if layer_id == config.num_nextn_predict_layers - 1:
                 r = config.dspark_markov_rank
@@ -225,7 +279,7 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
             scope="engram_table",
             block=(1, 32),
         )
-        linear(prefix + ".wkv", (hc + 1) * d, engram_dim)
+        backbone_linear(prefix + ".wkv", (hc + 1) * d, engram_dim)
         for name in ("k_weight", "q_weight"):
             add(prefix + "." + name, (hc, d))
     vision = config._multimodal_config.vision_config
@@ -338,10 +392,11 @@ class CheckpointReader:
                 f"{directory!r} is not a checkpoint directory; resolve a hub id "
                 f"with local_model_dir() before reading a checkpoint from it"
             )
-        index = json.loads(
-            (self.directory / "model.safetensors.index.json").read_text()
-        )
-        self.weight_map = index["weight_map"]
+        # The shard index when the checkpoint has one; a snapshot without it
+        # (shards only) is mapped from the shard headers instead. Either way
+        # each shard header is read once, here and for the check below.
+        shards = SafetensorsShards(self.directory)
+        self.weight_map = shards.weight_map
         self._stack = ExitStack()
         self._handles = {}
         missing = schema.keys() - self.weight_map.keys()
@@ -350,14 +405,11 @@ class CheckpointReader:
             raise ValueError(
                 f"Checkpoint schema mismatch: missing={sorted(missing)[:8]}, unexpected={sorted(unexpected)[:8]}"
             )
+        # The disagreement check binds the index to the shards; a map built
+        # from the headers agrees with them by construction.
         seen = set()
-        for shard in sorted(set(self.weight_map.values())):
-            with (self.directory / shard).open("rb") as stream:
-                header_size = struct.unpack("<Q", stream.read(8))[0]
-                header = json.loads(stream.read(header_size))
+        for shard, header in shards.headers.items():
             for name, data in header.items():
-                if name == "__metadata__":
-                    continue
                 if name in seen or self.weight_map.get(name) != shard:
                     raise ValueError(f"Index/shard disagreement: {name}")
                 spec = schema[name]
@@ -403,8 +455,12 @@ class CheckpointReader:
         tables = {}
         for layer, rows in zip(config.engram_layer_ids, config.engram_num_embeddings):
             name = f"layers.{layer}.engram.embed"
+            # Shared read-only mappings, not safe_open's private ones: see
+            # `shared_tensor`.
             tensors = [
-                self._handle(name + suffix).get_tensor(name + suffix)
+                shared_tensor(
+                    self.directory / self.weight_map[name + suffix], name + suffix
+                )
                 for suffix in (".weight", ".scale")
             ]
             tables[layer] = HostEmbeddingTable(

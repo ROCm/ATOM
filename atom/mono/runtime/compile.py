@@ -1,20 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Building a FlyDSL launcher without launching it, what its binary asks of the
-GPU, and its hand-offs traced while it builds (``plan.check`` holds them to the
-contract)."""
+# Copyright (c) 2026 ATOM Project Contributors
+"""Building a FlyDSL launcher without launching it, what a code object of its
+binary asks of the GPU (read from the ELF bytes; a launcher's own objects are
+``code_objects``'), and its hand-offs traced while it builds (``plan.check``
+holds them to the contract)."""
 
-import os
 import re
-from contextlib import contextmanager
 
 from atom.mono.plan.check import RegionDecl, check
 from atom.mono.plan.trace import Record, recording
-
-# FlyDSL's compile-only switch (flydsl.utils.env CompileEnvManager.compile_only),
-# read at every call: a launcher called under it compiles, keeps the binary in its
-# in-memory cache and returns without launching
-_COMPILE_ONLY = "COMPILE_ONLY"
+from atom.process_env import scoped_env
 
 # the code object's kernel metadata (msgpack): a key, then its value. The
 # spill counts are absent from older code objects
@@ -28,22 +24,16 @@ _RESOURCE_KEYS = {
 }
 _OPTIONAL = ("vgpr_spill", "sgpr_spill")
 _SYMBOL_KEY = b".symbol"
-_BIN = re.compile(r'bin\s*=\s*"')
 _MANGLED = re.compile(r"_ZN((?:\d+\w+?)+)E")
 
 
-@contextmanager
 def compile_only():
-    """Launcher calls inside this block compile and do not run."""
-    before = os.environ.get(_COMPILE_ONLY)
-    os.environ[_COMPILE_ONLY] = "1"
-    try:
-        yield
-    finally:
-        if before is None:
-            del os.environ[_COMPILE_ONLY]
-        else:
-            os.environ[_COMPILE_ONLY] = before
+    """Launcher calls inside this block compile and do not run: FlyDSL's
+    compile-only switch (flydsl.utils.env CompileEnvManager.compile_only), read
+    at every call, makes a launcher compile, keep the binary in its in-memory
+    cache and return without launching. A ``scoped_env``, so for one thread at
+    a time: threads that compile together share one block around all of them."""
+    return scoped_env(COMPILE_ONLY="1")
 
 
 def compile_kernels(kernels) -> list:
@@ -55,69 +45,50 @@ def compile_kernels(kernels) -> list:
     return [launcher for launcher, _ in kernels]
 
 
-def trace(launcher, abi) -> Record:
-    """``launcher``'s hand-offs, traced compile-only (no launch, no GPU needed
-    with ``ARCH`` set). A build served from FlyDSL's disk cache is not traced,
-    so the caller disables the cache (``FLYDSL_RUNTIME_ENABLE_CACHE=0``)."""
+def compile_recorded(launcher, abi) -> Record:
+    """``launcher`` compiled without a launch, and what its trace recorded
+    (``plan.trace``: its hand-offs). FlyDSL
+    traces a build before it looks it up, so a build in its disk cache is
+    recorded too."""
     with recording() as rec:
         compile_kernels([(launcher, abi)])
-    if not rec.stages:
-        raise RuntimeError(
-            "nothing traced: a cached build? set FLYDSL_RUNTIME_ENABLE_CACHE=0"
-        )
     return rec
 
 
-def check_traced(launcher, abi, decls: list[RegionDecl]) -> None:
-    """``trace`` ``launcher`` and ``check`` its hand-offs against ``decls``;
-    raises ``plan.check.ContractError``."""
-    check(trace(launcher, abi), decls)
+def trace(launcher, abi) -> Record:
+    """``launcher``'s hand-offs, traced compile-only (no launch, no GPU needed
+    with ``ARCH`` set); raises if no stage was traced."""
+    rec = compile_recorded(launcher, abi)
+    if not rec.stages:
+        raise RuntimeError("nothing traced")
+    return rec
 
 
-def scratch_bytes(launcher) -> int:
-    """A compiled ``launcher``'s scratch (private segment) bytes a lane, the most
-    of its binaries: the code objects in FlyDSL's in-memory cache of the
-    ``@flyc.jit`` function (``_mem_cache``, each artifact's module text
-    ``_ir_text``: FlyDSL keeps no public handle on them). Raises if there is no
-    binary to read: an unread size must not pass for none."""
-    sizes = [
-        _note_uint(_code_object(artifact._ir_text), _RESOURCE_KEYS["scratch"])
-        for artifact in launcher._mem_cache.values()
-    ]
-    if not sizes:
-        raise RuntimeError(f"{launcher!r}: no compiled binary to read")
-    return max(sizes)
+def check_traced(
+    launcher, abi, decls: list[RegionDecl], require_epoch: bool = False
+) -> Record:
+    """``trace`` ``launcher`` and ``check`` its hand-offs against ``decls``
+    (raises ``plan.check.ContractError``; ``require_epoch``: ``check``'s);
+    returns the trace."""
+    rec = trace(launcher, abi)
+    check(rec, decls, require_epoch)
+    return rec
 
 
-def launcher_resources(launcher) -> list[dict]:
-    """``kernel_resources`` of each binary a compiled ``launcher`` holds (its
-    ``_mem_cache``): what this process runs, unlike FlyDSL's disk cache, whose
-    entries do not say which source tree built them."""
-    return [
-        kernel_resources(_code_object(artifact._ir_text))
-        for artifact in launcher._mem_cache.values()
-    ]
-
-
-def _code_object(module_text: str) -> bytes:
-    """The ``gpu.binary``'s ELF: the ``bin = "..."`` string, MLIR-escaped (\\XX a
-    byte, \\\\ and \\" themselves)."""
-    m = _BIN.search(module_text)
-    if m is None:
-        raise RuntimeError("no gpu.binary object in the compiled module")
-    out, i = bytearray(), m.end()
-    while module_text[i] != '"':
-        ch = module_text[i]
-        if ch != "\\":
-            out.append(ord(ch))
-            i += 1
-        elif module_text[i + 1] in '\\"':
-            out.append(ord(module_text[i + 1]))
-            i += 2
-        else:
-            out.append(int(module_text[i + 1 : i + 3], 16))
-            i += 3
-    return bytes(out)
+def scratch_bytes(elf: bytes) -> int:
+    """A code object's scratch (private segment) bytes a lane, from its
+    metadata alone: a private segment counts only with VGPRs spilled
+    (``.vgpr_spill_count``). LLVM can leave a private segment no instruction
+    touches (an SGPR spill slot whose spill code all went away, kept as a
+    stack object, and the emergency scavenging slot it brings), its VGPR
+    spill count 0; on every mono build read, a private segment the code
+    addresses came with VGPR spills and one it never touches without. Only
+    a scratch access makes a dispatch depend on the scratch the runtime
+    holds. A code object without the spill count counts its private segment
+    as used."""
+    n = _note_uint(elf, _RESOURCE_KEYS["scratch"])
+    spilled = _note_uint(elf, _RESOURCE_KEYS["vgpr_spill"], optional=True)
+    return n if n and spilled != 0 else 0
 
 
 def kernel_resources(elf: bytes) -> dict:
@@ -125,7 +96,7 @@ def kernel_resources(elf: bytes) -> dict:
     (demangled when it is a plain nested name), ``vgpr``, ``sgpr``, ``scratch``
     (private segment bytes a lane), ``lds`` (bytes), and ``vgpr_spill`` /
     ``sgpr_spill`` (None when the code object predates them)."""
-    out = {"name": _symbol(elf)}
+    out = {"name": kernel_name(elf)}
     for field, key in _RESOURCE_KEYS.items():
         out[field] = _note_uint(elf, key, optional=field in _OPTIONAL)
     return out
@@ -147,8 +118,9 @@ def _note_uint(elf: bytes, key: bytes, optional: bool = False) -> int | None:
     return int.from_bytes(v[1 : 1 + width], "big")
 
 
-def _symbol(elf: bytes) -> str:
-    """The kernel's name from its ``.symbol`` (a msgpack str, ``<name>.kd``)."""
+def kernel_name(elf: bytes) -> str:
+    """A code object's kernel name, from its ``.symbol`` (a msgpack str,
+    ``<name>.kd``), demangled when it is a plain nested name."""
     at = elf.find(_SYMBOL_KEY)
     if at < 0:
         raise RuntimeError("no .symbol in the code object")

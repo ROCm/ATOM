@@ -12,6 +12,7 @@ AITER build, and `loader.py` imports AITER at module level.
 
 import concurrent.futures
 import contextlib
+import ctypes
 import json
 import logging
 import os
@@ -88,6 +89,26 @@ def verify_shard_files_present(model_name_or_path: str) -> None:
     )
 
 
+def _one_omp_thread() -> None:
+    """A loader thread's own OpenMP team: one thread (``omp_set_num_threads``
+    sets the calling thread's count only; torch's OpenMP runtime is loaded,
+    so resolve the symbol through torch's extension and its dependencies).
+
+    PyTorch can load its shared libraries with ``RTLD_LOCAL``. In that case
+    ``CDLL(None)`` cannot see ``omp_set_num_threads`` even though torch's own
+    OpenMP runtime is already loaded. Looking the symbol up from ``torch._C``
+    searches that extension's dependency graph and selects the same runtime
+    torch uses instead of loading a second OpenMP implementation.
+    """
+    # torch sets a thread's OpenMP count to the process default on that
+    # thread's first ATen call; run it now, or it overwrites the 1 set below.
+    torch.get_num_threads()
+    set_num_threads = ctypes.CDLL(torch._C.__file__).omp_set_num_threads
+    set_num_threads.argtypes = [ctypes.c_int]
+    set_num_threads.restype = None
+    set_num_threads(1)
+
+
 def load_weights_into_model(
     model: nn.Module,
     model_name_or_path: str,
@@ -103,8 +124,17 @@ def load_weights_into_model(
     is_rank0: Callable[[], bool],
     weights_iterator: Callable[..., Iterable[tuple[str, torch.Tensor]]],
     online_quant_streamer: "OnlineQuantStreamer | None" = None,
+    groups: Iterable[tuple[Callable[[str], bool], Callable[[], None]]] | None = None,
+    kept: Callable[[str], bool] | None = None,
 ) -> set[str]:
     """Copy every checkpoint tensor into the model parameter it belongs to.
+
+    ``groups`` loads a group of parameters at a time instead: each item is
+    ``(takes, loaded)``, where ``takes(name)`` says whether a tensor (by its
+    name in the model) is the group's, and ``loaded()`` is called once all of
+    them are written. The iterable is advanced right before a group is read,
+    so a generator can ready its parameters there. `kept(name)` then says a
+    parameter is of no group (left as it is): no coverage warning names it.
 
     The four keyword-only callables are the host environment this module
     refuses to import itself:
@@ -197,8 +227,17 @@ def load_weights_into_model(
     if online_quant_streamer is not None:
         num_threads = online_quant_streamer.resolve_num_threads(num_threads)
         online_quant_streamer.setup_online_quant_pool()
+    # Each loader thread copies one tensor at a time. Left at torch's default,
+    # every one of them gets its own OpenMP team the size of the machine: 16
+    # threads x 8 TP ranks became ~17k OS threads on 256 cores, and the
+    # scheduling cost, not the copies, set the load time. OpenMP's thread count
+    # is the calling thread's own; ``torch.set_num_threads`` here would also
+    # set the default every thread started during the load inherits (the
+    # online-quant pool, the checkpoint prefetch).
     if num_threads > 1:
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=num_threads)
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=num_threads, initializer=_one_omp_thread
+        )
     else:
         executor = None
     futures = []
@@ -275,8 +314,11 @@ def load_weights_into_model(
     num_tensors = 0
     t_read = t_drain = t_quant_drain = t_flush = 0.0
 
-    try:
-        disable_mmap = envs.ATOM_DISABLE_MMAP
+    disable_mmap = envs.ATOM_DISABLE_MMAP
+
+    def _load(wants) -> None:
+        """Write the wanted checkpoint tensors, and wait until they are."""
+        nonlocal num_tensors, t_read, t_drain, t_quant_drain, t_flush
         # Reject by name before the tensor is materialized. A drafter load reads
         # the whole target checkpoint to pick out the MTP block, so most shards
         # can be skipped without being read at all. Under `--load_dummy` nothing
@@ -286,7 +328,7 @@ def load_weights_into_model(
         for name, weight_tensor in weights_iterator(
             model_name_or_path,
             disable_mmap,
-            (lambda _: False) if load_dummy else _wanted,
+            (lambda _: False) if load_dummy else wants,
         ):
             if load_dummy:
                 continue
@@ -298,23 +340,21 @@ def load_weights_into_model(
                 continue
             dispatcher.dispatch(_orig_ckpt_name, name, weight_tensor)
             num_tensors += 1
-        t_read = time.perf_counter() - _t0
+        t_read += time.perf_counter() - _t0
 
         _t0 = time.perf_counter()
         if executor is not None:
             # Drain all tasks (surfacing errors) before the safety flush.
             for future in concurrent.futures.as_completed(futures):
                 future.result()
-        t_drain = time.perf_counter() - _t0
+            futures.clear()
+        t_drain += time.perf_counter() - _t0
 
         # Measure the non-overlapped streaming tail.
         if online_quant_streamer is not None:
             _t0 = time.perf_counter()
             online_quant_streamer.drain()
-            t_quant_drain = time.perf_counter() - _t0
-
-        loaded_weights_record = dispatcher.loaded_weights_record
-        dropped_ckpt_keys = dispatcher.dropped_ckpt_keys
+            t_quant_drain += time.perf_counter() - _t0
 
         # Whatever the pool still holds is written back here; anything short of
         # its expected region count means the checkpoint never delivered some
@@ -323,7 +363,7 @@ def load_weights_into_model(
         # at all -- so report it while the (slot, shard) detail is still around.
         _t0 = time.perf_counter()
         staging_report = staging_pool.flush_pending()
-        t_flush = time.perf_counter() - _t0
+        t_flush += time.perf_counter() - _t0
         if staging_report.incomplete:
             detail = "\n  ".join(staging_report.incomplete)
             message = (
@@ -337,6 +377,17 @@ def load_weights_into_model(
                     "anyway, leaving those expert slots at their init values."
                 )
             logger.warning("%s\nLoading anyway (strict coverage disabled).", message)
+
+    try:
+        if groups is None:
+            _load(_wanted)
+        else:
+            for takes, loaded in groups:
+                _load(lambda n, takes=takes: _wanted(n) and takes(rewritten[n]))
+                loaded()
+        loaded_weights_record = dispatcher.loaded_weights_record
+        dropped_ckpt_keys = dispatcher.dropped_ckpt_keys
+        dtype_mismatches = dispatcher.dtype_mismatches
     finally:
         if executor is not None:
             executor.shutdown(wait=True)
@@ -376,7 +427,19 @@ def load_weights_into_model(
         dropped_ckpt_keys=dropped_ckpt_keys,
         prefix=prefix,
         is_rank0=is_rank0,
+        kept=kept,
     )
+    if dtype_mismatches and is_rank0():
+        sample = ", ".join(
+            f"{name} ({stored} -> {param})"
+            for name, stored, param in dtype_mismatches[:8]
+        )
+        logger.warning(
+            "load_model: %d checkpoint tensors load into a parameter of another "
+            "float dtype and are converted: %s",
+            len(dtype_mismatches),
+            sample,
+        )
 
     # Avoid holding stale Parameter refs that prevent storage release.
     if online_quant_streamer is not None:
@@ -393,6 +456,7 @@ def _report_coverage(
     dropped_ckpt_keys: list[tuple[str, str]],
     prefix: str,
     is_rank0: Callable[[], bool],
+    kept: Callable[[str], bool] | None,
 ) -> None:
     """Warn about parameters nothing wrote, and checkpoint tensors nothing took.
 
@@ -411,7 +475,7 @@ def _report_coverage(
     loaded_param_names = {
         n.removeprefix(prefix) if prefix else n for n in loaded_weights_record
     }
-    expected_param_names = set(params_dict.keys())
+    expected_param_names = {n for n in params_dict if kept is None or not kept(n)}
     unloaded = sorted(expected_param_names - loaded_param_names)
     # Filter known-OK skips: post-load-derived params (e.g. FusedMoE shuffle
     # output buffers, weight_scale params merged from multiple checkpoint scales).
@@ -426,7 +490,8 @@ def _report_coverage(
         sample = truly_unloaded[:20]
         logger.warning(
             "load_model: %d/%d model parameters were NOT loaded from "
-            "checkpoint and remain at their init values. This is almost "
+            "checkpoint and keep the values they had (their init values, or "
+            "those of the weights it was loaded into). This is almost "
             "always a bug (typically a `weights_mapping` substring rule "
             "that accidentally renames a param to something the model "
             "doesn't have). Fix the mapping or the on-disk → param name "

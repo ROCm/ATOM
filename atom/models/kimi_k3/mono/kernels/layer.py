@@ -1,0 +1,751 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Ported from vLLM PR #60683, vllm/models/kimi_k3/amd/mono/layer.py, whose own device layer was a
+# fork of ATOM's atom/mono (MIT, Copyright (C) 2026, Advanced Micro
+# Devices, Inc.). This port reads those primitives from atom.mono
+# directly and takes ATOM's mailbox discipline in place of the fork's.
+"""K2 ``layer_post``: one Kimi-K3 layer from the attention's core output (the
+o_proj input) to the layer's MoE output, in one launch -- K2a's o_proj, its
+all-reduce and the MLP AttnRes seam, then K2b's latent MoE (``moe``).
+
+As ATOM's ``layer_post``, the two halves share the launch so that the MoE's
+static weights stream while the AttnRes chain (partials -> reduce -> slice ->
+gate -> mix) is still settling: the CTAs that will run the router, latent and
+shared gate/up GEMVs issue their weights before they first wait.
+
+    every CTA        o_proj (448 x 16 rows) -> partials to their columns'
+                     owner rank (``OWN_COLS``): two tasks on CTAs 56 .. 247,
+                     one on the rest (``o_slot``)
+    CTAs 0 .. 55     K2a's reduce + AttnRes (slice, gate, mix -> x rows + XRDY)
+                     of the first token group; then route (tokens bid, + 56 ..)
+    CTAs 56 g ..     past 16 rows, token group g's AttnRes (g >= 1), after
+                     their o_proj
+    CTAs 56 .. 151   the shared gate/up (96 tasks, weights right after o_proj)
+    CTAs 160 .. 243  router parts (28) and latent parts (56): weights first
+    every CTA        ug (the first round placed, the rest from a queue); then
+                     down (0 .. 223), or the shared SiTU and down (224 .. 255);
+                     lnorm (56 .. 83), up (0 .. 55), reduce (200 .. 255)
+"""
+
+from dataclasses import dataclass, field
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import const_expr
+from flydsl.expr.typing import Int32, Int64
+
+from atom.models.kimi_k3.mono.config import KERNEL_TP
+from atom.models.kimi_k3.mono.kernels.attention import back as k2a
+from atom.models.kimi_k3.mono.kernels.attention.kda import (
+    _SOURCES,
+    COLS,
+    HIDDEN,
+    LDS_LIMIT,
+    NA,
+    TG,
+    groups,
+)
+from atom.models.kimi_k3.mono.kernels.layer_stages import (
+    O0,
+    oproj,
+    stage_attnres,
+    stage_attnres_far,
+    stage_routes,
+)
+from atom.models.kimi_k3.mono.kernels.stages import mla_post as mp
+from atom.models.kimi_k3.mono.kernels.stages import mla_post_plan
+from atom.models.kimi_k3.mono.kernels.stages import mla_prep as pr
+from atom.models.kimi_k3.mono.kernels.stages import mla_prep_qkv as pq
+from atom.models.kimi_k3.mono.kernels.stages import moe as k2b
+from atom.mono.device import gemv
+from atom.mono.device.ops import kernel_symbol, lds_bytes, traced
+from atom.mono.device.ranks import peer_bases
+from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
+from atom.mono.device.sync import Mailbox, preg, sreg
+from atom.mono.plan.build_key import key_tuple, parallel_tag, symbol_params
+from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
+from atom.mono.plan.layout import PeerLayout, Writers, byte_layout, pair_layout
+from atom.mono.plan.trace import enter_stage
+from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.debug import region_ids
+from atom.mono.runtime.kernels import AbiOfKey, builds
+
+E0 = 160  # router / latent CTAs (their weights in flight under their o_proj)
+# timeline points: 0 start, 1 o_proj done / AR reduced, 2 early done / slice,
+# 3 ug, 4 down/sdown, 5 lnorm, 6 up, 7 reduce, 8 gate, 9 mix (x published),
+# 10 route, 11 route table, 12 latent quant, 13 route starts
+TL_POINTS = 18  # + 14 route's logits polled, 15 lnorm's latent sums in, 16 down done,
+# 17 the latent's first block polled
+
+assert E0 + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0 - O0
+
+REGIONS = (
+    ("part", "wgt", "msq", "xrdy", "ar", "dg") + k2b.REGIONS + mp.REGIONS + pr.REGIONS
+)
+
+_STREAM = fx.Stream(None)
+
+
+@dataclass(frozen=True)
+class K2Build:
+    # ``sym``: the field's short name in the kernel symbol (``symbol_params``)
+    tokens: int = field(metadata={"sym": "s"})
+    # the MLP AttnRes block sources
+    nblocks: int = field(metadata={"sym": "nb"})
+    eps: float = 1e-5  # mlp_res_norm
+    out_eps: float = 1e-5  # post_attention_layernorm
+    ln_eps: float = 1e-5  # the latent RMSNorm
+    # the final reduce here (else the next layer's K1)
+    reduce: bool = field(default=True, metadata={"sym": "r"})
+    diag: bool = field(default=False, metadata={"sym": "g"})
+    timeline: bool = field(default=False, metadata={"sym": "t"})
+    # o_proj, shared_gate_up and shared_down are ``ptpc_fp8`` planes
+    # (``preshuffle``) with a per-row fp32 scale (``gemv`` ``w8``), else bf16
+    w8: bool = field(default=False, metadata={"sym": "q"})
+    # ``ATOM_MONO_MLA_POST``: an MLA layer's v-up, g_proj and sigmoid * mul as
+    # this launch's first stage (``stages.mla_post``); in the symbol only when
+    # set, so the default build's symbol is unchanged
+    mla_post: bool = False
+    # ``ATOM_MONO_MLA_PREP``: the NEXT (MLA) layer's prep as this launch's tail
+    # stages (``stages.mla_prep``: its attention seam, P0; the q_a / kv_a GEMV
+    # and RMSNorms, P1 / P2; q_b, the absorb, rope and the FP8 KV-cache write,
+    # P3 .. P5), on a seam of ``prep_nblocks`` blocks; in the symbol only when
+    # set
+    mla_prep: bool = False
+    prep_nblocks: int = 0
+    prep_eps: float = 1e-6
+    prep_out_eps: float = 1e-6
+    qa_eps: float = 1e-6  # q_a_layernorm
+    kva_eps: float = 1e-6  # kv_a_layernorm
+    # the MLA layer's rotary module (neox style; cos / sin rows)
+    rope_neox: bool = True
+    rope_maxpos: int = 1
+
+
+ABI = KernelAbi(
+    (
+        "core",
+        "w_o",
+        "prefix",
+        "blocks",
+        "blk_sm",
+        "blk_sr",
+        "ares_nw",
+        "ares_qk",
+        "in_nw",
+        "w_gate",
+        "bias",
+        "w_ld",
+        "w_sgu",
+        "w_sd",
+        "w13",
+        "w13s",
+        "w2",
+        "w2s",
+        "ln_w",
+        "w_up",
+        "out",
+        "scratch",
+        "plain",
+        "queue",
+        "peers",
+        "rank",
+        "layer",
+        # 1 on a block-write layer: the prefix restarts at the o_proj output (a
+        # runtime argument, not a build: one build serves both kinds of layer)
+        "reset",
+        "diag",
+        "tl",
+        # o_proj / the shared experts' FP8 row scales (``w8``; 0 and unread
+        # without). Last: an argument ahead of others moves their kernarg
+        # offsets, and with them every bf16 build's schedule
+        "w_o_s",
+        "w_sgu_s",
+        "w_sd_s",
+    )
+)
+# an ``mla_post`` build: the stage's inputs past K2's own
+ABI_POST = KernelAbi(ABI.names + mp.ARGS)
+# an ``mla_prep`` build: the post stage's (0 unless the key is also
+# ``mla_post``), then the prep stages'
+ABI_PREP = KernelAbi(ABI_POST.names + pr.ARGS)
+
+
+def abi_for(key: K2Build) -> KernelAbi:
+    """The arguments ``key``'s launcher takes: K2's, then the MLA post / prep
+    stages' where the key folds them (``kernels.abi`` reads it)."""
+    if key.mla_prep:
+        return ABI_PREP
+    return ABI_POST if key.mla_post else ABI
+
+
+def peer_layout(s) -> PeerLayout:
+    """K2a's AR and DG regions, then K2b's, every one put into by the TP
+    ranks."""
+    pairs = [("ar", k2a.ar_pairs(s)), ("dg", k2a.dg_pairs(s))]
+    pairs += list(k2b.peer_pairs(s).items())
+    return PeerLayout(
+        ((name, n, Writers.GROUP) for name, n in pairs), {Writers.GROUP: TP_}
+    )
+
+
+def peer_bytes(s):
+    lay = peer_layout(s)
+    return max(o + n for o, n in lay.values())
+
+
+def scratch_layout(key: K2Build) -> dict:
+    s = key.tokens
+    a = k2a.scratch_layout(k2a.AttnPostBuild(tokens=s, nblocks=key.nblocks))
+    end = max(o + n for o, n in a.values())
+    b = k2b.scratch_layout(k2b.MoeBuild(tokens=s))
+    lay = dict(a)
+    for name, (o, n) in b.items():
+        lay[name] = ((end + 15) // 16 * 16 + o, n)
+    if key.mla_post:
+        end = max(o + n for o, n in lay.values())
+        lay.update(pair_layout(mla_post_plan.scratch_pairs().items(), start=end))
+    if key.mla_prep:
+        end = max(o + n for o, n in lay.values())
+        pairs = pr.scratch_pairs(s, key.prep_nblocks + 1)
+        lay.update(pair_layout(pairs.items(), start=end))
+    return lay
+
+
+def scratch_bytes(key: K2Build) -> int:
+    return max(o + n for o, n in scratch_layout(key).values())
+
+
+def plain_layout(key: K2Build) -> dict:
+    """K2b's plain words, then the bf16 x rows K2a's AttnRes writes for K2b
+    (XROW): in the step's ``plain`` buffer (``byte_layout``)."""
+    s = key.tokens
+    lay = k2b.plain_layout(k2b.MoeBuild(tokens=s))
+    end = max(o + n for o, n in lay.values())
+    return {**lay, **byte_layout((("xrow", s * HIDDEN * 2),), start=end)}
+
+
+def plain_bytes(key: K2Build) -> int:
+    return max(o + n for o, n in plain_layout(key).values())
+
+
+@traced
+def _body(
+    bk,
+    core: Int64,
+    w_o: Int64,
+    prefix: Int64,
+    blocks: Int64,
+    blk_sm: Int32,
+    blk_sr: Int32,
+    ares_nw: Int64,
+    ares_qk: Int64,
+    in_nw: Int64,
+    w_gate: Int64,
+    bias: Int64,
+    w_ld: Int64,
+    w_sgu: Int64,
+    w_sd: Int64,
+    w13: Int64,
+    w13s: Int64,
+    w2: Int64,
+    w2s: Int64,
+    ln_w: Int64,
+    w_up: Int64,
+    out: Int64,
+    scratch: Int64,
+    plain: Int64,
+    queue: Int64,
+    peers: Int64,
+    rank: Int32,
+    layer: Int32,
+    reset: Int32,
+    diag: Int64,
+    tl: Int64,
+    w_o_s: Int64,
+    w_sgu_s: Int64,
+    w_sd_s: Int64,
+    ext=None,
+):
+    """K2's kernel body, given ``build``'s constants ``bk`` and the kernel's
+    arguments; ``ext``: the MLA post / prep stages' (an ``mla_post`` /
+    ``mla_prep`` build's kernel)."""
+    key, s, G, ns = bk["key"], bk["s"], bk["G"], bk["ns"]
+    lay, plain_lay, play = bk["lay"], bk["plain_lay"], bk["play"]
+    Smem, RouteLds, StageLds = bk["Smem"], bk["RouteLds"], bk["StageLds"]
+    post_slabs = bk["post_slabs"]
+    tid = fx.thread_idx.x
+    bid = fx.block_idx.x
+    alloc = fx.SharedAllocator()
+    lds = alloc.allocate(Smem).peek()
+    rl = alloc.allocate(RouteLds).peek()
+    st = alloc.allocate(StageLds)
+    el, al, ul, dl = st.early.peek(), st.attn.peek(), st.ug.peek(), st.down.peek()
+    rsel = st.rsel.peek()
+    # ``layer`` is this launch's slot of the step; the step's first kernel
+    # finds every pair zeroed and peer-fenced
+    if const_expr(key.diag):
+        mb = Mailbox(layer, diag, region_ids(REGIONS))
+    else:
+        mb = Mailbox(layer)
+    bases = peer_bases(peers, TP_)
+    own = bases[rank]
+    peer = {}
+    for region in k2b.PEER_REGIONS + ("ar", "dg"):
+        peer[region] = [preg(b, play, region) for b in bases]
+        peer[region + "_own"] = preg(own, play, region)
+    c = {
+        "S": s,
+        "G": G,
+        "NS": ns,
+        "NB": key.nblocks,
+        "tid": tid,
+        "bid": bid,
+        "lane": tid % 64,
+        "wave": tid // 64,
+        "rank": rank,
+        "delta": True,
+        "reset": reset,
+        "debug": False,
+        "w8": key.w8,
+        "eps": key.eps,
+        "out_eps": key.out_eps,
+        "ln_eps": key.ln_eps,
+        "put": mb.put,
+        "put_bf": mb.put_bf,
+        "put_words": mb.put_words,
+        "poll": mb.poll,
+        "queue": queue,
+        "red": lds.red.ptr,
+        "peer": peer,
+        "ar_peer": peer["ar"],
+        "ar_own": peer["ar_own"],
+        "dg_peer": peer["dg"],
+        "dg_own": peer["dg_own"],
+        "xl": el.xl.ptr,
+        "rcand": rsel.cand.ptr,
+        "rsig": rsel.sig.ptr,
+        "vals": al.vals.ptr,
+        "delta_lds": al.dl.ptr,
+        "latq": ul.latq.ptr,
+        "latsc": ul.latsc.ptr,
+        "av": ul.av.ptr,
+        "contrib": dl.contrib.ptr,
+        "scan": rl.scan.ptr,
+        "rt": k2b.route_table(rl, st.rmask.peek()),
+        "xbuf": plain + fx.Int64(plain_lay["xrow"][0]),
+        "xflags": NA * G,
+        "tl_on": key.timeline,
+        "tls": lds.tls.ptr,
+        "inter": plain + fx.Int64(plain_lay["inter"][0]),
+        "isc": plain + fx.Int64(plain_lay["isc"][0]),
+        "ln": plain + fx.Int64(plain_lay["ln"][0]),
+        "shp": plain + fx.Int64(plain_lay["shp"][0]),
+        "args": {
+            "core": core,
+            "w_o": w_o,
+            "prefix": prefix,
+            "blocks": blocks,
+            "blk_sm": blk_sm,
+            "blk_sr": blk_sr,
+            "ares_nw": ares_nw,
+            "ares_qk": ares_qk,
+            "in_nw": in_nw,
+            "x_dbg": 0,
+            "w_gate": w_gate,
+            "bias": bias,
+            "w_ld": w_ld,
+            "w_sgu": w_sgu,
+            "w_sd": w_sd,
+            "w_o_s": w_o_s,
+            "w_sgu_s": w_sgu_s,
+            "w_sd_s": w_sd_s,
+            "w13": w13,
+            "w13s": w13s,
+            "w2": w2,
+            "w2s": w2s,
+            "ln_w": ln_w,
+            "w_up": w_up,
+            "out": out,
+            **({} if ext is None else ext),
+        },
+    }
+    for region in (
+        "part",
+        "wgt",
+        "msq",
+        "xrdy",
+        "sgu",
+        "h",
+        "rpart",
+        "lpart",
+        "route",
+        "ugf",
+        "lmsq",
+        "lnrdy",
+        "shrdy",
+    ):
+        c[region] = sreg(scratch, lay[region][0], region)
+    if const_expr(key.mla_post):
+        c["mpdone"] = sreg(scratch, lay["mpdone"][0], "mpdone")
+        c["post_xl"] = st.post.peek().xq.ptr
+        c["post_slabs"] = post_slabs
+    if const_expr(key.mla_prep):
+        for region in pr.REGIONS:
+            c[region] = sreg(scratch, lay[region][0], region)
+        # P1 stages x8 where the post stage stages g_proj's x
+        c["prep_xl"] = st.post.peek().xq.ptr
+        c["prep_slabs"] = post_slabs
+        c["qa_eps"] = key.qa_eps
+        c["kva_eps"] = key.kva_eps
+        c["rope_neox"] = key.rope_neox
+        c["rope_maxpos"] = key.rope_maxpos
+    on, tls = key.timeline, lds.tls.ptr
+    stamp_begin(on, tls, tid, TL_POINTS)
+    # ---- o_proj on every CTA (``layer_stages.o_slot``)
+    eb = bid - E0
+    lb = eb - k2b.R_TASKS
+    is_r = (bid >= E0) & (eb < k2b.R_TASKS)
+    is_l = (bid >= E0 + k2b.R_TASKS) & (lb < k2b.L_TASKS)
+    # o_proj first (every AttnRes CTA waits on the slowest partial; loads
+    # retire in order), the early weights after: they land before x does
+    if bid >= O0:
+        enter_stage("k2.o")
+        oproj(c, key, bid)
+        stamp(on, tls, tid, 1)
+        stage_attnres_far(c, bid, on, tls)
+    enter_stage("k2.early")
+    if is_r:
+        rops = k2b.early_loads(c, 0, eb // k2b.R_PARTS, eb % k2b.R_PARTS)
+        k2b.early_compute(c, 0, eb // k2b.R_PARTS, eb % k2b.R_PARTS, rops)
+    if is_l:
+        lops = k2b.early_loads(c, 1, lb // k2b.L_PARTS, lb % k2b.L_PARTS)
+        k2b.early_compute(c, 1, lb // k2b.L_PARTS, lb % k2b.L_PARTS, lops)
+    if (bid >= O0) & ~is_r & ~is_l & (bid - O0 < k2b.G_TASKS):
+        gi = bid - O0
+        k2b.early_compute(c, 2, gi, 0, k2b.early_loads(c, 2, gi, 0))
+    # ---- AttnRes: the reduced o_proj -> x; then route
+    if bid < NA:
+        enter_stage("k2.o")
+        oproj(c, key, bid)
+        stage_attnres(c, bid, 0, on, tls)
+        stamp(on, tls, tid, 13)
+        stage_routes(c, bid)
+    if bid >= NA:
+        stamp(on, tls, tid, 2)
+    # ---- the routed experts
+    # the route table first: its bitmaps share LDS with the latent
+    # (``k2b.mask_lds``)
+    enter_stage("k2.ug")
+    nu = k2b.load_route(c)
+    stamp(on, tls, tid, 11)
+    k2b.load_latq(c)
+    stamp(on, tls, tid, 12)
+    k2b.run_ug(c, bid, nu)
+    stamp(on, tls, tid, 3)
+    # the shared SiTU after ug, on the shared down's CTAs: only the shared
+    # down reads it (before ug it held the AttnRes CTAs' ug start back)
+    enter_stage("k2.h")
+    k2b.run_h(c, bid)
+    enter_stage("k2.down")
+    if bid < k2b.DOWN_TASKS:
+        # the first w2 batch in flight before any ug flag is waited for
+        dops = k2b.down_loads(c, bid, nu, fx.min(c["wave"], nu - 1))
+        k2b.stage_down(c, bid, nu, dops)
+        stamp(on, tls, tid, 16)
+    enter_stage("k2.sdown")
+    k2b.run_sdown(c, bid, w_sd)
+    stamp(on, tls, tid, 4)
+    enter_stage("k2.lnorm")
+    if (bid >= k2b.LN0) & (bid < k2b.LN0 + k2b.LN_TASKS):
+        k2b.stage_lnorm(c, bid - k2b.LN0)
+    # a wide step's lnorm tasks' second halves on CTAs 0 .., which wait
+    # for LN anyway (up's)
+    if const_expr(k2b.ln_halves(c["S"]) > 1):  # noqa: SIM102
+        if bid < k2b.LN_TASKS:
+            k2b.stage_lnorm(c, bid, 1)
+    stamp(on, tls, tid, 5)
+    enter_stage("k2.up")
+    k2b.run_up(c, bid)
+    stamp(on, tls, tid, 6)
+    # compile-time gate outside, traced condition inside: `and` does not
+    # combine a Python bool with a traced value
+    enter_stage("k2.final")
+    if const_expr(key.reduce):  # noqa: SIM102
+        if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
+            k2b.stage_reduce(c, bid - k2b.RED0)
+    stamp(on, tls, tid, 7)
+    if const_expr(key.mla_prep):
+        # the next (MLA) layer's prep: P0, its attention seam, on the AttnRes
+        # CTAs (which wrote prefix(M-1)'s slices) once FING is in
+        enter_stage("k2.mlaprep")
+        cp = pr.prep_context(c, key.prep_nblocks + 1, key.prep_eps, key.prep_out_eps)
+        pr.p0_on(cp, bid)
+        # P1 past the lnorm CTAs, after their own work; P2 on P0's first 2 S
+        # CTAs, after it (it waits on P1, P1 on P0)
+        pr.p1_on(c, bid)
+        pq.p2_on(c, bid)
+        # P3 on the lnorm CTAs and P1's (after it), P4 past them
+        pq.p3_on(c, bid)
+        pq.p4_on(c, bid)
+    stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
+
+
+@builds(K2Build, AbiOfKey(abi_for))
+def build(key: K2Build):
+    s, ns = key.tokens, key.nblocks + 1
+    # past one token group (``TG``) the per-token stages run a group at a
+    # time, so their LDS holds one group; the latent ug multiplies is the
+    # step's (``UgLds``). The width's real bound is LDS (64 rows fit).
+    G, sg = groups(s), min(s, TG)
+    # every group's XRDY flags polled at once (``early_compute``)
+    assert s >= 1 and NA * G <= THREADS
+    # the early GEMVs stage their K slice a slab at a time; ``xl`` holds the
+    # widest slab any of the three kinds asks for (one slab, i.e. the whole
+    # slice, at every row count up to 8)
+    xcols = max(gemv.slab_width(k2b.early_shape(kind)[0], sg) for kind in (0, 1, 2))
+    # the shared down's h rows of every group are in ``xl`` at once
+    assert s * (k2b.SI + gemv.LDS_PAD) <= sg * (xcols + gemv.LDS_PAD)
+    lay = scratch_layout(key)
+    plain_lay = plain_layout(key)
+    play = peer_layout(s)
+    RouteLds = k2b.route_lds(s)
+
+    @fx.struct
+    class EarlyLds:
+        xl: fx.Array[fx.Int32, sg * (xcols + gemv.LDS_PAD) // 2, 16]
+
+    @fx.struct
+    class AttnLds:
+        vals: fx.Array[fx.Float32, sg * ns * COLS, 16]
+        dl: fx.Array[fx.Float32, sg * COLS, 16]
+
+    @fx.struct
+    class Smem:
+        red: fx.Array[fx.Float32, WAVES * 64 * 4, 16]
+        tls: fx.Array[fx.Int64, TL_POINTS, 16]
+
+    if key.mla_prep:
+        # P2 on P0's first 2 S CTAs
+        assert 2 * s <= NA
+        assert s <= pr.MAX_ROWS, f"MLA prep: {s} rows past {pr.MAX_ROWS}"
+        # P0 stages layer M's sources in this build's ``vals``
+        assert 1 <= key.prep_nblocks < ns, (key.prep_nblocks, ns)
+        assert pr.red_fits(s, key.prep_nblocks + 1)
+    if key.mla_post or key.mla_prep:
+        assert (
+            s <= mla_post_plan.MAX_ROWS
+        ), f"MLA post: {s} rows past {mla_post_plan.MAX_ROWS}"
+        # the post stage stages x in whatever LDS is left past the fixed parts
+        budget = (LDS_LIMIT - lds_bytes(Smem) - lds_bytes(RouteLds) - 256) // 16 * 16
+        post_slabs = tuple(mla_post_plan.slabs(s, budget))
+        if key.mla_prep:
+            # P3 stages all of q8 (K 1536) at once
+            assert mla_post_plan.lds_words(s, budget) * 4 >= s * (pr.QB_K + mp.XPAD)
+
+        @fx.struct
+        class PostLds:
+            xq: fx.Array[fx.Int32, mla_post_plan.lds_words(s, budget), 16]
+
+        @fx.union
+        class StageLds:
+            early: EarlyLds
+            attn: AttnLds
+            ug: k2b.ug_lds(s)
+            down: k2b.down_lds(s)
+            rmask: k2b.mask_lds(s)
+            rsel: k2b.RouteSelLds
+            post: PostLds
+
+    else:
+        post_slabs = ()
+
+        @fx.union
+        class StageLds:
+            early: EarlyLds
+            attn: AttnLds
+            ug: k2b.ug_lds(s)
+            down: k2b.down_lds(s)
+            rmask: k2b.mask_lds(s)
+            rsel: k2b.RouteSelLds
+
+    keyed = key_tuple(key, _SOURCES)
+    ext_sym = {"mp": 1} if key.mla_post else {}
+    if key.mla_prep:
+        ext_sym["pp"] = 1
+    name = kernel_symbol(
+        "k3_mono_k2", **symbol_params(key), **parallel_tag(KERNEL_TP), **ext_sym
+    )
+
+    bk = {
+        "key": key,
+        "s": s,
+        "G": G,
+        "ns": ns,
+        "lay": lay,
+        "plain_lay": plain_lay,
+        "play": play,
+        "Smem": Smem,
+        "RouteLds": RouteLds,
+        "StageLds": StageLds,
+        "post_slabs": post_slabs,
+    }
+    if key.mla_post or key.mla_prep:
+        # (imported here: ``layer_folds`` builds on this module's ``_body``)
+        from atom.models.kimi_k3.mono.kernels import layer_folds
+
+        return layer_folds.build(key, name, keyed, bk)
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def k2(
+        core: Int64,
+        w_o: Int64,
+        prefix: Int64,
+        blocks: Int64,
+        blk_sm: Int32,
+        blk_sr: Int32,
+        ares_nw: Int64,
+        ares_qk: Int64,
+        in_nw: Int64,
+        w_gate: Int64,
+        bias: Int64,
+        w_ld: Int64,
+        w_sgu: Int64,
+        w_sd: Int64,
+        w13: Int64,
+        w13s: Int64,
+        w2: Int64,
+        w2s: Int64,
+        ln_w: Int64,
+        w_up: Int64,
+        out: Int64,
+        scratch: Int64,
+        plain: Int64,
+        queue: Int64,
+        peers: Int64,
+        rank: Int32,
+        layer: Int32,
+        reset: Int32,
+        diag: Int64,
+        tl: Int64,
+        w_o_s: Int64,
+        w_sgu_s: Int64,
+        w_sd_s: Int64,
+    ):
+        _ = keyed
+        _body(
+            bk,
+            core,
+            w_o,
+            prefix,
+            blocks,
+            blk_sm,
+            blk_sr,
+            ares_nw,
+            ares_qk,
+            in_nw,
+            w_gate,
+            bias,
+            w_ld,
+            w_sgu,
+            w_sd,
+            w13,
+            w13s,
+            w2,
+            w2s,
+            ln_w,
+            w_up,
+            out,
+            scratch,
+            plain,
+            queue,
+            peers,
+            rank,
+            layer,
+            reset,
+            diag,
+            tl,
+            w_o_s,
+            w_sgu_s,
+            w_sd_s,
+        )
+
+    @flyc.jit
+    def launch(
+        core: Int64,
+        w_o: Int64,
+        prefix: Int64,
+        blocks: Int64,
+        blk_sm: Int32,
+        blk_sr: Int32,
+        ares_nw: Int64,
+        ares_qk: Int64,
+        in_nw: Int64,
+        w_gate: Int64,
+        bias: Int64,
+        w_ld: Int64,
+        w_sgu: Int64,
+        w_sd: Int64,
+        w13: Int64,
+        w13s: Int64,
+        w2: Int64,
+        w2s: Int64,
+        ln_w: Int64,
+        w_up: Int64,
+        out: Int64,
+        scratch: Int64,
+        plain: Int64,
+        queue: Int64,
+        peers: Int64,
+        rank: Int32,
+        layer: Int32,
+        reset: Int32,
+        diag: Int64,
+        tl: Int64,
+        w_o_s: Int64,
+        w_sgu_s: Int64,
+        w_sd_s: Int64,
+        stream: fx.Stream = _STREAM,
+    ):
+        _ = keyed
+        k2(
+            core,
+            w_o,
+            prefix,
+            blocks,
+            blk_sm,
+            blk_sr,
+            ares_nw,
+            ares_qk,
+            in_nw,
+            w_gate,
+            bias,
+            w_ld,
+            w_sgu,
+            w_sd,
+            w13,
+            w13s,
+            w2,
+            w2s,
+            ln_w,
+            w_up,
+            out,
+            scratch,
+            plain,
+            queue,
+            peers,
+            rank,
+            layer,
+            reset,
+            diag,
+            tl,
+            w_o_s,
+            w_sgu_s,
+            w_sd_s,
+        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
+
+    ABI.check(k2, launch)
+    return launch
+
+
+TP_ = k2b.TP

@@ -95,6 +95,7 @@ mod pd_routing_unit_tests {
                     ],
                     prefill_policy: None,
                     decode_policy: None,
+                    encode: Default::default(),
                 },
                 PolicyConfig::Random,
             ),
@@ -104,6 +105,7 @@ mod pd_routing_unit_tests {
                     decode_urls: vec!["http://decode:8080".to_string()],
                     prefill_policy: None,
                     decode_policy: None,
+                    encode: Default::default(),
                 },
                 PolicyConfig::PowerOfTwo {
                     load_check_interval_secs: 5,
@@ -119,6 +121,7 @@ mod pd_routing_unit_tests {
                     decode_urls: vec!["http://d1:8080".to_string(), "http://d2:8080".to_string()],
                     prefill_policy: None,
                     decode_policy: None,
+                    encode: Default::default(),
                 },
                 PolicyConfig::CacheAware {
                     cache_threshold: 0.7,
@@ -138,6 +141,7 @@ mod pd_routing_unit_tests {
                     decode_urls: vec!["http://d1:8080".to_string(), "http://d2:8080".to_string()],
                     prefill_policy: None,
                     decode_policy: None,
+                    encode: Default::default(),
                 },
                 PolicyConfig::PrefixHash {
                     prefix_token_count: 256,
@@ -207,6 +211,7 @@ mod pd_routing_unit_tests {
 
                 Arc::new(
                     AppContext::builder()
+                        .prepare_pool(mesh::core::prepare_pool::PrepareHandle::closed())
                         .router_config(config)
                         .client(client)
                         .rate_limiter(rate_limiter)

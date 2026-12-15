@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Properties the streaming text pipeline must hold for every format it knows.
 
@@ -46,6 +47,7 @@ import re
 import statistics
 import sys
 import time
+import tracemalloc
 from typing import ClassVar
 
 import pytest
@@ -53,11 +55,11 @@ import pytest
 from atom.entrypoints.openai.reasoning import (
     ReasoningChannel,
     ReasoningFilter,
-    separate_reasoning,
 )
 from atom.entrypoints.openai.reasoning_dialects import DIALECTS, resolve_dialect
 from atom.entrypoints.openai.serving_anthropic import completes_a_tool_call
 from atom.entrypoints.openai.tool_parser import RegionParse, ToolCall, parse_tool_calls
+from atom.entrypoints.openai.tool_parser import stream as tool_stream
 from atom.entrypoints.openai.tool_parser.deepseekv4_tool_parser import DsmlParser
 from atom.entrypoints.openai.tool_parser.kimi_k3_tool_parser import KimiK3Parser
 from atom.entrypoints.openai.tool_parser.kimi_tool_parser import KimiParser
@@ -189,7 +191,7 @@ def drive(
         last = i == len(chunks) - 1
         segments = rf.process(chunk)
         if last:
-            segments.extend(rf.flush())
+            segments.extend(rf.flush(stopped=True))
         for field, seg in segments:
             if field == "reasoning_content":
                 take(field, seg)
@@ -518,12 +520,11 @@ class TestEverySeedingSiteIsSeeded:
     # `ReasoningChannel(...)` is what the endpoints build now; the other two
     # are what it is built from, and a caller reaching past it must answer the
     # same question.
-    SEEDED = ("ReasoningChannel", "ReasoningFilter", "separate_reasoning")
+    SEEDED = ("ReasoningChannel", "ReasoningFilter")
     # The keyword each of them spells the answer with.
     SEED_KWARG: ClassVar[dict[str, str]] = {
         "ReasoningChannel": "starts_open",
         "ReasoningFilter": "starts_thinking",
-        "separate_reasoning": "starts_thinking",
     }
 
     def _unseeded(self) -> list[str]:
@@ -553,9 +554,9 @@ class TestEverySeedingSiteIsSeeded:
                     ),
                     None,
                 )
-                # Positional counts: `separate_reasoning(text, seeded)` is a
+                # Positional counts: `ReasoningChannel(dialect, seeded)` is a
                 # correct call and an earlier version of this scan rejected it.
-                if seed is None and name == "separate_reasoning":
+                if seed is None and name == "ReasoningChannel":
                     seed = node.args[1] if len(node.args) > 1 else None
                 rel = path.relative_to(self.ROOT.parents[1])
                 if seed is None:
@@ -607,11 +608,11 @@ class TestEverySeedingSiteIsSeeded:
         "source, ok",
         [
             ("ReasoningFilter(starts_thinking=prompt_starts_in_reasoning(p))", True),
-            ("separate_reasoning(t, starts_thinking=seeded or flag)", True),
-            ("separate_reasoning(t, seeded)", True),
+            ("ReasoningChannel(d, starts_open=seeded or flag)", True),
+            ("ReasoningChannel(d, seeded)", True),
             ("ReasoningFilter()", False),
             ("ReasoningFilter(starts_thinking=False)", False),
-            ("separate_reasoning(t)", False),
+            ("ReasoningChannel(d)", False),
         ],
     )
     def test_the_scan_accepts_answers_and_rejects_literals(self, source, ok, tmp_path):
@@ -740,6 +741,20 @@ def reasoning_shapes(dialect) -> list[str]:
         out.add(a + open_m + b)  # truncated mid-block
         out.add(a + end_m + c)  # end marker with no opener
         out.add(a + open_m + b + end_m + c + open_m + b + end_m + c)  # two blocks
+        for answer_m in dialect.answer_end_markers:
+            for after in ("", *dialect.content_framing):
+                out.add(a + answer_m + after + c)  # answer closed in the channel
+                out.add(a + open_m + b + answer_m + after + c)  # a self-opened one
+            out.add(a + answer_m + b + end_m + c)  # and the channel then closes
+            out.add(a + answer_m + end_m + c)  # or closes right after it
+            out.add(a + answer_m + "\n" + c)  # whitespace after the closer
+    # Outputs over 4096 characters, each with its marker across 4095/4096:
+    # long enough to cross any page-sized boundary a reader might cut at.
+    for head, marker in [("", end_m), (open_m, end_m)] + [
+        ("", m) for m in dialect.answer_end_markers
+    ]:
+        pad = "x" * (4096 - len(head) - len(marker) // 2)
+        out.add(head + pad + marker + "the answer")
     return sorted(out)
 
 
@@ -755,7 +770,7 @@ def split_reasoning_streaming(text: str, chunk: int, channel: ReasoningChannel):
     segs = []
     for i in range(0, len(text), chunk):
         segs += f.process(text[i : i + chunk])
-    segs += f.flush()
+    segs += f.flush(stopped=True)
     return (
         "".join(t for k, t in segs if k == "reasoning_content"),
         "".join(t for k, t in segs if k == "content"),
@@ -769,7 +784,7 @@ def every_way(dialect, text, chunks=(1, 3, 10_000)) -> list:
     agreeing on the wrong answer -- comparing them to each other says nothing.
     """
     channel = ReasoningChannel(dialect=dialect, starts_open=False)
-    out = [channel.split(text)]
+    out = [channel.split(text, stopped=True)]
     for chunk in chunks:
         reasoning, content = split_reasoning_streaming(text, chunk, channel)
         out.append((reasoning or None, content))
@@ -847,52 +862,36 @@ class TestWhatTheReaderDoesWithAChannelThePromptDidNotOpen:
             )
 
 
-class TestTheReasoningSplitAgreesWithItself:
+class TestTheReasoningReadIsChunkInvariant:
     """The same rule as the class below, one stage earlier.
 
-    That class holds the *tool parser* to stream/non-stream agreement. Nothing
-    held the *reasoning* split to it, and it diverged: a model that answers,
-    opens a `<think>` block and answers again had the block extracted when
-    streamed, and handed to the client as literal tags with the chain of
-    thought inside `content` when not.
+    That class holds the *tool parser* to stream/non-stream agreement. Both
+    reasoning delivery modes are one reader -- the split is the filter run
+    over the whole output -- so what is left to hold is that the filter
+    answers the same however the output is chunked: the whole output in one
+    feed against 1-, 3- and 11-character chunks. What the answer *is* is
+    pinned elsewhere (`TestWhatTheReaderDoesWithAChannelThePromptDidNotOpen`
+    here, the K3 shapes in `test_reasoning.py`).
 
     One test per dialect rather than per shape. The corpus is a few thousand
     strings and pytest ids for each would outnumber the rest of this suite ten
     to one; the loop reports every divergence at once, which is also what you
     want when a change breaks a whole class of them.
 
-    Judged byte-for-byte. It could not be, until the two things stopping it
-    were removed: this path stripped, and the filter's own `lstrip("\n")`
-    after the end marker saw only what happened to be buffered, so the same
-    answer kept its newlines at one chunk size and lost them at another.
-    Neither survived the question of what it was for -- the newline a model
-    writes before its answer is not a marker, and only markers may be
-    removed. Across this corpus that took content agreement from 50% to 100%.
+    Judged byte-for-byte: the newline a model writes before its answer is not
+    a marker, and only markers may be removed.
     """
 
-    CHUNKS = (1, 3, 11, 10_000)
+    CHUNKS = (1, 3, 11)
 
     def _divergences(self, dialect, starts_thinking, field: int):
-        """Both readers through one `ReasoningChannel`, which is the point.
-
-        They used to be built here by hand -- `separate_reasoning(text,
-        starts_thinking=...)` and `ReasoningFilter(starts_thinking=...)`, both
-        without a dialect -- while the corpus was generated from the
-        *parametrised* dialect's markers. So for eight of the twelve cases
-        neither reader ever saw a marker, both returned the whole string as
-        one undifferentiated blob, and the two "agreed" about nothing.
-        Measured: a mutant that leaks an entire MiniMax chain of thought into
-        `content` passed the whole 3755-test suite.
-
-        `ReasoningChannel`'s own docstring names this failure -- "the
-        streaming filter got the second and never the first, and answered with
-        the union of every dialect's markers instead" -- so going through it
-        is not a workaround, it is the thing that was meant to be tested.
-        """
+        """Through one `ReasoningChannel`, with the corpus generated from the
+        same dialect's markers -- built by hand, the two once disagreed about
+        which dialect they were reading, and "agreed" about nothing."""
         channel = ReasoningChannel(dialect=dialect, starts_open=starts_thinking)
         out = []
         for text in reasoning_shapes(dialect):
-            non = channel.split(text)[field]
+            non = channel.split(text, stopped=True)[field]
             for chunk in self.CHUNKS:
                 got = split_reasoning_streaming(text, chunk, channel)[field]
                 if (non or "") != got:
@@ -934,9 +933,11 @@ class TestTheReasoningSplitAgreesWithItself:
         rule was written for one stage later, and the one measured here
         before the strips came out.
         """
-        assert separate_reasoning(text, starts_thinking=False)[1] == expected
+        assert (
+            ReasoningChannel(starts_open=False).split(text, stopped=True)[1] == expected
+        )
         f = ReasoningFilter(starts_thinking=False)
-        segs = f.process(text) + f.flush()
+        segs = f.process(text) + f.flush(stopped=True)
         assert "".join(t for k, t in segs if k == "content") == expected
 
     @staticmethod
@@ -2460,6 +2461,70 @@ def _big_call(payload_bytes: int) -> str:
     )
 
 
+_STREAM_WORK = ("characters handed to the format", "bytes allocated")
+
+
+def _stream_work(text: str, parser_cls, chunk: int) -> tuple[int, int]:
+    """What streaming `text` `chunk` characters at a time costs, counted.
+
+    The characters handed to the format's region reads, and the bytes
+    allocated on top of what was already held, summed over every `process`
+    and the `flush`. A region copied per chunk allocates its whole length
+    again on every chunk, and a region re-read per chunk hands the format its
+    whole length again: either grows with the square of the payload, which a
+    count shows on any machine and a clock only on an idle one.
+    """
+    handed = 0
+
+    class Counting(parser_cls):
+        @classmethod
+        def region_end(cls, region):
+            nonlocal handed
+            handed += len(region)
+            return parser_cls.region_end(region)
+
+        @classmethod
+        def parse_region(cls, region, tools, *, at_end):
+            nonlocal handed
+            handed += len(region)
+            return parser_cls.parse_region(region, tools, at_end=at_end)
+
+    stream = ToolCallStreamParser(tools=DECLARED_TOOLS, parser_cls=Counting)
+    steps = [
+        functools.partial(stream.process, text[i : i + chunk])
+        for i in range(0, len(text), chunk)
+    ]
+    steps.append(stream.flush)
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    allocated = 0
+    try:
+        for step in steps:
+            held = tracemalloc.get_traced_memory()[0]
+            tracemalloc.reset_peak()
+            step()
+            allocated += tracemalloc.get_traced_memory()[1] - held
+    finally:
+        if started:
+            tracemalloc.stop()
+    return handed, allocated
+
+
+class _RegionCopiedPerChunk(tool_stream.Region):
+    """The regression `Region` replaced: `self.buf += text` on an attribute."""
+
+    __slots__ = ("buf",)
+
+    def __init__(self, *, any_logprobs=False) -> None:
+        super().__init__(any_logprobs=any_logprobs)
+        self.buf = ""
+
+    def append(self, text: str) -> None:
+        super().append(text)
+        self.buf += text
+
+
 class TestTheRegionIsNotCopiedPerChunk:
     """A buffered region costs what it is, not what it is squared.
 
@@ -2475,37 +2540,15 @@ class TestTheRegionIsNotCopiedPerChunk:
     SMALL_KB = 32
     LARGE_KB = 128
 
-    @staticmethod
-    def _stream_ms(payload_bytes: int, parser=None, build=None) -> float:
-        text = (build or _big_call)(payload_bytes)
-        best = None
-        for _ in range(3):
-            stream = ToolCallStreamParser(
-                tools=DECLARED_TOOLS, parser_cls=parser or QwenXmlParser
-            )
-            start = time.perf_counter()
-            for i in range(0, len(text), 4):
-                stream.process(text[i : i + 4])
-            stream.flush()
-            elapsed = time.perf_counter() - start
-            best = elapsed if best is None else min(best, elapsed)
-        return best * 1000
-
-    @staticmethod
-    def _control_ms(payload_bytes: int) -> float:
-        """The same loop over a local string, which is linear by construction."""
-        best = None
-        for _ in range(3):
-            start = time.perf_counter()
-            buf = ""
-            for _i in range(payload_bytes // 4):
-                buf += "xxxx"
-            best = (
-                time.perf_counter() - start
-                if best is None
-                else min(best, time.perf_counter() - start)
-            )
-        return best * 1000
+    @classmethod
+    def _growth_per_kb(cls, parser, build) -> dict[str, float]:
+        """How much each count per KB grew from `SMALL_KB` to `LARGE_KB`."""
+        small = _stream_work(build(cls.SMALL_KB * 1024), parser, 4)
+        large = _stream_work(build(cls.LARGE_KB * 1024), parser, 4)
+        return {
+            what: (big / cls.LARGE_KB) / (little / cls.SMALL_KB)
+            for what, little, big in zip(_STREAM_WORK, small, large)
+        }
 
     @staticmethod
     def _scans_of_an_open_region(text, parser_cls=QwenXmlParser):
@@ -2557,39 +2600,26 @@ class TestTheRegionIsNotCopiedPerChunk:
         an entry end on every chunk. 128 KB cost 428 ms of event-loop CPU
         against Qwen's 10 for the same payload.
         """
-        control = self._control_ms(self.LARGE_KB * 1024) / (
-            self._control_ms(self.SMALL_KB * 1024) * (self.LARGE_KB / self.SMALL_KB)
-        )
-        if not 0.6 < control < 1.6:
-            pytest.skip(f"machine too noisy to measure: control ratio {control:.2f}")
-        small = self._stream_ms(self.SMALL_KB * 1024, parser, build) / self.SMALL_KB
-        large = self._stream_ms(self.LARGE_KB * 1024, parser, build) / self.LARGE_KB
-        assert large / small < 1.5, (
-            f"{parser.NAME}: cost per KB grew {large / small:.2f}x from "
-            f"{self.SMALL_KB} to {self.LARGE_KB} KB ({small:.3f} -> {large:.3f})"
-        )
+        for what, growth in self._growth_per_kb(parser, build).items():
+            assert growth < 1.5, (
+                f"{parser.NAME}: {what} per KB grew {growth:.2f}x from "
+                f"{self.SMALL_KB} to {self.LARGE_KB} KB"
+            )
 
-    def test_the_cost_per_byte_does_not_grow(self):
-        """The timed half, with a control arm.
+    def test_the_count_sees_a_region_copied_per_chunk(self, monkeypatch):
+        """The control arm.
 
-        Two numbers being equal proves nothing on a shared machine unless
-        something in the same run is known to move -- so the control is the
-        linear loop, and its own per-byte cost has to come out flat before
-        this measurement is allowed to mean anything.
+        Two counts being equal proves nothing unless the same count is known
+        to move -- so the regression this class exists for is put back, and
+        its per-byte cost has to come out growing with the payload before the
+        flat counts above are allowed to mean anything.
         """
-        control = self._control_ms(self.LARGE_KB * 1024) / (
-            self._control_ms(self.SMALL_KB * 1024) * (self.LARGE_KB / self.SMALL_KB)
-        )
-        if not 0.6 < control < 1.6:
-            pytest.skip(f"machine too noisy to measure: control ratio {control:.2f}")
-
-        small = self._stream_ms(self.SMALL_KB * 1024) / self.SMALL_KB
-        large = self._stream_ms(self.LARGE_KB * 1024) / self.LARGE_KB
-        # Quadratic measured 1.75 across this pair; linear measures ~1.0.
-        assert large / small < 1.5, (
-            f"cost per KB grew {large / small:.2f}x from {self.SMALL_KB} KB to "
-            f"{self.LARGE_KB} KB ({small:.3f} -> {large:.3f} ms/KB); the region "
-            "is being copied per chunk again"
+        monkeypatch.setattr(tool_stream, "Region", _RegionCopiedPerChunk)
+        growth = self._growth_per_kb(QwenXmlParser, _big_call)[_STREAM_WORK[1]]
+        assert growth > 3, (
+            f"a region copied per chunk grew the bytes allocated per KB only "
+            f"{growth:.2f}x from {self.SMALL_KB} to {self.LARGE_KB} KB; the count "
+            "cannot see the regression it guards"
         )
 
 
@@ -2811,24 +2841,16 @@ class TestNoSizeAtWhichACallStopsBeingOne:
         request coroutine, stalling every other in-flight request.
         """
 
-        def ms(payload):
+        def work(payload):
             text = REAL_CALLS[parser.NAME].replace("Paris", "x" * payload)
-            best = None
-            for _ in range(3):
-                stream = ToolCallStreamParser(tools=DECLARED_TOOLS, parser_cls=parser)
-                start = time.perf_counter()
-                for i in range(0, len(text), 64):
-                    stream.process(text[i : i + 64])
-                stream.flush()
-                took = time.perf_counter() - start
-                best = took if best is None else min(best, took)
-            return best * 1000
+            return _stream_work(text, parser, 64)
 
-        small, large = ms(8 * 1024), ms(64 * 1024)
-        assert large / max(small, 1e-6) < 16, (
-            f"{parser.NAME}: 8x the payload cost {large / small:.1f}x the time "
-            f"({small:.2f} -> {large:.2f} ms)"
-        )
+        small, large = work(8 * 1024), work(64 * 1024)
+        for what, little, big in zip(_STREAM_WORK, small, large):
+            assert big / little < 16, (
+                f"{parser.NAME}: 8x the payload cost {big / little:.1f}x the "
+                f"{what} ({little} -> {big})"
+            )
 
 
 class TestAQuotedCallOpenerIsNotTheCallTheModelMade:

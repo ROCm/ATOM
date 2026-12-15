@@ -146,16 +146,22 @@ def test_binding_refuses_state_it_was_not_given():
 
 
 def test_the_checkpoint_guard_asks_the_capability():
-    """Both guard sites -- prefill's in ModelRunner.get_num_blocks and decode's
-    in the RapidServe override -- have to agree, or one side starts and the
-    other refuses."""
-    for owner in ("ModelRunner", "RapidServeModelRunner"):
-        src = ast.get_source_segment(
-            RUNNER.read_text(), _method(RUNNER, owner, "get_num_blocks")
-        )
+    """Both guard sites -- prefill's, reached from ModelRunner.get_num_blocks,
+    and decode's in the RapidServe override -- have to agree, or one side
+    starts and the other refuses.
+
+    Prefill's sizing refuses inside `_state_runtime_for_plan`, which
+    `get_num_blocks` calls; decode's override never reaches that helper (it
+    owns no GPU memory) and so carries its own copy of the question.
+    """
+    for owner, method in (
+        ("ModelRunner", "_state_runtime_for_plan"),
+        ("RapidServeModelRunner", "get_num_blocks"),
+    ):
+        src = ast.get_source_segment(RUNNER.read_text(), _method(RUNNER, owner, method))
         assert src is not None
         assert "shares_per_req_cache()" in src, (
-            f"{owner}.get_num_blocks no longer consults the capability, so it "
+            f"{owner}.{method} no longer consults the capability, so it "
             "refuses (or admits) rapidserve independently of the other side"
         )
 
@@ -206,7 +212,7 @@ def test_restores_are_flushed_before_the_batch_is_sent():
     before the batch goes out."""
     src = ast.get_source_segment(
         CORE.read_text(),
-        _method(CORE, "DecodeEngineCore", "_process_engine_step"),
+        _method(CORE, "DecodeEngineCore", "_process_engine_step_inner"),
     )
     assert src is not None
     flush = src.index("_flush_state_maintenance()")

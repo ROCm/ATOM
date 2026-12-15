@@ -3,7 +3,7 @@
 
 A request's prefix-cache reuse is found by whichever BlockManager admits it. In
 a rapidserve pair that is decode's, always: the prefill process runs a
-`PrefillScheduler` with `block_manager = None` and is handed the hit count in
+`PrefillExecutor` with `block_manager = None` and is handed the hit count in
 `BlockAssignment.num_cached_tokens` rather than discovering it.
 
 So decode does the lookup, decode does the accounting, and prefill does neither
@@ -95,7 +95,10 @@ def test_it_is_not_charged_for_a_prompt_that_got_no_tokens():
         SCHEDULER.read_text(), _method("DecodeScheduler", "build_prefill_batch")
     )
     assert src is not None
-    plan = src.index("chunk = self._plan_prefill_chunk(seq, num_batched_tokens)")
+    # The admission loop's call, which is the last of the two (the first
+    # resumes a partial and charges nothing). Matched on the callee alone so
+    # the assertion survives a change to the chunk-sizing arguments.
+    plan = src.rindex("self._plan_prefill_chunk(")
     record = src.index("self._record_cache_reuse(seq)")
     assert plan < record
 

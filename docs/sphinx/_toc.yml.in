@@ -33,14 +33,20 @@ subtrees:
         title: EAGLE 3 / 3.1 speculative decoding
       - file: forced_acceptance_length
         title: Forced acceptance length
+      - file: weight_cache
+        title: Weight cache
       - file: scheduling_kv_cache_guide
         title: Scheduling and KV cache
       - file: distributed_guide
         title: Distributed inference
+      - file: dynamic_chunking_guide
+        title: Dynamic chunked pipeline parallel
       - file: context_parallel_guide
         title: Context parallelism
       - file: compilation_cudagraph_guide
         title: Compilation and CUDA graphs
+      - file: structured_output_capabilities
+        title: Structured output and deployment discovery
       - file: serving_benchmarking_guide
         title: Serving and benchmarking
 
@@ -53,6 +59,8 @@ subtrees:
     entries:
       - file: hermes_agent_guide
         title: Hermes Agent with ATOM
+      - file: claude_code_guide
+        title: Claude Code with ATOM
 
   - caption: API reference
     entries:
