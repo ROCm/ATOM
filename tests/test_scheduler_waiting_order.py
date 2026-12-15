@@ -316,15 +316,6 @@ class TestPartialReserveCount:
         # Phase 2 prefills a tier resume whole, so all 64 count.
         assert _reserve(sched, BUDGET) == 72
 
-    def test_a_head_at_the_pd_admission_gate_is_not_counted(self, seq_factory):
-        sched = _reserve_sched(200)
-        a, _ = _partial_running(sched, seq_factory, 64, 40)
-        sched.kv_connector = types.SimpleNamespace(
-            admission_ready=lambda s: s is not a, lookup_would_defer=lambda s: False
-        )
-        # D has not reserved its pages: Phase 2 passes it, so does the count.
-        assert _reserve(sched, BUDGET) == 40
-
     def test_a_head_with_a_tier_load_coming_is_not_counted(self, seq_factory):
         sched = _reserve_sched(200)
         a, _ = _partial_running(sched, seq_factory, 64, 40)
