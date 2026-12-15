@@ -117,12 +117,9 @@ def _pointer(ref, root):
     node = root
     for part in unquote(ref[2:]).split("/"):
         part = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(node, list) and part.isdigit() and int(part) < len(node):
-            node = node[int(part)]
-        elif isinstance(node, dict) and part in node:
-            node = node[part]
-        else:
-            return None
+        if not isinstance(node, dict) or part not in node:
+            return None  # into a list too: unresolved, so read as ending
+        node = node[part]
     return node
 
 
@@ -160,11 +157,14 @@ def _dict(node, key):
 
 def _unending_recursion(schema):
     """Where ``check_schema_terminates`` refuses ``schema``, or None."""
-    targets, pending, budget = {}, [schema], [_RECURSION_BUDGET]
+    targets, pending, budget, seen = {}, [schema], [_RECURSION_BUDGET], set()
     while pending:  # every local $ref at a schema position, and its target
         node = pending.pop()
-        if not isinstance(node, dict):
+        if not isinstance(node, dict) or id(node) in seen:
             continue
+        seen.add(id(node))
+        if "$id" in node and node is not schema:
+            return None  # shortcut: refs below it are not read from the root; admitted
         ref = node.get("$ref")
         if isinstance(ref, str) and ref not in targets:
             targets[ref] = _pointer(ref, schema)
@@ -185,10 +185,11 @@ def _unending_recursion(schema):
             memo[id(node)] = _finite_instance(node, done, memo, targets, finite)
         return memo[id(node)]
 
-    done = set()
+    nodes = {id(t): t for t in targets.values() if isinstance(t, dict)}
+    done = set()  # the ids of the targets shown to end
     while True:  # least fixpoint: a $ref ends once its target is shown to
         memo = {}
-        new = {r for r in targets if r not in done and finite(targets[r], done, memo)}
+        new = {k for k, t in nodes.items() if k not in done and finite(t, done, memo)}
         if budget[0] < 0:
             return None  # shortcut: too large to decide; accepted, as before
         if not new:
@@ -219,7 +220,8 @@ def _finite_instance(node, done, memo, targets, finite):
     """Whether ``node`` has a finite instance, its ``$ref``s ending where in
     ``done``."""
     ref = node.get("$ref")
-    if isinstance(ref, str) and targets[ref] is not None and ref not in done:
+    target = targets.get(ref) if isinstance(ref, str) else None
+    if isinstance(target, dict) and id(target) not in done:
         return False
     if not all(finite(s, done, memo) for s in _list(node, "allOf")):
         return False

@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import json
 import pathlib
+import time
 
 import pytest
 
@@ -933,6 +934,28 @@ _UNENDING = {
         },
         _ref("N"),
     ),
+    # Not KVV's: the other ways a value must go through the loop.
+    "prefix_items_min_self": _needs(
+        {"L": {"type": "array", "prefixItems": [_ref("L")], "minItems": 1}}, _ref("L")
+    ),
+    "items_past_the_prefix": _needs(
+        {
+            "L": {
+                "type": "array",
+                "prefixItems": [_STR],
+                "items": _ref("L"),
+                "minItems": 2,
+            }
+        },
+        _ref("L"),
+    ),
+    "one_of_only_the_loop": _needs(
+        {"Loop": _LOOP, "N": {"oneOf": [_ref("Loop")]}}, _ref("N")
+    ),
+    "escaped_definition_name": _needs(
+        {"a/b c": _obj(["n"], n={"$ref": "#/$defs/a~1b%20c"})},
+        {"$ref": "#/$defs/a~1b%20c"},
+    ),
     "recursion_additional_properties_key_order": {
         **_needs({"Loop": _LOOP}, _ref("Loop")),
         "additionalProperties": _STR,
@@ -975,6 +998,36 @@ _ENDING = {
         {"N": {**_obj(["next"], next=_ref("N")), "type": ["object", "null"]}},
         _ref("N"),
     ),
+    "prefix_items_optional_self": _needs(
+        {"L": {"type": "array", "prefixItems": [_ref("L")]}}, _ref("L")
+    ),
+    "items_within_the_prefix": _needs(
+        {
+            "L": {
+                "type": "array",
+                "prefixItems": [_STR],
+                "items": _ref("L"),
+                "minItems": 1,
+            }
+        },
+        _ref("L"),
+    ),
+    "one_of_null_escape": _needs(
+        {"N": {"oneOf": [_obj(["next"], next=_ref("N")), {"type": "null"}]}}, _ref("N")
+    ),
+    # A nested $id rebases the refs below it, which the check does not read.
+    "nested_id": {
+        **_obj(["n"], n=_ref("Node")),
+        "$defs": {
+            "Node": _obj(["e"], e=_ref("E")),
+            "E": {
+                **_obj(["n"], n=_ref("Node")),
+                "$id": "https://example.com/e",
+                "$defs": {"Node": _STR},
+            },
+        },
+    },
+    "ref_into_a_list": {"allOf": [{}], "properties": {"a": {"$ref": "#/allOf/²"}}},
     "false_property": {
         **_obj(["a", "b"], a=_ref("A"), b=False),
         "$defs": {"A": _STR},
@@ -1023,6 +1076,19 @@ class TestToolParametersNoCallCanSatisfy:
         parameters = _obj(["n", "loop"], n=_ref("D0"), loop=_ref("Loop"))
         parameters["$defs"] = {**defs, "D400": _STR, "Loop": _LOOP}
         validate_tool_list(self._tools(parameters))
+
+    def test_each_schema_is_walked_once_however_its_refs_are_spelled(self):
+        # 4,000 spellings of one ref took 20 s when each re-walked its target.
+        name = "abcdefghijkl"
+        spellings = [
+            "".join(f"%{ord(c):02x}" if i >> k & 1 else c for k, c in enumerate(name))
+            for i in range(4000)
+        ]
+        loop = _obj(["s0"], **{f"s{i}": _ref(r) for i, r in enumerate(spellings)})
+        start = time.perf_counter()
+        with pytest.raises(ValueError):
+            validate_tool_list(self._tools(_needs({name: loop}, _ref(name))))
+        assert time.perf_counter() - start < 2
 
     def test_too_deep_to_decide_is_admitted_not_a_server_error(self):
         value = _ref("A")

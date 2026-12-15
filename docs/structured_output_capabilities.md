@@ -221,14 +221,19 @@ remain separate tasks.
 
 ## Tool parameter schemas
 
-Every endpoint that takes tools (Chat, Responses, Messages; gRPC with
-`INVALID_ARGUMENT`) refuses with HTTP 400 a function whose `parameters`
-recursion leaves without any finite value, as walle, the validator the Kimi
-Vendor Verifier checks servers against, does: a `$ref` cycle through required properties or through an
-array's first `minItems` items, reachable from the root other than through an
-`anyOf` / `oneOf` branch that has another way out. Other contradictions are
-not refused. A schema too large or too deeply nested to decide within the
-check's budget (16,384 schema visits) is admitted, as before.
+Every endpoint that takes tools (Chat, Responses, Messages and the gRPC
+server's chat) refuses with a 400 a function whose `parameters` its `$ref`
+recursion leaves without a finite value, as walle, the validator the Kimi
+Vendor Verifier checks servers against, does; walle reads a typeless schema
+with `properties` or `required` as an object, and one with `items`,
+`prefixItems` or `minItems` as an array. Every schema
+reachable from the root through `properties`, `items`, `prefixItems`,
+`additionalProperties`, `allOf` and `$ref` must have a finite value, where an
+object needs its required, declared properties and an array its first
+`minItems` items; of `anyOf` / `oneOf` branches, one must. Other contradictions
+are not refused. A schema with a nested `$id` (which rebases its references),
+one whose references take past 16,384 schema visits to settle, or one nested
+past Python's recursion limit is admitted, as before.
 
 Under `ATOM_TOOL_CALL_GRAMMAR=1`, a self-contradicting schema is held to
 walle's reading of it: a `required` name that `additionalProperties: false`
