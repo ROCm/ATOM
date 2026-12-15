@@ -313,10 +313,12 @@ starts, over either transport:
   stalls every later pull from that prefill.
   `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL=1` aborts it instead.
 - A decode the router could not connect to never got the request, and over
-  gRPC neither did one that refused it (`InvalidArgument`, e.g. sampling
-  parameters vLLM rejects): nothing will pull its prefill's KV, so that
+  gRPC neither did one that refused it before admitting it (its own
+  `InvalidArgument`, e.g. sampling parameters vLLM rejects, or `Unavailable`,
+  vLLM's admission control): nothing will pull its prefill's KV, so that
   prefill is aborted at once, whatever the policy. (A vLLM HTTP server that
-  refuses a decode tells the prefill itself.) A prefill whose decode request
+  refuses a decode tells the prefill itself; over gRPC this needs
+  smg-grpc-servicer 0.15.0 or later, see below.) A prefill whose decode request
   could not be built, or whose decode gRPC client could not be had, is not
   sent.
 - `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default) fails a streamed
@@ -426,8 +428,14 @@ port only atomesh can reach (see `docs/environment_variables.md`).
 
 #### vLLM gRPC P/D (Mooncake)
 
-Workers are `vllm serve --grpc` with
-`smg-grpc-servicer` (0.5.4 or later carries `kv_transfer_params_json`):
+Workers are `vllm serve --grpc` with `smg-grpc-servicer` 0.15.0 or later.
+`kv_transfer_params_json` came in 0.5.4, but from 0.15.0 the servicer withholds
+vLLM's pre-admission rejection notice when Mooncake runs (smg #4281), which the
+router relies on when it aborts the prefill of a decode that refused a request.
+With an older servicer that notice sends the prefill an empty pull: the pull
+waits on the aborted prefill, holding one of its Mooncake sender tasks until
+`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`, or, if the prefill finished first, the
+decode engine fails on a request it never admitted.
 
 ```bash
 ./target/release/atomesh launch --backend vllm --pd-disaggregation \
@@ -455,7 +463,7 @@ Workers are `vllm serve --grpc` with
   sends its response headers with its first message).
 - The environment variables are in `docs/environment_variables.md`.
 - Each prefill DP rank must be its own server (external load balancing): a
-  servicer up to 0.5.5 ignores `data_parallel_rank`, so a prefill whose `/query`
+  servicer 0.5.5 ignores `data_parallel_rank`, so a prefill whose `/query`
   lists several ranks fails startup, and `--dp-aware` is refused. Decode is either
   one server (vLLM's internal DP load balancer) or one server per decode DP rank
   (`--data-parallel-external-lb`), each a `--decode` worker. `vllm serve --grpc`

@@ -68,8 +68,12 @@ enum Behavior {
         delay_ms: u64,
         then_hang: bool,
     },
-    /// Decode: an error status after `delay_ms`.
+    /// Decode: an error after admission (`Internal`, as smg-grpc-servicer
+    /// answers one) after `delay_ms`.
     DecodeStatus { delay_ms: u64 },
+    /// Decode: refuses the request before admitting it with `Unavailable`
+    /// (vLLM's admission control, a 503) after `delay_ms`.
+    DecodeUnavailable { delay_ms: u64 },
     /// Decode: refuses the request (`InvalidArgument`, as vLLM's
     /// `SamplingParams` checks do) after `delay_ms`.
     DecodeRefused { delay_ms: u64 },
@@ -185,7 +189,13 @@ impl VllmEngine for MockVllm {
             }
             Behavior::DecodeStatus { delay_ms } => {
                 sleep(delay_ms).await;
-                return Err(Status::unavailable("decode engine failed"));
+                return Err(Status::internal("decode engine failed"));
+            }
+            Behavior::DecodeUnavailable { delay_ms } => {
+                sleep(delay_ms).await;
+                return Err(Status::unavailable(
+                    "server is overloaded: request queue is full",
+                ));
             }
             Behavior::DecodeRefused { delay_ms } => {
                 sleep(delay_ms).await;
@@ -1064,6 +1074,36 @@ async fn decode_refusing_the_request_aborts_the_running_prefill_under_any_policy
     match dispatch(&engine, &pair(&pw, &dw), &mut payload(false)).await {
         Err(EngineError::RequestBuildFailed(m)) => assert!(m.contains("refused"), "{m}"),
         Err(other) => panic!("expected RequestBuildFailed, got {other:?}"),
+        Ok(_) => panic!("a refused decode must fail the dispatch"),
+    }
+    assert!(p.aborted("req-1").await, "the prefill must be aborted");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while pw.load() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the prefill still holds its load");
+}
+
+/// A decode that answers `Unavailable` itself (vLLM's admission control
+/// refusing the request, e.g. a full queue) never admitted it either: P is
+/// aborted under the default policy too.
+#[tokio::test]
+async fn decode_unavailable_before_admission_aborts_the_running_prefill_under_any_policy() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 5000,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::DecodeUnavailable { delay_ms: 50 }).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    let engine = engine_for(std::slice::from_ref(&pw)).await;
+
+    match dispatch(&engine, &pair(&pw, &dw), &mut payload(false)).await {
+        Err(EngineError::DecodeError(m)) => assert!(m.contains("overloaded"), "{m}"),
+        Err(other) => panic!("expected DecodeError, got {other:?}"),
         Ok(_) => panic!("a refused decode must fail the dispatch"),
     }
     assert!(p.aborted("req-1").await, "the prefill must be aborted");

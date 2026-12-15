@@ -32,7 +32,8 @@
 //!     followed by the HTTP P/D router too; `vllm::MOONCAKE_PAIR_POLICY` says
 //!     why release is the default);
 //!   - a decode the router could not connect to, or that refused the
-//!     request (`InvalidArgument`) before admitting it, never got the request,
+//!     request before admitting it (`InvalidArgument` or `Unavailable`, the
+//!     worker's own answer), never got the request,
 //!     so nothing will pull P's KV: prefill is aborted whatever the policy. A
 //!     decode client that cannot be had at all fails the pair before
 //!     prefill is sent.
@@ -336,13 +337,21 @@ fn transport_note(status: &tonic::Status) -> &'static str {
 /// Whether a decode call that failed with `status` never had its request
 /// admitted by the engine, so nothing will pull its prefill's KV: the router
 /// could not connect to the worker ([`never_reached_worker`]), or the worker
-/// refused the request (`InvalidArgument`, its answer, as when vLLM's
-/// `SamplingParams` reject it). A vLLM gRPC servicer that refuses a Mooncake
-/// decode sends prefill no rejection notice, so a released prefill's blocks
-/// would wait for `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`.
+/// refused the request before admitting it, which smg-grpc-servicer answers
+/// with `InvalidArgument` (vLLM's request validation, e.g. `SamplingParams`)
+/// or `Unavailable` (vLLM's admission control, a 503: queue limits, a
+/// faulted engine). Only the worker's own answer counts: the same codes from
+/// a failed connection may follow admission. A failure after admission comes
+/// back `Internal`. smg-grpc-servicer 0.15.0 or later (the documented
+/// minimum) sends prefill no rejection notice for a Mooncake decode it
+/// refuses, so a released prefill's blocks would wait for
+/// `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`.
 fn decode_never_admitted(status: &tonic::Status) -> bool {
-    never_reached_worker(status)
-        || (status.code() == tonic::Code::InvalidArgument && !is_transport_failure(status))
+    let refused = matches!(
+        status.code(),
+        tonic::Code::InvalidArgument | tonic::Code::Unavailable
+    );
+    never_reached_worker(status) || (refused && !is_transport_failure(status))
 }
 
 /// Refuses, as the client's error (400), a request for several completions
