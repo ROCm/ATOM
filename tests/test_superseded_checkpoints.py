@@ -35,14 +35,20 @@ def drop_superseded(c, chain_of):
     )
 
 
+class _Seq(SimpleNamespace):
+    """A request stand-in the policy can key weakly, as it keys `Sequence`."""
+
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
+
+
 def seq(slot=5):
-    return SimpleNamespace(
+    return _Seq(
         has_per_req_cache=True,
         state_slot=slot,
         state_slots=[slot],
         num_forwards=0,
-        midstep_anchor_pos=0,  # the `Sequence` fields the coordinator reads
-        checkpoint_anchor_hash=-1,
+        midstep_anchor_pos=0,  # the `Sequence` field the coordinator reads
     )
 
 
@@ -166,9 +172,10 @@ def test_the_filed_anchor_hash_outlives_the_free(monkeypatch, seq_factory):
     monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "1")
     bm = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
     s = seq_factory(list(range(1, 22)))
-    s.checkpoint_anchor_hash = bm.full_prompt_chain(s)[2]
+    policy = bm.paged_state_checkpoints.store.policy
+    policy.note_anchor(s, bm.full_prompt_chain(s)[2])
     bm.deallocate(s)
-    assert s.checkpoint_anchor_hash == bm.full_prompt_chain(s)[2]
+    assert policy._anchor_hash[s] == bm.full_prompt_chain(s)[2]
 
 
 def test_a_scratch_published_anchor_is_released_too():

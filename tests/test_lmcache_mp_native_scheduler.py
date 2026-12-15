@@ -1584,8 +1584,9 @@ def test_a_deferral_whose_store_is_dropped_is_freed_by_the_next_engine_step(
     assert one.id in engine.deferred_free_blocks, "never held for its store"
     assert one.block_table
     checkpoints = engine.block_manager.paged_state_checkpoints
-    assert checkpoints.store.contains_or_pending(one.checkpoint_anchor_hash)
-    checkpoints.unindex(one.checkpoint_anchor_hash)  # dropped before it lands
+    anchor = engine.block_manager.prompt_anchor_hash(one)
+    assert checkpoints.store.contains_or_pending(anchor)
+    checkpoints.unindex(anchor)  # dropped before it lands
     engine.schedule()
     engine._update_from_kv_xfer_finished(KVConnectorOutput())  # nothing reported
     assert one.id not in engine.deferred_free_blocks

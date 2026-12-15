@@ -14,6 +14,8 @@ own index, LRU and `_release_record`.
 
 from __future__ import annotations
 
+from weakref import WeakKeyDictionary
+
 from atom.model_engine.page_unit_checkpoint import (
     EVICTING,
     READY,
@@ -40,6 +42,12 @@ class SupersedePolicy:
         # (`BlockManager.prompt_anchor_hash`).
         self.chain_of = chain_of
         self.anchor_of = anchor_of
+        # seq -> the hash its prompt-end anchor store was queued under:
+        # `midstep_anchor_pos`'s block, not `checkpoint_end_pos`'s, where the grid
+        # moved it. This image is kept. Kept through a free (the same object):
+        # stores queued before it begin after it, and a re-admission that
+        # resumes from this image does not queue it again.
+        self._anchor_hash: WeakKeyDictionary = WeakKeyDictionary()
         # Checkpoint id -> the prompt-chain hashes in front of its boundary,
         # filed when its store begins. Once it is READY, every other READY
         # prompt-end anchor under one of those hashes is released
@@ -78,8 +86,12 @@ class SupersedePolicy:
         """`take_checkpoint_ops` began a store for `seq` at `h`."""
         anchor = self.anchor_of(seq) == h
         if anchor:
-            seq.checkpoint_anchor_hash = h
+            self._anchor_hash[seq] = h
         self.on_store_begun(seq, h, anchor)
+
+    def note_anchor(self, seq, h: int) -> None:
+        """`publish_midstep` queued `seq`'s prompt-end anchor store at `h`."""
+        self._anchor_hash[seq] = h
 
     def on_store_begun(self, seq, h: int, anchor: bool) -> None:
         """File the prompt-chain hashes in front of `h` with the store just
@@ -93,7 +105,7 @@ class SupersedePolicy:
         # The hash its anchor store was queued under: a midstep anchor is filed
         # where the forward's grid snapped it, which `anchor_of` (the unsnapped
         # `checkpoint_end_pos`) does not name.
-        own = seq.checkpoint_anchor_hash
+        own = self._anchor_hash.get(seq, -1)
         if own < 0:
             own = self.anchor_of(seq)
         if own in chain:  # a rung past its own anchor must not release that anchor

@@ -1014,7 +1014,7 @@ class BlockManager:
         """The hash `seq`'s prompt-end anchor is filed under at
         `checkpoint_end_pos`, -1 without one. A midstep anchor the forward's
         grid snapped back is filed under its own hash
-        (`Sequence.checkpoint_anchor_hash`, set when that store is queued)."""
+        (`SupersedePolicy`, recorded when that store is queued)."""
         n = seq.checkpoint_end_pos // self.hash_block_size
         chain = self.full_prompt_chain(seq)
         return chain[n - 1] if 0 < n <= len(chain) else -1

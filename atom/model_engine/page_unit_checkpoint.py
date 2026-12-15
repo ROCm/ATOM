@@ -1089,7 +1089,7 @@ class PagedStateCheckpointCoordinator:
     #
     #   `reserve_midstep`  before the forward, borrow a scratch slot per
     #                      position. The runner copies the interior state in.
-    #   `publish_midstep`  after it, queue `(hash, scratch)` for storing.
+    #   `publish_midstep`  after it, queue `(hash, scratch, seq, anchor)` for storing.
     #   `take_checkpoint_ops`
     #                      while building the next batch, `begin_store` each
     #                      queued scratch, exactly as `checkpoint`'s pending
@@ -1126,8 +1126,9 @@ class PagedStateCheckpointCoordinator:
         # reserves nothing.
         self._scratch = None
         self._max_ops_per_batch = 0
-        # Published `(hash, scratch slot)` not yet begun, oldest first.
-        self._scratch_queued: list[tuple] = []  # (hash, slot, seq or None, anchor)
+        # Published `(hash, scratch slot, seq or None, is its prompt-end anchor)`
+        # not yet begun, oldest first.
+        self._scratch_queued: list[tuple] = []
         # Scratch slots whose store rides the batch built last pass.
         self._scratch_issued: list[int] = []
         # The CPU tier beneath this one, or None. Not a member of
@@ -1235,8 +1236,8 @@ class PagedStateCheckpointCoordinator:
             self._scratch_queued.append((h, slot, seq, anchor))
             if seq is not None:
                 self._stored_by.setdefault(id(seq), []).append(h)
-            if anchor:
-                seq.checkpoint_anchor_hash = h
+            if anchor and self.store.policy is not None:
+                self.store.policy.note_anchor(seq, h)
 
     def cancel_midstep(self, reservations: list[tuple]) -> None:
         """Hand back scratch slots whose forward never ran."""
