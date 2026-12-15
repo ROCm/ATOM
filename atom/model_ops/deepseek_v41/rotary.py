@@ -160,8 +160,8 @@ class RotaryEmbedding(nn.Module):
                 dim,
             )
         else:
-            if _FLYDSL_CACHED_ROPE and dim == 64:
-                from aiter.ops.flydsl.v41_cached_rope import try_cached_rope
+            if _FLYDSL_CACHED_ROPE:
+                from aiter.ops.flydsl.cached_interleaved_rope import try_cached_rope
 
                 if try_cached_rope(
                     values.view(rows, -1, x.shape[-1]),
