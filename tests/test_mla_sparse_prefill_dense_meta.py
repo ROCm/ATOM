@@ -143,3 +143,45 @@ def test_the_layers_are_scanned_once():
     assert builder._has_dense_prefill_layer() is False
     assert builder._has_dense_prefill_layer() is False
     assert len(scans) == 1
+
+
+def test_the_skip_comes_after_the_sparse_and_token_metadata(monkeypatch):
+    """The skip returns only past what sparse layers and the drafter read:
+    the staged sparse prefill (indexer metadata, work plan, index rows) and
+    the token CSR are still built."""
+    runner = _runner(_model(True, True), drafter=_dspark())
+    builder = _builder(runner)
+    done = []
+    monkeypatch.setattr(
+        aiter_mla, "kv_indices_generate_triton", lambda *a: done.append("token csr")
+    )
+    builder._build_dcp_indexer_prefill_meta = lambda *a: done.append("indexer")
+    builder._dcp_sparse_prefill_mode = "q"
+    builder.sparse_prefill_num_heads = 64
+    builder._sparse_prefill_work_plan = lambda *a: done.append("plan")
+    builder._finish_prefill_index_rows = lambda *a: done.append("rows")
+    staged = SimpleNamespace(
+        index_rows=SimpleNamespace(passes=None),
+        sparse_counts=[1],
+        pcp_split=False,
+        total_kv=80,
+    )
+    monkeypatch.setattr(backends, "build_batch_ids_device", lambda *a, **k: None)
+    built = []
+    builder._build_mla_chunk_meta_dcp = lambda batch: built.append("dcp") or "meta"
+    builder._attach_kv_shuffled_prefill_meta = lambda *a: built.append("csr")
+    builder._sparse_prefill_staged = {"": staged}
+    attn_metadata = SimpleNamespace(
+        has_cached=True,
+        run_sparse=True,
+        context_lens=None,
+        total_kv=80,
+        kv_indices=None,
+        kv_indptr=None,
+        max_seqlen_k=80,
+        sparse_kv_last_page_lens=None,
+    )
+    batch = SimpleNamespace(scheduled_bs=1, cached_lens=np.array([64]))
+    builder._finish_prefill_batch(batch, attn_metadata)
+    assert done == ["indexer", "plan", "rows", "token csr"]
+    assert built == []
