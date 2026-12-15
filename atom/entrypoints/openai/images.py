@@ -51,16 +51,40 @@ def check_chat_images(messages: Sequence[Any]) -> list[Any]:
     processor-style ``{"type": "image", "image": source}`` part is a source
     like any other, so it cannot name a server path either. Images belong to
     ``user`` messages and to ``tool`` results, on every endpoint.
+
+    Tool results that carry images follow the order of the calls they answer:
+    the images are bound in message order, and an encoder that sorts the
+    results into call order (Kimi-K3, DeepSeek-V4.1) would hand each result
+    another's image.
     """
     checked, count = [], 0
+    calls, shown = {}, -1  # the last turn's call ids by position; last imaged
     for message in messages:
         content = message.content
+        extra = message.model_extra or {}
+        if message.role != "tool":
+            shown = -1
+            if message.role == "assistant":
+                ids = (
+                    c.get("id")
+                    for c in extra.get("tool_calls") or ()
+                    if isinstance(c, Mapping)
+                )
+                calls = {i: at for at, i in enumerate(ids)}
         if isinstance(content, list) and any(map(_is_image, content)):
             if message.role not in ("user", "tool"):
                 raise ValueError(
                     "images are allowed in user messages and tool results only, "
                     f"not in {message.role} messages"
                 )
+            if message.role == "tool":
+                at = calls.get(extra.get("tool_call_id"), shown)
+                if at < shown:
+                    raise ValueError(
+                        "tool results with images must follow the order of "
+                        "the calls they answer"
+                    )
+                shown = at
             content = [_image_url_part(p) if _is_image(p) else p for p in content]
             count += sum(map(_is_image, content))
             message = message.model_copy(update={"content": content})

@@ -130,6 +130,23 @@ def test_images_belong_to_user_messages_and_tool_results(role):
     assert checked.content == [_image(PNG)]
 
 
+def test_tool_results_with_images_follow_their_calls():
+    """Images bind in message order; K3's and DeepSeek-V4.1's encoders sort a
+    turn's results into call order, which would swap two results' images."""
+    calls = [{"id": i, "type": "function", "function": {"name": "f"}} for i in "ab"]
+    turn = ChatMessage(role="assistant", content="", tool_calls=calls)
+
+    def result(call, *parts):
+        return ChatMessage(role="tool", tool_call_id=call, content=[*parts, QUESTION])
+
+    images.check_chat_images([turn, result("a", _image(PNG)), result("b", _image(PNG))])
+    images.check_chat_images([turn, result("b"), result("a", _image(PNG))])
+    with pytest.raises(ValueError, match="order of the calls"):
+        images.check_chat_images(
+            [turn, result("b", _image(PNG)), result("a", _image(PNG))]
+        )
+
+
 def test_a_request_carries_at_most_600_images():
     images.check_chat_images([_user(*[_image(PNG)] * 600)])
     with pytest.raises(ValueError, match="at most 600 images"):
