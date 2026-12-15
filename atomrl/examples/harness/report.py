@@ -88,9 +88,12 @@ def markdown(summary: dict) -> str:
     ]
     for r in summary["results"]:
         reason = (r["reason"] or "").replace("|", "\\|").replace("\n", " ")
+        # A missing-image skip can end with the build command and retry flag.
+        if r["status"] != "SKIP":
+            reason = reason[:300]
         lines.append(
             f"| `{r['id']}` | {r['tier']} | {r['status']} | {r['duration_s'] / 60:.0f} "
-            f"| {_checked(r)} | {reason[:300]} |"
+            f"| {_checked(r)} | {reason} |"
         )
     return "\n".join(lines) + "\n"
 

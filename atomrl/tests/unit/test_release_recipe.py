@@ -10,26 +10,67 @@ import subprocess
 from pathlib import Path
 
 
-def test_archive_build_preserves_atom_commit(tmp_path):
+def _release_script(tmp_path):
     release = Path(__file__).resolve().parents[2] / "release"
     target = tmp_path / "atomrl" / "release"
     target.mkdir(parents=True)
     for name in ("build_image.sh", "versions.env"):
         shutil.copyfile(release / name, target / name)
 
-    commit = "1234567890abcdef" * 2 + "12345678"
+    return target / "build_image.sh"
+
+
+def _clean_env():
+    # A parent checkout or CI job can export Git settings and a pinned commit.
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("GIT_") and k != "ATOM_COMMIT"
+    }
+
+
+def _build_args(script, **overrides):
+    env = _clean_env()
+    env.update(overrides)
     result = subprocess.run(
         [
             "bash",
             "-c",
             'docker() { printf "%s\\n" "$@"; }\nsource "$1"',
             "bash",
-            str(target / "build_image.sh"),
+            str(script),
         ],
-        cwd=tmp_path,
-        env={**os.environ, "ATOM_COMMIT": commit},
+        cwd=script.parent,
+        env=env,
         capture_output=True,
         text=True,
         check=True,
     )
-    assert f"ATOM_COMMIT={commit}" in result.stdout.splitlines()
+    return result.stdout.splitlines()
+
+
+def test_archive_build_preserves_atom_commit(tmp_path):
+    script = _release_script(tmp_path)
+    commit = "1234567890abcdef" * 2 + "12345678"
+    assert f"ATOM_COMMIT={commit}" in _build_args(script, ATOM_COMMIT=commit)
+
+
+def test_build_detects_clean_and_dirty_checkout(tmp_path):
+    script = _release_script(tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@localhost", *args],
+            cwd=tmp_path,
+            env=_clean_env(),
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    git("add", "atomrl")
+    git("commit", "-qm", "fixture", "--no-gpg-sign")
+    head = git("rev-parse", "HEAD")
+    assert f"ATOM_COMMIT={head}" in _build_args(script)
+    with script.open("a") as f:
+        f.write("\n# local edit\n")
+    assert f"ATOM_COMMIT={head}-dirty" in _build_args(script)
