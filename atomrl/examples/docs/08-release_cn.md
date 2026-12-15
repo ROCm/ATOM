@@ -70,6 +70,8 @@ ATOM 来自镜像，可通过 `--atom-src` 指定其他检出版本。
 [`release/versions.env`](../../release/versions.env) 中固定的 261209b 底座镜像和
 AITER 提交。ATOM、AtomRL 和 Lumen 来自当前检出的代码，MORI 由底座镜像提供。
 
+**使用默认 261125 镜像时的组件来源**
+
 | 组件 | 仓库 | 来源 | 版本 |
 |---|---|---|---|
 | ATOM | `ROCm/ATOM` | 261125 镜像内置 | `4f40b7e87` |
