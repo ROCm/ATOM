@@ -306,10 +306,12 @@ class BlockManager:
             WeakKeyDictionary()
         )
         # Queue retention's window (`set_waiting_retention`): seq id -> (claim
-        # key, full prompt chain), in queue order; and, for each hash more
-        # than one of them names, every claimant's key, sorted. A hash one
-        # request names has no list: its claim is the pool's (`retention`).
+        # key, full prompt chain), in queue order; each named hash's claim
+        # (the pool gets a copy and the changes); and, for each hash more than
+        # one of them names, every claimant's key, sorted. Kept here, not read
+        # back from the pool: a pool that orders no claims (UMBP) keeps none.
         self._retain_window: dict[int, tuple[float, list[int]]] = {}
+        self._retain_claim: dict[int, float] = {}
         self._retain_more: dict[int, list[float]] = {}
         # `_adopt_shipped_chain` outcomes; rejections should stay at 0.
         self.shipped_chains_adopted: int = 0
@@ -1045,8 +1047,14 @@ class BlockManager:
         if changed is None:
             self._retain_rebuild(heads)
         else:
+            claim = self._retain_claim
+            for h, key in changed.items():
+                if key is None:
+                    claim.pop(h, None)
+                else:
+                    claim[h] = key
             self.kv.update_retention(changed)
-        return len(self.kv.retention)
+        return len(self._retain_claim)
 
     def _retain_increment(
         self, heads: list[Sequence]
@@ -1078,7 +1086,7 @@ class BlockManager:
             if end < n:
                 lo, start = keys[end], end + 1
         more = self._retain_more
-        claim = self.kv.retention
+        claim = self._retain_claim
         changed: dict[int, float | None] = {}
         kept_ids = {heads[i].id for i in kept}
         for seq_id, (key, chain) in old.items():
@@ -1133,7 +1141,8 @@ class BlockManager:
                 else:
                     more[h] = [cur, key]
         self._retain_window, self._retain_more = window, more
-        self.kv.set_retention(claim)
+        self._retain_claim = claim
+        self.kv.set_retention(dict(claim))
 
     def full_prompt_chain(self, seq: Sequence) -> list[int]:
         """`seq`'s prompt-block hash chain over every full prompt block: the
@@ -1148,7 +1157,7 @@ class BlockManager:
         return chain
 
     def clear_waiting_retention(self) -> None:
-        self._retain_window, self._retain_more = {}, {}
+        self._retain_window, self._retain_claim, self._retain_more = {}, {}, {}
         self.kv.set_retention(None)
 
     def _adopt_shipped_chain(self, seq: Sequence) -> list[int]:

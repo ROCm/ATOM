@@ -716,3 +716,27 @@ class TestIncrementalRetention:
         if step < 1:  # a real step's gaps outlast any test
             paths.append("fallback_gap")
         assert all(seen[path] for path in paths), dict(seen)
+
+
+def test_a_pool_that_orders_no_claims_keeps_the_window_consistent(seq_factory):
+    """A pool with `KVBlockPool`'s no-op retention (UMBP): the manager keeps its
+    own claims, so requests sharing a prefix can enter and leave the window."""
+    from atom.model_engine.kv_block_pool import KVBlockPool
+
+    class NoClaims(BlockPool):
+        retention = KVBlockPool.retention
+        set_retention = KVBlockPool.set_retention
+        update_retention = KVBlockPool.update_retention
+
+    bm = BlockManager(
+        MockConfig(
+            enable_prefix_caching=True, kv_cache_block_size=4, num_kvcache_blocks=16
+        )
+    )
+    bm.kv.__class__ = NoClaims
+    shared = [1, 2, 3, 4]
+    a, b, c = (seq_factory(shared + [t]) for t in (5, 6, 7))
+    assert bm.set_waiting_retention([a, b]) == 1
+    assert bm.set_waiting_retention([a, b, c]) == 1
+    assert bm.set_waiting_retention([a, b]) == 1  # raised IndexError before
+    assert bm.kv.retention == {}
