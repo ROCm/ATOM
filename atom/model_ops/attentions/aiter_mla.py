@@ -610,6 +610,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         self.index_n_heads = hf_config.index_n_heads if self.is_sparse else 0
         self.index_logits_workspace: LogitsWorkspace | None = None
+        self.index_prefill_logits_workspace: LogitsWorkspace | None = None
         self.index_prefill_key_workspace: ConcatKeyWorkspace | None = None
         self._fp4_launches = Fp4LaunchStorages(
             self.device, self.max_num_batched_tokens, self.max_bs
@@ -1031,6 +1032,20 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 logger.info(
                     "Sparse indexer logits workspace: %.2f GiB",
                     self.index_logits_workspace.nbytes / (1 << 30),
+                )
+            # An FP4 prefill plane is as wide as its longest row, not the model
+            # length: cut to the decode plane above, a long-context prefill
+            # scores in bands of a few dozen rows. A plane of its own, also
+            # before the memory profile, leaves the decode plane (and what is
+            # sized off it, the mono indexer's ILOG) as it is.
+            capacity = self._fp4_prefill_plane_capacity()
+            if capacity:
+                self.index_prefill_logits_workspace = LogitsWorkspace(
+                    capacity, self.device
+                )
+                logger.info(
+                    "FP4 prefill indexer logits workspace: %.2f GiB",
+                    self.index_prefill_logits_workspace.nbytes / (1 << 30),
                 )
             for module in sfc.values():
                 impl = getattr(module, "impl", None)
@@ -3250,6 +3265,21 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         return plane_capacity(rows, int(aligned_spans(config.max_model_len)))
 
+    def _fp4_prefill_plane_capacity(self) -> int:
+        """fp32 elements of the FP4 prefill's own logits plane, 0 for none: a
+        step's rows (a PCP rank's) at the model length, within the budget.
+        Not a pooled indexer's, which scores its prefill as concat rows, nor
+        DCP's, whose ranks score their share in bands of the budget alone.
+        Sized at the raw model length, not ``aligned_spans`` as the FP8 plane
+        is: a band holds capacity // width rows, so near the full model length
+        a step can at worst take one more band."""
+        if not (
+            self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
+        ):
+            return 0
+        rows = cdiv(self.max_num_batched_tokens, get_pcp_world_size())
+        return plane_capacity(rows, self.model_runner.config.max_model_len)
+
     def _plan_concat_passes(self, bs, row_ends, pcp_split, has_cached, group, prefix):
         """The FP8 prefill's passes over the ``prefix`` set's requests (under PCP
         this rank's rows) and its rows' packed offsets, on the host."""
@@ -3524,7 +3554,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         return fp4_rows(
             ends,
             width,
-            self.index_logits_workspace,
+            self.index_prefill_logits_workspace,
             Fp4MqaRaggedMetadata(cu_seqlens_q, max_seqlen_q, tables),
             heads=self.index_n_heads,
             page_size=self.model_runner.block_size,
