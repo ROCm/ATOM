@@ -1188,7 +1188,7 @@ class RLTrainer:
             enable_sleep=bool(vcfg.enable_sleep_mode),
         )
         weight_backend = str(getattr(self.config.weight_sync, "backend", "auto"))
-        if weight_backend == "rdma":
+        if self.config.weight_sync.enabled and weight_backend == "rdma":
             # Built once at startup and held for the run: the RCCL group is
             # persistent, so per-step sync is a broadcast rather than a
             # rendezvous. Mirrors _setup_ray_vllm_rollout.
@@ -1630,6 +1630,14 @@ class RLTrainer:
 
         mgr = self._ray_rollout_mgr
         if mgr is None or self._actor_wg is None:
+            return
+
+        # A sleeping or resumed rollout also enters here outside the
+        # post-update sync. With sync disabled, keep ATOM's original weights.
+        if not self.config.weight_sync.enabled and self._ray_use_atom:
+            if self._ray_vllm_engine.is_sleeping:
+                self._release_actor_cached_memory(before="kv_cache")
+                self._ray_vllm_engine.wake(tags=["kv_cache"])
             return
 
         fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
@@ -5907,7 +5915,9 @@ class RLTrainer:
             logger.info(
                 "Skipping global steps 1..%d (resuming from checkpoint).", start_step
             )
-            if use_ray_rollout:
+            if use_ray_rollout and (
+                not self._ray_use_atom or self.config.weight_sync.enabled
+            ):
                 logger.info(
                     "Resume: syncing restored actor weights to Ray rollout before first rollout."
                 )

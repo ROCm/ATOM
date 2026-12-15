@@ -1180,6 +1180,7 @@ def test_atom_sync_refuses_trainer_fp8_at_setup(path, legacy):
     with pytest.raises(ValueError, match="trainer.*FP8"):
         check_setup(cfg, trainer._trainer_path)
     cfg.weight_sync.enabled = False
+    cfg.policy.generation.vllm_cfg.sleep_level = 1
     check_setup(cfg, trainer._trainer_path)
     cfg.weight_sync = WeightSyncConfig(fp8_quantization_location="inference")
     check_setup(cfg, trainer._trainer_path)
@@ -1344,6 +1345,114 @@ def test_explicit_rdma_reaches_worker_launch(monkeypatch, role):
             trainer._setup_ray_atom_rollout("model", gen.vllm_cfg, gen.atom_cfg)
         else:
             trainer._setup_ray_controller()
+
+
+def test_gae_bootstrap_uses_the_last_shifted_response_column():
+    from atomrl.algorithms.advantage_estimators import _gae_returns
+
+    # The final valid token has no successor. A nonzero next value must
+    # still bootstrap the preceding token despite two leading prompt slots.
+    mask = torch.tensor([[0, 0, 1, 1, 0]], dtype=torch.bool)
+    rewards = torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0]])
+    values = torch.tensor([[0.0, 0.0, 0.25, 0.5, 10.0]])
+    adv, returns = _gae_returns(rewards, values, mask, gamma=1.0, lam=0.0)
+    assert returns.tolist() == [[0.0, 0.0, 0.5, 1.0, 0.0]]
+    assert adv.tolist() == [[0.0, 0.0, 0.25, 0.5, 0.0]]
+
+
+@pytest.mark.parametrize("gamma,lam", [(1.0, 1.0), (0.5, 0.75)])
+def test_gae_only_bootstraps_from_valid_response_tokens(gamma, lam):
+    from atomrl.algorithms.advantage_estimators import _gae_returns
+
+    mask = torch.tensor([[0, 1, 0, 1, 0], [0] * 5], dtype=torch.bool)
+    rewards = torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0], [0.0] * 5])
+    values = torch.tensor([[1.0, 0.25, 8.0, 0.5, 10.0], [1.0] * 5])
+    adv, returns = _gae_returns(rewards, values, mask, gamma=gamma, lam=lam)
+    first = gamma * 0.5 + gamma * lam * 0.5
+    assert returns.tolist() == [[0.0, first, 0.0, 1.0, 0.0], [0.0] * 5]
+    assert adv.tolist() == [[0.0, first - 0.25, 0.0, 0.5, 0.0], [0.0] * 5]
+
+
+def test_remax_terminal_reward_after_kl_with_shifted_mask():
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.algorithms.kl_controller import FixedKLController, apply_kl_penalty
+    from atomrl.core.protocol import DataProto
+
+    trainer = _force_on_policy_trainer(**{"algorithm.force_on_policy_ratio": False})
+    trainer._use_ray_controller = False
+    cfg = trainer.config
+    cfg.policy.training_backend = "fsdp2"
+    cfg.algorithm.name = "grpo"
+    cfg.algorithm.adv_estimator = "remax"
+    cfg.algorithm.use_kl_in_reward = True
+    cfg.algorithm.grpo.kl_coeff = 0.1
+    ids = torch.ones(3, 5, dtype=torch.long)
+    mask = trainer._build_response_mask(ids, torch.ones_like(ids), [3, 1, 5])
+    mask[1, 2] = 0
+    logp = torch.full((3, 4), -1.0)
+    batch = DataProto(
+        tensors={
+            "response_mask": mask,
+            "old_log_probs": logp,
+            "ref_log_probs": logp.clone(),
+            "rewards": torch.tensor([1.0, 2.0, 3.0]),
+        }
+    )
+    batch, _ = apply_kl_penalty(
+        batch, kl_ctrl=FixedKLController(0.1), kl_penalty_type=cfg.algorithm.kl_penalty
+    )
+    assert batch["token_level_scores"].tolist() == [
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 2.0],
+        [0.0] * 4,
+    ]
+    result = GRPOAlgorithm(cfg).compute_advantages(batch)
+    assert result["advantages"].tolist() == [
+        [0.0, 0.0, 1.0, 1.0],
+        [2.0, 2.0, 0.0, 2.0],
+        [0.0] * 4,
+    ]
+
+
+def test_disabled_atom_sync_only_wakes_kv_and_skips_resume_export():
+    trainer = _force_on_policy_trainer(**{"algorithm.force_on_policy_ratio": False})
+    cfg = trainer.config
+    cfg.policy.generation_backend = "atom"
+    cfg.weight_sync.enabled = False
+    cfg.weight_sync.backend = "shared_folder"
+    cfg.weight_sync.fp8_quantization_location = "trainer"
+    vcfg = cfg.policy.generation.vllm_cfg
+    vcfg.enable_sleep_mode = True
+    vcfg.sleep_level = 1
+    check_setup(cfg, trainer._trainer_path)
+    events = []
+    trainer._actor_wg = SimpleNamespace(num_workers=2)
+    trainer._ray_rollout_mgr = SimpleNamespace(num_replicas=1, tensor_parallel_size=2)
+    trainer._ray_use_atom = True
+    trainer._ray_vllm_engine = SimpleNamespace(
+        is_sleeping=False, wake=lambda tags: events.append(tags)
+    )
+    trainer._sync_weights_safetensors = lambda *args: pytest.fail("unexpected export")
+    trainer._release_actor_cached_memory = lambda before=None: events.append(before)
+    trainer._sync_weights_ipc()
+    assert events == []
+    trainer._ray_vllm_engine.is_sleeping = True
+    trainer._sync_weights_ipc()
+    assert events == ["kv_cache", ["kv_cache"]]
+
+
+def test_disabled_atom_sync_refuses_weight_release_before_loading():
+    trainer = _force_on_policy_trainer(**{"algorithm.force_on_policy_ratio": False})
+    cfg = trainer.config
+    cfg.policy.generation_backend = "atom"
+    cfg.weight_sync.enabled = False
+    vcfg = cfg.policy.generation.vllm_cfg
+    vcfg.enable_sleep_mode = True
+    vcfg.sleep_level = 2
+    with pytest.raises(ValueError, match="sleep_level"):
+        check_setup(cfg, trainer._trainer_path)
+    vcfg.enable_sleep_mode = False
+    check_setup(cfg, trainer._trainer_path)
 
 
 def test_atom_wake_budget_respects_the_engine_tp_override(tmp_path) -> None:

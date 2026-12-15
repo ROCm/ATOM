@@ -172,9 +172,9 @@ class RayControllerConfig:
     enabled: bool = False
     fuse_actor_ref: bool = False
     # Reference log-probs from the actors themselves: each keeps its shard of
-    # the initial weights on the GPU and swaps them in for a forward through the
-    # policy's own model, layout and packed log-prob path, as NeMo-RL does (it
-    # keeps them on the host). No reference workers start. megatron_native only.
+    # the initial weights on the GPU by default. Set
+    # policy.training.megatron_cfg.reference_weights_on_cpu for pinned host
+    # storage between forwards. No reference workers start. megatron_native only.
     ref_in_actor: bool = False
     actor: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
     ref: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)

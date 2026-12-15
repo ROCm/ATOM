@@ -1287,9 +1287,8 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         """Start every replica's engine, one after another unless
         ``ATOMRL_ATOM_PARALLEL_LAUNCH=1``.
 
-        Each replica loads its own copy of the weights from local disk, so one at a
-        time costs the sum: about 10 minutes a TP8 Qwen3-235B-A22B replica, 40 for
-        four, before the first step.
+        Each replica loads its own copy of the weights from local disk.
+        Serial launch trades startup time for lower peak resource use.
         """
         import ray
 

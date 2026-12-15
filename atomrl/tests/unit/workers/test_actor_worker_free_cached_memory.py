@@ -16,6 +16,12 @@ from atomrl.workers.actor_worker import AtomActorWorker
 GB = 1 << 30
 
 
+def _worker():
+    worker = object.__new__(AtomActorWorker)
+    worker._engine = None
+    return worker
+
+
 def _fake_clock(monkeypatch, sleep, monotonic=time.monotonic):
     # The worker module's own `time`: patching time.sleep itself would also count
     # the sleeps of any thread another test left running.
@@ -57,7 +63,7 @@ def test_release_waits_until_the_driver_has_the_memory_back(monkeypatch):
     sleeps = []
     _fake_clock(monkeypatch, sleeps.append)
 
-    stats = object.__new__(AtomActorWorker).free_cached_memory()
+    stats = _worker().free_cached_memory()
 
     assert stats["reserved_before_bytes"] == 270 * GB
     assert stats["reserved_after_bytes"] == 100 * GB
@@ -70,7 +76,7 @@ def test_release_stops_waiting_after_the_timeout(monkeypatch):
     clock = iter(range(0, 1000, 10))
     _fake_clock(monkeypatch, lambda s: None, lambda: next(clock))
 
-    stats = object.__new__(AtomActorWorker).free_cached_memory()
+    stats = _worker().free_cached_memory()
 
     assert stats["free_wait_s"] >= 30
     assert stats["free_wait_timed_out"]
@@ -88,7 +94,7 @@ def test_release_waits_for_the_devices_used_count_when_sysfs_has_it(monkeypatch)
     sleeps = []
     _fake_clock(monkeypatch, sleeps.append)
 
-    object.__new__(AtomActorWorker).free_cached_memory()
+    _worker().free_cached_memory()
 
     assert len(sleeps) == 2
 
@@ -113,7 +119,7 @@ def test_release_stops_waiting_once_the_rollouts_next_allocation_fits(monkeypatc
     sleeps = []
     _fake_clock(monkeypatch, sleeps.append)
 
-    object.__new__(AtomActorWorker).free_cached_memory(need_free_bytes=50 * GB)
+    _worker().free_cached_memory(need_free_bytes=50 * GB)
 
     assert len(sleeps) == 2
 
@@ -122,7 +128,7 @@ def test_drain_waits_until_the_driver_has_cleared_the_earlier_release(monkeypatc
     # The first release returned with ~110 GiB still being cleared; ATOM's KV
     # wake needs all of it. The runtime already counts it free, the driver's
     # used count catches up as it clears; 0.3 GiB apart before any release.
-    worker = object.__new__(AtomActorWorker)
+    worker = _worker()
     _fake_cuda(monkeypatch, [int(9.7 * GB)], [270 * GB, 100 * GB])
     _used_counts(monkeypatch, [290 * GB, 245 * GB])
     _fake_clock(monkeypatch, lambda s: None)
@@ -142,7 +148,7 @@ def test_release_reads_the_selected_device_and_skips_redundant_poll(monkeypatch)
     from io import StringIO
 
     AtomActorWorker._vram_counter_path.cache_clear()
-    worker = object.__new__(AtomActorWorker)
+    worker = _worker()
     props = SimpleNamespace(pci_domain_id=0x10, pci_bus_id=0xAB, pci_device_id=0x1B)
     calls = []
     paths = []
@@ -167,7 +173,7 @@ def test_release_reads_the_selected_device_and_skips_redundant_poll(monkeypatch)
 
 
 def test_release_falls_back_when_device_counter_is_missing(monkeypatch):
-    worker = object.__new__(AtomActorWorker)
+    worker = _worker()
     props = SimpleNamespace(pci_domain_id=0, pci_bus_id=0, pci_device_id=1)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 28)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
@@ -215,7 +221,7 @@ def test_release_drops_the_cached_rope_tables_first(monkeypatch):
         MegatronLumenDSV4Engine,
     )
 
-    worker = object.__new__(AtomActorWorker)
+    worker = _worker()
     worker._engine = object.__new__(FSDP2Engine)
     worker.free_cached_memory()
     assert order == ["empty"]
@@ -232,7 +238,7 @@ def test_drain_falls_back_to_runtime_when_sysfs_disappears(monkeypatch) -> None:
     _no_sysfs(monkeypatch)
     sleeps = []
     _fake_clock(monkeypatch, sleeps.append)
-    actor = object.__new__(AtomActorWorker)
+    actor = _worker()
     actor._vram_count_offset = 0
     actor.free_cached_memory(drain=True)
     assert len(sleeps) == 1
@@ -243,5 +249,5 @@ def test_runtime_fallback_respects_the_next_wake_target(monkeypatch) -> None:
     _no_sysfs(monkeypatch)
     sleeps = []
     _fake_clock(monkeypatch, sleeps.append)
-    object.__new__(AtomActorWorker).free_cached_memory(need_free_bytes=50 * GB)
+    _worker().free_cached_memory(need_free_bytes=50 * GB)
     assert not sleeps

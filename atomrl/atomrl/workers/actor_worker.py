@@ -928,9 +928,8 @@ class AtomActorWorker(BaseWorker):
         free_before, total = (float(x) for x in torch.cuda.mem_get_info())
         if used_before is not None and not drain:
             self._vram_count_offset = used_before - (total - free_before)
-        engine = getattr(self, "_engine", None)
-        if engine is not None:
-            engine.release_runtime_caches()
+        if self._engine is not None:
+            self._engine.release_runtime_caches()
         gc.collect()
         torch.cuda.empty_cache()
         after = float(torch.cuda.memory_reserved())

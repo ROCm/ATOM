@@ -203,6 +203,19 @@ def check_setup(cfg: AtomRLConfig, path: TrainerPath) -> None:
             "ATOM weight sync does not support trainer-side FP8 quantization. "
             "Use inference-side quantization or a supported vLLM FP8 rollout."
         )
+    if (
+        path.trainer == "rl"
+        and path.rollout == "ray_http"
+        and cfg.policy.generation_backend.lower() == "atom"
+        and not cfg.weight_sync.enabled
+    ):
+        sleep = cfg.policy.generation.vllm_cfg
+        if sleep.enable_sleep_mode and int(sleep.sleep_level) >= 2:
+            raise ValueError(
+                "Ray ATOM cannot discard weights with weight_sync.enabled=false. "
+                "Use policy.generation.vllm_cfg.sleep_level=1 for KV-only sleep "
+                "or disable sleep mode."
+            )
     if cfg.algorithm.reference_kl_coeff > 0.0:
         from atomrl.algorithms.loss_functions import reference_kl_kind
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from atomrl.core.config import WeightSyncConfig
 from atomrl.trainer.rl_trainer import RLTrainer
 
 
@@ -46,7 +47,7 @@ def test_actor_cache_is_freed_before_receivers_start(monkeypatch) -> None:
 
     t = object.__new__(RLTrainer)
     t.config = SimpleNamespace(
-        weight_sync=SimpleNamespace(backend="auto", resolve_fp8_quantize=lambda: False),
+        weight_sync=WeightSyncConfig(),
         policy=SimpleNamespace(
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(
@@ -55,6 +56,8 @@ def test_actor_cache_is_freed_before_receivers_start(monkeypatch) -> None:
             )
         ),
     )
+    t._ray_use_atom = False
+    t._ray_use_vllm = True
     t._ray_rollout_mgr = SimpleNamespace(servers=[_Server(), _Server()], num_replicas=2)
     t._actor_wg = _ActorWG()
     t._rollout_wg = None

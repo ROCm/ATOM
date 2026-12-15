@@ -127,6 +127,11 @@ def test_per_sequence_overlap_issues_only_last_reduction(monkeypatch, no_loss):
 
 
 def test_without_overlap_nothing_is_held(monkeypatch):
+    from atomrl.engine.training import megatron_base_engine as base
+
+    monkeypatch.setattr(
+        base, "nullcontext", lambda: pytest.fail("unneeded backward context")
+    )
     eng = _engine(
         monkeypatch, overlap=False, bins=[[0], [1], [2, 3]], lossless_rows={2, 3}
     )

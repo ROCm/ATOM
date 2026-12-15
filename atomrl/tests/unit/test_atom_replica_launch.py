@@ -79,6 +79,11 @@ def test_atom_replica_all_gather_env(
     remote = Mock()
     ray = ModuleType("ray")
     ray.remote = lambda cls: remote
+    servers = [Mock(), Mock()]
+    remote.options.return_value.remote.side_effect = servers
+    waited = []
+    ray.get = waited.append
+    monkeypatch.delenv("ATOMRL_ATOM_PARALLEL_LAUNCH", raising=False)
     ray.get_runtime_context = lambda: SimpleNamespace(
         get_job_id=lambda: "job", get_node_id=lambda: "node"
     )
@@ -89,9 +94,9 @@ def test_atom_replica_all_gather_env(
         SimpleNamespace(NodeAffinitySchedulingStrategy=Mock()),
     )
     group = SimpleNamespace(
-        num_workers=tp,
+        num_workers=2 * tp,
         execute_all_sync=lambda method: [
-            {"node_id": "node", "gpu_ids": [i]} for i in range(tp)
+            {"node_id": "node", "gpu_ids": [i]} for i in range(2 * tp)
         ],
     )
     kwargs = {"tensor_parallel_size": tp}
@@ -99,10 +104,13 @@ def test_atom_replica_all_gather_env(
         kwargs["disable_custom_all_reduce"] = disable_ar
     mgr = ATOMReplicaManager(group, "test", kwargs)
     monkeypatch.setattr(mgr, "_get_true_vocab_size", lambda: None)
-    monkeypatch.setattr(mgr, "_launch_servers", lambda: None)
     mgr.create()
 
-    remote.options.assert_called_once()
+    assert remote.options.call_count == 2
+    assert mgr.servers == servers
+    for server in servers:
+        server.launch.remote.assert_called_once_with()
+    assert waited == [server.launch.remote.return_value for server in servers]
     env = remote.options.call_args.kwargs["runtime_env"]["env_vars"]
     assert env.get(name) == expected
     assert os.environ.get(name) == env_ag

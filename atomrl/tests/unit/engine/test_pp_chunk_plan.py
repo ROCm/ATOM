@@ -133,6 +133,63 @@ def test_pp_export_routing(monkeypatch, sink, consumers, sends, broadcasts):
     ]
 
 
+def test_positive_prefetch_refills_in_order_across_a_remote_stage(monkeypatch):
+    mpu = SimpleNamespace(
+        get_pipeline_model_parallel_world_size=lambda: 2,
+        get_pipeline_model_parallel_group=lambda: object(),
+        get_pipeline_model_parallel_rank=lambda: 1,
+    )
+    monkeypatch.setitem(
+        sys.modules, "megatron.core", SimpleNamespace(parallel_state=mpu)
+    )
+    monkeypatch.setenv("ATOMRL_SYNC_PREFETCH_MB", "1")
+    monkeypatch.setenv("ATOMRL_SYNC_PP_CHUNK_MB", "0")
+    monkeypatch.setattr(eng.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(eng.dist, "get_global_rank", lambda group, i: i)
+    monkeypatch.setattr(eng.dist, "get_world_size", lambda group: 2)
+    calls = []
+    monkeypatch.setattr(
+        eng.dist, "all_reduce", lambda bounds, op: calls.append(bounds.tolist())
+    )
+    real_tensor = torch.tensor
+    real_empty = torch.empty
+    monkeypatch.setattr(
+        torch, "tensor", lambda data, dtype, device: real_tensor(data, dtype=dtype)
+    )
+    monkeypatch.setattr(
+        torch, "empty", lambda shape, dtype, device: real_empty(shape, dtype=dtype)
+    )
+
+    # Each local tensor fills the budget so the next one needs a refill.
+    local = [(f"local{i}", (1 << 18,), torch.float32) for i in (1, 2, 3)]
+    produced = []
+
+    def source(items):
+        for i, (name, shape, dtype) in enumerate(items, 1):
+            produced.append(name)
+            yield name, torch.full(shape, float(i), dtype=dtype)
+
+    def gather(output, metadata, group):
+        output[:] = [[("remote", (3,), torch.float32)], metadata]
+
+    def broadcast(t, src, group):
+        if src == 0:
+            assert produced == ["local1"]
+            t.fill_(-1)
+
+    monkeypatch.setattr(eng.dist, "all_gather_object", gather)
+    monkeypatch.setattr(eng.dist, "broadcast", broadcast)
+    engine = object.__new__(eng.MegatronNativeEngine)
+    engine._stage_plan = lambda stack: local
+    engine._stage_metadata = lambda items: items
+    engine._stage_named_params = source
+    received = list(engine._full_named_params())
+    assert calls == [[1, -1, 0, 0]]
+    assert [k for k, _ in received] == ["remote", "local1", "local2", "local3"]
+    for (_, tensor), val in zip(received, [-1, 1, 2, 3], strict=True):
+        assert torch.equal(tensor, torch.full_like(tensor, val))
+
+
 def test_sink_local_stage_is_drained_one_tensor_at_a_time(monkeypatch):
     monkeypatch.setattr(eng.dist, "get_world_size", lambda group: 1)
     monkeypatch.setattr(eng.dist, "get_global_rank", lambda group, i: i)

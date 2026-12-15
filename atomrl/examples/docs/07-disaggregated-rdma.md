@@ -1435,6 +1435,7 @@ Ray uses `ATOMReplicaManager` with `policy.generation_backend: atom` and `policy
 - Colocated replicas require internal DP=1. Setup rejects an actor count that is not divisible by TP. Eight actors can serve eight TP=1 replicas or four TP=2 replicas. The `auto` backend uses ZMQ CUDA-IPC.
 - Each ATOM replica exposes one receiver. The actor on its first GPU sends buckets while the other actors still participate in weight gathering. The replica distributes each bucket across its GPUs.
 - For separate training and rollout workers, explicitly select `shared_folder` with a directory accessible to both groups, or select `rdma` with an engine that supports the RDMA weight receiver. The cross-node `auto` fallback needs HTTP reload, which the ATOM manager does not implement.
+- To keep the initial Ray ATOM rollout weights, set `weight_sync.enabled: false` and either set `policy.generation.vllm_cfg.sleep_level: 1` or disable `enable_sleep_mode`. Level 1 releases only the KV cache. Level 2 discards the weights and requires synchronization, so setup rejects it when sync is off.
 - Send weights to ATOM without trainer-side FP8 quantization. Configure online quantization on the rollout side if needed.
 
 ### A.2 Deployment topology
