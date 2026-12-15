@@ -131,6 +131,9 @@ class Runner:
         file only) replaces individual fields.
         """
         image = self.catalog.images[key]
+        # A build with no explicit local tag belongs to the ref at which
+        # it was defined. Only the final selection can invalidate it.
+        implicit_ref = image.ref
         for value in (self.site.images.get(key), self.opts.images.get(key)):
             if isinstance(value, str) and value.startswith("@"):
                 other = self.catalog.images.get(value[1:])
@@ -139,6 +142,7 @@ class Runner:
                         f"--image {key}={value}: no image {value[1:]!r}"
                     )
                 image = dataclasses.replace(other, key=key)
+                implicit_ref = image.ref
                 continue
             if isinstance(value, str):
                 value = {"ref": value}
@@ -146,14 +150,11 @@ class Runner:
                 # A site's own build need not produce the catalog's local tag.
                 if "build" in value and "build_ref" not in value:
                     value = {**value, "build_ref": None}
-                elif (
-                    value.get("ref", image.ref) != image.ref
-                    and not value.get("build_ref", image.build_ref)
-                    and "build" not in value
-                ):
-                    # A ref override cannot retag an inherited build command.
-                    value = {**value, "build": None}
                 image = dataclasses.replace(image, **value)
+                if "build" in value:
+                    implicit_ref = image.ref
+        if image.build and not image.build_ref and image.ref != implicit_ref:
+            image = dataclasses.replace(image, build=None)
         return image
 
     def container(self, image: Image) -> str:

@@ -392,23 +392,32 @@ def test_multiline_skip_keeps_site_commands_verbatim(
     assert [item.get("message") for item in skips] == [reason, other]
 
 
-def test_markdown_truncates_error_but_preserves_skip(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "newline", ["", "\n", "\r", "\r\n"], ids=["single", "lf", "cr", "crlf"]
+)
+def test_markdown_truncates_error_but_preserves_skip(
+    tmp_path: Path, newline: str
+) -> None:
     reason = "a" * 299 + "bc" + "d" * 200
+    raw = f"worker{newline}{reason}"
+    flattened = "worker" + (" " if newline else "") + reason
     report.write(
         tmp_path,
         {},
         [
-            Outcome(example=CATALOG.get("1"), status="ERROR", reason=reason),
+            Outcome(example=CATALOG.get("1"), status="ERROR", reason=raw),
             Outcome(example=CATALOG.get("2"), status="SKIP", reason=reason),
         ],
     )
-    rows = (tmp_path / "summary.md").read_text().splitlines()
-    error, skip = [row for row in rows if row.startswith("| `")]
-    assert error.endswith(f"| {reason[:300]} |")
+    summary = (tmp_path / "summary.md").read_text()
+    assert "Skip details" not in summary
+    error, skip = [row for row in summary.splitlines() if row.startswith("| `")]
+    assert error.endswith(f"| {flattened[:300]} |")
     assert skip.endswith(f"| {reason} |")
     error_node = ET.parse(tmp_path / "junit.xml").find("testcase/error")
-    assert error_node.get("message") == reason[:500]
-    assert error_node.text == reason
+    assert error_node.get("message") == raw[:500]
+    # XML parsers normalize literal CR and CRLF in element text.
+    assert error_node.text == raw.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def test_missing_local_release_offers_its_own_build() -> None:
@@ -518,6 +527,36 @@ def test_missing_image_preserves_alias(source, key, alias) -> None:
         assert runner.image(key) == replace(image, ref="atomrl:release")
     else:
         assert "--image" not in message
+
+
+@pytest.mark.parametrize("key", ["verl-plugin", "dsv4-trainer"])
+@pytest.mark.parametrize("override", ["plain", "mapping", "replacement", "disabled"])
+def test_cli_restores_exact_build_only_if_still_defined(key, override):
+    site = _site()
+    original = CATALOG.images[key]
+    assert original.build and not original.build_ref
+    site.images = {key: "team:mirror"}
+    if override != "plain":
+        site.images[key] = {"ref": "team:mirror"}
+        if override == "replacement":
+            site.images[key]["build"] = "docker build -t team:mirror ."
+        if override == "disabled":
+            site.images[key]["build"] = None
+    opts = Options(images={key: original.ref})
+    runner = Runner(CATALOG, site, opts, None)
+    selected = runner.image(key)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, selected, CATALOG.get("1"))
+    message = str(exc.value)
+    assert f"docker pull {original.ref}" in message
+    assert "team:mirror" not in message
+    if override in ("plain", "mapping"):
+        assert selected == original
+        assert original.build in message
+    else:
+        assert selected.build is None
+        assert original.build not in message
 
 
 def test_only_a_running_container_of_the_image_blocks_a_run() -> None:
