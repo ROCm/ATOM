@@ -15,11 +15,10 @@ closes it. Where the hang-up cancels the response while its task is outside the
 generator -- in ``send``, or handing a frame through ``BaseHTTPMiddleware``'s
 memory stream (the API server registers two ``@app.middleware("http")``) -- the
 generator is left suspended at its ``yield`` in a reference cycle, and its
-``finally`` waits for a full cyclic collection: with the API server's raised
-GC thresholds and frozen heap, minutes, or the sequence's own end. Meanwhile
-the engine keeps generating for a client that left, and its KV and batch slot
-stay taken (12-14 DEP8 D-only: of 16-64 streams closed together, a third to
-half reached their abort only 60-90 s later, at max_tokens).
+``finally`` waits for the garbage collector to find that cycle. That can be
+minutes away (a deployment that sets ``ATOM_GC_THRESHOLD`` collects rarely by
+design), or not before the sequence ends by itself. Meanwhile the engine keeps
+generating for a client that left, and its KV and batch slot stay taken.
 """
 
 from typing import Any

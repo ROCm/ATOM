@@ -9,21 +9,20 @@ Every streaming endpoint aborts its engine sequence in its body generator's
 body on a hang-up but does not close it: where the hang-up's cancellation lands
 while the response is in ``send`` (or handing a frame through
 ``BaseHTTPMiddleware``, which the API server stacks twice), the body is left
-suspended at a ``yield``, and the abort waits for a cyclic collection. On the
-12-14 DEP8 D-only runs that was 60-90 s for a third to half of the streams
-closed together: they ran to max_tokens.
+suspended at a ``yield``, and the abort waits for the garbage collector, or
+for the sequence to end by itself.
 
 Driven at the ASGI level, CPU only: a client that hangs up while the response
 is sending its third frame.
 """
 
+import ast
 import asyncio
+from pathlib import Path
 
-import pytest
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import StreamingResponse
 from starlette.routing import Route
 
 from atom.entrypoints.openai import api_server, serving_completion
@@ -88,23 +87,37 @@ async def _drive(app, hang_up_after: int = 3) -> list:
     return bodies
 
 
-@pytest.mark.parametrize("closing", [False, True])
-def test_a_hang_up_in_send_closes_the_body_only_if_the_response_closes_it(closing):
+def test_a_hang_up_in_send_closes_the_body():
+    """The body's ``finally`` (the abort) has run when the response returns.
+    Starlette's own ``StreamingResponse`` leaves the body suspended here as of
+    1.10; that is not asserted, so a Starlette that starts closing it does not
+    fail this file."""
     body = Body()
-    cls = ClosingStreamingResponse if closing else StreamingResponse
 
     async def run():
-        await _drive(cls(body.frames(), media_type="text/event-stream"))
+        response = ClosingStreamingResponse(
+            body.frames(), media_type="text/event-stream"
+        )
+        await _drive(response)
         return body.closed
 
-    closed = asyncio.run(run())
-    if closing:
-        assert (
-            closed is True
-        ), "the body's finally (the abort) ran as the response ended"
-    else:
-        # Starlette's own response leaves it suspended: the defect fixed here.
-        assert closed is None
+    assert asyncio.run(run()) is True
+
+
+def test_every_streaming_response_of_the_api_server_closes_its_body():
+    """A route that went back to Starlette's ``StreamingResponse`` would leave
+    its body open on a hang-up, and no test above would notice: they build
+    their own responses. All five streaming responses the API server returns
+    are ``ClosingStreamingResponse``."""
+    tree = ast.parse(Path(api_server.__file__).read_text(encoding="utf-8"))
+    called = [
+        getattr(node.func, "id", None) or getattr(node.func, "attr", "")
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+    ]
+    streaming = [name for name in called if name.endswith("StreamingResponse")]
+    assert len(streaming) == 5, f"the endpoint count changed ({len(streaming)})"
+    assert set(streaming) == {"ClosingStreamingResponse"}
 
 
 async def _passthrough(request, call_next):
@@ -139,8 +152,9 @@ def test_the_body_is_closed_through_two_http_middlewares():
 
 
 def test_client_stream_closes_the_stream_it_wraps():
-    """`_client_stream` is every streaming endpoint's body; closed, it closes
-    the endpoint's generator, whose ``finally`` is the abort."""
+    """`_client_stream` is the body of the four streaming responses a client
+    reads (the fifth is P's two-line answer to the P/D router); closed, it
+    closes the endpoint's generator, whose ``finally`` is the abort."""
     body = Body()
 
     async def run():

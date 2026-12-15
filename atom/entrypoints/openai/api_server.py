@@ -633,9 +633,7 @@ async def _client_stream(
     finally:
         # Closed however the response ends (`ClosingStreamingResponse`): close
         # the stream this wraps too, whose `finally` ends the engine request.
-        aclose = getattr(it, "aclose", None)
-        if aclose is not None:
-            await aclose()
+        await it.aclose()
 
 
 # ============================================================================
