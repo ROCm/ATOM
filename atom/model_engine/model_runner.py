@@ -2352,9 +2352,10 @@ class ModelRunner:
 
         The pool: twice one warmup forward's activations, scaled to the
         largest bucket. The graphs: 0.2 GiB a bucket outside torch's
-        allocator. Kimi-K3.1 TP8 + DCP8, 11 buckets up to 3072 rows, held 3.7
-        GiB per GPU, with BF16 KV and with FP8 KV alike: the pool 1.6 (1.7
-        times the scaled activations), the graphs 2.1; 4.1 reserved."""
+        allocator. Kimi-K3.1 TP8 + DCP8, per GPU: its five buckets up to 1536
+        rows held 1.75 GiB (pool 0.75, graphs 1.0) against 1.9 reserved;
+        eleven up to 3072 held 3.7 (pool 1.6, 1.7 times the scaled
+        activations; graphs 2.1), with BF16 KV and FP8 KV alike."""
         builder = self.attn_metadata_builder
         # shortcut: only a builder that declares its buckets (Kimi-K3.1's, where
         # the factors were measured) reserves them; the variable's default
