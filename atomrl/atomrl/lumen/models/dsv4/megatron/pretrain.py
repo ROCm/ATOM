@@ -141,6 +141,8 @@ def dsv4_forward_step(data_iterator, model, return_schedule_plan: bool = False):
     if args.mtp_num_layers:
         from atomrl.lumen.models.dsv4.megatron.mtp import dsv4_mtp_loss_scaling_factor
 
+        # Megatron advances consumed_train_samples between training steps, so
+        # every microbatch and virtual pipeline chunk in a step writes the same value.
         config.mtp_loss_scaling_factor = dsv4_mtp_loss_scaling_factor(args)
     if config.dsa_indexer_loss_coeff:
         set_dsv4_indexer_loss_scale(config)

@@ -134,17 +134,24 @@ def fake_quant_weight_blockwise(weight: torch.Tensor) -> torch.Tensor:
     ``quant_fp8_blockwise2d_weight_pow2`` (one power-of-two scale per 128x128 tile), which
     also exports the weight to the rollout, and dequantized."""
     # Imported here: the quantize package imports aiter, this module does not.
+    from atomrl.lumen.ops.quantize.blockwise2d_cache import cached_weight
+
+    # Recompute can follow a no-grad forward. Only cache the rounded values,
+    # never the straight-through connection to this forward's weight.
+    rounded = cached_weight(weight, "wo_a", _round_weight_blockwise)
+    return _straight_through(weight, rounded)
+
+
+def _round_weight_blockwise(weight: torch.Tensor) -> torch.Tensor:
     from atomrl.lumen.ops.quantize.blockwise2d_pow2 import (
         quant_fp8_blockwise2d_weight_pow2,
     )
 
-    q, scale = quant_fp8_blockwise2d_weight_pow2(
-        weight.detach(), block_size=WEIGHT_BLOCK_SIZE
-    )
+    q, scale = quant_fp8_blockwise2d_weight_pow2(weight, block_size=WEIGHT_BLOCK_SIZE)
     rows, cols = weight.shape
     scale = scale.repeat_interleave(WEIGHT_BLOCK_SIZE, 0)[:rows]
     scale = scale.repeat_interleave(WEIGHT_BLOCK_SIZE, 1)[:, :cols]
-    return _straight_through(weight, q.float() * scale)
+    return (q.float() * scale).to(weight.dtype)
 
 
 def fake_quant_groups(

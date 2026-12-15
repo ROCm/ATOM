@@ -6,6 +6,8 @@
 and recomputed after an optimizer step or when the weight's storage moves (parameter offload).
 """
 
+import weakref
+
 import pytest
 import torch
 
@@ -46,11 +48,12 @@ def test_reused_within_a_step_and_identical_to_fresh():
 def test_recomputed_after_an_optimizer_step():
     w = torch.nn.Parameter(torch.randn(256, 384, device="cuda", dtype=torch.bfloat16))
     opt = torch.optim.SGD([w], lr=1.0)
-    before = lin._cached_blockwise2d_weight(w, torch.float8_e4m3fn, 128)
+    before = weakref.ref(lin._cached_blockwise2d_weight(w, torch.float8_e4m3fn, 128))
+    assert before() is not None
     w.grad = torch.ones_like(w)
     opt.step()
+    assert before() is None
     after = lin._cached_blockwise2d_weight(w, torch.float8_e4m3fn, 128)
-    assert after is not before
     assert torch.equal(after.data.view(torch.uint8), _fresh(w).data.view(torch.uint8))
 
 

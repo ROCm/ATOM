@@ -232,10 +232,11 @@ def enable_dsv4_linear_fp8(model) -> list[str]:
         )
 
     set_blockwise2d_weight_pow2_scale(True)
-    # One FP8 copy of each weight per optimizer step instead of one per micro batch and recompute
-    # (atomrl.lumen.ops.quantize.linear.set_blockwise2d_weight_cache); costs 1 byte a parameter of memory.
-    if os.environ.get("LUMEN_DSV4_FP8_WEIGHT_CACHE", "0") == "1":
-        set_blockwise2d_weight_cache(True)
+    # Reuse weights across microbatches and recomputes: FP8 plus scales for
+    # the linears, rounded BF16 for wo_a, which runs a BF16 einsum.
+    set_blockwise2d_weight_cache(
+        os.environ.get("LUMEN_DSV4_FP8_WEIGHT_CACHE", "0") == "1"
+    )
     quant_config = QuantConfig.from_str(
         "fp8_e4m3", "blockwise2d", block_size=DSV4_FP8_BLOCK_SIZE
     )

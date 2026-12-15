@@ -38,7 +38,7 @@ from torch.autograd.function import once_differentiable
 # Import the submodule by path. Importing this name from the package cycles
 # with quantize/__init__.py while that package is still initializing.
 from atomrl.lumen.ops.dispatch import Backend, try_backends
-from atomrl.lumen.ops.gemm.weight_generation import WeightGeneration
+from atomrl.lumen.ops.quantize import blockwise2d_cache
 from atomrl.lumen.quantize.config import _get_float8_e4m3
 from atomrl.lumen.quantize.descriptor import FP8Descriptor
 
@@ -442,39 +442,20 @@ def _quant_blockwise2d_weight(w, dtype, block_size=128):
     return w_fp8.view(orig_shape), tile_scale.view(sm, sn)
 
 
-# Blockwise2d weight cache. A weight only changes when an optimizer steps, yet the forward
-# quantizes it once per micro batch (and again in each activation recompute): with 64 micro
-# batches a step, DSV4 re-quantized every weight over a hundred times, through the pure-PyTorch
-# power-of-two path (a chain of elementwise kernels: +6 s of a 33 s step on the 4-layer slice).
-# The cache keeps the quantized weight on the parameter, keyed by the optimizer steps taken so
-# far (WeightGeneration counts them) and the storage it was read from (parameter offload moves
-# it). Same function, same input: the cached result is bit-identical to a fresh one.
-# Costs one FP8 copy of every cached weight (1 byte a parameter); off unless enabled.
-_BLOCKWISE2D_WEIGHT_CACHE = False
-_BLOCKWISE2D_WEIGHTS = WeightGeneration("_lumen_bw2d_weight_cache")
-
-
 def set_blockwise2d_weight_cache(enabled: bool) -> None:
     """Reuse each weight's blockwise2d FP8 quantization until the next optimizer step."""
-    global _BLOCKWISE2D_WEIGHT_CACHE
-    _BLOCKWISE2D_WEIGHT_CACHE = bool(enabled)
-    if _BLOCKWISE2D_WEIGHT_CACHE:
-        _BLOCKWISE2D_WEIGHTS.ensure_hook()
+    blockwise2d_cache.set_enabled(enabled)
 
 
 def _cached_blockwise2d_weight(weight, fp8_dtype, block_size):
     """``quantize_input(weight, "blockwise2d", is_weight=True)``, reused within an optimizer step."""
-    # The entry is replaced by the next one rather than dropped by WeightGeneration.track():
-    # that tracks modules, and only the weight is known here.
-    key = (_BLOCKWISE2D_WEIGHTS.value, weight.data_ptr())
-    cached = getattr(weight, _BLOCKWISE2D_WEIGHTS.attr, None)
-    if cached is None or cached[0] != key:
-        desc = quantize_input(
-            weight.contiguous(), "blockwise2d", fp8_dtype, block_size, is_weight=True
-        )
-        cached = (key, desc)
-        setattr(weight, _BLOCKWISE2D_WEIGHTS.attr, cached)
-    return cached[1]
+    return blockwise2d_cache.cached_weight(
+        weight,
+        (fp8_dtype, block_size, _BLOCKWISE2D_WEIGHT_POW2_SCALE),
+        lambda w: quantize_input(
+            w.contiguous(), "blockwise2d", fp8_dtype, block_size, is_weight=True
+        ),
+    )
 
 
 _IN_GRAPH_CAPTURE = False
@@ -1691,7 +1672,7 @@ class QuantizedLinearFunction(torch.autograd.Function):
                 ),
                 fp8_dtype=fp8_dtype,
             )
-        elif _BLOCKWISE2D_WEIGHT_CACHE and scaling_type == "blockwise2d":
+        elif blockwise2d_cache.enabled and scaling_type == "blockwise2d":
             weight_desc = _cached_blockwise2d_weight(weight, fp8_dtype, block_size)
         else:
             weight_desc = quantize_input(

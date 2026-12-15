@@ -68,6 +68,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -299,9 +300,19 @@ def test_requantizing_a_checkpoint_weight_is_bit_identical():
 
 @pytest.fixture
 def weight_quantizer(monkeypatch):
-    """``fake_quant_weight_blockwise`` imports the weight quantizer by its module name, and
-    that package imports aiter: hand it the copy loaded above."""
+    """Load the real weight quantizer and cache without their GPU package imports."""
     monkeypatch.setitem(sys.modules, "atomrl.lumen.ops.quantize.blockwise2d_pow2", pow2)
+    generation = _load("_generation", "atomrl/lumen/ops/gemm/weight_generation.py")
+    monkeypatch.setitem(
+        sys.modules, "atomrl.lumen.ops.gemm.weight_generation", generation
+    )
+    cache = _load("_cache", "atomrl/lumen/ops/quantize/blockwise2d_cache.py")
+    monkeypatch.setitem(
+        sys.modules, "atomrl.lumen.ops.quantize.blockwise2d_cache", cache
+    )
+    yield cache
+    if cache._weights._hook is not None:
+        cache._weights._hook.remove()
 
 
 @pytest.mark.parametrize("shape", [(1024, 512), (8192, 4096 // 8), (300, 200)])
@@ -312,6 +323,53 @@ def test_wo_a_fake_quant_equals_dequantized_export(shape, weight_quantizer):
     fake_quant = fq.fake_quant_weight_blockwise(w)
     # Equal as values: the straight-through sum turns -0 into +0.
     assert torch.equal(fake_quant, exported)
+
+
+def test_wo_a_cache_reuses_values_but_rebuilds_the_gradient_path(
+    weight_quantizer, monkeypatch
+):
+    cache = weight_quantizer
+    w = torch.nn.Parameter(_weight(300, 200, seed=3))
+    opt = torch.optim.SGD([w], lr=0.25)
+    reference = fq.fake_quant_weight_blockwise(w)
+    assert not hasattr(w, cache._weights.attr)
+
+    quantize = Mock(wraps=pow2.quant_fp8_blockwise2d_weight_pow2)
+    monkeypatch.setattr(pow2, "quant_fp8_blockwise2d_weight_pow2", quantize)
+    cache.set_enabled(True)
+    with torch.no_grad():
+        first = fq.fake_quant_weight_blockwise(w)
+    _assert_bitwise(first, reference)
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        out = fq.fake_quant_weight_blockwise(w)
+        _assert_bitwise(out, first)
+        out.sum().backward()
+        assert torch.equal(w.grad, torch.ones_like(w))
+    assert quantize.call_count == 1
+
+    opt.step()
+    assert not hasattr(w, cache._weights.attr)
+    updated = fq.fake_quant_weight_blockwise(w)
+    assert quantize.call_count == 2
+    _, rounded = getattr(w, cache._weights.attr)
+    assert rounded.dtype == torch.bfloat16 and not rounded.requires_grad
+    assert not torch.equal(updated, first)
+    cache.set_enabled(False)
+    assert not hasattr(w, cache._weights.attr)
+    _assert_bitwise(updated, fq.fake_quant_weight_blockwise(w))
+
+
+def test_wo_a_cache_replaces_moved_storage_without_retracking(weight_quantizer):
+    cache = weight_quantizer
+    cache.set_enabled(True)
+    w = torch.nn.Parameter(_weight(128, 256, seed=1))
+    before = fq.fake_quant_weight_blockwise(w)
+    w.data = w.data * 2
+    after = fq.fake_quant_weight_blockwise(w)
+    assert torch.equal(after, before * 2)
+    cache._weights.bump()
+    assert not hasattr(w, cache._weights.attr)
 
 
 # --- attention fake quant (6.1.3) ----------------------------------------------
