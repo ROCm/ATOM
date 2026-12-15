@@ -728,10 +728,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # call plane is as wide as the step's longest row, so a long chunked
     # prefill asks for a larger one every step and the caching allocator keeps
     # them all, outside the KV budget (LLM-Booster#564). Same bands and
-    # launches, only another home for the logits. Changes the memory plan: at
-    # the same utilization the KV pool shrinks by the plane. Off by default.
+    # launches, only another home for the logits. At the same utilization the
+    # KV pool shrinks by the plane. On by default; 0 allocates per call.
     "ATOM_DCP_FP4_PREFILL_PLANE": lambda: (
-        os.getenv("ATOM_DCP_FP4_PREFILL_PLANE", "0") == "1"
+        os.getenv("ATOM_DCP_FP4_PREFILL_PLANE", "1") == "1"
     ),
     # Once the engine is built (after graph capture), cap torch's caching
     # allocator so the device keeps this many GiB free beside what lives

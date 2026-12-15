@@ -92,19 +92,19 @@ def test_dcp_fp4_prefill_plane_keeps_every_rank_s_launches(monkeypatch):
 @pytest.mark.parametrize(
     "switch, dcp, fp4, kpool, held",
     [
-        (None, 8, True, 1, False),  # off by default
-        ("0", 8, True, 1, False),
+        (None, 8, True, 1, True),  # on by default
+        ("0", 8, True, 1, False),  # opted out
         ("1", 8, True, 1, True),
         ("1", 1, True, 1, False),  # no DCP: the decode plane serves
         ("1", 8, False, 1, False),  # FP8: the packed prefill plane serves
         ("1", 8, True, 4, False),  # a pooled indexer plans its own
     ],
 )
-def test_the_dcp_prefill_plane_is_held_only_when_asked(
+def test_the_dcp_prefill_plane_is_held_only_for_dcp_fp4(
     monkeypatch, switch, dcp, fp4, kpool, held
 ):
-    """`ATOM_DCP_FP4_PREFILL_PLANE` holds the plane for DCP's FP4 prefill
-    rows only, and nothing else changes while it is unset."""
+    """`ATOM_DCP_FP4_PREFILL_PLANE` (on by default) holds the plane for DCP's
+    FP4 prefill rows only; `0` opts out."""
     if switch is None:
         monkeypatch.delenv("ATOM_DCP_FP4_PREFILL_PLANE", raising=False)
     else:

@@ -3,10 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Mixed startup profiling uses actual token/query/sequence limits."""
 
+import ast
 import gc
 import math
 import weakref
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1540,3 +1542,44 @@ def test_get_num_blocks_reports_a_deferred_producer_keeps_request_state(
     assert result["state_transfer_slots"] == slots
     assert (runner._final_chunk_ready == {}) is keeps
     assert result["keeps_request_state"] is keeps
+
+
+def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_module):
+    """`ATOM_TORCH_CAP_HEADROOM_GIB` must leave torch room for the activation
+    peak `get_num_blocks` profiled: the 112 GiB mixed peak less the 100 GiB
+    live then, not the whole peak (nor 0, which sets no cap)."""
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.get_num_blocks()
+    seen = []
+    monkeypatch.setattr(
+        runner_module.torch_reserved_cap,
+        "apply",
+        lambda headroom, device=None, room=0: seen.append((headroom, room)),
+    )
+    monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
+    runner._cap_torch_allocator()
+    assert seen == [(6.0, 12 << 30)]
+
+
+def test_graph_capture_ends_by_capping_torch():
+    """`capture_cudagraph` (start-up, and a rollout wake's recapture) calls
+    the cap: without the call the switch is off, silently."""
+    path = Path(__file__).parents[1] / "atom/model_engine/model_runner.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    (capture,) = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "capture_cudagraph"
+    ]
+    assert any(
+        isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "_cap_torch_allocator"
+        for n in ast.walk(capture)
+    )

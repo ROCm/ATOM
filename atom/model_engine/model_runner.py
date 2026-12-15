@@ -5492,12 +5492,18 @@ class ModelRunner:
                 f"{(usage_ratio - self.config.gpu_memory_utilization):.1%}. "
                 f"Consider reducing gpu_memory_utilization."
             )
-        torch_reserved_cap.apply(
+        self._cap_torch_allocator()
+
+        return time.time() - start_time, self.capture_sizes, _pool_bytes
+
+    def _cap_torch_allocator(self) -> float | None:
+        """`ATOM_TORCH_CAP_HEADROOM_GIB` once the graphs are captured: the cap
+        must leave torch room for the activation peak `get_num_blocks`
+        profiled (none profiled: 0, no cap)."""
+        return torch_reserved_cap.apply(
             envs.ATOM_TORCH_CAP_HEADROOM_GIB,
             room=getattr(self, "profiled_activation_bytes", 0),
         )
-
-        return time.time() - start_time, self.capture_sizes, _pool_bytes
 
     def warmup_kv_cache(self) -> bool:
         """Prime allocator cache after KV binding; False is a completed no-op.

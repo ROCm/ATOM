@@ -1575,14 +1575,12 @@ def test_sparse_prefill_builder_allocates_for_its_consumer(
             assert tensor.dtype == dtype
 
 
-@pytest.mark.parametrize("cache_dtype", ["bf16", "fp8"])
-def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
-    monkeypatch, cache_dtype
-):
-    """The real __init__ sizes one fallback set covering decode and verify.
+def _cpu_dcp8_builder(monkeypatch, cache_dtype, fp4=False, pcp=1, tokens=16):
+    """`AiterMLAMetadataBuilder.__init__` for a DCP8 sparse model on CPU,
+    and the module it came from.
 
     CPU stand-ins replace host pinning, AITER sizing and the prefill warmups;
-    the stand-in sizes are fake, so this checks coverage, not AITER's sizes.
+    the stand-in sizes are fake, so callers check coverage, not AITER's sizes.
     """
     from aiter_stub import atom_under_stubs
 
@@ -1612,10 +1610,13 @@ def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
     for name, value in {
         "get_dcp_world_size": lambda: 8,
         "get_dcp_rank": lambda: 0,
+        "get_pcp_world_size": lambda: pcp,
         "mla_dense_min_query_heads": lambda *a: 12,
         "mla_dcp_persistent_width": lambda *a, **k: 96,
         "mla_dcp_kernel_num_heads": lambda *a, **k: 96,
-        "sparse_indexer_fp4_enabled": lambda *a, **k: False,
+        "sparse_indexer_fp4_enabled": lambda *a, **k: fp4,
+        "fp4_index_scale_rows": lambda *a: None,
+        "decompose_slots_triton": lambda *a: None,
         "Fp4LaunchStorages": lambda *a: None,
         "CpuGpuBuffer": Buffer,
         "kv_cache_torch_dtype": lambda _: dtype,
@@ -1631,7 +1632,6 @@ def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
     cls = m.AiterMLAMetadataBuilder
     monkeypatch.setattr(cls, "_warm_dcp_sparse_prefill_kv", lambda self: None)
     monkeypatch.setattr(cls, "_concat_prefill_scored", lambda self: False)
-    monkeypatch.setattr(cls, "_publishes_decode_index_rows", lambda self: False)
     monkeypatch.setattr(cls, "_resolve_dcp_sparse_prefill_mode", lambda s, d: None)
     from conftest import atom_config_double
 
@@ -1644,9 +1644,9 @@ def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
             index_head_dim=128,
         ),
         max_model_len=16384,
-        max_num_batched_tokens=16,
+        max_num_batched_tokens=tokens,
         kv_cache_dtype=cache_dtype,
-        index_cache_dtype="fp8",
+        index_cache_dtype="fp4" if fp4 else "fp8",
         attn_prefill_chunk_size=0,
         speculative_config=None,
         enable_tbo=False,
@@ -1657,13 +1657,21 @@ def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
         config=cfg,
         block_size=128,
         device=torch.device("cpu"),
-        max_num_batched_tokens=16,
+        max_num_batched_tokens=tokens,
         max_bs=4,
         num_spec_tokens=3,
         has_mla_indexer=True,
         forward_vars={},
     )
-    builder = cls(runner)
+    return m, cls(runner), runner
+
+
+@pytest.mark.parametrize("cache_dtype", ["bf16", "fp8"])
+def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
+    monkeypatch, cache_dtype
+):
+    """The real __init__ sizes one fallback set covering decode and verify."""
+    m, builder, runner = _cpu_dcp8_builder(monkeypatch, cache_dtype)
     assert builder.sparse_dcp_metadata_rebuild
     var = runner.forward_vars
     for name in m.PERSISTENT_WORK_BUFFERS:
@@ -1676,6 +1684,34 @@ def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
     assert published[1].numel() == 17
     for name, tensor in zip(m.PERSISTENT_WORK_BUFFERS, published):
         assert tensor.data_ptr() == var[f"sparse_dcp_fallback_{name}"].data_ptr()
+
+
+@pytest.mark.parametrize("pcp, rows", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_a_dcp8_fp4_builder_holds_the_prefill_logits_plane(
+    monkeypatch, pcp, rows, switch
+):
+    """Under DCP + FP4 the real __init__ holds the prefill logits plane by
+    default (`ATOM_DCP_FP4_PREFILL_PLANE`): a rank's rows of a step (16
+    tokens over PCP, then DCP8) at any width up to `max_model_len`, 16384,
+    and the FP4 prefill rows score into it. `0` opts out."""
+    if switch is None:
+        monkeypatch.delenv("ATOM_DCP_FP4_PREFILL_PLANE", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_DCP_FP4_PREFILL_PLANE", switch)
+    m, builder, _ = _cpu_dcp8_builder(monkeypatch, "fp8", fp4=True, pcp=pcp)
+    plane = builder.index_logits_workspace
+    if switch == "0":
+        assert plane is None
+    else:
+        assert plane.capacity == rows * 16384
+    seen = []
+    monkeypatch.setattr(
+        m, "fp4_rows", lambda e, w, workspace, *a, **k: seen.append(workspace)
+    )
+    tables = SimpleNamespace(dcp_indexer_fp4_block_tables=None, block_tables=None)
+    builder._prefill_fp4_rows(None, 16384, tables, None, 1, None)
+    assert len(seen) == 1 and seen[0] is plane
 
 
 @needs_gpu

@@ -1023,7 +1023,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             sfc = config.compilation_config.static_forward_context
             # One logits plane for every indexer layer, allocated before the memory
             # profile: decode rows (not DCP's) are cut to it, FP8 prefill rows packed,
-            # and under ATOM_DCP_FP4_PREFILL_PLANE a DCP rank's FP4 prefill rows.
+            # and a DCP rank's FP4 prefill rows (ATOM_DCP_FP4_PREFILL_PLANE).
             capacity = 0
             if self._publishes_decode_index_rows():
                 capacity = plane_capacity(
@@ -3231,9 +3231,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
     def _holds_dcp_fp4_prefill_plane(self) -> bool:
         """Whether the plane is held for DCP's FP4 prefill rows
-        (`ATOM_DCP_FP4_PREFILL_PLANE`): DCP's decode scores in its fused
-        exchange and has none, so without it every indexer call of a prefill
-        allocates a plane as wide as the step's longest row."""
+        (`ATOM_DCP_FP4_PREFILL_PLANE`, on by default): DCP's decode scores in
+        its fused exchange and has none, so without it every indexer call of a
+        prefill allocates a plane as wide as the step's longest row."""
         return (
             envs.ATOM_DCP_FP4_PREFILL_PLANE
             and self.is_sparse
