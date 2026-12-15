@@ -2954,8 +2954,11 @@ class TestDeferredSeqLens:
             return None if batch.seq_lens_cpu is None else batch.seq_lens_cpu.tolist()
 
         class FakeFutureMap:
-            def resolve_seq_lens_cpu(self, batch):
+            # SGLang 0.5.23's signature.
+            def resolve_seq_lens_cpu(self, batch, stream_ordered=False):
                 calls.append("upstream")
+                if stream_ordered:
+                    calls.append(("stream_ordered", True))
 
         class FakeExecutor:
             def run_non_compact(self, *, batch, **kwargs):
@@ -2983,6 +2986,14 @@ class TestDeferredSeqLens:
         batch = _deferred_batch()
         fm.resolve_seq_lens_cpu(batch)
         assert batch.seq_lens_cpu is None
+
+    def test_stream_ordered_resolve_is_forwarded_to_upstream(self, monkeypatch):
+        calls, fm, _executor = self._installed(monkeypatch)
+        batch = _deferred_batch()
+        fm.resolve_seq_lens_cpu(batch, stream_ordered=True)
+        # Upstream got the argument, and nothing was deferred.
+        assert calls == ["upstream", ("stream_ordered", True)]
+        assert self.p._STATE.pending is None
 
     def test_late_lengths_are_taken_by_the_verify_staging(self, monkeypatch):
         calls, fm, executor = self._installed(monkeypatch, take=[2, 1])

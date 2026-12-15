@@ -286,10 +286,13 @@ def install_dspark_deferred_seq_lens_patch() -> bool:
     original_resolve = future_map_cls.resolve_seq_lens_cpu
 
     @wraps(original_resolve)
-    def resolve_seq_lens_cpu(self, batch):
-        if _is_v41_dspark_decode(self, batch):
+    def resolve_seq_lens_cpu(self, batch, *args, **kwargs):
+        # SGLang 0.5.23 added `stream_ordered` (the scheduler passes True on HIP
+        # when needs_cpu_seq_lens is False). Forward every extra argument to
+        # upstream; only the plain one-argument call can be deferred.
+        if not args and not kwargs and _is_v41_dspark_decode(self, batch):
             return resolve_seq_lens_deferred(self, batch)
-        return original_resolve(self, batch)
+        return original_resolve(self, batch, *args, **kwargs)
 
     def _late(original):
         # `run_non_compact`: the verify staging takes the copy
