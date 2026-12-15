@@ -1439,20 +1439,9 @@ ATOM and the current RDMA backend cannot be directly combined:
 
 `weight_sync.backend: auto` selection rules:
 
-- Same node, ATOM TP=1, 8 replicas matching 8 actor workers: ZMQ CUDA-IPC.
-- Same node, ATOM TP=2, 4 replicas (fewer than 8 actor workers): falls back to safetensors.
-- ATOM and trainer on different nodes: falls back to safetensors.
-
-Qwen3-30B-A3B currently recommends ATOM TP=2, so the stable path is:
-
-```text
-Megatron BF16 shard
-  -> actor aggregates and converts to HF names
-  -> safetensors export
-  -> ATOM TP=2 x 4 replicas reload
-```
-
-Do not label this path as RDMA, and do not expect `NET/IB/.../GDRDMA` in the log.
+- Colocated replicas use ZMQ CUDA-IPC when the replica count times TP equals the actor count. Eight actors can serve eight TP=1 replicas or four TP=2 replicas.
+- Each ATOM replica exposes one receiver. The actor on its first GPU sends buckets while the other actors still participate in weight gathering. The replica distributes each bucket across its GPUs.
+- Separate placement or a mismatched layout falls back to safetensors. Across nodes, explicitly select `shared_folder` and mount the directory on both hosts.
 
 ### A.2 Deployment topology
 
@@ -1474,8 +1463,8 @@ The same GPUs alternate between rollout and training:
 2. Generates responses and records MoE router logits.
 3. ATOM sleeps to level 2, releasing reclaimable memory.
 4. Megatron uses R3 distribution replay to compute log-prob and update parameters.
-5. Actor exports HF safetensors.
-6. ATOM wakes, reloads new parameters, restores KV cache.
+5. ATOM wakes its weights. Actors gather HF-named parameters and send buckets over IPC.
+6. ATOM loads the buckets and restores the KV cache.
 
 A single node hosting ATOM CUDA graphs, Megatron parameters, and the distributed
 optimizer simultaneously has significantly higher memory pressure than the two-node
@@ -1677,7 +1666,8 @@ Ray ATOM rollout ready: 4 colocated replicas
 R3Manager: router recording ENABLED
 ```
 
-With TP=2 x 4, weight sync should show safetensors export/reload logs, not RDMA logs.
+For colocated TP=2 x 4 with `auto`, check the bucket and weight counts in
+`ATOM online weight reload`. For explicit `shared_folder`, check `reloaded weights from`.
 Each step must output `callbacks: step=N`.
 
 Check:
@@ -1685,7 +1675,7 @@ Check:
 ```bash
 source "$HOME/qwen3-rdma-node.env"
 LOG="$RUNTIME_HOST_DIR/logs/qwen3-30b-a3b-atom-smoke3.log"
-grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|reloaded weights|callbacks: step=" "$LOG" | tail -30
+grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|ATOM online weight reload|reloaded weights|callbacks: step=" "$LOG" | tail -30
 grep -aiE "Traceback|OutOfMemory|illegal memory access|ca_comm|=nan" "$LOG" | tail
 ```
 

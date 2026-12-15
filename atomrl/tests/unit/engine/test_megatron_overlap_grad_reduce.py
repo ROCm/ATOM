@@ -39,6 +39,7 @@ def _engine(monkeypatch, overlap, bins, lossless_rows=()):
     # The loop moves token ids to the device; these fakes need none.
     monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: self)
     eng = object.__new__(MegatronBaseEngine)
+    eng.engine_config = {}
     eng.get_data_parallel_size = lambda: 1
     eng._overlap_grad_reduce = overlap
     eng._ddp = _DDP()

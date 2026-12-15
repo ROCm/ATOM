@@ -414,18 +414,21 @@ def main() -> None:
     else:
         old = _to_cpu(_old_full_megatron_named_params(engine))
 
-    if sink and rank != 0:
-        # Only the sink holds the whole model; the others have their own stage.
-        names = {n for n, _ in old}
-        assert all(n in names for n, _ in new), f"[rank{rank}] unknown names"
-        new = old = []
     pp_ranks = dist.get_process_group_ranks(mpu.get_pipeline_model_parallel_group())
-    if consumers is not None and not consumers.intersection(pp_ranks):
-        # A PP group without a consumer keeps its stage: the export is the
-        # whole model's tensors of this stage, in the whole model's order.
-        mine = {n for n, _ in new}
-        assert 0 < len(new) < len(old), f"[rank{rank}] {len(new)} of {len(old)}"
-        old = [(n, t) for n, t in old if n in mine]
+    local_only = (sink and rank != 0) or (
+        not sink and consumers is not None and not consumers.intersection(pp_ranks)
+    )
+    if sink or consumers is not None:
+        # All ranks run the reference gather, even those comparing full exports.
+        # The expected stage is independent of the stream under test.
+        stage = (
+            _old_moe_stage_named_params(engine)
+            if MOE
+            else _old_tp_gather_named_params(engine).items()
+        )
+        local_stage = _to_cpu(stage)
+        if local_only:
+            old = local_stage
     assert [n for n, _ in new] == [n for n, _ in old], (
         f"[rank{rank}] name/order mismatch:\n new={[n for n, _ in new][:8]}\n"
         f" old={[n for n, _ in old][:8]}"

@@ -71,6 +71,7 @@ def worker(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "to", to)
     w = object.__new__(AtomActorWorker)
     w.rank = 0
+    w.world_size = 1
     w._peak_carry_alloc = 0.0
     w._peak_carry_reserved = 0.0
     w._engine = _StreamEngine(

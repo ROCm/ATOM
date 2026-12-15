@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -49,6 +50,8 @@ class _EmptyBatch:
 
 def _engine(cls):
     eng = object.__new__(cls)
+    eng.engine_config = {}
+    eng._tfcfg = SimpleNamespace(fp8="e4m3")
     eng.module = _Model()
     eng._cur_lr = lambda: 0.0
     return eng
@@ -85,3 +88,13 @@ def test_an_update_gives_the_fp8_weight_copies_back(fails):
     else:
         eng.engine_update_policy(_EmptyBatch())
     assert [m._fp8_workspaces for m in eng.module.layers] == [{}, {}]
+
+
+def test_bf16_update_skips_fp8_workspace_traversal(monkeypatch):
+    eng = _engine(MegatronNativeEngine)
+    eng._tfcfg.fp8 = None
+    eng._update_policy = lambda _: {}
+    monkeypatch.setattr(
+        eng, "release_fp8_weight_caches", lambda: pytest.fail("BF16 FP8 cache walk")
+    )
+    eng.engine_update_policy(_EmptyBatch())

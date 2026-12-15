@@ -73,6 +73,7 @@ def test_release_stops_waiting_after_the_timeout(monkeypatch):
     stats = object.__new__(AtomActorWorker).free_cached_memory()
 
     assert stats["free_wait_s"] >= 30
+    assert stats["free_wait_timed_out"]
 
 
 def test_release_waits_for_the_devices_used_count_when_sysfs_has_it(monkeypatch):

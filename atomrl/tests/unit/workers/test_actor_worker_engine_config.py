@@ -2,6 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
+import json
 import sys
 from collections import UserDict
 from contextlib import nullcontext
@@ -688,3 +689,145 @@ def test_megatron_native_nonfinite_guards_reach_engine_config() -> None:
 
     assert {k: engine_config[k] for k in options} == options
     assert not any(default[k] for k in options)
+
+
+@pytest.mark.parametrize("backend", ["megatron", "megatron_lumen_dsv4"])
+def test_non_native_reports_unsupported_options(backend, caplog):
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    options = {
+        "release_grads_between_updates": True,
+        "apply_rope_fusion": True,
+        "bias_activation_fusion": True,
+        "ddp_bucket_size": 8192,
+    }
+    worker._build_engine_config(backend, {"megatron_cfg": options}, {})
+    assert backend in caplog.text
+    for key in options:
+        assert key in caplog.text
+
+
+@pytest.mark.parametrize("custom_family", [False, True])
+def test_native_initialization_and_grad_lifetime(
+    monkeypatch, tmp_path, caplog, custom_family
+):
+    from dataclasses import replace
+
+    from atomrl.engine.training import megatron_native_engine as native
+    from atomrl.engine.training import megatron_te_gemm_compat, model_specs
+
+    # Use the real actor -> engine configuration path and stop at Core's
+    # constructor boundaries. This test also runs on hosts without Megatron.
+    def core(path, **symbols):
+        monkeypatch.setitem(
+            sys.modules, "megatron.core" + path, SimpleNamespace(**symbols)
+        )
+
+    mpu = SimpleNamespace(
+        is_initialized=lambda: True,
+        is_pipeline_first_stage=lambda: True,
+        is_pipeline_last_stage=lambda: False,
+    )
+    core("", parallel_state=mpu)
+    core(".tensor_parallel.random", model_parallel_cuda_manual_seed=lambda seed: None)
+    core(".transformer.transformer_config", TransformerConfig=SimpleNamespace)
+    core(
+        ".models.gpt.gpt_layer_specs",
+        get_gpt_decoder_block_spec=None,
+        get_gpt_layer_with_transformer_engine_spec=lambda **kwargs: None,
+    )
+    model = torch.nn.Module()
+    monkeypatch.setattr(model, "cuda", lambda: model)
+    core(".models.gpt.gpt_model", GPTModel=lambda **kwargs: model)
+    grads = torch.ones(4)
+
+    def ddp(**kwargs):
+        return SimpleNamespace(buffers=[SimpleNamespace(grad_data=grads)], **kwargs)
+
+    core(
+        ".distributed",
+        DistributedDataParallel=ddp,
+        DistributedDataParallelConfig=SimpleNamespace,
+    )
+    core(
+        ".optimizer",
+        OptimizerConfig=SimpleNamespace,
+        get_megatron_optimizer=lambda *a, **kw: None,
+    )
+    core(".optimizer_param_scheduler", OptimizerParamScheduler=lambda *a, **kw: None)
+    monkeypatch.setattr(megatron_te_gemm_compat, "install", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(native, "load_hf_safetensors", lambda path: {})
+    if custom_family:
+        spec = replace(
+            model_specs.QWEN3_DENSE,
+            name="custom_gpt",
+            build_config=lambda *a, **kw: SimpleNamespace(fp8=None),
+        )
+        monkeypatch.setattr(native.MODEL_REGISTRY, "resolve", lambda *a: spec)
+    hf = {
+        "model_type": "qwen3",
+        "num_hidden_layers": 6,
+        "hidden_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "intermediate_size": 256,
+        "vocab_size": 256,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(hf))
+    options = {
+        "pipeline_model_parallel_size": 3,
+        "num_layers_in_first_pipeline_stage": 1,
+        "num_layers_in_last_pipeline_stage": 3,
+        "apply_rope_fusion": True,
+        "bias_activation_fusion": True,
+        "ddp_bucket_size": 1024,
+        "overlap_grad_reduce": True,
+        "grad_reduce_in_fp32": False,
+        "release_grads_between_updates": True,
+    }
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    engine = object.__new__(native.MegatronNativeEngine)
+    engine.model_name = str(tmp_path)
+    engine.engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": options}, {}
+    )
+    engine.optimizer_config = {}
+    engine._rank = lambda: 1
+    engine._shard_hf_for_mp = lambda *a: {}
+    engine.initialize()
+    ddp_cfg = engine._ddp.ddp_config
+    assert ddp_cfg.overlap_grad_reduce and not ddp_cfg.grad_reduce_in_fp32
+    assert ddp_cfg.bucket_size == 1024
+    cfg = engine._ddp.config
+    if custom_family:
+        assert "custom_gpt" in caplog.text
+        for key in (
+            "apply_rope_fusion",
+            "bias_activation_fusion",
+            "num_layers_in_first_pipeline_stage",
+            "num_layers_in_last_pipeline_stage",
+        ):
+            assert key in caplog.text
+    else:
+        assert cfg.apply_rope_fusion and cfg.bias_activation_fusion
+        assert cfg.num_layers_in_first_pipeline_stage == 1
+        assert cfg.num_layers_in_last_pipeline_stage == 3
+        cfg.fp8 = None  # TransformerConfig's BF16 default.
+
+    def update(fail):
+        assert grads.untyped_storage().nbytes() == 16
+        assert torch.count_nonzero(grads) == 0
+        grads.fill_(1)
+        if fail:
+            raise RuntimeError("update failed")
+        return 42
+
+    engine._update_policy = update
+    assert grads.untyped_storage().nbytes() == 0
+    assert engine.engine_update_policy(False) == 42
+    assert grads.untyped_storage().nbytes() == 0
+    with pytest.raises(RuntimeError, match="update failed"):
+        engine.engine_update_policy(True)
+    assert grads.untyped_storage().nbytes() == 0

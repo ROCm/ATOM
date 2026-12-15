@@ -1415,20 +1415,9 @@ ATOM 与当前 RDMA backend 不能直接组合：
 
 `weight_sync.backend: auto` 的实际选择规则：
 
-- 同节点、ATOM TP=1、8 replicas 对应 8 actor workers：使用 ZMQ CUDA-IPC。
-- 同节点、ATOM TP=2、4 replicas 少于 8 actor workers：自动回退到 safetensors。
-- ATOM 与 trainer 分布在不同节点：自动回退到 safetensors。
-
-Qwen3-30B-A3B 当前推荐 ATOM TP=2，因此实际稳定路径是：
-
-```text
-Megatron BF16 shard
-  → actor 聚合并转换为 HF 名称
-  → safetensors 导出
-  → ATOM TP=2 × 4 replicas reload
-```
-
-不要把该路径标记为 RDMA，也不要期待日志出现 `NET/IB/.../GDRDMA`。
+- 同机部署且副本数乘以 TP 等于 actor 数时，使用 ZMQ CUDA-IPC。8 个 actor 可以对应 8 个 TP=1 副本或 4 个 TP=2 副本。
+- 每个 ATOM 副本只有一个接收端。副本首卡上的 actor 负责发送，其他 actor 仍参与权重收集。副本将每个桶分发到本组的 GPU。
+- 分离部署或映射不匹配时，`auto` 回退到 safetensors。跨节点请显式选择 `shared_folder`，并挂载双方可见的目录。
 
 ### A.2 部署形态
 
@@ -1450,8 +1439,8 @@ Megatron BF16 shard
 2. 生成 response，并记录 MoE router logits。
 3. ATOM sleep level 2，释放可回收显存。
 4. Megatron 使用 R3 distribution replay 计算 log-prob 并更新参数。
-5. actor 导出 HF safetensors。
-6. ATOM wake weights，reload 新参数，再恢复 KV cache。
+5. ATOM 唤醒权重。actor 按 HF 名称收集参数，通过 IPC 分桶传输。
+6. ATOM 加载各桶，再恢复 KV cache。
 
 单节点同时容纳 ATOM CUDA graph、Megatron 参数和 distributed optimizer，显存压力明显高于正文的
 两节点方案。出现 OOM 时优先降低 response length、batch size、ATOM
@@ -1647,7 +1636,8 @@ Ray ATOM rollout ready: 4 colocated replicas
 R3Manager: router recording ENABLED
 ```
 
-TP=2×4 时权重同步应出现 safetensors export/reload 日志，而不是 RDMA 日志。每步必须确认
+同机 TP=2×4 且选择 `auto` 时，检查 `ATOM online weight reload` 的桶数和权重数。
+显式选择 `shared_folder` 时，检查 `reloaded weights from`。每步必须确认
 `callbacks: step=N`。
 
 检查：
@@ -1655,7 +1645,7 @@ TP=2×4 时权重同步应出现 safetensors export/reload 日志，而不是 RD
 ```bash
 source "$HOME/qwen3-rdma-node.env"
 LOG="$RUNTIME_HOST_DIR/logs/qwen3-30b-a3b-atom-smoke3.log"
-grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|reloaded weights|callbacks: step=" "$LOG" | tail -30
+grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|ATOM online weight reload|reloaded weights|callbacks: step=" "$LOG" | tail -30
 grep -aiE "Traceback|OutOfMemory|illegal memory access|ca_comm|=nan" "$LOG" | tail
 ```
 

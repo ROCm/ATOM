@@ -204,8 +204,8 @@ class MegatronConfig:
     # Hold the actor's reference weights in pinned host memory instead of on the GPU
     # (controller.ray.ref_in_actor), swapped in for each reference forward.
     reference_weights_on_cpu: bool = False
-    # Free the DDP gradient buffers between updates (restored, zeroed, at the next one),
-    # so a colocated rollout can use their memory.
+    # megatron_native only. Release DDP gradients for colocated rollout,
+    # then restore and zero them before the next update.
     release_grads_between_updates: bool = False
     # megatron_native: skip an update whose gradient is not finite on some rank
     # (BF16 has no loss scaler, so Megatron would apply it), holding the LR schedule.
@@ -213,14 +213,12 @@ class MegatronConfig:
     # megatron_native: drop response tokens whose rollout log-prob is not finite
     # from the loss, the in-loss importance weights and token_mult_prob_error.
     mask_nonfinite_rollout_logprobs: bool = False
-    # Elements per DDP gradient bucket; None puts every gradient in one bucket,
-    # whose single reduce-scatter can be tens of GB.
+    # megatron_native only. Elements per bucket when gradient reduction overlaps.
     ddp_bucket_size: int | None = None
-    # Reduce-scatter each bucket from the last backward (NeMo-RL's default);
-    # without it Megatron ignores ddp_bucket_size and keeps one bucket.
+    # megatron_native only. Start bucket reductions in the last backward.
     overlap_grad_reduce: bool = False
-    # Megatron fused RoPE / fused SwiGLU (TransformerConfig.apply_rope_fusion,
-    # bias_activation_fusion); NeMo-RL turns both on.
+    # megatron_native only, for families using the generic TransformerConfig.
+    # Enable fused RoPE and fused SwiGLU respectively.
     apply_rope_fusion: bool = False
     bias_activation_fusion: bool = False
     attention_softmax_in_fp32: bool = True

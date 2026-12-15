@@ -392,6 +392,23 @@ class AtomActorWorker(BaseWorker):
                         else dict(vars(meg_cfg))
                     )
             native = backend in ("megatron_native", "megatron-native")
+            if not native:
+                ignored = [
+                    name
+                    for name in (
+                        "release_grads_between_updates",
+                        "ddp_bucket_size",
+                        "apply_rope_fusion",
+                        "bias_activation_fusion",
+                    )
+                    if meg_cfg.get(name)
+                ]
+                if ignored:
+                    logger.warning(
+                        "Ignoring %s for %s. These settings require megatron_native.",
+                        ", ".join(ignored),
+                        backend,
+                    )
             overlap = meg_cfg.get("overlap_grad_reduce", False)
             # Only native defers DDP synchronization until the last backward.
             # Other loops can start reduction before all microbatches contribute.
@@ -926,15 +943,16 @@ class AtomActorWorker(BaseWorker):
         torch.cuda.empty_cache()
         after = float(torch.cuda.memory_reserved())
         if drain and getattr(self, "_vram_count_offset", None) is not None:
-            wait_s = self._wait_until_cleared(free_before, before - after)
+            wait_s, timed_out = self._wait_until_cleared(free_before, before - after)
         else:
-            wait_s = self._wait_until_free(
+            wait_s, timed_out = self._wait_until_free(
                 used_before, free_before, before - after, need_free_bytes
             )
         return {
             "reserved_before_bytes": before,
             "reserved_after_bytes": after,
             "free_wait_s": wait_s,
+            "free_wait_timed_out": timed_out,
         }
 
     @staticmethod
@@ -956,7 +974,7 @@ class AtomActorWorker(BaseWorker):
         released: float,
         need_free_bytes: float | None = None,
         timeout_s: float = 30.0,
-    ) -> float:
+    ) -> tuple[float, bool]:
         """Wait until the driver counts the ``released`` bytes as free again,
         or, given ``need_free_bytes``, until the device has that much free.
 
@@ -985,13 +1003,16 @@ class AtomActorWorker(BaseWorker):
             return free >= target
 
         start = time.monotonic()
-        while not freed() and time.monotonic() - start < timeout_s:
+        while not freed():
+            elapsed = time.monotonic() - start
+            if elapsed >= timeout_s:
+                return elapsed, True
             time.sleep(0.1)
-        return time.monotonic() - start
+        return time.monotonic() - start, False
 
     def _wait_until_cleared(
         self, free_before: float, released: float, timeout_s: float = 30.0
-    ) -> float:
+    ) -> tuple[float, bool]:
         """Wait until the driver has cleared everything this device released.
 
         The runtime counts released memory free at once and the driver's used
@@ -1009,9 +1030,12 @@ class AtomActorWorker(BaseWorker):
             return used - (total - free) <= self._vram_count_offset + (1 << 30)
 
         start = time.monotonic()
-        while not cleared() and time.monotonic() - start < timeout_s:
+        while not cleared():
+            elapsed = time.monotonic() - start
+            if elapsed >= timeout_s:
+                return elapsed, True
             time.sleep(0.05)
-        return time.monotonic() - start
+        return time.monotonic() - start, False
 
     def get_memory_stats(self) -> dict[str, float]:
         """Return current-step peak memory counters for this actor rank."""
@@ -1890,12 +1914,13 @@ class AtomActorWorker(BaseWorker):
             not is_atom
             and os.environ.get("ATOMRL_WEIGHT_SYNC_STACK_EXPERTS", "1") != "0"
         )
-        world = int(getattr(self, "world_size", 0) or 0)
-        if is_atom and world:
+        if is_atom:
             # Only each replica's first rank sends (below), so a pipeline-parallel
             # export need not copy every stage to the other ranks: 437.9 GiB to
             # each of 32 ranks for Qwen3-235B at PP4 with ATOM TP8 x 4.
-            self._engine.export_consumer_ranks = frozenset(range(0, world, rollout_tp))
+            self._engine.export_consumer_ranks = frozenset(
+                range(0, self.world_size, rollout_tp)
+            )
         params, _ = self._engine.get_per_tensor_param(
             stack_experts=stack_experts, stage_on_gpu=False
         )

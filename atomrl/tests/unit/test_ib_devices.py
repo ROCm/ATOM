@@ -45,3 +45,36 @@ def test_port_filters_match_at_least_one_selected_port(root):
     assert ib_devices_matching("mlx5:2", root) == ["mlx5_0"]
     assert "mlx5_0" in ib_devices_matching("^=mlx5_0:1", root)
     assert "mlx5_0" not in ib_devices_matching("^=mlx5_0:1,mlx5_0:2", root)
+
+
+@pytest.mark.parametrize("endpoint", ["actor", "atom", "vllm"])
+def test_rdma_preflight_checks_device_and_port(endpoint, root, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from atomrl.engine.inference.atom_ray_server import ATOMRayServer
+    from atomrl.engine.inference.vllm_ray_server import VLLMRayServer
+    from atomrl.utils import ib_devices
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    # Only the host paths and interface address are synthetic.
+    servers = {"actor": AtomActorWorker, "atom": ATOMRayServer, "vllm": VLLMRayServer}
+    owner = SimpleNamespace(
+        replica_rank=0, get_rdma_rendezvous=lambda _: {"address": "127.0.0.1"}
+    )
+    original_glob = Path.glob
+
+    def glob(path, pattern):
+        if str(path) == "/dev/infiniband":
+            return iter([path / "uverbs0"])
+        return original_glob(path, pattern)
+
+    monkeypatch.setattr(Path, "glob", glob)
+    monkeypatch.setattr(
+        ib_devices, "ib_devices_matching", lambda spec: ib_devices_matching(spec, root)
+    )
+    monkeypatch.delenv("NCCL_IB_DISABLE", raising=False)
+    check = servers[endpoint].rdma_preflight
+    assert check(owner, "lo", "=ionic_1:1")["uverbs"] == 1
+    with pytest.raises(RuntimeError, match="RDMA unavailable"):
+        check(owner, "lo", "=ionic_1:2")

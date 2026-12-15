@@ -7,6 +7,10 @@ their bytes come back out of the buffer unchanged."""
 
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+
+import pytest
 import torch
 from atomrl.engine.training import megatron_native_engine as eng
 
@@ -53,3 +57,78 @@ def test_packed_tensors_come_back_bit_for_bit():
         assert torch.equal(
             t.reshape(-1).view(torch.uint8), tensors[i].reshape(-1).view(torch.uint8)
         )
+
+
+def test_export_limits_use_one_collective(monkeypatch):
+    calls = []
+    real_tensor = torch.tensor
+
+    def reduce(bounds, op):
+        calls.append(op)
+        assert op == eng.dist.ReduceOp.MAX
+        # Another rank requests less prefetch and disables chunking.
+        other = real_tensor([256, -256, 0, 0])
+        bounds.copy_(torch.maximum(bounds, other))
+
+    monkeypatch.setenv("ATOMRL_SYNC_PREFETCH_MB", "768")
+    monkeypatch.setenv("ATOMRL_SYNC_PP_CHUNK_MB", "128")
+    monkeypatch.setattr(eng.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(eng.dist, "all_reduce", reduce)
+    monkeypatch.setattr(
+        torch, "tensor", lambda data, dtype, device: real_tensor(data, dtype=dtype)
+    )
+    assert eng.MegatronNativeEngine._agreed_export_limits_mb() == (256, 0)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "sink, consumers, sends, broadcasts",
+    [(0, None, 1, 0), (1, None, 0, 0), (None, {1}, 0, 0), (None, {0}, 0, 2)],
+)
+def test_pp_export_routing(monkeypatch, sink, consumers, sends, broadcasts):
+    # Rank 2 owns the second stage of the PP group [0, 2]. Rank 1 belongs
+    # to a different group. All groups must still gather their local weights.
+    group = object()
+    mpu = SimpleNamespace(
+        get_pipeline_model_parallel_world_size=lambda: 2,
+        get_pipeline_model_parallel_group=lambda: group,
+        get_pipeline_model_parallel_rank=lambda: 1,
+    )
+    monkeypatch.setitem(
+        sys.modules, "megatron.core", SimpleNamespace(parallel_state=mpu)
+    )
+    engine = object.__new__(eng.MegatronNativeEngine)
+    engine.export_sink_rank = sink
+    engine.export_consumer_ranks = consumers
+    engine._agreed_export_limits_mb = lambda: (0, 0)
+    data = torch.tensor([2.0])
+    engine._stage_plan = lambda stack: ["local"]
+    engine._stage_metadata = lambda plan: [(plan[0], (1,), data.dtype)]
+    engine._stage_named_params = lambda plan: iter([(plan[0], data)])
+    transfers = []
+    real_empty = torch.empty
+
+    def gather(metas, local, group):
+        metas[:] = [[("remote", (1,), data.dtype)], local]
+
+    def broadcast(t, src, group):
+        transfers.append(("broadcast", src))
+        if src == 0:
+            t.fill_(1)
+
+    monkeypatch.setattr(eng.dist, "get_rank", lambda: 2)
+    monkeypatch.setattr(eng.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(eng.dist, "get_global_rank", lambda group, i: i * 2)
+    monkeypatch.setattr(eng.dist, "all_gather_object", gather)
+    monkeypatch.setattr(eng.dist, "broadcast", broadcast)
+    monkeypatch.setattr(
+        eng.dist, "send", lambda t, dst, group: transfers.append(("send", dst))
+    )
+    monkeypatch.setattr(
+        torch, "empty", lambda shape, dtype, device=None: real_empty(shape, dtype=dtype)
+    )
+    result = [(k, t.item()) for k, t in engine._full_named_params()]
+    assert result == ([("remote", 1.0)] if broadcasts else []) + [("local", 2.0)]
+    assert transfers == [("send", 0)] * sends + [
+        ("broadcast", i * 2) for i in range(broadcasts)
+    ]

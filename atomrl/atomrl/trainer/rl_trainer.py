@@ -941,20 +941,16 @@ class RLTrainer:
             (s.get("reserved_before_bytes", 0.0) - s.get("reserved_after_bytes", 0.0))
             for s in stats
         ) / (1 << 30)
-        if "drain" in kwargs:
-            until = "it had cleared everything released"
-        elif "need_free_bytes" in kwargs:
-            until = f"{kwargs['need_free_bytes'] / (1 << 30):.1f} GiB were free"
-        else:
-            until = "it had this release free"
-        logger.info(
+        timeouts = sum(bool(s.get("free_wait_timed_out")) for s in stats)
+        log = logger.warning if timeouts else logger.info
+        log(
             "Released actor allocator cache before the %s wake: %.2f GiB over %d "
-            "ranks; waited %.1f s for the driver, until %s.",
+            "ranks, waited %.1f s for the driver (%d timed out).",
             before or "rollout",
             freed_gb,
             len(stats),
             max((float(s.get("free_wait_s", 0.0)) for s in stats), default=0.0),
-            until,
+            timeouts,
         )
 
     def _atom_weight_wake_bytes(self) -> float | None:
@@ -1500,13 +1496,11 @@ class RLTrainer:
     def _sync_weights_ipc(self) -> None:
         """verl-aligned weight sync: wake weights -> ZMQ IPC -> wake KV cache.
 
-        The training actors (senders) and colocated vLLM workers (receivers) run
-        concurrently: each actor all-gathers its full BF16 weights and streams
-        them over CUDA IPC to its own replica's socket.
-
-        When the rollout engine cannot expose one IPC endpoint per actor, falls
-        back to a safetensors-on-disk path: actors export HF weights, the engine
-        reloads. See ``_ipc_endpoints_match_actors`` for when that applies.
+        Auto uses IPC for colocated layouts that match the actors. vLLM
+        exposes one endpoint per TP worker. ATOM uses one per replica, with
+        its first actor sending and the other actors joining the gathers.
+        Auto falls back to safetensors for separate or mismatched layouts.
+        Explicit shared_folder and rdma select their transports directly.
         """
         import ray
 
@@ -1514,6 +1508,12 @@ class RLTrainer:
         if mgr is None or self._actor_wg is None:
             return
 
+        fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
+        if fp8_sync and getattr(self, "_ray_use_atom", False):
+            raise RuntimeError(
+                "weight_sync.fp8_quantize requires a vLLM FP8 rollout. "
+                "ATOM expects unquantized weights from the trainer."
+            )
         backend = str(getattr(self.config.weight_sync, "backend", "auto"))
         if backend == "rdma":
             self._sync_weights_rdma(mgr)
@@ -1527,7 +1527,6 @@ class RLTrainer:
                 "expected auto, shared_folder, or rdma"
             )
 
-        fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
         separated = getattr(self, "_rollout_wg", None) is not None
         if separated or not self._ipc_endpoints_match_actors(mgr):
             if fp8_sync:
@@ -1552,11 +1551,6 @@ class RLTrainer:
             self._sync_weights_safetensors(mgr)
             return
 
-        if fp8_sync and getattr(self, "_ray_use_atom", False):
-            raise RuntimeError(
-                "weight_sync.fp8_quantize requires a vLLM FP8 rollout. "
-                "ATOM IPC accepts unquantized weights only."
-            )
         vcfg = self.config.policy.generation.vllm_cfg
         bmb = int(vcfg.update_weights_bucket_megabytes)
         use_shm = bool(vcfg.use_shm)
@@ -1796,7 +1790,7 @@ class RLTrainer:
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_safetensors(self, mgr) -> None:
-        """Weight sync for TP>1 ATOM: export HF weights to /dev/shm, ATOM reloads."""
+        """Export HF weights to the configured shared folder or the local fallback."""
         t0 = time.time()
         rollout_engine = self._ray_vllm_engine
         sleeping = bool(getattr(rollout_engine, "enable_sleep", False))

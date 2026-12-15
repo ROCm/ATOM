@@ -773,7 +773,7 @@ class MegatronBaseEngine(BaseEngine):
         return loss, stats
 
     def _engine_flag(self, name: str) -> bool:
-        return bool((getattr(self, "engine_config", None) or {}).get(name, False))
+        return bool(self.engine_config.get(name, False))
 
     def _row_entropy_nograd(self, logits, targets, temperature: float = 1.0):
         """No-grad entropy [1, L] of ``softmax(logits / T)`` for one row, for the
@@ -800,9 +800,9 @@ class MegatronBaseEngine(BaseEngine):
         Nothing reads them between an optimizer step and the next update's
         ``zero_grad_buffer``; ``main_grad`` and the buckets are views of the
         same storage, which ``restore_grad_buffers`` sizes back."""
-        if not (getattr(self, "engine_config", None) or {}).get(
-            "release_grads_between_updates"
-        ) or getattr(self, "_released_grad_nbytes", None):
+        if not self.engine_config.get("release_grads_between_updates") or getattr(
+            self, "_released_grad_nbytes", None
+        ):
             return
         if torch.cuda.is_available():
             torch.cuda.synchronize()
@@ -831,9 +831,7 @@ class MegatronBaseEngine(BaseEngine):
         reference is the initial model. Refuses ``overlap_param_gather`` here,
         at setup, rather than at the first reference forward after a rollout."""
         self._refuse_overlap_param_gather()
-        on_cpu = bool(
-            (getattr(self, "engine_config", None) or {}).get("reference_weights_on_cpu")
-        )
+        on_cpu = bool(self.engine_config.get("reference_weights_on_cpu"))
         pin = on_cpu and torch.cuda.is_available()
 
         def keep(p: torch.Tensor) -> torch.Tensor:

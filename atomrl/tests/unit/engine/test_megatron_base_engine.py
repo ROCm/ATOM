@@ -48,6 +48,7 @@ from atomrl.workers.actor_worker import AtomActorWorker
 
 def test_megatron_base_grpo_applies_rollout_importance_weights() -> None:
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
 
     def loss(ris):
         tensors = {
@@ -224,6 +225,7 @@ def test_r3_validation_accepts_uint8_ids_for_256_experts() -> None:
 
 def test_row_policy_loss_aligns_pre_shifted_response_mask_after_left_padding() -> None:
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
     engine._vocab_size = None  # set by initialize()
     token_log_probs = torch.zeros(1, 3, requires_grad=True)
     tensors = {
@@ -259,6 +261,7 @@ def test_row_policy_loss_aligns_token_indexed_response_mask_after_left_padding()
     None
 ):
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
     engine._vocab_size = None  # set by initialize()
     token_log_probs = torch.zeros(1, 3, requires_grad=True)
     tensors = {
@@ -304,7 +307,10 @@ def _grpo_row_loss(
     tensors, token_lp, *, force, token_ent=None, in_loss_is=None, engine=None, **cfg
 ):
     cfg = {"force_on_policy_ratio": force, "clip_ratio_high": 0.2, **cfg}
-    return (engine or object.__new__(MegatronBaseEngine))._row_policy_loss(
+    if engine is None:
+        engine = object.__new__(MegatronBaseEngine)
+        engine.engine_config = {}
+    return engine._row_policy_loss(
         tensors,
         r=0,
         start=2,
@@ -478,7 +484,9 @@ def test_dapo_reduces_the_reference_kl_as_its_policy_loss() -> None:
     cfg = {"kl_coeff": 0.01, "kl_penalty": "k3"}
 
     def dapo_loss(mode):
-        loss, _ = object.__new__(MegatronBaseEngine)._row_policy_loss(
+        engine = object.__new__(MegatronBaseEngine)
+        engine.engine_config = {}
+        loss, _ = engine._row_policy_loss(
             row,
             r=0,
             start=2,
@@ -518,6 +526,7 @@ def test_the_reference_kl_defaults_to_the_configs_estimator() -> None:
 
 def test_reference_weights_swap_in_and_back_bit_for_bit() -> None:
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
     engine.module = torch.nn.Linear(4, 3)
     initial = {k: v.clone() for k, v in engine.module.state_dict().items()}
     engine.snapshot_reference_weights()
@@ -543,6 +552,7 @@ def test_reference_weights_carry_the_routers_expert_bias() -> None:
     bias is a buffer that moves every step and the top-k reads, so the
     reference has to keep the initial one; other buffers stay as they are."""
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
     engine.module = torch.nn.Module()
     engine.module.mlp = torch.nn.Module()
     engine.module.mlp.router = torch.nn.Linear(3, 4, bias=False)
@@ -707,6 +717,7 @@ def test_overlap_param_gather_is_refused_at_the_snapshot() -> None:
     """At setup, not after the first rollout: the reference forward would
     otherwise fail only once a whole rollout had been spent."""
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
     engine.module = torch.nn.Linear(2, 2)
     engine._overlap_param_gather = True
     with pytest.raises(NotImplementedError, match="overlap_param_gather"):
@@ -976,6 +987,7 @@ def test_native_pp_grpo_passes_sequence_normalization_under_dp_cp(
             return True, torch.tensor(1.0), None
 
     engine = object.__new__(MegatronNativeEngine)
+    engine.engine_config = {}
 
     engine._vocab_size = None  # set by initialize()
     engine._pp = 2

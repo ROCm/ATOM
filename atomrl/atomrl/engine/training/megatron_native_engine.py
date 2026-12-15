@@ -1606,20 +1606,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
         self,
         stack_experts: bool = False,
     ) -> Iterator[tuple[str, torch.Tensor]]:
-        """Stream the full model as (global_name, tensor) on every rank.
+        """Stream weights in stage order. All ranks must drain the stream.
 
-        At PP=1 this is the stage gather. At PP>1 each rank publishes metadata
-        (no gather), then stages take turns broadcasting one tensor at a time.
-        A lookahead queue of this stage's gathered tensors, capped by
-        ``ATOMRL_SYNC_PREFETCH_MB`` (default 1024; 0 disables), is filled
-        while receiving earlier stages and topped up before each of this
-        stage's own broadcasts, so gathers are queued on the GPU ahead of the
-        consumer (e.g. while it waits on a bucket ack). Refills depend only on
-        this stage's tensor sizes and the budget, so every rank in the stage
-        issues the same collectives in the same order -- provided the budget is
-        the same on every rank. It is read from each rank's environment, so the
-        ranks agree on the smallest value set anywhere (with a warning if they
-        differ) before the first refill.
+        By default every rank receives the full model. With an RDMA sink,
+        only that rank receives remote stages. With IPC consumers, PP groups
+        without a consumer keep only their own stage. TP/EP gathers still
+        run on all ranks. Prefetch overlaps local gathers with remote stages.
+        ATOMRL_SYNC_PREFETCH_MB defaults to 1024 and ATOMRL_SYNC_PP_CHUNK_MB
+        to 512. Zero disables prefetch or packing respectively.
         """
         from megatron.core import parallel_state as mpu
 
@@ -1635,7 +1629,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
         gathered_meta: list = [None] * pp
         dist.all_gather_object(gathered_meta, meta_local, group=pp_group)
 
-        budget = self._agreed_prefetch_mb() << 20
+        prefetch_mb, chunk_mb = self._agreed_export_limits_mb()
+        budget = prefetch_mb << 20
         own = self._stage_named_params(recipes)
         queue: deque[tuple[str, torch.Tensor]] = deque()
         queued_bytes = 0
@@ -1670,10 +1665,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 )
             return t
 
-        # One broadcast per run of tensors rather than per tensor: a MoE stage
-        # holds tens of thousands of expert tensors, each broadcast across nodes
-        # a latency rather than a bandwidth (Qwen3-235B at PP2: 200 s a sync).
-        chunk_bytes = self._agreed_pp_chunk_mb() << 20
+        # Group small expert tensors to amortize broadcast latency.
+        chunk_bytes = chunk_mb << 20
         sink = getattr(self, "export_sink_rank", None)
         if sink is not None:
             yield from self._stream_to_sink(
@@ -1776,49 +1769,40 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     yield from _pp_chunk_views(flat, metas, group)
 
     @staticmethod
-    def _agreed_pp_chunk_mb() -> int:
-        """``ATOMRL_SYNC_PP_CHUNK_MB`` (default 512; 0 = a broadcast per tensor),
-        the smallest set anywhere: every rank of a PP group must cut the same
-        chunks. Collective over the default group."""
-        local = int(os.environ.get("ATOMRL_SYNC_PP_CHUNK_MB", "512") or 0)
-        low = torch.tensor([local], dtype=torch.int64, device="cuda")
-        dist.all_reduce(low, op=dist.ReduceOp.MIN)
-        return max(0, int(low[0]))
+    def _agreed_export_limits_mb() -> tuple[int, int]:
+        """Agree on the lowest prefetch and PP chunk budgets in one collective.
 
-    @staticmethod
-    def _agreed_prefetch_mb() -> int:
-        """``ATOMRL_SYNC_PREFETCH_MB``, made identical on every rank.
-
-        The budget sets how many TP/EP gathers a rank issues between PP
-        broadcasts; ranks of one stage with different budgets issue collectives
-        in different orders and hang. Collective over the default group.
+        Prefetch changes the order of TP/EP gathers. Chunking changes the
+        number of PP transfers. Both have to match on every participant.
         """
-        local = int(os.environ.get("ATOMRL_SYNC_PREFETCH_MB", "1024") or 0)
-        bounds = torch.tensor([local, -local], dtype=torch.int64, device="cuda")
+        prefetch = max(0, int(os.environ.get("ATOMRL_SYNC_PREFETCH_MB", "1024") or 0))
+        chunk = max(0, int(os.environ.get("ATOMRL_SYNC_PP_CHUNK_MB", "512") or 0))
+        bounds = torch.tensor(
+            [prefetch, -prefetch, chunk, -chunk], dtype=torch.int64, device="cuda"
+        )
         dist.all_reduce(bounds, op=dist.ReduceOp.MAX)
-        hi, lo = int(bounds[0]), -int(bounds[1])
-        if hi != lo and dist.get_rank() == 0:
-            logger.warning(
-                "ATOMRL_SYNC_PREFETCH_MB differs across ranks (%d..%d MB); "
-                "using %d MB everywhere",
-                lo,
-                hi,
-                lo,
-            )
-        return lo
+        max_prefetch, neg_prefetch, max_chunk, neg_chunk = bounds.tolist()
+        if dist.get_rank() == 0:
+            for key, hi, lo in (
+                ("ATOMRL_SYNC_PREFETCH_MB", max_prefetch, -neg_prefetch),
+                ("ATOMRL_SYNC_PP_CHUNK_MB", max_chunk, -neg_chunk),
+            ):
+                if hi != lo:
+                    logger.warning(
+                        "%s differs across ranks (%d..%d MB), using %d MB everywhere",
+                        key,
+                        lo,
+                        hi,
+                        lo,
+                    )
+        return -neg_prefetch, -neg_chunk
 
     def _full_megatron_named_params(self):
-        """Reconstruct the COMPLETE model as (global_name, tensor) on every rank.
-
-        Each colocated rollout replica is TP=1/PP=1 and needs the whole model, so
-        a TP/PP>1 actor rank must gather across both axes: first all-gather within
-        the TP group, then broadcast each stage's (disjoint) params across the PP
-        group. Streams one tensor at a time. Must be called concurrently on all
-        actors (collective)."""
+        """Drain the dense export with the consumer rules of _full_named_params."""
         yield from self._full_named_params()
 
     def _full_megatron_named_params_moe(self, stack_experts: bool = False):
-        """Reconstruct the COMPLETE MoE model as (global_name, tensor) on every rank."""
+        """Drain the MoE export with the consumer rules of _full_named_params."""
         yield from self._full_named_params(stack_experts)
 
     def _router_bias_buffers(self):
@@ -1870,7 +1854,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         return out
 
     def get_per_tensor_param(self, **kwargs):
-        """Yield the whole model as (rollout_name, tensor), one tensor at a time.
+        """Yield rollout tensors in order for the configured export consumers.
 
         This is Lazy, and every tensor comes out of a collective, so the caller must
         drain the generator on every rank. Consuming it partially deadlocks.
@@ -2486,7 +2470,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             return self._update_policy(batch)
         finally:
             self.release_grad_buffers()
-            self.release_fp8_weight_caches()
+            if self._tfcfg.fp8:
+                self.release_fp8_weight_caches()
 
     def _update_policy(self, batch):
         if self._spec.pre_forward_check is not None:

@@ -1100,14 +1100,23 @@ def test_a_group_whose_prompt_fills_the_sequence_never_reaches_a_server() -> Non
     assert [r["prompt_token_ids"] for r in assembled] == [[1] * 6] * 2
 
 
-def test_atom_tp2_rejects_trainer_fp8_before_starting_receivers() -> None:
+@pytest.mark.parametrize("backend", ["auto", "rdma", "shared_folder"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_atom_tp2_rejects_trainer_fp8_before_starting_receivers(
+    backend, legacy
+) -> None:
     from atomrl.core.config import WeightSyncConfig
 
     trainer = _force_on_policy_trainer()
     trainer._ray_use_atom = True
     trainer._ray_rollout_mgr = SimpleNamespace(num_replicas=1, tensor_parallel_size=2)
     trainer._actor_wg = SimpleNamespace(num_workers=2)
-    trainer.config.weight_sync = WeightSyncConfig(fp8_quantize=True)
+    options = (
+        {"fp8_quantize": True} if legacy else {"fp8_quantization_location": "trainer"}
+    )
+    trainer.config.weight_sync = WeightSyncConfig(backend=backend, **options)
+    trainer._sync_weights_rdma = lambda mgr: pytest.fail("RDMA started")
+    trainer._sync_weights_safetensors = lambda mgr: pytest.fail("export started")
     with pytest.raises(RuntimeError, match="fp8_quantize.*vLLM"):
         trainer._sync_weights_ipc()
 
