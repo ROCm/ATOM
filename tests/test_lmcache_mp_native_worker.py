@@ -193,6 +193,21 @@ def test_dcp8_transfers_local_pages_with_the_full_native_image(loading):
     ]
 
 
+@pytest.mark.parametrize("loading", [False, True])
+def test_a_native_transfer_hands_lmcache_the_cached_key_tuple(worker, loading):
+    """The native-state spec carries the worker copy's cached tuple too."""
+    import array
+
+    from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens, WorkerTokens
+
+    req = request(loading=loading)
+    req.token_ids = ShippedTokens(0, 16, array.array("i", range(1000, 1016)))
+    WorkerTokens().resolve(SimpleNamespace(requests=[req], token_drops=()))
+    cached = req.token_ids.as_tuple()
+    (worker._submit_load if loading else worker._submit_save)(req, object())
+    assert worker.submitted[0].token_ids is cached
+
+
 def test_store_transmits_page_zero_as_real_native_unit(worker):
     req = request()
     worker._submit_save(req, object())

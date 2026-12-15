@@ -44,10 +44,14 @@ def test_key_tokens_equal_the_whole_prefix_list_as_the_prefix_grows():
     seq = _seq(70_000)
     shipper, worker = TokenShipper(), WorkerTokens()
     ends = [1024, 1024, 4096, 9000, 9000, 32768, 70_000]
+    prev: tuple = ()
     for end, (req,) in _ship(shipper, [worker], seq, ends):
         got = key_tokens(req.token_ids)
         assert isinstance(got, tuple)
         assert got == tuple(token_list(req.token_ids)) == tuple(seq.token_ids[:end])
+        # extended by the new tokens: the earlier ints are the same objects
+        assert all(a is b for a, b in zip(prev, got))
+        prev = got
 
 
 def test_a_shorter_prefix_asked_after_a_longer_one():
@@ -142,6 +146,8 @@ def test_the_next_turn_starts_from_the_last_turns_tuple():
     assert t2 == tuple(nxt.token_ids[:11264])
     assert t2[:8192] == t1
     assert worker._held[2]._prefix is t2
+    # the last turn's ints themselves, not converted again
+    assert all(a is b for a, b in zip(t1, t2))
 
 
 @pytest.mark.parametrize("at", [0, 100, 4095])

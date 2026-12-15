@@ -1811,6 +1811,29 @@ def _unprovable_request(kind: str) -> LMCacheReqMeta:
 
 
 @pytest.mark.parametrize("kind", ["load", "save"])
+def test_a_transfer_hands_lmcache_the_cached_key_tuple(fake_lmcache_modules, kind):
+    """A transfer's spec carries the worker copy's cached tuple (`key_tokens`),
+    which LMCache's `tuple(spec.token_ids)` returns as is: no list rebuilt."""
+    import array
+
+    from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens
+
+    adapter = _WorkerAdapter()
+    worker = _worker(adapter, off_step=False)
+    request = _unprovable_request(kind)
+    request.token_ids = ShippedTokens(0, 16, array.array("i", range(1000, 1016)))
+    worker._tokens.resolve(SimpleNamespace(requests=[request], token_drops=()))
+    cached = request.token_ids.as_tuple()
+    if kind == "load":
+        worker._submit_load(request, _step_event(worker))
+        op = adapter.loads[0][1]
+    else:
+        worker._submit_save(request, _step_event(worker))
+        op = adapter.saves[0][1]
+    assert op.token_ids is cached and tuple(op.token_ids) is cached
+
+
+@pytest.mark.parametrize("kind", ["load", "save"])
 def test_worker_unprovable_submission_is_never_released_on_a_clock(
     fake_lmcache_modules, monkeypatch, kind, off_step
 ):
@@ -3213,8 +3236,9 @@ def test_the_vllm_plugin_path_resolves_shipped_tokens():
 
 
 def test_resolve_does_not_copy_the_prefix():
-    """`resolve` only extends the worker copy; the list is built where a
-    transfer is submitted, and the prefix it names survives later shipments."""
+    """`resolve` only extends the worker copy; a transfer's key tuple is built
+    where it is submitted (`key_tokens`), and the prefix it names survives
+    later shipments."""
     import array
 
     from atom.kv_transfer.offload.mp.token_shipping import TokenPrefix
