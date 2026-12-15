@@ -44,6 +44,7 @@ from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.mooncake import send_process as sp
 from atom.kv_transfer.disaggregation.staging_config import staging_reserve_bytes
 from atom.kv_transfer.disaggregation.types import (
+    ConnectorMetadata,
     KVTransferRegion,
     KVTransferTensors,
     PageRegion,
@@ -679,7 +680,7 @@ def test_the_child_hands_the_stage_slot_regions_to_its_connector(pool, monkeypat
 
     class Connector:
         @classmethod
-        def create(cls, state, views, done, slots=(), num_slots=0):
+        def create(cls, state, views, done, slots=(), num_slots=0, safe=None):
             created.append((sorted(views), slots, num_slots))
             return cls()
 
@@ -1101,3 +1102,191 @@ def test_stage_before_registration_has_nothing_to_send():
     stage = send_stage()
     assert stage._send_process is None
     stage.record_kv_cache_ready(["warmup-0"])
+
+
+# ---- T7: an aborted send, retired by the send process ----
+#
+# The send process serves the stage's writes, so it alone knows when none of an
+# aborted request's runs: the stage hands it prefill's abort, decode's notice
+# reaches it directly, and its report crosses back. These run the stage the
+# factory builds and its real send process on this CPU host
+# (`children.served_on_cpu`: a stub engine, and a transfer that holds until the
+# test lets it go).
+
+XFER = "xfer-a"
+# What register_kv_caches sets on a stage: one 64-byte page region.
+ON_CPU = {
+    "_num_local_layers": 1, "num_blocks": 4, "block_len": 64,
+    "_per_block_bytes_list": [64], "_block_region_roles": [None],
+    "_block_head_major_runs": [None], "_block_unit_specs": None,
+    "_block_region_consumer_indices": None,
+}  # fmt: skip
+
+
+class Decode:
+    """Decode's end of a producer stage: write requests and abort notices to
+    its write listener, write-dones back."""
+
+    def __init__(self, port):
+        self.context = zmq.Context()
+        self.to_stage = self.context.socket(zmq.DEALER)
+        self.to_stage.setsockopt(zmq.LINGER, 0)
+        self.to_stage.connect(f"tcp://127.0.0.1:{port}")
+        self.inbox = self.context.socket(zmq.ROUTER)
+        self.inbox.setsockopt(zmq.LINGER, 0)
+        self.inbox.setsockopt(zmq.RCVTIMEO, 30_000)
+        self.port = self.inbox.bind_to_random_port("tcp://127.0.0.1")
+        self.seen = set()
+
+    def request(self, request_id, transfer_id=XFER):
+        request = {
+            "request_id": request_id,
+            "transfer_id": transfer_id,
+            "notify_host": "127.0.0.1",
+            "notify_port": self.port,
+            "write_nonce": 1,
+        }
+        self.to_stage.send_multipart([mc.MSG_WRITE_REQUEST, msgpack.dumps(request)])
+
+    def notice(self, transfer_id=XFER):
+        notice = msgpack.dumps({"transfer_id": transfer_id})
+        self.to_stage.send_multipart([mc.MSG_ABORT, notice])
+
+    def write_done(self):
+        """(request, success) of the next write-done; a rank sends each one
+        three times."""
+        while True:
+            parts = self.inbox.recv_multipart()
+            assert parts[1] == mc.MSG_WRITE_DONE
+            done = msgpack.loads(parts[-1])
+            got = done["request_id"], done["success"]
+            if got not in self.seen:
+                self.seen.add(got)
+                return got
+
+    def close(self):
+        self.to_stage.close()
+        self.inbox.close()
+        self.context.term()
+
+
+@pytest.fixture
+def served(spawnable, monkeypatch, tmp_path):
+    """``served(pp_rank, pp_size)``: a factory-built send-process stage at that
+    placement, its send process serving, and decode's end of it."""
+    made = []
+
+    def serve(pp_rank=1, pp_size=2):
+        executor, context = mc.ThreadPoolExecutor, mc.zmq.Context
+        config = minimax_config(pp_rank, pp_size)
+        stage, _ = stage_connector(monkeypatch, send_process=True, config=config)
+        monkeypatch.setattr(mc, "ThreadPoolExecutor", executor)
+        monkeypatch.setattr(mc.zmq, "Context", context)  # decode's sockets
+        stage.__dict__.update(ON_CPU, _start_layer=pp_rank)
+        stage._side_channel_port = free_port()
+        stage._transfers_state = False
+        monkeypatch.setattr(sp, "export_views", lambda views, handles=None: (b"", []))
+        monkeypatch.setattr(sp, "child_main", children.served_on_cpu)
+        monkeypatch.setenv(children.GATE, str(tmp_path))
+        pages = {0: torch.zeros(4 * 64, dtype=torch.uint8)}
+        stage._send_process = sp.start(stage, pages)
+        decode = Decode(stage._side_channel_port)
+        made.append((stage, decode))
+        return stage, decode
+
+    yield serve
+    for stage, decode in made:
+        decode.close()
+        try:
+            stage.close()
+        finally:
+            stage._send_process.proc.kill()
+
+
+def gate(tmp_path, mark, request_id):
+    return (tmp_path / f"{mark}-{request_id}").exists()
+
+
+def await_mark(tmp_path, mark, request_id):
+    deadline = time.monotonic() + 60
+    while not gate(tmp_path, mark, request_id):
+        assert time.monotonic() < deadline, f"no {mark} for {request_id}"
+        time.sleep(0.02)
+
+
+def prefill_abort(stage, transfer_id=XFER):
+    """Prefill's abort, as the stage takes it: in a step's metadata."""
+    meta = ConnectorMetadata()
+    meta.reqs_not_processed = {transfer_id}
+    stage.start_load_kv(meta)
+
+
+def reports(stage, seconds=1.0, until=None):
+    """What the stage reports over ``seconds``, or up to 60 s until ``until``
+    has been: ids it frees (finished_sending) and ids it calls safe
+    (`pd_source_safe`), each with how many times."""
+    freed, safe = [], []
+    deadline = time.monotonic() + (60 if until else seconds)
+    while time.monotonic() < deadline:
+        out = stage.get_finished()
+        freed += out.finished_sending
+        safe += [
+            c.operation_id
+            for c in out.connector_completions
+            if c.channel == "pd_source_safe" and c.succeeded
+        ]
+        if until and until in freed + safe:
+            break
+        time.sleep(0.02)
+    return freed, safe
+
+
+def test_an_abort_before_any_write_is_safe_at_once_and_refuses_later_writes(served):
+    stage, decode = served()
+    prefill_abort(stage)
+    assert reports(stage, until=XFER) == ([], [XFER])
+    decode.request("decode-1")
+    assert decode.write_done() == ("decode-1", False)
+    assert reports(stage) == ([], []), "reported once"
+
+
+def test_an_abort_mid_write_is_safe_only_once_the_write_ends(served, tmp_path):
+    stage, decode = served()
+    decode.request("decode-1")
+    await_mark(tmp_path, "started", "decode-1")
+    prefill_abort(stage)
+    assert reports(stage) == ([], []), "safe under a running write"
+    decode.request("decode-2")  # after the abort: refused, never started
+    assert decode.write_done() == ("decode-2", False)
+    (tmp_path / "go-decode-1").touch()
+    assert decode.write_done() == ("decode-1", True)
+    assert reports(stage, until=XFER) == ([], [XFER])
+    assert not gate(tmp_path, "started", "decode-2")
+
+
+def test_decode_notice_to_the_send_process_reaches_the_stage_once(served):
+    stage, decode = served()
+    decode.notice()
+    assert reports(stage, until=XFER) == ([], [XFER])
+    prefill_abort(stage)  # told twice: no second report
+    decode.request("decode-1")
+    assert decode.write_done() == ("decode-1", False)
+    assert reports(stage) == ([], [])
+
+
+def test_a_single_stage_abort_frees_its_saved_prefill_through_the_send_process(
+    served, tmp_path
+):
+    """At TP-TP the stage hands its saved prefill to the send process, which
+    reports the aborted send freed (finished_sending) once its write ends."""
+    stage, decode = served(pp_rank=0, pp_size=1)
+    meta = ConnectorMetadata()
+    meta.reqs_to_save[XFER] = ConnectorMetadata._build_req_meta(XFER, [1, 2], {})
+    stage.start_load_kv(meta)
+    decode.request("decode-1")
+    await_mark(tmp_path, "started", "decode-1")
+    prefill_abort(stage)
+    assert reports(stage) == ([], [])
+    (tmp_path / "go-decode-1").touch()
+    assert decode.write_done() == ("decode-1", True)
+    assert reports(stage, until=XFER) == ([XFER], [])

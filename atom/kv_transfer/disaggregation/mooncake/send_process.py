@@ -32,8 +32,8 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-READY, SAVED, STOP = "ready", "saved", "stop"
-BOUND, DONE, FATAL = "bound", "done", "fatal"
+READY, SAVED, ABORT, STOP = "ready", "saved", "abort", "stop"
+BOUND, DONE, SAFE, FATAL = "bound", "done", "safe", "fatal"
 # Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
 # staging, warm-up and bind. A child that dies is seen at once (EOF).
 BOUND_TIMEOUT_S = 300.0
@@ -165,7 +165,7 @@ def start(
 
 class StageLink:
     """The stage's end: the child, the relay thread (the only writer to the
-    child) and the DONE / FATAL reader (the stage's main thread only)."""
+    child) and the DONE / SAFE / FATAL reader (the stage's main thread only)."""
 
     def __init__(self, spec: SendProcessSpec) -> None:
         from atom.utils import get_mp_context
@@ -222,6 +222,9 @@ class StageLink:
     def ready(self, event, req_ids: list) -> None:
         self._queue.put((READY, (event, list(req_ids))))
 
+    def abort(self, transfer_ids) -> None:
+        self._queue.put((ABORT, list(transfer_ids)))
+
     def _relay_loop(self) -> None:
         try:
             while True:
@@ -233,26 +236,27 @@ class StageLink:
                 self._to_child.send((kind, payload))
                 if kind == STOP:
                     return
-        except BaseException as exc:  # noqa: BLE001 - raised by poll_done
+        except BaseException as exc:  # noqa: BLE001 - raised by poll
             self._error = exc
 
-    def poll_done(self) -> set:
-        """Transfers released since the last call; raises once the child or the
-        relay is gone. The stage's main thread, once per step."""
+    def poll(self) -> tuple[set, set]:
+        """Transfers released (DONE) and aborted ones this PP stage's child
+        serves no write of (SAFE) since the last call; raises once the child or
+        the relay is gone. The stage's main thread, once per step."""
         if self._error is not None:
             raise RuntimeError(f"{self.label} relay failed") from self._error
-        done: set = set()
+        reported: dict[str, set] = {DONE: set(), SAFE: set()}
         try:
             while self._from_child.poll(0):
                 kind, payload = self._from_child.recv()
-                if kind != DONE:
+                if kind not in reported:
                     raise RuntimeError(f"{self.label} failed: {payload}")
-                done.update(payload)
+                reported[kind].update(payload)
         except EOFError as exc:
             raise RuntimeError(f"{self.label} exited ({self.proc.exitcode})") from exc
         if not self.proc.is_alive():
             raise RuntimeError(f"{self.label} exited ({self.proc.exitcode})")
-        return done
+        return reported[DONE], reported[SAFE]
 
     def close(self) -> None:
         """STOP behind the queued hand-offs, then the child is gone."""
@@ -325,11 +329,20 @@ def stage_class():
         def cache_saved_prefills(self, entries: dict) -> None:
             self._send_process.saved(entries)
 
+        def _abort_transfers(self, transfer_ids) -> None:
+            """Prefill's abort, to the send process: it serves this stage's
+            writes, so it refuses the later ones and reports each send once none
+            of its writes runs. This process sees no write and reports none."""
+            if transfer_ids and self._send_process is not None:
+                self._send_process.abort(transfer_ids)
+
         def get_finished(self):
-            released = self._send_process.poll_done()  # raises once it is gone
+            released, safe = self._send_process.poll()  # raises once it is gone
             if released:
                 with self._completion_lock:
                     self.done_sending.update(released)
+            for transfer_id in safe:
+                self._mark_source_safe(transfer_id)
             return super().get_finished()
 
         def close(self) -> None:
@@ -377,13 +390,22 @@ def _connector_class():
 
         @classmethod
         def create(
-            cls, state: dict, views: dict, done, slots=(), num_slots: int = 0
+            cls,
+            state: dict,
+            views: dict,
+            done,
+            slots=(),
+            num_slots: int = 0,
+            safe=None,
         ) -> SendProcessConnector:
+            """``done`` / ``safe``: report a transfer released, or an aborted one
+            this PP stage serves no write of, to the stage."""
             self = object.__new__(cls)  # no TP / DP group in this process
             self.is_producer, self.is_consumer = True, False
             self._init_transfer_state()
             self.__dict__.update(state)
             self._done, self._transfer = done, threading.local()
+            self._safe = safe
             self._ready = ReadyTable(mc.KV_CACHE_READY_EXPIRED_MAX)
             if sorted(views) != list(range(len(self._per_block_bytes_list))):
                 raise RuntimeError("the send process needs one view per block region")
@@ -496,6 +518,9 @@ def _connector_class():
         def _mark_done_sending(self, transfer_id) -> None:
             self._done(transfer_id)
 
+        def _mark_source_safe(self, transfer_id) -> None:
+            self._safe(transfer_id)
+
     return SendProcessConnector
 
 
@@ -577,6 +602,7 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
             lambda tid: report(DONE, [tid]),
             _open_slot_regions(spec, opened),
             spec.num_slots,
+            safe=lambda tid: report(SAFE, [tid]),
         )
         listener = connector.serve()
     except BaseException as exc:
@@ -598,7 +624,7 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
 
 
 def _follow_stage(connector, from_stage) -> None:
-    """Apply the stage's READY and SAVED until STOP or the stage is gone."""
+    """Apply the stage's READY, SAVED and ABORT until STOP or the stage is gone."""
     while True:
         try:
             kind, payload = from_stage.recv()
@@ -608,5 +634,9 @@ def _follow_stage(connector, from_stage) -> None:
             connector._ready.mark(payload)
         elif kind == SAVED:
             connector.cache_saved_prefills(payload)
+        elif kind == ABORT:
+            # As the in-process listener does: refuse later writes, report each
+            # send once none of its writes runs.
+            connector._abort_transfers(payload)
         else:
             return
