@@ -8,8 +8,13 @@ more threads than torch already gives it."""
 from types import SimpleNamespace
 
 import pytest
+from aiter_stub import stubbed_aiter
 
+import atom.utils
 from atom.utils import numa_utils
+
+with stubbed_aiter():
+    from atom.model_engine import async_proc
 
 
 def _config(tp=1, pcp=1, pp=1, dp=1):
@@ -73,3 +78,35 @@ def test_fewer_threads_are_not_raised(threads):
     threads["n"] = 2
     numa_utils.cap_worker_threads(_config(tp=8))
     assert threads["n"] == 2
+
+
+def test_worker_start_caps_its_threads(monkeypatch):
+    """A model-runner worker hands its config to the cap at start, before it
+    builds anything (the rest of `AsyncIOProc.__init__` is cut off here)."""
+
+    class Stop(Exception):
+        pass
+
+    seen = []
+
+    def cap(config):
+        seen.append(config)
+        raise Stop
+
+    monkeypatch.setattr(atom.utils, "enable_orphan_reaping", lambda: True)
+    for name in (
+        "worker_process_name",
+        "set_process_title",
+        "tune_gc",
+        "maybe_attach_gc_debug_callback",
+        "local_device_index",
+        "numa_bind_to_node",
+    ):
+        monkeypatch.setattr(async_proc, name, lambda *a, **k: None)
+    monkeypatch.setattr(async_proc, "cap_worker_threads", cap)
+    config = _config(tp=8)
+    with pytest.raises(Stop):
+        async_proc.AsyncIOProc(
+            "w", None, 0, "x.Runner", 0, None, None, config, rpc_output_addr="ipc://x"
+        )
+    assert seen == [config]
