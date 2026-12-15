@@ -216,7 +216,7 @@ def validate_stream_options(stream: bool | None, stream_options: Any) -> None:
         raise ValueError("stream_options.include_usage must be a boolean")
 
 
-# The sampling a deployment with ATOM_FIXED_SAMPLING_PARAMS serves, as
+# The sampling Chat Completions serves with ATOM_FIXED_SAMPLING_PARAMS, as
 # (lowest, highest) per field a client sets: the Kimi API's contract.
 FIXED_SAMPLING = {
     "temperature": (0.0, 1.0),
