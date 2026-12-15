@@ -36,7 +36,7 @@ from atom.quant_spec import LayerQuantConfig, should_skip_online_quant
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 
-_FLYDSL_DUAL_NORM = os.getenv("ATOM_V41_FLYDSL_DUAL_NORM") == "1"
+_FLYDSL_DUAL_NORM = os.getenv("ATOM_FLYDSL_DUAL_RMSNORM_MXFP8") == "1"
 
 
 def silu(input: Tensor, inplace: bool = False) -> Tensor:
@@ -1495,7 +1495,7 @@ class DualRMSNormMXFP8:
         )
         result = None
         if _FLYDSL_DUAL_NORM:
-            from aiter.ops.flydsl.v41_dual_norm import dual_norm
+            from aiter.ops.flydsl.dual_rmsnorm_mxfp8 import dual_norm
 
             result = dual_norm(*inputs, amax_floor=self.amax_floor)
         if result is None:
