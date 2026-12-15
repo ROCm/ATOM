@@ -67,6 +67,15 @@ logger = logging.getLogger("atom")
 _LOOKUP_REUSE_S = 1.0
 # Store lookups an arrival batch may queue at once (`offer_lookups`).
 _MAX_OFFERS_PER_BATCH = 64
+# ATOM_STORE_COEVICT_ORPHANS: seconds a truncating hole must have been seen
+# before the rank objects past it are removed. A slower PP stage still writing
+# that chunk is not a hole; a premature removal costs only a re-put by the next
+# prefill of the prefix, which checks each rank's chunks again before it puts.
+_COEVICT_HOLE_GRACE_S = 5.0
+# Holes remembered for that grace, oldest dropped first.
+_COEVICT_HOLES_CAP = 4096
+# Orphan removals queued at once on the removal worker; more are skipped.
+_COEVICT_QUEUE_LIMIT = 64
 
 
 def require_monotonic_clock_id() -> str:
@@ -156,6 +165,25 @@ class _StoreLookup(StoreLookupBase):
         self.image_probe = None
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
         self._found_lock = threading.Lock()
+        # ATOM_STORE_COEVICT_ORPHANS (`_lookup_coevict`).
+        self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)
+        self._coevict_lock = threading.Lock()
+        self._coevict_executor: DaemonExecutor | None = None
+        # Hole key -> time.monotonic() it was first seen truncating a hit.
+        self._holes: OrderedDict[str, float] = OrderedDict()
+        self._probe_warned = False
+        self._next_coevict_warning_at = 0.0
+        # Orphan objects removed, refused or failed, and skipped (queue full).
+        self.orphan_removed = 0
+        self.orphan_remove_failed = 0
+        self.orphan_remove_skipped = 0
+        if self._coevict:
+            logger.info(
+                "Mooncake Store offload: ATOM_STORE_COEVICT_ORPHANS on: lookups "
+                "lease only the hit's chunks and remove the rank objects past a "
+                "hit another rank truncated (hole seen >= %.0fs, not forced)",
+                _COEVICT_HOLE_GRACE_S,
+            )
 
     def lookup(self, seq: Any, lookup_id: str | None = None) -> int | None:
         """Tokens of ``seq``'s prompt prefix the Store holds on every rank.
@@ -176,6 +204,10 @@ class _StoreLookup(StoreLookupBase):
         keys = self._rank_keys(hashes, 0, chunks)
         probe = self.image_probe
         images, image_keys = probe.keys(seq) if probe is not None else ([], [])
+        if self._coevict:
+            return self._lookup_coevict(
+                hashes, chunks, keys, images, image_keys, lookup_id, started
+            )
         merged = self._ask(keys + image_keys)
         if merged is None:
             return None
@@ -208,14 +240,244 @@ class _StoreLookup(StoreLookupBase):
                 (time.perf_counter() - started) * 1000,
             )
         if probe is not None and lookup_id is not None:
-            found = probe.present(images, image_codes)
-            with self._found_lock:
-                self._found_images[lookup_id] = found
-                self._found_images.move_to_end(lookup_id)
-                # A lookup whose request never reaches admission leaves one.
-                while len(self._found_images) > _FOUND_IMAGES_CAP:
-                    self._found_images.popitem(last=False)
+            self._keep_found_images(lookup_id, probe.present(images, image_codes))
         return hit
+
+    def _keep_found_images(self, lookup_id: str, found: list[int]) -> None:
+        with self._found_lock:
+            self._found_images[lookup_id] = found
+            self._found_images.move_to_end(lookup_id)
+            # A lookup whose request never reaches admission leaves one.
+            while len(self._found_images) > _FOUND_IMAGES_CAP:
+                self._found_images.popitem(last=False)
+
+    # -- ATOM_STORE_COEVICT_ORPHANS ----------------------------------------
+    def _lookup_coevict(
+        self,
+        hashes: bytes,
+        chunks: int,
+        keys: list[str],
+        images: list[int],
+        image_keys: list[str],
+        lookup_id: str | None,
+        started: float,
+    ) -> int | None:
+        """`lookup` with ``ATOM_STORE_COEVICT_ORPHANS``: no lease past the hit,
+        and the rank objects past a truncated hit removed.
+
+        1. Every pool is asked for every chunk key with ``batch_probe_key``
+           and no lease mode, which leaves the keys' lease deadlines -- the
+           master's eviction order -- as they were. The hit is computed from
+           that answer exactly as `lookup` does. Then only every rank's chunks
+           ``[0, hit)`` (and the state images) are asked with the leasing
+           ``batch_is_exist``, which grants the read lease the load relies
+           on; a chunk lost between the two calls shortens the hit, never
+           lengthens it. A chunk past the first hole of any rank is never
+           leased by a lookup, so it ages out in the master's lease order
+           instead of being kept alive by every probe of its prefix. On a
+           Mooncake build without ``batch_probe_key`` the chunks are asked
+           with ``batch_is_exist`` as without the switch (warned once).
+        2. A hit some rank truncated leaves the other ranks' chunks past it
+           (and the truncating rank's own past its hole) unusable: a chunk key
+           is the content hash of its chunk chained from chunk 0 (and the
+           sequence's cache seed, the media salt), so the object of chunk
+           ``k`` serves only prompts whose chunks ``0..k`` are the same, and
+           every such prompt needs chunk ``hit`` on every rank too. Those
+           objects are removed, per pool, as that pool reported them present,
+           on a background worker (`_remove_orphans`). Nothing below index
+           ``hit`` is ever removed.
+
+           The removal waits until each truncating hole was seen at least
+           `_COEVICT_HOLE_GRACE_S` earlier: a hole may be a chunk a slower PP
+           stage is still putting. It is not forced, so an object under a read
+           lease -- a save's own existence check that decided not to put it,
+           a load another server dispatched -- is refused and stays. It runs
+           only when every configured pool answered the probe: a pool paused,
+           unreached or tainted would make its ranks' keys look absent.
+           Exceptions to "nobody else needs it": a different cache seed or
+           layout namespace yields different keys altogether, so nothing is
+           shared across them; a removal that races a re-put of the hole
+           chunk costs one re-put of the removed chunks by the next prefill,
+           whose save checks every rank's chunks again before it puts.
+        """
+        pools = self._pools_to_ask()
+        use_probe = bool(pools) and all(
+            getattr(pool.client, "can_probe", False) for pool in pools
+        )
+        if pools and not use_probe and not self._probe_warned:
+            self._probe_warned = True
+            logger.warning(
+                "Mooncake Store offload: ATOM_STORE_COEVICT_ORPHANS: this Mooncake "
+                "build has no batch_probe_key; lookups lease every chunk they ask "
+                "as without the switch (orphans are still removed)"
+            )
+        asked = keys if use_probe else keys + image_keys
+        answers: list[list[int]] = []
+        if any(pool.tainted for pool in self._pools):
+            answers.append([0] * len(asked))
+        per_pool = (
+            self._exists_on(pools, asked, method="probe" if use_probe else "exists")
+            if pools
+            else []
+        )
+        answers += [answer for answer in per_pool if answer is not None]
+        merged = self._merge(answers)
+        if merged is None:
+            return None
+        held, bound = self._rank_prefixes(merged[: len(keys)], chunks)
+        probe_hit = min(held)
+        if min(bound) != probe_hit:
+            logger.debug(
+                "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d: keys no pool answered "
+                "decide the hit (%d to %d chunks); no answer",
+                lookup_id,
+                chunks,
+                probe_hit,
+                min(bound),
+            )
+            return None
+        hit_chunks = probe_hit
+        image_codes = merged[len(keys) :]
+        if use_probe:
+            # Lease what the load reads: every rank's chunks [0, hit).
+            lease_keys = self._rank_keys(hashes, 0, hit_chunks) + image_keys
+            leased = self._ask(lease_keys) if lease_keys else []
+            if leased is None:
+                return None
+            if hit_chunks:
+                hit_chunks = min(
+                    self._rank_prefixes(
+                        leased[: len(lease_keys) - len(image_keys)], hit_chunks
+                    )[0]
+                )
+            image_codes = leased[len(lease_keys) - len(image_keys) :]
+        self._count_lookup(sum(present - probe_hit for present in held))
+        # Every configured pool answered every key: a pool not asked, or one
+        # that erred on a key, may hold what the merge calls absent.
+        complete = len(pools) == len(self._pools) and all(
+            answer is not None and min(answer, default=0) >= 0 for answer in per_pool
+        )
+        if complete and probe_hit < chunks:
+            self._coevict_orphans(keys, chunks, probe_hit, held, pools, per_pool)
+        hit = hit_chunks * self._chunk_tokens
+        logger.debug(
+            "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d keys=%d hit=%d probe_hit=%d "
+            "elapsed_ms=%.2f",
+            lookup_id,
+            chunks,
+            len(keys),
+            hit,
+            probe_hit * self._chunk_tokens,
+            (time.perf_counter() - started) * 1000,
+        )
+        probe = self.image_probe
+        if probe is not None and lookup_id is not None:
+            self._keep_found_images(lookup_id, probe.present(images, image_codes))
+        return hit
+
+    def _coevict_orphans(
+        self,
+        keys: list[str],
+        chunks: int,
+        hit: int,
+        held: list[int],
+        pools: list[_PoolLookups],
+        per_pool: list[list[int] | None],
+    ) -> None:
+        """Queue the removal of each pool's objects of chunks ``[hit, chunks)``.
+
+        Only once every hole truncating the hit (the key of chunk ``hit`` on
+        each rank whose run ends there) was first seen `_COEVICT_HOLE_GRACE_S`
+        ago or earlier; a lookup with orphans remembers the holes it sees.
+        """
+        work = []
+        for pool, codes in zip(pools, per_pool):
+            orphans = [
+                keys[rank * chunks + index]
+                for rank in range(self._world)
+                for index in range(hit, chunks)
+                if codes[rank * chunks + index] == 1
+            ]
+            if orphans:
+                work.append((pool, orphans))
+        if not work:
+            return
+        now = time.monotonic()
+        holes = [
+            keys[rank * chunks + hit]
+            for rank in range(self._world)
+            if held[rank] == hit
+        ]
+        with self._coevict_lock:
+            ripe = True
+            for hole in holes:
+                first = self._holes.setdefault(hole, now)
+                ripe = ripe and now - first >= _COEVICT_HOLE_GRACE_S
+            while len(self._holes) > _COEVICT_HOLES_CAP:
+                self._holes.popitem(last=False)
+            if not ripe:
+                return
+            for hole in holes:
+                self._holes.pop(hole, None)
+            if self._coevict_executor is None:
+                self._coevict_executor = DaemonExecutor(
+                    "mooncake-store-coevict", limit=_COEVICT_QUEUE_LIMIT
+                )
+            executor = self._coevict_executor
+        for pool, orphans in work:
+            if executor.submit(self._remove_orphans, pool, orphans) is None:
+                with self._coevict_lock:
+                    self.orphan_remove_skipped += len(orphans)
+
+    def _remove_orphans(self, pool: _PoolLookups, orphans: list[str]) -> None:
+        """Remove ``orphans`` from ``pool``, unforced; failures are counted and
+        logged (at most once a minute), never raised."""
+        client, failure = pool.client, None
+        try:
+            if client is None:
+                raise RuntimeError("the pool's client is closed")
+            codes = client.remove_many(orphans, force=False)
+        except Exception as exc:  # noqa: BLE001  # best effort
+            codes, failure = None, exc
+        removed = sum(1 for code in codes or () if code == 0)
+        failed = len(orphans) - removed
+        with self._coevict_lock:
+            self.orphan_removed += removed
+            self.orphan_remove_failed += failed
+            now = time.monotonic()
+            warn = failed and now >= self._next_coevict_warning_at
+            if warn:
+                self._next_coevict_warning_at = now + _LOOKUP_WARNING_INTERVAL_S
+        if not failed:
+            return
+        if codes is None:
+            message = f"raised {failure!r}"
+        else:
+            first = next(code for code in codes if code != 0)
+            message = f"refused {failed}, first {store_client.describe(first)}"
+        (logger.warning if warn else logger.debug)(
+            "Mooncake Store offload: removing %d orphan object(s) from the pool "
+            "at %s %s; ignored",
+            len(orphans),
+            pool.pool.master,
+            message,
+        )
+
+    def _count_lookup(self, stranded: int) -> None:
+        logged_at = self._next_stats_at
+        super()._count_lookup(stranded)
+        if self._coevict and self._next_stats_at != logged_at:
+            with self._coevict_lock:
+                counts = (
+                    self.orphan_removed,
+                    self.orphan_remove_failed,
+                    self.orphan_remove_skipped,
+                )
+            logger.info(
+                "[OFFLOAD-LOOKUP-STATS] orphan_removed=%d orphan_remove_failed=%d "
+                "orphan_remove_skipped=%d",
+                *counts,
+            )
 
     def take_found_images(self, lookup_id: str) -> list[int]:
         """The state images `lookup_id`'s last lookup found, once."""
@@ -262,6 +524,8 @@ class _StoreLookup(StoreLookupBase):
         for pool in self._pools:
             if pool.executor is not None:
                 pool.executor.shutdown()
+        if self._coevict_executor is not None:
+            self._coevict_executor.shutdown()
 
     def _ask(self, keys: list[str]) -> list[int | None] | None:
         """Per key: 1 if a pool holds it, 0 if a pool answered and none holds
@@ -275,6 +539,11 @@ class _StoreLookup(StoreLookupBase):
             answers += [
                 answer for answer in self._exists_on(pools, keys) if answer is not None
             ]
+        return self._merge(answers)
+
+    @staticmethod
+    def _merge(answers: list[list[int]]) -> list[int | None] | None:
+        """`_ask`'s merge of per-pool codes; None when no pool answered."""
         if not answers:
             return None
         merged: list[int | None] = []
@@ -302,18 +571,22 @@ class _StoreLookup(StoreLookupBase):
         ]
 
     def _exists_on(
-        self, pools: list[_PoolLookups], keys: list[str]
+        self, pools: list[_PoolLookups], keys: list[str], method: str = "exists"
     ) -> list[list[int] | None]:
         """Each pool's codes for ``keys``, concurrently.
 
         None for a pool that raised or could not say whether it carries the
         taint marker, and all 0 for one that does. A pool that raised or
-        answered an error is paused (`pause_lookups`).
+        answered an error is paused (`pause_lookups`). ``method`` is the client's
+        ``exists`` (leasing) or ``probe`` (no lease).
         """
         asked = [STORE_TAINT_KEY, *keys]
         asked_at = time.monotonic()
         futures = (
-            [pool.executor.submit(pool.client.exists, asked) for pool in pools]
+            [
+                pool.executor.submit(getattr(pool.client, method), asked)
+                for pool in pools
+            ]
             if all(pool.executor is not None for pool in pools)
             else None
         )
@@ -323,7 +596,7 @@ class _StoreLookup(StoreLookupBase):
                 taint, *codes = (
                     futures[index].result()
                     if futures is not None
-                    else pool.client.exists(asked)
+                    else getattr(pool.client, method)(asked)
                 )
             except Exception as exc:  # noqa: BLE001  # the pool is not asked a while
                 self._warn(
