@@ -7,23 +7,33 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
-# ruff: noqa: E501
 
 import torch
-
 import triton
 import triton.language as tl
 
 from .index import prepare_chunk_indices
+from .utils import is_validated_amd_wave32
+
+_WY_AUTOTUNE_CONFIGS = (
+    [
+        # Measured on gfx1201 (T=2048/8192): nw=2, ns=1 eliminates 300-316B
+        # VGPR scratch spill (VGPR 256 -> 240, Scr=0B).
+        triton.Config({}, num_warps=2, num_stages=1),
+        triton.Config({}, num_warps=2, num_stages=2),
+    ]
+    if is_validated_amd_wave32()
+    else [
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in [2, 4, 8]
+        for num_stages in [2, 3, 4]
+    ]
+)
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @triton.autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
-    ],
+    configs=_WY_AUTOTUNE_CONFIGS,
     key=["H", "K", "V", "BT", "BK", "BV", "IS_VARLEN"],
 )
 @triton.jit(do_not_specialize=["T"])
