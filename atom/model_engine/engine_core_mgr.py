@@ -383,7 +383,7 @@ class CoreManager:
         self._engine_failed = Event()
         # A DWDP engine reads its peers' expert weights every layer, so one
         # engine's death stops them all.
-        self._stop_all_on_rank_death = config.enable_dwdp
+        self._stop_all_on_rank_death = getattr(config, "enable_dwdp", False)
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
             local_engine_count if global_engine_count is None else global_engine_count
