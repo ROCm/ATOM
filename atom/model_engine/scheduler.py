@@ -1279,6 +1279,12 @@ class Scheduler:
                 or getattr(getattr(self.kv_connector, "_impl", None), "chunk_size", 0)
                 or 0
             )
+            if not tier_chunk:
+                # Behind a MultiConnector neither carries it: the tier's chunk
+                # from config, as the joint load reads it.
+                from atom.model_engine.state_offload import state_tier_chunk_tokens
+
+                tier_chunk = state_tier_chunk_tokens(self.config)
             if self.block_manager.align_anchor_to_tier_chunk(tier_chunk):
                 logger.info(
                     "prompt-end checkpoints floored to the CPU tier's %d-token "

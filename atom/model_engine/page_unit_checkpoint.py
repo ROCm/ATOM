@@ -1334,7 +1334,7 @@ class PagedStateCheckpointCoordinator:
         steps `checkpoint`'s boundaries take.
         """
         for slot, pos, h in reservations:
-            anchor = seq is not None and pos == getattr(seq, "midstep_anchor_pos", 0)
+            anchor = seq is not None and pos == seq.midstep_anchor_pos
             self._scratch_queued.append((h, slot, seq, anchor))
             if seq is not None:
                 self._stored_by.setdefault(id(seq), []).append(h)
@@ -1360,7 +1360,7 @@ class PagedStateCheckpointCoordinator:
         # The hash its anchor store was queued under: a midstep anchor is filed
         # where the forward's grid snapped it, which `anchor_of` (the unsnapped
         # `checkpoint_end_pos`) does not name.
-        own = getattr(seq, "checkpoint_anchor_hash", -1)
+        own = seq.checkpoint_anchor_hash
         if own < 0 and self.anchor_of is not None:
             own = self.anchor_of(seq)
         if own in chain:  # a rung past its own anchor must not release that anchor

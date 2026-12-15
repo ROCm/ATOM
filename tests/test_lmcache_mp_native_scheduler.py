@@ -1427,6 +1427,24 @@ def test_a_request_finishing_before_its_checkpoint_is_ready_still_saves(
     assert scheduler.should_defer_free(seq) is False
 
 
+def test_a_save_that_exhausted_its_retries_does_not_hold_the_request(monkeypatch):
+    """`ATOM_SCHED_SAVE_PENDING_CKPT`: a boundary whose save failed
+    `_MAX_SAVE_ATTEMPTS` times is not waited for again. The MP connector opts
+    out of the engine's clock-based reclaim, so it would hold the finished
+    request forever."""
+    monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    seq = sequence()
+    checkpoint(scheduler, checkpoints, seq, 16)
+    scheduler.update_state_after_alloc(seq)
+    for _ in range(3):
+        [request] = scheduler.build_connector_meta().requests
+        terminal(scheduler, request.save_operation, succeeded=False)
+    assert scheduler.build_connector_meta().requests == []
+    seq.leave_reason = "stop"
+    assert scheduler.should_defer_free(seq) is False
+
+
 def test_an_image_only_filed_does_not_hold_the_request(monkeypatch):
     """A filed image dies with the request (`forget_pending`) and an idle
     engine never drains it, so it must not keep the request open."""

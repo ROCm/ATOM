@@ -117,3 +117,19 @@ for _name in [n for n in vars(_GridBase) if n.startswith("test_")]:
         "test_the_next_turn_resumes_under_one_chunk_below_the_prompt_end",
     ):
         setattr(TestTierChunkFloorsTheDemandToo, _name, None)
+
+
+def test_behind_a_multi_connector_the_chunk_comes_from_config(monkeypatch):
+    """A MultiConnector carries no `chunk_size` and no `_impl`: the tier's
+    chunk is read from config, as the joint load reads it."""
+    import types
+
+    from atom.model_engine import state_offload
+    import atom.utils.forward_context as fc
+
+    multi = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
+    monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: multi)
+    monkeypatch.setattr(state_offload, "state_tier_chunk_tokens", lambda config: 8)
+    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
+    sched = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
+    assert sched.block_manager._anchor_chunk_tokens == 8

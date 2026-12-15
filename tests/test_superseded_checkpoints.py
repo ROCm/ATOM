@@ -30,7 +30,12 @@ def coordinator(units=40):
 
 def seq(slot=5):
     return SimpleNamespace(
-        has_per_req_cache=True, state_slot=slot, state_slots=[slot], num_forwards=0
+        has_per_req_cache=True,
+        state_slot=slot,
+        state_slots=[slot],
+        num_forwards=0,
+        midstep_anchor_pos=0,  # the `Sequence` fields the coordinator reads
+        checkpoint_anchor_hash=-1,
     )
 
 
