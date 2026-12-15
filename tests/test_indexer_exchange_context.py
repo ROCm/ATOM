@@ -151,10 +151,8 @@ def test_exchange_scores_local_rows_then_gathers_and_filters_on_its_stream(fp4):
     ],
 )
 @pytest.mark.parametrize("kv", [False, True])
-# A token-graph replay keeps the exchange's collectives on its own stream.
-@pytest.mark.parametrize("tr_graph", [None, "replay"])
 def test_only_eligible_prefill_dispatches_the_exchange(
-    prefill, dcp, stream, packed, kv, tr_graph
+    prefill, dcp, stream, packed, kv
 ):
     tree = ast.parse(PATH.read_text())
     fn = next(
@@ -198,7 +196,7 @@ def test_only_eligible_prefill_dispatches_the_exchange(
         cu_seqlens_k=None,
         dcp_sparse_prefill_kv=object() if kv and prefill and dcp > 1 else None,
     )
-    eligible = prefill and dcp > 1 and stream and not packed and not kv and not tr_graph
+    eligible = prefill and dcp > 1 and stream and not packed and not kv
 
     def exchange(value):
         assert eligible and value is side
@@ -206,7 +204,6 @@ def test_only_eligible_prefill_dispatches_the_exchange(
         return side
 
     ns = {
-        "forward_context": SimpleNamespace(tr_graph=tr_graph),
         "context": SimpleNamespace(is_prefill=prefill),
         "get_dcp_world_size": lambda: dcp,
         "get_dcp_rank": lambda: 0,

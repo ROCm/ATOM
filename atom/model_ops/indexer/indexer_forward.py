@@ -372,8 +372,6 @@ def sparse_attn_indexer(
     if (
         indexer_module.exchange_stream is not None
         and context.is_prefill
-        # A token-graph replay keeps its collectives on the replay's stream.
-        and forward_context.tr_graph is None
         and get_dcp_world_size() > 1
         and attn_metadata.dcp_sparse_prefill_kv is None
         and rows.passes is None
