@@ -724,7 +724,6 @@ mod tests {
             balance_rel_threshold: 2.0,
             eviction_interval_secs: 0, // Disable eviction thread
             max_tree_size: 10000,
-            ..Default::default()
         });
 
         let worker1 = BasicWorkerBuilder::new("http://w1:8000")
@@ -762,7 +761,6 @@ mod tests {
             balance_rel_threshold: 2.0,
             eviction_interval_secs: 0,
             max_tree_size: 10000,
-            ..Default::default()
         });
         let workers: Vec<Arc<dyn Worker>> = ["http://w1:8000", "http://w2:8000"]
             .into_iter()
