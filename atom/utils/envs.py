@@ -837,6 +837,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
+    # V4.1 on gfx1250: the standalone decode indexer (FP4 NATURAL index plane,
+    # ``mono.gfx1250.indexer``) serving the native layers' steps the
+    # single-launch step does not. "auto": on with ATOM_MONO_ENABLE; "1": on
+    # (also under ATOM_MONO_ENABLE=0); "0": off.
+    "ATOM_DSV41_GFX1250_INDEXER": lambda: os.getenv(
+        "ATOM_DSV41_GFX1250_INDEXER", "auto"
+    ),
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
