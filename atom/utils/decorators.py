@@ -478,7 +478,7 @@ def _support_torch_compile(
     old_init = cls.__init__
     # A model's step its compiled code does not serve runs the eager forward:
     # ``runs_eager(self, *args, **kwargs) -> bool``, asked once per call, only by a
-    # model that defines it (MiniMax-M3: a captured decode step of its QKV chain).
+    # model that defines it.
     runs_eager = getattr(cls, "runs_eager", None)
 
     def __init__(self, atom_config: Config, **kwargs):

@@ -1336,10 +1336,14 @@ class TestExplicitPlan:
 
         decode = "minimax_m3_sparse_attn_decode_asm"
         for relpath, func, within in (
-            ("model_ops/attention_mha.py", decode, None),
+            ("model_ops/minimax_m3/attention_impl.py", decode, None),
             ("plugin/vllm/attention/minimax_m3_attnetion.py", decode, None),
             # the FP8 output's PA, in the same scope
-            ("model_ops/attention_mha.py", "sparse_pa_fp8_per_row", "_sparse_decode"),
+            (
+                "model_ops/minimax_m3/attention_impl.py",
+                "sparse_pa_fp8_per_row",
+                "_sparse_decode",
+            ),
         ):
             for kw in self._call_kwargs(relpath, func, within):
                 owner = kw.get("plan_step_owner")
@@ -1357,10 +1361,14 @@ class TestExplicitPlan:
 
         prefill = "minimax_m3_sparse_attn_prefill_asm"
         for relpath, func, within in (
-            ("model_ops/attention_mha.py", prefill, None),
+            ("model_ops/minimax_m3/attention_impl.py", prefill, None),
             ("plugin/vllm/attention/minimax_m3_attnetion.py", prefill, None),
             # the FP8 output's PA, in the same scope
-            ("model_ops/attention_mha.py", "sparse_pa_fp8_per_row", "_sparse_prefill"),
+            (
+                "model_ops/minimax_m3/attention_impl.py",
+                "sparse_pa_fp8_per_row",
+                "_sparse_prefill",
+            ),
         ):
             calls = self._call_kwargs(relpath, func, within)
             assert len(calls) == 1

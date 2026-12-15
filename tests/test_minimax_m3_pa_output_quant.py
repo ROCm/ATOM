@@ -21,6 +21,7 @@ def m():
         yield SimpleNamespace(
             dtypes=base_attention.dtypes,  # the aiter it was imported against
             attention_mha=load("atom.model_ops.attention_mha"),
+            m3_attn=load("atom.model_ops.minimax_m3.attention_impl"),
             base_attention=base_attention,
             sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
         )
@@ -40,14 +41,14 @@ def test_the_sparse_impl_writes_fp8_only_where_it_was_measured(
     monkeypatch, m, kv, kv_heads, gluon, want
 ):
     attention_mha = m.attention_mha
-    impl_cls = attention_mha.SparseMHAPagedAttentionImpl
+    impl_cls = m.m3_attn.SparseMHAPagedAttentionImpl
 
     def base_init(self, **kw):
         torch.nn.Module.__init__(self)
         self.kv_cache_dtype = kw["kv_cache_dtype"]
 
     monkeypatch.setattr(attention_mha.PagedAttentionImpl, "__init__", base_init)
-    monkeypatch.setattr(attention_mha, "pa_decode_gluon_supports_arch", lambda: gluon)
+    monkeypatch.setattr(m.m3_attn, "pa_decode_gluon_supports_arch", lambda: gluon)
     monkeypatch.setattr("atom.distributed.indexer_cp.indexer_cp_enabled", lambda: False)
     monkeypatch.setattr(
         "atom.model_ops.minimax_m3.mxfp4_pages.Mxfp4KvLayout", object, raising=False

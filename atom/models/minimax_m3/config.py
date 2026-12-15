@@ -98,6 +98,32 @@ def _fp4_kv_refusal(config) -> str | None:
     return None
 
 
+def _attn_qout_kernel() -> bool:
+    """The attention -> o_proj MXFP8 hand-off kernel is available
+    (``attn_qout.kernel_served``); False without a usable aiter."""
+    try:
+        from atom.model_ops.minimax_m3.attn_qout import kernel_served
+    except ImportError:
+        return False
+    return kernel_served()
+
+
+def compile_hash_factors(config) -> tuple:
+    """MiniMax-M3's compile-cache factors (``models.registry.compile_hash_factors``).
+
+    The attention's MXFP8 o_proj input (an oproj_input op, x_scale into o_proj)
+    changes the traced graph. It is keyed as ``MiniMaxM3SparseAttention._attn_qout``
+    resolves it from the config: TP4, the kernel, and no TR_HYBRID token graphs
+    (which keep the bf16 hand-off; CompilationConfig's hash does not carry the
+    cudagraph mode). KV dtype, SP and indexer CP are factors of their own."""
+    mode = getattr(getattr(config, "compilation_config", None), "cudagraph_mode", None)
+    return (
+        getattr(config, "tensor_parallel_size", None) == 4
+        and not (bool(mode) and mode.uses_tr_hybrid())
+        and _attn_qout_kernel(),
+    )
+
+
 def validate_runtime_config(config):
     """Refuse MiniMax-M3's FP4 caches (``--kv-cache-dtype fp4|nvfp4`` and
     ``--index-cache-dtype fp4|nvfp4``) where they cannot run, at startup rather

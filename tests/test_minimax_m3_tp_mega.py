@@ -29,6 +29,14 @@ def mods():
         )
 
 
+@pytest.fixture(autouse=True)
+def _bf16_stub_linears(mods, monkeypatch):
+    # the stub linears below are strings: no folded norm writes MXFP8 for them
+    monkeypatch.setattr(
+        mods.m3, "fused_allreduce_gemma_rms_norm_mxfp8_supported", lambda linear: False
+    )
+
+
 @pytest.fixture
 def m3(mods):
     return mods.m3
@@ -440,12 +448,14 @@ def _small_moe(m3, world, monkeypatch, calls, tapped=False, pre_hooked=False):
         calls.append(("small", x.shape[0], small, scale, num_valid_rows))
         return x * 5
 
-    aiter = SimpleNamespace(
-        small_ok=lambda rows: 8 <= rows <= 128, forward_small=forward_small
-    )
+    def small_ok(rows):
+        return 8 <= rows <= 128
+
+    aiter = SimpleNamespace(small_ok=small_ok, forward_small=forward_small)
     monkeypatch.setattr(m3, "_mega_moe_tp", lambda: aiter)
     monkeypatch.setattr(m3, "_tp_group_any", lambda flag: flag)  # the ranks agree
-    moe = _moe(world.real_moe, SimpleNamespace(forward=forward))
+    backend = SimpleNamespace(forward=forward)
+    moe = _moe(world.real_moe, backend)
     moe.experts = SimpleNamespace(
         w13_weight=1, w13_weight_scale=2, w2_weight=3, w2_weight_scale=4
     )
@@ -474,9 +484,9 @@ def _small_moe(m3, world, monkeypatch, calls, tapped=False, pre_hooked=False):
 def test_only_a_step_aiter_serves_runs_the_small_chain(
     m3, world, monkeypatch, rows, small
 ):
-    """A row count `MegaMoeTP.small_ok` takes: `forward_small` with the
-    block's weights and the pass's real row count, TP-partial, no kernel
-    launch; any other step: the MegaMoE kernel, all-reduced there."""
+    """A row count the chain serves (`MegaMoeTP.small_ok`):
+    `forward_small` with the block's weights and the pass's real row count, no
+    kernel launch; any other step: the MegaMoE kernel, all-reduced there."""
     from atom.utils import forward_context
 
     valid = torch.tensor(5)
@@ -551,9 +561,9 @@ def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
 ):
     """Layers 1-3 are MoE. Under TP MegaMoE the blocks of 1 and 2 pair with
     layers 2 and 3 (whose input norm then asks the block per step), the last
-    block with the final norm; a quantizing input norm takes no pair. On an
-    aiter without the small-M entries nothing is paired: the layers run
-    exactly as without this dispatch."""
+    block with the final norm; a quantizing input norm takes no pair. The
+    pairing does not depend on the installed aiter (the traced graph stays
+    the same): without its entries every step is reduced."""
     world.backend["name"] = backend
     monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object() if has_entry else None)
     monkeypatch.setattr(
@@ -564,7 +574,7 @@ def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
     for layer in layers:
         layer.block_sparse_moe = layer.block_sparse_moe if layer.is_moe_layer else None
     model = _wired_model(m3, monkeypatch, layers)
-    paired = backend == "mega" and not fp8_qkv and has_entry
+    paired = backend == "mega" and not fp8_qkv
     for i, layer in enumerate(layers):
         prev = layers[i - 1] if i else None
         expect = paired and i in (2, 3)
@@ -575,7 +585,7 @@ def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
             assert prev.block_sparse_moe.tp_small_layers == pair
     # (the final norm takes any TP-partial output: bf16 add + norm)
     last = layers[3].block_sparse_moe
-    final = backend == "mega" and has_entry
+    final = backend == "mega"
     assert (model.norm_tp_small_block == (last,)) is final
     if final:
         assert last.tp_small_layers == (layers[3], None, model.norm)
@@ -733,16 +743,19 @@ def test_a_block_paired_with_the_final_norm_reduces_only_a_partial_step(
 
 
 @pytest.mark.parametrize(
-    "why", ["kept", "refused", "build failed", "switched off", "another rank failed"]
+    "why", ["kept", "refused", "build failed", "another rank failed", "old aiter"]
 )
 def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
     m3, world, monkeypatch, why
 ):
     """`post_load` runs one eager step; an error from aiter (operands it does
-    not take, a kernel that does not build) or the switch (a weight-cache hit restores another
-    process's buffers) leaves the block on MegaMoE on every step."""
+    not take, a kernel that does not build) leaves the block on MegaMoE on
+    every step. Chain weights restored from the weight cache on an aiter
+    without the chain are dropped the same way, without a group vote."""
     calls = []
     moe = _small_moe(m3, world, monkeypatch, calls)
+    if why == "old aiter":
+        monkeypatch.setattr(m3, "_mega_moe_tp", lambda: None)
     if why == "refused":
 
         def refuse(*args, **kwargs):
@@ -755,9 +768,8 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
             raise RuntimeError("kernel compile failed")
 
         m3._mega_moe_tp().forward_small = fail
-    if why == "switched off":
-        monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
     asked = []
+    monkeypatch.setattr(m3, "_tp_group_any", lambda flag: asked.append(flag) or flag)
     if why == "another rank failed":
         # this rank's probe passes; a peer's did not: all ranks drop the chain
         monkeypatch.setattr(
@@ -766,6 +778,8 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
     moe.post_load()
     if why == "another rank failed":
         assert asked == [False]
+    if why == "old aiter":
+        assert asked == [] and calls == []  # no vote, no probe
     if why == "kept":
         assert [c[1] for c in calls] == [m3.TP_SMALL_PROBE_ROWS]
         assert moe.tp_small_rows(64)
@@ -776,16 +790,16 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
 
 @pytest.mark.parametrize(
     "why",
-    ["built", "switched off", "unpaired", "old aiter", "other swiglu limit",
+    ["built", "unpaired", "old aiter", "other swiglu limit",
      "other top-k", "other expert count", "softmax scores"],
 )  # fmt: skip
 def test_the_chain_weights_come_from_aiter_only_where_a_step_would_use_them(
     m3, world, monkeypatch, why
 ):
     """`MegaMoeTP.small_weights` gets the shared expert's checkpoint tensors
-    and the router's; its dict is kept as buffers. Nothing is built with the
-    switch off, for an unpaired block (the last layer's, or before a
-    quantizing input norm) or on an aiter without the entry."""
+    and the router's; its dict is kept as buffers. Nothing is built for an
+    unpaired block (the last layer's, or before a quantizing input norm) or on
+    an aiter without the entries."""
     seen = []
 
     def small_weights(*tensors):
@@ -794,8 +808,6 @@ def test_the_chain_weights_come_from_aiter_only_where_a_step_would_use_them(
 
     aiter = None if why == "old aiter" else SimpleNamespace(small_weights=small_weights)
     monkeypatch.setattr(m3, "_mega_moe_tp", lambda: aiter)
-    if why == "switched off":
-        monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
     moe = _moe(world.real_moe, None)
     moe.e_score_correction_bias = torch.zeros(2)
     moe.gate = SimpleNamespace(weight=torch.ones(2, 4))
@@ -847,8 +859,9 @@ def test_a_next_layer_that_quantizes_after_the_pairing_keeps_megamoe(
 
 @pytest.mark.parametrize("aiter", ["with entries", "without entries", "no module"])
 def test_the_small_m_entries_are_feature_detected(m3, monkeypatch, aiter):
-    """`_mega_moe_tp` is aiter's MegaMoeTP only where it has all three small-M
-    entries; an older aiter (or none) gives None, which pairs nothing."""
+    """`_mega_moe_tp` is aiter's MegaMoeTP only where it has the entries that
+    run its decode-size chain; an older aiter (or none) gives None:
+    every step on the kernel."""
     import sys
     from types import ModuleType
 
@@ -859,7 +872,11 @@ def test_the_small_m_entries_are_feature_detected(m3, monkeypatch, aiter):
     if aiter != "no module":
         module.MegaMoeTP = cls
     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.mega_moe_tp", module)
-    assert m3._mega_moe_tp() is (cls if aiter == "with entries" else None)
+    m3._mega_moe_tp.cache_clear()
+    try:
+        assert m3._mega_moe_tp() is (cls if aiter == "with entries" else None)
+    finally:
+        m3._mega_moe_tp.cache_clear()
 
 
 # -- ... before a layer whose input norm also quantizes to MXFP8 -----------------
