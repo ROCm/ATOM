@@ -401,7 +401,9 @@ pub(crate) async fn dispatch_vllm_mooncake(
     tokio::pin!(kv_wait);
     let mut kv_wait_armed = false;
     if let (true, Some(timeout)) = (prefill_task.finished, kv_wait_timeout()) {
-        kv_wait.as_mut().reset(tokio::time::Instant::now() + timeout);
+        kv_wait
+            .as_mut()
+            .reset(tokio::time::Instant::now() + timeout);
         kv_wait_armed = true;
     }
     let decode_stream = loop {

@@ -1164,7 +1164,10 @@ async fn pull_after_prefill_sends_decode_only_once_prefill_finished() {
         let items = run.await.unwrap().unwrap();
         assert_eq!(partial_ids(&items), vec![1, 2]);
         assert_eq!(d.request_count(), 1);
-        assert_eq!(kv(&d.request(0))["transfer_id"], kv(&p.request(0))["transfer_id"]);
+        assert_eq!(
+            kv(&d.request(0))["transfer_id"],
+            kv(&p.request(0))["transfer_id"]
+        );
         assert_eq!((p.abort_count(), d.abort_count()), (0, 0));
     }
 }
