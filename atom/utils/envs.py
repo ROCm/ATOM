@@ -721,18 +721,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
     ),
-    # Under DCP, hold the FP4 prefill indexer's logits plane for the server's
-    # life (a rank's rows of a step at any width up to max_model_len, within
-    # the budget above: just under 2 GiB for Kimi-K3.1 DCP8), allocated before
-    # the memory profile, instead of allocating one per indexer call. The per
-    # call plane is as wide as the step's longest row, so a long chunked
-    # prefill asks for a larger one every step and the caching allocator keeps
-    # them all, outside the KV budget (LLM-Booster#564). Same bands and
-    # launches, only another home for the logits. At the same utilization the
-    # KV pool shrinks by the plane. On by default; 0 allocates per call.
-    "ATOM_DCP_FP4_PREFILL_PLANE": lambda: (
-        os.getenv("ATOM_DCP_FP4_PREFILL_PLANE", "1") == "1"
-    ),
     # Once the engine is built (after graph capture), cap torch's caching
     # allocator so the device keeps this many GiB free beside what lives
     # outside torch (RCCL, ROCr scratch, HIP graphs): past the cap the

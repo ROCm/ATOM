@@ -119,11 +119,9 @@ class IndexerBinding:
 
 
 def logits_plane(metadata_builder):
-    """The production indexer's logits plane (``LogitsWorkspace``), flat
-    fp32, or None: a replicated step's ILOG (no DCP), free while the mono
-    launch stands in for that indexer. Under DCP it is a prefill plane (FP8
-    packed rows, or ATOM_DCP_FP4_PREFILL_PLANE's FP4 rows), which the DCP mono
-    path does not read."""
+    """The production indexer's decode logits plane, flat fp32: a replicated
+    step's ILOG (no DCP: the plane exists exactly then, ``LogitsWorkspace``),
+    free while the mono launch stands in for that indexer. None under DCP."""
     workspace = getattr(metadata_builder, "index_logits_workspace", None)
     if workspace is None:
         return None
