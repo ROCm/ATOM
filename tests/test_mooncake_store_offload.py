@@ -514,6 +514,63 @@ def test_config_per_nic_pools():
     ]
 
 
+def test_config_pools_keyed_by_node_tell_the_nodes_of_a_tp_group_apart():
+    # TP8 over two 4-GPU nodes: every rank parses the engine node's config, and
+    # both nodes' NICs are named rdma0..rdma3. Each node keeps its own master.
+    node0 = {"master": "10.0.0.1:26051", "metadata": METADATA}
+    node1 = {"master": "10.0.0.2:26051", "metadata": "http://10.0.0.2:26080/metadata"}
+    pools = {f"10.0.0.1/rdma{i}": node0 for i in range(4)}
+    pools.update({f"10.0.0.2/rdma{i}": node1 for i in range(4)})
+    cfg = parse_mooncake_store_config(
+        _extra(master=None, metadata=None, protocol="rdma", pools=pools)
+    )
+    assert cfg.pool_of("rdma2", "10.0.0.1") == StorePool(**node0)
+    assert cfg.pool_of("rdma2", "10.0.0.2") == StorePool(**node1)
+    with pytest.raises(ValueError, match="no pool for RDMA device 'rdma2' on 10.0.0.3"):
+        cfg.pool_of("rdma2", "10.0.0.3")
+    with pytest.raises(ValueError, match="no pool for RDMA device 'rdma2' "):
+        cfg.pool_of("rdma2")
+    # The engine node's lookups ask both nodes' masters.
+    assert cfg.store_masters() == sorted({StorePool(**node0), StorePool(**node1)})
+
+
+def test_config_pool_of_falls_back_from_a_node_to_the_bare_device():
+    shared = {"master": "10.0.0.1:26051", "metadata": METADATA}
+    own = {"master": "10.0.0.2:26051", "metadata": METADATA}
+    cfg = parse_mooncake_store_config(
+        _extra(
+            master=None,
+            metadata=None,
+            protocol="rdma",
+            pools={"rdma0": shared, "10.0.0.2/rdma0": own},
+        )
+    )
+    assert cfg.pool_of("rdma0", "10.0.0.2") == StorePool(**own)
+    assert cfg.pool_of("rdma0", "10.0.0.9") == StorePool(**shared)
+    assert cfg.pool_of("rdma0") == StorePool(**shared)
+
+
+def test_worker_uses_its_own_node_pool(monkeypatch):
+    node0 = {"master": "10.0.0.1:26051", "metadata": METADATA}
+    node1 = {"master": "10.0.0.2:26051", "metadata": METADATA}
+    pools = {"10.0.0.1/rdma0": node0, "10.0.0.2/rdma0": node1}
+    extra = _extra(
+        master=None, metadata=None, protocol="rdma", pools=pools, local_hostname=None
+    )
+    monkeypatch.setattr(worker_mod, "_require_rdma_environment", lambda: None)
+    monkeypatch.setattr(worker_mod, "requester_rdma_device", lambda index, cfg: "rdma0")
+    for host, pool in (("10.0.0.1", node0), ("10.0.0.2", node1)):
+        # Each node's worker resolves its own address (ATOM_HOST_IP here).
+        monkeypatch.setenv("ATOM_HOST_IP", host)
+        worker = SimpleNamespace(
+            _store_cfg=parse_mooncake_store_config({"kv_connector_extra_config": extra})
+        )
+        endpoint = MooncakeStoreOffloadConnector._select_endpoint(
+            worker, torch.device("cuda", 0)
+        )
+        assert endpoint == ("rdma0", StorePool(**pool))
+
+
 @pytest.mark.parametrize(
     "launcher_json",
     [
@@ -577,6 +634,8 @@ def test_config_refuses_bad_settings(overrides, match):
         ({"rdma0": {"metadata": METADATA}}, r"pools\['rdma0'\]\.master"),
         ({"rdma0": {"master": "nohost", "metadata": METADATA}}, "host:port"),
         ({"rdma0": {"master": MASTER, "metadata": ""}}, "metadata must be"),
+        ({"/rdma0": {"master": MASTER, "metadata": METADATA}}, "'host/device'"),
+        ({"10.0.0.2/": {"master": MASTER, "metadata": METADATA}}, "'host/device'"),
     ],
 )
 def test_config_refuses_a_bad_pool_table(pools, match):

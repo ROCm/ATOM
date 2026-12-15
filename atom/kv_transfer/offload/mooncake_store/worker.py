@@ -142,13 +142,14 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         return store_namespace(self._config, self.chunk_size)
 
     def _select_endpoint(self, device: torch.device) -> tuple[str | None, StorePool]:
-        """This worker's RDMA device (None over tcp) and its Store pool."""
+        """This worker's RDMA device (None over tcp) and its Store pool: its
+        node's (``local_hostname/nic``) where the pools name nodes."""
         cfg = self._store_cfg
         nic = None
         if cfg.protocol == "rdma":
             _require_rdma_environment()
             nic = requester_rdma_device(_device_index(device), cfg)
-        return nic, cfg.pool_of(nic)
+        return nic, cfg.pool_of(nic, cfg.local_hostname)
 
     def _endpoint_log(self, endpoint: tuple[str | None, StorePool]) -> str:
         nic, store_pool = endpoint

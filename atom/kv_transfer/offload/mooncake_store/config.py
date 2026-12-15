@@ -68,19 +68,26 @@ class MooncakeStoreOffloadConfig:
             return [self.pool_of(None)]
         return sorted(set(self.pools.values()))
 
-    def pool_of(self, nic: str | None) -> StorePool:
-        """The pool of the worker whose Store client uses RDMA device ``nic``.
+    def pool_of(self, nic: str | None, host: str | None = None) -> StorePool:
+        """The pool of the worker on ``host`` whose Store client uses RDMA
+        device ``nic``: the pool keyed ``host/nic``, else the one keyed ``nic``.
+
+        A key with a host tells the nodes of a TP group apart: their ranks
+        share one config (the engine node's), and their NICs share names.
 
         Raises:
-            ValueError: Per-NIC pools have none for ``nic``.
+            ValueError: Per-NIC pools have none for ``nic`` on ``host``.
         """
         if not self.pools:
             return StorePool(str(self.master), str(self.metadata))
-        pool = self.pools.get(nic)
+        pool = self.pools.get(f"{host}/{nic}") if host else None
         if pool is None:
+            pool = self.pools.get(nic)
+        if pool is None:
+            on_host = f" on {host}" if host else ""
             raise ValueError(
-                f"mooncake_store.pools has no pool for RDMA device {nic!r} "
-                f"(pools: {', '.join(sorted(self.pools))})"
+                f"mooncake_store.pools has no pool for RDMA device {nic!r}"
+                f"{on_host} (pools: {', '.join(sorted(self.pools))})"
             )
         return pool
 
@@ -274,7 +281,11 @@ def _devices(name: str, value: Any) -> tuple[str, ...]:
 
 
 def _pools(value: Any) -> dict[str, StorePool]:
-    """``mooncake_store.pools``, RDMA device -> its pool; empty when unset."""
+    """``mooncake_store.pools``, RDMA device -> its pool; empty when unset.
+
+    A key is an RDMA device, or ``host/device`` for that device on the node
+    whose Store clients name themselves ``host`` (``local_hostname``).
+    """
     if value is None:
         return {}
     if not isinstance(value, Mapping) or not value:
@@ -288,7 +299,11 @@ def _pools(value: Any) -> dict[str, StorePool]:
             raise ValueError(  # noqa: TRY004
                 f'{name} must be {{"master": "host:port", "metadata": "<url>"}}'
             )
-        pools[offcfg._strict_text(name, device)] = StorePool(
+        key = offcfg._strict_text(name, device)
+        host, slash, nic = key.rpartition("/")
+        if slash and not (host and nic):
+            raise ValueError(f"{name}: a host-qualified key is 'host/device'")
+        pools[key] = StorePool(
             _address(f"{name}.master", pool.get("master")),
             offcfg._strict_text(f"{name}.metadata", pool.get("metadata")),
         )
