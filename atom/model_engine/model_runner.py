@@ -2350,24 +2350,27 @@ class ModelRunner:
         Left out of the budget, they come out of the headroom a step's eager
         peak needs.
 
-        The pool: three times one warmup forward's activations, scaled to the
-        largest bucket. The graphs: about 0.2 GiB a bucket outside torch's
-        allocator. Kimi-K3.1 TP8 + DCP8, 11 buckets up to 3072 rows, per GPU:
-        BF16 KV took 4.6 GiB (pool 2.45, 2.6 times the scaled activations;
-        graphs 2.1) against 5.0 reserved, FP8 KV 3.7."""
+        The pool: twice one warmup forward's activations, scaled to the
+        largest bucket. The graphs: 0.2 GiB a bucket outside torch's
+        allocator. Kimi-K3.1 TP8 + DCP8, 11 buckets up to 3072 rows, held 3.7
+        GiB per GPU, with BF16 KV and with FP8 KV alike: the pool 1.6 (1.7
+        times the scaled activations), the graphs 2.1; 4.1 reserved."""
+        builder = self.attn_metadata_builder
+        # shortcut: only a builder that declares its buckets (Kimi-K3.1's, where
+        # the factors were measured) reserves them; the variable's default
+        # buckets (DeepSeek-V4.1, MiniMax-M3, Kimi-K3) still come out of the
+        # headroom. Widen once measured there, or size it from the recording
+        # itself once that can run before the KV cache is sized.
         if (
             self.config.disagg_is_decode
-            or not self.attn_metadata_builder.supports_token_graph
+            or not builder.supports_token_graph
+            or builder.prefill_token_graph_sizes is None
         ):
             return 0
         sizes = self.prefill_token_buckets()
         if not sizes:
             return 0
-        # shortcut: both factors from one model's measurement; size it from the
-        # recording itself once that can run before the KV cache is sized.
-        # A runner that skips warmup (`_maybe_warmup`) measured no activations.
-        warmup = getattr(self, "warmup_tokens", None) or self.warmup_max_tokens()
-        pool = 3 * activation_bytes * sizes[0] / warmup
+        pool = 2 * activation_bytes * sizes[0] / self.warmup_tokens
         return int(pool + len(sizes) * 0.2 * (1 << 30))
 
     def freeze_gc_heap(self) -> int:
@@ -5600,6 +5603,8 @@ class ModelRunner:
         sizes = self.prefill_token_buckets()
         if not sizes:
             return
+        # Measured with no free blocks cached on either side: what the graphs hold.
+        release_eager_cache()
         free, reserved = torch.cuda.mem_get_info()[0], torch.cuda.memory_reserved()
         start = time.perf_counter()
         for running_tokens in sizes:
@@ -5618,9 +5623,8 @@ class ModelRunner:
                     mode,
                 )
             torch.cuda.synchronize()
+        release_eager_cache()
         if self.rank == 0:
-            # Free memory also falls by what the warmup forwards' eager halves
-            # leave in torch's cache, hence the reserved bytes beside it.
             logger.info(
                 "Token graphs recorded for prefill buckets %s in %.1f s: "
                 "free memory -%.2f GiB, torch reserved %+.2f GiB",

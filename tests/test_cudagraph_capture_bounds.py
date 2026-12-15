@@ -258,23 +258,24 @@ def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
 
 
 @pytest.mark.parametrize(
-    "supports, decode_only, env, largest",
+    "declared, supports, decode_only, env, largest",
     [
-        (True, False, None, 3072),  # twice the activations, scaled to 3072 rows
-        (True, False, "512,256", 512),  # the variable's largest bucket
-        (True, False, "", 0),  # no bucket recorded
-        (False, False, None, 0),  # a backend that records none
-        (True, True, None, 0),  # a disaggregated decode instance prefills nothing
+        ((256, 1024, 3072), True, False, None, 3072),  # scaled to 3072 rows
+        ((256, 1024, 3072), True, False, "512,256", 512),  # the variable's largest
+        ((256, 1024, 3072), True, False, "", 0),  # no bucket recorded
+        ((256, 1024, 3072), False, False, None, 0),  # a backend that records none
+        ((256, 1024, 3072), True, True, None, 0),  # a decode instance prefills none
+        (None, True, False, None, 0),  # the variable's default buckets: not measured
     ],
 )
 def test_the_kv_budget_reserves_the_prefill_token_graphs(
-    monkeypatch, model_runner, supports, decode_only, env, largest
+    monkeypatch, model_runner, declared, supports, decode_only, env, largest
 ):
     if env is None:
         monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
     else:
         monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", env)
-    runner = _bucket_runner(model_runner, (256, 1024, 3072))
+    runner = _bucket_runner(model_runner, declared)
     runner.attn_metadata_builder.supports_token_graph = supports
     runner.config = SimpleNamespace(disagg_is_decode=decode_only)
     runner.warmup_max_tokens = lambda: 16384
@@ -284,7 +285,7 @@ def test_the_kv_budget_reserves_the_prefill_token_graphs(
     # The pool (twice the activations, scaled to the largest bucket) and 0.2 GiB
     # a recorded bucket.
     buckets = {3072: 3, 512: 2, 0: 0}[largest]
-    assert reserve == int(3 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
+    assert reserve == int(2 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
 
 
 @pytest.mark.parametrize("tr_hybrid", [False, True])
