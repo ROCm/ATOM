@@ -1372,7 +1372,32 @@ def test_sft_and_qwen_moe_entries(entry, monkeypatch):
         assert batch["tokens"].tolist() == [expected]
 
 
-def test_dsv4_moe_patch_runs_after_model_construction(monkeypatch):
+@pytest.fixture
+def check_sorted_router(monkeypatch):
+    from megatron.core.transformer.moe import router
+
+    # Start each builder with the unmodified Megatron entry point.
+    route = router.topk_routing_with_score_function
+    monkeypatch.setattr(
+        router,
+        "topk_routing_with_score_function",
+        getattr(route, "_atomrl_unsorted", route),
+    )
+
+    def check():
+        logits = torch.tensor([[0.4, 1.1]])
+        with (
+            mock.patch.object(torch, "topk", wraps=torch.topk) as topk,
+            torch.no_grad(),
+        ):
+            probs, _ = router.topk_routing_with_score_function(logits, 2)
+        assert topk.call_args.kwargs["sorted"] is True
+        assert not probs.requires_grad
+
+    return check
+
+
+def test_dsv4_moe_patch_runs_after_model_construction(monkeypatch, check_sorted_router):
     from atomrl.lumen.models.dsv4.megatron import pretrain
 
     config = SimpleNamespace(num_moe_experts=2)
@@ -1388,6 +1413,7 @@ def test_dsv4_moe_patch_runs_after_model_construction(monkeypatch):
         rotary_base=10000,
         use_rope_scaling=False,
         moe_expert_probs_dtype="fp32",
+        moe_router_sorted_topk=True,
     )
 
     class Experts(nn.Module):
@@ -1408,16 +1434,19 @@ def test_dsv4_moe_patch_runs_after_model_construction(monkeypatch):
     monkeypatch.setattr(pretrain, "import_module", lambda name: object())
     monkeypatch.setattr(pretrain, "GPTModel", build)
     model = pretrain.dsv4_gpt_builder(args, True, True, config=config)
+    check_sorted_router()
     probs = torch.tensor([0.25, 0.75], dtype=torch.float64)
     actual = model.layer.mlp.experts(None, [1, 1], probs)
     torch.testing.assert_close(actual, probs.float())
 
 
-def test_provider_applies_moe_options_to_final_experts(monkeypatch):
+def test_provider_applies_moe_options_to_final_experts(
+    monkeypatch, check_sorted_router
+):
     from atomrl.lumen.config import LumenConfig
     from atomrl.lumen.models import megatron
 
-    args = SimpleNamespace(moe_expert_probs_dtype="fp32")
+    args = SimpleNamespace(moe_expert_probs_dtype="fp32", moe_router_sorted_topk=True)
     monkeypatch.setattr(megatron, "get_args", lambda: args)
     model = nn.Module()
     model.config = SimpleNamespace(num_moe_experts=2)
@@ -1436,6 +1465,7 @@ def test_provider_applies_moe_options_to_final_experts(monkeypatch):
     monkeypatch.setattr(LumenConfig, "enable", replace_experts)
     provider = megatron.make_lumen_model_provider(lambda *a, **kw: model)
     experts = provider().layer.mlp.experts
+    check_sorted_router()
     assert not original._forward_pre_hooks
     assert experts(None, [1], torch.ones(1, dtype=torch.float64)).dtype == torch.float32
 

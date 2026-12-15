@@ -113,23 +113,44 @@ def test_reapply_after_registry_reset_with_other_phases_loaded(monkeypatch):
 def test_cached_phases_repopulate_after_partial_reset(monkeypatch, tmp_path):
     from atomrl.lumen.patches import (
         apply_megatron_source_patches,
+        apply_patches,
         apply_training_patches,
         register_patch,
     )
-    from atomrl.lumen.patches.runtime import apply_import_patches
+    from atomrl.lumen.patches.runtime import megatron_import
 
     def selected():
+        # Exercise the public installer, but stop before modifying Megatron.
+        imports = []
+
+        def dry_import(phase, **kwargs):
+            assert phase is PatchPhase.IMPORT
+            kwargs["dry_run"] = True
+            result = apply_patches(phase, **kwargs)
+            imports.append(set(result))
+            return result
+
+        with patch("atomrl.lumen.patches.apply_patches", dry_import):
+            megatron_import.install_all()
+        (runtime,) = imports
+        assert {"fused_layer_norm", "moe_fused_router"} <= runtime
+        assert runtime.isdisjoint({"cross_entropy", "split_along_dim"})
+        source = apply_megatron_source_patches(str(tmp_path), dry_run=True)
+        assert "lora_checkpoint_load" not in source
+        lora = apply_megatron_source_patches(
+            str(tmp_path), tags={"lora"}, default_only=False, dry_run=True
+        )
+        assert "lora_checkpoint_load" in lora
         return (
             set(apply_training_patches(names={"gc_freeze_hook"}, dry_run=True)),
-            set(apply_import_patches(dry_run=True)),
-            set(apply_megatron_source_patches(str(tmp_path), dry_run=True)),
+            runtime,
+            set(source),
         )
 
     monkeypatch.setenv("LUMEN_MOE_FUSED_ROUTER", "1")
     monkeypatch.setattr(PatchRegistry, "_patches", dict(PatchRegistry._patches))
     training, runtime, source = selected()
     assert "gc_freeze_hook" in training
-    assert {"fused_layer_norm", "moe_fused_router"} <= runtime
     assert "dsv4_transformer_config" in source
     PatchRegistry.clear()
     register_patch("unrelated", PatchPhase.ARGS)(lambda: None)
@@ -174,6 +195,18 @@ def test_sft_then_rl_installs_once_and_preserves_gradients(routing):
     actual.sum().backward()
     assert torch.equal(x.grad, probs.float())
     assert torch.equal(probs.grad, x.double())
+
+
+def test_sorted_topk_accepts_expert_count_from_args(routing):
+    _, router = routing
+    before = router.topk_routing_with_score_function
+    apply_model_build(
+        model=_model(),
+        config=None,
+        args=Namespace(moe_router_sorted_topk=True, num_experts=4),
+        names={"moe_training"},
+    )
+    assert router.topk_routing_with_score_function is not before
 
 
 def test_forward_only_engine_still_casts_and_sorts(routing, monkeypatch):

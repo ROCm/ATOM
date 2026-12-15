@@ -15,6 +15,10 @@ def _rank_loads(loads, slot, experts_per_rank):
     return totals
 
 
+def test_pack_slots_accepts_an_empty_expert_list():
+    assert pack_slots([], 2) == []
+
+
 def test_pack_slots_is_a_balanced_permutation():
     loads = [10, 10, 10, 10, 0, 0, 0, 0]
     slot = pack_slots(loads, experts_per_rank=2)
