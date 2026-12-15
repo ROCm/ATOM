@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator
 from functools import partial
 from typing import Any
 
+from atom.structured_output.schema import check_schema_terminates
 from atom.structured_output.validation import raise_for_structured_error
 
 from .logprobs import (
@@ -121,9 +122,15 @@ def _validate_one_tool(tool: Any, index: int) -> str:
     if not isinstance(fn, dict):
         raise ValueError(f"tools[{index}].function must be an object")  # noqa: TRY004
     try:
-        return qualified_tool_name(tool)
+        name = qualified_tool_name(tool)
     except ValueError as exc:
         raise ValueError(f"tools[{index}].{exc}") from exc
+    try:
+        # No call can satisfy these; walle refuses them too (Kimi Vendor Verifier).
+        check_schema_terminates(fn.get("parameters"))
+    except ValueError as exc:
+        raise ValueError(f"tools[{index}].function.parameters: {exc}") from exc
+    return name
 
 
 def validate_tool_list(tools: Any) -> None:

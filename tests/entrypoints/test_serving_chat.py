@@ -863,6 +863,174 @@ class TestBothEndpointsAskOneQuestionAboutAToolName:
         ), f"/v1/messages and /v1/chat/completions disagree about {name!r}"
 
 
+def _obj(required=(), typed=True, **properties):
+    schema = {"type": "object"} if typed else {}
+    schema["properties"] = properties
+    if required:
+        schema["required"] = list(required)
+    return schema
+
+
+def _ref(name):
+    return {"$ref": f"#/$defs/{name}"}
+
+
+def _needs(defs, value):
+    """Parameters whose one argument, ``n``, is required and is ``value``."""
+    return {**_obj(["n"], n=value), "$defs": defs}
+
+
+_STR = {"type": "string"}
+_LOOP = _obj(["next"], next=_ref("Loop"))
+
+
+# Kimi Vendor Verifier `tool_call_json_schema` (`go_validator_cases.jsonl`):
+# the parameters walle refuses (`*_reject`), and recursive ones it accepts.
+_UNENDING = {
+    "recursion_required_self": {
+        **_obj(node=_ref("N")),
+        "$defs": {"N": _obj(["next"], next=_ref("N"))},
+    },
+    "recursion_mutual_required": _needs(
+        {"A": _obj(["b"], b=_ref("B")), "B": _obj(["a"], a=_ref("A"))}, _ref("A")
+    ),
+    "recursion_min_items": _needs(
+        {
+            "L1": _obj(["l2"], l2=_ref("L2")),
+            "L2": {"type": "array", "minItems": 1, "items": _ref("L1")},
+        },
+        _ref("L1"),
+    ),
+    "recursion_hidden_branch": {
+        **_obj(["label", "loop"], label=_STR, loop=_ref("Loop")),
+        "$defs": {"Loop": _LOOP},
+    },
+    "typeless_object_required_cycle": _needs(
+        {"N": _obj(["next"], typed=False, next=_ref("N"))}, _ref("N")
+    ),
+    "typeless_array_min_items_cycle": _needs(
+        {"L": {"items": _ref("L"), "minItems": 1}}, _ref("L")
+    ),
+    "structure_anyof_cycle": _needs(
+        {"Loop": _LOOP, "N": {**_obj(x=_STR), "anyOf": [_ref("Loop")]}}, _ref("N")
+    ),
+    "typeless_structure_anyof_cycle": _needs(
+        {
+            "Loop": _LOOP,
+            "N": {**_obj(typed=False, x=_STR), "anyOf": [_ref("Loop")]},
+        },
+        _ref("N"),
+    ),
+    "array_structure_anyof_cycle": _needs(
+        {
+            "Loop": _LOOP,
+            "N": {
+                "type": "array",
+                "items": _ref("Loop"),
+                "minItems": 1,
+                "anyOf": [{"type": "array"}],
+            },
+        },
+        _ref("N"),
+    ),
+    "recursion_additional_properties_key_order": {
+        **_needs({"Loop": _LOOP}, _ref("Loop")),
+        "additionalProperties": _STR,
+    },
+}
+_ENDING = {
+    "recursion_optional_self": {
+        **_obj(node=_ref("N")),
+        "$defs": {"N": _obj(next=_ref("N"))},
+    },
+    "recursion_required_array_empty": _obj(
+        ["children"], children={"type": "array", "items": {"$ref": "#"}}
+    ),
+    "recursion_mutual_array_empty": _needs(
+        {
+            "L1": _obj(["l2"], l2=_ref("L2")),
+            "L2": {"type": "array", "items": _ref("L1")},
+        },
+        _ref("L1"),
+    ),
+    "typeless_object_optional_cycle": _needs(
+        {"N": _obj(typed=False, next=_ref("N"))}, _ref("N")
+    ),
+    "typeless_array_optional_cycle": _needs({"L": {"items": _ref("L")}}, _ref("L")),
+    "typeless_array_finite_items": _needs(
+        {"L": {"items": {"enum": ["a"]}, "minItems": 1}}, _ref("L")
+    ),
+    "structure_anyof_terminating_branch": _needs(
+        {
+            "Loop": _LOOP,
+            "N": {**_obj(x=_STR), "anyOf": [_ref("Loop"), {"required": ["x"]}]},
+        },
+        _ref("N"),
+    ),
+    "anyof_and_ref_same_terminating": _needs(
+        {"A": _STR, "N": {"anyOf": [_ref("A")], "$ref": "#/$defs/A"}}, _ref("N")
+    ),
+    # Not KVV's: null ends the loop; and `false` takes nothing, but is no loop.
+    "nullable_self": _needs(
+        {"N": {**_obj(["next"], next=_ref("N")), "type": ["object", "null"]}},
+        _ref("N"),
+    ),
+    "false_property": {
+        **_obj(["a", "b"], a=_ref("A"), b=False),
+        "$defs": {"A": _STR},
+    },
+}
+
+
+class TestToolParametersNoCallCanSatisfy:
+    """The parameters walle refuses are a 400 at admission; the recursive ones
+    it accepts are admitted."""
+
+    @staticmethod
+    def _tools(parameters):
+        return [
+            {"type": "function", "function": {"name": "t", "parameters": parameters}}
+        ]
+
+    @pytest.mark.parametrize("name", _UNENDING)
+    def test_parameters_no_finite_call_satisfies_are_refused(self, name):
+        with pytest.raises(ValueError, match=r"^tools\[0\]\.function\.parameters: "):
+            validate_tool_list(self._tools(_UNENDING[name]))
+
+    @pytest.mark.parametrize("name", _ENDING)
+    def test_recursion_that_can_end_is_admitted(self, name):
+        validate_tool_list(self._tools(_ENDING[name]))
+
+    def test_the_refusal_names_where_the_recursion_never_ends(self):
+        with pytest.raises(ValueError, match="'#/properties/node'"):
+            validate_tool_list(self._tools(_UNENDING["recursion_required_self"]))
+
+    def test_every_endpoint_that_takes_tools_refuses_them(self):
+        parameters = _UNENDING["recursion_hidden_branch"]
+        with pytest.raises(ValueError):  # /v1/messages
+            validate_tool_list(
+                anthropic_to_openai_tools([{"name": "t", "input_schema": parameters}])
+            )
+        with pytest.raises(ValueError):  # a Kimi-K3 message's dynamic tools
+            serving_chat.validate_chat_tools(
+                None, [self._tools(parameters)], None, None
+            )
+
+    def test_too_large_to_decide_is_admitted_at_a_bounded_cost(self):
+        # The chain ends, one link a round; the loop beside it does not, but
+        # deciding so would take past the visit budget: admitted, as before.
+        defs = {f"D{i}": _obj(["n"], n=_ref(f"D{i + 1}")) for i in range(400)}
+        parameters = _obj(["n", "loop"], n=_ref("D0"), loop=_ref("Loop"))
+        parameters["$defs"] = {**defs, "D400": _STR, "Loop": _LOOP}
+        validate_tool_list(self._tools(parameters))
+
+    def test_too_deep_to_decide_is_admitted_not_a_server_error(self):
+        value = _ref("A")
+        for _ in range(5000):
+            value = _obj(["a"], a=value)
+        validate_tool_list(self._tools({**value, "$defs": {"A": _STR}}))
+
+
 class TestFanoutSeedsImplicitReasoning:
     """A template-injected opener must reach every fan-out sibling's filter.
 

@@ -219,6 +219,23 @@ must distinguish enabled-request overhead from disabled-request regression and
 compare matching generated outputs. Production and broader-topology qualification
 remain separate tasks.
 
+## Tool parameter schemas
+
+Every endpoint that takes tools (Chat, Responses, Messages; gRPC with
+`INVALID_ARGUMENT`) refuses with HTTP 400 a function whose `parameters`
+recursion leaves without any finite value, as walle, the validator the Kimi
+Vendor Verifier checks servers against, does: a `$ref` cycle through required properties or through an
+array's first `minItems` items, reachable from the root other than through an
+`anyOf` / `oneOf` branch that has another way out. Other contradictions are
+not refused. A schema too large or too deeply nested to decide within the
+check's budget (16,384 schema visits) is admitted, as before.
+
+Under `ATOM_TOOL_CALL_GRAMMAR=1`, a self-contradicting schema is held to
+walle's reading of it: a `required` name that `additionalProperties: false`
+forbids is not required, and `enum` values that the `type` forbids are dropped
+(the `enum` too, if none is left). A lone `anyOf` branch beside annotations
+only is read as the schema itself, so the grammar holds a value to it.
+
 ## Strict function tools (beta)
 
 On `/beta/chat/completions`, a function with `"strict": true` has its

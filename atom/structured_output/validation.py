@@ -685,7 +685,7 @@ def tool_call_grammar_format(parser_cls, tools, tool_choice, starts_in_reasoning
         return None  # only function tools have a parameter schema to hold to
     from atom.entrypoints.openai.tool_parser.tool_parser import qualified_tool_name
 
-    from .schema import check_schema_safety
+    from .schema import canonical_tool_parameters, check_schema_safety
 
     chosen, required = selected_tools(tools, tool_choice)
     functions = [tool.get("function", tool) for tool in chosen]
@@ -701,6 +701,11 @@ def tool_call_grammar_format(parser_cls, tools, tool_choice, starts_in_reasoning
         # would accept but cannot match within its budget fails the request at
         # decode time, after the client has been told it succeeded.
         check_schema_safety(function.get("parameters") or {})
+    # Where the parameters contradict themselves, hold calls to walle's reading.
+    functions = [
+        {**f, "parameters": canonical_tool_parameters(f.get("parameters"))}
+        for f in functions
+    ]
     grammar = parser_cls.tool_call_grammar(
         functions, required=required, starts_in_reasoning=starts_in_reasoning
     )
