@@ -1718,11 +1718,10 @@ def _prefill_ple_checkpoint_targets(
     if aligned is None:
         return None
     mask = track_mask[:live_bs].to(device=device, dtype=torch.bool)
+    # SGLang's HybridLinearAttnBackend.init_forward_metadata already resolves
+    # `forward_batch.mamba_track_indices` to physical slots before the model
+    # forward runs; do not translate them a second time.
     slots = track_indices[:live_bs].to(device=device, dtype=torch.int64)
-    req_pool = _resolve_ple_req_pool(forward_batch)
-    translate = getattr(req_pool, "translate_mamba_indices", None)
-    if callable(translate):
-        slots = translate(slots).to(device=device, dtype=torch.int64)
     offs = aligned[:live_bs].to(device=device, dtype=torch.int64)
     min_window = max(int(conv_hist), int(ngram_width))
     valid = mask & (slots >= 0) & (slots <= last_slot) & (offs >= min_window)

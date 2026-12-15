@@ -298,10 +298,11 @@ def test_build_ple_metadata_registers_slot_state_and_wires_prefill_checkpoints(
     assert registered[0].conv is md.conv_state
     assert registered[0].ngram is md.ngram_state
     assert md.conv_state_out is None and md.ngram_state_out is None
-    # Only live, masked row 0 produces a checkpoint target; slot 4 translates -> 5.
+    # Only live, masked row 0 produces a checkpoint target; already-resolved
+    # physical slot 4 must not be translated a second time.
     assert md.checkpoint_targets is not None
     assert md.checkpoint_targets["rows"].tolist() == [0]
-    assert md.checkpoint_targets["slots"].tolist() == [5]
+    assert md.checkpoint_targets["slots"].tolist() == [4]
     assert md.checkpoint_targets["offs"].tolist() == [64]
 
 
