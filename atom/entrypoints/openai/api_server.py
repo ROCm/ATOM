@@ -64,7 +64,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
 from atom.model_loader.weight_cache import session as weight_session
@@ -325,6 +325,8 @@ def answer_stop_check(channel: ReasoningChannel | None, logprobs=False):
     reader = channel.stream()
 
     def reached(token_ids, finished=False, reason=None) -> bool:
+        if server_abort(reason) is not None:
+            return False  # answered as the server's error, not a stop
         reader.process(detokenizer.update(token_ids, finished))
         if finished:  # what the reader still held may complete a stop
             reader.flush(stopped=ended_by_stop(reason))

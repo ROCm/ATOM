@@ -295,7 +295,10 @@ class ReasoningFilter:
             self.hit_stop, self._scanner, self._stop_held = True, None, ""
             return [("content", text[:cut])] if cut else []
         if call >= 0 or final:
-            if call >= 0:  # the client's stops end where a tool call begins
+            # shortcut: stops stay off after the first opener, so text the tool
+            # parser hands back as answer after it is not read; read them on
+            # the parser's content when a format answers after its calls.
+            if call >= 0:
                 self._stops = ()
             self._stop_held = ""
             return [("content", text)] if text else []

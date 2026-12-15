@@ -1039,6 +1039,10 @@ class TestStopStringsEndTheAnswer:
         channel = ReasoningChannel(dialect=dialect, starts_open=True, stops=("i <",))
         reached = api_server.answer_stop_check(channel)
         assert not reached(list(vocab))
+        # The server ended it: its error stands, whatever the text held.
+        assert not api_server.answer_stop_check(channel)(
+            list(vocab), True, "server_abort: loading weights"
+        )
         assert reached([], True, "max_tokens")
         assert channel.split(text, stopped=False)[1] == "H"
 
