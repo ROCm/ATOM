@@ -735,11 +735,75 @@ def quantize_weight_to_fp8_128x128_blockscale(
     return q_weight, scale.to(scale_dtype).contiguous()
 
 
+@triton.jit
+def _pow2_row_quant_kernel(  # type: ignore[no-untyped-def]
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    n_cols,
+    TOP: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One row: scale = 2**(floor(log2(amax)) - TOP), q = x / scale."""
+    row = tl.program_id(axis=0)
+    base = row.to(tl.int64) * n_cols
+    cols = tl.arange(0, BLOCK)
+    amax = tl.zeros([BLOCK], dtype=tl.float32)
+    for off in range(0, n_cols, BLOCK):
+        x = tl.load(x_ptr + base + off + cols, mask=off + cols < n_cols, other=0.0)
+        amax = tl.maximum(amax, tl.abs(x.to(tl.float32)))
+    amax_row = tl.max(amax, axis=0)
+    exp = (amax_row.to(tl.int32, bitcast=True) >> 23) & 0xFF
+    scale = (tl.maximum(exp - TOP, 1) << 23).to(tl.float32, bitcast=True)
+    # Never overflow (a mantissa above 1.875 is not MXFP4, but stay safe).
+    scale = tl.where(amax_row > scale * FP8_MAX, scale * 2, scale)
+    scale = tl.where(amax_row > 0, scale, 1.0)
+    inv = 1.0 / scale  # exact: a power of two
+    for off in range(0, n_cols, BLOCK):
+        mask = off + cols < n_cols
+        x = tl.load(x_ptr + base + off + cols, mask=mask, other=0.0).to(tl.float32)
+        # + 0.0 turns -0 into +0: 0x80 is NaN in E4M3FNUZ.
+        q = (x * inv + 0.0).to(q_ptr.dtype.element_ty)
+        tl.store(q_ptr + base + off + cols, q, mask=mask)
+    tl.store(s_ptr + row, scale)
+
+
+def quant_mxfp4_rows_to_fp8_pow2(
+    weight: torch.Tensor, quant_dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row FP8 with a power-of-two scale, for rows decoded from MXFP4.
+
+    An MXFP4 value is m * 2**e with m in {0.5, ..., 6}: two significant bits.
+    Scaling the row by 2**(floor(log2(amax)) - floor(log2(fp8 max))) keeps
+    them, so every block whose exponent is within 11 of the row's largest is
+    exact in FP8 (q * scale == the MXFP4 value). The amax / fp8_max scale of
+    per_token_quant_hip rounds rows whose max is 4 * 2**e instead.
+    """
+    assert weight.dim() == 2, f"expected a 2D weight, got {tuple(weight.shape)}"
+    weight = weight.contiguous()
+    rows, cols = weight.shape
+    q = torch.empty_like(weight, dtype=quant_dtype)
+    scale = torch.empty(rows, 1, dtype=torch.float32, device=weight.device)
+    fp8_max = torch.finfo(quant_dtype).max
+    _pow2_row_quant_kernel[(rows,)](
+        weight,
+        q,
+        scale,
+        cols,
+        TOP=int(fp8_max).bit_length() - 1,
+        FP8_MAX=fp8_max,
+        BLOCK=1024,
+    )
+    return q, scale
+
+
 def quant_weight_online(
     weight: torch.Tensor,
     online_quant_type: QuantType,
     online_quant_dtype: torch.dtype,
     scale_dtype: torch.dtype | None = None,
+    source_quant_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch online weight quantization by target dtype / scheme.
 
@@ -763,10 +827,18 @@ def quant_weight_online(
         FP8 quant function via ``get_hip_quant``.
     :param online_quant_dtype: Target online quantization dtype.
     :param scale_dtype: per_1x128 only -- the block-scale dtype (FP32 if None).
+    :param source_quant_dtype: the dtype ``weight`` was decoded from; an MXFP4
+        source to per-row E4M3FNUZ (gfx942) uses an exact power-of-two scale.
     :return: ``(q_weight, weight_scale)``.
     """
     from aiter import dtypes, get_hip_quant
 
+    if (
+        source_quant_dtype == torch.float4_e2m1fn_x2
+        and online_quant_type == QuantType.per_Token
+        and online_quant_dtype == torch.float8_e4m3fnuz
+    ):
+        return quant_mxfp4_rows_to_fp8_pow2(weight, online_quant_dtype)
     if online_quant_dtype == dtypes.fp4x2:
         return quant_mxfp4_online_even(weight)
     if online_quant_type == QuantType.per_1x128:

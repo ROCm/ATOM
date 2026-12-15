@@ -129,7 +129,9 @@ def test_tp4_bf16_to_online_ptpc_preserves_logical_shards(
         lambda: SimpleNamespace(world_size=4, all_gather=all_gather),
     )
 
-    def quantize(weight, *, online_quant_type, online_quant_dtype):
+    def quantize(
+        weight, *, online_quant_type, online_quant_dtype, source_quant_dtype=None
+    ):
         assert online_quant_type == moe.QuantType.per_Token
         assert online_quant_dtype == moe.dtypes.fp8
         return _cpu_ptpc(weight, online_quant_dtype)
