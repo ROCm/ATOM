@@ -31,11 +31,11 @@ ROW_STEP = 16  # widths are whole 16-row tiles
 
 def _sources_digest():
     from atom.models.deepseek_v41.mono.gfx1250.kernels import (
-        index_standalone,
-        index_plan,
-        topk,
-        device,
         attention,
+        device,
+        index_plan,
+        index_standalone,
+        topk,
     )
 
     h = hashlib.sha1()
@@ -69,11 +69,18 @@ class Gfx1250MonoIndexer:
 
     # ------------------------------------------------------------------ binding
     def _bind(self):
-        from atom.models.deepseek_v41.mono.gfx1250.weights.planes import checkpoint_weight
+        from atom.models.deepseek_v41.mono.gfx1250.weights.planes import (
+            checkpoint_weight,
+        )
 
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
-        if props.gcnArchName.split(":")[0] != "gfx1250" or props.multi_processor_count < self.K.CTAS:
-            raise MonoUnsupported(f"V4.1 gfx1250 indexer: {props.gcnArchName}, {props.multi_processor_count} CUs")
+        if (
+            props.gcnArchName.split(":")[0] != "gfx1250"
+            or props.multi_processor_count < self.K.CTAS
+        ):
+            raise MonoUnsupported(
+                f"V4.1 gfx1250 indexer: {props.gcnArchName}, {props.multi_processor_count} CUs"
+            )
         dev = torch.device("cuda", torch.cuda.current_device())
         self.weights = {}
         self.kinds = {}
@@ -82,7 +89,13 @@ class Gfx1250MonoIndexer:
             ix = block.attn.indexer
             if ix is None:
                 continue
-            if (ix.heads, ix.head_dim, ix.topk, ix.block_size, ix.topk_blocks) != (HEADS, DIM, TOPK, CBLK, NCAND):
+            if (ix.heads, ix.head_dim, ix.topk, ix.block_size, ix.topk_blocks) != (
+                HEADS,
+                DIM,
+                TOPK,
+                CBLK,
+                NCAND,
+            ):
                 raise MonoUnsupported("V4.1 gfx1250 indexer geometry")
             if abs(ix.weights_scale - 1.0 / 64.0) > 1e-12:
                 raise MonoUnsupported("V4.1 gfx1250 indexer: weights_scale")
@@ -116,10 +129,17 @@ class Gfx1250MonoIndexer:
             raise MonoUnsupported("no V4.1 indexers")
         for rope in (self.model.global_rope, self.model.window_rope):
             for t in (rope.cos_cache, rope.sin_cache):
-                if t.dtype != torch.bfloat16 or t.shape[-1] != 32 or not t.is_contiguous() or t.device != dev:
+                if (
+                    t.dtype != torch.bfloat16
+                    or t.shape[-1] != 32
+                    or not t.is_contiguous()
+                    or t.device != dev
+                ):
                     raise MonoUnsupported("V4.1 gfx1250 indexer RoPE table")
         if any(t.device != dev for w in self.weights.values() for t in w):
-            raise MonoUnsupported("V4.1 gfx1250 index weights must be on this rank's GPU")
+            raise MonoUnsupported(
+                "V4.1 gfx1250 index weights must be on this rank's GPU"
+            )
         T, K = self.max_rows, self.K
         self.iq = torch.empty(T, HEADS * DIM, device=dev, dtype=torch.bfloat16)
         self.iwp = torch.empty(K.IW_SLICES, T, HEADS, device=dev, dtype=torch.float32)
@@ -127,20 +147,38 @@ class Gfx1250MonoIndexer:
         self.qs4 = torch.empty(T, HEADS, 4, device=dev, dtype=torch.uint8)
         self.iwo = torch.empty(T, HEADS, device=dev, dtype=torch.bfloat16)
         self.ilog = torch.empty(T + 1, self.ilw, device=dev, dtype=torch.float32)
-        self.ibmax = torch.empty(T + 1, 2 * (self.ilw // 8), device=dev, dtype=torch.float32)  # [block maxima | floor groups]
-        self.lvl = torch.empty(K.lvl_bytes(T, self.ilw, self.levels), device=dev, dtype=torch.uint8)
+        self.ibmax = torch.empty(
+            T + 1, 2 * (self.ilw // 8), device=dev, dtype=torch.float32
+        )  # [block maxima | floor groups]
+        self.lvl = torch.empty(
+            K.lvl_bytes(T, self.ilw, self.levels), device=dev, dtype=torch.uint8
+        )
         self.selected = {
-            lid: torch.full((T + 1, TOPK), -1, device=dev, dtype=torch.int32) for lid in self.weights
+            lid: torch.full((T + 1, TOPK), -1, device=dev, dtype=torch.int32)
+            for lid in self.weights
         }
-        self.cand = {lid: torch.full((T + 1, NCAND), -1, device=dev, dtype=torch.int32) for lid in producers}
+        self.cand = {
+            lid: torch.full((T + 1, NCAND), -1, device=dev, dtype=torch.int32)
+            for lid in producers
+        }
         self.cand_dummy = torch.full((T + 1, NCAND), -1, device=dev, dtype=torch.int32)
         self.layer_order = {lid: i for i, lid in enumerate(sorted(self.weights))}
         # a launch's handoff counters (zeroed each step), then its profiling stamps (ATOM_GFX1250_IX_PROF)
-        self.cnt = torch.zeros(len(self.weights), K.PROF_BYTES // 4, device=dev, dtype=torch.int32)
-        self.pad_ratios = sorted({b.attn.indexer.spec.ratio for b in self.model.layers if b.attn.indexer is not None})
+        self.cnt = torch.zeros(
+            len(self.weights), K.PROF_BYTES // 4, device=dev, dtype=torch.int32
+        )
+        self.pad_ratios = sorted(
+            {
+                b.attn.indexer.spec.ratio
+                for b in self.model.layers
+                if b.attn.indexer is not None
+            }
+        )
         self.pbatch = torch.full((T,), -1, device=dev, dtype=torch.int32)
         self.ppos = torch.zeros(T, device=dev, dtype=torch.int64)
-        self.pvis = torch.zeros(max(len(self.pad_ratios), 1), T, device=dev, dtype=torch.int32)
+        self.pvis = torch.zeros(
+            max(len(self.pad_ratios), 1), T, device=dev, dtype=torch.int32
+        )
 
     # ------------------------------------------------------------------ builds
     def width(self, rows):
@@ -152,13 +190,22 @@ class Gfx1250MonoIndexer:
         if b is None:
             import os
 
-            stop = int(os.environ.get("ATOM_GFX1250_IX_STOP", "0"))  # profiling: a truncated launch
+            stop = int(
+                os.environ.get("ATOM_GFX1250_IX_STOP", "0")
+            )  # profiling: a truncated launch
             prof = os.environ.get("ATOM_GFX1250_IX_PROF", "0") == "1"
             kshare = os.environ.get("ATOM_GFX1250_IX_KSHARE", "1") == "1"  # experiments
             sub = int(os.environ.get("ATOM_GFX1250_IX_SUB", "0"))
             b = self._builds[key] = self.K.build(
-                TR, kind, self.levels, sources=self._sources, stop=stop, prof=prof,
-                kshare=kshare, sub=sub, score=int(os.environ.get("ATOM_GFX1250_IX_SCORE", "4")),
+                TR,
+                kind,
+                self.levels,
+                sources=self._sources,
+                stop=stop,
+                prof=prof,
+                kshare=kshare,
+                sub=sub,
+                score=int(os.environ.get("ATOM_GFX1250_IX_SCORE", "4")),
             )
         return b
 
@@ -174,7 +221,9 @@ class Gfx1250MonoIndexer:
         with compile_only():
             for w in widths:
                 for kind in kinds:
-                    flyc.compile(self._launcher(w, kind), *dummy, torch.cuda.current_stream())
+                    flyc.compile(
+                        self._launcher(w, kind), *dummy, torch.cuda.current_stream()
+                    )
         self._frozen = bool(widths)
         if widths:
             logger.info(
@@ -251,8 +300,17 @@ class Gfx1250MonoIndexer:
             batch_ids, visible = step.batch_ids, step.visible[spec.ratio]
         kind = self.kinds[lid]
         if kind == "rx":
-            cands = step.candidates.get(spec.candidate_source) if hasattr(step.candidates, "get") else None
-            if cands is None or cands.shape[-1] != NCAND or cands.dtype != torch.int32 or not cands.is_contiguous():
+            cands = (
+                step.candidates.get(spec.candidate_source)
+                if hasattr(step.candidates, "get")
+                else None
+            )
+            if (
+                cands is None
+                or cands.shape[-1] != NCAND
+                or cands.dtype != torch.int32
+                or not cands.is_contiguous()
+            ):
                 return False
             if self.padded and cands.shape[0] < rows:
                 src = self.cand.get(spec.candidate_source)
@@ -298,7 +356,9 @@ class Gfx1250MonoIndexer:
         )  # fmt: skip
         self._join_staging()
         self._launch(rows, kind, args)
-        indexer._publish(selected[:live], self.cand[lid][:live] if kind == "prod" else None, step)
+        indexer._publish(
+            selected[:live], self.cand[lid][:live] if kind == "prod" else None, step
+        )
         return True
 
     def timeouts(self) -> int:
@@ -313,7 +373,9 @@ class Gfx1250MonoIndexer:
         if fn is None:
             fn = flyc.compile(self._launcher(rows, kind), *args, stream)
             if fn is None:
-                raise MonoUnsupported(f"V4.1 gfx1250 indexer: no launcher for {rows} rows ({kind})")
+                raise MonoUnsupported(
+                    f"V4.1 gfx1250 indexer: no launcher for {rows} rows ({kind})"
+                )
             self._fast[(rows, kind)] = fn
             return
         fn(*args, stream)
@@ -327,4 +389,6 @@ def standalone_rows(atom_config) -> int:
 
 
 def describe(ix: Gfx1250MonoIndexer) -> SimpleNamespace:
-    return SimpleNamespace(rows=ix.max_rows, bound=ix.ilw, levels=ix.levels, layers=len(ix.weights))
+    return SimpleNamespace(
+        rows=ix.max_rows, bound=ix.ilw, levels=ix.levels, layers=len(ix.weights)
+    )
