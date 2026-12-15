@@ -89,10 +89,13 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     monkeypatch.setattr(attn, "pcp_is_enabled", lambda: False)
     target_layers = 4
 
-    def supports(dp, *layers, pcp=1):
+    def supports(dp, *layers, pcp=1, dcp=1, kv="bf16", index="fp8"):
         config = SimpleNamespace(
             parallel_config=SimpleNamespace(data_parallel_size=dp),
             prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            kv_cache_dtype=kv,
+            index_cache_dtype=index,
             hf_config=SimpleNamespace(num_hidden_layers=target_layers),
             compilation_config=SimpleNamespace(
                 static_forward_context={f"l{i}": m for i, m in enumerate(layers)}
@@ -144,6 +147,10 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     # but no layer records under PCP.
     assert supports(1, sparse, kda_layer)
     assert not supports(1, sparse, kda_layer, pcp=2)
+    # Under DCP only the measured FP8 KV + FP4 index cache launch records.
+    assert supports(1, sparse, kda_layer, dcp=8, kv="fp8", index="fp4")
+    assert not supports(1, sparse, kda_layer, dcp=8, kv="bf16", index="fp8")
+    assert not supports(1, sparse, kda_layer, dcp=8, kv="fp8", index="fp8")
 
 
 @pytest.mark.parametrize("sparse", [True, False])

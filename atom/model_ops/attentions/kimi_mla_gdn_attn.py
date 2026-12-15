@@ -946,7 +946,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         Not under DP: a decoding or idle rank would replay the prefill
         recording (`ForwardMode._pad_to_token_graph`), whose regions serve a
         prefill alone. Nor under PCP, whose dummy recording leaves out the
-        live step's query split and merge. Only while the model opted every MLA layer of its own
+        live step's query split and merge. Under DCP only with FP8 KV and an
+        FP4 index cache. Only while the model opted every MLA layer of its own
         in (`MLAAttention.split_prefill_recording`) and each dense one can take
         the prefill split (`MLAAttention.prefill_split_supported`: no
         ``ATOM_USE_TRITON_GEMM``). Any other dense layer would run as one
@@ -962,6 +963,17 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         if (
             config.parallel_config.data_parallel_size != 1
             or config.prefill_context_parallel_size > 1
+            # shortcut: under DCP only the measured FP8 KV + FP4 index cache
+            # launch records; a BF16 KV + FP8 index cache DCP8 launch hung in
+            # 2 of 4 runs with replays (cause open, ROCm/ATOM#4507). Widen once
+            # that is root-caused.
+            or (
+                config.decode_context_parallel_size > 1
+                and not (
+                    config.kv_cache_dtype.startswith("fp8")
+                    and config.index_cache_dtype == "fp4"
+                )
+            )
         ):
             return False
         target_layers = config.hf_config.num_hidden_layers
