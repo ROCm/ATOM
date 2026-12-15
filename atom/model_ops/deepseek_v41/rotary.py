@@ -2,6 +2,7 @@
 """Interleaved CSA2 RoPE with separate window and compressed YaRN frequencies."""
 
 import math
+import os
 
 import torch
 from aiter import (
@@ -11,6 +12,8 @@ from aiter import (
 from torch import nn
 
 from atom.model_ops.v4_kernels.inverse_rope import inverse_rope_inplace
+
+_FLYDSL_CACHED_ROPE = os.getenv("ATOM_V41_FLYDSL_CACHED_ROPE") == "1"
 
 
 def rope_frequencies(
@@ -157,6 +160,18 @@ class RotaryEmbedding(nn.Module):
                 dim,
             )
         else:
+            if _FLYDSL_CACHED_ROPE and dim == 64:
+                from aiter.ops.flydsl.v41_cached_rope import try_cached_rope
+
+                if try_cached_rope(
+                    values.view(rows, -1, x.shape[-1]),
+                    flat_positions.to(torch.int64),
+                    self.cos_cache,
+                    self.sin_cache,
+                ):
+                    if values is not x:
+                        x.copy_(values)
+                    return x
             rope_cached_positions_fwd_inplace(
                 values[..., -dim:].view(1, rows, -1, dim),
                 cos,
