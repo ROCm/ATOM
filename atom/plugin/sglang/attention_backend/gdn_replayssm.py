@@ -332,12 +332,19 @@ def _commit_ple_after_verify(
     track_idx = _translate_mamba_indices(linear, mamba_track_indices)
     if track_idx is not None:
         track_idx = track_idx[:request_number]
+    spec_src_idx = (
+        req_pool_indices[:request_number]
+        if req_pool_indices is not None and _pp_spec_stable_rows_enabled()
+        else None
+    )
+    extra_kwargs = {"spec_src_idx": spec_src_idx} if spec_src_idx is not None else {}
     commit_ple_state_after_mtp_verify(
         model,
         slot_idx,
         last_correct_step_indices,
         track_idx=track_idx,
         steps_to_track=mamba_steps_to_track,
+        **extra_kwargs,
     )
 
 

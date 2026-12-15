@@ -141,14 +141,17 @@ def test_ensure_ple_states_keeps_committed_pool_fixed_and_allocates_separate_scr
 
     monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 3)
     m_mtp = _dummy_model()
-    conv3, ngram3 = bridge._ensure_ple_states(m_mtp, cfg, num_slots=6)
+    # Large physical Mamba pool (including radix slots) with small verify batch:
+    # scratch must scale with `spec_rows`, not `num_slots`.
+    conv3, ngram3 = bridge._ensure_ple_states(m_mtp, cfg, num_slots=256, spec_rows=16)
     # Committed pools keep exact fixed committed widths (PD-compatible!).
-    assert conv3.shape == (6, 16, 9)
-    assert ngram3.shape == (6, 2)
+    assert conv3.shape == (256, 16, 9)
+    assert ngram3.shape == (256, 2)
     assert conv3.is_contiguous() and ngram3.is_contiguous()
-    # Speculative verify scratch holds width + draft_token_num columns.
-    assert m_mtp._atom_ple_conv_spec_state.shape == (6, 16, 12)
-    assert m_mtp._atom_ple_ngram_spec_state.shape == (6, 5)
+    # Speculative verify scratch holds width + draft_token_num columns, bounded
+    # by the in-flight verify batch size rather than the full Mamba pool.
+    assert m_mtp._atom_ple_conv_spec_state.shape == (16, 16, 12)
+    assert m_mtp._atom_ple_ngram_spec_state.shape == (16, 5)
     assert m_mtp._atom_ple_conv_history == 9
     assert m_mtp._atom_ple_ngram_width == 2
 
@@ -344,10 +347,10 @@ def test_commit_ple_state_after_mtp_verify_writes_scratch_into_committed_pool(
     fake_ops.commit_ple_spec_state = _record
     monkeypatch.setitem(sys.modules, "atom.model_ops.qwen4_exp.ops.ple", fake_ops)
 
-    committed_conv = torch.zeros((8, 16, 9), dtype=torch.bfloat16)
-    committed_ngram = torch.zeros((8, 2), dtype=torch.int64)
-    spec_conv = torch.zeros((8, 16, 12), dtype=torch.bfloat16)
-    spec_ngram = torch.zeros((8, 5), dtype=torch.int64)
+    committed_conv = torch.zeros((64, 16, 9), dtype=torch.bfloat16)
+    committed_ngram = torch.zeros((64, 2), dtype=torch.int64)
+    spec_conv = torch.zeros((4, 16, 12), dtype=torch.bfloat16)
+    spec_ngram = torch.zeros((4, 5), dtype=torch.int64)
     lm = SimpleNamespace(
         _atom_ple_conv_state=committed_conv,
         _atom_ple_ngram_state=committed_ngram,
@@ -358,17 +361,31 @@ def test_commit_ple_state_after_mtp_verify_writes_scratch_into_committed_pool(
     )
     wrapper = SimpleNamespace(_atom_lm=lm)
 
+    # Physical Mamba slots (50, 61) exceed scratch rows (4); commit reads
+    # batch-row scratch slots [0, 1] and writes into physical committed slots.
     bridge.commit_ple_state_after_mtp_verify(
         wrapper,
-        torch.tensor([3, 1, -1], dtype=torch.int32),
+        torch.tensor([50, 61, -1], dtype=torch.int32),
         torch.tensor([2, -1], dtype=torch.int64),
-        track_idx=torch.tensor([6, 7], dtype=torch.int64),
+        track_idx=torch.tensor([40, 55], dtype=torch.int64),
         steps_to_track=torch.tensor([1, -1], dtype=torch.int64),
     )
 
     assert calls == [
-        (True, True, True, True, [3, 1], [6, 7], [1, -1], 2, 9, False),
-        (True, True, True, True, [3, 1], [3, 1], [2, -1], 2, 9, True),
+        (True, True, True, True, [0, 1], [40, 55], [1, -1], 2, 9, False),
+        (True, True, True, True, [0, 1], [50, 61], [2, -1], 2, 9, True),
+    ]
+
+    # PP stable-row mode passes explicit scratch source rows (`spec_src_idx`).
+    calls.clear()
+    bridge.commit_ple_state_after_mtp_verify(
+        wrapper,
+        torch.tensor([50, 61], dtype=torch.int32),
+        torch.tensor([1, 0], dtype=torch.int64),
+        spec_src_idx=torch.tensor([3, 1], dtype=torch.int64),
+    )
+    assert calls == [
+        (True, True, True, True, [3, 1], [50, 61], [1, 0], 2, 9, True),
     ]
 
 
@@ -412,13 +429,14 @@ def test_replayssm_fallback_and_engaged_paths_commit_ple(
     monkeypatch.setattr(
         bridge,
         "commit_ple_state_after_mtp_verify",
-        lambda model, slot_idx, steps, *, track_idx=None, steps_to_track=None: (
+        lambda model, slot_idx, steps, *, track_idx=None, steps_to_track=None, spec_src_idx=None: (
             seen.append(
                 (
                     slot_idx.tolist(),
                     steps.tolist(),
                     None if track_idx is None else track_idx.tolist(),
                     None if steps_to_track is None else steps_to_track.tolist(),
+                    None if spec_src_idx is None else spec_src_idx.tolist(),
                 )
             )
         ),
@@ -448,7 +466,7 @@ def test_replayssm_fallback_and_engaged_paths_commit_ple(
         model=SimpleNamespace(),
     )
     assert orig_called == [[2, -1]]
-    assert seen == [([4, 2], [2, -1], [11, 13], [1, -1])]
+    assert seen == [([4, 2], [2, -1], [11, 13], [1, -1], None)]
 
     # 2. Engaged ReplaySSM path.
     rt = gdn_replayssm.replay_runtime()
@@ -468,7 +486,21 @@ def test_replayssm_fallback_and_engaged_paths_commit_ple(
             model=SimpleNamespace(),
         )
         assert len(orig_called) == 1
-        assert seen[-1] == ([4, 2], [1, 0], [12, 15], [0, -1])
+        assert seen[-1] == ([4, 2], [1, 0], [12, 15], [0, -1], None)
+
+        # 3. PP stable-row mode forwards `req_pool_indices[:n]` as `spec_src_idx`.
+        fake_hybrid_mod.pp_spec_stable_rows_enabled = lambda: True
+        backend.linear_attn_backend.req_to_token_pool.get_mamba_indices = (
+            lambda reqs: reqs + 100
+        )
+        backend.update_mamba_state_after_mtp_verify(
+            torch.tensor([2, 0], dtype=torch.int64),
+            None,
+            None,
+            model=SimpleNamespace(),
+            req_pool_indices=torch.tensor([7, 3, 0], dtype=torch.int64),
+        )
+        assert seen[-1] == ([117, 113], [2, 0], None, None, [7, 3])
     finally:
         gdn_replayssm.reset_replay_runtime_for_tests()
 
@@ -501,18 +533,21 @@ def test_build_ple_metadata_eager_target_verify_binds_scratch_outputs_and_zero_a
         def is_draft_extend_v2():
             return False
 
-    qsl = torch.tensor([0, verify_width, 2 * verify_width], dtype=torch.int32)
-    slots = torch.tensor([2, 5], dtype=torch.int32)
+    qsl = torch.tensor(
+        [0, verify_width, 2 * verify_width, 2 * verify_width], dtype=torch.int32
+    )
+    slots = torch.tensor([50, 61, -1], dtype=torch.int32)
     fb = SimpleNamespace(
         forward_mode=_VerifyMode(),
-        batch_size=2,
+        batch_size=3,
+        num_padding=1,
         spec_info=SimpleNamespace(draft_token_num=verify_width),
     )
     monkeypatch.setattr(bridge, "_use_decode_graph_buffers", lambda _fb: False)
     monkeypatch.setattr(
         bridge, "_linear_static_ple_slots", lambda _fb, _g: (qsl, slots)
     )
-    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda _fb, _idx: 10)
+    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda _fb, _idx: 64)
     monkeypatch.setattr(
         bridge, "_get_qsa_graph_max_tokens_per_req", lambda: verify_width
     )
@@ -521,22 +556,25 @@ def test_build_ple_metadata_eager_target_verify_binds_scratch_outputs_and_zero_a
     md = bridge.build_ple_metadata(
         cfg,
         fb,
-        torch.arange(2 * verify_width, dtype=torch.int64),
+        torch.arange(3 * verify_width, dtype=torch.int64),
         model=model,
         gdn_metadata=None,
     )
     assert md is not None
     assert md.conv_state is model._atom_ple_conv_state
     assert md.ngram_state is model._atom_ple_ngram_state
-    assert md.conv_state.shape == (10, 16, 9)
-    assert md.ngram_state.shape == (10, 2)
+    assert md.conv_state.shape == (64, 16, 9)
+    assert md.ngram_state.shape == (64, 2)
     assert md.conv_state_out is model._atom_ple_conv_spec_state
     assert md.ngram_state_out is model._atom_ple_ngram_spec_state
     assert md.conv_state_out is not md.conv_state
     assert md.ngram_state_out is not md.ngram_state
-    assert md.conv_state_out.shape == (10, 16, 9 + verify_width)
-    assert md.ngram_state_out.shape == (10, 2 + verify_width)
-    assert md.num_accepted_tokens.tolist() == [0, 0]
+    # Scratch scales with verify batch capacity (3), not the 64-slot Mamba pool.
+    assert md.conv_state_out.shape == (3, 16, 9 + verify_width)
+    assert md.ngram_state_out.shape == (3, 2 + verify_width)
+    assert md.state_indices_in.tolist() == [50, 61, -1]
+    assert md.state_indices_out.tolist() == [0, 1, -1]
+    assert md.num_accepted_tokens.tolist() == [0, 0, 0]
     assert md.checkpoint_targets is None
 
 
@@ -544,9 +582,10 @@ def test_build_ple_metadata_eager_target_verify_binds_scratch_outputs_and_zero_a
 def test_build_decode_graph_ple_metadata_target_verify_binds_scratch_outputs_and_zero_acceptance(
     ple_plugin_modules, monkeypatch, verify_width
 ):
-    """Graph TARGET_VERIFY binds committed input pools, separate scratch output
-    pools (including width-1 verify), and persistent zero acceptance; ordinary
-    non-speculative graph DECODE allocates no scratch and leaves it unbound."""
+    """Graph TARGET_VERIFY binds committed input pools, batch-sized scratch
+    output pools (including width-1 verify), persistent scratch-row output
+    indices, and persistent zero acceptance; ordinary non-speculative graph
+    DECODE allocates no scratch and leaves it unbound."""
     bridge = ple_plugin_modules.bridge
     cfg = _dummy_atom_config()
 
@@ -566,21 +605,24 @@ def test_build_decode_graph_ple_metadata_target_verify_binds_scratch_outputs_and
     qsl = torch.tensor(
         [0, verify_width, 2 * verify_width, 3 * verify_width], dtype=torch.int32
     )
-    slots = torch.tensor([1, 4, -1], dtype=torch.int32)
+    slots = torch.tensor([50, 61, -1], dtype=torch.int32)
     monkeypatch.setattr(bridge, "_use_decode_graph_buffers", lambda _fb: True)
     monkeypatch.setattr(
         bridge, "_linear_static_ple_slots", lambda _fb, _g: (qsl, slots)
     )
-    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda _fb, _idx: 10)
+    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda _fb, _idx: 64)
     monkeypatch.setattr(
         bridge, "_get_qsa_graph_max_tokens_per_req", lambda: verify_width
     )
     monkeypatch.setattr(bridge, "_resolve_ple_req_pool", lambda _fb: None)
+    monkeypatch.setattr(bridge._DECODE_GRAPH, "max_bs", 4)
     monkeypatch.setattr(
         bridge._DECODE_GRAPH, "has_initial_state", torch.ones(4, dtype=torch.bool)
     )
     zero_buf = torch.zeros(4, dtype=torch.int32)
+    scratch_idx_buf = torch.arange(4, dtype=torch.int32)
     monkeypatch.setattr(bridge._DECODE_GRAPH, "num_accepted_tokens", zero_buf)
+    monkeypatch.setattr(bridge._DECODE_GRAPH, "spec_scratch_indices", scratch_idx_buf)
 
     # Ordinary non-speculative graph DECODE on a fresh model allocates no scratch.
     decode_model = _dummy_model()
@@ -595,6 +637,8 @@ def test_build_decode_graph_ple_metadata_target_verify_binds_scratch_outputs_and
     assert md_d is not None
     assert md_d.conv_state is decode_model._atom_ple_conv_state
     assert md_d.ngram_state is decode_model._atom_ple_ngram_state
+    assert md_d.state_indices_in.tolist() == [50, 61]
+    assert md_d.state_indices_out.tolist() == [50, 61]
     assert md_d.conv_state_out is None
     assert md_d.ngram_state_out is None
     assert md_d.num_accepted_tokens is None
@@ -602,7 +646,7 @@ def test_build_decode_graph_ple_metadata_target_verify_binds_scratch_outputs_and
         assert getattr(decode_model, "_atom_ple_conv_spec_state", None) is None
         assert getattr(decode_model, "_atom_ple_ngram_spec_state", None) is None
 
-    # Graph TARGET_VERIFY binds separate width+verify_width scratch pools.
+    # Graph TARGET_VERIFY binds batch-sized (max_bs=4) width+verify_width scratch.
     verify_model = _dummy_model()
     fb_verify = SimpleNamespace(forward_mode=_Mode(verify=True), batch_size=3)
     md_v = bridge.build_ple_metadata(
@@ -615,11 +659,93 @@ def test_build_decode_graph_ple_metadata_target_verify_binds_scratch_outputs_and
     assert md_v is not None
     assert md_v.conv_state is verify_model._atom_ple_conv_state
     assert md_v.ngram_state is verify_model._atom_ple_ngram_state
+    assert md_v.conv_state.shape == (64, 16, 9)
+    assert md_v.ngram_state.shape == (64, 2)
     assert md_v.conv_state_out is verify_model._atom_ple_conv_spec_state
     assert md_v.ngram_state_out is verify_model._atom_ple_ngram_spec_state
     assert md_v.conv_state_out is not md_v.conv_state
     assert md_v.ngram_state_out is not md_v.ngram_state
-    assert md_v.conv_state_out.shape == (10, 16, 9 + verify_width)
-    assert md_v.ngram_state_out.shape == (10, 2 + verify_width)
+    assert md_v.conv_state_out.shape == (4, 16, 9 + verify_width)
+    assert md_v.ngram_state_out.shape == (4, 2 + verify_width)
+    assert md_v.state_indices_in.tolist() == [50, 61, -1]
+    assert md_v.state_indices_out.data_ptr() == scratch_idx_buf.data_ptr()
+    assert md_v.state_indices_out.tolist() == [0, 1, 2]
     assert md_v.num_accepted_tokens.data_ptr() == zero_buf.data_ptr()
     assert md_v.num_accepted_tokens.tolist() == [0, 0, 0]
+
+
+def test_eager_verify_above_captured_graph_scratch_uses_overflow_buffer_and_commits(
+    ple_plugin_modules, monkeypatch
+):
+    """If eager TARGET_VERIFY exceeds the captured graph scratch ceiling, keep
+    the graph-baked scratch untouched and commit from a transient overflow buffer."""
+    bridge = ple_plugin_modules.bridge
+    cfg = _dummy_atom_config()
+    model = _dummy_model()
+
+    class _VerifyMode:
+        @staticmethod
+        def is_decode_or_idle():
+            return False
+
+        @staticmethod
+        def is_extend():
+            return True
+
+        @staticmethod
+        def is_target_verify():
+            return True
+
+        @staticmethod
+        def is_draft_extend_v2():
+            return False
+
+    monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 3)
+    monkeypatch.setattr(bridge, "_resolve_ple_req_pool", lambda _fb: None)
+    bridge._ensure_ple_states(model, cfg, num_slots=32, for_verify=True, spec_rows=2)
+    graph_conv_spec = model._atom_ple_conv_spec_state
+    graph_ngram_spec = model._atom_ple_ngram_spec_state
+    assert graph_conv_spec.shape == (2, 16, 12)
+
+    # Simulate CUDA-graph capture locking persistent buffers at max_bs=2.
+    monkeypatch.setattr(bridge._DECODE_GRAPH, "active", True)
+    monkeypatch.setattr(bridge._DECODE_GRAPH, "max_bs", 2)
+    monkeypatch.setattr(bridge, "_use_decode_graph_buffers", lambda _fb: False)
+    qsl = torch.tensor([0, 3, 6, 9, 12], dtype=torch.int32)
+    slots = torch.tensor([10, 15, 20, 25], dtype=torch.int32)
+    monkeypatch.setattr(
+        bridge, "_linear_static_ple_slots", lambda _fb, _g: (qsl, slots)
+    )
+    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda _fb, _idx: 32)
+
+    fb = SimpleNamespace(
+        forward_mode=_VerifyMode(),
+        batch_size=4,
+        spec_info=SimpleNamespace(draft_token_num=3),
+    )
+    md = bridge.build_ple_metadata(
+        cfg, fb, torch.arange(12, dtype=torch.int64), model=model, gdn_metadata=None
+    )
+    assert md is not None
+    # Graph-baked scratch stays untouched at 2 rows.
+    assert model._atom_ple_conv_spec_state is graph_conv_spec
+    assert model._atom_ple_ngram_spec_state is graph_ngram_spec
+    # Eager metadata binds a 4-row overflow scratch with row indices [0, 1, 2, 3].
+    assert md.conv_state_out is not graph_conv_spec
+    assert md.conv_state_out.shape == (4, 16, 12)
+    assert md.ngram_state_out.shape == (4, 5)
+    assert md.state_indices_in.tolist() == [10, 15, 20, 25]
+    assert md.state_indices_out.tolist() == [0, 1, 2, 3]
+
+    # Post-verify commit reads from the overflow scratch and clears it afterward.
+    seen_src = []
+    fake_ops = ModuleType("atom.model_ops.qwen4_exp.ops.ple")
+    fake_ops.commit_ple_spec_state = lambda ng, cv, src, dst, *a, **kw: seen_src.append(
+        (ng is md.ngram_state_out, cv is md.conv_state_out, src.tolist(), dst.tolist())
+    )
+    monkeypatch.setitem(sys.modules, "atom.model_ops.qwen4_exp.ops.ple", fake_ops)
+    bridge.commit_ple_state_after_mtp_verify(
+        model, slots, torch.tensor([2, 1, 0, -1], dtype=torch.int64)
+    )
+    assert seen_src == [(True, True, [0, 1, 2, 3], [10, 15, 20, 25])]
+    assert model._atom_ple_eager_spec_scratch is None

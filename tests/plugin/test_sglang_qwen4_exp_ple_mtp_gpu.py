@@ -42,7 +42,7 @@ NGRAM_WIDTH = 2  # Qwen4: ngram_size = 3 -> history_width = 2
 DRAFT_TOKEN_NUM = 3  # EAGLE num_steps=2, topk=1 -> 3 verify tokens/req
 
 
-def _alloc_pools(num_slots: int = 8):
+def _alloc_pools(num_slots: int = 64, spec_rows: int = 4):
     committed_conv = torch.zeros(
         (num_slots, CHANNELS, CONV_HISTORY), dtype=torch.bfloat16, device=DEVICE
     )
@@ -50,12 +50,12 @@ def _alloc_pools(num_slots: int = 8):
         (num_slots, NGRAM_WIDTH), EOS_ID, dtype=torch.int64, device=DEVICE
     )
     spec_conv = torch.zeros(
-        (num_slots, CHANNELS, CONV_HISTORY + DRAFT_TOKEN_NUM),
+        (spec_rows, CHANNELS, CONV_HISTORY + DRAFT_TOKEN_NUM),
         dtype=torch.bfloat16,
         device=DEVICE,
     )
     spec_ngram = torch.full(
-        (num_slots, NGRAM_WIDTH + DRAFT_TOKEN_NUM),
+        (spec_rows, NGRAM_WIDTH + DRAFT_TOKEN_NUM),
         EOS_ID,
         dtype=torch.int64,
         device=DEVICE,
@@ -76,13 +76,15 @@ def _run_ple_step(
     *,
     ngram_state_out: torch.Tensor | None = None,
     conv_state_out: torch.Tensor | None = None,
+    slots_out: torch.Tensor | None = None,
 ):
+    out_slots = slots if slots_out is None else slots_out
     ctx = advance_ngram_state(
         ids,
         qsl,
         ngram_state,
         slots,
-        slots,
+        out_slots,
         has_initial,
         EOS_ID,
         history_width=NGRAM_WIDTH,
@@ -95,7 +97,7 @@ def _run_ple_step(
         conv_state,
         qsl,
         slots,
-        slots,
+        out_slots,
         has_initial,
         DILATION,
         num_accepted_tokens=num_accepted,
@@ -133,10 +135,14 @@ def test_ple_spec_verify_commit_matches_token_by_token_decode():
         generator=gen,
     )
 
-    ref_conv, ref_ngram, _, _ = _alloc_pools(num_slots=8)
-    spec_conv_c, spec_ngram_c, spec_conv_s, spec_ngram_s = _alloc_pools(num_slots=8)
+    ref_conv, ref_ngram, _, _ = _alloc_pools(num_slots=64, spec_rows=4)
+    spec_conv_c, spec_ngram_c, spec_conv_s, spec_ngram_s = _alloc_pools(
+        num_slots=64, spec_rows=4
+    )
 
-    live_slots = torch.tensor([1, 3], dtype=torch.int32, device=DEVICE)
+    # Physical Mamba slots (50, 61) far exceed batch-sized scratch rows (4).
+    live_slots = torch.tensor([50, 61], dtype=torch.int32, device=DEVICE)
+    scratch_rows = torch.tensor([0, 1], dtype=torch.int32, device=DEVICE)
     p_qsl = torch.tensor(
         [0, prefill_len, 2 * prefill_len], dtype=torch.int32, device=DEVICE
     )
@@ -194,7 +200,8 @@ def test_ple_spec_verify_commit_matches_token_by_token_decode():
             generator=gen,
         )
 
-        # Deferred-commit TARGET_VERIFY reads committed pools, writes spec scratch.
+        # Deferred-commit TARGET_VERIFY reads committed physical slots, writes
+        # batch-row scratch slots [0, 1].
         s_ctx, s_out = _run_ple_step(
             cand_ids.reshape(-1),
             cand_x.reshape(-1, CHANNELS),
@@ -207,6 +214,7 @@ def test_ple_spec_verify_commit_matches_token_by_token_decode():
             num_accepted=zero_acc,
             ngram_state_out=spec_ngram_s,
             conv_state_out=spec_conv_s,
+            slots_out=scratch_rows,
         )
         s_out = s_out.view(bs, DRAFT_TOKEN_NUM, CHANNELS)
 
@@ -245,7 +253,7 @@ def test_ple_spec_verify_commit_matches_token_by_token_decode():
         commit_ple_spec_state(
             spec_ngram_s,
             spec_conv_s,
-            live_slots,
+            scratch_rows,
             live_slots,
             steps,
             history_width=NGRAM_WIDTH,
@@ -285,8 +293,8 @@ def test_ple_track_snapshot_pool_copy_and_resumed_verify():
         (prefill_len, CHANNELS), dtype=torch.bfloat16, device=DEVICE, generator=gen
     )
 
-    ref_conv, ref_ngram, _, _ = _alloc_pools(num_slots=8)
-    conv_c, ngram_c, conv_s, ngram_s = _alloc_pools(num_slots=8)
+    ref_conv, ref_ngram, _, _ = _alloc_pools(num_slots=64, spec_rows=2)
+    conv_c, ngram_c, conv_s, ngram_s = _alloc_pools(num_slots=64, spec_rows=2)
 
     class _FakeMambaPool:
         def __init__(self):
@@ -302,9 +310,10 @@ def test_ple_track_snapshot_pool_copy_and_resumed_verify():
     req_pool = SimpleNamespace(mamba_pool=_FakeMambaPool())
     register_ple_slot_state(req_pool, conv_c, ngram_c, EOS_ID)
 
-    live_slot = torch.tensor([1], dtype=torch.int32, device=DEVICE)
-    track_slot = torch.tensor([5], dtype=torch.int32, device=DEVICE)
-    resumed_slot = torch.tensor([6], dtype=torch.int32, device=DEVICE)
+    live_slot = torch.tensor([50], dtype=torch.int32, device=DEVICE)
+    track_slot = torch.tensor([45], dtype=torch.int32, device=DEVICE)
+    resumed_slot = torch.tensor([58], dtype=torch.int32, device=DEVICE)
+    scratch_row = torch.tensor([0], dtype=torch.int32, device=DEVICE)
     p_qsl = torch.tensor([0, prefill_len], dtype=torch.int32, device=DEVICE)
     no_init = torch.zeros(1, dtype=torch.bool, device=DEVICE)
     has_init = torch.ones(1, dtype=torch.bool, device=DEVICE)
@@ -332,12 +341,13 @@ def test_ple_track_snapshot_pool_copy_and_resumed_verify():
         num_accepted=zero_acc,
         ngram_state_out=ngram_s,
         conv_state_out=conv_s,
+        slots_out=scratch_row,
     )
 
     commit_ple_spec_state(
         ngram_s,
         conv_s,
-        live_slot,
+        scratch_row,
         track_slot,
         torch.tensor([1], dtype=torch.int64, device=DEVICE),
         history_width=NGRAM_WIDTH,
@@ -349,7 +359,7 @@ def test_ple_track_snapshot_pool_copy_and_resumed_verify():
     commit_ple_spec_state(
         ngram_s,
         conv_s,
-        live_slot,
+        scratch_row,
         live_slot,
         torch.tensor([2], dtype=torch.int64, device=DEVICE),
         history_width=NGRAM_WIDTH,
@@ -382,8 +392,8 @@ def test_ple_track_snapshot_pool_copy_and_resumed_verify():
         num_accepted=zero_acc,
         ngram_state_out=ngram_s,
         conv_state_out=conv_s,
+        slots_out=scratch_row,
     )
-
     ref_seq_ids = torch.cat([cand_ids[:2], next_ids])
     ref_seq_x = torch.cat([cand_x[:2], next_x], dim=0)
     for k in range(ref_seq_ids.shape[0]):
@@ -430,8 +440,9 @@ def test_ple_prefill_checkpoint_radix_restore_and_verify_parity():
         generator=gen,
     )
 
-    ref_conv, ref_ngram, _, _ = _alloc_pools(num_slots=10)
-    conv_c, ngram_c, conv_s, ngram_s = _alloc_pools(num_slots=10)
+    ref_conv, ref_ngram, _, _ = _alloc_pools(num_slots=32, spec_rows=2)
+    conv_c, ngram_c, conv_s, ngram_s = _alloc_pools(num_slots=32, spec_rows=2)
+    scratch_row = torch.tensor([0], dtype=torch.int32, device=DEVICE)
 
     class _FakeMambaPool:
         def __init__(self):
@@ -518,8 +529,8 @@ def test_ple_prefill_checkpoint_radix_restore_and_verify_parity():
         num_accepted=zero_acc,
         ngram_state_out=ngram_s,
         conv_state_out=conv_s,
+        slots_out=scratch_row,
     )
-
     # 4. Reference: uninterrupted token-by-token from token 0 through token 19.
     ref_slot = torch.tensor([0], dtype=torch.int32, device=DEVICE)
     for k in range(track_off + 1 + DRAFT_TOKEN_NUM):
