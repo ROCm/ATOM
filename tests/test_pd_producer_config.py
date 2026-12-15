@@ -18,9 +18,6 @@ from atom.kv_transfer.disaggregation.staging_config import (
     kimi_mla_admitted,
     kimi_mla_landing_configured,
     kimi_mla_staging_reserve_bytes,
-    kimi_state_landing_reserve_bytes,
-    kimi_state_staging_reserve_bytes,
-    kv_staging_reserve_bytes,
     mla_landing_configured,
     mla_staging_reserve_bytes,
     staging_reserve_bytes,
@@ -189,20 +186,14 @@ def _kimi_config(workers, *, role="kv_producer", dcp=1, **hf):
     )
 
 
-def test_kimi_reserves_a_row_pool_and_a_separate_12mib_state_pool(monkeypatch):
+def test_kimi_reserves_only_a_row_pool(monkeypatch):
     monkeypatch.delenv("ATOM_PD_MLA_STAGING", raising=False)
     monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
-    # One 12 MiB state slot per send worker, capped at 256 MiB.
-    assert kimi_state_staging_reserve_bytes(_kimi_config(16)) == 16 * (12 << 20)
-    assert kimi_state_staging_reserve_bytes(_kimi_config(128)) == 256 << 20
-    no_kda = _kimi_config(16, model_type="glm5_next_text")
-    assert kimi_state_staging_reserve_bytes(no_kda) == 0
     # The rows take plain MLA's 8 MiB per send worker through Kimi's own gate;
-    # the KV pool is sized from that share alone, the state pool comes on top.
+    # the KDA state goes direct and reserves nothing.
     assert mla_staging_reserve_bytes(_kimi_config(16)) == 0
     assert kimi_mla_staging_reserve_bytes(_kimi_config(128)) == 256 << 20
-    assert kv_staging_reserve_bytes(_kimi_config(16)) == 128 << 20
-    assert staging_reserve_bytes(_kimi_config(16)) == (128 << 20) + 16 * (12 << 20)
+    assert staging_reserve_bytes(_kimi_config(16)) == 128 << 20
 
 
 @pytest.mark.parametrize(
@@ -246,7 +237,7 @@ def test_kimi_mla_rows_are_admitted_only_with_a_per_token_indexer(
     assert not mla_landing_configured(decode)
 
 
-def test_kimi_staging_pools_need_a_non_dcp_producer_and_their_switch(monkeypatch):
+def test_kimi_row_staging_needs_a_non_dcp_producer_and_its_switch(monkeypatch):
     monkeypatch.delenv("ATOM_PD_MLA_STAGING", raising=False)
     monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
     # A DCP prefill writes whole blocks; a decode stages nothing.
@@ -256,18 +247,14 @@ def test_kimi_staging_pools_need_a_non_dcp_producer_and_their_switch(monkeypatch
     assert staging_reserve_bytes(_kimi_config(16)) == 0
 
 
-def test_kimi_landing_pools_need_a_dcp_decode_and_their_switch(monkeypatch):
+def test_kimi_landing_pool_needs_a_dcp_decode_and_its_switch(monkeypatch):
     monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
     monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
-    decode = _kimi_config(1, role="kv_consumer", dcp=8)
-    assert kimi_mla_landing_configured(decode)
-    assert kimi_state_landing_reserve_bytes(decode) > 256 << 20
+    assert kimi_mla_landing_configured(_kimi_config(1, role="kv_consumer", dcp=8))
     for other in (_kimi_config(1, role="kv_consumer"), _kimi_config(1, dcp=8)):
         assert not kimi_mla_landing_configured(other)
-        assert kimi_state_landing_reserve_bytes(other) == 0
     monkeypatch.setenv("ATOM_PD_MLA_LANDING", "0")
-    assert not kimi_mla_landing_configured(decode)
-    assert kimi_state_landing_reserve_bytes(decode) == 0
+    assert not kimi_mla_landing_configured(_kimi_config(1, role="kv_consumer", dcp=8))
 
 
 def test_kv_staging_reserve_covers_the_connector_pool(monkeypatch):
