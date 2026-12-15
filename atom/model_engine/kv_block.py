@@ -3,6 +3,23 @@
 
 import array
 
+# Bytes per token in `Block.token_bytes`: an `array("i")` item, int32.
+TOKEN_ITEMSIZE = array.array("i").itemsize
+
+
+def pack_tokens(token_ids) -> bytes:
+    """`token_ids` as `Block.token_bytes` holds them: the raw int32 bytes of an
+    `array("i")` slice of `Sequence.token_ids` (or such bytes already)."""
+    if type(token_ids) is bytes:
+        return token_ids
+    # Pinned rather than accepted as any sequence: a list here would pack to
+    # nothing comparable, and every hit on this block would read as a
+    # collision with no error anywhere.
+    assert (
+        isinstance(token_ids, array.array) and token_ids.typecode == "i"
+    ), f"Block tokens must be an array('i') or bytes, got {type(token_ids).__name__}"
+    return token_ids.tobytes()
+
 
 class Block:
     """One physical KV cache block of the compressed pool (BlockManager).
@@ -14,28 +31,36 @@ class Block:
         self.block_id = block_id
         self.ref_count = 0
         self.hash = -1
-        # A slice of `Sequence.token_ids`, kept only so a hash hit can be
-        # checked against the tokens it claims to stand for. See `update` for
-        # why the type is pinned.
-        self.token_ids: array.array = array.array("i")
+        # The tokens this block holds, kept only so a hash hit can be checked
+        # against the tokens it claims to stand for: the int32 bytes of a slice
+        # of `Sequence.token_ids` (`pack_tokens`), compared as
+        # `block.token_bytes != tokens.tobytes()`.
+        #
+        # `bytes`, not the `array("i")` slice itself, because the cyclic GC
+        # never tracks a bytes object. The pool hands every block
+        # new tokens each time it is reused, so whatever object is stored here
+        # was born after the startup `gc.freeze()`; an array is a tracked
+        # object, and a turned-over pool leaves one per block (944K per rank at
+        # c2048) for every gen-2 pass to walk: ~50 ms of stop-the-world each,
+        # growing with uptime. Bytes cost the collector nothing.
+        self.token_bytes: bytes = b""
 
-    def update(self, hash: int, token_ids: array.array):
-        # Pinned rather than accepted as either: a list here fails twice and
-        # neither failure says so. It never compares equal to the `array("i")`
-        # the other publish paths store, so every hit on this block reads as a
-        # collision; and a list of ids is one traversal slot per token for the
-        # collector, which across a full pool is a stop-the-world pause of
-        # ~200ms per gen-2 pass against ~5ms for arrays.
-        assert isinstance(
-            token_ids, array.array
-        ), f"Block.token_ids must be an array('i'), got {type(token_ids).__name__}"
+    @property
+    def token_ids(self) -> array.array:
+        """A fresh `array("i")` of the held tokens, for readers that want ids.
+        Off the hot paths, which compare `token_bytes` directly."""
+        out = array.array("i")
+        out.frombytes(self.token_bytes)
+        return out
+
+    def update(self, hash: int, token_ids: array.array | bytes):
+        self.token_bytes = pack_tokens(token_ids)
         self.hash = hash
-        self.token_ids = token_ids
 
     def reset(self):
         self.ref_count = 1
         self.hash = -1
-        self.token_ids = array.array("i")
+        self.token_bytes = b""
 
 
 # Name of the sub-pool sizing class backing the per-request state slots

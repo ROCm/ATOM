@@ -178,6 +178,7 @@ def _layer(**over):
         quant_type=SimpleNamespace(name="per_Token"),
         params_dtype=FP8,
         bias=None,
+        is_output_padded=False,
     )
     sa = SimpleNamespace(
         attn=SimpleNamespace(impl=impl),

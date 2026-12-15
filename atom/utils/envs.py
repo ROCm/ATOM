@@ -215,6 +215,21 @@ def _dp_sync_interval_env() -> int | None:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS": lambda: _nonnegative_int_env(
+        "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS", 0
+    ),
+    "ATOM_DP_SESSION_PREFIX_OWNER_MAX_EXTRA_REQS": lambda: _nonnegative_int_env(
+        "ATOM_DP_SESSION_PREFIX_OWNER_MAX_EXTRA_REQS", 16
+    ),
+    "ATOM_PREFILL_SHORT_FIRST_ROWS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_SHORT_FIRST_ROWS", 0
+    ),
+    "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS", 4096
+    ),
+    "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS", 32
+    ),
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},
@@ -415,6 +430,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ATOM remaps the SGLang world into internal TP x PCP groups.
     # 0 means unset.
     "ATOM_SGLANG_PCP_SIZE": lambda: int(os.getenv("ATOM_SGLANG_PCP_SIZE", "0") or "0"),
+    # SGLang plugin, HIP EAGLE: skip SGLang's automatic rejection sampling, so
+    # requests that ask for temperature/top-p are verified greedily. Restart
+    # required; installs only on the plugin's supported SGLang versions.
+    "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING": lambda: _flag_env(
+        "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING"
+    ),
     # Keep SGLang's tc_piecewise/Inductor compilation path for prefill, but
     # bypass its per-bucket CUDA Graph capture, static-buffer staging, and token
     # padding. This is an experimental ATOM SGLang-plugin-only mode.
@@ -573,7 +594,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Rows per rank of that small instance: 128, 256, 512 or 1024 (see docs).
     "ATOM_MEGA_DECODE_MTPR": lambda: _int_env("ATOM_MEGA_DECODE_MTPR", 128),
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
-    # experts: auto (the method's own choice, a8w4), a8w4 (MXFP8 activations)
+    # experts: auto (the checkpoint's declared expert activation quant: a4w4
+    # for MXFP4 activations, else a8w4), a8w4 (MXFP8 activations)
     # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
     # layout are the same for every value.
     "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
@@ -1347,6 +1369,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_DRAFT_ARGMAX_MAX_ROWS": lambda: int(
         os.getenv("ATOM_DP_DRAFT_ARGMAX_MAX_ROWS", "256")
     ),
+    # Deprecated vLLM-only alias; the common GDN policy owns its precedence.
     "ATOM_USE_FLYDSL_GDR": lambda: os.getenv("ATOM_USE_FLYDSL_GDR", "0").lower() == "1",
     # Capture each declared draft pass into a per-captured-size CUDAGraph as it is
     # warmed, so the draft replays instead of relaunching every kernel. 0 drafts
@@ -1647,7 +1670,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # batching) arms no interval, as no mixed forward does: intended.
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
-    # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
+    # delayer, the DP chunk-cost estimate, the short-first prefill order;
+    # `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
     "ATOM_PREFIX_WALK_MEMO": lambda: os.getenv("ATOM_PREFIX_WALK_MEMO", "1") == "1",
     # Hash the prompt block chain in the frontend and ship it to the engine.

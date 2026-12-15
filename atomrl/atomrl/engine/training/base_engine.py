@@ -36,6 +36,14 @@ from typing import Any
 import torch
 
 
+def _sent_itemsize(dtype: torch.dtype, keep_fp32: bool) -> int:
+    """Bytes per element of a tensor as a weight sync sends it: FP32 as BF16
+    unless kept."""
+    if dtype == torch.float32 and not keep_fp32:
+        return torch.bfloat16.itemsize
+    return dtype.itemsize
+
+
 class BaseEngine:
     """Abstract base class defining the interface for model training engines.
 
@@ -109,6 +117,43 @@ class BaseEngine:
     ) -> tuple[Generator[tuple[str, torch.Tensor], None, None], dict | None]:
         """Yield ``(name, tensor)`` pairs and an optional peft config dict."""
         raise NotImplementedError
+
+    _export_sizes: tuple[int, int] | None = None
+
+    def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
+        """Bytes of the largest tensor ``get_per_tensor_param`` hands out, FP32
+        counted as the BF16 it is sent as unless ``keep_fp32``: the floor of a
+        sync bucket that has to hold any one tensor, known without draining the
+        export."""
+        raise NotImplementedError
+
+    def _recorded_export_tensor_bytes(self, keep_fp32: bool) -> int:
+        """``largest_export_tensor_bytes`` from the sizes ``_record_export_sizes``
+        kept, for engines whose export is a one-shot stream gathered by
+        collectives (the Megatron ones): its sizes cannot be read off it."""
+        if self._export_sizes is None:
+            raise RuntimeError(
+                f"{type(self).__name__} was not loaded from an HF checkpoint, which "
+                "is where it learns the size of the largest tensor it exports"
+            )
+        fp32_numel, other_bytes = self._export_sizes
+        return max(fp32_numel * _sent_itemsize(torch.float32, keep_fp32), other_bytes)
+
+    def _record_export_sizes(self, hf_state: dict[str, torch.Tensor]) -> None:
+        """What ``largest_export_tensor_bytes`` answers, from the HF checkpoint
+        being loaded: the export sends those tensors under those names."""
+        tensors = hf_state.values()
+        self._export_sizes = (
+            max((t.numel() for t in tensors if t.dtype == torch.float32), default=0),
+            max(
+                (
+                    t.numel() * t.element_size()
+                    for t in tensors
+                    if t.dtype != torch.float32
+                ),
+                default=0,
+            ),
+        )
 
     def get_data_parallel_size(self) -> int:
         raise NotImplementedError
