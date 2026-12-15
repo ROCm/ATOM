@@ -45,12 +45,24 @@ class _Engine:
 @pytest.fixture
 def server(monkeypatch):
     fake = _Engine()
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     monkeypatch.setattr(api_server, "engine", fake)
     return TestClient(api_server.app), fake
 
 
 def test_it_is_an_engine_route():
     assert "/recapture" in api_server._ENGINE_ROUTES
+
+
+def test_recapture_route_is_404_when_disabled_by_default(monkeypatch):
+    fake = _Engine()
+    monkeypatch.delenv("ATOM_ENABLE_RECAPTURE", raising=False)
+    monkeypatch.setattr(api_server, "engine", fake)
+    reply = TestClient(api_server.app).post("/recapture")
+    assert (
+        reply.status_code == 404 and "ATOM_ENABLE_RECAPTURE" in reply.json()["detail"]
+    )
+    assert fake.calls == []
 
 
 def test_the_defaults_drain_for_five_minutes_and_the_report_is_the_reply(server):
