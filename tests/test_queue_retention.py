@@ -103,6 +103,14 @@ class TestPoolOrder:
         pool.set_retention({12: 0})
         assert drain(pool) == [11, 14, 12]
 
+    def test_a_claimed_block_leaves_its_bucket(self):
+        pool = BlockPool(num_blocks=2)
+        pool.set_retention({7: 0})
+        block_id = cached_block(pool, 7)  # freed straight into the bucket
+        pool.claim(block_id)  # the queue head is admitted and hits it
+        assert pool.num_reusable_free == 0
+        assert pool.next_reusable_release() is None
+
     @pytest.mark.parametrize("many", [False, True])
     def test_claim_takes_a_set_aside_block_off_the_free_list(self, many):
         pool = BlockPool(num_blocks=3)
@@ -411,6 +419,20 @@ class TestScheduler:
         rank = sched.block_manager.kv.retention
         assert set(rank) == set(sched.block_manager._prompt_hashes(second))
         assert set(rank.values()) == {0}
+
+    def test_only_waiting_requests_are_named(self, monkeypatch, seq_factory):
+        """A request parked for a remote or tier load is not named: Phase 2
+        passes over it, so its content is not the next to be claimed."""
+        sched = self._sched(monkeypatch, on=True)
+        first = seq_factory(list(range(1, 10)))
+        parked = seq_factory(list(range(30, 39)))
+        sched.add(first)
+        sched.add(parked)
+        parked.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched._refresh_waiting_retention()
+        assert sched._retain_signature == (first.id,)
+        named = set(sched.block_manager.kv.retention)
+        assert named == set(sched.block_manager.full_prompt_chain(first))
 
     def test_off_names_nothing(self, monkeypatch, seq_factory):
         sched = self._sched(monkeypatch, on=False)
