@@ -18,15 +18,15 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.kv_transfer.offload._offload_common import max_pending_saves
 from atom.kv_transfer.offload.metadata import NativeStateTransfer
-from atom.kv_transfer.offload.mp.deployment import _mp_session_id, transfer_spec
+from atom.kv_transfer.offload.mp import api
+from atom.kv_transfer.offload.mp.deployment import _mp_session_id
 from atom.kv_transfer.offload.mp.metadata import MPReqMeta
-from atom.kv_transfer.offload.mp.token_shipping import token_list
 from atom.kv_transfer.offload.mp.transfer import (
     _chunk_ranges,
     _enforce_transfer_deadline,
     _remember_operation_tombstone,
     _source_safe_completions,
-    _terminal_future_result,
+    _terminal_handle_result,
     _transfer_operation_id,
     _UnprovableSubmission,
 )
@@ -47,7 +47,8 @@ def restore_slot_count(max_pending_saves: int) -> int:
 @dataclass
 class _NativePending:
     request: MPReqMeta
-    future: Any
+    # The backend's `api.TransferHandle`; None when nothing was sent.
+    handle: Any
     restore_event: Any = None
     restore_succeeded: bool = False
     descriptor_slot: int | None = None
@@ -143,14 +144,7 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
                 else req.save_spec.skip_leading_tokens
             )
             try:
-                groups = self._native_block_ids(req, start, end, loading=loading)
-                spec = transfer_spec(
-                    token_ids=token_list(req.token_ids),
-                    block_ids=groups,
-                    start=start,
-                    end=end,
-                    cache_salt=req.cache_salt,
-                )
+                request = self._transfer_request(req, start, end, loading=loading)
             except Exception:
                 logger.exception(
                     "Invalid native-state LMCache MP descriptor %s", operation_id
@@ -162,22 +156,22 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
             # transfer deadline.
             entry = _NativePending(req, _UnprovableSubmission())
             pending[operation_id] = entry
-        submit = (
-            self._adapter.submit_retrieve_request
-            if loading
-            else getattr(
-                self._adapter,
-                "submit_store_request_with_chunk_events",
-                self._adapter.submit_store_request,
-            )
-        )
+        submit = self._backend.submit_load if loading else self._backend.submit_save
         try:
-            future = submit(
+            handle = submit(
                 _mp_session_id(self._config, req.req_id),
-                spec,
+                request,
                 event,
-                **self._submit_kwargs(),
+                fence_recorded=self._fence_recorded(),
             )
+        except api.SubmissionRefused:
+            # Nothing was sent: a terminal failure, like an invalid descriptor.
+            logger.exception(
+                "Invalid native-state LMCache MP descriptor %s", operation_id
+            )
+            with self._lock:
+                entry.handle = None
+            return
         except Exception:
             # Retain the exact source/destination lease. The server might have
             # received the request before the connection raised an exception.
@@ -187,7 +181,7 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
             )
             return
         with self._lock:
-            entry.future = future
+            entry.handle = handle
 
     def _submit_load(self, req: MPReqMeta, event: Any) -> None:
         self._submit_native(req, event, loading=True)
@@ -261,7 +255,7 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
         super().start_load_kv(metadata)
 
     def get_finished(self) -> KVConnectorOutput:
-        if self._adapter is not None:
+        if self._backend is not None:
             self._finished_housekeeping()
         output = KVConnectorOutput()
         with self._lock:
@@ -274,10 +268,11 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
     def _poll_native_save(
         self, output: KVConnectorOutput, operation_id: str, pending: _NativePending
     ) -> None:
-        take_ranges = getattr(pending.future, "take_completed_ranges", None)
-        if callable(take_ranges):
+        if pending.handle is not None:
             try:
-                self._emit_page_source_safe(output, pending, tuple(take_ranges()))
+                self._emit_page_source_safe(
+                    output, pending, tuple(pending.handle.take_completed_ranges())
+                )
             except Exception:
                 logger.warning(
                     "LMCache MP source-safe event polling failed", exc_info=True
@@ -285,7 +280,7 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
         if pending.immediate_success:
             terminal, result = True, True
         else:
-            terminal, result = _terminal_future_result(pending.future)
+            terminal, result = _terminal_handle_result(pending.handle)
         if not terminal:
             _enforce_transfer_deadline(
                 operation_id, pending.started_at, self._transfer_deadline_s
@@ -339,7 +334,7 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
         native restore, and is final only once the restore's event is done.
         """
         if pending.restore_event is None:
-            terminal, result = _terminal_future_result(pending.future)
+            terminal, result = _terminal_handle_result(pending.handle)
             if not terminal:
                 _enforce_transfer_deadline(
                     operation_id, pending.started_at, self._transfer_deadline_s
@@ -379,7 +374,7 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
         """A restore whose GPU progress cannot be proven keeps its SLOT, lease
         and descriptor slot (a queued copy may still read its staging); only
         the transfer deadline ends it."""
-        pending.future = _UnprovableSubmission()
+        pending.handle = _UnprovableSubmission()
         pending.restore_event = None
         pending.restore_succeeded = False
 

@@ -25,17 +25,16 @@ queued, so a backlog of submissions delays neither a finished load's report
 nor a fence. Submits and terminal polls (the IPC handle import) both cost the
 forward thread milliseconds under its own launch pressure. A failed round stops
 the polling; the forward thread raises the failure on every step. A future a
-poll finished holds the server's imported IPC event, so it is handed back
-(`hand_back`) for the forward thread to drop once nothing else holds it
-(`take_returned`): LMCache keeps each future until its next submission, on this
-thread. Native ATOM polls on its forward thread.
+poll finished may hold the server's imported IPC event, so its handle is
+handed back (`hand_back`) for the forward thread to drop once nothing else
+holds it (`take_returned`): LMCache keeps each future until its next
+submission, on this thread. Native ATOM polls on its forward thread.
 """
 
 from __future__ import annotations
 
 import logging
 import queue
-import sys
 import threading
 import time
 from collections import deque
@@ -58,15 +57,6 @@ _READY_POLL_S = 0.0005
 _IDLE_POLL_S = 0.05
 # Queued to wake a polling thread for a round; runs no call.
 _WAKE = object()
-
-
-def _sole_owner_refcount() -> int:
-    """`sys.getrefcount` of an object only a local variable holds."""
-    entry = object()
-    return sys.getrefcount(entry)
-
-
-_SOLE_OWNER_REFCOUNT = _sole_owner_refcount()
 
 
 class _ProducerFences:
@@ -185,33 +175,35 @@ class _TransferThread:
             if poll:
                 self._poll_failed = True
 
-    def hand_back(self, future: Any) -> None:
-        """A future a poll finished, for the forward thread to drop."""
-        if future is not None:
+    def hand_back(self, handle: Any) -> None:
+        """A transfer handle a poll finished, for the forward thread to drop."""
+        if handle is not None:
             with self._spent_lock:
-                self._returned.append(future)
+                self._returned.append(handle)
 
     @property
     def returned(self) -> int:
-        """Handed-back futures not yet taken."""
+        """Handed-back handles not yet taken."""
         return len(self._returned)
 
     def take_returned(self, limit: int | None = None) -> list[Any]:
-        """Up to ``limit`` handed-back futures nothing else holds any more.
+        """Up to ``limit`` handed-back handles whose drop releases what they
+        own (`api.TransferHandle.releasable`).
 
-        One LMCache still holds waits for its next submission rather than
-        leave the drop to that submission, on this thread.
+        One whose backend still holds its resources (LMCache keeps a future
+        until its next submission) waits, rather than leave the drop to that
+        submission, on this thread.
         """
         unshared = []
         with self._spent_lock:
             for _ in range(len(self._returned)):
                 if limit is not None and len(unshared) >= limit:
                     break
-                future = self._returned.popleft()
-                if sys.getrefcount(future) <= _SOLE_OWNER_REFCOUNT:
-                    unshared.append(future)
+                handle = self._returned.popleft()
+                if handle.releasable():
+                    unshared.append(handle)
                 else:
-                    self._returned.append(future)
+                    self._returned.append(handle)
         return unshared
 
     def request_round(self) -> int:

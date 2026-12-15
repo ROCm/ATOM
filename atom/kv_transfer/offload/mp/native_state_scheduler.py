@@ -21,10 +21,7 @@ from atom.kv_transfer.offload._offload_common import (
     validated_kv_role,
 )
 from atom.kv_transfer.offload.metadata import LoadSpec, NativeStateTransfer
-from atom.kv_transfer.offload.mp.deployment import (
-    _validate_mp_config,
-    require_native_state_server,
-)
+from atom.kv_transfer.offload.mp.deployment import _validate_mp_config
 from atom.kv_transfer.offload.mp.native_state_layout import stores_state_images
 from atom.kv_transfer.offload.mp.native_state_worker import (
     NATIVE_STATE_MP_STORE_CHANNEL,
@@ -97,16 +94,16 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
             raise ValueError(
                 "native-state LMCache MP requires PAGE checkpoint geometry"
             )
-        # Images or PAGE alone is settled before the adapter connects: the
+        # Images or PAGE alone is settled before the backend connects: the
         # namespace names it, and every worker answers the same question from
-        # the same `Config.state_replay_tokens` (`stores_state_images`).
+        # the same `Config.state_replay_tokens` (`stores_state_images`). The
+        # backend checks the native chunk against its server on connecting.
         replay_tokens = int(getattr(self._config, "state_replay_tokens", 0) or 0)
         images = stores_state_images(replay_tokens)
         super().__init__(
             self._config, checkpoint_spec=coordinator.store.spec, images=images
         )
         try:
-            require_native_state_server(self._mp_adapter, self._config)
             self._hash_block_size = int(block_manager.hash_block_size)
             # The shortest prefix worth storing, in absolute tokens. With the
             # default equal to OFFLOAD_MIN_LOAD_TOKENS a shorter prefix could
@@ -122,9 +119,7 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
                 envs.OFFLOAD_COPY_WORKERS,
             )
         except Exception:
-            shutdown = getattr(self._mp_adapter, "shutdown", None)
-            if callable(shutdown):
-                shutdown()
+            self._lookup_backend.close()
             raise
         self._block_manager = block_manager
         self._checkpoints = coordinator

@@ -24,6 +24,7 @@ from atom.kv_transfer.offload.mp.connector import (
 def _config():
     return with_min_load(
         SimpleNamespace(
+            kv_cache_block_size=4,
             decode_context_parallel_size=1,
             dcp_config=SimpleNamespace(interleave_size=1),
             kv_transfer_config={

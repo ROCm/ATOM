@@ -696,7 +696,7 @@ def test_v41_persistent_keys_include_the_page_format(monkeypatch, kv_dtype):
     def namespaces():
         page = offcfg.build_page_namespace(config, cfg, world_size)
         config.kv_transfer_config = {"kv_connector": "lmcache_mp"}
-        mp = deployment._model_namespace(config)
+        mp = deployment._model_namespace(config, chunk_tokens=cfg.chunk_size)
         config.kv_transfer_config = {"kv_connector": "mooncake_store"}
         store = keys.store_namespace(config, cfg.chunk_size)
         return {"page": page, "lmcache_mp": mp, "mooncake_store": store}

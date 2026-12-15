@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from atom.kv_transfer.offload.mp import lookup as mp_lookup
 from atom.kv_transfer.offload.mp import transfer
+from tests.lmcache_mp_support import lookup_backend
 
 CHUNK = 4
 
@@ -85,7 +86,7 @@ def _client(adapter):
         parallel_config=SimpleNamespace(data_parallel_rank=0),
     )
     return mp_lookup._MPLookupClient(
-        adapter, config=config, timeout=10.0, poll_interval=0.01
+        lookup_backend(adapter), config=config, timeout=10.0, poll_interval=0.01
     )
 
 

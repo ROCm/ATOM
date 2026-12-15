@@ -18,6 +18,8 @@ from atom.kv_transfer.disaggregation.types import (
     KVTransferTensors,
     PageRegion,
 )
+from atom.kv_transfer.offload.mp import _lmcache_backend as lmc_backend
+from atom.kv_transfer.offload.mp import deployment
 from atom.kv_transfer.offload.mp.native_state_layout import (
     build_native_state_mp_layout,
 )
@@ -200,8 +202,11 @@ def test_transfer_nulls_every_image_chunk_but_the_boundary():
     """PAGE names every chunk; each image ordinal only the last, -1 before it
     (PAGE unit 0 is real data, so the server's null block id is -1)."""
     layout = build_native_state_mp_layout(_transfer(), block_size=4, chunk_size=16)
-    assert layout.transfer_block_ids([10, 11, 12, 13], (4, 2, 3), 2) == [
-        [10, 11, 12, 13],
+    spec = deployment.native_state_spec(layout.checkpoint_spec, images=True)
+    # Two 16-token chunks of 4-token PAGE blocks: four PAGE ids a chunk.
+    pages = list(range(10, 18))
+    assert spec.expand_block_ids(pages, (4, 2, 3), 2, blocks_per_chunk=4) == [
+        pages,
         [-1, 4],
         [-1, 2],
         [-1, 3],
@@ -335,7 +340,13 @@ def test_actual_lmcache_registration_preserves_native_aliases_and_stride():
     from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
 
     layout = _layout(_transfer())
-    groups = layout.engine_group_infos()
+    groups = lmc_backend.engine_group_infos(
+        layout.store_layout(
+            deployment.native_state_spec(layout.checkpoint_spec, images=True),
+            tp_replicas=1,
+        ),
+        places_tp=lmc_backend._server_places_tp(),
+    )
     layer_groups = tuple(group.tensor_indices for group in layout.kernel_groups)
     normalized, formats = normalize_and_discover_per_layer_formats(
         list(layout.tensors), layer_groups, EngineType.ATOM
