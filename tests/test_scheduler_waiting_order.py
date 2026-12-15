@@ -149,6 +149,37 @@ class TestShortestFirst:
         assert list(batch.req_ids)[:2] == [short.id, mid.id]
         assert list(batch.num_scheduled_tokens)[:2] == [40, 200]
 
+    def test_short_first_rows_tiers_apply_after_this_order(self, seq_factory):
+        """With ATOM_PREFILL_SHORT_FIRST_ROWS also set, its short tier goes
+        first: the aged long prompt waits behind it, still ahead of the young
+        long one."""
+        with (
+            mock.patch.multiple(
+                "atom.model_engine.scheduler.envs", ATOM_SCHED_SHORTEST_FIRST_AGE_S=5.0
+            ),
+            mock.patch.multiple(
+                "atom.model_engine.prefill_order.envs",
+                ATOM_PREFILL_SHORT_FIRST_ROWS=100,
+                ATOM_PREFILL_SHORT_FIRST_LONG_ROWS=64,
+            ),
+        ):
+            sched = Scheduler(
+                MockConfig(
+                    max_num_batched_tokens=4096,
+                    num_kvcache_blocks=2000,
+                    kv_cache_block_size=4,
+                    max_model_len=4096,
+                    enable_rapidserve=False,
+                )
+            )
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        long_seq.arrive_time -= 10.0
+        sched._order_waiting_shortest_first()
+        assert list(sched.waiting) == [long_seq, short, mid]
+        sched.prefill_order._order_waiting(sched)
+        assert list(sched.waiting) == [short, long_seq, mid]
+
 
 BUDGET = 256  # partial chunks are floored onto a 64-token grid
 
