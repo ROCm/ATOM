@@ -21,6 +21,7 @@ called once at worker start. Knobs live in :mod:`atom.utils.envs`
 import ctypes
 import logging
 import os
+import re
 from pathlib import Path
 
 import torch
@@ -165,10 +166,10 @@ def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
 
 
 def _positive_int(value: str | None) -> bool:
-    try:
-        return int(value.strip()) > 0
-    except (AttributeError, ValueError):  # unset, or not a number
-        return False
+    """Whether OpenMP takes ``value`` as a thread count: the first entry of
+    its comma list, ASCII digits with an optional ``+``, above zero."""
+    m = re.fullmatch(r"\s*\+?([0-9]+)\s*", (value or "").split(",")[0])
+    return m is not None and int(m.group(1)) > 0
 
 
 def cap_worker_threads(config) -> None:
@@ -183,7 +184,7 @@ def cap_worker_threads(config) -> None:
     ``pin_memory()`` (``upload_numpy`` past 512 KB) then cost 31-41 ms a call
     with 8 ranks at once, against 0.05-0.6 ms at 4 threads (0.5-16 MB, copy to
     the GPU included). A count the launcher set wins; an empty or invalid one,
-    which torch ignores, does not; a worker torch already runs on fewer threads
+    which OpenMP ignores, does not; a worker torch already runs on fewer threads
     keeps them. A thread keeps the team of its first ATen call, so this runs
     before the worker makes one."""
     ranks = (

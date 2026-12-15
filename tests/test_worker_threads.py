@@ -58,7 +58,7 @@ def test_a_multi_worker_deployment_caps_at_four(threads, config):
     assert threads["n"] == numa_utils.WORKER_INTRA_OP_THREADS == 4
 
 
-@pytest.mark.parametrize("value", ["16", "+16", " 16 "])
+@pytest.mark.parametrize("value", ["16", "+16", " 16 ", "16,2"])
 @pytest.mark.parametrize("name", ["OMP_NUM_THREADS", "MKL_NUM_THREADS"])
 def test_a_launcher_thread_count_chooses(threads, monkeypatch, name, value):
     monkeypatch.setenv(name, value)
@@ -66,9 +66,12 @@ def test_a_launcher_thread_count_chooses(threads, monkeypatch, name, value):
     assert threads["n"] == 118
 
 
-@pytest.mark.parametrize("value", ["", "abc", "0", "-2", "\u00b2"])
+@pytest.mark.parametrize(
+    "value", ["", "abc", "0", "-2", "\u00b2", "1_6", "\uff11\uff16", "0x10"]
+)
 def test_an_invalid_thread_count_still_caps(threads, monkeypatch, value):
-    """torch ignores these and takes its full default, so the cap applies."""
+    """OpenMP ignores these and torch takes its full default, so the cap
+    applies."""
     monkeypatch.setenv("OMP_NUM_THREADS", value)
     numa_utils.cap_worker_threads(_config(tp=8))
     assert threads["n"] == 4
