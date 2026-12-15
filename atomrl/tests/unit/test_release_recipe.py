@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""Check the release build arguments without starting Docker."""
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+
+def _release_script(tmp_path):
+    release = Path(__file__).resolve().parents[2] / "release"
+    target = tmp_path / "atomrl" / "release"
+    target.mkdir(parents=True)
+    for name in ("build_image.sh", "versions.env"):
+        shutil.copyfile(release / name, target / name)
+
+    return target / "build_image.sh"
+
+
+def _clean_env():
+    # A parent checkout or CI job can export Git settings and a pinned commit.
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("GIT_") and k != "ATOM_COMMIT"
+    }
+
+
+def _build_args(script, **overrides):
+    env = _clean_env()
+    env.update(overrides)
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'docker() { printf "%s\\n" "$@"; }\nsource "$1"',
+            "bash",
+            str(script),
+        ],
+        cwd=script.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.splitlines()
+
+
+def test_archive_build_preserves_atom_commit(tmp_path):
+    script = _release_script(tmp_path)
+    commit = "1234567890abcdef" * 2 + "12345678"
+    assert f"ATOM_COMMIT={commit}" in _build_args(script, ATOM_COMMIT=commit)
+
+
+def test_build_detects_clean_and_dirty_checkout(tmp_path):
+    script = _release_script(tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@localhost", *args],
+            cwd=tmp_path,
+            env=_clean_env(),
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    git("add", "atomrl")
+    git("commit", "-qm", "fixture", "--no-gpg-sign")
+    head = git("rev-parse", "HEAD")
+    assert f"ATOM_COMMIT={head}" in _build_args(script)
+    with script.open("a") as f:
+        f.write("\n# local edit\n")
+    assert f"ATOM_COMMIT={head}-dirty" in _build_args(script)
+
+
+def test_release_uses_pinned_aiter_with_system_triton(tmp_path):
+    args = _build_args(_release_script(tmp_path), ATOM_COMMIT="fixture")
+    path = Path(__file__).resolve().parents[2] / "docker" / "Dockerfile.release"
+    recipe = path.read_text().replace("\\\n", " ")
+    for key in ("BASE_IMAGE", "AITER_SHA"):
+        default = re.search(rf"^ARG ({key}=\S+)$", recipe, re.MULTILINE)
+        assert default and default.group(1) in args
+    install = 'pip install --no-build-isolation --no-deps -e "${AITER_DIR}"'
+    runs = [line for line in recipe.splitlines() if line.startswith("RUN ")]
+    (layer,) = [run for run in runs if install in run]
+    assert "export AITER_USE_SYSTEM_TRITON=1;" in layer.split(install)[0]

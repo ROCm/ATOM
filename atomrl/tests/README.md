@@ -24,12 +24,12 @@ repository root.
 
 - **Image.** Use a release image: the one the 2026-12-09 run used is
   `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125` (image ID `4ede265ad0f1`;
-  ROCm 7.2.4, torch 2.10.0, AITER `c813348ad` = the pin in `release/versions.env`,
+  ROCm 7.2.4, torch 2.10.0, AITER `c813348ad`,
   Transformer Engine 2.15.0.dev0, `megatron-core` 0.18.2, FlyDSL 0.5.0, apex
   1.10.0, vLLM 0.31.1.dev0). It has Transformer Engine, which the Megatron
   tests in `unit/engine/` need. Without TE, `megatron_lm/.../gpt_layer_specs.py`
   sets `HAVE_TE=False` and tests fail with `NameError: TENorm`. The
-  `rocm7.2.3-261119` image named in `release/versions.env` has the older AITER
+  `rocm7.2.3-261119` image has the older AITER
   `2037a77` and was not rerun on this tree.
   Two tests need the examples image instead (`atomrl:lumen-latest`, built as in
   `lumen/examples/README.md`; the 2026-12-09 run used image ID `15ce2240f09e`,

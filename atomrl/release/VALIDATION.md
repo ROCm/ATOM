@@ -2,15 +2,54 @@
 
 Results behind the reference values in
 [`examples/docs/08-release.md`](../examples/docs/08-release.md) §8.5 and the catalog in
-[`examples/README.md`](../examples/README.md). Every result below was judged by
-`examples/run.sh` (before 2026-11-17 by its predecessor `release/run_example.sh`, with the
-same references and tolerances) on 8× MI355X (gfx950) nodes, seed 10086, DAPO metrics read
-at step 1.
+[`examples/README.md`](../examples/README.md). The historical example runs used
+eight MI355X GPUs (gfx950) per node and seed 10086. The launcher
+`examples/run.sh` judged the examples and read DAPO metrics at step 1.
+Before 2026-11-17, `release/run_example.sh` used the same references and
+tolerances. The image inspections and CPU install checks below are separate.
 
-Reproduce: `bash examples/run.sh suite` (one node), plus `--site <two-host site>` for the
-two-node tier.
+The catalog defaults to 261125. Run `bash examples/run.sh suite` from
+`atomrl/` for today's suite. Add `--site <two-host site>` for the two-node
+tier. The current suite also includes cases added after the 261125 results.
 
 ## Current release
+
+The release recipe uses the dependencies from
+`rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b` (image ID `dce01c330c81`).
+Building from a checkout installs that checkout's ATOM, AtomRL and Lumen sources.
+When building from a `git archive` export, set `ATOM_COMMIT` to the exported
+revision so the image records its source.
+
+The 261209 build log (step 5/17, image ID `620f49fcd21c`) records
+`export AITER_USE_SYSTEM_TRITON=1` before the editable install of AITER
+`b50e5d39`. The 261209b image inherits that layer and updates the ATOM
+checkout to `05d76146e` with the recipe changes. Its layer history shows
+the same export and install.
+
+The base (`rocm/atom-dev:vllm-v0.31.0-nightly_20261208`), the 261209 build
+and 261209b all have Triton `3.9.0+amd.rocm7.2.0.git24d5394c` with identical
+SHA-256 hashes of the installed Triton `RECORD` text after CRLF to LF conversion
+(`72760d267bda4564e8f6f83c17bb900ee97395c853ea4b4e5268696bc14f8e17`).
+On 2026-12-15, a CPU-only container started from 261209b ran the two
+AITER pip commands from the release Dockerfile at `a8fe06213f`, with
+`AITER_USE_SYSTEM_TRITON=1` and the pinned checkout already present.
+The installer reported that it kept the system Triton. Before and after the
+editable install, the version and normalized hash matched the base above.
+The raw `RECORD` SHA-256 was unchanged as well
+(`ac4a03a23484beb544e2374cb0274dbd45b7481e03c4e48c98148fb8da439182`).
+This checks the install on the existing release without rebuilding the image.
+
+The release also retains FlyDSL 0.5.5 and `amd_mori_nightly` 1.2.6.dev20261206 from the base.
+These checks used the existing images.
+
+On 8 MI355X GPUs, the 261209b unit suite passed 1,454 tests with 11 skipped.
+The quickstart also passed. Both checks used the AtomRL sources from the
+261209b image. To select that image for `suite --tier t0` and
+`run quickstart-grpo-qwen3-0.6b`, pass
+`--image release=rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b`
+to `examples/run.sh`. Use `--atomrl-src` to match the source revision.
+
+## Previous release: 261125
 
 | | |
 |---|---|
@@ -212,7 +251,7 @@ twice the vLLM example's.
 
 ## Stability across builds
 
-DAPO `k3_kl` on every image built so far from the ATOM repository, against the reference:
+Historical DAPO `k3_kl` measurements through 261125, compared with the reference:
 
 | # | Reference (n runs) | 2026-11-16, local build | 2026-11-17, local build | 2026-11-17, published | 2026-11-19, published | 2026-11-26, local build |
 |---|---|---|---|---|---|---|
@@ -247,7 +286,7 @@ deviation of a run from that mean.
 | 7 | 0.00166 / 0.00160 / 0.00157 | 0.00161 | 3.2% | 0.68 | ±50% / ±60% |
 | 9 | 0.00158 / 0.00146 / 0.00154 | 0.00153 | 4.7% | 0.683 | ±50% / ±60% |
 
-Example 7's entropy reference is 0.68 since 2026-11-26 (Current release above).
+Example 7's entropy reference is 0.68 since 2026-11-26 (see the 261125 results above).
 
 `rollout_corr/k3_kl` is the primary criterion; `entropy` is a coarse secondary check;
 `rollout_corr/kl` must stay within a factor of 10 of its reference. A run also needs
@@ -298,7 +337,7 @@ Findings from those rounds that still apply:
   trains well. Training quality is measured by the long runs in
   [asynchronous training](../atomrl-docs/docs/source/advance/async_training.md#results) and
   [FlowGRPO](../examples/FlowGRPO/README.md).
-- The current release was run once per example; spreads come from 2026-09-21.
+- The 261125 results report one run per example. Spreads come from 2026-09-21.
 - Example 4 sat below the 0.00271–0.00499 range of its reference runs on every image built
   from the ATOM repository before 261125: 0.00253–0.00268 with AITER `ff745fb09` and
   0.00204–0.00256 over three runs with `2037a7711`; with `c813348a` it gave 0.00282 and 0.00261, inside
