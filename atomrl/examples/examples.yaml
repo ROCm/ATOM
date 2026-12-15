@@ -15,6 +15,7 @@ images:
     atomrl_mount: /opt/atomrl/ATOM/atomrl
     atom_mount: /opt/atomrl/ATOM
     env: {RL_ROOT: /opt/atomrl}
+    build_ref: atomrl:release
     build: >-
       TAG=atomrl:release-base bash atomrl/release/build_image.sh &&
       TAG=atomrl:release-base OUT_TAG=atomrl:release bash atomrl/release/precompile_kernels.sh
