@@ -13,8 +13,9 @@ in, and its visible-device masks renumber them again, so the node is never
 derived from an ordinal. A GPU sysfs names no node for is left unbound, with
 the reason; an explicit per-device node list overrides the lookup.
 
-Public entry point: :func:`numa_bind_to_node`, called once at worker start.
-Knobs live in :mod:`atom.utils.envs` (``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``).
+Public entry points: :func:`numa_bind_to_node` and :func:`cap_worker_threads`,
+called once at worker start. Knobs live in :mod:`atom.utils.envs`
+(``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``).
 """
 
 import ctypes
@@ -22,12 +23,18 @@ import logging
 import os
 from pathlib import Path
 
+import torch
+
 from atom.utils import envs
 from atom.utils.pci_topology import PCI_SYSFS_ROOT, gpu_pci_bdf
 
 logger = logging.getLogger("atom")
 
 TASKS_DIR = Path("/proc/self/task")
+
+# ATen intra-op threads of a worker that shares its host with other ranks
+# (`cap_worker_threads`).
+WORKER_INTRA_OP_THREADS = 4
 
 
 def _parse_cpulist(s: str) -> set[int]:
@@ -154,4 +161,26 @@ def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
         logger.warning(
             f"NUMA bind{tag} failed for gpu {gpu_id}, left unbound: {e}. In "
             f"docker add --cap-add SYS_NICE, or set ATOM_NUMA_NODE explicitly."
+        )
+
+
+def cap_worker_threads(ranks: int) -> None:
+    """Cap this worker's ATen intra-op threads at ``WORKER_INTRA_OP_THREADS``
+    when the deployment runs more than one GPU worker (``ranks``; on one host
+    they share its cores) and the launcher did not set ``OMP_NUM_THREADS``.
+
+    By default every worker runs one thread per core it may use (118 on an
+    MI355X node under the NUMA bind), and ATen's parallel copy behind
+    ``pin_memory()`` (``upload_numpy`` past 512 KB) then cost 31-41 ms a call
+    with 8 ranks at once, against 0.05-0.6 ms at 4 threads (0.5-16 MB, copy to
+    the GPU included). ``OMP_NUM_THREADS`` chooses the count instead; a worker
+    torch already runs on fewer threads keeps them."""
+    if ranks < 2 or "OMP_NUM_THREADS" in os.environ:
+        return
+    threads = torch.get_num_threads()
+    if threads > WORKER_INTRA_OP_THREADS:
+        torch.set_num_threads(WORKER_INTRA_OP_THREADS)
+        logger.info(
+            f"worker intra-op threads {threads} -> {WORKER_INTRA_OP_THREADS} "
+            f"({ranks} GPU workers; OMP_NUM_THREADS sets another count)"
         )
